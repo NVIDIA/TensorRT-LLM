@@ -6339,9 +6339,11 @@ class K31Nvfp4DepDSparkWorker(UnifiedDraftCacheWorkerMixin, _EngineDSparkWorker)
         spec_metadata,
         num_contexts,
         batch_size,
+        logits_refined: bool = False,
     ):
         if (
-            self._dep24_masked_markov
+            not logits_refined
+            and self._dep24_masked_markov
             and num_contexts == 0
             and 23 <= batch_size <= 32
             and gen_logits.shape == (batch_size, 5, 163840)
@@ -6391,6 +6393,7 @@ class K31Nvfp4DepDSparkWorker(UnifiedDraftCacheWorkerMixin, _EngineDSparkWorker)
             spec_metadata,
             num_contexts,
             batch_size,
+            logits_refined=logits_refined,
         )
 
     def _forward_impl(

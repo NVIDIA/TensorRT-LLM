@@ -636,25 +636,26 @@ def test_tep_to_dep_transfer(
     harness = transfer_harness
     ctx_world = ctx_tp * ctx_pp
     indexer = "fp8" if ctx_pp > 1 else None
-    ctx_managers = [
-        _manager(
-            ctx_tp,
-            rank,
-            ctx_pp > 1,
-            kv_dtype,
-            dspark=dspark,
-            pp=ctx_pp,
-            indexer_k_dtype=indexer,
-            reservation_only=compact_draft and ctx_pp > 1 and rank // ctx_tp != ctx_pp - 1,
-        )
-        for rank in range(ctx_world)
-    ]
-    gen_managers = [
-        _manager(gen_tp, rank, True, kv_dtype, dspark=dspark, indexer_k_dtype=indexer)
-        for rank in range(gen_tp)
-    ]
+    ctx_managers, gen_managers = [], []
     ctx_tcs, gen_tcs = [], []
     try:
+        for rank in range(ctx_world):
+            ctx_managers.append(
+                _manager(
+                    ctx_tp,
+                    rank,
+                    ctx_pp > 1,
+                    kv_dtype,
+                    dspark=dspark,
+                    pp=ctx_pp,
+                    indexer_k_dtype=indexer,
+                    reservation_only=compact_draft and ctx_pp > 1 and rank // ctx_tp != ctx_pp - 1,
+                )
+            )
+        for rank in range(gen_tp):
+            gen_managers.append(
+                _manager(gen_tp, rank, True, kv_dtype, dspark=dspark, indexer_k_dtype=indexer)
+            )
         for manager in ctx_managers + gen_managers:
             assert manager.get_draft_kv_cache_view() is manager
             if manager._pp_draft_reservations_only:

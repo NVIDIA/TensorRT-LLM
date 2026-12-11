@@ -856,10 +856,13 @@ _DSPARK_ADMITTED = {
     ),
     # Helix TP x CP: the drafter's query and KV heads split over the TP ranks, its pages over each CP group.
     **{
-        f"disagg-helix-tp{tp}xcp{cp}-generation": dict(
-            config_kwargs=dict(mapping=_helix(cp, tp=tp), spec_config=_DSPARK),
-            kv=dict(enable_block_reuse=False),
-            cache_transceiver_config=_DISAGG,
+        f"disagg-helix-tp{tp}xcp{cp}-generation": (
+            dict(
+                config_kwargs=dict(mapping=_helix(cp, tp=tp), spec_config=_DSPARK),
+                kv=dict(enable_block_reuse=False),
+                cache_transceiver_config=_DISAGG,
+            ),
+            _TARGET,
         )
         for tp, cp in ((2, 2), (2, 4), (4, 2), (2, 8), (4, 4), (8, 2), (16, 2))
     },
@@ -2701,15 +2704,17 @@ _BLACKWELL_ASKS = {
 def test_blackwell_refuses_megamoe_and_adaptive_eplb_naming_sm107_dep16(
     rubin, monkeypatch, tmp_path, capability, case, server
 ):
-    """The NVFP4 export on sm_100 / sm_103 runs no MegaMoE routed experts and no adaptive EPLB: a
-    dep16 server that asks for either, by backend, by a tactic that pins MegaMoE or by the backend
-    adaptive EPLB resolves, is refused naming the sm_107 dep16 target as the one that runs them."""
+    """Adaptive EPLB is SM107 dep16 only; on sm_100 MEGAMOE_CUTEDSL is also refused, while on
+    sm_103 the NVFP4 DEP perf target runs MEGAMOE_CUTEDSL without adaptive EPLB."""
     on_gpu(monkeypatch, capability)
     changes, named = case
     gpu = f"sm_{capability[0]}{capability[1]}"
     config, _ = _export_deployment(monkeypatch, tmp_path, "dep16-generation", {"draft_len": 4})
     args = {"disaggregated": server == "dep16-generation", **changes}
     config = _as_loaded(config, _export_args(**args))
+    if capability == SM103 and changes == dict(backend="MEGAMOE_CUTEDSL"):
+        assert _resolves(config, **args) == _SM103_NVFP4_DEP[1]
+        return
     reason = _refused(config, named.format(gpu=gpu), **args)
     assert _RUBIN_DEP16_ONLY in reason, reason
 

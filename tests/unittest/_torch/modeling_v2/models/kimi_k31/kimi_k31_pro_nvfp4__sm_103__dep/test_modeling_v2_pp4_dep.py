@@ -483,6 +483,7 @@ def test_pp_disagg_pipeline_overlap_hooks(monkeypatch):
     )
     from tensorrt_llm._torch.pyexecutor.request_utils import RequestBroadcaster
 
+    monkeypatch.setenv("TRTLLM_DISAGG_ROLE", "context")
     install_pp_disagg_pipeline_overlap_hooks()
     assert getattr(KvCacheTransceiverV2, "_k31_pp_async_reap_patched", False)
     assert getattr(KvCacheTransceiverV2, "_k31_pp_ctx_gen_poll_skip_patched", False)
@@ -491,7 +492,6 @@ def test_pp_disagg_pipeline_overlap_hooks(monkeypatch):
     assert getattr(K31ConversationPrefixADPRouter, "_k31_pp_prefix_sync_patched", False)
 
     # 1. Verify check_gen_transfer_status short-circuits on a PP context server with no recv work.
-    monkeypatch.setenv("TRTLLM_DISAGG_ROLE", "context")
     fake_tx = SimpleNamespace(
         _mapping=SimpleNamespace(pp_size=4, enable_attention_dp=True),
         _ever_had_recv_session=False,
@@ -691,9 +691,10 @@ def test_pp_attn_res_persistent_x_mx_opwrapper_and_misaligned_fallback(num_adden
     assert torch.equal(got.codes.view(torch.uint8), ref_codes.view(torch.uint8))
     assert torch.equal(got.scales, ref_scales)
 
-    # Misaligned CUDA view (2-byte offset) must return None from pp_prefill helper.
-    wide = torch.randn((m, h + 1), dtype=torch.bfloat16, device=dev, generator=gen)
-    misaligned = wide[:, 1:]
+    # Contiguous but 2-byte-misaligned CUDA view must return None from pp_prefill helper.
+    flat = torch.randn((m * h + 1,), dtype=torch.bfloat16, device=dev, generator=gen)
+    misaligned = flat[1:].view(m, h)
+    assert misaligned.is_contiguous() and (misaligned.data_ptr() % 16) != 0
     assert (
         pp_prefill.try_pp_post_attn_shared_mx(misaligned, None, block, (*weights, 1e-6, 1e-6))
         is None
@@ -710,10 +711,16 @@ def test_pp_draft_owner_filter_installed_when_overlap_disabled(monkeypatch):
 
     orig_should_send = PeerRegistrar.should_send_pool
     orig_patched = getattr(PeerRegistrar, "_k31_pp_draft_owner_patched", False)
+    stub_calls: list[tuple[int, int]] = []
     try:
-        if orig_patched:
-            monkeypatch.setattr(PeerRegistrar, "_k31_pp_draft_owner_patched", False)
-            monkeypatch.setattr(PeerRegistrar, "should_send_pool", lambda self, *a, **kw: True)
+        monkeypatch.setattr(PeerRegistrar, "_k31_pp_draft_owner_patched", False)
+        monkeypatch.setattr(
+            PeerRegistrar,
+            "should_send_pool",
+            lambda self, peer_overlap, peer_rank_info, lg_id, pool_idx: (
+                stub_calls.append((self._ri.pp_rank, lg_id)) or True
+            ),
+        )
         monkeypatch.setenv("TRTLLM_K31_PP_PIPELINE_OVERLAP", "0")
         monkeypatch.setenv("TRTLLM_K31_PP_COMPACT_DRAFT", "0")
         pp_runtime.install_pp_disagg_pipeline_overlap_hooks()
@@ -741,6 +748,7 @@ def test_pp_draft_owner_filter_installed_when_overlap_disabled(monkeypatch):
         assert PeerRegistrar.should_send_pool(stage0, None, None, 1, 0) is False
         assert PeerRegistrar.should_send_pool(stage0, None, None, 0, 0) is True
         assert PeerRegistrar.should_send_pool(stage1, None, None, 1, 0) is True
+        assert stub_calls == [(0, 0), (1, 1)]
     finally:
         PeerRegistrar.should_send_pool = orig_should_send
         PeerRegistrar._k31_pp_draft_owner_patched = orig_patched
@@ -875,6 +883,23 @@ def test_pp_dspark_capture_layers_rejects_out_of_stage_partition():
         enable_attention_dp=True,
     )
     assert _pp_capture_layers_mismatch(spec, text, default_pp4) is None
+
+    # A PP partition containing an empty stage (0 layers) must be rejected upfront.
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.routing import _mapping_mismatch
+
+    zero_stage = Mapping(
+        world_size=32,
+        rank=0,
+        tp_size=8,
+        pp_size=4,
+        moe_ep_size=8,
+        moe_tp_size=1,
+        enable_attention_dp=True,
+        pp_partition=[24, 24, 45, 0],
+    )
+    msg_zero = _mapping_mismatch(zero_stage, allow_nvfp4_pp=True)
+    assert msg_zero is not None and "positive number of layers" in msg_zero
+    assert _mapping_mismatch(good, allow_nvfp4_pp=True) is None
 
 
 def _init_pp4_rank() -> Mapping:
@@ -1177,3 +1202,317 @@ def test_pp2_megamoe_online_subgroups(mpi_pool_executor):
         mpi_pool_executor, _rank_pp2_megamoe_online_subgroups, str(checkpoint), world=4
     )
     assert all(r["ok"] for r in results)
+
+
+@pytest.mark.cpu_only
+def test_pp_first_chunk_persistent_refusal_recovers_and_nominates_terminal_failure():
+    """Fresh-only PP context queues must nominate persistent first-chunk refusals, recover from
+    temporary pressure, and let later fitting requests run."""
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kimi_k31_pro_nvfp4__sm_103__dep.ops.common import (
+        pp_runtime,
+    )
+    from tensorrt_llm._torch.pyexecutor.scheduler.scheduler import SchedulerOutput
+    from tensorrt_llm._torch.pyexecutor.scheduler.scheduler_v2 import (
+        KVCacheV2Scheduler,
+        ScheduleAction,
+    )
+
+    class _MockScheduler:
+        max_num_tokens = 8192
+        max_num_requests = 4
+        _ctx_shortest_first = False
+        _ctx_starvation_iterations = None
+        _prefix_wait_planner = None
+        _DEADLOCK_STALL_ITERS = 4
+        has_cp_helix = False
+        enable_recompute_pause = False
+        _async_transfer_manager = None
+        _retiring_gen_receives_probe = staticmethod(lambda: False)
+        _TRANSFER_HOLDING_STATE_VALUES = KVCacheV2Scheduler._TRANSFER_HOLDING_STATE_VALUES
+        _detect_deadlock = KVCacheV2Scheduler._detect_deadlock
+        _summarize_stall = KVCacheV2Scheduler._summarize_stall
+
+        def __init__(self, allow_fn):
+            self._stalled_schedules = 0
+            self._failed_requests = []
+            self._allow_fn = allow_fn
+            self.kv_cache_manager = SimpleNamespace(
+                mapping=SimpleNamespace(pp_size=2),
+                has_pending_preemption=lambda: False,
+                has_cache_tier_below_gpu=False,
+                kv_connector_manager=None,
+                index_mapper=None,
+            )
+
+        @staticmethod
+        def _has_pending_connector_load(req):
+            return False
+
+        @staticmethod
+        def is_request_in_schedulable_state(req):
+            return True
+
+        @staticmethod
+        def _starved_ctx_shares(starved, budget):
+            return []
+
+        @staticmethod
+        def _has_context_chunk_budget(budget):
+            return budget.remaining_tokens > 0
+
+        @staticmethod
+        def _first_chunk_waits_for_budget(req, budget):
+            return False
+
+        def _try_schedule_context(self, req, budget, preempt_fn, cap):
+            if self._allow_fn(req):
+                return ScheduleAction.SCHEDULED, 64, False
+            return ScheduleAction.SKIP, 0, False
+
+    def _base_schedule(sched, current, inflight):
+        sched._failed_requests = []
+        # Mirror KVCacheV2Scheduler: when `current=[]`, _detect_deadlock sees 0 candidates and
+        # resets `_stalled_schedules` to 0.
+        sched._detect_deadlock(current, inflight, current, set(), False)
+        return SchedulerOutput(
+            encoder_requests=[],
+            context_requests=[],
+            generation_requests=[],
+            paused_requests=[],
+            recompute_paused_requests=[],
+            failed_requests=sched._failed_requests,
+            fitting_disagg_gen_init_requests=[],
+            num_fitting_requests=0,
+        )
+
+    def _fresh_req(rid: int):
+        return SimpleNamespace(
+            request_id=rid,
+            py_request_id=rid,
+            is_context_init_state=True,
+            is_first_context_chunk=True,
+            is_last_context_chunk=False,
+            is_generation_in_progress_state=False,
+            is_generation_to_complete_state=False,
+            is_dummy_request=False,
+            py_served_prefix_end=0,
+            context_current_position=0,
+            state_value=0,
+        )
+
+    # 1. Persistent first-chunk refusal nominates the request on pass _DEADLOCK_STALL_ITERS.
+    req1 = _fresh_req(101)
+    sched = _MockScheduler(lambda r: False)
+    nominated = None
+    for step in range(1, 5):
+        proposals = []
+        out = pp_runtime._schedule_pp_context(sched, [req1], set(), _base_schedule, proposals)
+        assert proposals == []
+        if step < 4:
+            assert out.failed_requests == [] and sched._stalled_schedules == step
+        else:
+            nominated = out.failed_requests
+    assert nominated == [req1] and sched._stalled_schedules == 0
+
+    # 2. Temporary pressure recovers without failing when resize succeeds before threshold.
+    allow = {"ok": False}
+    sched2 = _MockScheduler(lambda r: allow["ok"])
+    for _ in range(3):
+        out = pp_runtime._schedule_pp_context(sched2, [req1], set(), _base_schedule, [])
+        assert out.failed_requests == []
+    assert sched2._stalled_schedules == 3
+    allow["ok"] = True
+    proposals = []
+    out = pp_runtime._schedule_pp_context(sched2, [req1], set(), _base_schedule, proposals)
+    assert proposals == [req1] and out.failed_requests == [] and sched2._stalled_schedules == 0
+
+    # 3. A later fresh request that fits runs even when an earlier request is skipped.
+    req_big = _fresh_req(201)
+    req_fit = _fresh_req(202)
+    sched3 = _MockScheduler(lambda r: r.request_id == 202)
+    proposals = []
+    out = pp_runtime._schedule_pp_context(
+        sched3, [req_big, req_fit], set(), _base_schedule, proposals
+    )
+    assert proposals == [req_fit] and out.failed_requests == [] and sched3._stalled_schedules == 0
+
+
+@pytest.mark.cpu_only
+def test_pp_pool_init_and_resize_exceptions_converge_across_stages(monkeypatch):
+    """A rank-local exception during initial pool allocation or resize must still enter the
+    PP allgather so all stages exit with an error instead of hanging across mismatched collectives."""
+    import tensorrt_llm._torch.distributed as dist_mod
+    import tensorrt_llm._utils as utils_mod
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kimi_k31_pro_nvfp4__sm_103__dep.ops.common import (
+        pp_runtime,
+    )
+    from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
+
+    # 1. Resize exception inside _align_pp_pool_level votes failure on all stages.
+    def _gather_resize(val):
+        return [val, {"kv": 100, "ssm": 8}]
+
+    class _RaisingCache:
+        quota = 256 << 20
+
+        def get_quota(self, level):
+            return self.quota
+
+        def resize(self, level, quota):
+            raise RuntimeError("cuda oom in resize")
+
+    with pytest.raises(RuntimeError, match="Could not align"):
+        pp_runtime._align_pp_pool_level(
+            _RaisingCache(),
+            0,
+            SimpleNamespace(rank=0, pp_allgather=_gather_resize),
+            lambda lvl: {"kv": 120, "ssm": 8},
+        )
+
+    # 2. Initial allocation failure on one PP rank shuts down the peer's cache and raises on both.
+    monkeypatch.setenv("TRTLLM_K31_PP_PIPELINE_OVERLAP", "1")
+    pp_runtime.install_pp_disagg_pipeline_overlap_hooks()
+    # Re-install on a fresh subclass-style wrapper to inject a rank-0 failure and rank-1 success.
+    shutdown_calls: list[int] = []
+    votes_seen: list[tuple] = []
+
+    class _FakeCache:
+        cache_tier_list = [0]
+
+        def shutdown(self):
+            shutdown_calls.append(1)
+
+    orig_patch_flag = getattr(KVCacheManagerV2, "_k31_pp_pool_align_patched", False)
+    orig_method = KVCacheManagerV2._allocate_cache_pools
+    try:
+        call_idx = {"n": 0}
+
+        def _fake_orig_alloc(self, *args, **kwargs):
+            idx = call_idx["n"]
+            call_idx["n"] += 1
+            if idx == 0:
+                raise MemoryError("host tier OOM on stage 0")
+            return _FakeCache()
+
+        monkeypatch.setattr(KVCacheManagerV2, "_k31_pp_pool_align_patched", False)
+        monkeypatch.setattr(KVCacheManagerV2, "_allocate_cache_pools", _fake_orig_alloc)
+        pp_runtime.install_pp_disagg_pipeline_overlap_hooks()
+        patched_alloc = KVCacheManagerV2._allocate_cache_pools
+
+        stage_votes = [(False, None, 0), (True, None, 1)]
+        monkeypatch.setattr(utils_mod, "mpi_world_size", lambda: 2)
+        monkeypatch.setattr(
+            dist_mod.Distributed,
+            "get",
+            staticmethod(
+                lambda m: SimpleNamespace(
+                    rank=m.rank,
+                    is_first_pp_rank=m.pp_rank == 0,
+                    pp_allgather=lambda v: (votes_seen.append(v) or stage_votes),
+                )
+            ),
+        )
+        m0 = SimpleNamespace(
+            mapping=Mapping(world_size=2, rank=0, tp_size=1, pp_size=2),
+            is_estimating_kv_cache=False,
+            is_draft=False,
+        )
+        m1 = SimpleNamespace(
+            mapping=Mapping(world_size=2, rank=1, tp_size=1, pp_size=2),
+            is_estimating_kv_cache=False,
+            is_draft=False,
+        )
+        with pytest.raises(MemoryError, match="host tier OOM on stage 0"):
+            patched_alloc(m0, SimpleNamespace(), event_manager=None, cold_page_codec=None)
+        with pytest.raises(RuntimeError, match="failed on another PP stage"):
+            patched_alloc(m1, SimpleNamespace(), event_manager=None, cold_page_codec=None)
+        assert votes_seen == stage_votes
+        assert shutdown_calls == [1]
+    finally:
+        KVCacheManagerV2._allocate_cache_pools = orig_method
+        KVCacheManagerV2._k31_pp_pool_align_patched = orig_patch_flag
+
+
+@pytest.mark.cpu_only
+def test_pp_request_broadcaster_hook_does_not_corrupt_non_adp_executors(monkeypatch):
+    """After Kimi PP overlap hooks install, a non-Kimi or non-ADP PP2/TP2 executor sharing the
+    same MPI worker pool (and cached Distributed.mapping) must keep full prompt broadcasts."""
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kimi_k31_pro_nvfp4__sm_103__dep.ops.common import (
+        pp_runtime,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.runtime import K31DeltaRequestBroadcaster
+    from tensorrt_llm._torch.pyexecutor.request_utils import RequestBroadcaster
+
+    monkeypatch.setenv("TRTLLM_K31_PP_PIPELINE_OVERLAP", "1")
+    pp_runtime.install_pp_disagg_pipeline_overlap_hooks()
+
+    # Simulate Distributed.get(mapping) retaining an earlier ADP mapping on a shared worker pool.
+    cached_adp_dist = SimpleNamespace(
+        rank=0,
+        world_size=4,
+        tp_size=2,
+        pp_size=2,
+        cp_size=1,
+        pp_rank=0,
+        has_pp=True,
+        mapping=SimpleNamespace(enable_attention_dp=True),
+    )
+
+    # 1. Plain RequestBroadcaster (non-Kimi executor) must NEVER enable owner-only placeholders.
+    plain_rb = RequestBroadcaster(cached_adp_dist, None, sync_clock=False, prompts_to_owners=False)
+    assert plain_rb.prompts_to_owners is False
+    assert getattr(plain_rb, "_k31_pp_prompts_to_owners", False) is False
+
+    # 2. Sequential executors inside PyExecutor.__init__ context: Kimi ADP enables owner-only
+    #    prompts, while a subsequent non-ADP executor sharing the same cached dist keeps full prompts.
+    adp_exec = SimpleNamespace(
+        enable_attention_dp=True,
+        _disable_mpi=False,
+        adp_router=SimpleNamespace(reads_prompt_tokens=False),
+    )
+    non_adp_exec = SimpleNamespace(
+        enable_attention_dp=False,
+        _disable_mpi=False,
+        adp_router=SimpleNamespace(reads_prompt_tokens=False),
+    )
+
+    tok = pp_runtime._CURRENT_PY_EXECUTOR.set(adp_exec)
+    try:
+        kimi_adp_rb = K31DeltaRequestBroadcaster(
+            cached_adp_dist, None, sync_clock=False, prompts_to_owners=False
+        )
+    finally:
+        pp_runtime._CURRENT_PY_EXECUTOR.reset(tok)
+    assert kimi_adp_rb._k31_pp_prompts_to_owners is True
+    assert kimi_adp_rb.prompts_to_owners is True
+
+    tok = pp_runtime._CURRENT_PY_EXECUTOR.set(non_adp_exec)
+    try:
+        kimi_non_adp_rb = K31DeltaRequestBroadcaster(
+            cached_adp_dist, None, sync_clock=False, prompts_to_owners=False
+        )
+    finally:
+        pp_runtime._CURRENT_PY_EXECUTOR.reset(tok)
+    assert kimi_non_adp_rb._k31_pp_prompts_to_owners is False
+    assert kimi_non_adp_rb.prompts_to_owners is False
+
+
+@pytest.mark.cpu_only
+def test_dspark_workers_accept_logits_refined_kwarg():
+    """All three SM103 Kimi DSparkWorker overrides must accept `logits_refined: bool = False`."""
+    import inspect
+
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kimi_k31_pro_mxfp4__sm_103__tep.modeling import (
+        K31DSparkWorker as K31Mxfp4TepDSparkWorker,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kimi_k31_pro_nvfp4__sm_103__dep.modeling import (
+        K31Nvfp4DepDSparkWorker,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kimi_k31_pro_nvfp4__sm_103__tep.ops.spec.dspark_worker import (
+        K31DSparkWorker as K31Nvfp4TepDSparkWorker,
+    )
+
+    for cls in (K31Nvfp4DepDSparkWorker, K31Mxfp4TepDSparkWorker, K31Nvfp4TepDSparkWorker):
+        sig = inspect.signature(cls._sample_block_draft_tokens)
+        assert "logits_refined" in sig.parameters, f"{cls.__name__} missing logits_refined"
+        assert sig.parameters["logits_refined"].default is False

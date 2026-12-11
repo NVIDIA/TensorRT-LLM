@@ -3040,6 +3040,8 @@ class OpenAIServer(_VideoRoutesMixin):
                                                      dtype=np.int32).copy()
 
             rendered_prompt = None
+            mm_data: Any = None
+            mm_embeddings: Any = None
             if pre_tokenized_prompt is not None:
                 prompt = pre_tokenized_prompt
             else:

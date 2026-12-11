@@ -566,7 +566,17 @@ class K31DepNvfp4MegaMoeExperts(nn.Module):
         self._padded_ep_size = 0
         config = getattr(model_config, "moe_load_balancer", None)
         self._online_eplb = getattr(config, "layer_updates_per_iter", 0) > 0
-        if config is None:
+        # 1:1 identity placement with layer_updates_per_iter == 0 and no redundant slots
+        # needs no engine load balancer (matching moe_load_balancer_mode == None).
+        use_identity_no_balancer = (
+            config is not None
+            and config.mode == "standard"
+            and config.layer_updates_per_iter == 0
+            and config.initial_global_assignments is None
+            and config.num_slots == num_experts
+            and num_experts % self.ep_size == 0
+        )
+        if config is None or use_identity_no_balancer:
             per_rank, remainder = divmod(num_experts, self.ep_size)
             if remainder:
                 if num_experts != 896 or self.ep_size not in (20, 24):

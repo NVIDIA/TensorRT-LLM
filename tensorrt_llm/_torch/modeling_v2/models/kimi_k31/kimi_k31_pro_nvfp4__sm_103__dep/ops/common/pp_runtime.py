@@ -34,15 +34,18 @@ from tensorrt_llm.logger import logger
 # Module-level hook configuration refreshed at every `install_pp_disagg_pipeline_overlap_hooks`
 # call so hook closures never read `os.environ` per step while remaining isolated across
 # multi-engine runs and test fixtures.
-_PP_RUNTIME_CFG: dict[str, bool] = {
+_PP_RUNTIME_CFG: dict[str, int | bool] = {
     "context_role": False,
     "agree_pp_reuse": False,
     "merge_host": False,
+    "max_starved_reqs": 1,
+    "probe_cache_iters": 16,
 }
 
 
 _PP_ADMISSION_SCHEDULER = ContextVar("k31_pp_admission_scheduler", default=None)
 _PP_LOOKAHEAD = ContextVar("k31_pp_lookahead", default=None)
+_CURRENT_PY_EXECUTOR = ContextVar("k31_current_py_executor", default=None)
 
 
 def _has_real_pp(obj) -> bool:
@@ -61,9 +64,16 @@ def _align_pp_pool_level(
     cache, level, dist, read_counts, role_caps: dict[str, int] | None = None
 ) -> None:
     """Find a common physical slot vector without releasing pages we may have to buy back."""
-    initial = read_counts(level)
+    try:
+        initial = read_counts(level)
+    except Exception:
+        initial = {}
     peers = dist.pp_allgather(initial)
-    if not initial or "kv" not in initial or any(row.keys() != initial.keys() for row in peers):
+    if (
+        not initial
+        or "kv" not in initial
+        or any(not row or row.keys() != initial.keys() for row in peers)
+    ):
         raise RuntimeError(f"Kimi PP pool roles disagree at level {level}: {peers}")
     caps = role_caps or {}
     ceiling = {k: min(row[k] for row in peers) for k in initial}
@@ -104,11 +114,15 @@ def _align_pp_pool_level(
                 ok = False
             else:
                 previous = quota, current
-                ok = cache.resize(level, trial)
-                quota = trial
-                current = read_counts(level)
-        # A native resize can fail after changing some groups. Exchange the
-        # observed vector, and make every rank take the same failure branch.
+                try:
+                    ok = bool(cache.resize(level, trial))
+                    quota = trial
+                    if ok:
+                        current = read_counts(level)
+                except Exception:
+                    ok = False
+        # A native resize can fail or raise after changing some groups. Always
+        # exchange the observed vector so every rank takes the same failure branch.
         peers = dist.pp_allgather(current if ok else {})
         if any(not row for row in peers):
             break
@@ -371,6 +385,7 @@ def _schedule_pp_context(scheduler, requests, inflight, schedule, proposals):
 
     # plan() replaces its waiter set. Only unadmitted requests need a new
     # prefix-wait decision. A certified chunk already owns its pages.
+    prev_stalled = getattr(scheduler, "_stalled_schedules", 0)
     planner = scheduler._prefix_wait_planner
     scheduler._prefix_wait_planner = None
     try:
@@ -389,6 +404,37 @@ def _schedule_pp_context(scheduler, requests, inflight, schedule, proposals):
         for req in current
         if getattr(req, "_k31_pp_reserved_chunk", None) and req.request_id not in selected
     )
+    has_held_claims = bool(held)
+
+    def _finalize_stall():
+        made_progress = bool(
+            actual.encoder_requests
+            or actual.context_requests
+            or actual.generation_requests
+            or proposals
+        )
+        if made_progress:
+            if hasattr(scheduler, "_stalled_schedules"):
+                scheduler._stalled_schedules = 0
+            return actual
+        # When `current` had no schedulable candidates (e.g. a queue of fresh
+        # requests whose first-chunk resize keeps failing), the inner `schedule`
+        # call saw `num_ctx_candidates == 0` and reset `_stalled_schedules` to 0.
+        # Run deadlock detection against the full queue so persistent first-chunk
+        # refusals still nominate a terminal failure within `_DEADLOCK_STALL_ITERS`.
+        if (
+            not actual.failed_requests
+            and not has_held_claims
+            and getattr(scheduler, "_stalled_schedules", None) == 0
+            and hasattr(scheduler, "_detect_deadlock")
+        ):
+            scheduler._stalled_schedules = prev_stalled
+            scheduler._detect_deadlock(requests, inflight, fresh, set(), False)
+            failed = getattr(scheduler, "_failed_requests", None)
+            if failed and actual.failed_requests is not failed:
+                actual.failed_requests.extend(failed)
+        return actual
+
     # The leader may run several logical microbatches ahead of the last stage.
     # Each pass proposes at most one forward budget. Bound all outstanding
     # chunks by the PP depth and the scheduler's request-slot limit.
@@ -411,7 +457,7 @@ def _schedule_pp_context(scheduler, requests, inflight, schedule, proposals):
             caches = scheduler.kv_cache_manager.kv_cache_map
             slots = min(slots, free + sum(req.py_request_id in caches for req in fresh))
     if slots <= 0 or lookahead_tokens <= 0:
-        return actual
+        return _finalize_stall()
     budget = BudgetTracker(lookahead_tokens, slots)
     if scheduler._ctx_shortest_first:
         fresh = scheduler._order_ctx_shortest_first(fresh)
@@ -454,7 +500,7 @@ def _schedule_pp_context(scheduler, requests, inflight, schedule, proposals):
             budget.commit(req, cost, 0)
             if planner is not None:
                 planner.add_owner(req)
-    return actual
+    return _finalize_stall()
 
 
 def _no_pp_preemption(req) -> bool:
@@ -662,7 +708,7 @@ def install_pp_disagg_pipeline_overlap_hooks() -> None:
             if (
                 m is not None
                 and m.pp_size > 1
-                and os.environ.get("TRTLLM_DISAGG_ROLE") == "context"
+                and _PP_RUNTIME_CFG["context_role"]
                 and not getattr(self, "_ever_had_recv_session", False)
                 and not getattr(self, "_recv_sessions", None)
                 and not getattr(self, "_gen_deferred_receives", 0)
@@ -739,13 +785,27 @@ def install_pp_disagg_pipeline_overlap_hooks() -> None:
 
     if not getattr(RequestBroadcaster, "_k31_pp_async_header_patched", False):
         from tensorrt_llm._torch.modeling_v2.models.kimi_k31.runtime import (
+            K31DeltaRequestBroadcaster,
             _is_prompt_splice_available,
         )
+        from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
         from tensorrt_llm._torch.pyexecutor.request_utils import (
             _OWNER_PROMPT_TAG,
             _prompt_batch_slices,
-            _without_prompt,
         )
+
+        if not getattr(PyExecutor, "_k31_current_exec_init_patched", False):
+            orig_exec_init = PyExecutor.__init__
+
+            def _k31_exec_init(self, *args, **kwargs):
+                tok = _CURRENT_PY_EXECUTOR.set(self)
+                try:
+                    return orig_exec_init(self, *args, **kwargs)
+                finally:
+                    _CURRENT_PY_EXECUTOR.reset(tok)
+
+            PyExecutor.__init__ = _k31_exec_init
+            PyExecutor._k31_current_exec_init_patched = True
 
         orig_rb_init = RequestBroadcaster.__init__
         orig_broadcast_header = RequestBroadcaster._broadcast_header
@@ -756,11 +816,22 @@ def install_pp_disagg_pipeline_overlap_hooks() -> None:
             # Under PP>1 + attention-DP (with MPI), PyExecutor disables `prompts_to_owners`
             # because `world_size != tp_size`, forcing rank 0 to pickle and serialize every
             # 100K-token prompt to all 36 ranks (20+ MB per step, causing 150-300 ms host stalls).
-            # Enable PP-aware `prompts_to_owners` backed by disjoint duplicated MPI communicators
-            # so neither `_broadcast_requests` nor `deliver_prompts` stalls the main PP executor
-            # loop in blocking MPI rendezvous sends.
+            # Enable PP-aware `prompts_to_owners` ONLY for Kimi K3.1 attention-DP executors
+            # (never for non-Kimi or non-attention-DP executors sharing the same MPI worker pool,
+            # whose `Distributed.get` may cache an earlier caller's mapping).
+            exe = _CURRENT_PY_EXECUTOR.get()
+            if exe is not None:
+                adp_ok = (
+                    bool(getattr(exe, "enable_attention_dp", False))
+                    and not getattr(exe, "_disable_mpi", False)
+                    and not getattr(getattr(exe, "adp_router", None), "reads_prompt_tokens", False)
+                )
+            else:
+                adp_ok = bool(getattr(getattr(dist, "mapping", None), "enable_attention_dp", False))
             enable_pp_owners = (
-                not prompts_to_owners
+                isinstance(self, K31DeltaRequestBroadcaster)
+                and adp_ok
+                and not prompts_to_owners
                 and _has_real_pp(dist)
                 and isinstance(getattr(dist, "tp_size", 1), int)
                 and dist.tp_size > 1
@@ -832,7 +903,7 @@ def install_pp_disagg_pipeline_overlap_hooks() -> None:
                 return orig_broadcast_requests(self, new_requests)
             _k31_pump_pending_sends(self)
             if self.dist.rank == 0:
-                payloads = [_without_prompt(item) for item in new_requests]
+                payloads = self._root_payloads(new_requests)
             else:
                 payloads = new_requests
             if self.dist.is_first_pp_rank:
@@ -1140,67 +1211,56 @@ def install_pp_disagg_pipeline_overlap_hooks() -> None:
             cold_page_codec,
             max_gpu_total_bytes=None,
         ):
-            cache = orig_alloc_pools(
-                self,
-                config,
-                event_manager=event_manager,
-                cold_page_codec=cold_page_codec,
-                max_gpu_total_bytes=max_gpu_total_bytes,
-            )
             mapping = getattr(self, "mapping", None)
-            if (
-                not _has_real_pp(mapping)
-                or getattr(self, "is_estimating_kv_cache", False)
-                or getattr(self, "is_draft", False)
-            ):
-                return cache
+            need_pp_align = (
+                _has_real_pp(mapping)
+                and not getattr(self, "is_estimating_kv_cache", False)
+                and not getattr(self, "is_draft", False)
+            )
+            if not need_pp_align:
+                return orig_alloc_pools(
+                    self,
+                    config,
+                    event_manager=event_manager,
+                    cold_page_codec=cold_page_codec,
+                    max_gpu_total_bytes=max_gpu_total_bytes,
+                )
+
+            from tensorrt_llm._torch.distributed import Distributed
+            from tensorrt_llm._utils import mpi_world_size
+            from tensorrt_llm.runtime.kv_cache_manager_v2 import CacheLevel
+
+            if mapping.world_size > mpi_world_size():
+                return orig_alloc_pools(
+                    self,
+                    config,
+                    event_manager=event_manager,
+                    cold_page_codec=cold_page_codec,
+                    max_gpu_total_bytes=max_gpu_total_bytes,
+                )
+
+            # Run the initial pool allocation inside a collective-safe envelope: if
+            # one PP stage fails (e.g. host KV tier OOM), every PP stage still enters
+            # the same `pp_allgather` before exiting with an error, preventing a rank
+            # that failed from entering the outer world status vote while peers block
+            # in `pp_allgather`.
+            cache = None
+            alloc_exc: Exception | None = None
             try:
-                from tensorrt_llm._torch.distributed import Distributed
-                from tensorrt_llm._utils import mpi_world_size
-                from tensorrt_llm.runtime.kv_cache_manager_v2 import CacheLevel
+                cache = orig_alloc_pools(
+                    self,
+                    config,
+                    event_manager=event_manager,
+                    cold_page_codec=cold_page_codec,
+                    max_gpu_total_bytes=max_gpu_total_bytes,
+                )
+            except Exception as exc:
+                alloc_exc = exc
 
-                if mapping.world_size > mpi_world_size():
-                    return cache
-                dist = Distributed.get(mapping)
-                num_levels = len(cache.cache_tier_list)
-                # Build semantic role keys per lifecycle so pool-group permutations across
-                # PP stages (e.g. cold tiers sorting SSM vs KV by slot byte size when
-                # pp_partition has unequal KDA/MLA counts) are matched by lifecycle role,
-                # never by raw pool-group index.
-                draft_local_ids = frozenset(getattr(self, "_unified_draft_layer_specs", {}).keys())
-
-                def _lc_role(lc_idx: int) -> str:
-                    lids = [int(buf.layer_id) for buf in cache.buffer_grouping[lc_idx]]
-                    if lids and all(lid in draft_local_ids for lid in lids):
-                        return "draft"
-                    if (
-                        lids
-                        and hasattr(self, "_is_local_mamba_layer")
-                        and all(self._is_local_mamba_layer(lid) for lid in lids)
-                    ):
-                        return "ssm"
-                    return "kv"
-
-                def _pg_role_totals(lvl_obj) -> dict[str, int]:
-                    stats_cur = cache.get_storage_statistics(lvl_obj)
-                    lc_to_pg = [int(p) for p in cache.get_life_cycle_pool_group_indices(lvl_obj)]
-                    pg_roles: dict[int, set[str]] = {}
-                    for lc_i, pg_i in enumerate(lc_to_pg):
-                        pg_roles.setdefault(pg_i, set()).add(_lc_role(lc_i))
-                    out: dict[str, int] = {}
-                    for pg_i, s in enumerate(stats_cur):
-                        key = "+".join(sorted(pg_roles.get(pg_i, {f"pg{pg_i}"})))
-                        if key in out:
-                            return {}
-                        out[key] = int(s.total)
-                    return out
-
-                # Compute the int32 KDA conv_state slot ceiling on GPU (level 0):
-                # `fused_prefill_conv` and `kda_packed_prefill_conv` index `conv_state`
-                # with 32-bit element offsets across a shared GPU slab covering all local
-                # KDA layers, requiring `(slots - 1) * slot_stride_elems + conv_elems < 2**31`.
-                local_ssm_cap = None
-                if hasattr(self, "_is_local_mamba_layer"):
+            dist = Distributed.get(mapping)
+            local_ssm_cap = None
+            if alloc_exc is None and hasattr(self, "_is_local_mamba_layer"):
+                try:
                     from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.mamba_cache_manager_v2 import (
                         MambaRole,
                     )
@@ -1229,27 +1289,77 @@ def install_pp_disagg_pipeline_overlap_hooks() -> None:
                         conv_elems = max(min(kda_conv_bytes) // itemsize, 1)
                         stride_elems = len(kda_conv_bytes) * conv_elems
                         local_ssm_cap = (2**31 - conv_elems - 1) // stride_elems
-                all_ssm_caps = dist.pp_allgather(local_ssm_cap)
-                if any(c is not None and c <= 0 for c in (all_ssm_caps or ())):
-                    raise RuntimeError(
-                        f"Kimi PP4 GPU SSM int32 cap is non-positive on at least one stage: "
-                        f"{all_ssm_caps}"
-                    )
-                valid_caps = [c for c in (all_ssm_caps or ()) if c is not None]
-                lvl0_caps = {"ssm": min(valid_caps)} if valid_caps else None
-            except RuntimeError:
-                raise
-            except Exception as exc:
-                logger.warning("Kimi K3.1 PP4 pool-alignment hook skipped: %s", exc)
-                return cache
-            for lvl_idx in range(num_levels):
-                _align_pp_pool_level(
-                    cache,
-                    CacheLevel(lvl_idx),
-                    dist,
-                    _pg_role_totals,
-                    role_caps=lvl0_caps if lvl_idx == 0 else None,
+                except Exception as exc:
+                    alloc_exc = exc
+
+            num_levels = len(cache.cache_tier_list) if cache is not None else 0
+            votes = dist.pp_allgather((alloc_exc is None, local_ssm_cap, num_levels))
+            if any(not ok for ok, _, _ in (votes or ())):
+                if cache is not None:
+                    try:
+                        cache.shutdown()
+                    except Exception:
+                        pass
+                if alloc_exc is not None:
+                    raise alloc_exc
+                raise RuntimeError("Kimi PP initial KV pool allocation failed on another PP stage")
+
+            all_ssm_caps = [cap for _, cap, _ in votes]
+            if any(c is not None and c <= 0 for c in all_ssm_caps):
+                try:
+                    cache.shutdown()
+                except Exception:
+                    pass
+                raise RuntimeError(
+                    f"Kimi PP4 GPU SSM int32 cap is non-positive on at least one stage: "
+                    f"{all_ssm_caps}"
                 )
+            valid_caps = [c for c in all_ssm_caps if c is not None]
+            lvl0_caps = {"ssm": min(valid_caps)} if valid_caps else None
+
+            draft_local_ids = frozenset(getattr(self, "_unified_draft_layer_specs", {}).keys())
+
+            def _lc_role(lc_idx: int) -> str:
+                lids = [int(buf.layer_id) for buf in cache.buffer_grouping[lc_idx]]
+                if lids and all(lid in draft_local_ids for lid in lids):
+                    return "draft"
+                if (
+                    lids
+                    and hasattr(self, "_is_local_mamba_layer")
+                    and all(self._is_local_mamba_layer(lid) for lid in lids)
+                ):
+                    return "ssm"
+                return "kv"
+
+            def _pg_role_totals(lvl_obj) -> dict[str, int]:
+                stats_cur = cache.get_storage_statistics(lvl_obj)
+                lc_to_pg = [int(p) for p in cache.get_life_cycle_pool_group_indices(lvl_obj)]
+                pg_roles: dict[int, set[str]] = {}
+                for lc_i, pg_i in enumerate(lc_to_pg):
+                    pg_roles.setdefault(pg_i, set()).add(_lc_role(lc_i))
+                out: dict[str, int] = {}
+                for pg_i, s in enumerate(stats_cur):
+                    key = "+".join(sorted(pg_roles.get(pg_i, {f"pg{pg_i}"})))
+                    if key in out:
+                        return {}
+                    out[key] = int(s.total)
+                return out
+
+            try:
+                for lvl_idx in range(num_levels):
+                    _align_pp_pool_level(
+                        cache,
+                        CacheLevel(lvl_idx),
+                        dist,
+                        _pg_role_totals,
+                        role_caps=lvl0_caps if lvl_idx == 0 else None,
+                    )
+            except Exception:
+                try:
+                    cache.shutdown()
+                except Exception:
+                    pass
+                raise
             # Optional Stage-0 cache margin (default 0.0: equal aligned pools across all PP stages;
             # shrinking Stage 0 causes LRU inversion when Stage 0 re-inserts evicted branch snapshots
             # at MRU while followers still hold the older copy at LRU tail).
@@ -1395,6 +1505,8 @@ def install_pp_disagg_pipeline_overlap_hooks() -> None:
     _PP_RUNTIME_CFG["merge_host"] = (
         context_role and os.environ.get("TRTLLM_K31_PP_MERGE_RESPONSE_VOTE", "0") == "1"
     )
+    _PP_RUNTIME_CFG["max_starved_reqs"] = int(os.environ.get("TRTLLM_K31_MAX_STARVED_REQS", "1"))
+    _PP_RUNTIME_CFG["probe_cache_iters"] = int(os.environ.get("TRTLLM_K31_PROBE_CACHE_ITERS", "16"))
 
     if not getattr(PyExecutor, "_k31_pp_handle_batch_input_sync_patched", False):
         orig_handle_executed_batch = PyExecutor._handle_executed_batch
@@ -1901,10 +2013,10 @@ def install_pp_disagg_pipeline_overlap_hooks() -> None:
             if (
                 not starved
                 or not _has_real_pp(getattr(self.kv_cache_manager, "mapping", None))
-                or os.environ.get("TRTLLM_DISAGG_ROLE", "") != "context"
+                or not _PP_RUNTIME_CFG["context_role"]
             ):
                 return others, starved
-            max_starved = int(os.environ.get("TRTLLM_K31_MAX_STARVED_REQS", "1"))
+            max_starved = int(_PP_RUNTIME_CFG["max_starved_reqs"])
             if max_starved <= 0 or len(starved) <= max_starved:
                 return others, starved
             return others + starved[max_starved:], starved[:max_starved]
@@ -1915,7 +2027,7 @@ def install_pp_disagg_pipeline_overlap_hooks() -> None:
             context schedulers."""
             if (
                 not _has_real_pp(getattr(self.kv_cache_manager, "mapping", None))
-                or os.environ.get("TRTLLM_DISAGG_ROLE", "") != "context"
+                or not _PP_RUNTIME_CFG["context_role"]
             ):
                 return orig_uncached_tokens(self, req)
             if getattr(req, "_k31_pp_reserved_chunk", None):
@@ -1927,7 +2039,7 @@ def install_pp_disagg_pipeline_overlap_hooks() -> None:
             if rid in self._reuse_probes:
                 reusable = self._reuse_probes[rid]
             else:
-                ttl = int(os.environ.get("TRTLLM_K31_PROBE_CACHE_ITERS", "16"))
+                ttl = int(_PP_RUNTIME_CFG["probe_cache_iters"])
                 cache = getattr(self, "_k31_probe_ttl_cache", None)
                 if cache is None:
                     cache = {}
@@ -2052,10 +2164,7 @@ def install_pp_disagg_pipeline_overlap_hooks() -> None:
         orig_send_kv_async = PyExecutor._send_kv_async
 
         def _k31_send_kv_async(self, scheduled_requests):
-            if (
-                getattr(self.dist, "pp_size", 1) > 1
-                and os.environ.get("TRTLLM_DISAGG_ROLE", "") == "context"
-            ):
+            if getattr(self.dist, "pp_size", 1) > 1 and _PP_RUNTIME_CFG["context_role"]:
                 self.disagg.send_completed_context(scheduled_requests)
                 self._save_kv_to_connector_async(scheduled_requests)
                 return

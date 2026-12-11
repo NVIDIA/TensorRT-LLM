@@ -8362,13 +8362,15 @@ class K31DSparkWorker(UnifiedDraftCacheWorkerMixin, _EngineDSparkWorker):
         spec_metadata,
         num_contexts: int,
         batch_size: int,
+        logits_refined: bool = False,
     ) -> tuple[torch.Tensor, int]:
         mapping = self.mapping
         tp_size = mapping.tp_size if mapping is not None else 1
         markov_w1 = getattr(draft_model, "markov_w1", None)
         markov_w2 = getattr(draft_model, "markov_w2", None)
         if (
-            tp_size > 1
+            not logits_refined
+            and tp_size > 1
             and not mapping.enable_attention_dp
             and gen_logits.is_cuda
             and getattr(draft_model, "has_markov_head", False)
@@ -8466,6 +8468,7 @@ class K31DSparkWorker(UnifiedDraftCacheWorkerMixin, _EngineDSparkWorker):
             spec_metadata,
             num_contexts,
             batch_size,
+            logits_refined=logits_refined,
         )
 
     def _prepare_kv_for_draft_forward(

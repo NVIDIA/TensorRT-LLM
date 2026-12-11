@@ -816,6 +816,14 @@ def _mapping_mismatch(
                 f"the Kimi K3.1 target has no pipeline parallelism "
                 f"(pp={mapping.pp_size}, cp={mapping.cp_size})"
             )
+        if mapping.pp_partition is not None and (
+            len(mapping.pp_partition) != mapping.pp_size
+            or any(int(n) <= 0 for n in mapping.pp_partition)
+        ):
+            return (
+                f"invalid pp_partition={mapping.pp_partition!r} for pp_size={mapping.pp_size}: "
+                "every PP stage must own a positive number of layers"
+            )
     if mapping.cp_size > 1 and (not mapping.has_cp_helix() or mapping.enable_attention_dp):
         return "Kimi K3.1 context parallelism is Helix (cp_type HELIX) without attention DP"
     tp = mapping.tp_size * mapping.cp_size
@@ -1923,6 +1931,11 @@ def route(
     )
     if spec_config is not None:
         if dspark:
+            if not is_standalone_dspark(spec_config):
+                raise NoTarget(
+                    "Kimi K3.1 DSpark is one-engine DSpark with a standalone drafter checkpoint "
+                    "(speculative_model); the Kimi K3.1 checkpoint embeds no DSpark draft"
+                )
             if not sm103_perf_route:
                 if (mismatch := _dspark_mismatch(spec_config, model_config.mapping)) is not None:
                     raise NoTarget(mismatch)
