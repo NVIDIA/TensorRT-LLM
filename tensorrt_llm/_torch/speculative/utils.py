@@ -881,27 +881,85 @@ def get_draft_block_width(spec_config, *, shift_label: bool = True) -> int:
     return 0
 
 
-def get_draft_kv_cache_manager(spec_config, resource_manager):
-    """
-    Return the one-model draft cache manager, including a shared draft KV view
-    when the target manager owns the draft cache storage.
-    """
+def get_disagg_handoff_kwargs(model_engine, kv_cache_manager,
+                              cache_transceiver_config):
+    """Select context handoff hooks for this model and the actual cache layout."""
+    if cache_transceiver_config is None or cache_transceiver_config.backend is None:
+        return {}
+    transfer_kwargs = {}
+    holds_draft = getattr(kv_cache_manager, "holds_draft_layers", False) is True
+    cache_identity_fn = getattr(model_engine.model, "disagg_cache_identity",
+                                None)
+    if cache_identity_fn is not None:
+        transfer_kwargs["cache_identity"] = cache_identity_fn()
+        transfer_kwargs["context_state_exporter"] = getattr(
+            model_engine.model, "export_disagg_context_request", None)
+        transfer_kwargs["context_state_validator"] = getattr(
+            model_engine.model, "validate_disagg_generation_request", None)
+        # The drafter's context travels only in draft layers the target's KV cache
+        # manager owns; they move with the target's pages.
+        if getattr(model_engine.model, "supports_draft_kv_transfer", False):
+            if not holds_draft:
+                raise ValueError(
+                    "The drafter's context must travel in the target's KV cache, "
+                    "but this engine keeps a separate draft KV cache. "
+                    "Set DFlash attention_backend to TRTLLM and export "
+                    "TRTLLM_DISAGG_SHARED_DRAFT_KV=1 on both the prefill and decode workers."
+                )
+            transfer_kwargs["verify_draft_page_reuse"] = True
+    elif (cache_transceiver_config.transceiver_runtime == "PYTHON"
+          and model_engine.spec_config is not None
+          and model_engine.spec_config.spec_dec_mode.is_dflash()):
+        worker = getattr(model_engine.model, "spec_worker", None)
+        if (holds_draft and isinstance(worker, DFlashWorker)
+                and worker.supports_generic_disagg_handoff()):
+            worker.generic_disagg_handoff_enabled = True
+            transfer_kwargs["verify_draft_page_reuse"] = True
+            transfer_kwargs["context_state_exporter"] = (
+                worker.export_generic_disagg_context)
+            transfer_kwargs["context_state_validator"] = (
+                worker.validate_generic_disagg_context)
+    return transfer_kwargs
+
+
+def prepare_disagg_generation_request(model, req):
+    prepare = getattr(model, "prepare_disagg_generation_request", None)
+    if prepare is not None:
+        prepare(req)
+    worker = getattr(model, "spec_worker", None)
+    if getattr(worker, "generic_disagg_handoff_enabled", False):
+        worker.prepare_generic_disagg_generation(req)
+
+
+def get_draft_request_manager(spec_config, resource_manager):
+    """Only a separately registered one-engine draft cache owns request bookkeeping."""
     from ..pyexecutor.resource_manager import ResourceManagerType
 
-    if spec_config is None:
-        return None
-    if not spec_config.spec_dec_mode.use_one_engine():
+    if spec_config is None or not spec_config.spec_dec_mode.use_one_engine():
         return None
     draft = resource_manager.get_resource_manager(
         ResourceManagerType.DRAFT_KV_CACHE_MANAGER)
+    if draft is not None and draft is resource_manager.get_resource_manager(
+            ResourceManagerType.KV_CACHE_MANAGER):
+        return None
+    return draft
+
+
+def get_draft_kv_for_metadata(spec_config, resource_manager):
+    """Return a separate manager or a backend view with its own attention metadata."""
+    from ..pyexecutor.resource_manager import ResourceManagerType
+
+    if spec_config is None or not spec_config.spec_dec_mode.use_one_engine():
+        return None
+    draft = get_draft_request_manager(spec_config, resource_manager)
     if draft is not None:
         return draft
     target = resource_manager.get_resource_manager(
         ResourceManagerType.KV_CACHE_MANAGER)
+    if getattr(target, "holds_draft_layers", False) is True:
+        return None
     get_view = getattr(target, "get_draft_kv_cache_view", None)
-    view = get_view() if get_view is not None else None
-    # A unified manager's request resources are already handled through target.
-    return None if view is target else view
+    return get_view() if get_view is not None else None
 
 
 def update_spec_config_from_model_config(spec_config,

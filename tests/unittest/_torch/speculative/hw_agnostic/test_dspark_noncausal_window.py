@@ -165,6 +165,7 @@ def _wrapper(cls, config, layer_windows=(), backend="TRTLLM"):
     wrapper._uses_lilicorr = False
     wrapper._sliding_layers_causal = False
     wrapper.dflash_attention_backend = backend
+    wrapper._kv_cache_scales = None
     wrapper._layer_windows = list(layer_windows)
     return wrapper
 
@@ -522,6 +523,7 @@ def test_dflash_paged_cache_dtype_is_validated_before_allocation(
     wrapper = DFlashForCausalLM.__new__(DFlashForCausalLM)
     torch.nn.Module.__init__(wrapper)
     wrapper.dflash_attention_backend = backend
+    wrapper._kv_cache_scales = None
     wrapper._dflash_trtllm_gen_ops = None
     wrapper._dflash_fa4_fwd = None
     wrapper._dflash_paged_append = None
@@ -543,7 +545,11 @@ def test_dflash_paged_cache_dtype_is_validated_before_allocation(
     layer_cache = torch.empty(1, 2, 1, 16, 8, dtype=cache_dtype)
     cache = [layer_cache] if cache_as_list else layer_cache.unsqueeze(0)
     expected = ReachedAllocation if cache_dtype == torch.bfloat16 else ValueError
-    match = None if cache_dtype == torch.bfloat16 else "draft activation dtype"
+    match = (
+        None
+        if cache_dtype == torch.bfloat16
+        else r"torch\.bfloat16 on every layer \(FP8 scales unset\)"
+    )
     with pytest.raises(expected, match=match):
         wrapper.dflash_forward(
             noise_embedding=torch.zeros(1, 2, 32, dtype=torch.bfloat16),
@@ -713,11 +719,12 @@ def test_paged_fp8_rejection_precedes_model_or_cache_mutation(backend: str, bad_
     wrapper = DFlashForCausalLM.__new__(DFlashForCausalLM)
     torch.nn.Module.__init__(wrapper)
     wrapper.dflash_attention_backend = backend
+    wrapper._kv_cache_scales = None
     caches = [torch.randn(1, 2, 1, 16, 8).to(torch.bfloat16) for _ in range(2)]
     caches[bad_layer] = caches[bad_layer].to(torch.float8_e4m3fn)
     snapshots = [cache.view(torch.uint8).clone() for cache in caches]
     before_state = dict(wrapper.__dict__)
-    with pytest.raises(ValueError, match="draft activation dtype"):
+    with pytest.raises(ValueError, match=r"torch\.bfloat16 on every layer \(FP8 scales unset\)"):
         wrapper.dflash_forward(
             noise_embedding=torch.zeros(1, 2, 32, dtype=torch.bfloat16),
             query_positions=torch.tensor([[0, 1]]),

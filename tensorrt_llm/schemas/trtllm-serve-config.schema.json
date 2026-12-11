@@ -9707,6 +9707,24 @@
       "description": "Live objects require the Python LLM API.",
       "type": "null"
     },
+    "beam_kv_cache_scale_file": {
+      "anyOf": [
+        {
+          "minLength": 1,
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Path to the calibrated FP8 KV-cache scale JSON for checkpoint_format='beam_nvfp4'. Relative paths in a serving YAML are resolved beside that YAML. TRTLLM_MODELING_V2_KV_CACHE_SCALES overrides this file.",
+      "status": "prototype",
+      "telemetry": {
+        "exclude": true
+      },
+      "title": "Beam Kv Cache Scale File"
+    },
     "bounded_replay_on_generation": {
       "default": false,
       "description": "Run the DeepSeek-V4.1 bounded decoder replay tail on the generation worker in disaggregated serving. Configure both worker roles alike.",

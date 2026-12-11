@@ -89,6 +89,10 @@ class TransferStatus(ABC):
     @abstractmethod
     def wait(self, timeout_ms: int | None = None) -> bool: ...
 
+    def wait_for_bounce_scatter_drain(self, timeout_ms: int) -> bool:
+        """Return True only when the backend can confirm the destination scatter drained."""
+        return False
+
 
 class BaseTransferAgent(ABC):
     @abstractmethod

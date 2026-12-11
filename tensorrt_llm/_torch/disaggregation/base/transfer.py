@@ -199,6 +199,14 @@ class RxSessionBase(_SessionBase):
         super().__init__(args)
         self._receiver = receiver
 
+    def kv_write_verified(self) -> bool:
+        """Whether the receiver can attest writes to every published destination byte."""
+        return False
+
+    def unpack_handoff(self, request: LlmRequest) -> None:
+        """Read the context handoff into the request when handoff transfer is enabled."""
+        raise NotImplementedError("This receive session does not support context handoff")
+
     @abstractmethod
     def receive(self, chunk: Chunk, expected_write_bytes: Optional[int] = None) -> None:
         """Post where one piece is to land. ``chunk`` carries destination blocks here, the mirror

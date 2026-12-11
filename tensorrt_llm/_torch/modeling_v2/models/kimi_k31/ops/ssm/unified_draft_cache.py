@@ -20,7 +20,7 @@ a deployment, or none, and refuses the drafter settings the cache cannot serve. 
 draft cache through the public names below (``has_standalone_draft_cache``, ``get_draft_buffers``,
 ``get_draft_block_table``, ``get_draft_history``, ...). Disaggregated serving moves the draft layers as it moves the
 target's (they share the target's page and helix layout) and checks both peers keep them alike through
-``get_draft_kv_cache_view``.
+``holds_draft_layers``.
 """
 
 from __future__ import annotations
@@ -732,16 +732,9 @@ class UnifiedDraftCacheMixin:
                 + f" (draft window {self.draft_window_size})."
             )
 
-    def get_draft_kv_cache_view(self):
-        """This manager when it holds the standalone draft layers.
-
-        Disaggregated serving publishes the draft layers' count and dtype from it
-        (``RankInfo.num_draft_layers`` / ``draft_kv_dtype``), so a peer that keeps the
-        drafter's context differently, or not at all, is refused at registration.
-        """
-        if self._standalone_draft_layer_ids:
-            return self
-        return super().get_draft_kv_cache_view()
+    @property
+    def holds_draft_layers(self) -> bool:
+        return self.has_standalone_draft_cache or super().holds_draft_layers
 
     @property
     def has_standalone_draft_cache(self) -> bool:

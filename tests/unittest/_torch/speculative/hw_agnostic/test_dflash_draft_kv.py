@@ -53,6 +53,256 @@ def test_eagle3_one_model_still_gets_a_separate_draft_kv_cache():
 
 
 @pytest.mark.parametrize(
+    ("change", "expected"),
+    [
+        pytest.param({}, "managed", id="contiguous-cursor"),
+        pytest.param(None, "private", id="absent-record"),
+        pytest.param({"draft": None}, "private", id="skipped-store"),
+        pytest.param({"version": 0}, "reject", id="wrong-version"),
+        pytest.param({"identity": "0" * 32}, "reject", id="wrong-protocol"),
+        pytest.param({"transfer_id": 43}, "reject", id="wrong-transfer"),
+        pytest.param({"prompt_len": 76}, "reject", id="wrong-prompt"),
+        pytest.param(
+            {"draft": {"draft_ctx_len": 76, "next_position": 77}}, "reject", id="partial-store"
+        ),
+    ],
+)
+def test_generic_disagg_cursor_validation_and_binding(change: dict | None, expected: str) -> None:
+    from tensorrt_llm._torch.disaggregation.native.auxiliary import (
+        decode_handoff_record,
+        encode_handoff_record,
+    )
+    from tensorrt_llm._torch.speculative.dflash import DFlashWorker
+
+    worker = object.__new__(DFlashWorker)
+    worker._ctx_buf_inited = worker._ctx_unified_cache = True
+    worker._ctx_has_position_cap = False
+    worker._max_ctx = 4096
+    worker.generic_disagg_handoff_enabled = True
+    worker._req_to_slot = {42: 0}
+    worker._req_ctx_pos = {42: 77}
+    worker._ctx_len_host = [77]
+    worker._private_tail_requests = set()
+    worker._untrusted_disagg_contexts = set()
+    worker._pending_disagg_imports = {}
+    worker.mapping = SimpleNamespace(enable_attention_dp=False, tp_size=1)
+    source = SimpleNamespace(
+        py_request_id=42, request_id=42, prompt_len=77, py_disaggregated_params=None
+    )
+    exported = worker.export_generic_disagg_context(source)
+    assert exported["draft"] == {"draft_ctx_len": 77, "next_position": 77}
+    worker._ctx_len_host[0] = 76
+    assert worker.export_generic_disagg_context(source)["draft"] is None
+    worker._req_to_slot.clear()
+    worker._req_ctx_pos.clear()
+
+    record = None if change is None else {**exported, **change}
+    request = SimpleNamespace(
+        py_request_id=123,
+        prompt_len=77,
+        context_phase_params=SimpleNamespace(req_id=42),
+        py_disagg_handoff=decode_handoff_record(encode_handoff_record(record)),
+    )
+    error = worker.validate_generic_disagg_context(request)
+    if expected == "reject":
+        assert error is not None
+        assert not worker._pending_disagg_imports and not worker._untrusted_disagg_contexts
+        return
+    assert error is None
+    worker.prepare_generic_disagg_generation(request)
+    if expected == "managed":
+        assert worker._pending_disagg_imports == {123: (77, 77)}
+        assert not worker._untrusted_disagg_contexts
+    else:
+        assert not worker._pending_disagg_imports
+        assert worker._untrusted_disagg_contexts == {123}
+    worker.release_request_state(123)
+    assert not worker._pending_disagg_imports and not worker._untrusted_disagg_contexts
+
+
+@pytest.mark.parametrize(
+    ("cached_draft_valid", "peer_valid"), [(False, True), (True, True), (True, False)]
+)
+def test_warm_receiver_binds_only_verified_draft_rows(
+    cached_draft_valid: bool, peer_valid: bool
+) -> None:
+    from unittest.mock import Mock
+
+    import numpy as np
+
+    from tensorrt_llm._torch.disaggregation.base import CacheKind
+    from tensorrt_llm._torch.disaggregation.transceiver import KvCacheTransceiverV2
+    from tensorrt_llm._torch.speculative.dflash import DFlashWorker
+
+    transceiver = object.__new__(KvCacheTransceiverV2)
+    transceiver._verify_draft_page_reuse = transceiver._transfer_handoff_aux = True
+    transceiver._draft_reuse_groups = frozenset({1})
+    transceiver._page_table = SimpleNamespace(
+        layer_groups=[SimpleNamespace(kind=CacheKind.PAGED)] * 2
+    )
+    transceiver._reuse_adapter = Mock(tokens_per_block=32)
+    transceiver._reuse_adapter.get_cached_token_count_per_layer_group.return_value = [96, 96]
+    transceiver._reuse_adapter.get_block_ordinals.return_value = np.array([7, 8, 9, 10])
+    cache = Mock()
+    cache._accept_received_draft_pages.return_value = cached_draft_valid
+    transceiver._kv_cache_manager = SimpleNamespace(kv_cache_map={42: cache})
+
+    worker = object.__new__(DFlashWorker)
+    worker.generic_disagg_handoff_enabled = worker._ctx_buf_inited = True
+    worker._max_ctx = 112
+    worker._untrusted_disagg_contexts, worker._pending_disagg_imports = set(), {}
+    worker.mapping = SimpleNamespace(enable_attention_dp=False, tp_size=1)
+    transceiver._context_state_validator = worker.validate_generic_disagg_context
+    sender = SimpleNamespace(
+        py_request_id=42, request_id=42, prompt_len=112, py_disaggregated_params=None
+    )
+    worker._ctx_unified_cache = True
+    worker._req_to_slot, worker._req_ctx_pos, worker._ctx_len_host = {42: 0}, {42: 112}, [112]
+    request = SimpleNamespace(
+        py_request_id=42,
+        prompt_len=112,
+        is_generation_only_request=True,
+        state=None,
+        context_phase_params=SimpleNamespace(req_id=42),
+        py_disagg_handoff=worker.export_generic_disagg_context(sender),
+    )
+    extent = transceiver._describe_local(request)
+    assert [group.tolist() for group in extent.block_ids_per_layer_groups] == [[-1, -1, -1, 10]] * 2
+    session = Mock()
+    session.kv_write_verified.return_value = True
+    assert transceiver._accept_context_state(session, request)
+    transceiver._gen_need_sync = True
+    transceiver._gen_allgather = lambda local: [local, ([], [] if peer_valid else [42])]
+    transceiver._agree_draft_history([request])
+    worker.prepare_generic_disagg_generation(request)
+    shared = cached_draft_valid and peer_valid
+    assert worker._pending_disagg_imports == ({42: (112, 112)} if shared else {})
+    assert worker._untrusted_disagg_contexts == (set() if shared else {42})
+    cache._accept_received_draft_pages.assert_called_once_with(1, 3, 112)
+
+
+@pytest.mark.parametrize(
+    "generic_handoff",
+    [pytest.param(True, id="composed"), pytest.param(False, id="model-owned")],
+)
+def test_disagg_generation_keeps_model_and_worker_lifecycle_hooks(
+    monkeypatch: pytest.MonkeyPatch, generic_handoff: bool
+) -> None:
+    from unittest.mock import Mock
+
+    from tensorrt_llm._torch.pyexecutor import py_executor
+    from tensorrt_llm._torch.pyexecutor.resource_manager import ResourceManagerType
+
+    request = SimpleNamespace(
+        py_request_id=123,
+        py_request_resources_released=False,
+        py_beam_width=1,
+        context_phase_params=SimpleNamespace(first_gen_tokens=[2], draft_tokens=[3]),
+    )
+    worker = SimpleNamespace(
+        generic_disagg_handoff_enabled=generic_handoff,
+        prepare_generic_disagg_generation=Mock(),
+        release_request_state=Mock(),
+        release_private_tail=Mock(),
+    )
+    model = SimpleNamespace(
+        spec_worker=worker, prepare_disagg_generation_request=Mock(), release_request_state=Mock()
+    )
+    disagg = Mock()
+    disagg.completed_gen_receives.return_value = [request]
+    disagg.try_finish_gen_receive.return_value = True
+    resource_manager = Mock()
+    resource_manager.resource_managers = {ResourceManagerType.SEQ_SLOT_MANAGER: Mock()}
+    executor = SimpleNamespace(
+        disagg=disagg,
+        resource_manager=resource_manager,
+        model_engine=SimpleNamespace(model=model, max_total_draft_tokens=1),
+        draft_model_engine=None,
+        sampler=Mock(),
+        enable_attention_dp=False,
+        enable_spec_decode=True,
+        _prefetched_request_ids=set(),
+        _setup_sampler_step=Mock(),
+        _update_sampler_state_for_disagg_gen_request=Mock(return_value=True),
+        _maybe_prepend_logprobs_and_logits=Mock(),
+    )
+    monkeypatch.setattr(py_executor, "_rebuild_disagg_imported_cache", Mock())
+    monkeypatch.setattr(py_executor, "_import_first_gen_tokens", Mock())
+    monkeypatch.setattr(
+        py_executor.disagg_diagnostics, "DISAGG_TRANSFER_DIAGNOSTICS_ENABLED", False
+    )
+
+    py_executor.PyExecutor._prepare_disagg_gen_transmission_complete(executor, object())
+    py_executor.PyExecutor._free_request_resources(executor, request)
+
+    model.prepare_disagg_generation_request.assert_called_once_with(request)
+    model.release_request_state.assert_called_once_with(123)
+    if generic_handoff:
+        worker.prepare_generic_disagg_generation.assert_called_once_with(request)
+        worker.release_request_state.assert_called_once_with(123)
+        worker.release_private_tail.assert_not_called()
+    else:
+        worker.prepare_generic_disagg_generation.assert_not_called()
+        worker.release_request_state.assert_not_called()
+        worker.release_private_tail.assert_called_once_with(123)
+
+
+@pytest.mark.parametrize("dummy", [False, True], ids=["real", "dummy"])
+def test_aggregated_dflash_cleanup_releases_only_finished_slot(dummy: bool) -> None:
+    from collections import deque
+    from functools import partial
+    from unittest.mock import Mock, call
+
+    from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.dummy_requests import (
+        DummyRequestFactory,
+    )
+    from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.runner import DecoderRunner
+    from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
+    from tensorrt_llm._torch.speculative.dflash import DFlashWorker
+
+    worker = object.__new__(DFlashWorker)
+    worker.generic_disagg_handoff_enabled = False
+    worker._ctx_has_position_cap = True
+    worker._private_tail_requests = {42, 43}
+    worker._req_ctx_pos = {42: 64, 43: 96}
+    worker._req_to_slot = {42: 3, 43: 4}
+    worker._free_slots = deque()
+    model = SimpleNamespace(spec_worker=worker, release_request_state=Mock())
+    request = SimpleNamespace(
+        py_request_id=42, is_context_only_request=False, py_request_resources_released=False
+    )
+    resources = Mock()
+    if dummy:
+        runner = SimpleNamespace(
+            _model=model,
+            _get_spec_worker=lambda: worker,
+            _config=SimpleNamespace(spec_config=None),
+            _get_runtime_tokens_per_gen_step=Mock(),
+        )
+        factory = DummyRequestFactory(**DecoderRunner._dummy_requests_kwargs(runner))
+        cleanup = partial(factory._free_requests, [request], resources)
+    else:
+        executor = SimpleNamespace(
+            model_engine=SimpleNamespace(model=model),
+            draft_model_engine=None,
+            enable_attention_dp=False,
+            sampler=Mock(),
+            resource_manager=resources,
+            _prefetched_request_ids=set(),
+            disagg=Mock(),
+        )
+        cleanup = partial(PyExecutor._free_request_resources, executor, request)
+
+    for _ in range(2):
+        cleanup()
+        assert list(worker._free_slots) == [3]
+        assert worker._req_to_slot == {43: 4}
+        assert worker._req_ctx_pos == {43: 96}
+        assert worker._private_tail_requests == {43}
+    assert model.release_request_state.call_args_list == [call(42)] * (2 if dummy else 1)
+
+
+@pytest.mark.parametrize(
     ("bound_to_pool", "reuse_addressable", "reads_rebased_view", "cur", "first_pos", "expected"),
     [
         # Managed pool: the block table is indexed by target position, so a
@@ -112,26 +362,45 @@ def test_slot_from_zero_cannot_store_a_chunk_past_the_trail_on_a_windowed_pool(
     assert worker._ctx_store_start(cur, first_pos) == expected
 
 
-def test_slot_from_zero_skips_a_context_store_past_the_trail(
+@pytest.mark.parametrize(
+    ("capped_unified", "generic_handoff", "first_pos", "slen"),
+    [
+        pytest.param(False, False, 8192, 4, id="unaddressable-window"),
+        pytest.param(True, False, 0, 8192, id="oversized-prompt"),
+        pytest.param(True, False, 2047, 1, id="unverified-reused-prefix"),
+        pytest.param(False, True, 96, 16, id="generic-prefix-batch-gap"),
+        pytest.param(False, True, 0, 128, id="generic-capacity-batch-gap"),
+    ],
+)
+def test_skipped_prefill_does_not_publish_draft_history(
     monkeypatch: pytest.MonkeyPatch,
+    capped_unified: bool,
+    generic_handoff: bool,
+    first_pos: int,
+    slen: int,
 ) -> None:
-    """A Kimi K3 style worker whose request lost its slot mid-prompt skips that
-    chunk's context store and releases the slot, with a warning, instead of
-    failing the batch."""
     import collections
 
     import torch
 
+    from tensorrt_llm._device_copy import DeviceCopyBuffer
     from tensorrt_llm._torch.speculative import dflash
     from tensorrt_llm._torch.speculative.dflash import DFlashWorker
 
     worker = object.__new__(DFlashWorker)
     worker._ctx_block_tables = object()
-    worker._ctx_block_counts = torch.tensor([300])
+    worker._ctx_block_counts = torch.tensor([1 if generic_handoff else 300])
     worker._ctx_page_size = 64
-    worker._max_ctx = 1 << 17
-    worker._ctx_reuse_addressable = False
-    worker._ctx_reads_rebased_view = False
+    worker._max_ctx = 4096 if capped_unified else 1 << 17
+    worker._ctx_unified_cache = capped_unified or generic_handoff
+    worker.generic_disagg_handoff_enabled = generic_handoff
+    worker._untrusted_disagg_contexts = set()
+    worker._pending_disagg_imports = {}
+    worker._ctx_has_position_cap = capped_unified
+    worker._ctx_buf_inited = True
+    worker._private_tail_requests = set()
+    worker._ctx_reuse_addressable = capped_unified
+    worker._ctx_reads_rebased_view = capped_unified
     worker._ctx_pool_windowed = True
     worker._ctx_pool_trail = 64
     worker._req_ctx_pos = {}
@@ -145,7 +414,6 @@ def test_slot_from_zero_skips_a_context_store_past_the_trail(
     warnings = []
     monkeypatch.setattr(dflash.logger, "warning", warnings.append)
 
-    slen, first_pos = 4, 8192
     draft_model = SimpleNamespace(
         fc=object(), hidden_norm=object(), project_target_hidden=lambda hs: hs
     )
@@ -165,9 +433,57 @@ def test_slot_from_zero_skips_a_context_store_past_the_trail(
         slen,
     )
 
+    assert worker._ctx_len_host[2] == 0 and worker._ctx_len.tolist()[2] == 0
+    assert worker.export_disagg_context(7) is None
+    if generic_handoff:
+        # An unrelated context batch evicts request 7's slot and transient flag.
+        worker._graph_dummy_id_floor = 1 << 40
+        worker._dummy_slot = 0
+        worker._batch_to_slot_buffer = DeviceCopyBuffer(torch.zeros(1, dtype=torch.long))
+        batch = SimpleNamespace(
+            _dflash_worker=worker,
+            _batch_indices_buffer=DeviceCopyBuffer(torch.zeros(1, dtype=torch.int)),
+            request_ids=[8],
+            num_generations=0,
+            seq_lens=[1],
+            host_position_ids=[first_pos + slen],
+            is_cuda_graph=False,
+        )
+        dflash.DFlashSpecMetadata.prepare(batch)
+        assert 7 not in worker._req_to_slot and 7 not in worker._private_tail_requests
+
+        batch.request_ids, batch.num_generations = [7], 1
+        dflash.DFlashSpecMetadata.prepare(batch)
+        slot = worker._req_to_slot[7]
+        assert worker._ctx_len[slot].item() == 0
+        assert 7 in worker._private_tail_requests
+
+        # A verified transfer for a new request can still reuse the same slot.
+        worker.release_request_state(7)
+        prompt_len = 64
+        worker.prepare_generic_disagg_generation(
+            SimpleNamespace(
+                py_request_id=9,
+                prompt_len=prompt_len,
+                py_disagg_handoff={
+                    "draft": {"draft_ctx_len": prompt_len, "next_position": prompt_len}
+                },
+            )
+        )
+        batch.request_ids, batch.host_position_ids = [9], [prompt_len]
+        dflash.DFlashSpecMetadata.prepare(batch)
+        assert worker._req_to_slot[9] == slot
+        assert worker._ctx_len[slot].item() == worker._req_ctx_pos[9] == prompt_len
+        assert 9 not in worker._private_tail_requests
+        return
+
+    if capped_unified:
+        assert worker._private_tail_requests == {7}
+        assert worker._req_ctx_pos[7] == first_pos + slen
+        return
+
     assert 7 not in worker._req_to_slot and 7 not in worker._req_ctx_pos
     assert list(worker._free_slots) == [2]
-    assert worker._ctx_len_host[2] == 0 and worker._ctx_len.tolist()[2] == 0
     assert len(warnings) == 1
     assert "skipping its context store" in warnings[0]
     assert "drafts nothing" not in warnings[0]

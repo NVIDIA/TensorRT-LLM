@@ -509,7 +509,9 @@ class UnifiedDraftCacheWorkerMixin:
             )
         )
 
-    def _managed_ctx_pool(self, draft_kv_cache_manager, L, nkv, hd, dtype, kv_factor=2):
+    def _managed_ctx_pool(
+        self, draft_kv_cache_manager, L, nkv, hd, dtype, kv_factor=2, required: bool = False
+    ):
         """Per-layer views of the unified draft cache's pages, which the manager funds and addresses (its
         ``tokens_per_block`` is the page size, and it supplies the draft block indices); the engine's pool
         binding for any other draft KV cache manager.
@@ -518,7 +520,9 @@ class UnifiedDraftCacheWorkerMixin:
         layout fails: the drafter's context has no private arena to fall back to here.
         """
         if not _has_standalone_draft_cache(draft_kv_cache_manager):
-            return super()._managed_ctx_pool(draft_kv_cache_manager, L, nkv, hd, dtype, kv_factor)
+            return super()._managed_ctx_pool(
+                draft_kv_cache_manager, L, nkv, hd, dtype, kv_factor, required=required
+            )
         self._ctx_layer_ids = tuple(range(L))
         layers = [draft_kv_cache_manager.get_draft_buffers(i, kv_layout="HND") for i in range(L)]
         # kv_factor 1 is the MLA drafter's SELFKONLY pool: one latent, no V.

@@ -21,6 +21,10 @@ l0_b300:
   # ------------- DeepSeek-V4.1 model, Engram and DSpark ---------------
   - unittest/_torch/modeling/test_modeling_deepseekv41.py
   - unittest/_torch/speculative/hw_agnostic/test_dspark_v41.py
+  - unittest/_torch/speculative/test_dflash2.py TIMEOUT (30)
+  - unittest/_torch/speculative/test_dflash_attention.py TIMEOUT (30)
+  - unittest/_torch/speculative/test_dflash_draft_pool_provisioning.py TIMEOUT (30)
+  - unittest/_torch/speculative/test_dflash_fp8_kv.py TIMEOUT (30)
   # SM103 kernels of the DS-V4.1 replay, DSpark draft and DS-V4 MoE routing paths.
   - unittest/_torch/modeling/test_deepseek_v41_ced.py
   - unittest/_torch/modeling/test_deepseek_v41_encoder_replay.py
@@ -114,6 +118,7 @@ l0_b300:
   - unittest/_torch/modeling_v2/models/beam/test_modeling_v2_beam_cublas_mm.py TIMEOUT (30)
   - unittest/_torch/modeling_v2/models/beam/test_modeling_v2_beam_nvfp4_gemm.py TIMEOUT (30)
   - unittest/_torch/modeling_v2/models/beam/test_modeling_v2_beam_fp4_quantize.py TIMEOUT (30)
+  - unittest/_torch/modeling_v2/models/beam/full_model_nvfp4__sm_103__tp4/test_disagg_handoff.py TIMEOUT (30)
   - unittest/_torch/modeling_v2/models/beam/test_dispatch_combine.py TIMEOUT (30)
   - unittest/_torch/modeling_v2/models/beam/_components/dense_block TIMEOUT (30)
   - unittest/_torch/modeling_v2/models/beam/_components/moe_expert TIMEOUT (30)

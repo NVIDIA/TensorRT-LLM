@@ -17,9 +17,9 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, nullcontext
 from enum import IntEnum
 from queue import Queue
-from typing import (TYPE_CHECKING, Callable, Dict, Iterable, Iterator, List,
-                    Literal, NoReturn, Optional, Sequence, Set, Tuple, Union,
-                    cast)
+from typing import (TYPE_CHECKING, AbstractSet, Callable, Dict, Iterable,
+                    Iterator, List, Literal, NoReturn, Optional, Sequence, Set,
+                    Tuple, Union, cast)
 
 import torch
 from strenum import StrEnum
@@ -108,7 +108,9 @@ from ..moe.fused_moe.moe_warmup_placement import \
 from ..speculative.drafter import Drafter
 from ..speculative.spec_sampler_base import SpecSampler
 from ..speculative.speculation_gate import SpeculationGate
-from ..speculative.utils import get_static_draft_len, update_draft_len
+from ..speculative.utils import (get_static_draft_len,
+                                 prepare_disagg_generation_request,
+                                 update_draft_len)
 from .adp_iter_stats import ADPIterStatsBuffer
 from .benchmark_request_stages import (BenchmarkRequestStage,
                                        parse_benchmark_request_stages)
@@ -890,6 +892,16 @@ def _rebuild_disagg_imported_cache(resource_manager: ResourceManager,
         ])
 
 
+def _root_request_id(request: LlmRequest) -> int:
+    return request.parent_request_id if request.is_child else request.py_request_id
+
+
+def _finish_cancelled_request(request: LlmRequest) -> None:
+    request.py_kv_transfer_timed_out = False
+    request.finish_by_reason(FinishReason.CANCELLED)
+    request.decoding_iter = request.py_decoding_iter
+
+
 def _import_first_gen_tokens(req: LlmRequest, beam_width: int) -> None:
     """Append the context server's first token of each beam to ``req``."""
     first_gen_tokens = req.context_phase_params.first_gen_tokens
@@ -1009,6 +1021,8 @@ class PyExecutor:
     # Whether the overlap loop defers the KV cache close of finished
     # generation-only requests (kv_cache_config.defer_generation_only_release).
     _defer_generation_only_release = False
+    # Set only when the voting group agrees it can skip the PP handoff collective.
+    _pp_handoff_vote_idle = False
     # Whether the model forward runs under torch.compile; read once at construction.
     _uses_torch_compile = False
     # TLLM_BENCHMARK_REQ_QUEUES_SIZE schedule state; see _configure_benchmark_req_queues_size.
@@ -1622,6 +1636,7 @@ class PyExecutor:
         self._enable_remote_tail_adp = False
         self._remote_tail_phase = RemoteTailPhase.NONE
         self.active_requests: List[LlmRequest] = []
+        self._pp_handoff_vote_idle = self.dist.pp_size > 1 and self.kv_cache_transceiver is not None
         self.expected_num_active_requests = 0
         # Buffer for responses staged by rank-divergent paths (disagg transfer
         # completion, ADP error handling). With ADP, _enqueue_responses does a
@@ -2537,6 +2552,25 @@ class PyExecutor:
             return
         if self.async_transfer_manager.end_transfer(request):
             self._terminate_request(request)
+
+    def _stage_terminal_response(self, request: LlmRequest,
+                                 response: Optional[LlmResponse]) -> None:
+        """Deliver to the parent queue before retiring this individual sequence."""
+        if response is not None:
+            self._pending_transfer_responses.append(
+                (_root_request_id(request), response))
+        self._pending_response_terminations.append(request)
+
+    def _finish_and_stage_cancelled_request(self,
+                                            request: LlmRequest,
+                                            *,
+                                            save_kv: bool = False) -> None:
+        _finish_cancelled_request(request)
+        if save_kv:
+            # A connector save must claim filled blocks before termination frees them.
+            self._start_connector_async_save(request)
+        self._stage_terminal_response(
+            request, prepare_response(request, publish_metadata=True))
 
     def _flush_pending_transfer_responses(self, merge: bool = False):
         """Enqueue responses buffered by rank-divergent executor paths.
@@ -5007,8 +5041,7 @@ class PyExecutor:
                     or (waiting_load is not None
                         and req.py_request_id in waiting_load)):
                 continue
-            cancel_id = (req.parent_request_id
-                         if req.is_child else req.py_request_id)
+            cancel_id = _root_request_id(req)
             if cancel_id in canceled_ids:
                 continue
             # A generation-first context request parked until its peer is
@@ -5475,7 +5508,9 @@ class PyExecutor:
         return (self.dist.is_first_pp_rank and self.dist.tp_size > 1
                 and self.enable_attention_dp)
 
-    def _pp_schedule_and_propagate(self, microbatch_id: int):
+    def _pp_schedule_and_propagate(
+        self, microbatch_id: int,
+        held_handoffs: AbstractSet[int] = frozenset()):
         """The first PP rank schedules the requests and propagates the result to all other PP ranks."""
 
         scheduled_batch = None
@@ -5483,7 +5518,7 @@ class PyExecutor:
         wait_for_disagg_gen_transfer_progress = False
         if self._pp_rank_schedules():
             scheduled_batch, fitting_disagg_gen_init_requests, num_fitting_reqs = self._schedule(
-            )
+                held_handoffs)
             fitting_disagg_gen_init_requests, wait_for_disagg_gen_transfer_progress = (
                 self.disagg.admit(fitting_disagg_gen_init_requests))
             serializable_schedule = SerializableSchedulerOutput.from_scheduler_result(
@@ -5573,6 +5608,7 @@ class PyExecutor:
         torch.cuda.set_device(self.device_id)
         # ensure the context is created, otherwise, some MPI calls will fail.
         CUASSERT(cudart.cudaSetDevice(self.device_id))
+        held_handoffs = set()
         # Ranks receiving a schedule run their scheduler outside the traced _schedule.
         schedule_local = traced_schedule = None
         if not self._pp_rank_schedules():
@@ -5615,8 +5651,11 @@ class PyExecutor:
                 self.disagg.prepare_context_schedulable(new_requests)
                 self.disagg.poll_gen_transfers()
                 self._activate_completed_remote_tails()
+                self.disagg.check_transfer_timeouts()
+                held_handoffs = self._cancel_pending_gen_receives(
+                    pipeline_parallel=True, previous_held=held_handoffs)
                 self._sweep_transfer_held_failures()
-                self._finish_gen_requests_ended_by_first_token()
+                self._finish_gen_requests_ended_by_first_token(held_handoffs)
 
                 iter_stats = self._init_iter_stats_if_sampled(len(new_requests))
 
@@ -5624,7 +5663,8 @@ class PyExecutor:
 
                 # Stage 0: first PP rank schedules requests and propagates the result to all other PP ranks.
                 (scheduled_batch, fitting_disagg_gen_init_requests, _,
-                 _) = self._pp_schedule_and_propagate(microbatch_id)
+                 _) = self._pp_schedule_and_propagate(microbatch_id,
+                                                      held_handoffs)
                 if schedule_local is not None:
                     # Retry until current rank can run first PP's schedule result.
                     self._pp_retry_until_can_schedule(scheduled_batch)
@@ -5635,8 +5675,9 @@ class PyExecutor:
                     schedule = schedule_local
                     if traced_schedule is not None and profiler_enabled():
                         schedule = traced_schedule
-                    local_scheduler_output = schedule(self.active_requests,
-                                                      self.inflight_req_ids)
+                    local_scheduler_output = schedule(
+                        self._requests_excluding(held_handoffs),
+                        self.inflight_req_ids)
                     scheduled_batch.failed_requests.extend(
                         local_scheduler_output.failed_requests)
                     local_disagg_candidates = getattr(
@@ -6370,6 +6411,7 @@ class PyExecutor:
             self._progress_recompute_pause_termination_if_idle(
                 executed_batch_num)
             return
+        self.disagg.handle_timeouts_synced()
         self._flush_pending_transfer_responses()
         if self._disagg_pp_termination_handler is not None:
             self._disagg_pp_termination_handler.terminate_pending_requests()
@@ -7354,6 +7396,9 @@ class PyExecutor:
             new_requests = self._cancel_waiting_disagg_requests(new_requests)
         self._activate_completed_remote_tails()
         self.disagg.check_transfer_timeouts()
+        # Before scheduling, on every rank alike: no forward or response pass
+        # reaches a generation request that has not been handed to generation.
+        self._cancel_pending_gen_receives()
         # After the polls so a transfer that completed this iteration releases
         # its parked failure before scheduling can admit the request.
         self._sweep_transfer_held_failures()
@@ -7689,8 +7734,7 @@ class PyExecutor:
             stop_all = any(stop for stop, _ in controls)
             all_canceled = set().union(*(ids for _, ids in controls))
             for request_id, request in pending.items():
-                client_id = (request.parent_request_id
-                             if request.is_child else request.py_request_id)
+                client_id = _root_request_id(request)
                 if stop_all or client_id in all_canceled:
                     deadline = self._kv_connector_deadlines[request_id]
                     expires_at = now + self._kv_connector_config.control_grace_sec
@@ -7929,8 +7973,7 @@ class PyExecutor:
         # A cancelled load must drain without becoming schedulable again.
         cancelled = set(self.canceled_req_ids)
         for req in self.active_requests:
-            req_id = (req.parent_request_id
-                      if req.is_child else req.py_request_id)
+            req_id = _root_request_id(req)
             if req_id in cancelled:
                 self.kv_connector_manager.defer_load_termination(req)
 
@@ -7938,25 +7981,23 @@ class PyExecutor:
         """Finish a cancelled load or reclaim a load whose error was reported."""
         defer_termination = False
         if not request.is_finished:
-            request.py_kv_transfer_timed_out = False
-            request.finish_by_reason(FinishReason.CANCELLED)
+            _finish_cancelled_request(request)
             response = prepare_response(request, publish_metadata=True)
             if response is not None:
                 if self.enable_attention_dp:
                     # Owner-local completions cannot enter a response gather.
-                    self._pending_transfer_responses.append(
-                        (request.py_request_id, response))
-                    self._pending_response_terminations.append(request)
+                    self._stage_terminal_response(request, response)
                     defer_termination = True
                 else:
-                    self._enqueue_responses([(request.py_request_id, response)])
+                    self._enqueue_responses([(_root_request_id(request),
+                                              response)])
         self.active_requests[:] = [
             req for req in self.active_requests if req is not request
         ]
-        cancel_id = (request.parent_request_id
-                     if request.is_child else request.py_request_id)
-        if not any((req.parent_request_id if req.is_child else req.py_request_id
-                    ) == cancel_id for req in self.active_requests):
+        cancel_id = _root_request_id(request)
+        if not any(
+                _root_request_id(req) == cancel_id
+                for req in self.active_requests):
             self.canceled_req_ids[:] = [
                 req_id for req_id in self.canceled_req_ids
                 if req_id != cancel_id
@@ -10829,7 +10870,7 @@ class PyExecutor:
         retained = self.async_transfer_manager.requests_in_transfer().values()
         request_ids = {item.id for item in waiting_queue}
         request_ids.update(
-            req.parent_request_id if req.is_child else req.py_request_id
+            _root_request_id(req)
             for req in itertools.chain(self.active_requests, retained))
         client_ids = {req.py_client_id for req in retained}
         if self.enable_attention_dp:
@@ -11964,8 +12005,8 @@ class PyExecutor:
             for child_id in item.child_req_ids or ():
                 request.create_child_request(child_id)
             for sequence in (request, *request.child_requests):
-                sequence.finish_by_reason(FinishReason.CANCELLED)
-                response = sequence.create_response()
+                _finish_cancelled_request(sequence)
+                response = prepare_response(sequence, publish_metadata=True)
                 if response is not None:
                     responses.append((item.id, response))
         # This replicated pre-admission boundary also runs on idle PP passes;
@@ -12004,8 +12045,7 @@ class PyExecutor:
                                     and self.disagg.
                                     supports_logical_context_cancellation(req)):
                                 self.canceled_req_ids.append(
-                                    req.parent_request_id if req.
-                                    is_child else req.py_request_id)
+                                    _root_request_id(req))
             elif req_item.is_control_request:
                 self.control_requests.append(req_item)
                 if self.dist.rank == 0:
@@ -12023,6 +12063,12 @@ class PyExecutor:
                 self._benchmark_stage_vote_pending = True
             else:
                 accepted_new_requests.append(req_item)
+                # Every stage sees this envelope before admission, validation or
+                # attention-DP placement can produce different local work.
+                if (self._pp_handoff_vote_idle and req_item.request is not None
+                        and req_item.request.request_type
+                        == RequestType.REQUEST_TYPE_GENERATION_ONLY):
+                    self._pp_handoff_vote_idle = False
 
         if finished_prefix_load_ids:
             self._defer_connector_load_cancellations()
@@ -12549,9 +12595,18 @@ class PyExecutor:
             return encoder_requests[:i]
         return encoder_requests
 
+    def _requests_excluding(self,
+                            excluded_ids: AbstractSet[int]) -> List[LlmRequest]:
+        if not excluded_ids:
+            return self.active_requests
+        return [
+            req for req in self.active_requests
+            if req.py_request_id not in excluded_ids
+        ]
+
     @nvtx_range("_schedule")
     @record_workflow_scope("trtllm::schedule")
-    def _schedule(self):
+    def _schedule(self, held_handoffs: AbstractSet[int] = frozenset()):
         """Schedule context, generation, and encoder requests for execution."""
         self._maybe_record_hang_diagnostic_phase("scheduling",
                                                  forward_completion="clear")
@@ -12560,6 +12615,8 @@ class PyExecutor:
                 self.active_requests)
 
         cancelled_model_ids = self._cancelled_disagg_model_request_ids()
+        if held_handoffs:
+            cancelled_model_ids = cancelled_model_ids | held_handoffs
         excluded_model_ids = cancelled_model_ids
         if (getattr(self, "kv_cache_transceiver", None) is not None
                 and self.disagg.supports_group_receive_cancellation is True):
@@ -12574,10 +12631,7 @@ class PyExecutor:
             }
             if self._is_kv_manager_v2:
                 self.scheduler.set_transfer_held_requests(held_requests)
-        scheduling_requests = [
-            request for request in self.active_requests
-            if request.py_request_id not in excluded_model_ids
-        ] if excluded_model_ids else self.active_requests
+        scheduling_requests = self._requests_excluding(excluded_model_ids)
         if any(request.py_request_id in cancelled_model_ids
                and request.lora_task_id is not None
                for request in self.active_requests) or any(
@@ -13649,7 +13703,8 @@ class PyExecutor:
             max_seq_len=None if helix else self.sampler.max_seq_len,
             stop_word_history=stop_word_history)
 
-    def _finish_gen_requests_ended_by_first_token(self) -> None:
+    def _finish_gen_requests_ended_by_first_token(
+        self, held_handoffs: AbstractSet[int] = frozenset()) -> None:
         """Finish received generation requests that their first token ends.
 
         The context server samples the first token of a context-only request
@@ -13672,21 +13727,23 @@ class PyExecutor:
             # moves KV is handed a finished request's blocks only on the batch
             # path (_save_kv_to_connector_async).
             return
-        candidates = [
-            req for req in self.active_requests
-            if req.is_disagg_generation_transmission_complete
-            and not req.py_first_token_checked
-        ]
-        if not candidates:
+        ready = {
+            id(req)
+            for req in self.disagg.started_gen_receives
+            if req.is_disagg_generation_transmission_complete and not req.
+            py_first_token_checked and req.py_request_id not in held_handoffs
+        }
+        if not ready:
             return
+        # Preserve active order and exclude any detached transfer owners.
+        candidates = [req for req in self.active_requests if id(req) in ready]
         held = self._held_transfer_failures()
         retiring_ids = self._retiring_gen_model_ids(candidates)
         closing = []
         for req in candidates:
             # Beam search needs the sampler's beam finalization. Parked
             # failures and cancellations keep their own outcome.
-            cancel_id = (req.parent_request_id
-                         if req.is_child else req.py_request_id)
+            cancel_id = _root_request_id(req)
             if (req.py_beam_width != 1 or id(req) in held
                     or req.py_request_id in retiring_ids
                     or cancel_id in self.canceled_req_ids):
@@ -13730,10 +13787,7 @@ class PyExecutor:
         for req in finished:
             response = self._create_first_token_terminal_response(
                 req, batch_token_time)
-            if response is not None:
-                self._pending_transfer_responses.append(
-                    (req.py_request_id, response))
-            self._pending_response_terminations.append(req)
+            self._stage_terminal_response(req, response)
         if self._benchmark_fill_phase_active:
             # The fill gate counts completed receives as progress. It stops
             # polling once the fill completes, so nothing is recorded after.
@@ -13779,6 +13833,153 @@ class PyExecutor:
         if logits_snapshot is not None and response is not None:
             response.result.generation_logits = logits_snapshot
         return response
+
+    @staticmethod
+    def _awaits_gen_handoff(request: LlmRequest) -> bool:
+        """Whether a generation-only request has not been handed to generation:
+        its KV receive is pending, in flight or completed but not yet scheduled."""
+        return (request.is_disagg_generation_init_state
+                or request.is_disagg_generation_transmission_in_progress
+                or request.is_disagg_generation_transmission_complete)
+
+    def _cancel_pending_gen_receives(
+        self,
+        *,
+        pipeline_parallel: bool = False,
+        previous_held: AbstractSet[int] = frozenset()
+    ) -> set[int]:
+        """Apply aborts and expired transfer deadlines to requests awaiting handoff.
+
+        Such a request is not schedulable, so neither a forward nor the
+        response pass reaches it: an abort or an expired
+        ``kv_transfer_timeout_ms`` would otherwise only be applied after the
+        receive completes and the request has decoded. The transceiver cancels
+        the receive and notifies the sender. A request ends only once that
+        reports its destination safe to free and is retried on the next
+        iteration until then. An agreed receive completion supersedes a local
+        timeout observation. With in-flight cancellation enabled the
+        coordinator owns timeout retirement instead. PP stages hold a stopped
+        request out of scheduling until every owner agrees it can retire.
+        """
+        if self.kv_cache_transceiver is None or (pipeline_parallel and
+                                                 self._pp_handoff_vote_idle):
+            return set()
+        inflight_cancel = self.disagg.inflight_cancel_active()
+        if inflight_cancel and not pipeline_parallel:
+            return set()
+        canceled_ids = set(self.canceled_req_ids)
+        cancelled, timed_out = [], []
+        cancel_votes, timeout_votes, failure_votes = set(), set(), set()
+        # An abort may precede admission, and a peer's previous stop must be
+        # retried even if our receive completed. Otherwise only posted
+        # receives can have an in-flight deadline.
+        has_local_work = canceled_ids or previous_held or (
+            not inflight_cancel
+            and any(req.py_kv_transfer_timed_out
+                    for req in self.disagg.started_gen_receives))
+        for request in self.active_requests if has_local_work else ():
+            rid = request.py_request_id
+            prior = getattr(request, "py_pp_handoff_stop", None)
+            already_stopping = prior in ("cancel", "timeout")
+            client_id = _root_request_id(request)
+            # Recovery can retire a failed receive before this stage sees the abort.
+            failed_abort = (pipeline_parallel and client_id in canceled_ids
+                            and request.is_generation_only_request and
+                            request.state == LlmRequestState.DISAGG_TRANS_ERROR)
+            if not (already_stopping or failed_abort
+                    or self._awaits_gen_handoff(request)):
+                continue
+            if client_id in canceled_ids or prior == "cancel":
+                if not pipeline_parallel and (
+                        self._kv_connector_moves_kv
+                        or self.disagg.requires_gen_cancellation_consensus
+                        or self.kv_cache_transceiver.
+                        supports_idle_request_cancellation(request) is True):
+                    # Let the existing cancellation owner handle connector saves and peer votes.
+                    continue
+                cancel_votes.add(rid)
+                if self._try_cancel_request(request):
+                    cancelled.append(request)
+            elif not inflight_cancel and (
+                    prior == "timeout" or
+                (request.py_kv_transfer_timed_out
+                 and request.is_disagg_generation_transmission_in_progress)):
+                timeout_votes.add(rid)
+                if self.disagg.request_cancellation(request, failed=True):
+                    timed_out.append(request)
+            if pipeline_parallel and request.state == LlmRequestState.DISAGG_TRANS_ERROR:
+                failure_votes.add(rid)
+
+        held = set()
+        failed = []
+        if pipeline_parallel:
+            ready = {req.py_request_id for req in cancelled + timed_out}
+            # The broadcast may precede activation by several iterations.
+            # A nonempty waiting queue conservatively keeps this group awake.
+            pending = bool(self.waiting_queue or previous_held) or any(
+                self._awaits_gen_handoff(req) or
+                (req.is_generation_only_request
+                 and req.state == LlmRequestState.DISAGG_TRANS_ERROR)
+                for req in self.active_requests)
+            aborted, expired, drained, failures, any_pending = self.disagg.agree_pp_handoff_stops(
+                cancel_votes, timeout_votes, ready, failure_votes, pending)
+            stopping = aborted | expired
+            held = stopping - drained
+            self._pp_handoff_vote_idle = not (any_pending or held)
+            drained_failures = failures & drained & aborted
+            cancelled, timed_out = [], []
+            for req in self.active_requests if stopping else ():
+                rid = req.py_request_id
+                if rid not in stopping:
+                    continue
+                if rid in held:
+                    req.py_pp_handoff_stop = "cancel" if rid in aborted else "timeout"
+                else:
+                    req.py_pp_handoff_stop = None
+                    if rid in drained_failures:
+                        req.state = LlmRequestState.DISAGG_TRANS_ERROR
+                        failed.append(req)
+                    else:
+                        (cancelled if rid in aborted else timed_out).append(req)
+        for request in timed_out:
+            request.state = LlmRequestState.DISAGG_TRANS_ERROR
+        for request in cancelled:
+            if pipeline_parallel and (
+                    request.py_kv_transfer_timed_out
+                    or getattr(request, "py_kv_transfer_committed_cause",
+                               None) is not None):
+                self.disagg.record_cancelled_transfer_outcome(request)
+            self._finish_and_stage_cancelled_request(
+                request, save_kv=self._kv_connector_moves_kv)
+        if cancelled or timed_out:
+            # The timeout buffer owns these requests until the rank-wide drain.
+            # Neither the response pass nor the generic transfer-error vote owns them.
+            retired_ids = {req.py_request_id for req in cancelled + timed_out}
+            self.active_requests[:] = [
+                req for req in self.active_requests
+                if req.py_request_id not in retired_ids
+            ]
+        if cancelled or failed:
+            failed_ids = {request.py_request_id for request in failed}
+            still_active = {
+                _root_request_id(request)
+                for request in self.active_requests
+                if request.py_request_id not in failed_ids
+            }
+            done_ids = {
+                _root_request_id(request)
+                for request in cancelled + failed
+            }
+            self.canceled_req_ids[:] = [
+                req_id for req_id in self.canceled_req_ids
+                if req_id not in done_ids or req_id in still_active
+            ]
+        if failed:
+            # The vote certified this child's drain even if a sibling still owns
+            # the parent's abort. Deliver it through the transfer-error path.
+            self.disagg.fail_gen_transfer_requests(failed)
+        self.disagg.fail_timed_out(timed_out)
+        return held
 
     @nvtx_range("_prepare_disagg_gen_transmission_complete")
     def _prepare_disagg_gen_transmission_complete(self, scheduled_batch):
@@ -13849,10 +14050,8 @@ class PyExecutor:
             _import_first_gen_tokens(req, beam_width)
 
             for engine in (self.model_engine, self.draft_model_engine):
-                prepare = getattr(getattr(engine, "model", None),
-                                  "prepare_disagg_generation_request", None)
-                if prepare is not None:
-                    prepare(req)
+                prepare_disagg_generation_request(
+                    getattr(engine, "model", None), req)
 
             self._maybe_prepend_logprobs_and_logits(req, beam_width)
             if disagg_diagnostics.DISAGG_TRANSFER_DIAGNOSTICS_ENABLED:
@@ -14934,10 +15133,18 @@ class PyExecutor:
         self._prefetched_request_ids.discard(request.py_request_id)
         self.disagg.forget_request(request)
         for engine in (self.model_engine, self.draft_model_engine):
-            release = getattr(getattr(engine, "model", None),
-                              "release_request_state", None)
+            model = getattr(engine, "model", None)
+            release = getattr(model, "release_request_state", None)
             if release is not None:
                 release(request.py_request_id)
+            worker = getattr(model, "spec_worker", None)
+            if worker is not None and getattr(
+                    worker, "generic_disagg_handoff_enabled", False):
+                worker.release_request_state(request.py_request_id)
+            else:
+                release_tail = getattr(worker, "release_private_tail", None)
+                if release_tail is not None:
+                    release_tail(request.py_request_id)
         request.py_request_resources_released = True
 
     def _do_terminate_request(self, request: LlmRequest) -> None:
@@ -15106,8 +15313,7 @@ class PyExecutor:
         cancel_ids = set(self.canceled_req_ids)
         model_ids = set()
         for request in self.active_requests:
-            cancel_id = (request.parent_request_id
-                         if request.is_child else request.py_request_id)
+            cancel_id = _root_request_id(request)
             replicated_gen = replicated_gen_cancel and request.is_generation_only_request
             if (cancel_id not in cancel_ids or
                 ((restricted_model or request.py_multimodal_params is not None)
@@ -15181,8 +15387,7 @@ class PyExecutor:
         failed_ids = set()
         handled_cancel_ids = set()
         for request in self.active_requests:
-            cancel_id = (request.parent_request_id
-                         if request.is_child else request.py_request_id)
+            cancel_id = _root_request_id(request)
             if cancel_id not in cancelled_ids or request.is_finished:
                 continue
             context_waiting = (
@@ -15243,8 +15448,7 @@ class PyExecutor:
             completed_ids = set()
 
         for request in ready_to_cancel:
-            cancel_id = (request.parent_request_id
-                         if request.is_child else request.py_request_id)
+            cancel_id = _root_request_id(request)
             handled_cancel_ids.add(cancel_id)
             if request.state == LlmRequestState.DISAGG_TRANS_ERROR:
                 # Keep the failure outcome. The pending cancel must no longer
@@ -15257,19 +15461,8 @@ class PyExecutor:
                 # Count a committed transfer outcome; the client still sees a
                 # cancellation.
                 self.disagg.record_cancelled_transfer_outcome(request)
-            request.py_kv_transfer_timed_out = False
-            request.finish_by_reason(FinishReason.CANCELLED)
-            request.decoding_iter = request.py_decoding_iter
-            if self._kv_connector_moves_kv:
-                # A KV-moving connector may hold a save against the blocks this
-                # request has filled; give it the same finish handshake the
-                # post-batch cancellation path runs before pages are freed.
-                self._start_connector_async_save(request)
-            response = prepare_response(request, publish_metadata=True)
-            if response is not None:
-                self._pending_transfer_responses.append(
-                    (request.py_request_id, response))
-            self._pending_response_terminations.append(request)
+            self._finish_and_stage_cancelled_request(
+                request, save_kv=self._kv_connector_moves_kv)
             retired_ids.add(request.py_request_id)
 
         if not cancel_queued:
@@ -15279,7 +15472,7 @@ class PyExecutor:
             if req.py_request_id not in retired_ids
         ]
         active_cancel_ids = {
-            req.parent_request_id if req.is_child else req.py_request_id
+            _root_request_id(req)
             for req in self.active_requests
             if req.py_request_id not in failed_ids
         }
@@ -15327,8 +15520,7 @@ class PyExecutor:
         deferred = set()
         removed = set()
         for request in candidates.values():
-            cancel_id = (request.parent_request_id
-                         if request.is_child else request.py_request_id)
+            cancel_id = _root_request_id(request)
             if (cancel_id not in cancelled
                     or not self.disagg.supports_logical_context_cancellation(
                         request)):
@@ -15353,13 +15545,7 @@ class PyExecutor:
                 # Count a committed transfer outcome; the client still sees a
                 # cancellation.
                 self.disagg.record_cancelled_transfer_outcome(request)
-            request.py_kv_transfer_timed_out = False
-            request.finish_by_reason(FinishReason.CANCELLED)
-            response = prepare_response(request, publish_metadata=True)
-            if response is not None:
-                self._pending_transfer_responses.append(
-                    (request.py_request_id, response))
-            self._pending_response_terminations.append(request)
+            self._finish_and_stage_cancelled_request(request)
             removed.add(id(request))
         self.active_requests[:] = [
             req for req in self.active_requests if id(req) not in removed
@@ -15473,12 +15659,14 @@ class PyExecutor:
             still_pending_canceled_ids.extend(canceled_req_ids_set)
         ready_to_cancel = []
         for request in self.active_requests:
-            req_id = request.py_request_id if not request.is_child else request.parent_request_id
+            req_id = _root_request_id(request)
             if req_id not in canceled_req_ids_set:
                 continue
 
-            if (getattr(request, "is_generation_only_request", False)
-                    and consensus):
+            if (getattr(request, "py_pp_handoff_stop",
+                        None) in ("cancel", "timeout")
+                    or (getattr(request, "is_generation_only_request", False)
+                        and consensus)):
                 still_pending_canceled_ids.append(req_id)
                 continue
 
@@ -15497,13 +15685,7 @@ class PyExecutor:
             else:
                 still_pending_canceled_ids.append(req_id)
 
-        aligned = ready_to_cancel
-        aligned_ids = {request.py_request_id for request in aligned}
-        still_pending_canceled_ids.extend(
-            request.parent_request_id if request.is_child else request.
-            py_request_id for request in ready_to_cancel
-            if request.py_request_id not in aligned_ids)
-        for request in aligned:
+        for request in ready_to_cancel:
             if (self._kv_connector_moves_kv
                     and (getattr(request, "py_kv_receive_cancel_outcome",
                                  None) is ReceiveCancellation.FAILED
@@ -15531,9 +15713,7 @@ class PyExecutor:
                 # Count a committed transfer outcome; the client still sees a
                 # cancellation.
                 self.disagg.record_cancelled_transfer_outcome(request)
-            request.py_kv_transfer_timed_out = False
-            request.finish_by_reason(FinishReason.CANCELLED)
-            request.decoding_iter = request.py_decoding_iter
+            _finish_cancelled_request(request)
             if self._kv_connector_moves_kv:
                 # A request cancelled mid-prefill can have a connector save
                 # outstanding against the blocks it has filled so far, and
@@ -15707,7 +15887,7 @@ class PyExecutor:
                     req, include_latest_logits=self._has_prepended_logits(req))
                 if response is None:
                     continue
-                new_responses.append((req.py_request_id, response))
+                new_responses.append((_root_request_id(req), response))
 
         if (ride_transfer_flush and self.enable_attention_dp
                 and self.dist.world_size != 1):
@@ -15755,7 +15935,7 @@ class PyExecutor:
             )
             if response is None:
                 continue
-            new_responses.append((request.py_request_id, response))
+            new_responses.append((_root_request_id(request), response))
 
         self._enqueue_responses(new_responses)
 
@@ -15814,7 +15994,6 @@ class PyExecutor:
         perf_metrics_enabled = self.perf_manager.enabled
 
         for request in self.active_requests:
-            req_id = request.py_request_id
             # no responses for dummy request, and finish it
             if request.is_attention_dp_dummy:
                 requests_to_terminate.append(request)
@@ -15825,6 +16004,11 @@ class PyExecutor:
             # about to re-prefill, and dropping it from active_requests would
             # leave _resume_preempted_request nothing to put back.
             if check_preemption and self._is_preemption_pending(request):
+                new_active_requests.append(request)
+                continue
+
+            if getattr(request, "py_pp_handoff_stop",
+                       None) in ("cancel", "timeout"):
                 new_active_requests.append(request)
                 continue
 
@@ -15842,6 +16026,13 @@ class PyExecutor:
                         timed_out_requests.append(request)
                     continue
 
+                if request.state == LlmRequestState.DISAGG_GENERATION_TRANS_COMPLETE:
+                    # Handoff owns the completed receive, including when it
+                    # waits another iteration for a runnable batch.
+                    request.py_kv_transfer_timed_out = False
+                    new_active_requests.append(request)
+                    continue
+
                 # Retired by the coordinator's poll: its retry loop owns the
                 # cancellation and multi-rank ADP defers the response to the
                 # loop-head error vote; re-cancelling here would desync that
@@ -15850,9 +16041,18 @@ class PyExecutor:
                     new_active_requests.append(request)
                     continue
 
+                if (self._dist_size(getattr(self, "dist", None), "pp_size") > 1
+                        and self._awaits_gen_handoff(request)):
+                    # A stage-local clock cannot retire a replicated PP request here.
+                    new_active_requests.append(request)
+                    continue
                 is_cancelled = self.disagg.request_cancellation(request,
                                                                 failed=True)
                 if is_cancelled:
+                    if self._awaits_gen_handoff(request):
+                        # As in _cancel_pending_gen_receives: the abandoned
+                        # receive no longer holds the request's blocks.
+                        request.state = LlmRequestState.DISAGG_TRANS_ERROR
                     # _handle_errors enters response collectives under ADP.
                     # Defer it until the rank-uniform vote below.
                     timed_out_requests.append(request)
@@ -15926,7 +16126,7 @@ class PyExecutor:
                     if first_gen_emit:
                         request.py_gen_first_emitted = True
                     request_done = is_finished
-                    new_responses.append((req_id, response))
+                    new_responses.append((_root_request_id(request), response))
 
             if request_done:
                 # PP=1-only early termination; release_transfer completes it

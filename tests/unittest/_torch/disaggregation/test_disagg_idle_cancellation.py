@@ -1126,6 +1126,7 @@ def _published_receive(
     request: LlmRequest,
     *,
     watchdog: RetirementWatchdog | None = None,
+    writers: int = 1,
 ) -> tuple[RxSession, Mock]:
     """Publish real receive claims against controlled network and AUX storage.
 
@@ -1133,6 +1134,7 @@ def _published_receive(
         executor: Executor holding the receive session and request.
         request: Request whose destination is exposed to one writer.
         watchdog: Optional real deadline and logical-outcome arbiter.
+        writers: Number of independently published KV writers.
 
     Returns:
         The receive session and its controlled AUX allocation boundary.
@@ -1166,14 +1168,16 @@ def _published_receive(
 
     def publish(task: KVRecvTask) -> None:
         """Seal one writer and record publication of the receive task."""
-        task.expected_transfers = 1
-        task._kv_result_report_tokens[0] = _KV_RESULT_REPORT_TOKEN
+        task.expected_transfers = writers
+        task._kv_result_report_tokens.update(
+            {rank: _KV_RESULT_REPORT_TOKEN for rank in range(writers)}
+        )
         published: set[int] = set()
         assert session.try_begin_transfer(
             task.slice_id,
             {"ctx"},
-            writer_cohort={0},
-            publish=lambda: published.add(0),
+            writer_cohort=set(range(writers)),
+            publish=lambda: published.update(range(writers)),
             published_writers=published,
         )
 
@@ -1221,7 +1225,9 @@ def test_parked_executor_failure_precedes_generation_cancellation(
     def settle() -> None:
         """Supply safe completion evidence for both retained receive resources."""
         session.process_kv_agent_result(0, 0, True, AgentResult.SUCCESS, _KV_RESULT_REPORT_TOKEN)
-        session.process_aux_agent_result(0, AgentResult.SUCCESS)
+        session.process_aux_agent_result(
+            0, AgentResult.SUCCESS, _KV_RESULT_REPORT_TOKEN, payload=b"inline-first-token"
+        )
 
     def cancel() -> None:
         """Use the selected production cancellation boundary."""
@@ -1244,7 +1250,7 @@ def test_parked_executor_failure_precedes_generation_cancellation(
         executor._sweep_transfer_held_failures()
         assert executor._held_transfer_failures() == {id(request): (request, message)}
         assert executor._response_channel.responses == {}
-        aux.free_slot.assert_not_called()
+        aux.free_slot.assert_called_once_with(0)
         executor.resource_manager.free_resources.assert_not_called()
         settle()
     executor.disagg.reap_gen_receives(0)
@@ -1434,7 +1440,7 @@ def test_receive_outcome_does_not_depend_on_cancellation_cleanup_order(
     executor.stream_interval = 1
     executor.force_terminate_ctx_for_partial_reuse = False
     watchdog = RetirementWatchdog(Mock(), clock=lambda: 0.0)
-    session, aux = _published_receive(executor, request, watchdog=watchdog)
+    session, aux = _published_receive(executor, request, watchdog=watchdog, writers=2)
     handle = TaskHandle(session, session._kv_tasks[0], token_end=8)
     transceiver = executor.kv_cache_transceiver
     transceiver._ever_had_recv_session = True
@@ -1455,7 +1461,7 @@ def test_receive_outcome_does_not_depend_on_cancellation_cleanup_order(
     assert not session.resources_drained()
     assert executor.canceled_req_ids == ([1] if failure_first else [])
     executor.resource_manager.free_resources.assert_not_called()
-    aux.free_slot.assert_not_called()
+    aux.free_slot.assert_called_once_with(0)
     if not failure_first:
         session.process_kv_agent_result(0, 0, True, AgentResult.FAILED, _KV_RESULT_REPORT_TOKEN)
 
@@ -1477,10 +1483,10 @@ def test_receive_outcome_does_not_depend_on_cancellation_cleanup_order(
         (response,) = executor._response_channel.responses[request.py_request_id]
         assert response.error_msg is None
         assert executor.disagg._retiring_gen_receives == {1: request}
-    aux.free_slot.assert_not_called()
+    aux.free_slot.assert_called_once_with(0)
     executor.resource_manager.free_resources.assert_not_called()
 
-    session.process_aux_agent_result(0, AgentResult.SUCCESS)
+    session.process_kv_agent_result(1, 0, True, AgentResult.SUCCESS, _KV_RESULT_REPORT_TOKEN)
     assert session.resources_drained()
     if poll_first:
         executor.disagg.reap_gen_receives(0)
@@ -1550,7 +1556,9 @@ def test_committed_receive_timeout_survives_either_cancellation_order(
     clock[0] = 1.5
     watchdog.progress()
     session.process_kv_agent_result(0, 0, True, AgentResult.SUCCESS, _KV_RESULT_REPORT_TOKEN)
-    session.process_aux_agent_result(0, AgentResult.SUCCESS)
+    session.process_aux_agent_result(
+        0, AgentResult.SUCCESS, _KV_RESULT_REPORT_TOKEN, payload=b"inline-first-token"
+    )
     assert session.timed_out
     assert session.resources_drained()
 
@@ -1588,53 +1596,50 @@ def test_committed_receive_timeout_survives_either_cancellation_order(
     watchdog.stop()
 
 
-@pytest.mark.parametrize("last_resource", ["kv", "aux"])
+@pytest.mark.parametrize("aux_before_cancel", [False, True])
 def test_worker_cancel_retains_published_kv_and_aux_until_both_settle(
-    executor: PyExecutor, last_resource: str
+    executor: PyExecutor, aux_before_cancel: bool
 ) -> None:
-    """Respond immediately, but neither KV nor AUX alone permits destination reuse."""
+    """Cancellation frees local AUX while remote KV remains rooted until its result."""
     request = _request(1)
     executor.active_requests = [request]
     session, aux = _published_receive(executor, request)
     handle = TaskHandle(session, session._kv_tasks[0], token_end=8)
+    if aux_before_cancel:
+        session.process_aux_agent_result(
+            0, AgentResult.SUCCESS, _KV_RESULT_REPORT_TOKEN, payload=b"inline-first-token"
+        )
+        aux.install_payload.assert_called_once_with(0, b"inline-first-token")
     _abort(executor, request, repeats=2)
-
-    def complete(resource: str) -> None:
-        """Deliver terminal evidence for one of the session's two resources."""
-        if resource == "kv":
-            session.process_kv_agent_result(
-                0, 0, True, AgentResult.SUCCESS, _KV_RESULT_REPORT_TOKEN
-            )
-        else:
-            session.process_aux_agent_result(0, AgentResult.SUCCESS)
-
-    for resource in (None, "aux" if last_resource == "kv" else "kv"):
-        if resource is not None:
-            complete(resource)
-        executor._cancel_waiting_disagg_requests([])
-        executor._flush_pending_transfer_responses()
-        executor.disagg.poll_gen_transfers()
-        assert executor.active_requests == []
-        assert executor.canceled_req_ids == []
-        assert executor.disagg._retiring_gen_receives == {1: request}
-        assert request.py_kv_transfer_start_time == 12.0
-        assert session.status is SessionStatus.CANCELLED
-        assert isinstance(handle.poll(), Cancelled)
-        (response,) = executor._response_channel.responses[request.py_request_id]
-        assert response.error_msg is None
-        assert request.is_finished_due_to_cancellation
-        executor.sampler.release_request.assert_not_called()
-        executor.resource_manager.free_resources.assert_not_called()
-        aux.free_slot.assert_not_called()
-
-    complete(last_resource)
+    executor._cancel_waiting_disagg_requests([])
+    executor._flush_pending_transfer_responses()
+    executor.disagg.poll_gen_transfers()
+    assert executor.active_requests == []
+    assert executor.canceled_req_ids == []
+    assert executor.disagg._retiring_gen_receives == {1: request}
+    assert request.py_kv_transfer_start_time == 12.0
+    assert session.status is SessionStatus.CANCELLED
+    assert isinstance(handle.poll(), Cancelled)
+    (response,) = executor._response_channel.responses[request.py_request_id]
+    assert response.error_msg is None
+    assert request.is_finished_due_to_cancellation
+    executor.sampler.release_request.assert_not_called()
+    executor.resource_manager.free_resources.assert_not_called()
+    aux.free_slot.assert_called_once_with(0)
+    copies = aux.install_payload.call_count
+    session.process_aux_agent_result(
+        0, AgentResult.SUCCESS, _KV_RESULT_REPORT_TOKEN, payload=b"late-inline-first-token"
+    )
+    assert aux.install_payload.call_count == copies
+    assert not session.resources_drained()
+    executor.resource_manager.free_resources.assert_not_called()
+    session.process_kv_agent_result(0, 0, True, AgentResult.SUCCESS, _KV_RESULT_REPORT_TOKEN)
     executor.disagg.poll_gen_transfers()
     _assert_released_once(executor, request)
     assert executor.disagg._retiring_gen_receives == {}
     assert isinstance(handle.poll(), Cancelled)
     assert not executor.kv_cache_transceiver._recv_sessions
     aux.free_slot.assert_called_once_with(0)
-    complete(last_resource)
     _abort(executor, request)
     executor._cancel_waiting_disagg_requests([])
     executor.disagg.poll_gen_transfers()
@@ -1652,7 +1657,9 @@ def test_settled_receive_waits_for_terminal_response_before_request_release(
     _abort(executor, request)
     executor._cancel_waiting_disagg_requests([])
     session.process_kv_agent_result(0, 0, True, AgentResult.SUCCESS, _KV_RESULT_REPORT_TOKEN)
-    session.process_aux_agent_result(0, AgentResult.SUCCESS)
+    session.process_aux_agent_result(
+        0, AgentResult.SUCCESS, _KV_RESULT_REPORT_TOKEN, payload=b"inline-first-token"
+    )
 
     executor.disagg.poll_gen_transfers()
 
@@ -1704,11 +1711,16 @@ def test_connector_save_waits_for_receive_retirement(
     assert executor.canceled_req_ids == ([] if capacity_only else [1])
     connector.request_finished.assert_not_called()
     executor.resource_manager.free_resources.assert_not_called()
-    aux.free_slot.assert_not_called()
+    aux.free_slot.assert_called_once_with(0)
     session.process_kv_agent_result(0, 0, True, AgentResult.SUCCESS, _KV_RESULT_REPORT_TOKEN)
     executor._handle_canceled_requests()
-    connector.request_finished.assert_not_called()
-    session.process_aux_agent_result(0, AgentResult.SUCCESS)
+    if capacity_only:
+        connector.request_finished.assert_not_called()
+    else:
+        connector.request_finished.assert_called_once_with(request, [3, 4], None)
+    session.process_aux_agent_result(
+        0, AgentResult.SUCCESS, _KV_RESULT_REPORT_TOKEN, payload=b"inline-first-token"
+    )
     executor._handle_canceled_requests()
 
     assert request.is_finished_due_to_cancellation
@@ -1838,7 +1850,7 @@ def test_receive_progress_does_not_hide_notification_programming_error(
 
     assert transceiver.has_inflight_transfer(request)
     assert transceiver._recv_reqs == {1: request}
-    aux.free_slot.assert_not_called()
+    aux.free_slot.assert_called_once_with(0)
     executor.resource_manager.free_resources.assert_not_called()
 
 
@@ -1861,20 +1873,25 @@ def test_peer_notification_error_does_not_delay_logical_cancellation(executor: P
     assert response.error_msg is None
     notify.assert_called_once_with(1, {"ctx"})
     executor.resource_manager.free_resources.assert_not_called()
-    aux.free_slot.assert_not_called()
+    aux.free_slot.assert_called_once_with(0)
 
     executor.disagg.poll_gen_transfers()
     assert len(executor._response_channel.responses[1]) == 1
     executor.resource_manager.free_resources.assert_not_called()
     notify.reset_mock()
-    notify.side_effect = lambda _rid, endpoints: set(endpoints)
+    notify.side_effect = lambda _rid, endpoints, *, nonblocking: set(endpoints)
     executor.disagg.poll_gen_transfers()
     executor.disagg.poll_gen_transfers()
-    assert [call.args for call in notify.call_args_list if call.args[1]] == [(1, {"ctx"})]
+    accepted = [call for call in notify.call_args_list if call.args[1]]
+    assert len(accepted) == 1
+    assert accepted[0].args == (1, {"ctx"})
+    assert accepted[0].kwargs == {"nonblocking": True}
     assert len(executor._response_channel.responses[1]) == 1
     executor.resource_manager.free_resources.assert_not_called()
     session.process_kv_agent_result(0, 0, True, AgentResult.SUCCESS, _KV_RESULT_REPORT_TOKEN)
-    session.process_aux_agent_result(0, AgentResult.SUCCESS)
+    session.process_aux_agent_result(
+        0, AgentResult.SUCCESS, _KV_RESULT_REPORT_TOKEN, payload=b"inline-first-token"
+    )
     executor.disagg.poll_gen_transfers()
     _assert_released_once(executor, request)
     aux.free_slot.assert_called_once_with(0)
@@ -2151,7 +2168,9 @@ def test_fatal_gen_error_keeps_both_ranks_polling_before_shutdown(
             AgentResult.FAILED_QUIESCED if stage == "backend-failed" else AgentResult.SUCCESS,
             _KV_RESULT_REPORT_TOKEN,
         )
-        session.process_aux_agent_result(0, AgentResult.SUCCESS)
+        session.process_aux_agent_result(
+            0, AgentResult.SUCCESS, _KV_RESULT_REPORT_TOKEN, payload=b"inline-first-token"
+        )
     group.run(lambda rank: engines[rank].disagg.poll_gen_transfers())
     for engine, request in zip(engines, requests):
         assert engine.should_stop_processing
@@ -2234,8 +2253,11 @@ def test_pending_receive_retirement_keeps_idle_fetch_and_shutdown_live(
     executor.resource_manager.free_resources.assert_not_called()
     assert executor.disagg._retiring_gen_receives == {1: request}
     if published:
+        assert session is not None
         session.process_kv_agent_result(0, 0, True, AgentResult.SUCCESS, _KV_RESULT_REPORT_TOKEN)
-        session.process_aux_agent_result(0, AgentResult.SUCCESS)
+        session.process_aux_agent_result(
+            0, AgentResult.SUCCESS, _KV_RESULT_REPORT_TOKEN, payload=b"inline-first-token"
+        )
     else:
         ready.query.return_value = True
     executor.disagg.poll_gen_transfers()
@@ -3092,7 +3114,9 @@ def test_scheduler_holds_failed_receive_until_retirement_then_cleans_once(execut
     executor.resource_manager.free_resources.assert_not_called()
     assert executor._response_channel.responses == {}
     session.process_kv_agent_result(0, 0, True, AgentResult.SUCCESS, _KV_RESULT_REPORT_TOKEN)
-    session.process_aux_agent_result(0, AgentResult.SUCCESS)
+    session.process_aux_agent_result(
+        0, AgentResult.SUCCESS, _KV_RESULT_REPORT_TOKEN, payload=b"inline-first-token"
+    )
     executor.disagg.reap_gen_receives(0)
     executor._sweep_transfer_held_failures()
     executor._sweep_transfer_held_failures()
@@ -3220,10 +3244,12 @@ def test_context_first_repeat_cancel_preserves_the_outcome_boundary(
     assert request.state == initial_state
     assert request.py_kv_receive_cancel_outcome is None
     assert not transceiver.cancel_request(request)
-    aux.free_slot.assert_not_called()
+    aux.free_slot.assert_called_once_with(0)
 
     session.process_kv_agent_result(0, 0, True, AgentResult.SUCCESS, _KV_RESULT_REPORT_TOKEN)
-    session.process_aux_agent_result(0, AgentResult.SUCCESS)
+    session.process_aux_agent_result(
+        0, AgentResult.SUCCESS, _KV_RESULT_REPORT_TOKEN, payload=b"inline-first-token"
+    )
     transceiver.check_gen_transfer_status(0)
     assert request.py_kv_receive_cancel_outcome is expected
     assert request.state == initial_state
@@ -3346,7 +3372,7 @@ def test_context_first_cancel_agrees_outcome_before_group_retirement(
         assert engine.kv_cache_transceiver._recv_reqs[1].py_request_id == 1
         engine.resource_manager.free_resources.assert_not_called()
     if resources[0][0] is not None:
-        resources[0][1].free_slot.assert_not_called()
+        resources[0][1].free_slot.assert_called_once_with(0)
 
     settle(1)
     group.run(lambda rank: engines[rank].disagg.reap_gen_receives(0))
@@ -3557,10 +3583,12 @@ def test_moving_connector_preserves_agreed_receive_outcome_after_drain(
     assert executor.await_responses(timeout=timedelta(0)) == []
     executor.resource_manager.free_resources.assert_not_called()
     connector.request_finished.assert_not_called()
-    aux.free_slot.assert_not_called()
+    aux.free_slot.assert_called_once_with(0)
 
     session.process_kv_agent_result(0, 0, True, AgentResult.SUCCESS, _KV_RESULT_REPORT_TOKEN)
-    session.process_aux_agent_result(0, AgentResult.SUCCESS)
+    session.process_aux_agent_result(
+        0, AgentResult.SUCCESS, _KV_RESULT_REPORT_TOKEN, payload=b"inline-first-token"
+    )
     executor.disagg.reap_gen_receives(0)
     if context_first:
         assert request.py_kv_receive_cancel_outcome is expected
@@ -3596,7 +3624,9 @@ def test_moving_connector_does_not_save_reaped_fp4_failure(executor: PyExecutor)
     executor.disagg._transfer_outcomes = [0, 0, 0]
     executor.disagg._started_gen_receives[request.py_request_id] = request
     session.process_kv_agent_result(0, 0, True, AgentResult.FAILED, _KV_RESULT_REPORT_TOKEN)
-    session.process_aux_agent_result(0, AgentResult.SUCCESS)
+    session.process_aux_agent_result(
+        0, AgentResult.SUCCESS, _KV_RESULT_REPORT_TOKEN, payload=b"inline-first-token"
+    )
     assert session.status is SessionStatus.ERROR
     assert session.resources_drained()
     _abort(executor, request)
@@ -3659,7 +3689,9 @@ def test_failed_receive_pages_remain_visible_to_scheduler(
     watchdog = executor.kv_cache_transceiver._transfer_worker._retirement_watchdog
     session, _ = _published_receive(executor, request, watchdog=watchdog)
     if not context_first:
-        session.process_aux_agent_result(0, AgentResult.SUCCESS)
+        session.process_aux_agent_result(
+            0, AgentResult.SUCCESS, _KV_RESULT_REPORT_TOKEN, payload=b"inline-first-token"
+        )
     session.process_kv_agent_result(0, 0, True, AgentResult.IN_DOUBT, _KV_RESULT_REPORT_TOKEN)
     _abort(executor, request)
     if context_first:
@@ -3816,7 +3848,9 @@ def test_context_first_cancel_emits_settlement_only_after_session_close(
     if published:
         assert session is not None
         session.process_kv_agent_result(0, 0, True, AgentResult.SUCCESS, _KV_RESULT_REPORT_TOKEN)
-        session.process_aux_agent_result(0, AgentResult.SUCCESS)
+        session.process_aux_agent_result(
+            0, AgentResult.SUCCESS, _KV_RESULT_REPORT_TOKEN, payload=b"inline-first-token"
+        )
     else:
         assert ready is not None
         ready.query.return_value = True
@@ -3906,7 +3940,9 @@ def test_latched_timeout_wins_before_first_user_cancel_vote(
     assert not request.is_finished_due_to_cancellation
     executor.resource_manager.free_resources.assert_not_called()
     session.process_kv_agent_result(0, 0, True, AgentResult.SUCCESS, _KV_RESULT_REPORT_TOKEN)
-    session.process_aux_agent_result(0, AgentResult.SUCCESS)
+    session.process_aux_agent_result(
+        0, AgentResult.SUCCESS, _KV_RESULT_REPORT_TOKEN, payload=b"inline-first-token"
+    )
     executor.disagg.reap_gen_receives(0)
     cancel()
     executor.disagg.reap_gen_receives(0)
@@ -4162,6 +4198,7 @@ def test_keyed_receive_cannot_turn_recorded_timeout_into_first_token_success(
         tc._gen_allgather = dist.tp_allgather
         tc._init_gen_idle_poll(True)
         tc._pending_rank_info_admissions = {1: (request, None)}
+        engine.disagg._started_gen_receives[request.py_request_id] = request
         tc._kv_cache_manager = SimpleNamespace(get_history_length=lambda req: req.prompt_len)
         tc._need_aux_transfer = Mock(return_value=False)
         tc.commit_blocks_for_reuse = Mock()
@@ -4189,7 +4226,9 @@ def test_keyed_receive_cannot_turn_recorded_timeout_into_first_token_success(
         assert request.py_kv_transfer_timed_out is (timed_out and rank == 0)
     for session in sessions:
         session.process_kv_agent_result(0, 0, True, AgentResult.SUCCESS, _KV_RESULT_REPORT_TOKEN)
-        session.process_aux_agent_result(0, AgentResult.SUCCESS)
+        session.process_aux_agent_result(
+            0, AgentResult.SUCCESS, _KV_RESULT_REPORT_TOKEN, payload=b"inline-first-token"
+        )
 
     # First poll propagates a one-rank timeout. The second supplies the peer's
     # real vote. Neither interval may expose late completion as decode-ready.
@@ -4253,9 +4292,11 @@ def test_fp4_receive_cancellation_disposition_survives_retry_and_retirement(
 
     if published:
         assert session is not None and aux is not None
-        aux.free_slot.assert_not_called()
+        aux.free_slot.assert_called_once_with(0)
         session.process_kv_agent_result(0, 0, True, AgentResult.SUCCESS, _KV_RESULT_REPORT_TOKEN)
-        session.process_aux_agent_result(0, AgentResult.SUCCESS)
+        session.process_aux_agent_result(
+            0, AgentResult.SUCCESS, _KV_RESULT_REPORT_TOKEN, payload=b"inline-first-token"
+        )
     else:
         assert ready is not None
         ready.query.return_value = True
@@ -4300,10 +4341,12 @@ def test_fp4_prior_failure_keeps_writer_rooted_at_fatal_error(
     assert request.py_kv_receive_cancel_disposition is ReceiveCancellation.FAILED
     assert executor.disagg.has_local_retiring_gen_receives
     executor.resource_manager.free_resources.assert_not_called()
-    aux.free_slot.assert_not_called()
+    aux.free_slot.assert_called_once_with(0)
     if world_size == 1:
         session.process_kv_agent_result(0, 0, True, AgentResult.SUCCESS, _KV_RESULT_REPORT_TOKEN)
-        session.process_aux_agent_result(0, AgentResult.SUCCESS)
+        session.process_aux_agent_result(
+            0, AgentResult.SUCCESS, _KV_RESULT_REPORT_TOKEN, payload=b"inline-first-token"
+        )
         executor.disagg.poll_gen_transfers()
         assert executor.should_stop_processing
         assert not executor.kv_cache_transceiver._cancelled_gen_receives
@@ -4339,7 +4382,9 @@ def test_group_cancellation_backpressure_does_not_block_healthy_receive(
         healthy_session.process_kv_agent_result(
             0, 0, True, AgentResult.SUCCESS, _KV_RESULT_REPORT_TOKEN
         )
-        healthy_session.process_aux_agent_result(0, AgentResult.SUCCESS)
+        healthy_session.process_aux_agent_result(
+            0, AgentResult.SUCCESS, _KV_RESULT_REPORT_TOKEN, payload=b"inline-first-token"
+        )
         dealer = object.__new__(ZMQMessenger)
         dealer._mode = "DEALER"
         dealer._socket = Mock()
@@ -4385,7 +4430,7 @@ def test_group_cancellation_backpressure_does_not_block_healthy_receive(
         assert engine.kv_cache_transceiver._recv_reqs == {1: request}
         assert healthy.state == LlmRequestState.DISAGG_GENERATION_TRANS_COMPLETE
         assert request.py_kv_receive_cancel_outcome is None
-        aux.free_slot.assert_not_called()
+        aux.free_slot.assert_called_once_with(0)
         engine.resource_manager.free_resources.assert_not_called()
     sockets[0].send_multipart.side_effect = None
     group.run(lambda rank: engines[rank].disagg.reap_gen_receives(0))
@@ -4395,7 +4440,9 @@ def test_group_cancellation_backpressure_does_not_block_healthy_receive(
     notification_counts = [socket.send_multipart.call_count for socket in sockets]
     for session, socket in zip(cancelled_sessions, sockets):
         session.process_kv_agent_result(0, 0, True, AgentResult.SUCCESS, _KV_RESULT_REPORT_TOKEN)
-        session.process_aux_agent_result(0, AgentResult.SUCCESS)
+        session.process_aux_agent_result(
+            0, AgentResult.SUCCESS, _KV_RESULT_REPORT_TOKEN, payload=b"inline-first-token"
+        )
         socket.send_multipart.side_effect = AssertionError("drained session must not notify")
     group.run(lambda rank: engines[rank].disagg.reap_gen_receives(0))
     assert [socket.send_multipart.call_count for socket in sockets] == notification_counts
@@ -4451,13 +4498,15 @@ def test_receive_peer_cancellation_preserves_the_winning_disposition(
     assert executor.kv_cache_transceiver.cancel_gen_logically(request) is expected
     assert request.is_finished_due_to_cancellation is not peer_first
     assert request.py_kv_receive_cancel_outcome is None
-    aux.free_slot.assert_not_called()
+    aux.free_slot.assert_called_once_with(0)
     executor.resource_manager.free_resources.assert_not_called()
 
     executor._flush_pending_transfer_responses()
     executor.resource_manager.free_resources.assert_not_called()
     session.process_kv_agent_result(0, 0, True, AgentResult.SUCCESS, _KV_RESULT_REPORT_TOKEN)
-    session.process_aux_agent_result(0, AgentResult.SUCCESS)
+    session.process_aux_agent_result(
+        0, AgentResult.SUCCESS, _KV_RESULT_REPORT_TOKEN, payload=b"inline-first-token"
+    )
     executor.disagg.reap_gen_receives(0)
     executor._cancel_waiting_disagg_requests([])
     executor.disagg.reap_gen_receives(0)
@@ -4529,7 +4578,9 @@ def test_deferred_receive_reaps_prior_cancel_before_executor_abort(
             assert not session.cancel_local(by_peer=not peer_first)
             assert session.cancelled_by_peer is peer_first
         session.process_kv_agent_result(0, 0, True, AgentResult.SUCCESS, _KV_RESULT_REPORT_TOKEN)
-        session.process_aux_agent_result(0, AgentResult.SUCCESS)
+        session.process_aux_agent_result(
+            0, AgentResult.SUCCESS, _KV_RESULT_REPORT_TOKEN, payload=b"inline-first-token"
+        )
         _abort(engine, request)
         engine.disagg._deferred_gen_receives.append(next_request)
         tc.request_and_receive_async = Mock(
@@ -4585,13 +4636,15 @@ def test_fp4_reaped_receive_keeps_first_outcome(
     if queue_abort:
         _abort(executor, request)
         assert not session.cancel_local(by_peer=not peer_first)
-    session.process_kv_agent_result(0, 0, True, AgentResult.SUCCESS, _KV_RESULT_REPORT_TOKEN)
     executor.disagg.reap_gen_receives()
     assert tc._recv_sessions[1] is session
-    aux.free_slot.assert_not_called()
+    aux.free_slot.assert_called_once_with(0)
     executor.resource_manager.free_resources.assert_not_called()
 
-    session.process_aux_agent_result(0, AgentResult.SUCCESS)
+    session.process_aux_agent_result(
+        0, AgentResult.SUCCESS, _KV_RESULT_REPORT_TOKEN, payload=b"inline-first-token"
+    )
+    session.process_kv_agent_result(0, 0, True, AgentResult.SUCCESS, _KV_RESULT_REPORT_TOKEN)
     executor.disagg._deferred_gen_receives.append(next_request)
     tc.request_and_receive_async = Mock(side_effect=lambda req: _published_receive(executor, req))
     executor.disagg.start_deferred_gen_receives()
@@ -4632,9 +4685,11 @@ def test_fp4_receive_uses_committed_failure_not_drain_status(
     expected = ReceiveCancellation.FAILED if failure_first else ReceiveCancellation.CANCELLED
     if live:
         assert executor.disagg.cancel_gen_logically(req) is expected
-        aux.free_slot.assert_not_called()
+        aux.free_slot.assert_called_once_with(0)
     session.process_kv_agent_result(0, 0, True, AgentResult.SUCCESS, _KV_RESULT_REPORT_TOKEN)
-    session.process_aux_agent_result(0, AgentResult.SUCCESS)
+    session.process_aux_agent_result(
+        0, AgentResult.SUCCESS, _KV_RESULT_REPORT_TOKEN, payload=b"inline-first-token"
+    )
     result = tc.check_gen_transfer_status(0)
     assert not tc.has_inflight_transfer(req)
     assert result.backend_failed_request_ids == ((1,) if failure_first else ())
@@ -4702,7 +4757,9 @@ def test_keyed_start_failure_without_session_on_one_rank_survives_queued_abort(
     aux.free_slot.assert_not_called()
 
     session.process_kv_agent_result(0, 0, True, AgentResult.SUCCESS, _KV_RESULT_REPORT_TOKEN)
-    session.process_aux_agent_result(0, AgentResult.SUCCESS)
+    session.process_aux_agent_result(
+        0, AgentResult.SUCCESS, _KV_RESULT_REPORT_TOKEN, payload=b"inline-first-token"
+    )
     group.run(lambda rank: engines[rank].disagg.reap_gen_receives())
     aux.free_slot.assert_called_once_with(0)
     for engine, request in zip(engines, requests):
@@ -4943,7 +5000,9 @@ def test_rank_local_parent_timeout_delivers_failure_to_each_idle_candidate(
         engine.resource_manager.free_resources.assert_not_called()
     for session in sessions:
         session.process_kv_agent_result(0, 0, True, AgentResult.SUCCESS, _KV_RESULT_REPORT_TOKEN)
-        session.process_aux_agent_result(0, AgentResult.SUCCESS)
+        session.process_aux_agent_result(
+            0, AgentResult.SUCCESS, _KV_RESULT_REPORT_TOKEN, payload=b"inline-first-token"
+        )
     for _ in range(2):
         group.run(lambda rank: engines[rank].disagg.poll_gen_transfers())
     for engine, (parent, child), healthy in zip(engines, candidates, healthy_requests):
@@ -5283,14 +5342,16 @@ def test_gen_failure_stops_unpublished_sampling_sibling(
         engine.resource_manager.free_resources.assert_not_called()
 
     for rank, (session, aux) in published.items():
-        aux.free_slot.assert_not_called()
+        aux.free_slot.assert_called_once_with(0)
         result = (
             AgentResult.FAILED_QUIESCED
             if source == "backend-failure" and rank == 0
             else AgentResult.SUCCESS
         )
         session.process_kv_agent_result(0, 0, True, result, _KV_RESULT_REPORT_TOKEN)
-        session.process_aux_agent_result(0, AgentResult.SUCCESS)
+        session.process_aux_agent_result(
+            0, AgentResult.SUCCESS, _KV_RESULT_REPORT_TOKEN, payload=b"inline-first-token"
+        )
     if late_abort:
         for engine, (parent, _, _) in zip(engines, requests):
             _abort(engine, parent)

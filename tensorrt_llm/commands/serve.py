@@ -45,7 +45,7 @@ from torch.cuda import device_count
 from tensorrt_llm import LLM as PyTorchLLM
 from tensorrt_llm import MultimodalEncoder
 from tensorrt_llm._errors import ConfigInputError
-from tensorrt_llm._utils import mpi_rank
+from tensorrt_llm._utils import get_shared_draft_kv_setting, mpi_rank
 from tensorrt_llm._utils import normalize_disagg_role as _serving_role
 from tensorrt_llm._utils import set_prometheus_multiproc_dir
 from tensorrt_llm.commands import _telemetry as _command_telemetry
@@ -75,7 +75,8 @@ from tensorrt_llm.llmapi.llm_args import (SERVE_CLI_CONFIG_FIELDS,
                                           BaseCudaGraphConfig,
                                           CacheTransceiverConfig,
                                           KvCacheConnectorConfig, SleepConfig,
-                                          TorchLlmArgs, build_cli_config)
+                                          TorchLlmArgs, build_cli_config,
+                                          resolve_beam_scale_path)
 from tensorrt_llm.llmapi.llm_utils import update_llm_args_with_extra_dict
 from tensorrt_llm.llmapi.reasoning_parser import (
     DEEPSEEK_R1_ONLY_MODEL_TYPES, MODEL_TYPE_TO_REASONING_PARSER,
@@ -2001,6 +2002,12 @@ def serve(
                 pass
         nonlocal server_role, allow_request_chat_template
         llm_args_extra_dict = dict(raw_llm_args_extra_dict)
+        set_top_level_fields = {
+            override.path[0]
+            for override in parsed_config_overrides if len(override.path) == 1
+        }
+        if "beam_kv_cache_scale_file" not in set_top_level_fields:
+            resolve_beam_scale_path(llm_args_extra_dict, extra_llm_api_options)
         extra_allow_request_chat_template = _pop_bool_config_option(
             llm_args_extra_dict, "allow_request_chat_template")
         allow_request_chat_template = (allow_request_chat_template
@@ -2055,10 +2062,6 @@ def serve(
             agent_types=agent_types,
             explicit_cli_keys=explicit_cli_keys)
 
-        set_top_level_fields = {
-            override.path[0]
-            for override in parsed_config_overrides if len(override.path) == 1
-        }
         merge_explicit_cli_keys = explicit_cli_keys - set_top_level_fields
         llm_args = update_llm_args_with_extra_dict(
             llm_args,
@@ -3445,9 +3448,11 @@ def _drafter_reads_helix_sharded_context(
     return decoding_type == "DSpark" and attention_backend == "CUTEDSL"
 
 
-def _shared_draft_kv_blocker(server_configs: list[CtxGenServerConfig],
-                             *,
-                             check_attention_tp: bool = True) -> Optional[str]:
+def _shared_draft_kv_blocker(
+        server_configs: list[CtxGenServerConfig],
+        *,
+        check_attention_tp: bool = True,
+        defer_dflash_schedule: bool = False) -> Optional[str]:
     """What keeps the context and generation servers from sharing draft KV, or None.
 
     A config may list only one side: a DWDP context MPI world launches its
@@ -3486,10 +3491,13 @@ def _shared_draft_kv_blocker(server_configs: list[CtxGenServerConfig],
             return ("speculative_config to be DFlash with attention_backend "
                     "TRTLLM, or DSpark with attention_backend AUTO, TRTLLM "
                     "or CUTEDSL, in both sections")
-        if (spec.get("draft_len_schedule") is not None
-                or spec.get("max_concurrency") is not None):
+        if (not (defer_dflash_schedule
+                 and spec.get("decoding_type") == "DFlash")
+                and (spec.get("draft_len_schedule") is not None
+                     or spec.get("max_concurrency") is not None)):
             return "draft_len_schedule and max_concurrency to be unset in both sections"
-        if cfg.other_args.get("attn_backend", "TRTLLM") != "TRTLLM":
+        if str(cfg.other_args.get("attn_backend",
+                                  "TRTLLM")).upper() != "TRTLLM":
             return "attn_backend TRTLLM in both sections"
         if cfg.other_args.get("pipeline_parallel_size", 1) != 1:
             return "pipeline_parallel_size 1 in both sections"
@@ -3532,14 +3540,12 @@ def _shared_draft_kv_blocker(server_configs: list[CtxGenServerConfig],
 
 
 def _shared_draft_kv_default(server_configs, blocker: Optional[str]) -> str:
-    """Default TRTLLM_DISAGG_SHARED_DRAFT_KV value set by the launcher.
+    """Select a launcher-wide policy when the launcher must choose for both roles.
 
-    The launcher sets it when the variable is unset or "auto". Only a config
-    that lists both sides and passes the check turns sharing on.
-    A one-sided config cannot see how the other side is launched, and a
-    generation server started with the variable unset keeps a separate draft
-    KV cache, so it gets "0"; sharing across separate launches needs the
-    variable set to "1" on both.
+    Only a compatible two-sided configuration gets worker-level automatic
+    selection. With the variable unset, the caller can also defer a one-sided
+    launch or an attention-TP-only mismatch to the workers. Explicit "auto"
+    uses this conservative launcher policy in those cases.
     """
     sides = {cfg.type for cfg in server_configs}
     return "auto" if blocker is None and sides == {"ctx", "gen"} else "0"
@@ -3584,28 +3590,26 @@ def disaggregated_mpi_worker(config_file: Optional[str], log_level: str,
         )
     _refuse_dense_dwdp_on_generation_servers(disagg_cfg)
 
-    from tensorrt_llm._utils import mpi_rank
-    if os.environ.get(DisaggLauncherEnvs.
-                      TLLM_DISAGG_RUN_REMOTE_MPI_SESSION_CLIENT) != "1":
-        set_cuda_device()
-    # Importing mpi4py after setting CUDA device. This is needed to work around an issue with mpi4py and CUDA
-    from mpi4py.futures import MPICommExecutor
+    try:
+        shared_draft_kv = get_shared_draft_kv_setting()
+    except ValueError as exc:
+        raise click.UsageError(str(exc)) from exc
 
-    from tensorrt_llm._utils import global_mpi_rank, set_mpi_comm
-    from tensorrt_llm.llmapi.disagg_utils import split_world_comm
-
-    blocker = _shared_draft_kv_blocker(disagg_cfg.server_configs)
-    if blocker is not None and os.environ.get(
-            "TRTLLM_DISAGG_SHARED_DRAFT_KV") == "1":
+    sides = {cfg.type for cfg in disagg_cfg.server_configs}
+    # A one-sided launch cannot choose private KV for its peer. With the
+    # setting unset, let the worker check the schedule against its actual manager.
+    blocker = _shared_draft_kv_blocker(
+        disagg_cfg.server_configs,
+        defer_dflash_schedule=shared_draft_kv is None
+        and sides != {"ctx", "gen"})
+    if blocker is not None and shared_draft_kv == "1":
         raise click.UsageError(
             f"TRTLLM_DISAGG_SHARED_DRAFT_KV=1 requires {blocker}.")
-    shared_draft_kv = os.environ.get("TRTLLM_DISAGG_SHARED_DRAFT_KV")
     # Left unset, each worker decides: a manager hosting draft layers shares
     # (its gate compares global KV heads and the peers reshard its views), and
     # other managers keep a separate draft KV cache. That holds when the sides
     # differ only in attention TP, and for a one-sided config, whose other side
     # is launched separately and decides the same way.
-    sides = {cfg.type for cfg in disagg_cfg.server_configs}
     attention_tp_only = (blocker == _ATTENTION_TP_MISMATCH
                          and sides == {"ctx", "gen"}
                          and _shared_draft_kv_blocker(
@@ -3630,6 +3634,12 @@ def disaggregated_mpi_worker(config_file: Optional[str], log_level: str,
         logger.info(
             f"TRTLLM_DISAGG_SHARED_DRAFT_KV unset or 'auto' resolved to "
             f"'{resolved}': {reason}.")
+    elif (shared_draft_kv == "0" and blocker is None
+          and sides == {"ctx", "gen"}):
+        logger.warning_once(
+            "TRTLLM_DISAGG_SHARED_DRAFT_KV=0 keeps draft KV private even "
+            "though the context and generation configurations allow sharing.",
+            key="shared_draft_kv_launcher_opt_out")
     elif shared_draft_kv is None:
         why = ("the sections differ only in attention tensor parallelism"
                if attention_tp_only else
@@ -3639,6 +3649,16 @@ def disaggregated_mpi_worker(config_file: Optional[str], log_level: str,
             f"TRTLLM_DISAGG_SHARED_DRAFT_KV left unset: {why}, so a manager "
             "hosting draft layers shares draft KV and other managers keep a "
             "separate draft KV cache.")
+
+    from tensorrt_llm._utils import mpi_rank
+    if os.environ.get(DisaggLauncherEnvs.
+                      TLLM_DISAGG_RUN_REMOTE_MPI_SESSION_CLIENT) != "1":
+        set_cuda_device()
+    # Importing mpi4py after setting CUDA device. This is needed to work around an issue with mpi4py and CUDA
+    from mpi4py.futures import MPICommExecutor
+
+    from tensorrt_llm._utils import global_mpi_rank, set_mpi_comm
+    from tensorrt_llm.llmapi.disagg_utils import split_world_comm
 
     # Run a server with the underlying LLM invokes a RemoteMPISessionClient
     if os.environ.get(DisaggLauncherEnvs.

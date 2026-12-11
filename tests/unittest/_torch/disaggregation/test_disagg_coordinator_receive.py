@@ -33,6 +33,8 @@ from tensorrt_llm._torch.disaggregation.orchestration.coordinator import (
     NoopDisaggCoordinator,
 )
 from tensorrt_llm._torch.pyexecutor.adp_iter_stats import ADPIterStatsBuffer
+from tensorrt_llm._torch.pyexecutor.disagg_adapter import PyExecutorEffects
+from tensorrt_llm._torch.pyexecutor.executor_request_queue import RequestQueueItem
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest, LlmResponse
 from tensorrt_llm._torch.pyexecutor.py_executor import BatchState, PyExecutor
 from tensorrt_llm._torch.pyexecutor.request_delivery import ResponseChannel
@@ -40,6 +42,7 @@ from tensorrt_llm._torch.pyexecutor.request_utils import partition_context_for_h
 from tensorrt_llm._torch.pyexecutor.resource_manager import ResourceManagerType
 from tensorrt_llm._torch.pyexecutor.scheduler.adp_router import DefaultADPRouter
 from tensorrt_llm._torch.pyexecutor.scheduler.scheduler import ScheduledRequests
+from tensorrt_llm._torch.pyexecutor.scheduler.waiting_queue import FCFSWaitingQueue
 from tensorrt_llm.bindings import LlmRequestState
 from tensorrt_llm.bindings import executor as trtllm
 from tensorrt_llm.bindings.executor import (
@@ -654,6 +657,26 @@ def test_completed_gen_receives_reports_only_completed_requests_in_batch_order()
     assert [req.py_request_id for req in h.coordinator.completed_gen_receives(batch)] == [3]
 
 
+def test_completed_tp_receive_wins_over_one_ranks_timeout() -> None:
+    group = FakeDistGroup(world_size=2, tp_size=2)
+    ranks = [CoordinatorHarness(dist=group.rank(i), kv_transfer_timeout_ms=1000) for i in range(2)]
+    requests = [_GenRequest(1, py_kv_transfer_timed_out=(i == 0)) for i in range(2)]
+    for rank, req in zip(ranks, requests):
+        rank.active.append(req)
+
+    def handoff(i):
+        coordinator = ranks[i].coordinator
+        coordinator.poll_gen_transfers()
+        assert coordinator.try_finish_gen_receive(requests[i])
+
+    group.run(handoff)
+    for rank, req in zip(ranks, requests):
+        assert req.state == LlmRequestState.GENERATION_IN_PROGRESS
+        assert not req.py_kv_transfer_timed_out
+        assert "cancel_request:1" not in rank.transceiver.call_log
+        assert not rank.effects.failed
+
+
 def test_try_finish_gen_receive_hands_a_completed_request_to_generation() -> None:
     """The request leaves the transfer state, its blocks are committed for
     reuse with the position already at the prompt end (the fake transceiver
@@ -946,6 +969,8 @@ def _closing_executor(
     executor.dense_dwdp_manager = None
     executor._disagg_coordinator = coordinator
     executor.active_requests = list(active)
+    executor.waiting_queue = FCFSWaitingQueue()
+    coordinator._started_gen_receives.update((req.py_request_id, req) for req in active)
     executor.enable_attention_dp = attention_dp
     executor.dist = SimpleNamespace(
         rank=0, cp_size=cp_size, mapping=SimpleNamespace(has_cp_helix=lambda: cp_size > 1)
@@ -966,6 +991,129 @@ def _closing_executor(
     executor._pending_response_terminations = []
     executor._first_token_timer = None
     return executor
+
+
+def test_idle_handoff_hooks_do_not_visit_active_decodes() -> None:
+    class DecodeBatch(list):
+        def __iter__(self):
+            raise AssertionError("handoff hook scanned active decodes")
+
+    executor = _closing_executor(CoordinatorHarness().coordinator, [])
+    executor.active_requests = DecodeBatch([object()] * 1024)
+    assert not executor._cancel_pending_gen_receives()
+    executor._finish_gen_requests_ended_by_first_token()
+
+
+def test_idle_pp_handoff_vote_wakes_for_a_one_stage_timeout() -> None:
+    group = FakeDistGroup(world_size=2, tp_size=1)
+
+    def run_stage(rank):
+        dist = group.rank(rank)
+        dist.pp_size = 2
+        h = CoordinatorHarness(dist=dist)
+        engine = _closing_executor(h.coordinator, [])
+        engine._pp_handoff_vote_idle = True
+        poll = engine._cancel_pending_gen_receives
+        assert not poll(pipeline_parallel=True)
+        ctx = RequestQueueItem(
+            1, SimpleNamespace(request_type=trtllm.RequestType.REQUEST_TYPE_CONTEXT_ONLY)
+        )
+        engine._handle_special_queue_items([ctx])
+        decoding = _GenRequest(2, state=LlmRequestState.GENERATION_IN_PROGRESS)
+        engine.active_requests.append(decoding)
+        for _ in range(8):
+            assert not poll(pipeline_parallel=True)
+        assert not dist.calls
+
+        # The same broadcast reaches both stages before placement. Delaying
+        # admission must not put either back to sleep.
+        gen = RequestQueueItem(
+            3,
+            SimpleNamespace(
+                request_type=trtllm.RequestType.REQUEST_TYPE_GENERATION_ONLY,
+                priority=0,
+                num_input_tokens=4,
+                py_prompt_trimmed_prefix=0,
+            ),
+        )
+        engine.waiting_queue.add_requests(engine._handle_special_queue_items([gen]))
+        assert not poll(pipeline_parallel=True)
+        assert not engine._pp_handoff_vote_idle
+        assert engine.waiting_queue.pop_request() is gen
+        req = _GenRequest(
+            3,
+            state=(_RECEIVING if rank else LlmRequestState.GENERATION_IN_PROGRESS),
+            is_disagg_generation_transmission_in_progress=bool(rank),
+        )
+        engine.active_requests.append(req)
+        h.coordinator._started_gen_receives[3] = req
+        assert not poll(pipeline_parallel=True)
+        assert not engine._pp_handoff_vote_idle
+        req.py_kv_transfer_timed_out = rank == 1
+        h.transceiver.cancel_request = lambda _: True
+        held = poll(pipeline_parallel=True)
+        assert held == {3}
+        assert not h.effects.failed
+        assert not poll(pipeline_parallel=True, previous_held=held)
+        assert len(h.effects.failed) == 1
+        assert engine.active_requests == [decoding]
+        assert not poll(pipeline_parallel=True)
+        assert engine._pp_handoff_vote_idle
+        votes = len(dist.calls)
+        for _ in range(8):
+            assert not poll(pipeline_parallel=True)
+        assert len(dist.calls) == votes
+        return votes
+
+    assert group.run(run_stage) == [5, 5]
+
+
+@pytest.mark.parametrize("stop", ["timeout", "cancel"])
+def test_pp_handoff_waits_for_every_stage_before_retiring(stop: str) -> None:
+    group = FakeDistGroup(world_size=2, tp_size=1)
+
+    def run_stage(rank):
+        dist = group.rank(rank)
+        dist.pp_size = 2
+        h = CoordinatorHarness(dist=dist)
+        req = _ClosingRequest(
+            7, state=_RECEIVING, is_disagg_generation_transmission_in_progress=True
+        )
+        other = _ClosingRequest(8, max_new_tokens=12)
+        executor = _closing_executor(h.coordinator, [req, other])
+        req.finish_by_reason = Mock()
+        # Stage zero expires locally. An abort on the other stage, when present,
+        # takes precedence and must pass each stage's own cancellation checks.
+        req.py_kv_transfer_timed_out = rank == 0
+        if stop == "cancel" and rank == 1:
+            executor.canceled_req_ids.append(req.py_request_id)
+        safe = rank == (1 if stop == "cancel" else 0)
+        h.transceiver.cancel_request = lambda request: rank == 0 or safe
+        executor._try_cancel_request = lambda request: safe
+        held = set()
+        for _ in range(2):
+            held = executor._cancel_pending_gen_receives(pipeline_parallel=True, previous_held=held)
+            assert held == {7}
+            assert executor._requests_excluding(held) == [other]
+            assert not h.effects.failed and not executor._pending_response_terminations
+            # A terminal context token becoming available in the meantime
+            # cannot cause a second finish while the receive is held.
+            req.state = _COMPLETE
+            executor._finish_gen_requests_ended_by_first_token(held)
+            assert req.new_tokens == []
+        safe = True
+        assert not executor._cancel_pending_gen_receives(pipeline_parallel=True, previous_held=held)
+        assert executor.active_requests == [other]
+        assert not executor._cancel_pending_gen_receives(pipeline_parallel=True)
+        if stop == "cancel":
+            req.finish_by_reason.assert_called_once_with(FinishReason.CANCELLED)
+            assert executor._pending_response_terminations == [req]
+            assert not h.effects.failed
+        else:
+            assert len(h.effects.failed) == 1
+            assert not executor._pending_response_terminations
+
+    group.run(run_stage)
 
 
 def test_close_out_ends_a_single_token_request_at_its_first_token() -> None:
@@ -1253,14 +1401,14 @@ def _native_received_request(rid: int, **request_options) -> LlmRequest:
     return request
 
 
-def _flushing_executor(coordinator: DisaggTransferCoordinator, active) -> PyExecutor:
+def _flushing_executor(coordinator: DisaggTransferCoordinator, active, rank: int = 0) -> PyExecutor:
     """``_closing_executor`` whose synchronized flush enqueues responses and
     terminates requests for real; only the sampler and resource release are mocks."""
     executor = _closing_executor(coordinator, active)
     del executor._enqueue_responses
     del executor._terminate_request
     executor.dist = SimpleNamespace(
-        rank=0, cp_size=1, mapping=SimpleNamespace(tp_group=[0], has_cp_helix=lambda: False)
+        rank=rank, cp_size=1, mapping=SimpleNamespace(tp_group=[rank], has_cp_helix=lambda: False)
     )
     executor.gather_all_responses = False
     executor._response_channel = ResponseChannel()
@@ -1310,6 +1458,67 @@ def test_close_out_of_a_native_request_responds_and_releases_once(
     assert h.transceiver.call_log == ["commit_blocks_for_reuse:1"]
     executor.sampler.release_request.assert_called_once_with(request)
     executor.resource_manager.free_resources.assert_called_once_with(request)
+
+
+@pytest.mark.parametrize("backend_failure", [True, False], ids=["transfer_error", "healthy_abort"])
+def test_pp_abort_preserves_the_drained_transfer_outcome(backend_failure: bool) -> None:
+    group = FakeDistGroup(world_size=2, tp_size=1)
+
+    def run_stage(rank):
+        dist = group.rank(rank)
+        dist.pp_size = 2
+        h = CoordinatorHarness(dist=dist)
+        req = _native_received_request(7)
+        h.transceiver.request_and_receive_async(req)
+        if backend_failure and rank == 1:
+            # Recovery latches the outcome before the abort. The status poll
+            # reports it only once the destination writer has drained.
+            h.transceiver.finish_recv(req, "error")
+        executor = _flushing_executor(h.coordinator, [req], rank=rank)
+        assert executor.resource_manager is not None
+        free_resources = executor.resource_manager.free_resources
+        assert isinstance(free_resources, Mock)
+        executor.kv_cache_transceiver = h.transceiver
+        executor._fatal_error = None
+        h.registry.active_requests = lambda: executor.active_requests
+        h.registry.canceled = executor.canceled_req_ids
+        h.effects.fail_requests = PyExecutorEffects(executor).fail_requests
+        writer_drained = rank == 0
+        cancel = h.transceiver.cancel_request
+        h.transceiver.cancel_request = lambda request: writer_drained and cancel(request)
+        executor.canceled_req_ids.append(7)
+
+        held = set()
+        for _ in range(2):
+            held = executor._cancel_pending_gen_receives(pipeline_parallel=True, previous_held=held)
+            executor._flush_pending_transfer_responses()
+            assert held == {7}
+            assert executor.active_requests == [req]
+            assert not executor._response_channel.responses.get(7)
+            free_resources.assert_not_called()
+
+        writer_drained = True
+        h.coordinator.reap_gen_receives()
+        if backend_failure and rank == 1:
+            assert req.state == LlmRequestState.DISAGG_TRANS_ERROR
+        assert not executor._response_channel.responses.get(7)
+        for _ in range(2):
+            held = executor._cancel_pending_gen_receives(pipeline_parallel=True, previous_held=held)
+            assert not held
+            h.coordinator.reap_gen_receives()
+            executor._flush_pending_transfer_responses()
+        assert not executor.canceled_req_ids and not executor.active_requests
+        free_resources.assert_called_once_with(req)
+        return list(executor._response_channel.responses.get(7, ()))
+
+    root_responses, peer_responses = group.run(run_stage)
+    assert not peer_responses
+    (response,) = root_responses
+    if backend_failure:
+        assert response.error_msg == _GEN_ERROR_MSG
+    else:
+        assert not response.has_error()
+        assert response.result.get_result().finish_reasons == [FinishReason.CANCELLED]
 
 
 def _closed_out_response(request: LlmRequest) -> LlmResponse:

@@ -503,17 +503,9 @@ def modeling_v2_resolve(config: "ModelConfig", llm_args: "TorchLlmArgs") -> Opti
             raise NoTarget(
                 f"{arch!r} has no built-in fallback, and no modeling_v2 target matches this deployment: {why}"
             ) from None
-        from ..models.modeling_auto import AutoModelForCausalLM
-
-        if AutoModelForCausalLM._resolve_class(config) is None:
-            logger.warning(
-                f"modeling_v2: no target fits {arch!r} ({why}); "
-                "no built-in implementation is available as a fallback"
-            )
-        else:
-            logger.info(
-                f"modeling_v2: no target fits {arch!r} ({why}); using the built-in implementation"
-            )
+        logger.info(
+            f"modeling_v2: no target fits {arch!r} ({why}); trying the built-in implementation"
+        )
         return None
     if target is not None:
         _RESOLVED_MODES[target] = mode

@@ -3014,7 +3014,8 @@ def test_each_pp_rank_schedules_once_per_iteration(
         failed_requests=[], fitting_disagg_gen_init_requests=[]
     )
 
-    def schedule_and_propagate(microbatch_id):
+    def schedule_and_propagate(microbatch_id, held_handoffs):
+        assert not held_handoffs
         if executor._pp_rank_schedules():
             # PyExecutor._schedule runs the scheduler.
             executor.scheduler.schedule_request(executor.active_requests, executor.inflight_req_ids)
@@ -3061,6 +3062,9 @@ def test_nonzero_pp_rank_reconciles_local_only_disagg_allocations(
     executor.is_shutdown = False
     executor._handle_control_request = Mock()
     executor.kv_cache_transceiver = Mock()
+    executor.async_transfer_manager = Mock()
+    executor.async_transfer_manager.requests_in_transfer.return_value = {}
+    executor._pp_handoff_vote_idle = True
     executor._pad_attention_dp_dummy_request = Mock()
     executor._pp_retry_until_can_schedule = Mock()
     executor._mm_encoder_item_scheduling_enabled = False
@@ -6425,6 +6429,7 @@ def _prepared_gen_request(rid: int, py_result: PyResult, **disagg_params) -> typ
     }
     request = make_llm_request_stub(
         py_request_id=rid,
+        is_child=False,
         py_decoding_iter=1,
         py_batch_idx=None,
         py_result=py_result,
@@ -6609,10 +6614,7 @@ def test_dynamo_recompile_limit_is_reapplied_on_the_worker_thread():
     assert seen["applied"] == DYNAMO_RECOMPILE_LIMIT
 
 
-def test_early_response_suppresses_repeat_and_leaves_terminal_for_normal_pass() -> None:
-    from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
-    from tensorrt_llm.bindings import executor as native
-
+def _streaming_response_executor() -> PyExecutor:
     executor = _first_token_executor(overlap=True)
     executor.perf_manager = Mock()
     executor.iter_counter = 1
@@ -6620,6 +6622,14 @@ def test_early_response_suppresses_repeat_and_leaves_terminal_for_normal_pass() 
     executor.kv_cache_transceiver = None
     executor.force_terminate_ctx_for_partial_reuse = False
     executor._terminate_request = Mock()
+    return executor
+
+
+def test_early_response_suppresses_repeat_and_leaves_terminal_for_normal_pass() -> None:
+    from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
+    from tensorrt_llm.bindings import executor as native
+
+    executor = _streaming_response_executor()
     request = LlmRequest(
         request_id=42,
         input_tokens=[1, 2, 3],
@@ -6650,6 +6660,62 @@ def test_early_response_suppresses_repeat_and_leaves_terminal_for_normal_pass() 
     executor._handle_responses(emit_first_iter=False)
     assert len(executor._response_channel.responses[42]) == 2
     assert executor._terminate_request.call_count == 1
+
+
+@pytest.mark.parametrize("gen_only", [False, True], ids=["aggregated-overlap", "gen-only"])
+def test_early_and_final_tokens_stay_in_order_across_return_sequences(gen_only: bool) -> None:
+    from tensorrt_llm._torch.pyexecutor.py_executor import _import_first_gen_tokens
+    from tensorrt_llm.bindings import executor as native
+
+    executor = _streaming_response_executor()
+    executor.disable_overlap_scheduler = False
+    parent = LlmRequest(
+        request_id=42,
+        llm_request_type=(
+            LlmRequestType.LLMREQUEST_TYPE_GENERATION_ONLY
+            if gen_only
+            else LlmRequestType.LLMREQUEST_TYPE_CONTEXT_AND_GENERATION
+        ),
+        input_tokens=[1, 2, 3],
+        max_new_tokens=2,
+        sampling_config=native.SamplingConfig(beam_width=1, num_return_sequences=2),
+        is_streaming=True,
+        exclude_input_from_output=True,
+    )
+    parent.create_child_request(43)
+    (child,) = parent.child_requests
+    executor.active_requests = [parent, child]
+    for request, token in ((parent, 10), (child, 20)):
+        request.state = LlmRequestState.GENERATION_IN_PROGRESS
+        if gen_only:
+            request.context_phase_params = native.ContextPhaseParams(
+                [token], request.py_request_id, None, None, None, None
+            )
+            _import_first_gen_tokens(request, beam_width=1)
+        else:
+            request.add_new_tokens([token])
+        request.py_decoding_iter = 1
+    batch = ScheduledRequests()
+    batch.generation_requests = [parent, child]
+    if gen_only:
+        executor._handle_first_token_response(batch)
+    else:
+        executor._emit_first_token_responses(batch)
+
+    for request, token in ((parent, 11), (child, 21)):
+        request.add_new_tokens([token])
+        request.py_decoding_iter = 2
+        request.finish_by_reason(native.FinishReason.LENGTH)
+    executor._handle_responses(emit_first_iter=False)
+
+    responses = executor._response_channel.await_any(0, is_shutdown=lambda: False)
+    results = [response.result.get_result() for response in responses]
+    assert [result.is_final for result in results] == [False, False, False, True]
+    for index, tokens in enumerate(([10, 11], [20, 21])):
+        assert [r.output_token_ids for r in results if r.sequence_index == index] == [
+            [[token]] for token in tokens
+        ]
+    assert [args[0] for args, _ in executor._terminate_request.call_args_list] == [parent, child]
 
 
 @pytest.mark.parametrize(

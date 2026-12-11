@@ -100,3 +100,30 @@ def test_the_dflash2_drafter_never_shares_the_target_manager(monkeypatch, target
             creator._check_shared_draft_kv_request()
     else:
         creator._check_shared_draft_kv_request()
+
+
+@pytest.mark.parametrize("role", [None, "context", "generation"])
+def test_generic_handoff_requires_a_worker_that_owns_the_cursor(monkeypatch, role):
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kimi_k31_pro_mxfp4__sm_103__dep.modeling import (
+        K31DFlashWorker,
+    )
+    from tensorrt_llm._torch.speculative.dflash import DFlashWorker
+    from tensorrt_llm._torch.speculative.utils import get_disagg_handoff_kwargs
+
+    if role is None:
+        monkeypatch.delenv("TRTLLM_DISAGG_ROLE", raising=False)
+    else:
+        monkeypatch.setenv("TRTLLM_DISAGG_ROLE", role)
+    spec_config = DFlashDecodingConfig(max_draft_len=3)
+    cache = SimpleNamespace(holds_draft_layers=True)
+    transfer = SimpleNamespace(transceiver_runtime="PYTHON", backend="NIXL")
+    for worker_cls in (K31DFlashWorker, DFlashWorker):
+        worker = object.__new__(worker_cls)
+        engine = SimpleNamespace(model=SimpleNamespace(spec_worker=worker), spec_config=spec_config)
+        hooks = get_disagg_handoff_kwargs(engine, cache, transfer)
+        if worker_cls is K31DFlashWorker:
+            assert hooks == {}
+            assert not getattr(worker, "generic_disagg_handoff_enabled", False)
+        else:
+            assert hooks["context_state_exporter"] == worker.export_generic_disagg_context
+            assert hooks["context_state_validator"] == worker.validate_generic_disagg_context

@@ -9,6 +9,7 @@ from pathlib import Path
 from types import SimpleNamespace as NS
 
 import pytest
+import torch
 
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.modeling_v2._router_index import NoTarget
@@ -37,7 +38,6 @@ pytestmark = pytest.mark.cpu_only
         ("attn_backend", "FLASHINFER"),
         ("lora_config", object()),
         ("kv_connector_config", object()),
-        ("cache_transceiver_config", object()),
         ("enable_return_routed_experts", True),
         ("max_num_tokens", 0),
         ("max_num_tokens", 8193),
@@ -45,6 +45,15 @@ pytestmark = pytest.mark.cpu_only
 )
 def test_unsupported_engine_option_is_refused(field, value):
     assert routing.engine_refusal(NS(**{field: value})) is not None
+
+
+def test_python_cache_transceiver_is_supported() -> None:
+    from tensorrt_llm.llmapi.llm_args import CacheTransceiverConfig
+
+    transceiver = CacheTransceiverConfig(
+        backend="NIXL", transceiver_runtime="PYTHON", kv_transfer_timeout_ms=60000
+    )
+    assert routing.engine_refusal(NS(cache_transceiver_config=transceiver)) is None
 
 
 def test_engine_reports_all_refusals_and_accepts_auto_enum():
@@ -94,7 +103,7 @@ def test_route_requires_loader_before_reading_checkpoint(route_setup) -> None:
         with pytest.raises(NoTarget, match="checkpoint_loader=BeamNvfp4CheckpointLoader"):
             routing.route(model_config, llm_args, (10, 3))
     assert reads == []
-    llm_args.checkpoint_loader = object.__new__(weights.BeamNvfp4CheckpointLoader)
+    llm_args.checkpoint_loader = weights.BeamNvfp4CheckpointLoader()
     assert routing.route(model_config, llm_args, (10, 3)) is Target
     llm_args.checkpoint_loader = None
     llm_args.checkpoint_format = "beam_nvfp4"
@@ -242,3 +251,53 @@ def test_route_checks_paged_context_page_size(route_setup, page_size, chunked, r
     else:
         assert routing.route(config, args, (10, 3)) is Target
         assert reads == [None]
+
+
+@pytest.mark.parametrize("rank", range(4))
+def test_shared_vocabulary_modules_reuse_target_weights(
+    rank: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from torch.nn.modules.module import register_module_parameter_registration_hook
+
+    from tensorrt_llm._torch.distributed import ops
+    from tensorrt_llm._torch.modules import linear
+    from tensorrt_llm.mapping import Mapping
+
+    # Keep the native wrappers and sharding logic; only GPU resources are simulated.
+    workspace = torch.empty(1, dtype=torch.int64)
+    monkeypatch.setattr(ops, "get_allreduce_workspace", lambda mapping: workspace)
+    monkeypatch.setattr(ops.MNNVLAllReduce, "is_mnnvl", lambda *args, **kwargs: False)
+    monkeypatch.setattr(linear, "get_sm_version", lambda: 103)
+
+    rows, hidden = 37984, 8
+    interval = (rank * rows, (rank + 1) * rows)
+    shards = {
+        name: torch.nn.Parameter(torch.empty(rows, hidden, dtype=torch.bfloat16))
+        for name in (nvfp4_layout.EMBED, nvfp4_layout.HEAD)
+    }
+    target = NS(
+        model=NS(
+            usable=True,
+            vocab_size=4 * rows,
+            hidden=hidden,
+            vocab_interval=interval,
+            tensor=shards.__getitem__,
+        ),
+        model_config=NS(mapping=Mapping(world_size=4, tp_size=4, rank=rank)),
+    )
+    placeholder_devices = {}
+
+    def record_weight(module, name, param):
+        if name == "weight" and param is not None and all(param is not w for w in shards.values()):
+            placeholder_devices.setdefault(module, []).append(param.device.type)
+
+    with register_module_parameter_registration_hook(record_weight):
+        embed, head = Target.shared_vocabulary_modules(target)
+
+    assert (embed.vocab_start_index, embed.vocab_end_index) == interval
+    for module, name in ((embed, nvfp4_layout.EMBED), (head, nvfp4_layout.HEAD)):
+        assert set(placeholder_devices[module]) == {"meta"}
+        assert module.weight is shards[name]
+        assert module.tp_sharding == interval
+        assert module.all_reduce.workspace is workspace
+        assert all(not t.is_meta for t in (*module.parameters(), *module.buffers()))

@@ -32,7 +32,7 @@ from ..nccl_window_graph import (nccl_window_graph_capture,
 from ..nccl_window_tensor_scope import discard_nccl_window_tensor_outputs
 from ..speculative.interface import SpecMetadata
 from ..speculative.spec_sampler_base import SampleStateTensorsSpec
-from ..speculative.utils import get_draft_kv_cache_manager
+from ..speculative.utils import get_draft_request_manager
 from ..utils import decode_stream_priority, make_weak_ref, piecewise_cuda_graph
 from . import device_copy, step_inputs
 from .device_copy import CopySite
@@ -428,6 +428,7 @@ class CUDAGraphRunner:
         # graph runner does not need to know about the sampler.
         self._sample_type_resolver: Optional[Callable[
             [ScheduledRequests, Optional[SampleType]], SampleType]] = None
+        self.spec_cache_graph_eligible: Optional[Callable[..., bool]] = None
         # Called just before each replay, after the static input buffers are
         # filled. For state a model computes inside its own forward and a graph
         # therefore captures the address of: a replay runs no Python, so nothing
@@ -1178,6 +1179,10 @@ class CUDAGraphRunner:
             self._can_run_cuda_graph_batch(batch) and
             (spec_metadata is None or self.config.sampling_variants is None or
              sampling_variant(spec_metadata) in self.config.sampling_variants))
+        if (self.enabled and can_run_cuda_graph and enable_spec_decode
+                and self.spec_cache_graph_eligible is not None):
+            can_run_cuda_graph = self.spec_cache_graph_eligible(
+                batch, attn_metadata, promoted_context_request_ids)
         if can_run_cuda_graph and getattr(
                 attn_metadata, "beam_shared_prefix_enabled", False) is True:
             # A beam longer than the library's captured tail runs this step eagerly.
@@ -2009,7 +2014,7 @@ class CUDAGraphRunner:
                 cross_kv_cache_manager)
 
         # Get draft KV cache manager only for one-model speculative decoding.
-        draft_kv_cache_manager = get_draft_kv_cache_manager(
+        draft_kv_cache_manager = get_draft_request_manager(
             self.spec_config, resource_manager)
 
         max_draft_len = _padding_dummy_draft_token_capacity(
@@ -2083,7 +2088,7 @@ class CUDAGraphRunner:
         candidates = [
             resource_manager.get_resource_manager(
                 ResourceManagerType.KV_CACHE_MANAGER),
-            get_draft_kv_cache_manager(self.spec_config, resource_manager),
+            get_draft_request_manager(self.spec_config, resource_manager),
             resource_manager.get_resource_manager(
                 ResourceManagerType.SPEC_RESOURCE_MANAGER),
         ]

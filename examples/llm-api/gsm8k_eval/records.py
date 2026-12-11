@@ -94,6 +94,11 @@ def interpret_reply(
     except (ValueError, KeyError, TypeError, RecursionError) as error:
         return ERROR, f"malformed reply: {error}", fields
     usage = payload.get("usage") if isinstance(payload.get("usage"), dict) else None
+    stats = choices[0].get("speculative_decoding")
+    if isinstance(stats, dict):
+        fields["speculative_decoding"] = {
+            key: stats.get(key) for key in ("num_spec_steps", "total_accepted_draft_tokens")
+        }
     finish = choices[0].get("finish_reason")
     fields.update(
         content=content,
@@ -173,6 +178,7 @@ def make_record(
         "reasoning_chars": None,
         "reasoning_sha256": None,
         "usage": None,
+        "speculative_decoding": None,
         "prompt_tokens": None,
         "completion_tokens": None,
         "parsed_answer": score.parsed,
@@ -352,7 +358,29 @@ def summarize(
     def ids(predicate) -> list[str]:
         return [q["id"] for q in per_question if predicate(q)]
 
+    counters = [
+        state.completed[p.id].get("speculative_decoding")
+        for p in problems
+        if p.id in state.completed
+    ]
+    valid = [
+        c
+        for c in counters
+        if isinstance(c, dict)
+        and type(c.get("num_spec_steps")) is int
+        and c["num_spec_steps"] > 0
+        and type(c.get("total_accepted_draft_tokens")) is int
+        and c["total_accepted_draft_tokens"] >= 0
+    ]
+    steps = sum(c["num_spec_steps"] for c in valid)
+    accepted = sum(c["total_accepted_draft_tokens"] for c in valid)
     return {
+        "speculative_decoding": {
+            "requests_with_counters": len(valid),
+            "num_spec_steps": steps,
+            "total_accepted_draft_tokens": accepted,
+            "mean_acceptance_length": 1 + accepted / steps if steps else None,
+        },
         "protocol_id": protocol_id,
         "distinct_completed": len(completed),
         "status_counts": dict(sorted(counts.items())),
@@ -369,6 +397,15 @@ def summarize(
         "completion_tokens": {"sum": sum(tokens), "max": max(tokens)} if tokens else None,
         "per_question": per_question,
     }
+
+
+def measured_acceptance_length(summary: Mapping[str, Any]) -> float:
+    """Return the weighted mean only when every scored question supplied valid counters."""
+    stats = summary["speculative_decoding"]
+    measured = stats["mean_acceptance_length"]
+    if stats["requests_with_counters"] != summary["total"] or measured is None:
+        raise ValueError("missing valid DFlash counters on one or more scored requests")
+    return measured
 
 
 def _distribution(values: Sequence[float]) -> Optional[dict[str, float]]:

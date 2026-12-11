@@ -74,7 +74,7 @@ from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
 from tensorrt_llm._torch.pyexecutor.step_inputs import StepInputPack
 from tensorrt_llm._torch.pyexecutor.warmup_timer import _WarmupTimer
 from tensorrt_llm._torch.pyexecutor.workspace import EagerWorkspaceReclaimer
-from tensorrt_llm._torch.speculative import SpecMetadata, get_draft_kv_cache_manager
+from tensorrt_llm._torch.speculative import SpecMetadata, get_draft_kv_for_metadata
 from tensorrt_llm._torch.speculative.dspark import DSparkSpecMetadata
 from tensorrt_llm._torch.speculative.interface import one_model_sampling_mode
 from tensorrt_llm._torch.utils import (
@@ -435,11 +435,22 @@ class DecoderRunner(ScheduledModelRunner):
         return DecoderCudaGraphs(**self._cuda_graphs_kwargs(), inputs=self._inputs)
 
     def _dummy_requests_kwargs(self) -> dict[str, Any]:
+        release_request_state = getattr(self._model, "release_request_state", None)
+        worker = self._get_spec_worker()
+        release_tail = getattr(worker, "release_private_tail", None)
+        release = release_request_state or release_tail
+        if release_request_state is not None and release_tail is not None:
+
+            def release_model_and_draft_state(request_id: int) -> None:
+                release_request_state(request_id)
+                release_tail(request_id)
+
+            release = release_model_and_draft_state
         return dict(
             config=self._config,
             model=self._model,
             get_runtime_tokens_per_gen_step=self._get_runtime_tokens_per_gen_step,
-            release_request_state=getattr(self._model, "release_request_state", None),
+            release_request_state=release,
         )
 
     def _input_preparer_kwargs(
@@ -617,10 +628,27 @@ class DecoderRunner(ScheduledModelRunner):
     def _initialize_cuda_graph_runner(self) -> CUDAGraphRunner:
         runner_type = DSparkCUDAGraphRunner if self._dspark_confidence_enabled else CUDAGraphRunner
         cuda_graph_runner = runner_type(self._cuda_graph_runner_config())
+        cuda_graph_runner.spec_cache_graph_eligible = self._spec_cache_graph_eligible
         register_hooks = getattr(self._model, "register_cuda_graph_pre_replay_hooks", None)
         if register_hooks is not None:
             register_hooks(cuda_graph_runner)
         return cuda_graph_runner
+
+    def _spec_cache_graph_eligible(
+        self,
+        batch: ScheduledRequests,
+        attention: AttentionMetadata,
+        promoted_context_ids: frozenset[int],
+    ) -> bool:
+        gate = getattr(self._get_spec_worker(), "draft_cache_graph_eligible", None)
+        if gate is None:
+            return True
+        return gate(
+            batch,
+            attention.kv_cache_manager,
+            getattr(self._model, "draft_model", None),
+            promoted_context_ids,
+        )
 
     def _cuda_graph_runner_config(self) -> CUDAGraphRunnerConfig:
         sampling_variants = getattr(self._config.cuda_graph_config, "sampling_variants", None)
@@ -812,7 +840,7 @@ class DecoderRunner(ScheduledModelRunner):
         scheduled_requests = self._graphs.attention_dp_execution_batch(
             scheduled_requests, runtime_draft_len
         )
-        draft_kv_cache_manager = get_draft_kv_cache_manager(
+        draft_kv_cache_manager = get_draft_kv_for_metadata(
             self._config.spec_config, resource_manager
         )
 

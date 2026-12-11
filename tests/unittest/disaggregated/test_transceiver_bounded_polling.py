@@ -1263,6 +1263,7 @@ def test_transfer_worker_passes_overall_timeout_to_tx_session(monkeypatch) -> No
         prompt_len=128,
         overall_timeout_s=60.0,
         retirement_watchdog=None,
+        need_aux=False,
     )
 
 
@@ -1816,12 +1817,12 @@ def test_sync_receive_timeout_keeps_destination_until_silent_writer_reports(
     """A blocking receive whose wait expires before its only writer reported stays open.
 
     The writer was asked and may still be writing, so the timed-out receive is
-    cancelled and kept tracked rather than closed; once the writer reports, the
-    reaper retires it exactly once.
+    cancelled and kept tracked. The reaper closes it once the writer succeeds
+    or confirms it stopped after a failure.
     """
     monkeypatch.setattr(transfer_mod.tensorrt_llm.bindings, "global_steady_clock_now", lambda: 0)
     rid = 141
-    token = b"report-token"
+    token = b"report-token-123"
     receiver = object.__new__(Receiver)
     receiver._enforce_physical_ownership = False
     receiver._sessions_lock = threading.Lock()
@@ -1893,6 +1894,13 @@ def test_sync_receive_timeout_keeps_destination_until_silent_writer_reports(
     assert closes == []
 
     session.process_kv_agent_result(3, 0, True, writer_result, token)
+    if writer_result == AgentResult.FAILED:
+        assert transceiver.reap_sync_receives() is False
+        assert closes == []
+        assert transceiver._recv_sessions[rid] is session
+        assert transceiver._recv_reqs[rid] is request
+        session.process_session_quiesced(3, token)
+
     assert transceiver.reap_sync_receives() is True
     assert closes == [True]
     assert transceiver._recv_sessions == {}

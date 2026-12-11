@@ -89,6 +89,7 @@ def test_chat_constraint_starts_at_final_channel(response_format: dict, content:
     params = _response_format_to_guided_decoding_params(
         ResponseFormat(**response_format), reasoning_parser="beam_harmony_text"
     )
+    assert params is not None and isinstance(params.structural_tag, str)
     fmt = json.loads(params.structural_tag)["format"]
     assert fmt["type"] == "triggered_tags"
     assert fmt["triggers"] == [FINAL]
@@ -110,6 +111,8 @@ def test_responses_schema_uses_same_constraint() -> None:
         ResponseFormat(type="json_schema", json_schema={"schema": SCHEMA}),
         reasoning_parser="beam_harmony_text",
     )
+    assert params is not None and isinstance(params.structural_tag, str)
+    assert chat_params is not None and isinstance(chat_params.structural_tag, str)
     assert json.loads(params.structural_tag) == json.loads(chat_params.structural_tag)
     extension = get_serving_extension("beam")
     assert extension.output_mode() == OutputMode.TEXT
@@ -136,6 +139,7 @@ def test_constrained_answer_survives_whole_and_streamed_parsing(
     compiler = xgrammar.GrammarCompiler(
         xgrammar.TokenizerInfo([bytes([i]) for i in range(256)] + [b"<EOS>"], stop_token_ids=[256])
     )
+    assert params is not None and isinstance(params.structural_tag, str)
     compiled = compiler.compile_structural_tag(params.structural_tag)
     matcher = xgrammar.GrammarMatcher(compiled)
     header = prefix + FINAL

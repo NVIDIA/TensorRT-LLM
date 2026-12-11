@@ -143,6 +143,92 @@ def get_layer_attention_window(
     return sliding_window
 
 
+def dflash_attention_mask_args(
+        config, layer_idx: int, *, is_dflash2: bool, uses_lilicorr: bool,
+        sliding_layers_causal: bool) -> tuple[bool, tuple[int, int]]:
+    """Resolve the configured draft block mask without constructing a model."""
+    layer_types = getattr(config, "layer_types", None)
+    is_sliding_layer = False
+    if layer_types:
+        layer_type = layer_types[layer_idx % len(layer_types)]
+        is_sliding_layer = _is_sliding_attention_layer(layer_type)
+
+    sliding_window = get_layer_attention_window(config, layer_idx)
+    is_sliding_layer = is_sliding_layer or sliding_window is not None
+
+    # LiLiCorr uses non-causal block attention with symmetric sliding windows.
+    # DFlash 2 honors explicit is_causal metadata when present; otherwise,
+    # causality follows the layer-type default.
+    explicit_causal = getattr(config, "is_causal", None) if is_dflash2 else None
+    if uses_lilicorr:
+        causal = False
+    elif explicit_causal is not None:
+        causal = bool(explicit_causal)
+    elif not is_sliding_layer:
+        return False, (-1, -1)
+    else:
+        causal = sliding_layers_causal or sliding_window is not None
+
+    if sliding_window is None:
+        # Legacy drafters without an explicit window preserve their prior
+        # non-windowed behavior.
+        return causal, (-1, -1)
+    # FlashAttention's bounds are inclusive: W tokens are current + W-1 left.
+    # A non-causal sliding layer windows both sides, matching the HF flash
+    # path these drafters are trained under (see dspark_layer_window_size).
+    if not causal:
+        return False, (sliding_window - 1, sliding_window - 1)
+    return True, (sliding_window - 1, 0)
+
+
+def dflash_fp8_window_refusal(layers) -> Optional[str]:
+    """The FP8 read kernel supports symmetric, non-causal, finite windows only."""
+    for layer_idx, (causal, (window_left, window_right)) in enumerate(layers):
+        if causal or window_left < 0 or window_left != window_right:
+            return (
+                f"draft layer {layer_idx} is not a non-causal windowed layer (causal={causal}, "
+                f"window={window_left},{window_right})")
+    return None
+
+
+def dflash_checkpoint_fp8_window_refusal(config) -> Optional[str]:
+    """Preflight a Beam DFlash2 drafter with the same mask rules as its worker."""
+    from tensorrt_llm.llmapi.llm_args import is_lilicorr_checkpoint
+
+    options = config.dflash_config
+    arches = getattr(config, "architectures", None) or []
+    layers = getattr(config, "num_hidden_layers", None)
+    if type(layers) is not int or layers < 1:
+        return "FP8 draft KV needs a positive num_hidden_layers"
+    swa_windows = dflash_swa_windows(config, options)
+    windows = []
+    for i, swa in enumerate(swa_windows):
+        causal, window = dflash_attention_mask_args(
+            config,
+            i,
+            is_dflash2=True,
+            uses_lilicorr=is_lilicorr_checkpoint(arches, options),
+            sliding_layers_causal=any("Laguna" in arch for arch in arches),
+        )
+        windows.append((causal, window if swa == (-1, -1) else swa))
+    return dflash_fp8_window_refusal(windows)
+
+
+def dflash_swa_windows(config, options):
+    """Resolve the optional symmetric window overlay once per draft layer."""
+    use_swa = bool(options.get("use_swa", False))
+    size = int(options.get("swa_window_size") or 0)
+    if use_swa and size < 1:
+        raise ValueError(
+            f"DFlash drafter sets use_swa but swa_window_size={size} is invalid."
+        )
+    return [
+        dspark_layer_window_size(use_swa, size,
+                                 getattr(config, "layer_types", None), i)
+        for i in range(getattr(config, "num_hidden_layers", 0))
+    ]
+
+
 def dspark_layer_window_size(use_swa: bool, swa_window: int,
                              layer_types: Optional[Sequence[_LayerType]],
                              layer_idx: int) -> tuple[int, int]:

@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import struct
 from abc import ABC, abstractmethod
 from collections import deque, namedtuple
 from dataclasses import dataclass, field
@@ -114,6 +115,57 @@ def build_aux_transfer_layout(
 
 AuxSlot = namedtuple("AuxSlot", ["id", "buffer"])
 
+# The context handoff record a model may attach to a context request
+# (``LlmRequest.py_disagg_handoff``): one int64 word per field, the identity digest's first
+# 128 bits as four 32-bit words. A slot without a record has ``present`` 0.
+HANDOFF_RECORD_WORDS = 10
+_AUX_COUNTS = struct.Struct("<4i")
+_NO_VALUE = -1
+
+
+def encode_handoff_record(record: dict | None) -> list[int]:
+    """Fixed-width words of a handoff record (see ``decode_handoff_record``)."""
+    if record is None:
+        return [0] * HANDOFF_RECORD_WORDS
+    identity = str(record["identity"])
+    if len(identity) < 32:
+        raise ValueError("the handoff identity digest needs at least 128 bits")
+    draft = record["draft"]
+    if draft is not None and (
+        draft["draft_ctx_len"] == _NO_VALUE or draft["next_position"] == _NO_VALUE
+    ):
+        raise ValueError("a supplied draft cursor cannot use the absent-cursor sentinel")
+    words = [
+        1,
+        int(record["version"]),
+        int(record["transfer_id"]),
+        int(record["prompt_len"]),
+        _NO_VALUE if draft is None else int(draft["draft_ctx_len"]),
+        _NO_VALUE if draft is None else int(draft["next_position"]),
+    ] + [int(identity[i : i + 8], 16) for i in range(0, 32, 8)]
+    return words
+
+
+def decode_handoff_record(words: list[int]) -> dict | None:
+    """The record ``encode_handoff_record`` wrote, or None for an empty slot. ``identity``
+    comes back as the digest's first 32 hex digits."""
+    if len(words) != HANDOFF_RECORD_WORDS:
+        raise ValueError(f"a handoff record has {HANDOFF_RECORD_WORDS} words, got {len(words)}")
+    if words[0] == 0:
+        return None
+    draft = (
+        None
+        if words[4] == _NO_VALUE and words[5] == _NO_VALUE
+        else {"draft_ctx_len": int(words[4]), "next_position": int(words[5])}
+    )
+    return {
+        "version": int(words[1]),
+        "transfer_id": int(words[2]),
+        "prompt_len": int(words[3]),
+        "draft": draft,
+        "identity": "".join(f"{int(w):08x}" for w in words[6:10]),
+    }
+
 
 class AuxBufferBase(ABC):
     """
@@ -169,8 +221,15 @@ class AuxBufferBase(ABC):
 
 
 class AuxBuffer(AuxBufferBase):
-    def __init__(self, max_slot_num: int, beam_width: int, max_draft_len: int, device: str = "cpu"):
-        # public constructor args remain the same, internals are private
+    def __init__(
+        self,
+        max_slot_num: int,
+        beam_width: int,
+        max_draft_len: int,
+        device: str = "cpu",
+        *,
+        transfer_handoff_aux: bool = False,
+    ):
         self._max_slot_num = int(max_slot_num)
         self._beam_width = int(beam_width)
         self._max_draft_len = int(max_draft_len)
@@ -191,45 +250,29 @@ class AuxBuffer(AuxBufferBase):
             self._max_slot_num, self._max_draft_len, dtype=data_type, device=self._device
         )
 
-        # Stores (first_tokens_len, draft_tokens_len) per slot as a tensor so it
-        # gets transferred via RDMA alongside the token data.
+        # Local counts select the populated prefix of each token buffer.
         self._token_counts_buffer = torch.zeros(
             self._max_slot_num, 2, dtype=data_type, device=self._device
         )
         self._prompt_token_counts_buffer = torch.zeros(
             self._max_slot_num, 2, dtype=data_type, device=self._device
         )
-
+        buffers = [
+            self._first_tokens_buffer,
+            self._draft_tokens_buffer,
+            self._token_counts_buffer,
+            self._prompt_token_counts_buffer,
+        ]
+        self._handoff_buffer = None
+        if transfer_handoff_aux:
+            self._handoff_buffer = torch.zeros(
+                self._max_slot_num, HANDOFF_RECORD_WORDS, dtype=torch.int64, device=self._device
+            )
+            buffers.append(self._handoff_buffer)
         self._meta = AuxBufferMeta(
-            ptrs=np.array(
-                [
-                    self._first_tokens_buffer.data_ptr(),
-                    self._draft_tokens_buffer.data_ptr(),
-                    self._token_counts_buffer.data_ptr(),
-                    self._prompt_token_counts_buffer.data_ptr(),
-                ],
-                dtype=np.int64,
-            ),
-            size=np.array(
-                [
-                    self._first_tokens_buffer.numel() * self._first_tokens_buffer.element_size(),
-                    self._draft_tokens_buffer.numel() * self._draft_tokens_buffer.element_size(),
-                    self._token_counts_buffer.numel() * self._token_counts_buffer.element_size(),
-                    self._prompt_token_counts_buffer.numel()
-                    * self._prompt_token_counts_buffer.element_size(),
-                ],
-                dtype=np.int64,
-            ),
-            item_sizes=np.array(
-                [
-                    self._first_tokens_buffer[0].numel() * self._first_tokens_buffer.element_size(),
-                    self._draft_tokens_buffer[0].numel() * self._draft_tokens_buffer.element_size(),
-                    self._token_counts_buffer[0].numel() * self._token_counts_buffer.element_size(),
-                    self._prompt_token_counts_buffer[0].numel()
-                    * self._prompt_token_counts_buffer.element_size(),
-                ],
-                dtype=np.int64,
-            ),
+            ptrs=np.array([b.data_ptr() for b in buffers], dtype=np.int64),
+            size=np.array([b.numel() * b.element_size() for b in buffers], dtype=np.int64),
+            item_sizes=np.array([b[0].numel() * b.element_size() for b in buffers], dtype=np.int64),
             device=self._device,
         )
 
@@ -305,6 +348,47 @@ class AuxBuffer(AuxBufferBase):
         self._prompt_token_counts_buffer[slot].copy_(
             torch.tensor([prompt_tokens, cached_tokens], dtype=torch.int32, device=self._device)
         )
+        if self._handoff_buffer is not None:
+            self._handoff_buffer[slot].copy_(
+                torch.tensor(
+                    encode_handoff_record(request.py_disagg_handoff),
+                    dtype=torch.int64,
+                    device=self._device,
+                )
+            )
+
+    def encode_slot(self, slot: int) -> bytes:
+        """Snapshot the occupied CPU slot; the queued message owns its bytes."""
+        first, drafts = self._slot_token_counts[slot]
+        prompt, cached = self._prompt_token_counts_buffer[slot].tolist()
+        fields = [
+            _AUX_COUNTS.pack(first, drafts, prompt, cached),
+            self._first_tokens_buffer[slot, :first].numpy().astype("<i4", copy=False).tobytes(),
+            self._draft_tokens_buffer[slot, :drafts].numpy().astype("<i4", copy=False).tobytes(),
+        ]
+        if self._handoff_buffer is not None:
+            fields.append(self._handoff_buffer[slot].numpy().astype("<i8", copy=False).tobytes())
+        return b"".join(fields)
+
+    def install_payload(self, slot: int, payload: bytes) -> None:
+        """Validate the complete payload before copying to the receiver-owned slot."""
+        if slot not in self._occupied_slots or len(payload) < _AUX_COUNTS.size:
+            raise ValueError("invalid AUX destination or truncated count header")
+        first, drafts, prompt, cached = _AUX_COUNTS.unpack_from(payload)
+        if not (0 <= first <= self._beam_width and 0 <= drafts <= self._max_draft_len):
+            raise ValueError("AUX token counts exceed the destination capacity")
+        end = _AUX_COUNTS.size + 4 * (first + drafts)
+        handoff_bytes = 8 * HANDOFF_RECORD_WORDS if self._handoff_buffer is not None else 0
+        if len(payload) != end + handoff_bytes:
+            raise ValueError("AUX payload length does not match counts and handoff layout")
+        tokens = np.frombuffer(payload, dtype="<i4", count=first + drafts, offset=_AUX_COUNTS.size)
+        self._first_tokens_buffer[slot, :first].numpy()[:] = tokens[:first]
+        self._draft_tokens_buffer[slot, :drafts].numpy()[:] = tokens[first:]
+        self._token_counts_buffer[slot].numpy()[:] = (first, drafts)
+        self._prompt_token_counts_buffer[slot].numpy()[:] = (prompt, cached)
+        if self._handoff_buffer is not None:
+            self._handoff_buffer[slot].numpy()[:] = np.frombuffer(payload, dtype="<i8", offset=end)
+        self._slot_token_counts[slot] = (first, drafts)
 
     @staticmethod
     def _resolve_prompt_token_counts(request: LlmRequest) -> tuple[int, int]:
@@ -335,3 +419,11 @@ class AuxBuffer(AuxBufferBase):
         first_gen_tokens, draft_tokens = self.get_slot_tokens(slot)
         prompt_tokens, cached_tokens = self._prompt_token_counts_buffer[slot].tolist()
         return first_gen_tokens, draft_tokens, (int(prompt_tokens), int(cached_tokens))
+
+    def get_slot_handoff(self, slot: int) -> dict | None:
+        """The context handoff record written into ``slot``, or None if it carries none."""
+        if slot not in self._occupied_slots:
+            raise ValueError(f"Cannot read slot {slot}: slot is not currently allocated.")
+        if self._handoff_buffer is None:
+            return None
+        return decode_handoff_record(self._handoff_buffer[slot].tolist())

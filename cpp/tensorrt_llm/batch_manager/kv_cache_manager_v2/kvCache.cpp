@@ -2790,83 +2790,58 @@ void KvCache::_commitBlock(int ord, bool isLast, bool commitSsm, bool moveSsm, b
             {
                 existingPage = nullptr;
             }
-            bool isLocked = std::holds_alternative<SharedPageLock>(bp);
-            if (existingPage != nullptr && existingPage->cacheLevel != kHotLevel
-                && mManager->storage().hasRemoteLevel())
+            auto const& incomingPage = blockPageGetPage(bp);
+            bool const isLocked = std::holds_alternative<SharedPageLock>(bp);
+            bool const replacesUnverified = existingPage && !existingPage->fullDraftKvReceived && incomingPage
+                && incomingPage->fullDraftKvReceived;
+            if (replacesUnverified && incomingPage->isCommitted())
             {
-                // The tree's copy is cold and ours, with the same tokens, is on the GPU: ours supersedes it. Moving the
-                // copy back would read it and take a GPU slot whose eviction can reach the remote level, synchronous
-                // transfers either way. A request still holding the cold copy keeps it until it lets go.
-                if (auto* lock = std::get_if<SharedPageLock>(&bp))
+                continue; // This request already holds an immutable verified copy.
+            }
+            bool const coldCopy
+                = existingPage && existingPage->cacheLevel != kHotLevel && mManager->storage().hasRemoteLevel();
+            bool const replacesCold = coldCopy && isLocked && incomingPage && !incomingPage->isCommitted()
+                && incomingPage->cacheLevel == kHotLevel;
+            if (!existingPage || replacesUnverified || replacesCold)
+            {
+                auto up = dynamicPointerCast<UncommittedPage>(incomingPage);
+                if (!up)
                 {
-                    auto up = dynamicPointerCast<UncommittedPage>(lock->page());
-                    if (up && up->cacheLevel == kHotLevel)
-                    {
-                        CacheLevel const coldLevel = existingPage->cacheLevel;
-                        auto* superseded = newBlock->unlinkPage(lc, existingPage);
-                        existingPage = nullptr;
-                        // Kept until ours took over its retention, as reusing it would have kept it.
-                        SharedPtr<Page> const supersededPage
-                            = superseded != nullptr ? superseded->sharedFromThis() : SharedPtr<Page>{};
-                        if (superseded != nullptr && superseded->scheduledForEviction())
-                        {
-                            superseded->manager->excludeFromEviction(*superseded);
-                        }
-                        bp = std::monostate{};
-                        auto committed
-                            = up->convertToCommitted(newBlock, finishEvent(), numTokens, supersededPage.get());
-                        if (newBlock->eventSink)
-                        {
-                            newBlock->eventSink->addCacheLevelUpdated(newBlock->key, coldLevel, kHotLevel, lc);
-                        }
-                        bp = BlockPage{committed->lock(*this, kDefaultBeamIndex, static_cast<BlockOrdinal>(ord), lc)};
-                        continue;
-                    }
-                }
-                else if (_getStaleRange(mHistoryLength, mManager->lifeCycles()[lc]).contains(BlockOrdinal{ord}))
-                {
-                    // A stale block's page is held only to be committed, and the tree has a copy: ours is dropped.
-                    // Locking that copy would read it back, a transfer the stale clear below then throws away.
-                    bp = std::monostate{};
                     continue;
                 }
+                SharedPtr<Page> superseded;
+                if (existingPage)
+                {
+                    // The eviction list may own the last reference. Keep the old retention through conversion.
+                    superseded = existingPage->sharedFromThis();
+                    newBlock->unlinkPage(lc, existingPage);
+                    if (superseded->scheduledForEviction())
+                    {
+                        superseded->manager->excludeFromEviction(*superseded);
+                    }
+                }
+                bp = std::monostate{};
+                auto committed = up->convertToCommitted(newBlock, finishEvent(), numTokens, superseded.get());
+                if (newBlock->eventSink)
+                {
+                    if (!superseded)
+                    {
+                        newBlock->eventSink->addStoredLifeCycle(*newBlock, lc);
+                    }
+                    else if (superseded->cacheLevel != committed->cacheLevel)
+                    {
+                        newBlock->eventSink->addCacheLevelUpdated(
+                            newBlock->key, superseded->cacheLevel, committed->cacheLevel, lc);
+                    }
+                }
+                bp = isLocked ? BlockPage{committed->lock(*this, kDefaultBeamIndex, static_cast<BlockOrdinal>(ord), lc)}
+                              : BlockPage{committed->hold()};
             }
-            if (existingPage == nullptr)
+            else if (coldCopy && !isLocked
+                && _getStaleRange(mHistoryLength, mManager->lifeCycles()[lc]).contains(BlockOrdinal{ord}))
             {
-                // Existing page gone — put our uncommitted page into the tree block.
-                if (auto* lock = std::get_if<SharedPageLock>(&bp))
-                {
-                    auto up = dynamicPointerCast<UncommittedPage>(lock->page());
-                    if (up)
-                    {
-                        bp = std::monostate{};
-                        auto committed = up->convertToCommitted(newBlock, finishEvent(), numTokens);
-                        if (newBlock->eventSink)
-                        {
-                            newBlock->eventSink->addStoredLifeCycle(*newBlock, lc);
-                        }
-                        bp = isLocked
-                            ? BlockPage{committed->lock(*this, kDefaultBeamIndex, static_cast<BlockOrdinal>(ord), lc)}
-                            : BlockPage{committed->hold()};
-                    }
-                }
-                else if (auto* holder = std::get_if<SharedPtr<PageHolder>>(&bp))
-                {
-                    if (*holder)
-                    {
-                        auto up = dynamicPointerCast<UncommittedPage>((*holder)->page);
-                        if (up)
-                        {
-                            bp = std::monostate{};
-                            auto committed = up->convertToCommitted(newBlock, finishEvent(), numTokens);
-                            if (newBlock->eventSink)
-                            {
-                                newBlock->eventSink->addStoredLifeCycle(*newBlock, lc);
-                            }
-                            bp = committed->hold();
-                        }
-                    }
-                }
+                // A stale block's page is held only to be committed; leave the tree's cold copy in place.
+                bp = std::monostate{};
             }
             else
             {
@@ -4037,6 +4012,39 @@ std::vector<int> KvCache::getAggregatedPageIndices(LayerGroupId lgId, BeamIndex 
         }
     }
     return result;
+}
+
+bool KvCache::acceptReceivedDraftPages(LayerGroupId group, int skippedBlocks, int promptLen)
+{
+    KVCM2_API_GUARD();
+    auto const lock = mManager->lockExclusive();
+    int const fullBlocks = promptLen / mTokensPerBlock;
+    if (!isActive() || promptLen <= 0 || promptLen > mCapacity || skippedBlocks < 0 || skippedBlocks > fullBlocks)
+    {
+        return false;
+    }
+    bool valid = true;
+    auto const stale = _getStaleRange(promptLen, mManager->lifeCycles()[group]);
+    int const numBlocks = fullBlocks + (promptLen % mTokensPerBlock != 0);
+    for (int i = 0; i < numBlocks; ++i)
+    {
+        if (stale.contains(BlockOrdinal{i}))
+            continue;
+        auto* page = blockPageGetPage(mBlocks.at(BlockOrdinal{i}).pages.at(kDefaultBeamIndex).at(group)).get();
+        if (!page)
+            return false; // A row inside the retained window has no backing page.
+        if (i == fullBlocks)
+            continue;     // The received partial tail is usable now, but cannot certify a full page.
+        if (i < skippedBlocks || page->isCommitted())
+        {
+            valid &= page->fullDraftKvReceived;
+        }
+        else
+        {
+            page->fullDraftKvReceived = true;
+        }
+    }
+    return valid;
 }
 
 void KvCache::_invalidateBasePageIndices(BlockOrdinal numBlocks)

@@ -11,7 +11,6 @@ from _torch.pyexecutor.engine_test_utils import DummyModel, kv_cache_manager
 from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.dummy_requests import DummyRequestFactory
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 from tensorrt_llm._torch.pyexecutor.resource_manager import ResourceManager, ResourceManagerType
-from tensorrt_llm._torch.speculative.utils import get_draft_kv_cache_manager
 from tensorrt_llm.llmapi.llm_args import (
     DecodingBaseConfig,
     DraftTargetDecodingConfig,
@@ -48,7 +47,10 @@ def test_warmup_builders_resynchronize_stale_draft_buffers(
                 ResourceManagerType.DRAFT_KV_CACHE_MANAGER: manager,
             }
         )
-        assert get_draft_kv_cache_manager(spec, resource_manager) is manager
+        create_cache = Mock(wraps=manager._create_kv_cache)
+        free_resources = Mock(wraps=manager.free_resources)
+        monkeypatch.setattr(manager, "_create_kv_cache", create_cache)
+        monkeypatch.setattr(manager, "free_resources", free_resources)
         batch_size = 2
         if draft_len is None:
             expected_draft_len = config.max_draft_len
@@ -71,7 +73,9 @@ def test_warmup_builders_resynchronize_stale_draft_buffers(
                 for request in batch.generation_requests
             )
             assert len(manager.kv_cache_map) == batch_size
+            assert create_cache.call_count == batch_size
         assert not manager.kv_cache_map
+        assert free_resources.call_count == batch_size
 
 
 def _warmup_request_split(num_locality_domains: int):

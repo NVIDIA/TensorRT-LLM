@@ -270,6 +270,7 @@ SharedPtr<CommittedPage> UncommittedPage::convertToCommitted(
         committed->inheritRetention(retentionSource != nullptr ? *retentionSource : *this);
     }
     // Move slot id to the committed page; invalidate our slot.
+    committed->fullDraftKvReceived = fullDraftKvReceived && numTokensInBlock == kvCache->tokensPerBlock();
     committed->setSlotId(slotId()); // asserts valid
     committed->readyEvent = std::move(readyEvent);
     resetSlot();

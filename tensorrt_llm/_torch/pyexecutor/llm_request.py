@@ -1103,6 +1103,8 @@ class LlmRequest(tensorrt_llm.bindings.internal.batch_manager.LlmRequest):
         self.is_cuda_graph_dummy = False
         self.py_kv_transfer_start_time = None
         self.py_kv_transfer_timed_out = False
+        # Agreed PP handoff stop while another stage still owns its receive.
+        self.py_pp_handoff_stop: Optional[Literal["cancel", "timeout"]] = None
         # Transfer evidence for accounting, never permission to release KV.
         # A peer cancellation counts as an error only without a matching client abort.
         self.py_kv_transfer_committed_cause: Optional[Literal[
@@ -1177,6 +1179,8 @@ class LlmRequest(tensorrt_llm.bindings.internal.batch_manager.LlmRequest):
         self.py_logprobs_mode = LogprobMode(
             logprobs_mode)  # handle passed a raw string
         self.py_disaggregated_params = None
+        self.py_disagg_handoff: Optional[dict] = None
+        self.py_disagg_draft_skipped_blocks: Optional[dict[int, int]] = None
         self.py_conversation_params = None
         # Prompt tokens beyond the conversation's previous turn, set by the
         # conversation-aware attention-DP router; None when not estimated.

@@ -902,6 +902,7 @@ def add_and_verify_request(
         valid_gen_transfer_workers = gen_transfer_workers
 
     unique_rid = uuid.uuid4().int & 0x7FFFFFFFFFFFFFFF
+    schedule_style = None if send_first else DisaggScheduleStyle.GENERATION_FIRST
     ctx_request = LlmRequest(
         request_id=ctx_request_id,
         max_new_tokens=1,
@@ -912,7 +913,9 @@ def add_and_verify_request(
         is_streaming=False,
         llm_request_type=LlmRequestType.LLMREQUEST_TYPE_CONTEXT_ONLY,
     )
-    ctx_request.py_disaggregated_params = DisaggregatedParams(disagg_request_id=unique_rid)
+    ctx_request.py_disaggregated_params = DisaggregatedParams(
+        disagg_request_id=unique_rid, schedule_style=schedule_style
+    )
 
     ctx_request.add_new_token(8 + ctx_request_id, 0)
     ctx_request.py_draft_tokens = [
@@ -946,6 +949,7 @@ def add_and_verify_request(
         ctx_dp_rank=ctx_dp_rank,
         ctx_info_endpoint=ctx_info_endpoint,
         disagg_request_id=unique_rid,
+        schedule_style=schedule_style,
     )
     # Add sequence to gen KV cache managers
     gen_kv_caches = []
@@ -1072,17 +1076,14 @@ def add_and_verify_request(
     for sender_session in sender_sessions:
         sender_session.wait_complete()
     for receiver_session in receiver_sessions:
-        receiver_session.wait_complete(blocking=True)
+        assert receiver_session.wait_complete(blocking=True) == WaitResult.COMPLETED
     if not send_first:
         for send_aux_task in send_aux_tasks:
             send_aux_task.wait()
 
-    # No aux is owed here, so whether the auxiliary task has landed does not change the status.
     sync_session_status = SessionStatus.TRANSFERRED
     for sender_session in sender_sessions:
         assert sender_session.status == sync_session_status
-    if not send_first:
-        time.sleep(0.1)
     for receiver_session in receiver_sessions:
         assert receiver_session.status == sync_session_status, (
             f"receiver_session.status={receiver_session.status}, "

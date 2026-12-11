@@ -50,7 +50,7 @@ from ..inputs.prompt_embeds import (plain_cache_salt, prompt_embeds_cache_salt,
 from ..llmapi.engine_client.executor import GenerationExecutor
 from ..llmapi.engine_client.postproc_worker import PostprocWorker
 from ..llmapi.engine_client.result import GenerationResult
-from ..llmapi.llm_args import BaseLlmArgs, ExecutorMemoryType
+from ..llmapi.llm_args import BaseLlmArgs, ExecutorMemoryType, TorchLlmArgs
 from ..llmapi.tokenizer import TokenizerBase
 from ..llmapi.tracer import global_tracer
 from ..llmapi.utils import _SyncQueue, configure_cpu_affinity, logger_debug
@@ -216,6 +216,8 @@ class BaseWorker(GenerationExecutor):
         self.checkpoint_loader = construct_checkpoint_loader(
             self.llm_args.checkpoint_loader,
             self.llm_args.checkpoint_format,
+            beam_kv_cache_scale_file=self.llm_args.beam_kv_cache_scale_file
+            if isinstance(self.llm_args, TorchLlmArgs) else None,
             mx_config=self.llm_args.mx_config,
             checkpoint_io_policy=self.llm_args.checkpoint_io_policy,
             load_format=self.llm_args.load_format,
