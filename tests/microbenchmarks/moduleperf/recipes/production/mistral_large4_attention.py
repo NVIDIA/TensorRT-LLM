@@ -495,7 +495,7 @@ def _runtime(torch: Any, cfg: Any, plan: Mapping[str, Any]) -> tuple[Any, Any]:
     return manager, metadata
 
 
-def _fill_cache(torch: Any, manager: Any, plan: Mapping[str, Any], gen: Any) -> None:
+def _fill_cache(torch: Any, manager: Any, gen: Any) -> None:
     """Synthetic history in the latent pool (fp8_ds_mla) and the indexer K-cache (fp8)."""
     # Latent pool: uint8 [blocks, owners, tokens_per_block, 656]; 512 e4m3 codes,
     # 4 fp32 power-of-two scales, 64 bf16 rope per token.
@@ -504,26 +504,19 @@ def _fill_cache(torch: Any, manager: Any, plan: Mapping[str, Any], gen: Any) -> 
     bytes_per_token = pool.shape[3]
     for token in range(pool.shape[1] * pool.shape[2]):
         token_flat = flat[:, token * bytes_per_token : (token + 1) * bytes_per_token]
-        token_flat[:, :512].copy_(
-            torch.randint(0, 256, token_flat[:, :512].shape, generator=gen, device=pool.device)
-        )
-        # Bytes 512:528 hold the 4 fp32 power-of-two tile scales (16 B), one per
-        # 128-code tile of the 512 NoPE codes; write 4 float32 1.0s (0x3F800000).
-        token_flat[:, 512:528].copy_(
-            torch.full(
-                (token_flat.shape[0], 4), 0x3F800000, dtype=torch.int32, device=pool.device
-            ).view(torch.uint8)
-        )
-        token_flat[:, 528:].copy_(
-            torch.randint(0, 256, token_flat[:, 528:].shape, generator=gen, device=pool.device)
-        )
+        # Fill floating-point values before packing them so the synthetic history is finite.
+        nope = token_flat[:, :512]
+        nope.copy_(_synthetic(torch, nope.shape, "fp8", pool.device, gen).view(torch.uint8))
+        token_flat[:, 512:528].view(torch.float32).fill_(1.0)
+        rope = token_flat[:, 528:].view(torch.bfloat16)
+        rope.copy_(_synthetic(torch, rope.shape, "bf16", pool.device, gen))
     # Indexer K-cache: e4m3 keys + one fp32 scale per key.
     index = manager.get_indexer_k_cache_buffers(LAYER)
     idx_flat = index.reshape(index.shape[0], -1)
     ihd = GEOMETRY["index_head_dim"]
     tpb = GEOMETRY["tokens_per_block"]
     keys = idx_flat[:, : tpb * ihd]
-    keys.copy_(torch.randint(0, 256, keys.shape, generator=gen, device=index.device))
+    keys.copy_(_synthetic(torch, keys.shape, "fp8", index.device, gen).view(torch.uint8))
     scales = torch.ones(idx_flat.shape[0], tpb, dtype=torch.float32, device=index.device)
     idx_flat[:, tpb * ihd :].copy_(scales.view(torch.uint8))
 
@@ -546,7 +539,7 @@ def make_inputs(run: Any, handle: Any, ctx: Any) -> Any:
     if requests is None:
         manager.shutdown()
         raise RuntimeError(f"{RECIPE.name}: the KV cache could not place {batch} requests")
-    _fill_cache(torch, manager, plan, gen)
+    _fill_cache(torch, manager, gen)
     metadata.all_rank_num_tokens = [batch] * 4
     metadata.prepare()
     # Derive the engine-sized state, then the step dict.

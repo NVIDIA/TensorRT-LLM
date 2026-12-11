@@ -142,9 +142,7 @@ def test_kv_cache_config_sets_the_token_quota(monkeypatch):
     llm_args = types.ModuleType("tensorrt_llm.llmapi.llm_args")
     llm_args.KvCacheConfig = _KvCacheConfig
     monkeypatch.setitem(sys.modules, "tensorrt_llm", types.ModuleType("tensorrt_llm"))
-    monkeypatch.setitem(
-        sys.modules, "tensorrt_llm.llmapi", types.ModuleType("tensorrt_llm.llmapi")
-    )
+    monkeypatch.setitem(sys.modules, "tensorrt_llm.llmapi", types.ModuleType("tensorrt_llm.llmapi"))
     monkeypatch.setitem(sys.modules, "tensorrt_llm.llmapi.llm_args", llm_args)
 
     plan = ml4.step_plan(_case())
@@ -153,6 +151,25 @@ def test_kv_cache_config_sets_the_token_quota(monkeypatch):
     assert captured["max_tokens"] == plan["max_tokens"]
     assert captured["max_tokens"] > 0
     assert captured["dtype"] == "fp8_ds_mla"
+
+
+def test_synthetic_history_matches_the_packed_cache_layout():
+    torch = pytest.importorskip("torch")
+
+    tpb = ml4.GEOMETRY["tokens_per_block"]
+    key_bytes = tpb * ml4.GEOMETRY["index_head_dim"]
+    latent = torch.zeros((2, 1, tpb, 656), dtype=torch.uint8)
+    indexer = torch.zeros((2, 1, key_bytes + tpb * 4), dtype=torch.uint8)
+    manager = types.SimpleNamespace(
+        get_latent_pool=lambda: latent, get_indexer_k_cache_buffers=lambda _: indexer
+    )
+    ml4._fill_cache(torch, manager, torch.Generator().manual_seed(7))
+
+    assert torch.isfinite(latent[..., :512].view(torch.float8_e4m3fn).float()).all()
+    assert torch.isfinite(latent[..., 528:].view(torch.bfloat16)).all()
+    assert torch.isfinite(indexer[..., :key_bytes].view(torch.float8_e4m3fn).float()).all()
+    torch.testing.assert_close(latent[..., 512:528].view(torch.float32), torch.ones(2, 1, tpb, 4))
+    torch.testing.assert_close(indexer[..., key_bytes:].view(torch.float32), torch.ones(2, 1, tpb))
 
 
 def test_a_renamed_production_symbol_fails_the_row():
