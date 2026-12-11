@@ -823,6 +823,7 @@ def test_native_paged_owner_indexer_and_graph(monkeypatch, ratio, queries):
     if ratio == 1:
         assert metadata.csa2_candidates[0].shape[0] == tokens  # Candidate blocks were published.
     bound = metadata.prepare_indexer(0)
+    assert metadata.csa2_indexer_max_seq_len == metadata.csa2_global_max_positions[0]
     ptrs = (
         bound.csa2_indexer_k_cache.data_ptr(),
         bound.csa2_indexer_block_table.data_ptr(),

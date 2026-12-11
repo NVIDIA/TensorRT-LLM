@@ -3463,12 +3463,14 @@ class _MHC(nn.Module):
         pre: torch.Tensor,
         norm_weight: torch.Tensor | None = None,
         norm_eps: float = 0.0,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        **kwargs,
+    ) -> tuple:
         post = torch.ones_like(pre)
         comb = torch.eye(residual.shape[1], device=residual.device).expand(
             residual.shape[0], -1, -1
         )
-        return pre, post, comb, self._norm(residual[:, 0, :], norm_weight, norm_eps)
+        outputs = pre, post, comb, self._norm(residual[:, 0, :], norm_weight, norm_eps)
+        return (*outputs, None) if kwargs.get("return_coeff_event") else outputs
 
     def post_mapping(
         self,
@@ -3491,16 +3493,18 @@ class _MHC(nn.Module):
         norm_eps: float = 0.0,
         nvfp4_scale: torch.Tensor | None = None,
         fp8_1x128: bool = False,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        **kwargs,
+    ) -> tuple:
         updated = self.post_mapping(x=x, residual=residual, post_layer_mix=post, comb_res_mix=comb)
         pre_own, post_own, comb_own = self.hc_coeffs(updated)
-        return (
+        outputs = (
             updated,
             pre_own,
             post_own,
             comb_own,
             self._norm(updated[:, 0], norm_weight, norm_eps),
         )
+        return (*outputs, None) if kwargs.get("return_coeff_event") else outputs
 
 
 def _build_layer(
@@ -3789,6 +3793,12 @@ def test_decoder_skip_bf16_gated_to_decode_only_swa_reuse(
     )
 
     seen_skip: list[bool] = []
+    attn_ready, ffn_ready = object(), object()
+    waited = []
+    monkeypatch.setattr(
+        torch.cuda, "current_stream", lambda: SimpleNamespace(wait_event=waited.append)
+    )
+    layer._v41_defer_post_mapping = path == "deferred"
     residual = torch.ones((4, 4, 8), dtype=torch.bfloat16)
     pre = torch.full((4, 4, 1), 0.25)
     post = torch.ones((4, 4, 1))
@@ -3798,24 +3808,39 @@ def test_decoder_skip_bf16_gated_to_decode_only_swa_reuse(
 
     def fake_split(*args, **kwargs):
         seen_skip.append(bool(kwargs["skip_bf16"]))
-        return residual, pre, post, comb, x_prev, None, dummy_mxfp8
+        return residual, pre, post, comb, x_prev, attn_ready, dummy_mxfp8
 
     def fake_fused(*args, **kwargs):
         seen_skip.append(bool(kwargs["skip_bf16"]))
-        return residual, pre, post, comb, x_prev, dummy_mxfp8
+        assert kwargs["return_coeff_event"]
+        return residual, pre, post, comb, x_prev, dummy_mxfp8, attn_ready
+
+    def traced_ffn_boundary(*args, **kwargs):
+        assert waited == [attn_ready]
+        return residual, pre, post, comb, x_prev, ffn_ready
+
+    def traced_post(*args, **kwargs):
+        assert waited == [attn_ready, ffn_ready]
+        return residual
 
     monkeypatch.setattr(layer.hc_attn, "split_hc_lagged", fake_split, raising=False)
     monkeypatch.setattr(layer.hc_attn, "fused_hc_lagged", fake_fused, raising=False)
 
+    monkeypatch.setattr(layer.hc_ffn, "fused_hc_lagged", traced_ffn_boundary)
+    monkeypatch.setattr(layer.hc_ffn, "post_mapping", traced_post)
     state = HCState.deferred(residual, pre_mix=pre, x_prev=x_prev, post_mix=post, comb_mix=comb)
     metadata = SimpleNamespace(num_ctx_tokens=num_ctx_tokens, all_rank_num_tokens=[4])
-    layer(torch.arange(4), state, metadata, **extra_kw)
+    output = layer(torch.arange(4), state, metadata, **extra_kw)
     assert seen_skip == [expected_skip]
+    if path == "deferred":
+        assert waited == [attn_ready] and output.coeff_event is ffn_ready
+        output.wait_coefficients()
+    assert waited == [attn_ready, ffn_ready]
 
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize(
-    "case", ["pair", "fallback", "mixed", "row_split", "live_rows", "breakable"]
+    "case", ["pair", "fallback", "mixed", "row_split", "live_rows", "breakable", "resolved"]
 )
 def test_decoder_prefill_mxfp8_boundary(monkeypatch: pytest.MonkeyPatch, case: str) -> None:
     """Forward a swizzled pair only for pure context and always retain the BF16 input."""
@@ -3846,12 +3871,16 @@ def test_decoder_prefill_mxfp8_boundary(monkeypatch: pytest.MonkeyPatch, case: s
                 torch.zeros(rows, dtype=torch.uint8),
             )
             refs.extend(weakref.ref(tensor) for tensor in pair)
-        return residual, pre, post, comb, x, pair
+        outputs = residual, pre, post, comb, x
+        return (*outputs, pair, None) if kwargs["mxfp8"] else (*outputs, None)
 
     forward = layer.self_attn.forward
 
     def attention(**kwargs):
-        assert kwargs["hidden_states"] is x
+        if case == "resolved":
+            refs.append(weakref.ref(kwargs["hidden_states"]))
+        else:
+            assert kwargs["hidden_states"] is x
         supplied = kwargs["hidden_states_mxfp8"]
         if has_pair:
             assert isinstance(supplied, v41.MhcPrefillInput) and supplied.pair is not None
@@ -3867,7 +3896,9 @@ def test_decoder_prefill_mxfp8_boundary(monkeypatch: pytest.MonkeyPatch, case: s
 
     monkeypatch.setattr(layer.hc_attn, "fused_hc_lagged", boundary, raising=False)
     monkeypatch.setattr(layer.self_attn, "forward", attention)
-    state = HCState.deferred(residual, pre_mix=pre, x_prev=x, post_mix=post, comb_mix=comb)
+    state = HCState.resolved(residual, pre_mix=pre)
+    if case != "resolved":
+        state = HCState.deferred(residual, pre_mix=pre, x_prev=x, post_mix=post, comb_mix=comb)
     layer(
         torch.arange(rows),
         state,

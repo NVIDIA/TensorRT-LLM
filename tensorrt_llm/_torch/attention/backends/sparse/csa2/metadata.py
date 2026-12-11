@@ -26,6 +26,7 @@ from tensorrt_llm._utils import (
 )
 from tensorrt_llm.math_utils import ceil_div
 
+from ..params import mqa_logits_tile_rows
 from . import host_prep
 from .block_select import PUBLISH_BLOCK, block_select_backend
 from .page_table_bounds import PageTableBounds
@@ -719,13 +720,18 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         requests = contexts if native_decode else len(ranges)
         chunk_size = self.indexer_max_chunk_size
         # The decoded fallback materializes per-head dot products over all keys.
-        budget = _INDEXER_MQA_LOGITS_ELEM_BUDGET
+        budget = getattr(
+            self.kv_cache_manager, "indexer_logits_budget", _INDEXER_MQA_LOGITS_ELEM_BUDGET
+        )
         if decoded:
             budget = max(1, budget // layout.index_heads)
 
-        def columns(width: int) -> int:
-            # DeepGEMM pads each compressed logits row to 256 columns
-            return -(-width // 256) * 256
+        alignment = (
+            1 if decoded else max(1, 128 // max(8, 1 << (layout.index_heads - 1).bit_length()))
+        )
+
+        def tile_rows(width: int) -> int:
+            return mqa_logits_tile_rows(ceil_div(width, 256) * 256, budget, alignment)
 
         rows, slices = [], []
         modes = [layout.layer(index) for index in layout.index_source_layer_ids]
@@ -742,7 +748,7 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
                 widest = (
                     max_positions if fixed else min(max_positions, (prefix + end - begin) // ratio)
                 )
-                step = max(1, min(chunk_size, budget // max(1, columns(widest))))
+                step = min(chunk_size, tile_rows(widest))
                 for start in range(begin, end, step):
                     stop = min(start + step, end)
                     width = (
@@ -754,10 +760,7 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
                     phase, group = raw[-1] if raw else (None, None)
                     if not decoded and phase == is_prefill and width > 0 and group[-1][2] > 0:
                         merged = max(width, *(block[2] for block in group))
-                        if (
-                            stop - group[0][0] <= chunk_size
-                            and (stop - group[0][0]) * columns(merged) <= budget
-                        ):
+                        if stop - group[0][0] <= min(chunk_size, tile_rows(merged)):
                             group.append(piece)
                             continue
                     raw.append((is_prefill, [piece]))

@@ -1533,7 +1533,6 @@ class DeepseekV41DecoderLayer(DeepseekV4DecoderLayer):
         Carry the FFN's pre to the next block in the returned HCState. The MoE may skip the
         filler rows ``unrouted_rows`` marks.
         """
-        # Coefficients the previous layer's split FFN boundary left on the coefficient stream.
         hc_state.wait_coefficients()
         residual = hc_state.residual
         pre_mix = hc_state.pre_mix
@@ -1843,8 +1842,11 @@ class DeepseekV41DecoderLayer(DeepseekV4DecoderLayer):
                     norm_eps=self.input_layernorm.variance_epsilon,
                     mxfp8=mxfp8,
                     skip_bf16=skip_bf16,
+                    sinkhorn_stream=self._mhc_coeff_stream,
+                    return_coeff_event=True,
                 )
                 residual, attn_pre, post_mix, comb_mix, layer_input = boundary[:5]
+                attn_coeff_event = boundary[-1]
                 if mxfp8 and boundary[5] is not None:
                     if prefill_mxfp8:
                         layer_input_mxfp8 = MhcPrefillInput(boundary[5])
@@ -1852,12 +1854,16 @@ class DeepseekV41DecoderLayer(DeepseekV4DecoderLayer):
                         layer_input_mxfp8 = MxFp8QuantizedTensor(*boundary[5], is_sf_swizzled=True)
                 del boundary
             else:
-                attn_pre, post_mix, comb_mix, layer_input = self.hc_attn.pre_mapping_lagged(
+                boundary = self.hc_attn.pre_mapping_lagged(
                     residual,
                     pre_mix,
                     norm_weight=self.input_layernorm.weight,
                     norm_eps=self.input_layernorm.variance_epsilon,
+                    sinkhorn_stream=self._mhc_coeff_stream,
+                    return_coeff_event=True,
                 )
+                attn_pre, post_mix, comb_mix, layer_input, attn_coeff_event = boundary
+                del boundary
         if skip_bf16:
             assert attn_metadata.num_ctx_tokens == 0, (
                 "skip_bf16 passes a stale BF16 layer_input and is only safe when "
@@ -1919,7 +1925,7 @@ class DeepseekV41DecoderLayer(DeepseekV4DecoderLayer):
                 )
             )
         else:
-            residual, ffn_pre, post_mix, comb_mix, layer_input = self.hc_ffn.fused_hc_lagged(
+            boundary = self.hc_ffn.fused_hc_lagged(
                 x_attn,
                 residual,
                 post_mix,
@@ -1929,7 +1935,10 @@ class DeepseekV41DecoderLayer(DeepseekV4DecoderLayer):
                 norm_eps=self.post_attention_layernorm.variance_epsilon,
                 nvfp4_scale=nvfp4_scale,
                 fp8_1x128=self._shared_fp8_1x128,
+                sinkhorn_stream=self._mhc_coeff_stream,
+                return_coeff_event=True,
             )
+            residual, ffn_pre, post_mix, comb_mix, layer_input, ffn_coeff_event = boundary
         # The next layer's split entry loads its residual before its PDL wait, or all-reduces the
         # MoE output itself.
         trigger_allreduce_at_end = not (
