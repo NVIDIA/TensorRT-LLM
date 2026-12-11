@@ -279,17 +279,43 @@ class ZmqControlClient:
                 completion_thread.join(timeout=0.05)
 
 
-def _peek_native_stats(worker: object) -> list[object] | None:
-    """Return a non-destructive snapshot of buffered engine stats when supported."""
+def _peek_native_stats(worker: object) -> tuple[list[object], int] | None:
+    """Return (non-destructive stats snapshot, replaceable idle-heartbeat tail count)."""
     engine = getattr(worker, "engine", None)
+    peek_with_tail = getattr(engine, "_peek_iteration_stats_with_heartbeat_tail", None)
+    if callable(peek_with_tail):
+        rows, hb_tail = peek_with_tail()
+        return list(rows), int(hb_tail)
     peek = getattr(engine, "peek_latest_iteration_stats", None)
-    if callable(peek):
-        return list(peek())
     stats = getattr(engine, "stats", None)
     lock = getattr(engine, "stats_lock", None)
+    if callable(peek):
+        rows = list(peek())
+        hb_tail = 0
+        if lock is not None and isinstance(stats, (list, deque)):
+            with lock:
+                previous = getattr(engine, "_idle_heartbeat_rows", ())
+                count = len(previous)
+                if (
+                    count
+                    and len(stats) >= count
+                    and all(kept is row for kept, row in zip(list(stats)[-count:], previous))
+                ):
+                    hb_tail = count
+        return rows, hb_tail
     if lock is not None and isinstance(stats, (list, deque)):
         with lock:
-            return list(stats)
+            rows = list(stats)
+            previous = getattr(engine, "_idle_heartbeat_rows", ())
+            count = len(previous)
+            hb_tail = (
+                count
+                if count
+                and len(rows) >= count
+                and all(kept is row for kept, row in zip(rows[-count:], previous))
+                else 0
+            )
+            return rows, hb_tail
     return None
 
 
@@ -700,12 +726,15 @@ class ZmqControlServer:
         if not request.consume:
             peeked = _peek_native_stats(worker)
             if peeked is not None:
+                peeked_rows, hb_tail = peeked
                 pending = [
                     iteration_stats_from_native(_as_dict(row, worker._stats_serializer))
-                    for row in peeked
+                    for row in peeked_rows
                 ]
                 self._promote_evicted_peeked_stats(pending)
-                self._last_peeked_stats = pending
+                # Exclude replaceable idle-heartbeat tail rows from promotion tracking
+                # so replacing them in-place never promotes stale heartbeats into _stats.
+                self._last_peeked_stats = pending[:-hb_tail] if hb_tail > 0 else pending
                 history: deque[stats_pb2.IterationStats] = deque(
                     (*self._stats, *pending), maxlen=self._stats.maxlen
                 )

@@ -629,6 +629,52 @@ def test_control_unread_stats_preserve_attention_dp_siblings(
     adp_c = server11._get_iteration_stats(control_pb2.GetIterationStatsRequest(consume=True))
     assert [(r.iter, r.rank) for r in adp_c.stats] == [(8, 0), (8, 1), (10, 0), (10, 1)]
 
+    # Consume measured iter 8 first (leaving only replaceable heartbeat 9 in engine.stats),
+    # then peek heartbeat 9 before native replaces it with heartbeat 10: with 4 history
+    # slots, measured iter 8 must remain in history instead of being evicted by stale hb 9.
+    hb9_rows = [
+        {"iter": 9, "attentionDpRank": 0},
+        {"iter": 9, "attentionDpRank": 1},
+    ]
+    hb10_rows = [
+        {"iter": 10, "attentionDpRank": 0},
+        {"iter": 10, "attentionDpRank": 1},
+    ]
+    adp_only_hb_engine = SimpleNamespace(
+        _num_embeddings=256,
+        enable_iter_perf_stats=True,
+        max_stats_len=4,
+        stats=[
+            {"iter": 8, "attentionDpRank": 0},
+            {"iter": 8, "attentionDpRank": 1},
+        ],
+        stats_lock=threading.Lock(),
+        _idle_heartbeat_rows=[],
+    )
+    adp_only_hb_engine.peek_latest_iteration_stats = lambda: list(adp_only_hb_engine.stats)
+    worker12 = _Worker()
+    worker12.engine = adp_only_hb_engine
+    worker12.llm_args.iter_stats_max_iterations = 4
+
+    def _drain12() -> list[dict]:
+        rows, adp_only_hb_engine.stats = adp_only_hb_engine.stats, []
+        return rows
+
+    worker12.fetch_stats = _drain12
+    server12 = ZmqControlServer(worker12, get_unique_ipc_addr(), os.urandom(32))
+    c12_m8 = server12._get_iteration_stats(control_pb2.GetIterationStatsRequest(consume=True))
+    assert [(r.iter, r.rank) for r in c12_m8.stats] == [(8, 0), (8, 1)]
+    adp_only_hb_engine.stats = list(hb9_rows)
+    adp_only_hb_engine._idle_heartbeat_rows = list(hb9_rows)
+    h12_hb9 = server12._get_iteration_stats(control_pb2.GetIterationStatsRequest(consume=False))
+    assert [(r.iter, r.rank) for r in h12_hb9.stats] == [(8, 0), (8, 1), (9, 0), (9, 1)]
+    adp_only_hb_engine.stats = list(hb10_rows)
+    adp_only_hb_engine._idle_heartbeat_rows = list(hb10_rows)
+    h12_hb10 = server12._get_iteration_stats(control_pb2.GetIterationStatsRequest(consume=False))
+    assert [(r.iter, r.rank) for r in h12_hb10.stats] == [(8, 0), (8, 1), (10, 0), (10, 1)]
+    c12_hb10 = server12._get_iteration_stats(control_pb2.GetIterationStatsRequest(consume=True))
+    assert [(r.iter, r.rank) for r in c12_hb10.stats] == [(10, 0), (10, 1)]
+
 
 @pytest.mark.parametrize("max_count", [0, 1])
 def test_control_preserves_large_native_kv_event_batch(max_count: int) -> None:

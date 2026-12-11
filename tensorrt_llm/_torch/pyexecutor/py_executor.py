@@ -3773,14 +3773,19 @@ class PyExecutor:
     def can_shutdown(self) -> bool:
         return self.executor_request_queue.can_enqueue_control_request()
 
-    def peek_latest_iteration_stats(self):
-        """Return a non-destructive snapshot of buffered iteration stats."""
+    def _peek_iteration_stats_with_heartbeat_tail(self):
+        """Return (snapshot, replaceable_heartbeat_tail_count) without draining."""
         if not self.enable_iter_perf_stats:
-            return []
+            return [], 0
 
         with self.stats_lock:
             latest_stats = list(self.stats)
             pending = dict(self._pending_rank_observations)
+            previous = getattr(self, "_idle_heartbeat_rows", ())
+            count = len(previous)
+            hb_tail = (count if count and len(latest_stats) >= count and all(
+                kept is row
+                for kept, row in zip(latest_stats[-count:], previous)) else 0)
         if pending:
             for index in range(len(latest_stats) - 1, -1, -1):
                 entry = latest_stats[index]
@@ -3798,6 +3803,11 @@ class PyExecutor:
                     latest_stats[index] = ("per_rank_dict", row)
                 if not pending:
                     break
+        return latest_stats, hb_tail
+
+    def peek_latest_iteration_stats(self):
+        """Return a non-destructive snapshot of buffered iteration stats."""
+        latest_stats, _ = self._peek_iteration_stats_with_heartbeat_tail()
         return latest_stats
 
     def get_latest_iteration_stats(self):
