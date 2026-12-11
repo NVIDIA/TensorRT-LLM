@@ -1059,11 +1059,14 @@ def test_sm103_exact_softmax_spiky_snr_and_cuda_graph(
     gen_op(bank_v1, q_zero, idx1, lens1, bmm1_unit, bmm2_100, sinks_200ln2, out_b2_100)
     # Observable SM103 vs legacy context dispatch check on swa128: with sink=90 and bmm2=2^110,
     # SM103 produces ~4.76e-4 (>> 1e-12 FP8 scale floor) while legacy BF16-Q overflows exp2 to 0.
+    # Initialize outputs & scales with sentinels so a silent no-op write cannot pass.
     bmm2_110 = torch.tensor([2.0**110], device="cuda", dtype=torch.float32)
-    ctx_s90_fp8 = torch.empty((8, 1, 4096), device="cuda", dtype=torch.float8_e4m3fn)
-    ctx_s90_s = torch.empty((8, 32, 4), device="cuda", dtype=torch.float32)
-    leg_s90_fp8 = torch.empty_like(ctx_s90_fp8)
-    leg_s90_s = torch.empty_like(ctx_s90_s)
+    ctx_s90_fp8 = torch.full((8, 1, 4096), 0x5A, device="cuda", dtype=torch.uint8).view(
+        torch.float8_e4m3fn
+    )
+    ctx_s90_s = torch.full((8, 32, 4), -1.0, device="cuda", dtype=torch.float32)
+    leg_s90_fp8 = torch.full_like(ctx_s90_fp8.view(torch.uint8), 0x5A).view(torch.float8_e4m3fn)
+    leg_s90_s = torch.full_like(ctx_s90_s, -1.0)
     ctx_op(
         bank_v448,
         q_zero,
@@ -1092,6 +1095,17 @@ def test_sm103_exact_softmax_spiky_snr_and_cuda_graph(
         pos[:1],
         cs,
     )
+    # Disjoint interleaved FP8 view ([2, 3, 16384] with strides [49152, 32768, 1]) must succeed,
+    # while an overlapping FP8 view ([2, 3, 16384] with strides [40960, 32768, 1]) must be rejected.
+    ilv_buf = torch.full((131072,), 0x5A, device="cuda", dtype=torch.uint8).view(
+        torch.float8_e4m3fn
+    )
+    ilv_view = ilv_buf.as_strided((2, 3, 16384), (49152, 32768, 1))
+    ilv_s = torch.full((2, 128, 4), -1.0, device="cuda", dtype=torch.float32)
+    ilv_ref = torch.empty((2, 3, 16384), device="cuda", dtype=torch.float8_e4m3fn)
+    ilv_ref_s = torch.full_like(ilv_s, -1.0)
+    ctx_op(bank, q[:3], None, idx[:3], lens[:3], bmm1, bmm2, sinks, ilv_view, ilv_s, pos[:3], cs)
+    ctx_op(bank, q[:3], None, idx[:3], lens[:3], bmm1, bmm2, sinks, ilv_ref, ilv_ref_s, pos[:3], cs)
 
     # Negative logit scale bmm1=[-ln(2), -1] across 2, 65 and 129 live keys (both reduction boundaries).
     # Give key 1 a distinct V=-16 on channels 1..511 (score still 0 via ch 0) so dropping key 128 unambiguously fails.
@@ -1138,7 +1152,22 @@ def test_sm103_exact_softmax_spiky_snr_and_cuda_graph(
     assert torch.equal(sf_s90, exp_s90_sf)
     exp_b2_100 = torch.full_like(out_b2_100, 2.0**-100, dtype=torch.bfloat16)
     assert torch.equal(out_b2_100.view(torch.int16), exp_b2_100.view(torch.int16))
-    assert (ctx_s90_fp8.float().abs() > 0).any() and (leg_s90_fp8.view(torch.uint8) == 0).all()
+    exp_ctx_s90 = 448.0 * (2.0**110) / (1.0 + math.exp(90.0))
+    ctx_s90_deq = (
+        ctx_s90_fp8.float().view(8, 1, 32, 128) * ctx_s90_s[:, :, :1].transpose(1, 2)[..., None]
+    )
+    assert (ctx_s90_s[:, :, 1:] == 0).all()
+    assert torch.allclose(
+        ctx_s90_deq, torch.full_like(ctx_s90_deq, exp_ctx_s90), rtol=0.1, atol=1e-6
+    )
+    assert (leg_s90_fp8.view(torch.uint8) == 0).all() and (leg_s90_s[:, :, 1:] == 0).all()
+    assert torch.equal(ilv_view.view(torch.uint8), ilv_ref.view(torch.uint8))
+    assert torch.equal(ilv_s, ilv_ref_s)
+    ovl_view = ilv_buf.as_strided((2, 3, 16384), (40960, 32768, 1))
+    with pytest.raises(RuntimeError, match="non-overlapping"):
+        ctx_op(
+            bank, q[:3], None, idx[:3], lens[:3], bmm1, bmm2, sinks, ovl_view, ilv_s, pos[:3], cs
+        )
 
     for k_live, out_neg in neg_outs.items():
         # 1 key with score 0 (weight 1, V=[0, -16...]) and (k_live-1) keys with score 1 (weight 0.5, V=1).
@@ -1179,18 +1208,76 @@ def test_sm103_exact_softmax_spiky_snr_and_cuda_graph(
         assert torch.equal(pad_view.view(torch.int16), dec_out.view(torch.int16))
         assert (pad_buf[:, HEADS * DIM :] == 11.0).all()
 
-        # Pre-staging alias guard must reject BF16 output aliasing attention_sinks or projected_quant_q.
+        # Verify backend._forward_gen_fmha rejects sink & projected_quant_q aliases BEFORE calling
+        # sparse_attn_predict (so projected_quant_q cannot be rescaled in place), while a non-aliasing
+        # control reaches sparse_attn_predict.
         packed_out = torch.empty((tokens, HEADS, DIM), device="cuda", dtype=torch.bfloat16)
         aliased_sinks = packed_out.view(torch.float32).reshape(-1)[:HEADS]
+        aliased_proj_q = (
+            packed_out.view(torch.uint8)
+            .reshape(-1)[: tokens * HEADS * DIM]
+            .view(torch.float8_e4m3fn)
+            .view(tokens, HEADS, DIM)
+        )
+        clean_proj_q = q.clone()
+        q_bf16_in = q.to(torch.bfloat16)
+        fake_backend_meta = SimpleNamespace(
+            num_tokens=tokens,
+            gen_fmha_bank=(bank, 0),
+            prepared_indices=idx,
+            prepared_lens=lens,
+            mla_bmm1_scale=bmm1,
+            mla_bmm2_scale=bmm2,
+        )
+        backend_stub = SimpleNamespace(num_heads=HEADS)
+        staging_calls = 0
+
+        def _forbid_staging(*_a, **_kw):
+            nonlocal staging_calls
+            staging_calls += 1
+            raise AssertionError("sparse_attn_predict must not run on aliased BF16 output")
+
+        backend_stub.sparse_attn_predict = _forbid_staging
+        args_sink_alias = SimpleNamespace(
+            output=packed_out,
+            attention_sinks=aliased_sinks,
+            quant_q_buffer=q,
+            sparse_backend_args=SimpleNamespace(state=None, projected_quant_q=clean_proj_q),
+        )
         with pytest.raises(ValueError, match="alias"):
-            gen_fmha.validate_gen_fmha_output(
-                q, tokens, HEADS, packed_out, fake_meta, sinks=aliased_sinks
+            csa2_backend.CSA2TrtllmAttention._forward_gen_fmha(
+                backend_stub, q_bf16_in, fake_backend_meta, args_sink_alias
             )
-        aliased_proj_q = packed_out.view(torch.float8_e4m3fn)
+        args_proj_alias = SimpleNamespace(
+            output=packed_out,
+            attention_sinks=sinks,
+            quant_q_buffer=q,
+            sparse_backend_args=SimpleNamespace(state=None, projected_quant_q=aliased_proj_q),
+        )
         with pytest.raises(ValueError, match="alias"):
-            gen_fmha.validate_gen_fmha_output(
-                q, tokens, HEADS, packed_out, fake_meta, projected_quant_q=aliased_proj_q
+            csa2_backend.CSA2TrtllmAttention._forward_gen_fmha(
+                backend_stub, q_bf16_in, fake_backend_meta, args_proj_alias
             )
+        assert staging_calls == 0
+
+        # Non-aliasing control reaches sparse_attn_predict.
+        def _record_staging(*_a, **_kw):
+            nonlocal staging_calls
+            staging_calls += 1
+            raise StopIteration("reached_staging")
+
+        backend_stub.sparse_attn_predict = _record_staging
+        args_ok = SimpleNamespace(
+            output=packed_out,
+            attention_sinks=sinks,
+            quant_q_buffer=q,
+            sparse_backend_args=SimpleNamespace(state=None, projected_quant_q=clean_proj_q),
+        )
+        with pytest.raises(StopIteration, match="reached_staging"):
+            csa2_backend.CSA2TrtllmAttention._forward_gen_fmha(
+                backend_stub, q_bf16_in, fake_backend_meta, args_ok
+            )
+        assert staging_calls == 1
 
         pad_before = pad_buf.clone()
         q_before = q.clone()
@@ -1340,8 +1427,9 @@ def test_sm103_gen_fmha_high_batch_queue_wrap_concurrent_and_pdl_graph() -> None
     assert torch.equal(out_mx[:, nz].view(torch.uint8), exp_fp8[:, nz].view(torch.uint8))
     assert (out_mx[:, ~nz].view(torch.uint8) == 0).all() and torch.equal(out_mx_s, exp_sf)
 
-    # 3. High-batch (12w) PDL CUDA Graph replay with in-graph producer->PDL-consumer dependency and
-    #    mutated inputs between replays.
+    # 3. High-batch (12w) PDL CUDA Graph replay with in-graph input copies and mutated replays
+    #    (real early-releasing staging producer -> PDL gen_fmha graph capture is covered end-to-end
+    #    by test_ratio2_group_large_decode_on_gen_fmha above).
     cg_out = torch.full_like(out_bf16, 5.0)
     cg_lens_src = lens.clone()
     cg_q_src = q.clone()
