@@ -70,3 +70,5 @@ l0_gb300_multi_nodes_node2_gpu8:
   # DeepSeek-V4.1-Flash dep at 8 ranks (generation role, attention DP + EP8 + lm_head TP in ADP, two trays): the
   # deployed engine (MegaMoE, static EPLB with warmup placement, DSpark). Its TRTLLM-runner row runs in QA.
   - accuracy/modeling_v2/deepseek_v41/flash_nvfp4__sm_103__dep/test_accuracy.py::TestModelingV2DeepseekV41FlashNvfp4Sm103Dep::test_gsm8k[dep8-dspark] TIMEOUT (120)
+  # Hy4-Flash FP8 modeling_v2 sm_103 unified target, post-merge: 2-node 8-GPU TEP8 e2e gate.
+  - accuracy/modeling_v2/hyv4_flash/hy4_flash_fp8__sm_103__unified/test_e2e.py::TestModelingV2Hy4FlashFp8Sm103Unified::test_e2e[core-e2e-tep8] TIMEOUT (60)

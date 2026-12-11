@@ -220,3 +220,12 @@ l0_gb300_multi_gpus:
   - accuracy/test_llm_api_pytorch.py::TestDeepSeekV41::test_breakable_prefill_cuda_graph TIMEOUT (60)
   # NVFP4 DSpark attention-DP4 gate with FP8 Engram tables (pre-merge runs the MXFP4-table export).
   - accuracy/test_llm_api_pytorch.py::TestDeepSeekV41::test_gsm8k_dspark[nvfp4-dp4] TIMEOUT (120)
+  # Hy4-Flash FP8 modeling_v2 sm_103 unified target, post-merge: 4-GPU layouts and feature e2e gates
+  # (core-e2e-tep4 and dflash-e2e-tep4 run pre-merge in l0_gb300; core-e2e-tep8 runs in l0_gb300_multi_nodes_node2_gpu8).
+  - accuracy/modeling_v2/hyv4_flash/hy4_flash_fp8__sm_103__unified/test_e2e.py::TestModelingV2Hy4FlashFp8Sm103Unified::test_e2e[core-e2e-tp4] TIMEOUT (60)
+  - accuracy/modeling_v2/hyv4_flash/hy4_flash_fp8__sm_103__unified/test_e2e.py::TestModelingV2Hy4FlashFp8Sm103Unified::test_e2e[core-e2e-dep4] TIMEOUT (60)
+  - accuracy/modeling_v2/hyv4_flash/hy4_flash_fp8__sm_103__unified/test_e2e.py::TestModelingV2Hy4FlashFp8Sm103Unified::test_e2e[host_offload-e2e-tep4] TIMEOUT (60)
+  - accuracy/modeling_v2/hyv4_flash/hy4_flash_fp8__sm_103__unified/test_e2e.py::TestModelingV2Hy4FlashFp8Sm103Unified::test_e2e[multimodal-e2e-tep4] TIMEOUT (60)
+  - accuracy/modeling_v2/hyv4_flash/hy4_flash_fp8__sm_103__unified/test_e2e.py::TestModelingV2Hy4FlashFp8Sm103Unified::test_e2e[kv_fp8-e2e-tep4] TIMEOUT (60)
+  - accuracy/modeling_v2/hyv4_flash/hy4_flash_fp8__sm_103__unified/test_e2e.py::TestModelingV2Hy4FlashFp8Sm103Unified::test_e2e[chunked-e2e-tep4] TIMEOUT (60)
+  - accuracy/modeling_v2/hyv4_flash/hy4_flash_fp8__sm_103__unified/test_e2e.py::TestModelingV2Hy4FlashFp8Sm103Unified::test_e2e[reuse-e2e-tep4] TIMEOUT (60)

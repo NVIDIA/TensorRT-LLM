@@ -189,6 +189,10 @@ l0_gb300:
   # smallest whole-model gate of the deepseek_v41 targets (about 10-12 min on GB300). The 8-rank gates run
   # post-merge (l0_gb300_multi_nodes_node2_gpu8).
   - accuracy/modeling_v2/deepseek_v41/flash_nvfp4__sm_103__dep2/test_accuracy.py::TestModelingV2DeepseekV41FlashNvfp4Sm103Dep2::test_gsm8k TIMEOUT (60)
+  # Hy4-Flash FP8 modeling_v2 sm_103 unified target, pre-merge: flagship 4-GPU TEP4 and DFly2 e2e gates.
+  # The remaining 4-GPU and 8-GPU cases run post-merge (l0_gb300_multi_gpus, l0_gb300_multi_nodes_node2_gpu8).
+  - accuracy/modeling_v2/hyv4_flash/hy4_flash_fp8__sm_103__unified/test_e2e.py::TestModelingV2Hy4FlashFp8Sm103Unified::test_e2e[core-e2e-tep4] TIMEOUT (60)
+  - accuracy/modeling_v2/hyv4_flash/hy4_flash_fp8__sm_103__unified/test_e2e.py::TestModelingV2Hy4FlashFp8Sm103Unified::test_e2e[dflash-e2e-tep4] TIMEOUT (60)
 
 # K3 collectives, decode-path exchanges and the dep16 MegaMoE at EP4, four ranks in one
 # NVLink domain.
