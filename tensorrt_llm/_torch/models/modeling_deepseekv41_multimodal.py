@@ -158,6 +158,9 @@ class DeepseekV41ForConditionalGeneration(MultimodalModelMixin, PreTrainedModel)
     def load_draft_weights(self, weights, weight_mapper=None) -> None:
         self.llm.load_draft_weights(weights, weight_mapper=weight_mapper)
 
+    def pre_reload_weights(self) -> None:
+        self.llm.pre_reload_weights()
+
     def post_load_weights(self) -> None:
         self.llm.post_load_weights()
 
