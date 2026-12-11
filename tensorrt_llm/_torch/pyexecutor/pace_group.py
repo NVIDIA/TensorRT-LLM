@@ -119,8 +119,9 @@ class PaceGroup:
         self._send_lock = threading.Lock()
         self._epoch = 0
         self._poller = None
-        # The leader: each relay pair by the descriptor its wait polls.
+        # The leader: each relay pair by the descriptor its wait polls, and whether one failed.
         self._relay_at: dict[int, tuple[int, remote_wake.Channel, bytes]] = {}
+        self._relay_failed = False
         if leader:
             self._poller = select.poll()
             self._poller.register(progress.fileno(), select.POLLIN)
@@ -128,6 +129,17 @@ class PaceGroup:
                 fd = relay[1].wait_fd()
                 self._poller.register(fd, select.POLLIN)
                 self._relay_at[fd] = relay
+
+    @property
+    def relay_failed(self) -> bool:
+        """Whether one of the leader's relay ends failed, so its follower's relays end no pace.
+
+        The leader then votes the group onto the fixed sleep for good
+        (``DisaggTransferCoordinator.pace_vote``): with that follower still
+        alive, every later pace would end at once, leaving idle passes no
+        sleep at all.
+        """
+        return self._relay_failed
 
     def pace(self, epoch: int, since: int, timeout: Optional[float]) -> None:
         """This rank's part of the group's pace ``epoch``; ``since`` is its pass's ring snapshot.
@@ -175,6 +187,8 @@ class PaceGroup:
                 woke = self._progress.wait(since, left, poller=self._poller, ready=fds)
                 ready = [self._relay_at[fd] for fd in fds if fd in self._relay_at]
             relayed, lost = self._drain_relays(ready)
+            if failed or lost:
+                self._relay_failed = True
             if (
                 failed
                 or lost

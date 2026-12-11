@@ -1248,7 +1248,9 @@ def test_a_tcp_relay_landing_while_the_leader_reads_another_end_ends_the_next_pa
 
 def test_a_failed_relay_end_ends_the_leaders_pace_at_once():
     """An end whose arm fails, or whose read fails after the wait's poll reported it, ends the pace:
-    the next collective finds the follower gone."""
+    the next collective finds the follower gone. If that follower lives on, every later pace would
+    end at once too, so from then on the leader votes the group onto the fixed sleep. Fail-before:
+    the leader's vote still let the group park, and its idle passes got no sleep at all."""
     key = remote_wake.new_key()
 
     class _FailsAtArm(_QueuedRelay):
@@ -1261,6 +1263,9 @@ def test_a_failed_relay_end_ends_the_leaders_pace_at_once():
 
     for broken in (_FailsAtArm(), _FailsAtRead()):
         with _leader_with_relays([_QueuedRelay(), broken], key) as (progress, leader):
+            c = _coordinator(leader=True)
+            c._pace_group = leader
+            assert c.pace_vote()[0] == 2 | 1  # the gate is open, and a transfer waits
             since = progress.rings()
             writer = None
             if isinstance(broken, _FailsAtRead):
@@ -1272,6 +1277,8 @@ def test_a_failed_relay_end_ends_the_leaders_pace_at_once():
             if writer is not None:
                 writer.join(5)
             assert time.monotonic() - start < 0.5
+            assert c.pace_vote()[0] == 0, "the leader still let the group park"
+            assert leader.relay_failed
 
 
 class _World:
@@ -1596,7 +1603,7 @@ def _coordinator(
     from tensorrt_llm._torch.disaggregation.orchestration import coordinator
 
     c = object.__new__(coordinator.DisaggTransferCoordinator)
-    c._pace_group = SimpleNamespace(leader=leader, pace=Mock())
+    c._pace_group = SimpleNamespace(leader=leader, pace=Mock(), relay_failed=False)
     c._pace_leader = leader
     c._pause_hang_detector = contextlib.nullcontext
     c._registry = SimpleNamespace(has_queued_requests=Mock(return_value=queued))
