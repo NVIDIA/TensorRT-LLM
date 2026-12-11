@@ -842,9 +842,9 @@ class Qwen3NextGatedDeltaNet(nn.Module):
     # Row gates of the verify step's resident-weight in_proj_qkvz and split-K in_proj_ba (0: never).
     resident_min_rows: int = 0
     resident_ba_min_rows: int = 0
-    # Row gate of the verify replay + gated norm on the tcgen05 kernel (0: never), and its draft rows per request.
+    # Row gate of the verify replay + gated norm on the tcgen05 kernel (0: never), and its supported step widths.
     verify_tcgen05_min_rows: int = 0
-    verify_tcgen05_tokens: int = 0
+    verify_tcgen05_widths: tuple[int, ...] = ()
 
     def __init__(
         self,
@@ -1062,12 +1062,20 @@ class Qwen3NextGatedDeltaNet(nn.Module):
         ):
             from ...kernels.blackwell import gdn_verify_tcgen05 as tcgen05
 
-            tokens = model_config.spec_config.tokens_per_gen_step
+            spec = model_config.spec_config
+            widths = {spec.tokens_per_gen_step}
+            if spec.draft_len_schedule:
+                widths.update(draft_len + 1 for draft_len in spec.draft_len_schedule.values())
             hv, hk = self.num_v_heads_per_tp, self.num_k_heads_per_tp
-            if tcgen05.gdn_verify_tcgen05_supported(tokens, hv, hk, fp8_out=True):
+            supported_widths = tuple(
+                width
+                for width in sorted(widths)
+                if tcgen05.gdn_verify_tcgen05_supported(width, hv, hk, fp8_out=True)
+            )
+            if supported_widths:
                 # Compiled by cache_derived_state, once the out_proj quantization is known.
                 self.verify_tcgen05_min_rows = verify_tcgen05_min_rows
-                self.verify_tcgen05_tokens = tokens
+                self.verify_tcgen05_widths = supported_widths
         self.fused_split_copies = fused_prefill
         self.fused_prefill_conv = fused_prefill and gdn_prefill_conv_supported(
             self.head_k_dim,
@@ -1104,9 +1112,10 @@ class Qwen3NextGatedDeltaNet(nn.Module):
             # after loading and before any warm-up step or CUDA-graph capture, for an FP8QDQ out_proj only.
             from ...kernels.blackwell import gdn_verify_tcgen05 as tcgen05
 
-            tcgen05.compile_gdn_verify_tcgen05(
-                self.verify_tcgen05_tokens, self.num_v_heads_per_tp, self.num_k_heads_per_tp
-            )
+            for width in self.verify_tcgen05_widths:
+                tcgen05.compile_gdn_verify_tcgen05(
+                    width, self.num_v_heads_per_tp, self.num_k_heads_per_tp
+                )
         self._refresh_fused_in_proj()
 
     def _fused_in_proj_eligible(self) -> bool:
@@ -1398,12 +1407,15 @@ class Qwen3NextGatedDeltaNet(nn.Module):
             return None
         draft_token_num = spec_metadata.runtime_draft_len + 1
         replay_metadata = kv_cache_manager.get_replay_state_update_metadata()
-        if (
-            replay_metadata is None
-            or draft_token_num != replay_metadata.replay_step_width
-            or num_rows != num_decodes * draft_token_num
-        ):
+        if replay_metadata is None or num_rows != num_decodes * draft_token_num:
             return None
+        validate_replay_active_width(
+            draft_token_num,
+            replay_metadata.replay_step_width,
+            supports_dynamic_draft_len=getattr(
+                kv_cache_manager, "supports_dynamic_draft_len", False
+            ),
+        )
         layer_cache = kv_cache_manager.mamba_layer_cache(self.layer_idx)
         if layer_cache is None or layer_cache.intermediate_conv_window is None:
             return None
@@ -1445,7 +1457,7 @@ class Qwen3NextGatedDeltaNet(nn.Module):
         verify = torch.ops.trtllm.gdn_verify
         if (
             0 < self.verify_tcgen05_min_rows <= mixed_qkv.shape[0]
-            and plan.draft_token_num == self.verify_tcgen05_tokens
+            and plan.draft_token_num in self.verify_tcgen05_widths
             and self.norm.fp8_scale is not None
         ):
             from ...kernels.blackwell.gdn_verify_tcgen05 import gdn_verify_tcgen05 as verify
@@ -1488,7 +1500,7 @@ class Qwen3NextGatedDeltaNet(nn.Module):
                 weight=plan.conv_weight,
                 state=layer_cache.conv,
                 slots=plan.state_indices,
-                windows=layer_cache.intermediate_conv_window,
+                windows=layer_cache.intermediate_conv_window[:, : plan.draft_token_num],
                 tokens=plan.draft_token_num,
             ),
         )
@@ -1538,7 +1550,7 @@ class Qwen3NextGatedDeltaNet(nn.Module):
             weight=plan.conv_weight,
             state=layer_cache.conv,
             slots=plan.state_indices,
-            windows=layer_cache.intermediate_conv_window,
+            windows=layer_cache.intermediate_conv_window[:, : plan.draft_token_num],
             tokens=plan.draft_token_num,
         )
         weight = qkvz.weight

@@ -1683,11 +1683,11 @@ def test_gdn_schedule_requires_variable_width_replay(backend):
         mamba_pp_layers=[0],
         n_groups_per_rank=1,
     )
-    if backend in ("mtp", "cached"):
+    if backend in ("mtp", "cached", "fused"):
         state.validate(layout)
     else:
         with pytest.raises(
-            ValueError, match="schedules require GDN MTP replay or unfused Triton cached replay"
+            ValueError, match="schedules require GDN MTP replay or Triton-format cached replay"
         ):
             state.validate(layout)
     # Fixed-width deployments retain their existing backend choices.
@@ -1726,7 +1726,7 @@ def test_gdn_mtp_zero_draft_step_commits_target_state(backend, family):
         state = GDNReplayState(4, use_flashinfer_ring=backend == "ring")
         state.fused_verify = backend == "fused"
     manager._speculative_state = state
-    replay = backend in ("mtp", "cached")
+    replay = backend in ("mtp", "cached", "fused")
     manager.accepted_counts = None
     worker = SimpleNamespace(
         _execute_guided_decoder_if_present=lambda logits: None,
@@ -1784,3 +1784,62 @@ def test_gdn_replay_metadata_uses_decode_width_in_mixed_batches(monkeypatch, num
     assert calls["args"][1].tolist() == list(range(num_contexts, 3))
     assert calls["args"][2].tolist() == list(range(4 + num_contexts, 7))
     assert replay.replay_step_width == 8
+
+
+@skip_no_cuda
+@pytest.mark.parametrize("schedule,expected", [(None, (7,)), ({2: 6, 4: 3, 6: 1, 8: 0}, (2, 4, 7))])
+def test_gdn_tcgen05_selects_scheduled_widths(schedule, expected):
+    from tensorrt_llm.llmapi.llm_args import MTPDecodingConfig
+
+    config = Qwen3NextConfig(
+        architectures=["Qwen3NextForCausalLM"],
+        hidden_size=16,
+        linear_num_key_heads=1,
+        linear_num_value_heads=2,
+        linear_key_head_dim=128,
+        linear_value_head_dim=128,
+        linear_conv_kernel_dim=4,
+        torch_dtype=torch.bfloat16,
+    )
+    layer = Qwen3NextGatedDeltaNet(
+        ModelConfig(
+            pretrained_config=config,
+            spec_config=MTPDecodingConfig(max_draft_len=6, draft_len_schedule=schedule),
+        ),
+        aux_stream=None,
+        layer_idx=0,
+        fused_verify=True,
+        verify_tcgen05_min_rows=1,
+    )
+    assert layer.verify_tcgen05_widths == expected
+
+
+@pytest.mark.cpu_only
+def test_gdn_fused_inproj_uses_active_width_view(monkeypatch):
+    from tensorrt_llm._torch.modules.mamba import gdn_mixer
+
+    layer = Qwen3NextGatedDeltaNet.__new__(Qwen3NextGatedDeltaNet)
+    torch.nn.Module.__init__(layer)
+    layer.conv_dim_per_tp, layer.num_v_heads_per_tp, layer.head_v_dim = 8, 2, 4
+    layer.in_proj_qkvz = object()
+    windows = torch.empty(5, 8, 8, 3)
+    plan = SimpleNamespace(
+        draft_token_num=2,
+        conv_weight=torch.empty(8, 4),
+        state_indices=torch.tensor([0, 1, 2]),
+        layer_cache=SimpleNamespace(conv=object(), intermediate_conv_window=windows),
+    )
+    calls = {}
+    monkeypatch.setattr(gdn_mixer, "low_m_gemm_dispatcher", lambda _: object())
+
+    def project(hidden_states, h_fp8, conv):
+        calls.update(conv)
+        return torch.zeros(6, 16), torch.zeros(6, 4)
+
+    layer._lowm_in_proj = project
+    layer._fused_verify_replay_norm = lambda *args: "verified"
+    assert layer._fused_verify_inproj(torch.empty(6, 2), None, plan) == "verified"
+    assert calls["windows"].shape == (5, 2, 8, 3)
+    assert calls["windows"].stride() == windows.stride()
+    assert calls["windows"].data_ptr() == windows.data_ptr()
+    assert calls["tokens"] == 2

@@ -344,7 +344,7 @@ class GDNReplayState(ABC):
             and not self.supports_dynamic_draft_len
         ):
             raise ValueError(
-                "GDN draft-length schedules require GDN MTP replay or unfused Triton cached replay"
+                "GDN draft-length schedules require GDN MTP replay or Triton-format cached replay"
             )
         if context.n_groups_per_rank <= 0 and context.mamba_pp_layers:
             raise ValueError("GDN replay requires at least one state group per rank")
@@ -540,9 +540,7 @@ class GDNCachedReplayState(GDNReplayState):
 
     verify_mode: ClassVar[GDNVerifyMode] = GDNVerifyMode.CACHED_REPLAY
 
-    @property
-    def supports_dynamic_draft_len(self) -> bool:
-        return not self.fused_verify
+    supports_dynamic_draft_len = True
 
     @override
     def __init__(self, tokens_per_gen_step: int) -> None:
