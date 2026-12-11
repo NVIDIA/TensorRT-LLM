@@ -1080,6 +1080,7 @@ class LlmRequest(tensorrt_llm.bindings.internal.batch_manager.LlmRequest):
                 encoder_input_tokens, "tolist") else list(encoder_input_tokens))
             self.encoder_tokens = encoder_tokens
         self.py_return_encoder_output = return_encoder_output
+        self.reset_teardown_state(clear_terminal_intent=True)
         self.py_client_id = client_id
         self.py_request_id = self.request_id
         self.py_llm_request_type = self.llm_request_type
@@ -1182,6 +1183,8 @@ class LlmRequest(tensorrt_llm.bindings.internal.batch_manager.LlmRequest):
         self.py_uncached_prefill_tokens: int | None = None
         # Set once the V2 scheduler has checked that estimate against the prefix cache.
         self.py_uncached_prefill_probed = False
+        # Held batch-wait iterations; set past limit on release.
+        self.py_batch_wait_iters = 0
         self.py_original_end_id = self.py_end_id
         self.py_bad_words = None
         self.py_no_repeat_ngram_size = None
@@ -1194,7 +1197,7 @@ class LlmRequest(tensorrt_llm.bindings.internal.batch_manager.LlmRequest):
         self.py_prompt_embeds_key_memo: Optional[tuple[
             list[int], list[Optional[bytes]]]] = None
         # The largest id of a prompt the prompt-tail transport restored
-        # (executor/prompt_tail.py) when recorded; None: admission scans it.
+        # (llmapi/engine_client/prompt_tail.py) when recorded; None: admission scans it.
         self.py_prompt_token_bound: Optional[int] = None
         # Set once decoder-tail batching has held this context's final window for a pass.
         self.py_ctx_decoder_held = False
@@ -1300,11 +1303,26 @@ class LlmRequest(tensorrt_llm.bindings.internal.batch_manager.LlmRequest):
             self._cached_tokens = value
             self._cached_tokens_set = True
 
+    def reset_teardown_state(self, *, clear_terminal_intent: bool) -> None:
+        """Start an allocation lifetime with fresh release and PP-vote state.
+
+        Resource release and PP agreement apply to one allocation and reset on
+        every replay. Terminal intent and completed teardown belong to the
+        request: recompute preserves them so a failed victim cannot replay.
+        Construction and legacy pause explicitly start a nonterminal lifetime.
+        """
+        self.py_request_resources_released = False
+        self.py_request_pp_termination_agreed = False
+        if clear_terminal_intent:
+            self.py_request_termination_requested = False
+            self.py_request_terminated = False
+
     def _initialize_execution_state(self,
                                     *,
                                     seq_slot: Optional[int],
                                     orig_prompt_len: int,
                                     clear_draft_tokens: bool = False) -> None:
+        self.reset_teardown_state(clear_terminal_intent=False)
         self.py_prompt_len = self.prompt_len
         self.py_orig_prompt_len = orig_prompt_len
         self.py_max_new_tokens = self.max_new_tokens
@@ -1963,7 +1981,7 @@ def executor_request_to_llm_request(
     # The int32 array skips a Python int per prompt token.
     input_tokens = (input_token_ids if input_token_ids is not None else
                     executor_request.get_input_token_ids_array())
-    # A frontend may have sent only the prompt tail (executor/prompt_tail.py); the
+    # A frontend may have sent only the prompt tail (llmapi/engine_client/prompt_tail.py); the
     # ids delivered to an attention-DP owner rank are that same tail.
     trimmed_prefix = inputs.prompt_trimmed_prefix
     prompt_token_bound = None

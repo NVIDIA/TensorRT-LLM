@@ -157,6 +157,9 @@ cache_transceiver_config:
   max_tokens_in_buffer: <int>
   kv_transfer_timeout_ms: <int>
   kv_cache_bounce_size_mb: <int>
+  nixl_progress_thread_delay_us: <int>
+  nixl_num_workers: <int>
+  enable_nixl_numa_affinity: <bool>
 ```
 
 `backend` selects the communication library used to transfer the KV cache. Set it to `NIXL`, which transfers over RDMA / NVLink. The field has no default — if it is left unset, the worker still starts, but it brings up no cache transceiver and rejects the disaggregated requests it is then routed. Set the same value on the context and the generation worker.
@@ -204,6 +207,14 @@ By default, only writes with at least 1024 descriptors averaging at most 16 KiB 
 The two sides must also agree on `request_timeout_ms` (an `agent_bounce_params` key) and on the effective chunk size, `min(max_chunk_size, buffer size rounded down to a power of two)`. With the default `max_chunk_size` (32 MiB), the chunk sizes can only differ when a buffer is smaller than 32 MiB. If either value differs, the worker logs a WARNING when it first loads the peer's metadata, and then uses standard NIXL for that peer without further messages.
 
 `agent_bounce_buffer_enable` is deprecated and ignored. Remove it from existing configs.
+
+#### NIXL transfer agent tuning (Python transceiver)
+
+The following `cache_transceiver_config` fields configure the C++ NIXL bindings agent (`TRTLLM_USE_PY_NIXL_KVCACHE=0`) used by the Python (v2) transceiver (`transceiver_runtime: PYTHON`). They are ignored with a warning when explicitly set on the deprecated C++ transceiver or pure-Python NIXL agent.
+
+- `nixl_progress_thread_delay_us` (default `null`, range `0..2147483647`): sets the event-wait timeout (in microseconds) for the disaggregated transceiver's NIXL progress thread. When `null` (default), it resolves to `2000` us on UCX and `0` us on LIBFABRIC. On UCX, a positive delay arms UCX worker event fds and waits in `poll()` for `ceil(delay_us / 1000)` ms — armed worker events wake immediately and active status checks progress UCX directly without waiting for the progress thread, eliminating idle CPU spin-polling. On LIBFABRIC, the progress thread sleeps for the full duration after each idle pass, so `null` keeps `0` us on LIBFABRIC/EFA and an explicit positive value logs a warning. Set to `0` for zero-timeout spin-polling; scoped per agent so remote-cache NIXL agents in the same process keep `0` us polling.
+- `nixl_num_workers` (default `null`, range `1..256`): sets the number of **shared** UCX workers for the C++ NIXL transfer agent (added on top of dedicated `TRTLLM_NIXL_NUM_THREADS` workers when `num_threads > 0` so shared workers are never clamped to 1). Ignored with a one-time warning on non-UCX backends such as LIBFABRIC. When `null`, it falls back to `TRTLLM_NIXL_NUM_WORKERS` (raw total UCX worker count) if set, otherwise the backend default (`1` shared worker). An explicit positive integer overrides `TRTLLM_NIXL_NUM_WORKERS`.
+- `enable_nixl_numa_affinity` (default `false`): opt-in NUMA pinning for `nixlAgent` and backend initialization to the host NUMA node local to the rank's GPU, intersected with the calling thread's existing CPU affinity mask (fail-closed if disjoint). Only takes effect when worker-level NUMA affinity is opted out (`TLLM_NUMA_AWARE_WORKER_AFFINITY=0`); when worker-level affinity is active (unset or `1`), the worker affinity policy already governs thread placement and setting this flag to `true` logs a one-time warning and has no effect.
 
 #### KV transfer lifecycle enforcement (PACT)
 
@@ -458,8 +469,8 @@ With `bounded_replay_on_generation: false` (the default), a generation-only
 DSpark configuration leaves the prompt's draft KV unset. Native transfer rejects
 the mismatched layout at handoff. To migrate, enable the same DSpark configuration
 on both roles or disable it on both, and run the same TensorRT-LLM release on every
-worker. Restart generation workers after updating the context workers because
-generation caches the failed handshake per context endpoint.
+worker. After correcting the context configuration, a new request revalidates
+the native handshake once the generation worker's cached rejection expires.
 
 ### DeepSeek-V4.1 context decoder weights
 

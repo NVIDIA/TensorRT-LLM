@@ -901,7 +901,7 @@ def _register_fake():
         out_hidden_size = valid_hidden_size if valid_hidden_size is not None else hidden_size
 
         if output is not None:
-            return output
+            return hidden_states.new_empty(0, dtype=output.dtype)
 
         return hidden_states.new_empty((num_tokens, out_hidden_size),
                                        dtype=torch.bfloat16)

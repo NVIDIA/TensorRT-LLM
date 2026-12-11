@@ -144,7 +144,7 @@ def _spec_proto_to_counters(spec: ProtoMessage) -> object | None:
         accepted_per_pos = [total_a]
     totals = (total_a, total_d)
     try:
-        from tensorrt_llm.executor.result import _SpecDecCounters
+        from tensorrt_llm.llmapi.engine_client.result import _SpecDecCounters
 
         return _SpecDecCounters(
             per_pos_drafted=drafted_per_pos,
