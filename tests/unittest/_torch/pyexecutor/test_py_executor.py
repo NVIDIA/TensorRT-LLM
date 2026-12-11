@@ -1085,6 +1085,9 @@ def test_failed_sequence_group_gets_one_error_response(
     )
     executor._transfer_owns_request_blocks.return_value = False
     executor._held_transfer_failures.return_value = {}
+    executor._publish_responses_and_terminate = types.MethodType(
+        PyExecutor._publish_responses_and_terminate, executor
+    )
     ended_groups: dict = {}
     executor._ended_sequence_groups.return_value = ended_groups
 
@@ -1140,6 +1143,9 @@ def test_sequence_group_drains_in_publication_order(single: bool) -> None:
     )
     executor._transfer_owns_request_blocks.return_value = False
     executor._held_transfer_failures.return_value = {}
+    executor._publish_responses_and_terminate = types.MethodType(
+        PyExecutor._publish_responses_and_terminate, executor
+    )
     executor._enqueue_responses.side_effect = channel.publish
 
     with patch("tensorrt_llm._torch.pyexecutor.py_executor.prepare_response", side_effect=token):
@@ -1234,6 +1240,7 @@ def test_ended_sequence_group_retires_without_another_response() -> None:
     executor.gather_all_responses = False
     executor._free_request_resources = MagicMock()
     executor._release_multimodal_resources = MagicMock()
+    executor._can_release_request = MagicMock(return_value=True)
 
     def late_token() -> list[LlmResponse]:
         channel.publish([(1, LlmResponse(request_id=1, result=types.SimpleNamespace()))])
@@ -1259,6 +1266,7 @@ def test_ended_sequence_group_retires_without_another_response() -> None:
                 is_finished=finished,
                 state=state,
                 py_sequence_group=group,
+                py_request_terminated=False,
             ),
         )
         assert bool(late_token()) is reopened
@@ -1315,6 +1323,7 @@ def test_ended_group_key_stays_closed_for_its_staged_responses() -> None:
     executor.gather_all_responses = False
     executor._free_request_resources = MagicMock()
     executor._release_multimodal_resources = MagicMock()
+    executor._can_release_request = MagicMock(return_value=True)
     executor._staged_responses = channel.route(
         [(1, LlmResponse(request_id=1, result=types.SimpleNamespace()))]
     )
@@ -1329,6 +1338,7 @@ def test_ended_group_key_stays_closed_for_its_staged_responses() -> None:
                 parent_request_id=1 if is_child else None,
                 is_finished=True,
                 py_sequence_group=group,
+                py_request_terminated=False,
             ),
         )
     PyExecutor._flush_staged_responses(executor)
