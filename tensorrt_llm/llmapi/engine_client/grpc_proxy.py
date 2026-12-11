@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
-import contextvars
 import copy
 import dataclasses
 import ipaddress
@@ -218,9 +217,6 @@ DEFAULT_ENGINE_LOST_TIMEOUT_S = 30.0
 HEALTH_POLL_SECONDS = 5.0
 
 _T = TypeVar("_T")
-_STATS_FETCH_ABANDONED: contextvars.ContextVar[Callable[[], bool] | None] = contextvars.ContextVar(
-    "_trtllm_stats_fetch_abandoned", default=None
-)
 _HOST_RE = re.compile(r"[A-Za-z0-9._-]+")
 _DEFAULT_CHANNEL_OPTIONS: tuple[tuple[str, int], ...] = (
     ("grpc.max_send_message_length", 64 << 20),
@@ -1518,6 +1514,7 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
             engine_fatal=error.engine_fatal,
             http_status=error.http_status,
         )
+
     def _typed_row_errors(
         self,
         finalized: list[ZmqStepResponse | ErrorResponse | ResponseWrapper],
@@ -2515,7 +2512,6 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
             return []
         caps = self._caps_proto()
         gen_before = self._session_gen
-        is_abandoned = _STATS_FETCH_ABANDONED.get()
         if caps.HasField("metrics") and caps.metrics.iteration_stats:
             since_iter: int | None = None
             if len(self._last_iter_seen_by_rank) == 1 and None in self._last_iter_seen_by_rank:
@@ -2532,19 +2528,12 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
                 )
                 if self._session_gen != gen_before:
                     return []
-                # GetIterationStats is a non-consuming read: if the caller already timed out
-                # before cursor advancement, drop this response without moving
-                # _last_iter_seen_by_rank so the next poll re-reads every record cleanly.
-                if is_abandoned is not None and is_abandoned():
-                    return []
                 return self._collect_new_iteration_stats(resp.stats)
             except grpc.aio.AioRpcError:
                 return []
         try:
             raw_load = await self._control.get_load(timeout=eff_rpc_timeout)
             if self._session_gen != gen_before:
-                return []
-            if is_abandoned is not None and is_abandoned():
                 return []
             load = cast("_LoadInfoProto", raw_load)
             key = (
@@ -2564,22 +2553,14 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
     def _submit_fetch_stats(
         self, loop: asyncio.AbstractEventLoop, *, rpc_timeout: float
     ) -> tuple[concurrent.futures.Future[list[dict[str, object]]], Callable[[], None]] | None:
-        """Schedule ``_fetch_stats`` with a lock-guarded handoff that never drops on timeout/cancel."""
+        """Schedule ``_fetch_stats`` so any completed batch is salvaged into the pending buffer on timeout/cancel."""
         handoff_lock = threading.Lock()
         abandoned = False
         delivered: list[dict[str, object]] | None = None
 
-        def _is_abandoned() -> bool:
-            with handoff_lock:
-                return abandoned
-
         async def _run() -> list[dict[str, object]]:
             nonlocal delivered
-            token = _STATS_FETCH_ABANDONED.set(_is_abandoned)
-            try:
-                entries = await self._fetch_stats(rpc_timeout=rpc_timeout)
-            finally:
-                _STATS_FETCH_ABANDONED.reset(token)
+            entries = await self._fetch_stats(rpc_timeout=rpc_timeout)
             if not entries:
                 return []
             with handoff_lock:
@@ -2620,7 +2601,14 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
         # When called with timeout=0 (e.g., periodic non-blocking timer ticks), drain any
         # already-pushed session stats without issuing a network RPC, and give the cross-thread
         # wakeup a small bounded grace window so fut.result(timeout=0.0) does not always time out.
-        wait_timeout = eff_timeout if eff_timeout > 0.0 else min(self._control_timeout, 0.25)
+        # For positive timeouts, wait past the RPC deadline (matching GenerationExecutorProxy's
+        # timeout + 1.0 margin) so a reply that arrived within the RPC deadline is not abandoned
+        # when the proxy loop is briefly busy.
+        wait_timeout = (
+            eff_timeout + min(self._control_timeout, 1.0)
+            if eff_timeout > 0.0
+            else min(self._control_timeout, 0.25)
+        )
         submitted = self._submit_fetch_stats(loop, rpc_timeout=eff_timeout)
         if submitted is None:
             return self._drain_pending_stats()
@@ -2645,13 +2633,14 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
         if loop is None or self._closing or loop.is_closed():
             return self._drain_pending_stats()
         eff_timeout = self._control_timeout if timeout is None else max(float(timeout), 0.0)
+        wait_timeout = eff_timeout + min(self._control_timeout, 1.0) if eff_timeout > 0.0 else 0.0
         submitted = self._submit_fetch_stats(loop, rpc_timeout=eff_timeout)
         if submitted is None:
             return self._drain_pending_stats()
         cfut, abandon = submitted
         direct: list[dict[str, object]] = []
         try:
-            direct = await asyncio.wait_for(asyncio.wrap_future(cfut), timeout=eff_timeout)
+            direct = await asyncio.wait_for(asyncio.wrap_future(cfut), timeout=wait_timeout)
         except (asyncio.TimeoutError, TimeoutError, RuntimeError):
             abandon()
         except asyncio.CancelledError:
