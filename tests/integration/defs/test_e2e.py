@@ -526,7 +526,6 @@ def test_openai_chat_example(llm_root, llm_venv, backend: str):
             id="nvfp4-sm90-tp8",
             marks=[
                 skip_no_hopper,
-                pytest.mark.skip_device_not_contain(["H100"]),
                 pytest.mark.skip_less_device(8),
                 pytest.mark.skip_less_device_memory(80_000),
             ],

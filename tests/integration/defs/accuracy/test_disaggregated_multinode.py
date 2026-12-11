@@ -411,6 +411,7 @@ class TestDeepSeekV4ProDSparkMultinode(LlmapiAccuracyTestHarness):
             raise AssertionError(f"Unexpected Slurm node rank {NODE_RANK}")
 
 
+_SHORTCUT_HOPPER_TP8_MEMORY_MB = 80_000
 _SHORTCUT_H200_OR_BLACKWELL_MEMORY_MB = 100_000
 _SHORTCUT_SM103_BF16_TP4_MEMORY_MB = 200_000
 
@@ -455,11 +456,11 @@ def test_nemotron_shortcut_tp4_prefix_mtp_handoff(precision, record_property) ->
 
 @pytest.mark.timeout(5400)
 @skip_no_hopper
-@pytest.mark.skip_device_not_contain(["H100"])
 @pytest.mark.skip_less_device(8)
+@pytest.mark.skip_less_device_memory(_SHORTCUT_HOPPER_TP8_MEMORY_MB)
 @pytest.mark.parametrize("precision", ["nvfp4"])
 def test_nemotron_shortcut_tp8_handoff(precision, record_property) -> None:
-    """Eight-GPU Hopper H100 variant: GDP state and sparse index pages follow KV to generation."""
+    """Eight-GPU Hopper variant: GDP state and sparse index pages follow KV to generation."""
     _check_shortcut_handoff(record_property, precision, use_mtp=False, tp=8)
 
 
@@ -475,7 +476,7 @@ def test_nemotron_shortcut_tp8_handoff(precision, record_property) -> None:
         ),
         pytest.param(
             "nvfp4",
-            marks=pytest.mark.skip_device_not_contain(["H100"]),
+            marks=pytest.mark.skip_less_device_memory(_SHORTCUT_HOPPER_TP8_MEMORY_MB),
         ),
     ],
 )

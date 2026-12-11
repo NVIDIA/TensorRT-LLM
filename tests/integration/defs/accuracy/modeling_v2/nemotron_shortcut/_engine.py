@@ -12,7 +12,8 @@ from tensorrt_llm._utils import get_sm_version
 from ....conftest import skip_no_hopper, skip_pre_blackwell, skip_pre_hopper
 from .._env import scoped_env_overrides
 
-# 80-GiB H100 uses TP8 for quantized checkpoints; >=100 GiB (H200/Blackwell) fits TP4.
+# 80-GiB Hopper uses TP8 for quantized checkpoints; >=100 GiB (H200/Blackwell) fits TP4.
+HOPPER_TP8_MEMORY_MB = 80_000
 H200_OR_BLACKWELL_MEMORY_MB = 100_000
 # 4-GPU BF16 requires SM103 275-284 GiB (B300/GB300); exclude 183-189 GiB B200/GB200.
 SM103_BF16_TP4_MEMORY_MB = 200_000
@@ -66,8 +67,8 @@ def hopper_quantized_tp_params() -> list:
             id="tp8",
             marks=[
                 skip_no_hopper,
-                pytest.mark.skip_device_not_contain(["H100"]),
                 pytest.mark.skip_less_device(8),
+                pytest.mark.skip_less_device_memory(HOPPER_TP8_MEMORY_MB),
             ],
         ),
     ]
@@ -123,8 +124,8 @@ def shared_precision_params(
                         id=f"{precision}{suffix}-sm90-tp8",
                         marks=[
                             skip_no_hopper,
-                            pytest.mark.skip_device_not_contain(["H100"]),
                             pytest.mark.skip_less_device(8),
+                            pytest.mark.skip_less_device_memory(HOPPER_TP8_MEMORY_MB),
                         ],
                     )
                 )
