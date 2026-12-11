@@ -1057,6 +1057,28 @@ def test_sm103_exact_softmax_spiky_snr_and_cuda_graph(
     sinks_200ln2 = torch.full((HEADS,), 200.0 * math.log(2.0), device="cuda", dtype=torch.float32)
     out_b2_100 = torch.empty_like(out1)
     gen_op(bank_v1, q_zero, idx1, lens1, bmm1_unit, bmm2_100, sinks_200ln2, out_b2_100)
+    # Negative bmm2 (-1.0) + sink=75 on max_keys width (exercises both Swa2Epi and HalfRing) with BF16 & MXFP8:
+    # boosted oMax must keep |oScale| so non-RoPE blocks get UE8M0 scale byte 19 and E4M3 -384 (0xFC).
+    idx_w = torch.ones((1, max_keys), device="cuda", dtype=torch.int32)
+    bmm2_neg1 = torch.tensor([-1.0], device="cuda", dtype=torch.float32)
+    sinks_75 = torch.full((HEADS,), 75.0, device="cuda", dtype=torch.float32)
+    out_s75_neg = torch.empty_like(out1)
+    mx_s75_neg = torch.empty_like(mx_s90)
+    sf_s75_neg = torch.empty_like(sf_s90)
+    gen_op(bank_v448, q_zero, idx_w, lens1, bmm1_unit, bmm2_neg1, sinks_75, out_s75_neg)
+    gen_op(
+        bank_v448,
+        q_zero,
+        idx_w,
+        lens1,
+        bmm1_unit,
+        bmm2_neg1,
+        sinks_75,
+        mx_s75_neg,
+        sf_s75_neg,
+        pos[:1],
+        cs,
+    )
     # Observable SM103 vs legacy context dispatch check on swa128: with sink=90 and bmm2=2^110,
     # SM103 produces ~4.76e-4 (>> 1e-12 FP8 scale floor) while legacy BF16-Q overflows exp2 to 0.
     # Initialize outputs & scales with sentinels so a silent no-op write cannot pass.
@@ -1152,6 +1174,16 @@ def test_sm103_exact_softmax_spiky_snr_and_cuda_graph(
     assert torch.equal(sf_s90, exp_s90_sf)
     exp_b2_100 = torch.full_like(out_b2_100, 2.0**-100, dtype=torch.bfloat16)
     assert torch.equal(out_b2_100.view(torch.int16), exp_b2_100.view(torch.int16))
+    exp_s75_neg = torch.full_like(
+        out_s75_neg, -448.0 / (1.0 + math.exp(75.0)), dtype=torch.bfloat16
+    )
+    assert torch.equal(out_s75_neg.view(torch.int16), exp_s75_neg.view(torch.int16))
+    exp_s75_fp8, exp_s75_sf = inverse_rope_mxfp8(exp_s75_neg.flatten(1), pos[:1], cs, 8)
+    assert torch.equal(mx_s75_neg.view(torch.uint8), exp_s75_fp8.view(torch.uint8))
+    assert torch.equal(sf_s75_neg, exp_s75_sf)
+    # Pin non-RoPE blocks (channels 0..447 of each head) to scale byte 19 and E4M3 -384 (0xFC).
+    assert (mx_s75_neg.view(torch.uint8).view(8, 1, 8, DIM)[:, :, :, :448] == 0xFC).all()
+    assert (sf_s75_neg.view(8, 32, 512)[:, :, :4].reshape(8, 8, 16)[:, :, :14] == 19).all()
     exp_ctx_s90 = 448.0 * (2.0**110) / (1.0 + math.exp(90.0))
     ctx_s90_deq = (
         ctx_s90_fp8.float().view(8, 1, 32, 128) * ctx_s90_s[:, :, :1].transpose(1, 2)[..., None]
@@ -1163,6 +1195,9 @@ def test_sm103_exact_softmax_spiky_snr_and_cuda_graph(
     assert (leg_s90_fp8.view(torch.uint8) == 0).all() and (leg_s90_s[:, :, 1:] == 0).all()
     assert torch.equal(ilv_view.view(torch.uint8), ilv_ref.view(torch.uint8))
     assert torch.equal(ilv_s, ilv_ref_s)
+    ilv_covered = torch.zeros_like(ilv_buf.view(torch.uint8), dtype=torch.bool)
+    ilv_covered.as_strided((2, 3, 16384), (49152, 32768, 1)).fill_(True)
+    assert (ilv_buf.view(torch.uint8)[~ilv_covered] == 0x5A).all()
     ovl_view = ilv_buf.as_strided((2, 3, 16384), (40960, 32768, 1))
     with pytest.raises(RuntimeError, match="non-overlapping"):
         ctx_op(
@@ -1257,6 +1292,31 @@ def test_sm103_exact_softmax_spiky_snr_and_cuda_graph(
         with pytest.raises(ValueError, match="alias"):
             csa2_backend.CSA2TrtllmAttention._forward_gen_fmha(
                 backend_stub, q_bf16_in, fake_backend_meta, args_proj_alias
+            )
+        # Padded and misaligned BF16 outputs must also be rejected before staging runs.
+        args_padded = SimpleNamespace(
+            output=pad_view,
+            attention_sinks=sinks,
+            quant_q_buffer=q,
+            sparse_backend_args=SimpleNamespace(state=None, projected_quant_q=clean_proj_q),
+        )
+        with pytest.raises(ValueError, match="packed contiguous BF16"):
+            csa2_backend.CSA2TrtllmAttention._forward_gen_fmha(
+                backend_stub, q_bf16_in, fake_backend_meta, args_padded
+            )
+        misaligned_buf = torch.empty(
+            (tokens * HEADS * DIM + 1,), device="cuda", dtype=torch.bfloat16
+        )
+        misaligned_out = misaligned_buf[1:].view(tokens, HEADS, DIM)
+        args_misaligned = SimpleNamespace(
+            output=misaligned_out,
+            attention_sinks=sinks,
+            quant_q_buffer=q,
+            sparse_backend_args=SimpleNamespace(state=None, projected_quant_q=clean_proj_q),
+        )
+        with pytest.raises(ValueError, match="16-byte aligned"):
+            csa2_backend.CSA2TrtllmAttention._forward_gen_fmha(
+                backend_stub, q_bf16_in, fake_backend_meta, args_misaligned
             )
         assert staging_calls == 0
 

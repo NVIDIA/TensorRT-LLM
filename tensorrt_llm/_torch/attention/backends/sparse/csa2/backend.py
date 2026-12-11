@@ -464,18 +464,17 @@ class CSA2TrtllmAttention(TrtllmAttention):
 
     def _forward_gen_fmha(self, q, metadata, forward_args):
         """Stage this tile with its indices as bank rows, then attend with the ``gen_fmha`` core."""
-        from .gen_fmha import gen_sparse_attention, validate_gen_fmha_output
+        from .gen_fmha import gen_sparse_attention, validate_gen_fmha_pre_staging
 
         count = metadata.num_tokens
         state = getattr(forward_args.sparse_backend_args, "state", None)
         mxfp8 = None if state is None else state.output_mxfp8
         if mxfp8 is None and forward_args.output is not None:
-            validate_gen_fmha_output(
+            validate_gen_fmha_pre_staging(
                 q,
                 count,
                 self.num_heads,
                 forward_args.output,
-                metadata,
                 sinks=forward_args.attention_sinks,
                 projected_quant_q=getattr(
                     forward_args.sparse_backend_args, "projected_quant_q", None

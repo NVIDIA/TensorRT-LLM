@@ -41,6 +41,8 @@ def _gen_fmha_sm103_op_supported(device_index: int) -> bool:
         return False
     if not hasattr(torch.ops.trtllm, "csa2_sparse_gen_fmha_supported"):
         return False
+    if device_index == torch.cuda.current_device():
+        return bool(torch.ops.trtllm.csa2_sparse_gen_fmha_supported())
     with torch.cuda.device(device_index):
         return bool(torch.ops.trtllm.csa2_sparse_gen_fmha_supported())
 
@@ -78,31 +80,28 @@ def _ranges_overlap(a: tuple[int, int], b: tuple[int, int]) -> bool:
     return a[0] < a[1] and b[0] < b[1] and a[0] < b[1] and b[0] < a[1]
 
 
-def validate_gen_fmha_output(
+def validate_gen_fmha_pre_staging(
     q: torch.Tensor,
     tokens: int,
     heads: int,
     output: torch.Tensor,
-    metadata,
-    device_index: int | None = None,
     *,
     sinks: torch.Tensor | None = None,
     projected_quant_q: torch.Tensor | None = None,
 ) -> None:
-    """Validate a caller-supplied BF16 output BEFORE staging mutates ``q`` in place.
+    """Lightweight pre-staging check for a caller-supplied BF16 output in ``_forward_gen_fmha``.
 
-    The native SM103 op supports padded non-overlapping BF16 strides; the CuTe fallback writes a
-    packed layout using only the output base pointer, so padded BF16 destinations are rejected when
-    falling back to CuTe instead of silently overwriting padding.
+    Requires a packed contiguous, 16-byte-aligned, non-negated BF16 output matching ``q``'s shape on
+    ``q``'s device whose byte range does not overlap ``q``, ``projected_quant_q`` (which staging may
+    rescale in place), or ``sinks``. Metadata-owned bank, index, length, and scale buffers are
+    validated after staging by the native op's ``checkNoOutputAlias`` or by ``validate_gen_fmha_output``
+    on the CuTe fallback.
     """
     if tokens == 0:
         return
-    dev = q.device
-    if device_index is None:
-        device_index = dev.index if dev.index is not None else torch.cuda.current_device()
     if (
         not output.is_cuda
-        or output.device != dev
+        or output.device != q.device
         or output.dtype != torch.bfloat16
         or output.is_neg()
         or output.data_ptr() % 16 != 0
@@ -111,33 +110,35 @@ def validate_gen_fmha_output(
             "gen_fmha BF16 output must be non-negated, 16-byte aligned CUDA BF16 on the query device"
         )
     shape = tuple(output.shape)
-    if shape == (tokens, heads * HEAD_DIM):
-        if output.stride(1) != 1 or (
-            tokens > 1 and (output.stride(0) < heads * HEAD_DIM or output.stride(0) % 8 != 0)
-        ):
-            raise ValueError("gen_fmha 2D BF16 output has invalid or overlapping strides")
-        packed = output.is_contiguous()
-    elif shape == (tokens, heads, HEAD_DIM):
-        if (
-            output.stride(2) != 1
-            or output.stride(1) < HEAD_DIM
-            or output.stride(1) % 8 != 0
-            or (
-                tokens > 1
-                and (output.stride(0) < heads * output.stride(1) or output.stride(0) % 8 != 0)
-            )
-        ):
-            raise ValueError("gen_fmha 3D BF16 output has invalid or overlapping strides")
-        packed = output.is_contiguous()
-    else:
+    if shape != (tokens, heads * HEAD_DIM) and shape != (tokens, heads, HEAD_DIM):
         raise ValueError(
             f"gen_fmha BF16 output shape {shape} does not match ({tokens}, {heads}, {HEAD_DIM})"
         )
-    out_range = _tensor_byte_range(output)
+    if not output.is_contiguous():
+        raise ValueError("gen_fmha BF16 output must be packed contiguous BF16")
+    out_begin = output.data_ptr()
+    out_range = (out_begin, out_begin + output.numel() * 2)
+    for tensor in (q, projected_quant_q, sinks):
+        if tensor is not None and _ranges_overlap(out_range, _tensor_byte_range(tensor)):
+            raise ValueError("gen_fmha BF16 output must not alias live inputs")
+
+
+def validate_gen_fmha_output(
+    q: torch.Tensor,
+    tokens: int,
+    heads: int,
+    output: torch.Tensor,
+    metadata,
+    *,
+    sinks: torch.Tensor | None = None,
+) -> None:
+    """Validate a BF16 destination for the CuTe DSL fallback (which takes only the base pointer)."""
+    if tokens == 0:
+        return
+    validate_gen_fmha_pre_staging(q, tokens, heads, output, sinks=sinks)
+    out_begin = output.data_ptr()
+    out_range = (out_begin, out_begin + output.numel() * 2)
     live_inputs: list[torch.Tensor | None] = [
-        q,
-        projected_quant_q,
-        sinks,
         metadata.gen_fmha_bank[0] if metadata.gen_fmha_bank is not None else None,
         metadata.prepared_indices[:tokens] if metadata.prepared_indices is not None else None,
         metadata.prepared_lens[:tokens] if metadata.prepared_lens is not None else None,
@@ -147,11 +148,6 @@ def validate_gen_fmha_output(
     for tensor in live_inputs:
         if tensor is not None and _ranges_overlap(out_range, _tensor_byte_range(tensor)):
             raise ValueError("gen_fmha BF16 output must not alias live inputs")
-    if not _gen_fmha_sm103_op_supported(device_index) and not packed:
-        raise ValueError(
-            "gen_fmha CuTe fallback requires a packed contiguous BF16 output (padded strides "
-            "require the precompiled sm_103a native engine)"
-        )
 
 
 def _can_use_sm103_op(
@@ -334,13 +330,7 @@ def gen_sparse_attention(
             raise ValueError(
                 "gen_fmha CuTe fallback requires a BF16 output tensor when mxfp8 is None"
             )
-        validate_gen_fmha_output(q8, tokens, HEADS, output, metadata, device_index=device_index)
-        if not output.is_contiguous():
-            raise ValueError("gen_fmha CuTe fallback requires a packed contiguous BF16 output")
-        if sinks is not None and _ranges_overlap(
-            _tensor_byte_range(output), _tensor_byte_range(sinks)
-        ):
-            raise ValueError("gen_fmha BF16 output must not alias sinks")
+        validate_gen_fmha_output(q8, tokens, HEADS, output, metadata, sinks=sinks)
 
     from tensorrt_llm._torch.attention.kernels.blackwell.sparse_mla.launch_gb300 import (
         sparse_mla_attention_gb300,
