@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""GPU test of the MTP drafter layer, head and reduced-head hook (TP4 per-rank geometry).
+"""GPU test of the MTP drafter layer and head (TP4 per-rank geometry).
 
 The layer runs random FP8 weights through its real ops over a real paged bf16 KV pool, as one
 context pass (12 tokens), one MTP-3 verify pass (4 rows) and one decode pass (1 row) of the same
@@ -9,14 +9,12 @@ GEMM (the op itself): norms, qk-norm + mRoPE, causal attention, gate, SwiGLU, th
 and the sums of the TP reductions, which the test performs by driving the four ranks' pass
 generators in lockstep on one GPU."""
 
-import math
 from types import SimpleNamespace
 
 import pytest
 import torch
 
 from tensorrt_llm._torch.modeling_v2.models.qwen3_5.qwen3_5_27b_fp8__sm_120__tp4 import mtp as M
-from tensorrt_llm._torch.modeling_v2.models.qwen3_5.qwen3_5_27b_fp8__sm_120__tp4.head.reduced_draft_head import ReducedVocabDraftHead
 from tensorrt_llm._torch.modeling_v2.models.qwen3_5.qwen3_5_27b_fp8__sm_120__tp4.ops.attention.attention_bf16 import AttentionBatch, attention_bf16, make_spec_decode_params
 from tensorrt_llm._torch.modeling_v2.models.qwen3_5.qwen3_5_27b_fp8__sm_120__tp4.ops.attention.qkv_gemma_rmsnorm_rope_gate import qkv_gemma_rmsnorm_rope_gate
 from tensorrt_llm._torch.modeling_v2.models.qwen3_5.qwen3_5_27b_fp8__sm_120__tp4.ops.gemm import fp8_block_scale_mm as fp8mm
@@ -319,25 +317,3 @@ def test_embed_tokens_reads_the_target_table():
     ids = torch.tensor([0, 5, V - 1], dtype=torch.int32, device="cuda")
     assert torch.equal(emb(ids), table[ids.long()])
     assert emb.weight is table
-
-
-def test_reduced_draft_head_hook():
-    g = torch.Generator(device="cuda").manual_seed(5)
-    weight = _bf16((V, H), g, 0.05)
-    ids = sorted(torch.randperm(V, generator=torch.Generator().manual_seed(1))[:128].tolist())
-    head = ReducedVocabDraftHead(weight, ids, tp_rank=0, tp_size=1, vocab_size=V)
-    worker = SimpleNamespace(draft_head=None)
-    M.install_reduced_draft_head(worker, None)
-    assert worker.draft_head is None  # option off: nothing installed
-    M.install_reduced_draft_head(worker, head, max_rows=8)
-    hidden = _bf16((6, H), g)
-    assert worker.draft_head.supports(6) and not worker.draft_head.supports(9) and not worker.draft_head.supports(0)
-    out = torch.empty(6, dtype=torch.int32, device="cuda")
-    got = worker.draft_head.sample(hidden, out)
-    assert got is out
-    logits = hidden.float() @ weight[ids].float().t()
-    # bf16 GEMM vs fp32: allow a near-tie to flip; the chosen token's logit must be within rounding of the max
-    pick = torch.tensor(ids, device="cuda")[logits.argmax(-1)]
-    agree = (got.long() == pick).float().mean().item()
-    assert agree >= 0.8, agree
-    assert set(got.tolist()) <= set(ids)
