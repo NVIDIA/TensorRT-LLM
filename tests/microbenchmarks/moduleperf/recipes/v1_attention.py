@@ -13,39 +13,34 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Fixture recipe for V1 ``TrtllmAttention`` GQA and MLA routes.
+"""Build whole V1 attention modules from synthetic checkpoint weights.
 
-The pure config layer is CPU-safe.  CUDA construction starts only in
-``build_fixture``/``make_input_tensors``.  The layout decisions deliberately
-follow the already validated attention-perf isolation recipe rather than a new
-interpretation of the KV-cache API:
-
-* GQA KV manager, dummy requests, metadata, and fused-QKV ordering copy
-  ``tests/microbenchmarks/attention_perf/attention_perf_harness.py:343-410``
-  and its forward call at ``918-933``.
-* MLA latent KV manager, generation metadata, input shapes/scratch tensors,
-  yarn-RoPE construction, and the two-call ``mla_rope_generation -> forward``
-  boundary copy ``attention_perf_harness.py:499-592`` and ``866-916``.
-
-Those citations are normative for this recipe: a wrong cache or operand layout
-usually does not raise, it only measures the wrong kernel/input state.
+GQA measures LlamaAttention's QKV projection, RoPE, TRTLLM backend and output
+projection. MLA measures DeepseekV3Attention's Q/KV down and up projections,
+RMSNorms, RoPE, decode over the latent cache and output projection. The module
+owns all intermediate tensors and dispatch. This recipe supplies model config,
+weights, packed hidden states and positions, and prepared paged-cache metadata.
 """
 
 from __future__ import annotations
 
 import math
+import weakref
 from dataclasses import dataclass
-from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Mapping, Optional
 
-from ..inputs.synthetic import make_generator, torch_dtype
+from ..inputs.synthetic import make_generator, randn_tensor, torch_dtype
 
 if TYPE_CHECKING:
     import torch
+    from transformers import PreTrainedConfig
+
+    from tensorrt_llm._torch.model_config import ModelConfig
 
 GQA_IMPL = "v1_gqa"
 MLA_IMPL = "v1_mla"
 RECIPE_KEY = "v1_attention"
+WEIGHT_LAYOUT_VERSIONS = {impl: f"trtllm_attention_{impl}/v2" for impl in (GQA_IMPL, MLA_IMPL)}
 
 QUANT_MODE_BF16 = 0
 QUANT_MODE_FP8_KV_CACHE = 128
@@ -228,11 +223,12 @@ class V1AttentionRecipeConfig:
         ):
             if getattr(self, name) <= 0:
                 raise ValueError(f"{name} must be positive, got {getattr(self, name)}")
+        if self.hidden_size <= 0:
+            raise ValueError("hidden_size must be positive")
         if self.is_mla:
             if self.num_kv_heads != 1:
                 raise ValueError("v1_mla uses one latent KV head; num_kv_heads must be 1")
             for name in (
-                "hidden_size",
                 "q_lora_rank",
                 "kv_lora_rank",
                 "qk_nope_head_dim",
@@ -289,11 +285,6 @@ class V1AttentionRecipeConfig:
             + (self.batch_size - self.num_contexts) * self.predicted_tokens_per_seq
         )
 
-    @property
-    def resolved_rope_applied_by_backend(self) -> bool:
-        """Whether this route passes positional embedding state into the backend."""
-        return self.is_mla
-
 
 def config_from_mappings(
     workload: Mapping[str, Any],
@@ -335,7 +326,9 @@ def config_from_mappings(
         num_kv_heads = _int_with_default(values.get("num_kv_heads"), "num_kv_heads", 16)
         head_dim = _int_with_default(values.get("head_dim"), "head_dim", 128)
         v_head_dim = _int_with_default(values.get("v_head_dim"), "v_head_dim", head_dim)
-        hidden_size = _int_with_default(values.get("hidden_size"), "hidden_size", 0)
+        hidden_size = _int_with_default(
+            values.get("hidden_size"), "hidden_size", num_heads * head_dim
+        )
         default_rope_scaling = "none"
         default_rope_factor = 1.0
         default_max_positions = 1024
@@ -434,6 +427,9 @@ def support_issues(config: V1AttentionRecipeConfig) -> tuple[str, ...]:
         issues.append("v1_predicted_tokens_per_seq_gt1_not_implemented")
     if config.dtype == "float8_e4m3fn":
         issues.append("v1_float8_activation_not_supported")
+    if config.is_mla and config.dtype == "float16":
+        # Production MLA's absorbed K/V projections have no FP16 BMM path.
+        issues.append("v1_mla_float16_activation_not_supported")
     if config.kv_cache_dtype == "nvfp4":
         issues.append("v1_nvfp4_kv_cache_not_implemented")
     if not config.is_mla and config.kv_cache_dtype == "fp8":
@@ -493,6 +489,183 @@ def _mla_tokens_per_block(torch: Any) -> int:
     return 32 if major >= 10 else 64
 
 
+def build_hf_config(config: V1AttentionRecipeConfig) -> PreTrainedConfig:
+    """Make the route's Hugging Face config without loading model files or CUDA."""
+    common = dict(
+        hidden_size=config.hidden_size,
+        num_attention_heads=config.num_heads,
+        num_hidden_layers=1,
+        max_position_embeddings=config.max_position_embeddings,
+        rope_theta=config.rope_theta,
+        torch_dtype=torch_dtype(config.dtype),
+    )
+    if not config.is_mla:
+        from transformers import LlamaConfig
+
+        return LlamaConfig(
+            **common, num_key_value_heads=config.num_kv_heads, head_dim=config.head_dim
+        )
+
+    from transformers import DeepseekV3Config
+
+    return DeepseekV3Config(
+        **common,
+        # The CSV counts the single latent cache head. DeepSeek projects one
+        # expanded K/V per query head, and uses that head count to size o_proj.
+        num_key_value_heads=config.num_heads,
+        q_lora_rank=config.q_lora_rank,
+        kv_lora_rank=config.kv_lora_rank,
+        qk_nope_head_dim=config.qk_nope_head_dim,
+        qk_rope_head_dim=config.qk_rope_head_dim,
+        v_head_dim=config.v_head_dim,
+        rope_scaling={
+            "rope_type": config.rope_scaling_type,
+            "factor": config.rope_factor,
+            "beta_fast": float(config.rope_beta_fast),
+            "beta_slow": float(config.rope_beta_slow),
+            "mscale": config.rope_mscale,
+            "mscale_all_dim": config.rope_mscale_all_dim,
+            "original_max_position_embeddings": config.rope_original_max_position_embeddings,
+        },
+    )
+
+
+def _build_model_config(config: V1AttentionRecipeConfig, mapping: Any) -> ModelConfig:
+    from tensorrt_llm._torch.model_config import ModelConfig
+    from tensorrt_llm.models.modeling_utils import QuantConfig
+    from tensorrt_llm.quantization.mode import QuantAlgo
+
+    fp8_cache = config.kv_cache_dtype == "fp8"
+    model_config = ModelConfig(
+        pretrained_config=build_hf_config(config),
+        mapping=mapping,
+        quant_config=QuantConfig(kv_cache_quant_algo=QuantAlgo.FP8 if fp8_cache else None),
+        attn_backend="TRTLLM",
+        max_num_tokens=max(8192, config.exact_q_rows),
+        use_cuda_graph=config.cuda_graph,
+    )
+    model_config.extra_attrs["kv_cache_dtype"] = "fp8" if fp8_cache else "auto"
+    return model_config
+
+
+def _construct_attention(
+    attention_class: type[torch.nn.Module],
+    model_config: ModelConfig,
+    config: V1AttentionRecipeConfig,
+    device: torch.device,
+) -> torch.nn.Module:
+    torch = _torch_module()
+    # The backend's YaRN constructor converts default-device tensors to NumPy.
+    # Keep those factories on the host; build_fixture selects the CUDA device
+    # for the constructor's explicit CUDA allocations and streams.
+    with torch.device("cpu"):
+        if config.is_mla:
+            from tensorrt_llm._torch.utils import AuxStreamType
+
+            module = attention_class(
+                model_config=model_config,
+                layer_idx=0,
+                aux_stream_dict={AuxStreamType.Attention: torch.cuda.Stream(device=device)},
+            )
+        else:
+            module = attention_class(model_config=model_config, layer_idx=0)
+    return module.to(device)
+
+
+def _load_synthetic_weights(
+    module: torch.nn.Module,
+    model_config: ModelConfig,
+    config: V1AttentionRecipeConfig,
+    device: torch.device,
+    weight_seed: int,
+) -> None:
+    from tensorrt_llm._torch.models.checkpoints.model_hooks import walk_full_post_load
+
+    torch = _torch_module()
+    dtype = torch_dtype(config.dtype)
+    generator = make_generator(weight_seed, device)
+
+    def matrix(out_features: int, in_features: int) -> torch.Tensor:
+        return torch.randn(
+            (out_features, in_features), dtype=dtype, device=device, generator=generator
+        ).mul_(in_features**-0.5)
+
+    # Both production loaders identify checkpoint tensors by the module path.
+    holder = torch.nn.Module()
+    holder.self_attn = module
+    holder.config = model_config.pretrained_config
+    holder.model_config = model_config
+
+    with torch.no_grad():
+        if config.is_mla:
+            from tensorrt_llm._torch.models.checkpoints.base_weight_loader import (
+                ConsumableWeightsDict,
+            )
+            from tensorrt_llm._torch.models.modeling_deepseekv3 import DeepseekV3WeightLoader
+
+            # The loader derives the fused down projection and absorbed K/V
+            # matrices from checkpoint tensors.
+            checkpoint = ConsumableWeightsDict(
+                {
+                    "self_attn.q_a_proj.weight": matrix(config.q_lora_rank, config.hidden_size),
+                    "self_attn.kv_a_proj_with_mqa.weight": matrix(
+                        config.latent_dim, config.hidden_size
+                    ),
+                    "self_attn.q_a_layernorm.weight": torch.ones(
+                        config.q_lora_rank, dtype=dtype, device=device
+                    ),
+                    "self_attn.kv_a_layernorm.weight": torch.ones(
+                        config.kv_lora_rank, dtype=dtype, device=device
+                    ),
+                    "self_attn.q_b_proj.weight": matrix(
+                        config.num_heads * config.head_dim, config.q_lora_rank
+                    ),
+                    "self_attn.kv_b_proj.weight": matrix(
+                        config.num_heads * (config.qk_nope_head_dim + config.v_head_dim),
+                        config.kv_lora_rank,
+                    ),
+                    "self_attn.o_proj.weight": matrix(
+                        config.hidden_size, config.num_heads * config.v_head_dim
+                    ),
+                }
+            )
+            DeepseekV3WeightLoader(holder).load_weights(checkpoint)
+            if checkpoint:
+                raise KeyError(f"unconsumed MLA checkpoint keys: {sorted(checkpoint)}")
+            # This hook is required for MLA, not an optional hook to skip.
+            module.post_load_weights()
+            for child in module.children():
+                walk_full_post_load(child)
+        else:
+            from tensorrt_llm._torch.models.checkpoints.hf.weight_mapper import HfWeightMapper
+
+            checkpoint = {
+                "self_attn.q_proj.weight": matrix(
+                    config.num_heads * config.head_dim, config.hidden_size
+                ),
+                "self_attn.k_proj.weight": matrix(
+                    config.num_kv_heads * config.head_dim, config.hidden_size
+                ),
+                "self_attn.v_proj.weight": matrix(
+                    config.num_kv_heads * config.head_dim, config.hidden_size
+                ),
+                "self_attn.o_proj.weight": matrix(
+                    config.hidden_size, config.num_heads * config.head_dim
+                ),
+            }
+            mapper = HfWeightMapper()
+            mapper.init_model_and_config(holder, model_config)
+            module.qkv_proj.load_weights(
+                weights=mapper.apply_callbacks(
+                    module.qkv_proj, "qkv_proj", ["self_attn"], checkpoint
+                )
+            )
+            module.o_proj.load_weights(
+                weights=[mapper.filter_weights("self_attn.o_proj", checkpoint)]
+            )
+            walk_full_post_load(module)
+
+
 @dataclass
 class V1AttentionFixture:
     """CUDA state owned by the adapter for one candidate."""
@@ -501,24 +674,23 @@ class V1AttentionFixture:
     device: Any
     kv_manager: Any
     metadata: Any
-    backend: Any
+    module: torch.nn.Module
+    extra_attrs: dict[str, Any]
     resolved_tokens_per_block: int
     case_num_blocks: int
     manager_max_seq_len: int
     max_num_tokens: int
     enable_flash_mla: bool = False
-    q_scaling: Optional[float] = None
 
     @property
     def weight_layout(self) -> str:
         if self.config.is_mla:
-            cache_quant = "fp8" if self.config.kv_cache_dtype == "fp8" else "unquantized16"
-            return f"latent_kv_selfkonly_concat_compressed_then_rope_{cache_quant}"
-        return "paged_self_kv_manager_v2_fused_qkv_q_then_k_then_v_unquantized16"
+            return "deepseek_v3_checkpoint_projections_and_absorbed_kv"
+        return "llama_checkpoint_qkv_and_output_projections"
 
     @property
     def layout_version(self) -> str:
-        return "trtllm_attention_v1_mla/v1" if self.config.is_mla else "trtllm_attention_v1_gqa/v1"
+        return WEIGHT_LAYOUT_VERSIONS[self.config.impl]
 
     def introspection(self) -> dict[str, Any]:
         return {
@@ -536,6 +708,8 @@ class V1AttentionFixture:
             "head_dim": self.config.head_dim,
             "latent_cache_head_dim": self.config.latent_dim,
             "v_head_dim": self.config.v_head_dim,
+            "hidden_size": self.config.hidden_size,
+            "production_module": f"{type(self.module).__module__}.{type(self.module).__name__}",
             "dtype": self.config.dtype,
             "kv_cache_dtype": self.config.kv_cache_dtype,
             "quant_mode": self.config.quant_mode,
@@ -546,11 +720,11 @@ class V1AttentionFixture:
             "max_num_tokens": self.max_num_tokens,
             "use_paged_context_fmha": bool(getattr(self.metadata, "use_paged_context_fmha", False)),
             "enable_flash_mla": self.enable_flash_mla,
-            "rope_applied_by_backend": self.config.resolved_rope_applied_by_backend,
+            "rope_applied_by_backend": self.module.rope_fusion,
             "rope_scaling_type": self.config.rope_scaling_type,
             "rope_theta": self.config.rope_theta,
             "rope_factor": self.config.rope_factor,
-            "q_scaling": self.q_scaling,
+            "q_scaling": self.module.mqa.q_scaling if self.config.is_mla else None,
             "weight_layout": self.weight_layout,
         }
 
@@ -559,14 +733,15 @@ def _build_gqa_fixture(
     config: V1AttentionRecipeConfig,
     torch: Any,
     tensorrt_llm: Any,
-    device: Any,
+    device: torch.device,
+    module: torch.nn.Module,
+    model_config: ModelConfig,
 ) -> V1AttentionFixture:
     from tensorrt_llm._torch.attention.backends import TrtllmAttention
     from tensorrt_llm._torch.attention.backends.interface import AttentionRuntimeFeatures
     from tensorrt_llm._torch.metadata import KVCacheParams
     from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
     from tensorrt_llm.llmapi.llm_args import KvCacheConfig
-    from tensorrt_llm.mapping import Mapping
 
     assert config.tokens_per_block is not None
     tokens_per_block = config.tokens_per_block
@@ -580,7 +755,7 @@ def _build_gqa_fixture(
     num_blocks = config.batch_size * num_pages
     manager_max_seq_len = num_blocks * tokens_per_block
     max_num_tokens = max(8192, config.exact_q_rows)
-    mapping = Mapping(world_size=1, tp_size=1, rank=0)
+    mapping = model_config.mapping
     kv_mgr = KVCacheManagerV2(
         KvCacheConfig(max_tokens=num_blocks * tokens_per_block),
         tensorrt_llm.bindings.internal.batch_manager.CacheType.SELF,
@@ -600,6 +775,8 @@ def _build_gqa_fixture(
         requests = kv_mgr.add_dummy_requests(request_ids, token_nums)
         if requests is None:
             raise RuntimeError("KVCacheManagerV2 could not allocate the GQA dummy requests")
+        if config.num_cached_tokens:
+            kv_mgr.get_buffers(0).zero_()
 
         # Metadata construction copies attention_perf_harness.py:369-395:
         # num_cached_tokens_per_seq, packed int seq_lens, prompt_lens, runtime
@@ -627,19 +804,13 @@ def _build_gqa_fixture(
         )
         metadata.prepare()
 
-        # Constructor argument order copied from attention_perf_harness.py:922-927.
-        backend = TrtllmAttention(
-            layer_idx=0,
-            num_heads=config.num_heads,
-            num_kv_heads=config.num_kv_heads,
-            head_dim=config.head_dim,
-        )
         return V1AttentionFixture(
             config=config,
             device=device,
             kv_manager=kv_mgr,
             metadata=metadata,
-            backend=backend,
+            module=module,
+            extra_attrs={**model_config.extra_attrs, "attention_metadata": weakref.ref(metadata)},
             resolved_tokens_per_block=tokens_per_block,
             case_num_blocks=num_blocks,
             manager_max_seq_len=manager_max_seq_len,
@@ -650,58 +821,18 @@ def _build_gqa_fixture(
         raise
 
 
-def _yarn_positional_params(config: V1AttentionRecipeConfig) -> tuple[Any, float]:
-    from tensorrt_llm._torch.attention.backends.interface import (
-        PositionalEmbeddingParams,
-        RopeParams,
-    )
-    from tensorrt_llm.functional import PositionEmbeddingType
-
-    # DeepSeek yarn rope object and q scaling copy attention_perf_harness.py:423-469.
-    # The only difference is that the CSV rope fields are explicit rather than
-    # hard-coded; the smoke recipe's defaults are the same DeepSeek values.
-    rope_config = SimpleNamespace(
-        hidden_size=config.hidden_size,
-        num_attention_heads=config.num_heads,
-        rope_scaling={
-            "beta_fast": config.rope_beta_fast,
-            "beta_slow": config.rope_beta_slow,
-            "factor": config.rope_factor,
-            "mscale": config.rope_mscale,
-            "mscale_all_dim": config.rope_mscale_all_dim,
-            "original_max_position_embeddings": config.rope_original_max_position_embeddings,
-            "type": "yarn",
-        },
-        max_position_embeddings=config.max_position_embeddings,
-        rope_theta=config.rope_theta,
-        qk_rope_head_dim=config.qk_rope_head_dim,
-        model_type="deepseek_v3",
-    )
-    pos = PositionalEmbeddingParams(
-        type=PositionEmbeddingType.yarn,
-        rope=RopeParams.from_config(rope_config),
-        is_neox=False,
-    )
-
-    def yarn_get_mscale(scale: float = 1.0, mscale: float = 1.0) -> float:
-        return 1.0 if scale <= 1 else 0.1 * mscale * math.log(scale) + 1.0
-
-    mscale = yarn_get_mscale(pos.rope.scale, pos.rope.mscale_all_dim)
-    return pos, 1.0 / (mscale * mscale)
-
-
 def _build_mla_fixture(
     config: V1AttentionRecipeConfig,
     torch: Any,
     tensorrt_llm: Any,
-    device: Any,
+    device: torch.device,
+    module: torch.nn.Module,
+    model_config: ModelConfig,
 ) -> V1AttentionFixture:
     from tensorrt_llm._torch.attention.backends import TrtllmAttention
-    from tensorrt_llm._torch.attention.backends.interface import MLAParams
     from tensorrt_llm._torch.metadata import KVCacheParams
     from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
     from tensorrt_llm.llmapi.llm_args import KvCacheConfig
-    from tensorrt_llm.mapping import Mapping
 
     tokens_per_block = (
         config.tokens_per_block
@@ -722,7 +853,7 @@ def _build_mla_fixture(
         * config.batch_size
     )
     max_num_tokens = max(8192, config.exact_q_rows)
-    mapping = Mapping(world_size=1, tp_size=1, rank=0)
+    mapping = model_config.mapping
     kv_mgr = KVCacheManagerV2(
         KvCacheConfig(max_tokens=max_tokens, enable_block_reuse=False),
         tensorrt_llm.bindings.internal.batch_manager.CacheType.SELFKONLY,
@@ -742,6 +873,13 @@ def _build_mla_fixture(
         requests = kv_mgr.add_dummy_requests(request_ids, token_nums)
         if requests is None:
             raise RuntimeError("KVCacheManagerV2 could not allocate the MLA dummy requests")
+        if config.num_cached_tokens:
+            # Supply a finite synthetic prefix without timing a prefill. Use a
+            # byte view for FP8, whose positive zero has the same encoding.
+            cache = kv_mgr.get_buffers(0)
+            if config.kv_cache_dtype == "fp8":
+                cache = cache.view(torch.uint8)
+            cache.zero_()
 
         # Generation metadata copies attention_perf_harness.py:533-555,
         # including enable_flash_mla only on sm90.
@@ -767,135 +905,76 @@ def _build_mla_fixture(
         )
         metadata.prepare()
 
-        quant_config = None
-        if config.kv_cache_dtype == "fp8":
-            from tensorrt_llm.models.modeling_utils import QuantConfig
-            from tensorrt_llm.quantization.mode import QuantAlgo
-
-            # FP8-KV QuantConfig construction copied from attention_perf_harness.py:483-490.
-            quant_config = QuantConfig(kv_cache_quant_algo=QuantAlgo.FP8.value)
-
-        pos_embd_params, q_scaling = _yarn_positional_params(config)
-        mla_params = MLAParams(
-            q_lora_rank=config.q_lora_rank,
-            kv_lora_rank=config.kv_lora_rank,
-            qk_rope_head_dim=config.qk_rope_head_dim,
-            qk_nope_head_dim=config.qk_nope_head_dim,
-            v_head_dim=config.v_head_dim,
-            predicted_tokens_per_seq=config.predicted_tokens_per_seq,
-        )
-        # Generation backend dimensions copy attention_perf_harness.py:873-883:
-        # num_kv_heads=1 and head_dim is the latent width, not qk_nope+rope.
-        backend = TrtllmAttention(
-            layer_idx=0,
-            num_heads=config.num_heads,
-            head_dim=head_dim,
-            num_kv_heads=1,
-            quant_config=quant_config,
-            q_scaling=q_scaling,
-            pos_embd_params=pos_embd_params,
-            mla_params=mla_params,
-        )
         return V1AttentionFixture(
             config=config,
             device=device,
             kv_manager=kv_mgr,
             metadata=metadata,
-            backend=backend,
+            module=module,
+            extra_attrs={**model_config.extra_attrs, "attention_metadata": weakref.ref(metadata)},
             resolved_tokens_per_block=tokens_per_block,
             case_num_blocks=max_tokens // tokens_per_block,
             manager_max_seq_len=manager_max_seq_len,
             max_num_tokens=max_num_tokens,
             enable_flash_mla=enable_flash_mla,
-            q_scaling=q_scaling,
         )
     except Exception:
         kv_mgr.shutdown()
         raise
 
 
-def build_fixture(config: V1AttentionRecipeConfig, *, device: object) -> V1AttentionFixture:
-    """Build the KV-cache manager, prepared metadata and backend on CUDA."""
+def build_fixture(
+    config: V1AttentionRecipeConfig,
+    *,
+    attention_class: type[torch.nn.Module],
+    device: object,
+    weight_seed: int,
+) -> V1AttentionFixture:
+    """Build the production module, KV-cache manager and prepared metadata on CUDA."""
     torch = _torch_module()
     if not torch.cuda.is_available():
         raise RuntimeError("attention_v1 fixture construction requires a CUDA device")
     import tensorrt_llm
+    from tensorrt_llm.mapping import Mapping
 
     torch_device = _resolve_torch_device(torch, device)
-    if config.is_mla:
-        return _build_mla_fixture(config, torch, tensorrt_llm, torch_device)
-    return _build_gqa_fixture(config, torch, tensorrt_llm, torch_device)
+    with torch.cuda.device(torch_device):
+        model_config = _build_model_config(config, Mapping(world_size=1, tp_size=1, rank=0))
+        module = _construct_attention(attention_class, model_config, config, torch_device)
+        # Production constructors create weights before loading the checkpoint.
+        _load_synthetic_weights(module, model_config, config, torch_device, weight_seed)
+        module.eval()
+        build_cache = _build_mla_fixture if config.is_mla else _build_gqa_fixture
+        return build_cache(config, torch, tensorrt_llm, torch_device, module, model_config)
 
 
 def make_input_tensors(
     fixture: V1AttentionFixture, seed: int
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Create deterministic operands in the exact layout consumed by the backend."""
+    """Create deterministic packed hidden states and positions outside timing."""
     torch = _torch_module()
     config = fixture.config
-    device = fixture.device
-    dtype = torch_dtype(config.dtype)
-    generator = make_generator(seed, device)
-
-    if not config.is_mla:
-        # Fused QKV layout copied from attention_perf_harness.py:398-409:
-        # [nnz, (num_heads + 2 * num_kv_heads) * head_dim], with Q, K and V
-        # concatenated in that order along the last dimension.  forward()
-        # splits this packed representation internally.
-        qkv_dim = (config.num_heads + 2 * config.num_kv_heads) * config.head_dim
-        qkv = torch.randn(
-            (config.exact_q_rows, qkv_dim),
-            dtype=dtype,
-            device=device,
-            generator=generator,
-        )
-        return {"qkv": qkv}, {"qkv_shape": list(qkv.shape), "qkv_order": "q,k,v"}
-
-    # MLA decode operand shapes copied from attention_perf_harness.py:558-592:
-    # fused_q is [nnz, num_heads * latent_dim], q_pe is [nnz, num_heads,
-    # qk_rope], and latent_cache is the concat of compressed_kv then k_pe on
-    # the last dimension.  The cu_* and scheduler tensors are scratch buffers
-    # filled by mla_rope_generation, not measured inputs to rebuild per call.
-    nnz = config.exact_q_rows
-    kvr, rope = config.kv_lora_rank, config.qk_rope_head_dim
-    fused_q = torch.empty(
-        nnz, config.num_heads * (kvr + rope), dtype=dtype, device=device
-    ).uniform_(-1, 1, generator=generator)
-    q_pe = torch.empty(nnz, config.num_heads, rope, dtype=dtype, device=device).uniform_(
-        -1, 1, generator=generator
+    hidden_states = randn_tensor(
+        (config.exact_q_rows, config.hidden_size),
+        dtype=config.dtype,
+        device=fixture.device,
+        seed=seed,
     )
-    compressed_kv = torch.empty(nnz, kvr, dtype=dtype, device=device).uniform_(
-        -1, 1, generator=generator
-    )
-    k_pe = torch.empty(nnz, rope, dtype=dtype, device=device).uniform_(-1, 1, generator=generator)
-    latent_cache = torch.cat([compressed_kv, k_pe], dim=-1)
-    n = config.batch_size
-    tensors: dict[str, Any] = {
-        "fused_q": fused_q,
-        "q_pe": q_pe,
-        "latent_cache": latent_cache,
-        "cu_q_seqlens": torch.empty(n + 1, dtype=torch.int32, device=device),
-        "cu_kv_seqlens": torch.empty(n + 1, dtype=torch.int32, device=device),
-        "fmha_scheduler_counter": torch.empty(1, dtype=torch.uint32, device=device),
-    }
-    if config.kv_cache_dtype == "fp8":
-        # FP8 scale/quant scratch layout copied from attention_perf_harness.py:581-587.
-        tensors["mla_bmm1_scale"] = torch.empty(2, dtype=torch.float32, device=device)
-        tensors["mla_bmm2_scale"] = torch.empty(1, dtype=torch.float32, device=device)
-        tensors["quant_q_buffer"] = torch.empty(
-            nnz, config.num_heads * (kvr + rope), dtype=torch.uint8, device=device
+    # Pack requests in the same request-major order as metadata.seq_lens.
+    position_ids = (
+        torch.arange(
+            config.num_cached_tokens,
+            config.num_cached_tokens + config.new_tokens_per_request,
+            dtype=torch.int32,
+            device=fixture.device,
         )
-    else:
-        tensors["mla_bmm1_scale"] = None
-        tensors["mla_bmm2_scale"] = None
-        tensors["quant_q_buffer"] = None
-    metadata = {
-        "fused_q_shape": list(fused_q.shape),
-        "q_pe_shape": list(q_pe.shape),
-        "latent_cache_shape": list(latent_cache.shape),
-        "latent_layout": "compressed_kv_then_k_pe",
+        .repeat(config.batch_size)
+        .unsqueeze(0)
+    )
+    return {"hidden_states": hidden_states, "position_ids": position_ids}, {
+        "hidden_states_shape": list(hidden_states.shape),
+        "position_ids_shape": list(position_ids.shape),
     }
-    return tensors, metadata
 
 
 __all__ = [
@@ -907,7 +986,9 @@ __all__ = [
     "RECIPE_KEY",
     "V1AttentionFixture",
     "V1AttentionRecipeConfig",
+    "WEIGHT_LAYOUT_VERSIONS",
     "build_fixture",
+    "build_hf_config",
     "config_from_mappings",
     "make_input_tensors",
     "support_issues",
