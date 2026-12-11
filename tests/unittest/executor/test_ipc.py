@@ -343,6 +343,30 @@ class TestIpcBasics:
                 queue.socket.setsockopt(zmq.LINGER, 0)
                 queue.close()
 
+    def test_encoded_size_is_the_size_of_the_frame_put_sends(self):
+        """encoded_size() is the length of the one signed frame that put() sends."""
+        context = zmq.Context()
+        raw = context.socket(zmq.PAIR)
+        port = raw.bind_to_random_port("tcp://127.0.0.1")
+        client = ZeroMqQueue(
+            address=(f"tcp://127.0.0.1:{port}", b"k" * 32),
+            socket_type=zmq.PAIR,
+            is_server=False,
+            is_async=False,
+            name="test_size_client",
+            use_hmac_encryption=True,
+        )
+        try:
+            obj = {"message": "hello", "value": 2**64 - 1}
+            client.put(obj)
+            assert raw.poll(timeout=5000)
+            assert len(raw.recv()) == ZeroMqQueue.encoded_size(obj)
+        finally:
+            client.socket.setsockopt(zmq.LINGER, 0)
+            client.close()
+            raw.close(linger=0)
+            context.term()
+
     def test_put_noblock_retry(self):
         """Test put_noblock with retry mechanism."""
         server = ZeroMqQueue(
