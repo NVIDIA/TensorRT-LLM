@@ -640,9 +640,8 @@ class _Qwen3527BShell:
     def get_preferred_kv_cache_manager_version(cls, pretrained_config=None) -> str:
         return "V2"
 
-    @property
-    def runtime_hooks(self) -> RuntimeHooks:
-        return _RUNTIME_HOOKS
+    # A class attribute: the model loader reads the hooks off the routed class before the model exists.
+    runtime_hooks: RuntimeHooks = _RUNTIME_HOOKS
 
     @staticmethod
     def _text_config(model_config: ModelConfig) -> PretrainedConfig:
