@@ -153,6 +153,9 @@ class FlashAttn4ContextFmha(Fmha):
         fwd = _flash_attn_func()
         if fwd is None:
             raise RuntimeError("FlashAttention-4 became unavailable after FMHA selection")
+        logger.info_once(
+            "Using BF16 FlashAttention-4 vision context", key="flash_attn4_vision_context"
+        )
         offset, index = 0, 0
         # Consecutive equal-sized frames form one dense batch without repacking QKV.
         while index < len(lengths):

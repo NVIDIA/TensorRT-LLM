@@ -51,3 +51,12 @@ head. This override applies to checkpoints whose quantization recipe is in
 `config.json`; a separate `hf_quant_config.json` takes precedence. Retaining
 block-FP8 QKVZ with tensor parallelism greater than one is rejected; keep the
 default BF16 exclusions for that configuration.
+
+
+## B300 dense Qwen block-FP8 video inference
+
+The integrated eager-prefill paths retain 128x128 weight blocks, 1x128
+activation blocks, packed UE8M0 scales and BF16 intermediate rounding. They do
+not enable FP8 LMHead or introduce FP8 vision attention. See the
+[B300 configuration and build guide](../../deployment-guide/b300-qwen-block-fp8.md)
+for the opt-in Gate/Up epilogue, memory cost, dependencies and fallback scope.
