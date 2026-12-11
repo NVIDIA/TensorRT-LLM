@@ -3109,9 +3109,8 @@ class NemotronHMultimodalModel(MultimodalModelMixin, transformers.PreTrainedMode
         """Match the NemotronH backbone's Python disaggregated route."""
         return NemotronHForCausalLM.get_preferred_transceiver_runtime(pretrained_config)
 
-    @classmethod
+    @staticmethod
     def get_recurrent_state_spec(
-        cls,
         pretrained_config: Any,
         *,
         quant_config: Optional["QuantConfig"] = None,
@@ -3119,6 +3118,12 @@ class NemotronHMultimodalModel(MultimodalModelMixin, transformers.PreTrainedMode
         """Return the NemotronH backbone's declaration, read from ``llm_config``."""
         llm_config = getattr(pretrained_config, "llm_config", None) or pretrained_config
         return NemotronHForCausalLM.get_recurrent_state_spec(llm_config, quant_config=quant_config)
+
+    @staticmethod
+    def get_recurrent_kv_cache_manager_cls(pretrained_config: Any) -> type:
+        """Return the NemotronH backbone's cache manager class."""
+        llm_config = getattr(pretrained_config, "llm_config", None) or pretrained_config
+        return NemotronHForCausalLM.get_recurrent_kv_cache_manager_cls(llm_config)
 
     def post_config(self):
         # use llm.config as config for pytorch model engine

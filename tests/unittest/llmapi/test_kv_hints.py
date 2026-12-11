@@ -364,8 +364,8 @@ def test_generation_request_pickle_preserves_snapshot() -> None:
 
 def test_proxy_batching_preserves_hint_snapshots() -> None:
     """Batched worker transport preserves hints, fallback and prompt tokens."""
-    from tensorrt_llm.executor.proxy import GenerationExecutorProxy, _RequestSender
     from tensorrt_llm.executor.worker import _incoming_requests
+    from tensorrt_llm.llmapi.engine_client.proxy import GenerationExecutorProxy, _RequestSender
 
     hints = _hints()
     request = _request(hints)
@@ -409,7 +409,7 @@ def test_no_hint_and_legacy_request_state_default_to_none() -> None:
 
 def test_executor_admits_hint_snapshot() -> None:
     """Executor admission passes hints into the real GenerationRequest."""
-    from tensorrt_llm.executor.executor import GenerationExecutor
+    from tensorrt_llm.llmapi.engine_client.executor import GenerationExecutor
 
     executor = MagicMock()
     GenerationExecutor.generate_async(
@@ -472,6 +472,7 @@ def test_worker_and_llm_request_conversion(with_hints: bool) -> None:
     worker = MagicMock()
     worker._is_pytorch_backend = True
     worker.max_seq_len = None
+    worker._effective_cache_salt.side_effect = lambda r: r.cache_salt
     worker.engine.enqueue_request.return_value = 42
     BaseWorker._enqueue_request(worker, request)
     native_request = worker.engine.enqueue_request.call_args.args[0]
@@ -845,10 +846,11 @@ def test_ignored_hints_do_not_relax_http_request_validation(
     }
     if invalid_field == "prompt":
         body.pop("prompt")
-        error_location = ["body", "prompt"]
+        # prompt_embeds can stand in for prompt, so the model validator reports the pair at the body.
+        error_location, error_text = ["body"], "prompt"
     else:
         body["disaggregated_params"].pop("request_type")
-        error_location = ["body", "disaggregated_params", "request_type"]
+        error_location, error_text = ["body", "disaggregated_params", "request_type"], ""
 
     with (
         TestClient(app) as client,
@@ -865,5 +867,5 @@ def test_ignored_hints_do_not_relax_http_request_validation(
     count.assert_called_once_with("malformed")
     assert response.status_code == 422
     errors = response.json()["detail"]
-    assert any(error["loc"] == error_location for error in errors)
+    assert any(error["loc"] == error_location and error_text in error["msg"] for error in errors)
     assert all("kv_hints" not in error["loc"] for error in errors)

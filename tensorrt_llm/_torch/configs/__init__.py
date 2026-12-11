@@ -13,6 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from tensorrt_llm._torch.configs.beam import BeamConfig
 from tensorrt_llm._torch.configs.cosmos3 import Cosmos3Config
 from tensorrt_llm._torch.configs.cosmos3_edge import (
     Cosmos3EdgeConfig,
@@ -39,14 +40,24 @@ from tensorrt_llm._torch.configs.glm5_next import (
     Glm5NextTextConfig,
     Glm5NextVisionConfig,
 )
+from tensorrt_llm._torch.configs.inkling2 import (
+    Inkling2Config,
+    Inkling2TextConfig,
+    Inkling2VisionConfig,
+)
 from tensorrt_llm._torch.configs.k3_dspark import K3DsparkConfig
 from tensorrt_llm._torch.configs.kimi_k3 import KimiK3Config, KimiK3VisionConfig
 from tensorrt_llm._torch.configs.kimi_k31 import KimiK31Config
 from tensorrt_llm._torch.configs.kimi_linear import KimiLinearConfig
 from tensorrt_llm._torch.configs.laguna import LagunaConfig
 from tensorrt_llm._torch.configs.minicpmv4_6 import MiniCPMV4_6Config, MiniCPMV4_6VisionConfig
+from tensorrt_llm._torch.configs.mistral_large4 import MistralLarge4Config
 from tensorrt_llm._torch.configs.musespark_open import MuseSparkOpenConfig
 from tensorrt_llm._torch.configs.nemotron_h import NemotronHConfig
+from tensorrt_llm._torch.configs.nemotron_shortcut import (
+    NemotronShortcutConfig,
+    NemotronShortcutTextConfig,
+)
 from tensorrt_llm._torch.configs.qwen4_exp import (
     Qwen4ExpConfig,
     Qwen4ExpTextConfig,
@@ -73,6 +84,7 @@ def _register_custom_configs_with_transformers() -> None:
     from transformers.models.qwen3_vl.configuration_qwen3_vl import Qwen3VLVisionConfig
 
     custom_configs = {
+        "beam": BeamConfig,
         # "cosmos3" is the canonical model_type; "cosmos3_omni" is kept as a
         # backward-compat alias for checkpoints that predate the rename.
         "cosmos3": Cosmos3Config,
@@ -96,6 +108,11 @@ def _register_custom_configs_with_transformers() -> None:
         "glm5_next_text": Glm5NextTextConfig,
         "glm5_next_vision": Glm5NextVisionConfig,
         "gemma4_assistant": Gemma4AssistantConfig,
+        # Inkling 2 composite config and its sub-configs. The checkpoint ships no
+        # auto_map, so AutoConfig cannot resolve model_type "inkling2" on its own.
+        "inkling2": Inkling2Config,
+        "inkling2_text": Inkling2TextConfig,
+        "inkling2_vision": Inkling2VisionConfig,
         # Kimi K3 composite multimodal config ("kimi_k3") and its text config
         # ("kimi_linear"). pyexecutor.config_utils.load_pretrained_config keeps
         # the composite KimiK3Config when the checkpoint ships text+vision
@@ -113,6 +130,9 @@ def _register_custom_configs_with_transformers() -> None:
         # own composite config so AutoTokenizer.from_pretrained works on older
         # releases (the model itself is built via load_pretrained_config).
         "minicpmv4_6": MiniCPMV4_6Config,
+        # Checkpoints can name either the composite config or its text decoder.
+        NemotronShortcutConfig.model_type: NemotronShortcutConfig,
+        NemotronShortcutTextConfig.model_type: NemotronShortcutTextConfig,
         "gemma4_unified": Gemma4UnifiedConfig,
         "gemma4_unified_text": Gemma4UnifiedTextConfig,
         "gemma4_unified_vision": Gemma4UnifiedVisionConfig,
@@ -120,6 +140,9 @@ def _register_custom_configs_with_transformers() -> None:
         "qwen4_exp_text": Qwen4ExpTextConfig,
         "qwen4_exp": Qwen4ExpConfig,
         "qwen4_exp_vision": Qwen4ExpVisionConfig,
+        "qwen4_moe_text": Qwen4ExpTextConfig,
+        "qwen4_moe": Qwen4ExpConfig,
+        "qwen4_moe_vision": Qwen4ExpVisionConfig,
     }
     # Cosmos3Config resolves vision sub-configs via ``qwen3_vl_vision``; that
     # alias is only present in newer transformers releases.
@@ -140,11 +163,18 @@ def _register_custom_configs_with_transformers() -> None:
     # that cannot be loaded at all today.
     CONFIG_MAPPING.register("nemotron_h", NemotronHConfig, exist_ok=True)
 
+    # Beam uses a tokenizer.json-backed fast tokenizer, including checkpoints
+    # whose optional tokenizer_config.json does not name a tokenizer class.
+    from transformers import AutoTokenizer, PreTrainedTokenizerFast
+
+    AutoTokenizer.register(BeamConfig, fast_tokenizer_class=PreTrainedTokenizerFast, exist_ok=True)
+
 
 _register_custom_configs_with_transformers()
 del _register_custom_configs_with_transformers
 
 __all__ = [
+    "BeamConfig",
     "Cosmos3Config",
     "Cosmos3EdgeConfig",
     "Cosmos3EdgeProjectorConfig",
@@ -163,6 +193,9 @@ __all__ = [
     "Gemma4UnifiedConfig",
     "Gemma4UnifiedTextConfig",
     "Gemma4UnifiedVisionConfig",
+    "Inkling2Config",
+    "Inkling2TextConfig",
+    "Inkling2VisionConfig",
     "K3DsparkConfig",
     "KimiK3Config",
     "KimiK3VisionConfig",
@@ -171,8 +204,11 @@ __all__ = [
     "LagunaConfig",
     "MiniCPMV4_6Config",
     "MiniCPMV4_6VisionConfig",
+    "MistralLarge4Config",
     "MuseSparkOpenConfig",
     "NemotronHConfig",
+    "NemotronShortcutConfig",
+    "NemotronShortcutTextConfig",
     "Qwen4ExpConfig",
     "Qwen4ExpTextConfig",
     "Qwen4ExpVisionConfig",

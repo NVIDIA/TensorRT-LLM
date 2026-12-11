@@ -31,6 +31,7 @@ from tensorrt_llm._torch.visual_gen.models.flux.joint_proj import (
 from tensorrt_llm._torch.visual_gen.quantization.ops import FP8_E4M3_MAX
 from tensorrt_llm._utils import is_sm_100f
 from tensorrt_llm.quantization.mode import QuantAlgo
+from tensorrt_llm.visual_gen.args import QuantAttentionConfig
 
 # =============================================================================
 # Joint Attention (shared by FLUX.1 and FLUX.2 dual-stream blocks)
@@ -72,12 +73,10 @@ class FluxJointAttention(Attention):
         requests_static_e4m3_attention = bool(
             config is not None
             and config.attention.backend == "CUTEDSL"
-            and quant_attention_config is not None
+            and isinstance(quant_attention_config, QuantAttentionConfig)
             and quant_attention_config.qk_dtype == "fp8"
             and quant_attention_config.v_dtype == "fp8"
-            and quant_attention_config.q_block_size == 0
-            and quant_attention_config.k_block_size == 0
-            and quant_attention_config.v_block_size == 0
+            and quant_attention_config.v_scale_granularity == "per_tensor"
         )
         if requests_static_e4m3_attention and not supports_static_e4m3_attention:
             raise ValueError(
