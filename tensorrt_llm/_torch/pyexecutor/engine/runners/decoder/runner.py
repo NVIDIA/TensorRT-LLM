@@ -1709,29 +1709,13 @@ class DecoderRunner(ScheduledModelRunner):
             or result.accepted.numel() != 1
         ):
             return None
-        positions = graphs.shared_static_tensors["position_ids"][0, :width]
         bindings = DecodeGraphInputs(
             input_ids=graphs.shared_static_tensors["input_ids"][:width],
             draft_tokens=self._buffers.draft_tokens_cuda.view(-1)[: width - 1],
             position_offsets=self._buffers.previous_pos_id_offsets_cuda[:width],
             kv_offsets=self._buffers.previous_kv_lens_offsets_cuda[:1],
         )
-        hook = graphs.fusible_engram_hook
-        plan = record.glue_plan
-        if (
-            hook is None
-            or isinstance(plan, bool)
-            or plan is None
-            or not hook.provider.decode_refresh_plan_current(plan)
-        ):
-            return None
-        hook_positions = graphs.pre_replay_hook_positions(width).view(-1)
-        launch = hook.provider.decode_refresh_launcher(plan, bindings.input_ids, hook_positions)
-
-        def refresh() -> None:
-            torch.add(positions, bindings.position_offsets, out=hook_positions)
-            launch()
-
+        # Modeling V2 updates the Engram lookback inside the decode child.
         tensors = (
             bindings.input_ids,
             bindings.draft_tokens,
@@ -1741,18 +1725,8 @@ class DecoderRunner(ScheduledModelRunner):
             result.next_tokens,
             result.draft_tokens,
             result.accepted,
-            positions,
-            hook_positions,
-            plan.lookup,
-            plan.history,
-            plan.multipliers,
-            plan.hashes,
         )
-        # Admission can rematerialize the row map while targeting the same
-        # history rows. The parent retains its original row map through refresh.
-        return graphs.prepare_multistep_chain(
-            bindings, result, refresh, tensors, followups, plan.request_rows
-        )
+        return graphs.prepare_multistep_chain(bindings, result, tensors, followups)
 
     @property
     def previous_request_ids(self):
