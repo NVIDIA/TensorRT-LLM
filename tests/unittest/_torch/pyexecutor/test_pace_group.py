@@ -310,6 +310,62 @@ def test_a_followers_own_deadline_relays_and_waits_for_go(ranks):
     assert took < 0.5 and ended
 
 
+class _Backpressured:
+    """A relay channel under TCP backpressure: its waiting send holds until ``release``, as NIQL's
+    completion of a frame does, and a send that does not wait takes nothing."""
+
+    def __init__(self) -> None:
+        self.calls: list[str] = []
+        self.release = threading.Event()
+
+    def send(self, data: bytes) -> None:
+        self.calls.append("send")
+        self.release.wait(10)
+
+    def send_nowait(self, data: bytes) -> bool:
+        self.calls.append("send_nowait")
+        return False
+
+    def close(self) -> None:
+        self.calls.append("close")
+
+
+def test_a_relay_under_backpressure_does_not_keep_the_follower_from_go():
+    """A remote follower relays at its own deadline on its executor thread. With its relay channel
+    under backpressure, the relay sends what the channel takes at once and does not wait: the
+    follower waits for go and leaves right after it, as the group's next collective needs.
+    Fail-before: the follower stayed in the channel's waiting send, up to its 10 s deadline, and
+    missed go."""
+    library = _group_library()
+    lead, follow = _doorbell(), _doorbell()
+    go_writer, go_reader = _wake_pair()
+    key = remote_wake.new_key()
+    go = [(1, go_writer, key)]
+    leader = PaceGroup(lead, leader=True, go=go, fanout=remote_wake.NoticeFanout(library, go, None))
+    relay = _Backpressured()
+    follower = PaceGroup(
+        follow, leader=False, go=[(1, go_reader, key)], relays=[(1, relay, remote_wake.new_key())]
+    )
+    waiting = _second_wait_for_go(follower)
+    thread = None
+    try:
+        thread, ended = _pacing(follower, follow, 1, timeout=0.05)
+        assert waiting.wait(5), "the follower did not wait for go after its relay"
+        start = time.monotonic()
+        leader.pace(1, lead.rings(), 0.0)
+        thread.join(5)
+        assert ended and ended[0] - start < 0.5
+        assert relay.calls == ["send_nowait"]
+    finally:
+        relay.release.set()
+        leader.close()  # its go end's close wakes a follower still waiting
+        if thread is not None:
+            thread.join(5)
+        if thread is None or not thread.is_alive():
+            follower.close()
+        _close_doorbells(lead, follow)
+
+
 def test_a_deadline_the_leader_registered_ends_the_groups_pace_by_then(ranks):
     """A quiet group, and the leader's control drain registered a deadline with its doorbell
     (wake_by). The pace ends at it, not at the leader's bound, and go ends the follower's; the next
@@ -2174,18 +2230,30 @@ def test_the_packed_loop_head_starts_its_pass_as_handle_errors_synced_does() -> 
 
 
 class _HeldRelay:
-    """A follower's relay channel whose send waits for ``release``: a TCP frame's rest still in
-    completion, as NIQL finishes it with the GIL released."""
+    """A follower's relay channel whose first send, waiting or not, holds until ``release``: a
+    relay still in its send on another thread. ``most`` is the most sends inside it at once."""
 
     def __init__(self) -> None:
         self.events: list[str] = []
         self.sending, self.release = threading.Event(), threading.Event()
+        self._lock = threading.Lock()
+        self._inside = self.most = 0
 
-    def send(self, data: bytes) -> None:
-        self.events.append("send")
-        self.sending.set()
-        self.release.wait(10)
-        self.events.append("sent")
+    def send(self, data: bytes) -> bool:
+        with self._lock:
+            self._inside += 1
+            self.most = max(self.most, self._inside)
+            first = not self.events
+            self.events.append("send")
+        if first:
+            self.sending.set()
+            self.release.wait(10)
+        with self._lock:
+            self._inside -= 1
+            self.events.append("sent")
+        return True
+
+    send_nowait = send
 
     def close(self) -> None:
         self.events.append("close")
@@ -2254,3 +2322,35 @@ def test_close_leaves_a_relay_past_its_deadline_open(monkeypatch):
         sender.join(5)
         _close_doorbells(follow)
     assert relay.events == ["send", "sent"]
+
+
+def test_relays_on_one_channel_never_overlap_and_never_wait():
+    """A ring thread's relay can still be in its send when the follower opens its next pace, whose
+    relay then comes from another thread. The two never send on the channel at once (NIQL's caller
+    serializes an endpoint), and the second does not wait for the first: it leaves the leader to
+    the relay still sending. Once that one is done, the next pace's relay sends again.
+    Fail-before: the second relay entered the channel's send while the first was held, so two
+    threads could advance one endpoint's partly sent frame."""
+    relay = _HeldRelay()
+    follow, follower, sender = _relaying_follower(relay)
+    second = None
+    try:
+        with follower._lock:  # the next pace opens its claim, as _follow does
+            follower._epoch, follower._relayed = 2, False
+        second = threading.Thread(target=follower.relay)
+        second.start()
+        second.join(1)
+        assert not second.is_alive(), "the second relay waited for the first"
+        assert relay.most == 1, "two relays were in the channel's send at once"
+        assert relay.events == ["send"]
+    finally:
+        relay.release.set()
+        sender.join(5)
+        if second is not None and second.ident is not None:
+            second.join(5)
+    with follower._lock:
+        follower._epoch, follower._relayed = 3, False
+    follower.relay()
+    assert relay.events == ["send", "sent", "send", "sent"] and relay.most == 1
+    follower.close()
+    _close_doorbells(follow)

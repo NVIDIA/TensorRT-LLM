@@ -1697,6 +1697,27 @@ class Channel:
         """
         _finish_send(self, data, self._lib.send_nowait(self._ep, data, len(data)))
 
+    def send_nowait(self, data: bytes) -> bool:
+        """Send one message only as far as the transport takes it now, holding the GIL; never waits.
+
+        One ``niql_remote_send_nowait``, as :meth:`send` starts with, and nothing
+        to finish it: a TCP frame the kernel took in part stays in the endpoint,
+        which sends its rest before any later frame. One it took none of
+        (``-EAGAIN``: no room, or an earlier frame's rest still pending), or one
+        a full RDMA send queue refused, is not sent.
+
+        Returns:
+            Whether the transport took the message, whole or in part.
+
+        Raises:
+            OSError: The send failed (the endpoint failed).
+        """
+        result = self._lib.send_nowait(self._ep, data, len(data))
+        if result == -errno.EAGAIN:
+            return False
+        _check(result, "niql_remote_send_nowait")
+        return True
+
     def receive(self, deadline: float | None = None) -> bytes:
         """Wait for one message, by ``deadline`` (``time.monotonic()``) if given.
 
