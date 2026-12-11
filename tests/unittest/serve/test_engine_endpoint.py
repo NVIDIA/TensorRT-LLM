@@ -1660,8 +1660,12 @@ def test_external_engine_status_mapping_context_length_and_engine_lost_signal(
                     proxy._on_frame_rows(1, [err_row])
                 else:
                     fake_stream = _RejectedStream(
-                        errors_mod.EngineRequestError(
-                            pb.common_pb2.ERROR_CODE_CONTEXT_TOO_LONG, "input too long"
+                        errors_mod.error_info_to_exception(
+                            pb.common_pb2.ErrorInfo(
+                                code=pb.common_pb2.ERROR_CODE_CONTEXT_TOO_LONG,
+                                message="raw secret 10.20.30.40:50051 input too long",
+                            ),
+                            target=proxy.endpoint,
                         )
                     )
                     asyncio.run(proxy._watch_stream_accepted(idx, fake_stream))
@@ -1674,7 +1678,13 @@ def test_external_engine_status_mapping_context_length_and_engine_lost_signal(
                 assert body_norm["code"] == CONTEXT_LENGTH_EXCEEDED_CODE
                 assert "maximum context length" in body_norm["message"]
                 assert "resulted in 3 tokens" in body_norm["message"]
-                assert "input too long" in body_norm["message"]
+                assert "10.20.30.40" not in body_norm["message"]
+                assert (
+                    errors_mod.error_code_to_public_message(
+                        pb.common_pb2.ERROR_CODE_CONTEXT_TOO_LONG
+                    )
+                    in body_norm["message"]
+                )
 
             # Wire the launcher callback via set_on_engine_lost: SIGINT fires once,
             # launch_server closes llm if uvloop.run fails before lifespan (and preserves the
