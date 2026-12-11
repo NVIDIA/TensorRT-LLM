@@ -24,8 +24,8 @@
 // noconvert() and raise TypeError on dtype/layout mismatch (handled by the Python wrappers).
 // Integer arithmetic follows NumPy int64 / int32 semantics without signed-overflow UB.
 //
-// Helpers must hold the GIL because they access CPython objects (nb::handle, PyList/PyTuple,
-// PyLong). Do not add gil_scoped_release.
+// The sequence helpers hold the GIL for CPython access. The steady decode check
+// works on CPU arrays and releases it after nanobind has acquired their owners.
 
 #include "tensorrt_llm/nanobind/csa2HostPrep/csa2HostPrep.h"
 
@@ -36,6 +36,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -59,6 +60,8 @@ constexpr size_t kScratchRangeWidth = 2U;
 using I64Array = nb::ndarray<int64_t const, nb::ndim<1>, nb::c_contig, nb::device::cpu>;
 using I32Array = nb::ndarray<int32_t const, nb::ndim<1>, nb::c_contig, nb::device::cpu>;
 using I32Out = nb::ndarray<int32_t, nb::ndim<1>, nb::c_contig, nb::device::cpu>;
+using U64Array = nb::ndarray<uint64_t const, nb::ndim<1>, nb::c_contig, nb::device::cpu>;
+using BoolOut = nb::ndarray<bool, nb::ndim<1>, nb::c_contig, nb::device::cpu>;
 using ScratchRanges = nb::ndarray<int32_t const, nb::ndim<3>, nb::c_contig, nb::device::cpu>;
 using HostTable = nb::ndarray<int32_t const, nb::ndim<4>, nb::c_contig, nb::device::cpu>;
 
@@ -86,6 +89,85 @@ inline bool buffersOverlap(void const* a, size_t aBytes, void const* b, size_t b
     uintptr_t const aStart = reinterpret_cast<uintptr_t>(a);
     uintptr_t const bStart = reinterpret_cast<uintptr_t>(b);
     return aStart < bStart + bBytes && bStart < aStart + aBytes;
+}
+
+//! Python integer floor division. The caller excludes zero and INT64_MIN / -1.
+constexpr int64_t pyFloorDiv(int64_t numerator, int64_t denominator)
+{
+    auto const remainder = numerator % denominator;
+    return numerator / denominator - (remainder != 0 && (remainder < 0) != (denominator < 0));
+}
+
+//! Return 1 for a steady batch, 0 for a discontinuity, or -1 to defer to NumPy.
+//! Only the caller-owned moved array is written, and only a return of 1 publishes it.
+int decodePageChanges(I64Array starts, I64Array capacities, I64Array lengths, U64Array versions, I64Array oldStarts,
+    I64Array oldCapacities, U64Array oldVersions, I64Array rows, int64_t block, int64_t window, int64_t maxSeqLen,
+    BoolOut moved)
+{
+    auto const count = starts.shape(0);
+    bool const remapped = rows.shape(0) != 0;
+    if (block == 0 || window < 0 || maxSeqLen <= 0 || lengths.shape(0) != count || capacities.shape(0) != count
+        || versions.shape(0) != count || oldStarts.shape(0) != count || oldCapacities.shape(0) != count
+        || oldVersions.shape(0) != count || moved.shape(0) != count || (remapped && rows.shape(0) != count))
+    {
+        return -1;
+    }
+    auto const overlaps
+        = [&](auto const& input) { return buffersOverlap(input.data(), input.nbytes(), moved.data(), moved.nbytes()); };
+    if (overlaps(starts) || overlaps(capacities) || overlaps(lengths) || overlaps(versions) || overlaps(oldStarts)
+        || overlaps(oldCapacities) || overlaps(oldVersions) || overlaps(rows))
+    {
+        return -1;
+    }
+
+    nb::gil_scoped_release release;
+    // Valid endpoints lie in [-1, maxSeqLen). With a nonnegative window, only
+    // shifting by INT64_MAX from -1 could produce INT64_MIN.
+    if (block == -1 && window == std::numeric_limits<int64_t>::max())
+    {
+        return -1;
+    }
+    auto const unsignedBlock = static_cast<uint64_t>(block);
+    bool const powerOfTwo = block > 0 && std::has_single_bit(unsignedBlock);
+    auto const shift = std::countr_zero(unsignedBlock);
+    auto const page = [=](int64_t position) { return powerOfTwo ? position >> shift : pyFloorDiv(position, block); };
+    for (size_t index = 0; index < count; ++index)
+    {
+        auto const start = starts(index);
+        auto const length = lengths(index);
+        auto const capacity = capacities(index);
+        if (start < 0 || length < 0 || start > maxSeqLen || length > maxSeqLen - start || capacity < 0
+            || capacity > maxSeqLen)
+        {
+            return -1;
+        }
+        int64_t const oldRow = remapped ? rows(index) : static_cast<int64_t>(index);
+        if (oldRow == -1)
+        {
+            moved(index) = true;
+            continue;
+        }
+        if (oldRow < 0 || static_cast<uint64_t>(oldRow) >= count)
+        {
+            return -1;
+        }
+        auto const oldStart = oldStarts(oldRow);
+        auto const oldCapacity = oldCapacities(oldRow);
+        if (oldStart < 0 || oldStart > maxSeqLen || oldCapacity < 0 || oldCapacity > maxSeqLen)
+        {
+            return -1;
+        }
+        auto const advance = start - oldStart;
+        if (advance < 0 || advance > length)
+        {
+            return 0;
+        }
+        auto const last = start + length - 1;
+        auto const oldLast = last - advance;
+        moved(index) = versions(index) != oldVersions(oldRow) || page(last) != page(oldLast)
+            || page(last - window) != page(oldLast - window) || page(capacity - 1) != page(oldCapacity - 1);
+    }
+    return 1;
 }
 
 // Check whether every column in [colBegin, colEnd) is mapped either in the base host row
@@ -751,6 +833,10 @@ void initBindings(nb::module_& m)
     m.def("intervals_mapped", &intervalsMapped, nb::arg("host").noconvert(), nb::arg("host_pools"),
         nb::arg("scratch_pools"), nb::arg("batch_rows"), nb::arg("row_ids"), nb::arg("begin"), nb::arg("counts"),
         nb::arg("limit"), nb::arg("bad"), nb::arg("scratch").none());
+    m.def("decode_page_changes", &decodePageChanges, nb::arg("starts").noconvert(), nb::arg("capacities").noconvert(),
+        nb::arg("lengths").noconvert(), nb::arg("versions").noconvert(), nb::arg("old_starts").noconvert(),
+        nb::arg("old_capacities").noconvert(), nb::arg("old_versions").noconvert(), nb::arg("rows").noconvert(),
+        nb::arg("block"), nb::arg("window"), nb::arg("max_seq_len"), nb::arg("moved").noconvert());
 }
 
 } // namespace tensorrt_llm::nanobind::csa2_host_prep

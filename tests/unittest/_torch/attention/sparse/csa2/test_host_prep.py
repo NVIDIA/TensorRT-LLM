@@ -34,6 +34,75 @@ def _require_native():
     return csa2_host_prep
 
 
+@pytest.mark.parametrize("block", [128, -128])
+def test_decode_page_changes_matches_numpy(monkeypatch, block: int) -> None:
+    _require_native()
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.metadata import _BANK_WRITER
+
+    metadata = object.__new__(CSA2TrtllmMetadata)
+    metadata.num_contexts = 0
+    metadata.kv_cache_manager = SimpleNamespace(
+        tokens_per_block=block, layout=SimpleNamespace(window_size=256), max_seq_len=1024
+    )
+    metadata._csa2_buffers = {_BANK_WRITER: 1}
+    metadata._csa2_forward_serial = 1
+
+    def snapshot(ids, start, capacity, version):
+        return (
+            tuple(ids),
+            tuple(ids),
+            (6,) * len(ids),
+            np.array(start, dtype=np.int64),
+            np.array(capacity, dtype=np.int64),
+            np.full(len(ids), 6, dtype=np.int64),
+            np.array(version, dtype=np.uint64),
+        )
+
+    previous = snapshot([1, 2, 3, 4], [248, 122, 252, 1017], [254, 128, 258, 1023], [2, 5, 0, 9])
+    metadata._csa2_steady_snapshot = previous
+    cases = [
+        snapshot([1, 2, 3, 4], [249, 123, 253, 1018], [255, 129, 259, 1024], [3, 5, 0, 9]),
+        snapshot([2, 2, 3, 5], [123, 123, 253, 0], [129, 129, 259, 6], [5, 5, 0, 1]),
+        snapshot([1, 2, 3, 4], [247, 123, 253, 1018], [253, 129, 259, 1024], [2, 5, 0, 9]),
+    ]
+    for current in cases:
+        native = host_prep.decode_page_changes
+        with monkeypatch.context() as patch:
+            calls = []
+
+            def checked(*args):
+                result = native(*args)
+                assert result is not None
+                calls.append(result is not False)
+                return result
+
+            patch.setattr(host_prep, "decode_page_changes", checked)
+            actual = metadata._steady_generation_step(current)
+            assert len(calls) == 1
+        with monkeypatch.context() as patch:
+            patch.setattr(host_prep, "decode_page_changes", lambda *args: None)
+            expected = metadata._steady_generation_step(current)
+        if expected is None:
+            assert actual is None
+        else:
+            assert actual is not None
+            np.testing.assert_array_equal(actual[0], expected[0])
+            assert actual[1].tobytes() == expected[1].tobytes()
+
+    over_capacity = snapshot(
+        [1, 2, 3, 4], [249, 123, 253, 1019], [255, 129, 259, 1025], [2, 5, 0, 9]
+    )
+    assert (
+        host_prep.decode_page_changes(
+            over_capacity[3:], previous[3:], slice(None), block, 256, 1024
+        )
+        is None
+    )
+    empty = snapshot([], [], [], [])
+    result = host_prep.decode_page_changes(empty[3:], empty[3:], slice(None), block, 256, 1024)
+    assert isinstance(result, np.ndarray) and result.size == 0
+
+
 def _ref_page_check(
     starts,
     lengths,

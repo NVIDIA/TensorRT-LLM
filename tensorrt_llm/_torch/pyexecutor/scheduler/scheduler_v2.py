@@ -263,6 +263,7 @@ class KVCacheV2Scheduler(RequestScheduler):
     _lost_kv_requests: tuple = ()
     # Managers whose remote cache level failing stops this rank (recover_lost_kv_per_rank=False); empty otherwise.
     _lockstep_remote_managers: tuple = ()
+    _schedule_generation_prefix: Callable | None = None
 
     _ctx_decoder_held = False
     # Holds since take_decision_counters (see RequestScheduler.take_decision_counters).
@@ -459,6 +460,21 @@ class KVCacheV2Scheduler(RequestScheduler):
         self._no_schedule_until_state_value = no_schedule_until_state.value
         self._no_schedule_after_state_value = no_schedule_after_state.value
         self._context_init_state_value = LlmRequestState.CONTEXT_INIT.value
+        if (
+            type(self) is KVCacheV2Scheduler
+            and self._single_beam
+            and self.peft_cache_manager is None
+            and self._no_schedule_until_state_value
+            <= LlmRequestState.GENERATION_IN_PROGRESS.value
+            < self._no_schedule_after_state_value
+            and env_switch("TLLM_V2_GEN_HOST_CPP")
+        ):
+            try:
+                from tensorrt_llm.bindings.internal import gen_host
+            except ImportError:
+                pass
+            else:
+                self._schedule_generation_prefix = gen_host.schedule_generation_prefix
         # Prefix-aware skip bookkeeping: first-chunk contributors of the previous schedule
         # (block key -> request id), and keys whose deferral did not pay (see
         # ``_deferral_paid``).
@@ -1153,6 +1169,27 @@ class KVCacheV2Scheduler(RequestScheduler):
         # --- Phase 1: generation / disagg only ---
         # Membership costs two binding calls per request; the set is usually empty.
         has_inflight = len(inflight_request_ids) > 0
+        failed_allocation_tokens = None
+        if (
+            self._schedule_generation_prefix is not None
+            and req_it_end > 1
+            and not has_inflight
+            and exclusive_remote_mode is None
+        ):
+            previous_error = self._lost_kv_error
+            self._lost_kv_error = None
+            req_it, budget.num_tokens, failed_allocation_tokens = self._schedule_generation_prefix(
+                requests_list,
+                self.max_num_requests,
+                self.max_num_tokens,
+                self._try_allocate_generation,
+            )
+            if req_it:
+                scheduled_gen.extend(requests_list[:req_it])
+                scheduled_beam_width = 1
+                budget.num_requests = req_it
+            elif failed_allocation_tokens is None:
+                self._lost_kv_error = previous_error
         while req_it < req_it_end:
             req = requests_list[req_it]
 
@@ -1267,7 +1304,9 @@ class KVCacheV2Scheduler(RequestScheduler):
                     recompute_paused,
                     inflight_request_ids,
                     scheduled_beam_width,
+                    failed_allocation_tokens,
                 )
+                failed_allocation_tokens = None
                 if action is ScheduleAction.STOP:
                     break
                 if action is ScheduleAction.SKIP:
@@ -3130,6 +3169,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         recompute_paused: RequestList,
         inflight_request_ids: set[int],
         scheduled_beam_width: int,
+        failed_allocation_tokens: int | None = None,
     ) -> tuple[ScheduleAction, int, int, int]:
         """Try to schedule a generation request.
 
@@ -3139,7 +3179,11 @@ class KVCacheV2Scheduler(RequestScheduler):
         beam_width = (
             1 if self._single_beam else req.get_beam_width_by_iter(for_next_iteration=False)
         )
-        req_tokens = beam_width + get_draft_token_length(req)
+        req_tokens = (
+            beam_width + get_draft_token_length(req)
+            if failed_allocation_tokens is None
+            else failed_allocation_tokens
+        )
 
         if not budget.can_fit_tokens(req_tokens):
             return ScheduleAction.STOP, 0, scheduled_beam_width, req_it_end
@@ -3149,8 +3193,10 @@ class KVCacheV2Scheduler(RequestScheduler):
         elif scheduled_beam_width != beam_width:
             return ScheduleAction.SKIP, 0, scheduled_beam_width, req_it_end
 
-        self._lost_kv_error = None
-        success = self._try_allocate_generation(req)
+        success = False
+        if failed_allocation_tokens is None:
+            self._lost_kv_error = None
+            success = self._try_allocate_generation(req)
         if self._lost_kv_error is not None:
             lost = self._on_lost_kv_cache(req, inflight_request_ids, recompute_paused)
             return lost, 0, scheduled_beam_width, req_it_end
