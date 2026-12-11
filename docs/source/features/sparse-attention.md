@@ -380,6 +380,11 @@ sparse_attention_config:
 | Parallelism | TP/EP and attention DP; PP/CP and disabled-layer masks unsupported |
 | Runtime | Chunked prefill, prefix reuse, overlap and CUDA graphs; embedded DSpark linear verification; tree verification and `kv_cache_config.enable_kv_pool_rebalance` unsupported |
 
+CSA2 context preparation uses the main Python bindings to pack shared KV staging
+offsets and scan mapped page-table bounds on the CPU. Small shared plans are
+packed in Python. Packing and page scanning fall back independently when their
+native helper is unavailable or declines the input.
+
 Candidate-consumer layers (index-source layers after the checkpoint's
 `candidate_source_layer_id`; the released checkpoint has them) score their
 candidates with DeepGEMM sparse MQA logits. A checkpoint with such layers needs

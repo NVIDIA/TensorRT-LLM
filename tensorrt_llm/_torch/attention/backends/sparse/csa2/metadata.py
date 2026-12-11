@@ -26,6 +26,7 @@ from tensorrt_llm._utils import (
 )
 from tensorrt_llm.math_utils import ceil_div
 
+from . import host_prep
 from .block_select import PUBLISH_BLOCK, block_select_supported
 from .page_table_bounds import PageTableBounds
 from .params import (
@@ -716,16 +717,32 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         requests = self.csa2_num_context_requests
         lengths = self.csa2_request_lengths[:requests]
         window = self.kv_cache_manager.layout.window_size
+        # SWA-only plans and a single request with one owner are cheap to build directly.
+        counts_by_owner = self._csa2_main_domain_counts
+        if requests and counts_by_owner and (requests > 1 or len(counts_by_owner) > 1):
+            native = host_prep.shared_tables(lengths, tuple(counts_by_owner.values()), window)
+            if native is not None:
+                packed_rows, swa_rows, main_rows = native
+                for owner, packed_row, main_total in zip(
+                    (None, *counts_by_owner), packed_rows, main_rows
+                ):
+                    packed = copy(f"shared_plan:{owner}", packed_row)
+                    self._csa2_shared_tables[owner] = (
+                        *packed.split((requests, requests + 1, requests + 1)),
+                        swa_rows,
+                        main_total,
+                    )
+                return
         ends = accumulate(lengths)
         first = [end - length if length else 0 for end, length in zip(ends, lengths)]
         swa_offsets = list(
             accumulate((length + window - 1 if length else 0 for length in lengths), initial=1)
         )
-        for owner in (None, *self._csa2_main_domain_counts):
-            counts = [0] * requests if owner is None else self._csa2_main_domain_counts[owner]
+        for owner in (None, *counts_by_owner):
+            counts = [0] * requests if owner is None else counts_by_owner[owner]
             main_offsets = list(
                 accumulate(
-                    (end if length else 0 for end, length in zip(counts, lengths)),
+                    (int(end) if length else 0 for end, length in zip(counts, lengths)),
                     initial=swa_offsets[-1],
                 )
             )
@@ -2372,7 +2389,6 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
             and getattr(self, "csa2_remote_tail_mode", None) is None
         )
         owner_inputs = (
-            request_ids,
             starts,
             lengths,
             source_starts,
@@ -2465,7 +2481,6 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
     def _prepare_owner_tables(
         self,
         copy,
-        request_ids,
         starts,
         lengths,
         source_starts,
@@ -2482,6 +2497,7 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         page_count = (manager.max_seq_len + block - 1) // block
         query_ranges = self.csa2_request_query_ranges
         owners = manager.layout.kv_source_layer_ids
+        context_requests = self.num_contexts
         if self.csa2_replay_mode is None:
             # Every owner reads the same source rows.
             shared_geometry = (
@@ -2493,13 +2509,24 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
             )
             self._check_owner_pages(owners, source_starts, ends, allocated_until, page_count)
         table_live = manager.batch_table_live()
-        if self.num_contexts:
-            # Reserve every currently addressable logical row, including
-            # upward live-end corrections within already published pages.
-            # This is capacity only; selected indices retain visibility.
+        numeric_counts = False
+        if context_requests:
+            # Shared prefill staging only uses the leading context rows. Include
+            # their published pages so upward live-end corrections fit.
             last_pages = manager.batch_last_pages(
-                [(owner, CSA2CacheRole.GLOBAL) for owner in owners], len(request_ids), page_count
-            ).tolist()
+                [(owner, CSA2CacheRole.GLOBAL) for owner in owners], context_requests, page_count
+            )
+            # Keep larger scans numeric through packing. Small plans cost less
+            # to scale in the owner loop than to set up the NumPy operations.
+            numeric_counts = last_pages.size >= 32 and page_count * block < 1 << 63
+            if numeric_counts:
+                ratios = np.asarray([manager.layout.compress_ratios[owner] for owner in owners])
+                ratios = ratios[:, None]
+                np.multiply(last_pages, block // ratios, out=last_pages)
+                np.minimum(last_pages, manager.max_seq_len // ratios, out=last_pages)
+                self._csa2_main_domain_counts.update(zip(owners, last_pages))
+            else:
+                last_pages = last_pages.tolist()
         for index, owner in enumerate(owners):
             ratio = manager.layout.compress_ratios[owner]
             owner_starts, owner_lengths, owner_ends = source_starts, source_lengths, ends
@@ -2538,7 +2565,7 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
             )
             capacity = int(np.sum(owner_lengths, dtype=np.int64))
             global_spec = (owner, CSA2CacheRole.GLOBAL)
-            if self.num_contexts:
+            if context_requests and not numeric_counts:
                 self._csa2_main_domain_counts[owner] = tuple(
                     min(page * (block // ratio), manager.max_seq_len // ratio)
                     for page in last_pages[index]
