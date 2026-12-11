@@ -4929,6 +4929,114 @@ def test_the_executor_contains_the_job_only_for_unconfirmed_last_notices(monkeyp
         assert gates == [gate, gate]
 
 
+@pytest.mark.parametrize(
+    "failing", ["checkpoint", "thread", None], ids=["checkpoint", "thread", "started"]
+)
+def test_a_start_that_fails_after_setup_releases_the_prepared_runtime(monkeypatch, failing) -> None:
+    """Setup leaves the runtime holding this rank's node wake group, which only the worker's
+    teardown closes. A start that fails after setup, from its first step (the checkpoint's start)
+    to the worker thread's own start, closes the group with no collective and drops the runtime
+    before the error goes on; a worker thread that started owns both. Fail-before: the failed
+    start left the group open and the runtime on the executor."""
+    from tensorrt_llm._torch.pyexecutor import idle_notification_runtime as runtime
+    from tensorrt_llm._torch.pyexecutor import py_executor as pe
+
+    operations = []
+    tiers = [runtime.WakeTier.REMOTE, runtime.WakeTier.NODE]
+    # A communicator without collectives: any collective would fail the test.
+    prepared = IdleNotificationRuntime(
+        SimpleNamespace(Free=Mock()), None, tiers, _FakeNodeGroup(operations)
+    )
+    monkeypatch.setattr(pe, "prepare_idle_notification", lambda executor: prepared)
+    monkeypatch.setenv("TLLM_NUMA_AWARE_WORKER_AFFINITY", "0")
+    started = []
+
+    class Thread:
+        def __init__(self, target, daemon):
+            self.target = target
+
+        def start(self) -> None:
+            if failing == "thread":
+                raise RuntimeError("can't start new thread")
+            started.append(self.target)
+
+    monkeypatch.setattr(pe, "threading", SimpleNamespace(Thread=Thread))
+
+    def checkpoint_start() -> None:
+        if failing == "checkpoint":
+            raise RuntimeError("checkpoint failed")
+
+    executor = pe.PyExecutor.__new__(pe.PyExecutor)
+    executor.worker_lock = threading.Lock()
+    executor.worker_started = False
+    executor.checkpoint = SimpleNamespace(start=checkpoint_start)
+    executor.dist = SimpleNamespace(rank=1, world_size=2, pp_size=1)
+    executor._disable_mpi = False
+    executor.llm_args = SimpleNamespace(sleep_config=None)
+    executor._start_rank_reporter = Mock()
+    executor._event_loop_wrapper = Mock()
+    executor.sampler = object()
+    executor._idle_notification_runtime = None
+    if failing is None:
+        executor.start_worker()
+        assert started == [executor._event_loop_wrapper] and executor.worker_started
+        assert executor._idle_notification_runtime is prepared
+        assert operations == []
+        return
+    error = {"checkpoint": "checkpoint failed", "thread": "can't start new thread"}[failing]
+    with pytest.raises(RuntimeError, match=error):
+        executor.start_worker()
+    assert started == [] and not executor.worker_started
+    assert executor._idle_notification_runtime is None
+    assert operations == ["close"] and prepared._node_group is None
+
+
+def test_the_worker_thread_enters_the_runtime_before_anything_that_can_raise(monkeypatch) -> None:
+    """Once start_worker's thread runs, its loop wrapper enters the runtime's worker before the
+    Dynamo recompile limit it applies on that thread, so a raise there still runs the worker's
+    teardown, which closes the node wake group. Fail-before: the limit came first, and its raise
+    left the runtime and its group unreleased."""
+    from tensorrt_llm._torch.pyexecutor import py_executor as pe
+
+    events = []
+
+    class Notification:
+        @contextmanager
+        def worker(self, executor):
+            events.append("enter")
+            try:
+                yield
+            finally:
+                events.append("teardown")
+
+    def limit() -> None:
+        events.append("limit")
+        raise RuntimeError("the limit failed")
+
+    monkeypatch.setattr(pe, "host_profiler_context", lambda enable: nullcontext())
+    monkeypatch.setattr(pe, "customized_gc_thresholds", lambda threshold: nullcontext())
+    monkeypatch.setattr(
+        pe, "start_rank_crash_kill_watchdog", lambda world_size, *, error_delivered: None
+    )
+    monkeypatch.setattr(
+        pe, "hard_kill_on_rank_crash", lambda world_size, deadline=None, *, error_delivered: None
+    )
+    executor = pe.PyExecutor.__new__(pe.PyExecutor)
+    executor.dist = SimpleNamespace(world_size=2)
+    executor.garbage_collection_gen0_threshold = None
+    executor.is_warmup = False
+    executor.enable_batch_waiting = False
+    executor._event_loop_error_delivered = threading.Event()
+    executor._idle_notification_runtime = Notification()
+    executor._release_memory_monitor = lambda: None
+    executor._executor_loop_cleanup = lambda: events.append("cleanup")
+    executor._apply_dynamo_recompile_limit = limit
+    executor.event_loop = lambda: events.append("loop")
+    with pytest.raises(RuntimeError, match="the limit failed"):
+        executor._event_loop_wrapper()
+    assert events == ["enter", "limit", "teardown", "cleanup"]
+
+
 def _run_rdma_world(monkeypatch, fabric: _FakeNiql, size: int):
     """Run one idle notice through ``size`` ranks on ``fabric``; return each rank's
     transport, remote info and count, and rank zero's last log line."""
