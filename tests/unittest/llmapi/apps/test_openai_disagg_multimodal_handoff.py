@@ -100,6 +100,11 @@ def _image_url_part() -> dict:
 
 
 def _worker_app(server) -> FastAPI:
+    # A context or generation server has a cache transceiver; the server
+    # refuses their request types and the handoff fields without one.
+    args = server.generator.args
+    assert isinstance(args, SimpleNamespace)
+    args.cache_transceiver_config = {"backend": "DEFAULT"}
     app = FastAPI()
     # Decode the router's msgpack bodies, as a trtllm-serve worker does.
     app.router.route_class = _MsgspecRoute
@@ -183,10 +188,6 @@ def _generation_app(model_dir, uses_mrope: bool, reuse: bool, seen: dict) -> Fas
         generate_async=enqueue, is_shutdown=lambda: False, shutdown=lambda: None
     )
     server = make_stub_openai_server(model_dir, MODEL, _StubModelConfig(), llm.generate_async)
-    # A generation server has a cache transceiver; the handoff fields need one.
-    args = server.generator.args
-    assert isinstance(args, SimpleNamespace)
-    args.cache_transceiver_config = {"backend": "DEFAULT"}
     server.await_disconnected = AsyncMock()
     server._create_chat_response = AsyncMock(
         return_value=ChatCompletionResponse(
