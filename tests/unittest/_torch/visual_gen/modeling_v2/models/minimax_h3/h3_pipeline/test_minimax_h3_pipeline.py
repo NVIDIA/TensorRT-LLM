@@ -248,6 +248,67 @@ def test_pipeline_reuses_static_context_across_joint_denoise_steps(ignore_linear
     assert bool((actual_times[1:] <= actual_times[:-1]).all())
 
 
+def test_pipeline_clears_denoise_step_on_all_dispatcher_variants() -> None:
+    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.attention_adapters import (
+        H3AttentionRuntime,
+    )
+
+    pipeline = _SyntheticMiniMaxH3Pipeline()
+    shared_runtime = H3AttentionRuntime()
+    pipeline.attention_runtime = shared_runtime
+    quantized = pipeline.transformer
+    bf16 = _FakeMiniMaxH3Transformer()
+    quantized.attention_runtime = shared_runtime
+    bf16.attention_runtime = shared_runtime
+
+    observed_prepare_steps: list[tuple[str, tuple[int, int] | None]] = []
+    observed_forward_steps: list[tuple[str, tuple[int, int] | None]] = []
+    for name, model in (("quantized", quantized), ("bf16", bf16)):
+        orig_prepare = model.prepare_static_context
+        orig_forward = model.forward
+
+        def _wrap_prepare(*args, _name=name, _model=model, _orig=orig_prepare, **kwargs):
+            observed_prepare_steps.append((_name, _model.attention_runtime.denoise_step))
+            return _orig(*args, **kwargs)
+
+        def _wrap_forward(*args, _name=name, _model=model, _orig=orig_forward, **kwargs):
+            observed_forward_steps.append((_name, _model.attention_runtime.denoise_step))
+            return _orig(*args, **kwargs)
+
+        model.prepare_static_context = _wrap_prepare
+        model.forward = _wrap_forward
+
+    # Final step (index 2 of 3) runs on bf16 while denoise() restores quantized onto pipeline.transformer.
+    schedule = TransformerQuantSchedule(linear=frozenset({2}))
+    dispatcher = TransformerQuantDispatcher(schedule)
+    dispatcher.add(False, quantized)
+    dispatcher.add(True, bf16)
+    pipeline._transformer_quant_dispatchers = torch.nn.ModuleDict({"transformer": dispatcher})
+    pipeline._transformer_quant_schedules = {"transformer": schedule}
+
+    for _ in range(2):
+        pipeline.forward(
+            prompt="a synthetic prompt",
+            seed=42,
+            height=32,
+            width=32,
+            num_frames=124,
+            frame_rate=24.0,
+            num_inference_steps=4,
+        )
+        assert pipeline.transformer is quantized
+        assert pipeline.attention_runtime.denoise_step is None
+        assert quantized.attention_runtime.denoise_step is None
+        assert bf16.attention_runtime.denoise_step is None
+
+    assert observed_forward_steps[:3] == [
+        ("quantized", (0, 3)),
+        ("quantized", (1, 3)),
+        ("bf16", (2, 3)),
+    ]
+    assert all(step is None for _, step in observed_prepare_steps)
+
+
 def test_shared_denoise_refreshes_cache_state_per_request() -> None:
     pipeline = _SyntheticMiniMaxH3Pipeline()
     refreshed = []

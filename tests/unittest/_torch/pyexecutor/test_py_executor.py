@@ -913,9 +913,13 @@ def _make_admission_executor(model, requests):
         _validate_request_budget=Mock(),
         _validate_embedding_bias=Mock(),
         _handle_errors=Mock(),
+        _postlaunch_items=[],
+        is_shutdown=False,
+        control_requests=[],
         _num_embeddings=1234,
     )
     executor._validate_request = types.MethodType(PyExecutor._validate_request, executor)
+    executor._respond_if_invalid = types.MethodType(PyExecutor._respond_if_invalid, executor)
     return executor
 
 
@@ -4501,11 +4505,13 @@ def _run_non_adp_fetch(active_requests, *, exclude_retiring_requests, max_num_ac
         _kv_load_tracker=KvLoadTracker(None, rank=0, enabled=False),
         _kv_cache_capacity={},
         track_unique_tokens=False,
+        _postlaunch_build=False,
         _is_kv_manager_v2=False,
         _num_embeddings=1234,
     )
     seen = {}
     stub._cancel_queued_requests = types.MethodType(PyExecutor._cancel_queued_requests, stub)
+    stub._stage_postlaunch_items = types.MethodType(PyExecutor._stage_postlaunch_items, stub)
     stub._fetch_and_enqueue_requests = lambda waiting_queue, live, **kw: seen.update(live=live)
 
     def _pop(waiting_queue, total_num_active_requests, all_ranks_num_active_requests):
@@ -4592,6 +4598,7 @@ def test_non_adp_fetch_pops_a_full_batch_beside_retiring_requests(
         _kv_load_tracker=KvLoadTracker(None, rank=0, enabled=False),
         _kv_cache_capacity={},
         track_unique_tokens=False,
+        _postlaunch_build=False,
         _is_kv_manager_v2=False,
         _num_embeddings=123,
     )
@@ -4599,6 +4606,7 @@ def test_non_adp_fetch_pops_a_full_batch_beside_retiring_requests(
         "_get_request_admission_capacity",
         "_pop_from_waiting_queue",
         "_cancel_queued_requests",
+        "_stage_postlaunch_items",
     ):
         setattr(stub, name, types.MethodType(getattr(PyExecutor, name), stub))
     live = []
