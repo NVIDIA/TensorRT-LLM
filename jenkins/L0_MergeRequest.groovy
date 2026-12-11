@@ -235,7 +235,7 @@ def INFRA_DRY_RUN = "infra_dry_run"
 // See computeDynamicSplitCounts.
 @Field
 def DYNAMIC_SPLIT_COUNTS = "dynamic_split_counts"
-// Enable CBTS per-test coverage collection for test runs.
+// CBTS per-test coverage is limited to the official post-merge pipeline.
 @Field
 def ENABLE_CBTS_COVERAGE = true
 @Field
@@ -623,7 +623,7 @@ def setupPipelineEnvironment(pipeline, testFilter, globalVars)
         testFilter[(DYNAMIC_SPLIT_COUNTS)] = computeDynamicSplitCounts(pipeline)
         testFilter[(CBTS_RESULT)] = getCbtsResult(pipeline, testFilter, globalVars)
         // L0_Test applies stage eligibility after the pipeline-level gate.
-        testFilter[(CBTS_COVERAGE)] = ENABLE_CBTS_COVERAGE
+        testFilter[(CBTS_COVERAGE)] = ENABLE_CBTS_COVERAGE && (env.JOB_NAME ==~ /.*PostMerge.*/)
     }
     pipeline.echo("CBTS coverage eligible: ${testFilter[(CBTS_COVERAGE)]}")
     testFilter[(OSS_COMPLIANCE_FILE_CHANGED)] = getOssComplianceFileChanged(pipeline, globalVars)
