@@ -53,7 +53,9 @@ class _ReplayCacheManager:
         return self._state_indices_buffer.tensor[: len(request_ids)]
 
 
-def _make_mixed_batch(context_lengths: list[int], num_generation: int, manager) -> SimpleNamespace:
+def _make_mixed_batch(
+    context_lengths: list[int], cached_tokens: list[int], num_generation: int, manager
+) -> SimpleNamespace:
     seq_lens = torch.tensor(context_lengths + [1] * num_generation, dtype=torch.int)
     num_contexts = len(context_lengths)
     return SimpleNamespace(
@@ -64,7 +66,7 @@ def _make_mixed_batch(context_lengths: list[int], num_generation: int, manager) 
         kv_cache_manager=manager,
         request_ids=list(range(100, 100 + num_contexts + num_generation)),
         kv_cache_params=SimpleNamespace(
-            num_cached_tokens_per_seq=torch.zeros(num_contexts, dtype=torch.int),
+            num_cached_tokens_per_seq=torch.tensor(cached_tokens, dtype=torch.int),
         ),
     )
 
@@ -123,10 +125,12 @@ def test_matches_the_engine_kimi_k3_mamba_metadata(seed: int) -> None:
         engine = KimiK3MambaMetadata(
             max_batch_size=max_batch_size, chunk_size=128, max_num_tokens=4096
         )
-        for lengths, num_generation, slots in batches:
+        for b, (lengths, num_generation, slots) in enumerate(batches):
+            # Each batch mixes contexts with and without cached tokens, and a position's flag flips between batches.
+            cached_tokens = [128 if (i + b) % 2 else 0 for i in range(len(lengths))]
             if manager is not None:
                 manager.set_slots(slots)
             for metadata in (family, engine):
-                metadata.prepare(_make_mixed_batch(lengths, num_generation, manager))
+                metadata.prepare(_make_mixed_batch(lengths, cached_tokens, num_generation, manager))
             torch.cuda.synchronize()
             _assert_same_state(family, engine)
