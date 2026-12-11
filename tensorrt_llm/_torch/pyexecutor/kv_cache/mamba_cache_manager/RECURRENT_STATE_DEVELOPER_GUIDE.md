@@ -4,9 +4,10 @@
 # Recurrent State Developer Guide
 
 Some model layers carry state from one step to the next instead of a KV cache: Mamba2
-(Nemotron-H), GDN (Qwen3-Next, Qwen3.5, Qwen4Exp) and KDA (Kimi K3, GLM5Next). This guide
-describes the contract between shared runtime code and such a model family: what the model class
-declares, how the declaration is found, and what the family provides once a cache manager exists.
+(Nemotron-H), GDN (Qwen3-Next, Qwen3.5, Qwen4Exp), KDA (Kimi K3, GLM5Next) and GDP (Nemotron
+Shortcut). This guide describes the contract between shared runtime code and such a model family:
+what the model class declares, how the declaration is found, and what the family provides once a
+cache manager exists.
 
 Code: `tensorrt_llm/_torch/recurrent_state_spec.py` (the declaration),
 `tensorrt_llm/_torch/models/modeling_utils.py` (the model-class hooks and the `resolve_*` entries
@@ -73,7 +74,7 @@ The declared planes, with `inner = head_dim * num_heads` and `grouped = n_groups
 | Plane | Shape of one slot | Split across ranks |
 |---|---|---|
 | SSM (`MambaRole.SSM_STATE`) | `[num_heads, head_dim, state_size]` | Axis 0 |
-| Convolution (`MambaRole.CONV_STATE`) | `[inner + 2 * grouped, conv_kernel - 1]` | Axis 0, in three sections: `(inner, grouped, grouped)` for Mamba2, `(grouped, grouped, inner)` for GDN and KDA |
+| Convolution (`MambaRole.CONV_STATE`) | `[inner + 2 * grouped, conv_kernel - 1]` | Axis 0, in three sections: `(inner, grouped, grouped)` for Mamba2, `(grouped, grouped, inner)` for GDN and KDA. Nemotron Shortcut declares the sections of `gdp_conv_section_widths` |
 | Qwen4Exp PLE (`PLE_CONV_STATE`, `PLE_NGRAM_CONTEXT`), on the layer that runs PLE | `[hc_count * hidden_size, (ple_conv_kernel_size - 1) * ngram_size]` and `[ngram_size - 1]` | None |
 
 Rules:
@@ -84,8 +85,9 @@ Rules:
 - **Storage, not algorithm.** A plane says what is stored: a role, a shape, a dtype and how ranks
   split it. What the numbers mean to the family is not declared, for example which convolution
   section holds which signal. The family's state code takes that from the model's configuration.
-  One shared reader uses the section sizes: the conversion to cache parameters takes the group
-  count from the middle section (see "The cache parameters of a declaration").
+  The conversion to cache parameters derives the common manager's group count from the total
+  convolution width and SSM geometry (see "The cache parameters of a declaration"). A family's
+  constructor keeps its semantic section boundaries when it allocates the convolution plane.
 - **Target-model layers only.** Shared code appends the draft layers of one-model speculative
   decoding, which are attention layers.
 - **A model, not a rank.** Shapes are whole. `StatePlaneSpec.local_shape(num_shards)` and
@@ -127,6 +129,13 @@ model is built. It does not ask the class of the built model: a `modeling_v2` ta
 class of its own without the hook, which then inherits the `None` of `DecoderModelForCausalLM`,
 while the architecture name still leads to the class that declares.
 
+A `modeling_v2` family without a built-in model class has no class registered for the name. Its
+`routing.py` declares the state in a function decorated with `@recurrent_state_specs(...)`, which
+takes the same arguments as the classmethod. A function decorated with
+`@recurrent_kv_cache_managers(...)` declares its V2 manager beside the state. The
+corresponding Modeling V2 selectors provide both declarations before a target is constructed;
+the shared resolvers ask them when no built-in class is registered (Nemotron Shortcut).
+
 The entry returns `None` for a recurrent model in three situations:
 
 1. **The config names no architecture.** `load_pretrained_config` names the composite config and
@@ -134,14 +143,14 @@ The entry returns `None` for a recurrent model in three situations:
    leaves on `model_config` leads to its class. Configs that `tools/layer_wise_benchmarks` and
    `bench/tuning` load on their own take the name from the checkpoint. A config built by hand, as
    in a unit-test fixture, has to carry the name.
-2. **The name is not registered**, for example a name the loader rewrites before it resolves the
-   class.
+2. **The name is neither registered nor declared by a Modeling V2 family**, for example a name
+   the loader rewrites before it resolves the class.
 3. **The registered class is a wrapper without the hook.** None in the tree; a new wrapper around a
    recurrent language model adds the forwarding.
 
 What a reader does then:
 
-| Reader | Without a class that declares |
+| Reader | Without a recurrent-state declaration |
 |---|---|
 | `extract_mamba_kv_cache_params` | Raises `ValueError` |
 | `get_kv_cache_manager_cls` | Raises `ValueError` for a config that `is_hybrid_linear` recognises |
@@ -152,14 +161,18 @@ What a reader does then:
 
 The cache managers take one geometry for all recurrent layers, `MambaKVCacheParams`.
 `mamba_params_from_recurrent_state_spec` (`recurrent_state_spec.py`) derives it from a declaration,
-and `extract_mamba_kv_cache_params` applies it to the declaration of the config's model class. It
+and `extract_mamba_kv_cache_params` applies it to the declaration resolved from the config. It
 is the inverse of `recurrent_state_spec_from_mamba_params`, with these limits:
 
 - Every recurrent layer declares the same convolution plane and the same SSM plane. Other planes,
   such as the PLE planes of Qwen4Exp, are not part of the cache parameters.
-- The two planes are the ones `recurrent_state_spec_from_mamba_params` declares, in either
-  section order above. The conversion raises `ValueError` for any other shape, section split or
-  split across ranks, because the cache parameters cannot express it.
+- The two planes are the ones `recurrent_state_spec_from_mamba_params` declares, with either
+  shared section order or explicit positive convolution section sizes. The total convolution
+  width must equal `head_dim * num_heads + 2 * n_groups * state_size` for a nonnegative integer
+  `n_groups`. For an explicit layout, this group count describes buffer geometry rather than
+  the meaning of the family's sections; the constructor receives their boundaries separately.
+  The conversion raises `ValueError` for widths or sharding that the cache parameters cannot
+  express. Reconstructing the same declaration passes the original explicit section sizes.
 - A declaration without a recurrent layer has no geometry, and the conversion raises `ValueError`.
 
 ## What a family provides
@@ -169,7 +182,7 @@ Everything lives in the family's model file and family module.
 | Provided | Answers |
 |---|---|
 | `get_recurrent_state_spec` | Layer kinds and the geometry of the base state |
-| `get_recurrent_kv_cache_manager_cls` | The V2 manager class of the family. A staticmethod of the model class; `DecoderModelForCausalLM` returns `None`, and a VLM wrapper forwards it as it forwards the declaration. `get_kv_cache_manager_cls` returns this class on the V2 route. A model can replace the resolved class with a subclass through `RuntimeHooks.kv_cache_manager_cls` |
+| `get_recurrent_kv_cache_manager_cls` | The V2 manager class of the family. A staticmethod of the model class; `DecoderModelForCausalLM` returns `None`, and a VLM wrapper forwards it as it forwards the declaration. A Modeling V2 family without a built-in class declares a manager selector beside its state selector. `get_kv_cache_manager_cls` returns this class on the V2 route. A model can replace the resolved class with a subclass through `RuntimeHooks.kv_cache_manager_cls` |
 | `requires_kv_cache_manager_v2` | Whether V2 is the only route the model supports, which GLM5Next declares. Model loading and `get_kv_cache_manager_cls` then reject a setting that leads to a V1 manager |
 | The V2 manager subclass of the family | Which manager implements the cache, and what its construction needs; see "Construction" below |
 | `MambaState` and the region providers | The family's algorithm over state slots and the memory beyond the base state |
@@ -189,8 +202,8 @@ child, and forwards `**pool_args` to `super().__init__`:
   geometry (`SELF`, `num_kv_heads`, `head_dim`). Families whose attention layers store an
   absorbed MLA latent cache (`KimiK3HybridCacheManager`, `Glm5NextCacheManager`) rewrite those
   to `SELFKONLY`, one head, and latent + RoPE width when `model_config` is given.
-- **Model- and config-derived options**: convolution section layout (`conv_state_layout`),
-  `pretrained_config`, `mamba_ssm_stochastic_rounding` (Nemotron), `gdn_fused_verify` and
+- **Model- and config-derived options**: convolution section layout (`conv_state_layout`) or
+  explicit global section widths (`conv_section_widths`, Nemotron Shortcut), `pretrained_config`, `mamba_ssm_stochastic_rounding` (Nemotron), `gdn_fused_verify` and
   `gdn_mtp_replay` (GDN), `inforward_snapshot_min_main` and QSA config (Qwen4Exp),
   `kda_draft_records` and `kda_mtp_replay` (KDA), `index_state_dim` (GLM5Next), and
   model-specific target options read from `model_config` (such as Kimi K3.1 DSA / Rubin
@@ -271,6 +284,7 @@ a fact. For the facts below they do not check for a recurrent manager class:
 | `is_context_only_cache` | Decoder warmup, dummy requests and the executor | `True` when the cache omits generation-only state, so its worker runs context requests only: the KDA draft-verification buffers, or the FP4 MLA V scales and packed V. The KDA and FP4 MLA managers report their own flags. A CSA2 cache pruned for a context worker reports `context_swa_layer_limit` instead |
 | `resets_recurrent_state_in_context` on the causal LM | The CUDA-graph runner, before it promotes a one-token context request into a decode graph | A class flag, `True` when only the context forward resets the state of a fresh slot. The runner also reads `has_ple` from the decoder, which is how Qwen4-exp reports active PLE |
 | `describes_own_target_layers`, `appended_draft_layers_use_target_kv_factor` | The KV cache creator, when it places the layers of a DFlash or standalone DSpark drafter in the target's cache | Class attributes of the V2 manager, `False` on `KVCacheManagerV2` and `True` on `MambaHybridCacheManagerV2` (`CSA2CacheManager` also sets `describes_own_target_layers = True`). A manager that describes its own target layers is given the drafter's layer specs alone, and the token estimate does not take its group count from the combined layout. Where appended draft layers take the target's `kv_factor`, a target and a drafter of which only one stores K alone keep separate caches |
+| `chunks_at_snapshot_points` | `create_py_executor`, once it has built the KV cache manager | `True` when contexts need FORCE_CHUNK so that block reuse can save the recurrent state at their snapshot points; `MambaHybridCacheManagerV2` answers it with block reuse, outside a draft pool. A model whose class declares recurrent state is forced before the manager is built. A manager a model declares while its class declares no recurrent state gets the forced chunking from this answer, though `_validate_and_adjust_mamba_snapshot_config` does not see it |
 
 `prepare_expect_snapshot_points` and `on_state_transfer_complete` are steps of
 `BaseResourceManager`, which does nothing in either, and `is_context_only_cache` and
@@ -408,24 +422,25 @@ acceptance themselves does not raise the event either.
 
 ## Adding a recurrent family
 
-1. Implement `get_recurrent_state_spec` on the model class. Declare one entry per target layer and
+1. Implement `get_recurrent_state_spec` on the model class, or declare the state in `routing.py`
+   for a Modeling V2 family without a built-in model class. Declare one entry per target layer and
    only base state; give each plane its whole shape and how ranks split it.
-2. Subclass `MambaHybridCacheManagerV2` in the family module and return the subclass from
-   `get_recurrent_kv_cache_manager_cls` on the model class. Derive any family-specific attention
-   geometry or constructor options from `model_config`, `model` and `sparse_attention_config`
-   in `__init__` before calling `super().__init__`. A family whose recurrent layers keep no SSM
-   state declares its buffers in `_get_recurrent_buffer_configs`, names one of them
-   `_state_anchor_role`, and overrides `_setup_states()` to bind its buffers through
-   `_get_state_buffer()`: the inherited `_setup_states()` binds the SSM and convolution state.
-3. In every VLM wrapper around the model, forward `get_recurrent_state_spec` and
+2. Subclass `MambaHybridCacheManagerV2` in the family module and declare the subclass beside the
+   recurrent state: through `get_recurrent_kv_cache_manager_cls` on the model class, or the
+   Modeling V2 manager selector. Derive any family-specific attention geometry or constructor
+   options from `model_config`, `model` and `sparse_attention_config` in `__init__` before calling
+   `super().__init__`. A family whose recurrent layers keep no SSM state declares its buffers in
+   `_get_recurrent_buffer_configs`, names one of them `_state_anchor_role`, and overrides
+   `_setup_states()` to bind its buffers through `_get_state_buffer()`: the inherited
+   `_setup_states()` binds the SSM and convolution state.
+3. In every VLM wrapper around a built-in model, forward `get_recurrent_state_spec` and
    `get_recurrent_kv_cache_manager_cls` with the config the wrapper builds the language model
    from, and accept that config as well as the composite one. Forward
    `requires_kv_cache_manager_v2` as well when the model overrides it: model loading reads it on
    the wrapper class.
 4. Add the family's predicate to `is_hybrid_linear` in `pyexecutor/config_utils.py`, which the
    entry of `get_kv_cache_manager_cls` and the snapshot validation of the loader read. That entry
-   rejects a config the predicate recognises unless its model class declares both the state and
-   the manager class.
+   rejects a config the predicate recognises unless both its state and manager class are declared.
 5. Return `True` from `requires_kv_cache_manager_v2` unless the V1 hybrid managers hold the
    family's state. They hold it only for a family with a branch in
    `legacy_recurrent_manager_arguments` (`mamba_cache_manager/legacy.py`); for any other family,
@@ -434,6 +449,7 @@ acceptance themselves does not raise the event either.
    the later checks of the shared V2 route: block reuse with pool rebalancing, and the QSA route.
 6. Declare memory beyond the base state as regions (`../REGIONS_DEVELOPER_GUIDE.md`).
 7. When a verification forward writes state beside the base state that a rejection has to undo,
+
    hold what it staged on the family's manager and commit it in an override of
    `_commit_auxiliary_speculative_state()` (see Speculative acceptance for the workers that raise
    the phase).

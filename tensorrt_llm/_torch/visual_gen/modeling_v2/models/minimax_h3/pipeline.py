@@ -37,6 +37,7 @@ from tensorrt_llm._torch.visual_gen.pipeline_registry import PipelineComponent
 from tensorrt_llm.inputs.utils import load_image
 from tensorrt_llm.logger import logger
 
+from .components.attention_adapters import resolve_h3_attention_cls
 from .components.text_encoder import encode_text_tokens
 from .components.tiled_vae import TiledAutoencoderKLMiniMaxH3
 from .components.vae import (
@@ -119,14 +120,9 @@ class H3PipelineBase(BasePipeline):
         return torch.Generator().manual_seed(seed)
 
     def __init__(self, pipeline_config: DiffusionPipelineConfig) -> None:
-        if (
-            pipeline_config.attention.backend == "TRTLLM"
-            and torch.cuda.get_device_capability() not in ((10, 0), (10, 3))
-        ):
-            raise NotImplementedError(
-                "MiniMax-H3 currently restricts TRTLLM attention to SM100 or SM103. "
-                "Other architectures need model-specific numerical validation; use VANILLA."
-            )
+        adapter_cls = resolve_h3_attention_cls(pipeline_config.attention)
+        if adapter_cls is not None:
+            adapter_cls.check_device_support(getattr(pipeline_config, "device", None) or "cuda")
         if pipeline_config.cache is not None:
             raise NotImplementedError(
                 "TeaCache and Cache-DiT are not quality-validated for MiniMax-H3."
