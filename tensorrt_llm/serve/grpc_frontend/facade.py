@@ -1766,6 +1766,14 @@ class ServeEngineLLM:
     def health(self) -> bool:
         return self._check_health()
 
+    @property
+    def fatal_error(self) -> BaseException | None:
+        return self._executor._fatal_error
+
+    @property
+    def shutdown_started(self) -> bool:
+        return bool(self._closing or self._executor.doing_shutdown)
+
     def shutdown(self) -> None:
         self._closing = True
         self._healthy = False
