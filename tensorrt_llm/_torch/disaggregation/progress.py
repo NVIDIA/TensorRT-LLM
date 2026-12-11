@@ -12,7 +12,8 @@ While a KV transfer is pending and the executor loop has nothing else to do, the
   from another process arrives on a ZeroMQ socket, whose descriptor the doorbell watches instead;
 - a helper thread, when a CUDA fence the loop polls completes.
 
-The executor also registers deadlines that it re-checks each iteration.
+Each executor also registers deadlines that it re-checks each iteration, under a token of its own:
+two executors of a process may pace at once, and only an executor's own waits end at its deadlines.
 
 A ring only counts, with no system call, unless the loop is waiting. The loop snapshots the count
 before its polls, then arms the doorbell, re-checks the count and parks only if nothing rang since
@@ -24,14 +25,13 @@ process whose executor keeps the fixed sleep is unchanged.
 """
 
 import atexit
-import heapq
 import os
 import queue
 import select
 import sys
 import threading
 import time
-from typing import Callable, List, Optional, Set
+from typing import Callable, Optional, Set
 
 # poll(2) takes its timeout as a C int of milliseconds, and CPython refuses a longer one with
 # OverflowError. A wait for a deadline further away polls this long at most, and the loop's next
@@ -53,7 +53,8 @@ class TransferProgress:
         # Held by the one thread parked in wait(): the poll set and the armed flag are one per
         # process, and two executors of one process may pace at once.
         self._park = threading.Lock()
-        self._deadlines: List[float] = []
+        # Each executor's deadlines (wake_by): by its token, then by their source.
+        self._deadlines: dict[object, dict[str, float]] = {}
         self._rings = 0
         self._armed = False
         self._ring_streams = {}
@@ -237,33 +238,57 @@ class TransferProgress:
                 logger.debug(f"KV transfer fence failed ({error!r}); ringing for the loop's poll")
             self.ring()
 
-    def wake_by(self, deadline: float) -> None:
-        """End pacing waits by ``deadline``, a ``time.monotonic()`` time; no-op until started."""
+    def wake_by(self, deadline: float, owner: object, slot: str) -> None:
+        """End ``owner``'s pacing waits by ``deadline`` (``time.monotonic()``); no-op until started.
+
+        Two executors of a process may pace on its one doorbell, so a deadline
+        belongs to an executor (``owner``, that executor's token) and to one
+        source of its deadlines (``slot``, such as its clock events or its
+        control drain), and it replaces that slot's previous one. Only the
+        owner's own waits and group pace see it (:meth:`wait`,
+        :meth:`next_deadline`, :meth:`drop_deadlines`), and a passed one stays
+        until one of them takes it or the owner replaces it.
+        """
         if self._fd is None:
             return
         with self._lock:
-            heapq.heappush(self._deadlines, deadline)
+            self._deadlines.setdefault(owner, {})[slot] = deadline
 
-    def next_deadline(self) -> Optional[float]:
-        """The earliest deadline registered by :meth:`wake_by`, or None.
+    def next_deadline(self, owner: object) -> Optional[float]:
+        """The earliest deadline ``owner`` registered by :meth:`wake_by`, or None.
 
         A group pace waits on more than this doorbell, so it ends by the
         deadline itself rather than in :meth:`wait`.
         """
         with self._lock:
-            return self._deadlines[0] if self._deadlines else None
+            slots = self._deadlines.get(owner)
+            return min(slots.values()) if slots else None
 
-    def drop_deadlines(self, now: float) -> None:
-        """Drop the registered deadlines up to ``now``.
+    def drop_deadlines(self, now: float, owner: object) -> None:
+        """Drop ``owner``'s registered deadlines up to ``now``.
 
-        A group pace that ended by them calls it, as :meth:`wait` drops the
-        ones due for a single rank.
+        A group pace that ended by them calls it, as :meth:`wait` takes the
+        ones due for a single rank; an executor's loop drops all of its own
+        as it exits.
         """
         with self._lock:
-            while self._deadlines and self._deadlines[0] <= now:
-                heapq.heappop(self._deadlines)
+            self._take_due(owner, now)
 
-    def wait(self, since: int, timeout: Optional[float], poller=None, ready=None) -> bool:
+    def _take_due(self, owner: object, now: float) -> bool:
+        """Drop ``owner``'s deadlines up to ``now``, under the lock; whether there were any."""
+        slots = self._deadlines.get(owner)
+        if not slots:
+            return False
+        due = [slot for slot, deadline in slots.items() if deadline <= now]
+        for slot in due:
+            del slots[slot]
+        if not slots:
+            del self._deadlines[owner]
+        return bool(due)
+
+    def wait(
+        self, since: int, timeout: Optional[float], poller=None, ready=None, owner: object = None
+    ) -> bool:
         """Park until a ring after ``since``, for at most ``timeout`` seconds.
 
         Arms the doorbell, then re-checks the count: a ring after ``since`` either shows in the
@@ -273,27 +298,27 @@ class TransferProgress:
 
         Args:
             since: The count (:meth:`rings`) the caller's polls have seen.
-            timeout: Seconds to wait at most; None waits for a ring or a registered deadline alone.
+            timeout: Seconds to wait at most; None waits for a ring or ``owner``'s deadline alone.
             poller: A ``select.poll`` holding :meth:`fileno` and other sources (a group's leader
                 rank adds its followers' connections); the wait then also ends when one is ready.
             ready: A list that gets the descriptors of ``poller``'s other sources that the poll
                 found ready, so that the caller reads only those.
+            owner: The executor whose deadlines (:meth:`wake_by`) bound the wait, and which
+                the wait takes once passed. Another executor's never end it.
 
         Returns:
             Whether a ring after ``since``, or a write to the eventfd (a group follower's relay
             on this node), ended the wait. A watched descriptor (:meth:`watch`) that turned
             readable counts as a ring. Another source of ``poller`` ends it too, returning
-            False. A registered deadline that has passed ends it at once.
+            False. A deadline of ``owner``'s that has passed ends it at once.
         """
-        if self._deadlines:
+        if self._deadlines.get(owner):
             now = time.monotonic()
             with self._lock:
-                due = None
-                while self._deadlines and self._deadlines[0] <= now:
-                    heapq.heappop(self._deadlines)
-                    due = 0.0
-                if due is None and self._deadlines:
-                    due = self._deadlines[0] - now
+                due = 0.0 if self._take_due(owner, now) else None
+                slots = self._deadlines.get(owner)
+                if due is None and slots:
+                    due = min(slots.values()) - now
             if due is not None:
                 timeout = due if timeout is None else min(timeout, due)
         if not self._park.acquire(blocking=False):
@@ -346,7 +371,7 @@ class TransferProgress:
         self._poller = None
         self._lock = threading.Lock()
         self._park = threading.Lock()
-        self._deadlines = []
+        self._deadlines = {}
         self._rings = 0
         self._armed = False
         self._ring_streams = {}

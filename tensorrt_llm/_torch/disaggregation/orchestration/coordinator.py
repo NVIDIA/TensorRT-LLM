@@ -167,6 +167,9 @@ class DisaggTransferCoordinator:
     _progress_quiet_paces = _QUIET_PARK_PACES
     _progress_gap = 0.0
     _progress_decays = 0
+    # The executor's token for the deadlines it registers with the doorbell, which is one per
+    # process: its waits see only those (TRANSFER_PROGRESS.wake_by).
+    _pacing_owner: object = None
     # Pacing as a group on a multi-rank world (set_pace_group): the group and
     # whether this rank leads it, this pass's verdict (take_pace_votes), the
     # paces so far, and, with attention DP, the ring count of the whole world
@@ -200,6 +203,7 @@ class DisaggTransferCoordinator:
         enable_transfer_metrics: bool = False,
         paces_on_progress: bool = False,
         pause_hang_detector: Optional[Callable[[], ContextManager]] = None,
+        pacing_owner: object = None,
     ) -> None:
         self._transfer_outcomes = [0, 0, 0] if enable_transfer_metrics else None
         self._settled_transfer_ids: set[int] = set()
@@ -270,6 +274,7 @@ class DisaggTransferCoordinator:
         # blocking request fetch may; it pauses the hang detector the same way.
         if pause_hang_detector is not None:
             self._pause_hang_detector = pause_hang_detector
+        self._pacing_owner = pacing_owner
 
     @property
     def transfer_outcomes(self) -> Optional[tuple[int, int, int]]:
@@ -2230,7 +2235,7 @@ class DisaggTransferCoordinator:
             else:
                 parked_at = time.monotonic()
                 with self._pause_hang_detector():
-                    TRANSFER_PROGRESS.wait(self._progress_seen, timeout)
+                    TRANSFER_PROGRESS.wait(self._progress_seen, timeout, owner=self._pacing_owner)
                 paced = time.monotonic() - parked_at
         else:
             time.sleep(_PACE_IDLE_SECONDS)

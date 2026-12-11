@@ -369,17 +369,19 @@ def test_a_relay_under_backpressure_does_not_keep_the_follower_from_go():
 def test_a_deadline_the_leader_registered_ends_the_groups_pace_by_then(ranks):
     """A quiet group, and the leader's control drain registered a deadline with its doorbell
     (wake_by). The pace ends at it, not at the leader's bound, and go ends the follower's; the next
-    pace no longer ends there."""
+    pace no longer ends there. A deadline of another executor of the leader's process ends
+    neither."""
     lead, follow, leader, follower = ranks
     thread, ended = _pacing(follower, follow, 1)
     start = time.monotonic()
-    lead.wake_by(start + 0.2)
+    lead.wake_by(start + 0.05, object(), "drain")  # another executor's
+    lead.wake_by(start + 0.2, leader._owner, "drain")
     leader.pace(1, lead.rings(), None)
     took = time.monotonic() - start
     thread.join(5)
     assert 0.15 <= took < 0.6, f"the leader's pace took {took:.3f} s"
     assert ended
-    assert lead.next_deadline() is None
+    assert lead.next_deadline(leader._owner) is None
     start = time.monotonic()
     leader.pace(2, lead.rings(), 0.3)
     assert time.monotonic() - start >= 0.25
@@ -392,7 +394,7 @@ def test_a_deadline_a_follower_registered_ends_the_groups_pace_by_then(ranks):
     lead, follow, leader, follower = ranks
     waiting = _second_wait_for_go(follower)
     start = time.monotonic()
-    follow.wake_by(start + 0.2)
+    follow.wake_by(start + 0.2, follower._owner, "drain")
     thread, ended = _pacing(follower, follow, 1)
     assert waiting.wait(5), "the follower did not wait for go after its relay"
     assert thread.is_alive() and not ended
@@ -402,7 +404,7 @@ def test_a_deadline_a_follower_registered_ends_the_groups_pace_by_then(ranks):
     thread.join(5)
     assert took < 0.6, f"the leader's pace took {took:.3f} s"
     assert ended and ended[0] - start < 0.6
-    assert follow.next_deadline() is None
+    assert follow.next_deadline(follower._owner) is None
 
 
 def _hold_word(conn):

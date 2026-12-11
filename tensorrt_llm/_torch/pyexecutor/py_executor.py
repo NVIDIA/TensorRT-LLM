@@ -377,10 +377,13 @@ def _wake_on_clock_due(executor,
     time passes (``seconds_until_reorder``), and GEN slot preemption resumes a
     paused request when its pause runs out (``seconds_until_resume``). Nothing
     rings then, so the next such event is a deadline for the pacing's wait
-    (``TRANSFER_PROGRESS.wake_by``), as the control drain's is, and the pass
-    after the wake acts on it. A deadline registered earlier for an instant no
-    later than this one, and not yet passed, stands; the pass it ends
-    registers the next. The doorbell takes no deadline until it starts.
+    (``TRANSFER_PROGRESS.wake_by``, the executor's ``clock`` slot), as the
+    control drain's is, and the pass after the wake acts on it. A deadline
+    registered earlier for an instant no later than this one stands while it
+    is still to come, or once it passed after this observation (its event
+    came after the clock this pass acts on); otherwise this one replaces it.
+    The pass it ends registers the next. The doorbell takes no deadline until
+    it starts.
 
     ``observed_at`` is this rank's ``time.monotonic()`` at the clock
     observation the delay counts from (``RequestBroadcaster.rank0_local``:
@@ -394,9 +397,10 @@ def _wake_on_clock_due(executor,
     start = now if observed_at is None else observed_at
     due = start + delay + _CLOCK_WAKE_MARGIN_S
     registered = getattr(executor, "_clock_wake", None)
-    if registered is not None and now < registered <= due:
+    if registered is not None and start < registered <= due:
         return
-    TRANSFER_PROGRESS.wake_by(due)
+    TRANSFER_PROGRESS.wake_by(due, getattr(executor, "_pacing_owner", None),
+                              "clock")
     executor._clock_wake = due
 
 
@@ -1062,6 +1066,10 @@ class PyExecutor:
     # When the idle pacing's wait last registered for a clock event ends
     # (_wake_on_clock_due).
     _clock_wake: Optional[float] = None
+    # This executor's token for the deadlines it registers with the process's
+    # doorbell, whose waits see only their own executor's
+    # (TRANSFER_PROGRESS.wake_by); None for one assembled without __init__.
+    _pacing_owner: object = None
     # Whether the ADP rank-state allgather carries rank 0's pending-request
     # count for the busy-path fetch; set at construction.
     _fetch_hint_enabled = False
@@ -1325,6 +1333,8 @@ class PyExecutor:
         self._profile_controller.reset_iterations()
 
         self._metrics = {}
+        # The coordinator takes this executor's pacing token when it is built.
+        self._pacing_owner = object()
         self._disagg_coordinator = None
         self._ctx_mla_kv_len_cap = "unset"
         # related modules
@@ -5564,6 +5574,11 @@ class PyExecutor:
         # of a later file that reuses its number as rings.
         if getattr(self, "_resource_governor_woken", None) is not None:
             self._wake_on_resource_governor_queue(None)
+        # So do the deadlines it registered with the doorbell, which is the
+        # process's and may outlive this executor.
+        owner = getattr(self, "_pacing_owner", None)
+        if owner is not None:
+            TRANSFER_PROGRESS.drop_deadlines(math.inf, owner)
 
         for i in range(self.num_micro_batches):
             try:
@@ -7360,7 +7375,8 @@ class PyExecutor:
                                             False),
             paces_on_progress=getattr(self, "_paces_on_transfer_progress",
                                       False),
-            pause_hang_detector=pause_hang_detector)
+            pause_hang_detector=pause_hang_detector,
+            pacing_owner=getattr(self, "_pacing_owner", None))
 
     @staticmethod
     def _dist_size(dist, name: str) -> int:
@@ -9172,7 +9188,7 @@ class PyExecutor:
                 self._control_drain_transfer_deadline = deadline
                 # The idle pacing may wait for transfer progress: end its waits
                 # by this deadline, which only this loop checks.
-                TRANSFER_PROGRESS.wake_by(deadline)
+                TRANSFER_PROGRESS.wake_by(deadline, self._pacing_owner, "drain")
                 self._control_drain_deadline_warned = False
             if time.monotonic() < deadline:
                 return False

@@ -26,10 +26,11 @@ verdict that is the same on every rank. When it says park, every rank waits:
   node relays with a record on its relay endpoint. A relay never waits: a
   record the endpoint takes in part goes first with the next relay, and one
   it cannot take now does not go, so the leader's bound ends that pace.
-- **A deadline** a rank registered with its doorbell (``wake_by``, as the
-  executor's control drain does) ends the pace by then, as it ends a single
+- **A deadline** a rank's executor registered with its doorbell (``wake_by``,
+  as its control drain does) ends the pace by then, as it ends a single
   rank's wait: the leader's wait ends there, and a follower relays when it
-  comes. The pace then drops the deadlines it ended by.
+  comes. The pace then drops the deadlines it ended by. It sees only its own
+  executor's: another executor of the same process paces on its own.
 
 Idle notification's own setup (``IdleNotificationRuntime._connect_followers``:
 RDMA on the follower's fabric card, else TCP) opens the go and relay pairs,
@@ -91,9 +92,12 @@ class PaceGroup:
         relays: Sequence[tuple[int, remote_wake.Channel, bytes]] = (),
         leader_fd: Optional[int] = None,
         fanout: Optional[remote_wake.NoticeFanout] = None,
+        owner: object = None,
     ) -> None:
         self.leader = leader
         self._progress = progress
+        # The executor's token for the deadlines it registers with ``progress`` (wake_by).
+        self._owner = owner
         self._word = word
         self._word_seen = 0
         # The leader: (follower, channel, key) per remote follower. A follower: its own, or none.
@@ -144,7 +148,7 @@ class PaceGroup:
         )
         # A deadline this rank registered with its doorbell (wake_by) ends the pace by then, as it
         # ends a single rank's wait; the pace drops the ones it ended by.
-        deadline = self._progress.next_deadline()
+        deadline = self._progress.next_deadline(self._owner)
         if deadline is not None and deadline < until:
             until = deadline
         record = remote_wake.pace_record(True, epoch)
@@ -180,7 +184,7 @@ class PaceGroup:
                 or time.monotonic() >= until
             ):
                 break
-        self._progress.drop_deadlines(time.monotonic())
+        self._progress.drop_deadlines(time.monotonic(), self._owner)
         if self._fanout is None:
             if self._word is not None:
                 self._word.publish(_word_value(epoch))
@@ -227,7 +231,7 @@ class PaceGroup:
             bound = now + FOLLOWER_BOUND_S
             own = None if timeout is None else now + timeout
             # A deadline this rank registered with its doorbell (wake_by) is its own too.
-            deadline = self._progress.next_deadline()
+            deadline = self._progress.next_deadline(self._owner)
             if deadline is not None and (own is None or deadline < own):
                 own = deadline
             if self._progress.rings() != since:
@@ -244,7 +248,7 @@ class PaceGroup:
                     return  # no go: the next collective meets the leader, or its failure
         finally:
             self._progress.set_relay(None)
-            self._progress.drop_deadlines(time.monotonic())
+            self._progress.drop_deadlines(time.monotonic(), self._owner)
             with self._lock:
                 self._relayed = True
 
@@ -667,6 +671,7 @@ def prepare_pace_group(
                     relays=relays,
                     leader_fd=leader_fd,
                     fanout=go_fanout,
+                    owner=getattr(executor, "_pacing_owner", None),
                 )
         if _inactive(comm, _reason(problems)):
             return None

@@ -1607,7 +1607,7 @@ def _paced_harness(monkeypatch, rings=0, **kwargs):
     waits, sleeps = [], []
     monkeypatch.setattr(coordinator_module.time, "sleep", sleeps.append)
     progress = coordinator_module.TRANSFER_PROGRESS
-    monkeypatch.setattr(progress, "wait", lambda since, timeout: waits.append(timeout))
+    monkeypatch.setattr(progress, "wait", lambda since, timeout, owner: waits.append(timeout))
     monkeypatch.setattr(progress, "rings", lambda: rings)
     h = _Harness(**kwargs)
     h.coordinator._paces_on_progress = True
@@ -1782,7 +1782,7 @@ def test_the_average_gap_follows_the_rings_a_pace_sees(
     monkeypatch.setattr(
         coordinator_module.TRANSFER_PROGRESS,
         "wait",
-        lambda since, timeout: count.update(rings=rings),
+        lambda since, timeout, owner: count.update(rings=rings),
     )
     clock = iter([100.0, 100.001])
     monkeypatch.setattr(coordinator_module.time, "monotonic", lambda: next(clock, 100.001))
@@ -1828,7 +1828,9 @@ def test_paced_wait_pauses_hang_detection(monkeypatch) -> None:
 
     h.coordinator._pause_hang_detector = _Pause
     monkeypatch.setattr(
-        coordinator_module.TRANSFER_PROGRESS, "wait", lambda since, timeout: events.append("wait")
+        coordinator_module.TRANSFER_PROGRESS,
+        "wait",
+        lambda since, timeout, owner: events.append("wait"),
     )
     h.send(_Request(1))
 

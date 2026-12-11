@@ -172,6 +172,7 @@ class _ControlExecutor:
         self._active_control_id = None
         self.dwdp_manager = None
         self.disagg = SimpleNamespace(has_retiring_gen_receives=False)
+        self._pacing_owner = object()
 
     def _num_inflight_kv_transfers(self):
         return self._transfers
@@ -216,20 +217,25 @@ class TestHandleControlRequest:
         clock = {"now": 100.0}
         monkeypatch.setattr(py_executor.time, "monotonic", lambda: clock["now"])
         registered = []
-        monkeypatch.setattr(py_executor.TRANSFER_PROGRESS, "wake_by", registered.append)
+        monkeypatch.setattr(
+            py_executor.TRANSFER_PROGRESS,
+            "wake_by",
+            lambda deadline, owner, slot: registered.append((deadline, owner, slot)),
+        )
         ex = _ControlExecutor(drain=True, transfers=1)
 
         assert ex._control_drain_ready(1) is False
         armed = ex._control_drain_transfer_deadline
         assert armed == 100.0 + py_executor._CONTROL_DRAIN_TRANSFER_TIMEOUT_S
-        assert registered == [armed]
+        # The executor's own drain slot: only its own waits end at it.
+        assert registered == [(armed, ex._pacing_owner, "drain")]
         clock["now"] += 1.0
         assert ex._control_drain_ready(1) is False
         assert ex._control_drain_transfer_deadline == armed  # not re-armed while waiting
-        assert registered == [armed]
+        assert len(registered) == 1
         clock["now"] = armed + 1.0  # the deadline passed
         assert ex._control_drain_ready(1) is True  # fires anyway, with a warning
-        assert registered == [armed]
+        assert len(registered) == 1
         assert ex._control_drain_ready(0) is True
         ex.active_requests = ["busy"]
         assert ex._control_drain_ready(0) is False
