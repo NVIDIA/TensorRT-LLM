@@ -292,6 +292,16 @@ def is_disagg_enabled(
             and cache_transceiver_config.backend is not None)
 
 
+def _require_python_nixl(model: str,
+                         config: Optional[CacheTransceiverConfig]) -> None:
+    backend, runtime = _resolve_disagg_transceiver_route(config)
+    if (backend, runtime) != ("NIXL", "PYTHON"):
+        raise ValueError(
+            f"{model} disaggregated serving requires cache_transceiver_config "
+            "backend='NIXL' with transceiver_runtime='PYTHON' "
+            f"(got backend={backend!r}, transceiver_runtime={runtime!r}).")
+
+
 def is_agg_helix(
         mapping: Mapping,
         cache_transceiver_config: Optional[CacheTransceiverConfig]) -> bool:
@@ -336,11 +346,10 @@ def get_kv_cache_manager_cls(
       * ``TLLM_MAMBA_MANAGER_PREFERENCE`` — explicit manager preference.
     """
     config = model_config.pretrained_config
-    family_cls = None
-    if is_hybrid_linear(config):
+    family_cls = resolve_recurrent_kv_cache_manager_cls(config)
+    if family_cls is not None or is_hybrid_linear(config):
         # The model class declares the layer kinds that the selection counts
         # and the V2 manager of its family.
-        family_cls = resolve_recurrent_kv_cache_manager_cls(config)
         architectures = getattr(config, 'architectures', None)
         if family_cls is None:
             model_cls = resolve_model_class(config)
@@ -383,14 +392,7 @@ def get_kv_cache_manager_cls(
             raise ValueError("FP4 MLA requires the TRTLLM attention backend.")
         if is_disagg:
             # Only the Python NIXL transceiver moves the V2 FP4 MLA roles.
-            backend, runtime = _resolve_disagg_transceiver_route(
-                cache_transceiver_config)
-            if runtime != "PYTHON" or backend != "NIXL":
-                raise ValueError(
-                    "FP4 MLA disaggregated serving requires "
-                    "cache_transceiver_config backend='NIXL' with "
-                    "transceiver_runtime='PYTHON' (got "
-                    f"backend={backend!r}, transceiver_runtime={runtime!r}).")
+            _require_python_nixl("FP4 MLA", cache_transceiver_config)
         if family_cls is not None and model_config.get_num_mamba_layers() > 0:
             # A family manager that runs the FP4 MLA layout hooks keeps the
             # layout with the recurrent-state lifecycle and its replay caches,
@@ -458,11 +460,12 @@ def get_kv_cache_manager_cls(
         model_cls = resolve_model_class(config)
         get_requires_v2 = getattr(model_cls, "requires_kv_cache_manager_v2",
                                   None)
-        if (model_cls is not None and get_requires_v2 is not None
-                and get_requires_v2(config)):
-            # The model has no V1 route: reject any knob that would select a
-            # non-V2 manager.
-            model_name = model_cls.__name__
+        if (model_cls is None
+                or (get_requires_v2 is not None and get_requires_v2(config))):
+            # A family declared only through Modeling V2 has no V1 model.
+            # Reject settings that would select a non-V2 manager.
+            model_name = (model_cls.__name__
+                          if model_cls is not None else family_cls.__name__)
             if use_py_mamba_cache_manager() or os.environ.get(
                     'TLLM_MAMBA_MANAGER_PREFERENCE'):
                 raise ValueError(
@@ -470,20 +473,15 @@ def get_kv_cache_manager_cls(
                     "TRTLLM_USE_PY_MAMBA / TLLM_MAMBA_MANAGER_PREFERENCE.")
             if is_disagg:
                 # Only the Python NIXL transceiver moves the V2 state.
-                backend, runtime = _resolve_disagg_transceiver_route(
-                    cache_transceiver_config)
-                if runtime != "PYTHON" or backend != "NIXL":
-                    raise ValueError(
-                        f"{model_name} supports only KV cache manager V2, "
-                        "which disaggregated serving keeps only on "
-                        "backend='NIXL' with transceiver_runtime='PYTHON' (got "
-                        f"backend={backend!r}, transceiver_runtime={runtime!r})."
-                    )
+                _require_python_nixl(f"{model_name} with KV cache manager V2",
+                                     cache_transceiver_config)
             if not use_v2:
                 raise ValueError(
                     f"{model_name} requires KV cache manager V2. Leave "
                     "kv_cache_config.use_kv_cache_manager_v2='auto' or set it "
                     "to True.")
+            # V2-only families also enforce the shared hybrid cache constraints.
+            _validate_v2_mamba_block_reuse_without_rebalance(kv_cache_config)
             return family_cls
 
         # Helix x speculation bookkeeping (per-token verify groups on the
@@ -5640,6 +5638,8 @@ def create_py_executor_resources(
     peft_cache_manager = None
     if lora_config is not None:
         lora_owner = model_engine.initialize_lora_owner()
+        # Meta initialization copies the model config; PEFT must configure the executor's copy.
+        lora_owner.configure_hf_targets(lora_config)
         # TODO: Refactor dimension resolution into a LoraModuleDimensions
         # dataclass to avoid ad-hoc getattr + TP-division blocks per model type.
         from tensorrt_llm.bindings import LoraModule
