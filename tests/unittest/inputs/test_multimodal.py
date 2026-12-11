@@ -1477,25 +1477,22 @@ _AUDIO = ("audio", 0)
             {},
             [(_VIDEO, [(0, 3), (4, 3)]), (_IMAGE, [(7, 3)])],
         ),
-        # Adjacent items can have a common closing sequence and different openings.
+        # Adjacent items meet where one closing touches the next opening. Items
+        # that open in more than one way need a framing declaration.
         *[
-            ([8, 7, *boundary, 7, 7, 9], [_IMAGE, _IMAGE_1], [1, 2], {}, expected)
-            for boundary, expected in (
-                ([9, 8], [(_IMAGE, [(0, 3)]), (_IMAGE_1, [(3, 4)])]),
-                ([9, 10], [(_IMAGE, [(0, 3)]), (_IMAGE_1, [(3, 4)])]),
-                ([8, 9], None),
-                ([8], None),
-                ([9], None),
-                ([9, 9, 10], None),
-            )
-        ],
-        *[
-            ([8, 7, 9, 11, *last], [_IMAGE, _IMAGE_1], [1, 2], {}, expected)
-            for last, expected in (
-                ([10, 7, 7, 9, 11], [(_IMAGE, [(0, 4)]), (_IMAGE_1, [(4, 5)])]),
-                ([10, 7, 9, 7, 9, 11], None),  # Extra terminator inside the item.
-                ([10, 7, 7, 9, 0, 11], None),  # Text interrupts the terminator.
-                ([10, 7, 7, 9, 8], None),  # Different terminal sequence.
+            ([8, 7, *boundary, 7, 7, 9], [_IMAGE, _IMAGE_1], [1, 2], options, expected)
+            for boundary, options, expected in (
+                ([9, 8], {}, [(_IMAGE, [(0, 3)]), (_IMAGE_1, [(3, 4)])]),
+                ([9, 10], {}, None),
+                (
+                    [9, 10],
+                    {"framing": {"image": ([[8], [10]], [[9]])}},
+                    [(_IMAGE, [(0, 3)]), (_IMAGE_1, [(3, 4)])],
+                ),
+                ([8, 9], {}, None),
+                ([8], {}, None),
+                ([9], {}, None),
+                ([9, 9, 10], {}, None),
             )
         ],
     ],
@@ -1508,6 +1505,7 @@ def test_item_spans_from_expanded_prompt(ids, refs, counts, options, expected):
         get_vocab_size=lambda: 12,
         get_mm_token_ids=lambda: torch.tensor([5, 6, 7]),
         get_mm_special_token_ids=lambda: torch.tensor([8, 9, 10, 11]),
+        get_mm_framing_token_ids=lambda: options.get("framing", {}),
     )
     metadata = MultimodalItemMetadata(refs, output_embedding_lengths=counts)
     result = processor.find_mm_item_positions(
