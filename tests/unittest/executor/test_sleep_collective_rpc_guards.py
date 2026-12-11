@@ -698,10 +698,14 @@ class TestMultiRankAckErrorPropagation:
             send(payload, **kwargs)
 
         engine._sleep_wakeup_comm.send = capture
+        local_actions = Mock()
+        local_actions.attach_mock(engine.kv_cache_transceiver.rebuild_after_kv_map, "register")
+        local_actions.attach_mock(engine.kv_cache_transceiver.publish_wake_endpoints, "publish")
         with (
             patch("torch.cuda.synchronize"),
             patch("tensorrt_llm._torch.virtual_memory.materialize_with_tag") as materialize,
         ):
+            local_actions.attach_mock(materialize, "materialize")
             worker._multi_rank_sleep_wakeup("wakeup", [ExecutorMemoryType.KV_CACHE])
         assert [msg["action"] for msg in messages] == [
             Action.PREPARE,
@@ -710,8 +714,11 @@ class TestMultiRankAckErrorPropagation:
             Action.COMMIT,
         ]
         assert messages[-1]["transport_endpoints"] == [local, peer]
-        materialize.assert_called_once()
-        engine.kv_cache_transceiver.rebuild_after_kv_map.assert_called_once()
+        assert [event[0] for event in local_actions.mock_calls] == [
+            "materialize",
+            "register",
+            "publish",
+        ]
         engine.kv_cache_transceiver.publish_wake_endpoints.assert_called_once_with([local, peer])
 
     @pytest.mark.parametrize("peer_ready", [True, False])

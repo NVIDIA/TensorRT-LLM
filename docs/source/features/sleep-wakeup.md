@@ -296,7 +296,9 @@ Process restore and transport re-registration are separate capabilities.
 | `NONE` | Release GPU physical memory without preserving contents | Map new memory without restoring old contents |
 | `MEMSET` | Release GPU physical memory without a host copy | Map and zero new GPU memory |
 
-For `DISK`, set `sleep_config.disk_backup_dir` to an absolute path on each worker with enough space on a writable filesystem supporting direct I/O. KV cache does not support this restore mode.
+For `DISK`, set `sleep_config.disk_backup_dir` to an absolute path on each worker with enough space on a writable filesystem supporting direct I/O. KV cache does not support this restore mode. If a backup write or restore read fails, the worker reports the error and retires the affected allocation. Restart the worker and reload the model from its original checkpoint. The temporary backup belongs to the allocation and is closed when the allocation is retired.
+
+For repeated sleep and wake with the C++ NIXL UCX agent, start every communicating worker with `TRTLLM_NIXL_NUM_THREADS=0`, including peers that remain resident. Shared progress allows UCX to retire old connections. A successful wake confirms the waking worker's registrations. Check the configuration on its peers separately.
 
 For example, preserve model weights in pinned host memory and discard the KV
 cache:

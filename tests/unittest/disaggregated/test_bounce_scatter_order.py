@@ -15,10 +15,12 @@
 """CPU-only tests for ordering the transfer-agent bounce receive scatter on the forward stream."""
 
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
 from tensorrt_llm._torch.disaggregation.native import transfer
+from tensorrt_llm._torch.disaggregation.transceiver import KvCacheTransceiverV2
 from tensorrt_llm._torch.pyexecutor import py_executor
 
 pytestmark = pytest.mark.cpu_only
@@ -50,6 +52,28 @@ def test_the_scatter_is_ordered_only_with_an_active_agent_bounce(
     worker._config = SimpleNamespace(agent_buffer_size_mb=buffer_mb)
     assert worker.set_scatter_order_stream(0xABC0) is expected
     assert agent.calls == ([0xABC0] if expected else [])
+
+
+@pytest.mark.parametrize("handle", [None, 0, 0xABC0])
+def test_wake_restores_configured_scatter_order_stream(handle: int | None) -> None:
+    transceiver = object.__new__(KvCacheTransceiverV2)
+    transceiver._shutdown_complete = True
+    transceiver._initial_instance_name = "worker"
+    transceiver._sleep_epoch = 0
+    transceiver._scatter_order_stream = None
+    worker = Mock()
+    transceiver._transfer_worker = worker
+    if handle is not None:
+        transceiver.set_execution_stream(Mock(cuda_stream=handle))
+        worker.set_scatter_order_stream.assert_called_once_with(handle)
+
+    transceiver._transport_state = "parked"
+    transceiver.rebuild_after_kv_map()
+    replacement = worker.rebuild.return_value
+    if handle is None:
+        replacement.set_scatter_order_stream.assert_not_called()
+    else:
+        replacement.set_scatter_order_stream.assert_called_once_with(handle)
 
 
 def test_the_executor_arms_the_execution_stream_only_after_warmup():

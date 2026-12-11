@@ -221,7 +221,6 @@ class StandbyInstance:
                     self.phase, self.closed = "PARKED", True
                 self.operation, self.revision, self.bound = op, revision, True
                 self.history.clear()
-                self.restore_phase = self.phase
                 self.mutated = False
             elif not self.bound or revision != self.revision or op != self.operation:
                 raise StandbyConflictError("Stale standby operation or revision.")
@@ -251,11 +250,14 @@ class StandbyInstance:
                 self.bound = False
                 return self._finish_command()
             if action == "cancel_drain":
-                self._restore_after_drain()
+                if self.phase != "SERVING":
+                    self._restore_after_drain()
                 return self._finish_command()
             if action == "activate":
                 self.phase, self.closed = "SERVING", False
                 return self._finish_command()
+            if action == "drain" and self.phase != "DRAINING":
+                self.restore_phase = self.phase
             previously_mutated = self.mutated
             drain = self.drain = Future() if action == "drain" else None
             self.closed = True

@@ -238,7 +238,11 @@ def test_resident_sender_rejects_previous_registration_and_queued_publication():
     from tensorrt_llm._torch.disaggregation.native.transfer import RecvReqInfo
 
     sender = object.__new__(Sender)
-    sender._shutdown = True
+    sender._shutdown = True  # The bare test sender has no background workers to shut down.
+    sender._sessions_lock = threading.Lock()
+    sender._sessions = {}
+    sender._pre_cancelled_rids = set()
+    sender._retired_rids = {}
     sender._peer_transfer_counts = {}
     sender._loaded_remote_agents = {"gen0"}
     sender._remote_agent_descriptors = {"gen0": b"old"}
@@ -265,6 +269,12 @@ def test_resident_sender_rejects_previous_registration_and_queued_publication():
         b"dealer", [b"REQUEST_DATA", old.to_bytes(), b"x" * _KV_RESULT_REPORT_TOKEN_BYTES]
     )
     sender._save_peer_req_info.assert_not_called()
+    old.instance_name = "gen_e2_"
+    sender._respond_with_kv(
+        b"dealer", [b"REQUEST_DATA", old.to_bytes(), b"x" * _KV_RESULT_REPORT_TOKEN_BYTES]
+    )
+    sender._save_peer_req_info.assert_called_once()
+    assert sender._save_peer_req_info.call_args.args[0].instance_name == "gen_e2_"
 
 
 def test_resident_dealers_release_superseded_generations():
@@ -290,6 +300,7 @@ def test_resident_dealers_release_superseded_generations():
         return dealer
 
     previous = []
+    stale: str | None = None
     try:
         with ThreadPoolExecutor(max_workers=1) as worker:
             for epoch in range(4):
@@ -309,6 +320,7 @@ def test_resident_dealers_release_superseded_generations():
                     previous = handles
                     if epoch == 0:
                         stale = peer.endpoint
+            assert stale is not None
             with pytest.raises(RuntimeError, match="retired"):
                 receiver._get_or_connect_dealer(stale)
             worker.submit(handles[2].stop).result()
@@ -337,6 +349,7 @@ def test_cold_restart_on_same_port_forces_new_rank_info():
     def rank_info(raw):
         return Mock(
             instance_name=raw.decode(),
+            instance_rank=0,
             sender_endpoints=[],
             protocol_version=NATIVE_TRANSFER_PROTOCOL_VERSION,
         )
@@ -347,6 +360,7 @@ def test_cold_restart_on_same_port_forces_new_rank_info():
         patch.object(transfer.AttentionPolicy, "validate_peer_compatible"),
     ):
         port = 0
+        stale = None
         for instance in ("old-launch", "new-launch"):
             info = Mock()
             info.to_bytes.return_value = instance.encode()
@@ -358,8 +372,11 @@ def test_cold_restart_on_same_port_forces_new_rank_info():
                 assert receiver._get_sender_info(params).instance_name == instance
                 assert list(receiver._sender_ep_instance_map) == [endpoint]
                 if instance == "old-launch":
+                    receiver._registrar.unregister.assert_not_called()
                     stale = params
                 else:
+                    receiver._registrar.unregister.assert_called_once_with("old-launch", 0)
+                    assert stale is not None
                     with pytest.raises(transfer.RankInfoAuthenticationError, match="timed out"):
                         receiver._get_sender_info(stale)
             finally:

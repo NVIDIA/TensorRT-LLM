@@ -5199,6 +5199,8 @@ class Receiver(ReceiverBase):
                 replaced = previous != endpoint and previous.partition("#")[0] == address
                 if replaced or (old_base == base and old_epoch < epoch):
                     del self._sender_ep_instance_map[previous]
+                    if info.instance_name != instance:
+                        self._registrar.unregister(info.instance_name, info.instance_rank)
             for cache in (self._incompatible_peers, self._context_first_incompatible_peers):
                 for previous in tuple(cache):
                     old_base, old_epoch = _split_sleep_epoch(previous.partition("#")[2])

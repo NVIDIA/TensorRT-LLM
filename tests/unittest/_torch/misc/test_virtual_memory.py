@@ -80,12 +80,13 @@ def test_basic(process_gpu_memory_info_available):
         assert memory_usage_begin == memory_usage_end
 
 
-def test_disk_backup_two_cycles(tmp_path):
+@pytest.mark.parametrize(
+    "mode", [virtual_memory.RestoreMode.DISK, virtual_memory.RestoreMode.NONE])
+def test_disk_backup_two_cycles(tmp_path, mode):
     tag = "model_weights"
-    with virtual_memory.scope(tag,
-                              virtual_memory.RestoreMode.DISK,
-                              disk_backup_dir=str(tmp_path)) as pool:
-        tensor = torch.full((65537, ), 17, dtype=torch.uint8, device="cuda")
+    with virtual_memory.scope(tag, mode, disk_backup_dir=str(tmp_path)) as pool:
+        with virtual_memory.preserve_contents():
+            tensor = torch.full((65537, ), 17, dtype=torch.uint8, device="cuda")
     address = tensor.data_ptr()
     for value in (17, 29):
         tensor.fill_(value)

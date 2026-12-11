@@ -524,6 +524,7 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         self._instance_name = self._broadcast_instance_name()
         self._initial_instance_name = self._instance_name
         self._sleep_epoch = 0
+        self._scatter_order_stream: Optional[int] = None
         self._transport_state: Literal["ready", "prepared", "stopped", "parked", "registering"] = (
             "ready"
         )
@@ -945,6 +946,8 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
             # The NIXL agent appends its rank directly to this name.
             name = f"{self._initial_instance_name}_e{self._sleep_epoch}_"
             self._transfer_worker = self._transfer_worker.rebuild(name)
+            if self._scatter_order_stream is not None:
+                self._transfer_worker.set_scatter_order_stream(self._scatter_order_stream)
             self._page_table = self._transfer_worker.page_table
             self._instance_name = name
             self._transport_state = "registering"
@@ -986,7 +989,7 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
             self._close_sessions_for_shutdown()
             self._transfer_worker.prepare_shutdown()
 
-    def set_execution_stream(self, stream) -> bool:
+    def set_execution_stream(self, stream: Optional[torch.cuda.Stream]) -> bool:
         """Order the C++ transfer-agent bounce receive scatters on the forward stream ``stream``.
 
         Call after warmup / CUDA graph capture: from then on each received chunk is copied into the
@@ -995,7 +998,9 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         """
         if stream is None:
             return False
-        return self._transfer_worker.set_scatter_order_stream(int(stream.cuda_stream))
+        with self._get_shutdown_lock():
+            self._scatter_order_stream = int(stream.cuda_stream)
+            return self._transfer_worker.set_scatter_order_stream(self._scatter_order_stream)
 
     def shutdown(self) -> None:
         with self._get_shutdown_lock():

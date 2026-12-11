@@ -18,9 +18,9 @@ pytestmark = pytest.mark.cpu_only
 
 
 @pytest.fixture
-def group():
+def group(request):
     queue = ExecutorRequestQueue(SimpleNamespace(rank=0), 4, False, 0)
-    owner = queue.standby = StandbyInstance(queue, "active")
+    owner = queue.standby = StandbyInstance(queue, getattr(request, "param", "active"))
 
     def sleep(tags):
         queue.begin_sleep_transition(tags)
@@ -81,8 +81,9 @@ def test_partial_wake_preserves_admission_until_activation(group):
         cmd("activate")
 
 
+@pytest.mark.parametrize("group", ["active", "standby"], indirect=True)
 def test_drain_timeout_can_be_cancelled_and_concurrent_requests_are_refused(group):
-    q, _, worker, cmd = group
+    q, owner, worker, cmd = group
     entered, release = threading.Event(), threading.Event()
 
     def drain(instance, timeout):
@@ -92,6 +93,8 @@ def test_drain_timeout_can_be_cancelled_and_concurrent_requests_are_refused(grou
 
     worker.engine.wait_standby_drain = drain
     cmd("bind")
+    if owner.phase == "RUNTIME_READY":
+        cmd("activate")
     with ThreadPoolExecutor() as executor:
         future = executor.submit(cmd, "drain")
         assert entered.wait(5)
@@ -135,14 +138,14 @@ def test_drain_poll_waits_for_peer_work_and_local_overlap(group):
     engine.dist = SimpleNamespace(world_size=2, rank=0, pp_size=1, allgather=Mock())
     engine.active_requests = []
     engine.waiting_queue = []
-    engine.previous_batch = object()
+    engine.previous_batch = None
     engine._num_inflight_kv_transfers = lambda: 0
     engine._has_pending_context_retirement = lambda: False
     engine._has_pending_connector_transfers = lambda: False
     engine._disagg_coordinator = SimpleNamespace(has_retiring_gen_receives=False)
     engine._standby_drain_condition = threading.Condition()
     engine.executor_request_queue = q
-    peer_counts = iter([2, 0])
+    peer_counts = iter([2, 0, 0])
     engine.dist.allgather.side_effect = lambda local: [local, next(peer_counts)]
     with ThreadPoolExecutor() as worker:
         vote = worker.submit(engine.wait_standby_drain, owner, 3)
@@ -150,6 +153,10 @@ def test_drain_poll_waits_for_peer_work_and_local_overlap(group):
         engine._vote_standby_drain(poll.control_id, 0)
         poll = q.request_queue.get(timeout=2)
         assert owner.remaining == 2 and not vote.done()
+        engine.previous_batch = object()
+        engine._vote_standby_drain(poll.control_id, 0)
+        poll = q.request_queue.get(timeout=2)
+        assert owner.remaining == 1 and not vote.done()
         engine.previous_batch = None
         engine._vote_standby_drain(poll.control_id, 0)
         assert vote.result(timeout=2) is None
