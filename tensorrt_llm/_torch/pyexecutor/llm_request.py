@@ -1080,6 +1080,7 @@ class LlmRequest(tensorrt_llm.bindings.internal.batch_manager.LlmRequest):
                 encoder_input_tokens, "tolist") else list(encoder_input_tokens))
             self.encoder_tokens = encoder_tokens
         self.py_return_encoder_output = return_encoder_output
+        self.reset_teardown_state(clear_terminal_intent=True)
         self.py_client_id = client_id
         self.py_request_id = self.request_id
         self.py_request_id_release_notified = False
@@ -1303,11 +1304,26 @@ class LlmRequest(tensorrt_llm.bindings.internal.batch_manager.LlmRequest):
             self._cached_tokens = value
             self._cached_tokens_set = True
 
+    def reset_teardown_state(self, *, clear_terminal_intent: bool) -> None:
+        """Start an allocation lifetime with fresh release and PP-vote state.
+
+        Resource release and PP agreement apply to one allocation and reset on
+        every replay. Terminal intent and completed teardown belong to the
+        request: recompute preserves them so a failed victim cannot replay.
+        Construction and legacy pause explicitly start a nonterminal lifetime.
+        """
+        self.py_request_resources_released = False
+        self.py_request_pp_termination_agreed = False
+        if clear_terminal_intent:
+            self.py_request_termination_requested = False
+            self.py_request_terminated = False
+
     def _initialize_execution_state(self,
                                     *,
                                     seq_slot: Optional[int],
                                     orig_prompt_len: int,
                                     clear_draft_tokens: bool = False) -> None:
+        self.reset_teardown_state(clear_terminal_intent=False)
         self.py_prompt_len = self.prompt_len
         self.py_orig_prompt_len = orig_prompt_len
         self.py_max_new_tokens = self.max_new_tokens

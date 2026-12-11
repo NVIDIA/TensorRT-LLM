@@ -561,6 +561,7 @@ def test_late_termination_does_not_displace_reused_id(executor: PyExecutor) -> N
     executor._disagg_coordinator.defer_gen_termination.return_value = False
     executor.kv_connector_manager = Mock()
     executor.kv_connector_manager.defer_load_termination.return_value = False
+    executor.kv_connector_manager.has_pending_load.return_value = False
     handler = DisaggPPTerminationHandler(executor.dist, executor._on_disagg_pp_termination)
     executor._disagg_pp_termination_handler = handler
 
@@ -575,11 +576,15 @@ def test_late_termination_does_not_displace_reused_id(executor: PyExecutor) -> N
         )
 
     retired = new_request()
+    retired.py_mm_encoder_event = Mock()
+    retired.py_encoder_output = object()
     executor._response_channel.register([request_id], Mock())
     executor._terminate_request(retired)
     assert handler._pending_termination[request_id] is retired
     handler._terminator_func(handler._pending_termination.pop(request_id))
     assert retired.py_request_id_release_notified
+    assert retired.py_mm_encoder_event is None
+    assert retired.py_encoder_output is None
 
     current = new_request()
     current_route = Mock()
@@ -589,8 +594,6 @@ def test_late_termination_does_not_displace_reused_id(executor: PyExecutor) -> N
 
     executor._disagg_coordinator.reset_mock()
     executor.kv_connector_manager.reset_mock()
-    retired.py_mm_encoder_event = Mock()
-    retired.py_encoder_output = object()
     executor._terminate_request(retired)
     assert handler._pending_termination[request_id] is current
     assert retired.py_mm_encoder_event is None
@@ -638,6 +641,7 @@ def test_peer_retirement_reaches_admitting_rank_before_idle(
         rank=1, world_size=2, cp_size=1, pp_size=1, mapping=executor.dist.mapping
     )
     peer.dist.tp_gather = lambda responses: peer_payload.extend(responses)
+    peer._pending_transfer_responses = []
     peer._pending_request_id_releases = []
     peer._overlap_request_id_holds = {}
     peer._overlap_deferred_request_id_releases = {}
@@ -1894,6 +1898,7 @@ def test_cp_replicas_retire_before_admitting_id_reuse(
     other._stage_responses = False
     other._maybe_record_hang_diagnostic_phase = Mock()
     other.dist.allgather = lambda responses: [sent_responses["root"], responses]
+    other._pending_transfer_responses = []
     other._pending_request_id_releases = []
     other._cp_ready_request_id_releases = []
     other._cp_retired_request_ids = {}

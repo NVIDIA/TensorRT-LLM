@@ -38,6 +38,8 @@ def make_partial_executor(**attrs: Any) -> PyExecutor:
         inflight_req_ids=ReqIdsSet(),
         previous_batch=None,
         _pending_recompute_pause_ids=set(),
+        _pending_transfer_responses=[],
+        _pending_response_terminations=[],
         _prefetched_request_ids=set(),
         _overlap_request_id_holds={},
         _overlap_deferred_request_id_releases={},

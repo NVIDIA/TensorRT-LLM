@@ -902,20 +902,6 @@ class RequestMapper:
                 )
             req.guided.choice.choices.extend(str(c) for c in val)
 
-    def _engine_lacks_attention_dp(self) -> bool:
-        """Return True when the engine reports a topology without attention DP.
-
-        Engines that accept DP targeting, or that do not report their parallel
-        topology, return False.
-        """
-        caps = self._caps.capabilities
-        if caps.HasField("sched") and caps.sched.dp_targeting:
-            return False
-        if not caps.HasField("parallel"):
-            return False
-        parallel = caps.parallel
-        return not parallel.attention_dp_enabled or parallel.attention_dp_size == 1
-
     def _fill_scheduling(
         self,
         req: ProtoMessage,
@@ -950,7 +936,9 @@ class RequestMapper:
             # Without attention DP, rank 0 and the relax flag have no effect (the
             # native executor ignores them too), so they are left off the wire
             # rather than tripping the engine's dp_targeting capability check.
-            omit_dp_fields = (dp_rank is None or dp_rank == 0) and self._engine_lacks_attention_dp()
+            omit_dp_fields = (
+                dp_rank is None or dp_rank == 0
+            ) and self._caps.parallelism.omit_dp_hints
             if not omit_dp_fields:
                 if dp_rank is not None:
                     sched.attention_dp_rank = int(dp_rank)

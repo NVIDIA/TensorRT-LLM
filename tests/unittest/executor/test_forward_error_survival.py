@@ -157,6 +157,7 @@ def _loop_executor(monkeypatch: pytest.MonkeyPatch) -> PyExecutor:
     executor.control_requests = []
     executor.inflight_req_ids = set()
     executor._transfer_held_failures = {}
+    executor._pending_transfer_responses = []
     executor._overlap_request_id_holds = {}
     executor._overlap_deferred_request_id_releases = {}
     executor.is_shutdown = False
@@ -381,6 +382,7 @@ def test_overlap_retains_request_id_until_last_batch_is_processed(
         )
 
     executor.kv_cache_manager = Mock(update_resources=update_resources)
+    executor.kv_cache_manager.is_preemption_pending.return_value = False
     scheduled_batch = ScheduledRequests()
     scheduled_batch.generation_requests = [request]
     empty_batch = ScheduledRequests()
@@ -606,6 +608,7 @@ def test_pp_context_microbatch_keeps_id_until_resources_are_updated(
         return_value=SimpleNamespace(sampler_event=Mock(), device=None)
     )
     executor.kv_cache_manager = Mock()
+    executor.kv_cache_manager.is_preemption_pending.return_value = False
     cached = object()
     caches = {request_id: cached}
     executor.resource_manager.free_resources.side_effect = lambda finished: caches.pop(
@@ -1093,6 +1096,8 @@ def _terminating_executor():
     executor.async_transfer_manager = Mock()
     executor._disagg_pp_termination_handler = None
     executor._do_terminate_request = Mock()
+    executor._pending_transfer_responses = []
+    executor._pending_response_terminations = []
     return executor
 
 
@@ -1105,7 +1110,13 @@ def test_terminate_request_defers_free_while_transfer_holds_a_claim():
     """
     executor = _terminating_executor()
     request = SimpleNamespace(
-        py_request_id=7, is_dummy_request=False, py_request_id_release_notified=False
+        py_request_id=7,
+        is_dummy_request=False,
+        py_request_id_release_notified=False,
+        py_request_termination_requested=False,
+        py_request_terminated=False,
+        py_request_resources_released=False,
+        py_request_pp_termination_agreed=False,
     )
     executor.async_transfer_manager.requests_in_transfer.return_value = {7: request}
 

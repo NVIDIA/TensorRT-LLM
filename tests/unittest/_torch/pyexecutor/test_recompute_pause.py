@@ -29,6 +29,10 @@ class _StubRequest:
         self.is_finished = False
         self.is_child = False
         self.py_request_id_release_notified = False
+        self.py_request_termination_requested = False
+        self.py_request_terminated = False
+        self.py_request_resources_released = False
+        self.py_request_pp_termination_agreed = False
         self.reset_for_recompute = Mock()
 
     @property
@@ -45,6 +49,8 @@ def _make_executor(handler: Mock | None) -> PyExecutor:
     executor.draft_model_engine = None
     executor._disagg_pp_termination_handler = handler
     executor._pending_recompute_pause_ids = set()
+    executor._pending_transfer_responses = []
+    executor._pending_response_terminations = []
     executor.inflight_req_ids = ReqIdsSet()
     executor.resource_manager = Mock()
     executor._prefetched_request_ids = set()
