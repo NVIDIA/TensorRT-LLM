@@ -537,6 +537,31 @@ _SLEEP_WAKEUP_ACK_POLL_INTERVAL_S = 0.01
 # minute, while cutting the collective rate by an order of magnitude.
 KV_POOL_REBALANCE_CHECK_INTERVAL = 10
 
+# Wall-clock budget for draining disagg KV sends ahead of a rebalance.  The
+# executor loop is stalled for the drain (no forward runs, so no new send can
+# start), so this bounds the stall; a drain that does not finish in time skips
+# the rebalance, and the auto-tuner asks again on a later check.  Each pass
+# polls the sends without waiting and then sleeps at most
+# KV_POOL_REBALANCE_DISAGG_POLL_S, capped by the budget left, so the stall
+# overshoots the budget by at most one pass (an allgather and a non-blocking
+# sweep), not by a sender-future timeout.
+KV_POOL_REBALANCE_DISAGG_DRAIN_S = 0.5
+KV_POOL_REBALANCE_DISAGG_POLL_S = 0.005
+
+# A send whose generation peer has not asked for it after this long is waiting
+# on the peer's admission queue, which under load takes seconds; the drain
+# gives up at once instead of stalling out the full budget.  Measured on a
+# context-first deployment, this skips almost every drain that would have
+# expired and almost none that would have succeeded.
+KV_POOL_REBALANCE_DISAGG_PEER_WAIT_S = 0.2
+
+# Back-off after a skipped drain.  The manager's cooldown starts only in
+# adjust(), so without this a skipped rebalance is retried at every check, and
+# under sustained load each retry stalls the loop.  Doubles per consecutive
+# skip, resets on a drain that succeeds.
+KV_POOL_REBALANCE_DISAGG_BACKOFF_S = 1.0
+KV_POOL_REBALANCE_DISAGG_BACKOFF_MAX_S = 60.0
+
 # How often an idle engine publishes an idle heartbeat when iteration stats
 # are enabled (see PyExecutor._plan_idle_heartbeat_wait).
 IDLE_HEARTBEAT_PERIOD_S = 1.0
@@ -960,6 +985,11 @@ class PyExecutor:
     # Whether the overlap loop defers the KV cache close of finished
     # generation-only requests (kv_cache_config.defer_generation_only_release).
     _defer_generation_only_release = False
+    # None without disaggregated serving; on the class for instances built
+    # without running __init__.
+    kv_cache_transceiver: Optional[KvCacheTransceiver] = None
+    # Set under PP with block reuse and a transceiver; on the class likewise.
+    _disagg_pp_termination_handler: Optional[DisaggPPTerminationHandler] = None
     # Whether the model forward runs under torch.compile; read once at construction.
     _uses_torch_compile = False
     # TLLM_BENCHMARK_REQ_QUEUES_SIZE schedule state; see _configure_benchmark_req_queues_size.
@@ -1055,6 +1085,7 @@ class PyExecutor:
         dense_dwdp_manager: Optional[DenseDwdpManager] = None,
         enable_kv_pool_rebalance: bool = False,
         kv_pool_rebalance_check_interval: int = KV_POOL_REBALANCE_CHECK_INTERVAL,
+        kv_pool_rebalance_allow_cross_node: bool = False,
         enable_adp_dummy_fixes: bool = False,
         enable_scheduler_aware_adp_dummy: bool = False,
         enable_non_overlap_adp_forward_intent: bool = False,
@@ -1070,6 +1101,9 @@ class PyExecutor:
         # Iteration throttle for the KV pool rebalance check.  See
         # _can_pause_for_rebalance / _agreed_need_adjustment.
         self._rebalance_check_interval = kv_pool_rebalance_check_interval
+        # kv_pool_rebalance_config.allow_cross_node_disagg; see
+        # _drain_disagg_transfers_for_rebalance.
+        self._kv_pool_rebalance_allow_cross_node = kv_pool_rebalance_allow_cross_node
         self._metrics: dict[str, float | dict[str, float]] = {}
         self.device_id = torch.cuda.current_device()
         self.global_rank = dist.rank
@@ -1263,6 +1297,18 @@ class PyExecutor:
                                           None)
         self.disable_overlap_scheduler = disable_overlap_scheduler
         self.enable_kv_pool_rebalance = enable_kv_pool_rebalance
+        # Set, identically on every rank, once a peer is found to hold this
+        # instance's pool layout; see _drain_disagg_transfers_for_rebalance.
+        self._disagg_rebalance_disabled = False
+        # Back-off after skipped drains; see _note_disagg_drain_outcome.
+        self._disagg_rebalance_skips = 0
+        self._disagg_rebalance_retry_at = 0.0
+        if enable_kv_pool_rebalance and kv_cache_transceiver is not None:
+            reason = kv_cache_transceiver.kv_pool_rebalance_unsupported_reason()
+            if reason is not None:
+                logger.warning(
+                    "kv_cache_config.enable_kv_pool_rebalance is set but has no "
+                    f"effect on this disaggregated instance: {reason}.")
         # Countdown of drain iterations remaining before a pipeline-parallel
         # rebalance can run; None when no rebalance is pending.  Only
         # _executor_loop_pp uses it -- see _start_pp_rebalance_drain.
@@ -6761,7 +6807,7 @@ class PyExecutor:
                 # The cache was dropped and the shared cursor rewound, so drop
                 # the paired draft pool too or it describes abandoned progress.
                 if self.enable_joint_kv_cache_reuse:
-                    self.draft_kv_cache_manager.free_resources(req)
+                    self.draft_kv_cache_manager.free_unadmitted(req)
 
     @nvtx_range("_prefetch_for_context_requests")
     def _prefetch_for_context_requests(self) -> None:
@@ -8765,9 +8811,14 @@ class PyExecutor:
     def _can_pause_for_rebalance(self) -> bool:
         """Gate KV pool rebalance to the cases the hook supports.
 
-        Scope: no in-flight disagg transfer, no KV connector, no drafter, not
-        during warmup or shutdown. Honors the ``enable_kv_pool_rebalance``
-        opt-in flag (default off).
+        Scope: no KV connector, no drafter, not during warmup or shutdown.
+        Honors the ``enable_kv_pool_rebalance`` opt-in flag (default off).
+
+        Disaggregated serving is supported on the context side only, and the
+        gate here is the configuration half of that: the per-rank half (no
+        transfer in flight, no peer holding this instance's layout) differs
+        between ranks, so it is checked collectively after the decision, in
+        ``_drain_disagg_transfers_for_rebalance``.
 
         Beam search *is* supported.  It needs no special handling on this side:
         ``KvCache::suspend`` / ``resume`` walk every beam already
@@ -8803,7 +8854,11 @@ class PyExecutor:
         if self._sleeping_memory_tags:
             return False
         if self.kv_cache_transceiver is not None:
-            return False
+            if self._disagg_rebalance_disabled:
+                return False
+            if (self.kv_cache_transceiver.kv_pool_rebalance_unsupported_reason(
+            ) is not None):
+                return False
         if self.kv_connector_manager is not None:
             # Rebalance suspends every active request and runs a defragmenting
             # migration, which reassigns slot_id -- the same field a tier
@@ -8967,7 +9022,10 @@ class PyExecutor:
         Chaining CP, then TP, then PP leaves every rank holding global rank 0's
         value (or, under ADP, its own replica's first-stage value).
         """
-        need = self.kv_cache_manager.impl.need_adjustment
+        # The disagg back-off goes into this rank's own reading, before the
+        # agreement below, so it cannot split the ranks either.
+        need = (not self._in_disagg_rebalance_backoff()
+                and self.kv_cache_manager.impl.need_adjustment)
         if self.dist.cp_size > 1:
             need = self.dist.cp_broadcast(need, root=0)
         if self.dist.tp_size > 1:
@@ -9013,10 +9071,11 @@ class PyExecutor:
         120s cooldown before doing any real work.  On the slow path we
         drain pending GPU work, consume any in-flight ``previous_batch``
         (overlap loop only), suspend every active request, call
-        ``adjust()``, and resume.  Resume failures stay suspended; the
-        scheduler reactivates them through prepare_context /
-        try_allocate_generation on the next iteration, the same path it
-        uses today after eviction.
+        ``adjust()``, and resume.  A request whose resume is refused stays
+        suspended: one the scheduler still runs is reactivated through
+        prepare_context / try_allocate_generation on the next iteration, the
+        same path it uses after eviction; one that released its index slot
+        early only waits to be freed, which closes the suspended cache.
 
         This is the inline path used by ``_executor_loop`` and
         ``_executor_loop_overlap``, where consuming ``previous_batch`` is
@@ -9029,10 +9088,159 @@ class PyExecutor:
 
         torch.cuda.current_stream().synchronize()
         self._consume_previous_batch_for_rebalance()
+        if not self._drain_disagg_transfers_for_rebalance():
+            return
         self._rebalance_kv_pools_now()
 
+    def _drain_disagg_transfers_for_rebalance(self) -> bool:
+        """Wait out in-flight disagg sends; True when a rebalance may run.
+
+        No-op (True) without a transceiver.  Otherwise this runs after the
+        ranks have agreed to rebalance and after the previous batch has been
+        consumed, so no forward is in flight and no new send can start: sends
+        are only started from a finished forward (``_send_kv_async``).  The
+        set of in-flight sends can therefore only shrink, and this polls it
+        down, releasing the requests whose sends settle.
+
+        Every input that differs between ranks is exchanged in one allgather
+        per pass, and every exit is a pure function of the gathered values, so
+        all ranks make the same number of passes -- the ``reap_context_sends``
+        and ``_flush_pending_transfer_responses`` calls below contain
+        collectives of their own and must stay matched.
+
+        Four outcomes skip the rebalance:
+
+        * A rank with a veto (``kv_pool_rebalance_veto_reason``): its layout
+          is held by a peer (it has registered with a context peer, i.e. it
+          receives KV), so a peer would keep writing from the old extent and
+          registration keys; or a peer is on another node, where rebalance is
+          not validated.  A veto never reverts, so rebalance is switched off
+          for good, on every rank alike, rather than paying this drain on
+          every later check.
+        * A send on any rank that has waited more than
+          ``KV_POOL_REBALANCE_DISAGG_PEER_WAIT_S`` for its peer to ask for it.
+          That peer is queueing, and the send would most likely outlast the
+          deadline, so the drain stops now rather than stalling until then.
+        * An open generation-first receive on any rank
+          (``has_gen_first_receives``). Its destination is published at
+          admission and stays so through the context peer's queueing and
+          prefill, far past the deadline, so the drain stops at once rather
+          than stall decoding until then.
+        * The drain outlasting ``KV_POOL_REBALANCE_DISAGG_DRAIN_S`` on any
+          rank.
+
+        After either of the last two the auto-tuner still wants the
+        adjustment, and the next attempt waits out a back-off
+        (``_note_disagg_drain_outcome``).
+        """
+        transceiver = self.kv_cache_transceiver
+        if transceiver is None:
+            return True
+        # Post the generation receives a rank that posts ready receives first
+        # has parked (receive_gen_init(defer=True)): adjust() would move pages
+        # whose receive is posted afterwards, and has_unpublished_gen_receives
+        # does not see them. Both callers synchronize the stream first, so the
+        # admission work they wait for is done; only that regime parks any, and
+        # it enters no collective here, so the ranks stay matched.
+        self.disagg.start_deferred_gen_receives()
+        deadline = time.monotonic() + KV_POOL_REBALANCE_DISAGG_DRAIN_S
+        while True:
+            veto = transceiver.kv_pool_rebalance_veto_reason(
+                allow_cross_node=self._kv_pool_rebalance_allow_cross_node)
+            busy = (self.async_transfer_manager.has_any_inflight_requests()
+                    or transceiver.has_inflight_transfers()
+                    or self.disagg.has_unpublished_gen_receives())
+            expired = time.monotonic() >= deadline
+            peer_wait = (transceiver.oldest_send_waiting_for_peer_s()
+                         > KV_POOL_REBALANCE_DISAGG_PEER_WAIT_S)
+            gen_first = transceiver.has_gen_first_receives()
+            states = self.dist.allgather(
+                (veto, busy, expired, peer_wait, gen_first))
+            vetoes = [s[0] for s in states if s[0] is not None]
+            if vetoes:
+                self._disagg_rebalance_disabled = True
+                logger.warning(f"KV pool rebalance disabled: {vetoes[0]}.")
+                return False
+            if not any(s[1] for s in states):
+                self._note_disagg_drain_outcome(skipped=False)
+                return True
+            if any(s[4] for s in states):
+                backoff = self._note_disagg_drain_outcome(skipped=True)
+                logger.warning(
+                    "KV pool rebalance skipped: a generation-first KV receive "
+                    "is open, and its destination stays published until the "
+                    "context peer has finished its prefill. Retrying in "
+                    f"{backoff:g}s.")
+                return False
+            if any(s[3] for s in states):
+                backoff = self._note_disagg_drain_outcome(skipped=True)
+                logger.warning(
+                    "KV pool rebalance skipped: a disagg KV send has waited "
+                    f"over {KV_POOL_REBALANCE_DISAGG_PEER_WAIT_S}s for its "
+                    f"peer to ask for it. Retrying in {backoff:g}s.")
+                return False
+            if any(s[2] for s in states):
+                backoff = self._note_disagg_drain_outcome(skipped=True)
+                logger.warning(
+                    "KV pool rebalance skipped: disagg KV transfers still in "
+                    f"flight after {KV_POOL_REBALANCE_DISAGG_DRAIN_S}s. "
+                    f"Retrying in {backoff:g}s.")
+                return False
+            # Non-blocking: reap_context_sends(1) would wait up to
+            # kv_transfer_sender_future_timeout_ms per pending send, far past
+            # the deadline, which is only checked between passes.
+            self.disagg.reap_context_sends(0)
+            # Receives (generation side; copy-based rebalancing only, see
+            # kv_pool_layout_shared_with_peers): rank-synchronized like the
+            # main loop's call, and every rank makes this pass. Non-blocking too.
+            self.disagg.poll_gen_transfers()
+            self._flush_pending_transfer_responses()
+            remaining = deadline - time.monotonic()
+            if remaining > 0:
+                time.sleep(min(KV_POOL_REBALANCE_DISAGG_POLL_S, remaining))
+
+    def _note_disagg_drain_outcome(self, skipped: bool) -> float:
+        """Track consecutive skipped drains; return the back-off now in force.
+
+        Skips are decided on gathered values, so the count is the same on
+        every rank.  The retry time is a local clock reading, which is fine:
+        it only gates this rank's own ``need_adjustment`` reading before the
+        agreement in ``_agreed_need_adjustment``.
+        """
+        if not skipped:
+            self._disagg_rebalance_skips = 0
+            self._disagg_rebalance_retry_at = 0.0
+            return 0.0
+        backoff = min(
+            KV_POOL_REBALANCE_DISAGG_BACKOFF_S *
+            2**min(self._disagg_rebalance_skips, 32),
+            KV_POOL_REBALANCE_DISAGG_BACKOFF_MAX_S)
+        self._disagg_rebalance_skips += 1
+        self._disagg_rebalance_retry_at = time.monotonic() + backoff
+        return backoff
+
+    def _in_disagg_rebalance_backoff(self) -> bool:
+        return time.monotonic() < self._disagg_rebalance_retry_at
+
+    def _check_reserved_execution_row(self, mgr) -> None:
+        """Check over the TP group that every rank still holds its reserved
+        conditional attention-DP execution row after a KV pool rebalance.
+
+        A collective: every rank in the rebalance enters it, whether or not it
+        suspended its requests.
+        """
+        dummy = self.model_engine.cuda_graph_runner.padding_dummy_requests.get(
+            0)
+        reserved = dummy is not None and mgr.is_request_active(
+            dummy.py_request_id)
+        if not all(self.dist.tp_allgather(reserved)):
+            raise RuntimeError(
+                "KV pool rebalance could not preserve the reserved "
+                "conditional attention-DP execution row on every rank")
+
     def _rebalance_kv_pools_now(self) -> None:
-        """Suspend every active request, ``adjust()``, resume.
+        """Suspend every active request (and every request still waiting for
+        PP-synchronized termination), ``adjust()``, resume.
 
         The caller guarantees quiescence -- no forward may be in flight and
         no _KVCache may be mid-update -- because ``adjust()`` moves pages
@@ -9043,31 +9251,64 @@ class PyExecutor:
             # adjust() moves pages; a deferred close must not hold any.
             mgr.flush_deferred_closes()
 
+        if not mgr.impl.adjust_needs_suspend:
+            # Copy-based rebalancing, in place: adjust() copies the blocks of active requests on
+            # the execution stream's timeline and rewrites their block indices. Or only the host
+            # arena is re-split, which moves cached host pages and none an active request holds.
+            # Either way nothing is suspended. Quiescence is still required: no forward may be in
+            # flight.
+            try:
+                mgr.impl.adjust()
+            except OutOfPagesError as e:
+                logger.warning(f"KV pool adjust() failed: {e!r}")
+            finally:
+                # Block indices of running requests may have been rewritten (a failed adjust()
+                # can have moved some): the next steady decode step must copy the block table.
+                mgr.invalidate_batch_block_table_keys()
+            if getattr(self, "_enable_remote_tail_adp", False):
+                # adjust_needs_suspend is decided per rank, and a rank can be here on a peer's
+                # need. A peer that suspended gathers the reserved row below, so this rank joins
+                # that gather too, with its own row, which nothing here released.
+                self._check_reserved_execution_row(mgr)
+            self._kv_cache_capacity = self._read_kv_cache_capacity()
+            return
+
         paused: List[LlmRequest] = []
-        for req in self.active_requests:
+        # Under PP with block reuse, a finished disagg context request waits in
+        # the termination handler, outside active_requests, with its cache still
+        # active until every PP rank agrees to free it; adjust() needs every
+        # cache suspended.
+        handler = self._disagg_pp_termination_handler
+        pending_termination = (handler.pending_requests()
+                               if handler is not None else [])
+        for req in itertools.chain(self.active_requests, pending_termination):
             if mgr.is_request_active(req.py_request_id):
                 mgr.suspend_request(req)
                 paused.append(req)
         paused_dummies = self._suspend_padding_dummies_for_rebalance(mgr)
 
+        transceiver = self.kv_cache_transceiver
         try:
-            mgr.impl.adjust()
+            # begin/end_kv_pool_resize around adjust(); end runs whatever
+            # adjust() does.
+            with (transceiver.kv_pool_resize()
+                  if transceiver is not None else nullcontext()):
+                mgr.impl.adjust()
         except OutOfPagesError as e:
+            # adjust() stamps the attempt on every exit, a throw included, so a
+            # failed one waits out the cooldown like a completed one. No vote:
+            # a rank that needs no suspension returns above and would not enter it.
             logger.warning(f"KV pool adjust() failed: {e!r}")
+        finally:
+            # Resumed requests can get any block back on another page.
+            mgr.invalidate_batch_block_table_keys()
 
         remote_tail_adp = getattr(self, "_enable_remote_tail_adp", False)
         if remote_tail_adp:
             # Preserve the one execution-only row before real requests reclaim
             # the resized pools. It is required even when a rank is at capacity.
             self._resume_padding_dummies_after_rebalance(mgr, paused_dummies)
-            dummy = self.model_engine.cuda_graph_runner.padding_dummy_requests.get(
-                0)
-            reserved = dummy is not None and mgr.is_request_active(
-                dummy.py_request_id)
-            if not all(self.dist.tp_allgather(reserved)):
-                raise RuntimeError(
-                    "KV pool rebalance could not preserve the reserved "
-                    "conditional attention-DP execution row on every rank")
+            self._check_reserved_execution_row(mgr)
         for req in paused:
             mgr.resume_request(req)
         if not remote_tail_adp:
@@ -9150,7 +9391,8 @@ class PyExecutor:
             # Sampling for the last microbatch runs on its own stream; its
             # writes must land before pages move underneath them.
             self.sample_stream.synchronize()
-        self._rebalance_kv_pools_now()
+        if self._drain_disagg_transfers_for_rebalance():
+            self._rebalance_kv_pools_now()
         self._pp_rebalance_drain_iters = None
 
     def _suspend_padding_dummies_for_rebalance(
@@ -9194,13 +9436,14 @@ class PyExecutor:
             suspended: List[Tuple[int, int, LlmRequest]]) -> None:
         """Resume the padding dummies suspended for ``adjust()``.
 
-        A real request that fails to resume is left suspended for the
-        scheduler to reactivate, but nothing reschedules a padding dummy,
-        and ``_get_or_create_padding_dummy`` returns a cached dummy without
-        checking that its cache is live.  A dummy left suspended would
-        therefore be padded into a batch with a torn-down block table, so
-        one that cannot be resumed is released and dropped from the runner
-        instead, falling back to lazy re-creation on a later padded step.
+        A real request that fails to resume is left suspended (for the
+        scheduler to reactivate, or until it is freed), but nothing
+        reschedules a padding dummy, and ``_get_or_create_padding_dummy``
+        returns a cached dummy without checking that its cache is live.  A
+        dummy left suspended would therefore be padded into a batch with a
+        torn-down block table, so one that cannot be resumed is released and
+        dropped from the runner instead, falling back to lazy re-creation on a
+        later padded step.
 
         The release goes through ``CUDAGraphRunner.release_padding_dummy`` so
         that every manager the dummy was registered with is covered, not just

@@ -59,6 +59,8 @@ pytestmark = pytest.mark.cpu_only
 def _make_executor(
     *,
     enable_kv_pool_rebalance: bool = True,
+    in_place_relocation: bool = False,
+    adjust_needs_suspend=None,
     pp_size: int = 1,
     tp_size: int = 1,
     cp_size: int = 1,
@@ -131,12 +133,29 @@ def _make_executor(
     # the PP drain delegate to.
     exe._rebalance_kv_pools_now = lambda: PyExecutor._rebalance_kv_pools_now(exe)
     exe._pp_ring_is_quiescent = lambda: PyExecutor._pp_ring_is_quiescent(exe)
+    # Disaggregated-serving drain and back-off (no-ops without a transceiver).
+    exe._disagg_rebalance_disabled = False
+    exe._disagg_rebalance_skips = 0
+    exe._disagg_rebalance_retry_at = 0.0
+    exe._kv_pool_rebalance_allow_cross_node = False
+    exe._in_disagg_rebalance_backoff = lambda: PyExecutor._in_disagg_rebalance_backoff(exe)
+    exe._disagg_pp_termination_handler = None
+    exe._drain_disagg_transfers_for_rebalance = (
+        lambda: PyExecutor._drain_disagg_transfers_for_rebalance(exe)
+    )
 
     # KV cache manager (resource-manager wrapper).
     exe.kv_cache_manager = MagicMock()
     exe.kv_cache_manager.max_beam_width = max_beam_width
     exe.kv_cache_manager.impl = MagicMock()
     exe.kv_cache_manager.impl.need_adjustment = need_adjustment
+    # A bare MagicMock attribute would be truthy and select the in-place path.
+    exe.kv_cache_manager.impl.init_config.pool_rebalance.in_place_relocation = in_place_relocation
+    # The manager's own answer (in place, or a host-only re-split, needs no suspend); a bare MagicMock
+    # attribute would be truthy and select the suspend path.
+    exe.kv_cache_manager.impl.adjust_needs_suspend = (
+        not in_place_relocation if adjust_needs_suspend is None else adjust_needs_suspend
+    )
 
     # CUDA-graph runner holding the pre-allocated padding dummies.  A bare
     # MagicMock would be truthy and non-iterable in the suspend helper.
@@ -254,8 +273,19 @@ class TestCanPauseForRebalance:
         exe = _make_executor(pp_size=2)
         assert PyExecutor._can_pause_for_rebalance(exe) is True
 
-    def test_transceiver_present_returns_false(self):
-        exe = _make_executor(kv_cache_transceiver=MagicMock())
+    def test_unsupported_transceiver_returns_false(self):
+        transceiver = MagicMock()
+        transceiver.kv_pool_rebalance_unsupported_reason.return_value = "unsupported"
+        exe = _make_executor(kv_cache_transceiver=transceiver)
+        assert PyExecutor._can_pause_for_rebalance(exe) is False
+
+    def test_supported_transceiver_returns_true(self):
+        """Context-side disaggregated rebalance: the per-rank checks run later, in the drain."""
+        transceiver = MagicMock()
+        transceiver.kv_pool_rebalance_unsupported_reason.return_value = None
+        exe = _make_executor(kv_cache_transceiver=transceiver)
+        assert PyExecutor._can_pause_for_rebalance(exe) is True
+        exe._disagg_rebalance_disabled = True
         assert PyExecutor._can_pause_for_rebalance(exe) is False
 
     def test_connector_present_returns_false(self):
@@ -316,6 +346,61 @@ class TestMaybeRebalanceKvPools:
         assert exe.kv_cache_manager.suspend_request.call_count == 2
         assert exe.kv_cache_manager.resume_request.call_count == 2
 
+    def test_in_place_relocation_adjusts_without_suspending(self, monkeypatch):
+        reqs = [_make_request(1), _make_request(2)]
+        exe = _make_executor(active_requests=reqs, in_place_relocation=True)
+        exe._consume_previous_batch_for_rebalance = MagicMock()
+        monkeypatch.setattr("torch.cuda.current_stream", MagicMock())
+
+        PyExecutor._maybe_rebalance_kv_pools(exe)
+
+        exe._consume_previous_batch_for_rebalance.assert_called_once()
+        exe.kv_cache_manager.impl.adjust.assert_called_once()
+        exe.kv_cache_manager.suspend_request.assert_not_called()
+        exe.kv_cache_manager.resume_request.assert_not_called()
+
+    def test_host_only_resplit_adjusts_without_suspending(self, monkeypatch):
+        # Copy-based rebalancing with only the host arena to re-split: the manager reports that adjust() needs
+        # no suspend, so the executor leaves every request active.
+        reqs = [_make_request(1), _make_request(2)]
+        exe = _make_executor(active_requests=reqs, adjust_needs_suspend=False)
+        exe._consume_previous_batch_for_rebalance = MagicMock()
+        monkeypatch.setattr("torch.cuda.current_stream", MagicMock())
+
+        PyExecutor._maybe_rebalance_kv_pools(exe)
+
+        exe.kv_cache_manager.impl.adjust.assert_called_once()
+        exe.kv_cache_manager.suspend_request.assert_not_called()
+        exe.kv_cache_manager.resume_request.assert_not_called()
+
+    @pytest.mark.parametrize("in_place_relocation", [False, True])
+    def test_adjust_invalidates_block_table_keys(self, monkeypatch, in_place_relocation):
+        # adjust() can move any block of a running request; the steady decode step must not reuse a
+        # block table keyed before it, whether or not the requests were suspended.
+        exe = _make_executor(
+            active_requests=[_make_request(1)], in_place_relocation=in_place_relocation
+        )
+        exe._consume_previous_batch_for_rebalance = MagicMock()
+        monkeypatch.setattr("torch.cuda.current_stream", MagicMock())
+        mgr = exe.kv_cache_manager
+        order = []
+        mgr.impl.adjust.side_effect = lambda: order.append("adjust")
+        mgr.invalidate_batch_block_table_keys.side_effect = lambda: order.append("invalidate")
+
+        PyExecutor._maybe_rebalance_kv_pools(exe)
+
+        assert order == ["adjust", "invalidate"]
+
+    def test_failed_adjust_still_invalidates_block_table_keys(self, monkeypatch):
+        exe = _make_executor(active_requests=[_make_request(1)], in_place_relocation=True)
+        exe._consume_previous_batch_for_rebalance = MagicMock()
+        monkeypatch.setattr("torch.cuda.current_stream", MagicMock())
+        exe.kv_cache_manager.impl.adjust.side_effect = OutOfPagesError("partial move")
+
+        PyExecutor._maybe_rebalance_kv_pools(exe)
+
+        exe.kv_cache_manager.invalidate_batch_block_table_keys.assert_called_once()
+
     def test_skips_already_suspended_requests(self, monkeypatch):
         active = _make_request(1)
         suspended = _make_request(2)
@@ -331,6 +416,38 @@ class TestMaybeRebalanceKvPools:
         # Only the active request was suspended and resumed.
         exe.kv_cache_manager.suspend_request.assert_called_once_with(active)
         exe.kv_cache_manager.resume_request.assert_called_once_with(active)
+
+    def test_requests_pending_pp_termination_are_suspended(self, monkeypatch):
+        """Under PP with block reuse, a finished disagg context request waits in the
+        termination handler, outside active_requests, with its cache still ACTIVE
+        until every PP rank agrees to free it. adjust() requires every cache
+        suspended, so the rebalance must suspend (and afterwards resume) it too."""
+        active = _make_request(1)
+        pending = _make_request(2)
+        exe = _make_executor(active_requests=[active])
+        exe.kv_cache_manager.is_request_active.side_effect = lambda rid: rid in (1, 2)
+        exe._disagg_pp_termination_handler = MagicMock()
+        exe._disagg_pp_termination_handler.pending_requests.return_value = [pending]
+        order = []
+        exe.kv_cache_manager.suspend_request.side_effect = lambda r: order.append(
+            ("suspend", r.py_request_id)
+        )
+        exe.kv_cache_manager.impl.adjust.side_effect = lambda: order.append(("adjust",))
+        exe.kv_cache_manager.resume_request.side_effect = lambda r: (
+            order.append(("resume", r.py_request_id)) or True
+        )
+        exe._consume_previous_batch_for_rebalance = MagicMock()
+        monkeypatch.setattr("torch.cuda.current_stream", MagicMock())
+
+        PyExecutor._maybe_rebalance_kv_pools(exe)
+
+        assert order == [
+            ("suspend", 1),
+            ("suspend", 2),
+            ("adjust",),
+            ("resume", 1),
+            ("resume", 2),
+        ]
 
     def test_expected_adjust_failure_does_not_skip_resume(self, monkeypatch, caplog):
         """OutOfPagesError from adjust() is the one expected runtime failure.
@@ -1207,6 +1324,7 @@ def _make_pp_loop_executor(monkeypatch, *, num_micro_batches=2, agreement=(True,
     # The suspend/adjust/resume core is covered by its own tests; here we only
     # care that the loop reaches it, and on which iteration.
     exe._rebalance_kv_pools_now = MagicMock()
+    exe._drain_disagg_transfers_for_rebalance = MagicMock(return_value=True)
 
     # Per-iteration no-ops.
     exe._handle_control_request = MagicMock()

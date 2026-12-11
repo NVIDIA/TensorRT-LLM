@@ -1593,6 +1593,9 @@ def _make_v2_multimodal_scheduler(
     manager.prepare_context.side_effect = prepare_context
     manager.resize_context.side_effect = resize_context
     manager.free_resources.side_effect = free_resources
+    # A released admission is freed through free_unadmitted (free_resources plus
+    # the stats-exclusion mark, which this fake does not model).
+    manager.free_unadmitted.side_effect = free_resources
     v2_scheduler = KVCacheV2Scheduler(
         max_batch_size=8,
         max_num_tokens=max_num_tokens,

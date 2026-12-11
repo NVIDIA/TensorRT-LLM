@@ -339,7 +339,8 @@ def test_executor_loop_overlap_flushes_deferred_closes_on_a_retried_iteration(mo
 @pytest.mark.parametrize("defer", [False, True], ids=["release_now", "defer_release"])
 def test_kv_pool_rebalance_flushes_deferred_closes_before_adjust(defer: bool) -> None:
     """adjust() moves pages, so a deferred close must not hold any: the rebalance closes them before it suspends
-    the active requests and adjusts."""
+    the active requests and adjusts. adjust() can also move blocks of the requests it resumes, so the block-table
+    keys are invalidated before they resume."""
     executor = object.__new__(PyExecutor)
     executor.model_engine = None
     executor.dense_dwdp_manager = None
@@ -361,7 +362,13 @@ def test_kv_pool_rebalance_flushes_deferred_closes_before_adjust(defer: bool) ->
     PyExecutor._rebalance_kv_pools_now(executor)
 
     names = [name for name, _, _ in manager.mock_calls]
-    head = ["is_request_active", "suspend_request", "impl.adjust", "resume_request"]
+    head = [
+        "is_request_active",
+        "suspend_request",
+        "impl.adjust",
+        "invalidate_batch_block_table_keys",
+        "resume_request",
+    ]
     assert names == (["flush_deferred_closes"] if defer else []) + head
 
 

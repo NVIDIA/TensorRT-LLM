@@ -432,6 +432,32 @@ def test_rebalance_reserves_execution_row_before_resuming_real_requests(
     assert runner.padding_dummy_requests[0] is dummy
 
 
+def test_rebalance_without_suspension_still_joins_the_reservation_gather() -> None:
+    """A rank whose adjust() needs no suspension can be in the rebalance on a peer's
+    need; it must enter the same tp_allgather the suspending peer enters, or the
+    two ranks pair different collectives and serving hangs."""
+    executor = _make_executor()
+    executor._enable_remote_tail_adp = True
+    executor._read_kv_cache_capacity = Mock(return_value={})
+    dummy = SimpleNamespace(py_request_id=2)
+    executor.active_requests = [SimpleNamespace(py_request_id=1)]
+    runner = Mock()
+    runner.padding_dummy_requests = {0: dummy}
+    executor.model_engine.cuda_graph_runner = runner
+    manager = Mock()
+    manager.impl.adjust_needs_suspend = False
+    manager.is_request_active.return_value = True
+    executor.kv_cache_manager = manager
+    executor.dist = Mock()
+    executor.dist.tp_allgather.return_value = [True, True]
+
+    executor._rebalance_kv_pools_now()
+
+    manager.impl.adjust.assert_called_once()
+    manager.suspend_request.assert_not_called()
+    executor.dist.tp_allgather.assert_called_once_with(True)
+
+
 @pytest.mark.parametrize(
     "phase", [RemoteTailPhase.CONTEXT, RemoteTailPhase.DECODE, RemoteTailPhase.MIXED]
 )
