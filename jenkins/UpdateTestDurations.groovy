@@ -34,7 +34,7 @@ GENERAL_DURATION_FILE_PATH = "${TEST_DURATIONS_DIR}/.general"
 // duration files are in use and verified stable.
 DURATION_FILE_PATH = "tests/integration/defs/.test_durations"
 // Target repository the updated duration file is committed straight back into.
-TARGET_REPO = "yuanjingx87/TensorRT-LLM"
+TARGET_REPO = "NVIDIA/TensorRT-LLM"
 
 // Returns true when newPath is safe to adopt. On a failed check it warns and marks
 // the build UNSTABLE instead of failing the pipeline, and returns false so the
