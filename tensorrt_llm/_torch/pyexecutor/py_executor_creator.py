@@ -58,6 +58,7 @@ from ..attention.backends.fp4_mla.config import FP4_MLA_TOKENS_PER_BLOCK
 from ..attention.backends.interface import AttentionRuntimeFeatures
 from ..attention.backends.utils import get_attention_backend
 from ..distributed import Distributed
+from ..distributed.communicator import ReduceOp
 from ..memory.monitor import pools as monitor_pools
 from ..memory.monitor import providers as monitor_providers
 from ..memory.monitor import settings as monitor_settings
@@ -416,8 +417,10 @@ def _refuse_speculation_next_to_connector(
 
     Rejected draft tokens free page slots that the next allocating request
     takes, but the connector only learns of appended pages, so it would keep
-    addressing a slot another request owns. The speculative-prefill-only mode
-    and a capacity-only connector, which registers no KV pages, are exempt.
+    addressing a slot another request owns. The speculative-prefill-only mode,
+    a capacity-only connector, which registers no KV pages, and DSpark on a
+    context-only server, which never rejects a draft and recomputes its drafter
+    window on a prefix hit, are exempt.
 
     Args:
         spec_config: The resolved speculative config, or None.
@@ -429,15 +432,19 @@ def _refuse_speculation_next_to_connector(
         NotImplementedError: If speculation would run next to a KV-moving
             connector outside the speculative-prefill-only mode.
     """
+    context_only_dspark = (connector.context_only is True
+                           and spec_config is not None
+                           and spec_config.spec_dec_mode.is_dspark())
     if (spec_config is None or (spec_config.max_draft_len or 0) <= 0
             or use_kv_cache_manager_v2 is not True or speculative_prefill_only
-            or connector.capacity_only):
+            or context_only_dspark or connector.capacity_only):
         return
     raise NotImplementedError(
         "KV connector is not supported with speculative decoding. "
         "One-model MTP or EAGLE3 is supported on a disaggregated "
         "context server when the connector scheduler and worker "
-        "both declare supports_speculative_prefill=True. Otherwise "
+        "both declare supports_speculative_prefill=True, and DSpark on a "
+        "server with kv_connector_config.context_only=True. Otherwise "
         "disable speculative decoding to run a connector.")
 
 
@@ -1676,6 +1683,7 @@ def _create_py_executor(
                 connector_worker,
                 connector_scheduler,
                 enable_attention_dp=mapping.enable_attention_dp,
+                context_only=kv_connector_config.context_only,
                 speculative_prefill_only=speculative_prefill_only)
         except Exception as e:
             logger.error(f"Error instantiating connector: {e}")
@@ -1889,27 +1897,56 @@ def _create_py_executor(
         raise
 
     if estimating_kv_cache:
+        reuse_kv_cache_manager = False
         try:
             assert kv_cache_creator is not None
             _move_model_engine_metrics(py_executor, model_engine, "initial")
             # Preserve profiling metrics across execution-state reinitialization.
             initial_model_engine_metrics = dict(py_executor.metrics)
+            reuse_kv_cache_manager = bool(
+                kv_cache_creator.can_reuse_kv_cache_manager_after_estimation(
+                    resources, model_engine_max_seq_len))
+            if mapping.world_size > 1:
+                # Synchronize reuse eligibility across all ranks with logical AND
+                # (e.g. PP ranks can disagree on local VSWA windows) so every rank
+                # enters the same collective sequence.
+                reuse_kv_cache_manager = bool(
+                    dist.allreduce(int(reuse_kv_cache_manager),
+                                   op=ReduceOp.MIN))
             with allocation_scope(ExecutorMemoryType.MODEL_EXTRA):
-                kv_cache_creator.configure_kv_cache_capacity(py_executor)
+                if reuse_kv_cache_manager:
+                    kv_cache_creator.configure_kv_cache_capacity(
+                        py_executor, preserve_kv_cache_managers=True)
+                else:
+                    kv_cache_creator.configure_kv_cache_capacity(py_executor)
 
             with _startup_timer.phase("profiling_resource_teardown"):
-                # Profiling has released graphs, registrations and manager resources.
-                kv_cache_creator.teardown_managers(resources)
+                # Profiling has released graphs, registrations and non-KV
+                # resource managers (plus KV managers unless expanded in place).
+                if not reuse_kv_cache_manager:
+                    kv_cache_creator.teardown_managers(resources)
                 gc.collect()
                 torch.cuda.empty_cache()
             monitor_startup.set_sizing_pass(False)
 
             with allocation_scope(ExecutorMemoryType.KV_CACHE):
-                # Before estimating KV cache size, a minimal KV cache has been allocated using
-                # create_kv_cache_manager above, which caps kv_cache_creator.max_seq_len. Restoring
-                # the original value before creating the final KV cache.
-                kv_cache_creator._max_seq_len = model_engine_max_seq_len
-                kv_cache_creator.build_managers(resources, False)
+                if reuse_kv_cache_manager:
+                    if not kv_cache_creator.expand_managers(
+                            resources, model_engine_max_seq_len):
+                        # In-place resize rejected the final quota (e.g. quota
+                        # below the estimation min_slots floor); fall back to
+                        # tearing down and rebuilding the final managers.
+                        kv_cache_creator.teardown_managers(resources)
+                        gc.collect()
+                        torch.cuda.empty_cache()
+                        kv_cache_creator._max_seq_len = model_engine_max_seq_len
+                        kv_cache_creator.build_managers(resources, False)
+                else:
+                    # Before estimating KV cache size, a minimal KV cache has been allocated using
+                    # create_kv_cache_manager above, which caps kv_cache_creator.max_seq_len. Restoring
+                    # the original value before creating the final KV cache.
+                    kv_cache_creator._max_seq_len = model_engine_max_seq_len
+                    kv_cache_creator.build_managers(resources, False)
 
             model_engine.set_warmup_purpose("final_executor")
 
@@ -1947,7 +1984,11 @@ def _create_py_executor(
         except BaseException as error:
             # Also past the final build, whose target manager's shutdown would withdraw the donation unmarked.
             kv_cache_creator.close_remote_donor(error)
-            py_executor.shutdown()
+            try:
+                if reuse_kv_cache_manager and py_executor.resource_manager is None:
+                    kv_cache_creator.teardown_managers(resources)
+            finally:
+                py_executor.shutdown()
             raise
 
     torch_mem_fraction = _adjust_torch_mem_fraction(

@@ -86,6 +86,7 @@ class TRTLLMGenFp4BlockScaleBase(TrtllmGenFusedMoEBase):
         ``do_finalize`` (the tuned choice of the FP4 MoE op, whose decode-tuning key carries
         ``do_finalize``), or None when the shape is not tuned. A caller that routes the tokens itself
         builds the tables for this tactic's tile."""
+        from ....autotuner import AutoTuner
         from ....custom_ops.trtllm_gen_custom_ops import FP4BlockScaleMoERunner
 
         rp = extract_routing_params(self.routing_method)
@@ -132,7 +133,21 @@ class TRTLLMGenFp4BlockScaleBase(TrtllmGenFusedMoEBase):
             None,
             None,
         ]
-        return runner.lookup_tactic(inputs)
+        tactic = runner.lookup_tactic(inputs)
+        # An entry loaded from a tactic bundle is checked against its name on the op's first tuner lookup;
+        # until then its index is unchecked, so report it as not tuned yet.
+        cache = AutoTuner.get().profiling_cache
+        bundled_names = getattr(cache, "bundled_names", None)
+        if tactic is not None and bundled_names:
+            shapes = tuple(
+                t.size() if isinstance(t, torch.Tensor) else torch.Size((0,)) for t in inputs
+            )
+            key = cache.get_cache_key(
+                "trtllm::fp4_block_scale_moe_runner", runner, shapes, runner.tuning_config
+            )
+            if key in bundled_names:
+                return None
+        return tactic
 
     def _create_quant_method_weights(self) -> None:
         """Also promote SiTu's soft-caps to parameter slots the cubin indexes.
