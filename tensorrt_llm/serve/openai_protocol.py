@@ -2951,3 +2951,193 @@ class StartProfileRequest(OpenAIBaseModel):
         description="Which activities to trace. Supported values: "
         "'CPU', 'GPU', 'CUDA_PROFILER'. Unknown values are rejected at "
         "schema validation time.")
+
+
+# ---------------------------------------------------------------------------
+# VisualGen streaming session WebSocket protocol (/v1/sessions)
+# ---------------------------------------------------------------------------
+
+SessionRejectedReason = Literal["invalid", "queue_full", "ended"]
+SessionErrorCode = Literal["invalid_request", "unavailable", "internal"]
+
+
+class SessionOpenRequest(OpenAIBaseModel):
+    """Client ``open`` message on ``/v1/sessions``.
+
+    Shares the generation parameters of :class:`VideoGenerationRequest` while
+    omitting output-encoding fields (``format``, ``response_format``) and
+    refusing ``format='path'`` references.
+    """
+
+    type: Literal["open"] = "open"
+    prompt: str
+    seed: Optional[int] = Field(default=None, ge=0)
+    image_reference: Optional[Union[MediaReferenceItem,
+                                    List[MediaReferenceItem]]] = None
+    video_reference: Optional[Union[MediaReferenceItem,
+                                    List[MediaReferenceItem]]] = None
+    audio_reference: Optional[Union[MediaReferenceItem,
+                                    List[MediaReferenceItem]]] = None
+    size: Optional[str] = Field(default=None, pattern=r"^(\d+x\d+|auto)$")
+    width: Optional[int] = Field(default=None, gt=0)
+    height: Optional[int] = Field(default=None, gt=0)
+    num_frames: Optional[int] = Field(default=None, gt=0, le=7200)
+    seconds: Optional[float] = Field(default=None, gt=0, le=60.0)
+    frame_rate: Optional[float] = Field(default=None,
+                                        alias="fps",
+                                        gt=0,
+                                        le=120.0)
+    num_inference_steps: Optional[int] = Field(default=None, gt=0)
+    guidance_scale: Optional[float] = Field(default=None, gt=0)
+    max_sequence_length: Optional[int] = Field(default=None, gt=0)
+    negative_prompt: Optional[str] = None
+    extra_params: Optional[Dict[str, Any]] = None
+    model: Optional[str] = None
+    user: Optional[str] = None
+
+    @model_validator(mode="after")
+    def _validate_open_fields(self):
+        if (self.width is None) != (self.height is None):
+            raise ValueError(
+                "width and height must be sent together; got width="
+                f"{self.width!r}, height={self.height!r}")
+        for field in ("image_reference", "video_reference", "audio_reference"):
+            value = getattr(self, field, None)
+            if value is None:
+                continue
+            items = value if isinstance(value, list) else [value]
+            for item in items:
+                if item.format == "path":
+                    raise ValueError(
+                        f"{field}: format='path' references are not accepted "
+                        "on /v1/sessions; use 'base64' or 'url'.")
+        return self
+
+
+class SessionSubmitInputItem(OpenAIBaseModel):
+    """One named input entry inside a client ``submit`` message."""
+
+    name: str
+    value: Any = None
+    bytes: Optional[int] = Field(default=None, ge=0)
+
+    @model_validator(mode="after")
+    def _validate_exactly_one_payload(self):
+        has_value = "value" in self.model_fields_set
+        has_bytes = "bytes" in self.model_fields_set and self.bytes is not None
+        if has_value == has_bytes:
+            raise ValueError(
+                f"input {self.name!r} must specify exactly one of 'value' or 'bytes'"
+            )
+        return self
+
+
+class SessionSubmitRequest(OpenAIBaseModel):
+    """Client ``submit`` message on ``/v1/sessions``."""
+
+    type: Literal["submit"] = "submit"
+    inputs: List[SessionSubmitInputItem]
+
+
+class SessionCloseRequest(OpenAIBaseModel):
+    """Client ``close`` message on ``/v1/sessions``."""
+
+    type: Literal["close"] = "close"
+
+
+class SessionCapabilityInput(OpenAIBaseModel):
+    """Wire declaration of one session input inside ``opened.capabilities``."""
+
+    name: str
+    type: str
+    policy: Literal["queued", "live"] = "queued"
+    dtype: Optional[str] = None
+    shape: Optional[List[int]] = None
+    default: Any = None
+    description: Optional[str] = None
+
+
+class SessionCapabilityStream(OpenAIBaseModel):
+    """Wire declaration of one output stream inside ``opened.capabilities``."""
+
+    name: str
+    kind: str
+    dtype: str
+    max_shape: List[int]
+    axis: int = 1
+    rate: Optional[float] = None
+
+
+class SessionCapabilitiesPayload(OpenAIBaseModel):
+    """Wire declaration of a session's capabilities inside ``opened``."""
+
+    inputs: List[SessionCapabilityInput] = Field(default_factory=list)
+    streams: List[SessionCapabilityStream]
+    initial_result: bool = False
+    length: Optional[int] = None
+    lockstep: bool = False
+    queue_depth: int = 8
+
+
+class SessionOpenedResponse(OpenAIBaseModel):
+    """Server ``opened`` message."""
+
+    type: Literal["opened"] = "opened"
+    session_id: int
+    capabilities: SessionCapabilitiesPayload
+
+
+class SessionAdmittedResponse(OpenAIBaseModel):
+    """Server ``admitted`` message."""
+
+    type: Literal["admitted"] = "admitted"
+    advance_index: int
+
+
+class SessionRejectedResponse(OpenAIBaseModel):
+    """Server ``rejected`` message (connection stays open)."""
+
+    type: Literal["rejected"] = "rejected"
+    reason: SessionRejectedReason
+    message: str
+
+
+class SessionResultStreamMeta(OpenAIBaseModel):
+    """Header metadata for one binary stream frame following ``result``."""
+
+    name: str
+    dtype: str
+    shape: List[int]
+    start: int
+    count: int
+
+
+class SessionResultHeader(OpenAIBaseModel):
+    """Server ``result`` JSON header preceding per-stream binary frames."""
+
+    type: Literal["result"] = "result"
+    sequence: int
+    advance_index: Optional[int] = None
+    streams: List[SessionResultStreamMeta]
+
+
+class SessionDoneResponse(OpenAIBaseModel):
+    """Server ``done`` terminal message."""
+
+    type: Literal["done"] = "done"
+    sequence: int
+    error: Optional[str] = None
+
+
+class SessionClosedResponse(OpenAIBaseModel):
+    """Server ``closed`` reply to a client ``close`` message."""
+
+    type: Literal["closed"] = "closed"
+
+
+class SessionErrorResponse(OpenAIBaseModel):
+    """Server ``error`` message sent before closing the WebSocket."""
+
+    type: Literal["error"] = "error"
+    code: SessionErrorCode
+    message: str

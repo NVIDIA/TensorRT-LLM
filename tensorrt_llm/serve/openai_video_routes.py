@@ -202,6 +202,16 @@ class _VideoRoutesMixin:
                     err_type="ServiceUnavailableError",
                     status_code=HTTPStatus.SERVICE_UNAVAILABLE,
                 )
+            except Exception as exc:
+                from tensorrt_llm.visual_gen.session_errors import EngineBusy
+
+                if isinstance(exc, EngineBusy):
+                    return self.create_error_response(
+                        str(exc) or "A streaming session is currently active",
+                        err_type="ServiceUnavailableError",
+                        status_code=HTTPStatus.SERVICE_UNAVAILABLE,
+                    )
+                raise
 
             if output.video is None:
                 return self.create_error_response(
@@ -458,6 +468,14 @@ class _VideoRoutesMixin:
             logger.error(f"Async video request error: {e}")
             return self.create_error_response(str(e), status_code=HTTPStatus.BAD_REQUEST)
         except Exception as e:
+            from tensorrt_llm.visual_gen.session_errors import EngineBusy
+
+            if isinstance(e, EngineBusy):
+                return self.create_error_response(
+                    str(e) or "A streaming session is currently active",
+                    err_type="ServiceUnavailableError",
+                    status_code=HTTPStatus.SERVICE_UNAVAILABLE,
+                )
             logger.error(traceback.format_exc())
             return self.create_error_response(
                 str(e),

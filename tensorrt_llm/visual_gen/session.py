@@ -34,13 +34,15 @@ from __future__ import annotations
 import asyncio
 from concurrent.futures import Future
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
 
 import torch
 
 from tensorrt_llm._torch.visual_gen.pipeline import (
     SessionCapabilities,
     SessionInputSpec,
+    SessionInputValue,
+    SessionStreamKind,
     SessionStreamSpec,
 )
 from tensorrt_llm._torch.visual_gen.session_protocol import ResultType, SessionResultMessage
@@ -56,8 +58,10 @@ __all__ = [
     "SessionCapabilities",
     "SessionInput",
     "SessionInputSpec",
+    "SessionInputValue",
     "SessionResult",
     "SessionResultsIterator",
+    "SessionStreamKind",
     "SessionStreamSpec",
     "VisualGenSession",
 ]
@@ -94,12 +98,12 @@ class SessionInput:
 
     __slots__ = ("spec", "value")
 
-    def __init__(self, spec: SessionInputSpec, value: Any):
+    def __init__(self, spec: SessionInputSpec, value: SessionInputValue):
         mismatch = spec.mismatch(value)
         if mismatch is not None:
             raise ValueError(f"input {spec.name!r} {mismatch}")
         self.spec: SessionInputSpec = spec
-        self.value: Any = value
+        self.value: SessionInputValue = value
 
     def __repr__(self) -> str:
         return f"SessionInput({self.spec.name!r}, {self.value!r})"
@@ -376,9 +380,9 @@ class VisualGenSession:
             self._channel.release_submit(fut)
 
     @staticmethod
-    def _values(inputs: Tuple[SessionInput, ...]) -> Dict[str, Any]:
+    def _values(inputs: Tuple[SessionInput, ...]) -> Dict[str, SessionInputValue]:
         """The values of one submit by input name."""
-        values: Dict[str, Any] = {}
+        values: Dict[str, SessionInputValue] = {}
         for item in inputs:
             if item.spec.name in values:
                 raise ValueError(f"input {item.spec.name!r} is given twice")
@@ -442,7 +446,7 @@ class VisualGenSession:
         finally:
             self._channel.release_read()
 
-    def _submit_for_advance(self, values: Dict[str, Any]) -> Optional[Future]:
+    def _submit_for_advance(self, values: Dict[str, SessionInputValue]) -> Optional[Future]:
         """Submit for an advance.
 
         Returns the admission future, or ``None`` when nothing was submitted: a

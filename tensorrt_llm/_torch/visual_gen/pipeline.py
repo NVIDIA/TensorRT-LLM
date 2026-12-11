@@ -21,6 +21,7 @@ from typing import (
     Set,
     Tuple,
     Type,
+    Union,
 )
 
 import torch
@@ -129,6 +130,20 @@ class RefSlotSpec(StrictBaseModel):
 # ``public()`` form, so the callables never leave the worker.
 
 
+SessionInputValue = Union[
+    torch.Tensor,
+    bool,
+    int,
+    float,
+    str,
+    bytes,
+    List[Any],
+    Dict[str, Any],
+    None,
+]
+SessionStreamKind = Union[Literal["video", "audio", "latent"], str]
+
+
 class SessionInputSpec(StrictBaseModel):
     """One named input the pipeline accepts during a session.
 
@@ -142,7 +157,8 @@ class SessionInputSpec(StrictBaseModel):
     ``ValueError`` for a bad value. ``default`` is the value a live input holds
     until its first submit; a live input must declare one, and a declared
     default, ``None`` included, passes the type check and the validator like a
-    submitted value.
+    submitted value. ``description`` optionally describes the input's meaning
+    for remote clients discovering capabilities at runtime.
     """
 
     model_config = ConfigDict(extra="forbid", frozen=True, arbitrary_types_allowed=True)
@@ -152,10 +168,11 @@ class SessionInputSpec(StrictBaseModel):
     dtype: Optional[torch.dtype] = None
     shape: Optional[Tuple[int, ...]] = None
     policy: Literal["queued", "live"] = "queued"
-    validator: Optional[Callable[[Any], None]] = None
-    default: Any = None
+    validator: Optional[Callable[[SessionInputValue], None]] = None
+    default: SessionInputValue = None
+    description: Optional[str] = None
 
-    def mismatch(self, value: Any) -> Optional[str]:
+    def mismatch(self, value: SessionInputValue) -> Optional[str]:
         """Why ``value`` is not of the declared type, or ``None`` when it is.
         ``None`` is never a mismatch: it stands for a value left unset."""
         if self.type != "tensor":
@@ -214,7 +231,7 @@ class SessionStreamSpec(StrictBaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, arbitrary_types_allowed=True)
 
     name: str
-    kind: str
+    kind: SessionStreamKind
     dtype: torch.dtype
     max_shape: Tuple[int, ...]
     axis: int = 1

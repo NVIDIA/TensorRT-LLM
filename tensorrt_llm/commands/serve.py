@@ -1163,13 +1163,14 @@ def launch_rerank_server(
 
 
 def launch_visual_gen_server(
-        host: str,
-        port: int,
-        model: str,
-        visual_gen_args: Optional["VisualGenArgs"] = None,
-        metadata_server_cfg: Optional[MetadataServerConfig] = None,
-        middleware: Sequence[str] = (),
-        media_load_workers: int = 8,
+    host: str,
+    port: int,
+    model: str,
+    visual_gen_args: Optional["VisualGenArgs"] = None,
+    metadata_server_cfg: Optional[MetadataServerConfig] = None,
+    middleware: Sequence[str] = (),
+    media_load_workers: int = 8,
+    enable_streaming: bool = False,
 ):
     """Launch a VISUAL_GEN model server for image/video generation.
 
@@ -1190,10 +1191,13 @@ def launch_visual_gen_server(
     # races the same port and all but one die EADDRINUSE. VisualGen() on a
     # worker rank never returns (sys.exit in __init__).
     from tensorrt_llm._torch.visual_gen.executor import _detect_external_launch
-    from tensorrt_llm.visual_gen import VisualGen
+    if enable_streaming:
+        from tensorrt_llm.visual_gen import StreamingVisualGen as engine_cls
+    else:
+        from tensorrt_llm.visual_gen import VisualGen as engine_cls
     ext = _detect_external_launch()
     if ext is not None and ext[0] != 0:
-        VisualGen(model=model, args=visual_gen_args)
+        engine_cls(model=model, args=visual_gen_args)
         return
 
     # Reserve the listening (host, port) by binding the socket *before*
@@ -1210,7 +1214,7 @@ def launch_visual_gen_server(
                                                  _terminate_visual_gen_startup)
         visual_gen_model = None
         try:
-            visual_gen_model = VisualGen(model=model, args=visual_gen_args)
+            visual_gen_model = engine_cls(model=model, args=visual_gen_args)
 
             n_workers = visual_gen_model.args.parallel_config.n_workers
             logger.info(f"World size: {n_workers}")
@@ -1609,6 +1613,14 @@ def launch_visual_gen_server(
                   help="Path to a YAML file with VisualGen engine args.",
                   status="prototype")
 @stability_option(
+    "--visual_gen_streaming",
+    is_flag=True,
+    default=False,
+    help="Enable VisualGen streaming sessions (/v1/sessions WebSocket route) "
+    "using StreamingVisualGen and StreamingVisualGenArgs. Implies "
+    "--enable_visual_gen.",
+    status="prototype")
+@stability_option(
     "--agent_percentage",
     type=float,
     default=0.0,
@@ -1701,6 +1713,7 @@ def serve(
     enable_visual_gen: bool,
     served_model_name: Optional[str],
     visual_gen_args: Optional[str],
+    visual_gen_streaming: bool,
     report_addr: Optional[str],
     enable_locality_domains: bool,
     enable_sleep_mode: bool,
@@ -1710,7 +1723,7 @@ def serve(
 
     MODEL: model name or Hugging Face checkpoint path
     """
-    is_visual_gen = enable_visual_gen or visual_gen_args is not None
+    is_visual_gen = enable_visual_gen or visual_gen_streaming or visual_gen_args is not None
     if is_visual_gen:
         # VisualGen reports no startup error category or startup state.
         _mark_visual_gen()
@@ -1758,6 +1771,7 @@ def serve(
             "--server_role": server_role,
             "--visual_gen_args": visual_gen_args,
             "--enable_visual_gen": enable_visual_gen,
+            "--visual_gen_streaming": visual_gen_streaming,
             "--media_io_kwargs": media_io_kwargs is not None,
             "--video_pruning_rate": video_pruning_rate is not None,
             "--post_processor_hook": post_processor_hook,
@@ -2361,10 +2375,18 @@ def serve(
                 runtime_control_api_key=runtime_control_api_key)
 
     def _serve_visual_gen():
-        from tensorrt_llm.visual_gen.args import VisualGenArgs
+        if visual_gen_streaming:
+            from tensorrt_llm.visual_gen.streaming_args import \
+                StreamingVisualGenArgs
 
-        parsed_visual_gen_args = (VisualGenArgs.from_yaml(visual_gen_args)
-                                  if visual_gen_args is not None else None)
+            parsed_visual_gen_args = (
+                StreamingVisualGenArgs.from_yaml(visual_gen_args)
+                if visual_gen_args is not None else StreamingVisualGenArgs())
+        else:
+            from tensorrt_llm.visual_gen.args import VisualGenArgs
+
+            parsed_visual_gen_args = (VisualGenArgs.from_yaml(visual_gen_args)
+                                      if visual_gen_args is not None else None)
 
         metadata_server_cfg = parse_metadata_server_config_file(
             metadata_server_config_file)
@@ -2375,7 +2397,8 @@ def serve(
                                  visual_gen_args=parsed_visual_gen_args,
                                  metadata_server_cfg=metadata_server_cfg,
                                  middleware=middleware,
-                                 media_load_workers=num_media_load_workers)
+                                 media_load_workers=num_media_load_workers,
+                                 enable_streaming=visual_gen_streaming)
 
     # Only the OpenAI HTTP path publishes the bound address. Fail loudly rather
     # than leaving a launcher waiting forever on a file nobody writes.
@@ -3868,7 +3891,8 @@ def _visual_gen_requested(args: Sequence[str]) -> bool:
     for arg in args:
         if arg == "--":
             break
-        if arg.split("=", 1)[0] in ("--enable_visual_gen", "--visual_gen_args"):
+        if arg.split("=", 1)[0] in ("--enable_visual_gen", "--visual_gen_args",
+                                    "--visual_gen_streaming"):
             return True
     return False
 
