@@ -189,6 +189,7 @@ from tensorrt_llm.serve.tokenization_owners import (TokenizationOwners,
 from tensorrt_llm.serve.tool_parser.tool_parser_factory import ToolParserFactory
 from tensorrt_llm.serve.visual_gen_metrics import (
     build_visual_gen_server_timings, build_visual_gen_timing_headers)
+from tensorrt_llm.serve.visual_gen_session_routes import _SessionRoutesMixin
 from tensorrt_llm.serve.visual_gen_utils import (check_path_response_policy,
                                                  parse_visual_gen_params,
                                                  path_response_is_disabled,
@@ -229,6 +230,12 @@ def _is_visual_gen_instance(obj) -> bool:
     """
     visual_gen = sys.modules.get("tensorrt_llm.visual_gen.visual_gen")
     return visual_gen is not None and isinstance(obj, visual_gen.VisualGen)
+
+
+def _is_streaming_visual_gen_instance(obj) -> bool:
+    """isinstance(obj, StreamingVisualGen) without importing the visual_gen tree."""
+    streaming = sys.modules.get("tensorrt_llm.visual_gen.streaming")
+    return streaming is not None and isinstance(obj, streaming.StreamingVisualGen)
 
 # yapf: enable
 
@@ -688,7 +695,7 @@ def resolve_spec_decode_num_spec_tokens(args: Any) -> Optional[int]:
 _InputProcessingResult = TypeVar("_InputProcessingResult")
 
 
-class OpenAIServer(_VideoRoutesMixin):
+class OpenAIServer(_VideoRoutesMixin, _SessionRoutesMixin):
 
     @staticmethod
     def _iteration_stats_buffer_maxlen(
@@ -782,6 +789,8 @@ class OpenAIServer(_VideoRoutesMixin):
         load_builtin_extensions()
         self.generator = generator
         self._is_visual_gen = _is_visual_gen_instance(generator)
+        self._is_streaming_visual_gen = _is_streaming_visual_gen_instance(
+            generator)
         # Keep the established embedding_* constructor keywords for API
         # compatibility; the underlying batcher is shared by encode-only roles.
         self._encode_max_queue_delay = embedding_max_queue_delay
@@ -2090,6 +2099,9 @@ class OpenAIServer(_VideoRoutesMixin):
         self.app.add_api_route("/v1/videos/{video_id}",
                                self.delete_video,
                                methods=["DELETE"])
+        if self._is_streaming_visual_gen:
+            self.app.add_api_websocket_route("/v1/sessions",
+                                             self.openai_visual_gen_session)
         self._register_memory_report_route()
 
     async def data_transceiver_state(self) -> JSONResponse:
@@ -4805,6 +4817,17 @@ class OpenAIServer(_VideoRoutesMixin):
                     message=str(exc),
                     status_code=HTTPStatus.BAD_REQUEST,
                 )
+            except Exception as exc:
+                from tensorrt_llm.visual_gen.session_errors import EngineBusy
+
+                if isinstance(exc, EngineBusy):
+                    return self.create_error_response(
+                        message=str(exc)
+                        or "A streaming session is currently active",
+                        err_type="ServiceUnavailableError",
+                        status_code=HTTPStatus.SERVICE_UNAVAILABLE,
+                    )
+                raise
 
             if output.image is None:
                 return self.create_error_response(
@@ -5104,6 +5127,17 @@ class OpenAIServer(_VideoRoutesMixin):
                     message=str(exc),
                     status_code=HTTPStatus.BAD_REQUEST,
                 )
+            except Exception as exc:
+                from tensorrt_llm.visual_gen.session_errors import EngineBusy
+
+                if isinstance(exc, EngineBusy):
+                    return self.create_error_response(
+                        message=str(exc)
+                        or "A streaming session is currently active",
+                        err_type="ServiceUnavailableError",
+                        status_code=HTTPStatus.SERVICE_UNAVAILABLE,
+                    )
+                raise
 
             if output.image is None:
                 return self.create_error_response(
@@ -5230,6 +5264,8 @@ class OpenAIServer(_VideoRoutesMixin):
             logger.info(f"graceful_shutdown_timeout={shutdown_timeout}: "
                         "uvicorn graceful shutdown cancels request handlers "
                         f"still running after {shutdown_timeout}s")
+        if self._is_streaming_visual_gen:
+            config_kwargs["ws_per_message_deflate"] = False
         config = uvicorn.Config(self.app,
                                 host=host,
                                 port=port,

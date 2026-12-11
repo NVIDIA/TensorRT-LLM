@@ -561,6 +561,15 @@ commands:
         is_flag: false
         flags:
         - "--visual_gen_args"
+      visual_gen_streaming:
+        type: bool
+        default: false
+        status: prototype
+        required: false
+        multiple: false
+        is_flag: true
+        flags:
+        - "--visual_gen_streaming"
   disaggregated:
     options:
       config_file:
