@@ -773,12 +773,52 @@ class TestTokenBudget:
         assert len(out.generation_requests) == 3
         assert ids(out.generation_requests) == [0, 1, 2]
 
-    def test_ctx_budget_exhausted(self):
+    @pytest.mark.parametrize("prefix_aware", [False, True])
+    def test_unfittable_recompute_context_does_not_block_later_requests(
+        self, prefix_aware: bool
+    ) -> None:
+        """A recompute prompt exceeding every pass's budget fails without blocking the queue."""
         mgr = make_kv_cache_manager()
-        sched = make_scheduler(mgr, max_num_tokens=100)
-        reqs = [make_ctx_request(0, context_remaining_length=200)]
-        out = sched.schedule_request(reqs, set())
-        assert len(out.context_requests) == 0
+        sched = make_scheduler(mgr, max_num_tokens=512, enable_prefix_aware_scheduling=prefix_aware)
+        recompute = make_ctx_request(0, context_remaining_length=513)
+        recompute.py_batch_idx = 7
+        following = make_ctx_request(1, context_remaining_length=32)
+
+        out = sched.schedule_request([recompute, following], set())
+
+        assert ids(out.context_requests) == [1]
+        assert out.paused_requests == []
+        assert out.recompute_paused_requests == []
+        assert recompute.py_batch_idx is None
+        [(failed, message)] = sched.take_lost_kv_requests()
+        assert failed is recompute
+        assert "needs 513 tokens" in message
+        assert "max_num_tokens=512" in message
+        assert "chunked prefill is disabled" in message
+        assert sched.take_lost_kv_requests() == []
+
+    @pytest.mark.parametrize("prefix_aware", [False, True])
+    def test_context_waits_when_only_remaining_budget_is_exhausted(
+        self, prefix_aware: bool
+    ) -> None:
+        """A context fitting a fresh pass stops FCFS admission without becoming an error."""
+        mgr = make_kv_cache_manager()
+        sched = make_scheduler(mgr, max_num_tokens=512, enable_prefix_aware_scheduling=prefix_aware)
+        generation = make_gen_request(0)
+        waiting = make_ctx_request(1, context_remaining_length=512)
+        following = make_ctx_request(2, context_remaining_length=1)
+
+        out = sched.schedule_request([generation, waiting, following], set())
+
+        assert ids(out.generation_requests) == [0]
+        assert out.context_requests == []
+        assert sched.take_lost_kv_requests() == []
+
+        out = sched.schedule_request([waiting, following], set())
+
+        assert ids(out.context_requests) == [1]
+        assert waiting.context_chunk_size == 512
+        assert sched.take_lost_kv_requests() == []
 
     def test_encoder_budget_exhausted(self):
         mgr = make_kv_cache_manager()
