@@ -20,6 +20,7 @@ from __future__ import annotations
 import zlib
 from collections.abc import Callable, Iterator
 from dataclasses import replace
+from typing import cast
 
 import pytest
 import torch
@@ -565,3 +566,83 @@ def test_nvfp4_moe_rejects_noncontiguous_operands() -> None:
     for name, call_args, call_kwargs in call_cases:
         with pytest.raises(AssertionError, match=f"{name} must be contiguous"):
             nvfp4_moe.is_valid(*call_args, **call_kwargs)
+
+
+def test_nvfp4_moe_rejects_mismatched_bundle_shapes_and_dtypes() -> None:
+    """`is_valid` checks `isinstance(weights, TrtllmGenNvfp4Weights)` and exact operand shapes/dtypes."""
+    from tensorrt_llm._torch.utils import ActType_TrtllmGen
+
+    num_experts, hidden, inter, top_k, tokens = 8, 256, 128, 2, 4
+    args, ref = _build(num_experts, hidden, inter, seed=9191)
+    data, sf, _ = _rand_activation(tokens, hidden, 137.0, ref["gen"])
+    sf_fp8 = sf.view(torch.float8_e4m3fn)
+    ids, wts = _routing(tokens, num_experts, top_k, ref["gen"])
+    s1, sg, s2 = _scalars(num_experts, 137.0, 1.0 / 32.0)
+    bundle = _make_weights(args, hidden, 137.0, s1, sg, s2)
+
+    with pytest.raises(AssertionError, match="weights must be TrtllmGenNvfp4Weights"):
+        nvfp4_moe.is_valid(
+            data,
+            sf_fp8,
+            cast(TrtllmGenNvfp4Weights, object()),
+            num_experts,
+            0,
+            top_k,
+            0,
+            1,
+            ids,
+            wts,
+        )
+
+    # Gated weights passed with non-gated Relu2 act_type mismatch expected fc1_rows (128 vs 256).
+    with pytest.raises(AssertionError, match="fc1_weight must be torch.uint8 with shape"):
+        nvfp4_moe.is_valid(
+            data, sf_fp8, bundle, num_experts, 0, top_k, ActType_TrtllmGen.Relu2.value, 1, ids, wts
+        )
+
+    bad_bundles = (
+        (
+            replace(bundle, fc1_weight_scale=bundle.fc1_weight_scale.view(torch.uint8)),
+            "fc1_weight_scale must be torch.float8_e4m3fn",
+        ),
+        (
+            replace(bundle, fc2_weight=bundle.fc2_weight[:, :-1].contiguous()),
+            "fc2_weight must be torch.uint8 with shape",
+        ),
+        (
+            replace(bundle, fc1_alpha=bundle.fc1_alpha.bfloat16()),
+            "fc1_alpha must be torch.float32",
+        ),
+        (
+            replace(bundle, fc1_scale_c=bundle.fc1_scale_c[:-1].contiguous()),
+            "fc1_scale_c must be torch.float32 with shape",
+        ),
+        (
+            replace(bundle, input_quant_scale=torch.ones(2, dtype=torch.float32, device=DEV)),
+            "input_quant_scale must be a single-element float32 tensor",
+        ),
+        (
+            replace(
+                bundle, fc1_bias=torch.zeros((num_experts, inter), dtype=torch.float32, device=DEV)
+            ),
+            "fc1_bias must be torch.float32 with shape",
+        ),
+        (
+            replace(
+                bundle,
+                fc2_bias=torch.zeros((num_experts, hidden), dtype=torch.bfloat16, device=DEV),
+            ),
+            "fc2_bias must be torch.float32",
+        ),
+        (
+            replace(bundle, intermediate_size_per_partition=96),
+            "128x4 block-scale swizzle tile",
+        ),
+        (
+            replace(bundle, hidden_size=hidden + 256),
+            "exceeds packed width",
+        ),
+    )
+    for bad, match in bad_bundles:
+        with pytest.raises(AssertionError, match=match):
+            nvfp4_moe.is_valid(data, sf_fp8, bad, num_experts, 0, top_k, 0, 1, ids, wts)

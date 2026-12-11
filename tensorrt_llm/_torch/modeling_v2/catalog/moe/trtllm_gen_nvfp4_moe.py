@@ -29,6 +29,7 @@ from tensorrt_llm._torch.moe.core.trtllm_gen.nvfp4 import (
     TrtllmGenNvfp4Weights,
     validate_trtllm_gen_nvfp4_packed_layout,
 )
+from tensorrt_llm._torch.utils import ActType_TrtllmGen
 
 
 class TrtllmGenNvfp4MoeOp(OpWrapper):
@@ -128,12 +129,11 @@ class TrtllmGenNvfp4MoeOp(OpWrapper):
         tune_max_num_tokens: int = 8192,
         use_dp: bool = False,
     ) -> None:
-        validate_trtllm_gen_nvfp4_packed_layout(weights)
+        is_gated = act_type not in (ActType_TrtllmGen.Relu2.value, ActType_TrtllmGen.Silu.value)
+        validate_trtllm_gen_nvfp4_packed_layout(weights, is_gated=is_gated)
         for name, tensor in (
             ("x_fp4", x_fp4),
             ("x_sf", x_sf),
-            ("fc1_bias", weights.fc1_bias),
-            ("fc2_bias", weights.fc2_bias),
             ("topk_slot_ids", topk_slot_ids),
             ("topk_weights", topk_weights),
             ("output", output),

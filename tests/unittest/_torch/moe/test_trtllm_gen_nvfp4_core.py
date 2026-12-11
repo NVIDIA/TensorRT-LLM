@@ -204,14 +204,30 @@ def test_row_permutation_cache_separates_epilogue_tiles() -> None:
     fc1_128 = row_permutation.trtllmgen_maybe_get_cached_w3_w1_permute_indices(
         operand, cache, epilogue_tile_m=128
     )
+    fc1_128_ungated = row_permutation.trtllmgen_maybe_get_cached_w3_w1_permute_indices(
+        operand, cache, epilogue_tile_m=128, is_gated_act_gemm=False
+    )
+    fc1_sf_gated = row_permutation.trtllmgen_maybe_get_cached_w3_w1_permute_indices(
+        operand, cache, epilogue_tile_m=128, num_elts_per_sf=_BLOCK_SIZE, is_gated_act_gemm=True
+    )
+    fc1_sf_ungated = row_permutation.trtllmgen_maybe_get_cached_w3_w1_permute_indices(
+        operand, cache, epilogue_tile_m=128, num_elts_per_sf=_BLOCK_SIZE, is_gated_act_gemm=False
+    )
     fc2_64 = row_permutation.trtllmgen_maybe_get_cached_w2_permute_indices(
         operand, cache, epilogue_tile_m=64
     )
     fc2_128 = row_permutation.trtllmgen_maybe_get_cached_w2_permute_indices(
         operand, cache, epilogue_tile_m=128
     )
+    row_ids = torch.arange(operand.shape[0], dtype=torch.long).unsqueeze(1)
     assert not torch.equal(fc1_64, fc1_128)
     assert not torch.equal(fc2_64, fc2_128)
+    assert not torch.equal(fc1_128, fc1_128_ungated)
+    assert not torch.equal(fc1_sf_gated, fc1_sf_ungated)
+    assert torch.equal(fc1_128, _reference_fc1_rows(row_ids, gated=True).squeeze(1))
+    assert torch.equal(fc1_128_ungated, _reference_fc1_rows(row_ids, gated=False).squeeze(1))
+    assert torch.equal(fc1_sf_gated, _reference_fc1_rows(row_ids, gated=True).squeeze(1))
+    assert torch.equal(fc1_sf_ungated, _reference_fc1_rows(row_ids, gated=False).squeeze(1))
 
 
 @_REQUIRES_CUDA
@@ -254,7 +270,13 @@ def test_cuda_pack_and_bias_match_independent_reference(
     torch.testing.assert_close(fc2_bias, expected_fc2_bias, rtol=0, atol=0)
 
 
-def _weight_bank(seed: int, width: int = _LOGICAL) -> dict[str, torch.Tensor]:
+def _weight_bank(
+    seed: int,
+    width: int = _LOGICAL,
+    *,
+    input_scale: float = _INPUT_SCALE,
+    weight_scale: float = _WEIGHT_SCALE,
+) -> dict[str, torch.Tensor]:
     """Packed FP4 bytes and unswizzled block scales in checkpoint layout."""
     generator = torch.Generator().manual_seed(seed)
     weights = {}
@@ -267,8 +289,8 @@ def _weight_bank(seed: int, width: int = _LOGICAL) -> dict[str, torch.Tensor]:
             weights[f"{key}.weight_scale"] = torch.ones(
                 (width, width // _BLOCK_SIZE), dtype=torch.float8_e4m3fn
             )
-            weights[f"{key}.weight_scale_2"] = torch.tensor(_WEIGHT_SCALE)
-            weights[f"{key}.input_scale"] = torch.tensor(_INPUT_SCALE)
+            weights[f"{key}.weight_scale_2"] = torch.tensor(weight_scale)
+            weights[f"{key}.input_scale"] = torch.tensor(input_scale)
     return weights
 
 
@@ -340,6 +362,8 @@ def _independent_situ_runner_forward(
     *,
     width: int = _LOGICAL,
     do_finalize: bool = True,
+    input_scale: float = _INPUT_SCALE,
+    weight_scale: float = _WEIGHT_SCALE,
 ) -> torch.Tensor | list[torch.Tensor]:
     """Pack operands with pure PyTorch tensor views and invoke the C++ runner directly."""
     padded = _PADDED if width == _LOGICAL else width
@@ -383,11 +407,9 @@ def _independent_situ_runner_forward(
     fc2_w = torch.stack(fc2_w_list).contiguous()
     fc2_s = torch.stack(fc2_s_list).contiguous()
 
-    quant_scale = torch.tensor(1.0 / _INPUT_SCALE, dtype=torch.float32, device="cuda")
-    scale_c = torch.full((_EXPERTS,), 1.0 / _INPUT_SCALE, dtype=torch.float32, device="cuda")
-    alpha = torch.full(
-        (_EXPERTS,), _INPUT_SCALE * _WEIGHT_SCALE, dtype=torch.float32, device="cuda"
-    )
+    quant_scale = torch.tensor(1.0 / input_scale, dtype=torch.float32, device="cuda")
+    scale_c = torch.full((_EXPERTS,), 1.0 / input_scale, dtype=torch.float32, device="cuda")
+    alpha = torch.full((_EXPERTS,), input_scale * weight_scale, dtype=torch.float32, device="cuda")
     gemm1_alpha = torch.full((_EXPERTS,), _SITU.gate_softcap, dtype=torch.float32, device="cuda")
     gemm1_beta = torch.full((_EXPERTS,), _SITU.linear_softcap, dtype=torch.float32, device="cuda")
     routing_type = int(RenormalizeMoeRoutingMethod(top_k=2).routing_method_type)
@@ -522,12 +544,26 @@ def test_padded_situ_forward_and_prequantized_input_match_old_v1(monkeypatch):
 @torch.inference_mode()
 def test_situ_bucketed_refit_updates_captured_v1_forward_without_reallocating():
     """Replay before and after delivering FC1 gate, FC1 up and FC2 separately."""
+    refit_input_scale = 2.0 * _INPUT_SCALE
+    refit_weight_scale = 4.0 * _WEIGHT_SCALE
     weights = _weight_bank(seed=7, width=_REFIT_WIDTH)
-    updated = _weight_bank(seed=11, width=_REFIT_WIDTH)
+    updated = _weight_bank(
+        seed=11,
+        width=_REFIT_WIDTH,
+        input_scale=refit_input_scale,
+        weight_scale=refit_weight_scale,
+    )
     x, logits = _inputs(width=_REFIT_WIDTH, rows=2)
 
     before = _independent_situ_runner_forward(weights, x, logits, width=_REFIT_WIDTH)
-    after = _independent_situ_runner_forward(updated, x, logits, width=_REFIT_WIDTH)
+    after = _independent_situ_runner_forward(
+        updated,
+        x,
+        logits,
+        width=_REFIT_WIDTH,
+        input_scale=refit_input_scale,
+        weight_scale=refit_weight_scale,
+    )
     assert not torch.equal(before, after)
 
     moe = _load(weights, width=_REFIT_WIDTH)
@@ -550,6 +586,19 @@ def test_situ_bucketed_refit_updates_captured_v1_forward_without_reallocating():
         ],
     )
     assert {name: parameter.data_ptr() for name, parameter in moe.named_parameters()} == pointers
+    assert moe.backend.fc31_input_scale.item() == 1.0 / refit_input_scale
+    torch.testing.assert_close(
+        moe.backend.fc31_scale_c,
+        torch.full_like(moe.backend.fc31_scale_c, 1.0 / refit_input_scale),
+        rtol=0,
+        atol=0,
+    )
+    torch.testing.assert_close(
+        moe.backend.fc2_alpha,
+        torch.full_like(moe.backend.fc2_alpha, refit_input_scale * refit_weight_scale),
+        rtol=0,
+        atol=0,
+    )
     assert torch.equal(moe.backend.act_alpha, caps[0])
     assert torch.equal(moe.backend.act_beta, caps[1])
     torch.testing.assert_close(moe(x, logits), after, rtol=0, atol=0)

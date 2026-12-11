@@ -94,10 +94,12 @@ import torch.nn as nn
 
 from tensorrt_llm._torch.modeling_v2.catalog.moe.eplb import eplb_mode, eplb_slots
 from tensorrt_llm._torch.moe.core.trtllm_gen.nvfp4 import (
+    TrtllmGenNvfp4Weights,
     pack_trtllm_gen_nvfp4_fc1_scale,
     pack_trtllm_gen_nvfp4_fc1_weight,
     pack_trtllm_gen_nvfp4_fc2_scale,
     pack_trtllm_gen_nvfp4_fc2_weight,
+    validate_trtllm_gen_nvfp4_packed_layout,
 )
 
 #: `layers=ALL_LAYERS` is the common case and the default. A sentinel rather
@@ -511,16 +513,145 @@ def _nvfp4_mlp(key, prefix, inter, layers):
     )
 
 
+@dataclass(frozen=True)
+class MoEWeightsSpec:
+    """Group a trunk MoE layer's slot parameter declarations, packing transforms, and bundle view.
+
+    `entries()` expands to flat `W` rows so `ParameterDict`, streaming `load`,
+    `RELEASE_AFTER`, and `slot_weights` keep their flat per-layer layout, while
+    `bind_layer()` constructs and validates `TrtllmGenNvfp4Weights` from the same
+    parameter names without duplicating keys or FP8 scale views across files.
+    """
+
+    fc1_weight_name: str = "fc1_w"
+    fc1_scale_name: str = "fc1_s"
+    fc2_weight_name: str = "fc2_w"
+    fc2_scale_name: str = "fc2_s"
+    out1_scale_name: str = "out1_scale"
+    out1_gate_scale_name: str = "out1_gate_scale"
+    out2_scale_name: str = "out2_scale"
+    act_input_scale_name: str = "mlp_isc1"
+
+    def entries(self) -> tuple[W, ...]:
+        """Expand into the flat `W` entries for a trunk MoE layer's routed slots."""
+        # `_expert_window` yields its tensors in the order named: up_proj (w3 / fc3),
+        # then gate_proj (w1 / fc1).
+        return (
+            W(
+                self.fc1_weight_name,
+                shape=lambda d: (d.local_slots, 2 * d.moe_inter, d.hidden // 2),
+                dtype=torch.uint8,
+                src=_expert_window("up_proj.weight", "gate_proj.weight"),
+                cut=_rows(_expert_rows),
+                transform=lambda t, core: pack_trtllm_gen_nvfp4_fc1_weight(
+                    up=t[0], gate=t[1], cache=getattr(core, "_load_permute_cache", None)
+                ),
+                layers=_moe_layers,
+            ),
+            W(
+                self.fc1_scale_name,
+                shape=lambda d: (d.local_slots, 2 * d.moe_inter, d.hidden // SF_BLOCK),
+                dtype=torch.uint8,
+                src=_expert_window("up_proj.weight_scale", "gate_proj.weight_scale"),
+                cut=_rows(_expert_rows),
+                transform=lambda t, core: pack_trtllm_gen_nvfp4_fc1_scale(
+                    up=t[0], gate=t[1], cache=getattr(core, "_load_permute_cache", None)
+                ),
+                layers=_moe_layers,
+            ),
+            W(
+                self.fc2_weight_name,
+                shape=lambda d: (d.local_slots, d.hidden, d.moe_inter // 2),
+                dtype=torch.uint8,
+                src=_expert_window("down_proj.weight"),
+                cut=_cols(_expert_cols_w),
+                transform=lambda t, core: pack_trtllm_gen_nvfp4_fc2_weight(
+                    t, cache=getattr(core, "_load_permute_cache", None)
+                ),
+                layers=_moe_layers,
+            ),
+            W(
+                self.fc2_scale_name,
+                shape=lambda d: (d.local_slots, d.hidden, d.moe_inter // SF_BLOCK),
+                dtype=torch.uint8,
+                src=_expert_window("down_proj.weight_scale"),
+                cut=_cols(_expert_cols_s),
+                transform=lambda t, core: pack_trtllm_gen_nvfp4_fc2_scale(
+                    t, cache=getattr(core, "_load_permute_cache", None)
+                ),
+                layers=_moe_layers,
+            ),
+            W(
+                self.out1_scale_name,
+                shape=lambda d: (d.local_slots,),
+                dtype=torch.float32,
+                src=_expert_scale(
+                    "shared_experts.gate_proj.input_scale",
+                    "up_proj.weight_scale_2",
+                    "down_proj.input_scale",
+                ),
+                transform=_out1_scale,
+                layers=_moe_layers,
+            ),
+            W(
+                self.out1_gate_scale_name,
+                shape=lambda d: (d.local_slots,),
+                dtype=torch.float32,
+                src=_expert_scale(
+                    "shared_experts.gate_proj.input_scale",
+                    "gate_proj.weight_scale_2",
+                ),
+                transform=_out1_gate_scale,
+                layers=_moe_layers,
+            ),
+            W(
+                self.out2_scale_name,
+                shape=lambda d: (d.local_slots,),
+                dtype=torch.float32,
+                src=_expert_scale("down_proj.input_scale", "down_proj.weight_scale_2"),
+                transform=_out2_scale,
+                layers=_moe_layers,
+            ),
+        )
+
+    def bind_layer(
+        self,
+        w: nn.ParameterDict,
+        d: SimpleNamespace,
+        layer_idx: int,
+    ) -> TrtllmGenNvfp4Weights:
+        """Bind trunk MoE layer `layer_idx`'s packed operands and per-slot scales."""
+        isc1 = w[f"l{layer_idx}_{self.act_input_scale_name}"]
+        # fc1_* packs the fused up (w3 / legacy fc3) and gate (w1 / legacy fc1) matrices.
+        moe = TrtllmGenNvfp4Weights(
+            fc1_weight=w[f"l{layer_idx}_{self.fc1_weight_name}"],
+            fc1_weight_scale=w[f"l{layer_idx}_{self.fc1_scale_name}"].view(torch.float8_e4m3fn),
+            fc2_weight=w[f"l{layer_idx}_{self.fc2_weight_name}"],
+            fc2_weight_scale=w[f"l{layer_idx}_{self.fc2_scale_name}"].view(torch.float8_e4m3fn),
+            fc1_alpha=w[f"l{layer_idx}_{self.out1_gate_scale_name}"],
+            fc1_scale_c=w[f"l{layer_idx}_{self.out1_scale_name}"],
+            fc2_alpha=w[f"l{layer_idx}_{self.out2_scale_name}"],
+            hidden_size=d.hidden,
+            intermediate_size_per_partition=d.moe_inter,
+            input_quant_scale=(1.0 / isc1).contiguous(),
+        )
+        validate_trtllm_gen_nvfp4_packed_layout(moe)
+        return moe
+
+
 class DeepseekV3DefaultWeights:
     """deepseek-r1-0528-nvfp4 / sm_10x / default.
 
     The table, and the passes over it: `declare` allocates every weight it names,
     `manifest` maps checkpoint keys onto them, `read` turns one manifest source into
-    the tensor to copy, `load` fills them. `declare` and `manifest` share one "which
-    parameters exist" decision (`_targets`), so they cannot disagree about a weight.
+    the tensor to copy, `load` fills them, and `moe_weights` binds each trunk MoE
+    layer's packed operands into a `TrtllmGenNvfp4Weights`. `declare` and `manifest`
+    share one "which parameters exist" decision (`_targets`), so they cannot disagree
+    about a weight.
     """
 
-    RELEASE_AFTER = "_fc2_s"
+    MOE_SPEC = MoEWeightsSpec()
+    RELEASE_AFTER = f"_{MOE_SPEC.fc2_scale_name}"
 
     WEIGHTS: tuple[W, ...] = (
         # --- attention and the two layer norms: every trunk layer, and MTP ---
@@ -621,81 +752,7 @@ class DeepseekV3DefaultWeights:
             layers=_router_layers,
         ),
         # --- this rank's routed experts, NVFP4, at its moe_tp slice ---
-        # _expert_window yields its tensors in the order named: up_proj (w3 / fc3), then
-        # gate_proj (w1 / fc1).
-        W(
-            "fc1_w",
-            shape=lambda d: (d.local_slots, 2 * d.moe_inter, d.hidden // 2),
-            dtype=torch.uint8,
-            src=_expert_window("up_proj.weight", "gate_proj.weight"),
-            cut=_rows(_expert_rows),
-            transform=lambda t, core: pack_trtllm_gen_nvfp4_fc1_weight(
-                up=t[0], gate=t[1], cache=getattr(core, "_load_permute_cache", None)
-            ),
-            layers=_moe_layers,
-        ),
-        W(
-            "fc1_s",
-            shape=lambda d: (d.local_slots, 2 * d.moe_inter, d.hidden // SF_BLOCK),
-            dtype=torch.uint8,
-            src=_expert_window("up_proj.weight_scale", "gate_proj.weight_scale"),
-            cut=_rows(_expert_rows),
-            transform=lambda t, core: pack_trtllm_gen_nvfp4_fc1_scale(
-                up=t[0], gate=t[1], cache=getattr(core, "_load_permute_cache", None)
-            ),
-            layers=_moe_layers,
-        ),
-        W(
-            "fc2_w",
-            shape=lambda d: (d.local_slots, d.hidden, d.moe_inter // 2),
-            dtype=torch.uint8,
-            src=_expert_window("down_proj.weight"),
-            cut=_cols(_expert_cols_w),
-            transform=lambda t, core: pack_trtllm_gen_nvfp4_fc2_weight(
-                t, cache=getattr(core, "_load_permute_cache", None)
-            ),
-            layers=_moe_layers,
-        ),
-        W(
-            "fc2_s",
-            shape=lambda d: (d.local_slots, d.hidden, d.moe_inter // SF_BLOCK),
-            dtype=torch.uint8,
-            src=_expert_window("down_proj.weight_scale"),
-            cut=_cols(_expert_cols_s),
-            transform=lambda t, core: pack_trtllm_gen_nvfp4_fc2_scale(
-                t, cache=getattr(core, "_load_permute_cache", None)
-            ),
-            layers=_moe_layers,
-        ),
-        # --- the runner's per-slot output scales, from the slot's expert's scalars ---
-        W(
-            "out1_scale",
-            shape=lambda d: (d.local_slots,),
-            dtype=torch.float32,
-            src=_expert_scale(
-                "shared_experts.gate_proj.input_scale",
-                "up_proj.weight_scale_2",
-                "down_proj.input_scale",
-            ),
-            transform=_out1_scale,
-            layers=_moe_layers,
-        ),
-        W(
-            "out1_gate_scale",
-            shape=lambda d: (d.local_slots,),
-            dtype=torch.float32,
-            src=_expert_scale("shared_experts.gate_proj.input_scale", "gate_proj.weight_scale_2"),
-            transform=_out1_gate_scale,
-            layers=_moe_layers,
-        ),
-        W(
-            "out2_scale",
-            shape=lambda d: (d.local_slots,),
-            dtype=torch.float32,
-            src=_expert_scale("down_proj.input_scale", "down_proj.weight_scale_2"),
-            transform=_out2_scale,
-            layers=_moe_layers,
-        ),
+        *MOE_SPEC.entries(),
         # --- every routed expert's per-tensor scalars, on every rank. The forward does not
         # read them; they are read whole so that every expert's scalars are consumed and
         # `load`'s leftover keys are exactly the unheld experts' tensors ---
@@ -944,6 +1001,10 @@ class DeepseekV3DefaultWeights:
             for entry in self.WEIGHTS
             if isinstance(entry.src, _ExpertWindow) and i in entry.layer_indices(d)
         }
+
+    def moe_weights(self, core, i: int) -> TrtllmGenNvfp4Weights:
+        """Bind trunk MoE layer `i`'s packed operands and per-slot scales."""
+        return self.MOE_SPEC.bind_layer(core.w, core.dims, i)
 
     def _host_copy_keys(self, core) -> Iterator[str]:
         """The checkpoint keys `_share_experts` reads, one per read."""

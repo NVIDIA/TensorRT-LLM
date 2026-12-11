@@ -102,10 +102,7 @@ from tensorrt_llm._torch.modeling_v2.catalog.norm.flashinfer_fused_add_rmsnorm i
 from tensorrt_llm._torch.modeling_v2.catalog.norm.flashinfer_rmsnorm import flashinfer_rmsnorm
 from tensorrt_llm._torch.modeling_v2.catalog.quantization.fp4_quantize import fp4_quantize
 from tensorrt_llm._torch.models.modeling_utils import DecoderModel, DecoderModelForCausalLM
-from tensorrt_llm._torch.moe.core.trtllm_gen.nvfp4 import (
-    TrtllmGenNvfp4Weights,
-    validate_trtllm_gen_nvfp4_packed_layout,
-)
+from tensorrt_llm._torch.moe.core.trtllm_gen.nvfp4 import TrtllmGenNvfp4Weights
 from tensorrt_llm._torch.speculative import get_spec_worker, should_use_separate_draft_kv_cache
 from tensorrt_llm._utils import mpi_disabled
 from tensorrt_llm.quantization.mode import QuantAlgo
@@ -648,20 +645,7 @@ def _layer_views(core: DeepseekV3DefaultModelingV2) -> list[_LayerWeights]:
             router = w[f"l{i}_router"].t()
             router_bias = w[f"l{i}_router_bias"]
             eplb = core.eplb_layers.get(i)
-            # fc1_* packs the fused up (w3 / legacy fc3) and gate (w1 / legacy fc1) matrices.
-            moe = TrtllmGenNvfp4Weights(
-                fc1_weight=w[f"l{i}_fc1_w"],
-                fc1_weight_scale=w[f"l{i}_fc1_s"].view(torch.float8_e4m3fn),
-                fc2_weight=w[f"l{i}_fc2_w"],
-                fc2_weight_scale=w[f"l{i}_fc2_s"].view(torch.float8_e4m3fn),
-                fc1_alpha=w[f"l{i}_out1_gate_scale"],
-                fc1_scale_c=w[f"l{i}_out1_scale"],
-                fc2_alpha=w[f"l{i}_out2_scale"],
-                hidden_size=d.hidden,
-                intermediate_size_per_partition=d.moe_inter,
-                input_quant_scale=(1.0 / isc1).contiguous(),
-            )
-            validate_trtllm_gen_nvfp4_packed_layout(moe)
+            moe = _weights.MODEL_WEIGHTS.moe_weights(core, i)
         layer_weights.append(
             _LayerWeights(
                 qa=w[f"l{i}_qa"].t(),

@@ -433,6 +433,12 @@ def test_nvfp4_layer_binds_final_slot_scales_and_uses_shared_launcher(nvfp4_laye
     assert len(set(slot_experts)) < len(slot_experts)
     assert len(layers) == core.dims.num_layers and all(item.moe is None for item in layers[:i])
     assert weights is not None
+    assert tuple(entry.name for entry in D.MODEL_WEIGHTS.MOE_SPEC.entries()) == tuple(
+        D.MODEL_WEIGHTS.slot_weights(core, i)
+    )
+    direct = D.MODEL_WEIGHTS.moe_weights(core, i)
+    assert direct.fc1_weight is weights.fc1_weight and direct.fc2_weight is weights.fc2_weight
+    assert direct.fc1_alpha is weights.fc1_alpha and direct.fc1_scale_c is weights.fc1_scale_c
     assert weights.fc1_weight is core.w[f"l{i}_fc1_w"]
     assert weights.fc2_weight is core.w[f"l{i}_fc2_w"]
     assert weights.fc1_weight_scale.data_ptr() == core.w[f"l{i}_fc1_s"].data_ptr()
