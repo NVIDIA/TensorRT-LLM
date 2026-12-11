@@ -59,10 +59,12 @@ struct PrefixGatherParams
 /// Parameters for SM103 worklist-driven shared-bank compaction.
 struct SharedCompactWorklistParams
 {
-    uint8_t const* mainPool;  ///< Packed NVFP4 MAIN cache pool [mainCapacity, kMainRowBytes].
-    void const* mainLogical;  ///< Per-query MAIN logical indices [count, mainWidth].
-    int64_t const* swaSlots;  ///< Per-query SWA physical slots [count, swaWidth].
-    int64_t const* mainSlots; ///< Optional premapped MAIN physical slots [count, mainWidth].
+    uint8_t const* mainPool; ///< Packed NVFP4 MAIN cache pool [mainCapacity, kMainRowBytes].
+    void const* mainLogical; ///< Per-query MAIN logical indices [count, mainWidth].
+    int64_t const* swaSlots; ///< Per-query SWA physical slots [count, swaWidth].
+    /// Optional premapped MAIN physical slots [count, mainWidth]; must agree with
+    /// ``SharedDecodeWorklistParams::mainPages`` because worklist overflow rescans through ``mainPages``.
+    int64_t const* mainSlots;
     /// Per-request/per-query int64 buffers: [0]=queryRequests, [1]=swaFirst, [2]=swaFloors,
     /// [3]=swaOffsets, [4]=mainOffsets, [5]=visibleLengths.
     int64_t const* p64[6];

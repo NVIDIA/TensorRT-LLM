@@ -1811,8 +1811,9 @@ def test_shared_active_rows_preserve_compaction_and_decode_once(dtype, monkeypat
 
             monkeypatch.delenv("TRTLLM_CSA2_DISABLE_SM103_INDEXER", raising=False)
             main_raw = torch.randn(32, 512, device="cuda", dtype=torch.bfloat16)
-            # Reused MAIN row 1 holds the largest group scale to exercise reuse-mode scale folding.
-            main_raw[1] *= 12.0
+            # Reused MAIN slot 9 (req 0, logical 1) holds a deterministic large scale to drive the
+            # deferred staging exponent and exercise reuse-mode scale folding.
+            main_raw[9].fill_(256.0)
             main_a = pack_rows(main_raw, "main")
             assert not csa2_kernel.can_use_sm103_shared_stage(bank, swa, main_a, plan, metadata, 5)
             assert csa2_kernel.can_use_sm103_shared_stage(
@@ -1869,45 +1870,52 @@ def test_shared_active_rows_preserve_compaction_and_decode_once(dtype, monkeypat
             swa_sb0, q_hi = swa.clone(), torch.tensor([2.0**115], device="cuda")
             swa_sb0[:, 512] = 0
             kw1, kw2 = dict(main_mapping=mp_arg, parity=1), dict(main_mapping=mp_arg, compact=False)
-            for step in (
-                lambda m, s: st(
-                    m,
-                    s,
-                    qs=m._csa2_stage_kv_quant,
-                    dqs=m._csa2_stage_kv_dequant,
-                    scale=(qd, True, -12, 12),
-                ),
-                lambda m, s: st(
-                    m,
-                    s,
-                    other_swa,
-                    None,
-                    log_b,
-                    m._csa2_stage_kv_quant,
-                    m._csa2_stage_kv_dequant,
-                    scale=(qd, True, -12, 12),
-                    reuse_main=s,
-                    **kw1,
-                ),
-                lambda m, s: st(m, s, swa_sb0, None, log_b, q_hi, q_hi.reciprocal(), **kw2),
-                lambda m, s: st(m, s, swa, None, log_b, np2.reciprocal(), np2, reuse_main=s, **kw1),
-                lambda m, s: st(
-                    m,
-                    s,
-                    other_swa,
-                    None,
-                    log_b,
-                    m._csa2_stage_kv_quant,
-                    m._csa2_stage_kv_dequant,
-                    scale=(qd, True, -12, 12),
-                    reuse_main=s,
-                    main_mapping=mp_arg,
-                    parity=0,
-                ),
+            for step_idx, step in enumerate(
+                (
+                    lambda m, s: st(
+                        m,
+                        s,
+                        qs=m._csa2_stage_kv_quant,
+                        dqs=m._csa2_stage_kv_dequant,
+                        scale=(qd, True, -12, 12),
+                    ),
+                    lambda m, s: st(
+                        m,
+                        s,
+                        other_swa,
+                        None,
+                        log_b,
+                        m._csa2_stage_kv_quant,
+                        m._csa2_stage_kv_dequant,
+                        scale=(qd, True, -12, 12),
+                        reuse_main=s,
+                        **kw1,
+                    ),
+                    lambda m, s: st(m, s, swa_sb0, None, log_b, q_hi, q_hi.reciprocal(), **kw2),
+                    lambda m, s: st(
+                        m, s, swa, None, log_b, np2.reciprocal(), np2, reuse_main=s, **kw1
+                    ),
+                    lambda m, s: st(
+                        m,
+                        s,
+                        other_swa,
+                        None,
+                        log_b,
+                        m._csa2_stage_kv_quant,
+                        m._csa2_stage_kv_dequant,
+                        scale=(qd, True, -12, 12),
+                        reuse_main=s,
+                        main_mapping=mp_arg,
+                        parity=0,
+                    ),
+                )
             ):
                 step(rm, False)
                 step(vm, True)
                 assert vm._csa2_shared_format == "sm103_worklist"
+                if step_idx in (0, 1, 4):
+                    assert torch.equal(vm._csa2_stage_kv_dequant, rm._csa2_stage_kv_dequant)
+                    assert vm._csa2_stage_kv_dequant.item() >= 0.5
                 eq(vm, rm)
             assert sm103_calls[0] >= 4 and sm103_calls[1] >= 5
             om._csa2_wl_rows = z1 = torch.empty(1, dtype=torch.int32, device="cuda")
@@ -3459,8 +3467,10 @@ def test_sm103_gather_rmsnorm_bf16_d512():
             assert ulp.max().item() <= 1
     with torch.cuda.graph(cg):
         g_out = op(src, idx, w, 1e-6)
+    idx[0], idx[1] = 2, 3
     cg.replay()
-    assert torch.equal(g_out, act)
+    ref_mut = op(src, idx, w, 1e-6)
+    assert torch.equal(g_out, ref_mut) and not torch.equal(g_out[0], act[0])
     assert op(src, torch.empty(0, device="cuda", dtype=torch.int64), w, 1e-6).shape == (0, 512)
     bad = torch.empty((4, 520), device="cuda", dtype=torch.bfloat16)[:, :512]
     with pytest.raises(RuntimeError):

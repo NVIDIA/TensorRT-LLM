@@ -3180,18 +3180,29 @@ def test_shared_stage_reuse_parity_failure_and_workspace_rate(
     from tensorrt_llm._torch.attention.backends.sparse.csa2 import sm103_support
 
     monkeypatch.setattr(sm103_support, "_NATIVE_SUPPORT_CACHE", {})
-    monkeypatch.setattr(torch.ops.trtllm, "csa2_aux_sm103_supported", lambda: True)
-    monkeypatch.setattr(torch.ops.trtllm, "csa2_indexer_sm103_supported", lambda: False)
+    aux_probes, idx_probes = [0], [0]
+
+    def _aux_probe():
+        aux_probes[0] += 1
+        return True
+
+    def _idx_probe():
+        idx_probes[0] += 1
+        return False
+
+    monkeypatch.setattr(torch.ops.trtllm, "csa2_aux_sm103_supported", _aux_probe)
+    monkeypatch.setattr(torch.ops.trtllm, "csa2_indexer_sm103_supported", _idx_probe)
     monkeypatch.setattr(torch.cuda, "device", lambda _: nullcontext())
     assert csa2_kernel.sm103_aux_supported(0) is True
     assert sm103_support.sm103_indexer_supported(0) is False
-    # Second query hits cache and must preserve distinct values per op.
+    # Second query hits cache and must preserve distinct values without re-probing.
     assert csa2_kernel.sm103_aux_supported(0) is True
     assert sm103_support.sm103_indexer_supported(0) is False
     monkeypatch.setenv("TRTLLM_CSA2_DISABLE_SM103_INDEXER", "1")
     assert csa2_kernel.sm103_aux_supported(0) is False
     monkeypatch.delenv("TRTLLM_CSA2_DISABLE_SM103_INDEXER", raising=False)
     assert csa2_kernel.sm103_aux_supported(0) is True
+    assert aux_probes == [1] and idx_probes == [1]
 
     # Fake kernel returns contiguous gathered [N, 512] BF16 metadata on source device.
     from torch._subclasses.fake_tensor import FakeTensorMode

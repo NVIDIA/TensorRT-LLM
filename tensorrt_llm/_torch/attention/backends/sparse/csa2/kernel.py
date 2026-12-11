@@ -8652,7 +8652,9 @@ def stage_shared_rows(
     compaction populates ``metadata._csa2_wl_{rows,slots,meta}``, sets
     ``metadata._csa2_shared_format`` to ``_SM103_SHARED_FORMAT`` (or ``"fallback"`` on the
     CuTe path), and—when ``reuse_main`` is True—keeps previously marked MAIN bank rows from
-    an earlier index-source group of the same KV owner instead of clearing them.
+    an earlier index-source group of the same KV owner instead of clearing them. Premapped
+    ``main_slots`` must match ``plan.main_pages`` (same contract as ``SharedDecodeKernel``),
+    since worklist overflow rescans active MAIN rows through ``plan.main_pages``.
     """
     count = metadata.num_tokens
     capacity = metadata.num_sparse_topk

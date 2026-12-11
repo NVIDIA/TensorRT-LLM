@@ -411,8 +411,8 @@ __launch_bounds__(128) __global__
             {
                 i64 const lg = ls[u];
                 i64 const sl = sls[u];
-                i64 const br = mainBeg + lg;
                 bool const ok = reqOk && lg >= 0 && lg < domain && sl >= 0 && sl < p.mainCapacity;
+                i64 const br = ok ? (mainBeg + lg) : 0LL;
                 if (ok)
                 {
                     int32_t cur = ldRelaxedGpu(p.selected + br);
