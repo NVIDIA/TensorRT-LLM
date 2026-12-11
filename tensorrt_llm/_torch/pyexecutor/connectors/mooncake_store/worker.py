@@ -177,11 +177,14 @@ def _stream_handle(stream: Optional[torch.cuda.Stream]) -> int:
     return int(stream.cuda_stream)
 
 
-def _record_event(stream: Optional[torch.cuda.Stream]) -> Optional[torch.cuda.Event]:
-    """An event marking the work enqueued on `stream` so far; None without a GPU."""
+def _record_event(stream: Optional[torch.cuda.Stream], kind: str) -> Optional[torch.cuda.Event]:
+    """An event marking the work enqueued on `stream` so far; None without a GPU.
+
+    `kind` is the host-completion kind of the host's wait on the event.
+    """
     if not torch.cuda.is_available():
         return None
-    event = torch.cuda.Event()
+    event = host_completion_event(kind)
     event.record(stream if stream is not None else torch.cuda.default_stream())
     return event
 
@@ -840,7 +843,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 finally:
                     # Also when a decode raised: the ones enqueued before it
                     # still read this half.
-                    last = _record_event(decode_stream)
+                    last = _record_event(decode_stream, "result")
                     self._load_half_ready[which] = last
         except BaseException:
             # Earlier batches may still be decoding out of the arena; nothing
@@ -1062,7 +1065,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                         group.pages,
                         handle,
                     )
-                encoded = _record_event(self._save_stream)
+                encoded = _record_event(self._save_stream, "background")
                 if written is not None:
                     # Overlaps the encode above, which fills the other half.
                     self._put_staged(*written)
@@ -1075,7 +1078,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             # for the next batch may still be reading this request's GPU pages;
             # drain it before the caller retires the request.
             if self._save_stream is not None:
-                self._save_stream.synchronize()
+                synchronize_stream(self._save_stream, "background")
 
     def _put_staged(self, batch: EncodedBatch, base: int) -> None:
         """Write one encoded batch from the arena; a failed write is only a future miss."""
