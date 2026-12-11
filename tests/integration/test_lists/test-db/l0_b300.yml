@@ -380,7 +380,13 @@ l0_b300:
   # MXFP8 MoE weight loading and partial refits on SM103 (CUTLASS and CuTe DSL fused FC12).
   - unittest/_torch/moe/test_moe_weight_loading.py
   - unittest/_torch/moe/impls/test_trtllm_cutedsl_fused_fc12.py
+  # Modeling V2 large boundary and high-footprint cells marked post_merge (the regular cells run in
+  # the pre_merge entries above).
+  - unittest/_torch/modeling_v2/models/mistral_large4/ops/activation -m post_merge TIMEOUT (30)
+  - unittest/_torch/modeling_v2/models/mistral_large4/ops/attention -m post_merge TIMEOUT (30)
   - unittest/_torch/modeling_v2/models/mistral_large4/ops/gemm -m post_merge TIMEOUT (30)
+  - unittest/_torch/modeling_v2/models/qwen4_exp/ops/attention -m post_merge TIMEOUT (30)
+  - unittest/_torch/modeling_v2/models/nemotron_shortcut/ops/attention/test_modeling_v2_qsa_paged_kv_store_nvfp4.py -m post_merge TIMEOUT (30)
   # qwen4_exp Qwen3.8-Flash-Next NVFP4 at tp1, post-merge: three drafts over CuTeDSL experts,
   # fp8 KV and a bf16 recurrent state (gsm8k and the pass keys, IndexShare off).
   - accuracy/modeling_v2/qwen4_exp/qwen3_8_flash_next_nvfp4__sm_10x__default/test_accuracy.py::TestModelingV2Qwen38FlashNextNvfp4Sm10xDefault::test_tp1_mtp3_cutedsl_fp8_kv_bf16_state TIMEOUT (60)
