@@ -90,6 +90,7 @@ def _executor(attention_dp=False, gathered=None, stage=False, rank=0, gather_all
         disagg=SimpleNamespace(retain_fatal_gen_receive=lambda request: None),
         _pending_transfer_responses=[],
         _pending_response_terminations=[],
+        _postlaunch_items=[],
     )
     executor._terminate_request = executor.terminated.append
     for name in (

@@ -741,7 +741,7 @@ class TestMoeConfigPerLayerDynamicEplb:
 
     def test_per_layer_dynamic_yaml_configures_queue_before_cuda_init(
             self, tmp_path: Path, monkeypatch) -> None:
-        from tensorrt_llm.llmapi._load_balance_env import \
+        from tensorrt_llm.executor._load_balance_env import \
             configure_moe_launch_queues
 
         config_path = tmp_path / "eplb.yaml"
@@ -771,7 +771,7 @@ class TestMoeConfigPerLayerDynamicEplb:
 
     def test_standard_yaml_does_not_configure_launch_queues(
             self, tmp_path: Path, monkeypatch) -> None:
-        from tensorrt_llm.llmapi._load_balance_env import \
+        from tensorrt_llm.executor._load_balance_env import \
             configure_moe_launch_queues
 
         config_path = tmp_path / "eplb.yaml"
@@ -5162,6 +5162,39 @@ class TestStrictBaseModelArbitraryArgs:
         pybind_config = CacheTransceiverConfig(
             backend="NIXL", kv_cache_bounce_size_mb=384)._to_pybind()
         assert not any("bounce" in attr for attr in dir(pybind_config))
+
+        # NIXL agent tuning fields default to backend-aware delay (None -> 2000 us on UCX,
+        # 0 us on LIBFABRIC), unset worker count, and opt-in NUMA affinity (False).
+        assert config.nixl_progress_thread_delay_us is None
+        assert config.nixl_num_workers is None
+        assert config.enable_nixl_numa_affinity is False
+
+        custom = CacheTransceiverConfig(
+            nixl_progress_thread_delay_us=0,
+            nixl_num_workers=2,
+            enable_nixl_numa_affinity=True,
+        )
+        assert custom.nixl_progress_thread_delay_us == 0
+        assert custom.nixl_num_workers == 2
+        assert custom.enable_nixl_numa_affinity is True
+
+        with pytest.raises(ValidationError):
+            CacheTransceiverConfig(nixl_progress_thread_delay_us=-1)
+        with pytest.raises(ValidationError):
+            CacheTransceiverConfig(nixl_progress_thread_delay_us=2_147_483_648)
+        assert CacheTransceiverConfig(
+            nixl_progress_thread_delay_us=2_147_483_647
+        ).nixl_progress_thread_delay_us == 2_147_483_647
+        with pytest.raises(ValidationError):
+            CacheTransceiverConfig(nixl_num_workers=0)
+        with pytest.raises(ValidationError):
+            CacheTransceiverConfig(nixl_num_workers=-2)
+        with pytest.raises(ValidationError):
+            CacheTransceiverConfig(nixl_num_workers=257)
+        with pytest.raises(ValidationError):
+            CacheTransceiverConfig(nixl_num_workers=4_294_967_296)
+
+        assert not any("nixl_" in attr for attr in dir(pybind_config))
 
         # Arbitrary arguments should be rejected
         with pytest.raises(ValidationError) as exc_info:

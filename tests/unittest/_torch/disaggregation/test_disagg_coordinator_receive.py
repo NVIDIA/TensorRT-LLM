@@ -589,6 +589,7 @@ class _GenRequest(TransferRequest):
             decoding_iter=0,
             py_decoding_iter=0,
             py_draft_tokens=None,
+            py_spec_sampling_params=None,
             py_beam_width=1,
             py_seq_slot=None,
             context_phase_params=SimpleNamespace(first_gen_tokens=[40 + rid], draft_tokens=None),
@@ -778,6 +779,46 @@ def test_receive_tail_prepares_the_batch_before_finishing_each_request() -> None
     assert receiving.new_tokens == []
     assert h.transceiver.call_log == ["commit_blocks_for_reuse:1", "commit_blocks_for_reuse:2"]
     executor._handle_errors.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "rejection, ctx_drafts, expected, onehot, temperature",
+    [
+        (False, [5], [5, 0, 0], False, 1.0),  # a narrower context server: padded
+        (True, [5, 6, 7], [5, 6, 7], True, 1.0),  # rejection: drafts kept on the one-hot row
+        (True, [5], [5, 0, 0], True, 0.0),  # rejection, greedy request: drafts kept, padded
+    ],
+)
+def test_receive_tail_sets_the_first_draft_tokens(
+    rejection, ctx_drafts, expected, onehot, temperature
+) -> None:
+    """The first step's draft tokens of a received request, through the receive tail: the
+    context server's drafts padded to this server's width. Under rejection sampling they are
+    verified against the one-hot placeholder row (no proposal row exists on this server),
+    which is exact for any fixed draft token."""
+    h = CoordinatorHarness()
+    events = []
+    executor = _executor_over(h.coordinator, events)
+    executor.enable_spec_decode = True
+    executor.model_engine = SimpleNamespace(
+        spec_config=SimpleNamespace(use_rejection_sampling=rejection), max_total_draft_tokens=3
+    )
+    request = _GenRequest(
+        1,
+        events=events,
+        context_phase_params=SimpleNamespace(first_gen_tokens=[41], draft_tokens=ctx_drafts),
+        # Read under rejection sampling to tell a greedy request from a sampled one.
+        sampling_config=SimpleNamespace(
+            temperature=temperature, top_k=None, top_p=None, min_p=None, seed=None
+        ),
+    )
+    _received(h, request)
+
+    executor._prepare_disagg_gen_transmission_complete(_batch(request))
+
+    assert request.py_draft_tokens == expected
+    assert getattr(request, "py_needs_onehot_draft_probs", False) is onehot
+    assert request.new_tokens == [(41, 0)]
 
 
 @pytest.mark.parametrize("coordinator_kind", ["real", "noop"])

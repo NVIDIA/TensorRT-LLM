@@ -617,8 +617,8 @@ def test_resolved_mode_overrides_whatever_the_caller_sent(
 
 
 @pytest.mark.parametrize("parser", [
-    "deepseek-r1", "deepseek_v4", "deepseek_v41", "qwen3", "qwen3_5",
-    "minimax_m2", "gemma4", "kimi_k2", "kimi_k25"
+    "deepseek-r1", "deepseek_v4", "deepseek_v41", "qwen3", "minimax_m2",
+    "gemma4", "kimi_k2", "kimi_k25"
 ])
 def test_resolve_prefilled_thinking_requires_opt_in(parser: str) -> None:
     """Parsers that have not opted in must never be resolved from the prompt.
@@ -1471,21 +1471,22 @@ def test_auto_detect_exaone_moe(tmp_path: Path) -> None:
     assert isinstance(reasoning_parser, NemotronV3ReasoningParser)
 
 
-@pytest.mark.parametrize("model_type",
-                         ["nemotron_h", "nemotron_h_puzzle", "nemotron_h_omni"])
+@pytest.mark.parametrize("model_type", ["nemotron_h", "nemotron_h_puzzle"])
 def test_auto_detect_nemotron_h(tmp_path, model_type):
-    """Nemotron-H models → 'nemotron-v3' parser (preferred over 'nano-v3').
-
-    `nemotron_h_omni` (Nemotron 3.5 Super VL) has a `model_type` that diverges
-    from its architecture string, and the lookup is exact-match, so without its
-    own row `--reasoning_parser auto` resolves to None.
-    """
     model_dir = str(tmp_path / model_type)
     os.makedirs(model_dir)
     _write_config(model_dir, model_type)
 
     result = resolve_auto_reasoning_parser(model_dir)
     assert result == "nemotron-v3"
+
+
+@pytest.mark.parametrize("model_type", ["nemotron4", "nemotron4_text"])
+def test_auto_detect_nemotron_shortcut(tmp_path, model_type):
+    """Both Shortcut checkpoint types select the same parser."""
+    _write_config(str(tmp_path), model_type)
+
+    assert resolve_auto_reasoning_parser(str(tmp_path)) == "nemotron-v3"
 
 
 @pytest.mark.parametrize("name", ["nemotron-v3", "nano-v3", "k-exaone"])

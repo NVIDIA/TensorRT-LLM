@@ -39,15 +39,34 @@ CONTRACTS = (
         name="render core has no HTTP or executor dependency",
         importers=(
             "tensorrt_llm.serve.render.chat",
+            "tensorrt_llm.serve.render.decisions",
+            "tensorrt_llm.serve.render.pplx_decision",
             "tensorrt_llm.serve.render.resources",
             "tensorrt_llm.serve.render.fingerprint",
             "tensorrt_llm.serve.render.prompt_types",
+            "tensorrt_llm.serve.render.prompt_embeds",
         ),
-        forbidden=("fastapi", "starlette", "tensorrt_llm.executor"),
+        forbidden=(
+            "fastapi",
+            "starlette",
+            "tensorrt_llm.executor",
+            "tensorrt_llm.llmapi.engine_client",
+        ),
         fix=(
             "Keep HTTP code in serve/render/api_router.py or _http.py and pass engine data "
             "in through RenderResources."
         ),
+    ),
+    Contract(
+        name="decision protocol models do not import HTTP handlers",
+        importers=("tensorrt_llm.serve.decision.openai", "tensorrt_llm.serve.decision.systemone"),
+        forbidden=(
+            "fastapi",
+            "starlette",
+            "tensorrt_llm.serve.decision.routes",
+            "tensorrt_llm.serve.openai_server",
+        ),
+        fix="Keep HTTP handlers in serve/decision/routes.py.",
     ),
     Contract(
         name="gRPC frontends do not reach into serve",
@@ -128,6 +147,22 @@ CONTRACTS = (
         fix=(
             "Keep tensorrt_llm.llmapi.engine_client.grpc free of serving, CLI, runtime, and "
             "engine-server imports; place OpenAIServer adapters in tensorrt_llm.serve.grpc_frontend."
+        ),
+    ),
+    Contract(
+        name="llmapi/engine_client/grpc_proxy talks to trtllm.engine.v1 without serve, commands, or runtime imports",
+        importers=("tensorrt_llm.llmapi.engine_client.grpc_proxy",),
+        forbidden=(
+            "tensorrt_llm.serve",
+            "tensorrt_llm.commands",
+            "tensorrt_llm._torch",
+            "tensorrt_llm.grpc",
+            "tensorrt_llm.executor.grpc",
+        ),
+        fix=(
+            "Keep tensorrt_llm.llmapi.engine_client.grpc_proxy free of serving, CLI, local "
+            "runtime, and engine-server imports; reuse tensorrt_llm.llmapi.engine_client.grpc "
+            "and tensorrt_llm.executor contracts instead."
         ),
     ),
 )

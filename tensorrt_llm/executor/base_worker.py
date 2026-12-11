@@ -47,22 +47,21 @@ from ..bindings.BuildInfo import check_cuda_architecture_supported
 from ..disaggregated_params import DisaggScheduleStyle
 from ..inputs.prompt_embeds import (plain_cache_salt, prompt_embeds_cache_salt,
                                     value_range)
-from ..llmapi._load_balance_env import (LAUNCH_QUEUES_ENV,
-                                        configure_moe_launch_queues,
-                                        uses_collective_shutdown)
+from ..llmapi.engine_client.executor import GenerationExecutor
+from ..llmapi.engine_client.postproc_worker import PostprocWorker
+from ..llmapi.engine_client.result import GenerationResult
 from ..llmapi.llm_args import BaseLlmArgs, ExecutorMemoryType
-from ..llmapi.startup_checks import no_visible_gpu_error
 from ..llmapi.tokenizer import TokenizerBase
 from ..llmapi.tracer import global_tracer
 from ..llmapi.utils import _SyncQueue, configure_cpu_affinity, logger_debug
 from ..sampling_params import SamplingParams
-from .executor import GenerationExecutor
+from ._load_balance_env import (LAUNCH_QUEUES_ENV, configure_moe_launch_queues,
+                                uses_collective_shutdown)
 from .ipc import IpcQueue
 from .logprobs import (LogProbsResult, compute_prompt_logprobs,
                        prompt_logprobs_from_reduced, reduce_prompt_logprobs)
-from .postproc_worker import PostprocWorker
 from .request import GenerationRequest, LoRARequest, PostprocParams
-from .result import GenerationResult
+from .startup_checks import no_visible_gpu_error
 from .utils import (ErrorResponse, PackedResponses, PostprocWorkerConfig,
                     RequestError, ResponseWrapper, bucket_responses_by_frontend,
                     context_length_exceeded_message, frontend_lane_index,
@@ -566,7 +565,7 @@ class BaseWorker(GenerationExecutor):
         # If both forms exist, they are assumed to describe the same token ids;
         # in-place mutations of request.prompt_token_ids must clear the i32 buffer.
         i32_buf = getattr(request, "_prompt_token_ids_i32", None)
-        # Ids the frontend left out (executor/prompt_tail.py); the engine
+        # Ids the frontend left out (llmapi/engine_client/prompt_tail.py); the engine
         # restores a full-length prompt from the tail and this count.
         trimmed_prefix = request._prompt_trimmed_prefix
         if i32_buf is not None:
@@ -2175,7 +2174,9 @@ def _compute_pytorch_prompt_logprobs(
             raise IncompleteContextLogitsError(
                 f"prompt logprobs need context logits for all "
                 f"{len(prompt_token_ids)} prompt tokens, got {rows.shape[0] + 1} "
-                "(a reused KV cache prefix is not rescored)")
+                "(a reused KV cache prefix is not rescored; if using the legacy "
+                "V1 KV cache manager, set kv_cache_config.enable_block_reuse=False "
+                "or kv_cache_config.use_kv_cache_manager_v2=True)")
         tail = response.result.context_prompt_last_logprobs
         assert tail is not None, "Completed prompt must retain its last prediction row"
         # The executor already normalized the last row on the logits' device,
@@ -2234,18 +2235,25 @@ def _send_rsp_to_postproc(
         worker, response: Union[tllm.Response, ResponseWrapper, ErrorResponse],
         postproc_batches: Optional[List[List["PostprocWorker.Input"]]]):
     """Shard a raw response to the postproc workers (batched or direct put)."""
-    sampling_params, postproc_params, disaggregated_params = (
-        _get_params_for_first_rsp(worker, response.client_id))
-    inp = PostprocWorker.Input(
-        response,
-        # sampling_params is necessary for creating fake GenerationResult
-        # instances in the postproc processes. They are for incremental
-        # detokenize. They should be transmitted only once for each
-        # Request.
-        sampling_params=sampling_params,
-        postproc_params=postproc_params,
-        disaggregated_params=disaggregated_params,
-        streaming=worker._results.get(response.client_id, None)._streaming)
+    result = worker._results.get(response.client_id, None)
+    if result is None and isinstance(response, ErrorResponse):
+        # The error of a request that registered no result, such as one its
+        # submit rejected: the postproc worker passes an ErrorResponse through
+        # to the proxy without reading any parameters.
+        inp = PostprocWorker.Input(response)
+    else:
+        sampling_params, postproc_params, disaggregated_params = (
+            _get_params_for_first_rsp(worker, response.client_id))
+        inp = PostprocWorker.Input(
+            response,
+            # sampling_params is necessary for creating fake GenerationResult
+            # instances in the postproc processes. They are for incremental
+            # detokenize. They should be transmitted only once for each
+            # Request.
+            sampling_params=sampling_params,
+            postproc_params=postproc_params,
+            disaggregated_params=disaggregated_params,
+            streaming=result._streaming)
 
     # Group the responses into buckets for the postprocessing steps.
     # Bucketing is used instead of random dispatching because the
@@ -2272,12 +2280,12 @@ def _send_rsp(
     # raw responses must go to the postproc workers first — their finished
     # Output records re-enter the result_queue via the collector thread
     # (see RpcWorkerMixin.init_postproc_workers). ErrorResponse records are
-    # exempt when a direct route exists: PostprocWorker reads input.rsp.result,
-    # which they lack, so they ride the result queue instead (the proxy demux
-    # already terminates on them). Note the direct route can overtake earlier
-    # responses of the same client still queued for postproc; the proxy pops
-    # the record on the error, so a trailing Output may log a benign
-    # "unknown client_id" warning.
+    # exempt when a direct route exists: they ride the result queue, whose
+    # proxy demux terminates on them. Without one, a postproc worker passes
+    # them on to the proxy as they are. Note the direct route can overtake
+    # earlier responses of the same client still queued for postproc; the
+    # proxy pops the record on the error, so a trailing Output may log a
+    # benign "unknown client_id" warning.
     _error_with_direct_route = (isinstance(response, ErrorResponse)
                                 and (worker.frontend_result_queues is not None
                                      or worker.result_queue is not None))

@@ -73,8 +73,22 @@ def test_every_field_defaults_to_off():
             assert all(
                 getattr(value, item.name) in (False, None) for item in dataclasses.fields(value)
             )
+        elif field.name == "prefill_capture_extra_num_tokens":
+            assert value == ()
         else:
             assert value in (False, None), field.name
+
+
+@pytest.mark.parametrize(
+    "hooks, skips",
+    [
+        (RuntimeHooks(), False),
+        (RuntimeHooks(skip_unchanged_draft_block_offsets=True), True),
+    ],
+    ids=["default", "draft_block_offset_skip"],
+)
+def test_the_draft_block_offset_skip_asks_for_private_metadata_buffers(hooks, skips):
+    assert hooks.skips_unchanged_metadata_uploads is skips
 
 
 def test_pack_factory_preserves_the_positional_decode_prologue():
@@ -309,7 +323,9 @@ def test_overlap_loop_scope_stays_off_with_side_streams(monkeypatch, name, value
 # ---------------------------------------------------------------------------------------------
 
 _SEAM_CONSUMERS = (
+    "pyexecutor/engine/runners/decoder/graphs.py",
     "pyexecutor/engine/runners/decoder/inputs.py",
+    "pyexecutor/engine/runners/decoder/warmup.py",
     "pyexecutor/py_executor.py",
 )
 
@@ -808,6 +824,7 @@ def test_the_overlap_loop_calls_the_events_optional_per_iteration_call(
         enable_attention_dp=False,
     )
     executor._overlap_loop_stream_scope.return_value = contextlib.nullcontext()
+    executor._postlaunch_admission_scope.return_value = contextlib.nullcontext()
     executor._profiler.return_value = contextlib.nullcontext(lambda: log.append("profile step"))
     executor.hang_detector = MagicMock()
     executor.hang_detector.checkpoint.side_effect = [None, None, StopIteration]
@@ -984,3 +1001,88 @@ def test_m3_every_metadata_upload_skip_asks_for_private_metadata_buffers(hooks, 
 def test_integer_hook_policy_is_decided_only_from_known_values(expression, expected):
     walk = _AllOffWalk("sample.py")
     assert walk.value(ast.parse(expression, mode="eval").body, {}) is expected
+
+
+# ---------------------------------------------------------------------------------------------
+# Opt-ins the engine reads from RuntimeHooks
+# ---------------------------------------------------------------------------------------------
+
+
+def test_extra_prefill_capture_buckets_extend_a_breakable_list():
+    from tensorrt_llm._torch.pyexecutor.runtime_hooks import apply_prefill_capture_hooks
+
+    today = list(range(256, 4097, 256))
+    grid = (5120, 6144, 8192, 12287, 12288, 16384)
+    hooks = RuntimeHooks(prefill_capture_extra_num_tokens=grid)
+    final, added, dropped = apply_prefill_capture_hooks(
+        today, hooks, max_num_tokens=16384, breakable=True
+    )
+    assert final == today + list(grid) and added == list(grid) and dropped == []
+    # Above the capturable ceiling they are left out; a configured bucket is not re-added.
+    final, added, _ = apply_prefill_capture_hooks(
+        today + [8192], hooks, max_num_tokens=12288, breakable=True
+    )
+    assert final == sorted(set(today) | {b for b in grid if b <= 12288})
+    assert 8192 not in added and max(added) == 12288
+
+
+def test_extra_prefill_capture_buckets_need_the_min_top_and_obey_the_cap():
+    from tensorrt_llm._torch.pyexecutor.runtime_hooks import apply_prefill_capture_hooks
+
+    short = [256, 512, 1024]
+    hooks = RuntimeHooks(
+        prefill_capture_extra_num_tokens=(4096, 8192), prefill_capture_extra_min_top=2048
+    )
+    # A list that tops out below the minimum top gets no extra bucket.
+    final, added, dropped = apply_prefill_capture_hooks(
+        short, hooks, max_num_tokens=16384, breakable=True
+    )
+    assert (final, added, dropped) == (short, [], [])
+    # The cap removes configured and added buckets alike.
+    capped = RuntimeHooks(
+        prefill_capture_extra_num_tokens=(4096, 8192), prefill_capture_max_num_tokens=4096
+    )
+    final, added, dropped = apply_prefill_capture_hooks(
+        [1024, 2048, 6144], capped, max_num_tokens=16384, breakable=True
+    )
+    assert final == [1024, 2048, 4096]
+    assert added == [4096]
+    assert dropped == [6144, 8192]
+
+
+def test_releasing_the_graphs_calls_the_release_hook_after_clearing_them():
+    from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.graphs import DecoderCudaGraphs
+
+    events = []
+    model = types.SimpleNamespace(
+        runtime_hooks=RuntimeHooks(prefill_graphs_released=lambda m: events.append(("hook", m)))
+    )
+    graphs = types.SimpleNamespace(
+        model=model,
+        cuda_graph_runner=types.SimpleNamespace(clear=lambda **kwargs: events.append("decode")),
+        breakable_cuda_graph_runner=types.SimpleNamespace(
+            clear=lambda **kwargs: events.append("prefill")
+        ),
+    )
+    DecoderCudaGraphs.release(graphs)
+    assert events == ["decode", "prefill", ("hook", model)]
+
+
+@pytest.mark.parametrize(
+    "waiting, states, held",
+    [(["gen", "gen"], [False], False), (["gen", "ctx"], [], True), (["gen"], [True], True)],
+)
+def test_ctx_batch_wait_skip_holds_waiting_or_active_context_work(
+    monkeypatch, waiting, states, held
+):
+    from tensorrt_llm._torch.pyexecutor import py_executor
+
+    monkeypatch.setattr(
+        py_executor, "RequestType", types.SimpleNamespace(REQUEST_TYPE_GENERATION_ONLY="gen")
+    )
+    executor = object.__new__(py_executor.PyExecutor)
+    executor.waiting_queue = [
+        types.SimpleNamespace(request=types.SimpleNamespace(request_type=t)) for t in waiting
+    ]
+    executor.active_requests = [types.SimpleNamespace(is_context_init_state=s) for s in states]
+    assert executor._holds_context_work() is held

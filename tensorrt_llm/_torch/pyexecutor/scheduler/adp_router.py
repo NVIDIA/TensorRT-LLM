@@ -70,7 +70,7 @@ _MAX_SIGNED_REQUEST_ID = (1 << 63) - 1
 
 
 def _prompt_trimmed_prefix(request) -> int:
-    """Prompt ids a prompt-tail transport left out (executor/prompt_tail.py)."""
+    """Prompt ids a prompt-tail transport left out (llmapi/engine_client/prompt_tail.py)."""
     trimmed = getattr(request, "py_prompt_trimmed_prefix", 0) if request is not None else 0
     return trimmed if isinstance(trimmed, int) else 0
 

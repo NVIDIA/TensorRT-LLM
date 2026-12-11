@@ -28,8 +28,8 @@ from tensorrt_llm._torch.pyexecutor.request_inputs import ExecutorRequest
 from tensorrt_llm._utils import mpi_comm, mpi_rank, mpi_world_size
 from tensorrt_llm.bindings.executor import FinishReason
 from tensorrt_llm.bindings.internal.batch_manager import LlmRequestType
+from tensorrt_llm.executor.mpi_session import MpiPoolSession
 from tensorrt_llm.inputs.multimodal import MultimodalParams
-from tensorrt_llm.llmapi.mpi_session import MpiPoolSession
 
 # isort: off
 from utils.llm_data import llm_models_root
@@ -42,11 +42,11 @@ from tensorrt_llm.executor import base_worker
 from tensorrt_llm.executor.base_worker import AwaitResponseHelper, BaseWorker
 from tensorrt_llm.executor.logprobs import LogProbsResult
 from tensorrt_llm.executor.request import GenerationRequest, LoRARequest
-from tensorrt_llm.executor.result import GenerationResult
-from tensorrt_llm.executor.rpc_proxy_mixin import RpcExecutorMixin
 from tensorrt_llm.executor.utils import (ErrorResponse, RequestError,
                                          context_length_exceeded_message)
 from tensorrt_llm.executor.worker import GenerationExecutorWorker
+from tensorrt_llm.llmapi.engine_client.result import GenerationResult
+from tensorrt_llm.llmapi.engine_client.rpc_proxy_mixin import RpcExecutorMixin
 from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.sampling_params import LogprobParams, SamplingParams
@@ -1003,6 +1003,51 @@ def test_submit_cleans_up_failed_enqueue(
         assert worker._client_id_to_request_id == {7: 70, 8: 80}
 
 
+@pytest.mark.cpu_only
+def test_submit_rejection_reaches_postproc_worker() -> None:
+    """The error of a request its submit rejected takes the request's postproc lane.
+
+    The rejection leaves no result behind, and with postproc workers but no
+    direct result route the postproc workers are the error's only way to the
+    proxy; they pass an ErrorResponse through without request parameters.
+    """
+    request = GenerationRequest(prompt_token_ids=[10, 11],
+                                sampling_params=SamplingParams(max_tokens=8))
+    request.set_id(7)
+    worker = MagicMock(
+        rank=0,
+        _results={},
+        _client_id_to_request_id={},
+        frontend_result_queues=None,
+        result_queue=None,
+        postproc_config=SimpleNamespace(num_postprocess_workers=2))
+    worker._handle_background_error = MethodType(lambda self: None, worker)
+    worker._get_logprob_params.return_value = None
+    worker._enqueue_request.side_effect = RequestError(
+        context_length_exceeded_message(max_context_length=131072,
+                                        num_prompt_tokens=131263))
+    with pytest.raises(RequestError) as exc_info:
+        BaseWorker.submit(worker, request)
+    assert worker._results == {}
+
+    # What worker_main queues for the rejected request.
+    error = ErrorResponse(request.id, exc_info.value, request.id)
+    postproc_batches = [[], []]
+    rsp_batch = []
+    base_worker._send_rsp(worker,
+                          error,
+                          postproc_batches=postproc_batches,
+                          rsp_batch=rsp_batch)
+
+    assert postproc_batches[0] == []
+    assert rsp_batch == []
+    (inp, ) = postproc_batches[1]
+    assert inp.rsp is error
+    assert inp.sampling_params is None
+    assert inp.postproc_params is None
+    assert inp.disaggregated_params is None
+
+
 def _load_ray_executor(monkeypatch: pytest.MonkeyPatch) -> type:
     """Load the real Ray executor with cluster-only imports stubbed."""
     importlib.import_module("tensorrt_llm.executor.ray.utils")
@@ -1027,9 +1072,10 @@ def _load_ray_executor(monkeypatch: pytest.MonkeyPatch) -> type:
     gpu_worker.RayWorkerWrapper = MagicMock()
     for name, module in dependencies.items():
         monkeypatch.setitem(sys.modules, name, module)
-    source = Path(base_worker.__file__).parent / "ray" / "executor.py"
+    package_root = Path(base_worker.__file__).parents[1]
+    source = package_root / "llmapi/engine_client/ray_executor.py"
     spec = importlib.util.spec_from_file_location(
-        "tensorrt_llm.executor.ray._submit_test", source)
+        "tensorrt_llm.llmapi.engine_client._submit_test", source)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module.RayExecutor
