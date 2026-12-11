@@ -173,8 +173,10 @@ participating MPI rank through the launcher's normal environment mechanism:
 
     To see which card each GPU of a node would use, without starting a server,
     run ``python3 -m tensorrt_llm._torch.pyexecutor.remote_wake --probe`` on the
-    node: it prints each GPU's line and one JSON record. It reads ``/sys`` and
-    ``/proc`` only.
+    node, with ``--devices "$TLLM_MPI_IDLE_NOTIFICATION_RDMA_DEVICES"`` where
+    this variable is set: the probe does not read it, and without the list it
+    shows the fabric-card rule's choice. It prints each GPU's line and one JSON
+    record, and reads ``/sys`` and ``/proc`` only.
 
 ``TLLM_MPI_IDLE_NOTIFICATION_FRONTEND_TCP``
     Unset or ``0``: setup refuses a notice path that the checks below find to
