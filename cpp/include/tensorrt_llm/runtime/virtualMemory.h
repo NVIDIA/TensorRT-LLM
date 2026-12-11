@@ -99,6 +99,12 @@ public:
         {
             return 0;
         }
+
+        //! Disk backup bytes currently retained by this configurator.
+        [[nodiscard]] virtual size_t diskBackupBytes() const noexcept
+        {
+            return 0;
+        }
     };
 
     using ConfiguratorPtr = std::unique_ptr<Configurator>;
@@ -168,6 +174,17 @@ public:
         for (auto const& configurator : mConfigurators)
         {
             bytes += configurator->hostBackupBytes();
+        }
+        return bytes;
+    }
+
+    //! Disk backup bytes retained across all configurators.
+    [[nodiscard]] size_t diskBackupBytes() const noexcept
+    {
+        size_t bytes = 0;
+        for (auto const& configurator : mConfigurators)
+        {
+            bytes += configurator->diskBackupBytes();
         }
         return bytes;
     }
@@ -382,6 +399,38 @@ struct OffloadConfigurator : CUDAVirtualMemoryChunk::Configurator
     IBuffer::UniquePtr mBackedStorage;
 };
 
+#ifdef __linux__
+/**
+ * Back up one allocation to an anonymous direct-I/O file and restore its logical contents at the reserved address.
+ */
+struct DiskOffloadConfigurator : CUDAVirtualMemoryChunk::Configurator
+{
+    DiskOffloadConfigurator(CUdeviceptr address, size_t size, std::string const& directory, CUstream stream);
+    ~DiskOffloadConfigurator() override;
+
+    DiskOffloadConfigurator(DiskOffloadConfigurator const&) = delete;
+    DiskOffloadConfigurator& operator=(DiskOffloadConfigurator const&) = delete;
+
+    void setup(CUmemGenericAllocationHandle handle) override;
+    void teardown(CUmemGenericAllocationHandle handle, bool destructing) override;
+
+    size_t diskBackupBytes() const noexcept override
+    {
+        return mBackupValid ? mDiskSize : 0;
+    }
+
+    CUdeviceptr mAddress;
+    size_t mSize;
+    size_t mDiskSize;
+    CUstream mStream;
+    bool mBackupValid{false};
+    int mFd{-1};
+
+private:
+    void closeBackingFile() noexcept;
+};
+#endif
+
 class CudaVirtualMemoryManager
 {
 public:
@@ -462,6 +511,9 @@ public:
      */
     size_t releaseHostBackupsWithTag(std::string const& tag);
 
+    //! Retained host and disk bytes for tagged allocations, excluding staging.
+    std::pair<size_t, size_t> backupBytes(std::string const& tag);
+
     /**
      * Retrieve handles of all CUDAVirtualMemoryChunk that got removed due to exception and reset the list.
      * The returned list may not include all removed CUDAVirtualMemoryChunk handles if OOM happened.
@@ -473,6 +525,7 @@ public:
 private:
     CUDAVirtualMemoryChunk unsafeRemove(uintptr_t handle) noexcept;
     void addBadHandle(uintptr_t handle) noexcept;
+    std::pair<size_t, size_t> backupBytesLocked(std::string const& tag) const;
 
     struct Entry;
     // Unordered map invalidates iterator upon rehash, so we can only use the ordered map.
@@ -504,7 +557,8 @@ public:
         NONE,   // The memory is not backed. Upon rematerialize, memory has uninitialized content.
         MEMSET, // The memory is memset to zero upon rematerialize.
         CPU,    // The memory is backed by normal CPU memory. The content is restored upon rematerialize.
-        PINNED  // The memory is backed by pinned CPU memory. The content is restored upon rematerialize.
+        PINNED, // The memory is backed by pinned CPU memory. The content is restored upon rematerialize.
+        DISK    // The memory is backed by an O_DIRECT local disk file. Restored through bounded host staging.
     };
 
     class Configuration
@@ -514,11 +568,10 @@ public:
         CudaStreamPtr mBackStream;
         std::atomic<std::size_t> mAlignment;
         RestoreMode mMode;
+        std::string mDiskDirectory;
         bool mBackground{};
 
         friend class CudaVirtualMemoryAllocator;
-        friend void pushVirtualMemoryAllocator(
-            std::string const& tag, RestoreMode mode, std::shared_ptr<CudaStream> backStream);
 
     public:
         /**
@@ -529,12 +582,14 @@ public:
          * @param backStream The CUDA stream used for restoring memory content
          *                   Note: Virtual Address Allocation is not async. The stream is not used in allocation.
          */
-        Configuration(CudaVirtualMemoryManager& manager, std::string tag, RestoreMode mode, CudaStreamPtr backStream)
+        Configuration(CudaVirtualMemoryManager& manager, std::string tag, RestoreMode mode, CudaStreamPtr backStream,
+            std::string diskDirectory = {})
             : mManager(manager)
             , mTag(std::move(tag))
             , mBackStream(std::move(backStream))
             , mAlignment(0)
             , mMode(mode)
+            , mDiskDirectory(std::move(diskDirectory))
         {
         }
 
@@ -609,6 +664,8 @@ CudaVirtualMemoryManager& getVirtualMemoryManager();
 CudaVirtualMemoryAllocator getVirtualMemoryAllocator();
 void pushVirtualMemoryAllocator(
     std::string const& tag, CudaVirtualMemoryAllocator::RestoreMode mode, std::shared_ptr<CudaStream> backStream);
+void pushVirtualMemoryAllocator(std::string const& tag, CudaVirtualMemoryAllocator::RestoreMode mode,
+    std::shared_ptr<CudaStream> backStream, std::string diskDirectory);
 void popVirtualMemoryAllocator();
 
 } // namespace tensorrt_llm::runtime

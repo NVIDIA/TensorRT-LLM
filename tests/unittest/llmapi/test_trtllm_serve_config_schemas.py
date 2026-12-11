@@ -80,6 +80,29 @@ _COLD_PAGE_FORMAT_CASES = [
     ("filename", "config", "valid"),
     [
         (generator.SERVE_SCHEMA, {}, True),
+        (generator.SUPERVISOR_SCHEMA, {"instances": []}, False),
+        (
+            generator.SERVE_SCHEMA,
+            {"sleep_config": {"restore_modes": {"model": "DISK"}, "disk_backup_dir": "/raid/vmm"}},
+            True,
+        ),
+        (generator.SERVE_SCHEMA, {"sleep_config": {"restore_modes": {"model": "DISK"}}}, False),
+        (
+            generator.SERVE_SCHEMA,
+            {
+                "sleep_config": {
+                    "restore_modes": {"kv_cache": "DISK"},
+                    "disk_backup_dir": "/raid/vmm",
+                }
+            },
+            False,
+        ),
+        (
+            generator.SERVE_SCHEMA,
+            {"sleep_config": {"restore_modes": {"kv_cache": "invalid"}}},
+            False,
+        ),
+        (generator.SERVE_SCHEMA, {"sleep_config": {"disk_backup_dir": "relative"}}, False),
         (generator.SERVE_SCHEMA, {"max_batch_size": 8}, True),
         (generator.SERVE_SCHEMA, {"max_batch_szie": 8}, False),
         (generator.SERVE_SCHEMA, {"max_batch_size": "eight"}, False),
@@ -1497,6 +1520,33 @@ def test_load_balancer_schema_defaults_match_runtime(
         if planner == "halo_r":
             default = definition["then"]["properties"][field]["default"]
         assert default == getattr(runtime, field), field
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        {},
+        {"enable_warm_switching": True},
+        {"enable_warm_switching": False},
+        {"enable_warm_switching": "true"},
+        {"enable_warm_switching": 1},
+        {"enable_warm_switching": None},
+    ],
+)
+def test_warm_switching_schema_matches_runtime(schemas: dict[str, dict], config: dict) -> None:
+    from tensorrt_llm.llmapi.disagg_utils import extract_disagg_cfg
+
+    value = config.get("enable_warm_switching", False)
+    schema = schemas[generator.DISAGG_SCHEMA]
+    assert schema["properties"]["enable_warm_switching"]["default"] is False
+    assert "enable_warm_switching" not in schema["$defs"]["DisaggServerBlock"]["properties"]
+    if isinstance(value, bool):
+        Draft202012Validator(schema).validate(config)
+        assert extract_disagg_cfg(**config).enable_warm_switching is value
+    else:
+        assert not Draft202012Validator(schema).is_valid(config)
+        with pytest.raises(ValueError, match="enable_warm_switching must be a boolean"):
+            extract_disagg_cfg(**config)
 
 
 @pytest.mark.parametrize(
@@ -3032,6 +3082,8 @@ def test_nested_validation_alias(schemas: dict[str, dict]) -> None:
 @pytest.mark.parametrize(
     ("filename", "directory", "pattern"),
     [
+        (generator.SUPERVISOR_SCHEMA, "examples/disaggregated/standby", "fleet.yaml"),
+        (generator.SERVE_SCHEMA, "examples/disaggregated/standby", "*-tep*.yaml"),
         (generator.SERVE_SCHEMA, "examples/configs/curated", "*.yaml"),
         (generator.SERVE_SCHEMA, "examples/configs/database", "**/*.yaml"),
         (generator.DISAGG_SCHEMA, "examples/disaggregated", "**/disagg_config.yaml"),
@@ -3094,6 +3146,7 @@ def test_docs_publishes_only_after_successful_html_build(
                 generator.SERVE_SCHEMA,
                 generator.DISAGG_SCHEMA,
                 generator.VISUAL_GEN_SCHEMA,
+                generator.SUPERVISOR_SCHEMA,
             )
         }
         assert {path.name: path.read_bytes() for path in output_dir.iterdir()} == expected
@@ -3123,7 +3176,12 @@ def test_checked_in_schemas_are_current() -> None:
 def test_check_detects_stale_files_without_writing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str
 ) -> None:
-    for name in ("generate_serve_schema", "generate_disagg_schema", "generate_visual_gen_schema"):
+    for name in (
+        "generate_serve_schema",
+        "generate_disagg_schema",
+        "generate_visual_gen_schema",
+        "generate_supervisor_schema",
+    ):
         monkeypatch.setitem(generator.write_schemas.__globals__, name, lambda: {"type": "object"})
     paths = generator.write_schemas(tmp_path)
     generator.write_schemas(tmp_path, check=True)

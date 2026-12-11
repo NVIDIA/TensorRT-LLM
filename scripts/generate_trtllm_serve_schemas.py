@@ -34,10 +34,12 @@ _DYNAMIC_EPLB_PREFILL_SCHEMA = "DynamicEplbPrefill"
 SERVE_SCHEMA = "trtllm-serve-config.schema.json"
 DISAGG_SCHEMA = "trtllm-serve-disagg-config.schema.json"
 VISUAL_GEN_SCHEMA = "trtllm-serve-visual-gen-config.schema.json"
+SUPERVISOR_SCHEMA = "trtllm-supervisor-config.schema.json"
 _SCHEMA_COMMANDS = {
     SERVE_SCHEMA: "trtllm-serve --config",
     DISAGG_SCHEMA: "trtllm-serve disaggregated --config",
     VISUAL_GEN_SCHEMA: "trtllm-serve --visual_gen_args",
+    SUPERVISOR_SCHEMA: "trtllm-supervisor launch --config",
 }
 
 
@@ -267,7 +269,8 @@ def _cross_field_rules(definitions: dict) -> None:
 
     They hold only for values the YAML sets; defaults are taken from the models.
     """
-    from tensorrt_llm.llmapi.llm_args import SchedulerConfig, WaitingQueuePolicy
+    from tensorrt_llm._torch.virtual_memory import RestoreMode
+    from tensorrt_llm.llmapi.llm_args import ExecutorMemoryType, SchedulerConfig, WaitingQueuePolicy
 
     def default(model: type, name: str) -> dict:
         return {"const": model.model_fields[name].default}
@@ -275,6 +278,25 @@ def _cross_field_rules(definitions: dict) -> None:
     def when(condition: dict, then: dict) -> dict:
         return {"if": condition, "then": then}
 
+    sleep = definitions["SleepConfig"]
+    modes = sleep["properties"]["restore_modes"]
+    modes.update(
+        type="object",
+        propertyNames={"enum": [tag.value for tag in ExecutorMemoryType]},
+        additionalProperties={"enum": [mode.name for mode in RestoreMode]},
+        properties={
+            "kv_cache": {"enum": [mode.name for mode in RestoreMode if mode != RestoreMode.DISK]}
+        },
+    )
+    sleep["properties"]["disk_backup_dir"]["pattern"] = "^/"
+    sleep.setdefault("allOf", []).append(
+        when(
+            _is_set_to(
+                "restore_modes", {"not": {"additionalProperties": {"not": {"const": "DISK"}}}}
+            ),
+            _is_set_to("disk_backup_dir", {"type": "string"}),
+        )
+    )
     # RemoteCacheConfig.validate_remote_cache().
     definitions["RemoteCacheConfig"]["anyOf"] = [
         {"required": ["donor"], "properties": {"donor": {"type": "object"}}},
@@ -933,6 +955,13 @@ def generate_visual_gen_schema() -> dict:
     return schema
 
 
+def generate_supervisor_schema() -> dict:
+    """Describe the fleet YAML consumed by the worker supervisor."""
+    from tensorrt_llm.commands.supervisor import FleetConfig
+
+    return _schema_for(FleetConfig)
+
+
 def _source_version() -> str:
     version_file = Path(__file__).resolve().parents[1] / "tensorrt_llm/version.py"
     version = runpy.run_path(str(version_file)).get("__version__")
@@ -978,6 +1007,7 @@ def write_schemas(output_dir: Path, *, check: bool = False) -> list[Path]:
         SERVE_SCHEMA: generate_serve_schema(),
         DISAGG_SCHEMA: generate_disagg_schema(),
         VISUAL_GEN_SCHEMA: generate_visual_gen_schema(),
+        SUPERVISOR_SCHEMA: generate_supervisor_schema(),
     }
     if not check:
         output_dir.mkdir(parents=True, exist_ok=True)

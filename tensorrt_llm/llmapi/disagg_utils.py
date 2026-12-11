@@ -308,6 +308,7 @@ class DisaggServerConfig():
     ctx_frontend_affinity: Optional[Tuple[int, int]] = None
     # Generation priority from the predicted output length; None: off.
     output_length_prediction: Optional[OutputLengthPredictionConfig] = None
+    enable_warm_switching: bool = False
 
 
 class MetadataServerConfig(StrictBaseModel):
@@ -447,6 +448,10 @@ def extract_disagg_cfg(
         conversation_affinity_header_for_subagents: Optional[str] = None,
         subagent_affinity_scope: Literal['context', 'both'] = 'context',
         output_length_prediction: Optional[OutputLengthPredictionConfig] = None,
+        enable_warm_switching: Annotated[
+            bool,
+            Field(description="Delegate placement to the warm-switching "
+                  "coordinator for prewarmed worker groups.")] = False,
         **kwargs: Any) -> DisaggServerConfig:
     context_servers = context_servers or {}
     generation_servers = generation_servers or {}
@@ -527,7 +532,9 @@ def extract_disagg_cfg(
         perf_metrics_max_requests=perf_metrics_max_requests,
         return_perf_metrics=return_perf_metrics,
         perf_metrics_output_dir=perf_metrics_output_dir,
-        disagg_cluster_config=disagg_cluster_config)
+        disagg_cluster_config=disagg_cluster_config,
+        enable_warm_switching=validate_config_bool(enable_warm_switching,
+                                                   "enable_warm_switching"))
     if node_id is not None:
         node_id_space = 1 << DISAGG_NODE_ID_BITS
         if not 0 <= node_id < node_id_space:

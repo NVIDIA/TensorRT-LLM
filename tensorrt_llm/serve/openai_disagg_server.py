@@ -406,6 +406,8 @@ class OpenAIDisaggServer:
         # Single-process (local coordinator): mount the in-process HTTP cluster
         # storage routes on this app. In worker mode the coordinator is remote and
         # owns those routes (CoordinatorClient has no cluster_storage).
+        if isinstance(self._coordinator, DisaggCoordinatorService):
+            self._coordinator.mount_switch_routes(self.app)
         cluster_storage = getattr(self._coordinator, "cluster_storage", None)
         if isinstance(cluster_storage, HttpClusterStorageServer):
             cluster_storage.add_routes(self.app)

@@ -99,6 +99,7 @@ def _coordinator(
     c = object.__new__(DisaggCoordinatorService)
     c._ctx_router = _StubRouter(ctx_servers, stale=ctx_stale)
     c._gen_router = _StubRouter(gen_servers, stale=gen_stale)
+    c.switch_transactions = None
     c._disagg_cluster_manager = cluster_manager
     c._metadata_server = metadata_server
     c._monitor_staleness_secs = 30.0

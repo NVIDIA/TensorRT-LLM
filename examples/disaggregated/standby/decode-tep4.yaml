@@ -1,0 +1,21 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+tensor_parallel_size: 4
+moe_expert_parallel_size: 4
+
+disagg_cluster:
+  cluster_uri: etcd://etcd-host:2379
+  cluster_name: warm-switch-demo
+
+cache_transceiver_config:
+  backend: NIXL
+  transceiver_runtime: PYTHON
+kv_cache_config:
+  use_kv_cache_manager_v2: true
+sleep_config:
+  disk_backup_dir: /mnt/local-nvme/standby
+  restore_modes:
+    model_weights: DISK
+    model: DISK
+    kv_cache: NONE

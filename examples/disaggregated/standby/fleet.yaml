@@ -1,0 +1,19 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# One eight-GPU group switches between one prefill worker and two decode workers.
+instances:
+  - name: elastic
+    node_num: 2
+    gpu_per_node: 4
+    gpu_num: 8
+    primary: prefill
+    group:
+      - name: prefill
+        role: context
+        replicas: 1
+        config: ./prefill-tep8.yaml
+      - name: decode
+        role: generation
+        replicas: 2
+        config: ./decode-tep4.yaml

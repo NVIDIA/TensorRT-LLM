@@ -1127,7 +1127,9 @@ async def test_delete_and_non_ttl_set_clear_per_key_lease() -> None:
         assert await storage.set(key_del, "v", overwrite_if_exists=True, ttl=5) is True
         assert await storage.set(key_nottl, "v", overwrite_if_exists=True, ttl=5) is True
 
-        await storage.delete(key_del)
+        client.delete.side_effect = [True, False]
+        assert await storage.delete(key_del) is True
+        assert await storage.delete(key_del) is False
         assert await storage.set(key_nottl, "v2", overwrite_if_exists=True, ttl=-1) is True
         assert await storage.expire(key_del, ttl=5) is False
         assert await storage.expire(key_nottl, ttl=5) is False

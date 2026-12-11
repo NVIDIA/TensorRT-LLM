@@ -32,8 +32,12 @@ def _write_schema_assets(app: Sphinx, exception: Exception | None) -> None:
     output_dir = Path(app.outdir) / "_static" / "schemas"
     output_dir.mkdir(parents=True, exist_ok=True)
     # Publish the checked-in snapshots without requiring a TensorRT-LLM installation.
-    for kind in ("config", "disagg-config", "visual-gen-config"):
-        filename = f"trtllm-serve-{kind}.schema.json"
+    for filename in (
+        "trtllm-serve-config.schema.json",
+        "trtllm-serve-disagg-config.schema.json",
+        "trtllm-serve-visual-gen-config.schema.json",
+        "trtllm-supervisor-config.schema.json",
+    ):
         shutil.copyfile(_SCHEMA_DIR / filename, output_dir / filename)
 
 

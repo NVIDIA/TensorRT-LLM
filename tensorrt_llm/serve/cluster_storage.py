@@ -824,6 +824,9 @@ class Etcd3ClusterStorage(ClusterStorage):
         self._instance_lease = None
         self._watch_handles = {}
         self._one_single_lease = one_single_lease
+        self._routing_lease = None
+        self._routing_key = ""
+        self._routing_deadline = 0.0
 
     def __del__(self):
         self._watch_handles.clear()
@@ -966,6 +969,110 @@ class Etcd3ClusterStorage(ClusterStorage):
                 records[key] = value
         return records, response.header.revision
 
+    async def acquire_routing_lease(self, namespace: str) -> None:
+        """Reserve one router per managed namespace. A crashed owner's lease expires in etcd."""
+        await self.connect()
+        client = self.client
+        assert client is not None
+        key = f"/trtllm-disagg/{namespace}/routing-owner"
+        started = time.monotonic()
+        lease = await asyncio.to_thread(client.lease, 15)
+        try:
+            if not await asyncio.to_thread(
+                    client.put_if_not_exists, key, str(lease.id), lease=lease):
+                raise RuntimeError(
+                    f"Another coordinator owns managed routing for {namespace!r}"
+                )
+        except BaseException:
+            await self._revoke_unused_lease(lease)
+            raise
+        self._routing_key, self._routing_lease = key, lease
+        self._routing_deadline = started + lease.ttl
+
+    def check_routing_lease(self) -> None:
+        if time.monotonic() >= self._routing_deadline:
+            raise ValueError("Managed routing lease expired")
+
+    @staticmethod
+    def _refresh_lease_ttl(client: etcd3.MultiEndpointEtcd3Client,
+                           lease_id: int) -> int:
+        with contextlib.closing(
+                client.refresh_lease(lease_id=lease_id)) as stream:
+            response = next(stream, None)
+        return response.TTL if response is not None else 0
+
+    async def renew_routing_lease(self) -> None:
+        lease = self._routing_lease
+        assert lease is not None
+        while True:
+            await asyncio.sleep(lease.ttl / 3)
+            started = time.monotonic()
+            try:
+                await self.connect()
+                client = self.client
+                assert client is not None
+                ttl = await asyncio.to_thread(self._refresh_lease_ttl, client,
+                                              lease.id)
+            except (grpc.RpcError, etcd3.Etcd3Exception, OSError) as exc:
+                if isinstance(
+                        exc,
+                        grpc.RpcError) and self.logs_in and _rejects_token(exc):
+                    self.reconnect()
+                logger.warning(f"Could not renew managed routing lease: {exc}")
+                continue
+            if ttl <= 0:
+                self._routing_deadline = 0
+                return
+            self._routing_deadline = started + ttl
+
+    async def release_routing_lease(self) -> None:
+        self._routing_deadline = 0
+        if self._routing_lease is not None:
+            await asyncio.to_thread(self._revoke_lease_sync,
+                                    self._routing_lease.id, self._cluster_uri)
+
+    async def prefix_revisions(self, prefix: str) -> dict[str, int]:
+        """One linearizable key-only range read, excluding the transaction bodies."""
+        await self.connect()
+        client = self.client
+        assert client is not None
+        result = await asyncio.to_thread(client.get_prefix_response,
+                                         prefix,
+                                         keys_only=True)
+        return {kv.key.decode(): kv.mod_revision for kv in result.kvs}
+
+    async def read_revision(self, key: str) -> tuple[str | None, int]:
+        """Read a signed persistent value and its etcd mod_revision; zero means absent."""
+        await self.connect()
+        client = self.client
+        assert client is not None
+        data, metadata = await asyncio.to_thread(client.get, key)
+        if data is None:
+            return None, 0
+        value = self._decode_record(key, data)
+        if value is None:
+            raise ValueError(f"Invalid stored switch record {key}")
+        return value, metadata.mod_revision
+
+    async def compare_and_swap(self, key: str, expected: int,
+                               value: str) -> bool:
+        """Conditionally replace a durable record without attaching a worker lease."""
+        await self.connect()
+        client = self.client
+        assert client is not None
+        tx = client.transactions
+        compare = tx.mod(key) == expected if expected else tx.version(key) == 0
+        comparisons = [compare]
+        if self._routing_lease is not None:
+            comparisons.append(
+                tx.value(self._routing_key) == str(self._routing_lease.id))
+        success, _ = await asyncio.to_thread(
+            client.transaction,
+            compare=comparisons,
+            success=[tx.put(key, self._encode_record(key, value))],
+            failure=[])
+        return success
+
     async def start(self):
         # nothing to do
         ...
@@ -1019,8 +1126,9 @@ class Etcd3ClusterStorage(ClusterStorage):
 
     @handle_etcd_error(return_on_error=False)
     async def delete(self, key: str) -> bool:
-        self.client.delete(key)
+        deleted = self.client.delete(key)
         self._drop_lease(key)
+        return deleted
 
     @handle_etcd_error(return_on_error=False)
     async def expire(self, key: str, ttl: int) -> bool:
@@ -1035,10 +1143,7 @@ class Etcd3ClusterStorage(ClusterStorage):
             if lease is None:
                 return False
         # TTL will be ignored since it can only be set when creating a lease
-        with contextlib.closing(
-                self.client.refresh_lease(lease_id=lease.id)) as stream:
-            resp = next(stream, None)
-        if resp is None or resp.TTL <= 0:
+        if self._refresh_lease_ttl(self.client, lease.id) <= 0:
             self._drop_lease(key)
             return False
         return True
