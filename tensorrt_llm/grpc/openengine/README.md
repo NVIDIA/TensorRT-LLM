@@ -277,8 +277,10 @@ Engine statistics are collected approximately once per second. Gauges retain the
 The listener is plaintext h2c with no authentication. Any client that can reach
 the port can run inference and call `Control.Abort`, including `all_requests`.
 Bind it to loopback alongside its caller, or front it with a proxy that
-terminates TLS and authenticates. The server logs a warning when it binds to a
-non-loopback address.
+terminates TLS and authenticates, with direct access to the backend listener
+restricted to the proxy. These requirements also apply when OpenEngine connects
+to an external engine. The server logs a warning when it binds to a non-loopback
+address.
 
 ## Multiple frontend processes
 

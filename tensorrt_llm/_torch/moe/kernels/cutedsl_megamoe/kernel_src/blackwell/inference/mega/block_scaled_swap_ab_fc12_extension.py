@@ -142,7 +142,7 @@ class BlockScaledSwapAbFc12Extension:
         )
 
     @cute.jit
-    def wait_for_input(self, work_tile: SwapAbFc12WorkTileInfo) -> None:
+    def wait_for_input(self, work_tile: SwapAbFc12WorkTileInfo, *, relaxed_poll: bool = False) -> None:
         """Wait until the current FC1 input tile is ready."""
         if cutlass.const_expr(self.fc1_ready_counter_pointer is not None):
             counter_slot = work_tile.cumulative_token_block_count + work_tile.tile_n_idx
@@ -151,6 +151,7 @@ class BlockScaledSwapAbFc12Extension:
                 counter_pointer,
                 lambda value: value >= work_tile.valid_tokens_in_cta_tile,
                 peek_status=work_tile.peek_ready,
+                relaxed_poll=relaxed_poll,
             )
 
     @cute.jit

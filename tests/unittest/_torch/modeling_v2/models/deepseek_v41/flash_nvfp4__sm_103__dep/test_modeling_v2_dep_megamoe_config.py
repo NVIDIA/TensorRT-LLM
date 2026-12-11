@@ -30,10 +30,8 @@ pytestmark = pytest.mark.cpu_only
 
 _FAMILY = "tensorrt_llm._torch.modeling_v2.models.deepseek_v41"
 mega = importlib.import_module(f"{_FAMILY}.flash_nvfp4__sm_103__dep.megamoe")
-slots_op = importlib.import_module(
-    f"{_FAMILY}.flash_nvfp4__sm_103__dep.ops.moe.megamoe_expert_slots"
-)
-ws_op = importlib.import_module(f"{_FAMILY}.flash_nvfp4__sm_103__dep.ops.moe.megamoe_workspace")
+slots_op = importlib.import_module(f"{_FAMILY}.ops.moe.megamoe_expert_slots")
+ws_op = importlib.import_module(f"{_FAMILY}.ops.moe.megamoe_workspace")
 
 EXPERTS = 384
 # (world size, slots, engine max_num_tokens, bucket ladder) of the deployments the target serves
@@ -230,3 +228,67 @@ def test_the_fused_shared_expert_follows_the_engine_switch_and_its_conditions(mo
     monkeypatch.setenv("MEGAMOE_COMBINE_FORMAT", "32e4m3xe8m0")
     mc = mega.resolve_megamoe_config(_model_config(), CFG)
     assert mc.combine_format == "bf16" and mc.fused_shared is True
+
+
+@pytest.mark.parametrize("offset", [0, 5])
+@pytest.mark.parametrize("mask_len", [None, 16384, 2])
+def test_megamoe_image_step_slices_warmup_placement_mask(monkeypatch, offset, mask_len):
+    """Regression for fixed-length (16384) WarmupPlacementController row masks on image steps:
+    image and text launches receive disjoint masks matching `n` rows without shape mismatch."""
+    n, bucket, topk, hidden = 4, 8, 6, 32
+    m = object.__new__(mega._MegaMoe)
+    torch.nn.Module.__init__(m)
+    m.cfg = NS(routed_scaling_factor=2.5)
+    m.mc = NS(hidden=hidden, num_experts=8, ep_size=2, ep_rank=0, clamp=10.0, combine_format="bf16")
+    m.topk = topk
+    m.shared_pack = None
+    m.gate_weight = torch.zeros(8, hidden, dtype=torch.bfloat16)
+    m.gate_bias = torch.zeros(8, dtype=torch.float32)
+    m.gate_bias_vl = torch.ones(8, dtype=torch.float32)
+    m.input_global_scale = torch.ones(1, dtype=torch.float32)
+    m.table = torch.arange(8, dtype=torch.int32)
+    for name in ("fc1", "fc1_sf", "fc2", "fc2_sf", "fc1_alpha", "fc2_alpha", "fc1_norm_const"):
+        setattr(m, name, torch.zeros(1))
+    raw_mask = None if mask_len is None else (torch.arange(mask_len) % 2 == 0).to(torch.int8)
+    m.placement = NS(
+        counters=lambda: (torch.zeros(8), torch.ones(1), torch.tensor([100]), raw_mask, offset)
+    )
+    region = NS(
+        topk_weights=torch.zeros(bucket, topk),
+        activation=torch.zeros(bucket, hidden // 2, dtype=torch.uint8),
+        activation_sf=torch.zeros(bucket, hidden // 16, dtype=torch.uint8),
+        shared_workspace=None,
+        peer_offsets=None,
+    )
+    m.build = NS(
+        buckets=[bucket],
+        regions={bucket: region},
+        idx={bucket: torch.zeros(bucket, topk, dtype=torch.int32)},
+        x8={bucket: None},
+    )
+    seen = []
+    monkeypatch.setattr(
+        mega, "dsv4_router_logits", lambda x, w, partials=True: torch.zeros(x.shape[0], 8)
+    )
+    monkeypatch.setattr(
+        mega, "dsv4_route_nvfp4_quant", lambda *a, **k: seen.append((a[1], k["counters"]))
+    )
+    monkeypatch.setattr(mega, "image_rows_select", lambda *a: None)
+    monkeypatch.setattr(
+        mega, "cute_dsl_megamoe_nvfp4", lambda *a, **k: torch.zeros(n, hidden, dtype=torch.bfloat16)
+    )
+    image = torch.tensor([True, False, True, False])
+    out = m.run(torch.zeros(n, hidden, dtype=torch.bfloat16), bucket, image=image)
+    assert out.shape == (n, hidden) and len(seen) == 2
+    img_c, txt_c = seen[0][1], seen[1][1]
+    assert img_c[4] == offset and txt_c[4] == offset
+    assert img_c[3].shape == (offset + n,) and txt_c[3].shape == (offset + n,)
+    if raw_mask is None:
+        base = torch.ones(n, dtype=torch.bool)
+    else:
+        base = torch.zeros(n, dtype=torch.bool)
+        take = min(n, max(0, mask_len - offset))
+        if take > 0:
+            base[:take] = raw_mask[offset : offset + take].bool()
+    assert torch.equal(img_c[3][offset:], (base & image).to(torch.int8))
+    assert torch.equal(txt_c[3][offset:], (base & (~image)).to(torch.int8))

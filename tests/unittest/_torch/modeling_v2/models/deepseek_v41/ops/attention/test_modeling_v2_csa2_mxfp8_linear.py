@@ -27,12 +27,6 @@ from _v41_util import DEV, gen_for
 __extra_import_path__ = ["../../../.."]
 from _validating import assert_within_ulp, certifying, validating  # noqa: E402,F401
 
-from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.flash_nvfp4__sm_103__dep.ops.attention.csa2_rms_norm_mxfp8 import (  # noqa: E501
-    csa2_rms_norm_mxfp8,
-)
-from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.flash_nvfp4__sm_103__tep8_moe_tp4_ep2.ops.attention.csa2_q_norm import (  # noqa: E501
-    csa2_q_norm,
-)
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_bf16_lowm_proj import (  # noqa: E501
     csa2_bf16_lowm_proj,
 )
@@ -41,6 +35,12 @@ from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_mxfp
     csa2_mxfp8_linear,
     mxfp8_row_scales,
     mxfp8_swizzled_scales,
+)
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_q_norm import (  # noqa: E501
+    csa2_q_norm,
+)
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_rms_norm_mxfp8 import (  # noqa: E501
+    csa2_rms_norm_mxfp8,
 )
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_rope import (
     csa2_rope_table,

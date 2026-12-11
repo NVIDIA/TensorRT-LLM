@@ -87,6 +87,8 @@ K31_RUNTIME_HOOKS = RuntimeHooks(
     dflash_policy=DFlashRuntimePolicy(
         uses_paged_context=MlaDFlashContextPolicy(),
         supports_helix_rejection_sampling=True,
+        # The DSpark drafter's context lives in the worker's ring or the unified draft cache.
+        standalone_dspark_owns_context=True,
     ),
     torch_mem_safety_margin=4 << 30,
     kv_balanced_admission_planner=K31CountFirstAdmission(),

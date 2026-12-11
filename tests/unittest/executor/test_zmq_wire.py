@@ -554,8 +554,7 @@ def test_guided_decoding_all_6_kinds_and_callable_rejection() -> None:
         assert decoded[idx].guided["kind"] == expected_kind
     assert decoded[5].guided["choices"] == ["alpha", "beta", "gamma"]
 
-    # Request.thinking_budget was removed from v1.1 wire contract; callable ThinkingBudgetLogitsProcessor
-    # is rejected in strict proto mode just like any other arbitrary Python callable.
+    # The proxy consumes its built-in thinking processor before invoking the wire codec.
     tb_proc = ThinkingBudgetLogitsProcessor(64, [151667], [151668])
     tb_req = _MockGenerationRequest(
         id=99,
@@ -1412,7 +1411,7 @@ class _WordTokenizer:
         return list(self.WORDS[text])
 
 
-def _send_real_request(req: object, mode: str = "auto") -> object:
+def _send_real_request(req: object, mode: str = "auto", *, worker: object = None) -> object:
     """Send ``req`` like the proxy and rebuild it like rank 0; None if it took the pickle path."""
     from tensorrt_llm.executor.zmq_wire.worker_bridge import worker_decode_raw_frame
     from tensorrt_llm.llmapi.engine_client.zmq_wire import proxy_send_request
@@ -1422,7 +1421,7 @@ def _send_real_request(req: object, mode: str = "auto") -> object:
     if not proxy_send_request(q, req, mode=mode):
         assert q.sent == []
         return None
-    (decoded,) = worker_decode_raw_frame(q.sent[0], key)
+    (decoded,) = worker_decode_raw_frame(q.sent[0], key, worker=worker)
     return decoded
 
 
@@ -1500,17 +1499,23 @@ def test_auto_pickles_a_python_logits_processor_and_strict_rejects_it() -> None:
     reset_global_wire_stats()
 
 
-def test_strict_rejects_postprocess_workers() -> None:
+@pytest.mark.parametrize("mode", ["off", "auto", "strict"])
+def test_frontend_postprocess_worker_config(mode: str) -> None:
     from tensorrt_llm.executor.utils import PostprocWorkerConfig
     from tensorrt_llm.llmapi.engine_client.proxy import _serve_engine_postproc_config
 
-    config = PostprocWorkerConfig(num_postprocess_workers=2)
-    assert _serve_engine_postproc_config(config, "auto") is config
-    assert (
-        _serve_engine_postproc_config(PostprocWorkerConfig(), "strict").num_postprocess_workers == 0
-    )
-    with pytest.raises(ValueError, match="num_postprocess_workers"):
-        _serve_engine_postproc_config(config, "strict")
+    config = PostprocWorkerConfig(num_postprocess_workers=2, post_processor_hook="my.Hook")
+    frontend, worker = _serve_engine_postproc_config(config, mode)
+    assert frontend is config
+    assert frontend.num_postprocess_workers == 2
+    assert frontend.post_processor_hook == "my.Hook"
+    if mode == "off":
+        assert worker is config
+    else:
+        assert worker.num_postprocess_workers == 0
+
+    disabled = PostprocWorkerConfig()
+    assert _serve_engine_postproc_config(disabled, mode) == (disabled, disabled)
 
 
 def test_await_response_helper_ignores_the_env_without_ipc_queues(
@@ -1533,8 +1538,6 @@ def _uncarried_cases() -> list[object]:
     # request carries.
     _, rows = build_prompt_embeds(None, torch.ones(3, 4))
     return [
-        ("exclude_input_from_output", dict(exclude_input_from_output=False), {}),
-        ("watermarking", dict(watermarking=False), {}),
         ("prompt_adapter_request", {}, dict(prompt_adapter_request=types.SimpleNamespace(id=1))),
         pytest.param(("prompt_embeds", {}, dict(prompt_embeds=rows)), id="prompt_embeds_rows"),
         pytest.param(
@@ -1584,6 +1587,764 @@ def test_carried_output_fields_round_trip(sp_kwargs: dict[str, object]) -> None:
     decoded = _send_real_request(req, mode="strict")
     for name, value in sp_kwargs.items():
         assert getattr(decoded.sampling_params, name) == value, name
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+def test_strict_wire_restores_input_on_frontend(streaming: bool) -> None:
+    from tensorrt_llm.executor.request import GenerationRequest
+    from tensorrt_llm.llmapi.engine_client.result import GenerationResult
+    from tensorrt_llm.llmapi.llm import RequestOutput
+    from tensorrt_llm.sampling_params import SamplingParams
+
+    req = GenerationRequest(
+        [1, 2], sampling_params=SamplingParams(exclude_input_from_output=False), streaming=streaming
+    ).set_id(83)
+    worker_req = _send_real_request(req, mode="strict")
+    assert worker_req.sampling_params.exclude_input_from_output
+
+    result = RequestOutput._from_generation_result(
+        GenerationResult(req),
+        tokenizer=types.SimpleNamespace(decode=lambda tokens, **_: "".join(map(str, tokens))),
+    )
+    chunks = [[3], [4]] if streaming else [[3, 4]]
+    for i, tokens in enumerate(chunks):
+        final = i == len(chunks) - 1
+        response = ZmqStepResponse(
+            client_id=req.id,
+            request_id=req.id,
+            result=ZmqStepResult(
+                output_token_ids=[tokens],
+                is_final=final,
+                is_request_done=final,
+                finish_reasons=[ZmqFinishReason.LENGTH if final else ZmqFinishReason.NOT_FINISHED],
+            ),
+        )
+        (decoded,) = decode_step_frame(encode_step_responses([response], frame_seq=i + 1))
+        result._handle_response(decoded)
+        out = result.outputs[0]
+        assert out.token_ids_diff == ([1, 2, *tokens] if i == 0 else tokens)
+        assert out.text_diff == "".join(map(str, out.token_ids_diff))
+    assert result.outputs[0].token_ids == [1, 2, 3, 4]
+    assert result.outputs[0].length == 2
+
+
+def test_auto_wire_does_not_echo_the_prompt_from_a_pickle_request_twice() -> None:
+    from tensorrt_llm.bindings.executor import FinishReason
+    from tensorrt_llm.executor.request import GenerationRequest
+    from tensorrt_llm.executor.zmq_wire.worker_bridge import worker_publish_responses
+    from tensorrt_llm.llmapi.engine_client.result import GenerationResult
+    from tensorrt_llm.sampling_params import SamplingParams
+
+    req = GenerationRequest(
+        [1, 2],
+        sampling_params=SamplingParams(
+            exclude_input_from_output=False, logits_processor=lambda *args: None
+        ),
+    ).set_id(84)
+    assert _send_real_request(req, mode="auto") is None
+    response = ZmqStepResponse(
+        client_id=req.id,
+        request_id=req.id,
+        result=ZmqStepResult(
+            output_token_ids=[[1, 2, 3]],
+            is_final=True,
+            is_request_done=True,
+            finish_reasons=[FinishReason.LENGTH],
+        ),
+    )
+    q = _CapQueue(os.urandom(32))
+    worker = _fake_worker(result_queue=q, _wire_request_origins={req.id: False})
+    assert not worker_publish_responses(worker, [response], mode="auto")
+    assert not q.sent
+    result = GenerationResult(req)
+    result._handle_response(response)
+    assert result.outputs[0].token_ids == [1, 2, 3]
+    assert "_wire_prompt_len" not in result.outputs[0].__getstate__()
+    assert "_wire_prompt_text" not in result.outputs[0].__getstate__()
+
+
+def test_single_beam_wire_appends_decoder_prefix_logprobs_once() -> None:
+    from tensorrt_llm.bindings.executor import FinishReason
+    from tensorrt_llm.executor.request import GenerationRequest
+    from tensorrt_llm.llmapi.engine_client.result import GenerationResult
+    from tensorrt_llm.sampling_params import SamplingParams
+
+    params = SamplingParams(use_beam_search=True, logprobs=1)
+    params._decoder_output_token_prefix = (12,)
+    request = GenerationRequest([1, 12], sampling_params=params, streaming=True).set_id(85)
+    result = GenerationResult(request)
+    for token, finish in [(3, FinishReason.NOT_FINISHED), (4, FinishReason.LENGTH)]:
+        result._handle_response(
+            ZmqStepResponse(
+                client_id=request.id,
+                request_id=request.id,
+                result=ZmqStepResult(
+                    output_token_ids=[[token]],
+                    log_probs=[[{token: ZmqLogprob(logprob=-1.0, rank=1)}]],
+                    is_final=finish == FinishReason.LENGTH,
+                    finish_reasons=[finish],
+                ),
+            )
+        )
+    out = result.outputs[0]
+    assert out.token_ids == [12, 3, 4]
+    assert [lp[token].logprob for token, lp in zip(out.token_ids, out.logprobs)] == [
+        0.0,
+        -1.0,
+        -1.0,
+    ]
+
+
+@pytest.mark.parametrize(
+    ("max_seq_len", "extra_sp_kwargs", "reject_match"),
+    [
+        (None, {}, None),
+        (4, {}, None),
+        (None, {"return_generation_logits": True}, "return_generation_logits"),
+        (None, {"return_routed_experts": True}, "token-aligned generation outputs"),
+        (None, {"additional_model_outputs": ["hidden_gen"]}, "token-aligned generation outputs"),
+        (None, {"guided_decoding": {"json_object": True}}, "guided_decoding"),
+    ],
+)
+def test_strict_proxy_continues_builtin_thinking_budget_without_pickle(
+    max_seq_len: int | None,
+    extra_sp_kwargs: dict[str, object],
+    reject_match: str | None,
+) -> None:
+    import threading
+    from queue import Queue
+
+    from tensorrt_llm.bindings.executor import FinishReason
+    from tensorrt_llm.executor.request import CancellingRequest, GenerationRequest
+    from tensorrt_llm.llmapi.engine_client.proxy import GenerationExecutorProxy
+    from tensorrt_llm.llmapi.thinking_budget import (
+        ThinkingBudgetLogitsProcessor as BuiltinThinkingBudgetLogitsProcessor,
+    )
+    from tensorrt_llm.sampling_params import GuidedDecodingParams, SamplingParams
+
+    resolved_sp_kwargs = dict(extra_sp_kwargs)
+    if isinstance(resolved_sp_kwargs.get("guided_decoding"), dict):
+        resolved_sp_kwargs["guided_decoding"] = GuidedDecodingParams(
+            **resolved_sp_kwargs["guided_decoding"]
+        )
+
+    class _Proxy:
+        _serve_engine_wire_mode = "strict"
+        _prompt_tail = None
+        _engine_dead = False
+        _fatal_error = None
+        doing_shutdown = False
+        _frontend_id = 0
+        _wire_session_key = object()
+        _wire_decode_logged_handles = None
+        submit = GenerationExecutorProxy.submit
+        dispatch_result_task = GenerationExecutorProxy.dispatch_result_task
+        _get_result_queue_item = GenerationExecutorProxy._get_result_queue_item
+        _retire_postprocessed_result = GenerationExecutorProxy._retire_postprocessed_result
+
+        def __init__(self) -> None:
+            self._engine_max_seq_len = max_seq_len
+            self._get_next_client_id = iter([101, 102]).__next__
+            self._results = {}
+            self._thinking_requests = {}
+            self._thinking_lock = threading.Lock()
+            self.result_queue = Queue()
+            self.requests = []
+
+        def _send_request(self, request: object) -> None:
+            worker_request = _send_real_request(request, mode="strict")
+            if isinstance(request, CancellingRequest):
+                assert isinstance(worker_request, CancellingRequest)
+            else:
+                assert isinstance(worker_request, GenerationRequest)
+            self.requests.append(worker_request)
+
+        def _start_dispatch_threads(self) -> None:
+            pass
+
+        def _handle_background_error(self) -> None:
+            pass
+
+        def _get_logprob_params(self, request: GenerationRequest) -> None:
+            return None
+
+        def respond(self, cid: int, tokens: list[int], finish: FinishReason) -> None:
+            final = finish != FinishReason.NOT_FINISHED
+            self.result_queue.put(
+                ZmqStepResponse(
+                    client_id=cid,
+                    request_id=cid,
+                    result=ZmqStepResult(
+                        output_token_ids=[tokens],
+                        is_final=final,
+                        is_request_done=final,
+                        finish_reasons=[finish],
+                    ),
+                )
+            )
+            assert self.dispatch_result_task()
+
+    proxy = _Proxy()
+    request = GenerationRequest(
+        [1, 28],
+        sampling_params=SamplingParams(
+            end_id=2,
+            max_tokens=5,
+            logits_processor=BuiltinThinkingBudgetLogitsProcessor(1, [28], [30, 31]),
+            **resolved_sp_kwargs,
+        ),
+    )
+    if reject_match is not None:
+        with pytest.raises(StrictProtoWireError, match=reject_match):
+            proxy.submit(request)
+        assert not proxy.requests and not proxy._results
+        return
+    result = proxy.submit(request)
+    (phase_one,) = proxy.requests
+    assert phase_one.streaming and phase_one.sampling_params.logits_processor is None
+    proxy.respond(101, [10, 12], FinishReason.NOT_FINISHED)
+    assert len(proxy.requests) == 2
+    assert proxy.requests[1].id == 101
+    proxy.respond(101, [12], FinishReason.CANCELLED)
+    if max_seq_len is not None:
+        assert len(proxy.requests) == 2
+        assert result.result(timeout=2).outputs[0].token_ids == [10, 30]
+        assert result.outputs[0].finish_reason == "length"
+        assert not proxy._results and not proxy._thinking_requests
+        return
+    phase_two = proxy.requests[2]
+    assert phase_two.id == 102
+    assert phase_two.prompt_token_ids == [1, 28, 10, 30, 31]
+    assert phase_two.sampling_params.max_tokens == 2
+    proxy.respond(102, [20], FinishReason.END_ID)
+    result.result()
+    assert result.request_id == 101
+    assert result.outputs[0].token_ids == [10, 30, 31, 20]
+    assert not proxy._results and not proxy._thinking_requests
+
+
+@pytest.mark.parametrize("include_stop", [False, True])
+def test_strict_proxy_thinking_budget_honors_synthesized_stop_tokens(
+    include_stop: bool,
+) -> None:
+    import threading
+    from queue import Queue
+
+    from tensorrt_llm.bindings.executor import FinishReason
+    from tensorrt_llm.disaggregated_params import DisaggregatedParams
+    from tensorrt_llm.executor.request import CancellingRequest, GenerationRequest
+    from tensorrt_llm.llmapi.engine_client.proxy import GenerationExecutorProxy
+    from tensorrt_llm.llmapi.thinking_budget import (
+        ThinkingBudgetLogitsProcessor as BuiltinThinkingBudgetLogitsProcessor,
+    )
+    from tensorrt_llm.sampling_params import SamplingParams
+
+    class _Proxy:
+        _serve_engine_wire_mode = "strict"
+        _prompt_tail = None
+        _engine_dead = False
+        _fatal_error = None
+        doing_shutdown = False
+        _frontend_id = 0
+        _wire_session_key = object()
+        _wire_decode_logged_handles = None
+        submit = GenerationExecutorProxy.submit
+        dispatch_result_task = GenerationExecutorProxy.dispatch_result_task
+        _get_result_queue_item = GenerationExecutorProxy._get_result_queue_item
+        _retire_postprocessed_result = GenerationExecutorProxy._retire_postprocessed_result
+
+        def __init__(self) -> None:
+            self._engine_max_seq_len = None
+            self._get_next_client_id = iter(range(201, 220)).__next__
+            self._results = {}
+            self._thinking_requests = {}
+            self._thinking_lock = threading.Lock()
+            self.result_queue = Queue()
+            self.requests = []
+
+        def _send_request(self, request: object) -> None:
+            worker_request = _send_real_request(request, mode="strict")
+            self.requests.append(worker_request)
+
+        def _start_dispatch_threads(self) -> None:
+            pass
+
+        def _handle_background_error(self) -> None:
+            pass
+
+        def _get_logprob_params(self, request: GenerationRequest) -> None:
+            return None
+
+        def respond(self, cid: int, tokens: list[int], finish: FinishReason) -> None:
+            final = finish != FinishReason.NOT_FINISHED
+            self.result_queue.put(
+                ZmqStepResponse(
+                    client_id=cid,
+                    request_id=cid,
+                    result=ZmqStepResult(
+                        output_token_ids=[tokens],
+                        is_final=final,
+                        is_request_done=final,
+                        finish_reasons=[finish],
+                    ),
+                )
+            )
+            assert self.dispatch_result_task()
+
+    proxy = _Proxy()
+    # 1. Synthesized closing token 12 matches stop_token_ids=[12] -> stop immediately,
+    # honor include_stop_str_in_output, and submit zero phase-two requests.
+    req = GenerationRequest(
+        [1, 28],
+        sampling_params=SamplingParams(
+            end_id=2,
+            max_tokens=5,
+            stop_token_ids=[12],
+            include_stop_str_in_output=include_stop,
+            logits_processor=BuiltinThinkingBudgetLogitsProcessor(1, [28], [12, 13]),
+        ),
+        disaggregated_params=DisaggregatedParams(request_type="context_and_generation"),
+    )
+    res = proxy.submit(req)
+    proxy.respond(201, [11, 99], FinishReason.NOT_FINISHED)
+    assert len(proxy.requests) == 2 and isinstance(proxy.requests[1], CancellingRequest)
+    proxy.respond(201, [99], FinishReason.CANCELLED)
+    # Zero phase-two submissions (only phase-1 submit + cancel).
+    assert len(proxy.requests) == 2
+    done = res.result(timeout=2)
+    assert done.outputs[0].finish_reason == "stop"
+    assert done.outputs[0].stop_reason == 12
+    assert done.outputs[0].token_ids == ([11, 12] if include_stop else [11])
+    assert not proxy._results and not proxy._thinking_requests
+
+    if not include_stop:
+        # 2. prompt_ignore_length > original prompt length clamps to original prompt length on
+        # phase-two continuation; non-empty handoff DisaggregatedParams is still rejected.
+        with pytest.raises(StrictProtoWireError, match="aggregated decoder-only"):
+            proxy.submit(
+                GenerationRequest(
+                    [1, 28],
+                    sampling_params=SamplingParams(
+                        end_id=2,
+                        max_tokens=5,
+                        logits_processor=BuiltinThinkingBudgetLogitsProcessor(1, [28], [30]),
+                    ),
+                    disaggregated_params=DisaggregatedParams(
+                        request_type="context_and_generation", ctx_request_id=7
+                    ),
+                )
+            )
+        prompt = [1, 2, 3, 28]
+        p_req = GenerationRequest(
+            prompt,
+            sampling_params=SamplingParams(
+                end_id=2,
+                max_tokens=5,
+                frequency_penalty=0.5,
+                prompt_ignore_length=100,
+                logits_processor=BuiltinThinkingBudgetLogitsProcessor(1, [28], [30]),
+            ),
+            disaggregated_params=DisaggregatedParams(request_type="context_and_generation"),
+        )
+        p_res = proxy.submit(p_req)
+        proxy.respond(p_req.id, [10, 12], FinishReason.NOT_FINISHED)
+        proxy.respond(p_req.id, [12], FinishReason.CANCELLED)
+        phase_two = proxy.requests[-1]
+        assert isinstance(phase_two, GenerationRequest)
+        assert phase_two.prompt_token_ids == [*prompt, 10, 30]
+        assert phase_two.sampling_params.prompt_ignore_length == len(prompt)
+        proxy.respond(phase_two.id, [20], FinishReason.END_ID)
+        assert p_res.result(timeout=2).outputs[0].token_ids == [10, 30, 20]
+
+        # 3. LENGTH outranks STOP_WORDS at exact max_tokens boundary (token 12 preserved),
+        # and min_tokens suppresses single-token stops before the floor.
+        len_req = GenerationRequest(
+            [1, 28],
+            sampling_params=SamplingParams(
+                end_id=2,
+                max_tokens=2,
+                stop_token_ids=[12],
+                include_stop_str_in_output=False,
+                logits_processor=BuiltinThinkingBudgetLogitsProcessor(1, [28], [12, 13]),
+            ),
+        )
+        len_res = proxy.submit(len_req)
+        proxy.respond(len_req.id, [11, 99], FinishReason.NOT_FINISHED)
+        proxy.respond(len_req.id, [99], FinishReason.CANCELLED)
+        len_done = len_res.result(timeout=2)
+        assert len_done.outputs[0].finish_reason == "length"
+        assert len_done.outputs[0].token_ids == [11, 12]
+
+        min_req = GenerationRequest(
+            [1, 28],
+            sampling_params=SamplingParams(
+                end_id=2,
+                max_tokens=5,
+                min_tokens=4,
+                stop_token_ids=[12],
+                logits_processor=BuiltinThinkingBudgetLogitsProcessor(1, [28], [12, 13]),
+            ),
+        )
+        min_res = proxy.submit(min_req)
+        proxy.respond(min_req.id, [11, 99], FinishReason.NOT_FINISHED)
+        proxy.respond(min_req.id, [99], FinishReason.CANCELLED)
+        min_phase_two = proxy.requests[-1]
+        assert isinstance(min_phase_two, GenerationRequest)
+        assert min_phase_two.prompt_token_ids == [1, 28, 11, 12, 13]
+        assert min_phase_two.sampling_params.min_tokens == 1
+        proxy.respond(min_phase_two.id, [20], FinishReason.NOT_FINISHED)
+        proxy.respond(min_phase_two.id, [2], FinishReason.END_ID)
+        assert min_res.result(timeout=2).outputs[0].token_ids == [11, 12, 13, 20, 2]
+
+        # 4. Synthesized EOS (end_id=2) stops immediately with zero phase-two submissions.
+        eos_req = GenerationRequest(
+            [1, 28],
+            sampling_params=SamplingParams(
+                end_id=2,
+                max_tokens=5,
+                logits_processor=BuiltinThinkingBudgetLogitsProcessor(1, [28], [2, 13]),
+            ),
+        )
+        eos_res = proxy.submit(eos_req)
+        before_eos = len(proxy.requests)
+        proxy.respond(eos_req.id, [11, 99], FinishReason.NOT_FINISHED)
+        proxy.respond(eos_req.id, [99], FinishReason.CANCELLED)
+        assert len(proxy.requests) == before_eos + 1  # cancel only, no phase 2
+        eos_done = eos_res.result(timeout=2)
+        assert eos_done.outputs[0].finish_reason == "stop"
+        assert eos_done.outputs[0].token_ids == [11, 2]
+
+        # 5. ignore_eos=True disables synthesized stop sequences just like the worker.
+        ig_req = GenerationRequest(
+            [1, 28],
+            sampling_params=SamplingParams(
+                end_id=2,
+                max_tokens=5,
+                ignore_eos=True,
+                stop_token_ids=[12],
+                logits_processor=BuiltinThinkingBudgetLogitsProcessor(1, [28], [12, 13]),
+            ),
+        )
+        ig_res = proxy.submit(ig_req)
+        proxy.respond(ig_req.id, [11, 99], FinishReason.NOT_FINISHED)
+        proxy.respond(ig_req.id, [99], FinishReason.CANCELLED)
+        ig_phase_two = proxy.requests[-1]
+        assert isinstance(ig_phase_two, GenerationRequest)
+        assert ig_phase_two.prompt_token_ids == [1, 28, 11, 12, 13]
+        proxy.respond(ig_phase_two.id, [20, 21], FinishReason.LENGTH)
+        assert ig_res.result(timeout=2).outputs[0].token_ids == [11, 12, 13, 20, 21]
+
+        # 6. Below min_tokens, single-token stop_token_ids=[12] is skipped while multi-token
+        # stop [11, 12] still triggers and trims both tokens.
+        mt_sp = SamplingParams(
+            end_id=2,
+            max_tokens=5,
+            min_tokens=4,
+            stop_token_ids=[12],
+            include_stop_str_in_output=False,
+            logits_processor=BuiltinThinkingBudgetLogitsProcessor(1, [28], [12, 13]),
+        )
+        mt_sp._stop_word_ids = [[11, 12]]
+        mt_sp.stop = ["pair_stop"]
+        mt_req = GenerationRequest([1, 28], sampling_params=mt_sp)
+        mt_res = proxy.submit(mt_req)
+        before_mt = len(proxy.requests)
+        proxy.respond(mt_req.id, [11, 99], FinishReason.NOT_FINISHED)
+        proxy.respond(mt_req.id, [99], FinishReason.CANCELLED)
+        assert len(proxy.requests) == before_mt + 1  # cancel only, no phase 2
+        mt_done = mt_res.result(timeout=2)
+        assert mt_done.outputs[0].finish_reason == "stop"
+        assert mt_done.outputs[0].stop_reason == "pair_stop"
+        assert mt_done.outputs[0].token_ids == []
+
+        # 7. Multi-token stop sequence spanning prompt boundary matches on synthesized token
+        # for both include_stop_str_in_output=False and True.
+        for span_include_stop in (False, True):
+            span_sp = SamplingParams(
+                end_id=2,
+                max_tokens=5,
+                include_stop_str_in_output=span_include_stop,
+                logits_processor=BuiltinThinkingBudgetLogitsProcessor(0, [28], [12, 13]),
+            )
+            span_sp._stop_word_ids = [[28, 12]]
+            span_sp.stop = ["prompt_span"]
+            span_req = GenerationRequest([1, 28], sampling_params=span_sp)
+            span_res = proxy.submit(span_req)
+            before_count = len(proxy.requests)
+            proxy.respond(span_req.id, [99], FinishReason.NOT_FINISHED)
+            proxy.respond(span_req.id, [99], FinishReason.CANCELLED)
+            assert len(proxy.requests) == before_count + 1  # only cancel, no phase 2
+            span_done = span_res.result(timeout=2)
+            assert span_done.outputs[0].finish_reason == "stop"
+            assert span_done.outputs[0].stop_reason == "prompt_span"
+            assert span_done.outputs[0].token_ids == ([12] if span_include_stop else [])
+
+
+@pytest.mark.parametrize(
+    ("counts_whole", "worker_effective_max", "expect_truncated"),
+    [
+        (False, None, False),  # Helix + KVCacheManagerV1: int(8/2)=4, avail=6, max_tokens=5
+        (True, None, True),  # Helix + KVCacheManagerV2: whole seq 8, avail=2, truncates tag
+        (False, 2, True),  # Worker-reported effective_max_tokens=2 overrides fallback (auto->V2)
+        (True, 6, False),  # Worker-reported effective_max_tokens=6 overrides stale cap & Phase 2
+    ],
+)
+def test_strict_proxy_thinking_budget_cp_max_seq_len_parity(
+    counts_whole: bool,
+    worker_effective_max: int | None,
+    expect_truncated: bool,
+) -> None:
+    import threading
+    from queue import Queue
+
+    from tensorrt_llm.bindings.executor import FinishReason
+    from tensorrt_llm.executor.request import CancellingRequest, GenerationRequest
+    from tensorrt_llm.llmapi.engine_client.proxy import GenerationExecutorProxy
+    from tensorrt_llm.llmapi.thinking_budget import (
+        ThinkingBudgetLogitsProcessor as BuiltinThinkingBudgetLogitsProcessor,
+    )
+    from tensorrt_llm.sampling_params import SamplingParams
+
+    class _Proxy:
+        _serve_engine_wire_mode = "strict"
+        _prompt_tail = None
+        _engine_dead = False
+        _fatal_error = None
+        doing_shutdown = False
+        _frontend_id = 0
+        _wire_session_key = object()
+        _wire_decode_logged_handles = None
+        _engine_max_seq_len = 10
+        _engine_cp_size = 2
+        _engine_max_seq_len_counts_whole_sequence = counts_whole
+        submit = GenerationExecutorProxy.submit
+        dispatch_result_task = GenerationExecutorProxy.dispatch_result_task
+        _get_result_queue_item = GenerationExecutorProxy._get_result_queue_item
+        _retire_postprocessed_result = GenerationExecutorProxy._retire_postprocessed_result
+
+        def __init__(self) -> None:
+            self._get_next_client_id = iter(range(301, 310)).__next__
+            self._results = {}
+            self._thinking_requests = {}
+            self._thinking_lock = threading.Lock()
+            self.result_queue = Queue()
+            self.requests = []
+
+        def _send_request(self, request: object) -> None:
+            self.requests.append(_send_real_request(request, mode="strict"))
+
+        def _start_dispatch_threads(self) -> None:
+            pass
+
+        def _handle_background_error(self) -> None:
+            pass
+
+        def _get_logprob_params(self, request: GenerationRequest) -> None:
+            return None
+
+        def respond(
+            self,
+            cid: int,
+            tokens: list[int],
+            finish: FinishReason,
+            *,
+            effective_max_tokens: int | None = None,
+        ) -> None:
+            final = finish != FinishReason.NOT_FINISHED
+            self.result_queue.put(
+                ZmqStepResponse(
+                    client_id=cid,
+                    request_id=cid,
+                    result=ZmqStepResult(
+                        output_token_ids=[tokens],
+                        is_final=final,
+                        is_request_done=final,
+                        finish_reasons=[finish],
+                        effective_max_tokens=effective_max_tokens,
+                    ),
+                )
+            )
+            assert self.dispatch_result_task()
+
+    proxy = _Proxy()
+    # Prompt length 8 with cp_size=2, max_seq_len=10, max_tokens=5, 1-token budget,
+    # and 2-token closing tag [30, 31].
+    req = GenerationRequest(
+        [1, 2, 3, 4, 5, 6, 7, 28],
+        sampling_params=SamplingParams(
+            end_id=2,
+            max_tokens=6 if worker_effective_max == 6 else 5,
+            logits_processor=BuiltinThinkingBudgetLogitsProcessor(1, [28], [30, 31]),
+        ),
+    )
+    res = proxy.submit(req)
+    proxy.respond(
+        req.id, [10, 12], FinishReason.NOT_FINISHED, effective_max_tokens=worker_effective_max
+    )
+    assert isinstance(proxy.requests[1], CancellingRequest)
+    proxy.respond(req.id, [12], FinishReason.CANCELLED)
+    if expect_truncated:
+        assert len(proxy.requests) == 2
+        done = res.result(timeout=2)
+        assert done.outputs[0].finish_reason == "length"
+        assert done.outputs[0].token_ids == [10, 30]
+    else:
+        assert len(proxy.requests) == 3
+        phase_two = proxy.requests[2]
+        assert isinstance(phase_two, GenerationRequest)
+        assert phase_two.prompt_token_ids == [1, 2, 3, 4, 5, 6, 7, 28, 10, 30, 31]
+        if worker_effective_max == 6:
+            assert phase_two.sampling_params.max_tokens == 3
+            # Second cutoff on Phase 2 without worker_effective_max must honor remaining=3
+            # and synthesize closing token 30 (stale fallback _max_tokens=2 would emit 0).
+            proxy.respond(phase_two.id, [28, 11, 12], FinishReason.NOT_FINISHED)
+            assert isinstance(proxy.requests[3], CancellingRequest)
+            proxy.respond(phase_two.id, [12], FinishReason.CANCELLED)
+            assert len(proxy.requests) == 4
+            done = res.result(timeout=2)
+            assert done.outputs[0].finish_reason == "length"
+            assert done.outputs[0].token_ids == [10, 30, 31, 28, 11, 30]
+        else:
+            assert phase_two.sampling_params.max_tokens == 2
+            proxy.respond(phase_two.id, [20, 21], FinishReason.LENGTH)
+            done = res.result(timeout=2)
+            assert done.outputs[0].finish_reason == "length"
+            assert done.outputs[0].token_ids == [10, 30, 31, 20, 21]
+
+
+def test_worker_publish_emits_effective_max_tokens_on_first_row_only() -> None:
+    from types import SimpleNamespace
+
+    from tensorrt_llm.bindings.executor import FinishReason
+    from tensorrt_llm.executor.request import GenerationRequest
+    from tensorrt_llm.executor.zmq_wire.worker_bridge import (
+        record_request_effective_max_tokens,
+        reset_worker_wire_state,
+        worker_decode_raw_frame,
+        worker_publish_responses,
+    )
+    from tensorrt_llm.llmapi.engine_client.zmq_wire import (
+        proxy_decode_raw_frame,
+        proxy_send_request,
+    )
+    from tensorrt_llm.sampling_params import SamplingParams
+
+    key = os.urandom(32)
+    req_q = _CapQueue(key)
+    res_q = _CapQueue(key)
+    # 1. Decode-before-publish with proxy_holds_results=True (_results[cid] is None):
+    # _reconstruct_generation_request pre-creates stream state with effective_max_tokens=0;
+    # record_request_effective_max_tokens populates the cap (2) before publishing.
+    wire_req = GenerationRequest(
+        [1, 2, 3, 4, 5, 6, 7, 28], sampling_params=SamplingParams(max_tokens=5), streaming=True
+    ).set_id(77)
+    assert proxy_send_request(req_q, wire_req, mode="strict")
+    worker = _fake_worker(_results={77: None}, result_queue=res_q)
+    try:
+        (decoded_req,) = worker_decode_raw_frame(req_q.sent[0], key, worker=worker)
+        assert isinstance(decoded_req, GenerationRequest) and decoded_req._decoded_from_proto_wire
+        decoded_req._wire_effective_max_tokens = 2
+        record_request_effective_max_tokens(worker, decoded_req.id, 2)
+        step1 = ZmqStepResponse(
+            client_id=77,
+            request_id=77,
+            result=ZmqStepResult(
+                output_token_ids=[[10]],
+                is_final=False,
+                is_request_done=False,
+                finish_reasons=[FinishReason.NOT_FINISHED],
+            ),
+        )
+        step2 = ZmqStepResponse(
+            client_id=77,
+            request_id=77,
+            result=ZmqStepResult(
+                output_token_ids=[[11]],
+                is_final=False,
+                is_request_done=False,
+                finish_reasons=[FinishReason.NOT_FINISHED],
+            ),
+        )
+        step3 = ZmqStepResponse(
+            client_id=77,
+            request_id=77,
+            result=ZmqStepResult(
+                output_token_ids=[[12]],
+                is_final=True,
+                is_request_done=True,
+                finish_reasons=[FinishReason.LENGTH],
+            ),
+        )
+        # Same-batch [step1, step2] emits effective_max_tokens on row 1 only; next batch omits it.
+        assert worker_publish_responses(worker, [step1, step2], mode="strict")
+        assert worker_publish_responses(worker, [step3], mode="strict")
+        decoded1, decoded2 = proxy_decode_raw_frame(res_q.sent[0], key)
+        (decoded3,) = proxy_decode_raw_frame(res_q.sent[1], key)
+        assert decoded1.result.effective_max_tokens == 2
+        assert not decoded2.result.effective_max_tokens
+        assert not decoded3.result.effective_max_tokens
+
+        # 2. Decode-before-publish fallback via _results[cid]._generation_request._wire_effective_max_tokens.
+        wire_req2 = GenerationRequest(
+            [1, 2, 3, 4], sampling_params=SamplingParams(max_tokens=5), streaming=True
+        ).set_id(78)
+        assert proxy_send_request(req_q, wire_req2, mode="strict")
+        (decoded_req2,) = worker_decode_raw_frame(req_q.sent[1], key, worker=worker)
+        decoded_req2._wire_effective_max_tokens = 3
+        worker._results[78] = SimpleNamespace(
+            sampling_params=decoded_req2.sampling_params,
+            _streaming=True,
+            _generation_request=decoded_req2,
+            _logprob_params=None,
+            clear_logprob_params=lambda: None,
+        )
+        r78 = ZmqStepResponse(
+            client_id=78,
+            request_id=78,
+            result=ZmqStepResult(
+                output_token_ids=[[15]],
+                is_final=True,
+                is_request_done=True,
+                finish_reasons=[FinishReason.LENGTH],
+            ),
+        )
+        assert worker_publish_responses(worker, [r78], mode="strict")
+        (decoded78,) = proxy_decode_raw_frame(res_q.sent[2], key)
+        assert decoded78.result.effective_max_tokens == 3
+    finally:
+        reset_worker_wire_state(worker)
+
+
+def test_dense_embedding_bias_size_rejects_0d_and_2d_with_value_error() -> None:
+    from types import SimpleNamespace
+
+    import numpy as np
+
+    from tensorrt_llm.executor.zmq_wire.codec import dense_embedding_bias_size
+
+    for bad in (np.array(1.0, dtype=np.float32), np.zeros((2, 2), dtype=np.float32)):
+        with pytest.raises(ValueError, match="embedding_bias must be 1D"):
+            dense_embedding_bias_size(SimpleNamespace(embedding_bias=bad, logit_bias=None))
+    assert (
+        dense_embedding_bias_size(
+            SimpleNamespace(embedding_bias=np.zeros((4,), dtype=np.float32), logit_bias=None)
+        )
+        == 4
+    )
+
+
+@pytest.mark.parametrize("watermarking", [None, True, False])
+def test_watermarking_and_decoder_prefix_round_trip(watermarking: bool | None) -> None:
+    from tensorrt_llm.executor.request import GenerationRequest
+    from tensorrt_llm.sampling_params import SamplingParams
+
+    sp = SamplingParams(max_tokens=8, watermarking=watermarking)
+    sp._decoder_output_token_prefix = (12, 13)
+    req = GenerationRequest([1, 12, 13], sampling_params=sp).set_id(82)
+    rebuilt = _send_real_request(req, mode="strict").sampling_params
+    assert rebuilt.watermarking is watermarking
+    assert rebuilt._decoder_output_token_prefix == (12, 13)
+    assert rebuilt.max_tokens == 8
 
 
 @pytest.mark.parametrize(
@@ -1759,15 +2520,26 @@ def test_embedding_bias_sparse_and_dense_validation() -> None:
     assert isinstance(rebuilt.sampling_params.embedding_bias, tuple)
     assert rebuilt.sampling_params.embedding_bias == ((42, -0.5), (-1, -2.5), (999999, 1.0))
 
-    # Dense embedding_bias falls back to pickle in auto mode and raises StrictProtoWireError
-    # in strict mode so C++ length/shape checks are never silently bypassed.
+    from tensorrt_llm.executor.utils import ErrorResponse
+
+    # Trailing zeros are compressed, but the worker still checks the original dense length.
     reset_global_wire_stats()
-    sp_dense = SamplingParams(max_tokens=4, embedding_bias=[1.0] * 5)
+    sp_dense = SamplingParams(max_tokens=4, embedding_bias=[0.0, 1.5, 0.0, -2.25, 0.0])
     req_dense = GenerationRequest([1, 2, 3], sampling_params=sp_dense).set_id(202)
-    assert _send_real_request(req_dense, mode="auto") is None
-    assert get_global_wire_stats()["pickle_fallbacks"] == 1
-    with pytest.raises(StrictProtoWireError, match="embedding_bias"):
+    rebuilt = _send_real_request(
+        req_dense, mode="strict", worker=types.SimpleNamespace(vocab_size=5)
+    )
+    assert rebuilt.sampling_params.embedding_bias == ((1, 1.5), (3, -2.25))
+    for vocab_size in (4, 6):
+        invalid = _send_real_request(
+            req_dense, mode="strict", worker=types.SimpleNamespace(vocab_size=vocab_size)
+        )
+        assert isinstance(invalid, ErrorResponse)
+        assert f"embedding_bias length 5 must equal vocab_size {vocab_size}" in invalid.error_msg
+    sp_dense.embedding_bias = [float("nan")]
+    with pytest.raises(StrictProtoWireError, match="values must be finite"):
         _send_real_request(req_dense, mode="strict")
+    assert get_global_wire_stats()["pickle_fallbacks"] == 0
     reset_global_wire_stats()
 
     # Helper-level _extract_logit_bias still sparsifies valid 1D dense lists and rejects non-1D.
@@ -5055,6 +5827,7 @@ def test_zero_delta_last_token_timing_distinguishes_final_from_streaming() -> No
 def test_proxy_submit_pops_results_when_request_sender_closed() -> None:
     """proxy.submit pops request.id from _results when closed _request_sender drops the request."""
     import queue as _queue
+    import threading
 
     from tensorrt_llm.executor.request import GenerationRequest
     from tensorrt_llm.llmapi.engine_client.proxy import GenerationExecutorProxy, _RequestSender
@@ -5073,6 +5846,9 @@ def test_proxy_submit_pops_results_when_request_sender_closed() -> None:
         proxy._engine_dead = False
         proxy._fatal_error = None
         proxy._results = {}
+        proxy.doing_shutdown = False
+        proxy._thinking_requests = {}
+        proxy._thinking_lock = threading.Lock()
         proxy._last_client_id = 0
         proxy._num_frontends = 1
         proxy._frontend_id = 0
@@ -5598,8 +6374,8 @@ def test_ipc_auto_mode_rejects_malformed_magic_frames_before_pickle(
     with monkeypatch.context() as mp:
         mp.setattr(ipc_mod.pickle, "loads", _fail_pickle)
 
-        # (a) Signed frame starting with 0x53 and unknown channel_tag 0x06 raises FrameFormatError.
-        unknown_tag_body = bytes([FRAME_MAGIC, 0x06]) + b"\x00" * 10
+        # (a) Signed frame starting with 0x53 and unknown channel_tag 0xff raises FrameFormatError.
+        unknown_tag_body = bytes([FRAME_MAGIC, 0xFF]) + b"\x00" * 10
         unknown_tag_sig = hmac.new(key, unknown_tag_body, hashlib.sha256).digest()
         with pytest.raises(FrameFormatError, match="Unknown serve_engine channel_tag"):
             q_auto._parse_data(unknown_tag_body + unknown_tag_sig)
@@ -9779,10 +10555,10 @@ def test_proxy_decode_preserves_empty_additional_outputs_dicts() -> None:
     assert decoded_stream.result.additional_generation_outputs == {}
 
 
-def test_trimmed_prompt_tail_request_in_worker_publish_and_strict_proxy_rejection(
+def test_trimmed_prompt_tail_request_in_worker_publish_and_strict_peer_validation(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Trimmed GenerationRequest works in auto worker_publish/pickle tracking; strict rejects prompt tail."""
+    """Track full length after pickle trimming and validate the strict peer version."""
     from tensorrt_llm.executor import base_worker
     from tensorrt_llm.executor.request import GenerationRequest
     from tensorrt_llm.executor.zmq_wire import worker_bridge
@@ -9860,12 +10636,13 @@ def test_trimmed_prompt_tail_request_in_worker_publish_and_strict_proxy_rejectio
         assert dec_rsp.result.usage is not None
         assert dec_rsp.result.usage["prompt_tokens"] == 6
 
-        # 3. Strict mode rejects gen_prompt_tail_tokens at proxy construction (validator + frontend proxy).
-        _validate_serve_engine_prompt_tail(64, "auto")
-        _validate_serve_engine_prompt_tail(0, "strict")
-        _validate_serve_engine_prompt_tail(None, "strict")
+        # 3. A strict frontend requires v1.2 to send trimmed prompts.
+        _validate_serve_engine_prompt_tail(64, "auto", 1)
+        _validate_serve_engine_prompt_tail(0, "strict", 1)
+        _validate_serve_engine_prompt_tail(None, "strict", 1)
+        _validate_serve_engine_prompt_tail(64, "strict", 2)
         with pytest.raises(ValueError, match="gen_prompt_tail_tokens"):
-            _validate_serve_engine_prompt_tail(64, "strict")
+            _validate_serve_engine_prompt_tail(64, "strict", 1)
 
         with monkeypatch.context() as mp:
             mp.setenv("TLLM_ENGINE_PROTO_MODE", "strict")
