@@ -23,7 +23,9 @@ verdict that is the same on every rank. When it says park, every rank waits:
   ``FOLLOWER_BOUND_S``. Its first ring during the pace, or since the pass's
   snapshot, is relayed to the leader. A follower on the leader's node relays
   by writing the leader's eventfd, which it received at setup; one on another
-  node relays with a record on its relay endpoint.
+  node relays with a record on its relay endpoint. A relay never waits: a
+  record the endpoint takes in part goes first with the next relay, and one
+  it cannot take now does not go, so the leader's bound ends that pace.
 - **A deadline** a rank registered with its doorbell (``wake_by``, as the
   executor's control drain does) ends the pace by then, as it ends a single
   rank's wait: the leader's wait ends there, and a follower relays when it
@@ -109,6 +111,8 @@ class PaceGroup:
         # Relays still sending (from any ringing thread), which close() waits for.
         self._relaying = 0
         self._relays_done = threading.Condition(self._lock)
+        # Held by the relay sending on the relay endpoint: NIQL's caller serializes an endpoint.
+        self._send_lock = threading.Lock()
         self._epoch = 0
         self._poller = None
         # The leader: each relay pair by the descriptor its wait polls.
@@ -218,8 +222,7 @@ class PaceGroup:
             self._relayed = False
         self._progress.set_relay(self.relay)
         try:
-            if self._progress.rings() != since:
-                self.relay()
+            # The pace's bounds count from its start, before any relay.
             now = time.monotonic()
             bound = now + FOLLOWER_BOUND_S
             own = None if timeout is None else now + timeout
@@ -227,6 +230,8 @@ class PaceGroup:
             deadline = self._progress.next_deadline()
             if deadline is not None and (own is None or deadline < own):
                 own = deadline
+            if self._progress.rings() != since:
+                self.relay()
             while True:
                 until = bound if own is None else min(own, bound)
                 if self._await_go(epoch, until):
@@ -274,7 +279,15 @@ class PaceGroup:
                 pass  # a stale or foreign record: wait on
 
     def relay(self) -> None:
-        """Tell the leader this rank progressed, once per pace; called from any ringing thread."""
+        """Tell the leader this rank progressed, once per pace; called from any ringing thread.
+
+        A relay never waits. On the relay endpoint it sends only while no other
+        relay does, since the endpoint's calls must not overlap, and only what
+        the transport takes at once: a record taken in part goes first with the
+        next relay. A record that does not go leaves the pace to the leader's
+        bound, and a relay that found another still sending leaves it to that
+        one, since a relay of any pace ends the leader's next.
+        """
         with self._lock:
             if self._relayed:
                 return
@@ -284,9 +297,14 @@ class PaceGroup:
         try:
             if self._leader_fd is not None:
                 os.eventfd_write(self._leader_fd, 1)
-            elif self._relays:
-                _, channel, key = self._relays[0]
-                channel.send(remote_wake.seal(key, remote_wake.pace_record(False, epoch)))
+            elif self._relays and self._send_lock.acquire(blocking=False):
+                try:
+                    _, channel, key = self._relays[0]
+                    channel.send_nowait(
+                        remote_wake.seal(key, remote_wake.pace_record(False, epoch))
+                    )
+                finally:
+                    self._send_lock.release()
         except OSError:
             pass  # the leader is gone: this rank leaves at its bound
         finally:
@@ -299,14 +317,15 @@ class PaceGroup:
         """Close the pace's own channels, word and eventfd; any end, in any order.
 
         The leader's wake group closes first: it publishes on the word. A relay
-        still sending (finishing a TCP frame, within its send deadline) is
-        waited for first, and no other starts: its channel or eventfd must not
-        close under it. One that outlives its own deadline leaves the relay
-        channels and the eventfd open, for the process's exit to free.
+        still sending (on any ringing thread) is waited for first, and no other
+        starts: its channel or eventfd must not close under it. One still
+        sending after remote_wake's send deadline leaves the relay channels and
+        the eventfd open, for the process's exit to free.
         """
         with self._lock:
             self._relayed = True
-            # A relay's send finishes by its own deadline, remote_wake's _FINISH_S from its start.
+            # A relay never waits in its send; remote_wake's send deadline bounds the wait for one
+            # all the same.
             ends = time.monotonic() + remote_wake._FINISH_S
             while self._relaying and (left := ends - time.monotonic()) > 0:
                 self._relays_done.wait(left)
