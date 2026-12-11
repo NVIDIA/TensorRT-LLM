@@ -1912,13 +1912,19 @@ def test_paced_wait_pauses_hang_detection(monkeypatch) -> None:
 
 def test_a_paced_receive_rings_when_its_admission_fence_completes(monkeypatch) -> None:
     """A receive published only after its admission fence has the fence ring
-    the doorbell, so the poll that publishes it follows the fence."""
+    the doorbell, so the poll that publishes it follows the fence. The fence
+    rings on the coordinator's executor's own helper (its pacing token)."""
     for name in ("TRTLLM_DISABLE_KV_CACHE_TRANSFER_OVERLAP", "TRTLLM_DISAGG_BENCHMARK_GEN_ONLY"):
         monkeypatch.delenv(name, raising=False)
     rung_after = []
-    monkeypatch.setattr(coordinator_module.TRANSFER_PROGRESS, "ring_after", rung_after.append)
+    monkeypatch.setattr(
+        coordinator_module.TRANSFER_PROGRESS,
+        "ring_after",
+        lambda fence, owner: rung_after.append((fence, owner)),
+    )
     h = _Harness(defer_unready_gen_receives=True)
     h.coordinator._paces_on_progress = True
+    owner = h.coordinator._pacing_owner = object()
     fence = Mock()
     fence.query.return_value = False
     h.kv_cache_manager.take_disagg_receive_ready = Mock(return_value=fence)
@@ -1928,7 +1934,7 @@ def test_a_paced_receive_rings_when_its_admission_fence_completes(monkeypatch) -
 
     h.coordinator.receive_gen_init([request])
 
-    assert rung_after == [fence]
+    assert rung_after == [(fence, owner)]
 
 
 def test_a_receive_whose_fence_cannot_ring_is_polled_until_it_is_published(monkeypatch) -> None:
@@ -1941,7 +1947,7 @@ def test_a_receive_whose_fence_cannot_ring_is_polled_until_it_is_published(monke
     for name in ("TRTLLM_DISABLE_KV_CACHE_TRANSFER_OVERLAP", "TRTLLM_DISAGG_BENCHMARK_GEN_ONLY"):
         monkeypatch.delenv(name, raising=False)
 
-    def cannot_start(fence):
+    def cannot_start(fence, owner):
         raise RuntimeError("can't start new thread")
 
     monkeypatch.setattr(coordinator_module.TRANSFER_PROGRESS, "ring_after", cannot_start)
