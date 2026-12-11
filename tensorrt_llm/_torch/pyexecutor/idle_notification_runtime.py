@@ -1404,7 +1404,8 @@ class IdleNotificationRuntime:
         ``links`` are the leader's ``(follower, channel, key)`` per follower,
         or this follower's own; on the leader, ``peers`` holds each follower's
         blob and ``blobs`` its own blob for each (``None`` where it failed
-        for that follower: ``led`` says why). With ``dial_s``, each of the
+        for that follower: ``led`` says why, and the leader dials none of
+        them, even one whose link is in ``links``). With ``dial_s``, each of the
         leader's connections has at most that long. ``pinned_only`` maps each
         follower whose pair may use only its pinned path to the screen's
         refusal of its plain one; where NIQL fell back to that path, either
@@ -1430,6 +1431,8 @@ class IdleNotificationRuntime:
                 mine = _lost_pin(pinned_only.get(rank), links[0][1])
         elif rank == 0:
             for follower, channel, _ in links:
+                if follower in led:
+                    continue  # failed here before the scatter: it got no blob to connect to
                 until = deadline if dial_s is None else min(time.monotonic() + dial_s, deadline)
                 try:
                     channel.connect(peers[follower], until)
@@ -1542,15 +1545,20 @@ class IdleNotificationRuntime:
                             ),
                             None,
                         )
-                    offer = (
-                        channel.blob(),
-                        key,
-                        info["device"],
-                        info["port"],
-                        None if card is None else card.link,
-                        None if card is None else card.vrf,
-                        info.get("fabric_tier", 0),
-                    )
+                    # A failed read of the blob fails this follower in the vote below, as a
+                    # channel that failed to open; the channel closes with the unagreed links.
+                    try:
+                        offer = (
+                            channel.blob(),
+                            key,
+                            info["device"],
+                            info["port"],
+                            None if card is None else card.link,
+                            None if card is None else card.vrf,
+                            info.get("fabric_tier", 0),
+                        )
+                    except OSError as error:
+                        mine = f"blob: {_error_name(error)}"
             offers = self._comm.gather(offer, root=0)
             blobs = None
             peers: dict[int, bytes] = {}
@@ -1582,8 +1590,15 @@ class IdleNotificationRuntime:
                         )
                         continue
                     links.append((follower, channel, key))
+                    try:
+                        blobs[follower] = channel.blob()
+                    except OSError as error:
+                        # Its scatter entry stays empty, and the link closes with the unagreed.
+                        led[follower] = (
+                            f"the leader's blob on {card[0]} port {card[1]}: {_error_name(error)}"
+                        )
+                        continue
                     peers[follower] = blob
-                    blobs[follower] = channel.blob()
             failed = self._link(rank, followers, links, peers, blobs, mine, led, deadline)
             agreed = {follower for follower in followers if follower not in failed}
         finally:
@@ -1818,8 +1833,13 @@ class IdleNotificationRuntime:
                         led[follower] = f"the leader's endpoint: {_error_name(error)}"
                         continue
                     links.append((follower, channel, theirs[follower][1]))
+                    try:
+                        blobs[follower] = channel.blob()
+                    except OSError as error:
+                        # Its scatter entry stays empty, and the link closes with the unagreed.
+                        led[follower] = f"the leader's blob: {_error_name(error)}"
+                        continue
                     peers[follower] = theirs[follower][0]
-                    blobs[follower] = channel.blob()
             pinned_only = {f: plan[3] for f, plan in dialing.items() if plan[3] is not None}
             missed = self._link(
                 rank, wanted, links, peers, blobs, mine, led, deadline, _REMOTE_DIAL_S, pinned_only
