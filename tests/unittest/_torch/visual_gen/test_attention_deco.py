@@ -741,9 +741,11 @@ def test_deco_whole_units_and_split_tail_follow_the_scores(
     smallest = min(n for n in range(2, num_heads + 1) if num_heads % n == 0)
     for groups in sorted({smallest, num_heads}):
         k_grouped, v_grouped = (x[:, :, ::groups].contiguous() for x in (k, v))
-        repeated = [x.repeat_interleave(groups, dim=2) for x in (k_grouped, v_grouped)]
+        k_repeated, v_repeated = (
+            x.repeat_interleave(groups, dim=2) for x in (k_grouped, v_grouped)
+        )
         out = _kernels(q, k_grouped, v_grouped, v_dtype, valid_seq_lens=lens)
-        assert torch.equal(out, _kernels(q, *repeated, v_dtype, valid_seq_lens=lens))
+        assert torch.equal(out, _kernels(q, k_repeated, v_repeated, v_dtype, valid_seq_lens=lens))
 
 
 @pytest.mark.parametrize("v_dtype", V_DTYPES)
@@ -1227,9 +1229,11 @@ def test_deco_reads_the_slices_of_a_fused_projection(
     ).bfloat16()
     wide_q, wide_k, wide_v = wide[:, :, : 2 * groups], wide[:, :, -4:-2], wide[:, :, -2:]
     assert deco_attention.token_rows(wide_k) and wide_k.stride(1) == wide_q.stride(1)
-    repeated = [x.repeat_interleave(groups, dim=2) for x in (wide_k, wide_v)]
+    k_repeated, v_repeated = (x.repeat_interleave(groups, dim=2) for x in (wide_k, wide_v))
     for valid_seq_lens in (None, lens):
-        expected = _kernels(wide_q.contiguous(), *repeated, v_dtype, valid_seq_lens=valid_seq_lens)
+        expected = _kernels(
+            wide_q.contiguous(), k_repeated, v_repeated, v_dtype, valid_seq_lens=valid_seq_lens
+        )
         actual = _kernels(wide_q, wide_k, wide_v, v_dtype, valid_seq_lens=valid_seq_lens)
         assert torch.equal(actual, expected)
     attn = _backend(num_heads, deco_recipe(v_dtype))
