@@ -29,6 +29,7 @@ from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.quantization.utils.fp4_utils import NVFP4_SF_VEC_SIZE
 
+from ..custom_ops.fast_custom_op import fast_custom_op
 from ..cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE, IS_CUTLASS_DSL_RUBIN_AVAILABLE
 from ..distributed import AllReduceParams
 from ..locality_domain.policy import LocalityDomainExecutionPlanner, LocalityDomainPolicy
@@ -132,7 +133,7 @@ def create_mla_outputs_impl(hidden_states: torch.Tensor, layer_idx: str) -> torc
     return outputs[0]
 
 
-@torch.library.custom_op("trtllm::create_mla_outputs", mutates_args=())
+@fast_custom_op("trtllm::create_mla_outputs", mutates_args=(), device_types=None)
 def create_mla_outputs(hidden_states: torch.Tensor, layer_idx: str) -> torch.Tensor:
     return create_mla_outputs_impl(hidden_states, layer_idx)
 
@@ -142,9 +143,11 @@ def _create_mla_outputs_fake(hidden_states: torch.Tensor, layer_idx: str) -> tor
     return create_mla_outputs_impl(hidden_states, layer_idx)
 
 
-@torch.library.custom_op(
+@fast_custom_op(
     "trtllm::mla_custom_op_inplace",
     mutates_args=("output",),
+    device_types=None,
+    disable_grad=True,
 )
 def mla_custom_op_inplace(
     hidden_states: torch.Tensor,
@@ -172,6 +175,19 @@ def mla_custom_op_inplace(
         attn_output=[output],
         latent_cache_gen=latent_cache_gen,
     )
+
+
+@mla_custom_op_inplace.register_fake
+def _mla_custom_op_inplace_fake(
+    hidden_states: torch.Tensor,
+    position_ids: Optional[torch.Tensor],
+    layer_idx: str,
+    output: torch.Tensor,
+    latent_cache_gen: Optional[torch.Tensor],
+    hidden_states_fp4: Optional[torch.Tensor] = None,
+    hidden_states_sf: Optional[torch.Tensor] = None,
+) -> None:
+    return None
 
 
 maybe_bcg_mla_custom_op_inplace = eager_on_graph(mla_custom_op_inplace)
@@ -253,36 +269,6 @@ def _uses_dense_fp4_mla(mla: "MLA") -> bool:
     )
 
 
-def _expand_mla_context_kv(
-    mla: "MLA",
-    compressed_kv: torch.Tensor,
-    k_pe: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Up-project compressed KV to per-head K and V with one wide GEMM.
-
-    Returns K as [tokens, heads * qk_head_dim], the projected K without RoPE
-    followed by ``k_pe`` repeated for every head, and V as
-    [tokens, heads * v_head_dim], a view of the projection's output. The FP4
-    chunked prefill expands its partitions this way; ``MLA._expand_context_kv``
-    is the expansion of the FP8/BF16 paths.
-    """
-    kv = mla._project_context_kv(compressed_kv)
-    k_nope, v = kv.split(
-        [
-            mla.num_context_heads * mla.qk_nope_head_dim,
-            mla.num_context_heads * mla.v_head_dim,
-        ],
-        -1,
-    )
-    k_nope = k_nope.view(-1, mla.num_context_heads, mla.qk_nope_head_dim)
-    k_pe = k_pe.view(-1, 1, mla.qk_rope_head_dim)
-    k = maybe_compiled_cat(
-        (k_nope, k_pe.expand(-1, mla.num_context_heads, -1)),
-        dim=-1,
-    )
-    return k.view(-1, mla.num_context_heads * mla.qk_head_dim), v
-
-
 def _run_mla_chunked_prefill_partitions(
     mla: "MLA",
     trtllm_attention: "TrtllmAttention",
@@ -296,15 +282,14 @@ def _run_mla_chunked_prefill_partitions(
         [torch.Tensor, torch.Tensor, AttentionForwardArgs, Optional[int], Optional[int]],
         torch.Tensor,
     ],
-    expand_kv: Callable[[torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor]],
     include_helix_plan: bool = False,
 ) -> torch.Tensor:
     """Attend the current chunk to its cached prefix, one KV partition at a time.
 
     The cached prefix is read back in ``chunked_loop_num`` partitions, each
     attended without a mask, and the current chunk's own KV comes last under
-    the causal mask. ``expand_kv(compressed_kv, k_pe)`` up-projects a
-    partition's latent KV to per-head K and V, and ``run_partition(k, v,
+    the causal mask. ``mla._expand_context_kv(compressed_kv, k_pe)`` up-projects
+    a partition's latent KV to per-head K and V, and ``run_partition(k, v,
     forward_args, loop_idx, cached_kv_tokens)`` attends it and returns its
     output. ``loop_idx`` and ``cached_kv_tokens``, the tokens the partition
     read back, are None for the current chunk. Every partition's output and
@@ -364,7 +349,7 @@ def _run_mla_chunked_prefill_partitions(
         chunked_compressed_kv, chunked_k_pe = trtllm_attention.load_chunked_kv_cache_for_mla(
             **load_kwargs
         )
-        chunked_k, chunked_v = expand_kv(chunked_compressed_kv, chunked_k_pe)
+        chunked_k, chunked_v = mla._expand_context_kv(chunked_compressed_kv, chunked_k_pe)
         # Release the activation memory before the attention call.
         chunked_compressed_kv = None
         chunked_k_pe = None
@@ -391,7 +376,7 @@ def _run_mla_chunked_prefill_partitions(
         )
 
     # Last, the KV of the current chunk itself.
-    current_k, current_v = expand_kv(compressed_kv, current_k_pe)
+    current_k, current_v = mla._expand_context_kv(compressed_kv, current_k_pe)
     forward_args = make_partition_forward_args(PredefinedAttentionMask.CAUSAL)
     temp_attn_output = run_partition(current_k, current_v, forward_args, None, None)
     current_k = None
@@ -1615,7 +1600,6 @@ class MLA(nn.Module):
             attn_metadata,
             output,
             run_partition=run_fp4_partition,
-            expand_kv=functools.partial(_expand_mla_context_kv, self),
         )
 
     def forward_context_with_chunked_prefill(
@@ -1678,7 +1662,6 @@ class MLA(nn.Module):
                 attn_metadata,
                 output,
                 run_partition=run_default_partition,
-                expand_kv=self._expand_context_kv,
                 include_helix_plan=True,
             )
         finally:

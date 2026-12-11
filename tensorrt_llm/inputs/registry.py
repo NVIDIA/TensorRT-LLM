@@ -222,6 +222,12 @@ class BaseMultimodalInputProcessor(ABC):
     # inputs to `call_with_token_ids` instead of detokenizing upstream.
     supports_token_id_mm_expansion: ClassVar[bool] = False
 
+    # Whether a model's native Python chat renderer emits single-token media pad
+    # IDs directly and this processor expands them in token space. Kept distinct
+    # from `supports_token_id_mm_expansion`, which also covers processors whose
+    # native chat renderer emits string placeholders (e.g. Kimi-K3/K3.1).
+    prefers_native_mm_token_ids: ClassVar[bool] = False
+
     # Whether the subclass takes `enable_tokenization_cache` in `__init__` and
     # uses `_init_tokenization_cache` and `_encode_with_tokenization_cache`.
     supports_tokenization_cache: ClassVar[bool] = False
@@ -1436,8 +1442,8 @@ def create_input_processor(
                 kwargs["vision_gpu_normalize"] = kwargs[
                     "vision_gpu_normalize"] and getattr(
                         model_cls, "supports_vision_gpu_normalize", False)
-            if (issubclass(input_processor_cls, BaseMultimodalInputProcessor)
-                    and input_processor_cls.supports_tokenization_cache):
+            if getattr(input_processor_cls, "supports_tokenization_cache",
+                       False):
                 kwargs["enable_tokenization_cache"] = enable_tokenization_cache
             elif enable_tokenization_cache:
                 logger.warning_once(
@@ -1808,9 +1814,12 @@ def create_input_processor_with_hash(
             if isinstance(items, (list, tuple)) and len(items) > 1:
                 _validate_media_representations(modality, items)
         # Any subset of the supported modalities is eligible for hashing.
-        # ``None`` payloads are skipped so an empty bucket doesn't gate off
-        # hashing for the modalities that are actually present.
-        modalities = [m for m, d in mm_data.items() if d is not None]
+        # ``None`` and empty-container payloads are skipped so an empty bucket
+        # doesn't gate off hashing for the modalities that are actually present.
+        modalities = [
+            m for m, d in mm_data.items()
+            if d is not None and not (isinstance(d, (list, tuple)) and not d)
+        ]
         if modalities and all(m in MEDIA_MODALITIES for m in modalities):
             if input_processor.multimodal_hashing_supported is not None:
                 use_multimodal_hashing = input_processor.multimodal_hashing_supported
