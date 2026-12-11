@@ -289,6 +289,29 @@ def _wait_event(event: Optional[torch.cuda.Event]) -> None:
         wait_event(event)
 
 
+#: A save puts a page at most this many times, retrying only refused pages.
+MAX_PUT_ATTEMPTS = 3
+#: A retry may start only this long after the first put of its batch.
+SAVE_RETRY_WINDOW_SECONDS = 0.1
+
+
+def _store_statuses(count: int, call, *args) -> List[Optional[int]]:
+    """Per-key integer statuses of a batched store call, None where unknown.
+
+    A call that raises or answers in the wrong shape leaves every status unknown.
+    """
+    try:
+        result = call(*args)
+    except Exception:  # noqa: BLE001 - the store boundary; an unknown status is retried
+        return [None] * count
+    if not isinstance(result, (list, tuple)) or len(result) != count:
+        return [None] * count
+    return [
+        value if isinstance(value, int) and not isinstance(value, bool) else None
+        for value in result
+    ]
+
+
 def _replicate_config(soft_pin_ttl_ms: Optional[int], group_ids: Optional[Sequence[str]] = None):
     """The Mooncake `ReplicateConfig` for one put call, or None for the store's defaults.
 
@@ -2506,6 +2529,54 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                         else:
                             self._outstanding_saves[entry.request_id] = remaining
 
+    def _put_with_retries(
+        self,
+        keys: Sequence[str],
+        addresses: Sequence[Sequence[int]],
+        sizes: Sequence[Sequence[int]],
+        groups: Optional[Sequence[str]],
+    ) -> int:
+        """Put `keys`, retrying refused ones; returns how many stay unsaved.
+
+        Pools refuse puts in bursts while the master evicts, and each refused
+        page is a prefix hole for later requests. The call is synchronous, so
+        the source pages and staging slots stay owned until it returns.
+        """
+        unresolved = list(range(len(keys)))
+        deadline = time.monotonic() + SAVE_RETRY_WINDOW_SECONDS
+        for attempt in range(MAX_PUT_ATTEMPTS):
+            if attempt:
+                if time.monotonic() >= deadline:
+                    break
+                # A put that raised may still have landed.
+                present = _store_statuses(
+                    len(unresolved), self._store.batch_is_exist, [keys[i] for i in unresolved]
+                )
+                unresolved = [i for i, status in zip(unresolved, present) if status != 1]
+                if not unresolved or time.monotonic() >= deadline:
+                    break
+            put_args = (
+                [keys[i] for i in unresolved],
+                [addresses[i] for i in unresolved],
+                [sizes[i] for i in unresolved],
+            )
+            if groups is not None:
+                # One eviction group per key this put carries.
+                put_args += (
+                    _replicate_config(self._soft_pin_ttl_ms, [groups[i] for i in unresolved]),
+                )
+            elif self._put_config is not None:
+                put_args += (self._put_config,)
+            results = _store_statuses(
+                len(unresolved), self._store.batch_put_from_multi_buffers, *put_args
+            )
+            unresolved = [
+                i for i, status in zip(unresolved, results) if status is None or status < 0
+            ]
+            if not unresolved:
+                break
+        return len(unresolved)
+
     def _put(self, transfers: Sequence[RequestTransfers]) -> None:
         if self._codec is not None:
             self._put_encoded(transfers)
@@ -2528,7 +2599,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             # Skip pages another rank or another instance already wrote. The
             # scheduler holds no store handle, and the answer changes between
             # the time it builds metadata and now.
-            present = self._store.batch_is_exist(list(batch_keys))
+            present = _store_statuses(len(batch_keys), self._store.batch_is_exist, list(batch_keys))
             pending = [
                 index
                 for index, status in enumerate(present)
@@ -2546,17 +2617,12 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 )
                 # The store reads the slots on this thread, so fill them first.
                 _sync_stream(handle)
-            put_args = ([batch_keys[i] for i in pending], source_addresses, source_sizes)
-            if self._group_blocks:
-                # One group per key that survived the existence filter.
-                put_args += (
-                    _replicate_config(self._soft_pin_ttl_ms, [batch_groups[i] for i in pending]),
-                )
-            elif self._put_config is not None:
-                put_args += (self._put_config,)
-            # With neither option set this is the plain three-argument put.
-            results = self._store.batch_put_from_multi_buffers(*put_args)
-            failures = sum(1 for result in results if not isinstance(result, int) or result < 0)
+            failures = self._put_with_retries(
+                [batch_keys[i] for i in pending],
+                source_addresses,
+                source_sizes,
+                [batch_groups[i] for i in pending] if self._group_blocks else None,
+            )
             if failures:
                 # A dropped write only costs a future cache miss, which is not
                 # worth failing a request that already answered.
@@ -2663,20 +2729,12 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             base: Host address of the arena half holding the batch.
             groups: Eviction group by key under `group_blocks`, else None.
         """
-        put_args = (
+        failures = self._put_with_retries(
             batch.keys,
             [[base + address] for address in batch.addresses],
             [[size] for size in batch.sizes],
+            None if groups is None else [groups[key] for key in batch.keys],
         )
-        # The same write options as a raw put; see `_put`.
-        if groups is not None:
-            put_args += (
-                _replicate_config(self._soft_pin_ttl_ms, [groups[key] for key in batch.keys]),
-            )
-        elif self._put_config is not None:
-            put_args += (self._put_config,)
-        results = self._store.batch_put_from_multi_buffers(*put_args)
-        failures = sum(1 for result in results if not isinstance(result, int) or result < 0)
         if failures:
             logger.warning(
                 f"mooncake-store rank {self._rank} failed to save {failures} of "
