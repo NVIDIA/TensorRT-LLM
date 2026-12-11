@@ -422,6 +422,48 @@ public:
     std::vector<int> getAggregatedPageIndices(
         LayerGroupId lgId, BeamIndex beamIdx = kDefaultBeamIndex, bool validOnly = false) const;
 
+    //! Returns the slot index of each block currently locked at GPU cache level `level`, or kBadPageIndex for blocks
+    //! stored elsewhere. Works with any number of compressed GPU levels.
+    std::vector<int> getLevelPageIndices(
+        CacheLevel level, LayerGroupId lgId, BeamIndex beamIdx = kDefaultBeamIndex) const;
+
+    //! Convenience wrapper returning getLevelPageIndices() for the first compressed GPU level, or all kBadPageIndex
+    //! when none is configured.
+    std::vector<int> getFirstReadInPlacePageIndices(LayerGroupId lgId, BeamIndex beamIdx = kDefaultBeamIndex) const;
+
+    //! Moves the requested blocks of `caches` to `dstLevel` along a kAlgorithm / kBoth transition-matrix edge.
+    //!
+    //! Each cache must be ACTIVE (between steps) or SUSPENDED and not seated in a Batch. `blocks[i]` lists strictly
+    //! ascending block ordinals for `caches[i]`. Empty `layerGroups` targets every transferable group for `dstLevel`.
+    //! Each block moves atomically across selected groups (only committed, full blocks move; active sharers included
+    //! in `caches` move once). Returns one BlockTransferStatus per requested block.
+    static std::vector<std::vector<BlockTransferStatus>> transferBlocks(std::vector<KvCache*> const& caches,
+        std::vector<std::vector<BlockOrdinal>> const& blocks, CacheLevel dstLevel,
+        std::vector<LayerGroupId> const& layerGroups = {}, bool allowDestinationEviction = true);
+
+    //! Overrides the eviction destination (`Page::pressureTarget`) for the named blocks without moving any data.
+    //!
+    //! Pass `std::nullopt` to restore the default eviction successor. Empty `layerGroups` applies to all layer groups.
+    //! Only pages with a legal pressure transition to `level` and valid slots there are updated. Returns the count of
+    //! updated pages. Throws std::out_of_range for invalid levels/groups and std::invalid_argument if no transition
+    //! matrix row has a pressure edge into `level`.
+    int setBlockEvictionTarget(std::vector<BlockOrdinal> const& blocks, std::optional<CacheLevel> targetLevel,
+        std::vector<LayerGroupId> const& layerGroups = {});
+
+    //! Returns per-block page state (level, slot, lock count, commit flag) for one layer group and beam.
+    std::vector<PageInfo> pageInfo(LayerGroupId layerGroup, BeamIndex beamIndex = kDefaultBeamIndex) const;
+
+    //! Disaggregated-decode variant of resize() that reserves incoming compressed blocks directly at `dstLevel`.
+    //!
+    //! `incomingBlocks[lg]` lists strictly ascending full block ordinals within `historyLength` arriving directly at
+    //! `dstLevel` (default: first compressed GPU level). Reserved pages hold a locked slot at `dstLevel` with no
+    //! level-0 slot (`getBasePageIndices()` reports kBadPageIndex; `getLevelPageIndices(dstLevel)` reports the slot)
+    //! until peer transfer completes and commit() publishes them. Unlisted blocks allocate normally at level 0.
+    //! Returns false without modifying state if either level lacks capacity.
+    bool resizeWithIncomingBlocks(std::optional<int> capacity, std::optional<int> historyLength,
+        std::vector<std::vector<BlockOrdinal>> const& incomingBlocks,
+        std::optional<CacheLevel> dstLevel = std::nullopt);
+
     // Zero-copy page index buffer: copy current base indices into [buf, buf+len)
     // and arrange that future updateBasePageIndex calls write there too.
     // Pass buf=nullptr / len=0 to revert to the internal vector.
@@ -661,6 +703,12 @@ public:
         return *mManager;
     }
 
+    [[nodiscard]] TypedVec<LifeCycleId, std::vector<std::pair<BlockOrdinal, SharedPtr<PageHolder>>>> const&
+    optionalCandidates() const noexcept
+    {
+        return mOptionalCandidates;
+    }
+
     // ---- SSM support --------------------------------------------------------
 
     // Return the slot ID for the SSM block at the given layer group / beam.
@@ -712,12 +760,22 @@ public:
 
     int updateBasePageIndex(BeamIndex bi, BlockOrdinal ord, LifeCycleId lc, int value);
 
+    void notifyPageStorageChanged() noexcept
+    {
+        _onPageStorageChanged();
+    }
+
     std::optional<RequestIdType> id; // opaque identifier (mirrors Python's id field)
 
 private:
     friend class KvCacheManager;
     friend class KvCacheIntrospection;
     friend class Batch;
+
+    //! transferBlocks() under the manager's exclusive lock.
+    static std::vector<std::vector<BlockTransferStatus>> _transferBlocks(std::vector<KvCache*> const& caches,
+        std::vector<std::vector<BlockOrdinal>> const& blocks, CacheLevel dstLevel,
+        std::vector<LayerGroupId> const& layerGroups, bool allowDestinationEviction);
     friend std::vector<SharedPageLock> batchedLockPages(
         KvCache& kvCache, std::vector<BatchedLockTarget> const& targets);
 
@@ -806,6 +864,7 @@ private:
     void _recordMigratedSlots(std::vector<SharedPtr<Page>> const& pages, std::vector<Slot> const& slots,
         CacheLevel srcLevel, CacheLevel dstLevel);
     void _recordDroppedPages(std::vector<SharedPtr<Page>> const& pages, CacheLevel cacheLevel);
+    std::pair<MigrationRecorder, DropRecorder> _migrationRecorders();
     void _refreshGenerationAllocReady();
     void _recordResizePendingAllocations(BlockOrdinal blockBegin, BlockOrdinal blockEnd,
         TypedVec<LifeCycleId, HalfOpenRange<BlockOrdinal>> const& excludedRanges, bool countAsGeneration);

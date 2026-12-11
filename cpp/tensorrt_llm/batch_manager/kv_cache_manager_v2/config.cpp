@@ -356,6 +356,41 @@ void KVCacheManagerConfig::validate() const
         std::visit([](auto const& cfg) { cfg.validate(); }, tier);
     }
 
+    // Level table. Nothing here runs when levelFormats is empty, so the rules on tier order stay as they were.
+    if (!levelFormats.empty())
+    {
+        std::vector<CacheTier> tiers;
+        tiers.reserve(cacheTiers.size());
+        for (auto const& tier : cacheTiers)
+        {
+            tiers.push_back(cacheTierOf(tier));
+        }
+        validateLevelFormats(tiers, levelFormats);
+        // Built for its checks (the level list, the method's cells, every entry of the transition matrix); the
+        // storage manager builds the matrix again from the same inputs.
+        static_cast<void>(LevelTransitionMatrix(tiers, levelFormats, {}, transitionCells));
+    }
+    else if (!transitionCells.empty())
+    {
+        throw std::invalid_argument("KVCacheManagerConfig: transition_cells needs level_formats");
+    }
+    if (!levelSkippedLayerGroups.empty())
+    {
+        if (levelSkippedLayerGroups.size() != cacheTiers.size() || !levelSkippedLayerGroups.front().empty())
+        {
+            throw std::invalid_argument(
+                "KVCacheManagerConfig: level_skipped_layer_groups must have one list "
+                "per cache tier, the first one empty");
+        }
+        for (auto const& layerGroups : levelSkippedLayerGroups)
+        {
+            if (std::any_of(layerGroups.begin(), layerGroups.end(), [](int layerGroup) { return layerGroup < 0; }))
+            {
+                throw std::invalid_argument("KVCacheManagerConfig: negative layer group id");
+            }
+        }
+    }
+
     // Remote levels move pages through the page staging buffer, which cannot reach a file-backed disk level, and share
     // one transport, so that their copies are either all stream-ordered or all host-synchronous.
     std::optional<RemoteTransport> remoteTransport;

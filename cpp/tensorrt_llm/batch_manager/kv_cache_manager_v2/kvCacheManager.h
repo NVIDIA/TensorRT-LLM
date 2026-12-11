@@ -32,6 +32,7 @@
 #include "kv_cache_manager_v2/utils/reentrantSharedMutex.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <cuda.h>
@@ -134,13 +135,36 @@ class Batch;
 // KvCacheManager — top-level KV cache manager.
 // Mirrors Python's KVCacheManager.
 // ---------------------------------------------------------------------------
+//! Dry-run summary of a configuration's virtual levels computed without allocating any storage.
+struct VirtualLevelLayout
+{
+    //! Per layer group: whether pages are read in place at any compressed GPU level.
+    std::vector<bool> readInPlace;
+    //! Per layer group: whether the group is full-history attention (not sliding-window or recurrent state).
+    std::vector<bool> fullHistory;
+    //! Per layer group: page size in bytes at level 0 (sum across all pools in its pool group).
+    std::vector<size_t> nativePageBytes;
+    //! Per layer group: pool group index used at native-format levels below level 0.
+    std::vector<int> nativePoolGroups;
+    //! Per level: default eviction successor level, or nullopt when there is no default successor.
+    std::vector<std::optional<int>> evictionSuccessors;
+    //! Single N x N transition matrix for the manager, indexed as transitionMatrix[srcLevel][dstLevel].
+    std::vector<std::vector<TransitionKind>> transitionMatrix;
+};
+
+//! Computes the VirtualLevelLayout for `config` after validating it (does not allocate cache pools).
+[[nodiscard]] VirtualLevelLayout planVirtualLevels(KVCacheManagerConfig const& config);
+
 class KvCacheManager : public std::enable_shared_from_this<KvCacheManager>
 {
 public:
     // coldPageCodec is consumed when construction is invoked, including when construction throws; nullptr selects
-    // the default lossless codec.
+    // the default lossless codec. For multi-format level tables (format 1, 2, ...), pass coldPageCodecs where
+    // entry (f - 1) provides the codec for CacheFormat f.
     explicit KvCacheManager(KVCacheManagerConfig const& config, std::shared_ptr<EventSink> eventSink = nullptr,
         std::unique_ptr<IKvCacheColdPageCodec> coldPageCodec = nullptr);
+    KvCacheManager(KVCacheManagerConfig const& config, std::shared_ptr<EventSink> eventSink,
+        std::vector<std::unique_ptr<IKvCacheColdPageCodec>> coldPageCodecs);
     ~KvCacheManager();
 
     KvCacheManager(KvCacheManager const&) = delete;
@@ -221,6 +245,11 @@ public:
 
     // Move reuse-matched pages without claiming or extending their request retention policy.
     bool prefetchReuse(ReuseScope reuseScope, TokenSpan inputTokens, CacheLevel target, bool knownNoDigest);
+
+    //! Overrides the eviction target for matched prefix-reuse pages (like KvCache::setBlockEvictionTarget).
+    int setMatchedReuseEvictionTarget(ReuseScope reuseScope, TokenSpan inputTokens,
+        std::optional<CacheLevel> targetLevel, std::vector<LayerGroupId> const& layerGroups = {},
+        bool knownNoDigest = false);
 
     // knownNoDigest: from external text_only knowledge, never a scan (see Hasher::update).
     // Defaults false (safe: the scanning path is taken).
@@ -772,7 +801,8 @@ private:
     void _adjustLevel(CacheLevel level, size_t quota);
     bool _needAdjustment(CacheLevel level) const;
     TypedVec<PoolGroupIndex, float> const& _getTargetRatioList(CacheLevel level) const;
-    TypedVec<PoolGroupIndex, std::vector<SharedPtr<Page>>> _gatherLastLevelPersistentPages() const;
+    //! The held pages that stay at `level`, which ends its eviction chain, when it is resized.
+    TypedVec<PoolGroupIndex, std::vector<SharedPtr<Page>>> _gatherPersistentPages(CacheLevel level) const;
 
     PeakBlockStatsByCacheLevel _currentBlockStatsByCacheLevel() const;
     void _resetIterationPeakNumBlocks(std::optional<CacheLevel> cacheLevel = std::nullopt);
@@ -783,7 +813,8 @@ private:
 
     // Current per-pool-group utilization ratios for the hot and cold representations.
     TypedVec<PoolGroupIndex, float> _currentHotRatio() const;
-    TypedVec<PoolGroupIndex, float> _currentColdRatios() const;
+    //! Average ratio list of the levels below the first that have this format (they share one pool grouping).
+    TypedVec<PoolGroupIndex, float> _currentColdRatios(CacheFormat format) const;
 
     KVCacheManagerConfig mConfig;
     LifeCycleRegistry mLifeCycles;
@@ -823,7 +854,9 @@ private:
     MovingAverage mAvgPromptLength;
 
     TypedVec<PoolGroupIndex, float> mTargetRatioListHot;
-    TypedVec<PoolGroupIndex, float> mTargetRatioListCold;
+    // One list per format ID (0 = native, 1..K = compressed formats). Without a level table every level below
+    // the first shares one format label and only that entry is read.
+    std::vector<TypedVec<PoolGroupIndex, float>> mTargetRatioListCold;
 
     int mNumCreatedKvCaches{0};
     int mNumSampledKvCaches{0};
