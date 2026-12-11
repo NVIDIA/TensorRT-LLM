@@ -369,6 +369,7 @@ async def render_conversation(
     truncate_prompt_tokens: Optional[int] = None,
     encode_rendered: Optional[Callable[[str, Any], List[int]]] = None,
     mm_data: Optional[Dict[str, Any]] = None,
+    control_tokens_as_text: bool = True,
 ) -> RenderedPrompt:
     """Render an already-parsed conversation without blocking the event loop.
 
@@ -388,6 +389,9 @@ async def render_conversation(
     prefix from a request's function name passes it. The prefix is encoded as usual, so when
     control-token text is encoded as text, a name that spells a control token raises
     ``ValueError``: the prefix would make it the token, while its copy in ``tools`` stays text.
+
+    ``control_tokens_as_text=False`` renders without encoding control-token text as text, for a
+    caller that needs the prompt as text and escapes its inputs itself (the Decisions routes).
     """
     native_ids = (tokenize or prefer_native_ids) and _prompt_is_native_ids(
         res,
@@ -420,7 +424,11 @@ async def render_conversation(
             f"truncate_prompt_tokens={truncate_prompt_tokens} would cut a prompt of "
             f"{len(rendered)} tokens that carries media; its media tokens cannot be truncated."
         )
-    tokens = _control_tokens(res, kwargs) if isinstance(rendered, str) else None
+    tokens = (
+        _control_tokens(res, kwargs)
+        if control_tokens_as_text and isinstance(rendered, str)
+        else None
+    )
     if tokens is not None:
         spelled = (
             tokens.pattern.search(forced_tool_name)

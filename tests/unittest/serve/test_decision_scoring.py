@@ -15,6 +15,7 @@ from test_common.serve.fakes import ScriptedOutput
 from tensorrt_llm.executor.utils import RequestError, context_length_exceeded_message
 from tensorrt_llm.llmapi.disagg_utils import ServerRole
 from tensorrt_llm.llmapi.llm_args import AutoDecodingConfig, MTPDecodingConfig, NGramDecodingConfig
+from tensorrt_llm.serve.chat_utils import parse_chat_messages_coroutines
 from tensorrt_llm.serve.decision import openai as openai_decision
 from tensorrt_llm.serve.decision import scoring
 from tensorrt_llm.serve.decision.scoring import (
@@ -820,6 +821,53 @@ async def test_per_question_open_reasoning_and_probe_fallback(serve_env, monkeyp
         [tokenizer.convert_tokens_to_ids("yes")],
         [tokenizer.convert_tokens_to_ids("no")],
     ]
+
+
+@pytest.mark.asyncio
+async def test_decision_prompts_stay_text_when_the_template_spells_an_added_label(serve_env):
+    # A decision prompt spells its labels. When "yes" and "no" are added tokens that the chat
+    # template also spells whole, the chat route encodes their spellings in client text as text,
+    # which leaves only token ids; decision reads need the prompt as text and escape client text
+    # themselves, so they render as they do with a template that does not spell the labels.
+    plain = (
+        "{% for m in messages %}<|{{ m['role'] }}|>{{ m['content'] }}{% endfor %}"
+        "{% if add_generation_prompt %}<|assistant|>{% endif %}"
+    )
+    spelled = plain + "{% if false %}{{ 'Reply yes or no.' }}{% endif %}"
+    q = ReadQuestion("noul", "Is it a laptop?", ["yes", "no"], [None, None])
+    rows = {}
+    for name, template in (("plain", plain), ("spelled", spelled)):
+        server = serve_env.build_openai_server(AggConfig())
+        tokenizer = server.tokenizer.tokenizer
+        tokenizer.add_tokens(["yes", "no"])
+        tokenizer.chat_template = template
+        res = RenderResources.from_server(server)
+        reader = scoring.decision_reader(server)
+        rows[name] = [row async for row in reader.render(res, "A ThinkPad, yes.", [q])]
+    assert len(rows["plain"]) == 1
+    assert rows["spelled"] == rows["plain"]
+
+    # The chat route still encodes those spellings as text on the same tokenizer and template.
+    conversation, media, counts, *_ = parse_chat_messages_coroutines(
+        [{"role": "user", "content": "Is that a yes?"}],
+        res.hf_config,
+        res.multimodal_server_config,
+        resolve_media=False,
+    )
+    await media
+    marked = await chat.render_conversation(
+        res, conversation=conversation, mm_placeholder_counts=counts, add_generation_prompt=True
+    )
+    assert marked.text is None
+    assert marked.token_ids
+    unmarked = await chat.render_conversation(
+        res,
+        conversation=conversation,
+        mm_placeholder_counts=counts,
+        add_generation_prompt=True,
+        control_tokens_as_text=False,
+    )
+    assert unmarked.text == marked.template_text
 
 
 @pytest.mark.asyncio
