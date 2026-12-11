@@ -3055,7 +3055,9 @@ class Sender(SenderBase):
         )
         logger.error(reason)
         if include_aux is not None:
-            self._send_failed_result_to_receiver(info, include_aux=include_aux)
+            self._send_failed_result_to_receiver(
+                info, include_aux=include_aux, defer_to_worker=True
+            )
         session.set_exception(reason)
         return True
 
@@ -5386,7 +5388,7 @@ class Receiver(ReceiverBase):
             # result rather than leaving the request to time out.
             try:
                 first_gen_log_probs = _unpack_first_gen_log_probs(message[5])
-            except (ValueError, TypeError) as error:
+            except (ValueError, TypeError, msgpack.UnpackException) as error:
                 logger.error(
                     f"_process_aux_agent_result: request {unique_rid} from writer "
                     f"{peer_rank}: {error}; failing the auxiliary transfer"
