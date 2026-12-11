@@ -25,6 +25,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cuda_bf16.h>
+#include <type_traits>
 
 TRTLLM_NAMESPACE_BEGIN
 
@@ -35,6 +36,10 @@ namespace
 {
 
 constexpr int kThreads = 256;
+constexpr int kHighThreads = 128;
+constexpr int kHighExperts = 384;
+constexpr int kHighHidden = 5120;
+constexpr int kHighTopK = 6;
 constexpr int kPhase1ScoreThreads = 192;
 constexpr int kPhase1ScoreWarps = 6;
 constexpr int kPhase1QuantGroups = 64;
@@ -144,8 +149,10 @@ __device__ __forceinline__ float dsv4SoftplusSqrt(float logit)
     return __fsqrt_rn(sp);
 }
 
+template <bool kWithMx = false>
 __device__ __forceinline__ void dsv4QuantGroup16(nv_bfloat16 const* __restrict__ xRow, float scale, float rcpScale,
-    uint32_t* __restrict__ xFp4Row, uint8_t* __restrict__ xSfRow, int group, int lane)
+    uint32_t* __restrict__ xFp4Row, uint8_t* __restrict__ xSfRow, int group, int lane, uint8_t* mxRow = nullptr,
+    uint8_t* mxScale = nullptr, int64_t row = 0)
 {
     U32x8 const u = ldgV8(xRow + group * 16);
     uint32_t const a0 = bf16x2Absmax4(u.v[0], u.v[1], u.v[2], u.v[3]);
@@ -180,29 +187,147 @@ __device__ __forceinline__ void dsv4QuantGroup16(nv_bfloat16 const* __restrict__
         uint32_t const p4 = code | (c1 << 8) | (c2 << 16) | (c3 << 24);
         *reinterpret_cast<uint32_t*>(xSfRow + group) = p4;
     }
+
+    if constexpr (kWithMx)
+    {
+        float const amax32 = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFU, amax, 1));
+        uint32_t const bits = __float_as_uint(__fmul_rn(amax32, 1.0F / 448.0F));
+        uint32_t const exponent = min(254U, (bits >> 23) + ((bits & 0x7FFFFFU) != 0U));
+        float const encode = __uint_as_float((254U - exponent) << 23);
+        uint32_t words[4];
+#pragma unroll
+        for (int w = 0; w < 4; ++w)
+        {
+            float const v0 = __fmul_rn(el[w * 4], encode);
+            float const v1 = __fmul_rn(el[w * 4 + 1], encode);
+            float const v2 = __fmul_rn(el[w * 4 + 2], encode);
+            float const v3 = __fmul_rn(el[w * 4 + 3], encode);
+            asm("{ .reg .b16 p0, p1; "
+                "cvt.rn.satfinite.e4m3x2.f32 p0, %2, %1; "
+                "cvt.rn.satfinite.e4m3x2.f32 p1, %4, %3; "
+                "mov.b32 %0, {p0, p1}; }"
+                : "=r"(words[w])
+                : "f"(v0), "f"(v1), "f"(v2), "f"(v3));
+        }
+        *reinterpret_cast<uint4*>(mxRow + group * 16) = make_uint4(words[0], words[1], words[2], words[3]);
+        uint32_t const sf1 = __shfl_xor_sync(0xFFFFFFFFU, exponent, 2);
+        uint32_t const pair = exponent | (sf1 << 8);
+        uint32_t const sf2 = __shfl_xor_sync(0xFFFFFFFFU, pair, 4);
+        if ((group & 7) == 0)
+        {
+            int64_t const atomOffset
+                = (row / 128) * (kHighHidden / 128 * 512) + (group / 8) * 512 + (row % 32) * 16 + (row / 32 % 4) * 4;
+            *reinterpret_cast<uint32_t*>(mxScale + atomOffset) = pair | (sf2 << 16);
+        }
+    }
 }
 
+struct RouteCandidate
+{
+    int32_t key;
+    int32_t expert;
+    float score;
+};
+
+__device__ __forceinline__ bool betterRoute(RouteCandidate lhs, RouteCandidate rhs)
+{
+    return lhs.key > rhs.key || (lhs.key == rhs.key && lhs.expert < rhs.expert);
+}
+
+// Three warps score 128 experts each and keep their six local winners. Warp 0 merges those lists
+// with the same tie-break and score normalization order as the generic route kernel.
+__device__ __forceinline__ int scoreHighRoute(
+    float4 logits, float4 bias, int expert, RouteCandidate* winners, bool count)
+{
+    constexpr RouteCandidate kTaken{INT32_MIN, kHighExperts, 0.0F};
+    float const l[] = {logits.x, logits.y, logits.z, logits.w};
+    float const b[] = {bias.x, bias.y, bias.z, bias.w};
+    RouteCandidate candidates[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+    {
+        float const score = dsv4SoftplusSqrt(l[i]);
+        candidates[i] = {orderedF32(__fadd_rn(score, b[i])), expert + i, score};
+    }
+    auto sortPair = [&](int i, int j)
+    {
+        if (betterRoute(candidates[j], candidates[i]))
+        {
+            auto const tmp = candidates[i];
+            candidates[i] = candidates[j];
+            candidates[j] = tmp;
+        }
+    };
+    sortPair(0, 1);
+    sortPair(2, 3);
+    sortPair(0, 2);
+    sortPair(1, 3);
+    sortPair(1, 2);
+#pragma unroll
+    for (int k = 0; k < kHighTopK; ++k)
+    {
+        int32_t const top = warpReduxMaxS32(candidates[0].key);
+        int32_t const winningExpert
+            = kHighExperts - warpReduxMaxS32(candidates[0].key == top ? kHighExperts - candidates[0].expert : 0);
+        if (candidates[0].expert == winningExpert)
+        {
+            winners[k] = candidates[0];
+            candidates[0] = candidates[1];
+            candidates[1] = candidates[2];
+            candidates[2] = candidates[3];
+            candidates[3] = kTaken;
+        }
+    }
+    return count && __any_sync(0xFFFFFFFFU, logits.x != 0 || logits.y != 0 || logits.z != 0 || logits.w != 0);
+}
+
+__device__ __forceinline__ RouteCandidate mergeHighRoutes(RouteCandidate const* winners, int lane)
+{
+    constexpr RouteCandidate kTaken{INT32_MIN, kHighExperts, 0.0F};
+    RouteCandidate local = lane < 3 * kHighTopK ? winners[lane] : kTaken;
+    RouteCandidate selected = kTaken;
+#pragma unroll
+    for (int k = 0; k < kHighTopK; ++k)
+    {
+        int32_t const top = warpReduxMaxS32(local.key);
+        // Find the lowest expert among equal keys across the three warp-local lists.
+        int32_t const expert = kHighExperts - warpReduxMaxS32(local.key == top ? kHighExperts - local.expert : 0);
+        int32_t const source = warpReduxMaxS32(local.expert == expert ? lane : -1);
+        float const score = __shfl_sync(0xFFFFFFFFU, local.score, source);
+        if (lane == k)
+        {
+            selected = {top, expert, score};
+        }
+        if (lane == source)
+        {
+            local = kTaken;
+        }
+    }
+    return selected;
+}
 #endif // defined(__CUDA_ARCH__)
 
 //! M-way parallel Split-K Route+Quant kernel. All global reads and writes execute after pdlWait,
 //! and pdlLaunchDependents fires after CTA synchronization.
 //! kExpertsPerLane == 12 holds keys in registers for E = 384;
 //! kExpertsPerLane == 0 handles any E in [32, 1024] divisible by 32 via shared memory.
-template <int kSplits, int kExpertsPerLane, bool kUsePdl>
-__global__ void __launch_bounds__(kThreads, 4) sm103LowMRouteQuantKernel(float const* __restrict__ parts,
-    int64_t splitStride, int64_t rowStride, float const* __restrict__ bias, nv_bfloat16 const* __restrict__ x,
-    float const* __restrict__ globalScale, int32_t* __restrict__ ids, void* __restrict__ weights,
-    uint32_t* __restrict__ xFp4, uint8_t* __restrict__ xSf, void* __restrict__ stagedIds,
+template <int kSplits, int kExpertsPerLane, bool kUsePdl, bool kHighM = false, bool kWithMx = false>
+__global__ void __launch_bounds__(kHighM ? kHighThreads : kThreads, kHighM ? 12 : 4) sm103LowMRouteQuantKernel(
+    float const* __restrict__ parts, int64_t splitStride, int64_t rowStride, float const* __restrict__ bias,
+    nv_bfloat16 const* __restrict__ x, float const* __restrict__ globalScale, int32_t* __restrict__ ids,
+    void* __restrict__ weights, uint32_t* __restrict__ xFp4, uint8_t* __restrict__ xSf, void* __restrict__ stagedIds,
     int32_t const* __restrict__ slotOfExpert, int32_t* __restrict__ countHist, int32_t const* __restrict__ countFlag,
     int32_t const* __restrict__ countBound, int8_t const* __restrict__ countRows, int32_t countRowOffset,
     int64_t countRowsLen, int32_t const* __restrict__ liveRowWord, int32_t numRows, int32_t bucketRows,
-    int32_t numExperts, int32_t topK, int32_t hiddenSize, float routedScalingFactor, uint32_t rqFlags)
+    int32_t numExperts, int32_t topK, int32_t hiddenSize, float routedScalingFactor, uint32_t rqFlags,
+    uint8_t* __restrict__ xMx, uint8_t* __restrict__ xMxScale)
 {
 #if defined(__CUDA_ARCH__)
     extern __shared__ uint8_t smemRaw[];
     int32_t* sKeys = reinterpret_cast<int32_t*>(smemRaw);
     float* sScores = reinterpret_cast<float*>(sKeys + numExperts);
-    __shared__ int32_t sWarpNz[kPhase1ScoreWarps];
+    __shared__ int32_t sWarpNz[kHighM ? 3 : kPhase1ScoreWarps];
+    __shared__ RouteCandidate sWinners[kHighM ? 3 * kHighTopK : 1];
 
     int64_t const row = static_cast<int64_t>(blockIdx.x);
     int const tid = threadIdx.x;
@@ -219,12 +344,12 @@ __global__ void __launch_bounds__(kThreads, 4) sm103LowMRouteQuantKernel(float c
 
     if (row >= numRows)
     {
-        if ((rqFlags & kRqHasStaged) != 0U)
+        if (blockIdx.y == 0 && (rqFlags & kRqHasStaged) != 0U)
         {
             int64_t const tailBase = numRows + (row - numRows) * 32LL;
             int const rOff = tid >> 3;
-            int64_t const tr = tailBase + rOff;
-            if (tr < bucketRows)
+            for (int64_t tr = tailBase + rOff; tr < bucketRows && tr < tailBase + 32;
+                 tr += (kHighM ? kHighThreads : kThreads) / 8)
             {
                 for (int kOff = tid & 7; kOff < topK; kOff += 8)
                 {
@@ -265,8 +390,54 @@ __global__ void __launch_bounds__(kThreads, 4) sm103LowMRouteQuantKernel(float c
     uint32_t* fp4Row = xFp4 + row * (hiddenSize >> 3);
     uint8_t* sfRow = xSf + row * numGroups;
 
-    // Phase 1: warps 0..5 sum Split-K partials + softplus_sqrt + bias while warps 6..7 quantize groups 0..63.
-    if (tid < kPhase1ScoreThreads)
+    if constexpr (kHighM)
+    {
+        uint8_t* mxRow = nullptr;
+        if constexpr (kWithMx)
+        {
+            mxRow = xMx + row * kHighHidden;
+        }
+        int const group = tid + static_cast<int>(blockIdx.y) * kHighThreads;
+        dsv4QuantGroup16<kWithMx>(xRow, scale, rcpScale, fp4Row, sfRow, group, lane, mxRow, xMxScale, row);
+        if (blockIdx.y != 0)
+        {
+            if (tid < 64)
+            {
+                dsv4QuantGroup16<kWithMx>(
+                    xRow, scale, rcpScale, fp4Row, sfRow, group + kHighThreads, lane, mxRow, xMxScale, row);
+            }
+            if constexpr (kUsePdl)
+            {
+                __syncthreads();
+                if (warp == 0)
+                {
+                    detail::pdlLaunchDependents();
+                }
+            }
+            return;
+        }
+        if (tid < 96)
+        {
+            int const expert = tid * 4;
+            float const* logit = parts + row * rowStride + expert;
+            float4 lv = *reinterpret_cast<float4 const*>(logit);
+#pragma unroll
+            for (int s = 1; s < kSplits; ++s)
+            {
+                float4 const p = *reinterpret_cast<float4 const*>(logit + s * splitStride);
+                lv = make_float4(
+                    __fadd_rn(lv.x, p.x), __fadd_rn(lv.y, p.y), __fadd_rn(lv.z, p.z), __fadd_rn(lv.w, p.w));
+            }
+            float4 const bv = *reinterpret_cast<float4 const*>(bias + expert);
+            int const nz = scoreHighRoute(lv, bv, expert, sWinners + warp * kHighTopK, (rqFlags & kRqHasCount) != 0U);
+            if (lane == 0)
+            {
+                sWarpNz[warp] = nz;
+            }
+        }
+    }
+    // Phase 1 (low-M): warps 0..5 sum Split-K partials + softplus_sqrt + bias while warps 6..7 quantize groups 0..63.
+    else if (tid < kPhase1ScoreThreads)
     {
         int nz = 0;
         uint64_t const ef = detail::evictFirstPolicy();
@@ -343,7 +514,14 @@ __global__ void __launch_bounds__(kThreads, 4) sm103LowMRouteQuantKernel(float c
     if (warp == 0)
     {
         int32_t myPickExpert = 0;
-        if constexpr (kExpertsPerLane == 12)
+        float myPickScore = 0.0F;
+        if constexpr (kHighM)
+        {
+            auto const pick = mergeHighRoutes(sWinners, lane);
+            myPickExpert = pick.expert;
+            myPickScore = pick.score;
+        }
+        else if constexpr (kExpertsPerLane == 12)
         {
             int32_t keys[12];
 #pragma unroll
@@ -412,7 +590,10 @@ __global__ void __launch_bounds__(kThreads, 4) sm103LowMRouteQuantKernel(float c
             }
         }
 
-        float const myPickScore = (lane < topK) ? sScores[myPickExpert] : 0.0F;
+        if constexpr (!kHighM)
+        {
+            myPickScore = (lane < topK) ? sScores[myPickExpert] : 0.0F;
+        }
         float total = myPickScore;
         total = __fadd_rn(total, __shfl_xor_sync(0xFFFFFFFFU, total, 16));
         total = __fadd_rn(total, __shfl_xor_sync(0xFFFFFFFFU, total, 8));
@@ -423,7 +604,11 @@ __global__ void __launch_bounds__(kThreads, 4) sm103LowMRouteQuantKernel(float c
         int32_t counted = 0;
         if ((rqFlags & kRqHasCount) != 0U)
         {
-            counted = sWarpNz[0] | sWarpNz[1] | sWarpNz[2] | sWarpNz[3] | sWarpNz[4] | sWarpNz[5];
+            counted = sWarpNz[0] | sWarpNz[1] | sWarpNz[2];
+            if constexpr (!kHighM)
+            {
+                counted |= sWarpNz[3] | sWarpNz[4] | sWarpNz[5];
+            }
             if (countFlag[0] == 0)
             {
                 counted = 0;
@@ -496,7 +681,7 @@ __global__ void __launch_bounds__(kThreads, 4) sm103LowMRouteQuantKernel(float c
             }
         }
     }
-    else
+    else if constexpr (!kHighM)
     {
         for (int g = kPhase1QuantGroups + (tid - 32); g < numGroups; g += kPhase2QuantThreads)
         {
@@ -515,17 +700,19 @@ __global__ void __launch_bounds__(kThreads, 4) sm103LowMRouteQuantKernel(float c
 #endif // defined(__CUDA_ARCH__)
 }
 
-template <int kSplits, int kExpertsPerLane, bool kUsePdl>
+template <int kSplits, int kExpertsPerLane, bool kUsePdl, bool kHighM = false, bool kWithMx = false>
 void launchRouteQuantImpl(LowMRouteQuantParams const& params, uint32_t rqFlags, int32_t gridX, cudaStream_t stream)
 {
-    size_t const smemBytes = static_cast<size_t>(params.numExperts) * (sizeof(int32_t) + sizeof(float));
-    common::launchWithPdl("sm103LowMRouteQuant", kUsePdl, sm103LowMRouteQuantKernel<kSplits, kExpertsPerLane, kUsePdl>,
-        dim3(static_cast<uint32_t>(gridX), 1U, 1U), dim3(kThreads, 1U, 1U), smemBytes, stream, params.parts,
-        params.splitStride, params.rowStride, params.bias, static_cast<nv_bfloat16 const*>(params.xBf16),
-        params.globalScale, params.ids, params.weights, params.xFp4, params.xSf, params.stagedIds, params.slotOfExpert,
-        params.countHist, params.countFlag, params.countBound, params.countRows, params.countRowOffset,
-        params.countRowsLen, params.liveRowWord, params.numRows, params.bucketRows, params.numExperts, params.topK,
-        params.hiddenSize, params.routedScalingFactor, rqFlags);
+    size_t const smemBytes = kHighM ? 0 : static_cast<size_t>(params.numExperts) * (sizeof(int32_t) + sizeof(float));
+    common::launchWithPdl(kHighM ? "sm103HighMRouteQuantV4" : "sm103LowMRouteQuant", kUsePdl,
+        sm103LowMRouteQuantKernel<kSplits, kExpertsPerLane, kUsePdl, kHighM, kWithMx>,
+        dim3(static_cast<uint32_t>(gridX), kHighM ? 2U : 1U, 1U), dim3(kHighM ? kHighThreads : kThreads, 1U, 1U),
+        smemBytes, stream, params.parts, params.splitStride, params.rowStride, params.bias,
+        static_cast<nv_bfloat16 const*>(params.xBf16), params.globalScale, params.ids, params.weights, params.xFp4,
+        params.xSf, params.stagedIds, params.slotOfExpert, params.countHist, params.countFlag, params.countBound,
+        params.countRows, params.countRowOffset, params.countRowsLen, params.liveRowWord, params.numRows,
+        params.bucketRows, params.numExperts, params.topK, params.hiddenSize, params.routedScalingFactor, rqFlags,
+        params.xMx, params.xMxScale);
 }
 
 template <int kSplits>
@@ -614,6 +801,45 @@ void runLowMRouteQuant(LowMRouteQuantParams const& params, cudaStream_t stream)
     int32_t const gridX = params.numRows + tailCtas;
     if (gridX <= 0)
     {
+        return;
+    }
+
+    if (params.useHighM)
+    {
+        auto launch = [&](auto splits, auto pdl, auto mx)
+        {
+            launchRouteQuantImpl<decltype(splits)::value, 12, decltype(pdl)::value, true, decltype(mx)::value>(
+                params, rqFlags, gridX, stream);
+        };
+        auto dispatch = [&](auto splits, auto pdl)
+        {
+            if (params.xMx != nullptr)
+            {
+                launch(splits, pdl, std::true_type{});
+            }
+            else
+            {
+                launch(splits, pdl, std::false_type{});
+            }
+        };
+        auto dispatchSplits = [&](auto pdl)
+        {
+            switch (params.splits)
+            {
+            case 4: dispatch(std::integral_constant<int, 4>{}, pdl); break;
+            case 2: dispatch(std::integral_constant<int, 2>{}, pdl); break;
+            case 1: dispatch(std::integral_constant<int, 1>{}, pdl); break;
+            default: TLLM_THROW("SM103 high-M RouteQuant: unsupported splits=%d", params.splits);
+            }
+        };
+        if (params.enablePdl)
+        {
+            dispatchSplits(std::true_type{});
+        }
+        else
+        {
+            dispatchSplits(std::false_type{});
+        }
         return;
     }
 

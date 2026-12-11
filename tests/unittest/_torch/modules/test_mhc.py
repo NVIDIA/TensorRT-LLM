@@ -4239,6 +4239,118 @@ def test_sm103_post_collapse_norm_cluster_and_postmoe_fold(
 
 
 @requires_cuda
+@pytest.mark.parametrize(("m", "out_sq"), [(32, True), (128, False), (128, True)])
+@torch.inference_mode()
+def test_sm103_mid_tma40_mhc_fold_bitwise_and_graph(
+    m: int, out_sq: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The TMA fold preserves mainline arithmetic after a CUDA Graph writes the residual."""
+    import triton
+    import triton.language as tl
+
+    _require_sm103_mhc()
+    from tensorrt_llm._torch.modules.mhc import mhc_lowm
+
+    hidden = V41_REAL_HIDDEN_SIZE
+    x, res, post, comb, pre, weight = _split_inputs(m)
+    plane = torch.randn(m, 6, hidden, dtype=torch.bfloat16, device=x.device) * 0.25
+    x[0, :32].zero_()
+    plane[0, :, :32].zero_()
+    indices = scores = None
+    if m == 128:
+        indices = torch.zeros((m, 6), device=x.device, dtype=torch.int32)
+        indices[1, 1:] = -1
+        scores = torch.ones_like(indices, dtype=torch.float32)
+        scores[1, 0], plane[1, 0, 0], x[1, 0] = 2.0**-30, -(2.0**-126), -0.0
+        post[1].fill_(1)
+        comb[1].fill_(1)
+    folded = mhc_lowm.MoeCombinePlane(x, plane, indices, int(indices is not None), scores)
+    res_input = res.clone()
+    res_sq = torch.empty(m, dtype=torch.float32, device=x.device) if out_sq else None
+
+    args = (folded, res_input, post, comb, pre, weight, V41_RMS_NORM_EPS)
+
+    def run():
+        return mhc_lowm.mhc_post_collapse_norm(
+            *args, mxfp8=True, out_sq_buf=res_sq, residual_after_wait=True
+        )
+
+    @triton.jit
+    def write_residual(src, dst, delay: tl.constexpr):
+        if delay:
+            tl.extra.cuda.gdc_launch_dependents()
+            start = tl.extra.cuda.globaltimer()
+            now = start
+            while now - start < 50_000:
+                now = tl.extra.cuda.globaltimer()
+        offset = tl.program_id(0) * 32768 + tl.arange(0, 32768)
+        tl.store(dst + offset, tl.load(src + offset))
+
+    def copy(src, dst, delay=True):
+        write_residual[(dst.numel() // 32768,)](
+            src, dst, delay, launch_pdl=True
+        )  # pyrefly: ignore [unexpected-keyword]
+
+    op = torch.ops.trtllm.mhc_post_collapse_norm_sm103
+    cluster_sizes = []
+
+    def spy(*args):
+        cluster_sizes.append(args[-2])
+        return op(*args)
+
+    monkeypatch.setattr(torch.ops.trtllm, "mhc_post_collapse_norm_sm103", spy)
+    with monkeypatch.context() as mp:
+        mp.setattr(mhc_lowm, "get_env_enable_pdl", lambda: True)
+        copy(res, res_input)
+        run()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            copy(res, res_input)
+            actual_res, actual_out, (actual_q, actual_scales) = run()
+    assert cluster_sizes == ([] if m == 128 and out_sq else [0, 0])
+
+    res.mul_(0.5)
+    # The original SM103 and CuTe paths have different denormal handling. Probe a full scale block.
+    res[0, :, :32].fill_(2.0**-130)
+    assert res[0, 0, 0].view(torch.int16).item() == 8
+    if m == 128:
+        res[1, :, 0].fill_(-0.0)
+    graph.replay()
+    torch.cuda.synchronize()
+    actual_sq = res_sq.clone() if res_sq is not None else None
+
+    probe = torch.empty_like(res.flatten()[:32768])
+    control = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(control):
+        copy(res, res_input)
+        copy(res_input, probe, delay=False)
+    res_input.zero_()
+    control.replay()
+    assert not torch.equal(probe, res.flatten()[:32768]), "PDL probe never observed stale residuals"
+    res_input.copy_(res)
+    with monkeypatch.context() as mp:
+        if m == 32:
+            mp.setattr(
+                torch.ops.trtllm, "mhc_post_collapse_norm_sm103", lambda *a: op(*a[:-2], 2, a[-1])
+            )
+        else:
+            mp.setattr(mhc_lowm, "_sm103_mhc_supported", lambda: False)
+        expected_res, expected_out, (expected_q, expected_scales) = run()
+    if m == 128:
+        assert (expected_res[1, :, 0].contiguous().view(torch.int16) == 0).all()
+    assert torch.equal(actual_res.view(torch.int16), expected_res.view(torch.int16))
+    assert torch.equal(actual_out.view(torch.int16), expected_out.view(torch.int16))
+    if actual_sq is not None and res_sq is not None:
+        assert torch.equal(actual_sq.view(torch.int32), res_sq.view(torch.int32))
+    assert torch.equal(actual_q.view(torch.uint8), expected_q.view(torch.uint8))
+    if m == 32:
+        index = _mxfp8_scale_index(m, hidden)
+        assert torch.equal(actual_scales[index], expected_scales[index])
+    else:
+        assert torch.equal(actual_scales, expected_scales)
+
+
+@requires_cuda
 def test_sm103_postmoe_fold_single_vs_two_round():
     """Two-round vs single-round BF16 fold preserves exact intermediate BF16 rounding semantics."""
     _require_sm103_mhc()

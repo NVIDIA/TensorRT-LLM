@@ -578,9 +578,91 @@ struct PcnKernelArgs
     int32_t resAfterWait;
 };
 
-template <int kHidden>
+// M=128 extends the CuTe path, whose scalar PTX preserves FP32 denormals.
+// Smaller folds keep the SM103 vector-load kernel's fast-math behavior.
+template <bool kIeee>
+struct PcnMath
+{
+    static __device__ __forceinline__ float add(float a, float b)
+    {
+        if constexpr (kIeee)
+        {
+            float result;
+            asm("add.rn.f32 %0, %1, %2;" : "=f"(result) : "f"(a), "f"(b));
+            return result;
+        }
+        return __fadd_rn(a, b);
+    }
+
+    static __device__ __forceinline__ float mul(float a, float b)
+    {
+        if constexpr (kIeee)
+        {
+            float result;
+            asm("mul.rn.f32 %0, %1, %2;" : "=f"(result) : "f"(a), "f"(b));
+            return result;
+        }
+        return __fmul_rn(a, b);
+    }
+
+    static __device__ __forceinline__ float div(float a, float b)
+    {
+        if constexpr (kIeee)
+        {
+            float result;
+            asm("div.rn.f32 %0, %1, %2;" : "=f"(result) : "f"(a), "f"(b));
+            return result;
+        }
+        return __fdiv_rn(a, b);
+    }
+
+    static __device__ __forceinline__ float max(float a, float b)
+    {
+        if constexpr (kIeee)
+        {
+            float result;
+            asm("max.f32 %0, %1, %2;" : "=f"(result) : "f"(a), "f"(b));
+            return result;
+        }
+        return fmaxf(a, b);
+    }
+
+    static __device__ __forceinline__ float fma(float a, float b, float c)
+    {
+        if constexpr (kIeee)
+        {
+            return __fmaf_ieee_rn(a, b, c);
+        }
+        return __fmaf_rn(a, b, c);
+    }
+};
+
+static __device__ __forceinline__ float pcnMxfp8ScaleIeee(float amax, uint32_t& scale)
+{
+    float const sf = PcnMath<true>::mul(amax, rcpApproxFtz(448.0f));
+    uint16_t code;
+    asm("cvt.rp.satfinite.ue8m0x2.f32 %0, 0f00000000, %1;" : "=h"(code) : "f"(sf));
+    scale = code & 0xFFu;
+    float const exp = 127.0f - static_cast<float>(scale);
+    float inv;
+    asm("ex2.approx.f32 %0, %1;" : "=f"(inv) : "f"(exp));
+    return __float_as_uint(amax) == 0 ? 0.0f : (scale == 0 ? 1.0f : inv);
+}
+
+static __device__ __forceinline__ uint32_t pcnPackE4m3Ieee(float a, float b, float c, float d, float scale)
+{
+    using Math = PcnMath<true>;
+    auto const lo
+        = __nv_cvt_float2_to_fp8x2(make_float2(Math::mul(a, scale), Math::mul(b, scale)), __NV_SATFINITE, __NV_E4M3);
+    auto const hi
+        = __nv_cvt_float2_to_fp8x2(make_float2(Math::mul(c, scale), Math::mul(d, scale)), __NV_SATFINITE, __NV_E4M3);
+    return static_cast<uint32_t>(lo) | (static_cast<uint32_t>(hi) << 16);
+}
+
+template <int kHidden, bool kIeee = false>
 __device__ __forceinline__ void storeMxfp8Vec8(int tok, int vi, uint4 yv, uint8_t* qPtr, uint8_t* sfPtr)
 {
+    using Math = PcnMath<kIeee>;
     float const f0 = bf16x2Lo(yv.x);
     float const f1 = bf16x2Hi(yv.x);
     float const f2 = bf16x2Lo(yv.y);
@@ -589,15 +671,19 @@ __device__ __forceinline__ void storeMxfp8Vec8(int tok, int vi, uint4 yv, uint8_
     float const f5 = bf16x2Hi(yv.z);
     float const f6 = bf16x2Lo(yv.w);
     float const f7 = bf16x2Hi(yv.w);
-    float amax = fmaxf(fmaxf(fabsf(f0), fabsf(f1)), fmaxf(fabsf(f2), fabsf(f3)));
-    amax = fmaxf(amax, fmaxf(fmaxf(fabsf(f4), fabsf(f5)), fmaxf(fabsf(f6), fabsf(f7))));
-    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
-    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2));
+    float amax = Math::max(Math::max(fabsf(f0), fabsf(f1)), Math::max(fabsf(f2), fabsf(f3)));
+    amax = Math::max(amax, Math::max(Math::max(fabsf(f4), fabsf(f5)), Math::max(fabsf(f6), fabsf(f7))));
+    if constexpr (kIeee)
+    {
+        amax = Math::max(0.0f, amax);
+    }
+    amax = Math::max(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
+    amax = Math::max(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2));
 
     uint32_t sfU32 = 0u;
-    float const os = mxfp8ScaleInv(amax, sfU32);
-    uint32_t const w0 = packE4m3x4Scaled(f0, f1, f2, f3, os);
-    uint32_t const w1 = packE4m3x4Scaled(f4, f5, f6, f7, os);
+    float const os = kIeee ? pcnMxfp8ScaleIeee(amax, sfU32) : mxfp8ScaleInv(amax, sfU32);
+    uint32_t const w0 = kIeee ? pcnPackE4m3Ieee(f0, f1, f2, f3, os) : packE4m3x4Scaled(f0, f1, f2, f3, os);
+    uint32_t const w1 = kIeee ? pcnPackE4m3Ieee(f4, f5, f6, f7, os) : packE4m3x4Scaled(f4, f5, f6, f7, os);
     stgV2(qPtr + static_cast<int64_t>(tok) * kHidden + static_cast<int64_t>(vi) * 8LL, w0, w1);
     if ((vi & 3) == 0)
     {
@@ -636,10 +722,45 @@ __device__ __forceinline__ void storeNvfp4LinearVec8(
     }
 }
 
-template <int kHidden, int kCluster, int kBlockT, bool kHasFold, bool kOutSq, bool kUsePdl>
-__global__ void __launch_bounds__(kBlockT, 2) mhcPcnClusterSm103Kernel(PcnKernelArgs const __grid_constant__ a)
+// Packed instructions round independently in each lane.
+__device__ __forceinline__ uint64_t packPcnF32Pair(float lo, float hi)
+{
+    return static_cast<uint64_t>(__float_as_uint(lo)) | (static_cast<uint64_t>(__float_as_uint(hi)) << 32);
+}
+
+template <bool kPacked, bool kIeee>
+__device__ __forceinline__ float2 pcnFmaPair(float factor, float lo, float hi, float2 acc)
+{
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000) && (__CUDA_ARCH__ < 1100)
+    if constexpr (kPacked)
+    {
+        uint64_t const scale = packPcnF32Pair(factor, factor);
+        uint64_t const value = packPcnF32Pair(lo, hi);
+        uint64_t const previous = packPcnF32Pair(acc.x, acc.y);
+        uint64_t result;
+        if constexpr (kIeee)
+        {
+            asm("fma.rn.f32x2 %0, %1, %2, %3;" : "=l"(result) : "l"(scale), "l"(value), "l"(previous));
+        }
+        else
+        {
+            asm("fma.rn.ftz.f32x2 %0, %1, %2, %3;" : "=l"(result) : "l"(scale), "l"(value), "l"(previous));
+        }
+        return make_float2(
+            __uint_as_float(static_cast<uint32_t>(result)), __uint_as_float(static_cast<uint32_t>(result >> 32)));
+    }
+#endif
+    using Math = PcnMath<kIeee>;
+    return make_float2(Math::fma(factor, lo, acc.x), Math::fma(factor, hi, acc.y));
+}
+
+template <int kHidden, int kCluster, int kBlockT, bool kHasFold, bool kOutSq, bool kUsePdl, bool kTma = false,
+    bool kIeee = false>
+__global__ void __launch_bounds__(kBlockT, kTma ? 1 : 2)
+    mhcPcnClusterSm103Kernel(PcnKernelArgs const __grid_constant__ a)
 {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+    using Math = PcnMath<kIeee>;
     constexpr int kTotalVecs = kHidden / 8;
     constexpr int kNumWarps = kBlockT / 32;
     static_assert(kTotalVecs % 32 == 0, "kTotalVecs must be warp-aligned for safe shuffle reduction");
@@ -648,13 +769,16 @@ __global__ void __launch_bounds__(kBlockT, 2) mhcPcnClusterSm103Kernel(PcnKernel
     int const warp = tid >> 5;
     int const lane = tid & 31;
     int const tok = static_cast<int>(blockIdx.x) / kCluster;
-    uint32_t const cta = clusterRank();
+    uint32_t const cta = kCluster == 1 ? 0u : clusterRank();
     int const gtid = static_cast<int>(cta) * kBlockT + tid;
     bool const active = (kCluster * kBlockT == kTotalVecs) || (gtid < kTotalVecs);
 
     // Split-phase relaxed cluster rendezvous: confirm all peer CTAs have started before any peer
     // DSMEM broadcast while hiding arrival latency behind loads and compute.
-    clusterArriveRelaxed();
+    if constexpr (kCluster > 1)
+    {
+        clusterArriveRelaxed();
+    }
 
     if (tid < 32 && (a.pf0Bytes > 0 || a.pf1Bytes > 0))
     {
@@ -669,11 +793,43 @@ __global__ void __launch_bounds__(kBlockT, 2) mhcPcnClusterSm103Kernel(PcnKernel
     int64_t const tokResBytes = static_cast<int64_t>(tok) * (kMult * kHidden * 2LL);
     uint8_t const* rbase = a.resPtr + tokResBytes + colByte;
 
+    // Stage the contiguous 40 KiB residual for one token while the LSU reads the fold operands.
+    static_assert(!kTma || (kHasFold && kCluster == 1 && kBlockT == kTotalVecs));
+    constexpr int kResidualBytes = kMult * kHidden * sizeof(__nv_bfloat16);
+    __shared__ alignas(128) uint4 sResidual[kTma ? kMult * kTotalVecs : 1];
+    __shared__ uint64_t sResidualReady;
+    auto stageResidual = [&](uint8_t const* src)
+    {
+        if (tid == 0)
+        {
+            uint32_t const barrier = cvtaShared(&sResidualReady);
+            uint32_t const dst = cvtaShared(sResidual);
+            asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" : : "r"(barrier) : "memory");
+            asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;"
+                         :
+                         : "r"(barrier), "r"(kResidualBytes)
+                         : "memory");
+            asm volatile(
+                "cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes.L2::cache_hint "
+                "[%0], [%1], %2, [%3], %4;"
+                :
+                : "r"(dst), "l"(src), "r"(kResidualBytes), "r"(barrier), "l"(polFirst)
+                : "memory");
+        }
+    };
+    if constexpr (kTma)
+    {
+        if (a.resAfterWait == 0)
+        {
+            stageResidual(rbase);
+        }
+    }
+
     uint4 rv0{};
     uint4 rv1{};
     uint4 rv2{};
     uint4 rv3{};
-    if (active && a.resAfterWait == 0)
+    if (!kTma && active && a.resAfterWait == 0)
     {
         rv0 = ldgV4NcL2(rbase + 0 * (kHidden * 2LL), polFirst);
         rv1 = ldgV4NcL2(rbase + 1 * (kHidden * 2LL), polFirst);
@@ -700,10 +856,19 @@ __global__ void __launch_bounds__(kBlockT, 2) mhcPcnClusterSm103Kernel(PcnKernel
         rbaseAfterWait = pdlDepend(rbaseAfterWait);
     }
 
+    if constexpr (kTma)
+    {
+        if (a.resAfterWait != 0)
+        {
+            stageResidual(rbaseAfterWait);
+        }
+        __syncthreads();
+    }
+
     float4 const pre4 = ldgF4(a.prePtr + static_cast<int64_t>(tok) * 4);
     float4 const post4 = ldgF4(a.postPtr + static_cast<int64_t>(tok) * 4);
 
-    if (active && a.resAfterWait != 0)
+    if (!kTma && active && a.resAfterWait != 0)
     {
         rv0 = ldgV4Na(rbaseAfterWait + 0 * (kHidden * 2LL));
         rv1 = ldgV4Na(rbaseAfterWait + 1 * (kHidden * 2LL));
@@ -736,6 +901,14 @@ __global__ void __launch_bounds__(kBlockT, 2) mhcPcnClusterSm103Kernel(PcnKernel
         }
     }
 
+    // Burst-load all 16 combine weights as 4 coherent 128-bit `float4` vectors
+    // rather than 16 scalar loads across `doStream(0..3)` to avoid per-stream stalls.
+    float const* cbase = a.combPtr + static_cast<int64_t>(tok) * 16;
+    float4 const comb0 = ldgF4(cbase + 0);
+    float4 const comb1 = ldgF4(cbase + 4);
+    float4 const comb2 = ldgF4(cbase + 8);
+    float4 const comb3 = ldgF4(cbase + 12);
+
     float resSq = 0.0f;
     float sumSq = 0.0f;
     uint4 lv{};
@@ -753,43 +926,73 @@ __global__ void __launch_bounds__(kBlockT, 2) mhcPcnClusterSm103Kernel(PcnKernel
             if (a.foldMode == static_cast<int32_t>(PostCollapseFoldMode::kSharedAdd))
             {
                 uint4 const x2 = ldgV4Na(foldRowsAfterWait + tokHBytes + colByte);
-                xv.x = packBf16x2(__fadd_rn(bf16x2Lo(sh.x), bf16x2Lo(x2.x)), __fadd_rn(bf16x2Hi(sh.x), bf16x2Hi(x2.x)));
-                xv.y = packBf16x2(__fadd_rn(bf16x2Lo(sh.y), bf16x2Lo(x2.y)), __fadd_rn(bf16x2Hi(sh.y), bf16x2Hi(x2.y)));
-                xv.z = packBf16x2(__fadd_rn(bf16x2Lo(sh.z), bf16x2Lo(x2.z)), __fadd_rn(bf16x2Hi(sh.z), bf16x2Hi(x2.z)));
-                xv.w = packBf16x2(__fadd_rn(bf16x2Lo(sh.w), bf16x2Lo(x2.w)), __fadd_rn(bf16x2Hi(sh.w), bf16x2Hi(x2.w)));
+                xv.x = packBf16x2(Math::add(bf16x2Lo(sh.x), bf16x2Lo(x2.x)), Math::add(bf16x2Hi(sh.x), bf16x2Hi(x2.x)));
+                xv.y = packBf16x2(Math::add(bf16x2Lo(sh.y), bf16x2Lo(x2.y)), Math::add(bf16x2Hi(sh.y), bf16x2Hi(x2.y)));
+                xv.z = packBf16x2(Math::add(bf16x2Lo(sh.z), bf16x2Lo(x2.z)), Math::add(bf16x2Hi(sh.z), bf16x2Hi(x2.z)));
+                xv.w = packBf16x2(Math::add(bf16x2Lo(sh.w), bf16x2Lo(x2.w)), Math::add(bf16x2Hi(sh.w), bf16x2Hi(x2.w)));
             }
             else
             {
                 float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f, s4 = 0.0f, s5 = 0.0f, s6 = 0.0f, s7 = 0.0f;
                 uint8_t const* pbase = foldRowsAfterWait + static_cast<int64_t>(tok) * a.planeRowBytes + colByte;
                 float const* scRow = a.foldScoresPtr + static_cast<int64_t>(tok) * a.foldTopk;
-                for (int k = 0; k < a.foldTopk; ++k)
+                auto loadRow = [&](int k) { return ldgV4Na(pbase + static_cast<int64_t>(k) * a.planeKBytes); };
+                auto accumulateRow = [&](uint4 rw, float sc)
                 {
-                    if ((a.foldNumExperts <= 0) || ((validMask >> k) & 1u))
+                    if (a.foldHasScores != 0)
                     {
-                        uint4 const rw = ldgV4Na(pbase + static_cast<int64_t>(k) * a.planeKBytes);
-                        if (a.foldHasScores != 0)
+                        s0 = Math::fma(bf16x2Lo(rw.x), sc, s0);
+                        s1 = Math::fma(bf16x2Hi(rw.x), sc, s1);
+                        s2 = Math::fma(bf16x2Lo(rw.y), sc, s2);
+                        s3 = Math::fma(bf16x2Hi(rw.y), sc, s3);
+                        s4 = Math::fma(bf16x2Lo(rw.z), sc, s4);
+                        s5 = Math::fma(bf16x2Hi(rw.z), sc, s5);
+                        s6 = Math::fma(bf16x2Lo(rw.w), sc, s6);
+                        s7 = Math::fma(bf16x2Hi(rw.w), sc, s7);
+                    }
+                    else
+                    {
+                        s0 = Math::add(s0, bf16x2Lo(rw.x));
+                        s1 = Math::add(s1, bf16x2Hi(rw.x));
+                        s2 = Math::add(s2, bf16x2Lo(rw.y));
+                        s3 = Math::add(s3, bf16x2Hi(rw.y));
+                        s4 = Math::add(s4, bf16x2Lo(rw.z));
+                        s5 = Math::add(s5, bf16x2Hi(rw.z));
+                        s6 = Math::add(s6, bf16x2Lo(rw.w));
+                        s7 = Math::add(s7, bf16x2Hi(rw.w));
+                    }
+                };
+                if constexpr (kIeee)
+                {
+                    // Issue independent fold loads in groups while the residual TMA is in flight.
+#pragma unroll
+                    for (int first = 0; first < 6; first += 3)
+                    {
+                        uint4 rows[3]{};
+#pragma unroll
+                        for (int i = 0; i < 3; ++i)
                         {
-                            float const sc = scRow[k];
-                            s0 = __fmaf_rn(bf16x2Lo(rw.x), sc, s0);
-                            s1 = __fmaf_rn(bf16x2Hi(rw.x), sc, s1);
-                            s2 = __fmaf_rn(bf16x2Lo(rw.y), sc, s2);
-                            s3 = __fmaf_rn(bf16x2Hi(rw.y), sc, s3);
-                            s4 = __fmaf_rn(bf16x2Lo(rw.z), sc, s4);
-                            s5 = __fmaf_rn(bf16x2Hi(rw.z), sc, s5);
-                            s6 = __fmaf_rn(bf16x2Lo(rw.w), sc, s6);
-                            s7 = __fmaf_rn(bf16x2Hi(rw.w), sc, s7);
+                            if ((validMask >> (first + i)) & 1u)
+                            {
+                                rows[i] = loadRow(first + i);
+                            }
                         }
-                        else
+#pragma unroll
+                        for (int i = 0; i < 3; ++i)
                         {
-                            s0 = __fadd_rn(s0, bf16x2Lo(rw.x));
-                            s1 = __fadd_rn(s1, bf16x2Hi(rw.x));
-                            s2 = __fadd_rn(s2, bf16x2Lo(rw.y));
-                            s3 = __fadd_rn(s3, bf16x2Hi(rw.y));
-                            s4 = __fadd_rn(s4, bf16x2Lo(rw.z));
-                            s5 = __fadd_rn(s5, bf16x2Hi(rw.z));
-                            s6 = __fadd_rn(s6, bf16x2Lo(rw.w));
-                            s7 = __fadd_rn(s7, bf16x2Hi(rw.w));
+                            bool const valid = (validMask >> (first + i)) & 1u;
+                            // CuTe accumulates positive zeros for masked slots, including after negative underflow.
+                            accumulateRow(rows[i], (valid && a.foldHasScores != 0) ? scRow[first + i] : 0.0f);
+                        }
+                    }
+                }
+                else
+                {
+                    for (int k = 0; k < a.foldTopk; ++k)
+                    {
+                        if ((validMask >> k) & 1u)
+                        {
+                            accumulateRow(loadRow(k), a.foldHasScores != 0 ? scRow[k] : 0.0f);
                         }
                     }
                 }
@@ -799,44 +1002,49 @@ __global__ void __launch_bounds__(kBlockT, 2) mhcPcnClusterSm103Kernel(PcnKernel
                     uint32_t const ry = packBf16x2(s2, s3);
                     uint32_t const rz = packBf16x2(s4, s5);
                     uint32_t const rw = packBf16x2(s6, s7);
-                    xv.x = packBf16x2(__fadd_rn(bf16x2Lo(sh.x), bf16x2Lo(rx)), __fadd_rn(bf16x2Hi(sh.x), bf16x2Hi(rx)));
-                    xv.y = packBf16x2(__fadd_rn(bf16x2Lo(sh.y), bf16x2Lo(ry)), __fadd_rn(bf16x2Hi(sh.y), bf16x2Hi(ry)));
-                    xv.z = packBf16x2(__fadd_rn(bf16x2Lo(sh.z), bf16x2Lo(rz)), __fadd_rn(bf16x2Hi(sh.z), bf16x2Hi(rz)));
-                    xv.w = packBf16x2(__fadd_rn(bf16x2Lo(sh.w), bf16x2Lo(rw)), __fadd_rn(bf16x2Hi(sh.w), bf16x2Hi(rw)));
+                    xv.x = packBf16x2(Math::add(bf16x2Lo(sh.x), bf16x2Lo(rx)), Math::add(bf16x2Hi(sh.x), bf16x2Hi(rx)));
+                    xv.y = packBf16x2(Math::add(bf16x2Lo(sh.y), bf16x2Lo(ry)), Math::add(bf16x2Hi(sh.y), bf16x2Hi(ry)));
+                    xv.z = packBf16x2(Math::add(bf16x2Lo(sh.z), bf16x2Lo(rz)), Math::add(bf16x2Hi(sh.z), bf16x2Hi(rz)));
+                    xv.w = packBf16x2(Math::add(bf16x2Lo(sh.w), bf16x2Lo(rw)), Math::add(bf16x2Hi(sh.w), bf16x2Hi(rw)));
                 }
                 else
                 {
-                    xv.x = packBf16x2(__fadd_rn(s0, bf16x2Lo(sh.x)), __fadd_rn(s1, bf16x2Hi(sh.x)));
-                    xv.y = packBf16x2(__fadd_rn(s2, bf16x2Lo(sh.y)), __fadd_rn(s3, bf16x2Hi(sh.y)));
-                    xv.z = packBf16x2(__fadd_rn(s4, bf16x2Lo(sh.z)), __fadd_rn(s5, bf16x2Hi(sh.z)));
-                    xv.w = packBf16x2(__fadd_rn(s6, bf16x2Lo(sh.w)), __fadd_rn(s7, bf16x2Hi(sh.w)));
+                    xv.x = packBf16x2(Math::add(s0, bf16x2Lo(sh.x)), Math::add(s1, bf16x2Hi(sh.x)));
+                    xv.y = packBf16x2(Math::add(s2, bf16x2Lo(sh.y)), Math::add(s3, bf16x2Hi(sh.y)));
+                    xv.z = packBf16x2(Math::add(s4, bf16x2Lo(sh.z)), Math::add(s5, bf16x2Hi(sh.z)));
+                    xv.w = packBf16x2(Math::add(s6, bf16x2Lo(sh.w)), Math::add(s7, bf16x2Hi(sh.w)));
                 }
             }
         }
 
-        // Burst-load all 16 combine weights as 4 coherent 128-bit `float4` vectors
-        // rather than 16 scalar loads across `doStream(0..3)` to avoid per-stream stalls.
-        float const* cbase = a.combPtr + static_cast<int64_t>(tok) * 16;
-        float4 const comb0 = ldgF4(cbase + 0);
-        float4 const comb1 = ldgF4(cbase + 4);
-        float4 const comb2 = ldgF4(cbase + 8);
-        float4 const comb3 = ldgF4(cbase + 12);
-        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f, a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+        if constexpr (kTma)
+        {
+            // Complete the residual transfer before the first shared-memory read.
+            uint32_t const barrier = cvtaShared(&sResidualReady);
+            asm volatile(
+                "{ .reg .pred done;\n"
+                "wait_residual: mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 done, [%0], 0;\n"
+                "@!done bra.uni wait_residual; }"
+                :
+                : "r"(barrier)
+                : "memory");
+            rv0 = sResidual[tid];
+            rv1 = sResidual[kBlockT + tid];
+            rv2 = sResidual[2 * kBlockT + tid];
+            rv3 = sResidual[3 * kBlockT + tid];
+        }
+
+        float2 accum[4]{};
         auto doStream = [&](int j, float pj, float prj, float c0, float c1, float c2, float c3)
         {
             auto calc = [&](uint32_t xw, uint32_t u0, uint32_t u1, uint32_t u2, uint32_t u3) -> uint32_t
             {
-                float lo = __fmul_rn(pj, bf16x2Lo(xw));
-                float hi = __fmul_rn(pj, bf16x2Hi(xw));
-                lo = __fmaf_rn(c0, bf16x2Lo(u0), lo);
-                hi = __fmaf_rn(c0, bf16x2Hi(u0), hi);
-                lo = __fmaf_rn(c1, bf16x2Lo(u1), lo);
-                hi = __fmaf_rn(c1, bf16x2Hi(u1), hi);
-                lo = __fmaf_rn(c2, bf16x2Lo(u2), lo);
-                hi = __fmaf_rn(c2, bf16x2Hi(u2), hi);
-                lo = __fmaf_rn(c3, bf16x2Lo(u3), lo);
-                hi = __fmaf_rn(c3, bf16x2Hi(u3), hi);
-                return packBf16x2(lo, hi);
+                float2 acc = make_float2(Math::mul(pj, bf16x2Lo(xw)), Math::mul(pj, bf16x2Hi(xw)));
+                acc = pcnFmaPair<kTma, kIeee>(c0, bf16x2Lo(u0), bf16x2Hi(u0), acc);
+                acc = pcnFmaPair<kTma, kIeee>(c1, bf16x2Lo(u1), bf16x2Hi(u1), acc);
+                acc = pcnFmaPair<kTma, kIeee>(c2, bf16x2Lo(u2), bf16x2Hi(u2), acc);
+                acc = pcnFmaPair<kTma, kIeee>(c3, bf16x2Lo(u3), bf16x2Hi(u3), acc);
+                return packBf16x2(acc.x, acc.y);
             };
             uint4 cur;
             cur.x = calc(xv.x, rv0.x, rv1.x, rv2.x, rv3.x);
@@ -844,43 +1052,28 @@ __global__ void __launch_bounds__(kBlockT, 2) mhcPcnClusterSm103Kernel(PcnKernel
             cur.z = calc(xv.z, rv0.z, rv1.z, rv2.z, rv3.z);
             cur.w = calc(xv.w, rv0.w, rv1.w, rv2.w, rv3.w);
             stgV4L2(a.resOutPtr + tokResBytes + j * (kHidden * 2LL) + colByte, cur, polLast);
+            if constexpr (kIeee && kUsePdl)
+            {
+                if (j == kMult - 1)
+                {
+                    // Match the CuTe launch trigger after the residual stores.
+                    pdlLaunch();
+                }
+            }
 
-            float const f0 = bf16x2Lo(cur.x), f1 = bf16x2Hi(cur.x);
-            float const f2 = bf16x2Lo(cur.y), f3 = bf16x2Hi(cur.y);
-            float const f4 = bf16x2Lo(cur.z), f5 = bf16x2Hi(cur.z);
-            float const f6 = bf16x2Lo(cur.w), f7 = bf16x2Hi(cur.w);
-            if constexpr (kOutSq)
+            uint32_t const updated[4] = {cur.x, cur.y, cur.z, cur.w};
+#pragma unroll
+            for (int pair = 0; pair < 4; ++pair)
             {
-                resSq = __fmaf_rn(f0, f0, resSq);
-                resSq = __fmaf_rn(f1, f1, resSq);
-                resSq = __fmaf_rn(f2, f2, resSq);
-                resSq = __fmaf_rn(f3, f3, resSq);
-                resSq = __fmaf_rn(f4, f4, resSq);
-                resSq = __fmaf_rn(f5, f5, resSq);
-                resSq = __fmaf_rn(f6, f6, resSq);
-                resSq = __fmaf_rn(f7, f7, resSq);
-            }
-            if (j == 0)
-            {
-                a0 = __fmul_rn(prj, f0);
-                a1 = __fmul_rn(prj, f1);
-                a2 = __fmul_rn(prj, f2);
-                a3 = __fmul_rn(prj, f3);
-                a4 = __fmul_rn(prj, f4);
-                a5 = __fmul_rn(prj, f5);
-                a6 = __fmul_rn(prj, f6);
-                a7 = __fmul_rn(prj, f7);
-            }
-            else
-            {
-                a0 = __fmaf_rn(prj, f0, a0);
-                a1 = __fmaf_rn(prj, f1, a1);
-                a2 = __fmaf_rn(prj, f2, a2);
-                a3 = __fmaf_rn(prj, f3, a3);
-                a4 = __fmaf_rn(prj, f4, a4);
-                a5 = __fmaf_rn(prj, f5, a5);
-                a6 = __fmaf_rn(prj, f6, a6);
-                a7 = __fmaf_rn(prj, f7, a7);
+                float const lo = bf16x2Lo(updated[pair]);
+                float const hi = bf16x2Hi(updated[pair]);
+                if constexpr (kOutSq)
+                {
+                    resSq = Math::fma(lo, lo, resSq);
+                    resSq = Math::fma(hi, hi, resSq);
+                }
+                accum[pair] = j == 0 ? make_float2(Math::mul(prj, lo), Math::mul(prj, hi))
+                                     : pcnFmaPair<kTma, kIeee>(prj, lo, hi, accum[pair]);
             }
         };
         doStream(0, post4.x, pre4.x, comb0.x, comb1.x, comb2.x, comb3.x);
@@ -888,55 +1081,70 @@ __global__ void __launch_bounds__(kBlockT, 2) mhcPcnClusterSm103Kernel(PcnKernel
         doStream(2, post4.z, pre4.z, comb0.z, comb1.z, comb2.z, comb3.z);
         doStream(3, post4.w, pre4.w, comb0.w, comb1.w, comb2.w, comb3.w);
 
-        lv.x = packBf16x2(a0, a1);
-        lv.y = packBf16x2(a2, a3);
-        lv.z = packBf16x2(a4, a5);
-        lv.w = packBf16x2(a6, a7);
-        sumSq = __fmaf_rn(bf16x2Lo(lv.x), bf16x2Lo(lv.x), sumSq);
-        sumSq = __fmaf_rn(bf16x2Hi(lv.x), bf16x2Hi(lv.x), sumSq);
-        sumSq = __fmaf_rn(bf16x2Lo(lv.y), bf16x2Lo(lv.y), sumSq);
-        sumSq = __fmaf_rn(bf16x2Hi(lv.y), bf16x2Hi(lv.y), sumSq);
-        sumSq = __fmaf_rn(bf16x2Lo(lv.z), bf16x2Lo(lv.z), sumSq);
-        sumSq = __fmaf_rn(bf16x2Hi(lv.z), bf16x2Hi(lv.z), sumSq);
-        sumSq = __fmaf_rn(bf16x2Lo(lv.w), bf16x2Lo(lv.w), sumSq);
-        sumSq = __fmaf_rn(bf16x2Hi(lv.w), bf16x2Hi(lv.w), sumSq);
+        lv.x = packBf16x2(accum[0].x, accum[0].y);
+        lv.y = packBf16x2(accum[1].x, accum[1].y);
+        lv.z = packBf16x2(accum[2].x, accum[2].y);
+        lv.w = packBf16x2(accum[3].x, accum[3].y);
+        sumSq = Math::fma(bf16x2Lo(lv.x), bf16x2Lo(lv.x), sumSq);
+        sumSq = Math::fma(bf16x2Hi(lv.x), bf16x2Hi(lv.x), sumSq);
+        sumSq = Math::fma(bf16x2Lo(lv.y), bf16x2Lo(lv.y), sumSq);
+        sumSq = Math::fma(bf16x2Hi(lv.y), bf16x2Hi(lv.y), sumSq);
+        sumSq = Math::fma(bf16x2Lo(lv.z), bf16x2Lo(lv.z), sumSq);
+        sumSq = Math::fma(bf16x2Hi(lv.z), bf16x2Hi(lv.z), sumSq);
+        sumSq = Math::fma(bf16x2Lo(lv.w), bf16x2Lo(lv.w), sumSq);
+        sumSq = Math::fma(bf16x2Hi(lv.w), bf16x2Hi(lv.w), sumSq);
     }
 
 #pragma unroll
     for (int off = 16; off > 0; off >>= 1)
     {
-        sumSq += __shfl_xor_sync(0xFFFFFFFFu, sumSq, off);
+        sumSq = Math::add(sumSq, __shfl_xor_sync(0xFFFFFFFFu, sumSq, off));
         if constexpr (kOutSq)
         {
-            resSq += __shfl_xor_sync(0xFFFFFFFFu, resSq, off);
+            resSq = Math::add(resSq, __shfl_xor_sync(0xFFFFFFFFu, resSq, off));
         }
     }
     // Exchange all (cta, warp) partials in CuTe's exact global-warp order so RMS matches CuTe bit-for-bit.
     __shared__ float sAllRed[kCluster * kNumWarps];
     __shared__ float sAllRsq[kCluster * kNumWarps];
-    clusterWait();
-    if (lane == 0)
+    if constexpr (kCluster == 1)
     {
-        uint32_t const slot = cta * static_cast<uint32_t>(kNumWarps) + static_cast<uint32_t>(warp);
-        uint32_t const redLocalAddr = cvtaShared(&sAllRed[slot]);
-#pragma unroll
-        for (int p = 0; p < kCluster; ++p)
+        if (lane == 0)
         {
-            stSharedClusterF32(mapaSharedCluster(redLocalAddr, static_cast<uint32_t>(p)), sumSq);
+            sAllRed[warp] = sumSq;
+            if constexpr (kOutSq)
+            {
+                sAllRsq[warp] = resSq;
+            }
         }
-        if constexpr (kOutSq)
-        {
-            stSharedClusterF32(mapaSharedCluster(cvtaShared(&sAllRsq[slot]), 0u), resSq);
-        }
+        __syncthreads();
     }
-    clusterArrive();
-    clusterWait();
+    else
+    {
+        clusterWait();
+        if (lane == 0)
+        {
+            uint32_t const slot = cta * static_cast<uint32_t>(kNumWarps) + static_cast<uint32_t>(warp);
+            uint32_t const redLocalAddr = cvtaShared(&sAllRed[slot]);
+#pragma unroll
+            for (int p = 0; p < kCluster; ++p)
+            {
+                stSharedClusterF32(mapaSharedCluster(redLocalAddr, static_cast<uint32_t>(p)), sumSq);
+            }
+            if constexpr (kOutSq)
+            {
+                stSharedClusterF32(mapaSharedCluster(cvtaShared(&sAllRsq[slot]), 0u), resSq);
+            }
+        }
+        clusterArrive();
+        clusterWait();
+    }
 
     float total = 0.0f;
 #pragma unroll
     for (int i = 0; i < kCluster * kNumWarps; ++i)
     {
-        total = __fadd_rn(total, sAllRed[i]);
+        total = Math::add(total, sAllRed[i]);
     }
     if constexpr (kOutSq)
     {
@@ -946,7 +1154,7 @@ __global__ void __launch_bounds__(kBlockT, 2) mhcPcnClusterSm103Kernel(PcnKernel
 #pragma unroll
             for (int i = 0; i < kCluster * kNumWarps; ++i)
             {
-                rtot = __fadd_rn(rtot, sAllRsq[i]);
+                rtot = Math::add(rtot, sAllRsq[i]);
             }
             a.sqOutPtr[tok] = rtot;
         }
@@ -954,23 +1162,23 @@ __global__ void __launch_bounds__(kBlockT, 2) mhcPcnClusterSm103Kernel(PcnKernel
 
     if (active)
     {
-        float const rstd = rsqrtApproxFtz(__fadd_rn(__fdiv_rn(total, static_cast<float>(kHidden)), a.normEps));
+        float const rstd = rsqrtApproxFtz(Math::add(Math::div(total, static_cast<float>(kHidden)), a.normEps));
         uint4 yv;
-        yv.x = packBf16x2(__fmul_rn(__fmul_rn(bf16x2Lo(lv.x), rstd), bf16x2Lo(w0.x)),
-            __fmul_rn(__fmul_rn(bf16x2Hi(lv.x), rstd), bf16x2Hi(w0.x)));
-        yv.y = packBf16x2(__fmul_rn(__fmul_rn(bf16x2Lo(lv.y), rstd), bf16x2Lo(w0.y)),
-            __fmul_rn(__fmul_rn(bf16x2Hi(lv.y), rstd), bf16x2Hi(w0.y)));
-        yv.z = packBf16x2(__fmul_rn(__fmul_rn(bf16x2Lo(lv.z), rstd), bf16x2Lo(w0.z)),
-            __fmul_rn(__fmul_rn(bf16x2Hi(lv.z), rstd), bf16x2Hi(w0.z)));
-        yv.w = packBf16x2(__fmul_rn(__fmul_rn(bf16x2Lo(lv.w), rstd), bf16x2Lo(w0.w)),
-            __fmul_rn(__fmul_rn(bf16x2Hi(lv.w), rstd), bf16x2Hi(w0.w)));
+        yv.x = packBf16x2(Math::mul(Math::mul(bf16x2Lo(lv.x), rstd), bf16x2Lo(w0.x)),
+            Math::mul(Math::mul(bf16x2Hi(lv.x), rstd), bf16x2Hi(w0.x)));
+        yv.y = packBf16x2(Math::mul(Math::mul(bf16x2Lo(lv.y), rstd), bf16x2Lo(w0.y)),
+            Math::mul(Math::mul(bf16x2Hi(lv.y), rstd), bf16x2Hi(w0.y)));
+        yv.z = packBf16x2(Math::mul(Math::mul(bf16x2Lo(lv.z), rstd), bf16x2Lo(w0.z)),
+            Math::mul(Math::mul(bf16x2Hi(lv.z), rstd), bf16x2Hi(w0.z)));
+        yv.w = packBf16x2(Math::mul(Math::mul(bf16x2Lo(lv.w), rstd), bf16x2Lo(w0.w)),
+            Math::mul(Math::mul(bf16x2Hi(lv.w), rstd), bf16x2Hi(w0.w)));
         if (a.quantMode != 2)
         {
             stgV4(a.outPtr + tokHBytes + colByte, yv);
         }
         if (a.quantMode == 1 || a.quantMode == 2)
         {
-            storeMxfp8Vec8<kHidden>(tok, gtid, yv, a.qPtr, a.sfPtr);
+            storeMxfp8Vec8<kHidden, kIeee>(tok, gtid, yv, a.qPtr, a.sfPtr);
         }
         else if (a.quantMode == 3)
         {
@@ -1271,11 +1479,14 @@ void launchClusterPcn(PcnKernelArgs const& args, int M, int blockT, bool usePdl,
 
     cudaLaunchAttribute attrs[2]{};
     int nattrs = 0;
-    attrs[nattrs].id = cudaLaunchAttributeClusterDimension;
-    attrs[nattrs].val.clusterDim.x = static_cast<unsigned>(kCluster);
-    attrs[nattrs].val.clusterDim.y = 1;
-    attrs[nattrs].val.clusterDim.z = 1;
-    ++nattrs;
+    if constexpr (kCluster > 1)
+    {
+        attrs[nattrs].id = cudaLaunchAttributeClusterDimension;
+        attrs[nattrs].val.clusterDim.x = static_cast<unsigned>(kCluster);
+        attrs[nattrs].val.clusterDim.y = 1;
+        attrs[nattrs].val.clusterDim.z = 1;
+        ++nattrs;
+    }
     if (usePdl)
     {
         attrs[nattrs].id = cudaLaunchAttributeProgrammaticStreamSerialization;
@@ -1492,6 +1703,11 @@ void launchMhcPostCollapseNormSm103(MhcPostCollapseNormSm103Params const& params
     bool const isBf16OrSharedFold = (params.foldMode == PostCollapseFoldMode::kBf16
         || params.foldMode == PostCollapseFoldMode::kBf16Two || params.foldMode == PostCollapseFoldMode::kSharedAdd);
 
+    bool const tmaRows = (params.M > 24 && params.M <= 48)
+        || (params.M == 128 && !outSq && params.quantMode <= 1 && params.normEps >= 0x1p-126F);
+    bool const tmaFold = params.clusterSize == 0 && params.hiddenSize == 5120 && params.postUpdate && tmaRows
+        && params.quantMode <= 2 && isBf16OrSharedFold
+        && (params.foldTopk == 6 || params.foldMode == PostCollapseFoldMode::kSharedAdd);
     int clusterC = params.clusterSize;
     if (clusterC == 0)
     {
@@ -1510,6 +1726,40 @@ void launchMhcPostCollapseNormSm103(MhcPostCollapseNormSm103Params const& params
         {
             clusterC = 1;
         }
+    }
+
+    if (tmaFold)
+    {
+        auto launchTmaFold = [&](auto sqTag, auto pdlTag, auto ieeeTag)
+        {
+            launchClusterPcn<&mhcPcnClusterSm103Kernel<5120, 1, 640, true, decltype(sqTag)::value,
+                                 decltype(pdlTag)::value, true, decltype(ieeeTag)::value>,
+                1>(args, params.M, 640, params.usePdl, stream);
+        };
+        auto launchForPdl = [&](auto pdlTag)
+        {
+            if (params.M == 128)
+            {
+                launchTmaFold(std::false_type{}, pdlTag, std::true_type{});
+            }
+            else if (outSq)
+            {
+                launchTmaFold(std::true_type{}, pdlTag, std::false_type{});
+            }
+            else
+            {
+                launchTmaFold(std::false_type{}, pdlTag, std::false_type{});
+            }
+        };
+        if (params.usePdl)
+        {
+            launchForPdl(std::true_type{});
+        }
+        else
+        {
+            launchForPdl(std::false_type{});
+        }
+        return;
     }
 
     if (clusterC > 1)

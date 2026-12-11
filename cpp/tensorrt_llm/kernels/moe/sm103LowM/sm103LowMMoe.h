@@ -142,6 +142,9 @@ struct LowMRouteQuantParams
     int32_t const* liveRowWord{nullptr}; //!< Optional [1] int32 live-row word for dropping staged padding rows.
     float routedScalingFactor{1.0F};
     bool enablePdl{true};
+    bool useHighM{false};       //!< Two independent CTAs per token, for H=5120, E=384, topK=6.
+    uint8_t* xMx{nullptr};      //!< Optional [>=numRows, hiddenSize] E4M3 output.
+    uint8_t* xMxScale{nullptr}; //!< Optional UE8M0 output in 128x4 scale atoms.
 };
 
 //! Parameters for the SM103 swap-AB FP8 shared-expert FC1+SwiGLU kernel.

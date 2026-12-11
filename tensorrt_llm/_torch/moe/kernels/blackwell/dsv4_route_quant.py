@@ -1547,11 +1547,37 @@ def dsv4_route_nvfp4_quant(
     ):
         return ids, weights, x_fp4.view(torch.uint8), x_sf, tables
     if num_tokens > 0:
+        # High-M V4 uses a separate quantization CTA and optional shared-expert MXFP8.
+        # The Flash gate uses four partials at M=768 and two partials above it.
+        split_stride = logits.stride(0) if logits.ndim == 3 else 0
+        row_stride = logits.stride(-2)
+        high_sm103 = (
+            768 <= num_tokens <= 1536
+            and (num_experts, hidden_size, top_k) == (384, 5120, 6)
+            and splits in (1, 2, 4)
+            and logits.stride(-1) == 1
+            and split_stride % 4 == row_stride % 4 == 0
+            and logits.data_ptr() % 16 == 0
+            and selection_bias.data_ptr() % 16 == 0
+            and (
+                mxfp8 is None
+                or (
+                    mxfp8[0].dtype == torch.float8_e4m3fn
+                    and mxfp8[0].data_ptr() % 16 == 0
+                    and mxfp8[1].is_contiguous()
+                    and mxfp8[1].element_size() == 1
+                    and mxfp8[1].data_ptr() % 4 == 0
+                )
+            )
+            and all(t.is_contiguous() for t in (weights, x_fp4, x_sf))
+            and (
+                staged_ids is None or (staged_ids.is_contiguous() and staged_ids.shape[1] == top_k)
+            )
+            and (slot_of_expert is None or slot_of_expert.is_contiguous())
+        )
         if (
-            native_sm103
+            (high_sm103 or (native_sm103 and mxfp8 is None and num_tokens <= 256))
             and not with_routing_tables
-            and mxfp8 is None
-            and num_tokens <= 256
             and splits in (1, 2, 4, 8, 10)
             and 32 <= num_experts <= 1024
             and num_experts % 32 == 0
@@ -1567,8 +1593,6 @@ def dsv4_route_nvfp4_quant(
             )
 
             if sm103_lowm_moe_supported(device):
-                split_stride = logits.stride(0) if splits > 1 else 0
-                row_stride = logits.stride(1) if splits > 1 else logits.stride(0)
                 if (
                     logits.dtype == torch.float32
                     and logits.stride(-1) == 1
@@ -1604,6 +1628,9 @@ def dsv4_route_nvfp4_quant(
                         float(routed_scaling_factor),
                         bool(replicas),
                         bool(TRTLLM_ENABLE_PDL),
+                        high_sm103,
+                        mxfp8[0] if mxfp8 is not None else None,
+                        mxfp8[1] if mxfp8 is not None else None,
                     )
                     if staged is not None:
                         rows = slice(0, num_tokens)
