@@ -22,6 +22,7 @@ weight transform. The backend owns SymmBuffer allocation and reuse.
 
 from __future__ import annotations
 
+import os
 from types import ModuleType
 from typing import Dict, List, Optional, Tuple
 
@@ -87,6 +88,16 @@ _MEGA_MOE_SYMM_BUFFER_CACHE: Dict[tuple, Tuple[object, object]] = {}
 # activation constants and the tile, never on a layer's weights, so later
 # layers with the same key would only repeat the same ladder.
 _MEGA_MOE_PRIMED_TILES: set = set()
+
+
+def _get_dispatch_options(dg: ModuleType):
+    if (
+        os.environ.get("TRTLLM_DEEPGEMM_MOE_DISPATCH_OPT") == "1"
+        and hasattr(dg, "MegaMoEDispatchOptions")
+        and torch.cuda.get_device_capability() == (10, 3)
+    ):
+        return dg.MegaMoEDispatchOptions(zero_skip=True, enable_pdl=dg.get_pdl())
+    return None
 
 
 class _DeepGemmTimeoutProxy:
@@ -331,6 +342,7 @@ class DeepgemmCudaW4a8Mxfp4Mxfp8Impl(MoEImplBase):
 
     input_requirement = descriptor.input_requirement
 
+    _dispatch_options = None
     _SUPPORTED_ACTIVATION_DTYPES = frozenset({torch.bfloat16})
 
     # ActivationType -> the DeepGEMM library's own ``activation`` argument. The
@@ -569,6 +581,7 @@ class DeepgemmCudaW4a8Mxfp4Mxfp8Impl(MoEImplBase):
         # paying that on every forward (``run_moe`` path) shows up in host-side
         # CPU overhead even though the underlying ``import`` is cached by Python.
         self._dg = _import_deep_gemm()
+        self._dispatch_options = _get_dispatch_options(self._dg)
         _register_timeout_proxy(self._dg)
 
         # NVLink SymmBuffer activation workspace. Allocation is a
@@ -833,6 +846,7 @@ class DeepgemmCudaW4a8Mxfp4Mxfp8Impl(MoEImplBase):
             fc1=self._t_l1,
             fc2=self._t_l2,
             deep_gemm=self._dg,
+            dispatch_options=self._dispatch_options,
             activation=self.dg_activation,
             activation_clamp=self.act_clamp,
             fast_math=self.fast_math,
@@ -865,6 +879,7 @@ class DeepgemmCudaW4a8Mxfp4Mxfp8Impl(MoEImplBase):
             self.act_alpha,
             self.act_beta,
             self.fast_math,
+            self._dispatch_options,
             str(buf.x.device),
         )
         if key in _MEGA_MOE_PRIMED_TILES:

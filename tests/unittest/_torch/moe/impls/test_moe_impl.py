@@ -4463,7 +4463,12 @@ def test_megamoe_deepgemm_primes_each_geometry_once_per_process(monkeypatch):
         )
         return moe
 
+    # A legacy module must see the old signature even when the user opted in.
+    monkeypatch.setenv("TRTLLM_DEEPGEMM_MOE_DISPATCH_OPT", "1")
+    resolve = mega_moe_deepgemm_module._get_dispatch_options
     first, same_geometry, other_geometry = make_layer(4), make_layer(4), make_layer(8)
+    first._dispatch_options = resolve(first._dg)
+    assert first._dispatch_options is None
     for layer in (first, same_geometry, other_geometry):
         layer._prime_kernels()
 
@@ -4473,6 +4478,22 @@ def test_megamoe_deepgemm_primes_each_geometry_once_per_process(monkeypatch):
     same_geometry._dg.fp8_fp4_mega_moe.assert_not_called()
     other_geometry._dg.fp8_fp4_mega_moe.assert_called_once()
     assert all(layer._kernels_primed for layer in (first, same_geometry, other_geometry))
+
+    assert "dispatch_options" not in first._dg.fp8_fp4_mega_moe.call_args.kwargs
+
+    # Changing only the dispatch options needs a separate JIT warmup.
+    opted_in = make_layer(4)
+    opted_in._dg.MegaMoEDispatchOptions = collections.namedtuple(
+        "MegaMoEDispatchOptions", ["zero_skip", "enable_pdl"]
+    )
+    opted_in._dg.get_pdl = lambda: True
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (10, 0))
+    assert resolve(opted_in._dg) is None
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (10, 3))
+    opted_in._dispatch_options = resolve(opted_in._dg)
+    opted_in._prime_kernels()
+    opted_in._dg.fp8_fp4_mega_moe.assert_called_once()
+    assert opted_in._dg.fp8_fp4_mega_moe.call_args.kwargs["dispatch_options"] == (True, True)
 
 
 @pytest.mark.cpu_only
