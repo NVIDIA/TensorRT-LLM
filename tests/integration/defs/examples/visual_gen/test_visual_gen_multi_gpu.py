@@ -17,6 +17,7 @@
 import glob
 import os
 import sys
+from pathlib import Path
 from typing import Callable
 
 import pytest
@@ -33,6 +34,7 @@ from defs.examples.visual_gen.visual_gen_test_utils import (
     WAN22_LPIPS_PROMPT,
     WAN22_LPIPS_SEED,
     WAN22_LPIPS_WIDTH,
+    WAN_LPIPS_THRESHOLD,
     _assert_lpips_below_threshold,
     _golden_media_path,
     _lpips_model_path,
@@ -314,7 +316,7 @@ def _wan22_lpips_distributed_worker(rank: int, world_size: int, **kwargs) -> Non
         kwargs["num_inference_steps"],
         kwargs["guidance_scale"],
         kwargs["seed"],
-        attention_backend=WAN22_MULTI_GPU_LPIPS_ATTENTION_BACKEND,
+        attention_backend=kwargs["attention_backend"],
         parallel=parallel,
         fully_eager=True,
     )
@@ -334,15 +336,23 @@ def _wan22_lpips_distributed_worker(rank: int, world_size: int, **kwargs) -> Non
 
 
 def _run_wan22_t2v_lpips_case(
-    tmp_path, variant_name, parallel, within_build_reference, within_build_threshold
-):
+    tmp_path: Path,
+    variant_name: str,
+    parallel: dict[str, int | str],
+    within_build_reference: Path | None = None,
+    within_build_threshold: float | None = None,
+    *,
+    attention_backend: str = WAN22_MULTI_GPU_LPIPS_ATTENTION_BACKEND,
+    golden_video: str = WAN22_MULTI_GPU_LPIPS_GOLDEN_VIDEO,
+    golden_threshold: float = WAN_MULTI_GPU_GOLDEN_BACKSTOP_LPIPS_THRESHOLD,
+) -> None:
     _skip_if_insufficient_gpus_for_parallel(parallel)
     parallel_cfg = _parallel_config(**parallel)
     generated_path = tmp_path / f"wan22_t2v_generated_{variant_name}.mp4"
     golden_path = _golden_media_path(
         tmp_path,
-        WAN22_MULTI_GPU_LPIPS_GOLDEN_VIDEO,
-        "Wan 2.2 FA4 fully-eager LPIPS golden video",
+        golden_video,
+        f"Wan 2.2 {attention_backend} fully-eager LPIPS golden video",
     )
 
     run_test_in_distributed(
@@ -360,19 +370,10 @@ def _run_wan22_t2v_lpips_case(
         seed=WAN22_LPIPS_SEED,
         frame_rate=WAN22_LPIPS_FRAME_RATE,
         parallel=parallel,
+        attention_backend=attention_backend,
     )
 
     assert generated_path.is_file(), f"Distributed run did not produce {generated_path}"
-    # Compute both scores before asserting so a failure log always carries the
-    # full picture (which gate tripped, and where the other one stood).
-    within_build_score = _run_lpips_eval(
-        tmp_path,
-        f"wan22_t2v_{variant_name}_within_build",
-        "video",
-        WAN22_LPIPS_PROMPT,
-        within_build_reference,
-        generated_path,
-    )
     golden_score = _run_lpips_eval(
         tmp_path,
         f"wan22_t2v_{variant_name}",
@@ -381,15 +382,26 @@ def _run_wan22_t2v_lpips_case(
         golden_path,
         generated_path,
     )
-    _assert_lpips_below_threshold(
-        within_build_score,
-        within_build_threshold,
-        label=f"{variant_name} vs within-build single-GPU reference (parallelism gate)",
-    )
+    if within_build_reference is not None:
+        assert within_build_threshold is not None
+        # Compute both scores before asserting so a failure shows both gates.
+        within_build_score = _run_lpips_eval(
+            tmp_path,
+            f"wan22_t2v_{variant_name}_within_build",
+            "video",
+            WAN22_LPIPS_PROMPT,
+            within_build_reference,
+            generated_path,
+        )
+        _assert_lpips_below_threshold(
+            within_build_score,
+            within_build_threshold,
+            label=f"{variant_name} vs within-build single-GPU reference (parallelism gate)",
+        )
     _assert_lpips_below_threshold(
         golden_score,
-        WAN_MULTI_GPU_GOLDEN_BACKSTOP_LPIPS_THRESHOLD,
-        label=f"{variant_name} vs frozen golden (catastrophic backstop)",
+        golden_threshold,
+        label=f"{variant_name} vs frozen golden",
     )
 
 
@@ -429,4 +441,15 @@ def test_wan22_t2v_lpips_against_golden_tp(
 ):
     _run_wan22_t2v_lpips_case(
         tmp_path, variant_name, parallel, wan22_within_build_reference, within_build_threshold
+    )
+
+
+def test_wan22_t2v_ce_lpips_against_golden(_visual_gen_deps: object, tmp_path: Path) -> None:
+    _run_wan22_t2v_lpips_case(
+        tmp_path,
+        "ulysses4_ce_1_rest",
+        {"ulysses_size": 4, "ulysses_head_plan": "1,rest"},
+        attention_backend="VANILLA",
+        golden_video="wan22_t2v_lpips_golden_video.mp4",
+        golden_threshold=WAN_LPIPS_THRESHOLD,
     )

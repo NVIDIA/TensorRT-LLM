@@ -430,6 +430,14 @@ _COLD_PAGE_FORMAT_CASES = [
         (generator.SERVE_SCHEMA, {"watermark_config": {"key": 1, "algorithm": "synthid"}}, False),
         (generator.DISAGG_SCHEMA, {"context_servers": {"watermark_config": {"key": 7}}}, True),
         (generator.DISAGG_SCHEMA, {"context_servers": {"watermark_config": {"key": -1}}}, False),
+        (generator.VISUAL_GEN_SCHEMA, {"parallel_config": {"ulysses_head_plan": "1, rest"}}, True),
+        (generator.VISUAL_GEN_SCHEMA, {"parallel_config": {"ulysses_head_plan": "rest"}}, False),
+        (generator.VISUAL_GEN_SCHEMA, {"parallel_config": {"ulysses_head_plan": "0, rest"}}, False),
+        (
+            generator.VISUAL_GEN_SCHEMA,
+            {"parallel_config": {"ulysses_head_plan": "rest,rest"}},
+            False,
+        ),
         (generator.VISUAL_GEN_SCHEMA, {"parallel_config": {"cfg_size": 1}}, True),
         (
             generator.VISUAL_GEN_SCHEMA,
