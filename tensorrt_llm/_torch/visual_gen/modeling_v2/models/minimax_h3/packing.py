@@ -37,6 +37,9 @@ all.
 
 from __future__ import annotations
 
+import math
+import struct
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 import numpy as np
@@ -370,14 +373,184 @@ def build_packed_sequence(
     )
 
 
-def build_row_timesteps(
+def _to_f32_scalar(value: float) -> float:
+    """Round a Python float to IEEE-754 float32 matching ``torch.float32``."""
+    rounded = struct.unpack("=f", struct.pack("=f", float(value)))[0]
+    return 0.0 if rounded == 0.0 else rounded
+
+
+def _is_contiguous_span(indices: torch.Tensor, start: int, length: int) -> bool:
+    if indices.ndim != 1 or indices.numel() != length:
+        return False
+    if length == 0:
+        return True
+    if int(indices[0].item()) != start or int(indices[-1].item()) != start + length - 1:
+        return False
+    return bool(torch.equal(indices, torch.arange(start, start + length, dtype=indices.dtype)))
+
+
+@dataclass(frozen=True)
+class _RowTimestepSegments:
+    sequence_length: int
+    kind: str
+    present: tuple[bool, bool, bool, bool]
+    cond_video_span: tuple[int, int] = (0, 0)
+    gen_audio_span: tuple[int, int] = (0, 0)
+    seg_ids_cpu: torch.Tensor | None = None
+
+
+def _analyze_timestep_segments(layout: MiniMaxH3PackedSequence) -> _RowTimestepSegments:
+    """Classify row timestep segments once per layout for O(1) per-step construction."""
+    seq_len = int(layout.sequence_length)
+    if seq_len == 0:
+        return _RowTimestepSegments(
+            sequence_length=0,
+            kind="empty",
+            present=(False, False, False, False),
+        )
+
+    c_v = int(layout.num_condition_video_rows)
+    c_a = int(layout.num_condition_audio_rows)
+    n_v = int(layout.video_indices.numel())
+    n_a = int(layout.audio_indices.numel())
+
+    # Contiguous T2VA fast path: no conditioning video/audio rows.
+    if c_v == 0 and c_a == 0:
+        if n_a == 0:
+            return _RowTimestepSegments(
+                sequence_length=seq_len,
+                kind="t2va",
+                present=(True, False, False, False),
+            )
+        a_start = int(layout.audio_indices[0].item())
+        if (
+            0 <= a_start
+            and a_start + n_a <= seq_len
+            and _is_contiguous_span(layout.audio_indices, a_start, n_a)
+        ):
+            return _RowTimestepSegments(
+                sequence_length=seq_len,
+                kind="t2va",
+                present=(n_a < seq_len, False, True, False),
+                gen_audio_span=(a_start, a_start + n_a),
+            )
+
+    # Contiguous FL2VA fast path: disjoint contiguous cond_video and gen_audio spans.
+    if 0 < c_v <= n_v and c_a == 0:
+        cond_v = layout.video_indices[:c_v]
+        cv_start = int(cond_v[0].item())
+        if (
+            0 <= cv_start
+            and cv_start + c_v <= seq_len
+            and _is_contiguous_span(cond_v, cv_start, c_v)
+        ):
+            if n_a == 0:
+                return _RowTimestepSegments(
+                    sequence_length=seq_len,
+                    kind="fl2va",
+                    present=(c_v < seq_len, True, False, False),
+                    cond_video_span=(cv_start, cv_start + c_v),
+                )
+            a_start = int(layout.audio_indices[0].item())
+            if (
+                0 <= a_start
+                and a_start + n_a <= seq_len
+                and _is_contiguous_span(layout.audio_indices, a_start, n_a)
+                and (a_start >= cv_start + c_v or cv_start >= a_start + n_a)
+            ):
+                return _RowTimestepSegments(
+                    sequence_length=seq_len,
+                    kind="fl2va",
+                    present=(c_v + n_a < seq_len, True, True, False),
+                    cond_video_span=(cv_start, cv_start + c_v),
+                    gen_audio_span=(a_start, a_start + n_a),
+                )
+
+    # General fallback (Ref2VA or arbitrary non-contiguous/overlapping test layouts):
+    # mirrors the exact overwrite order of the reference implementation.
+    seg_ids = torch.zeros(seq_len, dtype=torch.uint8)
+    if c_v > 0:
+        seg_ids[layout.video_indices[:c_v]] = 1
+    if n_a > c_a:
+        seg_ids[layout.audio_indices[c_a:]] = 2
+    if c_a > 0:
+        seg_ids[layout.audio_indices[:c_a]] = 3
+    counts = torch.bincount(seg_ids.to(torch.int64), minlength=4).tolist()
+    return _RowTimestepSegments(
+        sequence_length=seq_len,
+        kind="general",
+        present=(counts[0] > 0, counts[1] > 0, counts[2] > 0, counts[3] > 0),
+        seg_ids_cpu=seg_ids,
+    )
+
+
+def _resolve_step_ranks(
+    present: tuple[bool, bool, bool, bool],
+    video_timestep: float,
+    condition_video_timestep: float,
+    audio_timestep: float,
+    condition_audio_timestep: float,
+) -> tuple[list[float], tuple[int, int, int, int]] | None:
+    vals = (
+        _to_f32_scalar(video_timestep),
+        _to_f32_scalar(condition_video_timestep),
+        _to_f32_scalar(audio_timestep),
+        _to_f32_scalar(condition_audio_timestep),
+    )
+    active = [vals[idx] for idx in range(4) if present[idx]]
+    if any(math.isnan(v) for v in active):
+        return None
+    unique_vals = sorted(set(active))
+    val_to_rank = {v: rank for rank, v in enumerate(unique_vals)}
+    seg_to_rank = tuple(val_to_rank[vals[idx]] if present[idx] else 0 for idx in range(4))
+    return unique_vals, seg_to_rank
+
+
+def _build_ts_idx_for_pattern(
+    segments: _RowTimestepSegments,
+    seg_to_rank: tuple[int, int, int, int],
+    num_unique: int,
+    device: torch.device,
+    seg_ids_dev: torch.Tensor | None = None,
+) -> torch.Tensor:
+    seq_len = segments.sequence_length
+    if seq_len == 0:
+        return torch.empty(0, dtype=torch.long, device=device)
+    if num_unique == 1:
+        return torch.zeros(seq_len, dtype=torch.long, device=device)
+    r0, r1, r2, _r3 = seg_to_rank
+    if segments.kind == "t2va":
+        ts_idx = torch.full((seq_len,), r0, dtype=torch.long, device=device)
+        a_s, a_e = segments.gen_audio_span
+        if a_e > a_s and r2 != r0:
+            ts_idx[a_s:a_e].fill_(r2)
+        return ts_idx
+    if segments.kind == "fl2va":
+        ts_idx = torch.full((seq_len,), r0, dtype=torch.long, device=device)
+        cv_s, cv_e = segments.cond_video_span
+        if cv_e > cv_s and r1 != r0:
+            ts_idx[cv_s:cv_e].fill_(r1)
+        a_s, a_e = segments.gen_audio_span
+        if a_e > a_s and r2 != r0:
+            ts_idx[a_s:a_e].fill_(r2)
+        return ts_idx
+    assert segments.seg_ids_cpu is not None
+    lut = torch.tensor(seg_to_rank, dtype=torch.long, device=device)
+    seg_ids = (
+        seg_ids_dev
+        if seg_ids_dev is not None
+        else segments.seg_ids_cpu.to(device=device, dtype=torch.long)
+    )
+    return lut[seg_ids]
+
+
+def _build_row_timesteps_reference(
     layout: MiniMaxH3PackedSequence,
     video_timestep: float,
     audio_timestep: float,
     condition_video_timestep: float,
     condition_audio_timestep: float,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Assign per-row times and return distinct values plus row-to-value indices."""
     row_timesteps = torch.full(
         (layout.sequence_length,),
         video_timestep,
@@ -391,6 +564,130 @@ def build_row_timesteps(
         condition_audio_timestep
     )
     return torch.unique(row_timesteps, sorted=True, return_inverse=True)
+
+
+def build_row_timesteps(
+    layout: MiniMaxH3PackedSequence,
+    video_timestep: float,
+    audio_timestep: float,
+    condition_video_timestep: float,
+    condition_audio_timestep: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Assign per-row times and return distinct values plus row-to-value indices."""
+    segments = _analyze_timestep_segments(layout)
+    if segments.sequence_length == 0:
+        return torch.empty(0, dtype=torch.float32), torch.empty(0, dtype=torch.long)
+    resolved = _resolve_step_ranks(
+        segments.present,
+        video_timestep,
+        condition_video_timestep,
+        audio_timestep,
+        condition_audio_timestep,
+    )
+    if resolved is None:
+        return _build_row_timesteps_reference(
+            layout,
+            video_timestep,
+            audio_timestep,
+            condition_video_timestep,
+            condition_audio_timestep,
+        )
+    unique_vals, seg_to_rank = resolved
+    unique_ts = torch.tensor(unique_vals, dtype=torch.float32)
+    ts_idx = _build_ts_idx_for_pattern(segments, seg_to_rank, len(unique_vals), torch.device("cpu"))
+    return unique_ts, ts_idx
+
+
+def build_row_timestep_plan(
+    layout: MiniMaxH3PackedSequence,
+    video_timesteps: Sequence[float],
+    audio_timesteps: Sequence[float],
+    *,
+    condition_video_noise_aug: float = MINIMAX_H3_KEYFRAME_NOISE_AUG,
+    condition_audio_timestep: float = 1.0,
+    device: torch.device | str | None = None,
+) -> tuple[list[tuple[torch.Tensor, torch.Tensor]], list[tuple[int, int]]]:
+    """Build per-step ``(unique_ts, ts_idx)`` directly on ``device``.
+
+    Deduplicates identical row-to-timestep index patterns across steps (e.g. steps 1..48
+    share one GPU ``ts_idx`` tensor in T2VA) and batches all ``unique_ts`` into one H2D
+    transfer, eliminating per-step ``torch.unique`` scans and D2H/H2D syncs.
+    """
+    if len(video_timesteps) != len(audio_timesteps):
+        raise ValueError(
+            f"video_timesteps ({len(video_timesteps)}) and audio_timesteps "
+            f"({len(audio_timesteps)}) must have equal length."
+        )
+    target_device = torch.device("cpu") if device is None else torch.device(device)
+    num_steps = len(video_timesteps)
+    if num_steps == 0:
+        return [], []
+
+    segments = _analyze_timestep_segments(layout)
+    if segments.sequence_length == 0:
+        empty_ts = torch.empty(0, dtype=torch.float32, device=target_device)
+        empty_idx = torch.empty(0, dtype=torch.long, device=target_device)
+        return [(empty_ts, empty_idx)] * num_steps, [(0, -1)] * num_steps
+
+    seg_ids_dev: torch.Tensor | None = None
+    if segments.kind == "general":
+        assert segments.seg_ids_cpu is not None
+        seg_ids_dev = segments.seg_ids_cpu.to(device=target_device, dtype=torch.long)
+
+    pattern_cache: dict[tuple[int, int, int, int], torch.Tensor] = {}
+    flat_unique: list[float] = []
+    counts: list[int] = []
+    step_ts_idx: list[torch.Tensor | None] = []
+    fallback_steps: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+    bounds: list[tuple[int, int]] = []
+
+    for step_idx, (vt_raw, at_raw) in enumerate(zip(video_timesteps, audio_timesteps, strict=True)):
+        vt = float(vt_raw)
+        at = float(at_raw)
+        cvt = max(vt, condition_video_noise_aug)
+        resolved = _resolve_step_ranks(segments.present, vt, cvt, at, condition_audio_timestep)
+        if resolved is None:
+            u_cpu, idx_cpu = _build_row_timesteps_reference(
+                layout, vt, at, cvt, condition_audio_timestep
+            )
+            fallback_steps[step_idx] = (
+                u_cpu.to(target_device),
+                idx_cpu.to(target_device),
+            )
+            counts.append(0)
+            step_ts_idx.append(None)
+            bounds.append((int(idx_cpu.min().item()), int(idx_cpu.max().item())))
+            continue
+        unique_vals, seg_to_rank = resolved
+        n_u = len(unique_vals)
+        flat_unique.extend(unique_vals)
+        counts.append(n_u)
+        ts_idx = pattern_cache.get(seg_to_rank)
+        if ts_idx is None:
+            ts_idx = _build_ts_idx_for_pattern(
+                segments, seg_to_rank, n_u, target_device, seg_ids_dev=seg_ids_dev
+            )
+            pattern_cache[seg_to_rank] = ts_idx
+        step_ts_idx.append(ts_idx)
+        bounds.append((0, n_u - 1))
+
+    if flat_unique:
+        all_unique = torch.tensor(flat_unique, dtype=torch.float32).to(target_device)
+        split_unique = all_unique.split(counts)
+    else:
+        split_unique = tuple(
+            torch.empty(0, dtype=torch.float32, device=target_device) for _ in range(num_steps)
+        )
+
+    plan: list[tuple[torch.Tensor, torch.Tensor]] = []
+    for step_idx in range(num_steps):
+        if step_idx in fallback_steps:
+            plan.append(fallback_steps[step_idx])
+        else:
+            ts_idx = step_ts_idx[step_idx]
+            assert ts_idx is not None
+            plan.append((split_unique[step_idx], ts_idx))
+    return plan, bounds
 
 
 def keyframe_condition_noise(

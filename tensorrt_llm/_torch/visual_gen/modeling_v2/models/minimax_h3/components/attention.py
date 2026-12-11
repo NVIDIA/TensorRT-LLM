@@ -23,7 +23,7 @@ from torch import nn
 
 from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig
 
-from ..ops.qkv_qk_rope import h3_qkv_qk_norm_rope
+from ..ops.qkv_qk_rope import h3_qkv_qk_norm_rope, h3_qkv_qk_norm_rope_p2p
 from ..ops.rope import apply_minimax_h3_qk_norm_rope_bf16, apply_minimax_h3_rotary_emb
 from ..ops.vsa import H3VSAMetadata, h3_vsa_attention
 from .dense_attention import create_h3_attention
@@ -48,7 +48,6 @@ def _head_bounds(num_kv_heads: int, tp_size: int, rank: int, ulysses_size: int) 
 
 def _dense_attention_model_config(model_config: DiffusionModelConfig) -> DiffusionModelConfig:
     """Return a shallow config copy with VSA disabled for non-video attention."""
-
     sparse_config = getattr(model_config.attention, "sparse_attention_config", None)
     if sparse_config is None or getattr(sparse_config, "algorithm", None) != "vsa":
         return model_config
@@ -194,6 +193,24 @@ class MiniMaxH3Attention(nn.Module):
         self.attn = wrap_parallel_attention(
             inner, visual_gen_mapping=vgm, async_ulysses=self.use_async_ulysses, config=model_config
         )
+        self._ulysses_fused_qkv_p2p = (
+            not self.use_async_ulysses
+            and self.fuse_qk_norm_rope
+            and h3_qkv_qk_norm_rope_p2p.supports_module(
+                qkv_proj=self.qkv_proj,
+                norm_q=self.norm_q,
+                norm_k=self.norm_k,
+                local_num_heads=self.local_num_attention_heads,
+                local_num_kv_heads=self.local_num_key_value_heads,
+                head_dim=self.head_dim,
+                ulysses_size=u,
+                tp_size=tp,
+                group_name=getattr(self.attn, "group_name", None),
+                inner_heads_first=bool(getattr(self.attn, "inner_heads_first", False)),
+                inner_supports_fused_qkv=inner.support_fused_qkv(),
+                has_forward_from_qkv=hasattr(self.attn, "forward_from_qkv"),
+            )
+        )
 
     def get_qkv(self, x):
         if self.use_async_ulysses:
@@ -263,6 +280,16 @@ class MiniMaxH3Attention(nn.Module):
                 valid_seq_len=valid_seq_len,
                 token_tags=token_tags,
             )
+        if self._can_use_fused_qkv_p2p(hidden_states, rotary_emb):
+            assert rotary_emb is not None
+            return self._forward_fused_qkv_p2p(
+                hidden_states,
+                rotary_emb,
+                key_padding_mask=key_padding_mask,
+                timestep=timestep,
+                valid_seq_len=valid_seq_len,
+                token_tags=token_tags,
+            )
         query, key, value = self._project_qkv(hidden_states, rotary_emb)
         hidden_states = self._attn_impl(
             query,
@@ -275,6 +302,53 @@ class MiniMaxH3Attention(nn.Module):
             token_tags=token_tags,
         )
         return self.to_out[0](hidden_states)
+
+    def _can_use_fused_qkv_p2p(self, hidden_states, rotary_emb) -> bool:
+        return self._ulysses_fused_qkv_p2p and h3_qkv_qk_norm_rope_p2p.can_use(
+            enabled=self.fuse_qkv_qk_epilogue and self.fuse_qk_norm_rope,
+            weight=self.qkv_proj.weight,
+            norm_q_weight=self.norm_q.weight,
+            norm_k_weight=self.norm_k.weight,
+            hidden_states=hidden_states,
+            rotary_emb=rotary_emb,
+            group_name=getattr(self.attn, "group_name", None),
+        )
+
+    def _forward_fused_qkv_p2p(
+        self,
+        hidden_states: torch.Tensor,
+        rotary_emb: tuple[torch.Tensor, torch.Tensor],
+        *,
+        key_padding_mask: Optional[torch.Tensor] = None,
+        timestep: Optional[torch.Tensor] = None,
+        valid_seq_len: Optional[int] = None,
+        token_tags: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        batch, local_rows = hidden_states.shape[:2]
+        cos, sin = rotary_emb
+        qkv = h3_qkv_qk_norm_rope_p2p(
+            hidden_states.reshape(local_rows, hidden_states.shape[-1]),
+            self.qkv_proj.weight,
+            self.norm_q.weight,
+            self.norm_k.weight,
+            cos,
+            sin,
+            self.attn.group_name,
+            self.attn.inner_heads_first,
+        )
+        out_4d = self.attn.forward_from_qkv(
+            qkv[0],
+            qkv[1],
+            qkv[2],
+            batch=batch,
+            local_rows=local_rows,
+            key_padding_mask=key_padding_mask,
+            discard_padded_queries=True,
+            valid_seq_len=valid_seq_len,
+            timestep=timestep,
+            token_tags=token_tags,
+        )
+        return self.to_out[0](out_4d.flatten(2))
 
     def _project_qkv(self, hidden_states, rotary_emb):
         batch_size, sequence_length = hidden_states.shape[:2]

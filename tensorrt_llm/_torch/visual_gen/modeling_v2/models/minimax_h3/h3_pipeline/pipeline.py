@@ -199,6 +199,15 @@ class MiniMaxH3Pipeline(H3PipelineBase):
             if self._loads_text_encoder_on_this_rank:
                 prompt_embeds, text_token_tags = self._encode_prompt_local(prompt, keyframes)
 
+        if self.text_encoder_tp_size == self.world_size:
+            assert prompt_embeds is not None and text_token_tags is not None
+            prompt_embeds = prompt_embeds.to(device=self.device, dtype=self.dtype).contiguous()
+            if dist.is_initialized():
+                # Every rank already holds identical shape & local text_token_tags;
+                # one direct broadcast guarantees cross-rank bit-identity with 0 D2H syncs.
+                dist.broadcast(prompt_embeds, src=0)
+            return prompt_embeds, text_token_tags.cpu()
+
         prompt_embeds = self._broadcast_tensor_from_rank0(prompt_embeds, dtype=self.dtype)
         text_token_tags = self._broadcast_tensor_from_rank0(text_token_tags, dtype=torch.long)
         return prompt_embeds, text_token_tags.cpu()
@@ -369,7 +378,10 @@ class MiniMaxH3Pipeline(H3PipelineBase):
             return None
         if self._uses_tensor_parallel_text_encoder:
             self._text_encoder_is_fused = True
-            return self._load_tensor_parallel_text_encoder(checkpoint_dir, device)
+            encoder = self._load_tensor_parallel_text_encoder(checkpoint_dir, device)
+            if "text_encoder" in offloaded and hasattr(encoder, "set_cuda_graph_enabled"):
+                encoder.set_cuda_graph_enabled(False)
+            return encoder
         sleep_active = (
             getattr(self, "_sleep_loading", False)
             or getattr(self, "_sleep_manager", None) is not None

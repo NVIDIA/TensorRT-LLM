@@ -16,6 +16,11 @@
 # limitations under the License.
 
 import types
+from collections.abc import Iterator
+from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
+from dataclasses import dataclass, field
+from weakref import WeakKeyDictionary
 
 import torch
 from diffusers.models.attention_dispatch import dispatch_attention_fn
@@ -29,12 +34,18 @@ from ....catalog.gemm.gate_up_swiglu_quack import (
     pack_interleaved_swiglu_for_quack,
 )
 from ..ops.vae import (
+    h3_audio_activation1d_snake_beta,
+    h3_vae_attention,
     h3_vae_qk_norm_rope,
     h3_vae_qkv_qk_rope,
     h3_vae_rmsnorm,
     h3_vae_scale_res_add,
     h3_vae_scale_res_rmsnorm,
+    h3_vae_scale_res_rmsnorm_fast,
     h3_vae_swiglu,
+    h3_vae_video_to_uint8,
+    is_vae_fast_decode_active,
+    vae_rmsnorm_mode_name,
 )
 from ..packing import (
     MINIMAX_H3_PIXEL_MEAN,
@@ -99,14 +110,22 @@ class MiniMaxH3FusedVideoAttnProcessor:
                 query = attn.norm_q(query.float()).to(query.dtype)
                 key = attn.norm_k(key.float()).to(key.dtype)
 
-        hidden_states = dispatch_attention_fn(
-            query,
-            key,
-            value,
-            attn_mask=None,
-            backend=self._attention_backend,
-            parallel_config=self._parallel_config,
-        )
+        if (
+            is_vae_fast_decode_active()
+            and self._attention_backend is None
+            and self._parallel_config is None
+            and h3_vae_attention.can_use(query, key, value)
+        ):
+            hidden_states = h3_vae_attention(query, key, value)
+        else:
+            hidden_states = dispatch_attention_fn(
+                query,
+                key,
+                value,
+                attn_mask=None,
+                backend=self._attention_backend,
+                parallel_config=self._parallel_config,
+            )
         hidden_states = hidden_states.flatten(2, 3)
         return attn.to_out[0](hidden_states)
 
@@ -136,8 +155,13 @@ class MiniMaxH3FusedVideoTransformerBlock(torch.nn.Module):
         prev_ff_out: torch.Tensor | None = None,
         prev_scale2: torch.Tensor | None = None,
     ):
+        rmsnorm_op = (
+            h3_vae_scale_res_rmsnorm_fast
+            if (is_vae_fast_decode_active() and vae_rmsnorm_mode_name() != "stock")
+            else h3_vae_scale_res_rmsnorm
+        )
         if prev_ff_out is not None and prev_scale2 is not None:
-            hidden_states, norm_hidden_states = h3_vae_scale_res_rmsnorm(
+            hidden_states, norm_hidden_states = rmsnorm_op(
                 hidden_states,
                 prev_ff_out,
                 prev_scale2,
@@ -148,7 +172,7 @@ class MiniMaxH3FusedVideoTransformerBlock(torch.nn.Module):
             norm_hidden_states = h3_vae_rmsnorm(hidden_states, self.norm1.weight, self.norm1.eps)
 
         attn_out = self.attn(norm_hidden_states, rotary_emb)
-        hidden_states, norm_hidden_states = h3_vae_scale_res_rmsnorm(
+        hidden_states, norm_hidden_states = rmsnorm_op(
             hidden_states,
             attn_out,
             self.scale1,
@@ -543,12 +567,110 @@ def _prepare_vae_decoder(vae: TiledAutoencoderKLMiniMaxH3, *, cache_rope: bool =
     vae.calibrate_tile_decode_memory()
 
 
-def _prepare_audio_vae_decoder(audio_vae) -> int:
-    """Fold ``weight_norm`` hooks into static weights once after loading.
+def _audio_vae_mode() -> str:
+    """Active Audio VAE execution mode (default ``fp32_fused``)."""
+    return "fp32_fused"
 
-    Eliminates per-call ``weight_norm`` forward pre-hooks and kernel launches across
-    the BigVGAN Conv1d/ConvTranspose1d stack while remaining bit-exact.
+
+def _is_eligible_audio_activation1d(module: torch.nn.Module) -> bool:
+    """Check whether ``module`` is BigVGAN ``Activation1d(SnakeBeta, ratio=2, k=12)``."""
+    upsample = getattr(module, "upsample", None)
+    downsample = getattr(module, "downsample", None)
+    act = getattr(module, "act", None)
+    if upsample is None or downsample is None or act is None:
+        return False
+    lowpass = getattr(downsample, "lowpass", None)
+    if lowpass is None:
+        return False
+    up_filter = getattr(upsample, "filter", None)
+    down_filter = getattr(lowpass, "filter", None)
+    alpha = getattr(act, "alpha", None)
+    beta = getattr(act, "beta", None)
+    if not all(isinstance(t, torch.Tensor) for t in (up_filter, down_filter, alpha, beta)):
+        return False
+    return (
+        getattr(upsample, "ratio", None) == 2
+        and getattr(upsample, "stride", None) == 2
+        and getattr(upsample, "pad", None) == 5
+        and getattr(upsample, "pad_left", None) == 15
+        and getattr(upsample, "pad_right", None) == 15
+        and up_filter.numel() == 12
+        and getattr(lowpass, "stride", None) == 2
+        and getattr(lowpass, "pad_left", None) == 5
+        and getattr(lowpass, "pad_right", None) == 6
+        and down_filter.numel() == 12
+        and alpha.ndim == 1
+        and beta.shape == alpha.shape
+    )
+
+
+class MiniMaxH3FusedAudioActivation1d(torch.nn.Module):
+    """Single-pass FP32 Triton replacement for BigVGAN ``Activation1d(SnakeBeta)``.
+
+    Preserves the original child hierarchy (``upsample``, ``act``, ``downsample``) while
+    precomputing ``exp(alpha)``, ``1 / (exp(beta) + 1e-9)``, and scaled 12-tap Kaiser
+    filters once at load time.
     """
+
+    def __init__(self, orig: torch.nn.Module) -> None:
+        super().__init__()
+        self.upsample = orig.upsample
+        self.act = orig.act
+        self.downsample = orig.downsample
+        with torch.no_grad():
+            alpha_exp = torch.exp(orig.act.alpha.detach().float()).contiguous()
+            inv_beta = (torch.exp(orig.act.beta.detach().float()) + 1e-9).reciprocal().contiguous()
+            up_filter = (2.0 * orig.upsample.filter.detach().float().reshape(12)).contiguous()
+            down_filter = orig.downsample.lowpass.filter.detach().float().reshape(12).contiguous()
+        self.register_buffer("alpha_exp", alpha_exp, persistent=False)
+        self.register_buffer("inv_beta", inv_beta, persistent=False)
+        self.register_buffer("up_filter", up_filter, persistent=False)
+        self.register_buffer("down_filter", down_filter, persistent=False)
+
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        if _audio_vae_mode() != "stock" and h3_audio_activation1d_snake_beta.can_use(
+            hidden_states, self.alpha_exp, self.inv_beta, self.up_filter, self.down_filter
+        ):
+            return h3_audio_activation1d_snake_beta(
+                hidden_states, self.alpha_exp, self.inv_beta, self.up_filter, self.down_filter
+            )
+        hidden_states = self.upsample(hidden_states)
+        hidden_states = self.act(hidden_states)
+        return self.downsample(hidden_states)
+
+
+def install_fused_audio_vae_activations(audio_vae) -> int:
+    """Wrap all eligible BigVGAN ``Activation1d(SnakeBeta)`` modules in fused Triton ops."""
+    decoder = getattr(audio_vae, "decoder", None)
+    if not isinstance(decoder, torch.nn.Module):
+        return 0
+    if getattr(decoder, "_fused_audio_activations_installed", False):
+        return 0
+    replaced = 0
+
+    def _replace_in(parent: torch.nn.Module) -> None:
+        nonlocal replaced
+        for name, child in list(parent.named_children()):
+            if isinstance(child, MiniMaxH3FusedAudioActivation1d):
+                continue
+            if _is_eligible_audio_activation1d(child):
+                setattr(parent, name, MiniMaxH3FusedAudioActivation1d(child))
+                replaced += 1
+            else:
+                _replace_in(child)
+
+    _replace_in(decoder)
+    decoder._fused_audio_activations_installed = True
+    if replaced:
+        logger.info(
+            f"MiniMax-H3 audio VAE: installed fused FP32 Triton Activation1d(SnakeBeta) "
+            f"on {replaced} BigVGAN activation modules."
+        )
+    return replaced
+
+
+def _prepare_audio_vae_decoder(audio_vae) -> int:
+    """Fold ``weight_norm`` hooks and install fused FP32 BigVGAN ``Activation1d(SnakeBeta)`` ops."""
     if not isinstance(audio_vae, torch.nn.Module):
         return 0
     removed = 0
@@ -566,7 +688,261 @@ def _prepare_audio_vae_decoder(audio_vae) -> int:
                     module, "weight", leave_parametrized=True
                 )
                 removed += 1
+    install_fused_audio_vae_activations(audio_vae)
     return removed
+
+
+_AUDIO_CG_CACHE_MAX = 8
+
+
+@dataclass
+class _AudioGraphState:
+    cache: dict[tuple, object] = field(default_factory=dict)
+    pool: object | None = None
+    stream: torch.cuda.Stream | None = None
+
+
+_LATENTS_NORM_CACHE: WeakKeyDictionary[object, dict[tuple, tuple[torch.Tensor, torch.Tensor]]] = (
+    WeakKeyDictionary()
+)
+_AUDIO_GRAPH_STATES: WeakKeyDictionary[object, _AudioGraphState] = WeakKeyDictionary()
+_DEFER_AUDIO_CLONE_VAE: ContextVar[object | None] = ContextVar(
+    "_h3_defer_audio_clone_vae", default=None
+)
+
+
+def _get_audio_graph_state(audio_vae, *, create: bool) -> _AudioGraphState | None:
+    try:
+        state = _AUDIO_GRAPH_STATES.get(audio_vae)
+    except TypeError:
+        return None
+    if state is None and create:
+        state = _AudioGraphState()
+        _AUDIO_GRAPH_STATES[audio_vae] = state
+    return state
+
+
+@contextmanager
+def defer_audio_vae_clone(audio_vae) -> Iterator[None]:
+    """Defer Audio VAE CUDA-graph output cloning until caller syncs onto its primary stream."""
+    token = _DEFER_AUDIO_CLONE_VAE.set(audio_vae)
+    try:
+        yield
+    finally:
+        _DEFER_AUDIO_CLONE_VAE.reset(token)
+
+
+def cleanup_vae_caches(vae=None) -> None:
+    """Release cached latent normalization tensors for ``vae`` (or all VAEs if ``None``)."""
+    if vae is None:
+        _LATENTS_NORM_CACHE.clear()
+        return
+    try:
+        _LATENTS_NORM_CACHE.pop(vae, None)
+    except TypeError:
+        pass
+
+
+def cleanup_audio_vae_graphs(audio_vae=None) -> None:
+    """Release private CUDA graphs, static buffers, and pools for ``audio_vae`` (or all)."""
+    if audio_vae is None:
+        for state in list(_AUDIO_GRAPH_STATES.values()):
+            state.cache.clear()
+            state.pool = None
+            state.stream = None
+        _AUDIO_GRAPH_STATES.clear()
+        return
+    try:
+        state = _AUDIO_GRAPH_STATES.pop(audio_vae, None)
+    except TypeError:
+        state = None
+    if state is not None:
+        state.cache.clear()
+        state.pool = None
+        state.stream = None
+
+
+def _get_cached_latents_norm(
+    vae, device: torch.device, view_shape: tuple[int, ...]
+) -> tuple[torch.Tensor, torch.Tensor]:
+    key = (device, view_shape)
+    try:
+        cache = _LATENTS_NORM_CACHE.get(vae)
+        if cache is None:
+            cache = {}
+            _LATENTS_NORM_CACHE[vae] = cache
+    except TypeError:
+        cache = None
+    if cache is not None and key in cache:
+        return cache[key]
+    mean = torch.tensor(vae.config.latents_mean, device=device).view(*view_shape)
+    std = torch.tensor(vae.config.latents_std, device=device).view(*view_shape)
+    entry = (mean, std)
+    if cache is not None:
+        cache[key] = entry
+    return entry
+
+
+def _has_offload_hook(module) -> bool:
+    return getattr(module, "_hf_hook", None) is not None
+
+
+def _audio_graph_key(
+    audio_vae, shape: tuple[int, ...], dtype: torch.dtype, device: torch.device
+) -> tuple | None:
+    if (
+        device.type != "cuda"
+        or not hasattr(audio_vae, "dec_in_proj")
+        or not hasattr(audio_vae, "decoder")
+        or _has_offload_hook(audio_vae)
+    ):
+        return None
+    first_param = next(audio_vae.decoder.parameters(), None)
+    if first_param is None or first_param.device != device:
+        return None
+    return (shape, dtype, device, int(first_param.data_ptr()), _audio_vae_mode())
+
+
+def _ensure_audio_graph_entry(
+    audio_vae, sample_latents: torch.Tensor, capture_stream: torch.cuda.Stream | None = None
+):
+    """Return cached ``(graph, static_in, static_out)`` or ``False``, capturing once on miss."""
+    device = sample_latents.device
+    key = _audio_graph_key(audio_vae, tuple(sample_latents.shape), sample_latents.dtype, device)
+    if key is None or torch.is_grad_enabled() or torch.cuda.is_current_stream_capturing():
+        return None
+
+    state = _get_audio_graph_state(audio_vae, create=True)
+    if state is None:
+        return None
+
+    entry = state.cache.get(key)
+    if entry is not None:
+        return entry
+
+    if len(state.cache) >= _AUDIO_CG_CACHE_MAX:
+        state.cache.clear()
+    if state.pool is None:
+        state.pool = torch.cuda.graph_pool_handle()
+
+    current_stream = torch.cuda.current_stream(device)
+    default_stream = torch.cuda.default_stream(device)
+    if capture_stream is not None:
+        stream = capture_stream
+        use_side_stream = stream != current_stream
+    elif current_stream == default_stream:
+        if state.stream is None or state.stream.device != device:
+            state.stream = torch.cuda.Stream(device=device)
+        stream = state.stream
+        use_side_stream = True
+    else:
+        stream = current_stream
+        use_side_stream = False
+
+    if use_side_stream:
+        stream.wait_stream(current_stream)
+
+    decoder_dtype = next(audio_vae.decoder.parameters()).dtype
+    audio_mode = _audio_vae_mode()
+    autocast_dtype = (
+        torch.float16
+        if audio_mode == "fp16_conv"
+        else (torch.bfloat16 if audio_mode == "bf16_conv" else None)
+    )
+    decoder_fn = audio_vae.decoder
+    if audio_mode == "fp32_fused_compile":
+        decoder_fn = torch.compile(audio_vae.decoder, mode="default", fullgraph=False)
+
+    def _run_audio_body(inp: torch.Tensor) -> torch.Tensor:
+        ac_ctx = (
+            torch.autocast(device_type="cuda", dtype=autocast_dtype)
+            if autocast_dtype is not None
+            else nullcontext()
+        )
+        with ac_ctx:
+            out = decoder_fn(audio_vae.dec_in_proj(inp.to(decoder_dtype)))
+        if out.dtype != torch.float32:
+            out = out.float()
+        return out
+
+    prev_cudnn_bench = torch.backends.cudnn.benchmark
+    prev_cudnn_tf32 = torch.backends.cudnn.allow_tf32
+    prev_matmul_tf32 = torch.backends.cuda.matmul.allow_tf32
+    if audio_mode == "fp32_fused_cudnn_bench":
+        torch.backends.cudnn.benchmark = True
+    elif audio_mode == "fp32_fused_notf32":
+        torch.backends.cudnn.allow_tf32 = False
+        torch.backends.cuda.matmul.allow_tf32 = False
+
+    try:
+        static_in = torch.zeros_like(sample_latents)
+        with torch.inference_mode(), torch.cuda.stream(stream):
+            for _ in range(2):
+                _run_audio_body(static_in)
+        stream.synchronize()
+
+        graph = torch.cuda.CUDAGraph()
+        with torch.inference_mode(), torch.cuda.graph(graph, pool=state.pool, stream=stream):
+            static_out = _run_audio_body(static_in)
+        stream.synchronize()
+        if use_side_stream:
+            current_stream.wait_stream(stream)
+        entry = (graph, static_in, static_out)
+        state.cache[key] = entry
+        logger.info(
+            f"MiniMax-H3 audio VAE: captured CUDA graph for latents {tuple(sample_latents.shape)}."
+        )
+        return entry
+    except Exception as exc:
+        logger.warning(
+            f"MiniMax-H3 audio VAE CUDA graph capture failed ({exc}); falling back to eager."
+        )
+        state.cache[key] = False
+        return False
+    finally:
+        torch.backends.cudnn.benchmark = prev_cudnn_bench
+        torch.backends.cudnn.allow_tf32 = prev_cudnn_tf32
+        torch.backends.cuda.matmul.allow_tf32 = prev_matmul_tf32
+
+
+def ensure_audio_vae_graph_captured(
+    audio_vae,
+    device: torch.device,
+    rows: torch.Tensor,
+    num_audio_latents: int,
+    stream: torch.cuda.Stream | None = None,
+) -> None:
+    """Pre-capture Audio VAE CUDA graph before launching overlapped distributed video waves."""
+    if audio_vae is None or device.type != "cuda" or not rows.is_cuda:
+        return
+    shape = (2, int(rows.shape[-1]), int(num_audio_latents))
+    # Fast path: O(1) dict lookup with zero tensor allocation on steady-state requests.
+    key = _audio_graph_key(audio_vae, shape, rows.dtype, device)
+    state = _get_audio_graph_state(audio_vae, create=False)
+    if key is None or (state is not None and key in state.cache):
+        return
+    sample = torch.zeros(shape, dtype=rows.dtype, device=device)
+    _ensure_audio_graph_entry(audio_vae, sample, capture_stream=stream)
+
+
+def decode_audio_graphed(
+    audio_vae,
+    denorm_latents: torch.Tensor,
+    *,
+    defer_clone: bool = False,
+) -> torch.Tensor:
+    """Replay a captured CUDA Graph of the static-shape BigVGAN audio decoder."""
+    entry = _ensure_audio_graph_entry(audio_vae, denorm_latents)
+    if not entry:
+        return audio_vae.decode(denorm_latents, return_dict=False)[0]
+    graph, static_in, static_out = entry
+    static_in.copy_(denorm_latents)
+    graph.replay()
+    # When invoked on a dedicated audio side stream, caller clones on primary_stream after
+    # wait_event to avoid per-request cross-stream caching-allocator cudaMalloc stalls.
+    if defer_clone or _DEFER_AUDIO_CLONE_VAE.get() is audio_vae:
+        return static_out
+    return static_out.clone()
 
 
 def decode_video(
@@ -588,15 +964,13 @@ def decode_video(
         vae.config.latent_channels,
         patch_size,
     )
-    latents_mean = torch.tensor(
-        vae.config.latents_mean,
-        device=device,
-    ).view(1, -1, 1, 1, 1)
-    latents_std = torch.tensor(
-        vae.config.latents_std,
-        device=device,
-    ).view(1, -1, 1, 1, 1)
+    latents_mean, latents_std = _get_cached_latents_norm(vae, device, (1, -1, 1, 1, 1))
     latents = latents * latents_std + latents_mean
+    uint8_ctx = (
+        vae.uint8_output_context(MINIMAX_H3_PIXEL_MEAN, MINIMAX_H3_PIXEL_STD)
+        if hasattr(vae, "uint8_output_context")
+        else nullcontext()
+    )
     with (
         offloader.context_if_requested("vae"),
         torch.autocast(
@@ -604,12 +978,14 @@ def decode_video(
             dtype=torch.float16,
             enabled=device.type == "cuda",
         ),
+        uint8_ctx,
     ):
         video = vae.decode(latents, return_dict=False)[0]
-    pixel_mean = torch.tensor(MINIMAX_H3_PIXEL_MEAN, device=device).view(1, -1, 1, 1, 1)
-    pixel_std = torch.tensor(MINIMAX_H3_PIXEL_STD, device=device).view(1, -1, 1, 1, 1)
-    video = (video.float() * pixel_std + pixel_mean).clamp(0, 1)
-    return (video.permute(0, 2, 3, 4, 1) * 255).round().to(torch.uint8)
+    if video.dtype == torch.uint8 and video.ndim == 5 and video.shape[-1] == 3:
+        return video
+    if h3_vae_video_to_uint8.can_use(video):
+        return h3_vae_video_to_uint8(video, MINIMAX_H3_PIXEL_MEAN, MINIMAX_H3_PIXEL_STD)
+    return h3_vae_video_to_uint8.reference(video, MINIMAX_H3_PIXEL_MEAN, MINIMAX_H3_PIXEL_STD)
 
 
 def decode_audio(
@@ -618,19 +994,12 @@ def decode_audio(
     device,
     rows: torch.Tensor,
     num_audio_latents: int,
+    *,
+    defer_clone: bool = False,
 ) -> torch.Tensor:
     latents = unpack_audio_tokens(rows, num_audio_latents)
-    latents_mean = torch.tensor(
-        vae.config.latents_mean,
-        device=device,
-    ).view(1, -1, 1)
-    latents_std = torch.tensor(
-        vae.config.latents_std,
-        device=device,
-    ).view(1, -1, 1)
+    latents_mean, latents_std = _get_cached_latents_norm(vae, device, (1, -1, 1))
+    denorm_latents = latents * latents_std + latents_mean
     with offloader.context_if_requested("audio_vae"):
-        audio = vae.decode(
-            latents * latents_std + latents_mean,
-            return_dict=False,
-        )[0]
+        audio = decode_audio_graphed(vae, denorm_latents, defer_clone=defer_clone)
     return audio.float().permute(1, 0, 2)

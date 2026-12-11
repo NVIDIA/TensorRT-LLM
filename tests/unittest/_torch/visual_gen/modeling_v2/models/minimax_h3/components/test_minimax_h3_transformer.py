@@ -1047,8 +1047,12 @@ def test_transformer_block_is_fullgraph_compile_safe(
 
 
 def _attention_config(backend: str) -> AttentionConfig:
-    """DECO is CUTEDSL under the DeCo-Attention recipe; a suffix adds a recipe or a sparse
-    algorithm. Those configs skip the validator, which binds a recipe to the GPU generation."""
+    """Build an ``AttentionConfig`` for the given backend shorthand.
+
+    DECO is CUTEDSL under the DeCo-Attention recipe; a suffix adds a recipe or
+    a sparse algorithm. Those configs skip the validator, which binds a recipe
+    to the GPU generation.
+    """
     if backend == "DECO":
         recipe = DeCoQuantAttentionConfig(qk_dtype="nvfp4", v_dtype="fp8")
         return AttentionConfig(backend="CUTEDSL", quant_attention_config=recipe)
@@ -1621,7 +1625,7 @@ def test_ulysses_refiner_masks_padding_and_restores_sequence(
                 assert valid_seq_len == (
                     sequence_length if padded_length != sequence_length else None
                 )
-                if backend == "TRTLLM" or padded_length == sequence_length:
+                if backend in ("TRTLLM", "VANILLA") or padded_length == sequence_length:
                     assert key_padding_mask is None
                 else:
                     torch.testing.assert_close(key_padding_mask, expected_mask)
@@ -1716,7 +1720,7 @@ def test_ulysses_forward_aligns_metadata_and_unpads_outputs(
                 torch.testing.assert_close(adaln_indices, full_indices.chunk(world_size)[rank])
                 for actual, expected_rope in zip(rotary_emb, full_rope):
                     torch.testing.assert_close(actual, expected_rope.chunk(world_size)[rank])
-                if backend == "TRTLLM":
+                if backend in ("TRTLLM", "VANILLA", "FLASHINFER"):
                     assert valid_seq_len == (
                         int(full_mask.sum().item()) if pad or existing_padding else None
                     )

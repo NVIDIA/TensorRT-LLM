@@ -5,7 +5,14 @@ import torch
 
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 
-from ..kernels import adaln_cute, fused_adaln
+from ..kernels import adaln_cute, adaln_cute_u8, fused_adaln
+
+_ADALN_CUTE_AVAILABLE = bool(
+    torch.cuda.is_available() and adaln_cute.adaln_cute_available(torch.device("cuda", 0))
+)
+_ADALN_CUTE_U8_AVAILABLE = bool(
+    torch.cuda.is_available() and adaln_cute_u8.adaln_cute_u8_available(torch.device("cuda", 0))
+)
 
 
 def _pad_mod_rows(mod: torch.Tensor) -> torch.Tensor:
@@ -50,6 +57,40 @@ def _validate(x, w, mod, idx, *columns, expected_cols: tuple[int, ...] = (6,)):
     assert num_cols in expected_cols
     assert all(0 <= col < num_cols for col in columns)
     assert bool(((idx >= 0) & (idx < mod.shape[0])).all())
+
+
+def _can_use_adaln_u8_cute_common(x, w, mod, idx, eps, scale_col, shift_col) -> bool:
+    del eps
+    if (
+        not _ADALN_CUTE_U8_AVAILABLE
+        or not x.is_cuda
+        or x.dtype != torch.bfloat16
+        or w.dtype != torch.bfloat16
+        or mod.dtype != torch.bfloat16
+        or w.device != x.device
+        or mod.device != x.device
+        or idx.device != x.device
+        or x.ndim not in (2, 3)
+        or (x.ndim == 3 and x.shape[0] != 1)
+        or x.shape[-1] != adaln_cute.D
+        or w.ndim != 1
+        or w.shape[0] != adaln_cute.D
+        or mod.ndim != 2
+        or mod.shape[0] < 1
+        or (mod.shape[1] % adaln_cute.D) != 0
+        or idx.ndim != 1
+        or idx.dtype not in (torch.int32, torch.int64)
+        or (torch.is_grad_enabled() and any(t.requires_grad for t in (x, w, mod)))
+    ):
+        return False
+    num_cols = mod.shape[1] // adaln_cute.D
+    rows = x.shape[-2]
+    return (
+        0 <= scale_col < num_cols
+        and 0 <= shift_col < num_cols
+        and idx.shape[0] == rows
+        and adaln_cute_u8.adaln_cute_u8_rows_ok(rows)
+    )
 
 
 def _can_use_adaln_gate_res_norm_mod_cute(
@@ -104,6 +145,8 @@ class H3NormMod(OpWrapper):
     CELLS = _CELLS
 
     def __call__(self, x, w, mod, idx, eps, scale_col, shift_col):
+        if _can_use_adaln_u8_cute_common(x, w, mod, idx, eps, scale_col, shift_col):
+            return adaln_cute_u8.adaln_norm_mod_cute(x, w, mod, idx, eps, scale_col, shift_col)
         return fused_adaln.h3_norm_mod(x, w, mod, idx, eps, scale_col, shift_col)
 
     def reference(self, x, w, mod, idx, eps, scale_col, shift_col):
@@ -141,6 +184,20 @@ class H3GateResNormModExt(OpWrapper):
     CELLS = _CELLS
 
     def __call__(self, x, a, gate, w, mod, idx, eps, scale_col, shift_col):
+        if (
+            _can_use_adaln_u8_cute_common(x, w, mod, idx, eps, scale_col, shift_col)
+            and a.shape == x.shape
+            and a.dtype == torch.bfloat16
+            and a.device == x.device
+            and gate.ndim == 2
+            and gate.shape[1] == adaln_cute.D
+            and gate.dtype == torch.bfloat16
+            and gate.device == x.device
+            and not (torch.is_grad_enabled() and (a.requires_grad or gate.requires_grad))
+        ):
+            return adaln_cute_u8.adaln_gate_res_norm_mod_ext_cute(
+                x, a, gate, w, mod, idx, eps, scale_col, shift_col
+            )
         return fused_adaln.h3_gate_res_norm_mod_ext(
             x, a, gate, w, mod, idx, eps, scale_col, shift_col
         )
@@ -191,6 +248,7 @@ class H3GateResNormModFinal(OpWrapper):
         assert bool(((mod_idx >= 0) & (mod_idx < mod.shape[0])).all())
 
 
+h3_adaln_supported = fused_adaln.h3_adaln_supported
 norm_mod = H3NormMod()
 gate_res_norm_mod = H3GateResNormMod()
 gate_res_norm_mod_ext = H3GateResNormModExt()

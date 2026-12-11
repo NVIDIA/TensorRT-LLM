@@ -3,9 +3,28 @@
 
 import torch
 import torch.distributed as dist
+import torch.nn.functional as F
 
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 from tensorrt_llm._utils import mpi_disabled
+
+from ..kernels.ulysses_p2p_scatter import (
+    ULYSSES_P2P_HEAD_DIM,
+    cleanup_ulysses_workspaces,
+    register_ulysses_group,
+)
+from ..kernels.ulysses_p2p_scatter import h3_ulysses_p2p_out as _ulysses_p2p_out_kernel
+from ..kernels.ulysses_p2p_scatter import h3_ulysses_p2p_qkv as _ulysses_p2p_qkv_kernel
+
+
+def register_ulysses_p2p_group(group_name: str, group: dist.ProcessGroup) -> None:
+    """Register a Ulysses ProcessGroup for symmetric-memory P2P scatter."""
+    register_ulysses_group(group_name, group)
+
+
+def cleanup_ulysses_p2p_workspaces(group_name: str | None = None) -> None:
+    """Release cached symmetric-memory P2P workspaces (all groups when ``group_name`` is None)."""
+    cleanup_ulysses_workspaces(group_name)
 
 
 def exchange_shards(
@@ -172,5 +191,207 @@ class UlyssesUnscatterQKV(OpWrapper):
             )
 
 
+class H3UlyssesP2PQkv(OpWrapper):
+    """Symmetric-memory P2P scatter for Ulysses QKV head-to-sequence exchange.
+
+    Replaces QKV packing, NCCL all-to-all, and post-unscatter with a single
+    coalesced Triton peer-scatter and device barrier. Falls back inside the
+    custom op to NCCL all-to-all if symmetric memory is unavailable.
+    """
+
+    ARCHS = frozenset({Arch.SM_100, Arch.SM_103})
+    CELLS = (
+        Cell(
+            why="Ulysses-8 BF16 QKV P2P scatter into HND layout",
+            spec=dict(heads=56, dim=ULYSSES_P2P_HEAD_DIM, world_size=8, heads_first=True),
+        ),
+        Cell(
+            why="Ulysses-8 BF16 QKV P2P scatter into NHD layout",
+            spec=dict(heads=56, dim=ULYSSES_P2P_HEAD_DIM, world_size=8, heads_first=False),
+        ),
+    )
+
+    def can_use(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        *,
+        group_name: str | None,
+        world_size: int,
+    ) -> bool:
+        """Check dynamic preconditions for direct P2P QKV scatter."""
+        if (
+            world_size <= 1
+            or not group_name
+            or not q.is_cuda
+            or k.device != q.device
+            or v.device != q.device
+            or q.dtype != torch.bfloat16
+            or k.dtype != torch.bfloat16
+            or v.dtype != torch.bfloat16
+            or q.ndim != 4
+            or q.shape != k.shape
+            or q.shape != v.shape
+            or q.shape[2] % world_size != 0
+            or q.shape[3] != ULYSSES_P2P_HEAD_DIM
+        ):
+            return False
+        if torch.is_grad_enabled() and (q.requires_grad or k.requires_grad or v.requires_grad):
+            return False
+        return True
+
+    def __call__(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        group_name: str,
+        heads_first: bool,
+        world_size: int,
+    ) -> torch.Tensor:
+        return _ulysses_p2p_qkv_kernel(q, k, v, group_name, heads_first, world_size)
+
+    def reference(
+        self,
+        per_rank_qkv: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]],
+        rank: int,
+        heads_first: bool,
+    ) -> torch.Tensor:
+        """Collective reference: gather ``rank``'s heads across all ranks and stack ``[Q, K, V]``."""
+        world_size = len(per_rank_qkv)
+
+        def gather(index: int) -> torch.Tensor:
+            shards = [qkv[index].chunk(world_size, dim=2)[rank] for qkv in per_rank_qkv]
+            out = torch.cat(shards, dim=1)
+            return out.transpose(1, 2).contiguous() if heads_first else out.contiguous()
+
+        return torch.stack((gather(0), gather(1), gather(2)), dim=0)
+
+    def is_valid(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        group_name: str,
+        heads_first: bool,
+        world_size: int,
+    ) -> None:
+        assert world_size >= 2 and isinstance(group_name, str) and bool(group_name)
+        assert isinstance(heads_first, bool)
+        assert q.is_cuda and q.device == k.device == v.device
+        assert q.dtype == k.dtype == v.dtype == torch.bfloat16
+        assert q.ndim == 4 and q.shape == k.shape == v.shape
+        assert q.shape[2] % world_size == 0 and q.shape[3] == ULYSSES_P2P_HEAD_DIM
+
+
+class H3UlyssesP2POut(OpWrapper):
+    """Symmetric-memory P2P scatter for Ulysses attention output exchange.
+
+    Reads directly from maskless (possibly trailing-unpadded) SDPA output and
+    scatters each rank's head shard with inline trailing zero-padding into
+    every peer's contiguous ``[B, local_rows, full_heads, D]`` receive buffer.
+    """
+
+    ARCHS = frozenset({Arch.SM_100, Arch.SM_103})
+    CELLS = (
+        Cell(
+            why="Ulysses-8 BF16 output P2P scatter with inline trailing zero-pad (HND)",
+            spec=dict(
+                local_heads=7,
+                dim=ULYSSES_P2P_HEAD_DIM,
+                world_size=8,
+                heads_first=True,
+                trimmed=True,
+            ),
+        ),
+        Cell(
+            why="Ulysses-8 BF16 output P2P scatter (NHD)",
+            spec=dict(
+                local_heads=7,
+                dim=ULYSSES_P2P_HEAD_DIM,
+                world_size=8,
+                heads_first=False,
+                trimmed=False,
+            ),
+        ),
+    )
+
+    def can_use(
+        self,
+        out: torch.Tensor,
+        *,
+        group_name: str | None,
+        world_size: int,
+    ) -> bool:
+        """Check dynamic preconditions for direct P2P attention output scatter."""
+        if (
+            world_size <= 1
+            or not group_name
+            or not out.is_cuda
+            or out.dtype != torch.bfloat16
+            or out.ndim != 4
+            or out.shape[3] != ULYSSES_P2P_HEAD_DIM
+        ):
+            return False
+        if torch.is_grad_enabled() and out.requires_grad:
+            return False
+        return True
+
+    def __call__(
+        self,
+        out: torch.Tensor,
+        group_name: str,
+        heads_first: bool,
+        local_rows: int,
+        world_size: int,
+    ) -> torch.Tensor:
+        return _ulysses_p2p_out_kernel(out, group_name, heads_first, local_rows, world_size)
+
+    def reference(
+        self,
+        per_rank_out: list[torch.Tensor],
+        rank: int,
+        heads_first: bool,
+        local_rows: int,
+    ) -> torch.Tensor:
+        """Collective reference: trailing-pad each rank's output, slice ``rank``'s rows, concat heads."""
+        world_size = len(per_rank_out)
+        seq = local_rows * world_size
+        row_start = rank * local_rows
+        row_end = row_start + local_rows
+        shards = []
+        for out in per_rank_out:
+            if heads_first:
+                s_in = out.shape[2]
+                if s_in < seq:
+                    out = F.pad(out, (0, 0, 0, seq - s_in))
+                out = out.transpose(1, 2)
+            else:
+                s_in = out.shape[1]
+                if s_in < seq:
+                    out = F.pad(out, (0, 0, 0, 0, 0, seq - s_in))
+            shards.append(out[:, row_start:row_end, :, :])
+        return torch.cat(shards, dim=2).contiguous()
+
+    def is_valid(
+        self,
+        out: torch.Tensor,
+        group_name: str,
+        heads_first: bool,
+        local_rows: int,
+        world_size: int,
+    ) -> None:
+        assert world_size >= 2 and local_rows >= 0
+        assert isinstance(group_name, str) and bool(group_name)
+        assert isinstance(heads_first, bool)
+        assert out.is_cuda and out.dtype == torch.bfloat16 and out.ndim == 4
+        assert out.shape[3] == ULYSSES_P2P_HEAD_DIM
+        s_in = out.shape[2] if heads_first else out.shape[1]
+        assert s_in <= local_rows * world_size
+
+
 ulysses_qkv_all_to_all = UlyssesQKVAllToAll()
 ulysses_unscatter_qkv = UlyssesUnscatterQKV()
+h3_ulysses_p2p_qkv = H3UlyssesP2PQkv()
+h3_ulysses_p2p_out = H3UlyssesP2POut()

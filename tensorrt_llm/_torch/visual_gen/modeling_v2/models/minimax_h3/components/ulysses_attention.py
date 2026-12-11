@@ -3,8 +3,16 @@
 
 import torch
 import torch.distributed as dist
+import torch.nn.functional as F
 
-from ..ops.ulysses_qkv import exchange_shards, ulysses_qkv_all_to_all, ulysses_unscatter_qkv
+from ..ops.ulysses_qkv import (
+    exchange_shards,
+    h3_ulysses_p2p_out,
+    h3_ulysses_p2p_qkv,
+    register_ulysses_p2p_group,
+    ulysses_qkv_all_to_all,
+    ulysses_unscatter_qkv,
+)
 
 
 class H3UlyssesAttention:
@@ -17,6 +25,10 @@ class H3UlyssesAttention:
         self.group = group
         self.size = dist.get_world_size(group)
         self.inner_heads_first = inner.heads_first
+        self.group_name = getattr(group, "group_name", None)
+        if self.size > 1 and isinstance(self.group_name, str) and self.group_name:
+            register_ulysses_p2p_group(self.group_name, group)
+        self.supports_return_unpadded = bool(getattr(inner, "supports_return_unpadded", False))
         if stream is not None:
             self._boxed_group = group.boxed()
             self._stream = stream
@@ -31,6 +43,27 @@ class H3UlyssesAttention:
         kwargs.update(batch_size=batch, seq_len=seq, seq_len_kv=seq)
         return self._output(self.inner.forward(q=q, k=k, v=v, **kwargs), batch, seq)
 
+    def forward_from_qkv(self, q_r, k_r, v_r, *, batch, local_rows, **kwargs):
+        seq = local_rows * self.size
+        kwargs.update(batch_size=batch, seq_len=seq, seq_len_kv=seq)
+        if self.supports_return_unpadded:
+            kwargs["return_unpadded"] = True
+        out = self.inner.forward(q=q_r, k=k_r, v=v_r, **kwargs)
+        if h3_ulysses_p2p_out.can_use(out, group_name=self.group_name, world_size=self.size):
+            assert self.group_name is not None
+            return h3_ulysses_p2p_out(
+                out, self.group_name, self.inner_heads_first, local_rows, self.size
+            )
+        s_dim = 2 if self.inner_heads_first else 1
+        if out.shape[s_dim] < seq:
+            pad = (
+                (0, 0, 0, seq - out.shape[s_dim])
+                if self.inner_heads_first
+                else (0, 0, 0, 0, 0, seq - out.shape[s_dim])
+            )
+            out = F.pad(out, pad)
+        return self._output(out, batch, seq)
+
     def forward(self, q, k, v, **kwargs):
         batch, local_rows = q.shape[:2]
         seq = local_rows * self.size
@@ -39,6 +72,12 @@ class H3UlyssesAttention:
                 torch.stack((q, k, v), dim=2), self.group, scatter_dim=3, gather_dim=1
             )
             return self._run(qkv, None, None, batch, seq, kwargs)
+        if h3_ulysses_p2p_qkv.can_use(q, k, v, group_name=self.group_name, world_size=self.size):
+            assert self.group_name is not None
+            qkv = h3_ulysses_p2p_qkv(q, k, v, self.group_name, self.inner_heads_first, self.size)
+            return self.forward_from_qkv(
+                qkv[0], qkv[1], qkv[2], batch=batch, local_rows=local_rows, **kwargs
+            )
         q, k, v = ulysses_qkv_all_to_all(q, k, v, self.group, self.inner_heads_first)
         return self._run(q, k, v, batch, seq, kwargs)
 

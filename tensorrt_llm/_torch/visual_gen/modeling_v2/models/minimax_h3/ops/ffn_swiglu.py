@@ -22,6 +22,12 @@ from ..kernels.ffn_swiglu_cute import (
     ffn_swiglu_cute_available,
     ffn_swiglu_cute_shape_ok,
 )
+from ..kernels.ffn_swiglu_cute_u8 import (
+    ffn_swiglu_cute_u8,
+    ffn_swiglu_cute_u8_available,
+    ffn_swiglu_cute_u8_rows_ok,
+    ffn_swiglu_cute_u8_shape_ok,
+)
 
 _quack_failed = False
 
@@ -63,13 +69,21 @@ class H3GateUpSwiGLU(OpWrapper):
             dict(tokens=257, hidden=K_DIM, intermediate=I_DIM),
         ),
         Cell(
+            "Ulysses-8 sharded MiniMax-H3 FFN shape (SM100 CuTe-DSL interleaved CLC kernel)",
+            dict(tokens=4720, hidden=K_DIM, intermediate=I_DIM),
+        ),
+        Cell(
             "Non-H3 BF16 shape (catalog QuACK SwiGLU fallback)",
             dict(tokens=133, hidden=256, intermediate=200),
         ),
     )
 
     def available(self, device: torch.device | None = None) -> bool:
-        return ffn_swiglu_cute_available(device) or gate_up_swiglu_quack_available()
+        return (
+            ffn_swiglu_cute_u8_available()
+            or ffn_swiglu_cute_available(device)
+            or gate_up_swiglu_quack_available()
+        )
 
     def supports_projection(self, proj) -> bool:
         """Check load-invariant projection preconditions once at load time."""
@@ -84,9 +98,20 @@ class H3GateUpSwiGLU(OpWrapper):
             out_features, in_features = proj.weight.shape
         if out_features % 2 != 0:
             return False
-        return ffn_swiglu_cute_shape_ok(
-            (out_features, in_features), in_features
-        ) or gate_up_swiglu_quack_shape_ok(in_features, out_features // 2)
+        return (
+            ffn_swiglu_cute_u8_shape_ok((out_features, in_features), in_features)
+            or ffn_swiglu_cute_shape_ok((out_features, in_features), in_features)
+            or gate_up_swiglu_quack_shape_ok(in_features, out_features // 2)
+        )
+
+    def can_use_u8(self, x: torch.Tensor, weight: torch.Tensor) -> bool:
+        """Return True when the Ulysses-8 sharded SM100 CuTe-DSL kernel handles ``(x, weight)``."""
+        rows = x.shape[0] if x.ndim == 2 else (x.numel() // x.shape[-1] if x.shape[-1] else 0)
+        return (
+            ffn_swiglu_cute_u8_available()
+            and ffn_swiglu_cute_u8_shape_ok(weight.shape, x.shape[-1])
+            and ffn_swiglu_cute_u8_rows_ok(rows)
+        )
 
     def can_use(self, *, enabled: bool, weight: torch.Tensor, x: torch.Tensor) -> bool:
         """Check dynamic per-step tensor preconditions for fused BF16 gate_up + SwiGLU."""
@@ -100,6 +125,8 @@ class H3GateUpSwiGLU(OpWrapper):
             or weight.device != x.device
         ):
             return False
+        if self.can_use_u8(x, weight):
+            return True
         if ffn_swiglu_cute_available(x.device) and ffn_swiglu_cute_shape_ok(
             weight.shape, x.shape[-1]
         ):
@@ -109,6 +136,8 @@ class H3GateUpSwiGLU(OpWrapper):
         )
 
     def __call__(self, x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+        if self.can_use_u8(x, weight):
+            return ffn_swiglu_cute_u8(x, weight)
         if ffn_swiglu_cute_available(x.device) and ffn_swiglu_cute_shape_ok(
             weight.shape, x.shape[-1]
         ):

@@ -35,9 +35,45 @@ from tensorrt_llm.mapping import Mapping, MpiTopology
 from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.quantization.mode import QuantAlgo
 
+from ..ops.linear import (
+    H3_TO_OUT_K,
+    H3_TO_OUT_MAX_ROWS,
+    H3_TO_OUT_MIN_ROWS,
+    H3_TO_OUT_N,
+    register_h3_to_out_tunable_tactic,
+)
 from ..ops.nvfp4_gemm_allreduce import nvfp4_gemm_allreduce
 from ..ops.quantized_gemm import fp8_block_gemm, fp8_scaled_gemm, low_m_limit, tunable_fp4_quantize
 from .projection_weights import load_projection
+
+_U8_CUBLASLT_BF16_OUT_FEATURES = 5376
+_U8_CUBLASLT_BF16_IN_FEATURES = frozenset((7168, 14336))
+_U8_CUBLASLT_BF16_MIN_ROWS = 1024
+_U8_CUBLASLT_BF16_MAX_ROWS = 8192
+
+
+def prefer_cublaslt_bf16_gemm(in_features: int, out_features: int, x: torch.Tensor) -> bool:
+    """Return True when BF16 GEMM should use cuBLASLt (F.linear) instead of QuACK.
+
+    At Ulysses-8 sharded sequence lengths (1024 <= M <= 8192, e.g. M=4720) with
+    N=5376 and K in (7168, 14336), QuACK's pinned 2-CTA 256x512 tile suffers wave
+    quantization on SM100 whereas cuBLASLt selects finer 384x160 / 128x256 tiles.
+    Unsharded (M=37757) and token_refiner (M <= 512) stay on the exact stock path.
+    """
+    if (
+        out_features != _U8_CUBLASLT_BF16_OUT_FEATURES
+        or in_features not in _U8_CUBLASLT_BF16_IN_FEATURES
+        or x.ndim < 2
+        or x.shape[-1] == 0
+    ):
+        return False
+    if x.ndim == 2:
+        rows = x.shape[0]
+    elif x.ndim == 3:
+        rows = x.shape[0] * x.shape[1]
+    else:
+        rows = x.numel() // x.shape[-1]
+    return _U8_CUBLASLT_BF16_MIN_ROWS <= rows <= _U8_CUBLASLT_BF16_MAX_ROWS
 
 
 class TensorParallelSubgroup(MpiTopology):
@@ -74,6 +110,10 @@ class TensorParallelSum(nn.Module):
                 self._process_group = mapping.tp_group_pg
             else:
                 self._engine = AllReduce(mapping=mapping, strategy=strategy, dtype=dtype)
+
+    @property
+    def process_group(self):
+        return self._process_group
 
     def forward(self, tensor: torch.Tensor) -> torch.Tensor:
         if self._process_group is not None:
@@ -230,6 +270,9 @@ class Linear(nn.Module):
             has_quant=self.has_any_quant,
             has_bias=self.has_bias and (self.tp_mode != "row" or self.tp_rank == 0),
         )
+
+    def _prefer_cublaslt_bf16_gemm(self, x: torch.Tensor) -> bool:
+        return prefer_cublaslt_bf16_gemm(self.in_features, self.out_features, x)
 
     def disable_quantization(self):
         if self.quant_config is None:
@@ -456,7 +499,7 @@ class Linear(nn.Module):
             runner = self._low_m_runner_for(x)
             y = runner.apply(self, x, self.weight, bias) if runner is not None else None
             if y is None:
-                if bf16_gemm_quack.can_use(
+                if not self._prefer_cublaslt_bf16_gemm(x) and bf16_gemm_quack.can_use(
                     enabled=self.use_quack_bf16_gemm, x=x, weight=self.weight, bias=bias
                 ):
                     orig = x.shape
@@ -464,6 +507,25 @@ class Linear(nn.Module):
                         *orig[:-1], self.out_features
                     )
                 else:
+                    if (
+                        not torch.compiler.is_compiling()
+                        and bias is None
+                        and self.in_features == H3_TO_OUT_K
+                        and self.out_features == H3_TO_OUT_N
+                        and x.is_cuda
+                        and x.dtype == torch.bfloat16
+                        and self.weight.dtype == torch.bfloat16
+                        and x.ndim >= 2
+                        and x.shape[-1] == H3_TO_OUT_K
+                    ):
+                        if x.ndim == 2:
+                            rows = x.shape[0]
+                        elif x.ndim == 3:
+                            rows = x.shape[0] * x.shape[1]
+                        else:
+                            rows = x.numel() // x.shape[-1]
+                        if H3_TO_OUT_MIN_ROWS <= rows <= H3_TO_OUT_MAX_ROWS:
+                            register_h3_to_out_tunable_tactic(rows)
                     y = F.linear(x, self.weight, bias)
         if self.all_reduce is not None and not self.use_fused_gemm_allreduce:
             y = self.all_reduce(y)

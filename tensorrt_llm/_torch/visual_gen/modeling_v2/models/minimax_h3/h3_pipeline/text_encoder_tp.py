@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 import torch
+import torch.distributed as dist
 import torch.nn.functional as F
 from torch import nn
 from transformers import AutoConfig
@@ -21,11 +22,32 @@ from tensorrt_llm._torch.modeling_v2.catalog.norm.flashinfer_fused_add_rmsnorm i
 from tensorrt_llm._torch.modeling_v2.catalog.norm.flashinfer_rmsnorm import flashinfer_rmsnorm
 from tensorrt_llm._torch.visual_gen.modeling_v2.catalog.activation.swiglu import swiglu
 from tensorrt_llm.functional import AllReduceStrategy
+from tensorrt_llm.logger import logger
 
 from ..components.linear import Linear, TensorParallelSubgroup, TensorParallelSum, shard_bounds
 from ..packing import MINIMAX_H3_TEXT_ENCODER_LAYER
 from .ops.text_attention import text_causal_attention
 from .ops.text_qk_norm_rope import text_qk_norm_rope
+
+_TEXT_ENCODER_GRAPH_BUCKETS = (64, 128, 256, 512)
+
+
+def _select_graph_bucket(seq_len: int) -> int | None:
+    for bucket in _TEXT_ENCODER_GRAPH_BUCKETS:
+        if seq_len <= bucket:
+            return bucket
+    return None
+
+
+def _reduce_inplace(tensor: torch.Tensor, reduce: TensorParallelSum | None) -> torch.Tensor:
+    """Reduce a freshly allocated contiguous projection output in place when backed by a PG."""
+    if reduce is None:
+        return tensor
+    pg = reduce.process_group
+    if pg is not None and tensor.is_contiguous():
+        dist.all_reduce(tensor, group=pg)
+        return tensor
+    return reduce(tensor)
 
 
 def _norm(x, residual, weight, eps):
@@ -129,7 +151,7 @@ class _TextBlock(nn.Module):
     def forward(self, x, residual, positions, offsets, reduce):
         x, residual = _norm(x, residual, self.input_norm, self.eps)
         qkv = text_qk_norm_rope(
-            self.qkv_proj(x),
+            F.linear(x, self.qkv_proj.weight, self.qkv_proj.bias),
             self.q_norm,
             self.k_norm,
             positions,
@@ -144,21 +166,21 @@ class _TextBlock(nn.Module):
             high=self.rope_high,
             attention_factor=self.rope_attention_factor,
         )
-        q, k, v = (
-            part.reshape(x.shape[0], heads, self.dim).contiguous()
-            for part, heads in zip(
-                qkv.split((self.q_width, self.kv_width, self.kv_width), dim=-1),
-                (self.n_q, self.n_kv, self.n_kv),
-                strict=True,
-            )
+        seq_len = x.shape[0]
+        q_raw, k_raw, v_raw = qkv.split((self.q_width, self.kv_width, self.kv_width), dim=-1)
+        q = q_raw.reshape(seq_len, self.n_q, self.dim).contiguous()
+        k = k_raw.reshape(seq_len, self.n_kv, self.dim).contiguous()
+        v = v_raw.reshape(seq_len, self.n_kv, self.dim).contiguous()
+        x = F.linear(
+            text_causal_attention(q, k, v, offsets).flatten(1),
+            self.o_proj.weight,
+            self.o_proj.bias,
         )
-        x = self.o_proj(text_causal_attention(q, k, v, offsets).flatten(1))
-        if reduce is not None:
-            x = reduce(x)
+        x = _reduce_inplace(x, reduce)
         x, residual = _norm(x, residual, self.post_attn_norm, self.eps)
-        x = self.down_proj(swiglu(self.gate_up_proj(x)))
-        if reduce is not None:
-            x = reduce(x)
+        gate_up = F.linear(x, self.gate_up_proj.weight, self.gate_up_proj.bias)
+        x = F.linear(swiglu(gate_up), self.down_proj.weight, self.down_proj.bias)
+        x = _reduce_inplace(x, reduce)
         return x, residual
 
     def load_weights(self, weights, prefix):
@@ -226,7 +248,33 @@ class MiniMaxH3TensorParallelTextEncoder(nn.Module):
         self.layers = nn.ModuleList(
             _TextBlock(text_config, mapping, device) for _ in range(target_layer)
         )
+        self._use_cuda_graph = torch.device(device).type == "cuda"
+        self._graphs: dict[
+            int,
+            tuple[
+                torch.cuda.CUDAGraph,
+                torch.Tensor,
+                torch.Tensor,
+                torch.Tensor,
+                torch.Tensor,
+            ],
+        ] = {}
+        self._graph_pool: Any = None
+        self._graph_stream: torch.cuda.Stream | None = None
+        self._graph_weight_ptr: int | None = None
         self.eval()
+
+    def set_cuda_graph_enabled(self, enabled: bool) -> None:
+        self._use_cuda_graph = bool(enabled)
+        if not self._use_cuda_graph:
+            self.cleanup()
+
+    def cleanup(self) -> None:
+        """Release captured bucketed text-encoder CUDA graphs and private pool."""
+        self._graphs.clear()
+        self._graph_pool = None
+        self._graph_stream = None
+        self._graph_weight_ptr = None
 
     @classmethod
     def from_pretrained_config(
@@ -254,26 +302,97 @@ class MiniMaxH3TensorParallelTextEncoder(nn.Module):
         for i, layer in enumerate(self.layers):
             layer.load_weights(weights, f"layers.{i}.")
 
-    @torch.inference_mode()
-    def encode(self, input_ids: torch.Tensor) -> torch.Tensor:
-        device = self.embedding.device
-        input_ids = input_ids.reshape(-1).to(device=device, dtype=torch.long)
-        if device.type == "cuda":
-            torch.cuda.set_device(device)
+    def _forward_layers(
+        self,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        offsets: torch.Tensor,
+    ) -> torch.Tensor:
         if self.mapping.tp_size == 1:
             x = F.embedding(input_ids, self.embedding)
             reduce = None
         else:
             valid = (input_ids >= self.vocab_start) & (input_ids < self.vocab_stop)
             ids = (input_ids - self.vocab_start).masked_fill(~valid, 0)
-            x = self.reduce(F.embedding(ids, self.embedding).masked_fill_(~valid.unsqueeze(-1), 0))
+            x = F.embedding(ids, self.embedding).masked_fill_(~valid.unsqueeze(-1), 0)
+            x = _reduce_inplace(x, self.reduce)
             reduce = self.reduce
-        seq_len = len(input_ids)
-        offsets = torch.tensor([0, seq_len], device=device, dtype=torch.int32)
-        positions = torch.arange(seq_len, device=device, dtype=torch.int32)
         residual = None
         for block in self.layers:
             x, residual = block(x, residual, positions, offsets, reduce)
         if residual is not None:
             x = x + residual
-        return x.unsqueeze(0)
+        return x
+
+    def _encode_cuda_graph(
+        self,
+        input_ids: torch.Tensor,
+        seq_len: int,
+        bucket: int,
+        device: torch.device,
+    ) -> torch.Tensor:
+        weight_ptr = self.embedding.data_ptr()
+        if self._graph_weight_ptr is not None and self._graph_weight_ptr != weight_ptr:
+            self.cleanup()
+
+        entry = self._graphs.get(bucket)
+        if entry is None:
+            if self._graph_pool is None:
+                self._graph_pool = torch.cuda.graph_pool_handle()
+            if self._graph_stream is None or self._graph_stream.device != device:
+                self._graph_stream = torch.cuda.Stream(device=device)
+            static_ids = torch.zeros(bucket, dtype=torch.long, device=device)
+            static_ids[:seq_len].copy_(input_ids)
+            offsets = torch.tensor([0, bucket], device=device, dtype=torch.int32)
+            positions = torch.arange(bucket, device=device, dtype=torch.int32)
+
+            capture_stream = self._graph_stream
+            capture_stream.wait_stream(torch.cuda.current_stream(device))
+            with torch.cuda.stream(capture_stream):
+                for _ in range(2):
+                    _ = self._forward_layers(static_ids, positions, offsets)
+            torch.cuda.current_stream(device).wait_stream(capture_stream)
+
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, pool=self._graph_pool, stream=capture_stream):
+                static_out = self._forward_layers(static_ids, positions, offsets)
+
+            entry = (graph, static_ids, static_out, positions, offsets)
+            self._graphs[bucket] = entry
+            self._graph_weight_ptr = weight_ptr
+
+        graph, static_ids, static_out, _positions, _offsets = entry
+        static_ids[:seq_len].copy_(input_ids)
+        if seq_len < bucket:
+            static_ids[seq_len:].zero_()
+        graph.replay()
+        return static_out[:seq_len].clone().unsqueeze(0)
+
+    @torch.inference_mode()
+    def encode(self, input_ids: torch.Tensor) -> torch.Tensor:
+        device = self.embedding.device
+        input_ids = input_ids.reshape(-1).to(device=device, dtype=torch.long)
+        if device.type == "cuda":
+            torch.cuda.set_device(device)
+        seq_len = int(input_ids.numel())
+        bucket = _select_graph_bucket(seq_len) if seq_len > 0 else None
+        if (
+            device.type == "cuda"
+            and self._use_cuda_graph
+            and bucket is not None
+            and not torch.is_grad_enabled()
+        ):
+            try:
+                return self._encode_cuda_graph(input_ids, seq_len, bucket, device)
+            except Exception as exc:
+                logger.warning(
+                    "MiniMax-H3 text encoder CUDA graph failed (tp_size=%d, bucket=%d); "
+                    "falling back to eager execution: %s",
+                    self.mapping.tp_size,
+                    bucket,
+                    exc,
+                )
+                self.set_cuda_graph_enabled(False)
+        offsets = torch.tensor([0, seq_len], device=device, dtype=torch.int32)
+        positions = torch.arange(seq_len, device=device, dtype=torch.int32)
+        return self._forward_layers(input_ids, positions, offsets).unsqueeze(0)

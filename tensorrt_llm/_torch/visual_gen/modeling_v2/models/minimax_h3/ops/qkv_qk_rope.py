@@ -19,6 +19,12 @@ from ..kernels.qkv_qk_rope_cute import (
     qkv_qk_rope_cute,
     qkv_qk_rope_cute_available,
 )
+from ..kernels.qkv_qk_rope_p2p_cute import (
+    HEADS_PER_RANK,
+    WORLD_SIZE,
+    qkv_qk_rope_p2p_cute,
+    qkv_qk_rope_p2p_cute_available,
+)
 from .rope import apply_minimax_h3_rotary_emb
 
 
@@ -174,4 +180,169 @@ class H3QkvQkNormRope(OpWrapper):
         )
 
 
+class H3QkvQkNormRopeP2P(OpWrapper):
+    """Fused QKV BF16 projection + QK RMSNorm + partial RoPE + Ulysses-8 symm_mem P2P scatter."""
+
+    ARCHS = frozenset({Arch.SM_100, Arch.SM_103})
+    CELLS = (
+        Cell(
+            "Ulysses-8 sharded MiniMax-H3 DiT fused QKV + QK-Norm + RoPE + P2P scatter",
+            dict(tokens=4720, world_size=WORLD_SIZE),
+        ),
+    )
+
+    def available(self) -> bool:
+        return qkv_qk_rope_p2p_cute_available()
+
+    def supports_module(
+        self,
+        *,
+        qkv_proj,
+        norm_q,
+        norm_k,
+        local_num_heads: int,
+        local_num_kv_heads: int,
+        head_dim: int,
+        ulysses_size: int,
+        tp_size: int,
+        group_name: str | None,
+        inner_heads_first: bool,
+        inner_supports_fused_qkv: bool,
+        has_forward_from_qkv: bool,
+    ) -> bool:
+        """Check load-invariant attention and Ulysses-8 preconditions once at load time."""
+        return (
+            self.available()
+            and ulysses_size == WORLD_SIZE
+            and tp_size == 1
+            and bool(group_name)
+            and has_forward_from_qkv
+            and not inner_supports_fused_qkv
+            and h3_qkv_qk_norm_rope.supports_module(
+                qkv_proj=qkv_proj,
+                norm_q=norm_q,
+                norm_k=norm_k,
+                local_num_heads=local_num_heads,
+                local_num_kv_heads=local_num_kv_heads,
+                head_dim=head_dim,
+            )
+        )
+
+    def can_use(
+        self,
+        *,
+        enabled: bool,
+        weight: torch.Tensor,
+        norm_q_weight: torch.Tensor,
+        norm_k_weight: torch.Tensor,
+        hidden_states: torch.Tensor,
+        rotary_emb: tuple[torch.Tensor, torch.Tensor] | None,
+        group_name: str | None,
+    ) -> bool:
+        """Check dynamic per-step tensor preconditions for fused QKV + QK-Norm + RoPE + P2P."""
+        if (
+            not group_name
+            or norm_q_weight.shape != (HEAD_DIM,)
+            or norm_k_weight.shape != (HEAD_DIM,)
+        ):
+            return False
+        return h3_qkv_qk_norm_rope.can_use(
+            enabled=enabled,
+            weight=weight,
+            norm_q_weight=norm_q_weight,
+            norm_k_weight=norm_k_weight,
+            hidden_states=hidden_states,
+            rotary_emb=rotary_emb,
+        )
+
+    def __call__(
+        self,
+        x: torch.Tensor,
+        weight: torch.Tensor,
+        norm_q_weight: torch.Tensor,
+        norm_k_weight: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        group_name: str,
+        heads_first: bool = True,
+    ) -> torch.Tensor:
+        return qkv_qk_rope_p2p_cute(
+            x, weight, norm_q_weight, norm_k_weight, cos, sin, group_name, heads_first
+        )
+
+    def reference(
+        self,
+        per_rank_inputs: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]],
+        weight: torch.Tensor,
+        norm_q_weight: torch.Tensor,
+        norm_k_weight: torch.Tensor,
+        rank: int,
+        heads_first: bool = True,
+    ) -> torch.Tensor:
+        """Collective reference: run QKV+QK-Norm+RoPE per rank and gather ``rank``'s heads."""
+        assert len(per_rank_inputs) == WORLD_SIZE
+        hd = NUM_HEADS * HEAD_DIM
+        h0 = rank * HEADS_PER_RANK
+        h1 = h0 + HEADS_PER_RANK
+
+        def _per_head_rms(t: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+            tf = t.float()
+            return tf * torch.rsqrt(tf.pow(2).mean(-1, keepdim=True) + EPS) * w.float()
+
+        q_shards, k_shards, v_shards = [], [], []
+        for x, cos, sin in per_rank_inputs:
+            seq_len = x.shape[0]
+            with true_fp32_matmul():
+                qkv = F.linear(x.float(), weight.float()).to(torch.bfloat16)
+            q_4d = qkv[:, :hd].view(1, seq_len, NUM_HEADS, HEAD_DIM)
+            k_4d = qkv[:, hd : 2 * hd].view(1, seq_len, NUM_HEADS, HEAD_DIM)
+            v_4d = qkv[:, 2 * hd :].view(1, seq_len, NUM_HEADS, HEAD_DIM)
+            cos_f, sin_f = cos.float(), sin.float()
+            q_4d = apply_minimax_h3_rotary_emb(_per_head_rms(q_4d, norm_q_weight), cos_f, sin_f).to(
+                torch.bfloat16
+            )
+            k_4d = apply_minimax_h3_rotary_emb(_per_head_rms(k_4d, norm_k_weight), cos_f, sin_f).to(
+                torch.bfloat16
+            )
+            q_shards.append(q_4d[:, :, h0:h1, :])
+            k_shards.append(k_4d[:, :, h0:h1, :])
+            v_shards.append(v_4d[:, :, h0:h1, :])
+
+        q_cat = torch.cat(q_shards, dim=1)
+        k_cat = torch.cat(k_shards, dim=1)
+        v_cat = torch.cat(v_shards, dim=1)
+        if heads_first:
+            q_cat = q_cat.transpose(1, 2)
+            k_cat = k_cat.transpose(1, 2)
+            v_cat = v_cat.transpose(1, 2)
+        return torch.stack((q_cat.contiguous(), k_cat.contiguous(), v_cat.contiguous()), dim=0)
+
+    def is_valid(
+        self,
+        x: torch.Tensor,
+        weight: torch.Tensor,
+        norm_q_weight: torch.Tensor,
+        norm_k_weight: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        group_name: str,
+        heads_first: bool = True,
+    ) -> None:
+        assert isinstance(heads_first, bool)
+        assert isinstance(group_name, str) and bool(group_name)
+        assert x.is_cuda and x.dtype == torch.bfloat16 and x.ndim == 2 and x.shape[1] == K_DIM
+        assert weight.device == x.device and weight.dtype == torch.bfloat16
+        assert weight.shape == (N_QKV, K_DIM)
+        assert norm_q_weight.device == x.device and norm_q_weight.dtype == torch.bfloat16
+        assert norm_k_weight.device == x.device and norm_k_weight.dtype == torch.bfloat16
+        assert norm_q_weight.shape == (HEAD_DIM,) and norm_k_weight.shape == (HEAD_DIM,)
+        assert cos.device == x.device and sin.device == x.device
+        assert cos.shape == (x.shape[0], ROT) and sin.shape == (x.shape[0], ROT)
+        assert cos.dtype in (torch.float32, torch.bfloat16) and sin.dtype in (
+            torch.float32,
+            torch.bfloat16,
+        )
+
+
 h3_qkv_qk_norm_rope = H3QkvQkNormRope()
+h3_qkv_qk_norm_rope_p2p = H3QkvQkNormRopeP2P()

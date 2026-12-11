@@ -18,6 +18,7 @@ from tensorrt_llm.visual_gen.args import (
 from tensorrt_llm.visual_gen.sparse_attention import SkipSoftmaxAttentionConfig, SolAttentionConfig
 
 from ....catalog.attention import KeyPadding
+from ..ops.sdpa import h3_flashinfer_cute_dsl_sdpa
 from .skip_softmax_threshold import (
     H3SkipSoftmax,
     dense_prefix,
@@ -37,9 +38,11 @@ PADDED_ATTENTION = (
 
 
 def key_padding(attention_config: AttentionConfig) -> KeyPadding:
-    """The padded keys H3 attention excludes under ``attention_config``: what the catalog op of
-    its backend declares for the recipe, what H3's TRTLLM attention trims, or for VANILLA what
-    H3's own SDPA call takes."""
+    """Return the padded keys excluded by H3 attention under ``attention_config``.
+
+    Reflects what the catalog op of its backend declares for the recipe, what
+    H3's TRTLLM attention trims, or for VANILLA what H3's own SDPA call takes.
+    """
     backend = attention_config.backend
     recipe = getattr(attention_config, "quant_attention_config", None)
     sparse = getattr(attention_config, "sparse_attention_config", None)
@@ -66,11 +69,13 @@ def key_padding(attention_config: AttentionConfig) -> KeyPadding:
 
         return flash_attention_4.key_padding()
     if backend == "FLASHINFER":
+        if recipe is None:
+            return KeyPadding.MASK
         from ....catalog.attention.flashinfer_prefill import flashinfer_prefill
 
         return flashinfer_prefill.key_padding(
-            qk_dtype=recipe.qk_dtype if recipe is not None else None,
-            v_dtype=recipe.v_dtype if recipe is not None else None,
+            qk_dtype=recipe.qk_dtype,
+            v_dtype=recipe.v_dtype,
         )
     if backend == "CUDNN":
         from ....catalog.attention.cudnn_sdpa import cudnn_sdpa
@@ -145,6 +150,9 @@ class H3DenseAttention:
                 "on CUTEDSL."
             )
         self.heads_first = backend == "VANILLA"
+        self.supports_return_unpadded = backend == "VANILLA" or (
+            backend == "FLASHINFER" and self.recipe is None
+        )
         self.runner = None
         self.sparse_params = sparse_params
         self.sol = None
@@ -174,7 +182,7 @@ class H3DenseAttention:
                 graphs=config.attention_metadata_state.setdefault("h3_cudnn_graphs", {}),
                 scales=config.attention_metadata_state.setdefault("h3_cudnn_softmax_scales", {}),
             )
-        elif backend == "FLASHINFER":
+        elif backend == "FLASHINFER" and self.recipe is not None:
             from ....catalog.attention.flashinfer_prefill import FlashInferPrefillRunner
 
             if config.attention_metadata_state is None:
@@ -224,7 +232,19 @@ class H3DenseAttention:
             token_tags=token_tags,
         )
 
-    def forward(self, q, k, v, *, key_padding_mask=None, timestep=None, **kwargs):
+    def forward(
+        self,
+        q,
+        k,
+        v,
+        *,
+        key_padding_mask=None,
+        valid_seq_len=None,
+        discard_padded_queries=False,
+        return_unpadded=False,
+        timestep=None,
+        **kwargs,
+    ):
         if self.deco:
             return self._deco_forward(q, k, v, key_padding_mask, kwargs.get("token_tags"))
         if self.sol is not None:
@@ -252,6 +272,33 @@ class H3DenseAttention:
                 dense_fn=dense,
             )
         if self.backend == "VANILLA":
+            if key_padding_mask is None and valid_seq_len is not None and discard_padded_queries:
+                seq_len = q.shape[2]
+                if k.shape[2] != seq_len or v.shape[2] != seq_len:
+                    raise ValueError(
+                        "H3 VANILLA valid_seq_len trimming requires full self-attention."
+                    )
+                if type(valid_seq_len) is not int or not 0 <= valid_seq_len <= seq_len:
+                    raise ValueError(
+                        "valid_seq_len must be a host integer in [0, sequence length]."
+                    )
+                if valid_seq_len < seq_len:
+                    if valid_seq_len == 0:
+                        if return_unpadded:
+                            return q.new_empty((q.shape[0], q.shape[1], 0, q.shape[3]))
+                        return q.new_zeros(q.shape)
+                    out = F.scaled_dot_product_attention(
+                        q[:, :, :valid_seq_len, :],
+                        k[:, :, :valid_seq_len, :],
+                        v[:, :, :valid_seq_len, :],
+                        attn_mask=None,
+                        dropout_p=0.0,
+                        is_causal=False,
+                        scale=self.scale,
+                    )
+                    if return_unpadded:
+                        return out
+                    return F.pad(out, (0, 0, 0, seq_len - valid_seq_len))
             mask = key_padding_mask[:, None, None, :] if key_padding_mask is not None else None
             return F.scaled_dot_product_attention(q, k, v, attn_mask=mask, scale=self.scale)
         if self.backend == "FA4":
@@ -268,18 +315,74 @@ class H3DenseAttention:
             output, _ = flash_attention_4(q, k, v, softmax_scale=self.scale, seqused_k=lengths)
             return output.to(dtype)
         if self.backend == "FLASHINFER":
-            from ....catalog.attention.flashinfer_prefill import flashinfer_prefill
+            if self.recipe is not None:
+                from ....catalog.attention.flashinfer_prefill import flashinfer_prefill
 
-            output, _ = flashinfer_prefill(
-                q,
-                k,
-                v,
-                runner=self.runner,
-                qk_dtype=self.recipe.qk_dtype if self.recipe is not None else None,
-                v_dtype=self.recipe.v_dtype if self.recipe is not None else None,
-                key_padding_mask=key_padding_mask,
-            )
-            return output
+                output, _ = flashinfer_prefill(
+                    q,
+                    k,
+                    v,
+                    runner=self.runner,
+                    qk_dtype=self.recipe.qk_dtype,
+                    v_dtype=self.recipe.v_dtype,
+                    key_padding_mask=key_padding_mask,
+                )
+                return output
+            # Unquantized dense attention in zero-copy NHD layout [B, S, H, D].
+            if key_padding_mask is not None:
+                mask = key_padding_mask[:, None, None, :]
+                return F.scaled_dot_product_attention(
+                    q.transpose(1, 2),
+                    k.transpose(1, 2),
+                    v.transpose(1, 2),
+                    attn_mask=mask,
+                    scale=self.scale,
+                ).transpose(1, 2)
+            if valid_seq_len is not None and discard_padded_queries:
+                seq_len = q.shape[1]
+                if k.shape[1] != seq_len or v.shape[1] != seq_len:
+                    raise ValueError(
+                        "H3 FLASHINFER valid_seq_len trimming requires full self-attention."
+                    )
+                if type(valid_seq_len) is not int or not 0 <= valid_seq_len <= seq_len:
+                    raise ValueError(
+                        "valid_seq_len must be a host integer in [0, sequence length]."
+                    )
+                if valid_seq_len < seq_len:
+                    if valid_seq_len == 0:
+                        if return_unpadded:
+                            return q.new_empty((q.shape[0], 0, q.shape[2], q.shape[3]))
+                        return q.new_zeros(q.shape)
+                    qt = q[:, :valid_seq_len, :, :]
+                    kt = k[:, :valid_seq_len, :, :]
+                    vt = v[:, :valid_seq_len, :, :]
+                    out = (
+                        h3_flashinfer_cute_dsl_sdpa(qt, kt, vt, self.scale)
+                        if h3_flashinfer_cute_dsl_sdpa.can_use(qt, kt, vt)
+                        else F.scaled_dot_product_attention(
+                            qt.transpose(1, 2),
+                            kt.transpose(1, 2),
+                            vt.transpose(1, 2),
+                            attn_mask=None,
+                            dropout_p=0.0,
+                            is_causal=False,
+                            scale=self.scale,
+                        ).transpose(1, 2)
+                    )
+                    if return_unpadded:
+                        return out
+                    return F.pad(out, (0, 0, 0, 0, 0, seq_len - valid_seq_len))
+            if h3_flashinfer_cute_dsl_sdpa.can_use(q, k, v):
+                return h3_flashinfer_cute_dsl_sdpa(q, k, v, self.scale)
+            return F.scaled_dot_product_attention(
+                q.transpose(1, 2),
+                k.transpose(1, 2),
+                v.transpose(1, 2),
+                attn_mask=None,
+                dropout_p=0.0,
+                is_causal=False,
+                scale=self.scale,
+            ).transpose(1, 2)
         if key_padding_mask is not None:
             raise NotImplementedError(f"{self.backend} requires an unpadded H3 sequence")
         if self.backend == "CUTEDSL":
