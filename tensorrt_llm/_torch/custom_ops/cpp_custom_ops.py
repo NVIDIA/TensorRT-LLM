@@ -653,8 +653,7 @@ def _register_fake():
           packed_row_bytes: int,
           max_ctas: int = 48,
           spin_ns: int = 16,
-          mxfp4: bool = True,
-          check_ack: bool = True) -> None:
+          mxfp4: bool = True) -> None:
         return None
 
     @torch.library.register_fake("trtllm::ep2_p2p_exchange_v256")

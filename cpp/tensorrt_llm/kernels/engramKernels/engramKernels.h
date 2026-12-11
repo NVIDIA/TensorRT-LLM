@@ -154,7 +154,6 @@ struct Ep2EngramLookupDirectP2pParams
     int32_t maxCtas = 48;
     int32_t spinNs = 16;
     bool mxfp4 = true;
-    bool checkAck = true;
 };
 
 //! Parameters for SM103 single-CTA decoupled-epoch EP=2 P2P wait.

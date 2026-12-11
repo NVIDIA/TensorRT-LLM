@@ -109,6 +109,7 @@ from .modeling_utils import register_auto_model
 if TYPE_CHECKING:
     from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
 
+    from ..distributed.ep2_ctx_p2p import Ep2EngramDirectHandle
     from ..distributed.ll_allgather import LowLatencyAllGather
     from ..pyexecutor.llm_request import LlmRequest
 
@@ -394,7 +395,7 @@ class _StagedEngramLookup:
 
     rows: Optional[torch.Tensor]
     all_rank_num_tokens: tuple[int, ...]
-    direct_p2p_info: object = None
+    direct_p2p_info: Optional["Ep2EngramDirectHandle"] = None
 
 
 class _EngramKvShard:

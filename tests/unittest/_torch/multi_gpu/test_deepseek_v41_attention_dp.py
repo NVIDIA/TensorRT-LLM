@@ -2108,7 +2108,7 @@ def _run_ep2_p2p_and_adp_v256_rank(_worker: int = 0) -> str | None:
                 local_h, staged_counts, max_ctas=32, allow_p2p=True
             )
             assert p2p_lookup.direct_p2p_info is not None
-            used_slots.append(int(p2p_lookup.direct_p2p_info[1]))
+            used_slots.append(int(p2p_lookup.direct_p2p_info.slot))
             p2p_kv = staged_engram.project_lookup(p2p_lookup).kv
             torch.cuda.current_stream().wait_event(staged_engram.sync_event)
 
@@ -2223,15 +2223,14 @@ def _run_ep2_p2p_and_adp_v256_rank(_worker: int = 0) -> str | None:
                     32,
                     ch_w.spin_ns,
                     True,
-                    True,
                 )
                 ev.record()
 
         # Launch epoch 0xFFFFFFFF (slot 1 -> payload 0) and 0x00000000 (slot 0 -> payload 1),
         # holding both consumers' releases so slot 1 credit is NOT yet returned.
-        info_ep_ff = (ch_w, 1, wrap_t, wrap_row_bytes, 0xFFFFFFFF)
-        info_ep_0 = (ch_w, 0, wrap_t, wrap_row_bytes, 0)
-        info_ep_1 = (ch_w, 1, wrap_t, wrap_row_bytes, 1)
+        info_ep_ff = ep2_ctx_p2p.Ep2EngramDirectHandle(ch_w, wrap_t, wrap_row_bytes, 0xFFFFFFFF)
+        info_ep_0 = ep2_ctx_p2p.Ep2EngramDirectHandle(ch_w, wrap_t, wrap_row_bytes, 0)
+        info_ep_1 = ep2_ctx_p2p.Ep2EngramDirectHandle(ch_w, wrap_t, wrap_row_bytes, 1)
         _launch_wrap_direct(wrap_ids_list[0], wrap_ev0)
         main_s.wait_event(wrap_ev0)
         slot1_view = ep2_ctx_p2p.ep2_engram_direct_wait(info_ep_ff, device, auto_ack=False)
@@ -2458,7 +2457,6 @@ def _run_ep2_p2p_and_adp_v256_rank(_worker: int = 0) -> str | None:
                     b_stride,
                     32,
                     bounds_ch.spin_ns,
-                    True,
                     True,
                 )
                 bounds_err = f"rank {rank}: bounds check '{b_name}' did not raise RuntimeError"
@@ -2769,8 +2767,8 @@ def _run_ep2_p2p_and_adp_v256_rank(_worker: int = 0) -> str | None:
             dim=1,
         ).to(device)
         st_rs_p2p = staged_engram.precompute_lookup(rs_h, rs_counts, max_ctas=32, allow_p2p=True)
-        assert isinstance(st_rs_p2p.direct_p2p_info, tuple)
-        rs_chan = st_rs_p2p.direct_p2p_info[0]
+        assert isinstance(st_rs_p2p.direct_p2p_info, ep2_ctx_p2p.Ep2EngramDirectHandle)
+        rs_chan = st_rs_p2p.direct_p2p_info.channel
         assert isinstance(rs_chan, ep2_ctx_p2p.Ep2CtxP2pChannel)
         peer_lo = rs_chan.local_ptr
         peer_hi = peer_lo + 2 * rs_chan.slot_bytes + 256
