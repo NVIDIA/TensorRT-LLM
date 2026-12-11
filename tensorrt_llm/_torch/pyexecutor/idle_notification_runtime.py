@@ -1918,6 +1918,9 @@ class IdleNotificationRuntime:
             neither served it), why each transport did not serve a follower or
             why the measure chose TCP, and this rank's kept links by transport
             and follower (the leader's for each follower, a follower's own).
+            Until they are returned the links are this call's, so a step that
+            raises first closes every one of them: a close that fails is
+            logged, the others still close, and the step's error goes on.
         """
         uses: dict[int, str] = {}
         reasons: dict[int, list[str]] = {}
@@ -1955,28 +1958,41 @@ class IdleNotificationRuntime:
                 measured = [follower for follower in measuring if follower in connected]
             return measured
 
-        measured = assign(list(followers), self._measure and "rdma" in self._remote)
-        if not measured:
-            return uses, reasons, held
-        gap_ns = max(gaps[follower] for follower in measured)
-        verdicts = self._measure_pairs(rank, measured, held["rdma"], held["tcp"], gap_ns)
-        again = []
-        for follower in measured:
-            choice = verdicts[follower].choice
-            # The loser closes; without a verdict, both do: neither stream's position is known.
-            for transport in ("rdma", "tcp"):
-                if transport != choice:
-                    link = held[transport].pop(follower, None)
-                    if link is not None:
-                        link[1].close()
-            if choice is None:
-                del uses[follower]
-                again.append(follower)
-            elif choice == "tcp":
-                uses[follower] = "tcp"
-                reasons.setdefault(follower, []).append(f"measure: tcp {verdicts[follower].why}")
-        if again:
-            assign(again, False)
+        try:
+            measured = assign(list(followers), self._measure and "rdma" in self._remote)
+            if not measured:
+                return uses, reasons, held
+            gap_ns = max(gaps[follower] for follower in measured)
+            verdicts = self._measure_pairs(rank, measured, held["rdma"], held["tcp"], gap_ns)
+            again = []
+            for follower in measured:
+                choice = verdicts[follower].choice
+                # The loser closes; without a verdict, both do: neither stream's position is known.
+                for transport in ("rdma", "tcp"):
+                    if transport != choice:
+                        link = held[transport].pop(follower, None)
+                        if link is not None:
+                            link[1].close()
+                if choice is None:
+                    del uses[follower]
+                    again.append(follower)
+                elif choice == "tcp":
+                    uses[follower] = "tcp"
+                    reasons.setdefault(follower, []).append(
+                        f"measure: tcp {verdicts[follower].why}"
+                    )
+            if again:
+                assign(again, False)
+        except BaseException:
+            for links in held.values():
+                for _, channel, _ in links.values():
+                    try:
+                        channel.close()
+                    except OSError as error:
+                        from tensorrt_llm.logger import logger
+
+                        logger.warning(f"MPI idle notification: a link's close ({error})")
+            raise
         return uses, reasons, held
 
     def close_unstarted(self, executor: PyExecutor) -> None:
