@@ -160,14 +160,19 @@ def test_qualified_mapping_uses_default(quant, kv, state, world, capability, tar
     assert cls.__module__.split(".")[-2] == target
 
 
-@pytest.mark.parametrize("attn_dp,moe_tp", [(False, 1), (False, 2), (True, 1)])
-def test_sm100_multinode_8gpu_bf16_routes(attn_dp: bool, moe_tp: int) -> None:
+@pytest.mark.parametrize(
+    "attn_dp,moe_tp,capability",
+    [(False, 1, (10, 0)), (False, 2, (10, 3)), (True, 1, (10, 0))],
+)
+def test_multinode_8gpu_bf16_routes(
+    attn_dp: bool, moe_tp: int, capability: tuple[int, int]
+) -> None:
     cls = _route(
         None,
         8,
         moe_tp,
         attn_dp=attn_dp,
-        capability=(10, 0),
+        capability=capability,
         gpus_per_node=4,
     )
     assert cls.__module__.split(".")[-2] == "bf16__sm_103__default"
@@ -178,7 +183,7 @@ def test_sm100_multinode_8gpu_bf16_routes(attn_dp: bool, moe_tp: int) -> None:
     [
         (None, 4, 2),
         (QuantAlgo.MXFP8, 4, 2),
-        (QuantAlgo.MIXED_PRECISION, 4, 2),
+        (QuantAlgo.MXFP8, 8, 4),
     ],
 )
 def test_rejects_multinode_outside_8gpu_bf16(

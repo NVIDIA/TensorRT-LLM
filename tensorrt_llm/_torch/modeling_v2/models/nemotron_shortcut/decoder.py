@@ -190,14 +190,19 @@ class ShortcutDecoder(DecoderModel):
                     mapping.get_node_rank(rank) != mapping.node_rank for rank in mapping.tp_group
                 )
                 if tp_spans_nodes:
-                    if strategy not in (AllReduceStrategy.AUTO, AllReduceStrategy.NCCL):
+                    if strategy not in (
+                        AllReduceStrategy.AUTO,
+                        AllReduceStrategy.NCCL,
+                        AllReduceStrategy.NCCL_SYMMETRIC,
+                    ):
                         logger.warning_once(
                             f"Nemotron Shortcut runs allreduce_strategy={strategy.name} as NCCL "
-                            "across nodes; its attention-TP all-reduce uses NCCL when the TP "
-                            "group spans nodes.",
+                            "across nodes; there its attention-TP all-reduce honors only NCCL and "
+                            "NCCL_SYMMETRIC.",
                             key=f"shortcut_allreduce_multinode_{strategy.name}",
                         )
-                    strategy = AllReduceStrategy.NCCL
+                    if strategy != AllReduceStrategy.NCCL_SYMMETRIC:
+                        strategy = AllReduceStrategy.NCCL
                 elif strategy in (AllReduceStrategy.MNNVL, AllReduceStrategy.SYMM_MEM):
                     logger.warning_once(
                         f"Nemotron Shortcut runs allreduce_strategy={strategy.name} as AUTO; "

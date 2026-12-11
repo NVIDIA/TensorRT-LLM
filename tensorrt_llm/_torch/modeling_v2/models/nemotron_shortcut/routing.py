@@ -145,6 +145,8 @@ def route(model_config: Any, llm_args: Any, compute_capability: tuple[int, int])
         raise NoTarget(
             "The text decoder requires FP32 recurrent state without stochastic rounding."
         )
+    # MV2-EXCEPTION(routing): cross-node 8-rank BF16 uses NCCL/NCCL_SYMMETRIC in
+    # ShortcutDecoder; cross-tray MNNVL all-reduce is deferred to a perf follow-up.
     multi_node_bf16_tp8 = (
         mapping.is_multi_node()
         and quant is None

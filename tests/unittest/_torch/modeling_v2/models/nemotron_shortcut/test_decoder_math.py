@@ -165,14 +165,23 @@ def test_decoder_allreduce_strategy_selection(monkeypatch):
     ]
     assert not warnings
 
-    # Cross-node 2x4 TP8 selects NCCL and skips CUDA IPC workspace allocation; single-node 8-GPU
-    # TP8 keeps AUTO and uses the workspace returned by get_allreduce_workspace.
+    # Cross-node 2x4 TP8 selects NCCL and skips CUDA IPC workspace allocation; explicit
+    # NCCL_SYMMETRIC is passed through without warning or workspace allocation; single-node
+    # 8-GPU TP8 keeps AUTO and uses the workspace returned by get_allreduce_workspace.
     cross_node_args, cross_node_ws_calls = build(
         AllReduceStrategy.AUTO, world_size=8, gpus_per_node=4
     )
     assert cross_node_args["strategy"] == int(AllReduceStrategy.NCCL)
     assert cross_node_args["workspace"] is None
     assert cross_node_ws_calls == []
+
+    cross_node_sym_args, cross_node_sym_ws_calls = build(
+        AllReduceStrategy.NCCL_SYMMETRIC, world_size=8, gpus_per_node=4
+    )
+    assert cross_node_sym_args["strategy"] == int(AllReduceStrategy.NCCL_SYMMETRIC)
+    assert cross_node_sym_args["workspace"] is None
+    assert cross_node_sym_ws_calls == []
+    assert not warnings
 
     single_node_args, single_node_ws_calls = build(
         AllReduceStrategy.AUTO, world_size=8, gpus_per_node=8
