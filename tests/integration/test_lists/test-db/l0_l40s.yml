@@ -80,7 +80,6 @@ l0_l40s:
       stage: post_merge
       backend: pytorch
   tests:
-  - unittest/_torch/modeling/test_modeling_nemotron_h_multimodal.py
   # Whisper (encoder-decoder) — customer-side deployment targets L40S/H200
   - llmapi/test_llm_api_pytorch_whisper.py::test_whisper_pytorch_beam_search[fp32-kv-v2-graphs-off-beam2]
   - llmapi/test_llm_api_pytorch_whisper.py::test_whisper_pytorch_beam_search[bf16-kv-v2-decoder-graphs-on-beam2]

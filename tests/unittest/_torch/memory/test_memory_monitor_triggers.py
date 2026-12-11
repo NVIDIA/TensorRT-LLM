@@ -941,7 +941,7 @@ def test_failed_startup_is_labelled(monkeypatch):
         with mod.startup_snapshot_window(), tagging.startup_window():
             startup.set_stage_advice({"model": "Model", "kv_cache": "KV cache"}, {})
             startup.record_stage("model", 80 * GIB, 70 * GIB)
-            startup.record_failed_stage("kv_cache", 70 * GIB)
+            startup.record_stage("kv_cache", 70 * GIB, None)
             mod._on_out_of_memory(0, 1 << 30, 80 * GIB, 512 * MB)
             raise torch.OutOfMemoryError(_TORCH_OOM)
     assert [r["tag"] for r in reports] == ["out_of_memory"]
@@ -1425,7 +1425,7 @@ def test_baseline_is_taken_when_startup_completes(monkeypatch):
         # A half-built executor is not a state to measure growth from.
         with pytest.raises(RuntimeError):
             with tagging.startup_window():
-                startup.record_failed_stage("kv_cache", 123456789)
+                startup.record_stage("kv_cache", 123456789, None)
                 raise RuntimeError("load failed")
         failed = texts.pop()["failed_stage"]
         assert (failed["stage"], failed["free_before"], failed["free_after"]) == (
