@@ -1771,6 +1771,7 @@ def create_input_processor_with_hash(
             start_positions, start_special_token_positions = [], []
             item_run_cu_offsets, run_positions, run_lengths = [0], [], []
             multimodal_embedding_lengths = []
+            embed_mask = input_ids_tensor.bool()
         else:
             mm_mask, embed_mask, special_mask = _compute_mm_masks(
                 input_ids_tensor,
@@ -1799,21 +1800,26 @@ def create_input_processor_with_hash(
         if inputs.get("mm_processor_kwargs"):
             # Counts with the right total can still divide the slots between
             # the items in another way than the request's settings did. The
-            # processor reports the items it processed.
+            # processor reports the items it processed, in its final record.
             get_item_metadata = getattr(input_processor, "get_mm_item_metadata",
                                         None)
-            processed = metadata
-            if processed is None and get_item_metadata is not None:
-                processed = get_item_metadata(prompt_token_ids, multimodal_data,
-                                              mm_item_order)
+            processed = (get_item_metadata(prompt_token_ids, multimodal_data,
+                                           mm_item_order)
+                         if get_item_metadata is not None else metadata)
             lengths = getattr(processed, "output_embedding_lengths", None)
             if (lengths is not None and processed.item_refs == item_refs
                     and lengths != prepared_metadata.output_embedding_lengths
                     and sum(lengths) == sum(multimodal_embedding_lengths)):
-                raise _MediaTokenCountMismatch(
-                    f"The processed items fill {list(lengths)} embedding "
-                    "slots; counted without mm_processor_kwargs: "
-                    f"{multimodal_embedding_lengths}")
+                # A report that ends an item inside a run of embedding slots
+                # contradicts the prompt, and the merge keeps rejecting it.
+                slots = torch.where(embed_mask)[0]
+                ends = torch.tensor(lengths, dtype=torch.long).cumsum(0)[:-1]
+                ends = ends[(ends > 0) & (ends < slots.numel())]
+                if not (slots[ends] == slots[ends - 1] + 1).any():
+                    raise _MediaTokenCountMismatch(
+                        f"The processed items fill {list(lengths)} embedding "
+                        "slots; counted without mm_processor_kwargs: "
+                        f"{multimodal_embedding_lengths}")
         multimodal_data[
             MULTIMODAL_ENCODER_ITEM_METADATA_KEY] = _merge_mm_item_metadata(
                 prepared_metadata, metadata)

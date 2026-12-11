@@ -714,7 +714,8 @@ def test_media_without_identity_runs_processor_once():
     assert processor.multimodal_hashing_supported is None
 
 
-def test_unplaced_hashes_after_a_hashed_request_run_without_identity() -> None:
+@pytest.mark.parametrize("partial_record", [False, True])
+def test_unplaced_hashes_after_a_hashed_request_run_without_identity(partial_record: bool) -> None:
     class Processor(_KwargsHashFakeProcessor):
         multimodal_hashing_supported = None
 
@@ -729,7 +730,15 @@ def test_unplaced_hashes_after_a_hashed_request_run_without_identity() -> None:
             ids = [10]
             for length in lengths:
                 ids += [101] * length + [20]
-            return ids, {"multimodal_data": {"image": {"lengths": lengths}}}
+            data = {"image": {"lengths": lengths}}
+            if partial_record:
+                # A first record with encoder costs only; the hook below
+                # completes it with the slots of each item.
+                refs = [("image", index) for index in range(len(lengths))]
+                data[MULTIMODAL_ENCODER_ITEM_METADATA_KEY] = MultimodalItemMetadata(
+                    refs, encoder_token_lengths=[4 * length for length in lengths]
+                )
+            return ids, {"multimodal_data": data}
 
         def get_mm_item_metadata(
             self, prompt_token_ids: list[int], multimodal_data: dict, mm_item_order: object = None
@@ -770,12 +779,29 @@ def test_item_metadata_that_contradicts_the_prompt_stays_an_error() -> None:
             data = {"image": {}, MULTIMODAL_ENCODER_ITEM_METADATA_KEY: metadata}
             return [10, 101, 102, 20], {"multimodal_data": data}
 
-    wrapped = create_input_processor_with_hash(Processor())
-    inputs = {"prompt": "x", "multi_modal_data": {"image": [np.array([1], dtype=np.uint8)]}}
-    # Per-request settings excuse only the token count.
-    for request in (inputs, {**inputs, "mm_processor_kwargs": {"size": {"longest_edge": 1}}}):
-        with pytest.raises(ValueError, match="do not match the prompt embedding slots"):
-            wrapped(request, None)
+    class SplitProcessor(_KwargsHashFakeProcessor):
+        def get_num_tokens_per_image(self, *, image: np.ndarray) -> int:
+            return image.size
+
+        def __call__(self, inputs: dict, sampling_params: object) -> tuple[list[int], dict]:
+            # Items of one and three slots, as the default counts say.
+            return [10, 101, 20, 101, 102, 103, 20], {"multimodal_data": {"image": {}}}
+
+        def get_mm_item_metadata(
+            self, prompt_token_ids: list[int], multimodal_data: dict, mm_item_order: object = None
+        ) -> MultimodalItemMetadata:
+            # The same total, but the first item would end inside the second run.
+            refs = [("image", 0), ("image", 1)]
+            return MultimodalItemMetadata(refs, output_embedding_lengths=[2, 2])
+
+    one = [np.array([1], dtype=np.uint8)]
+    for processor, images in ((Processor(), one), (SplitProcessor(), [*one, np.arange(3)])):
+        wrapped = create_input_processor_with_hash(processor)
+        inputs = {"prompt": "x", "multi_modal_data": {"image": images}}
+        # Per-request settings excuse only the token count.
+        for request in (inputs, {**inputs, "mm_processor_kwargs": {"size": {"longest_edge": 1}}}):
+            with pytest.raises(ValueError, match="do not match the prompt embedding slots"):
+                wrapped(request, None)
 
 
 def test_mixed_hashing_uses_processor_metadata_without_frontend_order() -> None:
