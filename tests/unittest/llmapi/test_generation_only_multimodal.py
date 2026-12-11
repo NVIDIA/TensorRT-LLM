@@ -414,11 +414,20 @@ def test_placeholder_in_a_text_request_is_text(llm, monkeypatch, data):
             submit(llm, inputs, disagg)
             assert llm._executor.requests[-1]["cache_salt"] is None
     if data:
-        # The mRoPE state of a text prompt has no position delta.
+        # Padding gives a text prompt a position delta: with the last token
+        # padded, the positions end at 1 and the delta is -1.
+        ids = SharedTensorContainer.from_tensor_bytes(torch.tensor([0, 1, 1]).expand(3, 1, 3))
         delta = SharedTensorContainer.from_tensor_bytes(torch.tensor([[-1]], dtype=torch.int32))
-        reply = replace(reply, mrope_position_deltas_handle=delta.dump_to_dict())
-        with pytest.raises(ValueError, match="empty media span list"):
-            submit(llm, [1, 91, 2], reply)
+        padded = replace(
+            reply,
+            mrope_position_ids_handle=ids.dump_to_dict(),
+            mrope_position_deltas_handle=delta.dump_to_dict(),
+        )
+        # Inputs prepared from the relay hold the state it restored; the
+        # reply's empty span list still says that the prompt is text.
+        for inputs in ([1, 91, 2], llm.preprocess([1, 91, 2], None, padded)):
+            submit(llm, inputs, padded)
+            assert llm._executor.requests[-1]["cache_salt"] is None
     # A request with media still needs an identity in each form.
     request = {"prompt": "text", "multi_modal_data": {"image": [torch.zeros(1)]}}
     reply = relayed(request)

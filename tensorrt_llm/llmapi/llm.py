@@ -1396,11 +1396,6 @@ class BaseLLM:
             _check_mrope_bytes_handle(name, handle, prompt_len)
             for name, handle in zip(names, handles)
         ]
-        if disaggregated_params.multimodal_positions == [] and delta.item():
-            # Text positions end at the prompt length, so their delta is 0.
-            raise ValueError(
-                "mRoPE state relayed with an empty media span list must be "
-                "that of a text prompt; its position delta is not zero")
         check_positions = getattr(self.input_processor, "check_mrope_positions",
                                   None)
         if callable(check_positions):
@@ -1450,8 +1445,11 @@ class BaseLLM:
         if (has_mrope or not needs_mrope) and not needs_identity:
             return
 
-        # The request says that it brought no media, or the context worker
-        # says so with an empty span list.
+        # The request says that it brought no media, or whoever filled the
+        # parameters from it says so with an empty span list: the context
+        # worker, or a server for a request without media parts. The mRoPE
+        # state cannot say it: padding gives a text prompt a position delta,
+        # and an image that is one patch high or wide has none.
         no_media = no_media or disaggregated_params.multimodal_positions == []
         # Other metadata is not media: a processor can return an all-zero
         # embedding mask for a text prompt. Prepared decode inputs carry
