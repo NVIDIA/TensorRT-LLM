@@ -242,13 +242,19 @@ pipeline {
                         for (clusterName in SlurmConfig.activeClusterNames()) {
                             def clusterKey = clusterName.replaceAll('[^a-zA-Z0-9]', '_')
                             def outFile = "new_test_durations_${clusterKey}.json"
-                            sh """
+                            def exitCode = sh(returnStatus: true, script: """
                                 cd ${LLM_ROOT}
+                                rm -f ${outFile}
                                 ${GENERATE_DURATION_CMD} \
                                     --days ${params.DAYS} \
                                     --cluster ${clusterName} \
                                     --duration-file ${outFile}
-                            """
+                            """)
+                            if (exitCode != 0) {
+                                unstable("Per-cluster duration query for '${clusterName}' failed " +
+                                    "(exit ${exitCode}); skipping this cluster.")
+                                continue
+                            }
                             // generate_duration.py skips writing the file entirely when
                             // OpenSearch has no records for the cluster (i.e. it's not
                             // currently in use), or too few remain after filtering against
