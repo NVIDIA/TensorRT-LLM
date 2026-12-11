@@ -643,6 +643,9 @@ and DeepSeek-V4 sparse MLA with an `fp8_ds_mla` KV cache or on SM120f.
 
 ##### 3.2.2.1 Selection order (`TLLM_FMHA_LIBS`)
 
+Use the per-layer `fmha_libs` argument to select and order FMHA libraries because
+`TLLM_FMHA_LIBS` will be deprecated in a future release.
+
 `TLLM_FMHA_LIBS` accepts an exact list of registered names in selection order
 or a list of `+name` and `-name` entries. An exact list replaces the base
 candidates, including any anonymous classes supplied through `fmha_libs`.
@@ -668,11 +671,17 @@ cold cache. Use `TLLM_FMHA_LIBS=+prims_ts` to prioritize it and consider other
 supported requests, or `TLLM_FMHA_LIBS=-prims_ts` to remove it.
 Generic block-sparse PrimTS remains enabled
 by default because a dense fallback cannot preserve its routing semantics.
-The PrimTS sparse MLA library (`prims_ts_sparse_mla`) is also enabled by default.
-It serves DeepSeek-V4 generation on SM100, ahead of the TRTLLM-Gen libraries,
-unless `TLLM_FMHA_LIBS=-prims_ts_sparse_mla` removes it. With sparse KV cache
-offload, it reads the compress-ratio-4 layers' compressed rows from the sparse
-cache arena (§3.2.5).
+
+Select GQA decode libraries through the layer's `fmha_libs` argument.
+The layer also needs a `GqaDecodeSetup`. `Attention` builds it with
+`use_gqa_decode_fmha=True` for TRTLLM layers without Helix CP. Qwen3.5 supplies
+its own FMHA list for TRTLLM layers, with PrimTS ahead of the GQA candidates.
+
+DeepSeek-V4 includes the PrimTS sparse MLA library (`prims_ts_sparse_mla`) in
+its own FMHA candidate list. It serves generation on SM100, ahead of the
+TRTLLM-Gen libraries.
+With sparse KV cache offload, it reads the compress-ratio-4 layers' compressed
+rows from the sparse cache arena (§3.2.5).
 
 ##### 3.2.2.2 Library contract
 
@@ -842,10 +851,9 @@ The FMHA package is split by role:
   including PrimTS, have already declined the request when default selection
   reaches CuTe DSL MLA. Every other page size keeps the default routing.
 - `fmha/prims_ts_sparse_mla.py` runs DeepSeek-V4 generation on the vendored
-  PrimTS two-source sparse MLA kernel (SM100 only; SM103 stays on TRTLLM-Gen);
-  it is in the default library set and `TLLM_FMHA_LIBS=-prims_ts_sparse_mla`
-  removes it. For compress-ratio-4 layers under KV-cache offload, its extra
-  source is the layer's sparse cache arena (§3.2.5).
+  PrimTS two-source sparse MLA kernel on SM100. SM103 uses TRTLLM-Gen.
+  For compress-ratio-4 layers under KV-cache offload, the kernel's extra source
+  is the layer's sparse cache arena (§3.2.5).
 - `fmha/prims_ts_dsa_sparse_mla.py` runs DSA generation on the vendored PrimTS
   D576 sparse MLA kernel (SM100/SM103, and SM107 with the Rubin helpers of the
   CuTe DSL), which reads the NVFP4 KV records of the
@@ -883,9 +891,12 @@ The FMHA package is split by role:
   [vendored-source lifecycle](../../../3rdparty/vendor-sources.md). Land
   upstream-worthy changes in FlashInfer and update the vendor lock; keep only
   TRT-LLM-specific adaptations in the persistent patch.
-- `fmha/msa_prefill.py` integrates the packaged SM100/SM103 block-sparse GQA
-  implementation for the context phase, and `fmha/msa_decode.py` runs the
-  MiniMax-M3 decode kernels for the generation phase.
+- `fmha/msa_prefill.py` integrates the packaged block-sparse GQA kernel for
+  MiniMax-M3 context, and `fmha/msa_decode.py` runs the generation kernels.
+  The stock MiniMax-M3 adapter supplies `MINIMAX_M3_V1_FMHA_LIBS` at construction.
+  The Modeling V2 M3.1 family adapter supplies `MINIMAX_M3_V2_FMHA_LIBS`.
+  Both lists enumerate the full candidate order. MSA classes are anonymous,
+  and shared libraries use their registered names.
 - `fmha/flashinfer_sparse_mla.py` implements the FlashInfer SM120/SM121 sparse
   MLA FMHA library.
 - `fmha/gqa_decode.py` serves the layers built with a `GqaDecodeSetup`:
