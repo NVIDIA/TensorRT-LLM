@@ -564,6 +564,55 @@ def test_out_of_memory_after_a_partial_clone_frees_it(enabled, gated, monkeypatc
     assert seen == [("release", True), ("eager", True, 0)]
 
 
+@pytest.mark.cpu_only
+def test_out_of_memory_in_the_eager_penalty_step_leaves_the_counts(monkeypatch):
+    """A new specialization runs the penalty fusion eagerly, one op at a time.
+
+    An allocation that fails there must not leave the pending token folded into the persistent
+    counts, or the retried step would count it twice.
+    """
+    from tensorrt_llm._torch.pyexecutor.sampler.ops import vanilla
+
+    num_slots, vocab = 3, 16
+    counts = torch.zeros(num_slots, vocab, dtype=torch.int32)
+    logits = torch.randn(2, vocab)
+    original = logits.clone()
+    args = dict(
+        logits=logits,
+        counts_cuda=counts,
+        prefix_seen_cuda=None,
+        active_cuda=torch.ones(num_slots, dtype=torch.bool),
+        has_previous_token_cuda=torch.ones(num_slots, dtype=torch.bool),
+        # the previous step sampled 5, 6 and 7 for slots 0, 1 and 2
+        new_tokens=torch.tensor([[[5], [6], [7]]], dtype=torch.int32),
+        seq_slots=torch.tensor([2, 0]),
+        request_offsets=torch.tensor([0, 1]),
+        request_num_steps=torch.tensor([1, 1]),
+        repetition_cuda=torch.ones(num_slots),
+        presence_cuda=torch.full((num_slots,), 0.5),
+        frequency_cuda=torch.zeros(num_slots),
+        request_num_beams=None,
+        max_beam_width=1,
+        fold_pending=True,
+    )
+    eager = vanilla.Fusions._apply_occurrence_penalties_impl._eager
+
+    def out_of_memory(*args, **kwargs):
+        raise torch.OutOfMemoryError("injected")
+
+    with monkeypatch.context() as m:
+        m.setattr(vanilla, "occurrence_penalized_logits", out_of_memory)
+        with pytest.raises(torch.OutOfMemoryError):
+            eager(**args)
+    assert not counts.any()
+    assert torch.equal(logits, original)
+
+    eager(**args)
+    assert counts[2, 7] == 1 and counts[0, 5] == 1 and counts.sum() == 2
+    assert logits[0, 7] == original[0, 7] - 0.5
+    assert logits[1, 5] == original[1, 5] - 0.5
+
+
 def _enable_fusion(monkeypatch, fusion):
     # The flag is read at import time; turn it on for this function only, with no compiles
     # recorded by earlier tests.

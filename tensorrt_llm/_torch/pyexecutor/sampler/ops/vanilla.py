@@ -355,11 +355,8 @@ class Fusions:
         parent = predecessor_beams[seq_slots].to(torch.int64).clamp(0, max_beam_width - 1)
         src_beam = torch.where(armed, parent, beam_ids.expand_as(parent))
         base = seq_slots.unsqueeze(1) * max_beam_width
-        counts_cuda.index_copy_(
-            0,
-            (base + beam_ids).reshape(-1),
-            counts_cuda.index_select(0, (base + src_beam).reshape(-1)),
-        )
+        rows = base + beam_ids  # [R, max_beam_width]
+        parents = counts_cuda.index_select(0, (base + src_beam).reshape(-1))
 
         # Same masked flat scatter as the single-beam fold, fanned out over the
         # beam axis: masked entries add 0 at counts[row, 0], so inactive, unarmed,
@@ -374,13 +371,14 @@ class Fusions:
             & (previous_token >= 0)
             & (previous_token < vocab)
         )
-        rows = base + beam_ids  # [R, max_beam_width]
         flat_index = rows * vocab + torch.where(
             fold_ok, previous_token, previous_token.new_zeros(())
         )
-        counts_cuda.view(-1).scatter_add_(
-            0, flat_index.reshape(-1), fold_ok.reshape(-1).to(counts_cuda.dtype)
-        )
+        fold_add = fold_ok.reshape(-1).to(counts_cuda.dtype)
+
+        # Both writes come after every allocation, as in ``_apply_occurrence_penalties_impl``.
+        counts_cuda.index_copy_(0, rows.reshape(-1), parents)
+        counts_cuda.view(-1).scatter_add_(0, flat_index.reshape(-1), fold_add)
 
     @staticmethod
     def update_beam_occurrence_counts(
@@ -465,9 +463,13 @@ class Fusions:
     ) -> None:
         vocab = logits.size(-1)
 
+        # Every allocation comes before the first in-place write. Until its background compile
+        # is done, a new specialization runs this eagerly, one op at a time, and an allocation
+        # that fails after a write would leave the counts folded for a step that never ran.
+
         # Fold the device-pending sampled token into the persistent counts, once per armed
-        # active slot, before the gather reads them, via one flat scatter_add. Masked entries
-        # add 0 at counts[slot, 0], so inactive/unarmed/out-of-range slots are no-ops.
+        # active slot, via one flat scatter_add. Masked entries add 0 at counts[slot, 0], so
+        # inactive/unarmed/out-of-range slots are no-ops.
         # Only reached on a single-beam engine, so ``max_beam_width`` is 1 and the row
         # scaling folds away. A beam engine has to re-parent before folding, which it
         # cannot do here, so it folds in ``update_beam_occurrence_counts`` instead.
@@ -481,10 +483,9 @@ class Fusions:
                 & (previous_token >= 0)
                 & (previous_token < vocab)
             )
-            flat_index = slot_rows * vocab + torch.where(
-                fold_ok, previous_token, previous_token.new_zeros(())
-            )
-            counts_cuda.view(-1).scatter_add_(0, flat_index, fold_ok.to(counts_cuda.dtype))
+            fold_token = torch.where(fold_ok, previous_token, previous_token.new_zeros(()))
+            flat_index = slot_rows * vocab + fold_token
+            fold_add = fold_ok.to(counts_cuda.dtype)
 
         # Map each logits row to its owning request with a broadcasted range comparison.
         # This is O(T * R), but T and R are both small (rows per step x requests) and the
@@ -518,6 +519,13 @@ class Fusions:
             row_counts = row_slot * max_beam_width + local // steps
 
         count = counts_cuda[row_counts]
+        if fold_pending:
+            # The gather ran before the fold, so give each gathered row the token folded into
+            # the counts row it read.
+            hit = (row_counts.unsqueeze(1) == slot_rows) & fold_ok  # [T, R]
+            count.view(-1).scatter_add_(
+                0, (rows * vocab + fold_token).view(-1), hit.view(-1).to(count.dtype)
+            )
         rep = repetition_cuda[row_slot].unsqueeze(1)
         pre = presence_cuda[row_slot].unsqueeze(1)
         freq = frequency_cuda[row_slot].unsqueeze(1)
@@ -537,7 +545,10 @@ class Fusions:
             frequency=freq,
         )
         # Cast before the select so inactive rows stay bit-identical, then write in place.
-        logits.copy_(torch.where(row_active.unsqueeze(1), penalized, logits))
+        penalized = torch.where(row_active.unsqueeze(1), penalized, logits)
+        if fold_pending:
+            counts_cuda.view(-1).scatter_add_(0, flat_index, fold_add)
+        logits.copy_(penalized)
 
     @staticmethod
     def apply_batched_occurrence_penalties(
