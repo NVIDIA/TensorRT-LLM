@@ -72,7 +72,6 @@ if TYPE_CHECKING:
         SessionInputValue,
         SessionResult,
         SessionResultsIterator,
-        SessionStreamKind,
         SessionStreamSpec,
         VisualGenSession,
     )
@@ -122,7 +121,6 @@ _LAZY_ATTRS = {
     "SessionCapabilities": "tensorrt_llm.visual_gen.session",
     "SessionInputSpec": "tensorrt_llm.visual_gen.session",
     "SessionInputValue": "tensorrt_llm.visual_gen.session",
-    "SessionStreamKind": "tensorrt_llm.visual_gen.session",
     "SessionStreamSpec": "tensorrt_llm.visual_gen.session",
     "SessionResultsIterator": "tensorrt_llm.visual_gen.session",
     "SessionResult": "tensorrt_llm.visual_gen.session",
@@ -199,7 +197,6 @@ __all__ = [
     "SessionCapabilities",
     "SessionInputSpec",
     "SessionInputValue",
-    "SessionStreamKind",
     "SessionStreamSpec",
     "SessionResultsIterator",
     "SessionResult",

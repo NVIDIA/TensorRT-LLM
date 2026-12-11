@@ -42,7 +42,6 @@ from tensorrt_llm._torch.visual_gen.pipeline import (
     SessionCapabilities,
     SessionInputSpec,
     SessionInputValue,
-    SessionStreamKind,
     SessionStreamSpec,
 )
 from tensorrt_llm._torch.visual_gen.session_protocol import ResultType, SessionResultMessage
@@ -61,7 +60,6 @@ __all__ = [
     "SessionInputValue",
     "SessionResult",
     "SessionResultsIterator",
-    "SessionStreamKind",
     "SessionStreamSpec",
     "VisualGenSession",
 ]

@@ -27,7 +27,7 @@ from typing import (
 import torch
 import torch.distributed as dist
 import torch.nn as nn
-from pydantic import ConfigDict, Field, model_validator
+from pydantic import ConfigDict, Field, SkipValidation, model_validator
 
 from tensorrt_llm._torch.autotuner import autotune
 from tensorrt_llm._torch.nccl_window_graph import release_nccl_window_graph_owner
@@ -141,7 +141,6 @@ SessionInputValue = Union[
     Dict[str, Any],
     None,
 ]
-SessionStreamKind = Union[Literal["video", "audio", "latent"], str]
 
 
 class SessionInputSpec(StrictBaseModel):
@@ -169,7 +168,7 @@ class SessionInputSpec(StrictBaseModel):
     shape: Optional[Tuple[int, ...]] = None
     policy: Literal["queued", "live"] = "queued"
     validator: Optional[Callable[[SessionInputValue], None]] = None
-    default: SessionInputValue = None
+    default: SkipValidation[SessionInputValue] = None
     description: Optional[str] = None
 
     def mismatch(self, value: SessionInputValue) -> Optional[str]:
@@ -222,16 +221,18 @@ class SessionInputSpec(StrictBaseModel):
 class SessionStreamSpec(StrictBaseModel):
     """One named output stream the pipeline produces.
 
-    ``max_shape`` is the largest tensor one result may carry for this stream; the
-    slot pool sizes its buffers from it. ``axis`` is the dimension counted by a
-    result's ``position`` (frames, samples or predictions). ``placement`` is where
-    the slot buffer lives: shared page-locked host memory or device memory.
+    ``kind`` names the stream modality (for example ``"video"``, ``"audio"``,
+    ``"tensor"``, or ``"latent"``). ``max_shape`` is the largest tensor one
+    result may carry for this stream; the slot pool sizes its buffers from it.
+    ``axis`` is the dimension counted by a result's ``position`` (frames,
+    samples or predictions). ``placement`` is where the slot buffer lives:
+    shared page-locked host memory or device memory.
     """
 
     model_config = ConfigDict(extra="forbid", frozen=True, arbitrary_types_allowed=True)
 
     name: str
-    kind: SessionStreamKind
+    kind: str
     dtype: torch.dtype
     max_shape: Tuple[int, ...]
     axis: int = 1

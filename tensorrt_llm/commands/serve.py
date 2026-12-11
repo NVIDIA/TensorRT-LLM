@@ -2383,10 +2383,22 @@ def serve(
                 StreamingVisualGenArgs.from_yaml(visual_gen_args)
                 if visual_gen_args is not None else StreamingVisualGenArgs())
         else:
+            from pydantic import ValidationError
+
             from tensorrt_llm.visual_gen.args import VisualGenArgs
 
-            parsed_visual_gen_args = (VisualGenArgs.from_yaml(visual_gen_args)
-                                      if visual_gen_args is not None else None)
+            try:
+                parsed_visual_gen_args = (
+                    VisualGenArgs.from_yaml(visual_gen_args)
+                    if visual_gen_args is not None else None)
+            except ValidationError as exc:
+                if any("session_config" in str(err.get("loc", ()))
+                       for err in exc.errors()):
+                    raise click.UsageError(
+                        "YAML file contains 'session_config', which requires "
+                        "--visual_gen_streaming to enable VisualGen streaming "
+                        "sessions.") from exc
+                raise
 
         metadata_server_cfg = parse_metadata_server_config_file(
             metadata_server_config_file)

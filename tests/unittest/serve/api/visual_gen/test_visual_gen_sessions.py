@@ -633,3 +633,367 @@ def test_client_disconnect_closes_session(monkeypatch):
         # Abruptly exit context manager (disconnect without sending close).
 
     assert fake_session.closed_count == 1
+
+
+# ---------------------------------------------------------------------------
+# Event-controlled concurrency, termination, and strict-wire regression tests
+# ---------------------------------------------------------------------------
+
+
+def test_client_close_delivers_closed_when_send_loop_exits_before_close_completes(monkeypatch):
+    """P0 regression: client close sends ``closed`` + 1000 even if _send_loop exits first.
+
+    close_async wakes results() with SessionEnded before the worker confirms close.
+    The handler must not cancel _recv_loop before it sends ``closed`` + 1000.
+    """
+
+    class _SlowCloseSession(_FakeSession):
+        async def close_async(self) -> None:
+            self.closed_count += 1
+            # Mimic real SessionChannel.request_close(): immediately wake the
+            # results iterator with SessionEnded while worker teardown is still
+            # in progress.
+            self._queue.put_nowait(SessionEnded("client closed"))
+            await asyncio.sleep(0.05)
+
+    fake_session = _SlowCloseSession(request_id=20, capabilities=_video_caps())
+    app = _make_app(_FakeGenerator(lambda _p, _params: fake_session), monkeypatch)
+
+    with TestClient(app).websocket_connect("/v1/sessions") as ws:
+        ws.send_text(json.dumps({"type": "open", "prompt": "hi"}))
+        assert json.loads(ws.receive_text())["type"] == "opened"
+        ws.send_text(json.dumps({"type": "close"}))
+        msg = json.loads(ws.receive_text())
+        assert msg == {"type": "closed"}
+        frame = ws.receive()
+        assert frame["type"] == "websocket.close"
+        assert frame["code"] == 1000
+
+    assert fake_session.closed_count == 1
+
+
+def test_malformed_message_delivers_1008_when_send_loop_exits_before_close_completes(monkeypatch):
+    """P0 regression: protocol error sends ``error(invalid_request)`` + 1008.
+
+    Ensures the terminal frame is still sent even if _send_loop exits before close completes.
+    """
+
+    class _SlowCloseSession(_FakeSession):
+        async def close_async(self) -> None:
+            self.closed_count += 1
+            self._queue.put_nowait(SessionEnded("client error"))
+            await asyncio.sleep(0.05)
+
+    fake_session = _SlowCloseSession(request_id=21, capabilities=_video_caps())
+    app = _make_app(_FakeGenerator(lambda _p, _params: fake_session), monkeypatch)
+
+    with TestClient(app).websocket_connect("/v1/sessions") as ws:
+        ws.send_text(json.dumps({"type": "open", "prompt": "hi"}))
+        assert json.loads(ws.receive_text())["type"] == "opened"
+        ws.send_text(json.dumps({"type": "unknown_type"}))
+        err = json.loads(ws.receive_text())
+        assert err["type"] == "error"
+        assert err["code"] == "invalid_request"
+        frame = ws.receive()
+        assert frame["type"] == "websocket.close"
+        assert frame["code"] == WS_CLOSE_POLICY_VIOLATION
+
+
+def test_done_waits_for_fully_received_in_flight_submit_before_sending_done(monkeypatch):
+    """P0 regression: ``done`` waits for an already-received submit's reply.
+
+    Once a submit's JSON and binary frames have all arrived, ``done`` must wait
+    for its ``admitted``/``rejected`` reply before being emitted.
+    """
+
+    class _SubmitRacingDoneSession(_FakeSession):
+        async def submit_async(self, *inputs: Any) -> int:
+            self.submitted.append(tuple(inputs))
+            # Push terminal result right away so _send_loop sees done=True while
+            # submit_async is still awaiting engine admission.
+            self._queue.put_nowait(_FakeResult(sequence=0, advance_index=None, done=True))
+            await asyncio.sleep(0.05)
+            raise SessionEnded("session ended before admission")
+
+    fake_session = _SubmitRacingDoneSession(
+        request_id=22,
+        capabilities=_video_caps(
+            inputs=(_FakeInputSpec(name="action", type="list", policy="queued", default=None),)
+        ),
+    )
+    app = _make_app(_FakeGenerator(lambda _p, _params: fake_session), monkeypatch)
+
+    with TestClient(app).websocket_connect("/v1/sessions") as ws:
+        ws.send_text(json.dumps({"type": "open", "prompt": "hi"}))
+        assert json.loads(ws.receive_text())["type"] == "opened"
+        ws.send_text(json.dumps({"type": "submit", "inputs": [{"name": "action", "value": [1.0]}]}))
+        first = json.loads(ws.receive_text())
+        second = json.loads(ws.receive_text())
+        assert first["type"] == "rejected"
+        assert first["reason"] == "ended"
+        assert second == {"type": "done", "sequence": 0, "error": None}
+        frame = ws.receive()
+        assert frame["type"] == "websocket.close"
+        assert frame["code"] == 1000
+
+
+def test_lease_expired_during_blocking_last_send_bytes_closes_1011_without_done():
+    """P0 regression: lease loss during blocking final ``send_bytes()`` closes 1011.
+
+    Losing the lease while blocked inside the final stream's ``send_bytes()``
+    must close with 1011 and emit no ``done`` message.
+    """
+
+    class _ExpiringResult(_FakeResult):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            self.expired = False
+
+        @property
+        def outputs(self) -> Dict[str, Any]:
+            if self.expired:
+                raise SessionLeaseExpired("idle timeout expired during send_bytes")
+            return self._outputs
+
+    result = _ExpiringResult(
+        sequence=0,
+        advance_index=None,
+        _outputs={"video": _FakeTensor(b"abcd", (1, 1, 2, 2, 1), _FakeDtype("uint8", 1))},
+        position={"video": (0, 1)},
+    )
+    fake_session = _FakeSession(
+        request_id=23,
+        capabilities=_video_caps(),
+        initial_results=[
+            result,
+            _FakeResult(sequence=1, advance_index=None, done=True),
+        ],
+    )
+    gen = _FakeGenerator(lambda _p, _params: fake_session)
+    handler = VisualGenSessionHandler(
+        generator=gen,
+        parse_params=lambda req, _g: {"prompt": req.prompt},
+        lease_watch_interval_s=0.005,
+    )
+
+    sent_texts: List[str] = []
+    close_codes: List[int] = []
+    block_send = asyncio.Event()
+
+    class _BlockingWebSocket:
+        def __init__(self) -> None:
+            self._incoming: asyncio.Queue[Dict[str, Any]] = asyncio.Queue()
+            self._incoming.put_nowait(
+                {"type": "websocket.receive", "text": json.dumps({"type": "open", "prompt": "hi"})}
+            )
+
+        async def accept(self) -> None:
+            return None
+
+        async def receive(self) -> Dict[str, Any]:
+            return await self._incoming.get()
+
+        async def send_text(self, text: str) -> None:
+            sent_texts.append(text)
+
+        async def send_bytes(self, _data: bytes) -> None:
+            # Expire the lease while send_bytes is blocked on a stalled socket.
+            result.expired = True
+            await block_send.wait()
+
+        async def close(self, code: int = 1000) -> None:
+            close_codes.append(code)
+
+    asyncio.run(handler.handle(_BlockingWebSocket()))  # type: ignore[arg-type]
+
+    parsed = [json.loads(t) for t in sent_texts]
+    assert [m["type"] for m in parsed] == ["opened", "result"]
+    assert close_codes == [WS_CLOSE_INTERNAL_ERROR]
+    assert fake_session.closed_count == 1
+
+
+def test_open_memory_error_returns_capacity_1008_and_unexpected_error_returns_internal_1011(
+    monkeypatch,
+):
+    cap_app = _make_app(
+        _FakeGenerator(lambda _p, _params: (_ for _ in ()).throw(MemoryError("slot pool OOM"))),
+        monkeypatch,
+    )
+    with TestClient(cap_app).websocket_connect("/v1/sessions") as ws:
+        ws.send_text(json.dumps({"type": "open", "prompt": "hi"}))
+        err = json.loads(ws.receive_text())
+        assert err == {"type": "error", "code": "capacity", "message": "slot pool OOM"}
+        frame = ws.receive()
+        assert frame["type"] == "websocket.close"
+        assert frame["code"] == WS_CLOSE_POLICY_VIOLATION
+
+    boom_app = _make_app(
+        _FakeGenerator(lambda _p, _params: (_ for _ in ()).throw(RuntimeError("unexpected boom"))),
+        monkeypatch,
+    )
+    with TestClient(boom_app).websocket_connect("/v1/sessions") as ws:
+        ws.send_text(json.dumps({"type": "open", "prompt": "hi"}))
+        err = json.loads(ws.receive_text())
+        assert err == {"type": "error", "code": "internal", "message": "unexpected boom"}
+        frame = ws.receive()
+        assert frame["type"] == "websocket.close"
+        assert frame["code"] == WS_CLOSE_INTERNAL_ERROR
+
+
+def test_disconnect_before_opened_cancels_pending_open_session_async():
+    open_started = asyncio.Event()
+    open_cancelled = False
+
+    class _SlowOpenGenerator:
+        async def open_session_async(self, _prompt: str, _params: Any) -> Any:
+            nonlocal open_cancelled
+            open_started.set()
+            try:
+                await asyncio.Future()
+            except asyncio.CancelledError:
+                open_cancelled = True
+                raise
+
+    handler = VisualGenSessionHandler(
+        generator=_SlowOpenGenerator(),  # type: ignore[arg-type]
+        parse_params=lambda req, _g: {"prompt": req.prompt},
+    )
+
+    class _DisconnectingWebSocket:
+        def __init__(self) -> None:
+            self._step = 0
+
+        async def accept(self) -> None:
+            return None
+
+        async def receive(self) -> Dict[str, Any]:
+            self._step += 1
+            if self._step == 1:
+                return {
+                    "type": "websocket.receive",
+                    "text": json.dumps({"type": "open", "prompt": "hi"}),
+                }
+            await open_started.wait()
+            return {"type": "websocket.disconnect", "code": 1001}
+
+        async def send_text(self, _text: str) -> None:
+            raise AssertionError("should not send opened after disconnect")
+
+        async def close(self, code: int = 1000) -> None:
+            return None
+
+    asyncio.run(handler.handle(_DisconnectingWebSocket()))  # type: ignore[arg-type]
+    assert open_cancelled is True
+
+
+def test_strict_wire_validation_and_submit_binary_budget(monkeypatch):
+    # 1. NaN in open JSON rejected with 1008.
+    fake_session = _FakeSession(request_id=24, capabilities=_video_caps())
+    app = _make_app(_FakeGenerator(lambda _p, _params: fake_session), monkeypatch)
+    with TestClient(app).websocket_connect("/v1/sessions") as ws:
+        ws.send_text('{"type": "open", "prompt": "hi", "guidance_scale": NaN}')
+        err = json.loads(ws.receive_text())
+        assert err["type"] == "error"
+        assert err["code"] == "invalid_request"
+        frame = ws.receive()
+        assert frame["type"] == "websocket.close"
+        assert frame["code"] == WS_CLOSE_POLICY_VIOLATION
+
+    # 2. Strict submit payload validation (bool bytes / dual keys -> 1008).
+    for bad_submit in [
+        {"type": "submit", "inputs": [{"name": "image", "bytes": True}]},
+        {"type": "submit", "inputs": [{"name": "image", "bytes": "4"}]},
+        {"type": "submit", "inputs": [{"name": "image", "value": False, "bytes": None}]},
+    ]:
+        sess = _FakeSession(request_id=25, capabilities=_video_caps())
+        bad_app = _make_app(_FakeGenerator(lambda _p, _params, s=sess: s), monkeypatch)
+        with TestClient(bad_app).websocket_connect("/v1/sessions") as ws:
+            ws.send_text(json.dumps({"type": "open", "prompt": "hi"}))
+            assert json.loads(ws.receive_text())["type"] == "opened"
+            ws.send_text(json.dumps(bad_submit))
+            err = json.loads(ws.receive_text())
+            assert err["type"] == "error"
+            assert err["code"] == "invalid_request"
+            frame = ws.receive()
+            assert frame["type"] == "websocket.close"
+            assert frame["code"] == WS_CLOSE_POLICY_VIOLATION
+
+    # 3. Binary budget exceeded drains frames and rejects cleanly without closing.
+    budget_session = _FakeSession(
+        request_id=26,
+        capabilities=_video_caps(
+            inputs=(_FakeInputSpec(name="image", type="bytes", policy="live", default=None),)
+        ),
+    )
+    gen = _FakeGenerator(lambda _p, _params: budget_session)
+    handler = VisualGenSessionHandler(
+        generator=gen,
+        parse_params=lambda req, _g: {"prompt": req.prompt},
+        max_submit_binary_bytes=4,
+    )
+    budget_app = Starlette(routes=[WebSocketRoute("/v1/sessions", handler.handle)])
+    with TestClient(budget_app).websocket_connect("/v1/sessions") as ws:
+        ws.send_text(json.dumps({"type": "open", "prompt": "hi"}))
+        assert json.loads(ws.receive_text())["type"] == "opened"
+        ws.send_text(json.dumps({"type": "submit", "inputs": [{"name": "image", "bytes": 8}]}))
+        ws.send_bytes(b"12345678")
+        rej = json.loads(ws.receive_text())
+        assert rej["type"] == "rejected"
+        assert rej["reason"] == "invalid"
+        assert "exceeds maximum allowed" in rej["message"]
+        # Connection remains healthy and aligned after draining oversized submit.
+        ws.send_text(json.dumps({"type": "close"}))
+        assert json.loads(ws.receive_text()) == {"type": "closed"}
+
+
+def test_terminal_result_with_error_and_initial_result_with_none_advance_index(monkeypatch):
+    fake_session = _FakeSession(
+        request_id=27,
+        capabilities=_video_caps(),
+        initial_results=[
+            _FakeResult(
+                sequence=0,
+                advance_index=None,
+                _outputs={"video": _FakeTensor(b"init", (1, 1, 2, 2, 1), _FakeDtype("uint8", 1))},
+                position={"video": (0, 1)},
+            ),
+            _FakeResult(
+                sequence=1,
+                advance_index=None,
+                done=True,
+                error="idle timeout: 2 results discarded",
+            ),
+        ],
+    )
+    app = _make_app(_FakeGenerator(lambda _p, _params: fake_session), monkeypatch)
+
+    with TestClient(app).websocket_connect("/v1/sessions") as ws:
+        ws.send_text(json.dumps({"type": "open", "prompt": "hi"}))
+        assert json.loads(ws.receive_text())["type"] == "opened"
+        header = json.loads(ws.receive_text())
+        assert header["type"] == "result"
+        assert header["sequence"] == 0
+        assert header["advance_index"] is None
+        assert ws.receive_bytes() == b"init"
+        done_msg = json.loads(ws.receive_text())
+        assert done_msg == {
+            "type": "done",
+            "sequence": 1,
+            "error": "idle timeout: 2 results discarded",
+        }
+        frame = ws.receive()
+        assert frame["type"] == "websocket.close"
+        assert frame["code"] == 1000
+
+
+def test_session_open_request_field_parity_with_video_generation_request():
+    from tensorrt_llm.serve.openai_protocol import SessionOpenRequest, VideoGenerationRequest
+
+    open_only = sorted(
+        SessionOpenRequest.model_fields.keys() - VideoGenerationRequest.model_fields.keys()
+    )
+    video_only = sorted(
+        VideoGenerationRequest.model_fields.keys() - SessionOpenRequest.model_fields.keys()
+    )
+    assert open_only == ["type"]
+    assert video_only == ["format", "input_reference", "response_format"]

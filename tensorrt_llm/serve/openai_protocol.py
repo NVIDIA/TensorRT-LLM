@@ -48,8 +48,8 @@ from openai.types.responses.tool import Tool
 from openai.types.shared import Metadata, Reasoning
 from openai_harmony import ReasoningEffort
 from pydantic import (AliasChoices, BaseModel, ConfigDict, Field,
-                      NonNegativeInt, PositiveInt, PrivateAttr, field_validator,
-                      model_serializer, model_validator)
+                      NonNegativeInt, PositiveInt, PrivateAttr, StrictInt,
+                      field_validator, model_serializer, model_validator)
 from typing_extensions import Annotated, Required, TypeAlias, TypedDict
 
 from tensorrt_llm.executor.request import LoRARequest
@@ -2958,7 +2958,8 @@ class StartProfileRequest(OpenAIBaseModel):
 # ---------------------------------------------------------------------------
 
 SessionRejectedReason = Literal["invalid", "queue_full", "ended"]
-SessionErrorCode = Literal["invalid_request", "unavailable", "internal"]
+SessionErrorCode = Literal["invalid_request", "unavailable", "capacity",
+                           "internal"]
 
 
 class SessionOpenRequest(OpenAIBaseModel):
@@ -2993,7 +2994,6 @@ class SessionOpenRequest(OpenAIBaseModel):
     negative_prompt: Optional[str] = None
     extra_params: Optional[Dict[str, Any]] = None
     model: Optional[str] = None
-    user: Optional[str] = None
 
     @model_validator(mode="after")
     def _validate_open_fields(self):
@@ -3019,15 +3019,19 @@ class SessionSubmitInputItem(OpenAIBaseModel):
 
     name: str
     value: Any = None
-    bytes: Optional[int] = Field(default=None, ge=0)
+    bytes: Optional[StrictInt] = Field(default=None, ge=0)
 
     @model_validator(mode="after")
     def _validate_exactly_one_payload(self):
         has_value = "value" in self.model_fields_set
-        has_bytes = "bytes" in self.model_fields_set and self.bytes is not None
+        has_bytes = "bytes" in self.model_fields_set
         if has_value == has_bytes:
             raise ValueError(
                 f"input {self.name!r} must specify exactly one of 'value' or 'bytes'"
+            )
+        if has_bytes and self.bytes is None:
+            raise ValueError(
+                f"input {self.name!r}: 'bytes' must be a non-negative integer, not null"
             )
         return self
 
