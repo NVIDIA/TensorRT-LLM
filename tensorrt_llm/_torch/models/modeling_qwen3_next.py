@@ -1485,6 +1485,44 @@ class _Qwen3NextDecoderLayerBase(DecoderLayer):
     def _attach_expert_prefetch(self, prefetch: ExpertL2Prefetch) -> None:
         raise NotImplementedError
 
+    def _can_fuse_post_attention_block_quant(
+            self, hidden_states: torch.Tensor, residual: torch.Tensor,
+            lora_params: Optional[dict], kept_rows: Optional[DraftKeptRows],
+            spec_metadata: Optional[SpecMetadata]) -> bool:
+        """Whether this dense layer can pass block FP8 directly from norm to MLP."""
+        if (torch.compiler.is_compiling() or bool(lora_params)
+                or kept_rows is not None
+                or not isinstance(hidden_states, torch.Tensor)
+                or type(self) not in (Qwen3NextLinearDecoderLayer,
+                                      Qwen3NextFullAttentionDecoderLayer)
+                or self.mapping.tp_size != 1 or self.mapping.cp_size != 1
+                or self.mapping.pp_size != 1 or self.enable_attention_dp
+                or not isinstance(self.mlp, _DenseMlpAdapter)
+                or (spec_metadata is not None
+                    and spec_metadata.is_layer_capture(self.layer_idx))):
+            return False
+        norm, mlp = self.post_attention_layernorm, self.mlp.mlp
+        if (not norm.use_gemma or norm.use_cuda_tile or norm.fp8_per_token_out
+                or norm.fp8_scale is not None or norm.return_hp_output
+                or (norm.is_nvfp4 and norm.nvfp4_scale is not None)
+                or norm.weight.dtype != torch.bfloat16
+                or norm.weight.shape != (5120, )
+                or not norm.weight.is_contiguous()
+                or norm.weight.device != hidden_states.device
+                or mlp.split_gate_up or mlp.swiglu_limit is not None
+                or not mlp._can_fuse_swiglu_fp8_quant()):
+            return False
+        projection = mlp.gate_up_proj
+        return (projection.lora is None and projection.bias is None
+                and projection.weight.shape == (34816, 5120)
+                and can_fuse_fp8_block_input(projection, hidden_states)
+                and isinstance(residual, torch.Tensor)
+                and residual.shape == hidden_states.shape
+                and residual.dtype == hidden_states.dtype
+                and residual.device == hidden_states.device
+                and residual.is_contiguous()
+                and not torch._C._overlaps(hidden_states, residual))
+
     def forward(
         self,
         position_ids: torch.IntTensor,
@@ -1506,6 +1544,7 @@ class _Qwen3NextDecoderLayerBase(DecoderLayer):
                 self.layer_idx):
             self.fusion_config.POST_MOE_FUSION = False
 
+        block_fp8 = None
         if self.fusion_config.PRE_MOE_FUSION:
             # all-reduce + residual + post_attention_layernorm in the output
             # projection (with the projection GEMM where it fuses).
@@ -1525,8 +1564,17 @@ class _Qwen3NextDecoderLayerBase(DecoderLayer):
                 lora_params,
                 AllReduceParams(
                     enable_allreduce=not self.disable_attn_allreduce), **kwargs)
-            hidden_states, residual = self.post_attention_layernorm(
-                hidden_states, residual)
+            if self._can_fuse_post_attention_block_quant(
+                    hidden_states, residual, lora_params, kept_rows,
+                    spec_metadata):
+                from ..kernels.fused_ops.norm_fp8_block_quant import \
+                    gemma_residual_norm_fp8_block_quant
+                norm = self.post_attention_layernorm
+                block_fp8 = gemma_residual_norm_fp8_block_quant(
+                    hidden_states, residual, norm.weight, norm.variance_epsilon)
+            else:
+                hidden_states, residual = self.post_attention_layernorm(
+                    hidden_states, residual)
 
         fp8 = None
         if isinstance(hidden_states, Fp8NormOutput):
@@ -1540,7 +1588,9 @@ class _Qwen3NextDecoderLayerBase(DecoderLayer):
             if kept_rows.all_rank_counts is not None:
                 attn_metadata.all_rank_num_tokens = kept_rows.all_rank_counts
         mlp_input = hidden_states
-        if fp8 is not None:
+        if block_fp8 is not None:
+            mlp_input = block_fp8
+        elif fp8 is not None:
             mlp_input = _Fp8HiddenStates(hidden_states, fp8)
 
         # The MoE-output all-reduce combines the shared expert, and finalizes
