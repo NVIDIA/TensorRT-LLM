@@ -288,6 +288,17 @@ def triton_qsa_copy_block_offsets(
     span = max(1, copy_w - cs)
     block = 64 if span <= 64 else 1024
     has_dst = changed_seqs is not None and changed_seqs.numel() > 0
+    if has_dst and (
+        changed_seqs.dim() != 1
+        or changed_seqs.dtype != torch.int32
+        or not changed_seqs.is_contiguous()
+        or (not changed_seqs.is_cuda and not changed_seqs.is_pinned())
+        or (changed_seqs.is_cuda and changed_seqs.device != block_offsets.device)
+    ):
+        raise ValueError(
+            "changed_seqs must be a contiguous 1D int32 CUDA (matching block_offsets) "
+            "or pinned host tensor"
+        )
     eff_seqs = int(changed_seqs.numel()) if has_dst else num_seqs
     _qsa_copy_block_offsets_kernel[(pools * eff_seqs, triton.cdiv(span, block))](
         host_block_offsets,
