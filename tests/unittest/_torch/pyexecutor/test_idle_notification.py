@@ -2186,8 +2186,9 @@ def _fake_mpi_world(monkeypatch, rank: int, answers, rest=None):
         answers: The first allgathers' results, in order: the selection, the
             remote transport, and the leader's switches (each rank's front-end
             socket notices). Without the last, every rank has the defaults.
-        rest: The result of each later allgather (each rank's failure) from the
-            value passed; ``None`` answers ``[None, None]``.
+        rest: The result of each later allgather (each rank's setup failure and
+            whether it has no socket address) from the value passed; ``None``
+            answers ``[(None, False), (None, False)]``.
 
     Returns:
         ``(executor, comm, mpi)``: an ordinary executor on ``rank``, the
@@ -2205,7 +2206,7 @@ def _fake_mpi_world(monkeypatch, rank: int, answers, rest=None):
         answer = next(answers, None)
         if answer is not None:
             return answer
-        return [None, None] if rest is None else rest(value)
+        return [(None, False)] * 2 if rest is None else rest(value)
 
     comm = SimpleNamespace(
         Get_size=Mock(return_value=2),
@@ -2279,7 +2280,10 @@ def test_auto_selection_uses_capabilities_without_force(monkeypatch, scenario) -
         monkeypatch,
         1,
         [selections, ["auto", "auto"]],
-        lambda value: ["peer unavailable" if scenario == "peer_unavailable" else None, value],
+        lambda value: [
+            ("peer unavailable" if scenario == "peer_unavailable" else None, False),
+            value,
+        ],
     )
     socket_factory = MagicMock()
     if scenario == "thread_capability":
@@ -2353,12 +2357,12 @@ def test_auto_selection_uses_capabilities_without_force(monkeypatch, scenario) -
     if scenario == "no_card":
         assert (
             comm.allgather.call_args_list[-1]
-            .args[0]
+            .args[0][0]
             .startswith("no fabric card for its GPU (not-fabric)")
         )
     if scenario in ("progress_mode", "mtp_mixin_default"):
         # This rank's entry in the group's failure allgather names the failed check.
-        failure = comm.allgather.call_args_list[-1].args[0]
+        failure, _ = comm.allgather.call_args_list[-1].args[0]
         assert failure.startswith("unsupported or incomplete executor progress contract (")
         named = "resource-governor" if scenario == "progress_mode" else "built-in MTP worker"
         assert named in failure
@@ -2366,7 +2370,7 @@ def test_auto_selection_uses_capabilities_without_force(monkeypatch, scenario) -
         # Only the VRF holds the card's address: NIQL binds it there, and ZeroMqQueue, which binds
         # by the main table, cannot carry the follower.
         assert result._card == ("mlx5_0", "roce", "vrf-rail1-a")
-        assert comm.allgather.call_args_list[-1].args[0] == runtime._NO_SOCKET
+        assert comm.allgather.call_args_list[-1].args[0] == (None, True)
     elif scenario == "auto":
         assert result._card == ("mlx5_0", "roce", "")
     # Choosing the address opens no socket: NIQL's TCP channel binds it at setup.
@@ -2683,7 +2687,7 @@ def test_a_runtime_that_cannot_split_by_node_keeps_the_existing_wait(monkeypatch
     comm.Ibarrier.assert_called_once_with()  # the refused ranks met: every rank arrived
     comm.Dup.assert_not_called()
     reason = "MPI cannot split by node (MPI_ERR_OTHER)"
-    assert comm.allgather.call_args_list[-1].args[0] == reason
+    assert comm.allgather.call_args_list[-1].args[0] == (reason, False)
     info.assert_any_call(
         f"MPI idle notification inactive (auto): rank 0: {reason}; keeping existing wait"
     )
@@ -2733,7 +2737,7 @@ def test_same_node_follower_needs_no_interface_map(monkeypatch, peer_failure) ->
         monkeypatch,
         1,
         [["auto", "auto"]] * 2,
-        lambda value: ["peer unavailable" if peer_failure else None, value],
+        lambda value: [("peer unavailable" if peer_failure else None, False), value],
     )
     operations = []
     group = _FakeNodeGroup(operations)
@@ -2766,7 +2770,7 @@ def test_a_leader_whose_node_group_close_fails_after_the_vote_keeps_the_existing
     from tensorrt_llm.logger import logger
 
     executor, comm, _ = _fake_mpi_world(
-        monkeypatch, 0, [["auto", "auto"]] * 2, lambda value: [value, "peer unavailable"]
+        monkeypatch, 0, [["auto", "auto"]] * 2, lambda value: [value, ("peer unavailable", False)]
     )
     group = _FakeNodeGroup([])
     group.close = Mock(side_effect=OSError(errno.EINVAL, "Invalid argument"))
@@ -5439,7 +5443,7 @@ def test_only_a_follower_without_rdma_needs_a_socket_address(monkeypatch, fabric
         monkeypatch,
         1,
         [["auto", "auto"], ["auto", "auto"]],
-        lambda failure: [None, failure],
+        lambda failure: [(None, False), failure],
     )
     tiers = [runtime.WakeTier.REMOTE] * 2
     monkeypatch.setattr(runtime, "_select_wake_tiers", Mock(return_value=(tiers, None)))
@@ -5476,7 +5480,7 @@ def test_only_a_follower_without_rdma_needs_a_socket_address(monkeypatch, fabric
         )
     else:
         assert result is None
-        assert comm.allgather.call_args_list[-1].args[0] == note
+        assert comm.allgather.call_args_list[-1].args[0] == (note, False)
         # A follower logs the group's reason too, not only the leader.
         assert lines[-1] == (
             f"MPI idle notification inactive (auto): rank 1: {note}; keeping existing wait"
@@ -5492,15 +5496,38 @@ def test_a_malformed_rdma_device_list_keeps_the_existing_wait(monkeypatch, value
         monkeypatch,
         1,
         [["auto", "auto"], ["auto", "auto"]],
-        lambda failure: [None, failure],
+        lambda failure: [(None, False), failure],
     )
     monkeypatch.setenv("TLLM_MPI_IDLE_NOTIFICATION_RDMA_DEVICES", value)
     tiers = [runtime.WakeTier.REMOTE] * 2
     monkeypatch.setattr(runtime, "_select_wake_tiers", Mock(return_value=(tiers, None)))
     assert runtime.prepare_idle_notification(executor) is None
-    failure = comm.allgather.call_args_list[-1].args[0]
+    failure, _ = comm.allgather.call_args_list[-1].args[0]
     assert failure.startswith("TLLM_MPI_IDLE_NOTIFICATION_RDMA_DEVICES must name devices")
     comm.Dup.assert_not_called()
+
+
+def test_a_setup_failure_with_an_empty_message_keeps_every_rank_on_the_existing_wait(
+    monkeypatch,
+) -> None:
+    """A rank's setup failure goes into the vote apart from its socket answer, so it counts
+    whatever its text: an error with an empty message keeps every rank on the existing wait. The
+    peer answers in this rank's own shape. Fail-before: the vote read the empty failure as the
+    no-socket answer, and the group went on."""
+    from tensorrt_llm._torch.pyexecutor import idle_notification_runtime as runtime
+
+    executor, comm, _ = _fake_mpi_world(
+        monkeypatch,
+        1,
+        [["auto", "auto"], ["auto", "auto"]],
+        lambda mine: [(None, False) if isinstance(mine, tuple) else None, mine],
+    )
+    tiers = [runtime.WakeTier.REMOTE] * 2
+    monkeypatch.setattr(runtime, "_select_wake_tiers", Mock(return_value=(tiers, None)))
+    monkeypatch.setattr(runtime, "_rdma_devices", Mock(side_effect=ValueError()))
+    assert runtime.prepare_idle_notification(executor) is None
+    comm.Dup.assert_not_called()
+    assert comm.allgather.call_args_list[-1].args[0] == ("", False)
 
 
 def test_the_leader_takes_its_own_map_entry_for_rdma_and_tcp(monkeypatch) -> None:
@@ -5666,7 +5693,7 @@ def _follower_world(monkeypatch, remote="auto", frontend="0"):
         monkeypatch,
         1,
         [["auto", "auto"], [remote, remote], wakes],
-        lambda failure: [None, failure],
+        lambda failure: [(None, False), failure],
     )
     tiers = [runtime.WakeTier.REMOTE] * 2
     monkeypatch.setattr(runtime, "_select_wake_tiers", Mock(return_value=(tiers, None)))
@@ -5829,7 +5856,7 @@ def test_two_ranks_on_one_host_take_their_own_cards_addresses(monkeypatch, shape
         ]
         # ZeroMqQueue binds by the main table, so it cannot carry a follower whose address only a
         # VRF holds; every rank learns that from the follower's answer.
-        assert comm.allgather.call_args_list[-1].args[0] == ("" if vrf else None)
+        assert comm.allgather.call_args_list[-1].args[0] == (None, bool(vrf))
         assert result._addressless == ({1} if vrf else set())
 
 
@@ -5977,7 +6004,7 @@ def test_no_card_means_no_socket_address_and_never_the_front_end(
         f"no fabric card for its GPU ({why}); "
         "TLLM_MPI_IDLE_NOTIFICATION_FRONTEND_TCP=1 allows the front end"
     )
-    assert comm.allgather.call_args_list[-1].args[0] == note
+    assert comm.allgather.call_args_list[-1].args[0] == (note, False)
     assert info.call_args_list[-1].args[0] == (
         f"MPI idle notification inactive (auto): rank 1: {note}; keeping existing wait"
     )
@@ -6034,7 +6061,8 @@ def test_the_front_end_opt_in_routes_only_a_follower_without_a_card(monkeypatch,
         assert result is None
         assert comm.allgather.call_args_list[-1].args[0] == (
             f"no fabric card for its GPU (not-fabric); {route} leaves from 198.51.100.7, which is "
-            "on a never path: lnet on front0.160"
+            "on a never path: lnet on front0.160",
+            False,
         )
 
 
@@ -6608,7 +6636,7 @@ def test_a_front_end_map_entry_is_refused_and_tcp_takes_the_fabric_cards_address
         monkeypatch,
         1,
         [["auto", "auto"], [remote, remote]],
-        lambda failure: [None, failure],
+        lambda failure: [(None, False), failure],
     )
     tiers = [runtime.WakeTier.REMOTE] * 2
     monkeypatch.setattr(runtime, "_select_wake_tiers", Mock(return_value=(tiers, None)))
@@ -6672,7 +6700,7 @@ def test_a_front_end_only_host_needs_the_operators_opt_in(
         monkeypatch,
         1,
         [["auto", "auto"], ["auto", "auto"], wakes],
-        lambda failure: [None, failure],
+        lambda failure: [(None, False), failure],
     )
     tiers = [runtime.WakeTier.REMOTE] * 2
     monkeypatch.setattr(runtime, "_select_wake_tiers", Mock(return_value=(tiers, None)))
@@ -7475,7 +7503,7 @@ def test_every_rank_takes_the_leaders_wake_switches(monkeypatch) -> None:
         monkeypatch,
         1,
         [["auto", "auto"], ["auto", "auto"], [("1",), _WAKE_DEFAULTS]],
-        lambda value: [None, value],
+        lambda value: [(None, False), value],
     )
     monkeypatch.setattr(runtime.socket, "gethostname", Mock(return_value="worker.example"))
     monkeypatch.setattr(runtime.socket, "socket", MagicMock())
@@ -7506,7 +7534,7 @@ def test_removed_switches_are_not_read(monkeypatch) -> None:
     from tensorrt_llm._torch.pyexecutor import idle_notification_runtime as runtime
 
     executor, comm, _ = _fake_mpi_world(
-        monkeypatch, 1, [["auto", "auto"], ["auto", "auto"]], lambda value: [None, value]
+        monkeypatch, 1, [["auto", "auto"], ["auto", "auto"]], lambda value: [(None, False), value]
     )
     for name, value in (("_FANOUT", "socket"), ("_SEND", "loop"), ("_MEASURE", "on")):
         monkeypatch.setenv(f"TLLM_MPI_IDLE_NOTIFICATION{name}", value)
