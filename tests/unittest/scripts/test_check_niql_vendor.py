@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """CPU-only checks for scripts/check_niql_vendor.py on a copy of the vendored NIQL directory."""
 
+import os
 import shutil
 import subprocess
 import sys
@@ -22,9 +23,27 @@ def repo(tmp_path: Path) -> Path:
     return tmp_path
 
 
-def _check(repo: Path) -> subprocess.CompletedProcess:
+def _check(repo: Path, *options: str, env=None) -> subprocess.CompletedProcess:
     command = [sys.executable, str(repo / "scripts/check_niql_vendor.py"), "--root", str(repo)]
-    return subprocess.run(command, capture_output=True, text=True, timeout=60)
+    return subprocess.run([*command, *options], capture_output=True, text=True, timeout=60, env=env)
+
+
+def _git(repo: Path, *args: str, **env: str) -> None:
+    subprocess.run(
+        ["git", "-C", str(repo), *args],
+        capture_output=True,
+        check=True,
+        timeout=60,
+        env={**os.environ, **env},
+    )
+
+
+@pytest.fixture
+def staged(repo: Path) -> Path:
+    """``repo`` as a Git work tree whose index holds every file of the copy, as a commit would."""
+    _git(repo, "init", "-q")
+    _git(repo, "add", "-A")
+    return repo
 
 
 def test_the_vendored_copy_matches_its_manifest(repo: Path):
@@ -67,3 +86,53 @@ def test_a_path_listed_twice_fails(repo: Path):
     result = _check(repo)
     assert result.returncode == 1
     assert "README.md is listed twice" in result.stderr
+
+
+def test_the_index_check_ignores_files_the_index_does_not_hold(staged: Path):
+    """A local build's objects left in the directory do not fail the hook's check.
+
+    They are not part of the commit; the directory check, for a copy not yet staged, still
+    reports them.
+    """
+    (staged / NIQL / "niql_lib.o").write_bytes(b"\x7fELF")
+    result = _check(staged, "--index")
+    assert result.returncode == 0, result.stderr
+    result = _check(staged)
+    assert result.returncode == 1
+    assert "niql/niql_lib.o: not listed in NIQL_VERSION" in result.stderr
+
+
+def test_the_index_check_refuses_a_staged_file_the_manifest_does_not_list(staged: Path):
+    (staged / NIQL / "src/extra.c").write_text("int extra;\n")
+    _git(staged, "add", str(NIQL / "src/extra.c"))
+    result = _check(staged, "--index")
+    assert result.returncode == 1
+    assert "niql/src/extra.c: not listed in NIQL_VERSION" in result.stderr
+
+
+def test_the_index_check_judges_the_staged_bytes(staged: Path):
+    """An edit that is not staged is not part of the commit; once staged, it fails the check."""
+    source = staged / NIQL / "src/niql_slice.c"
+    source.write_bytes(source.read_bytes() + b"/* edited */\n")
+    result = _check(staged, "--index")
+    assert result.returncode == 0, result.stderr
+    _git(staged, "add", str(NIQL / "src/niql_slice.c"))
+    result = _check(staged, "--index")
+    assert result.returncode == 1
+    assert "niql/src/niql_slice.c: differs from its NIQL_VERSION sha256" in result.stderr
+
+
+def test_the_index_check_reads_the_index_that_git_commit_a_names(staged: Path):
+    """The check reads the index that ``git commit -a`` names, not the default one.
+
+    ``git commit -a`` hands the hook a temporary index through GIT_INDEX_FILE.
+    """
+    other = staged / ".git" / "commit-a-index"
+    shutil.copy(staged / ".git" / "index", other)
+    (staged / NIQL / "src/extra.c").write_text("int extra;\n")
+    _git(staged, "add", str(NIQL / "src/extra.c"), GIT_INDEX_FILE=str(other))
+    result = _check(staged, "--index")
+    assert result.returncode == 0, result.stderr
+    result = _check(staged, "--index", env={**os.environ, "GIT_INDEX_FILE": str(other)})
+    assert result.returncode == 1
+    assert "niql/src/extra.c: not listed in NIQL_VERSION" in result.stderr
