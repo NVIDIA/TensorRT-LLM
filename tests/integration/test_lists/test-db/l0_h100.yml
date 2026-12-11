@@ -414,6 +414,7 @@ l0_h100:
   - unittest/_torch/visual_gen/test_block_causal_kv_cache.py
   - unittest/_torch/visual_gen/kernels/parallel_hw_agnostic
   - unittest/_torch/visual_gen/test_attention_trtllm_sage.py
+  - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/components/test_trtllm_attention.py
   - examples/visual_gen/test_visual_gen_wan.py::test_visual_gen_quickstart
 - condition:
     ranges:
