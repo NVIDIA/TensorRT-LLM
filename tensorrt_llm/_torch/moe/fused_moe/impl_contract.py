@@ -85,12 +85,19 @@ class MoEDecodeOptions:
     fc2_weights_evict_first_rows: int = 0
     # TRTLLM-Gen BF16: logits-routed un-finalized SwiGLU runs of up to 32 rows take the BF16 decode MoE engine.
     bf16_decode_engine: bool = False
-    # TRTLLM-Gen NVFP4 op without ``tuning``: un-finalized attention-TP calls of up to this many rows run FC2 on the
+    # TRTLLM-Gen FP4 ops without ``tuning``: un-finalized attention-TP calls of up to this many rows run FC2 on the
     # CuTe DSL kernel where it reproduces the tactic's cubin (trtllm_gen.decode_moe.cute_fc2_opt_in; 0: none).
     cute_fc2_rows: int = 0
     # TRTLLM-Gen NVFP4 on the DS-V4 route kernel's tables: launches of the shapes dsv4_route_one.applies takes route
     # in one cluster.
     one_cluster_route: bool = False
+    # TRTLLM-Gen NVFP4 on SM103: un-finalized attention-TP calls of up to this many rows run native SM103 low-M
+    # tcgen05 FC1 and packed-sSFB FC2 kernels where eligible (0: stock CuTe / cubin paths).
+    sm103_lowm_moe_rows: int = 0
+    # SM103 Split-K route+quant: table-less DS-V4 route+quant calls take the native SM103 kernel.
+    sm103_lowm_route_quant: bool = False
+    # SM103 swap-AB FP8 shared-expert FC1+SwiGLU for 1..8 rows at hidden size 5120.
+    sm103_fast_shared_fc1: bool = False
 
     @classmethod
     def of(cls, extra_attrs: Dict) -> "MoEDecodeOptions":

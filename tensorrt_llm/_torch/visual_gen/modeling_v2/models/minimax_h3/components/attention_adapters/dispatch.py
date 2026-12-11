@@ -5,10 +5,7 @@
 
 from __future__ import annotations
 
-from tensorrt_llm._torch.visual_gen.config import (
-    DiffusionModelConfig,
-    create_attention_metadata_state,
-)
+from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig
 from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.visual_gen.args import (
     AttentionConfig,
@@ -27,6 +24,7 @@ from .fa4 import H3FA4Attention
 from .flashinfer import H3FlashInferAttention
 from .prims_dense import H3PrimsDenseAttention
 from .prims_routed import H3PrimsRoutedAttention
+from .runtime import H3AttentionRuntime
 from .scheduled_quant import H3ScheduledQuantAttention
 from .scheduled_sparse import H3ScheduledSparseAttention
 from .skip_softmax_threshold import normalize_sol_params
@@ -100,6 +98,24 @@ def takes_token_tags(attention_config: AttentionConfig) -> bool:
     return bool(cls is not None and "token_tags" in cls.accepted_inputs)
 
 
+def takes_step_context(attention_config: AttentionConfig) -> bool:
+    """Whether the H3 attention adapter for ``attention_config`` consumes ``H3StepContext``."""
+    recipe = getattr(attention_config, "quant_attention_config", None)
+    if recipe is not None and recipe.ignore_steps:
+        return True
+    cls = resolve_h3_attention_cls(attention_config)
+    if cls is None:
+        return False
+    if "step_context" in cls.accepted_inputs:
+        return True
+    schedule = _scheduled_sparse_spec(attention_config.sparse_attention_config)
+    if schedule is not None:
+        dense_config = attention_config.model_copy(update={"sparse_attention_config": None})
+        dense_cls = resolve_h3_attention_cls(dense_config)
+        return bool(dense_cls is not None and "step_context" in dense_cls.accepted_inputs)
+    return False
+
+
 def _scheduled_sparse_spec(
     sparse: object,
 ) -> tuple[tuple[int, ...], float | None] | None:
@@ -138,18 +154,11 @@ def _is_quant_excluded(
 
 
 def _unquantized_model_config(config: DiffusionModelConfig) -> DiffusionModelConfig:
-    """Return a shallow model config without attention quantization and with isolated BF16 state."""
-    state = config.attention_metadata_state
-    bf16_state = (
-        state.setdefault("bf16_attention_metadata_state", create_attention_metadata_state())
-        if state is not None
-        else None
-    )
+    """Return a shallow model config with attention quantization disabled."""
     return config.model_copy(
         deep=False,
         update={
             "attention": config.attention.model_copy(update={"quant_attention_config": None}),
-            "attention_metadata_state": bf16_state,
         },
     )
 
@@ -161,6 +170,7 @@ def _build_unquantized_counterpart(
     head_dim: int,
     layer_idx: int,
     module_name: str,
+    runtime: H3AttentionRuntime,
 ) -> H3AttentionAdapter | H3ScheduledSparseAttention:
     recipe = config.attention.quant_attention_config
     if isinstance(recipe, DeCoQuantAttentionConfig):
@@ -171,6 +181,7 @@ def _build_unquantized_counterpart(
         head_dim=head_dim,
         layer_idx=layer_idx,
         module_name=module_name,
+        runtime=runtime.scoped("bf16"),
     )
 
 
@@ -181,6 +192,7 @@ def _build_h3_attention(
     head_dim: int,
     layer_idx: int,
     module_name: str,
+    runtime: H3AttentionRuntime,
 ) -> H3AttentionAdapter | H3ScheduledSparseAttention:
     attention = config.attention
     recipe = attention.quant_attention_config
@@ -209,6 +221,7 @@ def _build_h3_attention(
                 head_dim=head_dim,
                 layer_idx=layer_idx,
                 module_name=module_name,
+                runtime=runtime,
             )
             if dense_only:
                 return dense_child
@@ -219,6 +232,7 @@ def _build_h3_attention(
                 head_dim=head_dim,
                 layer_idx=layer_idx,
                 module_name=module_name,
+                runtime=runtime,
             )
             return H3ScheduledSparseAttention(
                 dense=dense_child,
@@ -231,6 +245,7 @@ def _build_h3_attention(
         head_dim=head_dim,
         layer_idx=layer_idx,
         module_name=module_name,
+        runtime=runtime,
     )
 
 
@@ -241,21 +256,25 @@ def create_h3_attention(
     head_dim: int,
     layer_idx: int,
     module_name: str,
+    runtime: H3AttentionRuntime | None = None,
 ) -> H3AttentionAdapter | H3ScheduledSparseAttention | H3ScheduledQuantAttention:
     """Resolve and build the MiniMax-H3 attention adapter for ``config.attention``.
 
     Supports ``quant_attention_config.ignore`` (load-time unquantized selection per layer) and
     ``quant_attention_config.ignore_steps`` (runtime per-step switching via
-    ``H3ScheduledQuantAttention`` with isolated ``bf16_attention_metadata_state``).
+    ``H3ScheduledQuantAttention`` with isolated ``bf16`` runtime resource scope).
 
     Args:
-        config: Model configuration carrying ``attention``, ``attention_metadata_state``,
-            ``quant_config``, ``torch_dtype``, ``component_name`` and ``pretrained_config``.
+        config: Model configuration carrying ``attention``, ``quant_config``, ``torch_dtype``,
+            ``component_name`` and ``pretrained_config``.
         num_heads: Local query head count after TP and Ulysses partitioning.
         head_dim: Per-head channel width.
         layer_idx: Transformer block index.
         module_name: Layer path relative to the transformer component.
+        runtime: Shared ``H3AttentionRuntime`` holding GPU workspaces, plans, and cuDNN graphs;
+            when omitted, a local runtime instance is created.
     """
+    runtime = runtime if runtime is not None else H3AttentionRuntime()
     recipe = config.attention.quant_attention_config
     if recipe is not None:
         if _is_quant_excluded(recipe, config.component_name, module_name):
@@ -265,20 +284,16 @@ def create_h3_attention(
                 head_dim=head_dim,
                 layer_idx=layer_idx,
                 module_name=module_name,
+                runtime=runtime,
             )
         if recipe.ignore_steps:
-            state = config.attention_metadata_state
-            if state is None:
-                raise ValueError(
-                    "attention_metadata_state is required when "
-                    "quant_attention_config.ignore_steps is configured."
-                )
             quantized = _build_h3_attention(
                 config,
                 num_heads=num_heads,
                 head_dim=head_dim,
                 layer_idx=layer_idx,
                 module_name=module_name,
+                runtime=runtime,
             )
             unquantized = _build_unquantized_counterpart(
                 config,
@@ -286,11 +301,11 @@ def create_h3_attention(
                 head_dim=head_dim,
                 layer_idx=layer_idx,
                 module_name=module_name,
+                runtime=runtime,
             )
             return H3ScheduledQuantAttention(
                 quantized=quantized,
                 unquantized=unquantized,
-                state=state,
             )
     return _build_h3_attention(
         config,
@@ -298,4 +313,5 @@ def create_h3_attention(
         head_dim=head_dim,
         layer_idx=layer_idx,
         module_name=module_name,
+        runtime=runtime,
     )

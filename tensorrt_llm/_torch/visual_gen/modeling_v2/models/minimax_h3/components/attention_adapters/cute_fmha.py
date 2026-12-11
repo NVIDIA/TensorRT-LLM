@@ -13,6 +13,7 @@ from tensorrt_llm.visual_gen.sparse_attention import SkipSoftmaxAttentionConfig
 
 from .....catalog.attention import KeyPadding
 from .base import H3AdapterBase
+from .runtime import H3AttentionRuntime
 from .skip_softmax_threshold import (
     H3SkipSoftmax,
     resolve_skip_softmax_params,
@@ -90,9 +91,10 @@ class H3CuteFMHAAttention(H3AdapterBase):
         head_dim: int,
         layer_idx: int,
         module_name: str,
+        runtime: H3AttentionRuntime | None = None,
     ) -> H3CuteFMHAAttention:
         """Construct ``H3CuteFMHAAttention`` from a model config."""
-        del layer_idx
+        del layer_idx, runtime
         recipe = config.attention.quant_attention_config
         assert recipe is None or isinstance(recipe, QuantAttentionConfig)
         return cls(

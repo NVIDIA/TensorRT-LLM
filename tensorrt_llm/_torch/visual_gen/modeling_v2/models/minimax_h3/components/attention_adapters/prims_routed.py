@@ -32,6 +32,7 @@ from .....catalog.attention.prims_routed_attention import (
 )
 from ...ops.vsa import H3VSARoutes
 from .fmha_registry import H3FmhaRegistry
+from .runtime import H3AttentionRuntime
 from .skip_softmax_threshold import (
     H3SkipSoftmax,
     normalize_sol_params,
@@ -71,6 +72,17 @@ def _vsa_routes_to_prims(routes: H3VSARoutes, *, batch: int, heads: int) -> Prim
     )
 
 
+class H3PrimsRoutedPlanCache:
+    """Shared PrimTS block-sparse plan cache registered on ``H3AttentionRuntime``."""
+
+    def __init__(self) -> None:
+        self.plans: dict[tuple[object, ...], object] = {}
+
+    def cleanup(self) -> None:
+        """Clear cached PrimTS block-sparse plans."""
+        self.plans.clear()
+
+
 class H3PrimsRoutedAttention(H3TrtllmAttentionBase):
     """Block-sparse (VSA / SOL) and V-smoothed Sage adapter via ``prims_routed_attention``."""
 
@@ -104,12 +116,6 @@ class H3PrimsRoutedAttention(H3TrtllmAttentionBase):
             return KeyPadding.PREFIX
         return KeyPadding.NONE
 
-    @staticmethod
-    def check_device_support(device: torch.device | str) -> None:
-        if torch.device(device).type == "cuda" and torch.cuda.is_available():
-            if torch.cuda.get_device_capability(device) not in ((10, 0), (10, 3)):
-                raise NotImplementedError("FastH3 TRTLLM attention requires SM100 or SM103.")
-
     @classmethod
     def build(
         cls,
@@ -119,6 +125,7 @@ class H3PrimsRoutedAttention(H3TrtllmAttentionBase):
         head_dim: int,
         layer_idx: int,
         module_name: str,
+        runtime: H3AttentionRuntime | None = None,
     ) -> H3PrimsRoutedAttention:
         """Construct ``H3PrimsRoutedAttention`` from a model config."""
         sparse = config.attention.sparse_attention_config
@@ -131,7 +138,7 @@ class H3PrimsRoutedAttention(H3TrtllmAttentionBase):
             num_kv_heads=num_heads,
             head_dim=head_dim,
             recipe=config.attention.quant_attention_config,
-            attention_metadata_state=config.attention_metadata_state,
+            runtime=runtime,
             sparse_params=resolve_skip_softmax_params(config, module_name=module_name),
             sol_params=sol_params,
         )
@@ -141,7 +148,7 @@ class H3PrimsRoutedAttention(H3TrtllmAttentionBase):
         *,
         num_heads: int,
         head_dim: int,
-        attention_metadata_state: dict,
+        runtime: H3AttentionRuntime | None = None,
         recipe: BaseQuantAttentionConfig | None = None,
         layer_idx: int = 0,
         num_kv_heads: int | None = None,
@@ -153,7 +160,7 @@ class H3PrimsRoutedAttention(H3TrtllmAttentionBase):
         Args:
             num_heads: Local query head count.
             head_dim: Per-head channel width.
-            attention_metadata_state: Model-scoped mutable cache holding block-sparse plans.
+            runtime: Shared ``H3AttentionRuntime`` holding block-sparse plans.
             recipe: Optional per-tensor FP8 or Sage quantization configuration.
             layer_idx: Transformer block index.
             num_kv_heads: Local KV head count, defaulting to ``num_heads``.
@@ -163,11 +170,12 @@ class H3PrimsRoutedAttention(H3TrtllmAttentionBase):
         super().__init__(
             num_heads=num_heads,
             head_dim=head_dim,
-            attention_metadata_state=attention_metadata_state,
+            runtime=runtime,
             layer_idx=layer_idx,
             num_kv_heads=num_kv_heads,
         )
         self.fmha = H3FmhaRegistry()
+        self.plan_cache = self.runtime.get_resource(H3PrimsRoutedPlanCache)
         self.recipe = recipe
         self.sparse = sparse_params
         self.sol_params = sol_params
@@ -264,7 +272,7 @@ class H3PrimsRoutedAttention(H3TrtllmAttentionBase):
             q,
             k,
             v,
-            plans=self.metadata_state.setdefault("h3_block_sparse_plans", {}),
+            plans=self.plan_cache.plans,
             quantization=quantization,
             **(routes or {}),
         )

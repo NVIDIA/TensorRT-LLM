@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable
+from dataclasses import dataclass
 from enum import Enum
 from typing import Any, ClassVar, Protocol
 
@@ -16,8 +17,38 @@ from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig
 from tensorrt_llm.visual_gen.args import AttentionConfig
 
 from .....catalog.attention import KeyPadding
+from .runtime import H3AttentionRuntime
 
-_BROADCAST_INPUTS = frozenset({"timestep", "discard_padded_queries"})
+_BROADCAST_INPUTS = frozenset({"timestep", "discard_padded_queries", "step_context"})
+
+
+@dataclass(frozen=True, slots=True)
+class H3StepContext:
+    """Immutable per-step denoising metadata passed explicitly through ``forward()``.
+
+    Attributes:
+        denoise_step: Active ``(step_index, num_steps)`` pair within the denoising loop,
+            or ``None`` outside a denoising schedule.
+        attention_quant_ignored: Whether quantized attention should route to its unquantized
+            counterpart for this call (``quant_attention_config.ignore_steps``).
+    """
+
+    denoise_step: tuple[int, int] | None = None
+    attention_quant_ignored: bool = False
+
+    def __post_init__(self) -> None:
+        if self.denoise_step is not None:
+            step, num_steps = self.denoise_step
+            if (
+                type(step) is not int
+                or type(num_steps) is not int
+                or num_steps <= 0
+                or not 0 <= step < num_steps
+            ):
+                raise ValueError(
+                    "denoise_step must be an integer (step, num_steps) pair with "
+                    f"0 <= step < num_steps, got {self.denoise_step!r}."
+                )
 
 
 class H3PaddingDelivery(str, Enum):
@@ -33,7 +64,6 @@ class H3AttentionAdapter(Protocol):
 
     heads_first: bool
     accepted_inputs: frozenset[str]
-    needs_metadata_state: bool
     padded_config_description: str | None
 
     @staticmethod
@@ -57,6 +87,7 @@ class H3AttentionAdapter(Protocol):
         head_dim: int,
         layer_idx: int,
         module_name: str,
+        runtime: H3AttentionRuntime | None = None,
     ) -> H3AttentionAdapter: ...
 
     def support_fused_qkv(self) -> bool: ...
@@ -70,7 +101,6 @@ class H3AdapterBase:
 
     heads_first: ClassVar[bool] = False
     accepted_inputs: ClassVar[frozenset[str]] = frozenset()
-    needs_metadata_state: ClassVar[bool] = False
     padded_config_description: ClassVar[str | None] = None
 
     @staticmethod
@@ -104,8 +134,8 @@ def filter_adapter_inputs(
     """Validate optional layer inputs against ``adapter.accepted_inputs`` and drop unused ones.
 
     Active (non-``None``) inputs not declared in ``adapter.accepted_inputs`` raise ``ValueError``,
-    except layer-broadcast context (``timestep`` and ``discard_padded_queries``), which is omitted
-    for adapters that do not consume it.
+    except layer-broadcast context (``timestep``, ``discard_padded_queries``, and
+    ``step_context``), which is omitted for adapters that do not consume it.
     """
     accepted = getattr(adapter, "accepted_inputs", None)
     if accepted is None:

@@ -49,10 +49,11 @@ class _FakeMiniMaxH3Transformer(torch.nn.Module):
         self,
         encoder_hidden_states: torch.Tensor,
         position_ids: torch.Tensor,
+        *,
+        step_context: object = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         self.static_context_calls += 1
-        state = getattr(getattr(self, "model_config", None), "attention_metadata_state", None)
-        ignored = bool(state.get("attention_quant_ignored", False)) if state is not None else False
+        ignored = bool(getattr(step_context, "attention_quant_ignored", False))
         self.static_context_ignored_flags.append(ignored)
         self.static_context = (encoder_hidden_states, position_ids)
         self.prepared_static_contexts[ignored] = self.static_context

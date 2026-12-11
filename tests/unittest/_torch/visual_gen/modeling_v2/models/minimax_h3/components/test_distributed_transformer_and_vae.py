@@ -308,6 +308,7 @@ def _logic_h3_deco_ulysses_quant_exclusions(
         H3DeCoAttention,
         H3DeCoUnquantizedAttention,
         H3ScheduledQuantAttention,
+        H3StepContext,
     )
 
     device = torch.device("cuda", rank)
@@ -382,14 +383,13 @@ def _logic_h3_deco_ulysses_quant_exclusions(
                 ) as quant_spy,
             ):
                 for ignored in (True, False):
-                    ref_cfg.attention_metadata_state["attention_quant_ignored"] = ignored
-                    cand_cfg.attention_metadata_state["attention_quant_ignored"] = ignored
-                    assert b0_inner.active_adapter is (
+                    step_ctx = H3StepContext(attention_quant_ignored=ignored)
+                    assert b0_inner.resolve_adapter(step_ctx) is (
                         b0_inner.unquantized if ignored else b0_inner.quantized
                     )
                     unquant_before, quant_before = unquant_spy.call_count, quant_spy.call_count
-                    expected = reference(**inputs)
-                    actual = candidate(**inputs)
+                    expected = reference(**inputs, step_context=step_ctx)
+                    actual = candidate(**inputs, step_context=step_ctx)
                     assert unquant_spy.call_count - unquant_before == int(ignored)
                     assert quant_spy.call_count - quant_before == int(not ignored)
                     torch.testing.assert_close(actual.sample, expected.sample, rtol=2e-3, atol=2e-3)

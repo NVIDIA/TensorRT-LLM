@@ -9,7 +9,9 @@ from typing import Any
 
 import torch
 
-from .base import H3AttentionAdapter, filter_adapter_inputs
+from tensorrt_llm._torch.visual_gen.cuda_graph_runner import resolved_extra_key
+
+from .base import H3AttentionAdapter, H3StepContext, filter_adapter_inputs
 from .scheduled_sparse import H3ScheduledSparseAttention
 
 H3QuantChild = H3AttentionAdapter | H3ScheduledSparseAttention
@@ -18,9 +20,9 @@ H3QuantChild = H3AttentionAdapter | H3ScheduledSparseAttention
 class H3ScheduledQuantAttention:
     """Route denoising steps between quantized and unquantized H3 attention adapters.
 
-    Reads ``attention_quant_ignored`` published on the component's ``attention_metadata_state`` by
-    ``BasePipeline._publish_denoise_step`` so excluded steps run unquantized attention with isolated
-    metadata state while all other steps use the quantized adapter.
+    Honors CUDA-graph ``attention_quant_ignored`` overrides before falling back to
+    ``step_context.attention_quant_ignored`` passed explicitly through ``forward()`` so
+    excluded steps run unquantized attention with isolated ``bf16`` runtime resources.
     """
 
     def __init__(
@@ -28,15 +30,12 @@ class H3ScheduledQuantAttention:
         *,
         quantized: H3QuantChild,
         unquantized: H3QuantChild,
-        state: dict[str, Any],
     ) -> None:
         """Initialize the step-scheduled quantized/unquantized attention router.
 
         Args:
             quantized: Attention adapter executed on active quantized steps.
             unquantized: Attention adapter executed when ``attention_quant_ignored`` is set.
-            state: Component ``attention_metadata_state`` dict carrying
-                ``attention_quant_ignored``.
         """
         if quantized.heads_first != unquantized.heads_first:
             raise ValueError(
@@ -46,22 +45,23 @@ class H3ScheduledQuantAttention:
             )
         self.quantized = quantized
         self.unquantized = unquantized
-        self.state = state
         self.num_heads = getattr(quantized, "num_heads", getattr(unquantized, "num_heads", 0))
         self.head_dim = getattr(quantized, "head_dim", getattr(unquantized, "head_dim", 0))
         self.heads_first = quantized.heads_first
         self.accepted_inputs: frozenset[str] = (
-            quantized.accepted_inputs | unquantized.accepted_inputs
+            frozenset({"step_context"}) | quantized.accepted_inputs | unquantized.accepted_inputs
         )
 
-    @property
-    def active_adapter(self) -> H3QuantChild:
-        """Return the adapter active for the currently published denoising step."""
-        return (
-            self.unquantized
-            if bool(self.state.get("attention_quant_ignored", False))
-            else self.quantized
+    @torch.compiler.disable
+    def resolve_adapter(self, step_context: H3StepContext | None = None) -> H3QuantChild:
+        """Return the adapter active for ``step_context`` or an active CUDA-graph override."""
+        override = resolved_extra_key("attention_quant_ignored")
+        ignored = (
+            bool(override)
+            if override is not None
+            else (step_context.attention_quant_ignored if step_context is not None else False)
         )
+        return self.unquantized if ignored else self.quantized
 
     def support_fused_qkv(self) -> bool:
         return self.quantized.support_fused_qkv() and self.unquantized.support_fused_qkv()
@@ -81,8 +81,9 @@ class H3ScheduledQuantAttention:
         key_padding_mask: torch.Tensor | None = None,
         token_tags: torch.Tensor | None = None,
         routes: object = None,
+        step_context: H3StepContext | None = None,
     ) -> torch.Tensor:
-        target = self.active_adapter
+        target = self.resolve_adapter(step_context)
         geo: dict[str, Any] = {}
         if batch_size is not None:
             geo["batch_size"] = batch_size
@@ -99,6 +100,7 @@ class H3ScheduledQuantAttention:
                 "key_padding_mask": key_padding_mask,
                 "token_tags": token_tags,
                 "routes": routes,
+                "step_context": step_context,
             },
         )
         return target.forward(q, k, v, **geo, **optional)

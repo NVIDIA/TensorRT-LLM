@@ -37,6 +37,8 @@ from tensorrt_llm._torch.visual_gen.pipeline_registry import PipelineComponent
 from tensorrt_llm.inputs.utils import load_image
 from tensorrt_llm.logger import logger
 
+from .components.attention_adapters import H3StepContext, resolve_h3_attention_cls
+from .components.attention_adapters.runtime import H3AttentionRuntime
 from .components.text_encoder import encode_text_tokens
 from .components.tiled_vae import TiledAutoencoderKLMiniMaxH3
 from .components.vae import (
@@ -119,14 +121,9 @@ class H3PipelineBase(BasePipeline):
         return torch.Generator().manual_seed(seed)
 
     def __init__(self, pipeline_config: DiffusionPipelineConfig) -> None:
-        if (
-            pipeline_config.attention.backend == "TRTLLM"
-            and torch.cuda.get_device_capability() not in ((10, 0), (10, 3))
-        ):
-            raise NotImplementedError(
-                "MiniMax-H3 currently restricts TRTLLM attention to SM100 or SM103. "
-                "Other architectures need model-specific numerical validation; use VANILLA."
-            )
+        adapter_cls = resolve_h3_attention_cls(pipeline_config.attention)
+        if adapter_cls is not None:
+            adapter_cls.check_device_support(getattr(pipeline_config, "device", None) or "cuda")
         if pipeline_config.cache is not None:
             raise NotImplementedError(
                 "TeaCache and Cache-DiT are not quality-validated for MiniMax-H3."
@@ -145,6 +142,7 @@ class H3PipelineBase(BasePipeline):
         self.processor = None
         self._sleep_manager: Optional["PipelineSleepManager"] = None
         self._sleep_loading: bool = False
+        self.attention_runtime = H3AttentionRuntime()
         super().__init__(pipeline_config)
 
     def default_offload_stages(self) -> tuple[tuple[str, ...], ...]:
@@ -211,7 +209,7 @@ class H3PipelineBase(BasePipeline):
         if self._sleep_manager is None:
             raise RuntimeError("Pipeline sleep was not enabled during loading")
         self._check_sleep_world_size()
-        self._sleep_manager.sleep()
+        self._sleep_manager.sleep(on_drained=self._release_attention_runtimes)
 
     def wake_up(self) -> None:
         """Restore managed GPU memory before admitting more inference."""
@@ -747,8 +745,30 @@ class H3PipelineBase(BasePipeline):
             self._audio_decode_stream = stream
         return stream
 
+    def _iter_attention_runtimes(self) -> Iterator[H3AttentionRuntime]:
+        seen: set[int] = set()
+        runtime = getattr(self, "attention_runtime", None)
+        if runtime is not None:
+            seen.add(id(runtime))
+            yield runtime
+        if getattr(self, "transformer", None) is not None:
+            for _, model in self.transformer_quant_models():
+                model_runtime = getattr(model, "attention_runtime", None)
+                if model_runtime is not None and id(model_runtime) not in seen:
+                    seen.add(id(model_runtime))
+                    yield model_runtime
+
+    def _release_attention_runtimes(self) -> None:
+        for runtime in self._iter_attention_runtimes():
+            runtime.cleanup()
+
     def cleanup(self) -> None:
+        super().cleanup()
+        device = getattr(self, "_device", None)
+        if device is not None and device.type == "cuda" and torch.cuda.is_available():
+            torch.cuda.synchronize(device)
         self._audio_decode_stream = None
+        self._release_attention_runtimes()
         vae = getattr(self, "vae", None)
         decoder = getattr(vae, "decoder", None) if vae is not None else None
         if decoder is not None:
@@ -756,7 +776,6 @@ class H3PipelineBase(BasePipeline):
                 cache = getattr(decoder, attr, None)
                 if isinstance(cache, dict):
                     cache.clear()
-        super().cleanup()
 
     def decode_latents(
         self,
@@ -815,38 +834,14 @@ class H3PipelineBase(BasePipeline):
         schedule = getattr(self, "_transformer_quant_schedules", {}).get("transformer")
         return bool(schedule is not None and schedule.attention)
 
-    def _prepare_static_context_for_attention_ignore(
-        self,
-        ignored: bool,
-        *,
-        encoder_hidden_states: torch.Tensor,
-        position_ids: torch.Tensor,
-    ) -> object:
-        dispatchers = getattr(self, "_transformer_quant_dispatchers", {})
-        models = (
-            tuple(dispatchers["transformer"].variants.values())
-            if "transformer" in dispatchers
-            else (self.transformer,)
-        )
-        saved: list[tuple[dict, bool, object]] = []
-        for model in models:
-            state = getattr(getattr(model, "model_config", None), "attention_metadata_state", None)
-            if state is not None:
-                had_key = "attention_quant_ignored" in state
-                saved.append((state, had_key, state.get("attention_quant_ignored")))
-                state["attention_quant_ignored"] = ignored
-        try:
-            return self.prepare_transformer_inputs(
-                "prepare_static_context",
-                encoder_hidden_states=encoder_hidden_states,
-                position_ids=position_ids,
-            )
-        finally:
-            for state, had_key, prev in saved:
-                if had_key:
-                    state["attention_quant_ignored"] = prev
-                else:
-                    state.pop("attention_quant_ignored", None)
+    def _is_attention_quant_ignored(self, step_index: int) -> bool:
+        schedule = getattr(self, "_transformer_quant_schedules", {}).get("transformer")
+        if schedule is None or not schedule.attention:
+            return False
+        forced = getattr(self, "_forced_quant_ignore_key", None)
+        if forced is not None:
+            return bool(forced[1])
+        return (step_index + getattr(self, "_quant_ignore_step_offset", 0)) in schedule.attention
 
     @torch.inference_mode()
     def forward(
@@ -1025,10 +1020,11 @@ class H3PipelineBase(BasePipeline):
             if self._has_attention_ignore_steps():
                 static_contexts = {}
                 for ignored in (False, True):
-                    bundle = self._prepare_static_context_for_attention_ignore(
-                        ignored,
+                    bundle = self.prepare_transformer_inputs(
+                        "prepare_static_context",
                         encoder_hidden_states=prompt_embeds,
                         position_ids=position_ids,
+                        step_context=H3StepContext(attention_quant_ignored=ignored),
                     )
                     _attach_layout_to_bundle(bundle)
                     static_contexts[ignored] = bundle
@@ -1074,6 +1070,7 @@ class H3PipelineBase(BasePipeline):
             )
 
         step_check_tensors: list[tuple[int, torch.Tensor]] = []
+        num_steps = len(row_timestep_plan)
 
         def forward_fn(
             video_latents: torch.Tensor,
@@ -1085,20 +1082,10 @@ class H3PipelineBase(BasePipeline):
         ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
             del timestep, encoder_hidden_states, extra_tensors
             unique_timesteps, timestep_indices = row_timestep_plan[index]
-            if static_contexts is not None:
-                state = getattr(
-                    getattr(self.transformer, "model_config", None),
-                    "attention_metadata_state",
-                    None,
-                )
-                attn_ignored = (
-                    bool(state.get("attention_quant_ignored", False))
-                    if state is not None
-                    else False
-                )
-                step_static_context = self.resolve_transformer_inputs(static_contexts[attn_ignored])
-            else:
-                step_static_context = self.resolve_transformer_inputs(static_context)
+            attn_ignored = self._is_attention_quant_ignored(index)
+            step_static_context = self.resolve_transformer_inputs(
+                static_contexts[attn_ignored] if static_contexts is not None else static_context
+            )
             transformer_kwargs = dict(
                 hidden_states=(
                     video_latents
@@ -1121,6 +1108,10 @@ class H3PipelineBase(BasePipeline):
                 text_indices=text_indices,
                 return_dict=False,
                 static_context=step_static_context,
+                step_context=H3StepContext(
+                    denoise_step=(index, num_steps),
+                    attention_quant_ignored=attn_ignored,
+                ),
             )
             if vsa_metadata is not None:
                 transformer_kwargs["vsa_metadata"] = vsa_metadata

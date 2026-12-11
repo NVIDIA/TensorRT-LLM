@@ -1,0 +1,121 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Pipeline-owned runtime resource container for MiniMax-H3 attention adapters."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from typing import Any, Protocol, TypeVar
+
+
+class H3SharedResource(Protocol):
+    """Lifecycle contract for pipeline-scoped caches and streams shared across H3 layers."""
+
+    def cleanup(self) -> None:
+        """Release retained GPU buffers, compiled plans, graphs, or CUDA streams."""
+        ...
+
+
+_TResource = TypeVar("_TResource", bound=H3SharedResource)
+
+
+class H3AttentionRuntime:
+    """Pipeline-owned lifecycle container for shared H3 attention GPU resources.
+
+    Each attention adapter or wrapper defines its own ``H3SharedResource`` class and
+    retrieves its shared instance via ``get_resource()``. Use ``scoped(scope)`` to derive a
+    view that isolates resource slots (such as BF16 fallback caches) while sharing the parent
+    runtime's storage and ``cleanup()`` lifecycle. Calling ``cleanup()`` releases every
+    registered resource in place so existing layers stay wired across sleep/wake cycles.
+    """
+
+    def __init__(
+        self,
+        *,
+        _parent: H3AttentionRuntime | None = None,
+        _scope: object = None,
+    ) -> None:
+        """Initialize an empty resource container with no active backend caches."""
+        self._parent = _parent
+        self._scope = _scope
+        self._resources: dict[object, H3SharedResource] = (
+            {} if _parent is None else _parent._resources
+        )
+
+    def _key(self, resource_cls: type[Any], scope: object) -> object:
+        effective = (
+            self._scope
+            if scope is None
+            else (scope if self._scope is None else (self._scope, scope))
+        )
+        return resource_cls if effective is None else (resource_cls, effective)
+
+    def scoped(self, scope: object) -> H3AttentionRuntime:
+        """Return a scoped view sharing this runtime's storage and ``cleanup()`` lifecycle."""
+        effective = scope if self._scope is None else (self._scope, scope)
+        return H3AttentionRuntime(
+            _parent=self._parent if self._parent is not None else self,
+            _scope=effective,
+        )
+
+    def get_resource(
+        self,
+        resource_cls: type[_TResource],
+        *,
+        scope: object = None,
+        factory: Callable[[], _TResource] | None = None,
+    ) -> _TResource:
+        """Return the shared ``resource_cls`` instance for ``scope``, creating it once.
+
+        Args:
+            resource_cls: Concrete ``H3SharedResource`` class owned by the caller.
+            scope: Optional hashable discriminator when multiple isolated instances of
+                ``resource_cls`` coexist in one pipeline.
+            factory: Optional zero-argument constructor used instead of ``resource_cls()``.
+        """
+        key = self._key(resource_cls, scope)
+        existing = self._resources.get(key)
+        if existing is not None:
+            if not isinstance(existing, resource_cls):
+                raise TypeError(
+                    f"Resource registered for {key!r} has type {type(existing).__name__}, "
+                    f"expected {resource_cls.__name__}."
+                )
+            return existing
+        created = resource_cls() if factory is None else factory()
+        if not isinstance(created, resource_cls):
+            raise TypeError(
+                f"Factory for {key!r} returned {type(created).__name__}, "
+                f"expected {resource_cls.__name__}."
+            )
+        self._resources[key] = created
+        return created
+
+    def find_resource(
+        self,
+        resource_cls: type[_TResource],
+        *,
+        scope: object = None,
+    ) -> _TResource | None:
+        """Return the registered ``resource_cls`` instance for ``scope``, or ``None`` if absent.
+
+        Args:
+            resource_cls: Concrete ``H3SharedResource`` class to look up.
+            scope: Optional hashable discriminator matching the ``get_resource()`` call.
+        """
+        key = self._key(resource_cls, scope)
+        existing = self._resources.get(key)
+        if existing is None:
+            return None
+        if not isinstance(existing, resource_cls):
+            raise TypeError(
+                f"Resource registered for {key!r} has type {type(existing).__name__}, "
+                f"expected {resource_cls.__name__}."
+            )
+        return existing
+
+    def cleanup(self) -> None:
+        """Release all registered adapter caches and streams."""
+        for resource in self._resources.values():
+            resource.cleanup()

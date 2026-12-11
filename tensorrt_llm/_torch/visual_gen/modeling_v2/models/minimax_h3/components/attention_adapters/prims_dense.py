@@ -19,7 +19,9 @@ from tensorrt_llm.visual_gen.sparse_attention import SkipSoftmaxAttentionConfig
 
 from .....catalog.attention import KeyPadding
 from .....catalog.attention.prims_dense_attention import prims_dense_attention, vc_token_permutation
+from .base import H3StepContext
 from .fmha_registry import H3FmhaRegistry
+from .runtime import H3AttentionRuntime
 from .skip_softmax_threshold import H3SkipSoftmax, resolve_skip_softmax_params
 from .trtllm_common import (
     H3TrtllmAttentionBase,
@@ -29,6 +31,23 @@ from .trtllm_common import (
 
 _VC_SMOOTH_FRACTION = 0.25
 _VC_REFRESH_INTERVAL = 4
+
+
+def vc_smooth_phase(denoise_step: tuple[int, int] | None) -> int | None:
+    """Return the V-Smooth phase for ``denoise_step`` used to key CUDA graphs.
+
+    Returns ``3`` for a cold start (step 0), ``2`` for a periodic warm refresh, ``1`` to
+    keep the existing permutation with value smoothing, ``0`` outside the smoothing window,
+    or ``None`` when no denoising step is active.
+    """
+    if denoise_step is None:
+        return None
+    step, num_steps = denoise_step
+    if step >= math.ceil(_VC_SMOOTH_FRACTION * num_steps):
+        return 0
+    if step == 0:
+        return 3
+    return 2 if step % _VC_REFRESH_INTERVAL == 0 else 1
 
 
 class PrimTSValueGrouping:
@@ -49,8 +68,21 @@ class PrimTSValueGrouping:
             self.centroids.copy_(centroids)
 
 
+class H3PrimsDensePlanCache:
+    """Shared PrimTS dense plan cache registered on ``H3AttentionRuntime``."""
+
+    def __init__(self) -> None:
+        self.plans: dict[tuple[object, ...], object] = {}
+
+    def cleanup(self) -> None:
+        """Clear cached PrimTS dense plans."""
+        self.plans.clear()
+
+
 class H3PrimsDenseAttention(H3TrtllmAttentionBase):
     """Per-tensor FP8 and VC-Attention backed by ``prims_dense_attention``."""
+
+    accepted_inputs = frozenset({"step_context"})
 
     @staticmethod
     def claims(attention_config: AttentionConfig) -> bool:
@@ -78,6 +110,7 @@ class H3PrimsDenseAttention(H3TrtllmAttentionBase):
         head_dim: int,
         layer_idx: int,
         module_name: str,
+        runtime: H3AttentionRuntime | None = None,
     ) -> H3PrimsDenseAttention:
         """Construct ``H3PrimsDenseAttention`` from a model config."""
         recipe = config.attention.quant_attention_config
@@ -88,7 +121,7 @@ class H3PrimsDenseAttention(H3TrtllmAttentionBase):
             num_kv_heads=num_heads,
             head_dim=head_dim,
             recipe=recipe,
-            attention_metadata_state=config.attention_metadata_state,
+            runtime=runtime,
             sparse_params=resolve_skip_softmax_params(config, module_name=module_name),
         )
 
@@ -98,7 +131,7 @@ class H3PrimsDenseAttention(H3TrtllmAttentionBase):
         num_heads: int,
         head_dim: int,
         recipe: QuantAttentionConfig | VCQuantAttentionConfig,
-        attention_metadata_state: dict,
+        runtime: H3AttentionRuntime | None = None,
         layer_idx: int = 0,
         num_kv_heads: int | None = None,
         sparse_params: H3SkipSoftmax | None = None,
@@ -109,7 +142,7 @@ class H3PrimsDenseAttention(H3TrtllmAttentionBase):
             num_heads: Local query head count.
             head_dim: Per-head channel width.
             recipe: Per-tensor FP8 or VC quantization configuration.
-            attention_metadata_state: Model-scoped mutable cache carrying ``denoise_step``.
+            runtime: Shared ``H3AttentionRuntime`` holding dense PrimTS plan caches.
             layer_idx: Transformer block index.
             num_kv_heads: Local KV head count, defaulting to ``num_heads``.
             sparse_params: Optional resolved skip-softmax schedule; rejected because dense PrimTS
@@ -118,7 +151,7 @@ class H3PrimsDenseAttention(H3TrtllmAttentionBase):
         super().__init__(
             num_heads=num_heads,
             head_dim=head_dim,
-            attention_metadata_state=attention_metadata_state,
+            runtime=runtime,
             layer_idx=layer_idx,
             num_kv_heads=num_kv_heads,
         )
@@ -136,7 +169,13 @@ class H3PrimsDenseAttention(H3TrtllmAttentionBase):
             raise RuntimeError(
                 f"{label} requires an available dense PrimTS provider (TLLM_FMHA_LIBS=+prims_ts)."
             )
-        self.dense_plans: dict = {}
+        self.accepted_inputs = (
+            frozenset({"step_context"})
+            if isinstance(recipe, VCQuantAttentionConfig) and not recipe.repair_budget
+            else frozenset()
+        )
+        self.plan_cache = self.runtime.get_resource(H3PrimsDensePlanCache)
+        self.dense_plans = self.plan_cache.plans
         self.vc_shape: tuple[int, ...] | None = None
         self.vc_grouping: PrimTSValueGrouping | None = None
         self.vc_step: int | None = None
@@ -144,7 +183,14 @@ class H3PrimsDenseAttention(H3TrtllmAttentionBase):
         self.vc_needs_cold_start = False
 
     @torch.compiler.disable
-    def _run_dense(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+    def _run_dense(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        *,
+        step_context: H3StepContext | None = None,
+    ) -> torch.Tensor:
         recipe = self.recipe
         vc: dict[str, object] = {}
         if isinstance(recipe, VCQuantAttentionConfig):
@@ -157,7 +203,7 @@ class H3PrimsDenseAttention(H3TrtllmAttentionBase):
                     self.vc_step = None
                     self.vc_last_step = None
                     self.vc_needs_cold_start = False
-                step = self.metadata_state.get("denoise_step")
+                step = step_context.denoise_step if step_context is not None else None
                 if step is not None:
                     if self.vc_last_step is not None and step[0] < self.vc_last_step:
                         self.vc_needs_cold_start = True
@@ -196,6 +242,7 @@ class H3PrimsDenseAttention(H3TrtllmAttentionBase):
         seq_len: int,
         seq_len_kv: int | None = None,
         attention_mask: str = "full",
+        step_context: H3StepContext | None = None,
     ) -> torch.Tensor:
         del batch_size
         validate_trtllm_self_attention(
@@ -205,4 +252,4 @@ class H3PrimsDenseAttention(H3TrtllmAttentionBase):
             allow_padding=False,
         )
         q, k, v = require_separate_qkv(q, k, v)
-        return self._run_dense(q, k, v).flatten(2)
+        return self._run_dense(q, k, v, step_context=step_context).flatten(2)

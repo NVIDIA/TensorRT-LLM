@@ -1,48 +1,62 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Accuracy evaluation and reference lookup."""
+"""Accuracy references: the row a unit's benchmark is anchored to, as the flow reads it.
+
+The e2e test judges a benchmark itself (``accuracy_core``, ``checks/e2e.py``).
+The flow reads the same rows to know before the run whether one exists
+(preflight), whether it is a low placeholder its first measured score replaces
+(``run/validation/anchors.py``), and to report it.
+"""
 
 from __future__ import annotations
 
-import re
-import shlex
-import time
-from dataclasses import replace
+import math
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Mapping
 
 import yaml
 
-from ..infra.compute.commands import ended_early
-from ..infra.compute.environment import RunEnvironment
-from ..infra.files import write_text_atomic
-from ..spec.task_schema import resolve_per_unit, resolve_samples
-from . import accuracy_policy, check_config
-from .check_config import check_configuration, resolve_llm_api_options
-from .check_runtime import MODE_REQUIRE, ShellRunner, default_shell_runner, gate_workdir, with_mode
-from .runtime_evidence import reuse_failure
-from .verdict import GateResult, inspect_tree, lost_session, verdict_factory
+from ..spec.derive import SPEC_DEC_ALGO
+from ..spec.task_schema import features_through, resolve_per_unit
+from ..spec.variants import base_unit, is_variant
+from ..spec.verification import DEFAULT_BENCHMARK
+from .check_config import load_llm_api_options
 
-ACCURACY_TIMEOUT_S = 4 * 60 * 60
-
-#: How often, in answered requests, the benchmark prints its running score
-#: (``TLLM_EVAL_PARTIAL_SCORES_EVERY`` in ``tensorrt_llm/evaluate/lm_eval.py``).
-#: The lines keep a healthy run's log growing, so a non-fatal traceback early
-#: on does not read as a hang, and they carry the sample count scored.
-EVAL_PROGRESS_EVERY = 50
-EVAL_PROGRESS_ENV = "TLLM_EVAL_PARTIAL_SCORES_EVERY"
-
-
-# ``lm-eval <task> <filter> accuracy: 90.67`` and
-# ``lm-eval <task> average accuracy: 90.67`` — the two shapes
-# ``tensorrt_llm/evaluate/lm_eval.py`` emits at the end of a run.
-_LM_EVAL_SCORE = re.compile(r"lm-eval\s+\S+\s+.*?accuracy:\s*([0-9]+(?:\.[0-9]+)?)")
+#: Row keys ``accuracy_core`` matches a references entry on; non-discriminator metadata
+#: (``accuracy``, ``threshold``, ``alpha``, ``sigma``, ``num_samples``, ...) is ignored.
+DISCRIMINATOR_KEYS: tuple[str, ...] = (
+    "dtype",
+    "quant_algo",
+    "kv_cache_quant_algo",
+    "spec_dec_algo",
+    "extra_acc_spec",
+)
+#: Default discriminator values matching ``accuracy_core.get_hypothesis_testing_params``.
+_DEFAULT_DISCRIMINATORS: dict[str, Any] = {"dtype": "auto"}
+#: Default in-tree directory holding one reference YAML per accuracy_core benchmark.
+REFERENCES_DIR = "tests/integration/defs/accuracy/references"
 
 
-# ``MMLU weighted average accuracy: 74.98 (14042)`` — the MMLU path has its
-# own reporting because it does not go through lm-eval.
-_MMLU_SCORE = re.compile(r"MMLU weighted average accuracy:\s*([0-9]+(?:\.[0-9]+)?)")
+@dataclass(frozen=True)
+class ReferenceRow:
+    """One resolved row of an ``accuracy_core`` references YAML."""
+
+    path: Path
+    model_key: str
+    discriminators: dict[str, Any] | None
+    entry: dict[str, Any]
+
+    @property
+    def score(self) -> float:
+        try:
+            score = float(self.entry["accuracy"])
+        except (KeyError, TypeError, ValueError, OverflowError) as exc:
+            raise ValueError(f"{self.path}:{self.model_key}: expected a numeric accuracy") from exc
+        if not math.isfinite(score):
+            raise ValueError(f"{self.path}:{self.model_key}: expected a finite accuracy")
+        return score
 
 
 def resolve_discriminators(
@@ -66,132 +80,69 @@ def resolve_discriminators(
     return block
 
 
-def eval_command(
-    task_data: Mapping[str, Any],
-    config: Mapping[str, Any],
-    benchmark: str,
-    *,
-    workdir: str | Path,
-    unit: str | None = None,
-    member: str | None = None,
-) -> list[str]:
-    """Public trtllm-eval CLI using the same resolved configuration the other gates send."""
-    accuracy = dict(task_data.get("accuracy") or {})
-    options = dict(config["llm"])
-    options.pop("model")
-    target = gate_workdir(workdir) / f"eval.{unit or 'unit'}.{member or 'member'}.yaml"
-    write_text_atomic(target, yaml.safe_dump(options, sort_keys=True), mode=0o600)
-    parts = [
-        "trtllm-eval",
-        shlex.quote(f"--model={task_data['checkpoint_path']}"),
-        shlex.quote(f"--config={target}"),
-        benchmark,
-    ]
-    if accuracy.get("dataset_path"):
-        parts.append(shlex.quote(f"--dataset_path={accuracy['dataset_path']}"))
-    arguments = [str(arg) for arg in resolve_per_unit(accuracy, "benchmark_args", unit) or ()]
-    # Logged samples and the inference text stay under the gate's directory, for an audit.
-    if benchmark == "gsm8k" and "--log_samples" in arguments:
-        output = None
-        for index, argument in enumerate(arguments):
-            if argument.startswith("--output_path="):
-                output = argument.split("=", 1)[1]
-            elif argument == "--output_path" and index + 1 < len(arguments):
-                output = arguments[index + 1]
-        if output is None:
-            output = str(target.parent / f"{target.stem}.samples.{time.time_ns()}")
-            arguments.append(f"--output_path={output}")
-        if not any(arg == "--output_dir" or arg.startswith("--output_dir=") for arg in arguments):
-            arguments.append(f"--output_dir={Path(output) / 'inference'}")
-    parts.extend(shlex.quote(arg) for arg in arguments)
-    return parts
+def speculation(task_data: Mapping[str, Any], feature: str) -> str | None:
+    """The speculative decoding ``feature``'s engine runs (its ``decoding_type``); ``None`` for none.
 
-
-def eval_harness_command(environment: RunEnvironment, parts: Sequence[str]) -> str:
-    """Launch the installed public CLI; the one upstream rank hook observes workers.
-
-    The benchmark prints its running score every :data:`EVAL_PROGRESS_EVERY`
-    answers unless the environment already sets how often.
+    The algorithm of the first speculator among the features its target implements,
+    a variant's those of its unit, as ``check_config.check_configuration`` sets it.
     """
-    progress = {EVAL_PROGRESS_ENV: str(EVAL_PROGRESS_EVERY)}
-    environment = replace(
-        environment,
-        env={**progress, **environment.env, "HF_DATASETS_OFFLINE": "1", "HF_HUB_OFFLINE": "1"},
-    )
-    return environment.command(" ".join(parts))
+    unit = base_unit(task_data, feature) if is_variant(task_data, feature) else feature
+    names = {str(f).lower() for f in features_through(task_data, unit)}
+    return next((algo for name, algo in SPEC_DEC_ALGO.items() if name in names), None)
 
 
-#: A line that may carry a benchmark's score: a metric's name, then a number. What a
-#: verdict quotes when no score parses, for whoever decides how to read it.
-_SCORE_LIKE = re.compile(r"(?i)\b(accuracy|score|rouge\w*|exact_match|f1|pass@\d+|bleu)\b[^\n]*?\d")
-#: How many of those lines a verdict quotes, the last ones printed.
-SCORE_LINES = 8
+def reference_discriminators(
+    task_data: Mapping[str, Any], feature: str, *, deployment: Mapping[str, str] | None = None
+) -> dict[str, Any] | None:
+    """What ``feature``'s references row is matched by, as ``accuracy_core`` matches it.
 
+    The spec's ``accuracy.discriminators`` for it, and the speculative decoding its
+    engine runs as ``spec_dec_algo``: ``accuracy_core`` matches a row against the
+    engine's own ``speculative_config.decoding_type``, so a speculator's benchmark
+    needs a row of its own. ``None`` when there is nothing to match by.
 
-def parse_eval_score(stdout: str, pattern: str | None = None) -> float | None:
-    """Extract the final accuracy from a ``trtllm-eval`` run's output.
-
-    ``pattern`` (``accuracy.score_pattern``) is a regular expression whose
-    first group is the score; without one, MMLU prints its own weighted
-    average and everything else comes through lm-eval. The **last** match
-    wins: a long run also prints partial-score estimates.
+    Raises:
+        ValueError: The spec's discriminators name another ``spec_dec_algo`` than the
+            engine runs.
     """
-    patterns = (re.compile(pattern),) if pattern else (_MMLU_SCORE, _LM_EVAL_SCORE)
-    for compiled in patterns:
-        for match in reversed(list(compiled.finditer(stdout))):
-            try:
-                return float(match.group(1))
-            except (IndexError, TypeError, ValueError):
-                continue
-    return None
-
-
-def score_lines(output: str, limit: int = SCORE_LINES) -> list[str]:
-    """The last ``limit`` distinct lines of ``output`` that look like a score, oldest first."""
-    seen: list[str] = []
-    for line in reversed(output.splitlines()):
-        text = line.strip()[:240]
-        if text and _SCORE_LIKE.search(text) and text not in seen:
-            seen.append(text)
-            if len(seen) == limit:
-                break
-    return seen[::-1]
-
-
-def unparsed_score_detail(output: str, pattern: str | None) -> str:
-    """Why a run that finished gives no number, with what it printed that looks like one."""
-    if pattern:
-        head = f"trtllm-eval exited 0, but `accuracy.score_pattern` ({pattern!r}) matched no score"
+    wanted = dict(resolve_discriminators(task_data.get("accuracy") or {}, feature) or {})
+    if deployment:
+        generation = load_llm_api_options(deployment["generation"])
+        config = generation.get("speculative_config") or {}
+        if not isinstance(config, Mapping):
+            raise ValueError(f"{deployment['generation']}: speculative_config must be a mapping")
+        algo = config.get("decoding_type")
+        if algo == "AUTO":
+            algo = "NGram"
     else:
-        head = (
-            "trtllm-eval exited 0 but printed no score in a form this gate reads "
-            "(lm-eval's `accuracy:` line or MMLU's weighted average)"
-        )
-    lines = score_lines(output)
-    printed = (
-        "; the lines it printed that look like a score:\n" + "\n".join(f"  {x}" for x in lines)
-        if lines
-        else "; it printed no line that looks like a score"
-    )
-    return (
-        f"{head}{printed}\nDecide how this benchmark's score is read: `accuracy.score_pattern` "
-        "names it (a regular expression whose first group is the score, on the anchor's scale), "
-        "or evaluate the output another way and report it. A gate with no number is not a pass."
-    )
+        algo = speculation(task_data, feature)
+    if algo is not None or deployment:
+        declared = wanted.get("spec_dec_algo")
+        if declared is not None and str(declared) != algo:
+            raise ValueError(
+                f"{feature}: accuracy.discriminators names spec_dec_algo {declared!r}, but its "
+                f"engine runs {algo!r}, the spec_dec_algo accuracy_core matches its row by"
+            )
+        if algo is not None:
+            wanted["spec_dec_algo"] = algo
+    return wanted or None
 
 
-def load_reference_score(
+def _row_discriminators(entry: Mapping[str, Any], keys: tuple[str, ...]) -> dict[str, Any]:
+    return {k: entry.get(k, _DEFAULT_DISCRIMINATORS.get(k)) for k in keys}
+
+
+def load_reference_entry(
     reference_yaml: str | Path,
     model_key: str,
     *,
     discriminators: Mapping[str, Any] | None = None,
-) -> float:
-    """Read the anchor for one model from TensorRT-LLM's accuracy references.
+) -> dict[str, Any]:
+    """Read the matched references row for one model from TensorRT-LLM's accuracy references.
 
-    An entry matches when its discriminators (``quant_algo``,
-    ``kv_cache_quant_algo``, ``spec_dec_algo``) are exactly the ones asked
-    for, no more, no less. Raises ``KeyError`` when no entry, or more than
-    one, matches: the anchor is never invented.
+    Returns the first row in file order matching the five accuracy-core discriminators.
+    Row metadata such as thresholds and sample counts does not participate in matching.
+    Raises KeyError for an unsupported discriminator or a missing match.
     """
     path = Path(reference_yaml)
     if not path.is_file():
@@ -201,175 +152,109 @@ def load_reference_score(
         raise KeyError(
             f"{path} has no entry for {model_key!r}. The anchor comes from a written "
             f"source or from the user — it is never invented. Add the entry (citing "
-            f"where the score came from) before the accuracy gate can run."
+            f"where the score came from) before the benchmark can be judged."
         )
 
     wanted = {k: v for k, v in (discriminators or {}).items() if v is not None}
+    unknown = sorted(set(wanted) - set(DISCRIMINATOR_KEYS))
+    if unknown:
+        raise KeyError(
+            f"{path}:{model_key}: accuracy_core only matches discriminator keys "
+            f"{list(DISCRIMINATOR_KEYS)}, not {unknown}"
+        )
+    expected = _row_discriminators(wanted, DISCRIMINATOR_KEYS)
     entries = data[model_key] or []
-    matches = []
-    for entry in entries:
-        if not isinstance(entry, dict):
-            continue
-        present = {k: v for k, v in entry.items() if k != "accuracy"}
-        if present == wanted:
-            matches.append(entry)
+    matches = [
+        dict(entry)
+        for entry in entries
+        if isinstance(entry, dict) and _row_discriminators(entry, DISCRIMINATOR_KEYS) == expected
+    ]
 
     if not matches:
         available = [
-            {k: v for k, v in e.items() if k != "accuracy"} for e in entries if isinstance(e, dict)
+            {k: v for k, v in e.items() if k in DISCRIMINATOR_KEYS}
+            for e in entries
+            if isinstance(e, dict)
         ]
         raise KeyError(
             f"{path}:{model_key} has no entry matching {wanted or '{}'}. Available "
             f"discriminator sets: {available}"
         )
-    if len(matches) > 1:
-        raise KeyError(
-            f"{path}:{model_key} has {len(matches)} entries matching {wanted or '{}'}; "
-            f"the anchor must be unambiguous"
-        )
-    return float(matches[0]["accuracy"])
+    # Match accuracy_core.get_hypothesis_testing_params: first matching row in file order wins.
+    return matches[0]
 
 
-def resolve_floor(
-    accuracy: Mapping[str, Any],
-    unit: str | None,
-    benchmark: str,
-    reference: float,
-    output: str = "",
-    relative: bool = False,
-) -> tuple[accuracy_policy.Floor | None, str]:
-    """The floor ``reference`` gets under ``accuracy.floor``, and where its count came from.
-
-    ``relative``: ``reference`` is the unit's own score at this member, on this target.
-    """
-    policy = accuracy_policy.resolve_floor_policy(accuracy)
-    samples, source = resolve_samples(accuracy, unit, benchmark, output)
-    return accuracy_policy.floor_for(policy, reference, samples, relative), source
-
-
-def run_accuracy_gate(
-    environment: RunEnvironment,
+def load_reference_score(
+    reference_yaml: str | Path,
+    model_key: str,
     *,
+    discriminators: Mapping[str, Any] | None = None,
+) -> float:
+    """Read the anchor score for one model from TensorRT-LLM's accuracy references."""
+    return float(
+        load_reference_entry(reference_yaml, model_key, discriminators=discriminators)["accuracy"]
+    )
+
+
+def reference_path(
     task_data: Mapping[str, Any],
-    reference: float,
-    workdir: str | Path,
-    runner: ShellRunner = default_shell_runner,
-    timeout: int | None = None,
-    unit: str | None = None,
-    member: str | None = None,
-    relative: bool = False,
-) -> GateResult:
-    """Run ``trtllm-eval`` and compare against the anchor. One-sided.
-
-    The floor is ``reference - k * SE`` by default (:func:`resolve_floor`), a
-    fixed ``reference - tolerance`` under ``accuracy.floor.rule: tolerance``.
-    ``relative``: ``reference`` is the unit's own score at this member on this
-    target (a configuration variant's ``anchor: relative``), and the SE is that
-    of the difference.
-    """
-    accuracy = dict(task_data.get("accuracy") or {})
-    timeout = int(accuracy.get("timeout", ACCURACY_TIMEOUT_S)) if timeout is None else timeout
-    benchmark = str(resolve_per_unit(accuracy, "benchmark", unit) or "gsm8k")
-    tolerance = float(accuracy.get("tolerance", 0.0))
-    env = with_mode(environment, MODE_REQUIRE)
-    _verdict = verdict_factory(inspect_tree(task_data))
-    planned, _ = resolve_floor(accuracy, unit, benchmark, reference, relative=relative)
-
-    name = f"accuracy[{benchmark}]"
-    common = dict(name=name, member=member, reference=reference, tolerance=tolerance)
-    config = check_configuration(
-        task_data, environment, unit=unit, features=None, max_tokens=64, member=member
-    )
-    config["llm"]["modeling_v2"] = MODE_REQUIRE
-    for key in ("max_seq_len", "max_batch_size"):
-        if accuracy.get(key) is not None:
-            config["llm"][key] = accuracy[key]
-    if accuracy.get("max_batch_size") is not None:
-        # The benchmark's batch is a global total too: each attention-DP rank serves its share.
-        check_config.share_batch(config["llm"], member, config["llm"].get("tensor_parallel_size"))
-    parts = eval_command(task_data, config, benchmark, unit=unit, member=member, workdir=workdir)
-    command = eval_harness_command(env, parts)
-
-    started = time.monotonic()
-    result = runner(command, None, timeout)
-    elapsed = time.monotonic() - started
-    combined = result.stdout + result.stderr
-    tail = "\n".join(combined.splitlines()[-40:])
-    ran = dict(command=command, duration_s=elapsed, stdout_tail=tail, **common)
-
-    if result.infrastructure:
-        return _verdict(**lost_session(result), **ran, **floor_fields(planned))
-    if result.timed_out:
-        return _verdict(
-            passed=False, detail=ended_early(result, timeout), **ran, **floor_fields(planned)
-        )
-    if not result.ok:
-        return _verdict(
-            passed=False,
-            detail=f"trtllm-eval exited {result.returncode}",
-            **ran,
-            **floor_fields(planned),
-        )
-    failure = reuse_failure(
-        combined, config["llm"], options=resolve_llm_api_options(accuracy, unit)
-    )
-    if failure:
-        return _verdict(passed=False, detail=failure, **ran, **floor_fields(planned))
-
-    judged = judge_score(
-        accuracy, unit, benchmark, reference, combined, relative=relative,
-        note="; score validation only; eval cache reuse was not probed (zero hits are not a failure)",
-    )  # fmt: skip
-    return _verdict(**({} if "measured" in judged else floor_fields(planned)), **judged, **ran)
-
-
-def judge_score(
-    accuracy: Mapping[str, Any],
     unit: str | None,
     benchmark: str,
-    reference: float,
-    output: str,
+) -> Path:
+    """Resolve the table for this dataset under the effective unit or variant spec."""
+    accuracy = dict(task_data.get("accuracy") or {})
+    declared = resolve_per_unit(accuracy, "reference_yaml", unit)
+    if declared:
+        declared_str = str(declared)
+        declared_path = Path(declared_str)
+        # An explicit accuracy.reference_yaml pointing at one standard references/<other>.yaml
+        # belongs to that dataset; another benchmark uses its own references/<benchmark>.yaml.
+        norm = declared_str.replace("\\", "/")
+        is_standard = norm.endswith(f"{REFERENCES_DIR}/{declared_path.name}")
+        if not is_standard or declared_path.stem == benchmark:
+            reference_yaml = declared_path
+        else:
+            reference_yaml = Path(f"{REFERENCES_DIR}/{benchmark}.yaml")
+    else:
+        reference_yaml = Path(f"{REFERENCES_DIR}/{benchmark}.yaml")
+    if not reference_yaml.is_absolute():
+        reference_yaml = Path(str(task_data["trtllm_repo_path"])) / reference_yaml
+    return reference_yaml
+
+
+def lookup_reference_row(
+    task_data: Mapping[str, Any],
+    unit: str | None = None,
+    benchmark: str = DEFAULT_BENCHMARK,
     *,
-    relative: bool = False,
-    said: str = "measured",
-    note: str = "",
-) -> dict[str, Any]:
-    """A verdict's fields for a benchmark's ``output``: its score against the unit's floor.
+    model_key: str | None = None,
+    discriminators: Mapping[str, Any] | None = None,
+    deployment: Mapping[str, str] | None = None,
+) -> ReferenceRow:
+    """Resolve the references row ``accuracy_core`` matches for ``unit`` and ``benchmark``.
 
-    Shared with the disagg gate, whose detail opens with ``said``.
+    One lookup shared by preflight, runtime checks, disagg scoring, and e2e generation:
+    resolves ``model_key`` per unit, computes discriminators (including the engine's
+    ``spec_dec_algo`` when ``unit`` is given and ``discriminators`` is not passed),
+    and matches the row by discriminator keys alone.
     """
-    pattern = resolve_per_unit(accuracy, "score_pattern", unit)
-    measured = parse_eval_score(output, pattern)
-    if measured is None:
-        return dict(passed=False, detail=unparsed_score_detail(output, pattern))
-    floor, source = resolve_floor(accuracy, unit, benchmark, reference, output, relative)
-    if floor is None:
-        return dict(
-            passed=False,
-            detail=f"{said} {measured:.4f}, but the statistical floor needs the sample "
-            f"count and there is {source}. A floor that cannot be computed is not a pass",
-            measured=measured,
+    resolved_key = model_key if model_key is not None else resolve_model_key(task_data, unit)
+    if discriminators is None:
+        resolved_disc = (
+            reference_discriminators(task_data, unit, deployment=deployment)
+            if unit
+            else resolve_discriminators(dict(task_data.get("accuracy") or {}), None)
         )
-    passed = measured >= floor.value
-    return dict(
-        passed=passed,
-        detail=f"{said} {measured:.4f} {'>=' if passed else '<'} {floor.value:.4f} "
-        f"({floor.describe()}; count from {source}){note}",
-        measured=measured,
-        **floor_fields(floor),
+    else:
+        resolved_disc = dict(discriminators) or None
+    path = reference_path(task_data, unit, benchmark)
+    entry = load_reference_entry(path, resolved_key, discriminators=resolved_disc)
+    return ReferenceRow(
+        path=path,
+        model_key=resolved_key,
+        discriminators=dict(resolved_disc) if resolved_disc else None,
+        entry=entry,
     )
-
-
-def floor_fields(floor: accuracy_policy.Floor | None) -> dict[str, Any]:
-    """A verdict's fields of ``floor``."""
-    if floor is None:
-        return {}
-    return {
-        "floor": floor.value,
-        "se": floor.se,
-        "samples": floor.samples,
-        "floor_rule": floor.describe(),
-    }
 
 
 def resolve_reference(
@@ -378,18 +263,18 @@ def resolve_reference(
     model_key: str,
     discriminators: Mapping[str, Any] | None = None,
     unit: str | None = None,
+    benchmark: str = DEFAULT_BENCHMARK,
 ) -> float:
-    """Look up this run's anchor, resolving the reference path against the repo.
-
-    ``discriminators`` overrides ``accuracy.discriminators`` for ``unit``.
-    """
-    accuracy = dict(task_data.get("accuracy") or {})
-    reference_yaml = Path(str(resolve_per_unit(accuracy, "reference_yaml", unit)))
-    if not reference_yaml.is_absolute():
-        reference_yaml = Path(str(task_data["trtllm_repo_path"])) / reference_yaml
+    """Look up this run's anchor score, resolving the reference path against the repo."""
     if discriminators is None:
-        discriminators = resolve_discriminators(accuracy, unit)
-    return load_reference_score(reference_yaml, model_key, discriminators=discriminators)
+        discriminators = resolve_discriminators(dict(task_data.get("accuracy") or {}), unit)
+    return lookup_reference_row(
+        task_data,
+        unit,
+        benchmark,
+        model_key=model_key,
+        discriminators=discriminators or {},
+    ).score
 
 
 def resolve_model_key(task_data: Mapping[str, Any], unit: str | None = None) -> str:
@@ -410,17 +295,17 @@ def resolve_model_key(task_data: Mapping[str, Any], unit: str | None = None) -> 
 
 
 __all__ = [
-    "resolve_model_key",
-    "ACCURACY_TIMEOUT_S",
-    "eval_command",
-    "eval_harness_command",
-    "judge_score",
+    "DEFAULT_BENCHMARK",
+    "DISCRIMINATOR_KEYS",
+    "REFERENCES_DIR",
+    "ReferenceRow",
+    "load_reference_entry",
     "load_reference_score",
-    "parse_eval_score",
+    "lookup_reference_row",
+    "reference_discriminators",
+    "reference_path",
     "resolve_discriminators",
-    "resolve_floor",
+    "resolve_model_key",
     "resolve_reference",
-    "run_accuracy_gate",
-    "score_lines",
-    "unparsed_score_detail",
+    "speculation",
 ]

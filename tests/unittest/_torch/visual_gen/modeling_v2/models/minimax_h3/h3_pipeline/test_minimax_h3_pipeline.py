@@ -58,6 +58,7 @@ from tensorrt_llm._torch.visual_gen.quantization.transformer_quant_dispatcher im
 )
 from tensorrt_llm.functional import AllReduceStrategy
 from tensorrt_llm.visual_gen.args import (
+    AttentionConfig,
     BaseQuantAttentionConfig,
     DeCoQuantAttentionConfig,
     ParallelConfig,
@@ -65,6 +66,7 @@ from tensorrt_llm.visual_gen.args import (
     TorchCompileConfig,
     VisualGenArgs,
 )
+from tensorrt_llm.visual_gen.sparse_attention import SolAttentionConfig
 
 from .._pipeline_fixtures import SyntheticH3Pipeline as _SyntheticMiniMaxH3Pipeline
 from .._pipeline_fixtures import _FakeMiniMaxH3Transformer
@@ -245,6 +247,67 @@ def test_pipeline_reuses_static_context_across_joint_denoise_steps(ignore_linear
     torch.testing.assert_close(actual_times, expected_times)
     assert bool(((actual_times >= 0) & (actual_times <= 1)).all())
     assert bool((actual_times[1:] <= actual_times[:-1]).all())
+
+
+def test_pipeline_passes_step_context_explicitly_across_dispatcher_variants() -> None:
+    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.attention_adapters import (
+        H3AttentionRuntime,
+        H3StepContext,
+    )
+
+    pipeline = _SyntheticMiniMaxH3Pipeline()
+    shared_runtime = H3AttentionRuntime()
+    pipeline.attention_runtime = shared_runtime
+    quantized = pipeline.transformer
+    bf16 = _FakeMiniMaxH3Transformer()
+    quantized.attention_runtime = shared_runtime
+    bf16.attention_runtime = shared_runtime
+
+    observed_prepare_contexts: list[tuple[str, object]] = []
+    observed_forward_contexts: list[tuple[str, object]] = []
+    for name, model in (("quantized", quantized), ("bf16", bf16)):
+        orig_prepare = model.prepare_static_context
+        orig_forward = model.forward
+
+        def _wrap_prepare(*args, _name=name, _orig=orig_prepare, **kwargs):
+            observed_prepare_contexts.append((_name, kwargs.get("step_context")))
+            return _orig(*args, **kwargs)
+
+        def _wrap_forward(*args, _name=name, _orig=orig_forward, **kwargs):
+            observed_forward_contexts.append((_name, kwargs.get("step_context")))
+            return _orig(*args, **kwargs)
+
+        model.prepare_static_context = _wrap_prepare
+        model.forward = _wrap_forward
+
+    # Final step (index 2 of 3) runs on bf16 while denoise() restores quantized onto pipeline.transformer.
+    schedule = TransformerQuantSchedule(linear=frozenset({2}))
+    dispatcher = TransformerQuantDispatcher(schedule)
+    dispatcher.add(False, quantized)
+    dispatcher.add(True, bf16)
+    pipeline._transformer_quant_dispatchers = torch.nn.ModuleDict({"transformer": dispatcher})
+    pipeline._transformer_quant_schedules = {"transformer": schedule}
+
+    for _ in range(2):
+        pipeline.forward(
+            prompt="a synthetic prompt",
+            seed=42,
+            height=32,
+            width=32,
+            num_frames=124,
+            frame_rate=24.0,
+            num_inference_steps=4,
+        )
+        assert pipeline.transformer is quantized
+        assert not hasattr(pipeline.attention_runtime, "denoise_step")
+
+    expected_req = [
+        ("quantized", H3StepContext(denoise_step=(0, 3))),
+        ("quantized", H3StepContext(denoise_step=(1, 3))),
+        ("bf16", H3StepContext(denoise_step=(2, 3))),
+    ]
+    assert observed_forward_contexts == expected_req + expected_req
+    assert all(ctx is None for _, ctx in observed_prepare_contexts)
 
 
 def test_shared_denoise_refreshes_cache_state_per_request() -> None:
@@ -429,6 +492,7 @@ def test_pipeline_keeps_torch_compile_enabled(
 
     def _config(torch_compile: TorchCompileConfig) -> SimpleNamespace:
         return SimpleNamespace(
+            device="cuda",
             extra_attrs={},
             mapping=SimpleNamespace(world_size=1, tp_size=1),
             visual_gen_mapping=None,
@@ -509,8 +573,10 @@ def test_modular_manifest_preserves_pipeline_metadata(tmp_path: Path) -> None:
 def test_trtllm_attention_rejects_unvalidated_gpu(
     monkeypatch: pytest.MonkeyPatch, capability: tuple[int, int]
 ) -> None:
-    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: capability)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev=None: capability)
     config = SimpleNamespace(
+        device="cuda",
         extra_attrs={},
         mapping=SimpleNamespace(world_size=1, tp_size=1),
         visual_gen_mapping=None,
@@ -525,13 +591,15 @@ def test_trtllm_attention_rejects_unvalidated_gpu(
 def test_trtllm_attention_accepts_supported_gpu(
     monkeypatch: pytest.MonkeyPatch, capability: tuple[int, int]
 ) -> None:
-    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: capability)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev=None: capability)
     monkeypatch.setattr(
         family_pipeline.BasePipeline,
         "__init__",
         lambda self, config: torch.nn.Module.__init__(self),
     )
     config = SimpleNamespace(
+        device="cuda",
         extra_attrs={},
         mapping=SimpleNamespace(world_size=1, tp_size=1),
         visual_gen_mapping=None,
@@ -542,6 +610,102 @@ def test_trtllm_attention_accepts_supported_gpu(
         cuda_graph=SimpleNamespace(enable=False),
     )
     MiniMaxH3Pipeline(config)
+
+
+def test_trtllm_sol_attention_uses_shared_device_check_when_device_omitted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        family_pipeline.BasePipeline,
+        "__init__",
+        lambda self, config: torch.nn.Module.__init__(self),
+    )
+    config = SimpleNamespace(
+        extra_attrs={},
+        mapping=SimpleNamespace(world_size=1, tp_size=1),
+        visual_gen_mapping=None,
+        parallel=ParallelConfig(),
+        attention=AttentionConfig(
+            backend="TRTLLM",
+            sparse_attention_config=SolAttentionConfig(),
+        ),
+        cache=None,
+        cpu_offload_config=SimpleNamespace(enable=False),
+        cuda_graph=SimpleNamespace(enable=False),
+    )
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev=None: (12, 0))
+    with pytest.raises(
+        NotImplementedError,
+        match=r"MiniMax-H3 currently restricts TRTLLM attention to SM100 or SM103",
+    ) as exc_info:
+        MiniMaxH3Pipeline(config)
+    assert "FastH3 TRTLLM" not in str(exc_info.value)
+
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev=None: (10, 0))
+    MiniMaxH3Pipeline(config)
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_capability",
+        lambda *_args, **_kwargs: pytest.fail(
+            "get_device_capability must not be called when CUDA is unavailable"
+        ),
+    )
+    MiniMaxH3Pipeline(config)
+
+
+def test_trtllm_attention_validates_configured_device(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        family_pipeline.BasePipeline,
+        "__init__",
+        lambda self, config: torch.nn.Module.__init__(self),
+    )
+
+    def _cfg(device: str) -> SimpleNamespace:
+        return SimpleNamespace(
+            device=device,
+            extra_attrs={},
+            mapping=SimpleNamespace(world_size=1, tp_size=1),
+            visual_gen_mapping=None,
+            parallel=ParallelConfig(),
+            attention=SimpleNamespace(backend="TRTLLM"),
+            cache=None,
+            cpu_offload_config=SimpleNamespace(enable=False),
+            cuda_graph=SimpleNamespace(enable=False),
+        )
+
+    queried: list[object] = []
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    for capability in ((10, 0), (10, 3)):
+        queried.clear()
+        monkeypatch.setattr(
+            torch.cuda,
+            "get_device_capability",
+            lambda dev=None, _cap=capability: queried.append(dev) or _cap,
+        )
+        MiniMaxH3Pipeline(_cfg("cuda:1"))
+        assert queried == ["cuda:1"]
+
+    queried.clear()
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_capability",
+        lambda dev=None: queried.append(dev) or (12, 0),
+    )
+    with pytest.raises(NotImplementedError, match="SM100"):
+        MiniMaxH3Pipeline(_cfg("cuda:1"))
+    assert queried == ["cuda:1"]
+
+    def _forbid_query(*_args: object, **_kwargs: object) -> None:
+        pytest.fail("get_device_capability must not be called for CPU or unavailable CUDA")
+
+    monkeypatch.setattr(torch.cuda, "get_device_capability", _forbid_query)
+    MiniMaxH3Pipeline(_cfg("cpu"))
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    MiniMaxH3Pipeline(_cfg("cuda:1"))
 
 
 def test_text_encoder_residency_skips_non_owner_rank(
@@ -1900,10 +2064,10 @@ def test_pipeline_accepts_attention_quant_exclusions(
 
 
 def test_h3_forward_prepares_unquantized_static_context_for_ignore_steps() -> None:
-    """When attention ignore_steps is active, refiner static_context tracks attention_quant_ignored."""
-    from tensorrt_llm._torch.visual_gen.config import create_attention_metadata_state
+    """When attention ignore_steps is active, refiner static_context tracks step_context."""
     from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.attention_adapters import (
         H3ScheduledQuantAttention,
+        H3StepContext,
         H3VanillaAttention,
     )
     from tensorrt_llm._torch.visual_gen.quantization.transformer_quant_dispatcher import (
@@ -1911,22 +2075,21 @@ def test_h3_forward_prepares_unquantized_static_context_for_ignore_steps() -> No
     )
 
     pipeline = _SyntheticMiniMaxH3Pipeline()
-    state = create_attention_metadata_state()
-    assert "attention_quant_ignored" not in state
-    pipeline.transformer.model_config = SimpleNamespace(attention_metadata_state=state)
     pipeline._transformer_quant_schedules = {
         "transformer": TransformerQuantSchedule(attention=frozenset({0}))
     }
     quant_child = H3VanillaAttention(num_heads=2, head_dim=16)
     unquant_child = H3VanillaAttention(num_heads=2, head_dim=16)
-    scheduled = H3ScheduledQuantAttention(
-        quantized=quant_child, unquantized=unquant_child, state=state
-    )
+    scheduled = H3ScheduledQuantAttention(quantized=quant_child, unquantized=unquant_child)
     observed_active: list[object] = []
+    observed_contexts: list[object] = []
     orig_forward = pipeline.transformer.forward
 
     def _recording_forward(**kwargs: object) -> tuple[torch.Tensor, torch.Tensor]:
-        observed_active.append(scheduled.active_adapter)
+        step_ctx = kwargs.get("step_context")
+        assert isinstance(step_ctx, H3StepContext)
+        observed_contexts.append(step_ctx)
+        observed_active.append(scheduled.resolve_adapter(step_ctx))
         return orig_forward(**kwargs)
 
     pipeline.transformer.forward = _recording_forward  # type: ignore[method-assign]
@@ -1957,9 +2120,11 @@ def test_h3_forward_prepares_unquantized_static_context_for_ignore_steps() -> No
         pipeline.transformer.prepared_static_contexts[True]
         is not pipeline.transformer.prepared_static_contexts[False]
     )
-    assert observed_active[0] is unquant_child
-    assert observed_active[1] is quant_child
-    assert state["attention_quant_ignored"] is False
+    assert observed_active == [unquant_child, quant_child]
+    assert observed_contexts == [
+        H3StepContext(denoise_step=(0, 2), attention_quant_ignored=True),
+        H3StepContext(denoise_step=(1, 2), attention_quant_ignored=False),
+    ]
 
 
 def test_h3_forward_combined_linear_and_attention_ignore_steps_and_releases_before_decode() -> None:
@@ -1967,7 +2132,9 @@ def test_h3_forward_combined_linear_and_attention_ignore_steps_and_releases_befo
     import gc
     import weakref
 
-    from tensorrt_llm._torch.visual_gen.config import create_attention_metadata_state
+    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.attention_adapters import (
+        H3StepContext,
+    )
     from tensorrt_llm._torch.visual_gen.quantization.transformer_quant_dispatcher import (
         TransformerQuantDispatcher,
         TransformerQuantSchedule,
@@ -1982,10 +2149,6 @@ def test_h3_forward_combined_linear_and_attention_ignore_steps_and_releases_befo
     pipeline = _SyntheticMiniMaxH3Pipeline()
     quantized = pipeline.transformer
     bf16 = _FakeMiniMaxH3Transformer()
-    quant_state = create_attention_metadata_state()
-    bf16_state = create_attention_metadata_state()
-    quantized.model_config = SimpleNamespace(attention_metadata_state=quant_state)
-    bf16.model_config = SimpleNamespace(attention_metadata_state=bf16_state)
 
     # Overlap schedule across 3 denoising updates (num_inference_steps=4):
     # step 0 -> quantized + attention ignored (True)
@@ -2004,17 +2167,22 @@ def test_h3_forward_combined_linear_and_attention_ignore_steps_and_releases_befo
     def _attach_layout_info(ctx: _TrackableContext, **_kwargs: object) -> None:
         ctx.layout_attached = True
 
-    for name, model, state in (("quantized", quantized, quant_state), ("bf16", bf16, bf16_state)):
+    for name, model in (("quantized", quantized), ("bf16", bf16)):
         model.attach_layout_info = _attach_layout_info
 
         def _make_prepare(
-            _name: str, _model: _FakeMiniMaxH3Transformer, _state: dict[str, object]
-        ) -> Callable[[torch.Tensor, torch.Tensor], _TrackableContext]:
+            _name: str, _model: _FakeMiniMaxH3Transformer
+        ) -> Callable[..., _TrackableContext]:
             def _prepare(
-                encoder_hidden_states: torch.Tensor, position_ids: torch.Tensor
+                encoder_hidden_states: torch.Tensor,
+                position_ids: torch.Tensor,
+                *,
+                step_context: H3StepContext | None = None,
             ) -> _TrackableContext:
                 del encoder_hidden_states, position_ids
-                ignored = bool(_state.get("attention_quant_ignored", False))
+                ignored = (
+                    step_context.attention_quant_ignored if step_context is not None else False
+                )
                 ctx = _TrackableContext(_name, ignored)
                 prepared_refs.append(weakref.ref(ctx))
                 _model.static_context_calls += 1
@@ -2023,17 +2191,17 @@ def test_h3_forward_combined_linear_and_attention_ignore_steps_and_releases_befo
 
             return _prepare
 
-        def _make_forward(
-            _name: str, _state: dict[str, object]
-        ) -> Callable[..., tuple[torch.Tensor, torch.Tensor]]:
+        def _make_forward(_name: str) -> Callable[..., tuple[torch.Tensor, torch.Tensor]]:
             def _forward(
                 *,
                 hidden_states: torch.Tensor,
                 audio_hidden_states: torch.Tensor,
                 static_context: _TrackableContext,
+                step_context: H3StepContext | None = None,
                 **_kwargs: object,
             ) -> tuple[torch.Tensor, torch.Tensor]:
-                active_ignored = bool(_state.get("attention_quant_ignored", False))
+                assert step_context is not None
+                active_ignored = step_context.attention_quant_ignored
                 step_records.append(
                     (
                         _name,
@@ -2047,8 +2215,8 @@ def test_h3_forward_combined_linear_and_attention_ignore_steps_and_releases_befo
 
             return _forward
 
-        model.prepare_static_context = _make_prepare(name, model, state)
-        model.forward = _make_forward(name, state)
+        model.prepare_static_context = _make_prepare(name, model)
+        model.forward = _make_forward(name)
 
     decode_alive_counts: list[int] = []
     orig_decode_latents = pipeline.decode_latents

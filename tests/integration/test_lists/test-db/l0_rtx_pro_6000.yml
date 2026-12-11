@@ -34,8 +34,6 @@ l0_rtx_pro_6000:
   # DeepSeek-V4.1 on SM120: CSA2 FlashInfer helper, MXFP8 projections and model loading.
   - unittest/_torch/attention/sparse/csa2
   - unittest/_torch/modeling/test_modeling_deepseekv41.py
-  - unittest/_torch/visual_gen/test_attention_flashinfer.py
-  - unittest/_torch/visual_gen/test_attention_deco.py
   - unittest/_torch/visual_gen/modeling_v2/catalog/attention/test_deco_attention.py
   - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/components/test_dense_attention.py::test_h3_deco_unpadded_ignore_steps_cuda
   - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/components/test_dense_attention.py::test_h3_deco_padded_ignore_steps_cuda
@@ -65,7 +63,6 @@ l0_rtx_pro_6000:
   - unittest/_torch/modeling_v2/models/qwen3_5
   - unittest/_torch/modeling_v2/gemm/test_modeling_v2_cublas_mm.py
   - unittest/_torch/modeling_v2/quantization/test_modeling_v2_fp4_quantize.py
-  - test_e2e.py::test_ptp_quickstart_bert[VANILLA-BertForSequenceClassification-bert/bert-base-uncased-yelp-polarity]
   - test_e2e.py::test_ptp_quickstart_bert[TRTLLM-BertForSequenceClassification-bert/bert-base-uncased-yelp-polarity]
   - test_e2e.py::test_ptp_quickstart_advanced[Qwen3-30B-A3B-Qwen3/Qwen3-30B-A3B] # 3mins
   - test_e2e.py::test_ptp_quickstart_advanced[Qwen3-30B-A3B_fp8_hf-Qwen3/saved_models_Qwen3-30B-A3B_fp8_hf] # 3mins
@@ -93,6 +90,8 @@ l0_rtx_pro_6000:
   - accuracy/test_llm_api_pytorch.py::TestQwen3_6_35B_A3B::test_nvfp4_w4a16
   - accuracy/modeling_v2/qwen3_5/qwen3_8_27b_nvfp4__sm_120__tp1/test_accuracy.py::TestModelingV2Qwen3827BNvfp4Sm120Tp1::test_gsm8k_and_shared_prefix_retrieval
   - accuracy/modeling_v2/qwen3_5/qwen3_8_27b_nvfp4__sm_120__tp1/test_accuracy.py::TestModelingV2Qwen3827BNvfp4Sm120Tp1::test_shared_prefix_retrieval_two_before_end
+  - unittest/_torch/visual_gen/test_attention_flashinfer.py
+  - unittest/_torch/visual_gen/test_attention_deco.py
 
 - condition:
     ranges:
