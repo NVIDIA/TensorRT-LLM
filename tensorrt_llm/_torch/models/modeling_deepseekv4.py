@@ -696,9 +696,9 @@ def _call_child_load_weights(
     """Forward ``allow_partial_loading`` to child loaders that support it.
 
     MXFP4 MoE backends (``MXFP4WeightFusedMoEMethod`` / ``WFP4A16FusedMoEMethod``)
-    do not implement partial expert subsets; whole-layer MoE buckets are validated
-    up-front by ``_validate_forced_full_moe_layers`` and loaded via their in-place
-    full-layer path.
+    do not implement partial expert subsets; local expert weights are staged
+    across partial buckets by ``_stage_forced_full_moe_weights`` and loaded via
+    their in-place full-layer path once complete.
     """
     if (
         allow_partial_loading
@@ -729,69 +729,54 @@ class DeepseekV4WeightLoader:
             num_mtp_layers=int(getattr(self.config, "num_nextn_predict_layers", 1) or 1),
         )
 
-    def _validate_forced_full_moe_layers(self, weights: Dict, skip_modules: List[str] = []) -> None:
-        """Ensure forced-full MXFP4 MoE layers arrive whole-layer per partial bucket."""
+    def _stage_forced_full_moe_weights(
+        self, stage_key: str, module: nn.Module, module_weights: Dict
+    ) -> Optional[Dict]:
+        """Stage local MXFP4 MoE weights across partial buckets until a full layer is ready.
+
+        Non-local experts are discarded before staging. Once every expected
+        weight and scale for ``initial_local_expert_ids`` has arrived, returns
+        the complete local-expert dict and clears the staged entry.
+        """
         from ..moe.fused_moe.quantization import WFP4A16FusedMoEMethod
 
-        num_hidden = int(getattr(self.config, "num_hidden_layers", 0))
-        ckpt_mtp = int(getattr(self.config, "num_nextn_predict_layers", 0) or 0)
-        proj_map = {"down_proj": "w2", "up_proj": "w3", "gate_proj": "w1"}
-        for name, module in self.model.named_modules():
-            if not getattr(module, "_parameters", None):
-                continue
-            if any(skip in name for skip in skip_modules):
-                continue
-            names = name.split(".")
-            is_experts = names[-1] == "experts"
-            is_backend = names[-1] == "backend" and is_moe_weight_owner(module)
-            if not (is_experts or is_backend) or not _is_forced_full_moe_method(module):
-                continue
-            if (
-                "model.layers" in name
-                and len(names) > 2
-                and int(names[2]) >= num_hidden
-                and ckpt_mtp
-            ):
-                mtp_idx = int(names[2]) - num_hidden
-                names[2] = str(mtp_idx % ckpt_mtp + num_hidden)
-            prefix = ".".join(names[:-1] if is_backend else names)
-            mod_weights = filter_weights(prefix, weights)
-            if not mod_weights:
-                continue
-            local_ids = set(getattr(module, "initial_local_expert_ids", ()))
-            if not local_ids:
-                continue
-            quant_method = getattr(module, "quant_method", None) or getattr(
-                getattr(module, "backend", None), "quant_method", None
-            )
-            scale_suffix = (
-                "weight_scale_inv"
-                if isinstance(quant_method, WFP4A16FusedMoEMethod)
-                else "weight_scale"
-            )
-            renamed = set()
-            for k in mod_weights:
-                for old, new in proj_map.items():
-                    if old in k:
-                        k = k.replace(old, new)
-                        break
-                renamed.add(k)
-            expected = [
-                f"{eid}.{proj}.{kind}"
-                for eid in sorted(local_ids)
-                for proj in ("w1", "w2", "w3")
-                for kind in ("weight", scale_suffix)
-            ]
-            present = [k for k in expected if k in renamed]
-            if not present:
-                continue
-            missing = [k for k in expected if k not in renamed]
-            if missing:
-                raise ValueError(
-                    f"DeepSeek-V4 partial load for MXFP4 MoE layer {prefix!r} requires a complete "
-                    f"layer of local experts per bucket ({len(present)}/{len(expected)} present; "
-                    f"missing e.g. {missing[:6]})"
-                )
+        local_ids = getattr(module, "initial_local_expert_ids", None)
+        if local_ids is None:
+            local_ids = getattr(getattr(module, "backend", None), "initial_local_expert_ids", ())
+        local_ids = set(local_ids)
+        if not local_ids:
+            return module_weights
+        local_weights = {
+            k: v
+            for k, v in module_weights.items()
+            if k.split(".", 1)[0].isdigit() and int(k.split(".", 1)[0]) in local_ids
+        }
+        if not local_weights:
+            return None
+        quant_method = getattr(module, "quant_method", None) or getattr(
+            getattr(module, "backend", None), "quant_method", None
+        )
+        scale_suffix = (
+            "weight_scale_inv"
+            if isinstance(quant_method, WFP4A16FusedMoEMethod)
+            else "weight_scale"
+        )
+        expected = [
+            f"{eid}.{proj}.{kind}"
+            for eid in sorted(local_ids)
+            for proj in ("w1", "w2", "w3")
+            for kind in ("weight", scale_suffix)
+        ]
+        moe_staging = self.model.__dict__.setdefault("_v4_partial_moe_staging", {})
+        if stage_key not in moe_staging and all(k in local_weights for k in expected):
+            return local_weights
+        bucket = moe_staging.setdefault(stage_key, {})
+        for k, v in local_weights.items():
+            t = v if isinstance(v, torch.Tensor) else v[:]
+            bucket[k] = t.detach().cpu().clone()
+        if all(k in bucket for k in expected):
+            return moe_staging.pop(stage_key)
+        return None
 
     def load_weights(
         self,
@@ -805,8 +790,8 @@ class DeepseekV4WeightLoader:
             weights: Mapping of raw or HF-style checkpoint keys to tensors or slices.
             skip_modules: Substring patterns for module paths to skip.
             allow_partial_loading: If True, accept an incomplete bucket of weights for
-                incremental refit; absent modules are skipped while MXFP4 MoE layers
-                must arrive complete per bucket.
+                incremental refit; absent modules are skipped and split MXFP4 MoE
+                local-expert weights are staged on CPU until each layer is complete.
         """
         # Opt-in WAR (TRTLLM_PINNED_WEIGHT_STAGING=1) for drivers where
         # pageable H2D copies stall during weight loading; staging buffers
@@ -1133,14 +1118,13 @@ class DeepseekV4WeightLoader:
                 getattr(module, attr).data.copy_(weights[key][:])
             return True
 
-        if allow_partial_loading:
-            self._validate_forced_full_moe_layers(weights, skip_modules=skip_modules)
         sink_loaded_attns: set[int] = set()
         sink_candidate_attns: list[tuple[str, nn.Module]] = []
 
         for name, module in tqdm(all_named_modules.items(), desc="Loading weights"):
             if name.startswith("draft_model"):
                 continue
+            orig_name = name
             if name.endswith("experts.backend"):
                 # Bound the resident file cache at one MoE layer instead of
                 # allowing it to accumulate for the entire checkpoint.
@@ -1475,11 +1459,10 @@ class DeepseekV4WeightLoader:
                         },
                     )
                     if allow_partial_loading and _is_forced_full_moe_method(module):
-                        local_ids = set(getattr(module, "initial_local_expert_ids", ()))
-                        if local_ids and not any(
-                            k.split(".", 1)[0].isdigit() and int(k.split(".", 1)[0]) in local_ids
-                            for k in module_weights
-                        ):
+                        module_weights = self._stage_forced_full_moe_weights(
+                            orig_name, module, module_weights
+                        )
+                        if module_weights is None:
                             if mark_consumed:
                                 weights.mark_consumed(name)
                             continue
@@ -1508,11 +1491,10 @@ class DeepseekV4WeightLoader:
                         },
                     )
                     if allow_partial_loading and _is_forced_full_moe_method(module):
-                        local_ids = set(getattr(module, "initial_local_expert_ids", ()))
-                        if local_ids and not any(
-                            k.split(".", 1)[0].isdigit() and int(k.split(".", 1)[0]) in local_ids
-                            for k in module_weights
-                        ):
+                        module_weights = self._stage_forced_full_moe_weights(
+                            orig_name, module, module_weights
+                        )
+                        if module_weights is None:
                             if mark_consumed:
                                 weights.mark_consumed(parent_name)
                             continue
@@ -4366,7 +4348,19 @@ class DeepseekV4ForCausalLM(SpecDecOneEngineForCausalLM[DeepseekV4Model, Pretrai
     def _post_load_decoder_layers(self) -> nn.ModuleList:
         return self.model.layers[: self.config.num_hidden_layers]
 
+    def pre_reload_weights(self) -> None:
+        staged = self.__dict__.get("_v4_partial_moe_staging")
+        if staged:
+            staged.clear()
+
     def post_load_weights(self):
+        moe_staged = self.__dict__.get("_v4_partial_moe_staging")
+        if moe_staged:
+            leftover = [f"moe:{k}" for k in sorted(moe_staged)]
+            raise ValueError(
+                "DeepSeek-V4 partial weight update finished with incomplete staged "
+                f"weights: {leftover[:8]}"
+            )
         super().post_load_weights()
         layers = self._post_load_decoder_layers()
         last_idx = len(layers) - 1

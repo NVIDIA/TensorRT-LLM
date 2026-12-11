@@ -4129,6 +4129,97 @@ def test_deepseek_v41_partial_loading_skips_missing_modules_and_keeps_unexpected
     with pytest.raises(RuntimeError, match="TRTLLM_ENGRAM_DISABLE_NODE_SHARE"):
         ml_engram.reload(engram_holder, {}, allow_partial_loading=True)
 
+    # 10. Split MXFP4 MoE buckets discard non-local experts, clone local experts off caller
+    #     buffers across buckets, load whole-layer once complete, and reject leftovers.
+    from tensorrt_llm._torch.moe.fused_moe.quantization import W4A8MXFP4MXFP8TRTLLMGenFusedMoEMethod
+
+    class _FakeMXFP4Experts(nn.Module):
+        def __init__(self, local_ids: list[int]):
+            super().__init__()
+            self.weight = nn.Parameter(torch.zeros(1))
+            self.initial_local_expert_ids = local_ids
+            self.quant_method = W4A8MXFP4MXFP8TRTLLMGenFusedMoEMethod.__new__(
+                W4A8MXFP4MXFP8TRTLLMGenFusedMoEMethod
+            )
+            self.loaded_calls: list[dict[str, torch.Tensor]] = []
+
+        def load_weights(self, weights: list[dict[str, torch.Tensor]]) -> None:
+            self.loaded_calls.append(weights[0])
+
+    moe_model = _FakeModel()
+    moe_experts = _FakeMXFP4Experts([0, 2])
+    moe_model.model.layers[0].mlp.experts = moe_experts
+    moe_model.pre_reload_weights()
+
+    w0_1 = torch.full((4, 16), 1, dtype=torch.int8)
+    s0_1 = torch.full((4, 1), 120, dtype=torch.uint8)
+    w0_2 = torch.full((4, 16), 2, dtype=torch.int8)
+    s0_2 = torch.full((4, 1), 121, dtype=torch.uint8)
+    w0_3 = torch.full((4, 16), 3, dtype=torch.int8)
+    s0_3 = torch.full((4, 1), 122, dtype=torch.uint8)
+    w2 = torch.full((4, 16), 4, dtype=torch.int8)
+    s2 = torch.full((4, 1), 123, dtype=torch.uint8)
+
+    # Non-local expert 1 alone is ignored and creates no staging entry.
+    v41.DeepseekV41WeightLoader(moe_model).load_weights(
+        {
+            "layers.0.ffn.experts.1.w1.weight": w2,
+            "layers.0.ffn.experts.1.w1.scale": s2,
+        },
+        allow_partial_loading=True,
+    )
+    assert moe_experts.loaded_calls == []
+    assert not moe_model.__dict__.get("_v4_partial_moe_staging")
+
+    # Bucket 1 delivers expert 0 (with w3.scale deferred to bucket 2) plus non-local expert 1.
+    v41.DeepseekV41WeightLoader(moe_model).load_weights(
+        {
+            "layers.0.ffn.experts.0.w1.weight": w0_1,
+            "layers.0.ffn.experts.0.w1.scale": s0_1,
+            "layers.0.ffn.experts.0.w2.weight": w0_2,
+            "layers.0.ffn.experts.0.w2.scale": s0_2,
+            "layers.0.ffn.experts.0.w3.weight": w0_3,
+            "layers.0.ffn.experts.1.w2.weight": w2,
+        },
+        allow_partial_loading=True,
+    )
+    assert moe_experts.loaded_calls == []
+    # Mutate caller buffers in place to verify staging detached/cloned them.
+    w0_1.fill_(99)
+    s0_1.fill_(99)
+
+    # Bucket 2 completes expert 0's w3.scale and expert 2 -> single full-layer load.
+    v41.DeepseekV41WeightLoader(moe_model).load_weights(
+        {
+            "layers.0.ffn.experts.0.w3.scale": s0_3,
+            "layers.0.ffn.experts.2.w1.weight": w2,
+            "layers.0.ffn.experts.2.w1.scale": s2,
+            "layers.0.ffn.experts.2.w2.weight": w2,
+            "layers.0.ffn.experts.2.w2.scale": s2,
+            "layers.0.ffn.experts.2.w3.weight": w2,
+            "layers.0.ffn.experts.2.w3.scale": s2,
+        },
+        allow_partial_loading=True,
+    )
+    assert len(moe_experts.loaded_calls) == 1
+    loaded_moe = moe_experts.loaded_calls[0]
+    assert not any(k.startswith("1.") for k in loaded_moe)
+    assert torch.equal(loaded_moe["0.w1.weight"], torch.full((4, 16), 1, dtype=torch.uint8))
+    assert torch.equal(loaded_moe["0.w1.weight_scale"], torch.full((4, 1), 120, dtype=torch.uint8))
+    assert not moe_model.__dict__.get("_v4_partial_moe_staging")
+
+    # Truncated refit (expert 0 only) fails loudly at post_load_weights; pre_reload_weights clears.
+    v41.DeepseekV41WeightLoader(moe_model).load_weights(
+        {"layers.0.ffn.experts.0.w1.weight": w0_2}, allow_partial_loading=True
+    )
+    with pytest.raises(ValueError, match="moe:model.layers.0.mlp.experts"):
+        moe_model.post_load_weights()
+    vlm_pre = DeepseekV41ForConditionalGeneration.__new__(DeepseekV41ForConditionalGeneration)
+    nn.Module.__init__(vlm_pre)
+    vlm_pre.llm = moe_model
+    vlm_pre.pre_reload_weights()
+    assert not moe_model.__dict__.get("_v4_partial_moe_staging")
+
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_private_engram_table_refit_preserves_storage_and_lookups(monkeypatch):

@@ -3744,8 +3744,6 @@ class DeepseekV41WeightLoader(DeepseekV4WeightLoader):
             self.census = census
             self._forwarded = _V41ForwardedWeights(retained, census)
             weights = ConsumableWeightsDict.take_ownership(weights, self._forwarded)
-        if allow_partial_loading:
-            self._validate_forced_full_moe_layers(weights, skip_modules=skip_modules)
         attention_subtrees = []
         attn_staging = (
             self.model.__dict__.setdefault("_v41_partial_attn_staging", {})
@@ -4090,6 +4088,7 @@ class DeepseekV41ForCausalLM(DeepseekV4ForCausalLM):
         return self.model.layers[:end]
 
     def pre_reload_weights(self) -> None:
+        super().pre_reload_weights()
         for attr in ("_v41_partial_raw_staging", "_v41_partial_attn_staging"):
             staged = self.__dict__.get(attr)
             if staged:
@@ -4098,11 +4097,14 @@ class DeepseekV41ForCausalLM(DeepseekV4ForCausalLM):
     def post_load_weights(self):
         raw_staged = self.__dict__.get("_v41_partial_raw_staging")
         attn_staged = self.__dict__.get("_v41_partial_attn_staging")
+        moe_staged = self.__dict__.get("_v4_partial_moe_staging")
         leftover: list[str] = []
         if raw_staged:
             leftover.extend(f"raw:{k}" for k in sorted(raw_staged))
         if attn_staged:
             leftover.extend(f"attn:{k}" for k in sorted(attn_staged))
+        if moe_staged:
+            leftover.extend(f"moe:{k}" for k in sorted(moe_staged))
         if leftover:
             raise ValueError(
                 "DeepSeek-V4.1 partial weight update finished with incomplete staged "
