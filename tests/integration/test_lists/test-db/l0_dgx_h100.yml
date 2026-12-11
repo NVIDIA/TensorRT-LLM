@@ -49,6 +49,14 @@ l0_dgx_h100:
   - accuracy/test_disaggregated_serving.py::TestDeepSeekV3Lite::test_gen_only_sync
   - accuracy/test_disaggregated_serving.py::TestQwen3_5_4B::test_mismatched_block_reuse
   - unittest/llmapi/apps/test_disagg_serving_perf_metrics.py
+  - disaggregated/test_auto_scaling.py::test_service_discovery[http-kv_cache_aware]
+  - disaggregated/test_auto_scaling.py::test_worker_restart[etcd-load_balancing]
+  - disaggregated/test_auto_scaling.py::test_worker_restart[etcd-round_robin]
+  - disaggregated/test_auto_scaling.py::test_minimal_instances[etcd-round_robin]
+  - disaggregated/test_auto_scaling.py::test_disagg_server_restart[etcd-round_robin]
+  - disaggregated/test_auto_scaling.py::test_worker_restart[http-load_balancing]
+  - disaggregated/test_auto_scaling.py::test_minimal_instances[http-round_robin]
+  - disaggregated/test_auto_scaling.py::test_disagg_server_restart[http-round_robin]
 - condition:
     ranges:
       system_gpu_count:
@@ -113,16 +121,6 @@ l0_dgx_h100:
   - accuracy/test_disaggregated_serving.py::TestQwen3_8B::test_gen_first[block_reuse]
   - accuracy/test_disaggregated_serving.py::TestDeepSeekV3Lite::test_gen_first[noadp-mtp0]
   - accuracy/test_disaggregated_serving.py::TestDeepSeekV3Lite::test_gen_first[adp-mtp2]
-  - disaggregated/test_auto_scaling.py::test_service_discovery[etcd-round_robin]
-  - disaggregated/test_auto_scaling.py::test_worker_restart[etcd-load_balancing]
-  - disaggregated/test_auto_scaling.py::test_worker_restart[etcd-round_robin]
-  - disaggregated/test_auto_scaling.py::test_minimal_instances[etcd-round_robin]
-  - disaggregated/test_auto_scaling.py::test_disagg_server_restart[etcd-round_robin]
-  - disaggregated/test_auto_scaling.py::test_service_discovery[http-round_robin]
-  - disaggregated/test_auto_scaling.py::test_service_discovery[http-kv_cache_aware]
-  - disaggregated/test_auto_scaling.py::test_worker_restart[http-load_balancing]
-  - disaggregated/test_auto_scaling.py::test_minimal_instances[http-round_robin]
-  - disaggregated/test_auto_scaling.py::test_disagg_server_restart[http-round_robin]
 - condition:
     ranges:
       system_gpu_count:

@@ -314,3 +314,48 @@ def test_http_status_probe_enforces_total_timeout_on_trickle_response() -> None:
                 await runner.cleanup()
 
     asyncio.run(_run())
+
+
+def test_wait_for_port_released_blocks_active_listener_and_allows_time_wait() -> None:
+    """The bind probe fails on a live listener but passes once only TIME_WAIT remains."""
+    import socket
+
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    listener.bind(("127.0.0.1", 0))
+    listener.listen()
+    port = listener.getsockname()[1]
+    client = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        with pytest.raises(TimeoutError):
+            asyncio.run(wait_for_port_released(port, timeout=0.05, interval=0.02))
+        client.connect(("127.0.0.1", port))
+        accepted, _ = listener.accept()
+        # The accepted socket closes first, so its endpoint lingers in
+        # TIME_WAIT on `port`; the SO_REUSEADDR probe still binds.
+        accepted.close()
+        listener.close()
+        assert asyncio.run(wait_for_port_released(port, timeout=1.0, interval=0.05)) is True
+    finally:
+        client.close()
+        listener.close()
+
+
+def test_wait_for_disagg_server_ready_forwards_min_worker_counts(monkeypatch) -> None:
+    """min_ctx_workers/min_gen_workers reach the readiness status check."""
+    calls = []
+
+    async def _status_poll(*args, **kwargs):
+        calls.append((args, kwargs))
+        return True
+
+    monkeypatch.setattr(disagg_test_utils, "_wait_for_disagg_server_status", _status_poll)
+
+    ready = asyncio.run(
+        wait_for_disagg_server_ready(port=1234, min_ctx_workers=2, min_gen_workers=2, interval=0.05)
+    )
+
+    assert ready is True
+    assert calls[0][0][:2] == (1234, True)
+    assert calls[0][1]["min_ctx_workers"] == 2
+    assert calls[0][1]["min_gen_workers"] == 2
