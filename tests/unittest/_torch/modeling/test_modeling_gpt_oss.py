@@ -56,6 +56,94 @@ def test_gpt_oss_prefers_python_transceiver() -> None:
     assert GptOssForCausalLM.get_preferred_transceiver_runtime() == "PYTHON"
 
 
+def test_gpt_oss_hf_config_without_rope_scaling_factor() -> None:
+    """HF GptOssConfig with num_experts but no rope_scaling_factor must construct cleanly."""
+    from unittest.mock import patch
+
+    import tensorrt_llm._torch.models.modeling_gpt_oss as modeling_gpt_oss
+
+    hf_cfg = GptOssConfig(
+        num_hidden_layers=1,
+        hidden_size=256,
+        intermediate_size=256,
+        head_dim=64,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        num_local_experts=4,
+        num_experts_per_tok=2,
+        vocab_size=1024,
+        sliding_window=128,
+        rope_scaling={
+            "rope_type": "yarn",
+            "factor": 32.0,
+            "beta_fast": 32.0,
+            "beta_slow": 1.0,
+            "original_max_position_embeddings": 4096,
+            "rope_theta": 150000.0,
+        },
+        torch_dtype=torch.bfloat16,
+    )
+    # Simulate transformers >= 5.x where num_experts is exposed without rope_scaling_factor
+    hf_cfg.num_experts = hf_cfg.num_local_experts
+    assert hasattr(hf_cfg, "num_experts")
+    assert not hasattr(hf_cfg, "rope_scaling_factor")
+
+    model_config = ModelConfig(
+        pretrained_config=hf_cfg,
+        mapping=Mapping(world_size=1, tp_size=1, pp_size=1),
+    )
+    with patch.object(modeling_gpt_oss,
+                      "Transformer",
+                      return_value=torch.nn.Module()):
+        model = GptOssForCausalLM(model_config)
+    assert model.config.rope_scaling["factor"] == 32.0
+    assert model.config.num_local_experts == 4
+    assert model.config.num_experts_per_tok == 2
+
+
+def test_gpt_oss_legacy_config_with_rope_scaling_factor() -> None:
+    """Legacy non-HF GptOssConfig with rope_scaling_factor must map into HF fields."""
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    import tensorrt_llm._torch.models.modeling_gpt_oss as modeling_gpt_oss
+
+    legacy_cfg = SimpleNamespace(
+        num_hidden_layers=1,
+        hidden_size=256,
+        intermediate_size=256,
+        head_dim=64,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        num_experts=8,
+        experts_per_token=2,
+        vocab_size=1024,
+        sliding_window=128,
+        initial_context_length=4096,
+        rope_theta=150000.0,
+        rope_scaling_factor=32.0,
+        rope_ntk_alpha=1.0,
+        rope_ntk_beta=32.0,
+        torch_dtype=torch.bfloat16,
+    )
+    model_config = ModelConfig(
+        pretrained_config=legacy_cfg,
+        mapping=Mapping(world_size=1, tp_size=1, pp_size=1),
+    )
+    with patch.object(modeling_gpt_oss,
+                      "Transformer",
+                      return_value=torch.nn.Module()):
+        model = GptOssForCausalLM(model_config)
+    assert model.config.num_local_experts == 8
+    assert model.config.num_experts_per_tok == 2
+    assert model.config.rope_scaling == {
+        "factor": 32.0,
+        "beta_fast": 32.0,
+        "beta_slow": 1.0,
+        "original_max_position_embeddings": 4096,
+    }
+
+
 def _resolve_gpt_oss_kv_cache_manager_v2(**llm_args_kwargs) -> bool:
     """Resolve the GPT-OSS preference through the model-loading path."""
     llm_args = TorchLlmArgs(model="/tmp/dummy_model", **llm_args_kwargs)
