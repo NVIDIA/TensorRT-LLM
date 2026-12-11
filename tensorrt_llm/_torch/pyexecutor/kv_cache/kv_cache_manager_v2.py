@@ -2535,6 +2535,7 @@ class KVCacheManagerV2(BaseResourceManager):
     # declared on the class so stubs built without __init__ read safe defaults.
     # __init__ replaces every map with a fresh per-instance dict.
     _defer_decode_resize_requested: bool = False
+    _enable_kv_pool_rebalance: bool = False
     _defer_decode_resize_flag: Optional[bool] = None
     _swa_life_cycles_cached: list[tuple[int, int]] | None = None
     _lazy_max_cap: Optional[int] = None
@@ -3705,6 +3706,7 @@ class KVCacheManagerV2(BaseResourceManager):
         self._kept_growth_slack: dict[int, int] = {}
         # Opt-in block-granular deferred decode resize / history sync state.
         self._defer_decode_resize_requested = bool(kv_cache_config.defer_decode_resize)
+        self._enable_kv_pool_rebalance = bool(kv_cache_config.enable_kv_pool_rebalance)
         self._defer_decode_resize_flag: Optional[bool] = None
         self._swa_life_cycles_cached: list[tuple[int, int]] | None = None
         self._lazy_max_cap: Optional[int] = None
@@ -7119,6 +7121,8 @@ class KVCacheManagerV2(BaseResourceManager):
                 ineligible_reason = "kv_connector_manager enabled"
             elif self._sparse_kv_offload is not None:
                 ineligible_reason = "sparse KV offload enabled"
+            elif self._enable_kv_pool_rebalance:
+                ineligible_reason = "enable_kv_pool_rebalance=True"
             self._defer_decode_resize_flag = ineligible_reason is None
             if self.mapping.rank == 0:
                 if self._defer_decode_resize_flag:

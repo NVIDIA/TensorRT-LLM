@@ -96,7 +96,7 @@ def _make_stub_manager(
 
     false_attrs = (
         "is_draft enable_block_reuse _has_cp_helix kv_compression_manages_history "
-        "enable_swa_scratch_reuse _keep_growth_block"
+        "enable_swa_scratch_reuse _keep_growth_block _enable_kv_pool_rebalance"
     ).split()
     none_attrs = (
         "_sharing _fresh_page_fill kv_connector_manager _sparse_kv_offload "
@@ -434,6 +434,7 @@ def test_swa_lazy_sync_combined_with_disagg_prealloc_and_gating(
         ("tokens_per_block", 1),
         ("kv_connector_manager", types.SimpleNamespace()),
         ("_sparse_kv_offload", types.SimpleNamespace()),
+        ("_enable_kv_pool_rebalance", True),
     ):
         ineligible = _make_stub_manager(tpb=32, max_seq_len=256, defer_decode_resize=True)
         setattr(ineligible, attr, val)

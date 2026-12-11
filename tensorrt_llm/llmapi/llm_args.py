@@ -7057,8 +7057,8 @@ class KvCacheConfig(StrictBaseModel, PybindMirror):
         "per-lifecycle SWA stale-block boundary (works for both full-attention "
         "and SWA models). Only used by base KV cache manager v2 "
         "(SELF/SELFKONLY, non-draft, max_beam_width=1, tokens_per_block>1, "
-        "non-Batch-seated) when enable_block_reuse=False and "
-        "host_cache_size=0; ignored with a warning otherwise.")
+        "non-Batch-seated) when enable_block_reuse=False, host_cache_size=0, "
+        "and enable_kv_pool_rebalance=False; ignored with a warning otherwise.")
 
     # This is a pure python field, not a pybind field. It is only for the Pytorch backend.
     disagg_gen_prealloc_tokens: NonNegativeInt = Field(
