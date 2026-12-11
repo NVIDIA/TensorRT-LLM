@@ -183,18 +183,23 @@ def _validate_speculative_progress(executor: PyExecutor) -> None:
         )
 
 
-def can_park_idle_requests(executor: PyExecutor) -> bool:
+def can_park_idle_requests(executor: PyExecutor, holds_requests: bool = False) -> bool:
     """Agree on quiescence before the existing idle request fetch can block.
 
-    Call only at a group-uniform idle boundary (no pending control request,
-    global live-request count and replicated waiting queue both empty). A
-    completed request can still own a send or save that a KV connector tracks,
-    a cancelled generation receive or a context source claim can still be
-    retiring, a cancellation can still wait for the loop-head vote, and an
-    attention-DP peer can own work absent on rank zero, and a fatal error sets
-    ``is_shutdown`` on its own rank only. Each of these may hold on one rank
-    only, so each counts as busy here rather than at the boundary. Keep the
-    ordinary executor loop progressing until every rank has drained it.
+    Every rank calls it together: with attention DP at a group-uniform idle
+    boundary (no pending control request, global live-request count and
+    replicated waiting queue both empty), and without it after rank 0's count
+    probe proposed to wait for a request (``IdleRequestNotification.count``).
+    There each rank reads its own live and waiting requests, which a fatal
+    error clears on its own rank only, so a rank that still holds some
+    (``holds_requests``) votes busy. A completed request can still own a send
+    or save that a KV connector tracks, a cancelled generation receive or a
+    context source claim can still be retiring, a cancellation can still wait
+    for the loop-head vote, and an attention-DP peer can own work absent on
+    rank zero, and a fatal error sets ``is_shutdown`` on its own rank only.
+    Each of these may hold on one rank only, so each counts as busy here
+    rather than at the boundary. Keep the ordinary executor loop progressing
+    until every rank has drained it.
 
     A context send that only the KV cache transceiver tracks is not busy here.
     As without notification, the idle fetch then waits no longer than the
@@ -204,7 +209,8 @@ def can_park_idle_requests(executor: PyExecutor) -> bool:
     """
     transceiver = executor.kv_cache_transceiver
     pending = (
-        executor.is_shutdown
+        holds_requests
+        or executor.is_shutdown
         or executor._has_pending_connector_transfers()
         or (transceiver is not None and not transceiver.check_gen_transfer_complete())
         or executor.disagg.has_local_retiring_gen_receives
