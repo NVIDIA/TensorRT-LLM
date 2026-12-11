@@ -245,9 +245,7 @@ def _kv_replica(tp):
                 # The merge writing o_proj's E4M3 input: the bytes of the BF16 result's static quant.
                 # static_quantize_e4m3_per_tensor: FP32(BF16) x (1 / s), round to nearest.
                 out_scale = torch.tensor([_OUT_SCALE], dtype=torch.float32, device="cuda")
-                expected_fp8 = (outs["fused"].float() * (1.0 / out_scale)).to(
-                    torch.float8_e4m3fn
-                )
+                expected_fp8 = (outs["fused"].float() * (1.0 / out_scale)).to(torch.float8_e4m3fn)
                 assert torch.equal(
                     outs.pop("fused_fp8").view(torch.uint8), expected_fp8.view(torch.uint8)
                 ), (lens, q_len, enable_pdl)

@@ -466,8 +466,8 @@ def _mpi_pool_flashinfer_python_args() -> list[str] | None:
     """Return worker bootstrap args to isolate FlashInfer workspaces per rank."""
     from tensorrt_llm.executor import mpi_session
 
-    workspace_managed = (
-        os.environ.get(mpi_session._FLASHINFER_WORKSPACE_MANAGED_ENV) == "1")
+    workspace_managed = (os.environ.get(
+        mpi_session._FLASHINFER_WORKSPACE_MANAGED_ENV) == "1")
     workspace_root = mpi_session._resolve_flashinfer_workspace_isolation(
         os.environ,
         workspace_managed=workspace_managed,
@@ -491,8 +491,9 @@ def mpi_pool_executor(request):
     """
     num_workers = request.param
     python_args = _mpi_pool_flashinfer_python_args()
-    executor_kwargs = ({"python_args": python_args}
-                       if python_args is not None else {})
+    executor_kwargs = ({
+        "python_args": python_args
+    } if python_args is not None else {})
     with MPIPoolExecutor(num_workers, **executor_kwargs) as executor:
         # mpi4py exposes this as a read-only property in current releases.
         # Fall back to the requested value for older releases, but reject a
