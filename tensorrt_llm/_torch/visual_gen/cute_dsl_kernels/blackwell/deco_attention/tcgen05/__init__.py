@@ -117,9 +117,7 @@ def prepare(
     """Carve the buffers of a call from the workspace and fill the operands from raw q, k, v, on the current stream."""
     b, s, h, _ = q.shape
     kernel = _KERNELS[pv]
-    layout = kernel.layout(
-        b, s, h, comp.rank, comp.bases, num_sms(q.device), qk, comp.qk_smoothing
-    )
+    layout = kernel.layout(b, s, h, comp.rank, comp.bases, num_sms(q.device), qk, comp.qk_smoothing)
     buffers = carve(workspace, layout)
     if comp.basis is not None:
         check_caller_basis(comp.basis, kernel.basis(buffers, comp.bases), workspace, layout)

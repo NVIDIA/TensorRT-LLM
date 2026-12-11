@@ -43,7 +43,6 @@ from cutlass import BFloat16, Float32, Int32, Int64
 from cutlass.cute.nvgpu import OperandMajorMode, cpasync, tcgen05
 from cutlass.cute.runtime import from_dlpack
 
-from ... import target
 from ...constants import (
     DEFAULT_QK,
     HEAD_DIM,
@@ -178,9 +177,7 @@ def _launch_chain(
     else:
         encode_kernel(
             q_sfv, k_sfv, q_sf, k_sf, gmax, score_scale, BH * NB, v8_scale, min_prod, rank
-        ).launch(
-            grid=(egrid, 1, 1), block=(encode_threads(qk_channels(rank)), 1, 1), stream=stream
-        )
+        ).launch(grid=(egrid, 1, 1), block=(encode_threads(qk_channels(rank)), 1, 1), stream=stream)
 
 
 def _make_host(config: tuple) -> Callable:
@@ -371,7 +368,17 @@ def run(
     k_mean_addr = k_mean.data_ptr() if (qk_smoothing and k_mean is not None) else 0
     rot_t_addr = hadamard_t(dev).data_ptr() if qk_smoothing else 0
     pdl = pdl_enabled()
-    config = (rank, separate, eig, two_row_sets, rows_mode, pdl, grams is not None, qk, qk_smoothing)
+    config = (
+        rank,
+        separate,
+        eig,
+        two_row_sets,
+        rows_mode,
+        pdl,
+        grams is not None,
+        qk,
+        qk_smoothing,
+    )
     values = (gram_weight, rows_k_addr, ut_k_addr, lens_addr, records_addr, k_mean_addr, rot_t_addr)
 
     # the chain compiles per device and configuration (_make_host)

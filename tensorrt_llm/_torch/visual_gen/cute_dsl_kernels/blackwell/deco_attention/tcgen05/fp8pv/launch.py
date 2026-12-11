@@ -89,7 +89,17 @@ def _get_compiled(
     """Return the kernel compiled for args, kept per key."""
     return compiled(
         _compiled,
-        (device.index, sm_count, qk_channels, qk_dtype, cluster_m, split, pdl, lens, rescale_threshold),
+        (
+            device.index,
+            sm_count,
+            qk_channels,
+            qk_dtype,
+            cluster_m,
+            split,
+            pdl,
+            lens,
+            rescale_threshold,
+        ),
         lambda: (
             PingPongAttention(
                 sm_count,

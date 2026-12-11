@@ -41,7 +41,7 @@ import functools
 import cutlass
 import cutlass.cute as cute
 import cutlass.utils as utils
-from cutlass import BFloat16, Float32, Int32, Int64, Uint16, Uint32
+from cutlass import Float32, Int32, Int64, Uint16, Uint32
 
 from ...common.dsl import Tcgen05Fence, Tcgen05Wait, tcgen05_fence, tcgen05_wait
 from ...common.expmath import RN, f2u, hash01, rcp_or_zero, smoothing_factors, u2f, warp_sum
@@ -175,9 +175,7 @@ def _reduce_k_sum(st, row_sum):
     if st.tidx < 256:
         base = st.vhb + st.tidx * 32
         for e in cutlass.range_constexpr(0, 8, 4):
-            store_vector(
-                sptr(Float32, base + 4 * e, 16), tuple(row_sum[e + i] for i in range(4))
-            )
+            store_vector(sptr(Float32, base + 4 * e, 16), tuple(row_sum[e + i] for i in range(4)))
     cute.arch.sync_threads()
     sa = Float32(0.0)
     if st.tidx < 128:
@@ -456,9 +454,7 @@ def _gram(
             zero = Float32(0.0)
             m = k_sum / nk_f
             m = Float32(cutlass.select_((nk * live > 0) & (m - m == zero), m, zero))
-            _store_smoothing_factors(
-                st, dga, dgb, m, k_sum, nq_f, nk_f, live, record, write_record
-            )
+            _store_smoothing_factors(st, dga, dgb, m, k_sum, nq_f, nk_f, live, record, write_record)
             d_i, k_i = st.sTau[st.tidx], st.sD[st.tidx]
             dga = dga * d_i * d_i
             dgb = cute.arch.fmax(dgb - (k_sum + k_sum) * m + rows_k_count * m * m, zero) * k_i * k_i
@@ -502,7 +498,12 @@ def _gram(
                     s_j = load_vector(sptr(Float32, st.e2b + col, 16), 4)
                     words = []
                     for e in cutlass.range_constexpr(4):
-                        g = gk[c4 * 4 + e] - s_i * m_j[e] - m_i * s_j[e] + rows_k_count * m_i * m_j[e]
+                        g = (
+                            gk[c4 * 4 + e]
+                            - s_i * m_j[e]
+                            - m_i * s_j[e]
+                            + rows_k_count * m_i * m_j[e]
+                        )
                         g = Float32(
                             cutlass.select_(
                                 st.tidx == (c32 * 32 + c4 * 4 + e), cute.arch.fmax(g, zero), g

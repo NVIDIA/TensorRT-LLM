@@ -730,7 +730,8 @@ def smoothing_basis_inputs(
     seq_len = q.shape[1]
     min_rows = min(min_rows, seq_len)
     q_budget, k_budget = (
-        min(seq_len, sample_count(seq_len, rank, rate, min_rows, qk=qk)) for rate in (q_rate, k_rate)
+        min(seq_len, sample_count(seq_len, rank, rate, min_rows, qk=qk))
+        for rate in (q_rate, k_rate)
     )
     if token_tags is not None:
         if valid_seq_lens is not None:
@@ -738,7 +739,13 @@ def smoothing_basis_inputs(
             tokens = positions < valid_seq_lens[:, None]
         if qk_smoothing:
             grams, k_mean = modality_grams_and_k_mean(
-                q, k, token_tags, tokens, q_rows=q_budget, k_rows=k_budget, visual_weight=VISUAL_WEIGHT
+                q,
+                k,
+                token_tags,
+                tokens,
+                q_rows=q_budget,
+                k_rows=k_budget,
+                visual_weight=VISUAL_WEIGHT,
             )
             return None, grams, k_mean
         grams = modality_grams(
@@ -749,9 +756,13 @@ def smoothing_basis_inputs(
     if q_budget == k_budget:
         return rows, None, None
     return (
-        rows,
-        sample_rows(seq_len, q.device, rank, tokens, rate=k_rate, min_rows=min_rows, qk=qk),
-    ), None, None
+        (
+            rows,
+            sample_rows(seq_len, q.device, rank, tokens, rate=k_rate, min_rows=min_rows, qk=qk),
+        ),
+        None,
+        None,
+    )
 
 
 def basis_inputs(

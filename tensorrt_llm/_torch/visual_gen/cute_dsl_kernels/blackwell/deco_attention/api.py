@@ -272,9 +272,7 @@ def workspace_size(
         raise ValueError(f"qk_smoothing must be a bool, got {qk_smoothing!r}")
     rank, bases, _ = _terms(rank, bases, qk)
     _check_seq_len(family, pv, seq_len)
-    return family.workspace_size(
-        batch, seq_len, heads, device, pv, rank, bases, qk, qk_smoothing
-    )
+    return family.workspace_size(batch, seq_len, heads, device, pv, rank, bases, qk, qk_smoothing)
 
 
 def prepare(

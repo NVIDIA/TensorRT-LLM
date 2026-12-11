@@ -297,9 +297,7 @@ def _stage_transform(st, bh, slot):
                 sptr(Uint32, st.hk_base + off, 16), tuple(signs[w] | inv_d[w] for w in range(4))
             )
     c = load_invariant(Float32, record + Int64(TRANSFORM_CENTER) + Int64(st.lane) * Int64(16), 4)
-    store_vector(
-        sptr(Float32, st.c_base + slot * 512 + st.lane * 16, 16), (c[0], c[1], c[2], c[3])
-    )
+    store_vector(sptr(Float32, st.c_base + slot * 512 + st.lane * 16, 16), (c[0], c[1], c[2], c[3]))
     cute.arch.fence_proxy("async.shared", space="cta")
 
 

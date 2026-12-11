@@ -46,7 +46,6 @@ from ...common.dsl import Tcgen05Fence, tcgen05_fence
 from ...common.expmath import (
     bf16x2,
     ex2_sub_f16x2,
-    f2u,
     f16x2x2_to_e4m3x4,
     subnormal_anchor_bias,
     subnormal_scale,

@@ -82,17 +82,13 @@ def _mxfp8_codes(x: list, am: Float32) -> tuple[Uint8, Float32, list]:
     exp_clamped = Uint32(cutlass.select_(exp_pos > Uint32(253), Uint32(253), exp_pos))
     sc = Float32(cutlass.select_(nz, u2f(exp_clamped << Uint32(23)), Float32(0.0)))
     ue8m0 = Uint32(cutlass.select_(nz, exp_clamped, Uint32(0)))
-    inv = Float32(
-        cutlass.select_(nz, u2f((Uint32(254) - exp_clamped) << Uint32(23)), Float32(0.0))
-    )
+    inv = Float32(cutlass.select_(nz, u2f((Uint32(254) - exp_clamped) << Uint32(23)), Float32(0.0)))
     y = _mul2_list(x, inv)
     words = [e4m3x4(y[4 * k], y[4 * k + 1], y[4 * k + 2], y[4 * k + 3]) for k in range(8)]
     return ue8m0.to(Uint8), sc, words
 
 
-def quant32_mxf8_dq_knownmax(
-    x: list, am0: Float32, am1: Float32
-) -> tuple[Uint8, list, list]:
+def quant32_mxf8_dq_knownmax(x: list, am0: Float32, am1: Float32) -> tuple[Uint8, list, list]:
     """Quantize an MXFP8 block of 32 values with known half-block maxima: return (ue8m0_u8, 8 u32 E4M3 words, dq[32])."""
     am = cute.arch.fmax(am0, am1)
     ue8m0, sc, words = _mxfp8_codes(x, am)

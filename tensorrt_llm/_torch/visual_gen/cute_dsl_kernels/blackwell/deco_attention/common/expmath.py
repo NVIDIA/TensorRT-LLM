@@ -172,9 +172,7 @@ def smoothing_factors(ga_diag, gk_diag, m, sa, nq_f, nk_f, live):
     one = Float32(1.0)
     zero = Float32(0.0)
     rms_q = cute.math.sqrt(cute.arch.fmax(ga_diag / nq_f, zero))
-    rms_k = cute.math.sqrt(
-        cute.arch.fmax((gk_diag - (sa + sa) * m + nk_f * m * m) / nk_f, zero)
-    )
+    rms_k = cute.math.sqrt(cute.arch.fmax((gk_diag - (sa + sa) * m + nk_f * m * m) / nk_f, zero))
     min_rms = Float32(QK_SMOOTHING_MIN_RMS)
     max_f = Float32(QK_SMOOTHING_MAX_FACTOR)
     inv_max_f = Float32(1.0 / QK_SMOOTHING_MAX_FACTOR)

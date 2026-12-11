@@ -392,7 +392,9 @@ def transform_gram(st, acc, has_rows: cutlass.Constexpr):
                 gq = acc[i] * (row_d[hh] * col_d[e])
                 gk_c = acc[32 + i] - (row_s[hh] * col_m[e] + row_m[hh] * col_s[e])
                 gk_c = gk_c + nk * (row_m[hh] * col_m[e])
-                gk_c = Float32(cutlass.select_(row_idx == col_idx, cute.arch.fmax(gk_c, zero), gk_c))
+                gk_c = Float32(
+                    cutlass.select_(row_idx == col_idx, cute.arch.fmax(gk_c, zero), gk_c)
+                )
                 gk = gk_c * (row_i[hh] * col_i[e])
                 acc[i] = Float32(cutlass.select_(st.weighted[0] != 0, gq, zero))
                 acc[32 + i] = Float32(cutlass.select_(st.weighted[1] != 0, gk, zero))
