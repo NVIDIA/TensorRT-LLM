@@ -1987,6 +1987,12 @@ class MiniMaxM3VLInputProcessor:
             dtype=torch.int32,
         )
 
+    def get_mm_framing_token_ids(self):
+        # An image is one bracket and a video one bracket per temporal patch,
+        # so both open with VISION_START and close with VISION_END.
+        bracket = [[self._vision_start_token_id]], [[self._vision_end_token_id]]
+        return {"image": bracket, "video": bracket}
+
     @staticmethod
     def _video_frames(video: Any) -> List[Any]:
         """Frames of one raw video item (``VideoData`` or a frame list)."""

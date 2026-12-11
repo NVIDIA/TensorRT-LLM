@@ -16,7 +16,10 @@ from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.input_processor im
 )
 from tensorrt_llm._torch.pyexecutor.config_utils import load_pretrained_config
 from tensorrt_llm.inputs.model_config import resolve_top_level_model_type
-from tensorrt_llm.inputs.multimodal import MULTIMODAL_ENCODER_ITEM_METADATA_KEY
+from tensorrt_llm.inputs.multimodal import (
+    MULTIMODAL_ENCODER_ITEM_METADATA_KEY,
+    MultimodalItemMetadata,
+)
 from tensorrt_llm.inputs.registry import create_input_processor, create_input_processor_with_hash
 from tensorrt_llm.inputs.utils import retrieve_multimodal_placeholder
 from tensorrt_llm.sampling_params import SamplingParams
@@ -148,6 +151,25 @@ def test_image_grid_and_rgb_compositing(processor: ShortcutInputProcessor) -> No
     )
     assert len(truncated) == 2
     assert processor.tokenizer.tokenizer.backend_tokenizer.truncation is None
+
+
+def test_typed_image_delimiter_stays_out_of_the_item(processor: ShortcutInputProcessor) -> None:
+    # An image break or image end token typed directly next to an image is text.
+    ids, extra = create_input_processor_with_hash(processor)(
+        {
+            "prompt": "<end> <nemo:img> <row>",
+            "multi_modal_data": {"image": [Image.new("RGB", (4, 8))]},
+        },
+        SamplingParams(add_special_tokens=False),
+    )
+    assert ids == [3, 1, 2, 1, 3, 2]
+    identity = extra["multimodal_input"]
+    assert identity.multimodal_positions == [1] and identity.multimodal_lengths == [4]
+    # With EVS a video is embedding slots only, so no token closes it either.
+    processor.video_pruning_rate = 0.5
+    video = [("video", 0)]
+    _, layout = processor.find_mm_item_positions([1, 1, 3], video, MultimodalItemMetadata(video))
+    assert layout.multimodal_positions == [0] and layout.multimodal_lengths == [2]
 
 
 def test_patch_order_follows_learned_merge(processor: ShortcutInputProcessor) -> None:
