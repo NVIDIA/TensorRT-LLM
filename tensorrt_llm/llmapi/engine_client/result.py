@@ -430,8 +430,15 @@ class GenerationResultBase:
                             "_wire_generated_only", False)):
             prompt_prefix = getattr(self, "prompt_token_ids", ())
             output._wire_prompt_len = len(prompt_prefix)
-        if not prompt_prefix and (self.sampling_params.exclude_input_from_output
-                                  or getattr(self, "_streaming", False)):
+        # A sequence cancelled before its first token reports no output, so
+        # it gets no forced decoder prefix (and no prefix logprob to match).
+        cancelled_without_tokens = (finish_reasons and finish_reasons[src_idx]
+                                    == tllm.FinishReason.CANCELLED
+                                    and not output.token_ids
+                                    and not output_token_ids[src_idx])
+        if (not prompt_prefix and not cancelled_without_tokens
+                and (self.sampling_params.exclude_input_from_output
+                     or getattr(self, "_streaming", False))):
             decoder_output_prefix = \
                 self.sampling_params._decoder_output_token_prefix
         if self._logprobs_reported_cumulatively:
