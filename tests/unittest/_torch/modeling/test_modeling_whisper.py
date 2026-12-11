@@ -15,7 +15,7 @@
 
 """Unit tests for modeling_whisper.py.
 
-CPU-only parity tests pinning ``WhisperLogMelFrontend`` (the engine-side GPU
+CPU and CUDA parity tests pinning ``WhisperLogMelFrontend`` (the engine-side GPU
 log-mel front-end) to the HF reference (``_torch_extract_fbank_features``);
 drift here silently corrupts transcripts.
 """
@@ -52,12 +52,26 @@ def _synthetic_waveform_batch(n_samples: int, seed: int = 1234) -> np.ndarray:
     return batch
 
 
-def _reference_log_mel(extractor: WhisperFeatureExtractor, batch: np.ndarray) -> torch.Tensor:
-    return torch.from_numpy(extractor._torch_extract_fbank_features(batch, device="cpu"))
+def _reference_log_mel(
+    extractor: WhisperFeatureExtractor, batch: np.ndarray, device: str = "cpu"
+) -> torch.Tensor:
+    return torch.from_numpy(extractor._torch_extract_fbank_features(batch, device=device))
 
 
-@pytest.mark.parametrize("num_mel_bins", [80, 128])
-def test_log_mel_frontend_matches_hf(num_mel_bins):
+@pytest.mark.parametrize(
+    ("num_mel_bins", "device"),
+    [
+        pytest.param(80, "cpu", id="80"),
+        pytest.param(128, "cpu", id="128"),
+        pytest.param(
+            80,
+            "cuda",
+            id="80-cuda",
+            marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA"),
+        ),
+    ],
+)
+def test_log_mel_frontend_matches_hf(num_mel_bins, device):
     """Default-parameter parity (no preprocessor config: whisper-tiny=80,
     large-v3=128 mel bins)."""
     config = WhisperConfig(num_mel_bins=num_mel_bins)
@@ -65,11 +79,12 @@ def test_log_mel_frontend_matches_hf(num_mel_bins):
     extractor = WhisperFeatureExtractor(feature_size=num_mel_bins)
 
     batch = _synthetic_waveform_batch(extractor.n_samples)
-    ours = frontend(torch.from_numpy(batch))
-    reference = _reference_log_mel(extractor, batch)
+    ours = frontend(torch.from_numpy(batch).to(device))
+    reference = _reference_log_mel(extractor, batch, device)
 
+    assert ours.device.type == device
     assert ours.shape == (3, num_mel_bins, extractor.nb_max_frames)
-    torch.testing.assert_close(ours, reference, atol=1e-4, rtol=1e-4)
+    torch.testing.assert_close(ours.cpu(), reference, atol=1e-4, rtol=1e-4)
 
 
 def test_log_mel_frontend_reads_preprocessor_config(tmp_path):
