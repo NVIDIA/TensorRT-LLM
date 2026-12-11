@@ -24,6 +24,7 @@ from contextlib import contextmanager, nullcontext
 from datetime import timedelta
 from pathlib import Path
 from types import FrameType, SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -89,7 +90,7 @@ def _pinned_encoder_handoff(
     *,
     release: bool,
     recovery: bool = False,
-) -> Iterator[None]:
+) -> Iterator[Callable[[], int]]:
     original_storage = StorageWeakRef(pipeline.text_encoder.weight.untyped_storage())
     replacement_storage: list[StorageWeakRef] = []
     pinned_storage = (
@@ -158,7 +159,7 @@ def _pinned_encoder_handoff(
         cuda.setattr(torch.cuda, "empty_cache", lambda: None)
         cuda.setattr(torch.cuda, "synchronize", synchronize)
         cuda.setattr(torch.accelerator.memory, "empty_host_cache", empty_host_cache)
-        yield
+        yield lambda: releases
     assert synchronizations == (2 if recovery else int(release))
     assert releases == (2 if recovery else int(release))
 
@@ -361,7 +362,7 @@ def test_fused_text_encoder_failure_restores_offload_pipeline(
                     block_cpu_rebind = True
                     with _pinned_encoder_handoff(
                         monkeypatch, pipeline, release=True, recovery=True
-                    ):
+                    ) as cache_releases:
                         with pytest.raises(RuntimeError, match="original CPU rebind rejected"):
                             pipeline._encode_text_tokens([1, 2], {"pixel_values": torch.ones(1)})
                         assert rejected_cpu_rebind
@@ -369,6 +370,11 @@ def test_fused_text_encoder_failure_restores_offload_pipeline(
                         if completion == "text":
                             with pytest.raises(RuntimeError, match="original CPU rebind rejected"):
                                 pipeline._encode_text_tokens([1, 2], {})
+                        else:
+                            runtime = pipeline.offloader.offload_pipeline
+                            with pytest.raises(RuntimeError, match="original CPU rebind rejected"):
+                                pipeline.cleanup()
+                            assert pipeline.offloader.offload_pipeline is runtime
                         block_cpu_rebind = False
                         if completion == "text":
                             for _request in range(2):
@@ -378,14 +384,31 @@ def test_fused_text_encoder_failure_restores_offload_pipeline(
                                     rtol=0,
                                     atol=0,
                                 )
+                                assert cache_releases() == 2
                             pipeline.offloader.offload_pipeline.cleanup()
                             assert pipeline.transformer.weight.data_ptr() == transformer_pointer
                         else:
-                            pipeline.cleanup()
+                            trim_cache = torch.accelerator.memory.empty_host_cache
+
+                            def fail_trim() -> None:
+                                trim_cache()
+                                raise RuntimeError("pinned cache trim failed")
+
+                            with (
+                                patch.object(
+                                    torch.accelerator.memory,
+                                    "empty_host_cache",
+                                    side_effect=fail_trim,
+                                ),
+                                patch.object(offloading.logger, "warning") as warning,
+                            ):
+                                pipeline.cleanup()
+                            assert "pinned cache trim failed" in str(warning.call_args)
                             assert pipeline.offloader.offload_pipeline is None
                             pipeline.cleanup()
             finally:
                 hook.remove()
+    assert pipeline.offloader.offload_pipeline is None
 
 
 def test_fused_text_encoder_setup_interruption_restores_next_request(

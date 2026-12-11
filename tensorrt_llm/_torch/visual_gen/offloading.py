@@ -903,7 +903,10 @@ class PipelineOffloader:
         """Tear down the offload pipeline and reset state."""
         if self._offload_pipeline is not None:
             self._offload_pipeline.cleanup()
-            self._offload_pipeline.release_discarded_pinned_cache()
+            try:
+                self._offload_pipeline.release_discarded_pinned_cache()
+            except RuntimeError as error:
+                logger.warning(f"Failed to trim pinned cache during cleanup: {error}")
             self._offload_pipeline = None
             self._stage_name_by_component = {}
 
