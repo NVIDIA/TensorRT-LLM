@@ -70,6 +70,9 @@ class TransferProgress:
         self._slots: dict[object, int] = {}
         self._free_slots: list[int] = []
         self._slots_made = 0
+        # Executors whose last fence's completion event could not be recorded after their ring
+        # stream waited for the fence (ring_after): nothing tells when that stream is clear.
+        self._unmarked: Set[object] = set()
         # Whether stop() runs at exit, which one registration covers for every helper.
         self._stops_at_exit = False
         self._relay: Optional[Callable[[], None]] = None
@@ -182,6 +185,9 @@ class TransferProgress:
 
         Raises:
             RuntimeError: ``owner``'s helper thread could not start; its next fence tries again.
+                A CUDA error from the stream's wait or the event's record raises too; after the
+                wait, ``owner``'s ring stream is kept from later executors (:meth:`release`) until
+                a later fence of ``owner``'s records its event.
         """
         if self._fd is None or event is None:
             return
@@ -190,7 +196,16 @@ class TransferProgress:
         stream = self._ring_stream(owner, torch.cuda.current_device())
         done = torch.cuda.Event(blocking=True)
         stream.wait_event(event)
-        done.record(stream)
+        try:
+            done.record(stream)
+        except RuntimeError:
+            # The stream now waits for the fence with no event after it to tell when it is clear.
+            with self._lock:
+                self._unmarked.add(owner)
+            raise
+        with self._lock:
+            # This event completes after every earlier wait of the stream, so its ring tells.
+            self._unmarked.discard(owner)
         self._ring_when_done(done, owner)
 
     def _ring_stream(self, owner: object, device: int):
@@ -266,12 +281,16 @@ class TransferProgress:
         For an executor whose loop has exited; a later fence of ``owner`` starts a new helper.
         ``owner``'s ring-stream slot goes back for a later executor once that helper has rung
         after those fences, when no work of ``owner``'s is left on its streams. Without a helper
-        to ring them (its start failed, or ``stop`` ended it) the slot is not reused. Does not
-        wait.
+        to ring them (its start failed, or ``stop`` ended it), or after a last fence whose
+        completion event could not be recorded (:meth:`ring_after`), nothing tells when its
+        streams are clear, and the slot is not reused. Does not wait.
         """
         with self._lock:
             helper = self._helpers.pop(owner, None)
             slot = self._slots.pop(owner, None)
+            if owner in self._unmarked:
+                self._unmarked.discard(owner)
+                slot = None  # the helper then ends as stop's end ends it, and frees nothing
         if helper is not None:
             helper[0].put(slot)
 
@@ -280,7 +299,8 @@ class TransferProgress:
 
         A fence that fails rings too, and the thread goes on to the next: the loop's own poll
         finds the error. ``stop``'s end is None. ``release``'s is the released executor's slot,
-        if it took one, which is free once the fences before it have rung.
+        if it took one that may be reused, which is free once the fences before it have rung;
+        else None.
         """
         while True:
             done = fences.get()
@@ -441,6 +461,7 @@ class TransferProgress:
         self._slots = {}
         self._free_slots = []
         self._slots_made = 0
+        self._unmarked = set()
         self._relay = None
         self._watched = set()
 
