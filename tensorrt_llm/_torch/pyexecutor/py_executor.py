@@ -108,6 +108,7 @@ from ..speculative.drafter import Drafter
 from ..speculative.spec_sampler_base import SpecSampler
 from ..speculative.speculation_gate import SpeculationGate
 from ..speculative.utils import get_static_draft_len, update_draft_len
+from . import multimodal_release
 from .adp_iter_stats import ADPIterStatsBuffer
 from .benchmark_request_stages import (BenchmarkRequestStage,
                                        parse_benchmark_request_stages)
@@ -153,7 +154,6 @@ from .llm_request import (ATTENTION_DP_DUMMY_REQUEST_ID, REQUEST_TYPE_MAPPING,
                           release_consumed_mm_items)
 # yapf: enable
 from .model_engine import ModelEngine
-from .multimodal_release import MultimodalDataReleaser
 from .perf_metrics_manager import PerfMetricsManager
 from .pp_utils import (MpiProgressPump, PPCommTag, get_with_mpi_progress,
                        make_mpi_progress_exit_hook, make_mpi_progress_pump)
@@ -1750,7 +1750,7 @@ class PyExecutor:
 
         # Install only after warmup/capture so dummy encoder work is excluded.
         self._setup_encoder_perf_metrics()
-        self._mm_data_releaser = MultimodalDataReleaser()
+        self._mm_data_releaser = multimodal_release.MultimodalDataReleaser()
 
         # Snapshot some cumulative KV cache counters so that stats reported to
         # users exclude blocks reused and missed during warmup dummy requests.
