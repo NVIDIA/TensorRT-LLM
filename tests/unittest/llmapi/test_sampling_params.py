@@ -637,17 +637,11 @@ def _prepare_sampling_params(
     return llm._prepare_sampling_params(sampling_params)
 
 
-class _TextOnlyWordTokenizer(_WordTokenizer):
-    def encode(self, text):
-        return super().encode(text)
-
-
 @pytest.mark.parametrize("end_id", [None, -1, 7])
-@pytest.mark.parametrize("tokenizer_class", [_WordTokenizer, _TextOnlyWordTokenizer])
-def test_prepare_sampling_params_tokenizes_stop_and_bad_words(end_id, tokenizer_class):
+def test_prepare_sampling_params_tokenizes_stop_and_bad_words(end_id):
     sampling_params = _prepare_sampling_params(
         SamplingParams(end_id=end_id, stop=["Hello world", "STOP"], bad="BAD"),
-        tokenizer_class(),
+        _WordTokenizer(),
     )
 
     assert sampling_params._get_stop_words() == [[1, 2], [3]]

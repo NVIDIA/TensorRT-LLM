@@ -710,15 +710,6 @@ class SamplingParams:
         """
 
         def _encode(text):
-            if hasattr(getattr(tokenizer, "tokenizer", tokenizer), "backend_tokenizer"):
-                from .inputs.tokenization import tokenize_prompt
-
-                return tokenize_prompt(
-                    tokenizer,
-                    text,
-                    add_special_tokens=add_special_tokens,
-                    private_fast_tokenizer=True,
-                )
             try:
                 return tokenizer.encode(text, add_special_tokens=add_special_tokens)
             except TypeError:
