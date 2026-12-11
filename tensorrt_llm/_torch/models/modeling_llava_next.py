@@ -645,12 +645,12 @@ class LlavaNextVisionModel(nn.Module):
 
         attn_metadata = self.vision_model.prepare_attn_metadata(
             pixel_values.shape[0])
-        image_features = self.vision_model(
+        selected_image_feature, = self.vision_model(
             pixel_values,
             attn_metadata=attn_metadata,
+            hidden_state_index=-2,
         )
-        selected_image_feature = image_features[-2][:, 1:]
-        image_features = self.mm_projector(selected_image_feature)
+        image_features = self.mm_projector(selected_image_feature[:, 1:])
         image_features = torch.split(image_features, image_num_patches, dim=0)
 
         # NOTE: 'pack_image_features' is from the HF's code
