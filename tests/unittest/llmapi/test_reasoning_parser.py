@@ -1481,6 +1481,14 @@ def test_auto_detect_nemotron_h(tmp_path, model_type):
     assert result == "nemotron-v3"
 
 
+@pytest.mark.parametrize("model_type", ["nemotron4", "nemotron4_text"])
+def test_auto_detect_nemotron_shortcut(tmp_path, model_type):
+    """Both Shortcut checkpoint types select the same parser."""
+    _write_config(str(tmp_path), model_type)
+
+    assert resolve_auto_reasoning_parser(str(tmp_path)) == "nemotron-v3"
+
+
 @pytest.mark.parametrize("name", ["nemotron-v3", "nano-v3", "k-exaone"])
 def test_shared_reasoning_parser_registration(name):
     parser = ReasoningParserFactory.create_reasoning_parser(name)

@@ -189,6 +189,7 @@ class CSA2Params(SparseParams):
     fuse_index_q: bool = False
     use_packed_sparse_attention: bool = False
     fuse_packed_output_rope: bool = False
+    enable_mxfp8_splitk: bool = False
     # Native E4M3 compute staging on trtllm-gen. ``None`` stages wherever the
     # native path supports it: trtllm-gen without packed attention, and only
     # when an FP8 staging dtype is requested. An explicit ``True`` still demands

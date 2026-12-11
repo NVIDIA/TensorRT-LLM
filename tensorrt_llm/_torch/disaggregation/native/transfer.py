@@ -6395,8 +6395,29 @@ def _create_nixl_agent(
     world_size: int,
     agent_buffer_size_mb: int = 0,
     agent_bounce_params: Optional[Dict[str, str]] = None,
+    progress_thread_delay_us: Optional[int] = None,
+    num_workers: Optional[int] = None,
+    enable_numa_affinity: bool = False,
 ) -> NixlTransferAgent:
     num_threads = int(os.environ.get("TRTLLM_NIXL_NUM_THREADS", "8"))
+    normalize = getattr(NixlTransferAgent, "normalize_backend", None)
+    raw_backend = os.environ.get("TRTLLM_NIXL_KVCACHE_BACKEND", "UCX")
+    backend = normalize(raw_backend) if normalize is not None else "UCX"
+    if progress_thread_delay_us is None:
+        effective_delay_us = 0 if backend == "LIBFABRIC" else 2000
+    else:
+        effective_delay_us = progress_thread_delay_us
+        if backend == "LIBFABRIC" and effective_delay_us > 0:
+            logger.warning(
+                f"nixl_progress_thread_delay_us={effective_delay_us} on LIBFABRIC sleeps for "
+                f"{effective_delay_us} us on each idle progress-thread pass, which can add "
+                "transfer latency; consider setting it to 0 or None on LIBFABRIC/EFA."
+            )
+    resolved_num_workers = num_workers
+    if num_workers is not None and backend == "UCX" and num_threads > 0:
+        # CacheTransceiverConfig.nixl_num_workers specifies shared UCX workers; add num_threads
+        # dedicated workers so NIXL UCX's nixlUcxEngine builds the requested shared worker count.
+        resolved_num_workers = num_threads + num_workers
     kwargs = {}
     if "TRTLLM_NIXL_SPLIT_BATCH_SIZE" in os.environ:
         kwargs["split_batch_size"] = int(os.environ["TRTLLM_NIXL_SPLIT_BATCH_SIZE"])
@@ -6408,6 +6429,9 @@ def _create_nixl_agent(
         world_size=world_size,
         agent_buffer_size_mb=agent_buffer_size_mb,
         agent_bounce_params=agent_bounce_params,
+        progress_thread_delay_us=effective_delay_us,
+        num_workers=resolved_num_workers,
+        enable_numa_affinity=enable_numa_affinity,
         **kwargs,
     )
 
@@ -6448,6 +6472,13 @@ class TransferWorkerConfig:
     # trailing _BYTES, lowercased); dict > env > default. Ignored when
     # agent_buffer_size_mb == 0.
     agent_bounce_params: Optional[Dict[str, str]] = None
+    # NIXL progress thread event-wait delay in microseconds (None = 2000 on UCX, 0 on LIBFABRIC).
+    agent_progress_thread_delay_us: Optional[int] = None
+    # Number of shared UCX workers for the C++ NIXL agent (None = env / backend default).
+    agent_num_workers: Optional[int] = None
+    # Pin NIXL agent/backend initialization to the active GPU's local host NUMA node (only applied
+    # when worker-level TLLM_NUMA_AWARE_WORKER_AFFINITY is opted out, e.g. =0).
+    agent_enable_numa_affinity: bool = False
     rank_info_auth_key: Optional[bytes] = field(default=None, repr=False)
     recovery_fatal_callback: Optional[Callable[[QuiescenceFatalEvent], None]] = None
 
@@ -6614,12 +6645,27 @@ class TransferWorker:
 
     def _new_agent(self):
         mapping = self._config.kv_cache_manager.mapping
+        effective_enable_numa = False
+        if self._config.agent_enable_numa_affinity:
+            worker_affinity = os.environ.get("TLLM_NUMA_AWARE_WORKER_AFFINITY")
+            if worker_affinity in (None, "1"):
+                logger.warning_once(
+                    "enable_nixl_numa_affinity=True has no effect while worker NUMA affinity "
+                    "is active (TLLM_NUMA_AWARE_WORKER_AFFINITY is unset or '1'); set "
+                    "TLLM_NUMA_AWARE_WORKER_AFFINITY=0 to apply NIXL-only NUMA pinning.",
+                    key="nixl_numa_affinity_worker_policy_active",
+                )
+            else:
+                effective_enable_numa = True
         return _create_nixl_agent(
             self._rank_info.instance_name + str(self._rank_info.instance_rank),
             rank=mapping.rank,
             world_size=mapping.world_size,
             agent_buffer_size_mb=self._config.agent_buffer_size_mb,
             agent_bounce_params=self._config.agent_bounce_params,
+            progress_thread_delay_us=self._config.agent_progress_thread_delay_us,
+            num_workers=self._config.agent_num_workers,
+            enable_numa_affinity=effective_enable_numa,
         )
 
     def _setup_transfer_engine(self):
