@@ -205,8 +205,11 @@ class BaseToolParser(ABC):
 
         For some format, the bot_token is not a token in model's vocabulary, such as
         `[TOOL_CALLS] [` in Mistral.
+
+        The longest match is returned, so a bot_token that repeats its first
+        character (e.g. `<|open|>tools<|sep|>`) is not cut short.
         """
-        for i in range(1, min(len(buffer) + 1, len(bot_token))):
+        for i in range(min(len(buffer), len(bot_token) - 1), 0, -1):
             if bot_token.startswith(buffer[-i:]):
                 return i
         return 0
