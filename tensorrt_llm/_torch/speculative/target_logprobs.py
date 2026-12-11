@@ -26,8 +26,6 @@ generation request.
 
 from __future__ import annotations
 
-from collections.abc import Callable
-
 import torch
 import triton
 import triton.language as tl
@@ -132,7 +130,7 @@ def _target_logprob_kernel(
         token = tl.load(tokens_ptr + b * tokens_stride + j).to(tl.int64)
         logit = tl.load(logits_ptr + row * stride + token).to(tl.float32)
         safe_max = tl.where(part_max == float("-inf"), 0.0, part_max)
-        # A fully masked row (every logit -inf) has no distribution: score 0, as the sharded combine does.
+        # A fully masked row (every logit -inf) has no distribution: score 0.
         score = (logit - safe_max) * inv_t - tl.log(part_sum)
         tl.store(out_ptr + pid, tl.where(part_sum > 0, score, 0.0))
     else:
@@ -177,44 +175,6 @@ def _combine_kernel(
     logit = tl.load(logits_ptr + row * stride + token).to(tl.float32)
     score = (logit - safe) * inv_t - tl.log(total)
     tl.store(out_ptr + pid, tl.where(total > 0, score, 0.0))
-
-
-@triton.jit(do_not_specialize=["num_contexts", "width", "tokens_stride"])
-def _shard_stats_kernel(
-    stats_ptr,  # [B * width, 3] fp32: running max, sum of exp, logit of the emitted token if this shard owns it
-    logits_ptr,  # [rows, shard_width] this rank's vocabulary columns
-    stride,
-    tokens_ptr,
-    tokens_stride,
-    lens_ptr,
-    divisor_ptr,
-    num_contexts,
-    width,
-    valid_cols,  # columns of this shard that are real vocabulary entries
-    col_base,  # global vocabulary index of the shard's first column
-    BLOCK: tl.constexpr,
-):
-    pid = tl.program_id(0)
-    b = pid // width
-    j = pid % width
-    divisor = tl.load(divisor_ptr + b)
-    active = (divisor != 0.0) & (j < tl.load(lens_ptr + b))
-    if not active:
-        tl.store(stats_ptr + pid * 3, float("-inf"))
-        tl.store(stats_ptr + pid * 3 + 1, 0.0)
-        tl.store(stats_ptr + pid * 3 + 2, 0.0)
-        return
-    row = _row_of(b, j, num_contexts, width)
-    part_max, part_sum = _online_softmax_part(
-        logits_ptr, row, stride, 0, valid_cols, _scale_of(divisor), BLOCK
-    )
-    token = tl.load(tokens_ptr + b * tokens_stride + j).to(tl.int64)
-    local = token - col_base
-    owned = (local >= 0) & (local < valid_cols)
-    logit = tl.load(logits_ptr + row * stride + tl.where(owned, local, 0)).to(tl.float32)
-    tl.store(stats_ptr + pid * 3, part_max)
-    tl.store(stats_ptr + pid * 3 + 1, part_sum)
-    tl.store(stats_ptr + pid * 3 + 2, tl.where(owned, logit, 0.0))
 
 
 def _num_splits(programs: int, vocab: int, device: torch.device) -> int:
@@ -309,104 +269,6 @@ def target_logprobs(
     return out
 
 
-def shard_stats(
-    local_logits: torch.Tensor,
-    new_tokens: torch.Tensor,
-    new_tokens_lens: torch.Tensor,
-    divisors: torch.Tensor,
-    *,
-    num_contexts: int,
-    width: int,
-    col_base: int,
-    vocab_size: int,
-) -> torch.Tensor:
-    """One rank's partial statistics for vocabulary-sharded logits: ``[B * width, 3]`` fp32 holding, per scored row,
-    the running max, the sum of exponentials, and the emitted token's logit when this shard owns its column.
-
-    Args:
-        local_logits: ``[rows, shard_width]`` this rank's columns (bf16 or fp32).
-        new_tokens: ``[B, >= width]`` emitted tokens.
-        new_tokens_lens: ``[B]`` number of emitted tokens per request.
-        divisors: ``[B]`` fp32; ``0`` skips the request.
-        num_contexts: leading requests that own one logits row.
-        width: ``draft_len + 1``.
-        col_base: global vocabulary index of this shard's first column.
-        vocab_size: number of real vocabulary entries (columns past it are padding).
-    """
-    programs = new_tokens_lens.shape[0] * width
-    stats = torch.empty((programs, 3), dtype=torch.float32, device=local_logits.device)
-    if programs == 0:
-        return stats
-    valid_cols = max(0, min(local_logits.shape[1], vocab_size - col_base))
-    _shard_stats_kernel[(programs,)](
-        stats,
-        local_logits,
-        local_logits.stride(0),
-        new_tokens,
-        new_tokens.stride(0),
-        new_tokens_lens,
-        divisors,
-        num_contexts,
-        width,
-        valid_cols,
-        col_base,
-        BLOCK=_BLOCK,
-        num_warps=_NUM_WARPS,
-    )
-    return stats
-
-
-def combine_shard_stats(
-    gathered: torch.Tensor, divisors: torch.Tensor, batch: int, width: int
-) -> torch.Tensor:
-    """Exact logprobs from the statistics of every rank (``[tp * B * width, 3]``, rank blocks in order).
-
-    Returns ``[B, width]`` fp32, zero for skipped requests and positions past ``new_tokens_lens``.
-    """
-    if batch * width == 0:
-        return torch.zeros((batch, width), dtype=torch.float32, device=gathered.device)
-    ranks = gathered.view(-1, batch * width, 3)
-    row_max, row_sum, logit = ranks[..., 0], ranks[..., 1], ranks[..., 2]
-    inv_t = (1.0 / divisors[:batch]).clamp(max=_FLT_MAX).repeat_interleave(width)
-    top = row_max.max(dim=0).values
-    safe_top = torch.where(torch.isinf(top), torch.zeros_like(top), top)
-    total = (row_sum * torch.exp((row_max - safe_top) * inv_t)).sum(dim=0)
-    scores = (logit.sum(dim=0) - safe_top) * inv_t - torch.log(total)
-    return torch.where(total > 0, scores, torch.zeros_like(scores)).view(batch, width)
-
-
-def target_logprobs_sharded(
-    local_logits: torch.Tensor,
-    new_tokens: torch.Tensor,
-    new_tokens_lens: torch.Tensor,
-    divisors: torch.Tensor,
-    *,
-    num_contexts: int,
-    width: int,
-    col_base: int,
-    vocab_size: int,
-    gather: Callable[[torch.Tensor], torch.Tensor],
-) -> torch.Tensor:
-    """Logprobs of the emitted tokens when each tensor-parallel rank holds only its vocabulary columns.
-
-    Every rank reduces its columns to three numbers per scored row (``shard_stats``); one all-gather of those numbers
-    and a small combine (``combine_shard_stats``) give the exact log-softmax value on every rank, without gathering
-    the logits. Arguments are those of ``shard_stats`` plus ``gather``, a callable that concatenates a ``[N, 3]``
-    tensor of every rank along dim 0.
-    """
-    stats = shard_stats(
-        local_logits,
-        new_tokens,
-        new_tokens_lens,
-        divisors,
-        num_contexts=num_contexts,
-        width=width,
-        col_base=col_base,
-        vocab_size=vocab_size,
-    )
-    return combine_shard_stats(gather(stats), divisors, new_tokens_lens.shape[0], width)
-
-
 def _unavailable(outputs: dict, reason: str) -> None:
     """Record why a step's emitted tokens are not scored (the sampler ends a request that asks and names the
     reason) and say so once."""
@@ -417,27 +279,15 @@ def _unavailable(outputs: dict, reason: str) -> None:
     )
 
 
-def _shard_view(logits: object) -> tuple[torch.Tensor, int, int, object] | None:
-    """``(local logits, global column of the first one, vocabulary size, tensor-parallel mapping)`` when the worker
-    handed over a ``VocabShardedLogits`` (it carries its own head), else None."""
-    from .vocab_parallel import VocabShardedLogits
-
-    if isinstance(logits, VocabShardedLogits):
-        head = logits.head
-        return logits.local, head.col_base, head.vocab_size, head.lm_head.mapping
-    return None
-
-
 def publish_target_logprobs(
     outputs: dict, logits: object, spec_metadata: object, num_contexts: int | None
 ) -> None:
     """Publish the target logprob of every emitted token as ``outputs[OUTPUT_KEY]``.
 
     Called by ``SpecWorkerBase.forward`` after the worker has accepted tokens, so it covers every worker and every
-    model through one launch. The scores read the target logits the worker verified: dense ``[rows, vocab]`` logits
-    through one kernel, or this rank's vocabulary columns through a per-rank kernel and one tiny all-gather
-    (``target_logprobs_sharded``). Nothing is published for a layout this cannot read (ragged windows, tree rows,
-    sharded logits under attention-DP); the sampler then ends a request that asks.
+    model through one launch. The scores read the dense ``[rows, vocab]`` target logits the worker verified. Nothing
+    is published for a layout this cannot read (ragged windows, tree rows, logits that are vocabulary shards, such
+    as a bound DFlash head hands over); the sampler then ends a request that asks.
 
     A step that cannot hold a logprob request publishes nothing and launches nothing: no divisors, a graph
     variant that never serves one (greedy or temperature-only), or an eager step whose scan found none. Every
@@ -445,7 +295,7 @@ def publish_target_logprobs(
 
     Args:
         outputs: The worker outputs; ``new_tokens`` ``[B, width]`` and ``new_tokens_lens`` ``[B]`` are read.
-        logits: The target logits the worker was given: a ``[rows, vocab]`` tensor or a ``VocabShardedLogits``.
+        logits: The target logits the worker was given: a ``[rows, vocab]`` tensor; anything else is not scored.
         spec_metadata: The step's speculative metadata, which owns the per-request divisors.
         num_contexts: Context requests of the batch, read from the attention metadata before the worker ran.
     """
@@ -458,20 +308,11 @@ def publish_target_logprobs(
     divisors = spec_metadata.request_logprob_divisors
     if spec_metadata.is_ragged_verify:
         return _unavailable(outputs, "ragged verification windows are not supported")
-    view = _shard_view(logits)
-    col_base = vocab_size = mapping = None
-    if view is not None:
-        local, col_base, vocab_size, mapping = view
-        if mapping.tp_size < 2 or mapping.enable_attention_dp:
-            return _unavailable(
-                outputs,
-                "vocabulary-sharded logits are only scored for tensor parallelism without attention-DP",
-            )
-    elif isinstance(logits, torch.Tensor) and not outputs.get("logits_vocab_shard"):
+    if isinstance(logits, torch.Tensor) and not outputs.get("logits_vocab_shard"):
         local = logits
     else:
         return _unavailable(
-            outputs, "the target logits are absent or are vocabulary shards without a head"
+            outputs, "the target logits are absent or are vocabulary shards, which are not scored"
         )
     if local.dim() != 2:
         return _unavailable(outputs, "the target logits are not a [rows, vocab] matrix")
@@ -489,21 +330,6 @@ def publish_target_logprobs(
             outputs,
             "the target logits do not have one row per context request and `width` per generation request",
         )
-    if view is not None:
-        from ..distributed import allgather
-
-        outputs[OUTPUT_KEY] = target_logprobs_sharded(
-            local,
-            new_tokens,
-            new_tokens_lens,
-            divisors[:batch],
-            num_contexts=num_contexts,
-            width=width,
-            col_base=col_base,
-            vocab_size=vocab_size,
-            gather=lambda stats: allgather(stats, mapping, dim=0),
-        )
-        return
     outputs[OUTPUT_KEY] = target_logprobs(
         local,
         new_tokens,

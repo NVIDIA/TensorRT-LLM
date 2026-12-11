@@ -1194,6 +1194,16 @@ class DFlashWorker(SpecWorkerBase):
     def target_vocab_parallel_head(self) -> Optional[VocabParallelHead]:
         return None if self._vocab_parallel is None else self._vocab_parallel.head
 
+    def target_logprobs_unsupported_reason(self) -> Optional[str]:
+        # A bound head hands the scorer this rank's vocabulary shard on every step, and the scorer reads only
+        # dense [rows, vocab] logits.
+        if self.target_vocab_parallel_head is not None:
+            return (
+                "the target LM head is vocabulary-parallel for selection, so the target logits are "
+                "vocabulary shards that target logprobs cannot read"
+            )
+        return super().target_logprobs_unsupported_reason()
+
     def target_logits(
         self,
         hidden_states: torch.Tensor,

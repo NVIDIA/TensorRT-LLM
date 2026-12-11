@@ -164,6 +164,54 @@ def _rng(
     )
 
 
+@pytest.mark.parametrize(
+    "rows,vocab",
+    [
+        (48, 4096),  # many rows: the single-CTA-per-row path
+        (2, 151936),  # few rows, large vocabulary: the split path
+        (33, 65537),  # the dispatch boundary
+    ],
+)
+def test_greedy_rows_take_the_lowest_tied_argmax_and_the_one_hot(rows: int, vocab: int) -> None:
+    """Rows at or below ``greedy_threshold`` get the lowest index among exactly tied maxima, whatever
+    their reduction order, and the one-hot of it as probabilities; sampled rows in the same call are
+    left alone. ``torch.randn`` never ties, so the maxima are planted at known indices.
+    """
+    dev = "cuda"
+    torch.manual_seed(1)
+    logits = torch.randn(rows, vocab, device=dev) * 3.0
+    # Three bit-identical maxima per row; the lowest index is spread over the whole vocabulary,
+    # so it falls in different CTAs, vocabulary splits and reduction positions.
+    low = torch.linspace(0, vocab - 3 * 64, rows, device=dev).long()
+    tie_idx = torch.stack([low, low + 64, low + 2 * 64], dim=1)
+    logits.scatter_(1, tie_idx, logits.max().item() + 1.0)
+    greedy = torch.arange(rows, device=dev) % 2 == 0
+    temps, top_ks, top_ps, min_ps = _params(rows, device=dev, top_p=0.9)
+    temps[greedy] = 1e-6  # the sentinel speculative decoding gives a greedy row
+    seed, offset = _rng(rows, dev)
+    threshold = 1e-4
+
+    expected_token = low.int()
+    expected_probs = torch.zeros(rows, vocab, device=dev).scatter_(1, low[:, None], 1.0)
+
+    tokens = fused.fused_sample_from_logits(
+        logits, temps, top_ks, top_ps, min_ps, seed=seed, offset=offset, greedy_threshold=threshold
+    )
+    tokens_wp, probs_wp = fused.fused_sample_from_logits_with_probs(
+        logits, temps, top_ks, top_ps, min_ps, seed=seed, offset=offset, greedy_threshold=threshold
+    )
+    probs = fused.fused_compute_probs_from_logits(
+        logits, temps, top_ks, top_ps, min_ps, greedy_threshold=threshold
+    )
+    for got in (tokens, tokens_wp):
+        assert torch.equal(got[greedy], expected_token[greedy])
+        # A sampled row still draws a valid token.
+        assert ((got[~greedy] >= 0) & (got[~greedy] < vocab)).all()
+    for got in (probs, probs_wp):
+        assert torch.equal(got[greedy], expected_probs[greedy])
+        torch.testing.assert_close(got[~greedy].sum(-1), torch.ones_like(got[~greedy][:, 0]))
+
+
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 def test_neutral_row_is_plain_softmax(dtype: torch.dtype) -> None:
     """Every filter neutral: the op must reduce to temperature + softmax and nothing else.
