@@ -1314,11 +1314,14 @@ def test_l0_wheel_sanity_tests_get_no_checkpoint_netrc() -> None:
     code = "\n".join(lines)
 
     # The step names its attempt before it starts the sanity tests, and no other step does.
-    withheld = "CHECKPOINT_NETRC_WITHHELD << (toStageName(values[1], key) + sanityPostTag)"
+    withheld = "CHECKPOINT_NETRC_WITHHELD << (toStageName(values[0], key) + sanityPostTag)"
     assert code.count("CHECKPOINT_NETRC_WITHHELD <<") == 1
-    code.index(
+    run_call_start = code.index(
         'runLLMTestlistOnPlatform(pipeline, gpu_type, "l0_sanity_check"', code.index(withheld)
     )
+    run_call = code[run_call_start : code.index("\n", run_call_start)]
+    assert "toStageName(values[0], key)" in run_call
+    assert "sanityPostTag" in run_call
 
     # For such an attempt, the watcher gets no netrc and no target, so it uploads no checkpoint.
     prepare = _groovy_function_body(lines, "prepareCheckpointWatcher")

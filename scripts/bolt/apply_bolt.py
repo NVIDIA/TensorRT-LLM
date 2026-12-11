@@ -28,12 +28,14 @@ regenerated for any modified members so `pip install` stays consistent.
   apply_bolt.py --tarball TensorRT-LLM-GH200.tar.gz \
                 --profiles /path/to/_merged \
                 --output bolt-TensorRT-LLM-GH200.tar.gz \
+                [--output-wheel published-wheel/tensorrt_llm-<ver>-<tags>.whl] \
                 [--manifest manifest.json] [--strip] [--dry-run]
 
-`--wheel` is the same operation on a standalone .whl. The released SBSA
-manylinux wheel is built and uploaded on its own rather than packed into a
-tarball, so it needs an entry point that does not go through the release
-layout:
+`--output-wheel` also copies the tarball's optimized release wheel to the given
+path, preserving its filename and bytes. This uses the wheel already processed
+for the tarball and does not apply BOLT or repack it again.
+
+`--wheel` is the same operation on a standalone .whl, without a release layout:
 
   apply_bolt.py --wheel tensorrt_llm-<ver>-cp312-cp312-manylinux_2_39_aarch64.whl \
                 --profiles /path/to/_merged \
@@ -482,6 +484,11 @@ def main() -> int:
     )
     ap.add_argument("--output", required=True, type=Path, help="path for the new bolted tarball")
     ap.add_argument(
+        "--output-wheel",
+        type=Path,
+        help="also export the optimized release wheel from a tarball; retain its filename",
+    )
+    ap.add_argument(
         "--manifest",
         type=Path,
         default=None,
@@ -500,6 +507,9 @@ def main() -> int:
         help="list which ELFs would be bolted; no llvm-bolt, no repack",
     )
     args = ap.parse_args()
+
+    if args.wheel and args.output_wheel:
+        ap.error("--output-wheel requires --tarball and cannot be combined with --wheel")
 
     if not args.dry_run and shutil.which("llvm-bolt") is None:
         err("llvm-bolt not on PATH")
@@ -525,6 +535,18 @@ def main() -> int:
 
 
 def _apply(args: argparse.Namespace, workdir: Path) -> int:
+    output_wheel = getattr(args, "output_wheel", None)
+    if output_wheel is not None:
+        if args.wheel:
+            err("--output-wheel requires --tarball and cannot be combined with --wheel")
+            return 2
+        if output_wheel.suffix != ".whl" or output_wheel.resolve() in (
+            args.tarball.resolve(),
+            args.output.resolve(),
+        ):
+            err("--output-wheel must be a separate .whl output path")
+            return 2
+
     profiles_dir = resolve_profiles(args.profiles, workdir)
     log(
         f"Profiles: {profiles_dir} "
@@ -546,9 +568,9 @@ def _apply(args: argparse.Namespace, workdir: Path) -> int:
             args.wheel, args.output, profiles_dir, args.strip, args.dry_run, manifest, args.strict
         )
 
-    # Extract the tarball.
-    extract = workdir / "extract"
-    extract.mkdir(parents=True, exist_ok=True)
+    # Extract the tarball into a fresh directory so a reused --workdir cannot leak old wheels.
+    workdir.mkdir(parents=True, exist_ok=True)
+    extract = Path(tempfile.mkdtemp(prefix="extract-", dir=workdir))
     log(f"Extracting {args.tarball.name}")
     rc, out = run(["tar", "-xf", str(args.tarball), "-C", str(extract)])
     if rc != 0:
@@ -557,6 +579,19 @@ def _apply(args: argparse.Namespace, workdir: Path) -> int:
     roots = [p for p in extract.iterdir() if p.is_dir()]
     tree = roots[0] if len(roots) == 1 else extract
     log(f"Tarball root: {tree.name}")
+
+    release_wheel = None
+    if output_wheel is not None:
+        release_wheels = sorted(tree.glob("tensorrt_llm-*.whl"))
+        if len(release_wheels) != 1 or not release_wheels[0].is_file():
+            err("--output-wheel requires exactly one release wheel at the tarball root")
+            return 2
+        release_wheel = release_wheels[0]
+        if output_wheel.name != release_wheel.name:
+            err("--output-wheel filename must match the release wheel; tags are preserved")
+            return 2
+        if not args.dry_run:
+            output_wheel.unlink(missing_ok=True)
 
     if manifest:
         verify_manifest(manifest, tree, args.strict)
@@ -580,7 +615,11 @@ def _apply(args: argparse.Namespace, workdir: Path) -> int:
 
     # 2) Wheel(s).
     for wheel in sorted(tree.rglob("tensorrt_llm-*.whl")):
-        total += process_wheel(wheel, profiles_dir, DEFAULT_BOLT_FLAGS, args.strip, args.dry_run)
+        bolted = process_wheel(wheel, profiles_dir, DEFAULT_BOLT_FLAGS, args.strip, args.dry_run)
+        if wheel == release_wheel and bolted <= 0:
+            err("release wheel matched no profiles; refusing to export an un-BOLTed wheel")
+            return 2
+        total += bolted
 
     if total == 0:
         err("no ELFs matched a profile -- nothing bolted. Check --profiles names.")
@@ -600,6 +639,16 @@ def _apply(args: argparse.Namespace, workdir: Path) -> int:
     if rc != 0:
         err(f"repack failed: {out}")
         return 2
+    if output_wheel is not None:
+        output_wheel.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=output_wheel.parent, delete=False) as temporary:
+            temporary_wheel = Path(temporary.name)
+        try:
+            shutil.copy2(release_wheel, temporary_wheel)
+            os.replace(temporary_wheel, output_wheel)
+        finally:
+            temporary_wheel.unlink(missing_ok=True)
+        log(f"Exported bolted wheel: {output_wheel}")
     log(f"Done. Bolted tarball: {args.output}")
     return 0
 
