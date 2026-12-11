@@ -3856,6 +3856,16 @@ class PyExecutor:
             else:
                 collective_safe = collective_safe and manager_safe
 
+        peer_offload_session = getattr(self, "_peer_offload_session", None)
+        if peer_offload_session is not None:
+            try:
+                peer_offload_session.close_collective(
+                    collective_safe=collective_safe)
+            except BaseException as error:
+                collective_errors.append(error)
+                collective_safe = False
+            self._peer_offload_session = None
+
         if prepare_errors:
             raise prepare_errors[0]
         if collective_errors:
@@ -3889,6 +3899,11 @@ class PyExecutor:
         Drops the terminal model snapshot so the engines release their model
         state through their own finalizers, as before collective cleanup.
         """
+        peer_offload_session = getattr(self, "_peer_offload_session", None)
+        if peer_offload_session is not None:
+            # Non-collective path cannot barrier peers: retain IPC exports safely until exit.
+            peer_offload_session.close_collective(collective_safe=False)
+            self._peer_offload_session = None
         try:
             self.release_rank_local_caches()
         finally:
@@ -14299,6 +14314,13 @@ class PyExecutor:
             # The rank-crash watchdog releases peers waiting for this rank's generation.
             raise
         except Exception as e:
+            from tensorrt_llm._torch.distributed.peer_offload_v2 import \
+                PeerOffloadTimeoutError
+
+            if isinstance(e, PeerOffloadTimeoutError):
+                # Re-raise into _event_loop_wrapper's rank-crash watchdog so a peer
+                # cannot strand in the next model collective.
+                raise
             self._maybe_record_hang_diagnostic_phase("forward_error",
                                                      scheduled_requests)
             if route_capture is not None:
@@ -14482,6 +14504,14 @@ class PyExecutor:
                          sample_state: SampleState,
                          resource_manager: Optional[ResourceManager] = None):
         """Apply sampled results and route sampling errors to the executor."""
+        peer_offload_session = getattr(self, "_peer_offload_session", None)
+        if peer_offload_session is not None:
+            # Wait for this batch's GPU work to finish before sampling the mapped host fault flag
+            # so a timeout occurring during GPU execution cannot commit sanitized tokens.
+            sampler_event = getattr(sample_state, "sampler_event", None)
+            if sampler_event is not None:
+                sampler_event.synchronize()
+            peer_offload_session.check_fault()
         try:
             self.sampler.update_requests(sample_state, resource_manager)
             self._accumulate_spec_dec_stats(sample_state)

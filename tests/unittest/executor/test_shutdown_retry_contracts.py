@@ -79,6 +79,52 @@ def test_collective_shutdown_is_limited_to_per_layer_dynamic_eplb():
     assert not _uses_collective_shutdown(None)
 
 
+def test_collective_shutdown_includes_csa2_peer_offload_without_eplb(monkeypatch):
+    monkeypatch.delenv("TRTLLM_CSA2_PEER_OFFLOAD_V2", raising=False)
+    monkeypatch.delenv("TRTLLM_CSA2_PEER_OFFLOAD_MIN_GAP_US", raising=False)
+    cfg_ctx = SimpleNamespace(algorithm="csa2", get_kv_cache_offload_config=lambda: None)
+    cfg_dec = SimpleNamespace(algorithm="csa2", get_kv_cache_offload_config=lambda: object())
+    args = _llm_args(
+        per_layer_dynamic=False,
+        sparse_attention_config=cfg_ctx,
+        tensor_parallel_size=2,
+        enable_attention_dp=True,
+        pipeline_parallel_size=1,
+        context_parallel_size=1,
+        max_num_tokens=4096,
+    )
+    assert _uses_collective_shutdown(args)
+    assert not _uses_collective_shutdown(
+        _llm_args(
+            per_layer_dynamic=False,
+            sparse_attention_config=cfg_dec,
+            tensor_parallel_size=2,
+            enable_attention_dp=True,
+            max_num_tokens=8192,
+        )
+    )
+    assert not _uses_collective_shutdown(
+        _llm_args(
+            per_layer_dynamic=False,
+            sparse_attention_config=cfg_ctx,
+            tensor_parallel_size=4,
+            enable_attention_dp=True,
+            max_num_tokens=8192,
+        )
+    )
+    assert not _uses_collective_shutdown(
+        _llm_args(
+            per_layer_dynamic=False,
+            sparse_attention_config=cfg_ctx,
+            tensor_parallel_size=2,
+            enable_attention_dp=True,
+            max_num_tokens=2048,
+        )
+    )
+    monkeypatch.setenv("TRTLLM_CSA2_PEER_OFFLOAD_V2", "0")
+    assert not _uses_collective_shutdown(args)
+
+
 class _Timeout(Exception):
     pass
 

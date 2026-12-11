@@ -55,7 +55,14 @@ from .kernel import (
     paged_finalize_sorts,
     prefetch_candidate_blocks_,
 )
-from .metadata import CSA2IndexerGroup, CSA2TrtllmMetadata, block_select_batch, csa2_side_stream
+from .metadata import (
+    CSA2IndexerGroup,
+    CSA2OffloadPart,
+    CSA2PeerOffload,
+    CSA2TrtllmMetadata,
+    block_select_batch,
+    csa2_side_stream,
+)
 from .params import CSA2ForwardState, CSA2Layout, CSA2Mode, CSA2Params
 from .quantization import (
     INDEX_DATA_BYTES,
@@ -543,6 +550,214 @@ class CSA2Indexer(Indexer):
                 publish.before(first, last - first)
             for tensor, value in zip(tensors, gathered):
                 tensor[first:last] = value
+
+    def _score_prefill_rows(
+        self, q, qs, w, k, ks, kv, bounds, out, width: int, sched: bool
+    ) -> None:
+        rs, re, rl, _, zeros = bounds.unbind(0)
+        ok = (
+            sched
+            and _HAS_SPARSE_MQA_LOGITS
+            and self.head_dim == 128
+            and q.shape[1] in (8, 16, 32, 64)
+            and get_sm_version() in (100, 103, 107)
+        )
+        meta = get_mqa_logits_metadata(rs, re, int(k.shape[0]), q.shape[1]) if ok else None
+        max_k = -(-width // 8) * 8
+        logits = self._call_mqa_logits(
+            q, k, ks, w, rs, re, qs, clean_logits=False, max_seqlen_k=max_k, schedule_meta=meta
+        )
+        mask_packed_logits_(logits, kv, rs, rl)
+        self.select_prepared_scores(logits, out, zeros, rl)
+        finalize_selection_(out, logits.shape[1], valid=kv, row_starts=rs, row_lengths=rl)
+
+    def _peer_offload(
+        self, metadata: CSA2TrtllmMetadata, layer, publish, graph_mode: bool
+    ) -> CSA2PeerOffload | None:
+        from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph import is_in_breakable_cuda_graph
+
+        plan = getattr(metadata, "csa2_indexer_offload", None)
+        session = getattr(metadata, "_peer_offload_session", None)
+        m = getattr(metadata, "mapping", None)
+        if (
+            plan is None
+            or session is None
+            or not session.is_allocated
+            or m is None
+            or int(m.tp_size) != 2
+            or graph_mode
+            or torch.cuda.is_current_stream_capturing()
+            or is_in_breakable_cuda_graph()
+            or publish is not None
+            or layer.mode != CSA2Mode.FULL
+            or layer.candidate_source is not None
+            or self.layout.compress_ratios[layer.kv_source] != 2
+            or plan.role(m.tp_rank) is None
+        ):
+            return None
+        return plan
+
+    @staticmethod
+    def _offload_segments(rows: int, keys: int, heads: int) -> list[tuple[int, int]]:
+        rh = rows * heads
+        sizes = (
+            rh * INDEX_DATA_BYTES,
+            rh * INDEX_SCALE_BYTES,
+            rh * 4,
+            5 * rows * 4,
+            keys * INDEX_DATA_BYTES,
+            keys * INDEX_SCALE_BYTES,
+            keys,
+        )
+        segs, off = [], 0
+        for sz in sizes:
+            segs.append((off, sz))
+            off += -(-sz // 256) * 256
+        return segs
+
+    def _offload_part_bytes(self, part: CSA2OffloadPart, heads: int) -> int:
+        o, s = self._offload_segments(part.rows, part.keys, heads)[-1]
+        return -(-(o + s) // 256) * 256
+
+    def _score_offload_parts(
+        self, recv: torch.Tensor, plan: CSA2PeerOffload, pbytes: list[int], heads: int, ch_pay
+    ) -> torch.Tensor:
+        sels = torch.empty((plan.rows, self.index_topk), dtype=torch.int32, device=recv.device)
+        off = row = 0
+        for part, sz in zip(plan.parts, pbytes):
+            c = recv[off : off + sz]
+            vs = [c[o : o + s] for o, s in self._offload_segments(part.rows, part.keys, heads)]
+            r, k = part.rows, part.keys
+            # Fault-gated copy into receiver-private memory keeps bounds strictly zeroed (rs=re=rl=0)
+            # even if a late peer write lands in the exported slot after a receive timeout.
+            safe_bounds = torch.empty((5, r), dtype=torch.int32, device=recv.device)
+            ch_pay.copy_if_ok(safe_bounds, vs[3].view(torch.int32).view(5, r), fallback_word=0)
+            self._score_prefill_rows(
+                vs[0].view(torch.int8).view(r, heads, INDEX_DATA_BYTES),
+                vs[1].view(torch.int32).view(r, heads),
+                vs[2].view(torch.float32).view(r, heads),
+                vs[4].view(torch.int8).view(k, INDEX_DATA_BYTES),
+                vs[5].view(torch.int32).view(k),
+                vs[6].view(torch.bool),
+                safe_bounds,
+                sels[row : row + r],
+                part.width,
+                part.schedule_logits,
+            )
+            off, row = off + sz, row + r
+        return sels
+
+    def _run_groups_with_peer_offload(
+        self, metadata, kv_source, groups, plan, q_data, weights, q_scale, visible, output
+    ) -> None:
+        if weights.dtype != torch.float32:
+            raise ValueError("CSA2 peer offload ships FP32 index weights")
+        from tensorrt_llm._torch.distributed.peer_offload_v2 import FLAG_FIRST_PART, FLAG_LAST_PART
+
+        m, heads, dev = metadata.mapping, q_data.shape[1], q_data.device
+        session = metadata._peer_offload_session
+        ch_pay, ch_res = session.pay, session.res
+        pbytes = [self._offload_part_bytes(p, heads) for p in plan.parts]
+        total_pay, res_b = sum(pbytes), plan.rows * int(output.shape[1]) * 4
+
+        def _own(skip: set[int]) -> None:
+            for idx, grp in enumerate(groups):
+                if idx not in skip and grp.is_prefill:
+                    args = (metadata, kv_source, grp, q_data, weights, q_scale, visible, output)
+                    self._run_packed_group(*args, None, (), None, None, 0)
+
+        # Unanimous zero-extra-memory local scoring when oversized (never allocates unbudgeted NCCL).
+        if (
+            not plan.use_v2
+            or not plan.parts
+            or total_pay <= 0
+            or res_b <= 0
+            or total_pay > ch_pay.slot_bytes
+            or res_b > ch_res.slot_bytes
+        ):
+            _own(set())
+            return
+
+        q_scale_wire = q_scale.contiguous().view(torch.int32).reshape(q_data.shape[0], heads)
+
+        if plan.role(m.tp_rank) == "send":
+            # Whole-shipped parts precede the at-most-one split part in plan.parts; drop each
+            # whole gather immediately after pack_push_part so at most one gather is live at once.
+            split_pending = None
+            off, np_ = 0, len(plan.parts)
+            for i, (part, sz) in enumerate(zip(plan.parts, pbytes)):
+                g = groups[part.group]
+                kg, ksg, kvg, bg = self._gather_prefix(
+                    metadata, kv_source, g.descriptors, g.keys, g.hi - g.lo, visible
+                )
+                f, ko, ek = g.lo + part.split, part.key_offset, part.key_offset + part.keys
+                segs = self._offload_segments(part.rows, part.keys, heads)
+                q_sl = (q_data[f : g.hi], q_scale_wire[f : g.hi], weights[f : g.hi])
+                k_sl = (kg[ko:ek], ksg[ko:ek], kvg[ko:ek])
+                pf = (FLAG_FIRST_PART if i == 0 else 0) | (FLAG_LAST_PART if i == np_ - 1 else 0)
+                ch_pay.pack_push_part(segs, off, pf, q_sl, k_sl, bg, part.split, part.rows, ko)
+                off += sz
+                if part.split > 0:
+                    if split_pending is not None:
+                        p_prev, kg_p, ksg_p, kvg_p, bg_p = split_pending
+                        g_p = groups[p_prev.group]
+                        f_p = g_p.lo + p_prev.split
+                        self._score_prefill_rows(
+                            q_data[g_p.lo : f_p],
+                            q_scale_wire[g_p.lo : f_p],
+                            weights[g_p.lo : f_p],
+                            kg_p,
+                            ksg_p,
+                            kvg_p,
+                            bg_p[:, : p_prev.split],
+                            output[g_p.lo : f_p],
+                            g_p.width,
+                            p_prev.kept_schedule_logits,
+                        )
+                    split_pending = (part, kg, ksg, kvg, bg)
+                else:
+                    del kg, ksg, kvg, bg
+            if split_pending is not None:
+                part, kg, ksg, kvg, bg = split_pending
+                g = groups[part.group]
+                f = g.lo + part.split
+                self._score_prefill_rows(
+                    q_data[g.lo : f],
+                    q_scale_wire[g.lo : f],
+                    weights[g.lo : f],
+                    kg,
+                    ksg,
+                    kvg,
+                    bg[:, : part.split],
+                    output[g.lo : f],
+                    g.width,
+                    part.kept_schedule_logits,
+                )
+                split_pending = None
+                del kg, ksg, kvg, bg
+            _own({p.group for p in plan.parts})
+            sel = ch_res.wait_results(plan.rows, int(output.shape[1]), dev)
+            row = 0
+            for part in plan.parts:
+                g = groups[part.group]
+                ch_res.copy_if_ok(
+                    output[g.lo + part.split : g.hi],
+                    sel[row : row + part.rows],
+                    fallback_word=-1,
+                )
+                row += part.rows
+            ch_res.ack_results()
+            return
+
+        own_first = bool(getattr(session, "own_first", True))
+        if own_first:
+            _own(set())
+        sels = self._score_offload_parts(
+            ch_pay.wait_payload(total_pay, dev), plan, pbytes, heads, ch_pay
+        )
+        if not own_first:
+            _own(set())
+        ch_res.push_results_and_ack(sels, ack_channel=ch_pay)
 
     def _publish_block_candidates(
         self,
@@ -1399,6 +1614,9 @@ class CSA2Indexer(Indexer):
         # Host prefix bounds are valid for eager execution only. A graph must
         # admit every future replay's visibility, so use its configured bound.
         graph_mode = metadata.is_cuda_graph or torch.cuda.is_current_stream_capturing()
+        plan = (
+            self._peer_offload(metadata, layer, publish, graph_mode) if candidates is None else None
+        )
         short_bound = (
             max_positions
             if graph_mode
@@ -1419,17 +1637,31 @@ class CSA2Indexer(Indexer):
             and publish is None
             and short_bound <= self.index_topk
         ):
-            positions = (
-                candidates
-                if candidates is not None
-                else torch.arange(short_bound, device=device).expand(count, -1)
-            )
-            slots = metadata.global_slot_tile(self.layer_idx, 0, count, positions)
-            positions = torch.where(slots >= 0, positions, -1)
-            self._select_all_visible(positions, visible, logical)
-            if prior is not None:
-                metadata.publish_indexer_prior(self.layer_idx, logical)
-            return logical
+            if plan is None or plan.role(metadata.mapping.tp_rank) == "recv":
+                if plan is not None:
+                    self._join_index_ready()
+                    self._run_groups_with_peer_offload(
+                        metadata,
+                        layer.kv_source,
+                        (),
+                        plan,
+                        q_fp8,
+                        weights,
+                        q_scale,
+                        visible,
+                        logical,
+                    )
+                positions = (
+                    candidates
+                    if candidates is not None
+                    else torch.arange(short_bound, device=device).expand(count, -1)
+                )
+                slots = metadata.global_slot_tile(self.layer_idx, 0, count, positions)
+                positions = torch.where(slots >= 0, positions, -1)
+                self._select_all_visible(positions, visible, logical)
+                if prior is not None:
+                    metadata.publish_indexer_prior(self.layer_idx, logical)
+                return logical
 
         # Everything below may read the side stream's index weights and paged descriptors.
         self._join_index_ready()
@@ -1471,8 +1703,21 @@ class CSA2Indexer(Indexer):
                     (count, 10, self.index_topk), dtype=torch.int32, device=device
                 )
                 radix = (radix_indices, torch.empty_like(radix_indices, dtype=torch.float32))
-            for group in metadata.csa2_indexer_groups[layer.kv_source]:
-                if group.is_prefill or paged is None:
+            groups = metadata.csa2_indexer_groups[layer.kv_source]
+            if plan is not None:
+                self._run_groups_with_peer_offload(
+                    metadata,
+                    layer.kv_source,
+                    groups,
+                    plan,
+                    q_fp8,
+                    weights,
+                    q_scale,
+                    visible,
+                    logical,
+                )
+            for group in groups:
+                if (plan is None and group.is_prefill) or (not group.is_prefill and paged is None):
                     self._run_packed_group(
                         metadata,
                         layer.kv_source,

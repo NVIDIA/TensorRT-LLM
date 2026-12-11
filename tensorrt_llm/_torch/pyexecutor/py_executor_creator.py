@@ -1781,6 +1781,47 @@ def _create_py_executor(
     )
     startup_cleanup.callback(kv_cache_creator.release_encoder_profile_output)
 
+    peer_offload_session = None
+    peer_offload_transferred = [False]
+    if getattr(sparse_attention_config, "algorithm", None) == "csa2":
+        from tensorrt_llm._torch.attention.backends.sparse.csa2.params import \
+            CSA2Layout
+        from tensorrt_llm._torch.distributed.peer_offload_v2 import (
+            PeerOffloadV2Session, peer_offload_v2_mapping_eligible)
+
+        if peer_offload_v2_mapping_eligible(mapping):
+            mc = getattr(model_engine.model, "model_config", None)
+            pretrained = getattr(mc, "pretrained_config", None)
+            csa2_layout = (CSA2Layout.from_hf_config(pretrained) if getattr(
+                pretrained, "layer_descriptors", None) is not None else None)
+            raw_model = getattr(model_engine.model, "_orig_mod",
+                                model_engine.model)
+            lm = getattr(raw_model, "language_model", raw_model)
+            inner = getattr(lm, "model", lm)
+            model_supported = bool(
+                getattr(inner, "_supports_csa2_peer_offload", False)
+                or getattr(lm, "_supports_csa2_peer_offload", False))
+            with allocation_scope(ExecutorMemoryType.MODEL_EXTRA):
+                peer_offload_session = PeerOffloadV2Session.create_collective(
+                    mapping,
+                    sparse_attention_config=sparse_attention_config,
+                    max_num_tokens=max_num_tokens,
+                    layout=csa2_layout,
+                    sleep_config=sleep_config,
+                    model_supported=model_supported,
+                )
+            setattr(lm, "_peer_offload_negotiated", True)
+            if mc is not None:
+                setattr(mc, "_peer_offload_negotiated", True)
+            if peer_offload_session is not None:
+                startup_cleanup.callback(lambda s=peer_offload_session: (
+                    not peer_offload_transferred[0]) and s.close_collective(
+                        collective_safe=False))
+                setattr(lm, "_peer_offload_session", peer_offload_session)
+                setattr(inner, "_peer_offload_session", peer_offload_session)
+                if mc is not None:
+                    setattr(mc, "_peer_offload_session", peer_offload_session)
+
     if not skip_est:
         log_memory_usage("after loading weights")
 
@@ -2029,6 +2070,9 @@ def _create_py_executor(
 
     py_executor.metrics.update(initial_model_engine_metrics)
     _move_model_engine_metrics(py_executor, model_engine, "final")
+    if peer_offload_session is not None:
+        py_executor._peer_offload_session = peer_offload_session
+        peer_offload_transferred[0] = True
 
     return py_executor
 
