@@ -324,11 +324,11 @@ def _torch_forward(m, x, ctx):
 
 def _run(L, lens, bases, fused=True, shared=True):
     """Layers chain so that reuse layers and candidate consumers see their source's state. `fused`: the target's
-    forward, else the torch oracle; `shared=False`: the step's rows marked as a mixed step's (one row short of all
-    context), whose rows attend on the decode kernel as stock's mixed steps do."""
+    forward, else the torch oracle; `shared=False`: `nctx=0` keeps the step on `_forward_fused`'s non-shared decode
+    kernel path."""
     ctx = _ctx(lens, bases)
     if fused and not shared:
-        ctx.nctx = sum(lens) - 1
+        ctx.nctx = 0
     x = torch.randn(
         sum(lens), 5120, device=DEV, generator=torch.Generator(device=DEV).manual_seed(3)
     ).bfloat16()
@@ -365,6 +365,46 @@ def test_context_attends_as_stock(L, lens, bases, monkeypatch):
         rel
     )  # the gate of the target's attention tests (MXFP8 projections over random data)
     assert pair < 0.08, pair
+
+
+@pytest.mark.parametrize("L", [0, 2, 3, 20])
+@pytest.mark.parametrize(
+    "lens, bases", [([140, 1, 1], [0, 256, 300]), ([140, 1, 3], [0, 256, 300])]
+)
+def test_mixed_step_projects_once_and_matches_oracle(L, lens, bases):
+    """A mixed step (context requests followed by uniform or nonuniform generation requests) takes `_forward_mixed`,
+    matches `_torch_forward` on both context and generation slices, uses the bounded `mixed_plans` LRU instead of
+    leaking into `uniform_plans`, and creates no `ctx` reference cycle."""
+    ctx = _ctx(lens, bases)
+    ctx.nctx = 140
+    x = torch.randn(
+        sum(lens), 5120, device=DEV, generator=torch.Generator(device=DEV).manual_seed(7)
+    ).bfloat16()
+    for layer in {0: [0], 2: [2], 3: [2, 3], 20: [20]}[L]:
+        m = _layer(layer)
+        got = m(x, ctx)
+    ref_ctx = _ctx(lens, bases)
+    ref_ctx.nctx = 140
+    for layer in {0: [0], 2: [2], 3: [2, 3], 20: [20]}[L]:
+        m = _layer(layer)
+        ref = _torch_forward(m, x, ref_ctx)
+    torch.cuda.synchronize()
+    assert torch.isfinite(got).all()
+    for sl in (slice(0, 140), slice(140, sum(lens))):
+        ref_norm = float(ref[sl].float().norm())
+        assert ref_norm > 0
+        rel = float((got[sl].float() - ref[sl].float()).norm() / ref_norm)
+        assert rel < 0.35, (sl, rel)
+    # Verify `_forward_mixed` actually ran (populated `mixed` tiles in `ctx.cache` and `mixed_plans` for L != 0)
+    assert any(isinstance(k, tuple) and k[:1] == ("mixed",) for k in ctx.cache), list(ctx.cache)
+    # Verify `_mixed_tiles` did not store `ctx` inside `ctx.cache` (no strong ref cycle)
+    for val in ctx.cache.values():
+        assert val is not ctx and not (isinstance(val, tuple) and any(item is ctx for item in val))
+    # Verify generation tile used `mixed_plans` (for sparse layers) and did not pollute `uniform_plans`
+    uniform_plans, mixed_plans = att._owner_plans(ctx)
+    assert not uniform_plans
+    if L != 0:
+        assert mixed_plans
 
 
 # ---- generation steps: the side streams and the uniform steps' decode Top-K ----------------------------------------
@@ -462,3 +502,64 @@ def test_generation_step_cuda_graph_replays_the_eager_layers():
         assert torch.equal(g_picks, want_picks)
         for got, ref in zip(g_outs, want):
             assert torch.equal(got, ref)
+
+
+def test_query_gemm_rope_prewarm_avoids_mixed_compile(monkeypatch: pytest.MonkeyPatch) -> None:
+    """DecoderWarmup's decode-kernel prewarm compiles dep's BF16 query_gemm_rope variant so a
+    legal 1025-row mixed step (1024 context + 1 generation, shared=False) hits the cache."""
+    from typing import Any
+
+    import cutlass.cute as cute
+    from _torch.pyexecutor.engine.runners.decoder.utils import decoder_config, decoder_warmup
+
+    from tensorrt_llm._torch.attention.backends.sparse.csa2 import query_projection
+
+    max_num_tokens = 1025
+    layer = _layer(0)
+    cute_compiles: list[str] = []
+    orig_cute_compile = cute.compile
+
+    def spy_cute_compile(fn: Any, *args: Any, **kwargs: Any) -> Any:
+        cute_compiles.append(getattr(fn, "__qualname__", getattr(fn, "__name__", str(fn))))
+        return orig_cute_compile(fn, *args, **kwargs)
+
+    monkeypatch.setattr(cute, "compile", spy_cute_compile)
+    monkeypatch.setattr(query_projection, "_COMPILED", {})
+
+    def run_decode_prewarm(token_limit: int) -> None:
+        warmup = decoder_warmup(
+            decoder_config(max_num_tokens=token_limit),
+            model=torch.nn.ModuleList([layer]),
+        )
+        warmup._prewarm_model_decode_kernels(None)
+
+    run_decode_prewarm(1023)
+    assert not any(name.endswith("wrapper_query") for name in cute_compiles), cute_compiles
+
+    run_decode_prewarm(max_num_tokens)
+    assert any(name.endswith("wrapper_query") for name in cute_compiles), cute_compiles
+    cute_compiles.clear()
+
+    dispatched: list[int] = []
+    orig_op = att.csa2_query_gemm_rope
+
+    def spy_op(*args: Any, **kwargs: Any) -> Any:
+        dispatched.append(args[0].shape[0])
+        return orig_op(*args, **kwargs)
+
+    monkeypatch.setattr(att, "csa2_query_gemm_rope", spy_op)
+    ctx = _ctx([1024, 1], [0, 128])
+    ctx.nctx = 1024
+    hidden = torch.randn(
+        max_num_tokens, 5120, device=DEV, generator=torch.Generator(device=DEV).manual_seed(3)
+    ).bfloat16()
+    out = layer(hidden, ctx)
+    torch.cuda.synchronize()
+    ref_ctx = _ctx([1024, 1], [0, 128])
+    ref_ctx.nctx = 1024
+    ref = _torch_forward(layer, hidden, ref_ctx)
+    assert torch.isfinite(out).all()
+    rel = float((out.float() - ref.float()).norm() / ref.float().norm())
+    assert rel < 0.35, rel
+    assert dispatched
+    assert not any(name.endswith("wrapper_query") for name in cute_compiles), cute_compiles

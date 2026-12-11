@@ -23,9 +23,10 @@ from tensorrt_llm._torch.custom_ops.mxfp8_gemm import (MXFP8_DEFAULT_BACKENDS,
                                                        validate_mxfp8_backends)
 from tensorrt_llm._torch.custom_ops.torch_custom_ops import (
     _FP8_BLOCK_SCALE_GEMM_AUTOTUNED_OP, IS_FLASHINFER_MXFP8_CUTE_DSL_AVAILABLE,
-    BufferKind, FP8BlockScaleGemmRunner, MXFP8QuantizeRunner,
-    fp8_block_scale_gemm_autotuned, fp8_block_scale_swiglu_prefers_bf16,
-    mxfp8_quantize_gemm_autotuned, small_m_applies_on_tuning_group)
+    BufferKind, FlashInferMXFP8GemmRunner, FP8BlockScaleGemmRunner,
+    MXFP8QuantizeRunner, fp8_block_scale_gemm_autotuned,
+    fp8_block_scale_swiglu_prefers_bf16, mxfp8_quantize_gemm_autotuned,
+    small_m_applies_on_tuning_group)
 from tensorrt_llm._torch.modules.low_m_gemm import LOWM_FP8_MMA_MAX_M
 from tensorrt_llm._torch.peft.lora.layer import LoraLayer
 from tensorrt_llm._utils import is_device_integrated, mpi_disabled
@@ -3855,6 +3856,10 @@ _FLASHINFER_MXFP8_AUTOTUNE_ACTIVE = ContextVar(
     "flashinfer_mxfp8_autotune_active", default=False)
 _FLASHINFER_MXFP8_DECODE_GRAPH_CAPTURE_ACTIVE = ContextVar(
     "flashinfer_mxfp8_decode_graph_capture_active", default=False)
+_MXFP8_NATIVE_DISPATCH_ACTIVE = ContextVar("mxfp8_native_dispatch_active",
+                                           default=False)
+_MXFP8_CUTE_DSL_DISPATCH_ACTIVE = ContextVar("mxfp8_cute_dsl_dispatch_active",
+                                             default=False)
 
 
 def flashinfer_mxfp8_autotune_active() -> bool:
@@ -3954,6 +3959,39 @@ def flashinfer_mxfp8_decode_graph_capture() -> Iterator[None]:
         yield
     finally:
         _FLASHINFER_MXFP8_DECODE_GRAPH_CAPTURE_ACTIVE.reset(token)
+
+
+@contextmanager
+def mxfp8_native_dispatch() -> Iterator[None]:
+    """Run automatically dispatched MXFP8 linears on the native TensorRT-LLM GEMM.
+
+    Inside, an MXFP8 linear skips the decode-graph tuned quantize and GEMM and
+    the automatic FlashInfer dispatch, and runs the native op with its tuned
+    tactic. An explicit ``TRTLLM_MXFP8_GEMM_BACKEND=flashinfer`` still runs
+    FlashInfer.
+    """
+    token = _MXFP8_NATIVE_DISPATCH_ACTIVE.set(True)
+    try:
+        yield
+    finally:
+        _MXFP8_NATIVE_DISPATCH_ACTIVE.reset(token)
+
+
+@contextmanager
+def mxfp8_cute_dsl_dispatch() -> Iterator[None]:
+    """Run automatically dispatched MXFP8 linears on FlashInfer's CuTe DSL GEMM.
+
+    Inside, an MXFP8 linear skips the decode-graph tuned quantize and GEMM and
+    the automatic FlashInfer dispatch: it quantizes its activation with the
+    native op, then runs FlashInfer's CuTe DSL MXFP8 GEMM, whose persistent
+    grid leaves SMs to a kernel running beside it. Without that GEMM it runs
+    the native op. An explicit ``TRTLLM_MXFP8_GEMM_BACKEND`` still applies.
+    """
+    token = _MXFP8_CUTE_DSL_DISPATCH_ACTIVE.set(True)
+    try:
+        yield
+    finally:
+        _MXFP8_CUTE_DSL_DISPATCH_ACTIVE.reset(token)
 
 
 class MXFP8LinearMethod(LinearMethodBase):
@@ -4139,6 +4177,64 @@ class MXFP8LinearMethod(LinearMethodBase):
         else:
             module.register_parameter("bias", None)
 
+    def _autotune_dispatch(self) -> bool:
+        """Whether the GEMM goes through the MXFP8 backend AutoTuner (outside
+        the native and CuTe DSL dispatch scopes)."""
+        return (self.uses_mxfp8_backend_autotune
+                and not _MXFP8_NATIVE_DISPATCH_ACTIVE.get()
+                and not _MXFP8_CUTE_DSL_DISPATCH_ACTIVE.get())
+
+    def _gemm_quantized(self, module: Linear, act_e4m3: torch.Tensor,
+                        act_sf: torch.Tensor) -> torch.Tensor:
+        """``act @ weight.T`` (no bias) of already-quantized MXFP8 activations
+        on the GEMM this call's dispatch scopes and backend select."""
+        # The dispatch scopes are ContextVars, read only outside compilation.
+        cute_dsl_dispatch = (self.backend == "auto"
+                             and not is_torch_compiling()
+                             and _MXFP8_CUTE_DSL_DISPATCH_ACTIVE.get())
+        if cute_dsl_dispatch and not IS_FLASHINFER_MXFP8_CUTE_DSL_AVAILABLE:
+            logger.warning_once(
+                "FlashInfer's CuTe DSL MXFP8 GEMM is unavailable; "
+                "mxfp8_cute_dsl_dispatch runs the native GEMM.",
+                key="mxfp8_cute_dsl_dispatch_unavailable")
+        use_flashinfer = self.backend == "flashinfer" or (
+            self.backend == "auto" and not is_torch_compiling()
+            and not _MXFP8_NATIVE_DISPATCH_ACTIVE.get()
+            and not _MXFP8_CUTE_DSL_DISPATCH_ACTIVE.get() and
+            (_FLASHINFER_MXFP8_AUTOTUNE_ACTIVE.get() or
+             (self._flashinfer_autotuned
+              and _FLASHINFER_MXFP8_DECODE_GRAPH_CAPTURE_ACTIVE.get())))
+        if cute_dsl_dispatch and IS_FLASHINFER_MXFP8_CUTE_DSL_AVAILABLE:
+            return FlashInferMXFP8GemmRunner(module.dtype).forward(
+                [act_e4m3, act_sf, module.weight, module.weight_scale],
+                tactic=FlashInferMXFP8GemmRunner.CUTE_DSL,
+            )
+        if use_flashinfer:
+            flashinfer_mxfp8 = self._flashinfer_mxfp8
+            assert flashinfer_mxfp8 is not None
+            return flashinfer_mxfp8(
+                act_e4m3,
+                act_sf,
+                module.weight,
+                module.weight_scale,
+                module.dtype,
+            )
+        output = _mxfp8_prefill_gemm_sm107(module, act_e4m3, act_sf,
+                                           module.weight, module.weight_scale)
+        if output is not None:
+            return output
+        gemm = (torch.ops.trtllm.mxfp8_mxfp8_gemm_autotuned
+                if self.needs_native_autotune else
+                torch.ops.trtllm.mxfp8_mxfp8_gemm)
+        return gemm(
+            act_e4m3,
+            act_sf,
+            module.weight,
+            module.weight_scale,
+            module._mxfp8_alpha,
+            module.dtype,
+        )
+
     def apply(self, module: Linear, input: torch.Tensor,
               bias: Optional[torch.Tensor]):
         """Apply MXFP8 linear projection with eager or capture-safe dispatch."""
@@ -4148,7 +4244,7 @@ class MXFP8LinearMethod(LinearMethodBase):
 
         if self.use_cutlass:
             input = input.contiguous()
-            if self.uses_mxfp8_backend_autotune:
+            if self._autotune_dispatch():
                 # Profiling is controlled by flashinfer_mxfp8_autotune.
                 output = mxfp8_quantize_gemm_autotuned(
                     input,
@@ -4161,37 +4257,7 @@ class MXFP8LinearMethod(LinearMethodBase):
                 # Dynamic MXFP8 activation quantization (swizzled SF layout),
                 # then the CUTLASS block-scaled e4m3xe4m3 GEMM.
                 act_e4m3, act_sf = mxfp8_quantize_activation(input)
-                use_flashinfer = self.backend == "flashinfer" or (
-                    self.backend == "auto" and not is_torch_compiling() and
-                    (_FLASHINFER_MXFP8_AUTOTUNE_ACTIVE.get() or
-                     (self._flashinfer_autotuned
-                      and _FLASHINFER_MXFP8_DECODE_GRAPH_CAPTURE_ACTIVE.get())))
-                if use_flashinfer:
-                    flashinfer_mxfp8 = self._flashinfer_mxfp8
-                    assert flashinfer_mxfp8 is not None
-                    output = flashinfer_mxfp8(
-                        act_e4m3,
-                        act_sf,
-                        module.weight,
-                        module.weight_scale,
-                        module.dtype,
-                    )
-                else:
-                    output = _mxfp8_prefill_gemm_sm107(module, act_e4m3, act_sf,
-                                                       module.weight,
-                                                       module.weight_scale)
-                    if output is None:
-                        gemm = (torch.ops.trtllm.mxfp8_mxfp8_gemm_autotuned
-                                if self.needs_native_autotune else
-                                torch.ops.trtllm.mxfp8_mxfp8_gemm)
-                        output = gemm(
-                            act_e4m3,
-                            act_sf,
-                            module.weight,
-                            module.weight_scale,
-                            module._mxfp8_alpha,
-                            module.dtype,
-                        )
+                output = self._gemm_quantized(module, act_e4m3, act_sf)
             if bias is not None:
                 output = output + bias
         else:
@@ -4583,7 +4649,8 @@ class Linear(nn.Module):
                 Marlin by default on SM120/121.
                 Configure via nvfp4_gemm_config.allowed_backends in extra_llm_api_options.yaml.
             mxfp8_allowed_backends: Candidates for automatic MXFP8 GEMM selection.
-                Defaults to FlashInfer CUTLASS, FlashInfer CuTeDSL and CuTeDSL Swap-AB.
+                Defaults to FlashInfer CUTLASS, FlashInfer CuTeDSL, CuTeDSL Swap-AB,
+                CuTeDSL Dense and TRT-LLM CUTLASS.
                 Explicit TRTLLM_MXFP8_GEMM_BACKEND overrides retain their routing policy.
         """
         from ..distributed import AllReduce
