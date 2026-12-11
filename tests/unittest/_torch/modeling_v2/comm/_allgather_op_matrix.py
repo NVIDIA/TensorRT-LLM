@@ -369,8 +369,16 @@ def check_certified_cells() -> None:
         with validating(entry.allgather):
             out = allgather(x, spec["sizes"], GROUP)
         assert out.shape == (rows * WORLD, *trailing), (cell.why, out.shape)
+        assert out.dtype is dtype and out.device == x.device and out.is_contiguous(), (
+            cell.why,
+            out.dtype,
+            out.device,
+            out.is_contiguous(),
+        )
         _assert_bitwise(out, _gather_ref([rows] * WORLD, seed, dtype, trailing), cell.why)
+        del x, out
         dist.barrier()
+    torch.cuda.empty_cache()
 
 
 def check_uniform_gather() -> None:
@@ -658,6 +666,82 @@ def check_cuda_graph_holds_the_sizes_vector_it_captured() -> None:
     dist.barrier()
 
 
+def check_cuda_graph_hy4_flash_shapes_and_dtypes() -> None:
+    """Capture and replay the dep4 MoE (bf16/fp32/int32) and TP4 logits (fp32) shapes.
+
+    All graphs share one pool, copy into persistent outputs inside capture, and
+    are replayed both one-by-one and in a back-to-back burst after refilling
+    inputs with fresh seeds so a stale or aliased graph fails the bitwise gate.
+    """
+    cases: Tuple[Tuple[int, Tuple[int, ...], torch.dtype], ...] = (
+        (1, (1536,), torch.bfloat16),
+        (64, (1536,), torch.bfloat16),
+        (64, (3072,), torch.bfloat16),
+        (64, (16,), torch.float32),
+        (64, (16,), torch.int32),
+        (1, (30208,), torch.float32),
+        (64, (30208,), torch.float32),
+        (384, (30208,), torch.float32),
+    )
+    inputs: List[torch.Tensor] = []
+    graphs: List[Any] = []
+    outputs: List[torch.Tensor] = []
+    pool = None
+    for idx, (rows, trailing, dtype) in enumerate(cases):
+        x = _payload(RANK, rows, 84000 + 13 * idx, dtype, trailing)
+        persistent = torch.empty(rows * WORLD, *trailing, dtype=dtype, device="cuda")
+
+        def body(x: torch.Tensor = x) -> torch.Tensor:
+            return allgather(x, None, GROUP)
+
+        def capture_body(dst: torch.Tensor = persistent, fn=body) -> torch.Tensor:
+            dst.copy_(fn())
+            return dst
+
+        _warm_up_off_capture_stream(body)
+        graph = torch.cuda.CUDAGraph()
+        ctx = torch.cuda.graph(graph) if pool is None else torch.cuda.graph(graph, pool=pool)
+        with ctx:
+            out = capture_body()
+        if pool is None:
+            pool = graph.pool()
+        inputs.append(x)
+        graphs.append(graph)
+        outputs.append(out)
+        dist.barrier()
+
+    # Checked reverse-order pass: each replay reflects a fresh payload, bitwise.
+    for idx in reversed(range(len(cases))):
+        rows, trailing, dtype = cases[idx]
+        seed = 85000 + 17 * idx
+        inputs[idx].copy_(_payload(RANK, rows, seed, dtype, trailing))
+        graphs[idx].replay()
+        torch.cuda.synchronize()
+        _assert_bitwise(
+            outputs[idx],
+            _gather_ref([rows] * WORLD, seed, dtype, trailing),
+            f"hy4 cg checked rows={rows} trailing={trailing} dtype={dtype}",
+        )
+    dist.barrier()
+
+    # Burst pass: queue all mixed-dtype/width replays back to back without sync.
+    burst_seeds = [86000 + 19 * idx for idx in range(len(cases))]
+    for idx, (rows, trailing, dtype) in enumerate(cases):
+        inputs[idx].copy_(_payload(RANK, rows, burst_seeds[idx], dtype, trailing))
+    for idx in range(len(cases)):
+        graphs[idx].replay()
+    torch.cuda.synchronize()
+    for idx, (rows, trailing, dtype) in enumerate(cases):
+        _assert_bitwise(
+            outputs[idx],
+            _gather_ref([rows] * WORLD, burst_seeds[idx], dtype, trailing),
+            f"hy4 cg burst rows={rows} trailing={trailing} dtype={dtype}",
+        )
+    del graphs, outputs, inputs
+    torch.cuda.empty_cache()
+    dist.barrier()
+
+
 def check_the_gate_discriminates_a_wrong_gather() -> None:
     """The bitwise gate rejects every plausible wrong gather, by a wide margin.
 
@@ -923,6 +1007,7 @@ CHECKS = (
     check_cuda_graph_one_site_per_moe_layer_in_every_batch_size_graph,
     check_cuda_graph_replays_survive_eager_calls_of_other_shapes,
     check_cuda_graph_holds_the_sizes_vector_it_captured,
+    check_cuda_graph_hy4_flash_shapes_and_dtypes,
     check_the_gate_discriminates_a_wrong_gather,
     check_the_engines_own_cross_rank_step_is_not_on_this_communicator,
     check_interleaved_with_the_engines_attention_dp_synchronisation,

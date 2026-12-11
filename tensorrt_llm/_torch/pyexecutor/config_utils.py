@@ -1205,6 +1205,21 @@ def load_pretrained_config(model_name_or_path: str,
         config_class = getattr(transformers, config_name,
                                getattr(configs, config_name))
         model_config = config_class.from_dict(config_dict, **kwargs)
+    elif model_type in ("hy_v4_flash", "hy_v4_flash_text"):
+        from tensorrt_llm._torch.configs import (HYV4FlashConfig,
+                                                 HYV4FlashTextConfig)
+        nested_text = config_dict.get("text_config")
+        if isinstance(nested_text, dict) and nested_text:
+            resolved_dtype = _resolve_composite_torch_dtype(
+                config_dict, nested_text)
+            model_config = HYV4FlashConfig.from_dict(config_dict, **kwargs)
+            model_config.text_config.torch_dtype = resolved_dtype
+            model_config.torch_dtype = resolved_dtype
+        else:
+            resolved_dtype = _resolve_composite_torch_dtype(config_dict)
+            model_config = HYV4FlashTextConfig.from_dict(
+                dict(config_dict), **kwargs)
+            model_config.torch_dtype = resolved_dtype
     elif model_type == "glm_moe_dsa":
         # GLM-MoE-DSA configs tag every layer with
         # layer_types=['deepseek_sparse_attention', ...] for HF bookkeeping.

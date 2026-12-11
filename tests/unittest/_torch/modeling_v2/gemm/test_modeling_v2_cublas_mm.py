@@ -12,9 +12,10 @@ from tensorrt_llm._torch.modeling_v2.catalog.gemm.cublas_mm import cublas_mm as 
 
 __extra_import_path__ = [".."]
 from _cells import certified_cells  # noqa: E402 — needs the path declared above
-from _validating import (  # noqa: E402 — needs the path declared above
+from _validating import (  # noqa: E402,F401 — needs the path declared above; fixture by name
     ULP,
     assert_within_ulp,
+    certifying,
     validating,
 )
 
@@ -188,13 +189,79 @@ CELLS = certified_cells(op, TARGET_CELLS)
 
 
 @pytest.mark.parametrize("cell", CELLS, ids=[c.why[:44] for c in CELLS])
-def test_certified_cells(cell) -> None:
+def test_certified_cells(cell, certifying=None) -> None:  # noqa: F811 — pytest resolves the fixture by this name
     mat_a, mat_b, bias, out_dtype = _build(cell.spec, seed=zlib.crc32(cell.why.encode()) % 2**31)
-    with validating(op):
+    if certifying is not None:
+        certifying(op)
         out = op(mat_a, mat_b, bias, out_dtype)
+    else:
+        with validating(op):
+            out = op(mat_a, mat_b, bias, out_dtype)
     assert out.shape == (mat_a.shape[0], mat_b.shape[1])
     assert out.dtype is (out_dtype or mat_a.dtype)
     _compare(out, op.reference(mat_a, mat_b, bias, out_dtype))
+
+
+@pytest.mark.parametrize(
+    "m,k,n,use_bias,out_dtype",
+    [
+        (1, 3072, 1024, False, None),
+        (64, 3072, 1024, False, None),
+        (384, 3072, 1024, False, None),
+        (1, 3072, 512, False, torch.float32),
+        (64, 3072, 512, False, torch.float32),
+        (384, 3072, 512, False, torch.float32),
+        (64, 3072, 30208, False, torch.float32),
+        (384, 3072, 30208, False, torch.float32),
+        (1, 384, 15360, True, None),
+        (64, 384, 15360, True, None),
+        (384, 384, 15360, True, None),
+    ],
+    ids=[
+        "bf16_3072x1024_m1",
+        "bf16_3072x1024_m64",
+        "bf16_3072x1024_m384",
+        "fp32_router_3072x512_m1",
+        "fp32_router_3072x512_m64",
+        "fp32_router_3072x512_m384",
+        "fp32_lm_head_3072x30208_m64",
+        "fp32_lm_head_3072x30208_m384",
+        "bf16_bias_engram_384x15360_m1",
+        "bf16_bias_engram_384x15360_m64",
+        "bf16_bias_engram_384x15360_m384",
+    ],
+)
+def test_cuda_graph_replay_matches_eager(m, k, n, use_bias, out_dtype) -> None:
+    """Captured replay on new inputs is bitwise equal to eager after stream warm-up."""
+    g = torch.Generator(device="cuda").manual_seed(m * 131 + k * 17 + n)
+    mat_a = torch.randn(m, k, generator=g, device="cuda").to(torch.bfloat16)
+    mat_b = torch.randn(n, k, generator=g, device="cuda").to(torch.bfloat16).t()
+    bias = (
+        torch.randn(n, generator=g, device="cuda").to(out_dtype or torch.bfloat16)
+        if use_bias
+        else None
+    )
+
+    stream = torch.cuda.Stream()
+    with torch.cuda.stream(stream):
+        with validating(op):
+            _ = op(mat_a, mat_b, bias, out_dtype)
+    stream.synchronize()
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        out_graph = op(mat_a, mat_b, bias, out_dtype)
+
+    mat_a.copy_(torch.randn(m, k, generator=g, device="cuda").to(torch.bfloat16))
+    if out_dtype is torch.float32 and m >= 3:
+        mat_a[::3].zero_()
+    graph.replay()
+    torch.cuda.synchronize()
+
+    out_eager = op(mat_a, mat_b, bias, out_dtype)
+    assert torch.equal(out_graph, out_eager)
+    if out_dtype is torch.float32 and m >= 3:
+        assert torch.all(out_graph[::3].view(torch.int32) == 0), "zero rows must produce +0.0"
 
 
 def _ok(dtype=torch.bfloat16):

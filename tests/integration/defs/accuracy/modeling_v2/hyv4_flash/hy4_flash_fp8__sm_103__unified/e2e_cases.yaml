@@ -1,0 +1,510 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+# Read by test_e2e.py beside it (tests/integration/defs/accuracy/modeling_v2/_e2e.py).
+version: 1
+model_name: tencent/Hy4-flash-FP8
+model_dir: ${LLM_MODELS_ROOT}/tencent_hy4-flash-fp8/hf/hf-003107f_orig
+cases:
+- id: core-e2e-tep4
+  feature: core
+  test: e2e
+  member: tep4
+  devices: 4
+  llm:
+    kv_cache_config:
+      enable_block_reuse: false
+      free_gpu_memory_fraction: 0.7
+    enable_chunked_prefill: false
+    cuda_graph_config:
+      enable_padding: true
+      max_batch_size: 64
+    max_seq_len: 5120
+    max_batch_size: 64
+    disable_overlap_scheduler: false
+    max_num_tokens: 8192
+    tensor_parallel_size: 4
+    pipeline_parallel_size: 1
+    moe_expert_parallel_size: 4
+    enable_attention_dp: false
+    speculative_config: null
+    modeling_v2: require
+  sampling:
+    temperature: 0.0
+    top_k: 1
+  datasets:
+  - name: generate
+    kind: generate
+    prompts:
+    - The capital of France is
+    - In one sentence, photosynthesis is
+    max_tokens: 32
+    apply_chat_template: false
+    chunk_probe_tokens: null
+    reuse_probe: false
+  - name: gsm8k
+    kind: benchmark
+    task: GSM8K
+    extra_acc_spec: null
+    evaluator_kwargs:
+      apply_chat_template: true
+      fewshot_as_multiturn: true
+      chat_template_kwargs:
+        reasoning_effort: no_think
+      system_prompt: Solve each math problem concisely following the exact format of the examples, ending
+        with '#### <number>'.
+- id: core-e2e-tep8
+  feature: core
+  test: e2e
+  member: tep8
+  devices: 8
+  llm:
+    kv_cache_config:
+      enable_block_reuse: false
+      free_gpu_memory_fraction: 0.7
+    enable_chunked_prefill: false
+    cuda_graph_config:
+      enable_padding: true
+      max_batch_size: 64
+    max_seq_len: 5120
+    max_batch_size: 64
+    disable_overlap_scheduler: false
+    max_num_tokens: 8192
+    tensor_parallel_size: 8
+    pipeline_parallel_size: 1
+    moe_expert_parallel_size: 8
+    enable_attention_dp: false
+    speculative_config: null
+    modeling_v2: require
+  sampling:
+    temperature: 0.0
+    top_k: 1
+  datasets:
+  - name: generate
+    kind: generate
+    prompts:
+    - The capital of France is
+    - In one sentence, photosynthesis is
+    max_tokens: 32
+    apply_chat_template: false
+    chunk_probe_tokens: null
+    reuse_probe: false
+  - name: gsm8k
+    kind: benchmark
+    task: GSM8K
+    extra_acc_spec: null
+    evaluator_kwargs:
+      apply_chat_template: true
+      fewshot_as_multiturn: true
+      chat_template_kwargs:
+        reasoning_effort: no_think
+      system_prompt: Solve each math problem concisely following the exact format of the examples, ending
+        with '#### <number>'.
+- id: core-e2e-dep4
+  feature: core
+  test: e2e
+  member: dep4
+  devices: 4
+  llm:
+    kv_cache_config:
+      enable_block_reuse: false
+      free_gpu_memory_fraction: 0.7
+    enable_chunked_prefill: false
+    cuda_graph_config:
+      enable_padding: true
+      max_batch_size: 16
+    max_seq_len: 5120
+    max_batch_size: 16
+    disable_overlap_scheduler: false
+    max_num_tokens: 8192
+    tensor_parallel_size: 4
+    pipeline_parallel_size: 1
+    moe_expert_parallel_size: 4
+    enable_attention_dp: true
+    speculative_config: null
+    modeling_v2: require
+  sampling:
+    temperature: 0.0
+    top_k: 1
+  datasets:
+  - name: generate
+    kind: generate
+    prompts:
+    - The capital of France is
+    - In one sentence, photosynthesis is
+    max_tokens: 32
+    apply_chat_template: false
+    chunk_probe_tokens: null
+    reuse_probe: false
+  - name: gsm8k
+    kind: benchmark
+    task: GSM8K
+    extra_acc_spec: null
+    evaluator_kwargs:
+      apply_chat_template: true
+      fewshot_as_multiturn: true
+      chat_template_kwargs:
+        reasoning_effort: no_think
+      system_prompt: Solve each math problem concisely following the exact format of the examples, ending
+        with '#### <number>'.
+- id: core-e2e-tp4
+  feature: core
+  test: e2e
+  member: tp4
+  devices: 4
+  llm:
+    kv_cache_config:
+      enable_block_reuse: false
+      free_gpu_memory_fraction: 0.7
+    enable_chunked_prefill: false
+    cuda_graph_config:
+      enable_padding: true
+      max_batch_size: 64
+    max_seq_len: 5120
+    max_batch_size: 64
+    disable_overlap_scheduler: false
+    max_num_tokens: 8192
+    tensor_parallel_size: 4
+    pipeline_parallel_size: 1
+    moe_expert_parallel_size: 1
+    enable_attention_dp: false
+    speculative_config: null
+    modeling_v2: require
+  sampling:
+    temperature: 0.0
+    top_k: 1
+  datasets:
+  - name: generate
+    kind: generate
+    prompts:
+    - The capital of France is
+    - In one sentence, photosynthesis is
+    max_tokens: 32
+    apply_chat_template: false
+    chunk_probe_tokens: null
+    reuse_probe: false
+  - name: gsm8k
+    kind: benchmark
+    task: GSM8K
+    extra_acc_spec: null
+    evaluator_kwargs:
+      apply_chat_template: true
+      fewshot_as_multiturn: true
+      chat_template_kwargs:
+        reasoning_effort: no_think
+      system_prompt: Solve each math problem concisely following the exact format of the examples, ending
+        with '#### <number>'.
+- id: host_offload-e2e-tep4
+  feature: host_offload
+  test: e2e
+  member: tep4
+  devices: 4
+  llm:
+    kv_cache_config:
+      enable_block_reuse: false
+      free_gpu_memory_fraction: 0.7
+    enable_chunked_prefill: false
+    cuda_graph_config:
+      enable_padding: true
+      max_batch_size: 64
+    max_seq_len: 5120
+    max_batch_size: 64
+    disable_overlap_scheduler: false
+    max_num_tokens: 8192
+    tensor_parallel_size: 4
+    pipeline_parallel_size: 1
+    moe_expert_parallel_size: 4
+    enable_attention_dp: false
+    speculative_config: null
+    modeling_v2: require
+  sampling:
+    temperature: 0.0
+    top_k: 1
+  datasets:
+  - name: generate
+    kind: generate
+    prompts:
+    - The capital of France is
+    - In one sentence, photosynthesis is
+    max_tokens: 32
+    apply_chat_template: false
+    chunk_probe_tokens: null
+    reuse_probe: false
+  - name: gsm8k
+    kind: benchmark
+    task: GSM8K
+    extra_acc_spec: null
+    evaluator_kwargs:
+      apply_chat_template: true
+      fewshot_as_multiturn: true
+      chat_template_kwargs:
+        reasoning_effort: no_think
+      system_prompt: Solve each math problem concisely following the exact format of the examples, ending
+        with '#### <number>'.
+- id: multimodal-e2e-tep4
+  feature: multimodal
+  test: e2e
+  member: tep4
+  devices: 4
+  llm:
+    kv_cache_config:
+      enable_block_reuse: false
+      free_gpu_memory_fraction: 0.7
+    enable_chunked_prefill: false
+    cuda_graph_config:
+      enable_padding: true
+      max_batch_size: 64
+    max_seq_len: 5120
+    max_batch_size: 64
+    disable_overlap_scheduler: false
+    max_num_tokens: 8192
+    tensor_parallel_size: 4
+    pipeline_parallel_size: 1
+    moe_expert_parallel_size: 4
+    enable_attention_dp: false
+    speculative_config: null
+    modeling_v2: require
+  sampling:
+    temperature: 0.0
+    top_k: 1
+  datasets:
+  - name: generate
+    kind: generate
+    prompts:
+    - The capital of France is
+    - In one sentence, photosynthesis is
+    - prompt: Describe this image in one sentence.
+      images:
+      - tests/integration/test_input_files/merlion.png
+      render: loader
+    max_tokens: 32
+    apply_chat_template: false
+    chunk_probe_tokens: null
+    reuse_probe: false
+  - name: gsm8k
+    kind: benchmark
+    task: GSM8K
+    extra_acc_spec: null
+    evaluator_kwargs:
+      apply_chat_template: true
+      fewshot_as_multiturn: true
+      chat_template_kwargs:
+        reasoning_effort: no_think
+      system_prompt: Solve each math problem concisely following the exact format of the examples, ending
+        with '#### <number>'.
+- id: dflash-e2e-tep4
+  feature: dflash
+  test: e2e
+  member: tep4
+  devices: 4
+  llm:
+    kv_cache_config:
+      enable_block_reuse: false
+      free_gpu_memory_fraction: 0.7
+    enable_chunked_prefill: false
+    cuda_graph_config:
+      enable_padding: true
+      max_batch_size: 64
+    speculative_config:
+      decoding_type: DFlash
+      max_draft_len: 5
+      mask_token_id: 120009
+      target_layer_ids:
+      - 25
+      - 29
+      - 33
+      - 37
+      - 41
+    max_seq_len: 5120
+    max_batch_size: 64
+    disable_overlap_scheduler: false
+    max_num_tokens: 8192
+    tensor_parallel_size: 4
+    pipeline_parallel_size: 1
+    moe_expert_parallel_size: 4
+    enable_attention_dp: false
+    modeling_v2: require
+  sampling:
+    temperature: 0.0
+    top_k: 1
+  datasets:
+  - name: generate
+    kind: generate
+    prompts:
+    - The capital of France is
+    - In one sentence, photosynthesis is
+    - prompt: Describe this image in one sentence.
+      images:
+      - tests/integration/test_input_files/merlion.png
+      render: loader
+    max_tokens: 32
+    apply_chat_template: false
+    chunk_probe_tokens: null
+    reuse_probe: false
+  - name: gsm8k
+    kind: benchmark
+    task: GSM8K
+    extra_acc_spec: null
+    evaluator_kwargs:
+      apply_chat_template: true
+      fewshot_as_multiturn: true
+      chat_template_kwargs:
+        reasoning_effort: no_think
+      system_prompt: Solve each math problem concisely following the exact format of the examples, ending
+        with '#### <number>'.
+  - name: acceptance
+    kind: acceptance
+    workload:
+      max_tokens: 256
+      apply_chat_template: false
+      dataset:
+        source: ${LLM_MODELS_ROOT}/datasets/openai/gsm8k
+        num: 32
+        text_field: question
+        split: test
+        config: main
+        template: '{text}'
+    min_draft_iterations: 32
+    floor: 3.17
+    floor_source: 95% of 3.339 measured on GB300 tep4
+- id: kv_fp8-e2e-tep4
+  feature: kv_fp8
+  test: e2e
+  member: tep4
+  devices: 4
+  llm:
+    kv_cache_config:
+      enable_block_reuse: false
+      free_gpu_memory_fraction: 0.7
+      dtype: fp8
+    enable_chunked_prefill: false
+    cuda_graph_config:
+      enable_padding: true
+      max_batch_size: 64
+    max_seq_len: 5120
+    max_batch_size: 64
+    disable_overlap_scheduler: false
+    max_num_tokens: 8192
+    tensor_parallel_size: 4
+    pipeline_parallel_size: 1
+    moe_expert_parallel_size: 4
+    enable_attention_dp: false
+    speculative_config: null
+    modeling_v2: require
+  sampling:
+    temperature: 0.0
+    top_k: 1
+  datasets:
+  - name: generate
+    kind: generate
+    prompts:
+    - The capital of France is
+    - In one sentence, photosynthesis is
+    max_tokens: 32
+    apply_chat_template: false
+    chunk_probe_tokens: null
+    reuse_probe: false
+  - name: gsm8k
+    kind: benchmark
+    task: GSM8K
+    extra_acc_spec: null
+    evaluator_kwargs:
+      apply_chat_template: true
+      fewshot_as_multiturn: true
+      chat_template_kwargs:
+        reasoning_effort: no_think
+      system_prompt: Solve each math problem concisely following the exact format of the examples, ending
+        with '#### <number>'.
+- id: chunked-e2e-tep4
+  feature: chunked
+  test: e2e
+  member: tep4
+  devices: 4
+  llm:
+    kv_cache_config:
+      enable_block_reuse: false
+      free_gpu_memory_fraction: 0.7
+    enable_chunked_prefill: true
+    cuda_graph_config:
+      enable_padding: true
+      max_batch_size: 64
+    max_num_tokens: 512
+    max_seq_len: 5120
+    max_batch_size: 64
+    disable_overlap_scheduler: false
+    tensor_parallel_size: 4
+    pipeline_parallel_size: 1
+    moe_expert_parallel_size: 4
+    enable_attention_dp: false
+    speculative_config: null
+    modeling_v2: require
+  sampling:
+    temperature: 0.0
+    top_k: 1
+  datasets:
+  - name: generate
+    kind: generate
+    prompts:
+    - The capital of France is
+    - In one sentence, photosynthesis is
+    max_tokens: 32
+    apply_chat_template: false
+    chunk_probe_tokens: 1025
+    reuse_probe: false
+  - name: gsm8k
+    kind: benchmark
+    task: GSM8K
+    extra_acc_spec: null
+    evaluator_kwargs:
+      apply_chat_template: true
+      fewshot_as_multiturn: true
+      chat_template_kwargs:
+        reasoning_effort: no_think
+      system_prompt: Solve each math problem concisely following the exact format of the examples, ending
+        with '#### <number>'.
+- id: reuse-e2e-tep4
+  feature: reuse
+  test: e2e
+  member: tep4
+  devices: 4
+  llm:
+    kv_cache_config:
+      enable_block_reuse: true
+      free_gpu_memory_fraction: 0.7
+    enable_chunked_prefill: false
+    cuda_graph_config:
+      enable_padding: true
+      max_batch_size: 64
+    max_seq_len: 5120
+    max_batch_size: 64
+    disable_overlap_scheduler: false
+    max_num_tokens: 8192
+    tensor_parallel_size: 4
+    pipeline_parallel_size: 1
+    moe_expert_parallel_size: 4
+    enable_attention_dp: false
+    speculative_config: null
+    modeling_v2: require
+  sampling:
+    temperature: 0.0
+    top_k: 1
+  datasets:
+  - name: generate
+    kind: generate
+    prompts:
+    - The capital of France is
+    - In one sentence, photosynthesis is
+    max_tokens: 32
+    apply_chat_template: false
+    chunk_probe_tokens: null
+    reuse_probe: true
+  - name: gsm8k
+    kind: benchmark
+    task: GSM8K
+    extra_acc_spec: null
+    evaluator_kwargs:
+      apply_chat_template: true
+      fewshot_as_multiturn: true
+      chat_template_kwargs:
+        reasoning_effort: no_think
+      system_prompt: Solve each math problem concisely following the exact format of the examples, ending
+        with '#### <number>'.

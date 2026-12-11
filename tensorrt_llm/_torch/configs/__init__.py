@@ -40,6 +40,11 @@ from tensorrt_llm._torch.configs.glm5_next import (
     Glm5NextTextConfig,
     Glm5NextVisionConfig,
 )
+from tensorrt_llm._torch.configs.hy_v4_flash import (
+    HYV4FlashConfig,
+    HYV4FlashTextConfig,
+    HYV4VLVisionConfig,
+)
 from tensorrt_llm._torch.configs.inkling2 import (
     Inkling2Config,
     Inkling2TextConfig,
@@ -107,6 +112,9 @@ def _register_custom_configs_with_transformers() -> None:
         "glm5_next": Glm5NextConfig,
         "glm5_next_text": Glm5NextTextConfig,
         "glm5_next_vision": Glm5NextVisionConfig,
+        "hy_v4_flash": HYV4FlashConfig,
+        "hy_v4_flash_text": HYV4FlashTextConfig,
+        "hy_v4_vl_vision": HYV4VLVisionConfig,
         "gemma4_assistant": Gemma4AssistantConfig,
         # Inkling 2 composite config and its sub-configs. The checkpoint ships no
         # auto_map, so AutoConfig cannot resolve model_type "inkling2" on its own.
@@ -193,6 +201,9 @@ __all__ = [
     "Gemma4UnifiedConfig",
     "Gemma4UnifiedTextConfig",
     "Gemma4UnifiedVisionConfig",
+    "HYV4FlashConfig",
+    "HYV4FlashTextConfig",
+    "HYV4VLVisionConfig",
     "Inkling2Config",
     "Inkling2TextConfig",
     "Inkling2VisionConfig",

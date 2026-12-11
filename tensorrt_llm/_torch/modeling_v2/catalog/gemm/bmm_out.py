@@ -47,6 +47,101 @@ class BmmOut(OpWrapper):
             "transposed-view path the targets happen to use",
             spec=dict(batch=128, m=64, k=128, n=512, dtype=torch.bfloat16, transposed_out=False),
         ),
+        # MLA absorption (qk_nope 192 -> kv_lora 512) and output projection
+        # (kv_lora 512 -> v_head 256) across head batches {4, 8, 16, 32, 64}
+        # and decode / spec-verify / chunked / prefill row counts 1..8192.
+        Cell(
+            why="mla absorb k=192->512: B=8 m=1 decode",
+            spec=dict(batch=8, m=1, k=192, n=512, dtype=torch.bfloat16, transposed_out=True),
+        ),
+        Cell(
+            why="mla absorb k=192->512: B=8 m=6 dflash",
+            spec=dict(batch=8, m=6, k=192, n=512, dtype=torch.bfloat16, transposed_out=True),
+        ),
+        Cell(
+            why="mla absorb k=192->512: B=8 m=64 decode",
+            spec=dict(batch=8, m=64, k=192, n=512, dtype=torch.bfloat16, transposed_out=True),
+        ),
+        Cell(
+            why="mla absorb k=192->512: B=8 m=384 dflash",
+            spec=dict(batch=8, m=384, k=192, n=512, dtype=torch.bfloat16, transposed_out=True),
+        ),
+        Cell(
+            why="mla absorb k=192->512: B=8 m=512 chunked",
+            spec=dict(batch=8, m=512, k=192, n=512, dtype=torch.bfloat16, transposed_out=True),
+        ),
+        Cell(
+            why="mla absorb k=192->512: B=8 m=8192 prefill",
+            spec=dict(batch=8, m=8192, k=192, n=512, dtype=torch.bfloat16, transposed_out=True),
+        ),
+        Cell(
+            why="mla absorb k=192->512: B=4 m=64 decode",
+            spec=dict(batch=4, m=64, k=192, n=512, dtype=torch.bfloat16, transposed_out=True),
+        ),
+        Cell(
+            why="mla absorb k=192->512: B=16 m=64 decode",
+            spec=dict(batch=16, m=64, k=192, n=512, dtype=torch.bfloat16, transposed_out=True),
+        ),
+        Cell(
+            why="mla absorb k=192->512: B=16 m=8192 prefill",
+            spec=dict(batch=16, m=8192, k=192, n=512, dtype=torch.bfloat16, transposed_out=True),
+        ),
+        Cell(
+            why="mla absorb k=192->512: B=32 m=64 decode",
+            spec=dict(batch=32, m=64, k=192, n=512, dtype=torch.bfloat16, transposed_out=True),
+        ),
+        Cell(
+            why="mla absorb k=192->512: B=64 m=64 decode",
+            spec=dict(batch=64, m=64, k=192, n=512, dtype=torch.bfloat16, transposed_out=True),
+        ),
+        Cell(
+            why="mla absorb k=192->512: B=64 m=8192 prefill",
+            spec=dict(batch=64, m=8192, k=192, n=512, dtype=torch.bfloat16, transposed_out=True),
+        ),
+        Cell(
+            why="mla expand k=512->256: B=8 m=1 decode",
+            spec=dict(batch=8, m=1, k=512, n=256, dtype=torch.bfloat16, transposed_out=True),
+        ),
+        Cell(
+            why="mla expand k=512->256: B=8 m=6 dflash",
+            spec=dict(batch=8, m=6, k=512, n=256, dtype=torch.bfloat16, transposed_out=True),
+        ),
+        Cell(
+            why="mla expand k=512->256: B=8 m=64 decode",
+            spec=dict(batch=8, m=64, k=512, n=256, dtype=torch.bfloat16, transposed_out=True),
+        ),
+        Cell(
+            why="mla expand k=512->256: B=8 m=384 dflash",
+            spec=dict(batch=8, m=384, k=512, n=256, dtype=torch.bfloat16, transposed_out=True),
+        ),
+        Cell(
+            why="mla expand k=512->256: B=8 m=8192 prefill",
+            spec=dict(batch=8, m=8192, k=512, n=256, dtype=torch.bfloat16, transposed_out=True),
+        ),
+        Cell(
+            why="mla expand k=512->256: B=4 m=64 decode",
+            spec=dict(batch=4, m=64, k=512, n=256, dtype=torch.bfloat16, transposed_out=True),
+        ),
+        Cell(
+            why="mla expand k=512->256: B=16 m=64 decode",
+            spec=dict(batch=16, m=64, k=512, n=256, dtype=torch.bfloat16, transposed_out=True),
+        ),
+        Cell(
+            why="mla expand k=512->256: B=16 m=8192 prefill",
+            spec=dict(batch=16, m=8192, k=512, n=256, dtype=torch.bfloat16, transposed_out=True),
+        ),
+        Cell(
+            why="mla expand k=512->256: B=32 m=64 decode",
+            spec=dict(batch=32, m=64, k=512, n=256, dtype=torch.bfloat16, transposed_out=True),
+        ),
+        Cell(
+            why="mla expand k=512->256: B=64 m=64 decode",
+            spec=dict(batch=64, m=64, k=512, n=256, dtype=torch.bfloat16, transposed_out=True),
+        ),
+        Cell(
+            why="mla expand k=512->256: B=64 m=8192 prefill",
+            spec=dict(batch=64, m=8192, k=512, n=256, dtype=torch.bfloat16, transposed_out=True),
+        ),
     )
 
     note = """
@@ -115,6 +210,22 @@ class BmmOut(OpWrapper):
     tail, found the same at every one, 13 distinct and 11). At 32768 rows the
     product is within one bf16 rounding of an fp64 product here too.
 
+    At Hy4-Flash's MLA absorption (k=192, n=512) and output projection
+    (k=512, n=256) shapes in bf16 with transposed_out=True across head batches
+    {4, 8, 16, 32, 64} and m in {1, 6, 64, 384, 512, 8192} on sm_103 (152-SM
+    GB300), the profiler shows a single `nvjet_sm103_tst_*` cuBLAS kernel per
+    call (13 distinct kernels across the 23 cells) and no copy. Worst measured
+    discrepancy against the fp32-accumulated reference (TF32 off) across those
+    23 cells is 1.9845 half-ULPs (ULP=2^-8, within 1 bf16 rounding LSB)
+    element-wise against row scale and 0.0254 half-ULPs relative RMS. On
+    fused-query strided views (`a = q[:, :, :192].transpose(0, 1)` from
+    `[m, B, 256]` and `out = fq[:, :, :512].transpose(0, 1)` from
+    `[m, B, 576]`), every tested shape also launches a single cuBLAS kernel
+    with no copy, leaves the trailing 64-element RoPE slice untouched, gives
+    bitwise-identical outputs for transposed-view vs contiguous `b`, and stays
+    within 1.9104 half-ULPs element-wise and 0.0105 relative RMS. CUDA graph
+    capture and replay over m in {1, 6, 64, 384} is bitwise equal to eager.
+
     `out` is written, not accumulated into: its prior contents are ignored.
     m = 0 returns at once and writes nothing. Capturable: a captured call
     replays bitwise equal to an eager one. Metadata consumed: none.
@@ -134,17 +245,28 @@ class BmmOut(OpWrapper):
     buffer's layout, and over its rope halves.
 
     Not in any cell: fp16 or fp32 operands (accepted), a contiguous `a` or
-    `out` (accepted), an `out` whose last dimension is not unit-stride, `a`
-    overlapping `out`, batch counts other than 8, 16 and 64, a batch written
-    into a wider head buffer other than 16 of 64 and 8 of 64, and m above
-    32768 at 64 heads, at 16 of 64 or at 8 of 64 (four probes, below).
+    `out` at shapes other than batch=128 k=128 n=512 (accepted), an `out` whose
+    last dimension is not unit-stride (accepted on a single-shape probe,
+    uncertified), `a` overlapping `out`, batch counts outside
+    {4, 8, 16, 32, 64, 128}, a batch written into a wider head buffer other
+    than 16 of 64 and 8 of 64, m above 8192 at (k=192, n=512) or (k=512, n=256),
+    and m above 32768 at 64 heads, at 16 of 64 or at 8 of 64 (four probes,
+    below).
 
     Hard limits (sm_103). The NVFP4 target's m <= 32768 reaches at most
     1,207,959,552 elements into the fused query at 64 heads (56% of 2^31) --
     the 64-head fused query a tep4 or tp4 rank writes 16 heads of, and a tep8
     rank 8 heads of, is that size too, the last element written 1,207,931,839
     and 1,207,927,231 -- 301,989,888 at 16 and 150,994,944 at 8; the FP8
-    target's m <= 9216 at most 84,934,656.
+    target's m <= 9216 at most 84,934,656. At Hy4-Flash's m <= 8192 and 64
+    heads, the fused-query absorb `out` (stride 64 x 576 = 36864) reaches
+    301,989,888 elements (14.1% of 2^31; boundary m = 58,255, probed at 58,260
+    below), compact absorb `out` and expand `a` (stride 64 x 512 = 32768)
+    reach 268,435,456 elements (12.5% of 2^31; boundary m = 65,537, probed at
+    65,540 below), expand `out` and strided absorb `a` (stride 64 x 256 =
+    16384) reach 134,217,728 elements (6.25% of 2^31; boundary m = 131,073,
+    computed), and compact absorb `a` (stride 64 x 192 = 12288) reaches
+    100,663,296 elements (4.7% of 2^31; boundary m = 174,763, computed).
       row offset  m x token stride   first m with an offset at 2^31:
                   64 heads           K-B out (36864) 58,255 -- probed at m 58260
                                      on K-B RoPE and NoPE: passed, every row

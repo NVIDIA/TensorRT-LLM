@@ -30,6 +30,202 @@ class CublasMm(OpWrapper):
             why="decode-shaped: one token, the shape every projection sees per step",
             spec=dict(m=1, k=7168, n=1536, dtype=torch.bfloat16, bias=False, out_dtype=None),
         ),
+        # Dense BF16 MLA / latent projections (k=3072/1536/1024/6144/3456/384, m=1..8192).
+        Cell(
+            why="bf16 q_a 3072->1024, m=1 decode",
+            spec=dict(m=1, k=3072, n=1024, dtype=torch.bfloat16, bias=False, out_dtype=None),
+        ),
+        Cell(
+            why="bf16 q_a 3072->1024, m=64 max decode batch",
+            spec=dict(m=64, k=3072, n=1024, dtype=torch.bfloat16, bias=False, out_dtype=None),
+        ),
+        Cell(
+            why="bf16 q_a 3072->1024, m=384 spec verify",
+            spec=dict(m=384, k=3072, n=1024, dtype=torch.bfloat16, bias=False, out_dtype=None),
+        ),
+        Cell(
+            why="bf16 q_a 3072->1024, m=8192 max_num_tokens",
+            spec=dict(m=8192, k=3072, n=1024, dtype=torch.bfloat16, bias=False, out_dtype=None),
+        ),
+        Cell(
+            why="bf16 kv_a 3072->576, m=1 decode",
+            spec=dict(m=1, k=3072, n=576, dtype=torch.bfloat16, bias=False, out_dtype=None),
+        ),
+        Cell(
+            why="bf16 kv_a 3072->576, m=8192 prefill",
+            spec=dict(m=8192, k=3072, n=576, dtype=torch.bfloat16, bias=False, out_dtype=None),
+        ),
+        Cell(
+            why="bf16 latent down 3072->1536, m=1 decode",
+            spec=dict(m=1, k=3072, n=1536, dtype=torch.bfloat16, bias=False, out_dtype=None),
+        ),
+        Cell(
+            why="bf16 latent down 3072->1536, m=384 verify",
+            spec=dict(m=384, k=3072, n=1536, dtype=torch.bfloat16, bias=False, out_dtype=None),
+        ),
+        Cell(
+            why="bf16 latent down 3072->1536, m=8192 prefill",
+            spec=dict(m=8192, k=3072, n=1536, dtype=torch.bfloat16, bias=False, out_dtype=None),
+        ),
+        Cell(
+            why="bf16 latent up 1536->3072, m=1 decode",
+            spec=dict(m=1, k=1536, n=3072, dtype=torch.bfloat16, bias=False, out_dtype=None),
+        ),
+        Cell(
+            why="bf16 latent up 1536->3072, m=384 verify",
+            spec=dict(m=384, k=1536, n=3072, dtype=torch.bfloat16, bias=False, out_dtype=None),
+        ),
+        Cell(
+            why="bf16 latent up 1536->3072, m=8192 prefill",
+            spec=dict(m=8192, k=1536, n=3072, dtype=torch.bfloat16, bias=False, out_dtype=None),
+        ),
+        # FP32-out router (3072->512) and vocab-sharded/full lm_head projections.
+        Cell(
+            why="fp32-out router 3072->512, m=1 decode",
+            spec=dict(
+                m=1, k=3072, n=512, dtype=torch.bfloat16, bias=False, out_dtype=torch.float32
+            ),
+        ),
+        Cell(
+            why="fp32-out router 3072->512, m=64 decode",
+            spec=dict(
+                m=64, k=3072, n=512, dtype=torch.bfloat16, bias=False, out_dtype=torch.float32
+            ),
+        ),
+        Cell(
+            why="fp32-out router 3072->512, m=384 verify",
+            spec=dict(
+                m=384, k=3072, n=512, dtype=torch.bfloat16, bias=False, out_dtype=torch.float32
+            ),
+        ),
+        Cell(
+            why="fp32-out router 3072->512, m=8192 prefill",
+            spec=dict(
+                m=8192, k=3072, n=512, dtype=torch.bfloat16, bias=False, out_dtype=torch.float32
+            ),
+        ),
+        Cell(
+            why="fp32-out lm_head TP4 3072->30208, m=1",
+            spec=dict(
+                m=1, k=3072, n=30208, dtype=torch.bfloat16, bias=False, out_dtype=torch.float32
+            ),
+        ),
+        Cell(
+            why="fp32-out lm_head TP4 3072->30208, m=64",
+            spec=dict(
+                m=64, k=3072, n=30208, dtype=torch.bfloat16, bias=False, out_dtype=torch.float32
+            ),
+        ),
+        Cell(
+            why="fp32-out lm_head TP4 3072->30208, m=384",
+            spec=dict(
+                m=384, k=3072, n=30208, dtype=torch.bfloat16, bias=False, out_dtype=torch.float32
+            ),
+        ),
+        Cell(
+            why="fp32-out lm_head TP8 3072->15104, m=64",
+            spec=dict(
+                m=64, k=3072, n=15104, dtype=torch.bfloat16, bias=False, out_dtype=torch.float32
+            ),
+        ),
+        Cell(
+            why="fp32-out lm_head TP2 3072->60416, m=16",
+            spec=dict(
+                m=16, k=3072, n=60416, dtype=torch.bfloat16, bias=False, out_dtype=torch.float32
+            ),
+        ),
+        Cell(
+            why="fp32-out lm_head full 3072->120832, m=64",
+            spec=dict(
+                m=64, k=3072, n=120832, dtype=torch.bfloat16, bias=False, out_dtype=torch.float32
+            ),
+        ),
+        # Indexer, layer-0 dense FFN, shared expert, and drafter BF16 projections.
+        Cell(
+            why="bf16 indexer q 1024->2048, m=64 decode",
+            spec=dict(m=64, k=1024, n=2048, dtype=torch.bfloat16, bias=False, out_dtype=None),
+        ),
+        Cell(
+            why="bf16 indexer q 1024->2048, m=8192 prefill",
+            spec=dict(m=8192, k=1024, n=2048, dtype=torch.bfloat16, bias=False, out_dtype=None),
+        ),
+        Cell(
+            why="bf16 indexer k+w 3072->144, m=64 decode",
+            spec=dict(m=64, k=3072, n=144, dtype=torch.bfloat16, bias=False, out_dtype=None),
+        ),
+        Cell(
+            why="bf16 indexer k+w 3072->144, m=8192 prefill",
+            spec=dict(m=8192, k=3072, n=144, dtype=torch.bfloat16, bias=False, out_dtype=None),
+        ),
+        Cell(
+            why="bf16 dense gate_up 3072->6912, m=64",
+            spec=dict(m=64, k=3072, n=6912, dtype=torch.bfloat16, bias=False, out_dtype=None),
+        ),
+        Cell(
+            why="bf16 dense gate_up 3072->6912, m=8192",
+            spec=dict(m=8192, k=3072, n=6912, dtype=torch.bfloat16, bias=False, out_dtype=None),
+        ),
+        Cell(
+            why="bf16 dense down 3456->3072, m=64",
+            spec=dict(m=64, k=3456, n=3072, dtype=torch.bfloat16, bias=False, out_dtype=None),
+        ),
+        Cell(
+            why="bf16 dense down 3456->3072, m=8192",
+            spec=dict(m=8192, k=3456, n=3072, dtype=torch.bfloat16, bias=False, out_dtype=None),
+        ),
+        Cell(
+            why="bf16 shared gate_up 3072->768, m=64",
+            spec=dict(m=64, k=3072, n=768, dtype=torch.bfloat16, bias=False, out_dtype=None),
+        ),
+        Cell(
+            why="bf16 shared down 384->3072, m=64",
+            spec=dict(m=64, k=384, n=3072, dtype=torch.bfloat16, bias=False, out_dtype=None),
+        ),
+        # Fused BF16+bias projections: Engram fused KV (k=384/1536 -> n=15360) and ViT.
+        Cell(
+            why="bf16+bias engram kv 384->15360, m=1",
+            spec=dict(m=1, k=384, n=15360, dtype=torch.bfloat16, bias=True, out_dtype=None),
+        ),
+        Cell(
+            why="bf16+bias engram kv 384->15360, m=64",
+            spec=dict(m=64, k=384, n=15360, dtype=torch.bfloat16, bias=True, out_dtype=None),
+        ),
+        Cell(
+            why="bf16+bias engram kv 384->15360, m=8192",
+            spec=dict(m=8192, k=384, n=15360, dtype=torch.bfloat16, bias=True, out_dtype=None),
+        ),
+        Cell(
+            why="bf16+bias engram kv 1536->15360, m=64",
+            spec=dict(m=64, k=1536, n=15360, dtype=torch.bfloat16, bias=True, out_dtype=None),
+        ),
+        Cell(
+            why="bf16 drafter fusion 6144->3072, m=64",
+            spec=dict(m=64, k=6144, n=3072, dtype=torch.bfloat16, bias=False, out_dtype=None),
+        ),
+        Cell(
+            why="bf16 drafter proj 6144->1536, m=64",
+            spec=dict(m=64, k=6144, n=1536, dtype=torch.bfloat16, bias=False, out_dtype=None),
+        ),
+        Cell(
+            why="bf16+bias vit qkv 1152->3456, m=4096",
+            spec=dict(m=4096, k=1152, n=3456, dtype=torch.bfloat16, bias=True, out_dtype=None),
+        ),
+        Cell(
+            why="bf16+bias vit out 1152->1152, m=4096",
+            spec=dict(m=4096, k=1152, n=1152, dtype=torch.bfloat16, bias=True, out_dtype=None),
+        ),
+        Cell(
+            why="bf16+bias vit fc1 1152->4304, m=4096",
+            spec=dict(m=4096, k=1152, n=4304, dtype=torch.bfloat16, bias=True, out_dtype=None),
+        ),
+        Cell(
+            why="bf16+bias vit fc2 4304->1152, m=4096",
+            spec=dict(m=4096, k=4304, n=1152, dtype=torch.bfloat16, bias=True, out_dtype=None),
+        ),
+        Cell(
+            why="bf16+bias vit fc1 1152->4304, m=32768 max",
+            spec=dict(m=32768, k=1152, n=4304, dtype=torch.bfloat16, bias=True, out_dtype=None),
+        ),
     )
 
     note = """
@@ -119,11 +315,34 @@ class CublasMm(OpWrapper):
     engine's warm-up does. A capture with no call before it on that stream
     was not measured.
 
-    Uncertified: a fused bias at any k but 2880 or 7168; m above 32768 at k 6144,
+    Uncertified: a fused bias at any k outside {384, 1152, 1536, 2880, 4304, 7168},
+    or a fused bias combined with fp32 out_dtype; m above 32768 at k 6144,
     except the router's (n 128, fp32 out) multiples of 4 up to 131072 -- an m
     there that is not a multiple of 4, and any m above 131072, is in no cell;
-    any k, n or m outside the cells; a device with another SM count than the
-    152-SM GB300 the cells ran on (cuBLASLt's choice was not measured there).
+    for the k in {384, 1024, 1536, 3072, 3456, 6144} cells (Hy4-Flash dense,
+    router, lm_head, Engram, drafter), intermediate m values not in CELLS and m
+    above 8192 (or m above 384 for lm_head fp32-out, m above 32768 for ViT
+    k in {1152, 4304}); any k, n or m outside the cells; a device with another SM
+    count than the 152-SM GB300 the cells ran on (cuBLASLt's choice was not
+    measured there).
+
+    Hy4-Flash shapes (sm_103, 152-SM GB300). Compiled-in C++ op
+    (`torch.ops.trtllm.cublas_mm` -> `CublasMMWrapper::Gemm`, `usingCublasLt=true`).
+    None of these `(mp2, k, n)` keys is in `bf16_algo_list`, so every cell runs
+    cuBLASLt's heuristic. Measured worst case across the certified cells:
+    BF16 1.92 bf16 ulp element-wise / 0.045 bf16 ulp relative RMS; BF16+bias
+    (Engram k=384/1536->n=15360 and ViT k=1152/4304 up to m=32768) 1.91 bf16 ulp
+    element-wise / 0.039 bf16 ulp relative RMS; FP32-out (router k=3072->n=512
+    and lm_head k=3072->n in {15104, 30208, 60416, 120832}) 60.8 fp32 ulp
+    (1.86e-3 bf16 ulp) element-wise / 27.6 fp32 ulp relative RMS against true-fp32
+    reference (vs 1.69e4..3.26e4 fp32 ulp when rounded through bf16). Zero padding
+    rows in FP32-out router (m=64/384/8192) and lm_head (m=64/384) produce exact
+    +0.0 (never -0.0). CUDA graph capture and replay on new data at m in {1, 64, 384}
+    (after warm-up on the capture stream) is bitwise equal to eager for BF16
+    (3072->1024), BF16+bias (384->15360), and FP32-out (3072->512, 3072->30208).
+    Envelope largest tensors stay well below 2^31 elements/bytes (max mat_a 282 MB
+    at 32768x4304, max out 282 MB at 32768x4304 BF16 / 252 MB at 8192x15360 BF16 /
+    46 MB at 384x30208 FP32).
 
     Hard limits (sm_103), for the hidden-6144 cells. The serving envelope's
     largest call is the dep4 router's 131072 gathered rows (n 128): mat_a is

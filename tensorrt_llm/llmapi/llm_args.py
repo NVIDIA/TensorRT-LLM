@@ -4774,6 +4774,26 @@ def _is_mla_dflash_drafter(draft_config: Optional[dict]) -> bool:
                                          or {}).get("attention_mode") == "mla"
 
 
+def _embedded_dflash_draft_config(target_model) -> Optional[dict]:
+    """Return the target checkpoint's ``config.json`` when it bundles embedded DFlash/DFly layers."""
+    if target_model is None:
+        return None
+    config_path = os.path.join(str(target_model), "config.json")
+    if not os.path.isfile(config_path):
+        return None
+    try:
+        with open(config_path, encoding="utf-8") as f:
+            cfg = json.load(f)
+    except (OSError, ValueError, TypeError):
+        return None
+    num_layers = cfg.get("dfly_num_hidden_layers")
+    if num_layers is None and isinstance(cfg.get("text_config"), dict):
+        num_layers = cfg["text_config"].get("dfly_num_hidden_layers")
+    if num_layers is not None and int(num_layers) > 0:
+        return cfg
+    return None
+
+
 def is_lilicorr_checkpoint(architectures: Optional[List[str]],
                            dflash_config: dict) -> bool:
     """Whether a DFlash drafter checkpoint requires the LiLiCorr candidate scorer."""
@@ -4869,22 +4889,47 @@ class DFlashDecodingConfig(DecodingBaseConfig):
         "deliberately conservative; set this to proceed when you know the "
         "device has the headroom. The token-budget check is not affected.")
 
+    _draft_weights_in_target: bool = PrivateAttr(default=False)
+
+    @property
+    def needs_separate_draft_weights(self) -> bool:
+        return not self._draft_weights_in_target
+
     @model_validator(mode="after")
     def set_max_total_draft_tokens(self):
         self.max_total_draft_tokens = self.max_draft_len
         return self
 
-    def resolve_from_checkpoint(self, trust_remote_code: bool = False) -> None:
-        """Fill unset fields from the draft checkpoint's ``config.json``.
+    def resolve_from_checkpoint(
+            self,
+            trust_remote_code: bool = False,
+            target_model: Optional[Union[str, Path]] = None) -> None:
+        """Fill unset fields from the draft (or embedded-draft target) checkpoint's ``config.json``.
 
-        Must run once ``speculative_model`` names a local directory:
-        ``target_layer_ids`` has no usable default, and without it no target
-        hidden states are captured. Called from validation for a local path,
-        and again from model loading once a HF repo id has been downloaded.
-        Reads the JSON directly, so ``trust_remote_code`` is unused here.
+        Must run once ``speculative_model`` (or ``target_model`` for embedded
+        drafts) names a local directory: ``target_layer_ids`` has no usable
+        default, and without it no target hidden states are captured. Called
+        from validation for a local path, and again from model loading once a
+        HF repo id has been downloaded. Reads the JSON directly, so
+        ``trust_remote_code`` is unused here.
         """
         if self.speculative_model is None:
+            target_cfg = _embedded_dflash_draft_config(target_model)
+            if target_cfg is not None:
+                self._draft_weights_in_target = True
+                if self.mask_token_id is None:
+                    mask_id = target_cfg.get("dfly_mask_token_id")
+                    if mask_id is not None:
+                        self.mask_token_id = int(mask_id)
+                if self.target_layer_ids is None:
+                    layer_ids = (target_cfg.get("dfly_target_kv_layers")
+                                 or target_cfg.get("dfly_target_index_layer"))
+                    if layer_ids is not None:
+                        self.target_layer_ids = [int(i) for i in layer_ids]
+            else:
+                self._draft_weights_in_target = False
             return
+        self._draft_weights_in_target = False
         draft_config_path = os.path.join(str(self.speculative_model),
                                          "config.json")
         if not os.path.exists(draft_config_path):
@@ -10427,6 +10472,16 @@ class TorchLlmArgs(BaseLlmArgs):
         spec = config.spec_config
         if not isinstance(spec, DFlashDecodingConfig):
             return
+        if spec.speculative_model is None:
+            pretrained = config.pretrained_config
+            num_dfly = getattr(pretrained, "dfly_num_hidden_layers", None)
+            if num_dfly is None:
+                text_cfg = getattr(pretrained, "text_config", None)
+                num_dfly = getattr(text_cfg, "dfly_num_hidden_layers", None)
+            if num_dfly is not None and int(num_dfly) > 0:
+                spec._draft_weights_in_target = True
+        if not spec.needs_separate_draft_weights:
+            return
 
         from tensorrt_llm._torch.pyexecutor.runtime_hooks import \
             runtime_hooks_of
@@ -10525,9 +10580,12 @@ class TorchLlmArgs(BaseLlmArgs):
         draft_config = _draft_checkpoint_config(spec_cfg.speculative_model)
 
         arena_before_pool = self._kv_cache_estimation_runs()
-        # The target decides where MLA context lives. Until routing, only check
-        # the token budget for an MLA drafter. A pooled target checks both here.
-        if (spec_cfg.skip_ctx_buffer_budget_check or uses_paged_context
+        # The target decides where MLA context lives. Embedded-draft DFlash
+        # reuses the target's KV cache without allocating a separate pooled
+        # context arena, so skip the arena budget check while keeping the
+        # token-budget check above.
+        if (not spec_cfg.needs_separate_draft_weights
+                or spec_cfg.skip_ctx_buffer_budget_check or uses_paged_context
                 or (uses_paged_context is None
                     and _is_mla_dflash_drafter(draft_config))):
             memory_budget_bytes = None
@@ -10767,7 +10825,8 @@ class TorchLlmArgs(BaseLlmArgs):
                 # then run without the drafter's config.json (the budget check
                 # covers only the token budget), and CachedModelLoader repeats
                 # both after the drafter is downloaded.
-                self.speculative_config.resolve_from_checkpoint()
+                self.speculative_config.resolve_from_checkpoint(
+                    target_model=self.model)
                 self._validate_dflash_ctx_budget()
 
             if isinstance(self.speculative_config, DSparkDecodingConfig):

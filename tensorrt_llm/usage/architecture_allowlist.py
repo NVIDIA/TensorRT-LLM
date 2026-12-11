@@ -63,6 +63,7 @@ PUBLIC_MODEL_ARCHITECTURES = frozenset(
         "GraniteMoeHybridForCausalLM",
         "HCXVisionForCausalLM",
         "HCXVisionModel",
+        "HYV4FlashForConditionalGeneration",
         "HunYuanDenseForCausalLM",
         "HunYuanDenseV1ForCausalLM",
         "HunYuanMoEForCausalLM",

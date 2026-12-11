@@ -8,10 +8,10 @@ paths it tries first. This covers the raw op the catalog entry wraps, cell by
 cell.
 
 The matrix is ``_allreduce_op_matrix.py`` beside this file. Its cells are
-keyed by world size, so it runs once per size the gpt-oss and deepseek default
-targets are certified at; world 8 in one node needs a B200/B300. The world-8
-MNNVL entry is not collected here: it runs as one srun task per rank (see
-``_mnnvl_allreduce_op_matrix.py``).
+keyed by world size, so it runs once per size the certified targets use
+(gpt-oss, deepseek, hy4-flash); world 8 in one node needs a B200/B300. The
+world-8 MNNVL entry is not collected here: it runs as one srun task per rank
+(see ``_mnnvl_allreduce_op_matrix.py``).
 """
 
 import _rank_job
