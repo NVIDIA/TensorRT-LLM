@@ -174,6 +174,7 @@ from tensorrt_llm.serve.responses_utils import \
 from tensorrt_llm.serve.responses_utils import (describe_stream_termination,
                                                 guard_responses_stream,
                                                 keep_responses_stream_alive,
+                                                name_responses_reply,
                                                 rejected_responses_stream)
 from tensorrt_llm.serve.responses_utils import \
     request_preprocess as responses_api_request_preprocess
@@ -4426,6 +4427,14 @@ class OpenAIServer(_VideoRoutesMixin):
             _record_input_processing("total", input_started)
             input_started = None
 
+            # The reply carries the executor client id (see
+            # name_responses_reply). The input messages were stored under the
+            # request's id before it was named.
+            stored_under = request.request_id
+            if (name_responses_reply(request, promise.request_id)
+                    and self.enable_store and request.store):
+                await self.conversation_store.rename_response(
+                    stored_under, request.request_id)
             if not self.postproc_worker_enabled:
                 # Set by the executor only for postprocessing it runs itself.
                 postproc_args.num_prompt_tokens = len(promise.prompt_token_ids)
