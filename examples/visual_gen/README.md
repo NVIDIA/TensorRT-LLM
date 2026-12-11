@@ -79,5 +79,5 @@ the default output canvas is 768×1344 regardless of reference dimensions.
 ### MiniMax-H3 and FastH3 limits
 
 - **Ulysses attention**: MiniMax-H3 with Ulysses supports `VANILLA`, `FA4`, unquantized `FLASHINFER`, `TRTLLM` without a quantized recipe or `skip_softmax`, and `CUTEDSL` with DeCo-Attention (`algorithm: deco_attention`); other recipes are rejected at load.
-- **TRTLLM sparse routes**: A per-tensor FP8 recipe runs routed calls unquantized; use a block-scaled Sage recipe (`algorithm: sage_attention`) to quantize Q/K/V. `TRTLLM` attention on MiniMax-H3 is restricted to SM90, SM100 and SM103.
+- **TRTLLM sparse routes**: A per-tensor FP8 recipe runs routed calls unquantized; use a block-scaled Sage recipe (`algorithm: sage_attention`) to quantize Q/K/V. `TRTLLM` attention on MiniMax-H3 is restricted to SM90, SM100 and SM103; on SM90 it serves dense and SageAttention calls only, without skip-softmax, SOL or VSA.
 - **FastH3**: Supports text-to-video only on one GPU with VSA (`TRTLLM` by default, or `CUTEDSL` on Blackwell up to 4096 tiles) using the checkpoint's `fastvideo_inference.json` schedule.
