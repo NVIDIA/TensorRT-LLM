@@ -27,7 +27,11 @@ from tensorrt_llm.quantization.mode import QuantAlgo
 from tensorrt_llm.quantization.utils.fp8_utils import resmooth_to_fp8_e8m0
 
 _PKG = "tensorrt_llm._torch.modeling_v2.models.deepseek_v41"
-TARGETS = ("flash_nvfp4__sm_103__dep", "flash_nvfp4__sm_103__tep8_moe_tp4_ep2")
+TARGETS = (
+    "flash_nvfp4__sm_103__dep",
+    "flash_nvfp4__sm_103__tep8_moe_tp4_ep2",
+    "flash_nvfp4__sm_103__default",
+)
 DEV = "cuda"
 # The draft's shared expert as one rank holds it at tep8: the TP2 shard (gcd(2304 / 128, 8) = 2) of the 2304-wide
 # intermediate, of which this rank runs one of tp / 2 = 4 pieces.
@@ -42,7 +46,9 @@ def _target_class(mod):
     (cls,) = [
         v
         for k, v in vars(mod).items()
-        if k.startswith("ModelingV2DeepseekV41") and isinstance(v, type)
+        if k.startswith("ModelingV2DeepseekV41")
+        and not k.endswith("Images")
+        and isinstance(v, type)
     ]
     return cls
 
@@ -64,9 +70,13 @@ def test_every_linear_opts_in(target, monkeypatch):
     monkeypatch.setattr(shell, "__init__", shell_init)
     for hook in ("__post_init__", "__pp_init__"):  # the shell's quant-config and pipeline passes
         monkeypatch.setattr(cls, hook, lambda self: None, raising=False)
-    monkeypatch.setattr(
-        mod, "ModelingV2Core", lambda cfg: nn.Sequential(Linear(64, 32, bias=False))
-    )
+    stub_core = lambda cfg: nn.Sequential(Linear(64, 32, bias=False))  # noqa: E731
+    if target == "flash_nvfp4__sm_103__default":
+        monkeypatch.setattr(mod, "_path", lambda mapping: SimpleNamespace(ModelingV2Core=stub_core))
+        mapping = Mapping(world_size=4, tp_size=4, moe_tp_size=1, moe_ep_size=4, gpus_per_node=4)
+    else:
+        monkeypatch.setattr(mod, "ModelingV2Core", stub_core)
+        mapping = Mapping(world_size=8, tp_size=8, moe_tp_size=4, moe_ep_size=2, gpus_per_node=4)
     monkeypatch.setattr(mod, "text_model_config", lambda cfg: cfg)
     cfg = SimpleNamespace(
         pretrained_config=SimpleNamespace(
@@ -75,8 +85,7 @@ def test_every_linear_opts_in(target, monkeypatch):
             candidate_source_layer_id=2,
             _name_or_path=tempfile.gettempdir(),  # the checkpoint directory the targets require
         ),
-        # the generation layout both targets route (two trays of 4 GPUs)
-        mapping=Mapping(world_size=8, tp_size=8, moe_tp_size=4, moe_ep_size=2, gpus_per_node=4),
+        mapping=mapping,
         spec_config=None,
     )
     model = cls(cfg)

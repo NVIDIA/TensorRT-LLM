@@ -249,6 +249,11 @@ def make_gen_request(
     req.py_request_id = request_id
     req.state_value = GEN_IN_PROGRESS
     req.get_beam_width_by_iter.return_value = beam_width
+    # Prefill finished: the cursor sits at the end of a 100-token prompt.
+    req.context_current_position = 100
+    req.prepopulated_prompt_len = 0
+    # Prompt plus generated tokens (none generated yet).
+    req.get_num_tokens.return_value = 100
     req.num_draft_tokens = num_draft_tokens
     req.has_draft_tokens = num_draft_tokens > 0
     req.py_draft_tokens = [0] * num_draft_tokens if num_draft_tokens > 0 else []
@@ -280,6 +285,7 @@ def make_ctx_request(
     req.context_remaining_length = context_remaining_length
     req.prompt_len = prompt_len or context_remaining_length
     req.context_current_position = 0
+    req.prepopulated_prompt_len = 0
     req.py_served_prefix_end = 0
     req.expect_snapshot_points = []
     req.num_draft_tokens = num_draft_tokens
@@ -557,6 +563,7 @@ def make_kv_cache_manager(
     # already-backed-off probe depths against each other.
     mgr.reuse_match_backoff = 0
     mgr.probe_context_reuse.side_effect = lambda req: None
+    mgr.probe_connector_prefix.return_value = None
     mgr.resize_context.side_effect = resize_context_fn or (lambda req, n: True)
     mgr.try_allocate_draft_context.side_effect = lambda req, n: True
     mgr.prepare_disagg_gen_init.side_effect = prepare_disagg_gen_init_fn or (lambda req: True)
@@ -6061,6 +6068,22 @@ def test_rewind_context_after_cache_drop_handles_empty_rank_local_prompt(
     assert request.context_chunk_size == prompt_len
     assert request.estimated_reusable_tokens == 0
     assert request.py_ctx_pre_resize_cap is None
+
+
+def test_ctx_chunk_cap_leaves_destination_replay_whole(monkeypatch) -> None:
+    """The fairness cap shortens an ordinary context, never an atomic destination replay."""
+    monkeypatch.setenv("TLLM_CTX_REQUEST_CHUNK_CAP", "128")
+    manager = make_kv_cache_manager()
+    scheduler = make_scheduler(manager, max_num_tokens=1024, ctx_chunk_config=(None, 64))
+    first = make_ctx_request(0, context_remaining_length=768)
+    first.py_csa2_remote_tail_mode = "destination"
+    second = make_ctx_request(1, context_remaining_length=768)
+
+    out = scheduler.schedule_request([first, second], set())
+
+    assert ids(out.context_requests) == [0, 1]
+    assert first.context_chunk_size == 768
+    assert second.context_chunk_size == 1024 - 768
 
 
 class TestPregrownContextCapacity:
