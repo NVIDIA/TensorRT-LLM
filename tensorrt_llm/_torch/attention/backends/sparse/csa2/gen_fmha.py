@@ -85,6 +85,9 @@ def validate_gen_fmha_output(
     output: torch.Tensor,
     metadata,
     device_index: int | None = None,
+    *,
+    sinks: torch.Tensor | None = None,
+    projected_quant_q: torch.Tensor | None = None,
 ) -> None:
     """Validate a caller-supplied BF16 output BEFORE staging mutates ``q`` in place.
 
@@ -133,6 +136,8 @@ def validate_gen_fmha_output(
     out_range = _tensor_byte_range(output)
     live_inputs: list[torch.Tensor | None] = [
         q,
+        projected_quant_q,
+        sinks,
         metadata.gen_fmha_bank[0] if metadata.gen_fmha_bank is not None else None,
         metadata.prepared_indices[:tokens] if metadata.prepared_indices is not None else None,
         metadata.prepared_lens[:tokens] if metadata.prepared_lens is not None else None,

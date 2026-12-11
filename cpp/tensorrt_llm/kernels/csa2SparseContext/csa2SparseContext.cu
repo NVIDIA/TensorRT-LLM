@@ -91,6 +91,19 @@ bool validTmaStride(int64_t elements, int64_t minElements, int elementBytes)
     return bytes % 16 == 0 && bytes <= kMaxTmaStrideBytes;
 }
 
+bool nonOverlapping2D(int64_t n0, int64_t s0, int64_t n1, int64_t s1, int64_t elemSpan)
+{
+    if ((n0 > 1 && s0 < elemSpan) || (n1 > 1 && s1 < elemSpan))
+    {
+        return false;
+    }
+    if (n0 <= 1 || n1 <= 1)
+    {
+        return true;
+    }
+    return s0 >= (n1 - 1) * s1 + elemSpan || s1 >= (n0 - 1) * s0 + elemSpan;
+}
+
 OutputMode resolveOutputMode(Csa2SparseContextParams const& p)
 {
     if (p.outputMode != OutputMode::kBf16)
@@ -123,14 +136,12 @@ void checkParams(Csa2SparseContextParams const& p, OutputMode mode)
         int64_t const rowBytes = static_cast<int64_t>(p.headsPerGroup) * kHeadDim;
         TLLM_CHECK_WITH_INFO(p.fp8Out != nullptr && isAligned(p.fp8Out, 32) && p.headsPerGroup > 0
                 && kNumHeads % p.headsPerGroup == 0 && p.fp8TokenStride % 32 == 0 && p.fp8GroupStride % 32 == 0
-                && (p.numTokens <= 1 || p.fp8TokenStride >= rowBytes)
-                && (groups <= 1 || p.fp8GroupStride >= (p.numTokens - 1) * p.fp8TokenStride + rowBytes),
+                && nonOverlapping2D(groups, p.fp8GroupStride, p.numTokens, p.fp8TokenStride, rowBytes),
             "CSA2 sparse context FP8 output must be 32-B aligned with non-overlapping 32-B multiple strides");
         int const blocksPerGroup = p.headsPerGroup * 4;
         TLLM_CHECK_WITH_INFO(p.fp8Scale != nullptr && p.fp8ScaleRows == (p.numTokens + 3) / 4 * 4
-                && (blocksPerGroup <= 1 || p.fp8ScaleBlockStride >= p.fp8ScaleRows)
-                && (groups <= 1
-                    || p.fp8ScaleGroupStride >= (blocksPerGroup - 1) * p.fp8ScaleBlockStride + p.fp8ScaleRows)
+                && nonOverlapping2D(
+                    groups, p.fp8ScaleGroupStride, blocksPerGroup, p.fp8ScaleBlockStride, p.fp8ScaleRows)
                 && p.positions != nullptr && p.ropeCosSin != nullptr && isAligned(p.ropeCosSin, 16)
                 && p.ropeCosSinRows > 0,
             "CSA2 sparse context FP8 output needs non-overlapping scales, positions and non-empty RoPE cos/sin");
