@@ -383,8 +383,8 @@ def merged_sampling_graphs_blocker(
 ) -> str | None:
     """Why this engine cannot merge its greedy and sampling graphs, or None when it can.
 
-    Merged graphs record the greedy and the sampling variant of DSpark's fused acceptance
-    under conditional nodes (``graph_conditional``).
+    Merged graphs record greedy and sampling acceptance under conditional nodes
+    (``graph_conditional``). Guided decoding uses generic acceptance.
     """
     listed = getattr(config.cuda_graph_config, "sampling_variants", None)
     if listed is not None and len(listed) == 1:

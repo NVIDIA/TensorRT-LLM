@@ -1506,8 +1506,11 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
         vocab_sharded: bool = False,
         prepare: Optional[tuple] = None,
     ):
-        """``_fused_accept_impl``; in a merged greedy/sampling CUDA graph, both variants recorded
-        under conditional nodes, ``spec_metadata.greedy_pred_dev`` selecting one at replay."""
+        """Use conditional acceptance in a merged greedy/sampling CUDA graph.
+
+        Guided decoding uses generic acceptance on the already-masked logits. The
+        device predicate selects the greedy or sampling branch at replay.
+        """
         if vocab_sharded or not graph_conditional.merged_sampling_active(spec_metadata):
             return self._fused_accept_impl(
                 logits, attn_metadata, spec_metadata, vocab_sharded, prepare
@@ -1516,6 +1519,10 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
         def variant(all_greedy: bool):
             def run():
                 with graph_conditional.sampling_variant_override(spec_metadata, all_greedy):
+                    if self.guided_decoder is not None:
+                        return self.sample_and_accept_draft_tokens(
+                            logits, attn_metadata, spec_metadata
+                        )
                     return self._fused_accept_impl(
                         logits, attn_metadata, spec_metadata, vocab_sharded, prepare
                     )
@@ -2185,7 +2192,7 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
             ):
                 raise RuntimeError(
                     "merged greedy/sampling CUDA graphs need DSpark's fused acceptance "
-                    f"(e.g. no guided decoding): unset {graph_conditional.MERGE_SAMPLING_GRAPHS_ENV}"
+                    f"for this configuration: unset {graph_conditional.MERGE_SAMPLING_GRAPHS_ENV}"
                 )
             accepted = self.sample_and_accept_draft_tokens(logits, attn_metadata, spec_metadata)
         accepted_tokens, num_accepted_tokens = accepted[:2]
