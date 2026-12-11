@@ -1139,6 +1139,14 @@ class Step3p7VLInputProcessor(BaseMultimodalInputProcessor):
             return None
         return torch.tensor(self._mm_special_token_ids)
 
+    def get_mm_framing_token_ids(self):
+        if not self._mm_special_token_ids:
+            return {}
+        im_start, im_end, patch_start = self._mm_special_token_ids[:3]
+        # An image opens with its first patch block, or with the full image
+        # when it has none, and closes with the full image.
+        return {"image": ([[patch_start], [im_start]], [[im_end]])}
+
     @torch.inference_mode()
     def call_with_text_prompt(
         self, inputs: TextPrompt, sampling_params: SamplingParams

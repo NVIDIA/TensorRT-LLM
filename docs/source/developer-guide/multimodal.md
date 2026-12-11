@@ -177,7 +177,9 @@ embedding slots in the prompt, so Nemotron-H then declares no video bounds
 and gives the number of framed parts that it wrote for each video as run
 counts. A framing token that stands apart from those parts is then one run
 too many, and the request is not placed; one typed directly after a video is
-still a part of its last run. The default declares none.
+still a part of its last run. Step3.7-VL declares `<patch_start>` and
+`<im_start>` as the openings of an image, whose patch blocks are optional,
+and `<im_end>` as its closing. The default declares none.
 
 `BaseMultimodalInputProcessor.find_mm_item_positions` maps the media items to
 their token runs in the expanded prompt. It returns `None` when the available

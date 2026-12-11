@@ -540,7 +540,6 @@ class BaseMultimodalInputProcessor(ABC):
                 if sum(counts) != indices.size or min(counts) <= 0:
                     return None
                 ends = list(accumulate(counts))
-                checked_closing = False
                 for neighbor, count in enumerate(ends[:-1], 1):
                     left, right = int(indices[count - 1]), int(indices[count])
                     cut = right
@@ -564,35 +563,9 @@ class BaseMultimodalInputProcessor(ABC):
                             if not np.array_equal(
                                     boundary, np.concatenate(
                                         (closing, opening))):
-                                if len(modalities) > 1:
-                                    return None
-                                # An optional patch block can change the next item's opening.
-                                # Accept a common terminator only if every item ends with it
-                                # immediately after its final embedding and it occurs nowhere else.
-                                width = closing.size
-                                next_opening = boundary[width:]
-                                if (not width or not opening.size
-                                        or not next_opening.size or np.isin(
-                                            next_opening, closing).any()):
-                                    return None
-                                if not checked_closing:
-                                    close_starts = indices[np.asarray(ends) -
-                                                           1] + 1
-                                    owned = values[group_pos]
-                                    if not np.array_equal(
-                                            np.flatnonzero(owned == closing[0]),
-                                            close_starts):
-                                        return None
-                                    if not np.all(group_pos[close_starts +
-                                                            width - 1] -
-                                                  group_pos[close_starts -
-                                                            1] == width):
-                                        return None
-                                    if any(not np.array_equal(
-                                            owned[s:s + width], closing)
-                                           for s in close_starts.tolist()):
-                                        return None
-                                    checked_closing = True
+                                # Items that open in more than one way need
+                                # a framing declaration.
+                                return None
                             cut = left + 1 + closing.size
                         else:
                             return None
