@@ -789,8 +789,9 @@ def launch_server(
                 _diagnose_port_in_use) as
               (affinity_socket, attached_affinity_sockets),
               _provision_kv_cache_pool(
-                  llm_args, owns_engine=not multi_frontend.is_attached_frontend)
-              as llm_args):
+                  llm_args,
+                  owns_engine=not multi_frontend.is_attached_frontend
+                  and os.getenv("TLLM_ENGINE_ENDPOINT") is None) as llm_args):
             if backend == 'pytorch':
                 llm_args.pop("build_config", None)
                 llm = PyTorchLLM(**llm_args)
@@ -1744,10 +1745,8 @@ def serve(
                 f"{env_name} must be a finite number greater than 0")
         return value
 
-    engine_ready_timeout = _parse_engine_timeout_env(
-        "TLLM_ENGINE_READY_TIMEOUT")
-    engine_control_timeout = _parse_engine_timeout_env(
-        "TLLM_ENGINE_CONTROL_TIMEOUT")
+    _parse_engine_timeout_env("TLLM_ENGINE_READY_TIMEOUT")
+    _parse_engine_timeout_env("TLLM_ENGINE_CONTROL_TIMEOUT")
     if engine_endpoint is not None:
         conflicting = {
             "--grpc (--grpc-protocol smg)": grpc
@@ -2147,6 +2146,13 @@ def serve(
             if llm_args.get("sleep_config") is not None:
                 raise click.UsageError(
                     "TLLM_ENGINE_ENDPOINT does not support sleep_config")
+            if llm_args.get("lora_config") is not None:
+                raise click.UsageError(
+                    "TLLM_ENGINE_ENDPOINT does not support LoRA (lora_config)")
+            if llm_args.get("skip_tokenizer_init"):
+                raise click.UsageError(
+                    "TLLM_ENGINE_ENDPOINT requires tokenizer; do not set "
+                    "skip_tokenizer_init")
             if explicit_frontends_requested:
                 coerced_frontends = _coerce_external_engine_int(
                     "num_serve_frontends",
@@ -2315,40 +2321,22 @@ def serve(
                         metrics_port=8001 if openengine_metrics_port is None
                         else openengine_metrics_port,
                         subagent_affinity_auth_key=internal_disagg_auth_key)
-        elif engine_endpoint is not None:
-            if disagg_cluster_config is not None or server_role is not None:
-                raise click.UsageError(
-                    "TLLM_ENGINE_ENDPOINT serves aggregated requests only; "
-                    "do not set disagg_cluster or --server_role")
-            try:
-                from tensorrt_llm.serve.grpc_frontend.launch import \
-                    launch_engine_frontend
-            except ImportError as error:
-                raise click.ClickException(
-                    f"Failed to import the trtllm.engine.v1 gRPC client: {error}. "
-                    "Restore its runtime with `python -m pip install "
-                    "\"grpcio>=1.73.1,<2\" "
-                    "\"grpcio-health-checking>=1.73.1,<1.82\" "
-                    "\"protobuf>=6.30.2,<7\" \"uvloop>=0.19.0,<0.23.0\"`."
-                ) from error
-            launch_engine_frontend(
-                host=host,
-                port=port,
-                llm_args=llm_args,
-                endpoint=engine_endpoint,
-                tool_parser=tool_parser,
-                middleware=middleware,
-                chat_template=chat_template,
-                served_model_name=served_model_name,
-                allow_request_chat_template=allow_request_chat_template,
-                multimodal_server_config=multimodal_server_config,
-                num_input_processor_workers=num_input_processor_workers,
-                num_media_load_workers=num_media_load_workers,
-                ready_timeout=engine_ready_timeout,
-                control_timeout=engine_control_timeout,
-                report_addr=report_addr,
-            )
         else:
+            if engine_endpoint is not None:
+                if disagg_cluster_config is not None or server_role is not None:
+                    raise click.UsageError(
+                        "TLLM_ENGINE_ENDPOINT serves aggregated requests only; "
+                        "do not set disagg_cluster or --server_role")
+                try:
+                    import tensorrt_llm.llmapi.engine_client.grpc_proxy  # noqa: F401
+                except ImportError as error:
+                    raise click.ClickException(
+                        f"Failed to import the trtllm.engine.v1 gRPC client: {error}. "
+                        "Restore its runtime with `python -m pip install "
+                        "\"grpcio>=1.73.1,<2\" "
+                        "\"grpcio-health-checking>=1.73.1,<1.82\" "
+                        "\"protobuf>=6.30.2,<7\" \"uvloop>=0.19.0,<0.23.0\"`."
+                    ) from error
             # Default: launch OpenAI HTTP server
             launch_server(
                 host=host,

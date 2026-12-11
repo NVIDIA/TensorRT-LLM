@@ -11,11 +11,9 @@ import subprocess
 import sys
 import textwrap
 import time
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
-from types import SimpleNamespace
-from typing import cast
 
 import httpx
 import pytest
@@ -24,22 +22,20 @@ from click.testing import CliRunner
 import tensorrt_llm
 from tensorrt_llm.commands import serve as serve_mod
 from tensorrt_llm.contracts.engine.v1 import bindings as pb
-from tensorrt_llm.contracts.engine.v1 import wire_codec
 from tensorrt_llm.inputs.media_io import BaseMediaIO
+from tensorrt_llm.llmapi import LLM
 from tensorrt_llm.llmapi.engine_client.grpc import errors as errors_mod
-from tensorrt_llm.llmapi.engine_client.grpc.frame_decoder import DecodedRow
-from tensorrt_llm.llmapi.engine_client.grpc.request_mapper import MappedRequest
-from tensorrt_llm.llmapi.engine_client.grpc.session import RequestStream
+from tensorrt_llm.llmapi.engine_client.grpc_proxy import GenerationExecutorGrpcProxy
 from tensorrt_llm.llmapi.llm_args import MemoryMonitorConfig
+from tensorrt_llm.llmapi.tokenizer import TokenizerBase
+from tensorrt_llm.sampling_params import SamplingParams
+from tensorrt_llm.serve import engine_endpoint as engine_endpoint_mod
 from tensorrt_llm.serve import openai_server as openai_server_mod
-from tensorrt_llm.serve import perf_metrics as perf_mod
-from tensorrt_llm.serve.grpc_frontend import facade as facade_mod
-from tensorrt_llm.serve.grpc_frontend import launch as launch_mod
 from tensorrt_llm.serve.runtime_control_auth import build_runtime_control_auth_headers
 
 pytestmark = [pytest.mark.cpu_only, pytest.mark.threadleak(enabled=False)]
 
-_REPO_ROOT = Path(__file__).resolve().parents[4]
+_REPO_ROOT = Path(__file__).resolve().parents[3]
 
 
 def test_serve_env_endpoint_validation_and_dispatch(
@@ -159,13 +155,13 @@ def test_serve_env_endpoint_validation_and_dispatch(
     assert res_role.exit_code != 0
     assert "--server_role" in res_role.output
 
-    # Valid env var dispatches to launch_engine_frontend with parsed timeouts.
+    # Valid env var dispatches to launch_server with single-frontend llm_args.
     captured: dict[str, object] = {}
 
     def _fake_launch(**kwargs: object) -> None:
         captured.update(kwargs)
 
-    monkeypatch.setattr(launch_mod, "launch_engine_frontend", _fake_launch)
+    monkeypatch.setattr(serve_mod, "launch_server", _fake_launch)
     monkeypatch.setattr(serve_mod, "get_is_diffusion_only_model", lambda _m: False)
 
     res_gen_auto = runner.invoke(
@@ -189,7 +185,11 @@ def test_serve_env_endpoint_validation_and_dispatch(
         env={"TLLM_ENGINE_ENDPOINT": "127.0.0.1:50051"},
     )
     assert res_quoted_ok.exit_code == 0, res_quoted_ok.output
-    assert captured["endpoint"] == "127.0.0.1:50051"
+    llm_args_quoted = captured["llm_args"]
+    assert isinstance(llm_args_quoted, dict)
+    assert llm_args_quoted["num_serve_frontends"] == 1
+    assert llm_args_quoted["num_postprocess_workers"] == 0
+    assert llm_args_quoted["max_beam_width"] == 1
 
     bad_yaml = tmp_path / "malformed_int.yaml"
     bad_yaml.write_text('num_postprocess_workers: "abc"\n', encoding="utf-8")
@@ -211,6 +211,26 @@ def test_serve_env_endpoint_validation_and_dispatch(
     assert res_bad_bool.exit_code != 0
     assert "TLLM_ENGINE_ENDPOINT requires integer max_beam_width" in res_bad_bool.output
 
+    bad_lora_yaml = tmp_path / "lora.yaml"
+    bad_lora_yaml.write_text("lora_config:\n  lora_dir: []\n", encoding="utf-8")
+    res_bad_lora = runner.invoke(
+        serve_mod.serve,
+        [str(tmp_path), "--config", str(bad_lora_yaml)],
+        env={"TLLM_ENGINE_ENDPOINT": "127.0.0.1:50051"},
+    )
+    assert res_bad_lora.exit_code != 0
+    assert "TLLM_ENGINE_ENDPOINT does not support LoRA" in res_bad_lora.output
+
+    bad_skip_tok_yaml = tmp_path / "skip_tok.yaml"
+    bad_skip_tok_yaml.write_text("skip_tokenizer_init: true\n", encoding="utf-8")
+    res_bad_skip_tok = runner.invoke(
+        serve_mod.serve,
+        [str(tmp_path), "--config", str(bad_skip_tok_yaml)],
+        env={"TLLM_ENGINE_ENDPOINT": "127.0.0.1:50051"},
+    )
+    assert res_bad_skip_tok.exit_code != 0
+    assert "TLLM_ENGINE_ENDPOINT requires tokenizer" in res_bad_skip_tok.output
+
     captured.clear()
     res_ok = runner.invoke(
         serve_mod.serve,
@@ -222,11 +242,11 @@ def test_serve_env_endpoint_validation_and_dispatch(
         },
     )
     assert res_ok.exit_code == 0, res_ok.output
-    assert captured["endpoint"] == "127.0.0.1:50051"
-    assert captured["ready_timeout"] == pytest.approx(45.5)
-    assert captured["control_timeout"] == pytest.approx(7.5)
     assert captured["host"] == "127.0.0.1"
     assert captured["port"] == 8123
+    llm_args_ok = captured["llm_args"]
+    assert isinstance(llm_args_ok, dict)
+    assert llm_args_ok["num_serve_frontends"] == 1
 
 
 _STANDALONE_CUSTOM_ENGINE_SCRIPT = textwrap.dedent(
@@ -591,6 +611,79 @@ class _SimpleChatTokenizer:
         return self._tok_to_id.get(token)
 
 
+class _WrappedChatTokenizer(TokenizerBase):
+    def __init__(self) -> None:
+        self._inner = _SimpleChatTokenizer()
+
+    @property
+    def eos_token_id(self) -> int:
+        return self._inner.eos_token_id
+
+    @property
+    def pad_token_id(self) -> int:
+        return self._inner.pad_token_id
+
+    @property
+    def bos_token_id(self) -> int:
+        return self._inner.bos_token_id
+
+    @property
+    def vocab_size(self) -> int:
+        return self._inner.vocab_size
+
+    @property
+    def chat_template(self) -> str:
+        return self._inner.chat_template
+
+    @property
+    def tokenizer(self) -> _SimpleChatTokenizer:
+        return self._inner
+
+    def encode(
+        self,
+        text: str,
+        add_special_tokens: bool = True,
+        **kwargs: object,
+    ) -> list[int]:
+        return self._inner.encode(text, add_special_tokens=add_special_tokens, **kwargs)
+
+    def decode(
+        self,
+        token_ids: list[int],
+        skip_special_tokens: bool = True,
+        **kwargs: object,
+    ) -> str:
+        return self._inner.decode(token_ids, skip_special_tokens=skip_special_tokens, **kwargs)
+
+    def batch_encode_plus(self, texts: list[str], **kwargs: object) -> dict[str, list[list[int]]]:
+        return {"input_ids": [self.encode(t, **kwargs) for t in texts]}
+
+    def __len__(self) -> int:
+        return len(self._inner)
+
+
+def _make_minimal_model_dir(model_dir: Path) -> Path:
+    model_dir.mkdir(parents=True, exist_ok=True)
+    (model_dir / "config.json").write_text(
+        json.dumps(
+            {
+                "architectures": ["UnregisteredCustomEngineForCausalLM"],
+                "model_type": "llama",
+                "vocab_size": 32,
+                "hidden_size": 32,
+                "num_hidden_layers": 1,
+                "num_attention_heads": 2,
+                "intermediate_size": 64,
+                "eos_token_id": 2,
+                "bos_token_id": 1,
+                "pad_token_id": 0,
+            }
+        ),
+        encoding="utf-8",
+    )
+    return model_dir
+
+
 @contextmanager
 def _spawn_external_custom_engine(tmp_path: Path) -> Iterator[tuple[str, Path]]:
     script_path = tmp_path / "external_custom_engine.py"
@@ -658,72 +751,42 @@ def _teardown_openai_server(server: object) -> None:
 def test_external_custom_engine_subprocess_openai_asgi_e2e(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """Attach ServeEngineLLM + OpenAIServer to a standalone external trtllm.engine.v1 subprocess."""
-    ServeEngineLLM = facade_mod.ServeEngineLLM
-    adapt_server = facade_mod.adapt_server
+    """Attach LLM + OpenAIServer over GenerationExecutorGrpcProxy to a standalone custom engine."""
     OpenAIServer = openai_server_mod.OpenAIServer
 
     runtime_control_key = "test-runtime-control-secret-key"
     monkeypatch.setenv("TRTLLM_RUNTIME_CONTROL_API_KEY", runtime_control_key)
 
+    model_dir = _make_minimal_model_dir(tmp_path / "e2e_model")
+
     with _spawn_external_custom_engine(tmp_path) as (endpoint, state_file):
+        monkeypatch.setenv("TLLM_ENGINE_ENDPOINT", endpoint)
+        monkeypatch.setenv("TLLM_ENGINE_READY_TIMEOUT", "15")
+        monkeypatch.setenv("TLLM_ENGINE_CONTROL_TIMEOUT", "10")
+        tok = _WrappedChatTokenizer()
+        llm = LLM(
+            model=str(model_dir),
+            tokenizer=tok,
+            memory_monitor_config=MemoryMonitorConfig(mode="full"),
+        )
+        assert isinstance(llm._executor, GenerationExecutorGrpcProxy)
+        proxy = llm._executor
+        server = OpenAIServer(
+            generator=llm,
+            model="external-custom-engine-v1",
+            tool_parser=None,
+            server_role=None,
+            metadata_server_cfg=None,
+            chat_template=tok.chat_template,
+        )
 
         async def _run_e2e() -> None:
-            tok = _SimpleChatTokenizer()
-            facade_args = SimpleNamespace(
-                trust_remote_code=False,
-                reasoning_parser=None,
-                return_perf_metrics=False,
-                perf_metrics_output_dir=None,
-                enable_chunked_prefill=False,
-                kv_cache_config=None,
-                extended_runtime_perf_knob_config=None,
-                speculative_config=None,
-                max_batch_size=16,
-                max_beam_width=1,
-                max_seq_len=1024,
-                max_num_tokens=1024,
-                num_postprocess_workers=0,
-                postprocess_tokenizer_dir=None,
-                enable_iter_perf_stats=False,
-                enable_iter_req_stats=False,
-                garbage_collection_gen0_threshold=20000,
-                gather_generation_logits=False,
-                backend="pytorch",
-                guided_decoding_backend=None,
-                num_serve_frontends=1,
-                serve_frontend_affinity_port_stride=None,
-                memory_monitor_config=MemoryMonitorConfig(mode="full"),
-                sleep_config=None,
-                env_overrides={},
-            )
-
-            def _simple_input_processor(
-                inputs: Mapping[str, object], _sampling_params: object
-            ) -> tuple[list[int], dict[str, object]]:
-                return tok.encode(str(inputs.get("prompt", "")), add_special_tokens=False), {}
-
-            facade = ServeEngineLLM(
-                endpoint=endpoint,
-                args=facade_args,
-                tokenizer=tok,
-                input_processor=_simple_input_processor,
-                ready_timeout=15.0,
-                control_timeout=10.0,
-                check_tokenizer_fingerprint=False,
-            )
-            server = OpenAIServer(
-                generator=facade,
-                model="external-custom-engine-v1",
-                tool_parser=None,
-                server_role=None,
-                metadata_server_cfg=None,
-                chat_template=tok.chat_template,
-            )
             try:
-                adapt_server(server, facade)
+                assert engine_endpoint_mod.is_external_grpc_engine(llm) is True
+                # Adaptation is automatic inside OpenAIServer.__init__ and idempotent.
+                assert engine_endpoint_mod.adapt_engine_endpoint_server(server) is True
 
-                # Verify adapt_server 501 routes do not leak a synthetic `?_msg` query param in OpenAPI.
+                # Verify adapted 501 routes do not leak a synthetic `?_msg` query param in OpenAPI.
                 openapi_paths = server.app.openapi().get("paths", {})
                 for route_path, method_key in (
                     ("/start_profile", "post"),
@@ -734,7 +797,6 @@ def test_external_custom_engine_subprocess_openai_asgi_e2e(
                     param_names = {p.get("name") for p in op.get("parameters", [])}
                     assert "_msg" not in param_names, (route_path, param_names)
 
-                await facade.start(wait_ready=True, start_health_watcher=False)
                 transport = httpx.ASGITransport(app=server.app)
                 async with httpx.AsyncClient(
                     transport=transport, base_url="http://testserver", timeout=20.0
@@ -750,7 +812,7 @@ def test_external_custom_engine_subprocess_openai_asgi_e2e(
                     assert "endpoint" not in engine_block
                     assert "session_id" not in engine_block
 
-                    # 2. Non-streaming /v1/completions
+                    # 2. Non-streaming /v1/completions (with and without logit_bias)
                     r_comp = await client.post(
                         "/v1/completions",
                         json={
@@ -758,10 +820,28 @@ def test_external_custom_engine_subprocess_openai_asgi_e2e(
                             "prompt": "Hello",
                             "max_tokens": 3,
                             "temperature": 0.0,
+                            "logit_bias": {"10": 1.5},
                         },
                     )
                     assert r_comp.status_code == 200, r_comp.text
                     assert r_comp.json()["choices"][0]["text"] == "Hello world"
+                    state_after_comp = json.loads(state_file.read_text(encoding="utf-8"))
+                    assert state_after_comp["logit_bias_counts"][-1] == 1
+
+                    # 2b. Echo /v1/completions with logprobs skips prompt_logprobs on external engine
+                    r_echo = await client.post(
+                        "/v1/completions",
+                        json={
+                            "model": "external-custom-engine-v1",
+                            "prompt": "Hello",
+                            "echo": True,
+                            "logprobs": 1,
+                            "max_tokens": 3,
+                            "temperature": 0.0,
+                        },
+                    )
+                    assert r_echo.status_code == 200, r_echo.text
+                    assert r_echo.json()["choices"][0]["text"] == "HelloHello world"
 
                     # 3. Non-streaming /v1/chat/completions
                     r_chat = await client.post(
@@ -880,9 +960,9 @@ def test_external_custom_engine_subprocess_openai_asgi_e2e(
                     assert r_unsup.status_code == 400, r_unsup.text
 
                     # 7. Client abort propagates CancelBatch to external engine
-                    req_out = facade.generate_async(
+                    req_out = llm.generate_async(
                         {"prompt_token_ids": [25, 21]},
-                        sampling_params=SimpleNamespace(
+                        sampling_params=SamplingParams(
                             max_tokens=8,
                             n=1,
                             detokenize=True,
@@ -931,44 +1011,24 @@ def test_external_custom_engine_subprocess_openai_asgi_e2e(
                     r_mem_auth = await client.get("/memory_report", headers=auth_headers)
                     assert r_mem_auth.status_code == 501, r_mem_auth.text
 
-                    # 8. /server_info reflects live session disconnected state
-                    await facade.session.close(cancel_inflight=True)
+                    # 8. /server_info reflects live session disconnected state and /health flips to 503
+                    assert proxy._session is not None
+                    proxy._run_coro_sync(proxy._session.close(cancel_inflight=True), timeout=5.0)
                     r_disc = await client.get("/server_info")
                     assert r_disc.status_code == 200
                     assert r_disc.json()["engine"]["connected"] is False
+                    assert (await client.get("/health")).status_code == 503
             finally:
                 try:
-                    await facade.aclose()
+                    llm.shutdown()
                 finally:
                     _teardown_openai_server(server)
 
         asyncio.run(_run_e2e())
 
 
-def test_self_review_regressions_perf_metrics_redaction_and_logprobs() -> None:
-    """Regression coverage for _PerfTimingMetrics schema, address redaction, and topk logprob order."""
-    # 1. _PerfTimingMetrics satisfies perf_metrics.build_request_metrics_record without AttributeError.
-    tm = facade_mod._PerfTimingMetrics()
-    assert tm.kv_cache_transfer_start is None
-    assert tm.kv_cache_transfer_end is None
-    assert tm.kv_cache_size == 0
-    fake_res = SimpleNamespace(
-        outputs=[
-            SimpleNamespace(
-                request_perf_metrics=facade_mod._PerfMetrics(
-                    timing_metrics=tm,
-                    first_iter=1,
-                    last_iter=2,
-                )
-            )
-        ]
-    )
-    record = perf_mod.build_request_metrics_record(fake_res)
-    assert record is not None
-    assert record["phases"]["server"]["timing_metrics"]["kv_cache_size"] == 0
-
-    # 2. Public-error policy replaces all remote engine messages with stable endpoint-free text
-    #    while preserving proto-allowlisted logical fields on non-fatal client faults.
+def test_public_error_policy_basics() -> None:
+    """Public-error policy replaces remote engine text while preserving allowlisted fields."""
     internal_err = errors_mod.error_info_to_exception(
         pb.common_pb2.ErrorInfo(
             code=pb.common_pb2.ERROR_CODE_INTERNAL,
@@ -997,128 +1057,6 @@ def test_self_review_regressions_perf_metrics_redaction_and_logprobs() -> None:
         pb.common_pb2.ERROR_CODE_UNSUPPORTED
     )
     assert "10.20.30.40" not in str(client_err)
-
-    # 3. _format_token_logprob preserves topk rank ordering with sampled token fallback.
-    formatted = facade_mod._format_token_logprob(
-        token_id=99,
-        sampled_lp=-2.5,
-        rank=4,
-        topk=[(10, -0.1), (20, -0.5)],
-        simple=False,
-    )
-    assert list(formatted.keys()) == [10, 20, 99]
-    assert formatted[10].rank == 1
-    assert formatted[20].rank == 2
-    assert formatted[99].rank == 4
-
-
-def test_seq_detokenizer_fallback_stop_holdback_freeze_and_stop_collision() -> None:
-    """Fallback _SeqDetokenizer holds back partial stop prefixes, freezes after match, and keeps colliding stops."""
-    tok = _SimpleChatTokenizer()
-
-    detok = facade_mod._SeqDetokenizer(
-        tok,
-        detokenize=True,
-        skip_special_tokens=True,
-        spaces_between_special_tokens=True,
-        stop_strings=[" world!"],
-        include_stop_str_in_output=False,
-        min_tokens=0,
-    )
-    assert detok.step([10]) == "Hello"
-    # " " and " world" are proper prefixes of " world!" -> must be held back during streaming.
-    assert detok.step([11]) == "Hello"
-    assert detok.step([12]) == "Hello"
-    # "!" completes " world!" -> stop matched, text stays "Hello", subsequent tokens freeze.
-    assert detok.step([13]) == "Hello"
-    assert detok.stop_match_str == " world!"
-    assert detok.stop_match_token_index == 3
-    assert detok.step([10, 11, 12]) == "Hello"
-    assert detok.finish() == "Hello"
-
-    # When a stop string encodes to the same token ID as a stop_token_id, ServeEngineRequestOutput
-    # still populates _stop_strs from sampling_params.stop and triggers frontend stop matching.
-    class _FakeStream:
-        def __init__(self) -> None:
-            self.cancelled_reasons: list[int] = []
-
-        def cancel(self, reason: int = 0) -> None:
-            self.cancelled_reasons.append(int(reason))
-
-    fake_stream = _FakeStream()
-    fake_facade = SimpleNamespace(tokenizer=tok)
-    req = pb.request_pb2.Request(
-        handle=1,
-        prompt_tokens=[21],
-        phase=pb.common_pb2.PHASE_AGGREGATED,
-        stop=pb.request_pb2.StopParams(end_id=2, pad_id=0, max_tokens=8),
-    )
-    # Simulate RequestMapper deduplicating stop_token_ids=[12] before stop=["world"].
-    mapped = MappedRequest(request=req, stop_sequence_entries=[(12, (12,))])
-    sp = SimpleNamespace(
-        n=1,
-        best_of=1,
-        detokenize=True,
-        stop=["world"],
-        stop_token_ids=[12],
-        include_stop_str_in_output=False,
-        skip_special_tokens=True,
-        spaces_between_special_tokens=True,
-    )
-    req_out = facade_mod.ServeEngineRequestOutput(
-        facade=cast(facade_mod.ServeEngineLLM, fake_facade),
-        request_id="req-stop-collision",
-        prompt_token_ids=[21],
-        sampling_params=sp,
-        mapped=mapped,
-        stream=cast(RequestStream, fake_stream),
-        streaming=True,
-    )
-    assert req_out._stop_strs == ["world"]
-
-    req_out._apply_decoded_row(
-        DecodedRow(
-            frame_seq=1,
-            iter_first=1,
-            iter_last=1,
-            handle=1,
-            seq=0,
-            tokens=[10, 12],
-            replace_from=wire_codec.NO_REPLACE_FROM,
-            all_token_ids=[10, 12],
-            finish=pb.common_pb2.FINISH_REASON_NOT_FINISHED,
-            row_flags=wire_codec.ROW_FLAG_FIRST_ROW,
-            stop_index=wire_codec.NO_STOP_INDEX,
-            cum_logprob=None,
-            decoding_iter=1,
-            cached_tokens=0,
-        )
-    )
-    assert req_out.outputs[0].text == "Hello"
-    assert fake_stream.cancelled_reasons == [pb.common_pb2.CANCEL_REASON_STOP_STRING]
-
-    # Subsequent row after frontend stop match must remain frozen.
-    req_out._apply_decoded_row(
-        DecodedRow(
-            frame_seq=2,
-            iter_first=2,
-            iter_last=2,
-            handle=1,
-            seq=0,
-            tokens=[13],
-            replace_from=wire_codec.NO_REPLACE_FROM,
-            all_token_ids=[10, 12, 13],
-            finish=pb.common_pb2.FINISH_REASON_CANCELLED,
-            row_flags=wire_codec.ROW_FLAG_SEQ_FINAL | wire_codec.ROW_FLAG_REQUEST_DONE,
-            stop_index=wire_codec.NO_STOP_INDEX,
-            cum_logprob=None,
-            decoding_iter=2,
-            cached_tokens=0,
-        )
-    )
-    assert req_out.outputs[0].text == "Hello"
-    assert req_out.outputs[0].finish_reason == "stop"
-    assert req_out.outputs[0].stop_reason == "world"
 
 
 def test_grpc_proxy_e2e_against_external_custom_engine(
@@ -1457,74 +1395,11 @@ def test_llm_construction_via_env_endpoint_on_cpu(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     """LLM() with TLLM_ENGINE_ENDPOINT connects via GenerationExecutorGrpcProxy on CPU."""
-    from tensorrt_llm.llmapi import LLM
-    from tensorrt_llm.llmapi.engine_client.grpc_proxy import GenerationExecutorGrpcProxy
-    from tensorrt_llm.llmapi.tokenizer import TokenizerBase
-    from tensorrt_llm.sampling_params import SamplingParams
-
-    class _WrappedChatTokenizer(TokenizerBase):
-        def __init__(self) -> None:
-            self._inner = _SimpleChatTokenizer()
-
-        @property
-        def eos_token_id(self) -> int:
-            return self._inner.eos_token_id
-
-        @property
-        def pad_token_id(self) -> int:
-            return self._inner.pad_token_id
-
-        @property
-        def tokenizer(self) -> _SimpleChatTokenizer:
-            return self._inner
-
-        def encode(
-            self,
-            text: str,
-            add_special_tokens: bool = True,
-            **kwargs: object,
-        ) -> list[int]:
-            return self._inner.encode(text, add_special_tokens=add_special_tokens, **kwargs)
-
-        def decode(
-            self,
-            token_ids: list[int],
-            skip_special_tokens: bool = True,
-            **kwargs: object,
-        ) -> str:
-            return self._inner.decode(token_ids, skip_special_tokens=skip_special_tokens, **kwargs)
-
-        def batch_encode_plus(
-            self, texts: list[str], **kwargs: object
-        ) -> dict[str, list[list[int]]]:
-            return {"input_ids": [self.encode(t, **kwargs) for t in texts]}
-
-        def __len__(self) -> int:
-            return len(self._inner)
-
-    model_dir = tmp_path / "custom_arch_model"
-    model_dir.mkdir()
-    # Use a known HF model_type so AutoConfig parses config.json into a non-None
-    # PretrainedConfig, while giving an unregistered architectures entry + NVFP4
-    # quant config so constructing LLM() proves llm.py skips both
-    # check_quantization_compute_capability and check_architecture_registered.
-    (model_dir / "config.json").write_text(
-        json.dumps(
-            {
-                "architectures": ["UnregisteredCustomEngineForCausalLM"],
-                "model_type": "llama",
-                "vocab_size": 32,
-                "hidden_size": 32,
-                "num_hidden_layers": 1,
-                "num_attention_heads": 2,
-                "intermediate_size": 64,
-                "eos_token_id": 2,
-                "bos_token_id": 1,
-                "pad_token_id": 0,
-            }
-        ),
-        encoding="utf-8",
-    )
+    # Verify _WrappedChatTokenizer + _make_minimal_model_dir are reused across tests
+    model_dir = _make_minimal_model_dir(tmp_path / "custom_arch_model")
+    # Give an unregistered architectures entry + NVFP4 quant config so constructing
+    # LLM() proves llm.py skips both check_quantization_compute_capability and
+    # check_architecture_registered.
     (model_dir / "hf_quant_config.json").write_text(
         json.dumps(
             {
@@ -1590,3 +1465,68 @@ def test_llm_rejects_malformed_env_endpoint_before_downloads(
     with pytest.raises(ValueError, match="TLLM_ENGINE_ENDPOINT"):
         LLM(model=str(tmp_path), tokenizer="org/remote-tokenizer")
     assert downloads == []
+
+
+def test_engine_endpoint_adapter_status_mapping_and_engine_lost_signal(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """adapt_engine_endpoint_server maps proxy/dead/client errors to HTTP status and raises SIGINT on engine loss."""
+    import signal
+    from http import HTTPStatus
+
+    from tensorrt_llm.executor.utils import EngineDeadError
+
+    OpenAIServer = openai_server_mod.OpenAIServer
+    model_dir = _make_minimal_model_dir(tmp_path / "status_model")
+
+    with _spawn_external_custom_engine(tmp_path) as (endpoint, _state_file):
+        monkeypatch.setenv("TLLM_ENGINE_ENDPOINT", endpoint)
+        monkeypatch.setenv("TLLM_ENGINE_READY_TIMEOUT", "15")
+        monkeypatch.setenv("TLLM_ENGINE_CONTROL_TIMEOUT", "5")
+        tok = _WrappedChatTokenizer()
+        llm = LLM(model=str(model_dir), tokenizer=tok)
+        server = OpenAIServer(
+            generator=llm,
+            model="external-custom-engine-v1",
+            tool_parser=None,
+            server_role=None,
+            metadata_server_cfg=None,
+            chat_template=tok.chat_template,
+        )
+        try:
+            proxy = llm._executor
+            assert isinstance(proxy, GenerationExecutorGrpcProxy)
+            assert proxy._on_engine_lost is engine_endpoint_mod._stop_frontend_on_engine_lost
+
+            # Status mapping when create_error_response is called inside an exception handler
+            cases: list[tuple[Exception, HTTPStatus]] = [
+                (errors_mod.EngineUnsupportedError("no"), HTTPStatus.NOT_IMPLEMENTED),
+                (
+                    errors_mod.EngineRequestError(pb.common_pb2.ERROR_CODE_OVERLOADED, "busy"),
+                    HTTPStatus.SERVICE_UNAVAILABLE,
+                ),
+                (
+                    errors_mod.EngineRequestError(pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT, "bad"),
+                    HTTPStatus.BAD_REQUEST,
+                ),
+                (errors_mod.EngineUnavailableError("down"), HTTPStatus.SERVICE_UNAVAILABLE),
+                (EngineDeadError(RuntimeError("lost")), HTTPStatus.SERVICE_UNAVAILABLE),
+                (errors_mod.EngineClientError("internal"), HTTPStatus.INTERNAL_SERVER_ERROR),
+            ]
+            for exc, expected_status in cases:
+                try:
+                    raise exc
+                except Exception as caught:
+                    resp = server.create_error_response(str(caught))
+                    assert resp.status_code == expected_status, (type(exc), resp.status_code)
+
+            # Engine-lost callback triggers SIGINT once when proxy is not shutting down.
+            signals_sent: list[int] = []
+            monkeypatch.setattr(signal, "raise_signal", signals_sent.append)
+            proxy._mark_engine_lost("simulated loss")
+            assert signals_sent == [signal.SIGINT]
+        finally:
+            try:
+                llm.shutdown()
+            finally:
+                _teardown_openai_server(server)
