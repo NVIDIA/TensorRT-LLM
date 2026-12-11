@@ -21,8 +21,8 @@ vendors:
     include:
     - '**/*.py'
     patch: 3rdparty/vendor_patches/flashinfer-prims-ts.patch
-    patch_digest: sha256:637c4d2b049a5d2a5fbd39ed3740d615a49a47fe22fdb933d201b3508acb36a1
-    digest: sha256-tree-v1:fcc10161bd8483bd74a7598818e314f8d73987aaf0e1dc8778f80fb5600e6fa5
+    patch_digest: sha256:b2968609a7298f7a7b74dc3997fcedf025c51b2f78139ff160d231ee5fd2da27
+    digest: sha256-tree-v1:b20de2d0c11d227e5304baef23163773efe9ee05a900f850c41be4ddcc14ace4
   openengine-proto:
     url: https://github.com/ai-dynamo/openengine.git
     tag: v0.2.0

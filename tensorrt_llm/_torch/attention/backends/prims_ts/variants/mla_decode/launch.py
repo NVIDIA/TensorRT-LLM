@@ -1,3 +1,5 @@
+# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+# Modified by TensorRT-LLM (see 3rdparty/vendor_patches/flashinfer-prims-ts.patch).
 # Copyright (c) 2026 by FlashInfer team.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -34,6 +36,7 @@ from ...common.workspace import (
     workspace_section_view,
 )
 from ...compile_cache import build_and_load_attention_kernel
+from ..._worktile_scope import with_scalar_work_tile_info
 from .kernel.device.kv_formats import cache_record_size
 from flashinfer.utils import get_device_sm_count
 from typing import Any, Optional, cast
@@ -137,6 +140,7 @@ def ceil_div(value: int, divisor: int) -> int:
     return (value + divisor - 1) // divisor
 
 
+@with_scalar_work_tile_info
 def compile_mla_decode(compile_spec: MLADecodeCompileSpec):
     import cutlass
     import cutlass.cute as cute

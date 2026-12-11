@@ -1,3 +1,145 @@
+diff --git a/__init__.py b/__init__.py
+index 61ec368df8e9c2942a0717a3f05266192a182dfc..caa89570a6c7f69ec3045db7f4cc41f5bba5bb70 100644
+--- a/__init__.py
++++ b/__init__.py
+@@ -1,3 +1,5 @@
++# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
++# Modified by TensorRT-LLM (see 3rdparty/vendor_patches/flashinfer-prims-ts.patch).
+ # Copyright (c) 2026 by FlashInfer team.
+ #
+ # Licensed under the Apache License, Version 2.0 (the "License");
+@@ -14,6 +16,8 @@
+ 
+ """Experimental task-scheduled attention entry points."""
+ 
++from . import _worktile_scope  # noqa: F401  (first: scopes task scheduling's WorkTileInfo rebind)
++
+ from .variants.block_sparse import (
+     BlockSparsePagedTSWrapper,
+     BlockSparseTSWrapper,
+diff --git a/_worktile_scope.py b/_worktile_scope.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..05bfc98dc25fc40549609cb5aae3f76edbd3e3c7
+--- /dev/null
++++ b/_worktile_scope.py
+@@ -0,0 +1,117 @@
++# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
++# SPDX-License-Identifier: Apache-2.0
++"""Keep CuTe DSL task scheduling's WorkTileInfo rebind inside PrimTS.
++
++Importing ``cutlass.experimental.task_scheduling`` rebinds six attributes of CUTLASS'
++``WorkTileInfo`` (``__init__``, the two MLIR value hooks, ``tile_idx``, ``is_valid_tile`` and
++``update_from``) to a scalar three-axis form, for every kernel in the process. Kernels that
++subclass ``WorkTileInfo`` with a different tile shape (FA4's four-axis tile) then fail to trace.
++
++This module is imported first by the package. It snapshots the original attributes, imports
++the task scheduling resources (which apply the rebind) and snapshots the scalar set. Until a model
++calls ``arm()`` the rebind is global. Once armed, the originals are put back and
++``scalar_work_tile_info`` installs the scalar set only while a PrimTS kernel traces and compiles;
++compiled kernels do not call these Python methods. Nothing about the generated code changes.
++Kill switch: TRTLLM_PRIMS_TS_SCOPED_WORKTILE=0 (or false / off / no) makes ``arm()`` keep the global
++rebind.
++"""
++
++import contextlib
++import functools
++import sys
++import threading
++
++from cutlass.utils.static_persistent_tile_scheduler import WorkTileInfo as _WorkTileInfo
++
++SCOPED_WORKTILE_ENV = "TRTLLM_PRIMS_TS_SCOPED_WORKTILE"
++
++_ATTRS = (
++    "__init__",
++    "__extract_mlir_values__",
++    "__new_from_mlir_values__",
++    "tile_idx",
++    "is_valid_tile",
++    "update_from",
++)
++_MISSING = object()
++_RESOURCES = "cutlass.experimental.task_scheduling.resources"
++
++
++def _snapshot() -> dict:
++    return {name: _WorkTileInfo.__dict__.get(name, _MISSING) for name in _ATTRS}
++
++
++def _install(attrs: dict) -> None:
++    for name, value in attrs.items():
++        if value is _MISSING:
++            if name in _WorkTileInfo.__dict__:
++                delattr(_WorkTileInfo, name)
++        else:
++            setattr(_WorkTileInfo, name, value)
++
++
++# Only scope the rebind when this module saw the originals, i.e. task scheduling was not imported
++# before PrimTS. Otherwise keep the global rebind.
++_ORIGINAL = None if _RESOURCES in sys.modules else _snapshot()
++import cutlass.experimental.task_scheduling.resources  # noqa: E402,F401  (applies the scalar rebind)
++
++_SCALAR = _snapshot()
++_SCOPED = False
++_LOCK = threading.RLock()
++_DEPTH = 0
++
++
++def scoping_requested() -> bool:
++    """Whether TRTLLM_PRIMS_TS_SCOPED_WORKTILE (read with ``env_switch``) leaves the scope on: on
++    unless it is set off; any value other than an on or off spelling raises."""
++    # Imported here: the standalone PrimTS precompile workers import this package without the
++    # TensorRT-LLM runtime, and only a model's arm() reads the switch.
++    from tensorrt_llm._utils import env_switch
++
++    return env_switch(SCOPED_WORKTILE_ENV) is not False
++
++
++def arm() -> bool:
++    """Scope the rebind to PrimTS traces from now on (a model opt-in); returns whether it is scoped. Keeps the
++    global rebind when task scheduling was imported before PrimTS or TRTLLM_PRIMS_TS_SCOPED_WORKTILE=0."""
++    global _SCOPED
++    with _LOCK:
++        if (
++            not _SCOPED
++            and _ORIGINAL is not None
++            and _DEPTH == 0
++            and scoping_requested()
++        ):
++            _SCOPED = True
++            _install(_ORIGINAL)
++    return _SCOPED
++
++
++@contextlib.contextmanager
++def scalar_work_tile_info():
++    """Install the task scheduling WorkTileInfo form while a PrimTS kernel traces (re-entrant)."""
++    global _DEPTH
++    if not _SCOPED:
++        yield
++        return
++    with _LOCK:
++        if _DEPTH == 0:
++            _install(_SCALAR)
++        _DEPTH += 1
++        try:
++            yield
++        finally:
++            _DEPTH -= 1
++            if _DEPTH == 0:
++                _install(_ORIGINAL)
++
++
++def with_scalar_work_tile_info(fn):
++    """Decorator form of ``scalar_work_tile_info`` for the PrimTS compile functions."""
++
++    @functools.wraps(fn)
++    def wrapper(*args, **kwargs):
++        with scalar_work_tile_info():
++            return fn(*args, **kwargs)
++
++    return wrapper
 diff --git a/common/hardware.py b/common/hardware.py
 index c8568640502fdd0512e0db2d696fac65fc5c825f..4a7f9233dd8c95e2f9a2ffb94aee98256ed8948e 100644
 --- a/common/hardware.py
@@ -49,7 +191,7 @@ index bd878c4aed023a3cec1b94c65bc89b0bcc3fa41a..5682a9487b8938fd8d923d13d7ed2c07
  
          require_cute_dsl_arch(device_index)
 diff --git a/compile_cache.py b/compile_cache.py
-index 5d5695406a6e07b9d07b84c99c15f4dd63ac7067..ce00eef63037da8fcd075b31f5545adafb7b32cc 100644
+index 5d5695406a6e07b9d07b84c99c15f4dd63ac7067..a31bdafc2cd11a416fcfc6522d199149edd05ab9 100644
 --- a/compile_cache.py
 +++ b/compile_cache.py
 @@ -1,3 +1,5 @@
@@ -58,7 +200,14 @@ index 5d5695406a6e07b9d07b84c99c15f4dd63ac7067..ce00eef63037da8fcd075b31f5545ada
  # Copyright (c) 2026 by FlashInfer team.
  #
  # Licensed under the Apache License, Version 2.0 (the "License");
-@@ -38,8 +40,9 @@ def attention_kernel_identity(
+@@ -33,13 +35,16 @@ import hashlib
+ from pathlib import Path
+ from typing import Any
+ 
++from ._worktile_scope import with_scalar_work_tile_info
++
+ 
+ def attention_kernel_identity(
      kind: str, spec: object, options: str, extra: tuple
  ) -> tuple[str, str] | None:
      from flashinfer.jit.core import logger
@@ -70,7 +219,15 @@ index 5d5695406a6e07b9d07b84c99c15f4dd63ac7067..ce00eef63037da8fcd075b31f5545ada
          cute_dsl_strict_cache_key,
      )
  
-@@ -76,7 +79,7 @@ def build_and_load_attention_kernel(
+@@ -66,6 +71,7 @@ def attention_kernel_identity(
+     return f"{kind}_sm{major}{minor}_{key}", source_hash
+ 
+ 
++@with_scalar_work_tile_info
+ def build_and_load_attention_kernel(
+     family: str,
+     kind: str,
+@@ -76,7 +82,7 @@ def build_and_load_attention_kernel(
      extra: tuple = (),
  ) -> Any:
      """Build or load under the caller's selected CUDA device context."""
@@ -79,7 +236,7 @@ index 5d5695406a6e07b9d07b84c99c15f4dd63ac7067..ce00eef63037da8fcd075b31f5545ada
          _compile_in_process,
          build_and_load_cute_dsl_kernel,
      )
-@@ -121,7 +124,7 @@ def is_attention_kernel_cached(
+@@ -121,7 +127,7 @@ def is_attention_kernel_cached(
      *,
      extra: tuple = (),
  ) -> bool:
@@ -173,6 +330,66 @@ index 01024487be41dfecfa4980a80e97459bea2fd6bf..ffaf5b66e1b7151e3e4b3ef161ee9c39
  def block_sparse_attention_with_paged_kv_cache(
      q: torch.Tensor,
      paged_kv_cache: PagedKVCache,
+diff --git a/variants/block_sparse/compile.py b/variants/block_sparse/compile.py
+index 04722f8fe6932c0b4ebbafef7b90465f659601d3..9582a50bbcd3018a5446a5ae4ed84b2f4d188df2 100644
+--- a/variants/block_sparse/compile.py
++++ b/variants/block_sparse/compile.py
+@@ -1,3 +1,5 @@
++# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
++# Modified by TensorRT-LLM (see 3rdparty/vendor_patches/flashinfer-prims-ts.patch).
+ # Copyright (c) 2026 by FlashInfer team.
+ #
+ # Licensed under the Apache License, Version 2.0 (the "License");
+@@ -23,6 +25,7 @@ import functools
+ 
+ from ...compile_cache import build_and_load_attention_kernel
+ from ...common.scales import fake_scale
++from ..._worktile_scope import with_scalar_work_tile_info
+ 
+ import torch
+ 
+@@ -36,6 +39,7 @@ from .config import BlockSparseCompileKey, make_block_sparse_config
+ COMPILE_OPTIONS = "--enable-tvm-ffi --opt-level 3"
+ 
+ 
++@with_scalar_work_tile_info
+ def compile_block_sparse(key: BlockSparseCompileKey) -> Callable[..., object]:
+     """Compile one contiguous or paged attention adapter for ``key``.
+ 
+diff --git a/variants/block_sparse/kernel/inspect.py b/variants/block_sparse/kernel/inspect.py
+index 209a286f8754bb6d11b0a694e1c33e8e5c9917ed..7d6cad34627fcecc1045352070b03883fbd3df31 100644
+--- a/variants/block_sparse/kernel/inspect.py
++++ b/variants/block_sparse/kernel/inspect.py
+@@ -1,3 +1,5 @@
++# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
++# Modified by TensorRT-LLM (see 3rdparty/vendor_patches/flashinfer-prims-ts.patch).
+ # Copyright (c) 2026 by FlashInfer team.
+ #
+ # Licensed under the Apache License, Version 2.0 (the "License");
+@@ -33,6 +35,7 @@ from dataclasses import dataclass
+ import cutlass
+ import cutlass.cute as cute
+ from ....compile_cache import build_and_load_attention_kernel
++from ...._worktile_scope import with_scalar_work_tile_info
+ 
+ import torch
+ from cuda.bindings import driver as cuda_drv
+@@ -347,6 +350,7 @@ class PagedBlockSparseInspectCompileSpec:
+ 
+ 
+ @functools.cache
++@with_scalar_work_tile_info
+ def compile_block_sparse_inspection(
+     *,
+     device_index: int,
+@@ -410,6 +414,7 @@ def compile_block_sparse_inspection(
+ 
+ 
+ @functools.cache
++@with_scalar_work_tile_info
+ def compile_paged_block_sparse_metadata_inspection(
+     *,
+     device_index: int,
 diff --git a/variants/context/__init__.py b/variants/context/__init__.py
 index 47bb97484490fe2b2784f7cc22065f6e81b82b07..8e9cb3cd1d2779e9eb317d9deee335eee3287323 100644
 --- a/variants/context/__init__.py
@@ -195,6 +412,40 @@ index 47bb97484490fe2b2784f7cc22065f6e81b82b07..8e9cb3cd1d2779e9eb317d9deee335ee
  from ...common.attention_args import (
      prepare_lse,
      validate_lse_mode,
+diff --git a/variants/context/compile.py b/variants/context/compile.py
+index 8954199926af180273e6071b674011818551aeb2..8688f71faf5ab6e12c0102438daedd290b9a4ef4 100644
+--- a/variants/context/compile.py
++++ b/variants/context/compile.py
+@@ -1,4 +1,5 @@
+ # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
++# Modified by TensorRT-LLM (see 3rdparty/vendor_patches/flashinfer-prims-ts.patch).
+ # Copyright (c) 2026 by FlashInfer team.
+ #
+ # Licensed under the Apache License, Version 2.0 (the "License");
+@@ -25,6 +26,7 @@ from dataclasses import dataclass, field
+ from ...common.hardware import get_max_active_clusters
+ from ...common.scales import fake_scale
+ from ...compile_cache import build_and_load_attention_kernel
++from ..._worktile_scope import with_scalar_work_tile_info
+ from .geometry import (
+     ContextPlanGeometry,
+     ContextScheduler,
+@@ -239,6 +241,7 @@ def context_sage_layout(geometry: ContextPlanGeometry) -> SageScaleLayout:
+ 
+ 
+ @functools.cache
++@with_scalar_work_tile_info
+ def get_compiled_context(
+     compile_spec: ContextCompileSpec,
+ ):
+@@ -675,6 +678,7 @@ def get_compiled_context(
+ 
+ 
+ @functools.cache
++@with_scalar_work_tile_info
+ def get_compiled_paged_context(
+     compile_spec: PagedContextCompileSpec,
+ ):
 diff --git a/variants/context/validation.py b/variants/context/validation.py
 index d496415a02d8ca07d233df6a5982233ab86fc92b..7d3fda0617ef24e22725fd5e8ae961f106743d8f 100644
 --- a/variants/context/validation.py
@@ -258,6 +509,32 @@ index ead7a6c258597d21f67d9aa56c66816dcc0d4944..69dd3d95337396aacc1bd06157e510ae
  def batch_decode_with_paged_kv_cache(
      q: torch.Tensor,
      paged_kv_cache: PagedKVCache,
+diff --git a/variants/decode/launch.py b/variants/decode/launch.py
+index cf5293b29612e0ab45f48c3f666d49178b4a7035..d15393e58f17254ee7fd081f31b9b5f7a87dd2cf 100644
+--- a/variants/decode/launch.py
++++ b/variants/decode/launch.py
+@@ -1,3 +1,5 @@
++# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
++# Modified by TensorRT-LLM (see 3rdparty/vendor_patches/flashinfer-prims-ts.patch).
+ # Copyright (c) 2026 by FlashInfer team.
+ #
+ # Licensed under the Apache License, Version 2.0 (the "License");
+@@ -33,6 +35,7 @@ from ...common.paged_kv import (
+     normalize_paged_kv_scale_factors,
+ )
+ from ...common.scales import GlobalScale, fake_scale, normalize_scale
++from ..._worktile_scope import with_scalar_work_tile_info
+ from ...common.tensors import (
+     attention_dtype_key,
+     cutlass_dtype,
+@@ -406,6 +409,7 @@ def decode_scratch_shapes(
+ 
+ 
+ @functools.cache
++@with_scalar_work_tile_info
+ def get_compiled_decode(
+     compile_spec: DecodeCompileSpec,
+ ):
 diff --git a/variants/decode/plan.py b/variants/decode/plan.py
 index 00dae5fbd697f1cbd0e921e26fe99c84282d144d..d8eef5978e975947cfe174e874100af63805e0a8 100644
 --- a/variants/decode/plan.py
@@ -330,6 +607,32 @@ index 239fcaa8892d976fed3fee50c2f28e25dd6a9bc6..6c303730dbf439f4ffa7e584e04b600c
  def batch_mla_decode_with_paged_kv_cache(
      query: torch.Tensor,
      kv_cache: torch.Tensor,
+diff --git a/variants/mla_decode/launch.py b/variants/mla_decode/launch.py
+index 0b6fce01fbc764e6ca82407637aaf4e672b419b9..573e7e03a6f4076946d97155306aa28a42f2b0ee 100644
+--- a/variants/mla_decode/launch.py
++++ b/variants/mla_decode/launch.py
+@@ -1,3 +1,5 @@
++# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
++# Modified by TensorRT-LLM (see 3rdparty/vendor_patches/flashinfer-prims-ts.patch).
+ # Copyright (c) 2026 by FlashInfer team.
+ #
+ # Licensed under the Apache License, Version 2.0 (the "License");
+@@ -34,6 +36,7 @@ from ...common.workspace import (
+     workspace_section_view,
+ )
+ from ...compile_cache import build_and_load_attention_kernel
++from ..._worktile_scope import with_scalar_work_tile_info
+ from .kernel.device.kv_formats import cache_record_size
+ from flashinfer.utils import get_device_sm_count
+ from typing import Any, Optional, cast
+@@ -137,6 +140,7 @@ def ceil_div(value: int, divisor: int) -> int:
+     return (value + divisor - 1) // divisor
+ 
+ 
++@with_scalar_work_tile_info
+ def compile_mla_decode(compile_spec: MLADecodeCompileSpec):
+     import cutlass
+     import cutlass.cute as cute
 diff --git a/variants/mla_decode/sparse_plan.py b/variants/mla_decode/sparse_plan.py
 index e64c251759abe19e21e5fc9de7111bb5eb0bc721..4e831eb6ce2a10962739415bcc914a5f59356abe 100644
 --- a/variants/mla_decode/sparse_plan.py

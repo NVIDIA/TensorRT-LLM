@@ -1,3 +1,5 @@
+# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+# Modified by TensorRT-LLM (see 3rdparty/vendor_patches/flashinfer-prims-ts.patch).
 # Copyright (c) 2026 by FlashInfer team.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -13,6 +15,8 @@
 # limitations under the License.
 
 """Experimental task-scheduled attention entry points."""
+
+from . import _worktile_scope  # noqa: F401  (first: scopes task scheduling's WorkTileInfo rebind)
 
 from .variants.block_sparse import (
     BlockSparsePagedTSWrapper,

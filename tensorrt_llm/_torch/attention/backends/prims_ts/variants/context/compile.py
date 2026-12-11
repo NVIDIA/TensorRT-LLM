@@ -1,4 +1,5 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+# Modified by TensorRT-LLM (see 3rdparty/vendor_patches/flashinfer-prims-ts.patch).
 # Copyright (c) 2026 by FlashInfer team.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -25,6 +26,7 @@ from dataclasses import dataclass, field
 from ...common.hardware import get_max_active_clusters
 from ...common.scales import fake_scale
 from ...compile_cache import build_and_load_attention_kernel
+from ..._worktile_scope import with_scalar_work_tile_info
 from .geometry import (
     ContextPlanGeometry,
     ContextScheduler,
@@ -239,6 +241,7 @@ def context_sage_layout(geometry: ContextPlanGeometry) -> SageScaleLayout:
 
 
 @functools.cache
+@with_scalar_work_tile_info
 def get_compiled_context(
     compile_spec: ContextCompileSpec,
 ):
@@ -675,6 +678,7 @@ def get_compiled_context(
 
 
 @functools.cache
+@with_scalar_work_tile_info
 def get_compiled_paged_context(
     compile_spec: PagedContextCompileSpec,
 ):

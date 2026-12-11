@@ -35,6 +35,8 @@ import hashlib
 from pathlib import Path
 from typing import Any
 
+from ._worktile_scope import with_scalar_work_tile_info
+
 
 def attention_kernel_identity(
     kind: str, spec: object, options: str, extra: tuple
@@ -69,6 +71,7 @@ def attention_kernel_identity(
     return f"{kind}_sm{major}{minor}_{key}", source_hash
 
 
+@with_scalar_work_tile_info
 def build_and_load_attention_kernel(
     family: str,
     kind: str,

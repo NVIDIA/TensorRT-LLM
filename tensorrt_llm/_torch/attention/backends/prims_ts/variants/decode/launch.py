@@ -1,3 +1,5 @@
+# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+# Modified by TensorRT-LLM (see 3rdparty/vendor_patches/flashinfer-prims-ts.patch).
 # Copyright (c) 2026 by FlashInfer team.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -33,6 +35,7 @@ from ...common.paged_kv import (
     normalize_paged_kv_scale_factors,
 )
 from ...common.scales import GlobalScale, fake_scale, normalize_scale
+from ..._worktile_scope import with_scalar_work_tile_info
 from ...common.tensors import (
     attention_dtype_key,
     cutlass_dtype,
@@ -406,6 +409,7 @@ def decode_scratch_shapes(
 
 
 @functools.cache
+@with_scalar_work_tile_info
 def get_compiled_decode(
     compile_spec: DecodeCompileSpec,
 ):
