@@ -666,6 +666,7 @@ class TestOpenAIChatIntegration:
         server.tool_parser = "qwen3_coder"
         server.generator.args.reasoning_parser = "nemotron-v3"
         server.generator.args.guided_decoding_backend = "xgrammar"
+        server.generator.args.cache_transceiver_config = CacheTransceiverConfig(backend="DEFAULT")
 
         async def render_prompt(**kwargs):
             thinking = rendered.get("thinking", True)
@@ -816,7 +817,6 @@ class TestOpenAIChatIntegration:
         self, required_chat_client, thinking, token_ids
     ):
         client, server, rendered = required_chat_client
-        server.generator.args.cache_transceiver_config = CacheTransceiverConfig(backend="DEFAULT")
         rendered["thinking"] = thinking
         body = self.required_body()
         body["tools"][0]["function"]["strict"] = True
@@ -856,7 +856,6 @@ class TestOpenAIChatIntegration:
     @pytest.mark.parametrize("required_chat_client", ["nemotron_h"], indirect=True)
     def test_nemotron_structured_output_rebuilds_from_resolved_thinking(self, required_chat_client):
         client, server, rendered = required_chat_client
-        server.generator.args.cache_transceiver_config = CacheTransceiverConfig(backend="DEFAULT")
         base = {
             "model": "test-model",
             "messages": [{"role": "user", "content": "Return JSON."}],

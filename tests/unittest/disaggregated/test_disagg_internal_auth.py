@@ -12,7 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 from test_common.serve.app_factory import AggConfig, isolated_serve_env
@@ -213,7 +215,7 @@ def test_worker_rejects_protected_fields_without_cache_transceiver_config():
     )()
     server._internal_disagg_auth_key = "secret"
 
-    with pytest.raises(ValueError, match="cache_transceiver_config"):
+    with pytest.raises(ValueError, match="Protected disaggregated request fields"):
         server._validate_internal_disagg_request(request, raw_request=None)
 
 
@@ -459,7 +461,7 @@ def _route_payload(route: str, *, stream: bool, disaggregated_params: dict | Non
 def _echo_disagg_params(server: OpenAIServer) -> None:
     orig_generate_async = server.generator.generate_async
 
-    def wrapped(*args, **kwargs):
+    def wrapped(*args: Any, **kwargs: Any) -> Any:
         promise = orig_generate_async(*args, **kwargs)
         disaggregated_params = kwargs.get("disaggregated_params")
         if disaggregated_params is not None:
@@ -484,7 +486,7 @@ def _echo_disagg_params(server: OpenAIServer) -> None:
     ],
 )
 def test_routes_reject_disaggregated_request_types_without_cache_transceiver_config(
-    tmp_path,
+    tmp_path: Path,
     route: str,
     stream: bool,
     request_type: str,
@@ -525,7 +527,7 @@ def test_routes_reject_disaggregated_request_types_without_cache_transceiver_con
     ],
 )
 def test_routes_allow_aggregated_requests_without_cache_transceiver_config(
-    tmp_path, route: str, disaggregated_params: dict | None
+    tmp_path: Path, route: str, disaggregated_params: dict | None
 ) -> None:
     with isolated_serve_env(tmp_path) as env:
         server = env.build_openai_server(AggConfig(model_name="test-model"))
@@ -547,7 +549,7 @@ def test_routes_allow_aggregated_requests_without_cache_transceiver_config(
 @pytest.mark.parametrize("route", ["/v1/chat/completions", "/v1/completions", "/v1/responses"])
 @pytest.mark.parametrize("request_type", ["context_only", "generation_only"])
 def test_routes_accept_disaggregated_request_types_with_cache_transceiver_config(
-    tmp_path, route: str, request_type: str
+    tmp_path: Path, route: str, request_type: str
 ) -> None:
     role = ServerRole.CONTEXT if request_type == "context_only" else ServerRole.GENERATION
     params: dict = {"request_type": request_type, "disagg_request_id": 2}

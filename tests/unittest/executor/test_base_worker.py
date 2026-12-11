@@ -26,7 +26,7 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import \
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
 from tensorrt_llm._torch.pyexecutor.request_inputs import ExecutorRequest
 from tensorrt_llm._utils import mpi_comm, mpi_rank, mpi_world_size
-from tensorrt_llm.bindings.executor import FinishReason
+from tensorrt_llm.bindings.executor import FinishReason, RequestType
 from tensorrt_llm.bindings.internal.batch_manager import LlmRequestType
 from tensorrt_llm.executor.mpi_session import MpiPoolSession
 from tensorrt_llm.inputs.multimodal import MultimodalParams
@@ -1623,7 +1623,9 @@ def test_leader_sends_packed_finals_after_the_rest_of_a_drain(
     assert not worker._results
 
 
-def _make_disagg_worker(kv_cache_transceiver: object | None = None):
+def _make_disagg_worker(
+    kv_cache_transceiver: object | None = None,
+) -> tuple[BaseWorker, ExecutorRequestQueue]:
     queue = ExecutorRequestQueue(SimpleNamespace(rank=0), 8, False, 0)
     worker = object.__new__(BaseWorker)
     worker.rank = 0
@@ -1680,6 +1682,12 @@ def test_submit_rejects_disaggregated_request_type_without_transceiver(
     assert worker.submit(plain) is not None
     assert worker.submit(ctrl) is not None
     assert queue.get_request_queue_size() == 2
+    plain_item = queue.request_queue.get_nowait()
+    ctrl_item = queue.request_queue.get_nowait()
+    assert (plain_item.request.request_type ==
+            RequestType.REQUEST_TYPE_CONTEXT_AND_GENERATION)
+    assert (ctrl_item.request.request_type ==
+            RequestType.REQUEST_TYPE_CONTEXT_AND_GENERATION)
 
 
 @pytest.mark.cpu_only
@@ -1702,7 +1710,7 @@ def test_enqueue_wraps_invalid_disaggregated_params_as_request_error() -> None:
         disaggregated_params=DisaggregatedParams(
             request_type="generation_only"),
     )
-    with pytest.raises(RequestError):
+    with pytest.raises(RequestError, match="ContextPhaseParams"):
         worker.submit(missing_ctx_id)
 
     assert worker._results == {}
@@ -1722,3 +1730,9 @@ def test_enqueue_wraps_invalid_disaggregated_params_as_request_error() -> None:
     assert worker.submit(valid_ctx) is not None
     assert worker.submit(valid_gen) is not None
     assert queue.get_request_queue_size() == 2
+    ctx_item = queue.request_queue.get_nowait()
+    gen_item = queue.request_queue.get_nowait()
+    assert ctx_item.request.request_type == RequestType.REQUEST_TYPE_CONTEXT_ONLY
+    assert gen_item.request.request_type == RequestType.REQUEST_TYPE_GENERATION_ONLY
+    assert gen_item.request.context_phase_params is not None
+    assert gen_item.request.context_phase_params.req_id == 7

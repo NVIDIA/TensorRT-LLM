@@ -347,7 +347,7 @@ def _serve(
     chat_template=None,
     cached_tokens=_CACHED_TOKENS,
     allow_request_chat_template=False,
-    cache_transceiver_config=None,
+    cache_transceiver_config: CacheTransceiverConfig | None = None,
 ):
     """Chat, Messages and Responses routes of one server.
 
