@@ -183,6 +183,7 @@ l0_cpu:
   - unittest/contracts/test_engine_v1_contract.py
   - unittest/executor/test_zmq_wire.py
   - unittest/executor/test_zmq_wire_disagg.py
+  - unittest/executor/test_zmq_wire_postproc_and_control.py
   - unittest/disaggregated
   - unittest/docs/test_llmapi_reference_docs.py
   - unittest/dynamo
@@ -248,6 +249,7 @@ l0_cpu:
   - unittest/llmapi/test_disagg_worker_role.py
   - unittest/llmapi/test_tokenizer_factory_mistral.py
   - unittest/llmapi/test_session_reuse.py
+  - unittest/llmapi/test_minimax_m3_indexer_nvfp4_config.py
   - unittest/llmapi/apps/test_anthropic_adapter.py
   - unittest/llmapi/apps/test_anthropic_batches.py
   - unittest/llmapi/apps/test_anthropic_gateway.py
@@ -398,8 +400,9 @@ l0_cpu:
   - unittest/_torch/modeling_v2/models/minimax_m3/test_m31_switches.py
   - unittest/_torch/modeling_v2/models/minimax_m3/ops/spec/test_modeling_v2_spec_tail_contracts.py
   - unittest/_torch/modeling_v2/models/minimax_m3/kernels/gemm/test_modeling_v2_m3_lowm_splitk_sync.py
-  # MiniMax-M3 family code shared with MiniMax-M3.1-Flash: the CuTe DSL object cache, the draft prob1 worker and
-  # the MSA backend's host logic.
+  # MiniMax-M3 family code shared with MiniMax-M3.1-Flash: the MegaMoE local leaf resolution,
+  # the CuTe DSL object cache, the draft prob1 worker and the MSA backend's host logic.
+  - unittest/_torch/modeling_v2/models/minimax_m3/ops/moe/megamoe_local/test_megamoe_local_runner.py
   - unittest/_torch/modeling_v2/models/minimax_m3/test_m31_cute_aot.py
   - unittest/_torch/modeling_v2/models/minimax_m3/kernels/m3ll/prob1
   - unittest/_torch/modeling_v2/models/minimax_m3/msa
@@ -502,6 +505,10 @@ l0_cpu:
   - unittest/_torch/modeling_v2/test_modeling_v2_env_scope.py
   - unittest/_torch/modeling_v2/test_modeling_v2_reference_precision.py
   - unittest/_torch/modeling_v2/moe/test_modeling_v2_fp4_test_helpers.py
+  - unittest/_torch/modeling_v2/weight_layout/moe/test_moe_weight_layout.py
+  - unittest/_torch/modeling_v2/weight_layout/moe/test_moe_weight_pack_parity.py
+  - unittest/_torch/modeling_v2/weight_layout/moe/test_trtllm_gen_nvfp4_weight_layout.py
+  - unittest/_torch/modeling_v2/weight_layout/test_weight_transform.py
   - unittest/_torch/modeling_v2/test_modeling_v2_routing.py
   - unittest/_torch/modeling_v2/moe/ops/test_modeling_v2_eplb.py
   - unittest/_torch/modeling_v2/test_modeling_v2_mnnvl_workspace.py

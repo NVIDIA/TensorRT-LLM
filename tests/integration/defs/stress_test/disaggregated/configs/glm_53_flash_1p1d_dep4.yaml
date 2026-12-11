@@ -69,4 +69,4 @@ stress:
 
 accuracy:
   model_name: zai-org/GLM-5.3-Flash
-  quant_algo: FP8_BLOCK_SCALES
+  ref_accuracy: 92.57

@@ -621,6 +621,18 @@ def test_request_mapper_dp_targeting_kept_when_it_has_effect() -> None:
         assert req.sched.HasField("attention_dp_rank") and req.sched.attention_dp_rank == 0
         assert req.sched.HasField("attention_dp_relax") and not req.sched.attention_dp_relax
 
+    with pytest.raises(ValueError, match=r"attention_dp_rank must be in \[0, 4\), got 4"):
+        _map_sched(
+            _make_sched_caps(
+                parallel=pb.capabilities_pb2.ParallelCapabilities(
+                    attention_dp_size=4, attention_dp_enabled=True
+                ),
+                dp_targeting=True,
+            ),
+            SchedulingParams(attention_dp_rank=4, attention_dp_relax=False),
+            validate=True,
+        )
+
 
 @pytest.mark.parametrize(
     "parallel",
