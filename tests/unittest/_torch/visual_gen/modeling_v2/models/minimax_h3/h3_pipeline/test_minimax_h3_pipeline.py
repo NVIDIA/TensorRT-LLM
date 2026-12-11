@@ -2394,3 +2394,175 @@ def test_pipeline_accepts_masked_ulysses_backends(
     config.attention.backend = backend
     config.attention.quant_attention_config = recipe
     MiniMaxH3Pipeline(config)
+
+
+def test_h3_pipeline_owns_shared_attention_runtime_and_cleans_up_in_order() -> None:
+    from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig
+    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.attention_adapters import (
+        H3CudnnCache,
+        H3FlashInferCache,
+        H3TrtllmWorkspaceCache,
+    )
+    from tensorrt_llm.models.modeling_utils import QuantAlgo
+    from tensorrt_llm.visual_gen.args import LinearQuantConfig
+
+    pretrained = SimpleNamespace(
+        num_attention_heads=2,
+        attention_head_dim=128,
+        hidden_size=256,
+        num_layers=2,
+        num_refiner_layers=1,
+        ffn_dim=32,
+        in_channels=2,
+        audio_in_channels=3,
+        patch_size=(1, 1, 1),
+        text_dim=5,
+        freq_dim=8,
+        time_embed_hidden_dim=12,
+        time_embed_dim=6,
+        rope_freq_dim=16,
+        rope_theta=10000.0,
+        norm_eps=1e-5,
+        qk_norm_eps=1e-5,
+        final_norm_eps=1e-5,
+    )
+    quant_cfg = LinearQuantConfig(quant_algo=QuantAlgo.FP8, ignore_steps=[0])
+    model_cfg = DiffusionModelConfig(
+        pretrained_config=pretrained,
+        attention=AttentionConfig(backend="CUDNN"),
+        quant_config=quant_cfg,
+        dynamic_weight_quant=True,
+        attention_metadata_state=None,
+        skip_create_weights_in_init=True,
+    )
+    pipeline_cfg = DiffusionPipelineConfig(
+        model_configs={"transformer": model_cfg},
+        attention=model_cfg.attention,
+        quant_config=quant_cfg,
+        dynamic_weight_quant=True,
+        device="cpu",
+        skip_create_weights_in_init=True,
+    )
+    pipeline = MiniMaxH3Pipeline(pipeline_cfg)
+    assert model_cfg.attention_metadata_state is None
+    variants = [model for _, model in pipeline.transformer_quant_models()]
+    assert len(variants) == 2
+    for variant in variants:
+        assert variant.attention_runtime is pipeline.attention_runtime
+        assert (
+            variant.token_refiner.refiner_blocks[0].attn.attn.runtime is pipeline.attention_runtime
+        )
+        assert variant.transformer_blocks[0].attn.attn.runtime is pipeline.attention_runtime
+        assert variant.transformer_blocks[1].attn.attn.runtime is pipeline.attention_runtime
+
+    assert not hasattr(pipeline.attention_runtime, "denoise_step")
+    cudnn_cache = pipeline.attention_runtime.find_resource(H3CudnnCache)
+    assert cudnn_cache is not None
+    assert pipeline.attention_runtime.find_resource(H3TrtllmWorkspaceCache) is None
+    assert pipeline.attention_runtime.find_resource(H3FlashInferCache) is None
+    cudnn_cache.graphs[("k",)] = object()
+    pipeline._sleep_manager = SimpleNamespace(
+        sleep=lambda *, on_drained=None: on_drained() if on_drained is not None else None
+    )
+    pipeline._check_sleep_world_size = lambda: None
+    pipeline.sleep()
+    assert not cudnn_cache.graphs
+
+    events: list[str] = []
+    orig_runtime_cleanup = pipeline.attention_runtime.cleanup
+
+    def _record_runtime_cleanup() -> None:
+        events.append("attention_runtime")
+        orig_runtime_cleanup()
+
+    pipeline.attention_runtime.cleanup = _record_runtime_cleanup
+    thop_cache = pipeline.attention_runtime.get_resource(H3TrtllmWorkspaceCache)
+    w_tmp = thop_cache.get(torch.device("cpu"), 1, 32)
+    w_tmp.scratch = torch.zeros(4)
+    pipeline._profiler = SimpleNamespace(close_window=lambda: events.append("profiler"))
+    pipeline.offloader = SimpleNamespace(cleanup=lambda: events.append("offloader"))
+    pipeline._cuda_graph_runners = {
+        "transformer": SimpleNamespace(
+            _get_pool=lambda: None, clear=lambda: events.append("cuda_graphs")
+        )
+    }
+    pipeline.cleanup()
+    assert w_tmp.scratch is None
+    assert not thop_cache.workspaces
+    assert events == ["profiler", "offloader", "cuda_graphs", "attention_runtime"]
+
+
+def test_h3_sleep_drains_active_generation_before_releasing_attention_runtime(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import threading
+    from contextlib import nullcontext
+
+    from tensorrt_llm._torch.visual_gen import sleep as sleep_mod
+    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.attention_adapters import (
+        H3AttentionRuntime,
+        H3TrtllmWorkspaceCache,
+    )
+
+    monkeypatch.setattr(sleep_mod.torch.cuda, "device", lambda _d: nullcontext())
+    monkeypatch.setattr(sleep_mod.torch.cuda, "synchronize", lambda _d=None: None)
+    monkeypatch.setattr(sleep_mod.torch.cuda, "empty_cache", lambda: None)
+    monkeypatch.setattr(sleep_mod.virtual_memory, "scope", lambda _tag, _mode: nullcontext())
+    monkeypatch.setattr(sleep_mod.virtual_memory, "release_with_tag", lambda _tag: 1)
+
+    manager = sleep_mod.PipelineSleepManager("CPU", torch.device("cpu"))
+    with manager.loading():
+        pass
+    runtime = H3AttentionRuntime()
+    thop_cache = runtime.get_resource(H3TrtllmWorkspaceCache)
+    workspace = thop_cache.get(torch.device("cpu"), 1, 64)
+    workspace.scratch = torch.zeros(4)
+
+    pipeline = MiniMaxH3Pipeline.__new__(MiniMaxH3Pipeline)
+    torch.nn.Module.__init__(pipeline)
+    pipeline.attention_runtime = runtime
+    pipeline.transformer = None
+    pipeline._sleep_manager = manager
+    pipeline._check_sleep_world_size = lambda: None
+
+    workspace_acquired = threading.Event()
+    allow_forward_finish = threading.Event()
+    errors: list[BaseException] = []
+
+    def active_generation() -> None:
+        try:
+            with manager.generation():
+                ws = thop_cache.get(torch.device("cpu"), 1, 64)
+                workspace_acquired.set()
+                assert allow_forward_finish.wait(timeout=5.0)
+                assert ws.scratch is not None
+        except BaseException as exc:  # pragma: no cover - surfaced on main thread
+            errors.append(exc)
+
+    def run_sleep() -> None:
+        try:
+            pipeline.sleep()
+        except BaseException as exc:  # pragma: no cover - surfaced on main thread
+            errors.append(exc)
+
+    gen_thread = threading.Thread(target=active_generation)
+    gen_thread.start()
+    assert workspace_acquired.wait(timeout=5.0)
+
+    sleep_thread = threading.Thread(target=run_sleep)
+    sleep_thread.start()
+    with manager._condition:
+        assert manager._condition.wait_for(lambda: manager._state == "sleeping", timeout=5.0)
+    assert workspace.scratch is not None
+    with pytest.raises(RuntimeError, match="sleeping"):
+        manager.ensure_awake()
+
+    allow_forward_finish.set()
+    gen_thread.join(timeout=5.0)
+    sleep_thread.join(timeout=5.0)
+    assert not gen_thread.is_alive()
+    assert not sleep_thread.is_alive()
+    assert not errors
+    assert pipeline.is_sleeping
+    assert workspace.scratch is None
+    assert not thop_cache.workspaces
