@@ -1527,6 +1527,9 @@ class Channel:
         self._lib = domain._lib
         self._domain = domain
         self._ep = ctypes.c_void_p()
+        # Allocated before NIQL opens the endpoint, which nothing would close if they failed.
+        self._buffer = ctypes.create_string_buffer(_MAX_MESSAGE)
+        self._length = ctypes.c_uint32()
         role = _ROLE_RECV if receive else _ROLE_SEND
         options = None
         if bind_device or pinned or strict:
@@ -1542,8 +1545,6 @@ class Channel:
             "niql_remote_open_ep",
         )
         domain._channels += 1
-        self._buffer = ctypes.create_string_buffer(_MAX_MESSAGE)
-        self._length = ctypes.c_uint32()
 
     def blob(self) -> bytes:
         """This end's connection blob, for the peer's ``connect``."""
@@ -2016,20 +2017,22 @@ def probe(argv: list[str] | None = None) -> int:
         sys_root=args.sys_root,
         job_devices=args.job_devices,
     )
+    # Every read comes first, so a failed one prints only its diagnostic: no line of a GPU and no
+    # JSON line.
     try:
         everything = topology(args.gpu, **options)
+        gpus = [args.gpu] if args.gpu else _topology_gpus(args.sys_root) or [None]
+        views = [(gpu, topology(gpu, **options)) for gpu in gpus]
     except OSError as error:
         print(f"remote_wake --probe: {error}", file=sys.stderr)
         return 1
     host = socket.gethostname().split(".")[0]
-    gpus = [args.gpu] if args.gpu else [gpu for gpu in _topology_gpus(args.sys_root)] or [None]
     out = {
         "host": host,
         "cards": [dataclasses.asdict(card) for card in everything.cards],
         "gpus": [],
     }
-    for gpu in gpus:
-        seen = topology(gpu, **options)
+    for gpu, seen in views:
         print(f"{host} GPU {gpu or 'unknown'}: {seen.line}")
         out["gpus"].append(
             {
