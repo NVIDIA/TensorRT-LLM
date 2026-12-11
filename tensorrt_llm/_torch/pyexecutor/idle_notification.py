@@ -23,7 +23,10 @@ class IdleRequestNotification:
     carries the count, and every rank skips the resumed count collective.
     Otherwise the notice carries ``None`` and every rank runs that collective.
     Only the leader decides, and every follower receives the same notice, so
-    all ranks make the same collectives.
+    all ranks make the same collectives. Where the ranks' own readings of
+    whether they are idle can differ, the leader's proposal to wait also opens
+    the group's idle vote (``count``'s ``vote``), so each rank follows the
+    leader's proposal, not its own reading.
     """
 
     _WAIT_FOR_REQUEST = -1
@@ -66,6 +69,8 @@ class IdleRequestNotification:
         *,
         inline: bool = True,
         ready: Callable[[], bool] | None = None,
+        vote: Callable[[], bool] | None = None,
+        take: Callable[[], list["RequestQueueItem"]] | None = None,
     ) -> tuple[list["RequestQueueItem"], int]:
         """Publish idle state, fetch on the leader, then resume the count.
 
@@ -77,12 +82,20 @@ class IdleRequestNotification:
                 calls it, as the last step before its proposal: when it is
                 true, the fetch runs here and the count goes out as usual, so
                 no rank waits for a notice.
+            vote: The group's idle vote, a collective that returns on every
+                rank whether every rank is idle. With it, the leader's
+                proposal to wait opens the vote: every rank passes it, or none
+                does. When every rank is idle, the group waits for the notice;
+                otherwise no rank waits, the leader takes what it has with
+                ``take``, and the count goes out as usual.
+            take: The leader's fetch that does not wait for a request, for a
+                vote that is not idle everywhere.
         """
         proposed = 0
         if rank == 0:
             if fetch is not None and not requests and ready is not None:
                 # A failed check fails as a failed fetch does: the followers still
-                # take the wait and then the not-ready notice.
+                # take the wait, and its vote, then learn that the fetch failed.
                 try:
                     early = ready()
                     if early:
@@ -93,7 +106,10 @@ class IdleRequestNotification:
                             )
                 except Exception:
                     broadcast(self._WAIT_FOR_REQUEST)
-                    self._send_notice((self._epoch, False, None))
+                    if vote is None or vote():
+                        self._send_notice((self._epoch, False, None))
+                    else:
+                        broadcast(self._WAIT_FOR_REQUEST)
                     raise
                 if early:
                     fetch = None
@@ -103,6 +119,28 @@ class IdleRequestNotification:
         count = broadcast(proposed)
         if type(count) is not int or count < self._WAIT_FOR_REQUEST:
             raise ValueError("Invalid shared idle-request count")
+        if count == self._WAIT_FOR_REQUEST and vote is not None and not vote():
+            # A rank is not idle, so no rank waits: the leader takes what it has
+            # without waiting, and its count follows. The wait's value in that
+            # count says that the leader's fetch failed.
+            if rank == 0:
+                try:
+                    if take is None:
+                        raise ValueError(
+                            "The idle leader must provide its fetch that does not wait"
+                        )
+                    requests = take()
+                    if not isinstance(requests, list):
+                        raise TypeError("The request queue must return its original request list")
+                except Exception:
+                    broadcast(self._WAIT_FOR_REQUEST)
+                    raise
+            count = broadcast(len(requests) if rank == 0 else 0)
+            if count == self._WAIT_FOR_REQUEST:
+                raise RuntimeError("Leader request fetch failed")
+            if type(count) is not int or count < 0:
+                raise ValueError("Invalid request count after the idle vote")
+            return requests, count
         if count == self._WAIT_FOR_REQUEST:
             if rank == 0:
                 if fetch is None:

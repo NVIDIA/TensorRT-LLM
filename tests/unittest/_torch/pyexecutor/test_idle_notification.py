@@ -259,6 +259,104 @@ def test_the_queue_check_needs_the_deferred_fetch() -> None:
     ready.assert_not_called()
 
 
+@pytest.mark.parametrize("idle", [True, False])
+def test_the_leaders_wait_proposal_opens_the_vote_on_every_rank(idle) -> None:
+    """With a vote, the leader's proposal to wait opens it on every rank. A vote that is idle
+    everywhere keeps the notice path; a busy one parks no rank: the leader takes what it has
+    without waiting, and its count follows as on the busy path. A count that goes out at once
+    opens no vote. Fail-before: count() took no vote."""
+    request = object()
+    operations = []
+
+    def broadcast(count: int) -> int:
+        operations.append(("count", count))
+        return count
+
+    leader = IdleRequestNotification(
+        _ordered(operations, "notice"), Mock(), 10, open_epoch=_ordered(operations, "open")
+    )
+    requests, count = leader.count(
+        0,
+        [],
+        broadcast,
+        _ordered(operations, "fetch", [request]),
+        ready=_ordered(operations, "ready", False),
+        vote=_ordered(operations, "vote", idle),
+        take=_ordered(operations, "take", [request]),
+    )
+
+    assert (requests, count) == ([request], 1)
+    if idle:
+        assert operations == [
+            ("ready",),
+            ("count", -1),
+            ("vote",),
+            ("open", 0),
+            ("fetch",),
+            ("notice", (0, True, 1)),
+        ]
+        assert leader.epoch == 1
+    else:
+        assert operations == [("ready",), ("count", -1), ("vote",), ("take",), ("count", 1)]
+        assert leader.epoch == 0
+    # A follower follows the proposal: it votes, then waits for the notice or takes the count.
+    steps = []
+    counts = iter([-1, 1])
+    follower = IdleRequestNotification(Mock(), _ordered(steps, "notice", (0, True, 1)), 10)
+    assert follower.count(
+        1,
+        [],
+        lambda proposed: steps.append(("count", proposed)) or next(counts),
+        None,
+        vote=_ordered(steps, "vote", idle),
+    ) == ([], 1)
+    assert steps == [("count", 0), ("vote",), ("notice",) if idle else ("count", 0)]
+    # A count that goes out at once opens no vote.
+    vote = Mock(return_value=True)
+    assert leader.count(0, [request], lambda count: count, None, vote=vote) == ([request], 1)
+    vote.assert_not_called()
+
+
+@pytest.mark.parametrize("failing,idle", [("take", False), ("ready", False), ("ready", True)])
+def test_a_failed_leader_fetch_around_the_vote_still_releases_the_followers(failing, idle) -> None:
+    """The leader's fetch fails after its proposal to wait: either the fetch after a busy vote
+    ("take"), or the check before the proposal ("ready"), after which the leader still proposes
+    the wait and takes part in the vote. Each follower then learns that the fetch failed where it
+    waits: from the not-ready notice after an idle vote, and after a busy one from the count,
+    which carries the wait's value. Fail-before: count() took no vote."""
+    operations = []
+
+    def failing_call(name):
+        def call():
+            operations.append((name,))
+            raise RuntimeError("queue failure")
+
+        return call
+
+    leader = IdleRequestNotification(_ordered(operations, "notice"), Mock(), 10)
+    with pytest.raises(RuntimeError, match="queue failure"):
+        leader.count(
+            0,
+            [],
+            _ordered(operations, "count", -1),
+            Mock(),
+            ready=failing_call("ready") if failing == "ready" else _ordered(operations, "ready"),
+            vote=_ordered(operations, "vote", idle),
+            take=failing_call("take"),
+        )
+    if failing == "take":
+        told = [("take",), ("count", -1)]
+    elif idle:
+        told = [("notice", (0, False, None))]
+    else:
+        told = [("count", -1)]
+    assert operations == [("ready",), ("count", -1), ("vote",), *told]
+    # After a busy vote, a follower raises at the count that carries the wait's value.
+    follower = IdleRequestNotification(Mock(), Mock(), 10)
+    with pytest.raises(RuntimeError, match="Leader request fetch failed"):
+        follower.count(1, [], Mock(return_value=-1), None, vote=Mock(return_value=False))
+
+
 def test_request_broadcaster_defers_fetch_and_preserves_payload_path() -> None:
     broadcaster = RequestBroadcaster(
         SimpleNamespace(rank=0, world_size=2, has_pp=False, supports_single_round_broadcast=False),
@@ -768,11 +866,13 @@ def test_dspark_paths_with_other_progress_contracts_keep_the_wait(
         "control",
         "queued",
         "shutdown",
+        "requests",
     ],
 )
 @pytest.mark.parametrize("peer_pending", [False, True])
 def test_idle_vote_covers_local_and_remote_progress_owners(pending, peer_pending) -> None:
     executor = _ordinary_executor()
+    holds_requests = False
     if pending == "connector":
         executor._has_pending_connector_transfers = lambda: not peer_pending
     elif pending == "receive":
@@ -797,10 +897,13 @@ def test_idle_vote_covers_local_and_remote_progress_owners(pending, peer_pending
     elif pending == "shutdown":
         # A fatal error marks its own rank only (_handle_errors).
         executor.is_shutdown = not peer_pending
+    elif pending == "requests":
+        # Live or waiting requests that a fatal error on another rank cleared there only.
+        holds_requests = not peer_pending
     else:
         executor.request_accumulated = [] if peer_pending else [object()]
     executor.dist.allgather = Mock(return_value=[not peer_pending, peer_pending])
-    assert not can_park_idle_requests(executor)
+    assert not can_park_idle_requests(executor, holds_requests)
     executor.dist.allgather.assert_called_once_with(not peer_pending)
 
 
@@ -1173,7 +1276,9 @@ def test_real_fetch_has_one_original_batch_deadline_and_parks_only_if_idle(
     assert underlying.get.call_count == blocking_gets + (1 if batch_wait_ms else 0)
     waiting.add_requests.assert_called_once_with([item])
     broadcaster._broadcast_requests.assert_called_once_with([item])
-    assert dist.allgather.call_count == (1 if live_requests == 0 else 0)
+    # The vote follows the leader's proposal to wait, and only that.
+    proposed_wait = live_requests == 0 and not (already_queued and batch_wait_ms == 0)
+    assert dist.allgather.call_count == int(proposed_wait)
 
 
 @pytest.mark.parametrize("enabled", [False, True])
@@ -1181,16 +1286,34 @@ def test_real_fetch_has_one_original_batch_deadline_and_parks_only_if_idle(
 def test_real_fetch_does_not_park_while_a_peer_has_pending_work(
     enabled, live_requests, shutdown
 ) -> None:
+    """A peer's pending work parks no rank. With notification an idle leader proposes to wait,
+    and the vote that follows finds the peer busy: the leader then fetches without waiting, and
+    its count goes out as on the busy path. A busy or shut-down leader proposes no wait, so no
+    vote follows, and its count goes out at once."""
     from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
 
     executor = _ordinary_executor()
     executor.dist.rank = 0
+    executor.dist.has_pp = False
+    executor.dist.supports_single_round_broadcast = False
     executor.dist.allgather = Mock(return_value=[False, True])
     executor.is_shutdown = shutdown
     executor._idle_notification_runtime = object() if enabled else None
     executor.hang_detector = SimpleNamespace(pause=nullcontext)
-    executor.executor_request_queue = SimpleNamespace(get_from_request_queue=Mock(return_value=[]))
-    executor.request_broadcaster = SimpleNamespace(broadcast=Mock(return_value=[]))
+    executor.executor_request_queue = SimpleNamespace(
+        get_from_request_queue=Mock(return_value=[]),
+        can_fetch_without_waiting=lambda **kwargs: False,
+    )
+    broadcaster = RequestBroadcaster(executor.dist, executor.hang_detector)
+    headers = []
+    broadcaster._broadcast_header = Mock(
+        side_effect=lambda header, **kwargs: headers.append(header) or header
+    )
+    if enabled:
+        broadcaster.idle_notification = IdleRequestNotification(
+            Mock(side_effect=AssertionError("no rank parks")), Mock()
+        )
+    executor.request_broadcaster = broadcaster
     executor._handle_special_queue_items = lambda items: items
     waiting = Mock()
     waiting.__len__ = Mock(return_value=0)
@@ -1201,11 +1324,11 @@ def test_real_fetch_does_not_park_while_a_peer_has_pending_work(
     executor.executor_request_queue.get_from_request_queue.assert_called_once_with(
         expected_timeout, wait_for_batch=not shutdown
     )
-    # A shutdown is a busy vote, not a reason to skip the vote that idle peers enter.
-    should_vote = enabled and not live_requests
-    assert executor.dist.allgather.call_count == int(should_vote)
-    if enabled:
-        assert executor.request_broadcaster.broadcast.call_args.kwargs["idle_fetch"] is None
+    # Only an idle leader's proposal to wait opens the vote, which the peer's work makes busy.
+    proposed_wait = enabled and not live_requests and not shutdown
+    assert executor.dist.allgather.call_count == int(proposed_wait)
+    assert headers == ([[-1], [0]] if proposed_wait else [[0]])
+    waiting.add_requests.assert_called_once_with([])
 
 
 @pytest.mark.parametrize("enabled", [False, True])
@@ -1233,12 +1356,16 @@ def test_real_fetch_does_not_block_while_a_receive_retires(enabled) -> None:
         datetime.timedelta(0), wait_for_batch=False
     )
     broadcast = executor.request_broadcaster.broadcast.call_args
-    assert broadcast.kwargs["prefer_cpu"] is False
+    # The leader is not idle, so it proposes no wait and no vote follows.
+    executor.dist.allgather.assert_not_called()
     if enabled:
-        executor.dist.allgather.assert_called_once_with(True)
+        # Every rank takes the protocol's route, where this count goes out at once.
+        assert broadcast.kwargs["prefer_cpu"] is True
         assert broadcast.kwargs["idle_fetch"] is None
+        assert broadcast.kwargs["idle_take"] is None
+        assert callable(broadcast.kwargs["idle_vote"])
     else:
-        executor.dist.allgather.assert_not_called()
+        assert broadcast.kwargs["prefer_cpu"] is False
 
 
 @pytest.mark.parametrize("enabled", [False, True])
@@ -1269,6 +1396,8 @@ def test_a_tracked_send_bounds_the_idle_fetch_by_the_poll_interval(enabled) -> N
     broadcast = executor.request_broadcaster.broadcast.call_args
     assert broadcast.kwargs["prefer_cpu"] is True
     if enabled:
+        # The vote that the leader's proposal to wait opens finds every rank idle.
+        assert broadcast.kwargs["idle_vote"]() is True
         executor.dist.allgather.assert_called_once_with(False)
         # Deferred until the followers park; the leader's fetch then keeps the bound.
         fetch.assert_not_called()
@@ -1549,19 +1678,10 @@ def test_a_two_rank_benchmark_transition_with_different_local_live_counts(attent
     assert notices.empty()
 
 
-@pytest.mark.parametrize("shutdown", [(True, False), (False, True), (True, True)])
-def test_a_rank_local_shutdown_votes_with_its_idle_peers(shutdown) -> None:
-    """A fatal error sets is_shutdown on its own rank only (_handle_errors), and without
-    attention DP nothing tells the other ranks before the next fetch, where rank 0's queue
-    holds the shutdown request that its fatal path enqueued. With every rank at the empty
-    boundary, each enters the vote, which counts the shutdown as busy, so the count and
-    payload broadcasts carry that request to every rank. The fetch, vote and broadcast bodies
-    are the real ones. Fail-before: the rank with the shutdown skipped the vote and broadcast
-    the count while its idle peer waited in the vote's allgather.
-    """
-    from tensorrt_llm._torch.pyexecutor import idle_notification_runtime as runtime
-    from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
-
+def _paired_collectives():
+    """Two ranks' collectives, one thread per rank: each call meets the other rank's call, which
+    must be of the same kind. Returns ``(collective, kinds)``: ``collective(rank, kind, value)``
+    returns both ranks' values, and ``kinds`` lists each rank's kinds in order."""
     barrier = threading.Barrier(2, timeout=5)
     slots = [None, None]
     kinds = ([], [])
@@ -1575,106 +1695,172 @@ def test_a_rank_local_shutdown_votes_with_its_idle_peers(shutdown) -> None:
         assert pair[0][0] == pair[1][0], f"collective mismatch: {pair[0][0]} != {pair[1][0]}"
         return [value for _, value in pair]
 
+    return collective, kinds
+
+
+def _paired_rank(rank: int, collective, notices: list) -> SimpleNamespace:
+    """A rank of a two-rank group without attention DP, with idle notification on, whose
+    collectives are ``collective``'s; a notice it sends lands in ``notices``, and no rank parks."""
+    from tensorrt_llm._torch.pyexecutor import idle_notification_runtime as runtime
+
+    executor = _ordinary_executor()
+    executor.dist.rank = rank
+    executor.dist.has_pp = False
+    executor.dist.supports_single_round_broadcast = False
+    executor.dist.allgather = lambda value: collective(rank, "allgather", value)
+    executor.dist.broadcast_int64 = lambda header, **kw: collective(rank, "count", header)[0]
+    executor.dist.broadcast = lambda payload, root=0: collective(rank, "payload", payload)[0]
+    executor._idle_notification_runtime = object()
+    executor.hang_detector = SimpleNamespace(pause=nullcontext)
+    executor._handle_special_queue_items = lambda items: items
+    broadcaster = RequestBroadcaster(executor.dist, executor.hang_detector)
+    broadcaster.idle_notification = IdleRequestNotification(
+        notices.append,
+        Mock(side_effect=AssertionError("no rank parks")),
+        runtime.NODE_NOTICE_MAX_COUNT,
+    )
+    executor.request_broadcaster = broadcaster
+    return executor
+
+
+class _Waiting:
+    """A waiting queue: the fatal path drains it (``pop_request``), and the fetch adds to it."""
+
+    def __init__(self, items) -> None:
+        self.items = list(items)
+        self.added = []
+
+    def __len__(self) -> int:
+        return len(self.items)
+
+    def pop_request(self):
+        return self.items.pop(0)
+
+    def add_requests(self, requests) -> None:
+        self.added.append(requests)
+
+
+@pytest.mark.parametrize("shutdown", [(True, False), (False, True), (True, True)])
+def test_a_rank_local_shutdown_never_parks_the_group(shutdown) -> None:
+    """A fatal error sets is_shutdown on its own rank only (_handle_errors), and without
+    attention DP nothing tells the other ranks before the next fetch, where rank 0's queue holds
+    the shutdown request that its fatal path enqueued. A leader that is shut down proposes no
+    wait: its count probe carries that request, and the payload takes it to every rank. A
+    follower that is shut down under an idle leader (a fatal follower) votes busy in the vote
+    that the leader's proposal to wait opens: no rank parks, and the leader's count follows. The
+    fetch, vote and broadcast bodies are the real ones. Fail-before: each rank at the empty
+    boundary entered the vote before the count probe."""
+    collective, kinds = _paired_collectives()
     request = _QueueItem()  # the shutdown request rank 0's fatal path enqueued
     notices = []
 
     def run(rank):
-        executor = _ordinary_executor()
-        executor.dist.rank = rank
-        executor.dist.has_pp = False
-        executor.dist.supports_single_round_broadcast = False
-        executor.dist.allgather = lambda value: collective(rank, "allgather", value)
-        executor.dist.broadcast_int64 = lambda header, **kw: collective(rank, "count", header)[0]
-        executor.dist.broadcast = lambda payload, root=0: collective(rank, "payload", payload)[0]
+        from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
+
+        executor = _paired_rank(rank, collective, notices)
         executor.is_shutdown = shutdown[rank]
-        executor._idle_notification_runtime = object()
-        executor.hang_detector = SimpleNamespace(pause=nullcontext)
         executor.executor_request_queue = SimpleNamespace(
             get_from_request_queue=lambda timeout, **kw: [request] if shutdown[0] else [],
             can_fetch_without_waiting=lambda **kwargs: False,
         )
-        executor._handle_special_queue_items = lambda items: items
-        broadcaster = RequestBroadcaster(executor.dist, executor.hang_detector)
-        parked = Mock(side_effect=AssertionError("no rank parks"))
-        broadcaster.idle_notification = IdleRequestNotification(
-            notices.append, parked, runtime.NODE_NOTICE_MAX_COUNT
-        )
-        executor.request_broadcaster = broadcaster
-        added = []
-        waiting = Mock()
-        waiting.__len__ = Mock(return_value=0)
-        waiting.add_requests = added.append
+        waiting = _Waiting([])
         PyExecutor._fetch_and_enqueue_requests(executor, waiting, 0)
-        return added
+        return waiting.added
 
     added = _run_ranks(2, run)
-    expected = ["allgather", "count", "payload"] if shutdown[0] else ["allgather", "count"]
-    assert kinds[0] == kinds[1] == expected
+    if shutdown[0]:
+        assert kinds[0] == kinds[1] == ["count", "payload"]
+    else:
+        # Every rank enters the vote, which the follower's shutdown makes busy.
+        assert kinds[0] == kinds[1] == ["count", "allgather", "count"]
     assert added == [[[request] if shutdown[0] else []]] * 2
     assert notices == []
 
 
-def test_a_fatal_error_that_cleared_its_ranks_work_keeps_that_rank_on_the_busy_path() -> None:
-    """Without attention DP a fatal error fails this rank's live and waiting requests and clears
-    them on this rank only (_handle_errors), while its peers still hold the same requests. The rank
-    whose fatal path cleared work therefore skips the vote and takes the busy path, as its peers do,
-    so the count and payload broadcasts carry the shutdown request its fatal path enqueued. The
-    fetch and broadcast bodies are the real ones. Fail-before: rank 0, at no live request once its
-    fatal path cleared its one, waited in the vote's allgather while rank 1 broadcast the count.
-    """
-    from tensorrt_llm._torch.pyexecutor import idle_notification_runtime as runtime
-    from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
+@pytest.mark.parametrize("peer", ["holds", "waits", "finished"])
+def test_a_fatal_leaders_shutdown_reaches_a_peer_that_holds_or_finished_its_request(peer) -> None:
+    """Rank 0 fails while it applies the last sample of a request, and its fatal path
+    (_handle_errors) fails that request and clears it on rank 0 alone: a live request ("holds",
+    "finished") or a waiting one ("waits", which the path drains from the waiting queue); then it
+    queues the shutdown request. Rank 1 still holds the request ("holds", "waits") or has finished
+    it ("finished"). Every rank's fetch starts with rank 0's count probe, so both ranks run the
+    same collectives, a count and a payload, and the payload takes the shutdown request to rank
+    1. The fatal path, rank 0's request queue, and the fetch, vote and broadcast bodies are the
+    real ones. Fail-before: with the vote before the probe ("holds", "waits"), rank 0, at no live
+    or waiting request after its fatal path, waited in the vote's allgather while rank 1 broadcast
+    the count; with the fatal path's record of what it cleared ("finished"), rank 0 broadcast the
+    count while rank 1 waited in the vote's allgather."""
+    from types import MethodType
 
-    barrier = threading.Barrier(2, timeout=5)
-    slots = [None, None]
-    kinds = ([], [])
-
-    def collective(rank, kind, value):
-        kinds[rank].append(kind)
-        slots[rank] = (kind, value)
-        barrier.wait()
-        pair = list(slots)
-        barrier.wait()
-        assert pair[0][0] == pair[1][0], f"collective mismatch: {pair[0][0]} != {pair[1][0]}"
-        return [value for _, value in pair]
-
-    request = _QueueItem()  # the shutdown request rank 0's fatal path enqueued
+    collective, kinds = _paired_collectives()
     notices = []
+    queued = _QueueItem()  # the request both ranks hold in their waiting queues ("waits")
+    outcome = {}
 
     def run(rank):
-        executor = _ordinary_executor()
-        executor.dist.rank = rank
-        executor.dist.has_pp = False
-        executor.dist.supports_single_round_broadcast = False
-        executor.dist.allgather = lambda value: collective(rank, "allgather", value)
-        executor.dist.broadcast_int64 = lambda header, **kw: collective(rank, "count", header)[0]
-        executor.dist.broadcast = lambda payload, root=0: collective(rank, "payload", payload)[0]
-        # Rank 0's fatal path cleared its one live request; rank 1 still holds it.
-        executor.is_shutdown = rank == 0
-        executor._fatal_cleared_work = rank == 0
-        executor._idle_notification_runtime = object()
-        executor.hang_detector = SimpleNamespace(pause=nullcontext)
-        executor.executor_request_queue = SimpleNamespace(
-            get_from_request_queue=lambda timeout, **kw: [request],
-            can_fetch_without_waiting=lambda **kwargs: False,
-        )
-        executor._handle_special_queue_items = lambda items: items
-        broadcaster = RequestBroadcaster(executor.dist, executor.hang_detector)
-        parked = Mock(side_effect=AssertionError("no rank parks"))
-        broadcaster.idle_notification = IdleRequestNotification(
-            notices.append, parked, runtime.NODE_NOTICE_MAX_COUNT
-        )
-        executor.request_broadcaster = broadcaster
-        added = []
-        waiting = Mock()
-        waiting.__len__ = Mock(return_value=0)
-        waiting.add_requests = added.append
-        PyExecutor._fetch_and_enqueue_requests(executor, waiting, 0 if rank == 0 else 1)
-        return added
+        from tensorrt_llm._torch.pyexecutor.executor_request_queue import ExecutorRequestQueue
+        from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
+
+        executor = _paired_rank(rank, collective, notices)
+        waiting = _Waiting([queued] if peer == "waits" else [])
+        live = 1 if peer in ("holds", "finished") else 0
+        if rank == 0:
+            request = SimpleNamespace(py_request_id=7, py_client_id=None)
+            terminated = []
+            vars(executor).update(
+                active_requests=[request] if live else [],
+                waiting_queue=waiting,
+                executor_request_queue=ExecutorRequestQueue(
+                    executor.dist,
+                    max_batch_size=8,
+                    enable_iter_perf_stats=False,
+                    batch_wait_timeout_ms=0,
+                ),
+                # What the fatal path reads besides the fetch's fields. Any error is fatal here.
+                _error_budget=SimpleNamespace(consume=lambda message: True, budget=0.0),
+                _fatal_error=None,
+                gather_all_responses=False,
+                _pending_transfer_responses=[],
+                _pending_response_terminations=[],
+                _postlaunch_items=[],
+                _enqueue_responses=lambda responses: None,
+                _terminate_request=terminated.append,
+            )
+            executor.disagg.retain_fatal_gen_receive = lambda request: None
+            executor._held_transfer_failures = MethodType(
+                PyExecutor._held_transfer_failures, executor
+            )
+            executor._publish_responses_and_terminate = MethodType(
+                PyExecutor._publish_responses_and_terminate, executor
+            )
+            executor._terminate_requests = MethodType(PyExecutor._terminate_requests, executor)
+            PyExecutor._handle_errors(executor, "the device was lost")
+            outcome.update(
+                shutdown=executor.is_shutdown,
+                active=list(executor.active_requests),
+                waiting=len(waiting),
+                terminated=terminated,
+            )
+            live = len(executor.active_requests)
+        elif peer == "finished":
+            live = 0
+        if rank != 0:
+            # A follower never fetches.
+            executor.executor_request_queue = SimpleNamespace()
+        PyExecutor._fetch_and_enqueue_requests(executor, waiting, live)
+        return waiting.added
 
     added = _run_ranks(2, run)
+    # Rank 0's fatal path failed the request and cleared it there; the real drain emptied its
+    # waiting queue.
+    assert outcome["shutdown"] is True
+    assert outcome["active"] == [] and outcome["waiting"] == 0
+    assert len(outcome["terminated"]) == (0 if peer == "waits" else 1)
     assert kinds[0] == kinds[1] == ["count", "payload"]
-    assert added == [[[request]]] * 2
+    assert [len(batches) for batches in added] == [1, 1]
+    shutdown = added[1][0]
+    assert len(shutdown) == 1 and shutdown[0].is_shutdown_request
+    assert added[0] == added[1]
     assert notices == []
 
 
@@ -3352,13 +3538,14 @@ class _ThreadedNodeGroup:
 
 
 _COMPOSITION_KINDS = {
-    "request": ["allgather", "count", "payload"] * 2,
-    # The second fetch after the shutdown still votes, and the vote counts the shutdown as busy.
-    "shutdown": ["allgather", "count", "payload", "allgather", "count"],
-    "empty": ["allgather", "count", "allgather", "count", "payload"],
-    "overflow": ["allgather", "count", "count", "payload"] * 2,
-    "busy": ["allgather", "count"] * 2,
-    "retiring": ["allgather", "count"] * 2,
+    "request": ["count", "allgather", "payload"] * 2,
+    # A leader that is shut down proposes no wait, so its second fetch makes only the count.
+    "shutdown": ["count", "allgather", "payload", "count"],
+    "empty": ["count", "allgather", "count", "allgather", "payload"],
+    "overflow": ["count", "allgather", "count", "payload"] * 2,
+    # Rank 1 votes busy: no rank parks, and the leader's count follows the vote.
+    "busy": ["count", "allgather", "count"] * 2,
+    "retiring": ["count", "allgather", "count"] * 2,
 }
 
 

@@ -380,7 +380,11 @@ quiescence vote before blocking. Every rank must have no live/waiting requests,
 pending connector work (with a connector, that includes every tracked send or
 save), receive sessions, cancelled receives that are still retiring, deferred
 transfer responses or queued control/accumulated requests, and must not be
-shutting down (a fatal error marks its own rank only). One busy rank keeps
+shutting down (a fatal error marks its own rank only). Without attention DP,
+where each rank reads its own live and waiting requests and a fatal error
+clears them on its own rank only, the leader opens the vote: its request-count
+broadcast proposes to wait for a request only when it is idle itself, and
+every rank then votes, whatever its own reading. One busy rank keeps
 all ranks on the ordinary nonblocking executor loop, including its existing
 transfer completion/error/timeout processing. Completed requests can still own
 transfers, so an empty active-request list alone never establishes quiescence.

@@ -638,6 +638,8 @@ class RequestBroadcaster:
         prefer_cpu: bool = False,
         idle_fetch: Callable[[], list["RequestQueueItem"]] | None = None,
         idle_ready: Callable[[], bool] | None = None,
+        idle_vote: Callable[[], bool] | None = None,
+        idle_take: Callable[[], list["RequestQueueItem"]] | None = None,
     ) -> list["RequestQueueItem"]:
         """Broadcast self-contained request envelopes across ranks.
 
@@ -662,6 +664,11 @@ class RequestBroadcaster:
             idle_ready: Leader-only check, with ``idle_fetch``, that the request
                 queue already holds an item; read without taking it (see
                 IdleRequestNotification.count).
+            idle_vote: The group's idle vote, which rank 0's proposal to wait
+                opens on every rank (IdleRequestNotification.count). Every
+                rank passes it, or none does.
+            idle_take: Leader-only fetch that does not wait, with
+                ``idle_vote``, for a vote that finds a rank busy.
         """
         if self._gen_skip_min_bytes is not None and self.dist.rank == 0 and new_requests:
             new_requests = strip_for_gen_skip(new_requests, self._gen_skip_min_bytes)
@@ -669,6 +676,10 @@ class RequestBroadcaster:
             self.idle_notification is None or not prefer_cpu or known_nonempty
         ):
             raise ValueError("Deferred queue fetch requires the idle notification path")
+        if idle_vote is not None and (
+            self.idle_notification is None or not prefer_cpu or known_nonempty
+        ):
+            raise ValueError("The idle vote requires the idle notification path")
         if not known_nonempty:
             if self._single_round(prefer_cpu):
                 return self._broadcast_single_round(new_requests)
@@ -685,6 +696,8 @@ class RequestBroadcaster:
                         # With sync_clock, the count collective also carries rank 0's clock.
                         inline=not self.sync_clock,
                         ready=idle_ready,
+                        vote=idle_vote,
+                        take=idle_take,
                     )
                 else:
                     request_count = self._broadcast_request_count(
