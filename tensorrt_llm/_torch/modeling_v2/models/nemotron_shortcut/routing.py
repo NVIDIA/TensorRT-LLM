@@ -34,17 +34,12 @@ _FOUR_RANK_LAYOUTS = {
     (4, True, 2, 2),
     (4, True, 4, 1),
 }
-_EIGHT_RANK_LAYOUTS = {
+_MULTI_NODE_BF16_TP8_LAYOUTS = {
     (8, False, 1, 8),
     (8, False, 2, 4),
     (8, False, 4, 2),
     (8, False, 8, 1),
-    (8, True, 1, 8),
-    (8, True, 2, 4),
-    (8, True, 4, 2),
-    (8, True, 8, 1),
 }
-_BF16_LAYOUTS = _FOUR_RANK_LAYOUTS | _EIGHT_RANK_LAYOUTS
 _QUANTIZED_LAYOUTS = _FOUR_RANK_LAYOUTS | {
     (1, False, 1, 1),
     (2, False, 1, 2),
@@ -145,11 +140,13 @@ def route(model_config: Any, llm_args: Any, compute_capability: tuple[int, int])
         raise NoTarget(
             "The text decoder requires FP32 recurrent state without stochastic rounding."
         )
-    # MV2-EXCEPTION(routing): cross-node 8-rank BF16 uses NCCL/NCCL_SYMMETRIC in
+    # MV2-EXCEPTION(routing): cross-node 8-rank BF16 TP8 uses NCCL/NCCL_SYMMETRIC in
     # ShortcutDecoder; cross-tray MNNVL all-reduce is deferred to a perf follow-up.
     multi_node_bf16_tp8 = (
         mapping.is_multi_node()
+        and compute_capability in ((10, 0), (10, 3))
         and quant is None
+        and not mapping.enable_attention_dp
         and mapping.pp_size == 1
         and mapping.tp_size == 8
         and mapping.world_size == 8
@@ -258,7 +255,10 @@ def route(model_config: Any, llm_args: Any, compute_capability: tuple[int, int])
         except ValueError as error:
             raise NoTarget(str(error)) from error
     if quant is None:
-        if layout not in _BF16_LAYOUTS:
+        allowed_bf16_layouts = (
+            _MULTI_NODE_BF16_TP8_LAYOUTS if multi_node_bf16_tp8 else _FOUR_RANK_LAYOUTS
+        )
+        if layout not in allowed_bf16_layouts:
             raise NoTarget(f"Unsupported BF16 text decoder mapping: {layout}.")
         if media:
             from .bf16__sm_103__default.multimodal import ShortcutBf16ForConditionalGeneration

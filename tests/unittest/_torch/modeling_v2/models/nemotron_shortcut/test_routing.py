@@ -133,8 +133,6 @@ def _route(
     "quant,kv,state,world,capability,target",
     [
         (None, None, "auto", 4, (10, 3), "bf16__sm_103__default"),
-        (None, None, "auto", 8, (10, 0), "bf16__sm_103__default"),
-        (None, None, "auto", 8, (10, 3), "bf16__sm_103__default"),
         (
             QuantAlgo.MIXED_PRECISION,
             QuantAlgo.NVFP4,
@@ -160,18 +158,14 @@ def test_qualified_mapping_uses_default(quant, kv, state, world, capability, tar
     assert cls.__module__.split(".")[-2] == target
 
 
-@pytest.mark.parametrize(
-    "attn_dp,moe_tp,capability",
-    [(False, 1, (10, 0)), (False, 2, (10, 3)), (True, 1, (10, 0))],
-)
-def test_multinode_8gpu_bf16_routes(
-    attn_dp: bool, moe_tp: int, capability: tuple[int, int]
-) -> None:
+@pytest.mark.parametrize("capability", [(10, 0), (10, 3)])
+@pytest.mark.parametrize("moe_tp", [1, 2, 4, 8])
+def test_multinode_8gpu_bf16_routes(moe_tp: int, capability: tuple[int, int]) -> None:
     cls = _route(
         None,
         8,
         moe_tp,
-        attn_dp=attn_dp,
+        attn_dp=False,
         capability=capability,
         gpus_per_node=4,
     )
@@ -179,18 +173,43 @@ def test_multinode_8gpu_bf16_routes(
 
 
 @pytest.mark.parametrize(
-    "quant,world,gpus_per_node",
+    "quant,world,gpus_per_node,attn_dp,capability",
     [
-        (None, 4, 2),
-        (QuantAlgo.MXFP8, 4, 2),
-        (QuantAlgo.MXFP8, 8, 4),
+        (None, 4, 2, False, (10, 3)),
+        (QuantAlgo.MXFP8, 4, 2, False, (10, 3)),
+        (QuantAlgo.MXFP8, 8, 4, False, (10, 3)),
+        (None, 8, 4, True, (10, 0)),
+        (None, 8, 4, True, (10, 3)),
     ],
 )
 def test_rejects_multinode_outside_8gpu_bf16(
-    quant: QuantAlgo | None, world: int, gpus_per_node: int
+    quant: QuantAlgo | None,
+    world: int,
+    gpus_per_node: int,
+    attn_dp: bool,
+    capability: tuple[int, int],
 ) -> None:
-    with pytest.raises(NoTarget, match="multi-node eight-rank BF16"):
-        _route(quant, world, 2, gpus_per_node=gpus_per_node)
+    with pytest.raises(NoTarget, match="multi-node eight-rank BF16 PP1 x TP8"):
+        _route(
+            quant,
+            world,
+            1 if world == 8 else 2,
+            attn_dp=attn_dp,
+            capability=capability,
+            gpus_per_node=gpus_per_node,
+        )
+
+
+@pytest.mark.parametrize("capability", [(10, 0), (10, 3)])
+@pytest.mark.parametrize("attn_dp", [False, True])
+def test_rejects_single_node_8gpu_bf16(attn_dp: bool, capability: tuple[int, int]) -> None:
+    with pytest.raises(NoTarget, match="Unsupported BF16 text decoder mapping"):
+        _route(None, 8, 1, attn_dp=attn_dp, capability=capability, gpus_per_node=8)
+
+
+def test_rejects_multinode_sm90_bf16() -> None:
+    with pytest.raises(NoTarget):
+        _route(None, 8, 1, attn_dp=False, capability=(9, 0), gpus_per_node=4)
 
 
 @pytest.mark.parametrize("backend", ["VANILLA", "FLASHINFER"])
