@@ -675,6 +675,34 @@ def test_control_unread_stats_preserve_attention_dp_siblings(
     c12_hb10 = server12._get_iteration_stats(control_pb2.GetIterationStatsRequest(consume=True))
     assert [(r.iter, r.rank) for r in c12_hb10.stats] == [(10, 0), (10, 1)]
 
+    # Same-(iter, rank) rows are distinguished by raw object identity during promotion.
+    row_a = {"iter": 7, "attentionDpRank": 0, "iterLatencyMS": 1.0}
+    row_b = {"iter": 7, "attentionDpRank": 0, "iterLatencyMS": 2.0}
+    row_c = {"iter": 8, "attentionDpRank": 0, "iterLatencyMS": 3.0}
+    dup_engine = SimpleNamespace(
+        _num_embeddings=256,
+        enable_iter_perf_stats=True,
+        max_stats_len=1,
+        stats=[row_a, row_b],
+        stats_lock=threading.Lock(),
+    )
+    dup_engine.peek_latest_iteration_stats = lambda: list(dup_engine.stats)
+    worker13 = _Worker()
+    worker13.engine = dup_engine
+    worker13.llm_args.iter_stats_max_iterations = 5
+    worker13.fetch_stats = lambda: dup_engine.stats[:]
+    server13 = ZmqControlServer(worker13, get_unique_ipc_addr(), os.urandom(32))
+    h13_1 = server13._get_iteration_stats(control_pb2.GetIterationStatsRequest(consume=False))
+    assert [r.iter_latency_ms for r in h13_1.stats] == [1.0, 2.0]
+    dup_engine.stats = [row_b, row_c]
+    h13_2 = server13._get_iteration_stats(control_pb2.GetIterationStatsRequest(consume=False))
+    assert [r.iter_latency_ms for r in h13_2.stats] == [1.0, 2.0, 3.0]
+    # Complete eviction where the replacement row shares (iter, rank) still promotes evicted rows.
+    row_d = {"iter": 8, "attentionDpRank": 0, "iterLatencyMS": 4.0}
+    dup_engine.stats = [row_d]
+    h13_3 = server13._get_iteration_stats(control_pb2.GetIterationStatsRequest(consume=False))
+    assert [r.iter_latency_ms for r in h13_3.stats] == [1.0, 2.0, 3.0, 4.0]
+
 
 @pytest.mark.parametrize("max_count", [0, 1])
 def test_control_preserves_large_native_kv_event_batch(max_count: int) -> None:
@@ -1637,21 +1665,56 @@ def test_frontend_snapshots_streaming_formatter_containers(
         assert first_outs[0].token_ids == [97] and second_outs[0].token_ids == [97, 98]
         assert first_outs[0].text == "a" and second_outs[0].text == "ab"
 
-        # Mutating top-k logprob dicts on a delivered chunk must not mutate subsequent chunks.
+        # Mutating top-k logprob dicts or additional output dicts on a delivered chunk
+        # (both full snapshot and streaming CompletionDelta) must not mutate the producer.
         from tensorrt_llm.executor.logprobs import Logprob
-        from tensorrt_llm.llmapi.engine_client.frontend_postproc import _snapshot_formatter_output
+        from tensorrt_llm.llmapi.engine_client.frontend_postproc import (
+            _handoff_completion,
+            _snapshot_formatter_output,
+        )
         from tensorrt_llm.llmapi.engine_client.result import CompletionOutput
+
+        class _PrivateSlotWrap:
+            __slots__ = ("__view",)
+
+            def __init__(self, view: object) -> None:
+                self.__view = view
+
+            @property
+            def view(self) -> object:
+                return self.__view
+
+        priv_snap = _snapshot_formatter_output(_PrivateSlotWrap(MappingProxyType({"ids": [97]})))
+        assert isinstance(priv_snap, _PrivateSlotWrap) and priv_snap.view["ids"] == [97]
 
         topk_out = CompletionOutput(
             index=0,
             token_ids=[97],
             logprobs=[{97: Logprob(-0.1, 1), 98: Logprob(-1.2, 2)}],
+            prompt_logprobs=[{1: Logprob(-0.5, 1)}],
+            additional_generation_outputs={"k": "v"},
         )
         snap1 = _snapshot_formatter_output([topk_out])
         del snap1[0].logprobs[0][98]
+        snap1[0].additional_generation_outputs.clear()
         assert set(topk_out.logprobs[0]) == {97, 98}
-        snap2 = _snapshot_formatter_output([topk_out])
-        assert set(snap2[0].logprobs[0]) == {97, 98}
+        assert topk_out.additional_generation_outputs == {"k": "v"}
+
+        handoff_state: dict = {}
+        first_handoff = _handoff_completion(handoff_state, 1, 0, topk_out, is_final=False)
+        assert isinstance(first_handoff, CompletionOutput)
+        topk_out._last_token_ids_len = 1
+        topk_out._last_logprobs_len = 1
+        topk_out.token_ids.append(98)
+        topk_out.logprobs.append({98: Logprob(-0.2, 1), 99: Logprob(-1.5, 2)})
+        delta = _handoff_completion(handoff_state, 1, 0, topk_out, is_final=False)
+        assert isinstance(delta, PostprocWorker.CompletionDelta)
+        del delta.logprobs_delta[0][99]
+        delta.prompt_logprobs.clear()
+        delta.additional_generation_outputs.clear()
+        assert set(topk_out.logprobs[1]) == {98, 99}
+        assert len(topk_out.prompt_logprobs) == 1
+        assert topk_out.additional_generation_outputs == {"k": "v"}
     finally:
         proxy.shutdown()
 

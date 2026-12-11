@@ -96,9 +96,10 @@ def test_cancel_before_first_token_has_no_forced_prefix(
     assert output.logprobs == []
 
 
-def test_wire_echo_preserves_forced_bos_length_and_logprob() -> None:
-    """BART/mBART streaming with wire prompt echo keeps forced BOS in length and logprobs."""
-    result = _result(streaming=True)
+@pytest.mark.parametrize("streaming", [False, True])
+def test_wire_echo_preserves_forced_bos_length_and_logprob(streaming: bool) -> None:
+    """BART/mBART streaming and non-streaming wire echo keep forced BOS in length and logprobs."""
+    result = _result(streaming=streaming)
     result.sampling_params.exclude_input_from_output = False
     result._generation_request = SimpleNamespace(
         _wire_generated_only=True, prompt_token_ids=[0, FORCED_BOS]
@@ -110,6 +111,41 @@ def test_wire_echo_preserves_forced_bos_length_and_logprob() -> None:
     assert output.token_ids == [0, FORCED_BOS, 5]
     assert output.length == 2
     assert output.logprobs == [0.0, -0.2]
+
+
+def test_wire_echo_cumulative_beam_swap_keeps_diffs_aligned() -> None:
+    """Cumulative beam swap with wire echo rewinds both token and logprob watermarks."""
+    from tensorrt_llm.executor.logprobs import Logprob
+
+    sampling_params = SamplingParams(
+        max_tokens=8,
+        n=1,
+        best_of=2,
+        use_beam_search=True,
+        logprobs=0,
+        exclude_input_from_output=False,
+    )
+    sampling_params._decoder_output_token_prefix = (FORCED_BOS,)
+    result = GenerationResultBase(id=1, sampling_params=sampling_params)
+    result._streaming = True
+    result._generation_request = SimpleNamespace(
+        _wire_generated_only=True, prompt_token_ids=[0, FORCED_BOS]
+    )
+    result.prompt_token_ids = [0, FORCED_BOS]
+
+    lp5 = [{5: Logprob(-0.2, 1)}]
+    result._handle_response(_response([5], FinishReason.NOT_FINISHED, lp5, is_final=False))
+    assert result.outputs[0].token_ids == [0, FORCED_BOS, 5]
+    assert len(result.outputs[0].logprobs) == 2
+
+    # Winning beam switches from [5] to [6, 7]: both token_ids_diff and logprobs_diff must align.
+    lp67 = [{6: Logprob(-0.3, 1)}, {7: Logprob(-0.4, 1)}]
+    result._handle_response(_response([6, 7], FinishReason.END_ID, lp67, is_final=True))
+    output = result.outputs[0]
+    assert output.token_ids == [0, FORCED_BOS, 6, 7]
+    assert output.token_ids_diff == [6, 7]
+    assert len(output.logprobs) == 3
+    assert output.logprobs_diff == lp67
 
 
 def test_beam_search_cancel_before_first_token_has_no_forced_prefix() -> None:

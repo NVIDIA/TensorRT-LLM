@@ -329,9 +329,9 @@ class GenerationRequest:
         """
         ptids = self.__dict__.get("_prompt_token_ids")
         if ptids is not None:
-            return len(ptids)
+            return self._prompt_trimmed_prefix + len(ptids)
         buf = self.__dict__.get("_prompt_token_ids_i32")
-        return 0 if buf is None else len(buf)
+        return self._prompt_trimmed_prefix + (0 if buf is None else len(buf))
 
     @staticmethod
     def _enc_tokens(v):

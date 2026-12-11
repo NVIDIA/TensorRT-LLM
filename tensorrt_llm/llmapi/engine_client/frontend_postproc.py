@@ -71,8 +71,14 @@ def _snapshot_formatter_output(value: object) -> object:
             for name in slot_names:
                 if name in ("__dict__", "__weakref__"):
                     continue
-                if hasattr(item, name):
-                    pending.append(getattr(item, name))
+                stripped = cls.__name__.lstrip("_")
+                attr = (
+                    f"_{stripped}{name}"
+                    if stripped and name.startswith("__") and not name.endswith("__")
+                    else name
+                )
+                if hasattr(item, attr):
+                    pending.append(getattr(item, attr))
     # Register every MappingProxyType in memo before populating any backing dict
     # so nested or shared MappingProxyType instances resolve regardless of order.
     proxy_backings: list[tuple[MappingProxyType[object, object], dict[object, object]]] = []
@@ -91,6 +97,10 @@ def _snapshot_completion(output: CompletionOutput) -> CompletionOutput:
     chunk.token_ids = copy(chunk.token_ids)
     chunk.logprobs = deepcopy(chunk.logprobs)
     chunk.prompt_logprobs = deepcopy(chunk.prompt_logprobs)
+    if isinstance(chunk.additional_context_outputs, dict):
+        chunk.additional_context_outputs = chunk.additional_context_outputs.copy()
+    if isinstance(chunk.additional_generation_outputs, dict):
+        chunk.additional_generation_outputs = chunk.additional_generation_outputs.copy()
     return chunk
 
 
@@ -131,7 +141,7 @@ def _handoff_completion(
         assert prev is not None and token_ids is not None
         text_delta = output.text[prev[4] :]
         token_ids_delta = token_ids[prev[1] :]
-        logprobs_delta = logprobs[prev[3] :] if logprobs is not None else None
+        logprobs_delta = deepcopy(logprobs[prev[3] :]) if logprobs is not None else None
         state[key] = (
             token_ids,
             len(token_ids),
@@ -148,12 +158,20 @@ def _handoff_completion(
             last_token_ids_len=output._last_token_ids_len,
             last_logprobs_len=output._last_logprobs_len,
             cumulative_logprob=output.cumulative_logprob,
-            prompt_logprobs=output.prompt_logprobs,
+            prompt_logprobs=deepcopy(output.prompt_logprobs),
             finish_reason=output.finish_reason,
             stop_reason=output.stop_reason,
             generation_logits=output.generation_logits,
-            additional_context_outputs=output.additional_context_outputs,
-            additional_generation_outputs=output.additional_generation_outputs,
+            additional_context_outputs=(
+                output.additional_context_outputs.copy()
+                if isinstance(output.additional_context_outputs, dict)
+                else output.additional_context_outputs
+            ),
+            additional_generation_outputs=(
+                output.additional_generation_outputs.copy()
+                if isinstance(output.additional_generation_outputs, dict)
+                else output.additional_generation_outputs
+            ),
             disaggregated_params=output.disaggregated_params,
             request_perf_metrics=output.request_perf_metrics,
             wire_prompt_len=output._wire_prompt_len,

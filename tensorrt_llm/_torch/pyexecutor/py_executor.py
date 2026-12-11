@@ -10789,7 +10789,9 @@ class PyExecutor:
                         and len(self.stats) > self.max_stats_len):
                     self.stats.pop(0)
                 self.stats.append(row)
-            self._idle_heartbeat_rows = list(rows)
+            kept_count = min(len(rows), len(self.stats))
+            self._idle_heartbeat_rows = (list(self.stats[-kept_count:])
+                                         if kept_count else [])
 
     def _export_adp_fanout(self, rows: List[str]) -> None:
         """Export the rows rank 0 fanned out for one attention-DP iteration."""

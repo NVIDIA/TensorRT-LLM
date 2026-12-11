@@ -425,21 +425,23 @@ class GenerationResultBase:
         output._spec_dec_counters = _SpecDecCounters()
         decoder_output_prefix = ()
         prompt_prefix = ()
+        wire_generated_only = bool(
+            getattr(getattr(self, "_generation_request", None),
+                    "_wire_generated_only", False))
         # A sequence cancelled before its first token reports no output, so
         # it gets no forced decoder prefix (and no prefix logprob to match).
         cancelled_without_tokens = (finish_reasons and finish_reasons[src_idx]
                                     == tllm.FinishReason.CANCELLED
                                     and not output.token_ids
                                     and not output_token_ids[src_idx])
-        if (not cancelled_without_tokens
-                and (self.sampling_params.exclude_input_from_output
-                     or getattr(self, "_streaming", False))):
+        if (not cancelled_without_tokens and
+            (self.sampling_params.exclude_input_from_output
+             or getattr(self, "_streaming", False) or wire_generated_only)):
             decoder_output_prefix = \
                 self.sampling_params._decoder_output_token_prefix
         if (not cancelled_without_tokens
                 and not self.sampling_params.exclude_input_from_output
-                and getattr(getattr(self, "_generation_request", None),
-                            "_wire_generated_only", False)):
+                and wire_generated_only):
             prompt_prefix = getattr(self, "prompt_token_ids", ())
             # When the forced decoder prefix (e.g. BART/mBART BOS) is already
             # the tail of prompt_token_ids, strip it from the echoed prompt so
@@ -459,7 +461,7 @@ class GenerationResultBase:
                 *decoder_output_prefix,
                 *output_token_ids[src_idx],
             ]
-            if prompt_prefix:
+            if prompt_prefix or previous_token_ids:
                 common_len = 0
                 for prev_id, cur_id in zip(previous_token_ids,
                                            output.token_ids):
@@ -468,6 +470,9 @@ class GenerationResultBase:
                     common_len += 1
                 output._last_token_ids_len = min(output._last_token_ids_len,
                                                  common_len)
+                output._last_logprobs_len = min(
+                    output._last_logprobs_len,
+                    max(0, common_len - output._wire_prompt_len))
         else:
             if not output.token_ids:
                 output.token_ids.extend(prompt_prefix)
@@ -497,8 +502,7 @@ class GenerationResultBase:
                 assert output._last_logprobs_len <= len(log_probs[src_idx]), (
                     f"_last_logprobs_len ({output._last_logprobs_len}) > log_probs length ("
                     f"{len(log_probs[src_idx])})")
-                output.logprobs += log_probs[src_idx][output.
-                                                      _last_logprobs_len:]
+                output.logprobs = list(log_probs[src_idx])
             else:
                 if decoder_output_prefix and not output.logprobs:
                     output.logprobs.extend(
