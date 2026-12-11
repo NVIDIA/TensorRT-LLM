@@ -507,9 +507,11 @@ def _fill_cache(torch: Any, manager: Any, plan: Mapping[str, Any], gen: Any) -> 
         token_flat[:, :512].copy_(
             torch.randint(0, 256, token_flat[:, :512].shape, generator=gen, device=pool.device)
         )
+        # Bytes 512:528 hold the 4 fp32 power-of-two tile scales (16 B), one per
+        # 128-code tile of the 512 NoPE codes; write 4 float32 1.0s (0x3F800000).
         token_flat[:, 512:528].copy_(
             torch.full(
-                token_flat[:, 512:528].shape, 0x3F800000, dtype=torch.int32, device=pool.device
+                (token_flat.shape[0], 4), 0x3F800000, dtype=torch.int32, device=pool.device
             ).view(torch.uint8)
         )
         token_flat[:, 528:].copy_(
