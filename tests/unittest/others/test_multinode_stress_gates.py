@@ -56,7 +56,6 @@ def gates() -> SimpleNamespace:
         "stress_test/disaggregated/test_multinode.py": {
             "_check_aiperf_request_counts",
             "_check_accuracy",
-            "_evaluate_accuracy",
             "_Workload",
             "_AccuracyConfig",
             "_StressConfig",
@@ -278,12 +277,6 @@ def test_accuracy_acceptance_gate(
     assert task.create_evaluator.call_args.args[1]["apply_chat_template"] is True
     openai.assert_called_once_with(api_key="unused", base_url="http://unused/v1", max_retries=0)
     if failure is None:
-        hypothesis.assert_passing.assert_called_once_with(95.0)
-        (tmp_path / "accuracy.json").unlink()
-        measurement = gates._evaluate_accuracy(cluster, "http://unused")
-        assert measurement["score"] == 95.0
-        assert "ref_accuracy" not in measurement and "threshold" not in measurement
-        assert not (tmp_path / "accuracy.json").exists()
         hypothesis.assert_passing.assert_called_once_with(95.0)
 
 

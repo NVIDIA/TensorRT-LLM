@@ -338,10 +338,10 @@ class _Cluster:
             assert any("Using KvCacheTransceiverV2" in line for line in log), self.worker.log_path
 
 
-def _evaluate_accuracy(cluster: _Cluster, server_url: str) -> dict:
+def _check_accuracy(cluster: _Cluster, server_url: str) -> None:
     from typing import cast
 
-    from defs.accuracy.accuracy_core import GSM8K
+    from defs.accuracy.accuracy_core import GSM8K, HypothesisTestingParams
     from openai import OpenAI
 
     from tensorrt_llm.llmapi import SamplingParams
@@ -445,6 +445,16 @@ def _evaluate_accuracy(cluster: _Cluster, server_url: str) -> dict:
         try:
             task = GSM8K(config.model_name)
             task.NUM_SAMPLES = config.request_count
+            hypothesis = HypothesisTestingParams(
+                ref_accuracy=config.ref_accuracy,
+                threshold=config.threshold,
+                num_samples=config.request_count,
+                metric_name=task.METRIC_NAME,
+                alpha=task.ALPHA,
+                beta=task.BETA,
+                sigma=task.SIGMA,
+                higher_is_better=task.HIGHER_IS_BETTER,
+            )
             if config.scores_filter is not None:
                 task.EVALUATE_KWARGS = {
                     **task.EVALUATE_KWARGS,
@@ -509,31 +519,12 @@ def _evaluate_accuracy(cluster: _Cluster, server_url: str) -> dict:
                 assert acceptance_length >= config.min_acceptance_length, (
                     f"Acceptance length {acceptance_length:.3f} < {config.min_acceptance_length}"
                 )
-            return summary
+            print(hypothesis.report(score), flush=True)
+            hypothesis.assert_passing(score)
+            summary.update(ref_accuracy=config.ref_accuracy, threshold=hypothesis.threshold)
+            (cluster.artifacts / "accuracy.json").write_text(json.dumps(summary, indent=2) + "\n")
         finally:
             pool.shutdown(wait=False, cancel_futures=True)
-
-
-def _check_accuracy(cluster: _Cluster, server_url: str) -> None:
-    from defs.accuracy.accuracy_core import GSM8K, HypothesisTestingParams
-
-    config = cluster.config.accuracy
-    task = GSM8K(config.model_name)
-    hypothesis = HypothesisTestingParams(
-        ref_accuracy=config.ref_accuracy,
-        threshold=config.threshold,
-        num_samples=config.request_count,
-        metric_name=task.METRIC_NAME,
-        alpha=task.ALPHA,
-        beta=task.BETA,
-        sigma=task.SIGMA,
-        higher_is_better=task.HIGHER_IS_BETTER,
-    )
-    summary = _evaluate_accuracy(cluster, server_url)
-    print(hypothesis.report(summary["score"]), flush=True)
-    hypothesis.assert_passing(summary["score"])
-    summary.update(ref_accuracy=config.ref_accuracy, threshold=hypothesis.threshold)
-    (cluster.artifacts / "accuracy.json").write_text(json.dumps(summary, indent=2) + "\n")
 
 
 @pytest.fixture
