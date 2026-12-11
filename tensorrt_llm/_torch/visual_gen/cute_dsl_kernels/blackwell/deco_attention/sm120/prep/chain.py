@@ -65,16 +65,17 @@ def _compile(
     rank: tuple[int, int],
     separate: bool,
     with_grams: bool,
+    head_groups: int,
 ) -> Callable:
     """Return the host function of a chain compiled for one key, kept in the cache of its kernel package.
 
     * Key: the device; the chain form (fused: the V pass in the basis launch), which _grids takes from the
       eigenproblems of the call against the SM count, so it follows the shape; with_lens (the kernels read valid
       prefix lengths); rank (the channels of the two terms); separate (each term on a basis of its own);
-      with_grams (the caller supplied Q/K matrices).
+      with_grams (the caller supplied Q/K matrices); head_groups (the Q heads per head of k and v).
     * A first use of a key compiles (runtime.compiled); the rule of a capture is that of api.py.
     """
-    key = (device.index, fused, with_lens, rank, separate, with_grams)
+    key = (device.index, fused, with_lens, rank, separate, with_grams, head_groups)
 
     def make() -> tuple:
         # the host function, placeholders of its run-time parameters (Int64 addresses, Int32 sizes, Float32
@@ -84,7 +85,7 @@ def _compile(
             for p in inspect.signature(host).parameters.values()
             if p.annotation in (Int64, Int32, Float32)
         ]
-        switches = (fused, with_lens, rank, separate, with_grams)
+        switches = (fused, with_lens, rank, separate, with_grams, head_groups)
         return host, *args, cute.runtime.make_fake_stream(), *switches
 
     return compiled(cache, key, make)
@@ -96,7 +97,9 @@ def make_host(
     """Return the host function of the chain of a kernel package.
 
     * Every launch takes the shape at run time: SQ tokens and T key tiles of q, SK and TK of k and v. FUSED, LENS,
-      RANK, SEPARATE and WITH_GRAMS are trace-time switches.
+      RANK, SEPARATE, WITH_GRAMS and GROUPS are trace-time switches.
+    * GROUPS: the Q heads per head of k and v, which hold H / GROUPS heads. The basis launch, the V pass and the
+      Q'/K' pass read head h // GROUPS of them for head h; every operand keeps H heads.
     * ut_q_p, ut_k_p: the addresses of the basis of the Q-residual term and of that of the K-residual term
       (basis_rows); with bases "shared" the one address, twice.
     * Basis launch (basis_kernel): the eigenproblems of the compensation basis, neig of them (none when the caller
@@ -163,6 +166,7 @@ def make_host(
         RANK: cutlass.Constexpr,
         SEPARATE: cutlass.Constexpr,
         WITH_GRAMS: cutlass.Constexpr,
+        GROUPS: cutlass.Constexpr,
     ):
         # LENS: the kernels read the lengths at lens_p in place and take the rows mode; otherwise both are None
         lens_p = lens_p if cutlass.const_expr(LENS) else None
@@ -207,11 +211,23 @@ def make_host(
             grams,
             rank=RANK,
             separate=SEPARATE,
+            head_groups=GROUPS,
         ).launch(grid=(neig + nspare, 1, 1), block=(EIG_THREADS, 1, 1), stream=stream)
         if cutlass.const_expr(not FUSED):
-            v_kernel(v_p, vmax_p, *vout, SK, H, VP, TK, nspare, nv_items, nv_cta, lens_p).launch(
-                grid=(nv_cta, 1, 1), block=(v_threads, 1, 1), stream=stream
-            )
+            v_kernel(
+                v_p,
+                vmax_p,
+                *vout,
+                SK,
+                H,
+                VP,
+                TK,
+                nspare,
+                nv_items,
+                nv_cta,
+                lens_p,
+                head_groups=GROUPS,
+            ).launch(grid=(nv_cta, 1, 1), block=(v_threads, 1, 1), stream=stream)
         qk_kernel(
             q_p,
             k_p,
@@ -236,6 +252,7 @@ def make_host(
             tile_pitch=k_pitch,
             rank=RANK,
             separate=SEPARATE,
+            head_groups=GROUPS,
         ).launch(grid=(nqk_cta, 1, 1), block=(QK_THREADS, 1, 1), stream=stream)
         encode_kernel(
             prov_p,
@@ -342,10 +359,11 @@ def run(
     lens: torch.Tensor | None,
     comp: Compensation,
 ) -> None:
-    """Run the launches of a chain on the current stream: raw BF16 q [B, SQ, H, 128] and k, v [B, SK, H, 128] into the
-    buffers of the call.
+    """Run the launches of a chain on the current stream: raw BF16 q [B, SQ, H, 128] and k, v
+    [B, SK, H / head_groups, 128] into the buffers of the call.
 
     * q, k, v: contiguous, or views of a fused projection; the kernels read their tokens at the pitch of each tensor.
+    * Head h of q attends head h // head_groups of k and v, which the kernels read in place.
 
     * host, cache, host_buffers: the host function of the kernel package (make_host), its compile cache and the
       workspace buffers in host argument order after Q/K/V, sampled rows, Grams, bases and the rotation
@@ -362,7 +380,17 @@ def run(
     separate = comp.bases == "separate"
     grids = _grids(B, SQ, SK, H, nsm, comp.rank, separate)
     with_grams = comp.grams is not None
-    fn = _compile(host, cache, dev, grids.fused, lens is not None, comp.rank, separate, with_grams)
+    fn = _compile(
+        host,
+        cache,
+        dev,
+        grids.fused,
+        lens is not None,
+        comp.rank,
+        separate,
+        with_grams,
+        H // k.shape[2],
+    )
     neig, rows, ut = grids.neig, (comp.rows_q, comp.rows_k), basis(buffers, comp.bases)
     if comp.basis is not None:
         neig, rows, ut = 0, (None, None), comp.basis

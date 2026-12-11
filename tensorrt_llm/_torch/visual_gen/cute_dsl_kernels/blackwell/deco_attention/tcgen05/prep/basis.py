@@ -189,6 +189,7 @@ def _gram(
     NK: Int32,
     gram_weight: Float32,
     lens,
+    GROUPS: cutlass.Constexpr,
 ):
     """Stage in VH the weighted sum 2 w Gq / tr(Gq) + 2 (1 - w) Gk / tr(Gk) (w = gram_weight) of the
     trace-normalized Gram matrices of the sampled q rows and of the sampled k rows of bh, 256 rows per chunk.
@@ -196,7 +197,8 @@ def _gram(
     * The MMAs sum parts of GRAM_PART_ROWS rows; with more rows than one part, a second pair of TMEM matrices takes
       the sum of the parts (_close_part).
 
-    * QP, KP: the bytes between consecutive tokens of q and of k (256 H for a contiguous tensor).
+    * QP, KP: the bytes between consecutive tokens of q and of k (256 heads for a contiguous tensor).
+    * GROUPS: the Q heads per head of k, which holds H / GROUPS heads: head h reads head h // GROUPS of k.
     * rows_q (NQ rows) gives the tokens of Gq among the SQ of q; rows_k (the global address of NK rows) those of Gk
       among the SK of k, or None: the tokens of rows_q, kept below SK.
     * All 288 threads participate (eight warps stage, four read TMEM rows); the step's last barrier publishes VH.
@@ -273,6 +275,7 @@ def _gram(
                         tok = Int32(cute.arch.load(sptr(Uint32, tok_k + tt * 4), Uint32))
                         nb = Int32(16) * Int32((ch * 256 + tt) < NK) * alive
                     row = Int64(batch) * Int64(SK) + Int64(cutlass.min(tok, SK - 1))
+                    off = Int64((head // GROUPS) * 256 + cc * 16)
                     cp_async16(st.zbb + dst, kb + row * Int64(KP) + off, nb)
             cute.arch.cp_async_commit_group()
             cute.arch.cp_async_wait_group(0)
@@ -1529,6 +1532,7 @@ def _eig_body(
     lens,
     SEPARATE,
     grams,
+    GROUPS,
 ):
     """Solve one eigenproblem per CTA: CTA c writes basis c of uT, U^T [B, H, DIRECTIONS, 128] of the weighted Gram
     sum of (batch, head) c, or with SEPARATE U^T [2, B, H, DIRECTIONS, 128]: the basis of Gk, then that of Gq (module
@@ -1557,7 +1561,24 @@ def _eig_body(
     # dm and zb hold the aligned Gram operand images until the MMAs complete. The normalized matrix is then staged in
     # VH, whose first reflector is written only after all paired-row math threads have loaded their register tiles.
     if cutlass.const_expr(grams is None):
-        _gram(st, qtens, ktens, rows_q, rows_k, bh, SQ, SK, H, QP, KP, NQ, NK, gram_weight, lens)
+        _gram(
+            st,
+            qtens,
+            ktens,
+            rows_q,
+            rows_k,
+            bh,
+            SQ,
+            SK,
+            H,
+            QP,
+            KP,
+            NQ,
+            NK,
+            gram_weight,
+            lens,
+            GROUPS,
+        )
     else:
         _load_grams(st, grams, bh, gram_weight)
 
@@ -1634,6 +1655,7 @@ def eig_kernel(
     TWO_ROW_SETS: cutlass.Constexpr,
     SEPARATE: cutlass.Constexpr,
     GRAMS: cutlass.Constexpr,
+    GROUPS: cutlass.Constexpr,
 ):
     """Run the eigensolver CTA (_eig_body) of DIRECTIONS directions.
 
@@ -1644,6 +1666,7 @@ def eig_kernel(
       not read).
     * SEPARATE: the grid holds two CTAs per (batch, head) and gram_weight is not read.
     * GRAMS: rows_q carries the two input Gram matrices and the CTA skips sampled-row accumulation.
+    * GROUPS: ktens holds H / GROUPS heads, and the problem of head h samples head h // GROUPS of it.
     """
     lens_arg = (lens, ROWS_MODE[0], ROWS_MODE[1]) if ROWS_MODE else None
     _eig_body(
@@ -1665,4 +1688,5 @@ def eig_kernel(
         lens_arg,
         SEPARATE,
         rows_q if GRAMS else None,
+        GROUPS,
     )

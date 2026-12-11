@@ -210,9 +210,10 @@ def _side_len(seqs, side):
     return Int32(cutlass.select_(side != 0, seqs[1], seqs[0]))
 
 
-def _rows_base(qk, pitches, side, bb, hh, rg, S, t):
+def _rows_base(qk, pitches, head_groups, side, bb, hh, rg, S, t):
     base = Int64(cutlass.select_(side != 0, qk[1], qk[0]))
-    return tok_addr(base, bb, rg, hh, S, _side_pitch(pitches, side)) + t * 8
+    head = Int32(cutlass.select_(side != 0, hh // head_groups, hh))
+    return tok_addr(base, bb, rg, head, S, _side_pitch(pitches, side)) + t * 8
 
 
 def _load_rows(afn, base, rstride, rg, nv, live=None):
@@ -286,6 +287,7 @@ def qk_kernel(
     tile_pitch: cutlass.Constexpr = None,
     rank: cutlass.Constexpr,
     separate: cutlass.Constexpr,
+    head_groups: cutlass.Constexpr,
 ):
     """Run the Q'/K' pass of the CTA's share of the nitems items (side, batch, head, tile).
 
@@ -295,6 +297,8 @@ def qk_kernel(
       element on are then read as zeros (zero codes and block scales, outside the group maxima), and a tile
       without a valid token is left as it is.
     * tile_pitch: None, or K' goes to tile images.
+    * head_groups: the Q heads per head of k, which holds H / head_groups heads: the k tile of head h reads head
+      h // head_groups.
     * rank, separate: the channels of the two compensation terms and whether each has a basis of its own.
     * ut_q_p, ut_k_p: the basis of the Q-residual term and that of the K-residual term, FP32
       [B H][directions][128] with the leading direction last; with bases "shared" the one address, twice.
@@ -366,7 +370,9 @@ def qk_kernel(
         nv0 = valid_len(lens_p, bb0, _side_len(seqs, side0))
         _load_rows(
             afn,
-            _rows_base((q_p, k_p), pitches, side0, bb0, hh0, rg0, _side_len(seqs, side0), t),
+            _rows_base(
+                (q_p, k_p), pitches, head_groups, side0, bb0, hh0, rg0, _side_len(seqs, side0), t
+            ),
             _side_pitch(pitches, side0),
             rg0,
             nv0,
@@ -384,7 +390,9 @@ def qk_kernel(
         nvn = valid_len(lens_p, cutlass.min(nbb, B - 1), _side_len(seqs, nside))
         _load_rows(
             afn,
-            _rows_base((q_p, k_p), pitches, nside, nbb, nhh, nrg, _side_len(seqs, nside), t),
+            _rows_base(
+                (q_p, k_p), pitches, head_groups, nside, nbb, nhh, nrg, _side_len(seqs, nside), t
+            ),
             _side_pitch(pitches, nside),
             nrg,
             nvn,

@@ -5,7 +5,8 @@
 
 Attention kernels of DeCo-Attention in CuTe DSL, with their preparation. A call computes `softmax(q k^T / sqrt(128)) v`
 per head for BF16 `q`, `k`, `v` of shape [B, SQ, H, 128], the queries and keys of one sequence, and returns BF16
-[B, SQ, H, 128]. In cross-attention `k` and `v` hold another sequence of shape [B, SK, H, 128].
+[B, SQ, H, 128]. In cross-attention `k` and `v` hold another sequence of shape [B, SK, H, 128]. With grouped K/V
+heads `k` and `v` hold Hkv heads, [B, SK, Hkv, 128], and each of them serves H / Hkv heads of `q`.
 
 Every kernel runs the QK on NVFP4 Q' and K' of 128 head channels and r_q + r_k compensation channels, which
 compensate the quantization error of the scores: r_q channels for the rounding residual of Q and r_k for that of K.
@@ -53,17 +54,21 @@ attention(operands, out)                   # BF16 [B, SQ, H, 128] out
 | `attention(operands, out, *, rescale_threshold)` | `out`, written by the attention kernel. |
 | `sample_count(s, rank=None, rate=None, min_rows=None)` | Requested row count for a sequence of length `s`, including the sampling floor. It can exceed `s` for short sequences. |
 | `sample_rows(seq_len, device, rank, tokens, *, rate, min_rows)` | Basis row indices for `prepare`. A mask describes each sample's valid prefix by its token count. |
-| `modality_grams(q, k, token_tags, tokens, *, q_rows, k_rows, visual_weight)` | FP32 Q and K Gram matrices with the caller's modality weights, ready for `prepare(..., grams=...)`. |
+| `modality_grams(q, k, token_tags, tokens, *, q_rows, k_rows, visual_weight)` | FP32 Q and K Gram matrices with the caller's modality weights, ready for `prepare(..., grams=...)`. `k` may hold grouped heads. |
 
 `workspace_size` and `prepare` raise `ValueError` for a PV format or a rank that the GPU does not offer, for an
 unknown `bases` and for a sequence shorter than `min_seq_len(pv)`. Caller-supplied `grams` is mutually exclusive
 with `rows` and `basis`. A pair (`rank`, `rows`, `basis`) is a tuple or a list of two.
 
-- **Tensors.** `q`, `k`, `v` and `out` are BF16 tensors of one shape on one device, at 256-byte aligned addresses:
-  every allocation is, and a view into one at an offset of a multiple of 128 elements. `out` is contiguous; `q`, `k`
-  and `v` are contiguous or the slices of a fused projection `[B, SQ, Hq + 2 Hkv, 128]`, which the preparation reads
-  in place at the projection's pitch.
-- **Cross-attention.** `k` and `v` may have a sequence length SK of their own, with the batch and heads of `q`.
+- **Tensors.** `q`, `k`, `v` and `out` are BF16 tensors on one device, at 256-byte aligned addresses: every
+  allocation is, and a view into one at an offset of a multiple of 128 elements. `out` has the shape of `q` and is
+  contiguous; `q`, `k` and `v` are contiguous or the slices of a fused projection `[B, SQ, Hq + 2 Hkv, 128]`, which
+  the preparation reads in place at the projection's pitch.
+- **Grouped K/V heads.** `k` and `v` may hold Hkv heads, `[B, SK, Hkv, 128]`, where H is a multiple of Hkv. Head h
+  of `q` attends head `h // (H / Hkv)` of `k` and `v`: the preparation reads that head in place, so the caller does
+  not repeat heads. `workspace_size` takes the head count of `q`, and the output equals that of a call with each
+  K/V head repeated H / Hkv times. A kernel of the preparation compiles per H / Hkv.
+- **Cross-attention.** `k` and `v` may have a sequence length SK of their own, with the batch of `q`.
   `workspace_size` then takes `seq_len_kv=SK`. The default draw samples the rows of K over SK, and a caller's
   rows index each tensor in its own sequence. Such a call takes no `valid_seq_lens`.
 - **Workspace.** The caller owns it: a one-dimensional `uint8` tensor on the device of `q`, of at least
@@ -72,7 +77,7 @@ with `rows` and `basis`. A pair (`rank`, `rows`, `basis`) is a tuple or a list o
   across calls as described below.
 - **Compilation.** Kernels compile on first use and are cached per device and key. A key holds what changes the
   generated code: arguments of the call (the rank, the bases kind, the rescale threshold, valid lengths and the
-  form of their rows, a passed basis) and what a family derives from the shape and the SM count. The visual weight,
+  form of their rows, a passed basis, the Q heads per K/V head) and what a family derives from the shape and the SM count. The visual weight,
   the row counts and the values of a passed basis are run-time values. CuTe DSL compilations are logged with
   their key and time (logger `tensorrt_llm.logger`). Triton manages the tagged Gram kernel's compile cache.
 - **Reproducibility.** A call returns the same bits for the same inputs on one GPU, whatever the workspace held.
