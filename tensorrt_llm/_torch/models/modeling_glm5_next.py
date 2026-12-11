@@ -56,7 +56,7 @@ from ..modules.embedding import Embedding
 from ..modules.gated_mlp import GatedMLP
 from ..modules.kimi_kda.kimi_kda_mixer import KimiKDALinearAttention
 from ..modules.layer_norm import LayerNorm
-from ..modules.linear import Linear, TensorParallelMode
+from ..modules.linear import Linear, NVFP4LinearMethod, TensorParallelMode
 from ..modules.multi_stream_utils import maybe_execute_in_parallel
 from ..modules.rms_norm import RMSNorm
 from ..pyexecutor.breakable_cuda_graph import eager_on_graph, is_in_breakable_cuda_graph
@@ -648,6 +648,17 @@ class Glm5NextForCausalLM(SpecDecOneEngineForCausalLM):
             state = self.__dict__.get(name)
             if state:
                 state.clear()
+        # NVFP4 Linears hold weight_scale_2/input_scale lists until their finalize; a
+        # failed update never reaches it, so drop stale lists before this update appends.
+        for module in self.modules():
+            if isinstance(getattr(module, "quant_method", None), NVFP4LinearMethod):
+                for attr in (
+                    "tmp_nvfp4_weight_scales",
+                    "tmp_nvfp4_input_scales_list",
+                    "tmp_nvfp4_weight_scale_2_list",
+                ):
+                    if hasattr(module, attr):
+                        delattr(module, attr)
 
     def post_load_weights(self) -> None:
         staging = self.__dict__.get("_partial_fused_staging")
@@ -656,6 +667,21 @@ class Glm5NextForCausalLM(SpecDecOneEngineForCausalLM):
             raise ValueError(
                 "glm5_next partial weight update finished with incomplete fused "
                 f"projections: {incomplete}"
+            )
+        stale = [
+            name
+            for name, m in self.named_modules()
+            if getattr(m, "tmp_nvfp4_weight_scale_2_list", None)
+            and not getattr(m, "tmp_nvfp4_input_scales_list", None)
+            and isinstance(getattr(m, "quant_method", None), NVFP4LinearMethod)
+            and getattr(m, "input_scale", None) is not None
+            and not m.force_dynamic_quantization
+        ]
+        if stale:
+            raise ValueError(
+                "glm5_next weight update sent weight_scale_2 without input_scale for static NVFP4 "
+                f"projections {stale[:5]}; send input_scale or run with "
+                "force_dynamic_quantization=True"
             )
         super().post_load_weights()
 
@@ -935,7 +961,9 @@ class Glm5NextForCausalLM(SpecDecOneEngineForCausalLM):
                     # write both halves' packed weights and block scales together. The
                     # per-tensor scales (weight_scale_2, input_scale) have no partner:
                     # they go with that write, or alone once this update has written the
-                    # group (omitted input_scale selects dynamic activation quantization).
+                    # group (an omitted input_scale keeps the Linear's static input_scale
+                    # and alpha unless the model runs with force_dynamic_quantization=True,
+                    # which post_load_weights() enforces).
                     coupled = {"weight", "weight_scale"}
                     staging = self.__dict__.setdefault("_partial_fused_staging", {})
                     written = self.__dict__.setdefault("_partial_fused_written", set())

@@ -2155,7 +2155,10 @@ def test_glm5_next_bf16_and_partial_loading(monkeypatch) -> None:
     assert torch.equal(layer0.dense_mlp.gate_up_proj.weight.data, torch.cat([gate_w, up_w], dim=0))
 
     # NVFP4 gate_up_proj stages coupled (weight, weight_scale) across halves without requiring
-    # input_scale (dynamic quant), then allows a later scalar-only weight_scale_2 bucket.
+    # input_scale (omitted input_scale keeps static input_scale/alpha unless
+    # force_dynamic_quantization=True, which post_load_weights() rejects for static NVFP4), then
+    # allows a later scalar-only weight_scale_2 bucket.
+    from tensorrt_llm._torch.modules.linear import NVFP4LinearMethod
     from tensorrt_llm.models.modeling_utils import QuantConfig
     from tensorrt_llm.quantization.mode import QuantAlgo
 
@@ -2187,8 +2190,32 @@ def test_glm5_next_bf16_and_partial_loading(monkeypatch) -> None:
         {"ngs2": torch.tensor(1.0), "nus2": torch.tensor(2.0)},
     )
     assert len(nvfp4_proj.calls) == 2
+    assert nvfp4_proj.calls[1][1] is True
+    assert torch.equal(nvfp4_proj.calls[1][0][0]["weight_scale_2"], torch.tensor(1.0))
+    assert torch.equal(nvfp4_proj.calls[1][0][1]["weight_scale_2"], torch.tensor(2.0))
     model.post_load_weights()
     nvfp4_proj.quant_config = None
+
+    # Static NVFP4 projection with weight_scale_2 and no input_scale fails post_load_weights();
+    # pre_reload_weights() clears stale NVFP4 temporary scale lists after a failed update.
+    nvfp4_static = torch.nn.Module()
+    nvfp4_static.quant_method = NVFP4LinearMethod()
+    nvfp4_static.input_scale = torch.nn.Parameter(torch.ones(1), requires_grad=False)
+    nvfp4_static.force_dynamic_quantization = False
+    nvfp4_static.tmp_nvfp4_weight_scales = {"gate": torch.ones(1)}
+    nvfp4_static.tmp_nvfp4_weight_scale_2_list = [torch.tensor(1.0)]
+    model.nvfp4_static = nvfp4_static
+    with pytest.raises(ValueError, match="without input_scale"):
+        model.post_load_weights()
+    nvfp4_static.tmp_nvfp4_input_scales_list = [torch.tensor(1.0)]
+    model.post_load_weights()
+    del nvfp4_static.tmp_nvfp4_input_scales_list
+    nvfp4_static.force_dynamic_quantization = True
+    model.post_load_weights()
+    model.pre_reload_weights()
+    assert not hasattr(nvfp4_static, "tmp_nvfp4_weight_scales")
+    assert not hasattr(nvfp4_static, "tmp_nvfp4_weight_scale_2_list")
+    delattr(model, "nvfp4_static")
 
     model.pre_reload_weights()
     part_a = torch.full((2, 4), 8.0, dtype=torch.bfloat16)
