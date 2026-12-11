@@ -512,6 +512,8 @@ l0_b200:
   - unittest/_torch/visual_gen/test_cosmos3_edge.py
   - unittest/_torch/visual_gen/test_glm_image_transformer.py
   - unittest/_torch/visual_gen/test_glm_image_pipeline.py
+  # Directory-level VisualGen B200 batches (see tests/unittest/_torch/visual_gen/AGENTS.md):
+  # slow attention files, CBTS-keyed targets, and multi-GPU-only files stay separate via --ignore.
   - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/components/test_dense_attention.py
   - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/components/test_trtllm_attention.py
   - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/components --ignore=unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/components/test_dense_attention.py --ignore=unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/components/test_distributed_transformer_and_vae.py --ignore=unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/components/test_trtllm_attention.py
