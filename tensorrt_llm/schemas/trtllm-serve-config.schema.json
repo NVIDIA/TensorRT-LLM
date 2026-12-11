@@ -1196,6 +1196,20 @@
           "description": "Developer interface: dynamically adjust draft length based on active batch size in runtime.Maps batch size to draft lengths.For example: draft_len_schedule = {4:4, 8:2, 32:1} - Batch sizes 1-4:   use draft_len=4 - Batch sizes 5-8:   use draft_len=2 - Batch sizes 9-32:  use draft_len=1 - Batch sizes 33+:   use draft_len=0 (implicit, speculation disabled). Mutually exclusive with max_concurrency since draft_len_schedule implicitly support max concurrency control.",
           "title": "Draft Len Schedule"
         },
+        "draft_vocab_file": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Path to a JSON list of unique target-vocabulary token ids. When set, draft tokens are the greedy argmax over only these ids. A draft token is only a proposal that the target verifies, so the output is unchanged; only the acceptance rate can change. Needs DFlash's vocab-parallel greedy draft path and a plain vocab-sharded bf16/fp16 LM head; startup fails with an error otherwise.",
+          "status": "prototype",
+          "title": "Draft Vocab File"
+        },
         "enable_penalty": {
           "default": false,
           "description": "If true, enables the occurrence penalties (repetition / presence / frequency), embedding_bias (logit_bias) and bad_words for one-model speculative decoding. Off by default because the penalties need a [num_seq_slots, vocab_size] occurrence-count workspace that is allocated up front (CUDA graphs capture fixed buffer addresses). While off, a request that asks for any of these is rejected at admission rather than silently decoded without them.",
@@ -3761,6 +3775,35 @@
       "title": "GmsConfig",
       "type": "object"
     },
+    "HostAllReduceConfig": {
+      "additionalProperties": false,
+      "description": "Host-memory all-reduce for small decode batches on PCIe-only systems.\n\nEach rank writes its slice into pinned host memory and the others poll for it,\nreplacing NCCL for the latency-bound decode all-reduces. Needs an SM120 GPU,\ntensor_parallel_size=4, pipeline_parallel_size=1, context_parallel_size=1, no attention\ndata parallelism and a single node; any other setup raises an error at startup. Each rank\ncompiles the kernel at model load (not on first use), which needs ninja and nvcc from CUDA\n12.8 or newer (CUDA_HOME) and a private build directory under $TMPDIR; /dev/shm holds the\nshared mailbox buffer. All calls must be on one CUDA stream (validated on dense Qwen3.5 only).\nIf a peer rank dies, the kernel spins for minutes before it aborts the CUDA context. Batches\nabove max_tokens, and activations that are not bf16, use the regular all-reduce. The sum is\ntaken in rank order, so results are not bit-identical to NCCL.",
+      "properties": {
+        "enabled": {
+          "default": false,
+          "description": "Enable the host-memory all-reduce. SM120 GPUs only: raises an error at startup on any other GPU or on an unsupported parallel mapping.",
+          "title": "Enabled",
+          "type": "boolean"
+        },
+        "max_tokens": {
+          "default": 16,
+          "description": "Largest number of tokens per all-reduce that takes the host-memory path.",
+          "exclusiveMinimum": 0,
+          "title": "Max Tokens",
+          "type": "integer"
+        },
+        "num_blocks": {
+          "default": 32,
+          "description": "CUDA thread blocks used by the host-memory all-reduce kernel. At most 256 and at most the number of SMs of the GPU (checked at startup): the kernel spins on data from the other ranks, so blocks that cannot all be resident can stall it.",
+          "exclusiveMinimum": 0,
+          "maximum": 256,
+          "title": "Num Blocks",
+          "type": "integer"
+        }
+      },
+      "title": "HostAllReduceConfig",
+      "type": "object"
+    },
     "KVEventsConfig": {
       "additionalProperties": false,
       "description": "Configuration for streaming (push-based) KV cache event publishing.",
@@ -4629,6 +4672,40 @@
       "title": "LayerwiseBenchmarksConfig",
       "type": "object"
     },
+    "LinearAttentionConfig": {
+      "additionalProperties": false,
+      "description": "Options for the Gated DeltaNet (linear-attention) layers of Qwen3-Next / Qwen3.5 models.\n\nEvery option is off by default and then has no effect. An option that is switched on but does\nnot fit the model, checkpoint or GPU makes startup fail with an error naming the option.",
+      "properties": {
+        "keep_fp8_qkvz": {
+          "default": false,
+          "description": "Keep the fused in_proj_qkvz weights of the linear-attention layers in FP8 (with FP32 block scales) as the checkpoint stores them, instead of dequantizing them to BF16 at load time. Implemented for Qwen3.5/3.6 checkpoints with native FP8 block scales only; any other architecture or quantization raises an error at startup. Lossy: output can differ from the BF16 path at near-tie tokens.",
+          "title": "Keep Fp8 Qkvz",
+          "type": "boolean"
+        },
+        "replay_value_tile": {
+          "anyOf": [
+            {
+              "const": 32,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Value-tile width of the GDN cached-replay kernel for few-request 128x128 head shapes outside its tuned bf16 mapping; models with other head sizes are rejected at startup. None keeps the kernel's own choice. 32 computes the same values with a different tiling (bitwise identical).",
+          "title": "Replay Value Tile"
+        },
+        "sm120_ba_kernel": {
+          "default": false,
+          "description": "Use a streaming split-K Triton kernel (SM120 GPUs only; raises an error at startup on any other GPU) for the few-row BF16 b/a input projection of each linear-attention layer instead of cuBLAS. Needs a contiguous bf16 in_proj_ba weight (not quantized) whose input size is divisible by 2560 (up to 128 outputs) or 256; other hidden sizes fail when the weights are loaded. It sums in a different order than cuBLAS, so results are not bit-identical to it.",
+          "title": "Sm120 Ba Kernel",
+          "type": "boolean"
+        }
+      },
+      "title": "LinearAttentionConfig",
+      "type": "object"
+    },
     "LoadFormat": {
       "enum": [
         0,
@@ -4843,6 +4920,20 @@
           "status": "prototype",
           "title": "Draft Moe Dtype",
           "type": "string"
+        },
+        "draft_vocab_file": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Path to a JSON list of unique target-vocabulary token ids. When set, draft tokens are the greedy argmax over only these ids (the draft projection reads that fraction of the LM head). A draft token is only a proposal that the target verifies, so the output is unchanged; only the acceptance rate can change. Needs a plain vocab-sharded bf16/fp16 LM head and greedy MTP drafting without guided decoding; startup fails with an error otherwise.",
+          "status": "prototype",
+          "title": "Draft Vocab File"
         },
         "dynamic_tree_max_topK": {
           "anyOf": [
@@ -10298,6 +10389,11 @@
       "description": "The revision to use for the model.",
       "title": "Revision"
     },
+    "host_allreduce_config": {
+      "$ref": "#/$defs/HostAllReduceConfig",
+      "description": "Host-memory all-reduce for small decode batches on PCIe-only systems.",
+      "status": "prototype"
+    },
     "internal_request_auth_key": {
       "anyOf": [
         {
@@ -10385,6 +10481,11 @@
     },
     "layer_wise_benchmarks_config": {
       "$ref": "#/$defs/LayerwiseBenchmarksConfig",
+      "status": "prototype"
+    },
+    "linear_attention_config": {
+      "$ref": "#/$defs/LinearAttentionConfig",
+      "description": "Gated DeltaNet (linear-attention) layer options.",
       "status": "prototype"
     },
     "lm_head_output_dtype": {

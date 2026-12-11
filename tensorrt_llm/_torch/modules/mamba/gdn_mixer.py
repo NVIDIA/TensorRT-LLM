@@ -916,6 +916,21 @@ class Qwen3NextGatedDeltaNet(nn.Module):
         super().__init__()
         config = model_config.pretrained_config
         self.model_config = model_config
+        linear_attention_config = model_config.linear_attention_config
+        # Opt-in SM120 b/a projection. Hardware was validated at config load
+        # (sm120_decode_gate); capability and shape constraints are resolved here, once.
+        self._sm120_ba_kernel = (
+            linear_attention_config is not None and linear_attention_config.sm120_ba_kernel
+        )
+        self._ba_kernel = None
+        if self._sm120_ba_kernel:
+            from ...kernels import sm120_inproj_ba
+
+            self._ba_kernel = sm120_inproj_ba
+            self._ba_kernel.check_hardware()
+        self._replay_value_tile = (
+            linear_attention_config.replay_value_tile if linear_attention_config is not None else None
+        )
         self.pretrained_config = config
         # FlashInfer's chunked prefill reads the sequence boundaries on the
         # device only; the Triton one plans its chunks on the host, so its core
@@ -1224,6 +1239,14 @@ class Qwen3NextGatedDeltaNet(nn.Module):
 
     def post_load_weights(self) -> None:
         self.cache_derived_state()
+        if self._ba_kernel is not None:
+            fw = self._in_proj_fused_weight
+            w = fw if fw is not None else getattr(getattr(self, "in_proj_ba", None), "weight", None)
+            if w is None or not w.is_cuda:
+                raise RuntimeError("linear_attention_config.sm120_ba_kernel is enabled but this "
+                                   "layer has no CUDA b/a projection weight")
+            self._ba_kernel.check_weight(w)
+            self._ba_kernel.prepare(w)
 
     def _lowm_in_proj(
         self,
@@ -1311,7 +1334,10 @@ class Qwen3NextGatedDeltaNet(nn.Module):
         """
         fused_weight = self._in_proj_fused_weight
         if fused_weight is not None:
-            projected = torch.nn.functional.linear(hidden_states, fused_weight)
+            if self._ba_kernel is not None and self._ba_kernel.supports(hidden_states, fused_weight):
+                projected = self._ba_kernel.proj(hidden_states, fused_weight)
+            else:
+                projected = torch.nn.functional.linear(hidden_states, fused_weight)
             num_tokens = projected.shape[0]
             n_gate = self.num_v_heads_per_tp
             mixed_qkv = projected[:, : self.conv_dim_per_tp]
@@ -1340,6 +1366,12 @@ class Qwen3NextGatedDeltaNet(nn.Module):
                 hidden_states_ba = hidden_states.unquantized_hidden_states
 
             def _compute_projected_states_ba():
+                if (
+                    self._ba_kernel is not None
+                    and self.in_proj_ba.bias is None
+                    and self._ba_kernel.supports(hidden_states_ba, self.in_proj_ba.weight)
+                ):
+                    return self._ba_kernel.proj(hidden_states_ba, self.in_proj_ba.weight)
                 return self.in_proj_ba(hidden_states_ba)
 
             if h_fp8 is not None and self.mapping.enable_attention_dp:
@@ -1831,6 +1863,7 @@ class Qwen3NextGatedDeltaNet(nn.Module):
             use_all_layer_commit=use_all_layer_commit,
             output=output_d,
             replay_indices=replay_indices,
+            replay_value_tile=self._replay_value_tile,
         )
 
     def forward_decode(

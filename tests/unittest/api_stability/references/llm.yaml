@@ -210,6 +210,14 @@ methods:
         annotation: tensorrt_llm.llmapi.llm_args.Nvfp4GemmConfig
         status: beta
         default: null
+      linear_attention_config:
+        annotation: tensorrt_llm.llmapi.llm_args.LinearAttentionConfig
+        status: prototype
+        default: null
+      host_allreduce_config:
+        annotation: tensorrt_llm.llmapi.llm_args.HostAllReduceConfig
+        status: prototype
+        default: null
       attn_backend:
         annotation: str
         default: TRTLLM

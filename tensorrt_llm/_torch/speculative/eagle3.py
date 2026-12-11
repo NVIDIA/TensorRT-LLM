@@ -1131,7 +1131,28 @@ class Eagle3OneModelWorker(SpecWorkerBase):
                 # of the draft head, for the greedy sampler.
                 draft_logits_are_shard = None
                 fused_draft_head = None
-                if (self.is_mtp_eagle and not lm_head_tp_in_adp_configured
+                reduced_draft_head = getattr(self, "_reduced_draft_head", None)
+                use_reduced_draft_head = (reduced_draft_head is not None
+                                          and self.is_mtp_eagle
+                                          and not lm_head_tp_in_adp_configured
+                                          and not advanced_draft_sampling
+                                          and self.guided_decoder is None
+                                          and self._d2t is None)
+                if (reduced_draft_head is not None
+                        and not use_reduced_draft_head
+                        and not getattr(self, "_reduced_head_skip_warned",
+                                        False)):
+                    self._reduced_head_skip_warned = True
+                    logger.warning(
+                        "draft_vocab_file is set but not used: it needs greedy "
+                        "MTP drafting without guided decoding, advanced draft "
+                        "sampling, a draft-to-target vocabulary map or "
+                        "lm_head_tp_in_adp.")
+                if use_reduced_draft_head:
+                    # Opt-in (draft_vocab_file): greedy draft tokens over a
+                    # reduced vocabulary; the target still verifies every token.
+                    draft_head = reduced_draft_head
+                elif (self.is_mtp_eagle and not lm_head_tp_in_adp_configured
                         and not advanced_draft_sampling
                         and self.guided_decoder is None and self._d2t is None
                         and self.draft_head is not None

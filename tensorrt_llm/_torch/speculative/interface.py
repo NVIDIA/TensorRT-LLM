@@ -2811,6 +2811,7 @@ class SpecWorkerBase(nn.Module, ABC):
         lm_head = None
         if self._vocab_parallel_argmax and draft_model is not None:
             lm_head = self._fused_draft_lm_head(draft_model)
+        self._build_reduced_draft_head(draft_model)
         head = self.fused_draft_head
         if head is not None and lm_head is not None and head.serves(lm_head):
             return
@@ -2818,6 +2819,26 @@ class SpecWorkerBase(nn.Module, ABC):
         if lm_head is not None and is_vocab_sharded_lm_head(lm_head):
             self.fused_draft_head = build_bf16_draft_head(
                 lm_head, self.key_exchange)
+
+    def _build_reduced_draft_head(self, draft_model) -> None:
+        """Optional (``draft_vocab_file`` of the speculative config): greedy
+        draft tokens over a reduced vocabulary, for workers whose draft head is
+        a plain projection by the shared LM head (MTP). A draft token is only a
+        proposal the target verifies, so this can change only the acceptance
+        rate."""
+        if getattr(self, "_reduced_draft_head", None) is not None:
+            return
+        self._reduced_draft_head = None
+        vocab_file = getattr(getattr(self, "spec_config", None), "draft_vocab_file", None)
+        if not vocab_file:
+            return
+        if not getattr(self, "is_mtp_eagle", False):
+            return  # built only by the MTP-eagle worker (DFlash builds its own)
+        lm_head = self._fused_draft_lm_head(draft_model) if draft_model is not None else None
+        if lm_head is None:
+            raise ValueError("draft_vocab_file: no draft LM head to reduce")
+        from .reduced_draft_head import build as _build_reduced
+        self._reduced_draft_head = _build_reduced(lm_head, vocab_file)
 
     def _fused_draft_head_for(self, rows: int,
                               spec_metadata) -> Optional[BF16DraftHead]:

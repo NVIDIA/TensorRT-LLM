@@ -1400,6 +1400,8 @@ class AllReduce(nn.Module):
         self.mnnvl_allreduce = None
         self.tp2_allreduce = None
         self.symm_mem_allreduce = None
+        # Attached by the model loader when host_allreduce_config is enabled (SM120 TP4 only).
+        self.host_allreduce = None
         self._disable_mpi = mpi_disabled()
         self._group_name = (mapping.tp_group_name
                             if self._disable_mpi and mapping.tp_size > 1
@@ -1676,6 +1678,24 @@ class AllReduce(nn.Module):
             return tp2(input, all_reduce_params.residual,
                        all_reduce_params.norm_weight, all_reduce_params.eps,
                        all_reduce_params.fusion_op, all_reduce_params.scale)
+
+        hm = self.host_allreduce
+        if hm is not None and input.dim() == 2 and all_reduce_params.bias is None \
+                and not torch.compiler.is_compiling() \
+                and all_reduce_params.fusion_op in (
+                    AllReduceFusionOp.NONE,
+                    AllReduceFusionOp.RESIDUAL_RMS_NORM) and hm.supports(input):
+            reduced = hm(input)
+            if all_reduce_params.fusion_op == AllReduceFusionOp.NONE:
+                return reduced
+            from ..custom_ops import flashinfer_fused_add_rmsnorm
+            # The fused add updates its residual in place; callers such as the MTP draft layer
+            # keep using the tensor they passed in, so work on a copy (as the NCCL fused op does).
+            residual = all_reduce_params.residual.clone()
+            flashinfer_fused_add_rmsnorm(reduced, residual,
+                                         all_reduce_params.norm_weight,
+                                         all_reduce_params.eps)
+            return reduced, residual
 
         # Fall back to regular AllReduce if specialized methods are not available or not applicable
         # Make sure the strategy is AUTO since allreduceOp does not have the branch for MNNVL/SYMM_MEM

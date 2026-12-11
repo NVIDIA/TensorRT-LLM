@@ -75,7 +75,8 @@ if TYPE_CHECKING:
     from tensorrt_llm.bindings import ModelConfig as ModelConfigCpp
     from tensorrt_llm.llmapi.llm_args import (DecodingBaseConfig,
                                               KvCacheCompressionConfig,
-                                              LoraConfig, SparseAttentionConfig,
+                                              LinearAttentionConfig, LoraConfig,
+                                              SparseAttentionConfig,
                                               SpeculativeConfig)
 
 TConfig = TypeVar("TConfig", bound=transformers.PretrainedConfig)
@@ -495,6 +496,9 @@ class ModelConfig(Generic[TConfig]):
     # NVFP4 GEMM backend configuration - list of backends to consider for auto-selection
     nvfp4_gemm_allowed_backends: List[str] = field(
         default_factory=lambda: ['cutlass', 'cublaslt', 'cutedsl', 'cuda_core'])
+
+    # Gated DeltaNet (linear-attention) layer options (LlmArgs.linear_attention_config).
+    linear_attention_config: Optional["LinearAttentionConfig"] = None
 
     allreduce_strategy: AllReduceStrategy = AllReduceStrategy.AUTO
     # Lossy: the model's two-shot MNNVL all-reduces fused with a residual

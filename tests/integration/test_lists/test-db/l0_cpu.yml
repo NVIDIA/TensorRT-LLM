@@ -132,6 +132,7 @@ l0_cpu:
   - unittest/_torch/multimodal
   - unittest/_torch/speculative/hw_agnostic
   - unittest/_torch/speculative/test_device_window_sampling_layout.py
+  - unittest/_torch/speculative/test_reduced_draft_head.py
   # l0_h100 selects with -m "not cpu_only", so this entry is what runs it.
   - unittest/_torch/speculative/test_spec_slot_pool_sizing.py
   - unittest/_torch/flashinfer/test_flashinfer_cubin_pool.py
@@ -316,6 +317,7 @@ l0_cpu:
   - unittest/llmapi/test_kv_cache_dtype_override.py
   - unittest/llmapi/test_kv_hints.py
   - unittest/llmapi/test_llm_args.py
+  - unittest/llmapi/test_linear_attention_host_allreduce_config.py
   - unittest/llmapi/test_llm_serving.py
   - unittest/llmapi/test_gms_args.py
   - unittest/llmapi/test_mx_args.py

@@ -52,6 +52,8 @@ l0_rtx_pro_6000:
   - unittest/_torch/modules/test_fused_rmsnorm_fp4_quantize.py
   - unittest/_torch/modules/test_swiglu_nvfp4_quantize.py
   - unittest/_torch/modules/mamba/test_gdn_mixed_decode.py
+  # SM120 Qwen3.5 decode options: split-K b/a projection and the 32-wide GDN replay tile.
+  - unittest/_torch/modules/mamba/test_sm120_decode_options.py
   - unittest/_torch/modules/test_gemma4_fused_qkv_prep.py
   - unittest/_torch/modeling/test_gemma4_fused_ops.py
   - unittest/_torch/kernels/parallel_hw_agnostic/test_cublas_mm.py::test_cublas_mm_lm_head
