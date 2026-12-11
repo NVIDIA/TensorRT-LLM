@@ -10,7 +10,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 import torch
 
-from tensorrt_llm.inputs import MultimodalDataTracker
+from tensorrt_llm.inputs import MultimodalDataTracker, media_io
 from tensorrt_llm.inputs.media_io import AudioMediaIO
 from tensorrt_llm.inputs.multimodal import MultimodalServerConfig
 from tensorrt_llm.inputs.registry import MULTIMODAL_PLACEHOLDER_REGISTRY
@@ -770,6 +770,30 @@ class TestMakeMediaIo:
         )
         assert result.exit_code == 2
         assert f"media_io_kwargs.video.{key}" in result.output
+
+    # 1900 is cv2.CAP_FFMPEG; None makes the loader read a tempfile.
+    @pytest.mark.parametrize("backend", [None, 1900], ids=["tempfile", "stream"])
+    @pytest.mark.parametrize(
+        ("server_kwargs", "enabled"),
+        [(None, False), ({"video": {"enable_fast_seek": True}}, True)],
+        ids=["unset", "server_on"],
+    )
+    def test_server_fast_seek_reaches_video_loader(self, server_kwargs, enabled, backend):
+        """Fast seek is off unless the server's --media_io_kwargs turns it on."""
+        io = _make_media_io("video", MultimodalServerConfig(media_io_kwargs=server_kwargs), None)
+        with (
+            patch.object(media_io, "_select_cv2_stream_buffered_backend", return_value=backend),
+            patch.object(media_io, "_load_video_by_cv2") as load,
+        ):
+            io.load_bytes(b"video")
+        assert load.call_args.kwargs["enable_fast_seek"] is enabled
+
+    def test_fast_seek_must_be_a_boolean(self):
+        """The JSON string "false" is truthy, so it must not turn the seek on."""
+        with pytest.raises(
+            ValueError, match=r"media_io_kwargs\.video\.enable_fast_seek must be a boolean"
+        ):
+            MultimodalServerConfig(media_io_kwargs={"video": {"enable_fast_seek": "false"}})
 
     def test_other_modalities_fall_back_to_server(self):
         server = MultimodalServerConfig(media_io_kwargs={"video": {"fps": 4}})

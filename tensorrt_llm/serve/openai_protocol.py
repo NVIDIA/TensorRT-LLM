@@ -1519,7 +1519,8 @@ class ChatCompletionRequest(OpenAIBaseModel):
             "Per-request override for the server's `--media_io_kwargs`. "
             "Shape: `{modality: {kwarg: value}}` with modality in "
             "{\"image\", \"video\", \"audio\"}; unknown modality keys are "
-            "rejected. The keys `format` and `device` are unsupported. "
+            "rejected. The keys `format` and `device` are unsupported, and "
+            "`video.enable_fast_seek` can only be set by the server. "
             "Per modality, request kwargs are shallow-merged "
             "onto the server defaults (request wins per key). For "
             "`video`, overriding only one of `fps`/`num_frames` drops "
@@ -1640,7 +1641,7 @@ class ChatCompletionRequest(OpenAIBaseModel):
     @field_validator("media_io_kwargs")
     @classmethod
     def _check_media_io_kwargs(cls, value):
-        _validate_media_io_kwargs(value)
+        _validate_media_io_kwargs(value, request=True)
         return value
 
     @model_validator(mode='before')

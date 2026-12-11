@@ -621,7 +621,7 @@ def _prepare_input_from_request(
     if isinstance(request, generation_pb2.GenerateRequest):
         media_io_kwargs = request.extra.fields.get("media_io_kwargs")
         if media_io_kwargs is not None:
-            _validate_media_io_kwargs(media_io_kwargs.struct_value)
+            _validate_media_io_kwargs(media_io_kwargs.struct_value, request=True)
     inputs = _base_input_from_request(request, llm)
     if not request.media:
         return _PreparedInput(inputs, (), None)
