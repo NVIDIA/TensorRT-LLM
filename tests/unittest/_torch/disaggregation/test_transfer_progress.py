@@ -693,6 +693,68 @@ def test_release_ends_one_executors_helper_and_frees_its_ring_stream_after_its_f
         _stop(doorbell)
 
 
+def test_a_ring_stream_whose_last_fence_went_unmarked_goes_to_no_later_executor(
+    doorbell, monkeypatch
+):
+    """A fence's ring stream waited for it, but the completion event after that wait could not be
+    recorded: the stream may still wait for the fence, and no event tells when it is clear. At the
+    executor's release its ring stream then goes to no later executor, as for one whose helper
+    never ran. A later fence of the same executor that records its event marks the stream again,
+    and after that executor's release a later one takes its stream back. Fail-before: the
+    released stream went to the next executor with the unmarked wait still on it."""
+    _, events = _cuda_stand_in(monkeypatch)
+    cuda = sys.modules["torch"].cuda
+    make_event, refuse = cuda.Event, []
+
+    def event(blocking=False):
+        made = make_event(blocking)
+        if refuse:
+            refuse.pop()
+
+            def record(stream):
+                raise RuntimeError("CUDA error: out of memory")
+
+            made.record = record
+        return made
+
+    monkeypatch.setattr(cuda, "Event", event)
+    first, second, third, fourth = (object() for _ in range(4))
+
+    def ring_after(fence, owner):
+        since = doorbell.rings()
+        doorbell.ring_after(fence, owner)
+        assert doorbell.wait(since, 5.0) is True
+        return events[-1].stream
+
+    def release(owner):
+        helper = _helper(doorbell, owner)
+        doorbell.release(owner)
+        helper.join(5)
+        assert not helper.is_alive()
+
+    try:
+        first_stream = ring_after("first's fence", first)
+        refuse.append(True)
+        with pytest.raises(RuntimeError, match="out of memory"):
+            doorbell.ring_after("first's unmarked fence", first)
+        assert first_stream.waits_for[-1] == "first's unmarked fence"
+        release(first)
+        assert ring_after("second's fence", second) is not first_stream, (
+            "the released stream went on with an unmarked wait on it"
+        )
+        third_stream = ring_after("third's fence", third)
+        refuse.append(True)
+        with pytest.raises(RuntimeError, match="out of memory"):
+            doorbell.ring_after("third's unmarked fence", third)
+        assert ring_after("third's next fence", third) is third_stream
+        release(third)
+        assert ring_after("fourth's fence", fourth) is third_stream, (
+            "a stream marked again by a later event was not reused"
+        )
+    finally:
+        _stop(doorbell)
+
+
 def test_a_helper_that_cannot_start_leaves_another_executors_helper_ringing(doorbell, monkeypatch):
     """One executor's fence helper cannot start (no thread left to start): that fence raises to its
     caller, which polls its receive on the fixed sleep, and leaves nothing behind for that
