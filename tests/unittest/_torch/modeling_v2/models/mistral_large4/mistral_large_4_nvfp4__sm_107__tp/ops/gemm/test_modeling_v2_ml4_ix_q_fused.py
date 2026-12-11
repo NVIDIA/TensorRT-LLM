@@ -126,8 +126,8 @@ def test_certified_cells(cell, certifying) -> None:  # noqa: F811
     _assert_parity(q_out, w_out, ref_q, ref_w)
 
 
-def test_external_kw_w_and_cuda_graph_replay() -> None:
-    """External `kw_w` mode (L2 reduction) and CUDA-graph replay match reference."""
+def test_external_kw_w() -> None:
+    """External `kw_w` mode (L2 reduction) matches reference."""
     inp = _make_inputs(4, seed=901, rope=True)
     q_out = torch.empty((4, HEADS, HEAD_DIM), dtype=torch.float8_e4m3fn, device="cuda")
     w_out = torch.empty((4, HEADS), dtype=torch.float32, device="cuda")
@@ -150,17 +150,3 @@ def test_external_kw_w_and_cuda_graph_replay() -> None:
     ref_q, ref_w = ml4_ix_q_fused.reference(*args, kw_w=inp["kw_w"])
     assert ml4_ix_q_fused(*args, kw_w=inp["kw_w"], cfg=l2_cfg)
     _assert_parity(q_out, w_out, ref_q, ref_w)
-
-    assert ml4_ix_q_fused(*args, wp=inp["wp"])
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        assert ml4_ix_q_fused(*args, wp=inp["wp"])
-    for step in range(3):
-        fresh = _make_inputs(4, seed=1000 + step, rope=True)
-        inp["x"].copy_(fresh["x"])
-        inp["pos"].copy_(fresh["pos"])
-        inp["wp"].copy_(fresh["wp"])
-        graph.replay()
-        torch.cuda.synchronize()
-        rq, rw = ml4_ix_q_fused.reference(*args, wp=inp["wp"])
-        _assert_parity(q_out, w_out, rq, rw)

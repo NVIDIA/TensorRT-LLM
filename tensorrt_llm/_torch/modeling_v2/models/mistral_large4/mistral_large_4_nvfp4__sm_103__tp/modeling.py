@@ -446,8 +446,6 @@ class MistralLarge4TpModelingV2(DecoderModel):
         )
         # The decode selector, by the scorer's column count: cute_dsl_radix_topk_decode's
         # handle (built once) at a width it serves, else none and the trtllm op selects.
-        # MV2-EXCEPTION(modelcore): max_seq_len and KV cache layout are finalized by the engine
-        # on the first step; fixed once here and never re-derived on subsequent steps.
         lo, hi = _TOPK_DECODE_COLUMNS
         if not (lo <= self._max_ctx_len <= hi):
             self._ix_topk = None

@@ -67,8 +67,6 @@ class MoeCombine(OpWrapper):
             return lamport_moe_combine(
                 partial, shared, residual, norm_weight, eps, counts, comm.lamport
             )
-        # MV2-EXCEPTION(op): shape-boundary fallback past one_shot_max_rows (512) uses
-        # a2a_moe_combine/reducescatter + add + optional flashinfer_rmsnorm in sequence.
         if comm.a2a is not None:
             routed = a2a_moe_combine(partial, comm.a2a)
         else:

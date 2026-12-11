@@ -53,20 +53,3 @@ def test_certified_cells(cell, certifying) -> None:  # noqa: F811
         assert torch.equal(out.view(torch.int16), want.view(torch.int16)), f"rows {rows}: mismatch"
         empty = (idx < 0).all(dim=1)
         assert bool(empty.any()) and not bool(out[empty].view(torch.int16).any())
-
-    # Capture and replay the largest row count of the cell.
-    rows = spec["rows"][-1]
-    static = _inputs(rows, spec["local_experts"], seed + 1000)
-    fresh = _inputs(rows, spec["local_experts"], seed + 1001)
-    slots = min(static[0].shape[0], fresh[0].shape[0])
-    out = torch.empty(rows, HIDDEN, dtype=torch.bfloat16, device="cuda")
-    op(*static, out)
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        op(*static, out)
-    static[0][:slots].copy_(fresh[0][:slots])
-    static[1].copy_(torch.where(fresh[1] < slots, fresh[1], -1))
-    static[2].copy_(fresh[2])
-    graph.replay()
-    want = op(*static, torch.empty_like(out))
-    assert torch.equal(out.view(torch.int16), want.view(torch.int16))

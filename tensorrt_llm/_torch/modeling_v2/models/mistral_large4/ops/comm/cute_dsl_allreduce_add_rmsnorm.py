@@ -462,8 +462,6 @@ class CuteDslAllreduceAddRmsnormNvfp4(OpWrapper):
                 *tail(workspace, fused=True),
             )  # fmt: skip
             return norm, codes.view(torch.uint8), scales.view(torch.float8_e4m3fn).view(-1)
-        # MV2-EXCEPTION(op): shape-boundary fallback past ONE_SHOT_ROWS uses two-shot
-        # cute_dsl_allreduce_add_rmsnorm followed by fp4_quantize.
         cute_dsl_allreduce_add_rmsnorm(partial, residual, weight, norm, workspace)
         codes, scales = fp4_quantize(norm, global_scale, _SF_VEC, False, False)
         return norm, codes, scales.view(torch.float8_e4m3fn).view(-1)
@@ -564,8 +562,6 @@ class CuteDslAllreduceAdd2Rmsnorm(OpWrapper):
                 partial, partial2, residual, weight, out, residual, *tail(workspace, fused=True)
             )
             return out
-        # MV2-EXCEPTION(op): shape-boundary fallback past ONE_SHOT_ROWS sums partials then runs
-        # two-shot cute_dsl_allreduce_add_rmsnorm.
         return cute_dsl_allreduce_add_rmsnorm(
             torch.add(partial, partial2), residual, weight, out, workspace
         )

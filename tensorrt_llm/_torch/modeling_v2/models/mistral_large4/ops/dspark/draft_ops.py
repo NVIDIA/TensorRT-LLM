@@ -136,7 +136,6 @@ class TritonDraftAttention(OpWrapper):
         scale: float,
         window: int,
     ) -> torch.Tensor:
-        # MV2-EXCEPTION(op): companion split-K partial and combine kernels forming one reduction
         batch, block, heads, _ = query.shape
         qrows = block * heads
         page = pool.shape[1]
@@ -587,7 +586,6 @@ class TritonMarkovLogits(OpWrapper):
     def __call__(
         self, base: torch.Tensor, bias: torch.Tensor, out: torch.Tensor | None = None
     ) -> torch.Tensor:
-        # MV2-EXCEPTION(op): companion chunked logit-add/argmax and reduction-finish kernels
         batch, vocab = bias.shape
         chunks = triton.cdiv(vocab, _ARGMAX_BLOCK)
         part_max = bias.new_empty((batch, chunks), dtype=torch.float32)

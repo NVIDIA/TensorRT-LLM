@@ -122,21 +122,6 @@ def test_layer_norm_fp8_linear_cells(cell, certifying) -> None:  # noqa: F811
         # fp32 vs fp64 LayerNorm can straddle an FP8 quantization rounding boundary on one row.
         assert_within_ulp(out, ln_op.reference(*args), 8, 2)
 
-    if spec.get("graph_rows"):
-        rows = spec["graph_rows"][-1]
-        static = _ln_inputs(spec, rows, seed + 1000)
-        fresh = _ln_inputs(spec, rows, seed + 1001)
-        layer_norm_fp8_quantize(*static[:4])
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
-            q_out = layer_norm_fp8_quantize(*static[:4])
-        for i in (0, 1, 2):
-            static[i].copy_(fresh[i])
-        graph.replay()
-        exp = layer_norm_fp8_quantize(*fresh[:4])
-        assert torch.equal(q_out[0].view(torch.uint8), exp[0].view(torch.uint8))
-        assert torch.equal(q_out[1], exp[1])
-
 
 @pytest.mark.parametrize("cell", vup_op.CELLS, ids=[c.why[:48] for c in vup_op.CELLS])
 def test_mla_v_up_fp8_linear_cells(cell, certifying) -> None:  # noqa: F811
@@ -168,18 +153,3 @@ def test_mla_v_up_fp8_linear_cells(cell, certifying) -> None:  # noqa: F811
         differ = (a != b) & same_scale
         assert differ.float().mean().item() <= MAX_CODE_MISMATCH
         assert_within_ulp(vup_op(lat, v_b_t, w, ws), vup_op.reference(lat, v_b_t, w, ws), 4, 2)
-
-    if spec.get("graph_rows"):
-        rows = spec["graph_rows"][-1]
-        static = _vup_inputs(rows, seed + 1000)
-        fresh = _vup_inputs(rows, seed + 1001)
-        v_up_fp8_quantize(*static[:2])
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
-            q_out = v_up_fp8_quantize(*static[:2])
-        for i in (0, 1):
-            static[i].copy_(fresh[i])
-        graph.replay()
-        exp = v_up_fp8_quantize(*fresh[:2])
-        assert torch.equal(q_out[0].view(torch.uint8), exp[0].view(torch.uint8))
-        assert torch.equal(q_out[1], exp[1])

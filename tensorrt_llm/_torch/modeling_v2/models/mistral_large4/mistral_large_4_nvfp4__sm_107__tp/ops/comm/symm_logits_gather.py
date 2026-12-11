@@ -74,9 +74,6 @@ def build_workspace(
     return LogitsGatherWorkspace(rank, world, rows, shard, buffer, handle, peer_slots)
 
 
-# MV2-EXCEPTION(op): scatter_shard_kernel, symmetric-memory barrier, and softcap_gather_kernel
-# form a tightly coupled collective gather + softcap fusion over a single shared symmetric buffer
-# slot; splitting them into separate ops would expose an unsynchronized intermediate peer buffer.
 class SymmLogitsGatherSoftcap(OpWrapper):
     """``cap * tanh(allgather(local, dim=-1).float() / cap)`` over the workspace's ranks.
 

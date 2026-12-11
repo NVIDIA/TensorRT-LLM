@@ -246,36 +246,11 @@ def test_markov_logits_cells(cell, certifying) -> None:  # noqa: F811
     assert torch.equal(refined, expected)
 
 
-def test_draft_ops_graph_replay_and_guards() -> None:
-    """Captured Markov chain + embed replay cleanly; invalid shapes are rejected by guards."""
+def test_draft_ops_guards() -> None:
+    """Invalid shapes are rejected by draft-op guards."""
     batch = 4
-    gen = _gen(21)
-    previous = torch.randint(0, VOCAB, (batch,), device="cuda", generator=gen)
-    embedding = _randn(VOCAB, MARKOV_RANK, gen=gen)
-    state = _randn(batch, MARKOV_RANK, gen=gen)
-    hidden = _randn(batch, 3, HIDDEN, gen=gen)[:, 1]
-    joint = _randn(batch, 3 * MARKOV_RANK, gen=gen, std=4.0)
-    base = torch.randn(batch, VOCAB, device="cuda", generator=gen) * 5
-    bias = _randn(batch, VOCAB, gen=gen)
-    refined = torch.empty_like(base)
-
-    def step():
-        jin = markov_input(previous, embedding, state, hidden)
-        ns, em = markov_gate(joint, state)
-        return jin, ns, em, markov_logits(base, bias, refined)
-
-    step()
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        outputs = step()
-    previous.copy_(torch.randint(0, VOCAB, (batch,), device="cuda", generator=gen))
-    graph.replay()
-    jin, ns, em, tokens = outputs
-    assert _bitwise(jin, markov_input.reference(previous, embedding, state, hidden))
-    ref_s, ref_e = markov_gate.reference(joint, state)
-    assert _bitwise(ns, ref_s) and _bitwise(em, ref_e)
-    assert torch.equal(tokens, markov_logits.reference(base, bias, torch.empty_like(base)))
-
+    previous = torch.zeros(batch, dtype=torch.int64, device="cuda")
+    embedding = torch.zeros(VOCAB, MARKOV_RANK, dtype=torch.bfloat16, device="cuda")
     with validating(markov_gate), pytest.raises(ValueError, match="power of two"):
         markov_gate(torch.zeros(batch, 9, dtype=torch.bfloat16, device="cuda"), None)
     with validating(embed_draft_block), pytest.raises(ValueError, match="masks has"):

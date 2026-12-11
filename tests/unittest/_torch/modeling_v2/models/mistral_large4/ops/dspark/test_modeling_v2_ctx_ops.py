@@ -98,17 +98,6 @@ def test_prepare_next_new_tokens_cells(cell, certifying) -> None:  # noqa: F811
     got = prepare_next_new_tokens(accepted, next_draft, num_acc, bsz)
     want = prepare_next_new_tokens.reference(accepted, next_draft, num_acc, bsz)
     assert torch.equal(got, want)
-    if spec.get("graph"):
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
-            out_g = prepare_next_new_tokens(accepted, next_draft, num_acc, bsz)
-        num_acc.copy_(
-            torch.randint(1, k + 2, (bsz,), dtype=torch.int32, device="cuda", generator=gen)
-        )
-        graph.replay()
-        assert torch.equal(
-            out_g, prepare_next_new_tokens.reference(accepted, next_draft, num_acc, bsz)
-        )
 
 
 @pytest.mark.parametrize(

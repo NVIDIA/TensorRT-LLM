@@ -580,8 +580,6 @@ class Ml4IxQFused(OpWrapper):
             return True
         if cfg is not None:
             return False
-        # MV2-EXCEPTION(op): shape-boundary fallback past MAX_TOKENS (8) runs layer_norm +
-        # ml4_mx_gemv + ssmax_indexer_q_side_fused while preserving side-stream keys_ready overlap.
         qn = _layer_norm(x, norm_weight, norm_bias, eps)
         q = torch.reshape(_ml4_mx_gemv(qn, weight, weight_scale), [rows, HEADS, -1])
         if keys_ready is not None:

@@ -548,14 +548,10 @@ class MistralLarge4TpModelingV2(DecoderModel):
 
     def _derive_first_step(self, md) -> None:
         """Fix engine-owned KV layout and max_seq_len-dependent selectors once."""
-        # MV2-EXCEPTION(modelcore): max_seq_len and KV cache manager layout are finalized by the
-        # engine on the first eager step; derived once per KV cache manager instance.
         if md.kv_cache_manager is self._derived_for:
             return
         dev = torch.cuda.current_device()
         mgr = md.kv_cache_manager
-        # MV2-EXCEPTION(routing): the runtime KV cache manager instance is built after routing;
-        # decline an incompatible pool layout explicitly here with the reason.
         if getattr(mgr, "latent_layout", None) != _LATENT_LAYOUT:
             raise RuntimeError(
                 f"this target attends over an {_LATENT_LAYOUT} latent pool with owner-only "
@@ -1039,8 +1035,6 @@ class PrefillTarget(_TpTargetBase):
         if plan is None:
             plan = step["ix_plan"] = self._ix_plan(step)
         if self._gvr_ws is None:
-            # MV2-EXCEPTION(modelcore): GVR prefill workspace and tile launchers depend on
-            # max_seq_len and prefill_logits_budget derived on the first context step; warmed once.
             self._gvr_ws = gvr_workspace(q_fp8.device)
             t0 = time.monotonic()
             calls = gvr_warmup(
@@ -1126,8 +1120,6 @@ class PrefillTarget(_TpTargetBase):
         core = self.core
         if self._ws_buf is None:
             room = core.ctx_workspace_rows
-            # MV2-EXCEPTION(modelcore): held context workspace is sized by ctx_workspace_rows
-            # derived on the first context step; allocated once and reused across steps.
             self._ws_buf = torch.empty([room, core.lat_dim], dtype=torch.bfloat16, device=dev)
         else:
             room = min(core.ctx_workspace_rows, self._ws_buf.shape[0])

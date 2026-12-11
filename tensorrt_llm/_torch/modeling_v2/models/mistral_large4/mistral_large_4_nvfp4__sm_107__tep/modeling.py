@@ -120,17 +120,15 @@ from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.cute_ds
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.cute_dsl_indexer_k_cache_update import (  # noqa: E501
     cute_dsl_indexer_k_cache_update,
 )
-from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.cute_dsl_radix_topk_decode import (  # noqa: E501
-    build as build_ix_topk_decode,
-)
-from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.cute_dsl_radix_topk_decode import (  # noqa: E501
-    cute_dsl_radix_topk_decode,
-)
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.ds_mla_dequant_gather_tiled import (  # noqa: E501
     ds_mla_dequant_gather_tiled,
 )
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.ds_mla_rope_append import (
     ds_mla_rope_append,
+)
+from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.dsa_indexer_topk_decode import (  # noqa: E501
+    build_decode_topk_selector,
+    dsa_indexer_topk_decode,
 )
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.flash_mla_sparse_decode import (
     flash_mla_sparse_decode,
@@ -140,9 +138,6 @@ from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.flash_m
 )
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.indexer_k_cache_gather_op import (  # noqa: E501
     indexer_k_cache_gather_op,
-)
-from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.indexer_topk_decode import (
-    indexer_topk_decode,
 )
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.ssmax_indexer_q_side_fused import (  # noqa: E501
     ssmax_indexer_q_side_fused,
@@ -186,7 +181,6 @@ from ..common import (
     _MOE_ROUTING_METHOD,
     _NVFP4_SF_LINEAR,
     _NVFP4_SF_VEC,
-    _TOPK_DECODE_COLUMNS,
     _ctx_host_offsets,
     _ctx_kv_offsets,
     _ctx_workspace_rows,
@@ -358,8 +352,8 @@ class MistralLarge4TepModelingV2(DecoderModel):
         # The engine's sizes, fixed on the first step (`_derive_first_step`).
         self.prefill_logits_budget = 0
         self.ctx_workspace_rows = 0
-        # The decode top-k's handle, built on the first step at a scorer width it serves.
-        self._ix_topk = None
+        # The decode top-k selector, fixed on the first step from max_seq_len.
+        self._ix_topk_selector = None
         self._ix_logits = None
         self._prefill = self._decode = None
 
@@ -444,15 +438,12 @@ class MistralLarge4TepModelingV2(DecoderModel):
             f"modeling_v2 Mistral Large 4 NVFP4: sized from the engine: prefill logits budget "
             f"{self.prefill_logits_budget}, context workspace {self.ctx_workspace_rows} rows"
         )
-        # The decode selector, by the scorer's column count: cute_dsl_radix_topk_decode's
-        # handle (built once) at a width it serves, else none and the trtllm op selects.
-        # MV2-EXCEPTION(modelcore): max_seq_len and KV cache layout are finalized by the engine
-        # on the first step; fixed once here and never re-derived on subsequent steps.
-        lo, hi = _TOPK_DECODE_COLUMNS
-        if not (lo <= self._max_ctx_len <= hi):
-            self._ix_topk = None
-        elif self._ix_topk is None:
-            self._ix_topk = build_ix_topk_decode(dev, next_n=1)
+        # Fix decode top-k selector once from the engine's max_seq_len (first-step derivation).
+        self._ix_topk_selector = build_decode_topk_selector(
+            dev,
+            self._max_ctx_len,
+            self.idx_topk,
+        )
         if self._ix_logits is None:
             self._ix_logits = build_ix_logits(dev)
         # Both key-pool layouts: a launcher compiled for a contiguous view addresses a strided
@@ -627,15 +618,11 @@ class PrefillTarget:
                 step["scheduler_metadata_buffer"],
                 core._max_ctx_len,
             )
-            if next_n != 1 or core._ix_topk is None:
-                indexer_topk_decode(
-                    logits, kv_lens, topk_buf[tc:], next_n, core.idx_topk, 1,
-                    step["radix_aux_indices"], step["radix_aux_logits"],
-                )  # fmt: skip
-            else:
-                cute_dsl_radix_topk_decode(
-                    logits, kv_lens, topk_buf[tc:], next_n=1, compiled=core._ix_topk
-                )
+            dsa_indexer_topk_decode(
+                logits, kv_lens, topk_buf[tc:], next_n,
+                step["radix_aux_indices"], step["radix_aux_logits"],
+                selector=core._ix_topk_selector,
+            )  # fmt: skip
 
     def _ix_plan(self, step) -> list[SimpleNamespace]:
         """Plan the context rows and key windows scored by each query tile.
@@ -1170,13 +1157,11 @@ class DecodeTarget:
             step["scheduler_metadata_buffer"],
             core._max_ctx_len,
         )
-        if next_n != 1 or core._ix_topk is None:
-            indexer_topk_decode(
-                logits, kv_lens, topk_buf, next_n, core.idx_topk, 1, step["radix_aux_indices"],
-                step["radix_aux_logits"],
-            )  # fmt: skip
-        else:
-            cute_dsl_radix_topk_decode(logits, kv_lens, topk_buf, next_n=1, compiled=core._ix_topk)
+        dsa_indexer_topk_decode(
+            logits, kv_lens, topk_buf, next_n,
+            step["radix_aux_indices"], step["radix_aux_logits"],
+            selector=core._ix_topk_selector,
+        )  # fmt: skip
 
     def _mlp(self, o, L):
         """This rank's share of the layer's MLP, a partial sum: the dense SwiGLU slice on the

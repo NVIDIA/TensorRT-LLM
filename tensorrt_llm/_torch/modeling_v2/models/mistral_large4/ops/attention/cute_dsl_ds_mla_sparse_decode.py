@@ -838,7 +838,6 @@ class CuteDslDsMlaSparseDecode(OpWrapper):
         stride_factor: int = 0,
         layer_id: int = 0,
     ) -> torch.Tensor:
-        # MV2-EXCEPTION(op): companion split-K partial and combine kernels for SM107 low-row decode
         direct = req_id is not None and block_table is not None
         rows = q.shape[0]
         if direct:
@@ -1072,8 +1071,6 @@ class CuteDslDsMlaSparseDecodeVUp(OpWrapper):
         lat_out: torch.Tensor | None = None,
         v_b_t: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        # MV2-EXCEPTION(op): companion split-K partial + fused combine+V-up kernels for rows <= 8,
-        # and shape-boundary fallback to cute_dsl_ds_mla_sparse_decode + bmm_out for rows > 8.
         direct = req_id is not None and block_table is not None
         rows = q.shape[0]
         if not supports_fused_vup(rows, compiled):

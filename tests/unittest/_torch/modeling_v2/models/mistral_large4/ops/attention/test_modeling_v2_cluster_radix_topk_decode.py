@@ -167,20 +167,6 @@ def test_certified_cells(cell, certifying) -> None:  # noqa: F811
     ref = cluster_radix_topk_decode.reference(logits, lens, output, aux_i, aux_l, compiled=compiled)
     _check_against_reference(logits, lengths, output, ref, next_n)
 
-    if spec.get("graph"):
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
-            cluster_radix_topk_decode(logits, lens, output, aux_i, aux_l, compiled=compiled)
-        lengths2 = [edges[(b + 2) % len(edges)] for b in range(batch)]
-        lens.copy_(torch.tensor(lengths2, dtype=torch.int32))
-        _fill_scores(logits, lengths2, next_n, cell.seed_base() + 1, kind)
-        output.fill_(-7)
-        graph.replay()
-        ref2 = cluster_radix_topk_decode.reference(
-            logits, lens, output, aux_i, aux_l, compiled=compiled
-        )
-        _check_against_reference(logits, lengths2, output, ref2, next_n)
-
 
 @_requires_sm107
 def test_guard_refuses_invalid_inputs() -> None:

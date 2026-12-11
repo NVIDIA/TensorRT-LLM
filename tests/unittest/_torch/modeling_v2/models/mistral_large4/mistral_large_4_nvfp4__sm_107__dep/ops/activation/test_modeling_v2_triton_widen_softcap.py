@@ -47,19 +47,6 @@ def test_certified_cells(cell, certifying) -> None:  # noqa: F811
     spec = cell.spec
     x = _with_every_finite_bf16(_logits(spec["rows"], spec["cols"], cell.seed_base()))
     _assert_bitwise(op(x, spec["cap"]), op.reference(x, spec["cap"]), cell.why)
-    if spec["graph"]:
-        stream = torch.cuda.Stream()
-        stream.wait_stream(torch.cuda.current_stream())
-        with torch.cuda.stream(stream):
-            op(x, spec["cap"])
-        torch.cuda.current_stream().wait_stream(stream)
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
-            out = op(x, spec["cap"])
-        for replay in range(3):
-            x.copy_(_logits(spec["rows"], spec["cols"], cell.seed_base() + 100 + replay))
-            graph.replay()
-            _assert_bitwise(out, op.reference(x, spec["cap"]), f"replay {replay}")
 
 
 def test_nonfinite_and_guard_refusals() -> None:

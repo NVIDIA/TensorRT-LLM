@@ -76,9 +76,6 @@ class FlashMlaSparseCtx(OpWrapper):
         idx_topk: int,
         recompute_idx: bool,
     ) -> torch.Tensor:
-        # MV2-EXCEPTION(op): companion KV dequant / index-mapping helpers and shape-boundary
-        # overflow fallback (flash_mla_sparse_prefill when group fits workspace, chunked
-        # flash_mla_sparse_decode when a single request exceeds ctx_workspace_rows).
         if group.n_kv is None:
             slots = convert_req_index_to_global(
                 req_idx,

@@ -203,9 +203,6 @@ def _assert_ue8m0(s: torch.Tensor) -> None:
     bits = s.view(torch.int32)
     exp = (bits >> 23) & 0xFF
     exact = ((bits & 0x807FFFFF) == 0) & (exp > 0) & (exp < 255)
-    # MV2-EXCEPTION(routing): FP8 block scale values are known only after reading the checkpoint
-    # tensors; V2 requires exact UE8M0 power-of-two scales (unlike V1 resmoothing), so decline here
-    # with an explicit ValueError.
     if not bool(exact.all()):
         raise ValueError(
             f"weight_scale: {int((~exact).sum())} of {s.numel()} block scales are not a positive "
@@ -511,9 +508,6 @@ def _check_expert_scalars(scalars: dict[str, torch.Tensor], d) -> None:
                     f"layers.{i}: {proj}.{s} of expert {int(bad[0])} is {t[bad[0]].item()!r}, "
                     "not a positive finite scale"
                 )
-        # MV2-EXCEPTION(routing): w1/w3 scalar equality and layer-wide input_scale uniformity
-        # required by the fused NVFP4 MoE runner are known only after reading the checkpoint
-        # scalars; decline an incompatible checkpoint here with an explicit ValueError.
         for s in EXPERT_SCALARS:
             bad = (v["w1", s] != v["w3", s]).nonzero().flatten()
             if bad.numel() != 0:

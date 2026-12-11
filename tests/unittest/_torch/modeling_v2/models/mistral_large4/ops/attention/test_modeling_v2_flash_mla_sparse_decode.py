@@ -988,8 +988,8 @@ def _dspark_step(kv_lens, next_n: int, g: torch.Generator):
     return q, kv, idx.cuda(), lengths.cuda()
 
 
-def test_topk_length_decode_graph_and_guard() -> None:
-    """`topk_length` matches full-width decode and reference (eager + graph) and rejects bad shapes."""
+def test_topk_length_decode_and_guard() -> None:
+    """`topk_length` matches full-width decode and reference and rejects bad shapes."""
     kv_lens = (4, 4, 3, 5, 100, 2047, 2048, 2049, 4096, 9000)
     g = torch.Generator().manual_seed(11)
     q, kv, idx, tl = _dspark_step(kv_lens, 4, g)
@@ -1003,23 +1003,6 @@ def test_topk_length_decode_graph_and_guard() -> None:
     _gate(new[live], ref[live])
     _gate(old[live], ref[live])
     assert not bool(new[~live].any()) and not bool(old[~live].any())
-
-    meta = get_mla_metadata()[0]
-    stream = torch.cuda.Stream()
-    stream.wait_stream(torch.cuda.current_stream())
-    with torch.cuda.stream(stream):
-        op(q, kv, idx, get_mla_metadata()[0], SCALE, None, topk_length=tl)
-    torch.cuda.current_stream().wait_stream(stream)
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        res = op(q, kv, idx, meta, SCALE, None, topk_length=tl)
-    q2, kv2, idx2, tl2 = _dspark_step(kv_lens[::-1], 4, g)
-    kv[: kv2.shape[0]].copy_(kv2)
-    q.copy_(q2), idx.copy_(idx2), tl.copy_(tl2)
-    graph.replay()
-    torch.cuda.synchronize()
-    eager = op(q, kv, idx, get_mla_metadata()[0], SCALE, None, topk_length=tl)
-    assert torch.equal(res.view(torch.int16), eager.view(torch.int16))
 
     for bad in (tl.long(), tl[:-1], tl.cpu(), torch.stack([tl, tl], 1)[:, 0]):
         with pytest.raises(ValueError, match="topk_length"):

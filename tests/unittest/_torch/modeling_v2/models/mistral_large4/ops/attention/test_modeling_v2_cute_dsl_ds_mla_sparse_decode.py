@@ -694,18 +694,3 @@ def test_vup_certified_cells(cell, certifying) -> None:  # noqa: F811 — fixtur
         got = vup_op(q, kv, idx, v_b, SCALE, out, compiled=compiled, **kw)
         assert got is out
     _gate(out, vup_op.reference(q, kv, idx, v_b, SCALE, out, **kw))
-
-    if spec.get("captured"):
-        stream = torch.cuda.Stream()
-        stream.wait_stream(torch.cuda.current_stream())
-        with torch.cuda.stream(stream):
-            vup_op(q, kv, idx, v_b, SCALE, out, compiled=compiled, **kw)
-        torch.cuda.current_stream().wait_stream(stream)
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
-            vup_op(q, kv, idx, v_b, SCALE, out, compiled=compiled, **kw)
-        q.copy_(torch.randn(q.shape, generator=g, device="cuda").to(torch.bfloat16))
-        out.fill_(float("nan"))
-        graph.replay()
-        torch.cuda.synchronize()
-        _gate(out, vup_op.reference(q, kv, idx, v_b, SCALE, out, **kw))

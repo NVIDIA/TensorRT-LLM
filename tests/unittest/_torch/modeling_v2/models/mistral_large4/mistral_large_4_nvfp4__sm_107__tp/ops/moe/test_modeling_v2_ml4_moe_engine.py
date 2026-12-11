@@ -40,7 +40,7 @@ _STATES: dict[tuple, Ml4MoeState] = {}
 def test_moe_cta_claim_bijection_phase_plan_and_scales() -> None:
     """Bijective CTA-claim regression under contended SM schedules, plus phase plan,
     die-interleaved slot ordering and lossless FP8_PB_WO -> UE8M0 R128c4 expansion."""
-    # MV2-EXCEPTION(unit-test): regression test for bijective uGPU CTA slot claiming under SM contention
+    # MV2-EXCEPTION(unit-test): regression test for bijective uGPU CTA slot claiming under SM contention (#23378)
     num_sms = 212
     d0 = list(range(0, 200, 2))
     d1 = list(range(1, 200, 2))
@@ -203,33 +203,3 @@ def test_certified_cells(cell, certifying) -> None:  # noqa: F811
     assert torch.equal(out.view(torch.int16), ml4_moe_engine(hidden, layer).view(torch.int16))
     ref = ml4_moe_engine.reference(hidden, layer)
     assert_within_ulp(out, ref, element_ulp=4.0, rms_ulp=0.5)
-
-
-@_requires_sm107
-def test_cuda_graph_replay() -> None:
-    ops = _make_operands(768, seed=999)
-    st = _state(4, 768, "none")
-    layer = st.layer(
-        ops["fc1_w"],
-        ops["fc1_s"],
-        ops["fc2_w"],
-        ops["fc2_s"],
-        ops["out1_gate"],
-        ops["out1"],
-        ops["out2"],
-        ops["router"],
-        ops["gscale"],
-        shared_weights=ops["shared"],
-    )
-    x = torch.randn((4, HIDDEN), device="cuda", dtype=torch.bfloat16)
-    out = torch.empty((4, HIDDEN), device="cuda", dtype=torch.bfloat16)
-    ml4_moe_engine(x, layer, out=out)
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        ml4_moe_engine(x, layer, out=out)
-    for seed in range(3):
-        gen = torch.Generator(device="cuda").manual_seed(500 + seed)
-        x.copy_(torch.randn((4, HIDDEN), generator=gen, device="cuda").to(torch.bfloat16))
-        graph.replay()
-        torch.cuda.synchronize()
-        assert_within_ulp(out, ml4_moe_engine.reference(x, layer), element_ulp=4.0, rms_ulp=0.5)

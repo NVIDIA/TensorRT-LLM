@@ -618,8 +618,6 @@ class Ml4MxGemvSwiglu(OpWrapper):
             raise ValueError(
                 f"ml4_mx_gemv_swiglu: unsupported shape (m={m}, n={n}, k={k}, ugpu={placed is not None})"
             )
-        # MV2-EXCEPTION(op): shape-boundary fallback past MAX_TOKENS (or unconfigured shape)
-        # executes flashinfer_silu_and_mul followed by ml4_mx_gemv in sequence.
         act = _silu_and_mul(gate_up)
         return ml4_mx_gemv(act, weight, weight_scale)
 

@@ -310,8 +310,6 @@ class CuteDslGvrTopkPrefill(OpWrapper):
         workspace: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         if input_values.shape[1] <= top_k:
-            # MV2-EXCEPTION(op): short-row fallback uses elementwise torch ops because the GVR
-            # engine does not serve blocks with width <= top_k where every row is an identity prefix
             ident = torch.arange(top_k, dtype=torch.int32, device=output_indices.device)
             empty = torch.full((), -1, dtype=torch.int32, device=output_indices.device)
             lengths = (row_ends - row_starts)[:, None]
