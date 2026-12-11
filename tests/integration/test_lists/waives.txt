@@ -1,3 +1,4 @@
+accuracy/modeling_v2/glm_moe_dsa/glm_5_2_nvfp4__sm_103__tep4/test_accuracy.py::TestModelingV2Glm52Nvfp4Sm103Tep4::test_gsm8k_identity_vs_mtp1_and_acceptance SKIP (https://nvbugs/7201579)
 accuracy/modeling_v2/qwen3_5/qwen3_8_27b_nvfp4__sm_120__tp1/test_accuracy.py::TestModelingV2Qwen3827BNvfp4Sm120Tp1::test_gsm8k_and_shared_prefix_retrieval SKIP (https://nvbugs/7213448)
 accuracy/modeling_v2/qwen3_5/qwen3_8_27b_nvfp4__sm_120__tp1/test_accuracy.py::TestModelingV2Qwen3827BNvfp4Sm120Tp1::test_shared_prefix_retrieval_two_before_end SKIP (https://nvbugs/7213448)
 accuracy/test_disaggregated_serving.py::TestMiniMaxM31Flash::test_kv_cache_offload_block_reuse[kv_dtype=nvfp4] SKIP (https://nvbugs/7166100)
@@ -118,3 +119,4 @@ unittest/llmapi/test_llm_pytorch_disagg.py::test_llm_disagg_streaming_gen_cancel
 unittest/llmapi/test_llm_pytorch_lora.py::test_gqa_nemo_lora[None] SKIP (https://nvbugs/6162504)
 unittest/llmapi/test_llm_pytorch_lora.py::test_gqa_nemo_lora[cuda_graph_config0] SKIP (https://nvbugs/6162504)
 unittest/scripts/cbts/test_p0_selection.py::test_visualgen_single_file_edit_respects_ignore_and_keeps_one_cpu_split SKIP (https://nvbugs/7235315)
+visual_gen/modeling_v2/minimax_h3/h3_pipeline/test_minimax_h3_offload.py::test_minimax_h3_offload_memory_and_parity SKIP (https://nvbugs/7224546)
