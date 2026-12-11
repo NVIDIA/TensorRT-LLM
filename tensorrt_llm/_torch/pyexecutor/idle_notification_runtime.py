@@ -2181,9 +2181,11 @@ class IdleNotificationRuntime:
                 elif rank in uses:
                     direct_in = held[uses[rank]][rank][1:]
             else:
+                # Every rank closes its links and goes on to the fallback together: a close
+                # that fails is logged, and the rest still close.
                 for links in held.values():
                     for _, channel, _ in links.values():
-                        channel.close()
+                        _close_logged(channel.close, "a link")
                 uses = {}
                 if followers:
                     # Every rank takes this branch together, since the setups'
