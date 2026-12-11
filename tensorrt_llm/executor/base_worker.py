@@ -2146,8 +2146,7 @@ def _compute_pytorch_prompt_logprobs(
             not getattr(sampling_params, "exclude_input_from_output", True)):
         # A non-streamed output then starts with the prompt.
         output_ids = output_ids[len(generation_request.prompt_token_ids):]
-    # Single element list
-    first_generation_token = list(output_ids[:1])
+    first_generation_token = output_ids[:1]  # [] when no token was generated
     has_prompt_rows = context_logits is not None or compact_rows is not None
     if ((not has_prompt_rows or not first_generation_token)
             and result.is_sequence_final and result.finish_reasons
@@ -2161,12 +2160,12 @@ def _compute_pytorch_prompt_logprobs(
     # this request; an AssertionError would escape the batched response loop.
     if not has_prompt_rows:
         raise IncompleteContextLogitsError(
-            "context_logits must not be None when prompt_logprobs is requested."
-        )
+            "prompt logprobs were requested, but the engine returned no logits "
+            "for the prompt (a generation-only request runs no prefill)")
     if not first_generation_token:
         raise IncompleteContextLogitsError(
-            "first generation token must not be empty when prompt_logprobs is requested."
-        )
+            "prompt logprobs need the first generated token, which the last "
+            "prompt position scores, but the response has none")
     # Pass prompt_token_ids with an offset of 1 for correct mapping to the context logits
     prompt_token_ids = generation_result._generation_request.prompt_token_ids[
         1:] + first_generation_token
@@ -2185,7 +2184,8 @@ def _compute_pytorch_prompt_logprobs(
         tail = response.result.context_prompt_last_logprobs
         if tail is None:
             raise IncompleteContextLogitsError(
-                "Completed prompt must retain its last prediction row")
+                "prompt logprobs need the prompt's last prediction row, but "
+                "the response has none")
         # The executor already normalized the last row on the logits' device,
         # matching the other rows; normalizing it again on the host would not.
         rows = torch.cat([
@@ -2357,6 +2357,7 @@ def _maybe_wrap_response(
         if not response.result.is_final:
             worker._refused_client_ids.add(response.client_id)
             worker.abort_request(response.client_id)
+        release_undelivered_response(response)
         return ErrorResponse(response.client_id, str(error),
                              response.request_id)
     # Reading perf metrics deserializes the whole result, and the executor fills

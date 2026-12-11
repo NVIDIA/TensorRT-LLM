@@ -930,8 +930,9 @@ class CompletionRequest(OpenAIBaseModel):
             external_engine: Whether the generator is an external engine; an
                 echoed prompt then gets no prompt logprobs.
             encoder_decoder: Whether the model is an encoder-decoder (BART, T5),
-                whose prompt feeds the encoder; an echoed prompt then gets no
-                prompt logprobs.
+                whose prompt feeds the encoder; echo with logprobs is then
+                rejected, unless a disaggregated worker or an external engine
+                already skips prompt logprobs.
         """
         sampling_logprobs = None
         if self.logprobs:
@@ -971,15 +972,14 @@ class CompletionRequest(OpenAIBaseModel):
                 "returned.",
                 key="completion_echo_prompt_logprobs_external_engine")
             echo_prompt_logprobs = False
-        # Nor from an encoder-decoder model (BART, T5): the prompt feeds the
-        # encoder, and the engine scores only the decoder's start tokens.
+        # An encoder-decoder model (BART, T5) feeds the prompt to its encoder,
+        # which scores no prompt tokens. A response without them would leave a
+        # scoring client summing logprobs that are not there, so refuse it.
         if echo_prompt_logprobs and encoder_decoder:
-            logger.warning_once(
-                "Echoed /v1/completions prompts get no prompt logprobs from an "
-                "encoder-decoder model; only the generated tokens' logprobs "
-                "are returned.",
-                key="completion_echo_prompt_logprobs_encoder_decoder")
-            echo_prompt_logprobs = False
+            raise ValueError(
+                "echo with logprobs is not supported for encoder-decoder "
+                "models: their prompt feeds the encoder, which scores no "
+                "prompt tokens")
         sampling_params = SamplingParams(
             best_of=self.best_of,
             frequency_penalty=self.frequency_penalty,

@@ -3675,8 +3675,8 @@ class OpenAIServer(_VideoRoutesMixin):
                 # The generator that takes request data is the external-engine
                 # facade (ServeEngineLLM).
                 external_engine=self._takes_request_data(),
-                encoder_decoder=getattr(getattr(self, "model_config", None),
-                                        "is_encoder_decoder", False) is True)
+                encoder_decoder=getattr(self.model_config, "is_encoder_decoder",
+                                        False) is True)
             if not self._takes_request_data():
                 add_thinking_budget_logits_processor(
                     sampling_params,

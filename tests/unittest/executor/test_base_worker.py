@@ -338,31 +338,42 @@ def test_cancellation_between_prefill_chunks_without_prompt_logprobs(
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize("missing", ["first_token", "last_prompt_row"])
+@pytest.mark.parametrize(
+    "context_logits, rows, output, message",
+    [(None, [torch.zeros(2, 2, dtype=torch.float64)
+             ], [], "first generated token"),
+     (torch.zeros(3, 4), None, [], "first generated token"),
+     (None, [torch.zeros(2, 2, dtype=torch.float64)
+             ], [13], "last prediction row")],
+    ids=["first_token", "first_token_full_logits", "last_prompt_row"])
 def test_incomplete_prompt_logprobs_raise_the_per_request_error(
-        missing: str) -> None:
+        context_logits: torch.Tensor | None, rows: list[torch.Tensor] | None,
+        output: list[int], message: str) -> None:
     """These raise IncompleteContextLogitsError, which fails only one request."""
     generation_result = SimpleNamespace(
         _logprob_params=LogprobParams(prompt_logprobs=0),
         _streaming=False,
         _generation_request=SimpleNamespace(prompt_token_ids=[10, 11, 12]))
-    result = SimpleNamespace(
-        is_sequence_final=True,
-        finish_reasons=[FinishReason.LENGTH],
-        output_token_ids=[[] if missing == "first_token" else [13]])
-    response = SimpleNamespace(result=SimpleNamespace(
-        context_logits=None,
-        context_prompt_logprob_rows=[torch.zeros(2, 2, dtype=torch.float64)],
-        context_prompt_last_logprobs=None,
-        get_result=lambda: result))
-    with pytest.raises(base_worker.IncompleteContextLogitsError):
+    result = SimpleNamespace(is_sequence_final=True,
+                             finish_reasons=[FinishReason.LENGTH],
+                             output_token_ids=[output])
+    response = SimpleNamespace(
+        result=SimpleNamespace(context_logits=context_logits,
+                               context_prompt_logprob_rows=rows,
+                               context_prompt_last_logprobs=None,
+                               get_result=lambda: result))
+    with pytest.raises(base_worker.IncompleteContextLogitsError, match=message):
         base_worker._compute_pytorch_prompt_logprobs(generation_result,
                                                      response)
 
 
 @pytest.mark.cpu_only
+# A streamed output never repeats the prompt.
+@pytest.mark.parametrize("streaming, output_token_ids",
+                         [(False, [10, 11, 12, 13]), (True, [13])])
 def test_prompt_logprobs_take_the_first_token_after_a_prompt_in_the_output(
-        monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch: pytest.MonkeyPatch, streaming: bool,
+        output_token_ids: list[int]) -> None:
     """A non-streamed output starts with the prompt unless exclude_input_from_output."""
     calls = []
 
@@ -376,7 +387,7 @@ def test_prompt_logprobs_take_the_first_token_after_a_prompt_in_the_output(
     monkeypatch.setattr(base_worker, "compute_prompt_logprobs", compute)
     generation_result = SimpleNamespace(
         _logprob_params=LogprobParams(prompt_logprobs=0),
-        _streaming=False,
+        _streaming=streaming,
         _generation_request=SimpleNamespace(
             prompt_token_ids=[10, 11, 12],
             sampling_params=SamplingParams(exclude_input_from_output=False)))
@@ -384,14 +395,18 @@ def test_prompt_logprobs_take_the_first_token_after_a_prompt_in_the_output(
         result=SimpleNamespace(context_logits=object(),
                                context_prompt_logprob_rows=None,
                                get_result=lambda: SimpleNamespace(
-                                   output_token_ids=[[10, 11, 12, 13]])))
+                                   output_token_ids=[output_token_ids])))
     base_worker._compute_pytorch_prompt_logprobs(generation_result, response)
     assert calls == [[11, 12, 13]]
 
 
 @pytest.mark.cpu_only
-def test_successful_terminal_response_still_requires_prompt_logits() -> None:
+def test_successful_terminal_response_still_requires_prompt_logits(
+        monkeypatch: pytest.MonkeyPatch) -> None:
     """Missing requested logits are tolerated only for cancelled sequences."""
+    released = []
+    monkeypatch.setattr(base_worker, "release_undelivered_response",
+                        released.append)
     generation_result = SimpleNamespace(
         _logprob_params=LogprobParams(prompt_logprobs=0), _streaming=False)
     worker = SimpleNamespace(_results={7: generation_result})
@@ -409,7 +424,9 @@ def test_successful_terminal_response_still_requires_prompt_logits() -> None:
     # Fails this request alone: an exception would escape the batched loop.
     wrapped = base_worker._maybe_wrap_response(worker, response)
     assert isinstance(wrapped, ErrorResponse)
-    assert "context_logits must not be None" in wrapped.error_msg
+    assert "returned no logits for the prompt" in wrapped.error_msg
+    # The client gets only the error, so the response's exported handles go.
+    assert released == [response]
 
 
 @pytest.mark.cpu_only

@@ -50,6 +50,9 @@ _TEXT = {
     13: " cloud",
     20: " blue",
     21: " green",
+    # Byte tokens: both decode to U+FFFD.
+    30: "\ufffd",
+    31: "\ufffd",
 }
 
 # "<s>The sky is", as the model sees it.
@@ -149,22 +152,49 @@ def test_echo_with_logprobs_skips_prompt_logprobs_on_an_external_engine():
     assert warning_once.call_count == 1
 
 
+def test_echo_with_logprobs_is_rejected_on_an_encoder_decoder_model():
+    # An encoder-decoder model (BART, T5) feeds the prompt to its encoder, which scores no prompt
+    # tokens; a response without their logprobs would give a scoring client a log-likelihood of 0.
+    request = CompletionRequest(model="m", prompt="The sky is", echo=True, logprobs=1)
+    with pytest.raises(ValueError, match="encoder-decoder"):
+        request.to_sampling_params(backend="pytorch", encoder_decoder=True)
+
+
+@pytest.mark.parametrize(
+    "fields, external_engine",
+    [
+        ({"echo": True}, False),
+        ({"logprobs": 1}, False),
+        # These skip prompt logprobs before the encoder-decoder check.
+        (
+            {
+                "echo": True,
+                "logprobs": 1,
+                "disaggregated_params": DisaggregatedParams(request_type="generation_only"),
+            },
+            False,
+        ),
+        ({"echo": True, "logprobs": 1}, True),
+    ],
+)
+def test_encoder_decoder_models_serve_requests_without_prompt_logprobs(fields, external_engine):
+    request = CompletionRequest(model="m", prompt="The sky is", **fields)
+    params = request.to_sampling_params(
+        backend="pytorch", external_engine=external_engine, encoder_decoder=True
+    )
+    assert params.prompt_logprobs is None
+
+
 @pytest.mark.parametrize("higher_first", [True, False])
 def test_tokens_that_decode_to_the_same_text_keep_the_highest_logprob(higher_first: bool) -> None:
     # Byte tokens decode to U+FFFD, and SentencePiece tokens can differ only by a dropped
     # leading space. An echoed prompt token comes last among its position's candidates, so a
     # lower-ranked token sharing the top token's text must not replace its value: lm-eval
     # would then count the prompt token as greedy.
-    text = {30: "\ufffd", 31: "\ufffd", 32: " sky"}
-
-    class Tokenizer:
-        def decode(self, token_ids: int, **kwargs: object) -> str:
-            return text[token_ids]
-
-    candidates = [(30, Logprob(logprob=-0.5, rank=1)), (32, Logprob(logprob=-1.0, rank=2))]
+    candidates = [(30, Logprob(logprob=-0.5, rank=1)), (11, Logprob(logprob=-1.0, rank=2))]
     actual = (31, Logprob(logprob=-3.0, rank=7))
     entry = dict(candidates + [actual] if higher_first else [actual] + candidates)
-    result = create_completion_logprobs([31], Tokenizer(), [entry])
+    result = create_completion_logprobs([31], _Tokenizer(), [entry])
     assert result.token_logprobs == [-3.0]
     assert result.top_logprobs == [{"\ufffd": -0.5, " sky": -1.0}]
 
@@ -540,25 +570,12 @@ def test_the_completion_route_gives_postprocessing_the_prompt_ids(serve_env):
 
 
 @pytest.mark.threadleak(enabled=False)
-def test_the_completion_route_asks_an_encoder_decoder_model_for_no_prompt_logprobs(
+def test_the_completion_route_rejects_echo_logprobs_on_an_encoder_decoder_model(
     serve_env: ServeTestEnv,
 ) -> None:
-    # An encoder-decoder model (BART, T5) feeds the prompt to its encoder, and the engine scores
-    # only the decoder's start tokens, so echo asks it for no prompt logprobs.
+    # The route reads the model's config, and the request fails before it reaches the engine.
     server = serve_env.build_openai_server(AggConfig())
     server.model_config = SimpleNamespace(is_encoder_decoder=True)
-    server.generator.script(
-        ScriptedOutput(
-            steps=(
-                ScriptedStep(
-                    text="ok",
-                    token_ids=(7,),
-                    logprobs=({7: Logprob(logprob=-0.25, rank=1)},),
-                    finish_reason="length",
-                ),
-            ),
-        )
-    )
     client = serve_env.client(server.app)
 
     response = client.post(
@@ -572,9 +589,9 @@ def test_the_completion_route_asks_an_encoder_decoder_model_for_no_prompt_logpro
         },
     )
 
-    assert response.status_code == 200, response.text
-    assert server.generator.generate_calls[0].sampling_params.prompt_logprobs is None
-    assert response.json()["choices"][0]["logprobs"]["token_logprobs"] == [-0.25]
+    assert response.status_code == 400, response.text
+    assert "encoder-decoder" in response.text
+    assert server.generator.generate_calls == []
 
 
 @pytest.mark.threadleak(enabled=False)
