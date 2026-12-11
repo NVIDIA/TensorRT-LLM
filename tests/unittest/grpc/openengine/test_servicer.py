@@ -26,7 +26,12 @@ import tensorrt_llm.grpc.openengine.disagg as oe_disagg  # noqa: E402
 import tensorrt_llm.grpc.openengine.formatting as oe_formatting  # noqa: E402
 import tensorrt_llm.grpc.openengine.servicer as openengine_servicer  # noqa: E402
 import tensorrt_llm.grpc.openengine.streaming as oe_streaming  # noqa: E402
-from tensorrt_llm.grpc.openengine.bindings import generation_pb2, openengine_pb2_grpc  # noqa: E402
+from tensorrt_llm.grpc.openengine.bindings import (  # noqa: E402
+    generation_pb2,
+    openengine_pb2_grpc,
+    server_pb2,
+)
+from tensorrt_llm.grpc.openengine.control import OpenEngineControlServicer  # noqa: E402
 from tensorrt_llm.grpc.openengine.request_mapping import sampling_params_from_request  # noqa: E402
 from tensorrt_llm.grpc.openengine.servicer import OpenEngineInferenceServicer  # noqa: E402
 from tensorrt_llm.sampling_params import SamplingParams  # noqa: E402
@@ -1050,6 +1055,106 @@ def test_generate_maps_target_dp_rank_to_strict_scheduling(
     scheduling_params = llm.generate_kwargs["scheduling_params"]
     assert scheduling_params.attention_dp_rank == rank
     assert scheduling_params.attention_dp_relax is False
+
+
+@pytest.mark.asyncio
+async def test_remote_discovered_dp_rank_reaches_engine_request():
+    from tensorrt_llm.contracts.engine.v1 import bindings as engine_pb
+    from tensorrt_llm.llmapi.engine_client.grpc.capabilities import CapabilityCache
+    from tensorrt_llm.llmapi.engine_client.grpc.request_mapper import RequestMapper
+
+    caps_proto = engine_pb.capabilities_pb2.Capabilities(
+        parallel=engine_pb.capabilities_pb2.ParallelCapabilities(
+            tp=4, attention_dp_enabled=True, attention_dp_size=4
+        ),
+        sched=engine_pb.capabilities_pb2.SchedulingCapabilities(dp_targeting=True),
+    )
+    cache = CapabilityCache(caps_proto)
+    llm = _FakeLlm([])
+    llm._executor = SimpleNamespace(capabilities=cache)
+    mapper = RequestMapper(cache, tokenizer=llm.tokenizer)
+    submitted = []
+
+    def submit(**kwargs):
+        submitted.append(
+            mapper.prepare_request(
+                handle=1,
+                prompt_token_ids=[1, 2, 3],
+                sampling_params=SimpleNamespace(max_tokens=4, end_id=2),
+                scheduling_params=kwargs["scheduling_params"],
+                disaggregated_params=kwargs["disaggregated_params"],
+            ).request
+        )
+        return llm.result_handle
+
+    llm.generate_async = submit
+    inference = OpenEngineInferenceServicer(llm, model="test-model")
+    control = OpenEngineControlServicer(llm, "test-model", inference)
+    info = await control.GetServerInfo(server_pb2.GetServerInfoRequest(), FakeServicerContext())
+    assert info.parallelism.data_parallel_size == 4
+    assert info.extra["trtllm_supports_dp_rank_targeting"] is True
+
+    async def generate(rank):
+        context = FakeServicerContext(metadata=(("openengine-target-dp-rank", str(rank)),))
+        request = generation_pb2.GenerateRequest(
+            request_id=f"remote-dp-{rank}", model="test-model", prompt="hello"
+        )
+        request.extra.update({"request_type": "context_and_generation"})
+        async for _ in inference.Generate(request, context):
+            pass
+
+    await generate(1)
+    assert len(submitted) == 1
+    assert submitted[0].sched.attention_dp_rank == 1
+    assert submitted[0].sched.HasField("attention_dp_relax")
+    assert submitted[0].sched.attention_dp_relax is False
+    assert submitted[0].phase == engine_pb.common_pb2.PHASE_AGGREGATED
+    with pytest.raises(AbortError) as error:
+        await generate(4)
+    assert error.value.code == grpc.StatusCode.INVALID_ARGUMENT
+    assert len(submitted) == 1
+
+    # After a capability update, unknown topology must not become frontend DP=1.
+    cache.update(
+        engine_pb.capabilities_pb2.Capabilities(
+            sched=engine_pb.capabilities_pb2.SchedulingCapabilities(dp_targeting=True)
+        )
+    )
+    info = await control.GetServerInfo(server_pb2.GetServerInfoRequest(), FakeServicerContext())
+    assert not info.parallelism.HasField("data_parallel_size")
+    assert info.extra["trtllm_supports_dp_rank_targeting"] is False
+    with pytest.raises(AbortError) as error:
+        await generate(1)
+    assert error.value.code == grpc.StatusCode.UNIMPLEMENTED
+    assert len(submitted) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("phase", ["context_only", "generation_only"])
+async def test_remote_generate_rejects_disaggregation_before_submit(phase):
+    from tensorrt_llm.contracts.engine.v1 import bindings as engine_pb
+    from tensorrt_llm.llmapi.engine_client.grpc.capabilities import CapabilityCache
+
+    llm = _FakeLlm([])
+    caps = engine_pb.capabilities_pb2.Capabilities()
+    caps.disagg.transfer_backend = "nvlink_fabric"
+    llm._executor = SimpleNamespace(capabilities=CapabilityCache(caps))
+    inference = OpenEngineInferenceServicer(llm, model="test-model")
+    request = generation_pb2.GenerateRequest(
+        request_id="remote-disagg", model="test-model", prompt="hello"
+    )
+    if phase == "context_only":
+        request.extra.update({"request_type": phase})
+    else:
+        request.kv.session.session_id = "123"
+        request.kv.session.attributes_struct.update(
+            {"opaque_state": "AQ==", "first_gen_tokens": [10]}
+        )
+    with pytest.raises(AbortError) as error:
+        async for _ in inference.Generate(request, FakeServicerContext()):
+            pass
+    assert error.value.code == grpc.StatusCode.UNIMPLEMENTED
+    assert llm.generate_kwargs is None
 
 
 def test_generate_uses_rank_hint_for_first_conversation_turn() -> None:

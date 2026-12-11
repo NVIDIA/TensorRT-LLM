@@ -58,6 +58,27 @@ def test_format_bind_address_brackets_ipv6() -> None:
     assert _format_bind_address("[::1]", 8000) == "[::1]:8000"
 
 
+@pytest.mark.parametrize("option", ["enable_kv_cache_events", "openengine-enable-load-metrics"])
+def test_remote_openengine_rejects_local_kv_hooks_before_binding(monkeypatch, option):
+    from tensorrt_llm.llmapi import KVEventsConfig
+    from tensorrt_llm.llmapi.engine_client.grpc.capabilities import CapabilityCache
+
+    llm = SimpleNamespace(
+        args=SimpleNamespace(
+            kv_cache_config=SimpleNamespace(
+                kv_events_config=KVEventsConfig(
+                    enable_kv_cache_events=option == "enable_kv_cache_events"
+                )
+            ),
+            _enable_routing_load=option == "openengine-enable-load-metrics",
+        ),
+        _executor=SimpleNamespace(capabilities=CapabilityCache()),
+    )
+    monkeypatch.setattr(grpc.aio, "server", lambda *a, **kw: pytest.fail("gRPC server created"))
+    with pytest.raises(ValueError, match=option):
+        OpenEngineServer("127.0.0.1", 0, llm, "test-model")
+
+
 @pytest.mark.parametrize("fail_stop", [False, True])
 @pytest.mark.parametrize("fail_metrics", [False, True])
 @pytest.mark.parametrize("first_released", [0, 1])
@@ -741,6 +762,32 @@ def test_metrics_cli_rejects_incompatible_server_options(
     result = CliRunner().invoke(serve, ["nonexistent-model", *arguments])
     assert result.exit_code == 2
     assert message in result.output
+
+
+def test_cli_dispatches_remote_engine_to_openengine(monkeypatch, tmp_path):
+    import os
+
+    from click.testing import CliRunner
+
+    import tensorrt_llm.commands.serve as serve_mod
+    import tensorrt_llm.grpc.openengine.server as oe_server
+
+    captured = {}
+
+    def launch_server(**kwargs):
+        captured.update(kwargs)
+        captured["endpoint"] = os.environ["TLLM_ENGINE_ENDPOINT"]
+
+    monkeypatch.setattr(serve_mod, "get_is_diffusion_only_model", lambda _model: False)
+    monkeypatch.setattr(oe_server, "launch_server", launch_server)
+    result = CliRunner().invoke(
+        serve_mod.serve,
+        [str(tmp_path), "--grpc", "--grpc-protocol", "openengine"],
+        env={"TLLM_ENGINE_ENDPOINT": "127.0.0.1:50051"},
+    )
+    assert result.exit_code == 0, result.exception or result.output
+    assert captured["endpoint"] == "127.0.0.1:50051"
+    assert captured["llm_args"]["num_serve_frontends"] == 1
 
 
 @pytest.mark.parametrize(

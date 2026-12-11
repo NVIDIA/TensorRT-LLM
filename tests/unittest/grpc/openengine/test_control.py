@@ -439,20 +439,25 @@ async def test_model_info_capabilities_match_the_generate_path():
 
 
 @pytest.mark.asyncio
-async def test_remote_engine_capabilities_forwarded_to_openengine_info():
-    """Remote engine.v1 capabilities govern dp_targeting, cache_salt, and kv transfer backend."""
+@pytest.mark.parametrize("supported", [True, False, None], ids=["enabled", "disabled", "omitted"])
+async def test_remote_engine_capabilities_forwarded_to_openengine_info(supported):
     from tensorrt_llm.contracts.engine.v1 import bindings as engine_pb
     from tensorrt_llm.grpc.openengine.server import _kv_transfer_backend
     from tensorrt_llm.llmapi.engine_client.grpc.capabilities import CapabilityCache
 
     caps_proto = engine_pb.capabilities_pb2.Capabilities(
-        sched=engine_pb.capabilities_pb2.SchedulingCapabilities(
-            dp_targeting=False, conversation_id=True
+        parallel=engine_pb.capabilities_pb2.ParallelCapabilities(
+            tp=4, pp=2, cp=1, attention_dp_enabled=True, attention_dp_size=4
         ),
-        kv=engine_pb.capabilities_pb2.KvCapabilities(cache_salt=False),
+        model=engine_pb.capabilities_pb2.ModelCapabilities(
+            max_seq_len=2048, max_batch_size=6, max_num_tokens=4096
+        ),
         disagg=engine_pb.capabilities_pb2.DisaggCapabilities(transfer_backend="nvlink_fabric"),
     )
-    llm = _llm()
+    if supported is not None:
+        caps_proto.sched.dp_targeting = supported
+        caps_proto.kv.cache_salt = supported
+    llm = _llm(_kv_capacity={"maxNumBlocks": 100, "tokensPerBlock": 64})
     llm._executor.capabilities = CapabilityCache(caps_proto)
     servicer = OpenEngineControlServicer(
         llm, MODEL, _inference(), kv_transfer_backend=_kv_transfer_backend(llm)
@@ -462,9 +467,19 @@ async def test_remote_engine_capabilities_forwarded_to_openengine_info():
         server_pb2.GetServerInfoRequest(), FakeServicerContext()
     )
     model_info = await servicer.GetModelInfo(model_pb2.GetModelInfoRequest(), FakeServicerContext())
-    assert server_info.extra["trtllm_supports_dp_rank_targeting"] is False
-    assert model_info.generation.supports_cache_salt is False
-    assert _kv_transfer_backend(llm) == "nvlink_fabric"
+    health = await servicer.Health(lifecycle_pb2.HealthRequest(), FakeServicerContext())
+    assert server_info.extra["trtllm_supports_dp_rank_targeting"] is (supported is True)
+    assert server_info.parallelism.tensor_parallel_size == 4
+    assert server_info.parallelism.pipeline_parallel_size == 2
+    assert server_info.parallelism.data_parallel_size == (4 if supported is True else 1)
+    assert server_info.capacity.max_running_requests == 6
+    assert server_info.capacity.max_batched_tokens == 4096
+    assert server_info.capacity.kv_block_size == 64
+    assert not server_info.capacity.HasField("total_kv_blocks")
+    assert model_info.max_context_length == 2048
+    assert model_info.generation.supports_cache_salt is (supported is True)
+    assert not server_info.HasField("kv_connector")
+    assert all(check.name != "kv_connector" for check in health.checks)
 
 
 @pytest.mark.asyncio

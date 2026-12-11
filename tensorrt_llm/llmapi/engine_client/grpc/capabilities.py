@@ -20,6 +20,7 @@ from .errors import EngineStartupError
 
 __all__ = [
     "CapabilityCache",
+    "EngineParallelism",
     "FINGERPRINT_FILES",
     "FingerprintMismatch",
     "LocalTokenizerFingerprint",
@@ -312,6 +313,34 @@ _GUIDED_ONEOF_TO_CAP_KIND: dict[str, int] = {
 }
 
 
+@dataclasses.dataclass(frozen=True)
+class EngineParallelism:
+    tp: int | None
+    pp: int | None
+    cp: int | None
+    attention_dp_size: int | None
+    dp_targeting: bool
+
+    @classmethod
+    def from_capabilities(cls, caps: ProtoMessage) -> EngineParallelism:
+        dp_targeting = bool(caps.HasField("sched") and caps.sched.dp_targeting)
+        if not caps.HasField("parallel"):
+            return cls(None, None, None, None, dp_targeting)
+        parallel = caps.parallel
+        dp_size = (parallel.attention_dp_size or None) if parallel.attention_dp_enabled else 1
+        return cls(
+            parallel.tp or None, parallel.pp or None, parallel.cp or None, dp_size, dp_targeting
+        )
+
+    @property
+    def supports_dp_targeting(self) -> bool:
+        return self.dp_targeting and self.attention_dp_size is not None
+
+    @property
+    def omit_dp_hints(self) -> bool:
+        return not self.dp_targeting and self.attention_dp_size == 1
+
+
 class CapabilityCache:
     """Caches engine Capabilities snapshot and validates aggregated Requests pre-submit."""
 
@@ -323,6 +352,20 @@ class CapabilityCache:
     @property
     def capabilities(self) -> ProtoMessage:
         return self._caps
+
+    @property
+    def parallelism(self) -> EngineParallelism:
+        return EngineParallelism.from_capabilities(self._caps)
+
+    @property
+    def supports_cache_salt(self) -> bool:
+        caps = self._caps
+        return bool(caps.HasField("kv") and caps.kv.cache_salt)
+
+    @property
+    def supports_conversation_id(self) -> bool:
+        caps = self._caps
+        return bool(caps.HasField("sched") and caps.sched.conversation_id)
 
     @property
     def model(self) -> ProtoMessage:
@@ -665,6 +708,12 @@ class CapabilityCache:
         if sched.HasField("attention_dp_rank"):
             if sc is None or not sc.dp_targeting:
                 raise ValueError("sched.attention_dp_rank is not supported by this engine")
+            dp_size = EngineParallelism.from_capabilities(caps).attention_dp_size
+            if dp_size is not None and sched.attention_dp_rank >= dp_size:
+                raise ValueError(
+                    f"sched.attention_dp_rank must be in [0, {dp_size}), "
+                    f"got {sched.attention_dp_rank}"
+                )
         if sched.HasField("attention_dp_relax"):
             if sc is None or not sc.dp_targeting:
                 raise ValueError("sched.attention_dp_relax is not supported by this engine")
