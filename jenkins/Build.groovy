@@ -1047,7 +1047,7 @@ def launchStages(pipeline, cpu_arch, enableFailFast, globalVars)
                         stage("[${key}] Run") {
                             echoNodeAndGpuInfo(pipeline, key)
                             buildWheelInContainer(pipeline, [], X86_64_TRIPLE, false, false,
-                                "-a '90' -b Debug --micro_benchmarks -D ENABLE_NANOBIND_PROFILING=OFF -D ENABLE_NCCL_PROFILING=OFF", true)
+                                "-a '90' -b Debug --micro_benchmarks -D ENABLE_NANOBIND_PROFILING=ON -D ENABLE_NCCL_PROFILING=ON", true)
                         }
                     }
                 })
