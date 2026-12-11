@@ -10956,19 +10956,29 @@ class PyExecutor:
                                        None) is not None
         idle = (not control_pending and total_num_live_requests == 0
                 and len(waiting_queue) == 0)
+        # Without attention DP each rank reads its own live and waiting
+        # requests, and a fatal error clears them on its own rank only
+        # (_handle_errors), so the ranks' readings can differ. Every rank's
+        # fetch then starts with rank 0's count probe, and the vote follows
+        # only when that probe proposes to wait for a request
+        # (IdleRequestNotification.count): every rank follows rank 0's
+        # proposal, and a rank that still holds requests votes busy.
+        idle_vote = None
+        if notification_enabled and not self.enable_attention_dp:
+            holds_requests = (total_num_live_requests != 0
+                              or len(waiting_queue) != 0)
+
+            def idle_vote() -> bool:
+                return can_park_idle_requests(self, holds_requests)
+
         if idle:
-            if notification_enabled:
-                # All ranks enter this vote, before any owner-local predicate
-                # can make their collective/parking choices differ. The vote
-                # counts a held cancellation, transfers, retirement and a
-                # shutdown as busy: a fatal error sets is_shutdown on its own
-                # rank only (_handle_errors), so it must not decide entry.
-                # A fatal error that cleared this rank's live or waiting
-                # requests leaves its peers holding them on the busy path, so
-                # this rank skips the vote and joins them there; the count
-                # broadcast then carries its shutdown request.
-                idle = (not getattr(self, "_fatal_cleared_work", False)
-                        and can_park_idle_requests(self))
+            if notification_enabled and self.enable_attention_dp:
+                # With attention DP the live count and the waiting queue are
+                # the group's, and a fatal error is synchronized or raises, so
+                # every rank reaches this vote together. The vote counts a
+                # held cancellation, transfers, retirement and a shutdown as
+                # busy.
+                idle = can_park_idle_requests(self)
             else:
                 idle = (not self.is_shutdown and not pending_cancel_holds_vote
                         and not self._has_pending_connector_transfers()
@@ -11009,7 +11019,7 @@ class PyExecutor:
         else:
             timeout = datetime.timedelta(0)
 
-        idle_fetch = None
+        idle_fetch = idle_take = None
         # Don't block while a benchmark stage drains; wake up periodically
         # to report a stage that never reaches its budget.
         if (self._benchmark_sweep and self.is_benchmark_disagg
@@ -11057,6 +11067,13 @@ class PyExecutor:
                             timeout, **fetch_kwargs)
                     finally:
                         self._fetch_may_block = False
+
+                def idle_take() -> list[RequestQueueItem]:
+                    # The busy path's fetch, when the vote after rank 0's
+                    # proposal finds a rank busy.
+                    return self.executor_request_queue.get_from_request_queue(
+                        datetime.timedelta(0),
+                        wait_for_batch=fetch_kwargs["wait_for_batch"])
             else:
                 self._fetch_may_block = (timeout is None
                                          or timeout.total_seconds() > 0)
@@ -11118,6 +11135,13 @@ class PyExecutor:
                 broadcast_kwargs["idle_ready"] = lambda: (
                     self.executor_request_queue.can_fetch_without_waiting(
                         wait_for_batch=fetch_kwargs["wait_for_batch"]))
+            if idle_vote is not None:
+                # Every rank takes the protocol's route and its CPU transport,
+                # whatever its own reading: rank 0's proposal decides whether
+                # this pass votes, and then whether the followers park.
+                broadcast_kwargs["prefer_cpu"] = True
+                broadcast_kwargs["idle_vote"] = idle_vote
+                broadcast_kwargs["idle_take"] = idle_take
         new_requests = self.request_broadcaster.broadcast(
             new_requests, **broadcast_kwargs)
         if isinstance(waiting_queue, GenAdmissionWaitingQueue):
@@ -14704,14 +14728,6 @@ class PyExecutor:
             logger.error(
                 f"Fatal error detected, initiating shutdown: {error_msg}")
             requests = None
-            # Without attention DP every rank holds the same live and waiting
-            # requests, and this path clears them on this rank only. Its peers
-            # still hold them and take the fetch's busy path, so this rank
-            # must take it too: the idle-notification vote
-            # (_fetch_and_enqueue_requests) reads this.
-            if (not multi_rank_adp
-                    and (self.active_requests or len(self.waiting_queue) > 0)):
-                self._fatal_cleared_work = True
             # Publish parked failures with everything else. Group-owned GEN
             # receives still pass through physical retirement below.
             self._held_transfer_failures().clear()

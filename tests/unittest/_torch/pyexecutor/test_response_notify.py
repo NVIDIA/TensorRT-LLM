@@ -498,35 +498,6 @@ def test_a_coordinator_fatal_error_wakes_a_waiter_before_the_error_path_runs():
     assert not executor._event_loop_error_delivered.is_set()
 
 
-@pytest.mark.parametrize(
-    ("attention_dp", "live", "waiting", "cleared"),
-    [(False, 1, 0, True), (False, 0, 1, True), (False, 0, 0, False), (True, 1, 1, False)],
-)
-def test_a_fatal_error_records_whether_it_cleared_its_ranks_work(
-    monkeypatch, attention_dp, live, waiting, cleared
-):
-    """Without attention DP every rank holds the same live and waiting requests, and the fatal path
-    clears them on its own rank only. It records that it did, which keeps that rank out of the
-    idle-notification vote, on its peers' busy path (test_idle_notification). With nothing cleared
-    there is nothing to record, and with attention DP over several ranks the live count the vote
-    reads is already global. Fail-before: nothing was recorded."""
-    from tensorrt_llm._torch.pyexecutor import py_executor
-
-    monkeypatch.setattr(py_executor, "drain_queued_items", lambda *queues: [])
-    executor = _executor(attention_dp=attention_dp)
-    executor.active_requests = [
-        SimpleNamespace(py_request_id=7 + i, py_client_id=None) for i in range(live)
-    ]
-    executor.waiting_queue = [object()] * waiting
-    if attention_dp:
-        # A lone fatal rank under attention DP raises to force its local teardown.
-        with pytest.raises(RuntimeError, match="Fatal error: the device was lost"):
-            executor._handle_errors("the device was lost")
-    else:
-        executor._handle_errors("the device was lost")
-    assert getattr(executor, "_fatal_cleared_work", False) is cleared
-
-
 def test_a_waiter_marks_the_loops_recorded_error_delivered():
     """The loop recorded its crash, after a fatal error, before the wake. The waiter raises the
     loop's error and marks it delivered, which lets the rank-crash kill stand down."""
