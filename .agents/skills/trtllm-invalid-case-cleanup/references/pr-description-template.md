@@ -52,8 +52,7 @@ GH_CONFIG_DIR="${GH_CONFIG_DIR:-$HOME/.config/gh}" gh pr create \
 - [ ] `pre-commit run --files <changed files>`
 - [ ] Targeted CPU list-contract tests with a matching build, when applicable
 - [ ] Edited QA lists validated with their consumer and live group contents checked, when applicable
-- For removals or moves: request explicit CPU L0 coverage (for example,
-  `/bot run --disable-cbts --stage-list "CPU-Generic-*"` after the normal run).
+- For removals or moves: request explicit CPU L0 coverage (for example, `/bot run --disable-cbts --stage-list "CPU-Generic-*"` after the normal run).
 - Report each result against the assembled publication tree. Record missing checks below.
 - Not run locally: <check and reason, or "none">
 

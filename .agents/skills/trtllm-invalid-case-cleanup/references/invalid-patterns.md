@@ -12,16 +12,8 @@ Patterns observed in TensorRT-LLM L0 `l0_*.yml` and QA `tests/integration/test_l
 Resolve the node ID before judging the entry. Apply --ignore, enumerate parameter IDs, and then apply pytest's keyword and marker semantics. Record unresolved runtime dependencies.
 
 1. **Analyze `--ignore` first, then parse quoted `-k` / `-m`.** Exclude ignored files before applying any keyword or marker filter. Keep each quoted expression as one option; splitting the raw entry on whitespace breaks it.
-2. **Resolve inherited tests through the class MRO.** Use the method and
-   decorators on the owning class. An unresolved MRO stays Unresolved.
-3. **Resolve bracket IDs before `-k`.** Use the workflow's trust boundary and
-   generated perf guidance. For MoE, read the generator for the named table:
-   single-GPU `BASE_TEST_PARAMS` / `TEST_PARAMS` use `base_test_id` in
-   `moe_test_utils.py`; multi-GPU and EPLB IDs are assembled in
-   `test_moe_module.py`; backend-specific locality and activation prefixes
-   are assembled in `test_moe_backend.py`. Use the literal CI inputs and the
-   generator's own formatting. Leave unresolved callable or device-dependent
-   selection Unresolved. Do not call `get_quick_skip_reason` or `should_skip_*`.
+2. **Resolve inherited tests through the class MRO.** Use the method and decorators on the owning class. An unresolved MRO stays Unresolved.
+3. **Resolve bracket IDs before `-k`.** Use the workflow's trust boundary and generated perf guidance. For MoE, read the generator for the named table: single-GPU `BASE_TEST_PARAMS` / `TEST_PARAMS` use `base_test_id` in `moe_test_utils.py`; multi-GPU and EPLB IDs are assembled in `test_moe_module.py`; backend-specific locality and activation prefixes are assembled in `test_moe_backend.py`. Use the literal CI inputs and the generator's own formatting. Leave unresolved callable or device-dependent selection Unresolved. Do not call `get_quick_skip_reason` or `should_skip_*`.
 4. **Apply -k to collected keywords.** Parse `and`, `or`, `not`, and parentheses using pytest's boolean rules. Each name is a case-insensitive substring of the test's collected keywords (including its parameterized name, collection parents, markers, and extra keywords), including values such as `None` and `1.702`. `test_moe_backend.py -k "kimi_k3_shape"` keeps `test_trtllm_bf16_dsv3_routing_kimi_k3_shape[1]` and `[8]`; `seq_len` is the literal list `[1, 8]`. The same expression applies to every `test_*` under a directory entry.
 
    A name matches as a substring, so the kept set is wider than the token. `NVFP4` also matches `W4A8_NVFP4_FP8` and `NVFP4_PLUS`. `CUTEDSL` also matches `CUTEDSL_FC12` and `MEGAMOE_CUTEDSL` unless the expression says `not MEGAMOE_CUTEDSL`. `FP8` also matches `MXFP8`. `not None` drops `quant=None`.
