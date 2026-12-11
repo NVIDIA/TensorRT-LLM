@@ -11,7 +11,7 @@ clamped `max_seq_len` gives narrower block tables) can hand out a table at the s
 which must not reuse the old descriptors.
 """
 
-from typing import Dict, Sequence, Tuple
+from typing import Dict, Optional, Sequence, Tuple
 
 import torch
 
@@ -26,15 +26,16 @@ def swa_table_key(tables: torch.Tensor) -> tuple:
 
 
 def swa_table_static(
-    tables: torch.Tensor, ratios: Sequence[int]
+    tables: torch.Tensor, ratios: Sequence[int], store: Optional[dict] = None
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """`(descriptors [layers, 4] int64, ratios [L] int32, floors [requests] int64)` of `tables`, built on first use
     (an eager step: the engine warms up before it captures graphs)."""
+    cache = _STATIC if store is None else store
     key = swa_table_key(tables)
-    static = _STATIC.get(key)
+    static = cache.get(key)
     if static is None:
         dev = tables.device
-        static = _STATIC[key] = (
+        static = cache[key] = (
             csa2_swa_table_descriptors(tables),
             torch.tensor(list(ratios), dtype=torch.int32, device=dev),
             torch.zeros(tables.shape[1], dtype=torch.int64, device=dev),

@@ -686,6 +686,42 @@ def is_sm_120f(sm_version=None):
     return sm_version >= 120 and sm_version < 130
 
 
+def get_driver_version():
+    """Return the NVIDIA kernel driver version, e.g. '620.70.10', or None."""
+    try:
+        import pynvml
+        pynvml.nvmlInit()
+        try:
+            version = pynvml.nvmlSystemGetDriverVersion()
+        finally:
+            pynvml.nvmlShutdown()
+    except Exception:
+        return None
+    if isinstance(version, bytes):
+        version = version.decode()
+    return version if re.fullmatch(r"\d+(\.\d+)*", version) else None
+
+
+@pytest.fixture(autouse=True)
+def skip_by_driver_version(request):
+    """Skip when the driver is older than the marker's, on its SM if given."""
+    for marker in request.node.iter_markers("skip_less_driver_version"):
+        sm_version = marker.kwargs.get("sm_version")
+        if sm_version is not None and get_sm_version() != sm_version:
+            continue
+        driver_version = get_driver_version()
+        if driver_version is None:
+            continue
+        expected_version = str(marker.args[0])
+        if tuple(map(int, driver_version.split("."))) < tuple(
+                map(int, expected_version.split("."))):
+            on_sm = f" on SM{sm_version}" if sm_version is not None else ""
+            reason = marker.kwargs.get("reason")
+            pytest.skip(
+                f"Driver {driver_version} is less than {expected_version}"
+                f"{on_sm}" + (f" ({reason})" if reason else ""))
+
+
 def get_gpu_device_list():
     "get device list"
     with tempfile.TemporaryDirectory() as temp_dirname:

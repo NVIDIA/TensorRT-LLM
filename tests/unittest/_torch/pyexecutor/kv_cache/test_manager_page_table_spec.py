@@ -356,11 +356,17 @@ def test_deepseek_v4_splits_its_attention_caches_by_head(
 
 def test_hybrid_manager_sections_conv_state_and_splits_ssm_state_by_head():
     conv, ssm = STATE_ROLES
+    manager = _hybrid(MambaHybridCacheManagerV2)
 
-    spec = _spec_for(_hybrid(MambaHybridCacheManagerV2), (*KV_ROLES, conv, ssm))
+    spec = _spec_for(manager, (*KV_ROLES, conv, ssm))
+    legacy_layouts = manager.get_disagg_role_layouts()
+    expected_conv = Sectioned((192, 192, 192), dtype="float16")
+    expected_ssm = ByHead(head_bytes=128, dtype="float16")
 
-    assert spec.layout_of(str(conv)) == Sectioned((192, 192, 192), dtype="float16")
-    assert spec.layout_of(str(ssm)) == ByHead(head_bytes=128, dtype="float16")
+    assert spec.layout_of(str(conv)) == expected_conv
+    assert spec.layout_of(str(ssm)) == expected_ssm
+    assert legacy_layouts[conv].section_bytes == expected_conv.section_bytes
+    assert legacy_layouts[ssm].bytes_per_head == expected_ssm.head_bytes
 
 
 def test_hybrid_manager_without_recurrent_layers_lays_out_its_kv_alone():

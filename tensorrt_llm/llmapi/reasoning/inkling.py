@@ -158,17 +158,20 @@ class InklingInvocation:
     `<` outside a string: it starts every control token and has no place in JSON there. So do a
     backslash there and a closing bracket with none open. Such a payload ends at its first
     `<|end_message|>`, as the checkpoint's `response_template` ends every invocation, and the text
-    after that token is output again. A payload that quotes `<|end_message|>` in a string is thus
-    known to be malformed by the first control token after that string, and the text parsed again
-    stays within about twice the output.
+    after that token is output again. It ends there as soon as it is shown malformed, unless what
+    shows it is a `<` after every bracket has closed: that `<` may start a final
+    `<|content_model_end_sampling|>` after a complete payload, so the payload then waits for the
+    next `<|end_message|>` or the end of the output. A payload that quotes `<|end_message|>` in a
+    string is thus known to be malformed by the first control token after that string, and the
+    text parsed again stays within about twice the output.
 
     When the output ends with the invocation open, its payload is complete if it is JSON, before a
     final `<|content_model_end_sampling|>` or without one. Otherwise every `<|end_message|>` it
-    holds was inside a string. When generation ended with `<|content_model_end_sampling|>`, the
-    payload then ends at its first `<|end_message|>` with `fallback`, and the rest is output again.
-    In output cut off without that token, a payload that is still valid JSON so far stays
-    unfinished and nothing after its marker is output: argument text that quotes framing cannot
-    become the answer.
+    holds was inside a string. When generation ended with `<|content_model_end_sampling|>`, or the
+    payload was already shown malformed, the payload then ends at its first `<|end_message|>` with
+    `fallback`, and the rest is output again. In output cut off without that token, a payload that
+    is still valid JSON so far stays unfinished and nothing after its marker is output: argument
+    text that quotes framing cannot become the answer.
 
     The text cannot settle three cases, and the parsers get no token ids that would: a payload that
     quotes framing and then turns out malformed (a missing brace, an invalid escape in an unescaped
@@ -219,7 +222,11 @@ class InklingInvocation:
         return "" if self.end is None else self.text[self.end + len(self.end_marker) :]
 
     def feed(self, text: str) -> None:
-        """Read more of the payload; sets `end` once an `<|end_message|>` ends the invocation."""
+        """Read more of the payload, and set `end` once an `<|end_message|>` ends the invocation.
+
+        That is the first one after which the payload is complete JSON, or the payload's first one
+        as soon as the payload is shown malformed, which text after that token can show.
+        """
         if self.end is not None:
             self._parts.append(text)
             self._length += len(text)
@@ -231,7 +238,7 @@ class InklingInvocation:
         pos = 0
         for match in _END_MESSAGE_RE.finditer(window):
             self._lex(window[pos : match.start()])
-            if self._at_end_message(base + match.start()):
+            if self.end is not None or self._at_end_message(base + match.start()):
                 self._carry = ""
                 return
             # An `<|end_message|>` that does not end the payload: only a pending escape reads it.
@@ -244,7 +251,7 @@ class InklingInvocation:
                 held = length
                 break
         self._lex(rest[: len(rest) - held])
-        self._carry = rest[len(rest) - held :]
+        self._carry = "" if self.end is not None else rest[len(rest) - held :]
 
     def finish(self, fallback: bool = True) -> None:
         """The output ended with the invocation open: end it as described above."""
@@ -259,6 +266,8 @@ class InklingInvocation:
                 self._end(self._first_end, INKLING_END_MESSAGE, complete=False)
         elif self._is_json(text):
             self._end(len(text), "", complete=True)
+        elif fallback and self._doomed and self._first_end is not None:
+            self._end(self._first_end, INKLING_END_MESSAGE, complete=False)
 
     def _at_end_message(self, offset: int) -> bool:
         """Whether the `<|end_message|>` at `offset` ends the invocation, or an earlier one does."""
@@ -305,6 +314,9 @@ class InklingInvocation:
             else:
                 # A backslash or a `<` outside a string, or a closing bracket with none open.
                 self._doomed = True
+                if self._first_end is not None and (char != "<" or self._depth > 0):
+                    # Nothing can complete the payload now, a final end of sampling included.
+                    self._end(self._first_end, INKLING_END_MESSAGE, complete=False)
                 return
 
     @staticmethod
