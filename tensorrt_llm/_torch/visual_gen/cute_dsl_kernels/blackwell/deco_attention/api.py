@@ -77,11 +77,13 @@ from .runtime import Basis
 
 class Operands(NamedTuple):
     """What prepare returns and attention takes: the kernel (PV format, rank), the shape (batch, seq_len, heads) of
-    q and the buffers of the call, name -> view into the workspace (the operands and the scratch of the attention)."""
+    q, the sequence length of k and v, and the buffers of the call, name -> view into the workspace (the operands and
+    the scratch of the attention)."""
 
     pv: str
     rank: tuple[int, int]
     shape: tuple[int, int, int]
+    seq_len_kv: int
     buffers: dict[str, torch.Tensor]
     # the caller's valid prefix lengths (int32 [B], read in place by the attention), or None
     valid_seq_lens: torch.Tensor | None = None
@@ -417,7 +419,7 @@ def prepare(
         basis = family.basis(buffers, pv, bases)
     if basis is not None and len(basis) == 1:
         basis = basis[0]
-    return Operands(pv, rank, shape[:3], buffers, lens, basis)
+    return Operands(pv, rank, shape[:3], kv_shape[1], buffers, lens, basis)
 
 
 def attention(
@@ -441,6 +443,7 @@ def attention(
     target.family().attention(
         operands.buffers,
         out,
+        operands.seq_len_kv,
         operands.pv,
         operands.rank,
         operands.valid_seq_lens,

@@ -136,14 +136,15 @@ def prepare(
 def attention(
     buffers: dict[str, torch.Tensor],
     o: torch.Tensor,
+    sk: int,
     pv: str,
     rank: tuple[int, int],
     valid_seq_lens: torch.Tensor | None,
     rescale_threshold: float,
 ) -> None:
     """Write BF16 o [B, SQ, H, 128] from the buffers of prepare, with the lengths prepare took, on the current stream.
-    rescale_threshold: one of constants.RESCALE_THRESHOLDS[pv]."""
-    _KERNELS[pv].attention(buffers, o, valid_seq_lens, rescale_threshold)
+    sk: the sequence length of k and v; rescale_threshold: one of constants.RESCALE_THRESHOLDS[pv]."""
+    _KERNELS[pv].attention(buffers, o, sk, valid_seq_lens, rescale_threshold)
 
 
 def basis(buffers: dict[str, torch.Tensor], pv: str, bases: str) -> Basis:

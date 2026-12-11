@@ -148,14 +148,15 @@ def _make_args(
 def run(
     buffers: dict[str, torch.Tensor],
     o: torch.Tensor,
+    sk: int,
     qk_channels: int,
     lens: torch.Tensor | None,
     rescale_threshold: float,
 ) -> None:
     """Run the NVFP4 Q'K' + FP8 PV attention on the operands of the preparation into BF16 o [B, SQ, H, 128].
 
-    * qk_channels: the channels of the QK build of the operands (constants.qk_channels). rescale_threshold: one of
-      constants.RESCALE_THRESHOLDS["fp8"].
+    * sk: the sequence length of k and v. qk_channels: the channels of the QK build of the operands
+      (constants.qk_channels). rescale_threshold: one of constants.RESCALE_THRESHOLDS["fp8"].
     * buffers: the buffers of the call, the layout of this package. score_scale is the multiplier of the raw scores
       in log2 units, a power of two of at least 2^softmax.MIN_SCORE_LOG2, and stays on the device like v8_scale.
     * Every launch goes to the current stream; nothing here reads a device value or allocates (graph-capturable).
@@ -172,7 +173,6 @@ def run(
         gmem_ptr(cutlass.Float8E4M3FN, k_sf),
     )
     b, s, h, _ = q4.shape
-    sk = k4.shape[1]
     dev = q4.device
     stream = current_stream(dev)
     sm_count = num_sms(dev)

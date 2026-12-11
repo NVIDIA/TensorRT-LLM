@@ -80,12 +80,14 @@ def prepare(
 def attention(
     buffers: dict[str, torch.Tensor],
     o: torch.Tensor,
+    sk: int,
     rank: tuple[int, int],
     lens: torch.Tensor | None,
     rescale_threshold: float,
 ) -> None:
-    """Run the attention of this kernel into BF16 o on the buffers that prepare filled; lens: those prepare took."""
-    launch.run(buffers, o, qk_channels(rank), lens, rescale_threshold)
+    """Run the attention of this kernel into BF16 o on the buffers that prepare filled; sk: the sequence length of k
+    and v; lens: those prepare took."""
+    launch.run(buffers, o, sk, qk_channels(rank), lens, rescale_threshold)
 
 
 basis = prep.basis
