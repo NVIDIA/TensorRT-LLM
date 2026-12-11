@@ -48,7 +48,12 @@ from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
 from tensorrt_llm.logger import logger
 from tensorrt_llm.runtime.kv_cache_manager_v2 import BAD_PAGE_INDEX
 
-from ..kv_cache_connector import KvCacheConnectorScheduler, RequestData, SchedulerOutput
+from ..kv_cache_connector import (
+    AllocationFence,
+    KvCacheConnectorScheduler,
+    RequestData,
+    SchedulerOutput,
+)
 from .config import MooncakeStoreConnectorConfig
 from .keys import BlockHashChain, ReuseScope
 from .metadata import MooncakeStoreMetadata, PageTransfer, RequestTransfers
@@ -417,6 +422,13 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
         state.async_loaded_upto = load_end
         state.load_blocks = 0
         self._pending_async_loads.append(transfers)
+
+    def dispatch_async_loads(self, fence: AllocationFence) -> None:
+        """Queue the parked loads on this rank's worker, which owns their pages."""
+        if not self._pending_async_loads:
+            return
+        queued, self._pending_async_loads = self._pending_async_loads, []
+        self._require_worker().queue_async_loads(queued, fence)
 
     # ---- work lists ----
 

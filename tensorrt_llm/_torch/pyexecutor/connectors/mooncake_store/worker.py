@@ -2035,6 +2035,20 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             return
         queued = list(async_loads)
         metadata.async_loads = []
+        # Bound by `handle_metadata` just before this metadata, for the batch
+        # that allocated the destination pages.
+        self.queue_async_loads(queued, self.get_allocation_fence())
+
+    def queue_async_loads(
+        self, queued: List[RequestTransfers], fence: Optional[AllocationFence]
+    ) -> None:
+        """Start parked requests' loads behind `fence`; never raises, like `bind_connector_meta`.
+
+        Also reached outside a batch through
+        `MooncakeStoreConnectorScheduler.dispatch_async_loads`.
+        """
+        if not queued:
+            return
         if not self._async_load:
             self._stash_load_error(
                 RuntimeError(
@@ -2050,9 +2064,6 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 )
             )
             return
-        # Bound by `handle_metadata` just before this metadata, for the batch
-        # that allocated the destination pages.
-        fence = self.get_allocation_fence()
         for transfers in queued:
             self._start_async_load(transfers, fence)
 
