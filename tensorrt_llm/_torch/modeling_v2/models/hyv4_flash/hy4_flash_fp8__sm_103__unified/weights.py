@@ -44,8 +44,13 @@ from .ops.engram.engram_hash_lookback import (
 
 #: Block edge for 128x128 FP8 weight scales.
 FP8_BLOCK = 128
+#: Default bundled DFly2 dense FFN width (verified against checkpoint safetensors).
+DEFAULT_DFLY_INTERMEDIATE_SIZE = 9216
+DEFAULT_DFLY_MASK_TOKEN_ID = 120009
+DEFAULT_DFLY_TARGET_KV_LAYERS = (25, 29, 33, 37, 41)
 
 _LAYER_RE = re.compile(r"^model\.layers\.(\d+)\.(.+)$")
+_DFLY_LAYER_RE = re.compile(r"^(\d+)\.(.+)$")
 
 
 @dataclass(frozen=True)
@@ -126,6 +131,18 @@ class Hy4FlashDims:
     engram_local_heads: int
     engram_head_start: int
     engram_head_end: int
+
+    # Bundled DFly2 draft geometry
+    dfly_num_layers: int
+    dfly_intermediate_size: int
+    dfly_local_inter: int
+    dfly_hc_inter: int
+    dfly_local_hc_inter: int
+    dfly_mask_token_id: int
+    dfly_target_kv_layers: tuple[int, ...]
+    dfly_local_heads: int
+    dfly_head_start: int
+    dfly_head_end: int
 
     @classmethod
     def from_config(cls, pretrained_config: Any, mapping: ParallelMapping) -> "Hy4FlashDims":
@@ -247,6 +264,41 @@ class Hy4FlashDims:
         engram_head_start = attn_rank * engram_local_heads
         engram_head_end = engram_head_start + engram_local_heads
 
+        raw_dfly_layers = getattr(pretrained_config, "dfly_num_hidden_layers", None)
+        if raw_dfly_layers is None:
+            raw_dfly_layers = getattr(text, "dfly_num_hidden_layers", 0)
+        dfly_num_layers = int(raw_dfly_layers or 0)
+        dfly_intermediate_size = int(
+            getattr(pretrained_config, "dfly_intermediate_size", None)
+            or getattr(text, "dfly_intermediate_size", None)
+            or DEFAULT_DFLY_INTERMEDIATE_SIZE
+        )
+        assert dfly_intermediate_size % attn_tp == 0
+        dfly_local_inter = dfly_intermediate_size // attn_tp
+        dfly_hc_inter = int(
+            getattr(pretrained_config, "dfly_hidden_correction_intermediate_size", None)
+            or getattr(text, "dfly_hidden_correction_intermediate_size", None)
+            or hidden_size
+        )
+        assert dfly_hc_inter % attn_tp == 0
+        dfly_local_hc_inter = dfly_hc_inter // attn_tp
+        dfly_mask_token_id = int(
+            getattr(pretrained_config, "dfly_mask_token_id", None)
+            or getattr(text, "dfly_mask_token_id", None)
+            or DEFAULT_DFLY_MASK_TOKEN_ID
+        )
+        raw_dfly_kv = (
+            getattr(pretrained_config, "dfly_target_kv_layers", None)
+            or getattr(pretrained_config, "dfly_target_index_layer", None)
+            or getattr(text, "dfly_target_kv_layers", None)
+            or DEFAULT_DFLY_TARGET_KV_LAYERS
+        )
+        dfly_target_kv_layers = tuple(int(i) for i in raw_dfly_kv)
+        assert sparse_num_heads % attn_tp == 0
+        dfly_local_heads = sparse_num_heads // attn_tp
+        dfly_head_start = attn_rank * dfly_local_heads
+        dfly_head_end = dfly_head_start + dfly_local_heads
+
         return cls(
             num_layers=num_layers,
             hidden_size=hidden_size,
@@ -314,6 +366,16 @@ class Hy4FlashDims:
             engram_local_heads=engram_local_heads,
             engram_head_start=engram_head_start,
             engram_head_end=engram_head_end,
+            dfly_num_layers=dfly_num_layers,
+            dfly_intermediate_size=dfly_intermediate_size,
+            dfly_local_inter=dfly_local_inter,
+            dfly_hc_inter=dfly_hc_inter,
+            dfly_local_hc_inter=dfly_local_hc_inter,
+            dfly_mask_token_id=dfly_mask_token_id,
+            dfly_target_kv_layers=dfly_target_kv_layers,
+            dfly_local_heads=dfly_local_heads,
+            dfly_head_start=dfly_head_start,
+            dfly_head_end=dfly_head_end,
         )
 
     def local_heads(self, layer_idx: int) -> int:
@@ -540,6 +602,194 @@ def _copy_param(dst: nn.Parameter, src: torch.Tensor) -> None:
     dst.data.copy_(src)
 
 
+def _load_one_dfly_key(
+    key: str,
+    rel: str,
+    get_tensor,
+    get_slice,
+    dfly,
+    dims: Hy4FlashDims,
+    loaded: set[str],
+) -> None:
+    """Load one ``model.dfly_layers.*`` tensor into ``dfly`` (ignoring ``confidence_head.*``)."""
+    if rel.startswith("confidence_head."):
+        return
+    if rel == "final_norm.weight":
+        _copy_param(dfly.final_norm, get_tensor())
+        loaded.add(key)
+        return
+    if rel == "mtp_fusion.enorm.weight":
+        _copy_param(dfly.mtp_enorm, get_tensor())
+        loaded.add(key)
+        return
+    if rel == "mtp_fusion.hnorm.weight":
+        _copy_param(dfly.mtp_hnorm, get_tensor())
+        loaded.add(key)
+        return
+    if rel == "mtp_fusion.eh_proj.weight":
+        _copy_param(dfly.mtp_eh_proj, get_tensor())
+        loaded.add(key)
+        return
+    if rel == "mtp_fusion.gate":
+        _copy_param(dfly.mtp_gate, get_tensor())
+        loaded.add(key)
+        return
+    if rel == "hidden_correction.hidden_norm.weight":
+        _copy_param(dfly.hc_hidden_norm, get_tensor())
+        loaded.add(key)
+        return
+    if rel == "hidden_correction.embed_norm.weight":
+        _copy_param(dfly.hc_embed_norm, get_tensor())
+        loaded.add(key)
+        return
+
+    hc_loc = dims.dfly_local_hc_inter
+    c0 = dims.attn_rank * hc_loc
+    c1 = c0 + hc_loc
+    if rel == "hidden_correction.gate_proj.weight":
+        sl = get_slice()
+        dfly.hc_gate_up.data[:hc_loc].copy_(
+            sl[c0:c1].to(dtype=torch.bfloat16, device=dfly.hc_gate_up.device)
+        )
+        loaded.add(key)
+        return
+    if rel == "hidden_correction.up_proj.weight":
+        sl = get_slice()
+        dfly.hc_gate_up.data[hc_loc:].copy_(
+            sl[c0:c1].to(dtype=torch.bfloat16, device=dfly.hc_gate_up.device)
+        )
+        loaded.add(key)
+        return
+    if rel == "hidden_correction.down_proj.weight":
+        sl = get_slice()
+        _copy_param(dfly.hc_down, sl[:, c0:c1])
+        loaded.add(key)
+        return
+
+    m = _DFLY_LAYER_RE.match(rel)
+    if not m:
+        return
+    layer_idx = int(m.group(1))
+    if layer_idx >= dfly.num_layers:
+        return
+    suffix = m.group(2)
+    dl = dfly.layers[layer_idx]
+
+    h0, h1 = dims.dfly_head_start, dims.dfly_head_end
+    qk_dim = dims.qk_nope_head_dim + dims.qk_rope_head_dim
+    v_dim = dims.v_head_dim
+    kvb_h_dim = dims.qk_nope_head_dim + v_dim
+    d_loc = dims.dfly_local_inter
+    d0 = dims.attn_rank * d_loc
+    d1 = d0 + d_loc
+    sd0, sd1 = d0 // FP8_BLOCK, d1 // FP8_BLOCK
+    s_loc = d_loc // FP8_BLOCK
+
+    if suffix == "input_layernorm.weight":
+        _copy_param(dl.input_layernorm, get_tensor())
+        loaded.add(key)
+        return
+    if suffix == "post_attention_layernorm.weight":
+        _copy_param(dl.post_attention_layernorm, get_tensor())
+        loaded.add(key)
+        return
+    if suffix == "self_attn.post_proj_norm.weight":
+        _copy_param(dl.post_proj_norm, get_tensor())
+        loaded.add(key)
+        return
+    if suffix == "self_attn.q_a_proj.weight":
+        _copy_param(dl.q_a_proj, get_tensor())
+        loaded.add(key)
+        return
+    if suffix == "self_attn.q_a_layernorm.weight":
+        _copy_param(dl.q_a_layernorm, get_tensor())
+        loaded.add(key)
+        return
+    if suffix == "self_attn.kv_a_proj_with_mqa.weight":
+        _copy_param(dl.kv_a_proj, get_tensor())
+        loaded.add(key)
+        return
+    if suffix == "self_attn.kv_a_layernorm.weight":
+        _copy_param(dl.kv_a_layernorm, get_tensor())
+        loaded.add(key)
+        return
+    if suffix == "self_attn.kv_b_proj.weight":
+        sl = get_slice()
+        _copy_param(dl.kv_b_proj, sl[h0 * kvb_h_dim : h1 * kvb_h_dim])
+        loaded.add(key)
+        return
+    if suffix == "self_attn.learnable_sink_param":
+        # BF16 on disk -> cast to FP32 via _copy_param.
+        _copy_param(dl.learnable_sink_param, get_tensor()[h0:h1])
+        loaded.add(key)
+        return
+    if suffix == "self_attn.q_b_proj.weight":
+        sl = get_slice()
+        _copy_param(dl.q_b_proj, sl[h0 * qk_dim : h1 * qk_dim])
+        loaded.add(key)
+        return
+    if suffix == "self_attn.q_b_proj.weight_scale_inv":
+        s0, s1 = (h0 * qk_dim) // FP8_BLOCK, (h1 * qk_dim) // FP8_BLOCK
+        _copy_param(dl.q_b_proj_scale, get_tensor()[s0:s1])
+        loaded.add(key)
+        return
+    if suffix == "self_attn.linear_gate.weight":
+        sl = get_slice()
+        _copy_param(dl.linear_gate, sl[h0 * v_dim : h1 * v_dim])
+        loaded.add(key)
+        return
+    if suffix == "self_attn.linear_gate.weight_scale_inv":
+        s0, s1 = (h0 * v_dim) // FP8_BLOCK, (h1 * v_dim) // FP8_BLOCK
+        _copy_param(dl.linear_gate_scale, get_tensor()[s0:s1])
+        loaded.add(key)
+        return
+    if suffix == "self_attn.o_proj.weight":
+        sl = get_slice()
+        _copy_param(dl.o_proj, sl[:, h0 * v_dim : h1 * v_dim])
+        loaded.add(key)
+        return
+    if suffix == "self_attn.o_proj.weight_scale_inv":
+        s0, s1 = (h0 * v_dim) // FP8_BLOCK, (h1 * v_dim) // FP8_BLOCK
+        _copy_param(dl.o_proj_scale, get_tensor()[:, s0:s1])
+        loaded.add(key)
+        return
+    if suffix == "mlp.gate_proj.weight":
+        sl = get_slice()
+        dl.mlp_gate_up.data[:d_loc].copy_(
+            sl[d0:d1].to(dtype=dl.mlp_gate_up.dtype, device=dl.mlp_gate_up.device)
+        )
+        loaded.add(key)
+        return
+    if suffix == "mlp.gate_proj.weight_scale_inv":
+        dl.mlp_gate_up_scale.data[:s_loc].copy_(
+            get_tensor()[sd0:sd1].to(dtype=torch.float32, device=dl.mlp_gate_up_scale.device)
+        )
+        loaded.add(key)
+        return
+    if suffix == "mlp.up_proj.weight":
+        sl = get_slice()
+        dl.mlp_gate_up.data[d_loc:].copy_(
+            sl[d0:d1].to(dtype=dl.mlp_gate_up.dtype, device=dl.mlp_gate_up.device)
+        )
+        loaded.add(key)
+        return
+    if suffix == "mlp.up_proj.weight_scale_inv":
+        dl.mlp_gate_up_scale.data[s_loc:].copy_(
+            get_tensor()[sd0:sd1].to(dtype=torch.float32, device=dl.mlp_gate_up_scale.device)
+        )
+        loaded.add(key)
+        return
+    if suffix == "mlp.down_proj.weight":
+        sl = get_slice()
+        _copy_param(dl.mlp_down, sl[:, d0:d1])
+        loaded.add(key)
+        return
+    if suffix == "mlp.down_proj.weight_scale_inv":
+        _copy_param(dl.mlp_down_scale, get_tensor()[:, sd0:sd1])
+        loaded.add(key)
+        return
+
+
 def _load_one_key(
     key: str,
     get_tensor,
@@ -548,10 +798,22 @@ def _load_one_key(
     lm_head_weight: nn.Parameter,
     dims: Hy4FlashDims,
     loaded: set[str],
+    dfly=None,
 ) -> None:
-    """Route and load one checkpoint key into ``core`` / ``lm_head_weight``."""
-    # Ignore vision tower and bundled DFly2 weights in core unit.
-    if key.startswith("vit.") or key.startswith("model.dfly_layers."):
+    """Route and load one checkpoint key into ``core`` / ``lm_head_weight`` / optional ``dfly``."""
+    if key.startswith("vit."):
+        return
+    if key.startswith("model.dfly_layers."):
+        if dfly is not None:
+            _load_one_dfly_key(
+                key=key,
+                rel=key[len("model.dfly_layers.") :],
+                get_tensor=get_tensor,
+                get_slice=get_slice,
+                dfly=dfly,
+                dims=dims,
+                loaded=loaded,
+            )
         return
 
     if key == "model.embed_tokens.weight":
@@ -1015,6 +1277,50 @@ def _expected_text_keys(dims: Hy4FlashDims) -> set[str]:
     return keys
 
 
+def _expected_dfly_keys(dfly) -> set[str]:
+    prefix = "model.dfly_layers"
+    keys = {
+        f"{prefix}.final_norm.weight",
+        f"{prefix}.mtp_fusion.enorm.weight",
+        f"{prefix}.mtp_fusion.hnorm.weight",
+        f"{prefix}.mtp_fusion.eh_proj.weight",
+        f"{prefix}.mtp_fusion.gate",
+        f"{prefix}.hidden_correction.hidden_norm.weight",
+        f"{prefix}.hidden_correction.embed_norm.weight",
+        f"{prefix}.hidden_correction.gate_proj.weight",
+        f"{prefix}.hidden_correction.up_proj.weight",
+        f"{prefix}.hidden_correction.down_proj.weight",
+    }
+    for i in range(dfly.num_layers):
+        p = f"{prefix}.{i}"
+        keys.update(
+            {
+                f"{p}.input_layernorm.weight",
+                f"{p}.post_attention_layernorm.weight",
+                f"{p}.self_attn.post_proj_norm.weight",
+                f"{p}.self_attn.q_a_proj.weight",
+                f"{p}.self_attn.q_a_layernorm.weight",
+                f"{p}.self_attn.kv_a_proj_with_mqa.weight",
+                f"{p}.self_attn.kv_a_layernorm.weight",
+                f"{p}.self_attn.kv_b_proj.weight",
+                f"{p}.self_attn.learnable_sink_param",
+                f"{p}.self_attn.q_b_proj.weight",
+                f"{p}.self_attn.q_b_proj.weight_scale_inv",
+                f"{p}.self_attn.linear_gate.weight",
+                f"{p}.self_attn.linear_gate.weight_scale_inv",
+                f"{p}.self_attn.o_proj.weight",
+                f"{p}.self_attn.o_proj.weight_scale_inv",
+                f"{p}.mlp.gate_proj.weight",
+                f"{p}.mlp.gate_proj.weight_scale_inv",
+                f"{p}.mlp.up_proj.weight",
+                f"{p}.mlp.up_proj.weight_scale_inv",
+                f"{p}.mlp.down_proj.weight",
+                f"{p}.mlp.down_proj.weight_scale_inv",
+            }
+        )
+    return keys
+
+
 def _finalize_engram_hash_tables(core) -> None:
     """Derive per-layer odd int64 multipliers, primes, and flat head offsets once lookup_table is loaded."""
     dims: Hy4FlashDims = core.dims
@@ -1060,6 +1366,7 @@ def load_checkpoint_into_model(model, checkpoint_dir: str) -> None:
         )
 
     loaded: set[str] = set()
+    dfly = getattr(model, "dfly", None)
     for filename in sorted(file_to_keys):
         shard_path = os.path.join(checkpoint_dir, filename)
         with safe_open(shard_path, framework="pt", device="cpu") as sf:
@@ -1072,9 +1379,12 @@ def load_checkpoint_into_model(model, checkpoint_dir: str) -> None:
                     lm_head_weight=lm_head_weight,
                     dims=dims,
                     loaded=loaded,
+                    dfly=dfly,
                 )
 
     expected = _expected_text_keys(dims)
+    if dfly is not None:
+        expected |= _expected_dfly_keys(dfly)
     missing = sorted(expected - loaded)
     if missing:
         raise RuntimeError(
@@ -1088,10 +1398,12 @@ def load_checkpoint_into_model(model, checkpoint_dir: str) -> None:
             f"L{l0}:{core.layers[l0].engram.host_table.mode}"
             for l0 in dims.engram_layer_ids_0based
         ]
+        dfly_tag = f", dfly_layers={dfly.num_layers}" if dfly is not None else ""
         logger.info(
-            f"[hy4_flash_fp8__sm_103__unified] loaded {len(loaded)} backbone tensors "
+            f"[hy4_flash_fp8__sm_103__unified] loaded {len(loaded)} tensors "
             f"(world={dims.world_size}, attn_tp={dims.attn_tp}, attn_dp={dims.attn_dp}, "
-            f"moe_tp={dims.moe_tp}, moe_ep={dims.moe_ep}; engram host tables: {', '.join(modes)})"
+            f"moe_tp={dims.moe_tp}, moe_ep={dims.moe_ep}{dfly_tag}; "
+            f"engram host tables: {', '.join(modes)})"
         )
 
 
@@ -1100,6 +1412,7 @@ def load_state_dict_into_model(model, weights: Mapping[str, torch.Tensor]) -> No
     core = model.model
     dims: Hy4FlashDims = core.dims
     lm_head_weight = model.lm_head.weight
+    dfly = getattr(model, "dfly", None)
     loaded: set[str] = set()
     for key, tensor in weights.items():
         _load_one_key(
@@ -1110,8 +1423,11 @@ def load_state_dict_into_model(model, weights: Mapping[str, torch.Tensor]) -> No
             lm_head_weight=lm_head_weight,
             dims=dims,
             loaded=loaded,
+            dfly=dfly,
         )
     expected = _expected_text_keys(dims)
+    if dfly is not None:
+        expected |= _expected_dfly_keys(dfly)
     missing = sorted(expected - loaded)
     if missing:
         raise RuntimeError(

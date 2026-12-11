@@ -60,6 +60,7 @@ from tensorrt_llm.mapping import Mapping as ParallelMapping
 
 from ..routing import hy4_flash_model_refused
 from . import weights as _weights
+from .dfly import Hy4FlashDFlyDrafter
 from .ops.activation.sigmoid_gate_mul import sigmoid_gate_mul
 from .ops.attention.flashinfer_sparse_mla import (
     DEFAULT_SOFTMAX_SCALE,
@@ -166,6 +167,7 @@ class EngramHistorySlots:
         self.req_slot = torch.full(
             (max(self._capacity, 512),), self.dummy, dtype=torch.int32, device=device
         )
+        self.commit_end_pos = torch.zeros_like(self.req_slot)
         self._rid_to_slot: dict[int, int] = {}
         self._free: list[int] = list(range(self._capacity - 1, -1, -1))
         self._prev_ids: Optional[list[int]] = None
@@ -185,6 +187,7 @@ class EngramHistorySlots:
         self.req_slot = torch.full(
             (max(target, self.req_slot.shape[0]),), self.dummy, dtype=torch.int32, device=self.device
         )
+        self.commit_end_pos = torch.zeros_like(self.req_slot)
         self._free.extend(range(target - 1, old_cap - 1, -1))
         self._prev_ids = None
         del old_dummy
@@ -236,6 +239,9 @@ class EngramHistorySlots:
         seed_flat: list[int] = []
         seed_raw_tok: list[int] = []
         for req in reqs:
+            if getattr(req, "is_dummy", False):
+                slots.append(self.dummy)
+                continue
             rid = req.py_request_id
             slot, is_new = self.acquire(rid, live)
             if is_new:
@@ -255,6 +261,7 @@ class EngramHistorySlots:
             self.req_slot = torch.full(
                 (max(n_write, self._capacity),), self.dummy, dtype=torch.int32, device=self.device
             )
+            self.commit_end_pos = torch.zeros_like(self.req_slot)
         if n_write > 0:
             host_slots = np.full(n_write, self.dummy, dtype=np.int32)
             if slots:
@@ -315,6 +322,14 @@ class _StepInputs:
     engram_hash_ids: Optional[torch.Tensor]  # [T, num_engram, 16] int64
     engram_mask: Optional[torch.Tensor]  # [T] bool
     dp_pad_rows: int  # extra rows to pad for uniform dep4 allgather/reducescatter
+    # DFly2 speculative-decoding state (None / False when feature is off)
+    gen_width: int = 1
+    ctx_end_positions: Optional[torch.Tensor] = None
+    engram_deferred_commit: bool = False
+    capture_topk_map: Optional[Mapping[int, int]] = None
+    capture_gather_ids: Optional[torch.Tensor] = None
+    captured_topk_indices: Optional[list[Optional[torch.Tensor]]] = None
+    captured_topk_lengths: Optional[list[Optional[torch.Tensor]]] = None
 
 
 class Hy4FlashPrefillTarget:
@@ -327,13 +342,27 @@ class Hy4FlashPrefillTarget:
         input_ids: torch.Tensor,
         position_ids: Optional[torch.Tensor],
         inputs_embeds: Optional[torch.Tensor],
-    ) -> torch.Tensor:
-        step = core._build_step(attn_metadata, input_ids, position_ids, is_decode=False)
-        return core._run_layers(attn_metadata, input_ids, inputs_embeds, step)
+        *,
+        gen_width: int = 1,
+        defer_engram_commit: bool = False,
+        capture_topk_map: Optional[Mapping[int, int]] = None,
+        capture_gather_ids: Optional[torch.Tensor] = None,
+    ) -> tuple[torch.Tensor, _StepInputs]:
+        step = core._build_step(
+            attn_metadata,
+            input_ids,
+            position_ids,
+            is_decode=False,
+            gen_width=gen_width,
+            defer_engram_commit=defer_engram_commit,
+            capture_topk_map=capture_topk_map,
+            capture_gather_ids=capture_gather_ids,
+        )
+        return core._run_layers(attn_metadata, input_ids, inputs_embeds, step), step
 
 
 class Hy4FlashDecodeTarget:
-    """Stateless CUDA-graph-capturable step target for generation-only decode steps."""
+    """Stateless CUDA-graph-capturable step target for generation-only decode/verify steps."""
 
     def forward(
         self,
@@ -342,9 +371,23 @@ class Hy4FlashDecodeTarget:
         input_ids: torch.Tensor,
         position_ids: Optional[torch.Tensor],
         inputs_embeds: Optional[torch.Tensor],
-    ) -> torch.Tensor:
-        step = core._build_step(attn_metadata, input_ids, position_ids, is_decode=True)
-        return core._run_layers(attn_metadata, input_ids, inputs_embeds, step)
+        *,
+        gen_width: int = 1,
+        defer_engram_commit: bool = False,
+        capture_topk_map: Optional[Mapping[int, int]] = None,
+        capture_gather_ids: Optional[torch.Tensor] = None,
+    ) -> tuple[torch.Tensor, _StepInputs]:
+        step = core._build_step(
+            attn_metadata,
+            input_ids,
+            position_ids,
+            is_decode=True,
+            gen_width=gen_width,
+            defer_engram_commit=defer_engram_commit,
+            capture_topk_map=capture_topk_map,
+            capture_gather_ids=capture_gather_ids,
+        )
+        return core._run_layers(attn_metadata, input_ids, inputs_embeds, step), step
 
 
 class _Fp32OutLMHead(nn.Module):
@@ -488,11 +531,11 @@ class Hy4FlashFp8Sm103UnifiedCore(DecoderModel):
         )
 
     def _select_target(
-        self, attn_metadata: AttentionMetadata, num_tokens: int
+        self, attn_metadata: AttentionMetadata, num_tokens: int, gen_width: int = 1
     ) -> Hy4FlashPrefillTarget | Hy4FlashDecodeTarget:
         num_contexts = int(getattr(attn_metadata, "num_contexts", 1))
         num_seqs = int(getattr(attn_metadata, "num_seqs", 0))
-        if num_contexts == 0 and num_seqs == num_tokens:
+        if num_contexts == 0 and num_seqs > 0 and num_tokens == num_seqs * gen_width:
             return self._decode_target
         return self._prefill_target
 
@@ -503,33 +546,114 @@ class Hy4FlashFp8Sm103UnifiedCore(DecoderModel):
         position_ids: Optional[torch.Tensor],
         *,
         is_decode: bool,
+        gen_width: int = 1,
+        defer_engram_commit: bool = False,
+        capture_topk_map: Optional[Mapping[int, int]] = None,
+        capture_gather_ids: Optional[torch.Tensor] = None,
     ) -> _StepInputs:
         d = self.dims
         ids = input_ids.reshape(-1)
         num_tokens = int(ids.shape[0])
         dev = ids.device
 
+        ctx_end_positions: Optional[torch.Tensor] = None
         if is_decode:
-            if num_tokens > self._arange_i32.shape[0]:
-                self._arange_i32 = torch.arange(num_tokens, dtype=torch.int32, device=dev)
-            req_indices = self._arange_i32[:num_tokens]
-            kv_positions = (attn_metadata.kv_lens_cuda[:num_tokens] - 1).to(torch.int32)
+            num_seqs = int(attn_metadata.num_seqs)
+            needed_arange = max(num_seqs, gen_width, num_tokens)
+            if needed_arange > self._arange_i32.shape[0]:
+                self._arange_i32 = torch.arange(needed_arange, dtype=torch.int32, device=dev)
+            kv_lens = attn_metadata.kv_lens_cuda[:num_seqs].to(torch.int32)
+            if gen_width == 1:
+                req_indices = self._arange_i32[:num_tokens]
+                kv_positions = kv_lens - 1
+            else:
+                req_indices = (
+                    self._arange_i32[:num_seqs]
+                    .unsqueeze(1)
+                    .expand(num_seqs, gen_width)
+                    .reshape(num_tokens)
+                    .contiguous()
+                )
+                kv_positions = (
+                    kv_lens.unsqueeze(1) - gen_width + self._arange_i32[:gen_width].unsqueeze(0)
+                ).reshape(num_tokens).contiguous()
         else:
             num_seqs = int(attn_metadata.num_seqs)
+            num_contexts = int(getattr(attn_metadata, "num_contexts", num_seqs))
+            num_gens = num_seqs - num_contexts
             seq_lens = [int(x) for x in attn_metadata.seq_lens[:num_seqs].tolist()]
             cached = [
                 int(c) for c in attn_metadata.kv_cache_params.num_cached_tokens_per_seq[:num_seqs]
             ]
-            req_host = np.empty(num_tokens, dtype=np.int32)
-            pos_host = np.empty(num_tokens, dtype=np.int32)
-            cursor = 0
-            for r_idx, (slen, c_len) in enumerate(zip(seq_lens, cached)):
-                req_host[cursor : cursor + slen] = r_idx
-                pos_host[cursor : cursor + slen] = np.arange(c_len, c_len + slen, dtype=np.int32)
-                cursor += slen
-            assert cursor == num_tokens, f"sum(seq_lens)={cursor} != num_tokens={num_tokens}"
-            req_indices = torch.from_numpy(req_host).to(dev, non_blocking=True)
-            kv_positions = torch.from_numpy(pos_host).to(dev, non_blocking=True)
+            if gen_width == 1 and not defer_engram_commit:
+                req_host = np.empty(num_tokens, dtype=np.int32)
+                pos_host = np.empty(num_tokens, dtype=np.int32)
+                cursor = 0
+                for r_idx, (slen, c_len) in enumerate(zip(seq_lens, cached)):
+                    req_host[cursor : cursor + slen] = r_idx
+                    pos_host[cursor : cursor + slen] = np.arange(c_len, c_len + slen, dtype=np.int32)
+                    cursor += slen
+                assert cursor == num_tokens, f"sum(seq_lens)={cursor} != num_tokens={num_tokens}"
+                req_indices = torch.from_numpy(req_host).to(dev, non_blocking=True)
+                kv_positions = torch.from_numpy(pos_host).to(dev, non_blocking=True)
+            else:
+                ctx_seq_lens = seq_lens[:num_contexts]
+                ctx_cached = cached[:num_contexts]
+                num_ctx_tokens = sum(ctx_seq_lens)
+                ctx_req_host = np.empty(num_ctx_tokens, dtype=np.int32)
+                ctx_pos_host = np.empty(num_ctx_tokens, dtype=np.int32)
+                ctx_end_host = np.empty(num_contexts, dtype=np.int32)
+                cursor = 0
+                for r_idx, (slen, c_len) in enumerate(zip(ctx_seq_lens, ctx_cached)):
+                    ctx_req_host[cursor : cursor + slen] = r_idx
+                    ctx_pos_host[cursor : cursor + slen] = np.arange(
+                        c_len, c_len + slen, dtype=np.int32
+                    )
+                    ctx_end_host[r_idx] = c_len + slen
+                    cursor += slen
+                ctx_end_positions = torch.from_numpy(ctx_end_host).to(dev, non_blocking=True)
+                ctx_req = torch.from_numpy(ctx_req_host).to(dev, non_blocking=True)
+                ctx_pos = torch.from_numpy(ctx_pos_host).to(dev, non_blocking=True)
+                if num_gens > 0:
+                    needed_arange = max(num_seqs, gen_width)
+                    if needed_arange > self._arange_i32.shape[0]:
+                        self._arange_i32 = torch.arange(needed_arange, dtype=torch.int32, device=dev)
+                    gen_tokens = num_tokens - num_ctx_tokens
+                    assert gen_tokens == num_gens * gen_width, (
+                        f"gen_tokens={gen_tokens} != num_gens({num_gens}) * gen_width({gen_width})"
+                    )
+                    gen_req = (
+                        (self._arange_i32[:num_gens] + num_contexts)
+                        .unsqueeze(1)
+                        .expand(num_gens, gen_width)
+                        .reshape(gen_tokens)
+                    )
+                    # Derive gen KV positions on GPU from device-corrected kv_lens_cuda
+                    # so overlap-scheduled mixed steps stay exact without host syncs.
+                    gen_kv_lens = attn_metadata.kv_lens_cuda[num_contexts:num_seqs].to(torch.int32)
+                    gen_pos = (
+                        gen_kv_lens.unsqueeze(1)
+                        - gen_width
+                        + self._arange_i32[:gen_width].unsqueeze(0)
+                    ).reshape(gen_tokens)
+                    req_indices = torch.cat((ctx_req, gen_req), dim=0).contiguous()
+                    kv_positions = torch.cat((ctx_pos, gen_pos), dim=0).contiguous()
+                else:
+                    assert num_ctx_tokens == num_tokens, (
+                        f"num_ctx_tokens={num_ctx_tokens} != num_tokens={num_tokens}"
+                    )
+                    req_indices = ctx_req
+                    kv_positions = ctx_pos
+                if capture_topk_map is not None and capture_gather_ids is None:
+                    # Fallback gather_ids when caller omits spec_metadata.gather_ids (unit tests).
+                    g_host = []
+                    off = 0
+                    for slen in ctx_seq_lens:
+                        off += slen
+                        g_host.append(off - 1)
+                    if num_gens > 0:
+                        g_host.extend(range(num_ctx_tokens, num_tokens))
+                    capture_gather_ids = torch.tensor(g_host, dtype=torch.int64, device=dev)
 
         if position_ids is None:
             rope_positions = kv_positions.clamp(min=0)
@@ -593,7 +717,7 @@ class Hy4FlashFp8Sm103UnifiedCore(DecoderModel):
                 video_token_id=d.video_token_id,
                 head_offsets=self.engram_head_offsets,
                 layer_major=True,
-                update_history=True,
+                update_history=not defer_engram_commit,
             )
 
         # Under dep4 (attention DP), pad each rank's tokens up to max(all_rank_num_tokens)
@@ -604,6 +728,13 @@ class Hy4FlashFp8Sm103UnifiedCore(DecoderModel):
             if all_counts is not None:
                 max_t = max(int(c) for c in all_counts)
                 dp_pad_rows = max(0, max_t - num_tokens)
+
+        captured_indices = (
+            [None] * len(capture_topk_map) if capture_topk_map is not None else None
+        )
+        captured_lengths = (
+            [None] * len(capture_topk_map) if capture_topk_map is not None else None
+        )
 
         return _StepInputs(
             num_tokens=num_tokens,
@@ -617,6 +748,13 @@ class Hy4FlashFp8Sm103UnifiedCore(DecoderModel):
             engram_hash_ids=engram_hash_ids,
             engram_mask=engram_mask,
             dp_pad_rows=dp_pad_rows,
+            gen_width=gen_width,
+            ctx_end_positions=ctx_end_positions,
+            engram_deferred_commit=defer_engram_commit,
+            capture_topk_map=capture_topk_map,
+            capture_gather_ids=capture_gather_ids,
+            captured_topk_indices=captured_indices,
+            captured_topk_lengths=captured_lengths,
         )
 
     def _run_engram(
@@ -778,6 +916,21 @@ class Hy4FlashFp8Sm103UnifiedCore(DecoderModel):
             attn_lengths = raw_lengths.clamp(min=1)
             bad_first = (raw_lengths <= 0) | (attn_indices[:, 0] < 0)
             attn_indices[:, 0] = torch.where(bad_first, 0, attn_indices[:, 0])
+            if step.capture_topk_map is not None:
+                cap_slot = step.capture_topk_map.get(lw.layer_idx)
+                if cap_slot is not None:
+                    assert step.captured_topk_indices is not None
+                    assert step.captured_topk_lengths is not None
+                    if step.capture_gather_ids is None:
+                        step.captured_topk_indices[cap_slot] = attn_indices
+                        step.captured_topk_lengths[cap_slot] = attn_lengths
+                    else:
+                        step.captured_topk_indices[cap_slot] = attn_indices.index_select(
+                            0, step.capture_gather_ids
+                        )
+                        step.captured_topk_lengths[cap_slot] = attn_lengths.index_select(
+                            0, step.capture_gather_ids
+                        )
         else:
             attn_indices = step.swa_indices
             attn_lengths = step.swa_lengths
@@ -1016,16 +1169,19 @@ class Hy4FlashFp8Sm103UnifiedCore(DecoderModel):
         )
         return flashinfer_rmsnorm(collapsed, self.final_norm, d.rms_norm_eps)
 
-    def forward(
+    def forward_with_step(
         self,
         attn_metadata: AttentionMetadata,
         input_ids: Optional[torch.IntTensor] = None,
         position_ids: Optional[torch.IntTensor] = None,
         inputs_embeds: Optional[torch.FloatTensor] = None,
         lora_params: Optional[dict] = None,
-        **kwargs,
-    ) -> torch.Tensor:
-        del kwargs
+        *,
+        gen_width: int = 1,
+        defer_engram_commit: bool = False,
+        capture_topk_map: Optional[Mapping[int, int]] = None,
+        capture_gather_ids: Optional[torch.Tensor] = None,
+    ) -> tuple[torch.Tensor, _StepInputs]:
         if lora_params is not None:
             raise NotImplementedError("hy4_flash_fp8__sm_103__unified does not support LoRA")
         if input_ids is None and inputs_embeds is None:
@@ -1037,8 +1193,37 @@ class Hy4FlashFp8Sm103UnifiedCore(DecoderModel):
             if inputs_embeds is not None
             else int(input_ids.reshape(-1).shape[0])
         )
-        target = self._select_target(attn_metadata, num_tokens)
-        return target.forward(self, attn_metadata, input_ids, position_ids, inputs_embeds)
+        target = self._select_target(attn_metadata, num_tokens, gen_width=gen_width)
+        return target.forward(
+            self,
+            attn_metadata,
+            input_ids,
+            position_ids,
+            inputs_embeds,
+            gen_width=gen_width,
+            defer_engram_commit=defer_engram_commit,
+            capture_topk_map=capture_topk_map,
+            capture_gather_ids=capture_gather_ids,
+        )
+
+    def forward(
+        self,
+        attn_metadata: AttentionMetadata,
+        input_ids: Optional[torch.IntTensor] = None,
+        position_ids: Optional[torch.IntTensor] = None,
+        inputs_embeds: Optional[torch.FloatTensor] = None,
+        lora_params: Optional[dict] = None,
+        **kwargs,
+    ) -> torch.Tensor:
+        del kwargs
+        hidden, _ = self.forward_with_step(
+            attn_metadata,
+            input_ids,
+            position_ids,
+            inputs_embeds,
+            lora_params,
+        )
+        return hidden
 
 
 class ModelingV2Hy4FlashFp8Sm103Unified(
@@ -1072,6 +1257,19 @@ class ModelingV2Hy4FlashFp8Sm103Unified(
         )
         # Replace default V1 LMHead with FP32-out catalog cublas_mm + allgather head.
         self.lm_head = _Fp32OutLMHead(core.dims, core.comm, core.embed_tokens.device)
+        # Bundled DFly2 speculative decoding runs fused inside forward (no external spec_worker).
+        self.spec_config = getattr(model_config, "spec_config", None)
+        self.spec_worker = None
+        self.draft_model = None
+        self.dfly: Optional[Hy4FlashDFlyDrafter] = (
+            Hy4FlashDFlyDrafter(core.dims, self.spec_config, core.embed_tokens.device)
+            if self.spec_config is not None
+            else None
+        )
+
+    def set_guided_decoder(self, guided_decoder) -> bool:
+        del guided_decoder
+        return False
 
     def load_checkpoint(self, checkpoint_dir: str) -> None:
         _weights.load_checkpoint_into_model(self, checkpoint_dir)
@@ -1085,6 +1283,61 @@ class ModelingV2Hy4FlashFp8Sm103Unified(
 
     def post_load_weights(self) -> None:
         self.model.post_load_weights()
+        if self.dfly is not None:
+            self.dfly.post_load()
+
+    def forward(
+        self,
+        attn_metadata: AttentionMetadata,
+        input_ids: Optional[torch.IntTensor] = None,
+        position_ids: Optional[torch.IntTensor] = None,
+        inputs_embeds: Optional[torch.FloatTensor] = None,
+        return_context_logits: bool = False,
+        spec_metadata: Any = None,
+        lora_params: Optional[dict] = None,
+        **kwargs,
+    ):
+        if self.dfly is None or spec_metadata is None:
+            return super().forward(
+                attn_metadata=attn_metadata,
+                input_ids=input_ids,
+                position_ids=position_ids,
+                inputs_embeds=inputs_embeds,
+                return_context_logits=return_context_logits,
+                lora_params=lora_params,
+                **kwargs,
+            )
+        if input_ids is None:
+            raise ValueError("DFly2 speculative forward requires input_ids")
+        draft_len = int(spec_metadata.runtime_draft_len)
+        gen_width = draft_len + 1
+        num_contexts = int(getattr(attn_metadata, "num_contexts", 0))
+        raw_gather = getattr(spec_metadata, "gather_ids", None)
+        gather_ids = (
+            raw_gather.to(torch.int64)
+            if (num_contexts > 0 and raw_gather is not None)
+            else None
+        )
+        hidden_states, step = self.model.forward_with_step(
+            attn_metadata=attn_metadata,
+            input_ids=input_ids,
+            position_ids=position_ids,
+            inputs_embeds=inputs_embeds,
+            lora_params=lora_params,
+            gen_width=gen_width,
+            defer_engram_commit=(draft_len > 0),
+            capture_topk_map=self.dfly.target_layer_to_slot,
+            capture_gather_ids=gather_ids,
+        )
+        return self.dfly.verify_and_draft(
+            input_ids=input_ids,
+            hidden_states=hidden_states,
+            step=step,
+            attn_metadata=attn_metadata,
+            spec_metadata=spec_metadata,
+            core=self.model,
+            lm_head=self.lm_head,
+        )
 
     def prepare_request_inputs(
         self, scheduled_requests, attn_metadata, promoted_context_request_ids

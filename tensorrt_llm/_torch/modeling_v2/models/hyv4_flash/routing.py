@@ -11,7 +11,11 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any, Optional, Tuple
 
-from tensorrt_llm.llmapi.llm_args import LoadFormat, PrefillCudaGraphBackend
+from tensorrt_llm.llmapi.llm_args import (
+    DFlashDecodingConfig,
+    LoadFormat,
+    PrefillCudaGraphBackend,
+)
 from tensorrt_llm.quantization.mode import QuantAlgo
 
 from ..._router_index import NoTarget, engine_kv_cache_quant_algo, routes
@@ -61,6 +65,10 @@ _REQUIRED_TEXT_FIELDS = {
 
 _REQUIRED_NUM_LAYERS = 42
 _TOKENS_PER_BLOCK = 64
+_DFLY_MAX_DRAFT_LEN = 5
+_DFLY_MASK_TOKEN_ID = 120009
+_DFLY_TARGET_LAYER_IDS = (25, 29, 33, 37, 41)
+_DFLY_NUM_LAYERS = 5
 
 
 def text_config_of(pretrained_config: Any) -> Any:
@@ -148,10 +156,59 @@ def hy4_flash_model_refused(
 
     spec_config = getattr(model_config, "spec_config", None)
     if spec_config is not None:
-        refused.append(
-            f"speculative decoding {type(spec_config).__name__} "
-            "(declined in core until feature-dflash lands)"
-        )
+        if not isinstance(spec_config, DFlashDecodingConfig):
+            refused.append(
+                f"speculative decoding {type(spec_config).__name__} "
+                "(only embedded DFlashDecodingConfig)"
+            )
+        else:
+            if spec_config.speculative_model is not None:
+                refused.append(
+                    "separate speculative_model is unsupported (only bundled DFly2 draft layers)"
+                )
+            max_draft_len = getattr(spec_config, "max_draft_len", None)
+            if max_draft_len is None or not (1 <= int(max_draft_len) <= _DFLY_MAX_DRAFT_LEN):
+                refused.append(
+                    f"DFlash max_draft_len={max_draft_len!r} (only 1..{_DFLY_MAX_DRAFT_LEN})"
+                )
+            mask_id = getattr(spec_config, "mask_token_id", None)
+            if mask_id != _DFLY_MASK_TOKEN_ID:
+                refused.append(
+                    f"DFlash mask_token_id={mask_id!r} (only {_DFLY_MASK_TOKEN_ID})"
+                )
+            target_ids = getattr(spec_config, "target_layer_ids", None)
+            if pin_num_layers:
+                if tuple(target_ids or ()) != _DFLY_TARGET_LAYER_IDS:
+                    refused.append(
+                        f"DFlash target_layer_ids={list(target_ids) if target_ids is not None else None!r} "
+                        f"(only {list(_DFLY_TARGET_LAYER_IDS)})"
+                    )
+            else:
+                num_layers = int(_field(text, "num_hidden_layers") or 0)
+                if not target_ids or any(not (0 <= int(i) < num_layers) for i in target_ids):
+                    refused.append(
+                        f"DFlash target_layer_ids={target_ids!r} out of [0, {num_layers})"
+                    )
+            if getattr(spec_config, "use_rejection_sampling", False):
+                refused.append("DFlash use_rejection_sampling=True (only exact-match verification)")
+            if getattr(spec_config, "draft_len_schedule", None) is not None:
+                refused.append("DFlash draft_len_schedule (only fixed block width)")
+            if getattr(spec_config, "enable_penalty", False):
+                refused.append("DFlash enable_penalty=True")
+            dfly_layers = _field(model_config.pretrained_config, "dfly_num_hidden_layers")
+            if dfly_layers is None:
+                dfly_layers = _field(text, "dfly_num_hidden_layers")
+            if pin_num_layers:
+                if dfly_layers != _DFLY_NUM_LAYERS:
+                    refused.append(
+                        f"dfly_num_hidden_layers={dfly_layers!r} "
+                        f"(checkpoint must bundle {_DFLY_NUM_LAYERS} DFly2 layers for feature-dflash)"
+                    )
+            elif dfly_layers is None or int(dfly_layers) < 1:
+                refused.append(
+                    f"dfly_num_hidden_layers={dfly_layers!r} "
+                    "(checkpoint must bundle DFly2 layers for feature-dflash)"
+                )
 
     return refused
 
