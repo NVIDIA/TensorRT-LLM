@@ -584,6 +584,7 @@ def autotune(tune_mode: bool = True,
             AutoTuner.L2_FLUSH_BUFFERS.clear()
             torch.ops.trtllm.set_fine_grained_sync_disabled_override(False)
             log_bounds("[Autotuner] Autotuning process ends")
+            logger.info(f"[Autotuner] Summary: {autotuner.stats.summary()}")
 
         try:
             # Merge tactics across ranks in one collective before the cache is
@@ -624,6 +625,32 @@ class AutoTunerStatistics:
                                                     default_factory=dict)
     tuned_op_profiled_configs: Dict[str, int] = field(default_factory=dict)
     tuned_op_time_cost: Dict[str, float] = field(default_factory=dict)
+    # Startup accounting: timed tactic runs, first-call host time (JIT compile),
+    # and time spent priming cached tactics.
+    tuned_op_tactic_runs: Dict[str, int] = field(default_factory=dict)
+    tuned_op_first_call_seconds: Dict[str, float] = field(default_factory=dict)
+    primed_op_seconds: Dict[str, float] = field(default_factory=dict)
+
+    def summary(self) -> str:
+        """One-line INFO summary of where tuning time went, slowest ops first."""
+        ops = sorted(set(self.tuned_op_time_cost) | set(self.primed_op_seconds),
+                     key=lambda op: -(self.tuned_op_time_cost.get(op, 0.0) +
+                                      self.primed_op_seconds.get(op, 0.0)))
+        total = sum(self.tuned_op_time_cost.values())
+        first = sum(self.tuned_op_first_call_seconds.values())
+        primed = sum(self.primed_op_seconds.values())
+        parts = [
+            f"{op}={self.tuned_op_time_cost.get(op, 0.0):.1f}s"
+            f"(profiles={self.tuned_op_profiled_configs.get(op, 0)},"
+            f"runs={self.tuned_op_tactic_runs.get(op, 0)},"
+            f"first_calls={self.tuned_op_first_call_seconds.get(op, 0.0):.1f}s,"
+            f"primed={self.primed_op_seconds.get(op, 0.0):.1f}s)" for op in ops
+        ]
+        return (f"tuning {total:.1f}s over {len(self.tuned_op_time_cost)} ops, "
+                f"{sum(self.tuned_op_profiled_configs.values())} profiles, "
+                f"{sum(self.tuned_op_tactic_runs.values())} tactic runs, "
+                f"first calls {first:.1f}s, priming {primed:.1f}s | " +
+                ", ".join(parts))
 
     def __str__(self) -> str:
         """Return a string representation of collected statistics.
@@ -1264,6 +1291,7 @@ class AutoTuner:
         self._keys_profiled_in_process: set[Tuple] = set()
         # The build keys of the tune-mode builds asked of the rank's worker processes.
         self._pool_build_keys: set[str] = set()
+        self._stats_custom_op: Optional[str] = None
         self.is_tuning_mode = False
         self.skip_dynamic_tuning_buckets = False
         # nvMatmulHeuristics guidance for CuTe DSL GEMM/BMM runners; None
@@ -1975,6 +2003,7 @@ class AutoTuner:
             tensors = self._prepare_input_tensors(profile, inputs)
             if tuning_config.inputs_pre_hook is not None:
                 tensors = tuning_config.inputs_pre_hook(tensors)
+            prime_start = time.perf_counter()
             try:
                 with nvtx_range(f"{custom_op} prime tactic {tactic}"):
                     if "do_preparation" in inspect.signature(
@@ -1985,6 +2014,9 @@ class AutoTuner:
                                **kwargs)
                     runner(tensors, tactic=tactic, **kwargs)
                 self._primed_cached_tactics.add(key)
+                self.stats.primed_op_seconds[custom_op] = (
+                    self.stats.primed_op_seconds.get(custom_op, 0.0) +
+                    time.perf_counter() - prime_start)
             except Exception as e:
                 try:
                     torch.cuda.synchronize()
@@ -2096,10 +2128,16 @@ class AutoTuner:
             local_pairs = 1
             if "do_preparation" in runner_arg_names:
                 runner(input_tensors, tactic=-1, do_preparation=True, **kwargs)
+            self.stats.tuned_op_tactic_runs[custom_op] = (
+                self.stats.tuned_op_tactic_runs.get(custom_op, 0) + 1)
+            call_start = time.perf_counter()
             try:
                 with nvtx_range(f"r{runner_id}, tactic {tac} (single-pair)"):
                     self._run_profile_runner(runner, input_tensors, tac,
                                              **kwargs)
+                self.stats.tuned_op_first_call_seconds[custom_op] = (
+                    self.stats.tuned_op_first_call_seconds.get(custom_op, 0.0) +
+                    time.perf_counter() - call_start)
                 best_runner_id, best_tactic = runner_id, tac
                 # No comparable measurement exists; min_time stays 0.0 to
                 # distinguish "recorded without profiling" from a real
@@ -2158,6 +2196,10 @@ class AutoTuner:
                     )
 
                 for tac in valid_tactics:
+                    self.stats.tuned_op_tactic_runs[custom_op] = (
+                        self.stats.tuned_op_tactic_runs.get(custom_op, 0) + 1)
+                    prev_stats_op = self._stats_custom_op
+                    self._stats_custom_op = custom_op
                     try:
                         with nvtx_range(f"r{runner_id}, tactic {tac}"):
                             time_measured = self._profile_single_kernel(
@@ -2201,6 +2243,8 @@ class AutoTuner:
                         # or some runtime error occurs during profiling.
                         time_measured = float('inf')
                         has_tuning_failure_occurred = True
+                    finally:
+                        self._stats_custom_op = prev_stats_op
                     self._debug_logger(
                         f"[Autotuner] Candidate: custom_op={custom_op}, "
                         f"runner={runner}, tactic={tac}, "
@@ -2538,10 +2582,16 @@ class AutoTuner:
 
                 return elapsed_time() / repeat
 
-        # warm up, no timing
-        for _ in range(self.warmup):
+        # Warm up, no timing; record first-call host time (JIT compile) per op.
+        for i in range(self.warmup):
+            call_start = time.perf_counter()
             self._run_profile_runner(runner, input_tensor_batches[-1], tactic,
                                      **kwargs)
+            if i == 0 and self._stats_custom_op is not None:
+                op = self._stats_custom_op
+                self.stats.tuned_op_first_call_seconds[op] = (
+                    self.stats.tuned_op_first_call_seconds.get(op, 0.0) +
+                    time.perf_counter() - call_start)
 
         fewer_repeat_avg_time = pure_profile(stream, profile_fewer_repeat)
 
@@ -3037,17 +3087,16 @@ class AutoTuner:
     def _tuning_group(self) -> Tuple[int, int]:
         """Return ``(size, index)`` of this rank's tuning group.
 
-        The group is the TP group. Helix CP ranks run the same SPMD forward
-        on the same token batch, so Helix adds the CP ranks too. Otherwise a
-        Helix generation worker with ``tp_size == 1`` would profile every
-        tactic on every CP rank. The index matches the TP-major, CP-minor
-        order of ``Distributed.tp_cp_allgather``, which merges the results.
+        The group is the TP group. Helix and Ulysses CP ranks run the same SPMD
+        forward on equal row shares, so both add the CP ranks to the tuning
+        group. The index matches the TP-major, CP-minor order of
+        ``Distributed.tp_cp_allgather``, which merges the results.
         """
         if self.mapping is None:
             return 1, 0
         size = self.mapping.tp_size
         index = self.mapping.tp_rank
-        if self.mapping.has_cp_helix():
+        if self.mapping.has_cp_helix() or self.mapping.has_cp_ulysses():
             size *= self.mapping.cp_size
             index = index * self.mapping.cp_size + self.mapping.cp_rank
         return size, index

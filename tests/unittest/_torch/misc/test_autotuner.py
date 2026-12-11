@@ -2590,9 +2590,10 @@ def test_post_tune_merge_tactics_counts_a_changed_runner():
     assert tuner.profiling_cache.cache == r1
 
 
+@pytest.mark.parametrize("cp_type", ["HELIX", "ULYSSES"])
 @pytest.mark.parametrize("tp_size,cp_size", [(1, 4), (2, 2)])
-def test_parallel_tactics_split_across_helix_cp_ranks(tp_size, cp_size):
-    """Helix CP ranks share the PARALLEL tactic sweep with the TP ranks."""
+def test_parallel_tactics_split_across_cp_ranks(tp_size, cp_size, cp_type):
+    """Helix and Ulysses CP ranks share the PARALLEL tactic sweep with the TP ranks."""
     from tensorrt_llm.mapping import CpType
 
     world_size = tp_size * cp_size
@@ -2604,7 +2605,7 @@ def test_parallel_tactics_split_across_helix_cp_ranks(tp_size, cp_size):
                           rank=rank,
                           tp_size=tp_size,
                           cp_size=cp_size,
-                          cp_config={"cp_type": CpType.HELIX})
+                          cp_config={"cp_type": CpType(cp_type)})
         tuner.setup_distributed_state(mapping, dist=object())
         assert tuner._is_distributed()
         assert tuner._tuning_group() == (world_size, rank)
@@ -2618,8 +2619,8 @@ def test_parallel_tactics_split_across_helix_cp_ranks(tp_size, cp_size):
     assert sorted(t for share in shares for t in share) == tactics
 
 
-def test_parallel_tactics_split_skips_non_helix_cp_ranks():
-    """Non-Helix CP keeps the TP-only tuning group."""
+def test_parallel_tactics_split_skips_ring_cp_ranks():
+    """Ring CP keeps the TP-only tuning group."""
     from tensorrt_llm.mapping import CpType
 
     tuner = autotuner.AutoTuner()
@@ -2627,13 +2628,39 @@ def test_parallel_tactics_split_skips_non_helix_cp_ranks():
                       rank=3,
                       tp_size=1,
                       cp_size=4,
-                      cp_config={"cp_type": CpType.ULYSSES})
+                      cp_config={"cp_type": CpType.RING})
     tuner.setup_distributed_state(mapping, dist=object())
     assert tuner._tuning_group() == (1, 0)
     assert not tuner._is_distributed()
     tactics = list(range(5))
     assert tuner._maybe_parallelize_tactics(
         tactics, DistributedTuningStrategy.PARALLEL) == tactics
+
+
+def test_autotuner_statistics_summary():
+    stats = autotuner.AutoTunerStatistics(
+        tuned_op_profiled_configs={
+            "op_fast": 1,
+            "op_slow": 2
+        },
+        tuned_op_time_cost={
+            "op_fast": 0.5,
+            "op_slow": 3.0
+        },
+        tuned_op_tactic_runs={
+            "op_fast": 2,
+            "op_slow": 6
+        },
+        tuned_op_first_call_seconds={
+            "op_fast": 0.2,
+            "op_slow": 1.5
+        },
+        primed_op_seconds={"op_primed": 2.0},
+    )
+    summary = stats.summary()
+    assert "tuning 3.5s over 2 ops, 3 profiles, 8 tactic runs, first calls 1.7s, priming 2.0s" in summary
+    assert summary.index("op_slow=") < summary.index(
+        "op_primed=") < summary.index("op_fast=")
 
 
 @pytest.mark.parametrize("num_tactics", [0, 1, 3, 15, 16, 17])
