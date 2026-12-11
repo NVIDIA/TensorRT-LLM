@@ -9032,6 +9032,40 @@ def test_a_pinned_listener_refused_by_its_port_is_dialed_unpinned(monkeypatch) -
     ]
 
 
+def test_a_plain_listener_refused_by_its_port_is_dialed_pinned_only(monkeypatch) -> None:
+    """The mirror of the case above: the plain listener's route is refused by the port it took (a
+    policy rule by destination port), and the pinned listener's route through the pin's device is
+    not. As for a refused main-table route, the leader dials the pinned listener alone, strict, and
+    the pair is served only while it stays pinned. Fail-before: the refused plain listener refused
+    the whole pair, and with no other transport the group kept the existing wait."""
+
+    def screen(peer, local=None, allow_frontend=False, *, port=0, oif=None):
+        return "storage on ib_p2r1" if oif is None and port == 40001 else None
+
+    egress = Mock(side_effect=screen)
+    run = _run_pin_pair(monkeypatch, _pin_choice(**_PINNED), egress=egress)
+    assert [transport for transport, _ in run.results] == ["tcp", "tcp"]
+    assert run.results[0][1] == (["request"], 1)
+    # Only the dialing end is strict, on the pin's device, and no end dials the plain listener.
+    assert run.strict == [(1, False), (0, True)]
+    assert run.binds == [(1, "ib_p1r1", "127.0.0.1"), (0, "ib_p1r1", "127.0.0.1")]
+    assert run.plain_dials == []
+    # The early screen, then each listener by its port: the plain one refused, the pinned one not.
+    assert [(call.args, call.kwargs) for call in egress.call_args_list] == [
+        (("127.0.0.1", None, False), {}),
+        (("127.0.0.1", None, False), {"port": 40001}),
+        (("127.0.0.1", None, False), {"oif": "ib_p1r1", "port": 50001}),
+    ]
+    assert run.routes == [
+        (
+            "info",
+            "MPI idle notification TCP route for rank 1: the plain listener's route is a never "
+            "path by the port it listens on (storage on ib_p2r1), the pinned listener's route "
+            "through ib_p1r1 is not; the pair is served only while it stays pinned",
+        )
+    ]
+
+
 @pytest.mark.parametrize(
     "verdict, level",
     [
