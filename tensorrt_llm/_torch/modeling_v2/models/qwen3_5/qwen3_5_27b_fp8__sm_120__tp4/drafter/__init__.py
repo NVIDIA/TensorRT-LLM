@@ -36,8 +36,7 @@ Integration (target side). The target keeps its forward and adds three things.
    ``_sum_allreduce`` is the target's TP sum: ``lambda x: tp_allreduce(x, None, None, None, None, op=NONE, **group)``.
    ``use_separate_draft_kv_cache`` is false: the worker keeps the drafter's context in its own arena.
 
-3. Claim and routing. ``check_speculative`` admits ``is_dflash()`` (``max_draft_len`` 1..15, ``attention_backend`` AUTO or
-   VANILLA) beside MTP-Eagle; the draft checkpoint's tensors are read by the engine's draft loader and reach
+3. Claim and routing. ``check_speculative`` admits ``is_dflash()`` (``max_draft_len`` 1..7, ``attention_backend`` VANILLA) beside MTP-Eagle; the draft checkpoint's tensors are read by the engine's draft loader and reach
    ``drafter.load_weights``.
 
 The target's ``_LMHead`` is not the engine's ``LMHead``, so the worker takes the gathered-logits path
