@@ -1139,6 +1139,7 @@ def _register_fake():
         min_ps: torch.Tensor,
         seed: Optional[torch.Tensor] = None,
         offset: Optional[torch.Tensor] = None,
+        greedy_threshold: float = 0.0,
     ) -> torch.Tensor:
         return logits.new_empty((logits.shape[0], ), dtype=torch.int32)
 
@@ -1151,6 +1152,7 @@ def _register_fake():
         min_ps: torch.Tensor,
         seed: Optional[torch.Tensor] = None,
         offset: Optional[torch.Tensor] = None,
+        greedy_threshold: float = 0.0,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         return (
             logits.new_empty((logits.shape[0], ), dtype=torch.int32),
@@ -1164,6 +1166,7 @@ def _register_fake():
         top_ks: torch.Tensor,
         top_ps: torch.Tensor,
         min_ps: torch.Tensor,
+        greedy_threshold: float = 0.0,
     ) -> torch.Tensor:
         return logits.new_empty(logits.shape, dtype=torch.float32)
 
