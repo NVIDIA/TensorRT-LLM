@@ -130,6 +130,7 @@ def sampler() -> TorchSampler:
     return _Sampler()
 
 
+@pytest.mark.cpu_only
 class TestTierSelection:
     def test_plain_temperature_top_k_top_p_is_fast(self, sampler):
         assert sample_type(sampler, [make_request()]) is SampleType.FAST
