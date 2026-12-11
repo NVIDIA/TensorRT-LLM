@@ -793,6 +793,43 @@ def test_a_go_that_does_not_go_out_whole_holds_up_neither_the_others_nor_the_lea
         assert events == _go_posts(go, 9) + [("word", pace_group._word_value(9))]
 
 
+def test_a_node_word_that_cannot_publish_go_keeps_the_group_on_the_fixed_sleep():
+    """A leader whose followers all share its node sends go on the pace's word alone. A publish that
+    fails (its futex wake) ends neither the pace nor the loop: as after a go that does not go out
+    whole, the node's followers leave at their own bound, and from then on the leader votes the
+    group onto the fixed sleep. A publish that succeeds leaves the link as it was. Fail-before: the
+    publish's OSError left the leader's pace."""
+    published = []
+
+    class Word:
+        fails = False
+
+        def publish(self, value: int) -> None:
+            if self.fails:
+                raise OSError(errno.EFAULT, "Bad address")
+            published.append(value)
+
+        def close(self) -> None:
+            pass
+
+    progress = _doorbell()
+    word = Word()
+    leader = PaceGroup(progress, leader=True, word=word)
+    try:
+        c = _coordinator(leader=True)
+        c._pace_group = leader
+        leader.pace(1, progress.rings(), 0.0)
+        assert published == [pace_group._word_value(1)] and not leader.link_failed
+        assert c.pace_vote()[0] == 2 | 1  # the gate is open, and a transfer waits
+        word.fails = True
+        leader.pace(2, progress.rings(), 0.0)
+        assert leader.link_failed
+        assert c.pace_vote()[0] == 0, "the leader still let the group park"
+    finally:
+        leader.close()
+        _close_doorbells(progress)
+
+
 def _parked_on_word(thread: threading.Thread, address: int) -> None:
     """Return once ``thread`` sleeps in its futex wait on ``address`` (up to 5 s).
 

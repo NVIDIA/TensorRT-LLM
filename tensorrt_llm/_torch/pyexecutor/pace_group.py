@@ -207,7 +207,12 @@ class PaceGroup:
         self._progress.drop_deadlines(time.monotonic(), self._owner)
         if self._fanout is None:
             if self._word is not None:
-                self._word.publish(_word_value(epoch))
+                try:
+                    self._word.publish(_word_value(epoch))
+                except OSError:
+                    # As for a go that does not go out whole (below): the node's followers leave
+                    # at their own bound, and the leader keeps the group on the fixed sleep.
+                    self._link_failed = True
             return
         try:
             # One call that never waits: each remote follower's go (RDMA ones, then TCP ones), then
