@@ -33,6 +33,11 @@ from tensorrt_llm.tensorrt_llm_transfer_agent_binding import TransferStatus as C
 
 from ..base.agent import BaseTransferAgent, RegMemoryDescs, TransferRequest, TransferStatus
 
+# NIXL's UCX progress thread (nixlUcxSharedThread) casts pthrDelay to int before poll(), so
+# values above INT_MAX would turn negative and block indefinitely.
+_MAX_PROGRESS_THREAD_DELAY_US = (1 << 31) - 1
+_MAX_UINT32 = (1 << 32) - 1
+
 
 class BindingsNixlTransferStatus(TransferStatus):
     """TransferStatus wrapper using C++ bindings with GIL release."""
@@ -142,32 +147,86 @@ class BindingsNixlTransferAgent(BaseTransferAgent):
         world_size: int | None = None,
         agent_buffer_size_mb: int = 0,
         agent_bounce_params: dict[str, str] | None = None,
+        progress_thread_delay_us: int = 0,
+        num_workers: int | str | None = None,
+        enable_numa_affinity: bool = False,
+        numa_node: int | None = None,
         enable_fabric_d2d_transfer: bool = False,
         **kwargs,
     ):
+        """Initialize a C++ NIXL transfer agent via nanobind bindings.
+
+        Args:
+            progress_thread_delay_us: Event-wait timeout in microseconds for the NIXL progress
+                thread (0..INT_MAX). Default 0 keeps zero-timeout polling.
+            num_workers: Total UCX worker count passed directly to ``BaseAgentConfig.num_workers``
+                (matching legacy direct callers and ``TRTLLM_NIXL_NUM_WORKERS``). Accepts a
+                positive int or decimal string; ``None`` defers to ``TRTLLM_NIXL_NUM_WORKERS`` or
+                the backend default. Note: ``CacheTransceiverConfig.nixl_num_workers`` specifies
+                shared UCX workers and is converted to total workers in ``_create_nixl_agent``.
+            enable_numa_affinity: Temporarily pin NIXL agent/backend initialization to the GPU's
+                local host NUMA node (intersected with the calling thread's CPU mask). Defaults
+                to ``False``.
+            numa_node: Optional explicit host NUMA node override used when
+                ``enable_numa_affinity`` is ``True``; ``None`` auto-detects from the active GPU.
+        """
+        if (
+            isinstance(progress_thread_delay_us, bool)
+            or not isinstance(progress_thread_delay_us, int)
+            or progress_thread_delay_us < 0
+            or progress_thread_delay_us > _MAX_PROGRESS_THREAD_DELAY_US
+        ):
+            raise ValueError(
+                f"progress_thread_delay_us must be an int in [0, {_MAX_PROGRESS_THREAD_DELAY_US}], "
+                f"got {progress_thread_delay_us!r}"
+            )
+
+        parsed_num_workers: int | None = None
+        if num_workers is not None:
+            if isinstance(num_workers, bool):
+                raise ValueError(f"num_workers must be a positive integer, got {num_workers!r}")
+            if isinstance(num_workers, str):
+                stripped = num_workers.strip()
+                if not stripped or not stripped.isascii() or not stripped.isdigit():
+                    raise ValueError(f"num_workers must be a positive integer, got {num_workers!r}")
+                parsed_num_workers = int(stripped)
+            elif isinstance(num_workers, int):
+                parsed_num_workers = num_workers
+            else:
+                raise ValueError(f"num_workers must be a positive integer, got {num_workers!r}")
+            if parsed_num_workers <= 0 or parsed_num_workers > _MAX_UINT32:
+                raise ValueError(
+                    f"num_workers must be a positive 32-bit integer, got {num_workers!r}"
+                )
+
         backend_params = kwargs
         for key, value in backend_params.items():
             backend_params[key] = str(value)
         backend_params["num_threads"] = str(num_threads)
-        # C++ reads "num_workers" (not "num_threads") for progress threads. It is set only from
-        # TRTLLM_NIXL_NUM_WORKERS; otherwise the backend default (1) applies.
-        # Validate at the boundary: only a positive int reaches the backend.
-        nixl_num_workers = os.environ.get("TRTLLM_NIXL_NUM_WORKERS")
-        if nixl_num_workers is not None:
-            try:
-                workers = int(nixl_num_workers)
-            except ValueError:
-                workers = 0
-            if workers > 0:
-                backend_params["num_workers"] = str(workers)
-            else:
-                logger.warning(
-                    f"Ignoring invalid TRTLLM_NIXL_NUM_WORKERS={nixl_num_workers!r} "
-                    "(expected a positive integer)"
-                )
 
-        # Bounce config stays OUT of backend_params: backend_params is forwarded verbatim to the
-        # NIXL backend plugin, while the bounce knobs ride their own BaseAgentConfig fields.
+        # Resolve total UCX workers for BaseAgentConfig::numWorkers: explicit num_workers
+        # (raw plugin total, preserving legacy direct-caller units) > TRTLLM_NIXL_NUM_WORKERS
+        # env var (raw plugin total) > backend default (0 -> unset).
+        resolved_num_workers = 0
+        if parsed_num_workers is not None:
+            resolved_num_workers = parsed_num_workers
+        else:
+            nixl_num_workers = os.environ.get("TRTLLM_NIXL_NUM_WORKERS")
+            if nixl_num_workers is not None:
+                try:
+                    workers = int(nixl_num_workers)
+                except ValueError:
+                    workers = 0
+                if 0 < workers <= _MAX_UINT32:
+                    resolved_num_workers = workers
+                else:
+                    logger.warning(
+                        f"Ignoring invalid TRTLLM_NIXL_NUM_WORKERS={nixl_num_workers!r} "
+                        f"(expected an integer in [1, {_MAX_UINT32}])"
+                    )
+
+        # Agent-level tuning knobs ride their own BaseAgentConfig fields rather than
+        # backend_params (which is forwarded verbatim to the NIXL backend plugin).
         # Omit enable_fabric_d2d_transfer when False so pre-existing C++ bindings without that
         # keyword continue to start standard NIXL without raising TypeError.
         config_kwargs: dict[str, object] = {
@@ -179,11 +238,16 @@ class BindingsNixlTransferAgent(BaseTransferAgent):
             "world_size": world_size,
             "agent_buffer_size_mb": agent_buffer_size_mb,
             "bounce_params": agent_bounce_params or {},
+            "progress_thread_delay_us": progress_thread_delay_us,
+            "num_workers": resolved_num_workers,
+            "enable_numa_affinity": enable_numa_affinity,
+            "numa_node": numa_node,
         }
         if enable_fabric_d2d_transfer:
             config_kwargs["enable_fabric_d2d_transfer"] = True
         config = BaseAgentConfig(name, use_prog_thread, **config_kwargs)
         self._cpp_agent = CppNixlTransferAgent(config)
+        self._fabric_d2d_quiesced_after_shutdown = True
         self.name = name
         logger.info(
             f"BindingsNixlTransferAgent init: agent={name} "
@@ -191,6 +255,10 @@ class BindingsNixlTransferAgent(BaseTransferAgent):
             f"enable_telemetry={enable_telemetry} backend_params={backend_params} "
             f"agent_buffer_size_mb={agent_buffer_size_mb} "
             f"agent_bounce_params={agent_bounce_params or {}} "
+            f"progress_thread_delay_us={progress_thread_delay_us} "
+            f"num_workers={resolved_num_workers or 'default'} "
+            f"enable_numa_affinity={enable_numa_affinity} "
+            f"numa_node={self.numa_node} "
             f"enable_fabric_d2d_transfer={enable_fabric_d2d_transfer} "
             f"UCX_TLS={os.environ.get('UCX_TLS', '<unset>')} "
             f"UCX_LOG_LEVEL={os.environ.get('UCX_LOG_LEVEL', '<unset>')}"
@@ -202,7 +270,14 @@ class BindingsNixlTransferAgent(BaseTransferAgent):
             return
         # Null out first so a re-entrant call after a raise is a no-op; errors propagate.
         self._cpp_agent = None
-        cpp_agent.shutdown()
+        try:
+            cpp_agent.shutdown()
+        finally:
+            quiesced = bool(getattr(cpp_agent, "fabric_d2d_quiesced", True))
+            self._fabric_d2d_quiesced_after_shutdown = quiesced
+            if not quiesced:
+                # Retain the C++ transport owner until a retry proves DMA quiescence.
+                self._unquiesced_cpp_agent = cpp_agent
 
     def __enter__(self):
         return self
@@ -255,8 +330,23 @@ class BindingsNixlTransferAgent(BaseTransferAgent):
 
     @property
     def fabric_d2d_enabled(self) -> bool:
-        """Whether the opt-in 0-SM PostXfer Fabric D2D fast path is active on this agent."""
+        """Whether the opt-in PostXfer Fabric D2D fast path is active on this agent."""
         return bool(getattr(self._cpp_agent, "fabric_d2d_enabled", False))
+
+    @property
+    def fabric_d2d_quiesced(self) -> bool:
+        """Whether the PostXfer Fabric D2D copy stream is proven quiescent."""
+        cpp_agent = getattr(self, "_cpp_agent", None)
+        if cpp_agent is None:
+            unquiesced = getattr(self, "_unquiesced_cpp_agent", None)
+            if unquiesced is not None:
+                quiesced = bool(getattr(unquiesced, "fabric_d2d_quiesced", True))
+                if quiesced:
+                    self._fabric_d2d_quiesced_after_shutdown = True
+                    self._unquiesced_cpp_agent = None
+                return quiesced
+            return getattr(self, "_fabric_d2d_quiesced_after_shutdown", True)
+        return bool(getattr(cpp_agent, "fabric_d2d_quiesced", True))
 
     def peer_supports_fabric_d2d(self, name: str) -> bool:
         """Whether remote peer `name` has published fabric regions ready for D2D writes."""
@@ -270,18 +360,33 @@ class BindingsNixlTransferAgent(BaseTransferAgent):
 
     @property
     def fabric_d2d_submit_count(self) -> int:
-        """Number of transfer requests executed via the 0-SM PostXfer Fabric D2D path."""
+        """Number of transfer requests executed via the PostXfer Fabric D2D path."""
         return int(getattr(self._cpp_agent, "fabric_d2d_submit_count", 0))
 
     @property
     def fabric_d2d_fallback_count(self) -> int:
-        """Number of transfer requests that fell back to standard NIXL while fabric D2D was on."""
+        """Number of eligible VRAM writes that fell back to standard NIXL while fabric D2D was on."""
         return int(getattr(self._cpp_agent, "fabric_d2d_fallback_count", 0))
 
     @property
     def fabric_d2d_bytes(self) -> int:
-        """Total bytes transferred via the 0-SM PostXfer Fabric D2D path."""
+        """Total bytes transferred via the PostXfer Fabric D2D path."""
         return int(getattr(self._cpp_agent, "fabric_d2d_bytes", 0))
+
+    @property
+    def progress_thread_delay_us(self) -> int:
+        """Configured NIXL progress thread event-wait delay in microseconds."""
+        return self._cpp_agent.progress_thread_delay_us
+
+    @property
+    def num_workers(self) -> int:
+        """Effective number of shared UCX workers configured on this agent (0 if unsupported)."""
+        return self._cpp_agent.num_workers
+
+    @property
+    def numa_node(self) -> int | None:
+        """Effective host NUMA node applied during agent initialization, if any."""
+        return self._cpp_agent.numa_node
 
     def get_local_agent_desc(self) -> bytes:
         """Get the local agent descriptor as bytes."""

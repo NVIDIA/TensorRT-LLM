@@ -921,6 +921,7 @@ class Sender(SenderBase):
         self._peer_transfer_counts: dict[str, int] = {}
         self._deregistering_peers: set[str] = set()
         self._fabric_d2d_enabled: bool = getattr(agent, "fabric_d2d_enabled", False) is True
+        self._fabric_teardown_unproven: bool = False
         self._peer_refresh_enabled = (
             _ucx_peer_refresh_supported()
             and not enforce_physical_ownership
@@ -2988,7 +2989,7 @@ class Sender(SenderBase):
                         logger.error(f"Sender: error handling REGISTER_RANK_INFO: {e}")
                 case MessageType.DEREGISTER_RANK_INFO:
                     try:
-                        self._deregister_peer_rank(msg)
+                        self._deregister_peer_rank(send_id, msg)
                     except Exception as e:
                         logger.error(f"Sender: error handling DEREGISTER_RANK_INFO: {e}")
                 case MessageType.CANCEL_SESSION:
@@ -3001,7 +3002,7 @@ class Sender(SenderBase):
 
         self._messenger.start_listener(handle_message)
 
-    def _register_peer_rank(self, _send_id: bytes, message: list[bytes]):
+    def _register_peer_rank(self, send_id: bytes, message: list[bytes]):
         if self._shutdown_requested:
             return
         torch.cuda.set_device(self._device_id)
@@ -3017,6 +3018,7 @@ class Sender(SenderBase):
             if self._shutdown_requested:
                 return
             getattr(self, "_deregistering_peers", set()).discard(agent_name)
+            self.__dict__.setdefault("_peer_register_send_ids", {})[agent_name] = send_id
             self._registrar.register(ri.instance_name, ri.instance_rank, ri)
             self.__dict__.setdefault("_peer_instance_names", {})[agent_name] = ri.instance_name
             refresh_enabled = (
@@ -3069,7 +3071,7 @@ class Sender(SenderBase):
             f"Completed handling REGISTER_RANK_INFO for instance='{ri.instance_name}', rank={ri.instance_rank}"
         )
 
-    def _deregister_peer_rank(self, message: list[bytes]) -> None:
+    def _deregister_peer_rank(self, send_id: Optional[bytes], message: list[bytes]) -> None:
         """Drop a departing peer's descriptors and release its imported fabric handles."""
         if self._shutdown_requested or len(message) < 2:
             return
@@ -3078,11 +3080,20 @@ class Sender(SenderBase):
             if self._shutdown_requested:
                 return
             fabric_on = (
-                getattr(self, "_fabric_d2d_enabled", False)
+                getattr(self, "_fabric_d2d_enabled", False) is True
                 or getattr(self._agent, "fabric_d2d_enabled", False) is True
             )
             if not fabric_on:
                 return
+            reg_ids = getattr(self, "_peer_register_send_ids", None)
+            expected_send_id = reg_ids.get(agent_name) if reg_ids is not None else None
+            if send_id is not None and expected_send_id != send_id:
+                logger.warning(
+                    f"Sender: rejecting unauthenticated DEREGISTER_RANK_INFO for peer '{agent_name}'"
+                )
+                return
+            if reg_ids is not None:
+                reg_ids.pop(agent_name, None)
             # Prune immediately (including while _agent_failed) so agent recovery cannot re-import
             # a departed generation worker's fabric handles.
             self._remote_agent_descriptors.pop(agent_name, None)
@@ -4580,14 +4591,17 @@ class Receiver(ReceiverBase):
 
     def _deregister_from_senders(self, deadline_s: float = 2.0) -> set[str]:
         """Notify registered CTX endpoints that this receiver is leaving so fabric handles release."""
+        agent = getattr(self, "_agent", None)
         fabric_on = (
-            getattr(self, "_fabric_d2d_enabled", False)
-            or getattr(self._agent, "fabric_d2d_enabled", False) is True
+            getattr(self, "_fabric_d2d_enabled", False) is True
+            or getattr(agent, "fabric_d2d_enabled", False) is True
         )
         if not fabric_on:
             return set()
-        endpoints: list[str] = []
-        seen: set[str] = set()
+        # Include every context endpoint this receiver has talked to (agent recovery clears
+        # _sender_ep_instance_map but retains _dealers).
+        endpoints: list[str] = list(getattr(self, "_dealers", {}))
+        seen: set[str] = set(endpoints)
         for sender_info in getattr(self, "_sender_ep_instance_map", {}).values():
             for ep in getattr(sender_info, "sender_endpoints", ()):
                 if ep not in seen:
@@ -4599,20 +4613,31 @@ class Receiver(ReceiverBase):
         agent_name = ri.instance_name + str(ri.instance_rank)
         message = [MessageType.DEREGISTER_RANK_INFO, agent_name.encode("utf-8")]
         notified: set[str] = set()
+        skipped: list[str] = []
         deadline = time.monotonic() + deadline_s
-        for ep in endpoints:
+        for idx, ep in enumerate(endpoints):
             if time.monotonic() >= deadline:
+                skipped.extend(endpoints[idx:])
                 break
             try:
                 dealer = self._get_or_connect_dealer(ep)
                 if hasattr(dealer, "try_send"):
                     if dealer.try_send(message):
                         notified.add(ep)
+                    else:
+                        skipped.append(ep)
                 else:
                     dealer.send(message)
                     notified.add(ep)
             except Exception as e:
+                skipped.append(ep)
                 logger.warning(f"Receiver: failed to deregister from sender '{ep}': {e}")
+        if skipped:
+            logger.warning(
+                f"Receiver: skipped DEREGISTER_RANK_INFO for {len(skipped)} context endpoint(s) "
+                f"(backpressure or deadline): {skipped}; those ranks may retain imported fabric "
+                "handles until restart."
+            )
         return notified
 
     def shutdown(self):
@@ -6496,9 +6521,30 @@ def _create_nixl_agent(
     world_size: int,
     agent_buffer_size_mb: int = 0,
     agent_bounce_params: Optional[Dict[str, str]] = None,
+    progress_thread_delay_us: Optional[int] = None,
+    num_workers: Optional[int] = None,
+    enable_numa_affinity: bool = False,
     enable_fabric_d2d_transfer: bool = False,
 ) -> NixlTransferAgent:
     num_threads = int(os.environ.get("TRTLLM_NIXL_NUM_THREADS", "8"))
+    normalize = getattr(NixlTransferAgent, "normalize_backend", None)
+    raw_backend = os.environ.get("TRTLLM_NIXL_KVCACHE_BACKEND", "UCX")
+    backend = normalize(raw_backend) if normalize is not None else "UCX"
+    if progress_thread_delay_us is None:
+        effective_delay_us = 0 if backend == "LIBFABRIC" else 2000
+    else:
+        effective_delay_us = progress_thread_delay_us
+        if backend == "LIBFABRIC" and effective_delay_us > 0:
+            logger.warning(
+                f"nixl_progress_thread_delay_us={effective_delay_us} on LIBFABRIC sleeps for "
+                f"{effective_delay_us} us on each idle progress-thread pass, which can add "
+                "transfer latency; consider setting it to 0 or None on LIBFABRIC/EFA."
+            )
+    resolved_num_workers = num_workers
+    if num_workers is not None and backend == "UCX" and num_threads > 0:
+        # CacheTransceiverConfig.nixl_num_workers specifies shared UCX workers; add num_threads
+        # dedicated workers so NIXL UCX's nixlUcxEngine builds the requested shared worker count.
+        resolved_num_workers = num_threads + num_workers
     kwargs = {}
     if "TRTLLM_NIXL_SPLIT_BATCH_SIZE" in os.environ:
         kwargs["split_batch_size"] = int(os.environ["TRTLLM_NIXL_SPLIT_BATCH_SIZE"])
@@ -6510,6 +6556,9 @@ def _create_nixl_agent(
         world_size=world_size,
         agent_buffer_size_mb=agent_buffer_size_mb,
         agent_bounce_params=agent_bounce_params,
+        progress_thread_delay_us=effective_delay_us,
+        num_workers=resolved_num_workers,
+        enable_numa_affinity=enable_numa_affinity,
         enable_fabric_d2d_transfer=enable_fabric_d2d_transfer,
         **kwargs,
     )
@@ -6551,7 +6600,14 @@ class TransferWorkerConfig:
     # trailing _BYTES, lowercased); dict > env > default. Ignored when
     # agent_buffer_size_mb == 0.
     agent_bounce_params: Optional[Dict[str, str]] = None
-    # Opt-in 0-SM PostXfer Fabric D2D (CacheTransceiverConfig.enable_fabric_d2d_transfer).
+    # NIXL progress thread event-wait delay in microseconds (None = 2000 on UCX, 0 on LIBFABRIC).
+    agent_progress_thread_delay_us: Optional[int] = None
+    # Number of shared UCX workers for the C++ NIXL agent (None = env / backend default).
+    agent_num_workers: Optional[int] = None
+    # Pin NIXL agent/backend initialization to the active GPU's local host NUMA node (only applied
+    # when worker-level TLLM_NUMA_AWARE_WORKER_AFFINITY is opted out, e.g. =0).
+    agent_enable_numa_affinity: bool = False
+    # Opt-in PostXfer Fabric D2D (CacheTransceiverConfig.enable_fabric_d2d_transfer).
     enable_fabric_d2d_transfer: bool = False
     rank_info_auth_key: Optional[bytes] = field(default=None, repr=False)
     recovery_fatal_callback: Optional[Callable[[QuiescenceFatalEvent], None]] = None
@@ -6719,12 +6775,27 @@ class TransferWorker:
 
     def _new_agent(self):
         mapping = self._config.kv_cache_manager.mapping
+        effective_enable_numa = False
+        if self._config.agent_enable_numa_affinity:
+            worker_affinity = os.environ.get("TLLM_NUMA_AWARE_WORKER_AFFINITY")
+            if worker_affinity in (None, "1"):
+                logger.warning_once(
+                    "enable_nixl_numa_affinity=True has no effect while worker NUMA affinity "
+                    "is active (TLLM_NUMA_AWARE_WORKER_AFFINITY is unset or '1'); set "
+                    "TLLM_NUMA_AWARE_WORKER_AFFINITY=0 to apply NIXL-only NUMA pinning.",
+                    key="nixl_numa_affinity_worker_policy_active",
+                )
+            else:
+                effective_enable_numa = True
         return _create_nixl_agent(
             self._rank_info.instance_name + str(self._rank_info.instance_rank),
             rank=mapping.rank,
             world_size=mapping.world_size,
             agent_buffer_size_mb=self._config.agent_buffer_size_mb,
             agent_bounce_params=self._config.agent_bounce_params,
+            progress_thread_delay_us=self._config.agent_progress_thread_delay_us,
+            num_workers=self._config.agent_num_workers,
+            enable_numa_affinity=effective_enable_numa,
             enable_fabric_d2d_transfer=self._config.enable_fabric_d2d_transfer,
         )
 
@@ -6876,7 +6947,11 @@ class TransferWorker:
                         logger.error(f"NIXL recovery setup failed: {error}")
                     with self._agent_recovery_lock:
                         if not self._sender._agent_failed or (
-                            self._sender._shutdown_requested and self._agent is None
+                            self._sender._shutdown_requested
+                            and self._agent is None
+                            and not self._sender._unreleased_statuses
+                            and getattr(self._sender, "_fabric_teardown_unproven", False)
+                            is not True
                         ):
                             self._agent_recovery_thread = None
                             return
@@ -6942,6 +7017,9 @@ class TransferWorker:
                     active |= status.in_progress
                     pending.append((status, task, retired))
             sender._unreleased_statuses[:] = pending
+            if not pending:
+                sender._fabric_teardown_unproven = False
+                getattr(sender, "_unquiesced_agents", []).clear()
             if active:
                 return False
             with receiver._sessions_lock:
@@ -6955,7 +7033,19 @@ class TransferWorker:
                     if old_agent is not None:
                         old_agent.shutdown()
                         self._agent = None
+                        if getattr(old_agent, "fabric_d2d_quiesced", True) is False:
+                            sender._fabric_teardown_unproven = True
+                            sender.__dict__.setdefault("_unquiesced_agents", []).append(old_agent)
                     check_deadline()
+                    if (
+                        getattr(sender, "_fabric_teardown_unproven", False) is True
+                        and sender._unreleased_statuses
+                    ):
+                        logger.warning(
+                            "NIXL agent recovery deferred: PostXfer Fabric copy stream drain "
+                            "unproven; keeping unreleased transfer roots retained"
+                        )
+                        return False
                     # Only terminal handles may reach teardown. Interrupted writes
                     # remain rooted and are polled above until they are terminal.
                     _retire_unreleased_statuses(sender._unreleased_statuses)
@@ -7012,8 +7102,15 @@ class TransferWorker:
                     return False
                 self._agent = sender._agent = receiver._agent = agent
                 fabric_active = getattr(agent, "fabric_d2d_enabled", False) is True
-                sender._fabric_d2d_enabled = fabric_active
-                receiver._fabric_d2d_enabled = fabric_active
+                # Keep fabric deregistration gates sticky across recovery: earlier context ranks
+                # may still hold imports from the previous agent, and departing peers must keep
+                # being pruned in case a later recovery re-enables fabric.
+                sender._fabric_d2d_enabled = (
+                    getattr(sender, "_fabric_d2d_enabled", False) is True or fabric_active
+                )
+                receiver._fabric_d2d_enabled = (
+                    getattr(receiver, "_fabric_d2d_enabled", False) is True or fabric_active
+                )
                 self._rank_info.transfer_engine_info = descriptor
                 # The next receive must publish the replacement's descriptor
                 # before requesting any writes into its registered regions.
@@ -7078,11 +7175,23 @@ class TransferWorker:
             if recovery_thread is not None:
                 recovery_thread.join()
         sender = getattr(self, "_sender", None)
-        if sender is not None and getattr(sender, "_unreleased_statuses", ()):
+        if sender is not None and (
+            getattr(sender, "_unreleased_statuses", ())
+            or getattr(sender, "_fabric_teardown_unproven", False) is True
+        ):
             with sender._loaded_remote_agents_lock, sender._agent_operation_gate.metadata():
                 if self._agent is not None:
-                    self._agent.shutdown()
+                    old_agent = self._agent
+                    old_agent.shutdown()
                     self._agent = None
+                    if getattr(old_agent, "fabric_d2d_quiesced", True) is False:
+                        sender._fabric_teardown_unproven = True
+                        sender.__dict__.setdefault("_unquiesced_agents", []).append(old_agent)
+                if getattr(sender, "_fabric_teardown_unproven", False) is True:
+                    raise RuntimeError(
+                        "PostXfer Fabric copy stream failed to drain during shutdown; "
+                        "retaining unreleased transfer roots and KV pools"
+                    )
                 _retire_unreleased_statuses(sender._unreleased_statuses)
                 self._registered_mem.clear()
         watchdog = getattr(self, "_retirement_watchdog", None)

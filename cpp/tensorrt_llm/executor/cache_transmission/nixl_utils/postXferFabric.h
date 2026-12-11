@@ -20,7 +20,6 @@
 #include "tensorrt_llm/executor/transferAgent.h"
 
 #include <atomic>
-#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cuda.h>
@@ -112,8 +111,9 @@ struct CudaDriverOps
 };
 
 //! Per-agent opt-in MNNVL Fabric batched D2D transport over cuMemcpyBatchAsync.
-//! Peer handle import and deferred unmap run on a transport-owned background thread so
-//! `loadRemoteAgent` / `invalidateRemoteAgent` never stall active transfers under agent locks.
+//! Peer handle import, deferred unmap, and async failure drains run on a transport-owned
+//! background thread so `loadRemoteAgent`, `invalidateRemoteAgent`, and sender `release()`
+//! never stall active transfers under agent locks.
 class PostXferFabricTransport final : public std::enable_shared_from_this<PostXferFabricTransport>
 {
 public:
@@ -124,16 +124,17 @@ public:
 
     //! Probe fabric support, retain the device primary context, create a non-blocking copy stream,
     //! and start the background import/reaper thread. Returns nullptr on any failure.
-    [[nodiscard]] static std::shared_ptr<PostXferFabricTransport> tryCreate(
-        std::string agentName, int deviceId, CudaDriverOps const* ops = nullptr);
+    [[nodiscard]] static std::shared_ptr<PostXferFabricTransport> tryCreate(std::string agentName, int deviceId,
+        CudaDriverOps const* ops = nullptr, std::int64_t workerShutdownTimeoutMs = 5000);
 
     //! Shut down the transport, stopping the worker thread and releasing resources if drained.
     ~PostXferFabricTransport() noexcept;
     PostXferFabricTransport(PostXferFabricTransport const&) = delete;
     PostXferFabricTransport& operator=(PostXferFabricTransport const&) = delete;
 
-    //! Idempotently stop the background worker, fence new submissions, drain the copy stream,
-    //! and release all peer mappings, events, stream, and primary context once quiescence is proven.
+    //! Idempotently stop the background worker (within a bounded wait), fence new submissions,
+    //! drain the copy stream, and release all peer mappings, events, stream, and primary context
+    //! once quiescence is proven and the worker has exited.
     void shutdown() noexcept;
 
     //! Inspect newly registered local VRAM regions and record those backed by CUDA VMM allocations
@@ -192,6 +193,12 @@ public:
     //! Returns true only when `cuStreamSynchronize` succeeded (or no copies were ever submitted).
     [[nodiscard]] bool tryDrainCopyStream() noexcept;
 
+    //! Non-blockingly request the background worker to drain `mCopyStream` up to at least `targetSeq`.
+    void requestAsyncDrain(std::uint64_t targetSeq) noexcept;
+
+    //! Non-blocking check whether all copy-stream submissions through `seq` have been proven drained.
+    [[nodiscard]] bool isSeqDrained(std::uint64_t seq) const noexcept;
+
     //! True once `shutdown()` has been initiated (new submissions are fenced).
     [[nodiscard]] bool isShutdown() const noexcept;
 
@@ -203,13 +210,14 @@ public:
 
 private:
     struct PeerTable;
-    struct WorkerState;
+    struct WorkerContext;
 
     PostXferFabricTransport(std::string agentName, int deviceId, CUdevice cuDevice, CUcontext cuContext,
-        CUstream copyStream, CudaDriverOps const* ops);
+        CUstream copyStream, CudaDriverOps const* ops, std::int64_t workerShutdownTimeoutMs);
 
     void startWorker();
-    void workerLoop() noexcept;
+    static void workerLoop(
+        std::weak_ptr<PostXferFabricTransport> weakSelf, std::shared_ptr<WorkerContext> ctx) noexcept;
     void detachPeerLocked(std::string const& peerName) noexcept;
     void reapDetachedPeers() noexcept;
     void reapRetiredEventsLocked() noexcept;
@@ -222,12 +230,16 @@ private:
     CUcontext mCuContext{nullptr};
     CUstream mCopyStream{nullptr};
     CudaDriverOps const* mOps{nullptr};
+    std::int64_t mWorkerShutdownTimeoutMs{5000};
 
     mutable std::shared_mutex mStateMutex;
     std::atomic<bool> mShutdown{false};
     std::atomic<bool> mStreamDrained{false};
     std::atomic<bool> mHasSubmittedCopies{false};
+    std::atomic<std::uint64_t> mSubmitSeq{0};
+    std::atomic<std::uint64_t> mDrainedSeq{0};
     bool mResourcesReleased{false};
+    bool mWorkerDetached{false};
 
     mutable std::mutex mStreamMutex;
     std::vector<CUevent> mAllEvents;
@@ -237,9 +249,7 @@ private:
     VramRegionMap mLocalVmmRegions;
     std::unique_ptr<PeerTable> mPeers;
 
-    mutable std::mutex mJobMutex;
-    std::condition_variable mWorkerCv;
-    std::unique_ptr<WorkerState> mWorker;
+    std::shared_ptr<WorkerContext> mWorkerCtx;
     std::thread mWorkerThread;
 
     std::atomic<std::uint64_t> mSubmitCount{0};

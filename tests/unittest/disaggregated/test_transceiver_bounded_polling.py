@@ -951,6 +951,9 @@ def _make_cache_config(**overrides) -> SimpleNamespace:
         kv_transfer_sender_future_timeout_ms=1_000,
         kv_cache_bounce_size_mb=0,
         agent_bounce_params=None,
+        nixl_progress_thread_delay_us=2000,
+        nixl_num_workers=None,
+        enable_nixl_numa_affinity=True,
         enable_fabric_d2d_transfer=False,
         enable_pipelined_transfer=False,
     )
@@ -1184,16 +1187,24 @@ def test_fabric_d2d_receiver_deregister_and_sender_peer_cleanup() -> None:
         _TransferNotSubmittedError,
     )
 
-    # Receiver.shutdown sends DEREGISTER_RANK_INFO when fabric_d2d_enabled is True.
+    # Receiver built via __new__ with no _agent attribute must shut down cleanly (matches fail-stop tests).
+    bare_receiver = object.__new__(Receiver)
+    bare_receiver._sessions = {}
+    bare_receiver._sessions_lock = threading.Lock()
+    bare_receiver._shutdown = False
+    bare_receiver._dealers = {}
+    bare_receiver._messenger = Mock()
+    bare_receiver.shutdown()
+
+    # Receiver.shutdown with cleared _sender_ep_instance_map and a fabric-off replacement agent
+    # must still deregister from every retained dealer when _fabric_d2d_enabled is sticky True.
     receiver = object.__new__(Receiver)
-    receiver._agent = SimpleNamespace(fabric_d2d_enabled=True)
+    receiver._agent = SimpleNamespace(fabric_d2d_enabled=False)
     receiver._fabric_d2d_enabled = True
     receiver._registrar = SimpleNamespace(
         self_rank_info=SimpleNamespace(instance_name="gen_inst", instance_rank=1)
     )
-    receiver._sender_ep_instance_map = {
-        "tcp://ctx:5000": SimpleNamespace(sender_endpoints=["tcp://ctx:5001", "tcp://ctx:5002"])
-    }
+    receiver._sender_ep_instance_map = {}
     sent_messages: list[tuple[str, list[bytes]]] = []
 
     def _make_dealer(ep: str):
@@ -1216,8 +1227,9 @@ def test_fabric_d2d_receiver_deregister_and_sender_peer_cleanup() -> None:
         ("tcp://ctx:5002", [MessageType.DEREGISTER_RANK_INFO, b"gen_inst1"]),
     ]
 
-    # Sender._deregister_peer_rank prunes all peer tables immediately (even when _agent_failed)
-    # and defers invalidate_remote_agent until in-flight peer leases drain.
+    # Sender._deregister_peer_rank binds deregistration to the registered ZMQ send_id, prunes all
+    # peer tables immediately (even when _agent_failed), and defers invalidate_remote_agent until
+    # in-flight peer leases drain.
     sender = object.__new__(Sender)
     sender._shutdown_requested = False
     sender._agent_failed = False
@@ -1231,9 +1243,15 @@ def test_fabric_d2d_receiver_deregister_and_sender_peer_cleanup() -> None:
     sender._peer_rebuild_descriptors = {"gen_inst1": b"d1", "gen_inst2": b"d2"}
     sender._peer_transfer_counts = {"gen_inst1": 1}
     sender._deregistering_peers = set()
+    sender._peer_register_send_ids = {"gen_inst1": b"id_gen1", "gen_inst2": b"id_gen2"}
 
-    # Active lease on gen_inst1 defers invalidation but prunes descriptors and fences new leases.
-    sender._deregister_peer_rank([MessageType.DEREGISTER_RANK_INFO, b"gen_inst1"])
+    # Mismatched send_id must be rejected without mutating peer state.
+    sender._deregister_peer_rank(b"spoofed_id", [MessageType.DEREGISTER_RANK_INFO, b"gen_inst1"])
+    assert "gen_inst1" in sender._remote_agent_descriptors
+    assert "gen_inst1" not in sender._deregistering_peers
+
+    # Authenticated deregistration with an active lease defers invalidation and fences new leases.
+    sender._deregister_peer_rank(b"id_gen1", [MessageType.DEREGISTER_RANK_INFO, b"gen_inst1"])
     assert "gen_inst1" not in sender._remote_agent_descriptors
     assert "gen_inst1" not in sender._deferred_remote_agents
     assert "gen_inst1" not in sender._peer_load_failures
@@ -1252,11 +1270,114 @@ def test_fabric_d2d_receiver_deregister_and_sender_peer_cleanup() -> None:
 
     # Even while _agent_failed is True, deregistration prunes descriptors so recovery won't replay.
     sender._agent_failed = True
-    sender._deregister_peer_rank([MessageType.DEREGISTER_RANK_INFO, b"gen_inst2"])
+    sender._deregister_peer_rank(b"id_gen2", [MessageType.DEREGISTER_RANK_INFO, b"gen_inst2"])
     assert "gen_inst2" not in sender._remote_agent_descriptors
     assert "gen_inst2" not in sender._deferred_remote_agents
     assert "gen_inst2" not in sender._loaded_remote_agents
     assert sender._agent.invalidate_remote_agent.call_count == 1
+
+
+def test_fabric_d2d_receiver_shutdown_delivers_deregister_over_real_zmq() -> None:
+    """Exercise bounded linger delivery on a real local ZMQMessenger DEALER->ROUTER pair."""
+    from tensorrt_llm._torch.disaggregation.native.messenger import ZMQMessenger
+    from tensorrt_llm._torch.disaggregation.native.transfer import MessageType, Receiver
+
+    router = ZMQMessenger(mode="ROUTER")
+    ready_ev = threading.Event()
+    dereg_ev = threading.Event()
+    received: list[tuple[bytes, list[bytes]]] = []
+
+    def on_msg(frames: list[bytes]) -> None:
+        send_id, payload = frames[0], frames[1:]
+        received.append((send_id, payload))
+        if payload and payload[0] == MessageType.REGISTER_RANK_INFO:
+            ready_ev.set()
+        elif payload and payload[0] == MessageType.DEREGISTER_RANK_INFO:
+            dereg_ev.set()
+
+    router.start_listener(on_msg)
+    try:
+        dealer = ZMQMessenger(mode="DEALER", endpoint=router.endpoint)
+        dealer.send([MessageType.REGISTER_RANK_INFO, b"probe"])
+        assert ready_ev.wait(timeout=5.0), "ROUTER did not receive readiness frame"
+
+        receiver = object.__new__(Receiver)
+        receiver._agent = SimpleNamespace(fabric_d2d_enabled=True)
+        receiver._fabric_d2d_enabled = True
+        receiver._registrar = SimpleNamespace(
+            self_rank_info=SimpleNamespace(instance_name="zmq_gen", instance_rank=0)
+        )
+        receiver._sender_ep_instance_map = {}
+        receiver._dealers = {router.endpoint: dealer}
+        receiver._get_or_connect_dealer = lambda ep: receiver._dealers[ep]
+        receiver._sessions = {}
+        receiver._sessions_lock = threading.Lock()
+        receiver._shutdown = False
+        receiver._messenger = Mock()
+        receiver.shutdown()
+
+        assert dereg_ev.wait(timeout=5.0), f"DEREGISTER_RANK_INFO not delivered: {received}"
+        reg_ids = [sid for sid, p in received if p[0] == MessageType.REGISTER_RANK_INFO]
+        dereg_frames = [(sid, p) for sid, p in received if p[0] == MessageType.DEREGISTER_RANK_INFO]
+        assert dereg_frames == [(reg_ids[0], [MessageType.DEREGISTER_RANK_INFO, b"zmq_gen0"])]
+    finally:
+        router.stop()
+
+
+@pytest.mark.parametrize(
+    ("delay_us", "num_workers", "enable_numa"),
+    [
+        (None, None, False),
+        (1500, 4, True),
+    ],
+)
+def test_transceiver_routes_nixl_tuning_to_worker_config(
+    monkeypatch, delay_us: Optional[int], num_workers: Optional[int], enable_numa: bool
+) -> None:
+    default_worker_cfg = TransferWorkerConfig(
+        kv_cache_manager=make_host_cache_manager(),
+        device_id=0,
+        instance_name="ctx",
+    )
+    assert default_worker_cfg.agent_progress_thread_delay_us is None
+    assert default_worker_cfg.agent_num_workers is None
+    assert default_worker_cfg.agent_enable_numa_affinity is False
+
+    worker_config = _construct_worker_config(
+        monkeypatch,
+        _make_cache_config(
+            nixl_progress_thread_delay_us=delay_us,
+            nixl_num_workers=num_workers,
+            enable_nixl_numa_affinity=enable_numa,
+        ),
+    )
+    assert worker_config.agent_progress_thread_delay_us == delay_us
+    assert worker_config.agent_num_workers == num_workers
+    assert worker_config.agent_enable_numa_affinity is enable_numa
+
+
+def test_transceiver_warns_when_pure_python_agent_ignores_explicit_nixl_tuning(
+    monkeypatch,
+) -> None:
+    import tensorrt_llm._torch.disaggregation.nixl.agent as nixl_agent_mod
+
+    class _FakePurePyAgent:
+        pass
+
+    warnings: list[str] = []
+    monkeypatch.setattr(nixl_agent_mod, "NixlTransferAgent", _FakePurePyAgent)
+    monkeypatch.setattr(
+        transceiver_mod.logger, "warning", lambda msg, *a, **kw: warnings.append(msg)
+    )
+
+    cfg = _make_cache_config(nixl_progress_thread_delay_us=0, enable_nixl_numa_affinity=False)
+    cfg.model_fields_set = {"nixl_progress_thread_delay_us", "enable_nixl_numa_affinity"}
+    _construct_worker_config(monkeypatch, cfg)
+
+    assert any(
+        "enable_nixl_numa_affinity" in msg and "nixl_progress_thread_delay_us" in msg
+        for msg in warnings
+    ), warnings
 
 
 def test_transceiver_rejects_unset_transfer_timeout() -> None:

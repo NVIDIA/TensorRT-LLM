@@ -110,6 +110,7 @@
 /tests/integration/defs/perf @NVIDIA/trt-llm-devs @NVIDIA/trt-llm-qa-perf
 /tests/integration/test_lists/qa @NVIDIA/trt-llm-qa
 /tests/integration/test_lists/qa/llm_perf_* @NVIDIA/trt-llm-qa-perf
+/tests/integration/test_lists/qa/perf/ @NVIDIA/trt-llm-qa-perf
 /tests/integration/test_lists/qa/functional/ @NVIDIA/trt-llm-qa-function
 /tests/test_common/disagg_timeout.py @NVIDIA/trt-llm-devs @NVIDIA/trt-llm-qa-function @NVIDIA/trt-llm-disagg-devs
 
@@ -563,6 +564,11 @@
 /tensorrt_llm/_torch/modeling_v2/models/mistral_large4 @yizhang-nv @yt0428 @NVIDIA/trt-llm-modeling-fallback
 /tests/unittest/_torch/modeling_v2/models/mistral_large4 @yizhang-nv @yt0428 @NVIDIA/trt-llm-modeling-fallback
 /tests/integration/defs/accuracy/modeling_v2/mistral_large4 @yizhang-nv @yt0428 @NVIDIA/trt-llm-modeling-fallback
+
+# DeepSeek-V4.1
+/tensorrt_llm/_torch/modeling_v2/models/deepseek_v41 @hbao-maker @NVIDIA/trt-llm-modeling-fallback
+/tests/unittest/_torch/modeling_v2/models/deepseek_v41 @hbao-maker @NVIDIA/trt-llm-modeling-fallback
+/tests/integration/defs/accuracy/modeling_v2/deepseek_v41 @hbao-maker @NVIDIA/trt-llm-modeling-fallback
 
 # Uncomment only on release branches (e.g. release/0.19):
 # * @NVIDIA/trt-llm-release-branch-approval

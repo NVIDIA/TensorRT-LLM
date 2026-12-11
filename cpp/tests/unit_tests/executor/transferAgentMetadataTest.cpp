@@ -226,32 +226,35 @@ TEST(AgentDescTest, FabricRegionsRoundTripAndDefaultWireInvariance)
 
     std::vector<VramRegionMeta> const regions{{0x200000UL, 64ULL << 20, 2ULL << 20}};
     AgentDesc const withoutFabric{"nixl_blob", regions, "bounce_hs"};
-    AgentDesc const emptyFabric{"nixl_blob", regions, "bounce_hs", ""};
+    AgentDesc const emptyFabric{"nixl_blob", regions, "bounce_hs", {}, ""};
     EXPECT_EQ(withoutFabric.serialize(), buildLegacyWire("nixl_blob", regions, "bounce_hs"));
     EXPECT_EQ(withoutFabric.serialize(), emptyFabric.serialize());
     EXPECT_TRUE(AgentDesc::deserialize(withoutFabric.serialize()).getFabricRegions().empty());
 
     // Empty bounce handshake with empty vs non-empty fabric regions (common when bounce is OFF).
     AgentDesc const emptyBoth3{"nixl_blob", regions, ""};
-    AgentDesc const emptyBoth4{"nixl_blob", regions, "", ""};
+    AgentDesc const emptyBoth5{"nixl_blob", regions, "", {}, ""};
     EXPECT_EQ(emptyBoth3.serialize(), buildLegacyWire("nixl_blob", regions, ""));
-    EXPECT_EQ(emptyBoth3.serialize(), emptyBoth4.serialize());
+    EXPECT_EQ(emptyBoth3.serialize(), emptyBoth5.serialize());
 
     std::string const fabricBlob = std::string("PXF2\x01\x00\x00\x00", 8) + std::string(16, '\x5a');
-    AgentDesc const fabricNoBounce{"nixl_blob", regions, "", fabricBlob};
+    AgentDesc const fabricNoBounce{"nixl_blob", regions, "", {}, fabricBlob};
     auto const decodedNoBounce = AgentDesc::deserialize(fabricNoBounce.serialize());
     EXPECT_EQ(decodedNoBounce.getBackendAgentDesc(), "nixl_blob");
     EXPECT_TRUE(decodedNoBounce.getBounceHandshake().empty());
+    EXPECT_TRUE(decodedNoBounce.getDramRegions().empty());
     EXPECT_EQ(decodedNoBounce.getFabricRegions(), fabricBlob);
 
-    AgentDesc const withFabric{"nixl_blob", regions, "bounce_hs", fabricBlob};
-    auto const decoded = AgentDesc::deserialize(withFabric.serialize());
+    std::vector<VramRegionMeta> const dramRegions{{0x800000UL, 4096U, 0U}};
+    AgentDesc const withBoth{"nixl_blob", regions, "bounce_hs", dramRegions, fabricBlob};
+    auto const decoded = AgentDesc::deserialize(withBoth.serialize());
     EXPECT_EQ(decoded.getBackendAgentDesc(), "nixl_blob");
     EXPECT_EQ(decoded.getBounceHandshake(), "bounce_hs");
+    ASSERT_EQ(decoded.getDramRegions().size(), 1U);
+    EXPECT_EQ(decoded.getDramRegions()[0].baseAddr, 0x800000UL);
     EXPECT_EQ(decoded.getFabricRegions(), fabricBlob);
 
-    // Unknown TLV tail sections and DRAMREG1 sections in either order must be skipped cleanly while
-    // preserving the FABREG01 payload.
+    // Unknown TLV tail sections and DRAMREG1 / FABREG01 sections in either order must all parse/skip cleanly.
     auto appendU64
         = [](std::string& dst, std::uint64_t v) { dst.append(reinterpret_cast<char const*>(&v), sizeof(v)); };
     constexpr std::uint64_t kFabricTag = 0x4641425245473031ULL;
@@ -282,10 +285,13 @@ TEST(AgentDescTest, FabricRegionsRoundTripAndDefaultWireInvariance)
     auto const decodedOrder1 = AgentDesc::deserialize(baseWire + unknownTlv + dramSection + fabricSection);
     EXPECT_EQ(decodedOrder1.getBackendAgentDesc(), "nixl_blob");
     EXPECT_EQ(decodedOrder1.getBounceHandshake(), "bounce_hs");
+    ASSERT_EQ(decodedOrder1.getDramRegions().size(), 1U);
+    EXPECT_EQ(decodedOrder1.getDramRegions()[0].baseAddr, 0x800000UL);
     EXPECT_EQ(decodedOrder1.getFabricRegions(), fabricBlob);
 
     // Order 2: FABREG01 -> DRAMREG1 -> unknown TLV
     auto const decodedOrder2 = AgentDesc::deserialize(baseWire + fabricSection + dramSection + unknownTlv);
+    ASSERT_EQ(decodedOrder2.getDramRegions().size(), 1U);
     EXPECT_EQ(decodedOrder2.getFabricRegions(), fabricBlob);
 
     // Oversized fabric regions length and truncated optional tail degrade gracefully without rejecting core AgentDesc.
@@ -302,6 +308,98 @@ TEST(AgentDescTest, FabricRegionsRoundTripAndDefaultWireInvariance)
     auto const decodedTrunc = AgentDesc::deserialize(truncTagWire);
     EXPECT_EQ(decodedTrunc.getBackendAgentDesc(), "nixl_blob");
     EXPECT_TRUE(decodedTrunc.getFabricRegions().empty());
+}
+
+TEST(AgentDescTest, SerializeDeserializeWithDramRegions)
+{
+    std::string const nixlBlob = "nixl_blob_dram";
+    std::vector<VramRegionMeta> const vramRegions{{0x7f0000000000UL, 67108864, 2097152}};
+    std::vector<VramRegionMeta> const dramRegions{
+        {0x550000000000UL, 1073741824, 0},
+        {0x550040000000UL, 536870912, 0},
+    };
+    AgentDesc const original{nixlBlob, vramRegions, /*bounceHandshake=*/"", dramRegions};
+    auto const serialized = original.serialize();
+
+    auto const decoded = AgentDesc::deserialize(serialized);
+    EXPECT_EQ(decoded.getBackendAgentDesc(), nixlBlob);
+    ASSERT_EQ(decoded.getVramRegions().size(), 1);
+    ASSERT_EQ(decoded.getDramRegions().size(), 2);
+    EXPECT_EQ(decoded.getDramRegions()[0].baseAddr, 0x550000000000UL);
+    EXPECT_EQ(decoded.getDramRegions()[0].totalLen, 1073741824U);
+    EXPECT_EQ(decoded.getDramRegions()[0].chunkSize, 0U);
+    EXPECT_EQ(decoded.getDramRegions()[1].baseAddr, 0x550040000000UL);
+    EXPECT_EQ(decoded.getDramRegions()[1].totalLen, 536870912U);
+
+    // Empty DRAM regions must keep the legacy wire representation byte-for-byte unchanged
+    // (no trailing tag or count), while non-empty DRAM regions are prefixed by the 8-byte tag.
+    AgentDesc const noDram{nixlBlob, vramRegions};
+    std::string legacyWithoutDram;
+    appendSize(legacyWithoutDram, nixlBlob.size());
+    legacyWithoutDram += nixlBlob;
+    appendSize(legacyWithoutDram, vramRegions.size());
+    for (auto const& r : vramRegions)
+    {
+        legacyWithoutDram.append(reinterpret_cast<char const*>(&r.baseAddr), sizeof(r.baseAddr));
+        appendSize(legacyWithoutDram, r.totalLen);
+        appendSize(legacyWithoutDram, r.chunkSize);
+    }
+    appendSize(legacyWithoutDram, 0); // empty bounce handshake
+    EXPECT_EQ(noDram.serialize(), legacyWithoutDram);
+    EXPECT_TRUE(AgentDesc::deserialize(noDram.serialize()).getDramRegions().empty());
+
+    // Optional DRAM tail parsing is lenient: unknown tags, truncated tails, or malformed DRAM
+    // entries degrade gracefully to an empty DRAM table while preserving backend blob, VRAM table,
+    // and bounce handshake intact.
+    std::string const baseWithHandshake = AgentDesc{nixlBlob, vramRegions, "bounce_hs"}.serialize();
+    auto const expectLenientEmptyDram = [&](std::string const& wire)
+    {
+        auto const res = AgentDesc::deserialize(wire);
+        EXPECT_EQ(res.getBackendAgentDesc(), nixlBlob);
+        ASSERT_EQ(res.getVramRegions().size(), 1U);
+        EXPECT_EQ(res.getVramRegions()[0].baseAddr, vramRegions[0].baseAddr);
+        EXPECT_EQ(res.getBounceHandshake(), "bounce_hs");
+        EXPECT_TRUE(res.getDramRegions().empty());
+    };
+
+    constexpr std::uint64_t kDramTag = 0x4452414D52454731ULL;
+    auto const appendTag
+        = [](std::string& wire, std::uint64_t tag) { wire.append(reinterpret_cast<char const*>(&tag), sizeof(tag)); };
+
+    // 1. Short truncated tail (< 8-byte tag).
+    expectLenientEmptyDram(baseWithHandshake + std::string("\x01\x02\x03", 3));
+
+    // 2. Unknown future tail tag.
+    std::string unknownTag = baseWithHandshake;
+    appendTag(unknownTag, 0x4655545552453939ULL);
+    appendSize(unknownTag, 42);
+    expectLenientEmptyDram(unknownTag);
+
+    // 3. Valid DRAM tag with truncated count (< sizeof(size_t)).
+    std::string truncatedCount = baseWithHandshake;
+    appendTag(truncatedCount, kDramTag);
+    truncatedCount.append("\x01\x02", 2);
+    expectLenientEmptyDram(truncatedCount);
+
+    // 4. Valid DRAM tag with huge declared region count (must refuse before allocation).
+    std::string hugeDram = baseWithHandshake;
+    appendTag(hugeDram, kDramTag);
+    appendSize(hugeDram, std::size_t{1} << 61);
+    expectLenientEmptyDram(hugeDram);
+
+    // 5. Valid DRAM tag with address-wrapping region.
+    AgentDesc const wrappingDram{
+        nixlBlob, vramRegions, "bounce_hs", {{std::numeric_limits<uintptr_t>::max() - 16, 32, 0}}};
+    expectLenientEmptyDram(wrappingDram.serialize());
+
+    // 6. Valid DRAM tag with nonzero DRAM chunkSize.
+    AgentDesc const chunkedDram{nixlBlob, vramRegions, "bounce_hs", {{0x550000000000UL, 65536, 4096}}};
+    expectLenientEmptyDram(chunkedDram.serialize());
+
+    // 7. Valid first DRAM entry followed by a bad second entry discards the whole DRAM table.
+    AgentDesc const laterBadDram{
+        nixlBlob, vramRegions, "bounce_hs", {{0x550000000000UL, 65536, 0}, {0x550010000000UL, 65536, 4096}}};
+    expectLenientEmptyDram(laterBadDram.serialize());
 }
 
 // ── VmmDescSplitter tests (backend-agnostic, no NIXL dependency) ──

@@ -58,6 +58,9 @@ def worker(monkeypatch):
             device_id=0,
             agent_buffer_size_mb=17,
             agent_bounce_params=None,
+            agent_progress_thread_delay_us=2000,
+            agent_num_workers=2,
+            agent_enable_numa_affinity=True,
             enable_fabric_d2d_transfer=False,
             kv_cache_manager=SimpleNamespace(mapping=SimpleNamespace(rank=0, world_size=1)),
         ),
@@ -71,6 +74,7 @@ def worker(monkeypatch):
     )
     replacement = Mock()
     replacement.get_local_agent_desc.return_value = b"new"
+    monkeypatch.setenv("TLLM_NUMA_AWARE_WORKER_AFFINITY", "0")
     monkeypatch.setattr(transfer, "_create_nixl_agent", Mock(return_value=replacement))
     monkeypatch.setattr(transfer.torch.cuda, "set_device", Mock())
     monkeypatch.setattr(transfer.cudart, "cudaSetDevice", Mock(return_value=0))
@@ -121,6 +125,9 @@ def test_peer_error_recovers_only_when_native_retirement_fails(worker, task, rel
             world_size=1,
             agent_buffer_size_mb=17,
             agent_bounce_params=None,
+            progress_thread_delay_us=2000,
+            num_workers=2,
+            enable_numa_affinity=True,
             enable_fabric_d2d_transfer=False,
         )
         assert replacement.register_memory.call_args_list == [
@@ -137,6 +144,33 @@ def test_peer_error_recovers_only_when_native_retirement_fails(worker, task, rel
     assert submit(sender, task, sender._agent_generation) == (True, None)
     if not released:
         assert sender._peer_disconnect_failures == {"other0": 2}
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    ("worker_affinity_env", "expected_enable_numa", "expect_warn"),
+    [
+        (None, False, True),
+        ("1", False, True),
+        ("0", True, False),
+    ],
+)
+def test_new_agent_gates_nixl_numa_on_worker_affinity_policy(
+    worker, monkeypatch, worker_affinity_env, expected_enable_numa, expect_warn
+):
+    if worker_affinity_env is None:
+        monkeypatch.delenv("TLLM_NUMA_AWARE_WORKER_AFFINITY", raising=False)
+    else:
+        monkeypatch.setenv("TLLM_NUMA_AWARE_WORKER_AFFINITY", worker_affinity_env)
+
+    create_agent = Mock(return_value=Mock())
+    monkeypatch.setattr(transfer, "_create_nixl_agent", create_agent)
+    warnings: list[str] = []
+    monkeypatch.setattr(transfer.logger, "warning_once", lambda msg, *a, **kw: warnings.append(msg))
+
+    worker._new_agent()
+    assert create_agent.call_args.kwargs["enable_numa_affinity"] is expected_enable_numa
+    assert bool(warnings) is expect_warn
 
 
 @pytest.mark.parametrize("owner", ["receive", "write"])
@@ -1077,3 +1111,80 @@ def test_rebuild_replay_clears_peer_load_failures(worker, task, monkeypatch):
     assert sender._peer_load_failures == {"decode11": 1}
     assert not sender._agent_failed
     sender._recover_agent.assert_not_called()
+
+
+def test_recovery_preserves_fabric_d2d_enabled_and_keeps_deregister_gates_sticky(worker, task):
+    """Recovery forwards enable_fabric_d2d_transfer=True and keeps deregistration gates sticky."""
+    sender, receiver, old = worker._sender, worker._receiver, worker._agent
+    worker._config.enable_fabric_d2d_transfer = True
+    sender._fabric_d2d_enabled = True
+    receiver._fabric_d2d_enabled = True
+
+    status = Mock(in_progress=False)
+    status.wait.return_value, status.release.return_value = False, False
+    status.last_status_str.return_value = "fabric error"
+    old.submit_transfer_requests.return_value = status
+    old.fabric_d2d_quiesced = True
+    sender._recover_agent.side_effect = worker._recover_transfer_agent
+
+    # Replacement simulates a runtime fabric probe fallback (fabric_d2d_enabled=False).
+    replacement = transfer._create_nixl_agent.return_value
+    replacement.fabric_d2d_enabled = False
+    replacement.submit_transfer_requests.return_value = Mock(
+        in_progress=False, wait=Mock(return_value=True), release=Mock(return_value=True)
+    )
+
+    assert not submit(sender, task, 0)[0]
+    transfer._create_nixl_agent.assert_called_once_with(
+        "ctx0",
+        rank=0,
+        world_size=1,
+        agent_buffer_size_mb=17,
+        agent_bounce_params=None,
+        progress_thread_delay_us=2000,
+        num_workers=2,
+        enable_numa_affinity=True,
+        enable_fabric_d2d_transfer=True,
+    )
+    assert sender._fabric_d2d_enabled is True
+    assert receiver._fabric_d2d_enabled is True
+    assert submit(sender, task, 1) == (True, None)
+
+
+def test_recovery_and_prepare_shutdown_respect_unproven_fabric_quiescence(worker, task):
+    """Failed copy-stream drain at agent shutdown keeps roots retained until proven idle."""
+    sender, old = worker._sender, worker._agent
+    retirement_event = threading.Event()
+    status = Mock(in_progress=False)
+    status.release.return_value = False
+    with task.lock:
+        task._native_inflight = 1
+    sender._unreleased_statuses.append((status, task, retirement_event))
+    sender._agent_failed = True
+    old.fabric_d2d_quiesced = False
+
+    # First recovery call sees fabric_d2d_quiesced=False: must keep roots and defer rebuild.
+    assert worker._recover_transfer_agent(0) is False
+    assert sender._fabric_teardown_unproven is True
+    assert not retirement_event.is_set()
+    assert task._native_inflight == 1
+    assert len(sender._unreleased_statuses) == 1
+    transfer._create_nixl_agent.assert_not_called()
+
+    # prepare_shutdown while fabric teardown is unproven must raise and keep roots retained.
+    worker._agent_recovery_stop = threading.Event()
+    worker._agent_recovery_thread = None
+    with pytest.raises(RuntimeError, match="failed to drain"):
+        worker.prepare_shutdown()
+    assert not retirement_event.is_set()
+    assert task._native_inflight == 1
+    sender._shutdown_requested = False
+
+    # Once a retry proves completion via status.release()==True, recovery clears roots and completes.
+    status.release.return_value = True
+    assert worker._recover_transfer_agent(0) is True
+    assert sender._fabric_teardown_unproven is False
+    assert retirement_event.is_set()
+    assert task._native_inflight == 0
+    assert not sender._unreleased_statuses
+    transfer._create_nixl_agent.assert_called_once()

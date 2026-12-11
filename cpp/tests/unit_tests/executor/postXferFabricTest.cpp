@@ -42,6 +42,24 @@ using ::testing::HasSubstr;
 
 constexpr std::size_t kGran = 2ULL << 20;
 
+template <typename Fn>
+class ScopeExit
+{
+public:
+    explicit ScopeExit(Fn fn)
+        : mFn(std::move(fn))
+    {
+    }
+
+    ~ScopeExit()
+    {
+        mFn();
+    }
+
+private:
+    Fn mFn;
+};
+
 struct SerialHeaderWire
 {
     char magic[4];
@@ -95,15 +113,18 @@ struct FakeDriverState
     std::atomic<int> importFailAtCall{-1};
     std::atomic<int> mapFailAtCall{-1};
 
-    // Pause hooks for concurrency testing.
+    // Pause hooks with protective timeout in fake driver calls.
     std::atomic<bool> pauseImport{false};
     std::atomic<bool> importEntered{false};
     std::atomic<bool> pauseStreamSync{false};
     std::atomic<bool> streamSyncEntered{false};
+    std::thread::id pauseStreamSyncThreadId{};
 
     // Bookkeeping counters.
+    std::atomic<int> ctxSetFailCalls{0};
     std::atomic<int> batchCopyCalls{0};
     std::atomic<int> streamSyncCalls{0};
+    std::atomic<int> streamSyncFailCalls{0};
     std::atomic<int> eventQueryCalls{0};
     std::atomic<int> importCalls{0};
     std::atomic<int> mapCalls{0};
@@ -176,7 +197,12 @@ CUresult fakeCtxGetCurrent(CUcontext* pctx)
 
 CUresult fakeCtxSetCurrent(CUcontext)
 {
-    return gFake->failCtxSet.load() ? CUDA_ERROR_INVALID_CONTEXT : CUDA_SUCCESS;
+    if (gFake->failCtxSet.load())
+    {
+        gFake->ctxSetFailCalls.fetch_add(1);
+        return CUDA_ERROR_INVALID_CONTEXT;
+    }
+    return CUDA_SUCCESS;
 }
 
 CUresult fakeStreamCreate(CUstream* s, unsigned int)
@@ -196,11 +222,21 @@ CUresult fakeStreamSync(CUstream)
     if (gFake->pauseStreamSync.load())
     {
         std::unique_lock<std::mutex> lk(gFake->mu);
-        gFake->streamSyncEntered.store(true);
-        gFake->cv.notify_all();
-        gFake->cv.wait(lk, []() { return !gFake->pauseStreamSync.load(); });
+        if (gFake->pauseStreamSync.load()
+            && (gFake->pauseStreamSyncThreadId == std::thread::id{}
+                || gFake->pauseStreamSyncThreadId == std::this_thread::get_id()))
+        {
+            gFake->streamSyncEntered.store(true);
+            gFake->cv.notify_all();
+            gFake->cv.wait_for(lk, std::chrono::seconds(5), []() { return !gFake->pauseStreamSync.load(); });
+        }
     }
-    return gFake->streamSyncResult.load();
+    CUresult const res = gFake->streamSyncResult.load();
+    if (res != CUDA_SUCCESS)
+    {
+        gFake->streamSyncFailCalls.fetch_add(1);
+    }
+    return res;
 }
 
 CUresult fakeEventCreate(CUevent* ev, unsigned int)
@@ -295,7 +331,7 @@ CUresult fakeMemImport(CUmemGenericAllocationHandle* h, void*, CUmemAllocationHa
         std::unique_lock<std::mutex> lk(gFake->mu);
         gFake->importEntered.store(true);
         gFake->cv.notify_all();
-        gFake->cv.wait(lk, []() { return !gFake->pauseImport.load(); });
+        gFake->cv.wait_for(lk, std::chrono::seconds(5), []() { return !gFake->pauseImport.load(); });
     }
     if (gFake->importFailAtCall.load() == call)
     {
@@ -427,10 +463,10 @@ protected:
         return true;
     }
 
-    std::shared_ptr<PostXferFabricTransport> createReadyTransport(
-        std::uint64_t srcVmmBase = 0x10000000ULL, std::uint64_t dstBase = 0x40000000ULL)
+    std::shared_ptr<PostXferFabricTransport> createReadyTransport(std::uint64_t srcVmmBase = 0x10000000ULL,
+        std::uint64_t dstBase = 0x40000000ULL, std::int64_t workerShutdownTimeoutMs = 5000)
     {
-        auto t = PostXferFabricTransport::tryCreate("agent0", 0, &ops);
+        auto t = PostXferFabricTransport::tryCreate("agent0", 0, &ops, workerShutdownTimeoutMs);
         EXPECT_NE(t, nullptr);
         state->vmmBases.insert(srcVmmBase);
         state->addrRangeSizes[srcVmmBase] = kGran;
@@ -451,36 +487,22 @@ protected:
 TEST(ParseFabricBlobTest, RejectsMalformedAndAcceptsValidBlobs)
 {
     ParsedFabricBlob out;
-    // Empty and short header.
     EXPECT_FALSE(parseFabricBlob("", out));
     EXPECT_FALSE(parseFabricBlob("PXF2", out));
-
-    // Bad magic.
     EXPECT_FALSE(parseFabricBlob(makeBlob(0, {{0x1000000ULL, kGran}}, "BAD!"), out));
-    // Bad version.
     EXPECT_FALSE(parseFabricBlob(makeBlob(0, {{0x1000000ULL, kGran}}, "PXF2", 2U), out));
-    // Negative deviceId.
     EXPECT_FALSE(parseFabricBlob(makeBlob(-1, {{0x1000000ULL, kGran}}), out));
-    // Zero chunks.
     EXPECT_FALSE(parseFabricBlob(makeBlob(0, {}), out));
 
-    // Size mismatch (truncated and trailing bytes).
     std::string validBlob = makeBlob(1, {{0x1000000ULL, kGran}, {0x1000000ULL + kGran, kGran}});
     EXPECT_FALSE(parseFabricBlob(validBlob.substr(0, validBlob.size() - 1), out));
     EXPECT_FALSE(parseFabricBlob(validBlob + "x", out));
-
-    // Zero-size chunk.
     EXPECT_FALSE(parseFabricBlob(makeBlob(0, {{0x1000000ULL, 0}}), out));
-    // Overflowing chunk.
     EXPECT_FALSE(parseFabricBlob(makeBlob(0, {{std::numeric_limits<std::uint64_t>::max() - 16, 32}}), out));
-    // Unordered / overlapping chunks.
     EXPECT_FALSE(parseFabricBlob(makeBlob(0, {{0x2000000ULL, kGran}, {0x1000000ULL, kGran}}), out));
     EXPECT_FALSE(parseFabricBlob(makeBlob(0, {{0x1000000ULL, kGran}, {0x1000000ULL + 4096, kGran}}), out));
-
-    // Unaligned chunk when granularity is specified.
     EXPECT_FALSE(parseFabricBlob(makeBlob(0, {{0x1000000ULL, kGran + 4096}}), out, kGran));
 
-    // Valid blob with alignment check.
     ASSERT_TRUE(parseFabricBlob(validBlob, out, kGran));
     EXPECT_EQ(out.deviceId, 1);
     ASSERT_EQ(out.chunks.size(), 2U);
@@ -492,6 +514,16 @@ TEST_F(PostXferFabricFixture, AsyncImportNonBlockingCancellationAndRaiiCleanup)
 {
     auto t = PostXferFabricTransport::tryCreate("agent0", 0, &ops);
     ASSERT_NE(t, nullptr);
+
+    ScopeExit unblockImport(
+        [&]()
+        {
+            {
+                std::lock_guard<std::mutex> lk(state->mu);
+                state->pauseImport.store(false);
+            }
+            state->cv.notify_all();
+        });
 
     state->pauseImport.store(true);
     std::string const blob = makeBlob(1, {{0x40000000ULL, kGran}, {0x40000000ULL + kGran, kGran}});
@@ -534,10 +566,48 @@ TEST_F(PostXferFabricFixture, AsyncImportNonBlockingCancellationAndRaiiCleanup)
     t->shutdown();
 }
 
+TEST_F(PostXferFabricFixture, BoundedShutdownDoesNotHangOnStalledImport)
+{
+    auto t = PostXferFabricTransport::tryCreate("agent0", 0, &ops, /*workerShutdownTimeoutMs=*/40);
+    ASSERT_NE(t, nullptr);
+
+    ScopeExit unblockImport(
+        [&]()
+        {
+            {
+                std::lock_guard<std::mutex> lk(state->mu);
+                state->pauseImport.store(false);
+            }
+            state->cv.notify_all();
+        });
+
+    state->pauseImport.store(true);
+    std::string const blob = makeBlob(1, {{0x40000000ULL, kGran}});
+    std::vector<VramRegionMeta> const remoteRegs{{0x40000000ULL, kGran, 0}};
+    t->enqueueImportPeer("peer_hang", blob, remoteRegs);
+    ASSERT_TRUE(waitUntil([&]() { return state->importEntered.load(); }));
+
+    auto const t0 = std::chrono::steady_clock::now();
+    t->shutdown();
+    auto const elapsedMs
+        = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+    EXPECT_LT(elapsedMs, 1000);
+    EXPECT_TRUE(t->isShutdown());
+    EXPECT_FALSE(t->isStreamDrained());
+
+    // Release the blocked import and verify the detached worker cleans up its partial reservation cleanly.
+    {
+        std::lock_guard<std::mutex> lk(state->mu);
+        state->pauseImport.store(false);
+    }
+    state->cv.notify_all();
+    ASSERT_TRUE(
+        waitUntil([&]() { return state->activeVaReservations.load() == 0 && state->activeHandles.load() == 0; }));
+}
+
 TEST_F(PostXferFabricFixture, NonVmmSourceFallsBackWhileSingleChunkVmmSucceeds)
 {
     auto t = createReadyTransport(/*srcVmmBase=*/0x10000000ULL, /*dstBase=*/0x40000000ULL);
-    // Register a non-VMM cudaMalloc region (not in state->vmmBases so cuMemRetainAllocationHandle fails).
     constexpr std::uint64_t kNonVmmBase = 0x30000000ULL;
     state->addrRangeSizes[kNonVmmBase] = 4096;
     t->registerLocalRegions({{kNonVmmBase, {4096, 0}}});
@@ -548,13 +618,11 @@ TEST_F(PostXferFabricFixture, NonVmmSourceFallsBackWhileSingleChunkVmmSucceeds)
     EXPECT_EQ(t->getSubmitCount(), 0U);
     EXPECT_EQ(t->getFallbackCount(), 1U);
 
-    // DRAM write does not increment fabric fallback counter.
     TransferDescs dramSrc{MemoryType::kDRAM, {MemoryDesc{kNonVmmBase, 4096, 0}}};
     TransferDescs dramDst{MemoryType::kDRAM, {MemoryDesc{0x40000000ULL, 4096, 1}}};
     EXPECT_EQ(t->trySubmitWrite("peer1", dramSrc, dramDst), nullptr);
     EXPECT_EQ(t->getFallbackCount(), 1U);
 
-    // Single-chunk VMM (chunkSize == 0) succeeds.
     TransferDescs vmmSrc{MemoryType::kVRAM, {MemoryDesc{0x10000000ULL, 4096, 0}}};
     auto st = t->trySubmitWrite("peer1", vmmSrc, dst);
     ASSERT_NE(st, nullptr);
@@ -573,16 +641,12 @@ TEST_F(PostXferFabricFixture, TransientEventQueryErrorKeepsEventUntilRetryProves
     auto st = t->trySubmitWrite("peer1", src, dst);
     ASSERT_NE(st, nullptr);
 
-    // First two queries fail (wait + first release); third query succeeds.
     state->eventQueryFailCount.store(2);
     state->eventQueryError.store(CUDA_ERROR_LAUNCH_FAILED);
     EXPECT_EQ(st->wait(1000), TransferState::kFAILURE);
     EXPECT_THAT(st->getLastStatusStr(), HasSubstr("CUDA_ERROR_LAUNCH_FAILED"));
 
-    // First release sees query error and keeps the event without claiming retirement.
     EXPECT_FALSE(st->release());
-    // Next release retries queryEvent on the same event, observes CUDA_SUCCESS, recycles event,
-    // and allows retirement while preserving the original kFAILURE state and error diagnostic.
     EXPECT_TRUE(st->release());
     EXPECT_EQ(st->wait(0), TransferState::kFAILURE);
     EXPECT_THAT(st->getLastStatusStr(), HasSubstr("CUDA_ERROR_LAUNCH_FAILED"));
@@ -590,33 +654,85 @@ TEST_F(PostXferFabricFixture, TransientEventQueryErrorKeepsEventUntilRetryProves
     EXPECT_EQ(state->activeEvents.load(), 0);
 }
 
-TEST_F(PostXferFabricFixture, BatchCopyErrorDrainsBeforeFallbackOrFencesIfDrainFails)
+TEST_F(PostXferFabricFixture, BatchCopyErrorUsesNonBlockingFenceBeforeFallbackOrFencesIfBusy)
 {
     auto t = createReadyTransport();
     TransferDescs src{MemoryType::kVRAM, {MemoryDesc{0x10000000ULL, 4096, 0}}};
     TransferDescs dst{MemoryType::kVRAM, {MemoryDesc{0x40000000ULL, 4096, 1}}};
 
-    // Case 1: cuMemcpyBatchAsync fails, cuStreamSynchronize succeeds -> safe NIXL fallback (nullptr).
+    // Case 1: cuMemcpyBatchAsync fails, fence event query is instantaneously CUDA_SUCCESS -> safe NIXL fallback.
     state->batchCopyResult.store(CUDA_ERROR_INVALID_VALUE);
-    state->streamSyncResult.store(CUDA_SUCCESS);
-    int const syncsBefore = state->streamSyncCalls.load();
+    state->eventRecordResult.store(CUDA_SUCCESS);
+    state->eventQuerySteady.store(CUDA_SUCCESS);
     EXPECT_EQ(t->trySubmitWrite("peer1", src, dst), nullptr);
-    EXPECT_EQ(state->streamSyncCalls.load(), syncsBefore + 1);
     EXPECT_EQ(t->getFallbackCount(), 1U);
     EXPECT_EQ(t->getSubmitCount(), 0U);
 
-    // Case 2: cuMemcpyBatchAsync fails AND cuStreamSynchronize fails -> must NOT fall back to NIXL.
+    // Case 2: cuMemcpyBatchAsync fails, stream still busy (NOT_READY) -> returns failure status immediately
+    // without blocking submit; release() returns false until event completes, then returns true.
+    state->eventQuerySteady.store(CUDA_ERROR_NOT_READY);
+    auto stBusy = t->trySubmitWrite("peer1", src, dst);
+    ASSERT_NE(stBusy, nullptr);
+    EXPECT_EQ(stBusy->wait(0), TransferState::kFAILURE);
+    EXPECT_THAT(stBusy->getLastStatusStr(), HasSubstr("cuMemcpyBatchAsync"));
+    EXPECT_FALSE(stBusy->release());
+    state->eventQuerySteady.store(CUDA_SUCCESS);
+    EXPECT_TRUE(stBusy->release());
+    EXPECT_EQ(t->getSubmitCount(), 0U);
+
+    // Case 3: cuMemcpyBatchAsync fails AND fence cuEventRecord fails -> returns unresolved status immediately
+    // and schedules background drain without blocking submit or release.
+    state->eventRecordResult.store(CUDA_ERROR_LAUNCH_FAILED);
     state->streamSyncResult.store(CUDA_ERROR_LAUNCH_FAILED);
+    auto stUnres = t->trySubmitWrite("peer1", src, dst);
+    ASSERT_NE(stUnres, nullptr);
+    EXPECT_EQ(stUnres->wait(0), TransferState::kFAILURE);
+    EXPECT_FALSE(stUnres->release());
+
+    // Once background stream drain succeeds, release() observes drained sequence non-blockingly.
+    state->streamSyncResult.store(CUDA_SUCCESS);
+    ASSERT_TRUE(waitUntil([&]() { return stUnres->release(); }));
+    t->shutdown();
+}
+
+TEST_F(PostXferFabricFixture, UnresolvedReleaseNeverBlocksOnPausedBackgroundDrain)
+{
+    auto t = createReadyTransport();
+    TransferDescs src{MemoryType::kVRAM, {MemoryDesc{0x10000000ULL, 4096, 0}}};
+    TransferDescs dst{MemoryType::kVRAM, {MemoryDesc{0x40000000ULL, 4096, 1}}};
+
+    ScopeExit unblockSync(
+        [&]()
+        {
+            {
+                std::lock_guard<std::mutex> lk(state->mu);
+                state->pauseStreamSync.store(false);
+            }
+            state->cv.notify_all();
+        });
+
+    state->eventRecordResult.store(CUDA_ERROR_LAUNCH_FAILED);
+    state->pauseStreamSync.store(true);
+    state->streamSyncResult.store(CUDA_SUCCESS);
+
+    auto const t0 = std::chrono::steady_clock::now();
     auto st = t->trySubmitWrite("peer1", src, dst);
     ASSERT_NE(st, nullptr);
     EXPECT_EQ(st->wait(0), TransferState::kFAILURE);
-    EXPECT_THAT(st->getLastStatusStr(), HasSubstr("cuMemcpyBatchAsync"));
-    EXPECT_FALSE(st->release());
-    EXPECT_EQ(t->getSubmitCount(), 0U);
+    ASSERT_TRUE(waitUntil([&]() { return state->streamSyncEntered.load(); }));
 
-    // Once stream drain succeeds on retry, release() retires cleanly.
-    state->streamSyncResult.store(CUDA_SUCCESS);
-    EXPECT_TRUE(st->release());
+    // Even while background drain is paused in cuStreamSynchronize, release() returns false immediately.
+    EXPECT_FALSE(st->release());
+    auto const elapsedMs
+        = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+    EXPECT_LT(elapsedMs, 500);
+
+    {
+        std::lock_guard<std::mutex> lk(state->mu);
+        state->pauseStreamSync.store(false);
+    }
+    state->cv.notify_all();
+    ASSERT_TRUE(waitUntil([&]() { return st->release(); }));
     t->shutdown();
 }
 
@@ -626,7 +742,7 @@ TEST_F(PostXferFabricFixture, ShutdownStartDoesNotProveCompletionBeforeDrainOrAf
     TransferDescs src{MemoryType::kVRAM, {MemoryDesc{0x10000000ULL, 4096, 0}}};
     TransferDescs dst{MemoryType::kVRAM, {MemoryDesc{0x40000000ULL, 4096, 1}}};
 
-    // Trigger cuEventRecord failure + cuStreamSynchronize failure -> preallocated unresolved failure status.
+    // Trigger cuEventRecord failure while streamSynchronize fails.
     state->eventRecordResult.store(CUDA_ERROR_LAUNCH_FAILED);
     state->streamSyncResult.store(CUDA_ERROR_LAUNCH_FAILED);
     auto st = t->trySubmitWrite("peer1", src, dst);
@@ -636,11 +752,35 @@ TEST_F(PostXferFabricFixture, ShutdownStartDoesNotProveCompletionBeforeDrainOrAf
     EXPECT_EQ(t->getTotalBytes(), 0U);
     EXPECT_FALSE(st->release());
 
-    // Start shutdown() paused before streamSynchronize completes; mShutdown is true, mStreamDrained is false.
-    state->pauseStreamSync.store(true);
-    std::thread shutdownThread([&]() { t->shutdown(); });
-    ASSERT_TRUE(waitUntil([&]() { return state->streamSyncEntered.load(); }));
-    EXPECT_TRUE(t->isShutdown());
+    // Start shutdown() paused before streamSynchronize completes; scope pause strictly to
+    // shutdownThread so background async-drain retries cannot intercept the pause.
+    state->streamSyncEntered.store(false);
+    std::thread shutdownThread(
+        [&]()
+        {
+            {
+                std::lock_guard<std::mutex> lk(state->mu);
+                state->pauseStreamSyncThreadId = std::this_thread::get_id();
+                state->pauseStreamSync.store(true);
+            }
+            t->shutdown();
+        });
+    ScopeExit joinShutdown(
+        [&]()
+        {
+            {
+                std::lock_guard<std::mutex> lk(state->mu);
+                state->pauseStreamSync.store(false);
+                state->pauseStreamSyncThreadId = std::thread::id{};
+            }
+            state->cv.notify_all();
+            if (shutdownThread.joinable())
+            {
+                shutdownThread.join();
+            }
+        });
+
+    ASSERT_TRUE(waitUntil([&]() { return state->streamSyncEntered.load() && t->isShutdown(); }));
     EXPECT_FALSE(t->isStreamDrained());
     // release() MUST NOT treat the start of shutdown as proof of DMA completion.
     EXPECT_FALSE(st->release());
@@ -673,19 +813,21 @@ TEST_F(PostXferFabricFixture, ForgetPeerRetainsMappingWhenContextBindOrStreamSyn
     EXPECT_TRUE(st->release());
 
     // Path 1: context bind fails during forgetPeer -> fence event cannot be recorded and drain fails.
+    int const ctxFailsBefore = state->ctxSetFailCalls.load();
     state->failCtxSet.store(true);
     t->forgetPeer("peer1");
     EXPECT_FALSE(t->hasPeer("peer1"));
-    std::this_thread::sleep_for(std::chrono::milliseconds(30));
-    // Mapping MUST remain intact until copy stream is proven idle!
+    // Wait for reaper to actually attempt and fail context binding (no fixed sleep).
+    ASSERT_TRUE(waitUntil([&]() { return state->ctxSetFailCalls.load() >= ctxFailsBefore + 2; }));
     EXPECT_EQ(t->pendingDetachedPeerCount(), 1U);
     EXPECT_GT(state->activeMappedChunks.load(), 0);
     EXPECT_GT(state->activeVaReservations.load(), 0);
 
-    // Path 2: context bind recovers, but streamSynchronize fails -> mapping STILL retained!
-    state->failCtxSet.store(false);
+    // Path 2: install streamSync failure BEFORE clearing context fault so reaper cannot race a success.
+    int const syncFailsBefore = state->streamSyncFailCalls.load();
     state->streamSyncResult.store(CUDA_ERROR_LAUNCH_FAILED);
-    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    state->failCtxSet.store(false);
+    ASSERT_TRUE(waitUntil([&]() { return state->streamSyncFailCalls.load() >= syncFailsBefore + 1; }));
     EXPECT_EQ(t->pendingDetachedPeerCount(), 1U);
     EXPECT_GT(state->activeMappedChunks.load(), 0);
 
@@ -704,7 +846,6 @@ TEST_F(PostXferFabricFixture, RegisteredBoundsUpdateInPlaceWithoutReimport)
     int const importsBefore = state->importCalls.load();
     int const syncsBefore = state->streamSyncCalls.load();
 
-    // Same blob, narrowed registered bounds -> updates in-place with zero re-import and zero stream sync.
     std::string const blob = makeBlob(1, {{0x40000000ULL, kGran}});
     std::vector<VramRegionMeta> const narrowed{{0x40000000ULL, 4096, 0}};
     t->enqueueImportPeer("peer1", blob, narrowed);
@@ -712,7 +853,6 @@ TEST_F(PostXferFabricFixture, RegisteredBoundsUpdateInPlaceWithoutReimport)
     EXPECT_EQ(state->importCalls.load(), importsBefore);
     EXPECT_EQ(state->streamSyncCalls.load(), syncsBefore);
 
-    // Offset 4096 is now outside registered bounds -> falls back to NIXL.
     TransferDescs src{MemoryType::kVRAM, {MemoryDesc{0x10000000ULL, 4096, 0}}};
     TransferDescs dstOut{MemoryType::kVRAM, {MemoryDesc{0x40000000ULL + 4096, 4096, 1}}};
     EXPECT_EQ(t->trySubmitWrite("peer1", src, dstOut), nullptr);

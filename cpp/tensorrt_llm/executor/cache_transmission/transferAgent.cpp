@@ -100,11 +100,12 @@ namespace
 // first one (see detectVramRegionMap). The registrations that span allocations are VMM mappings, whose allocations
 // are never smaller than 4 KiB.
 constexpr size_t kMinRegionChunkBytes = 4096;
-// Magic tag ("FABREG01") prefixing the optional length-prefixed fabric-region tail after
-// mBounceHandshake. Omitted when mFabricRegions is empty so the default wire is byte-identical.
-constexpr uint64_t kFabricRegionsTag = 0x4641425245473031ULL;
-// Magic tag ("DRAMREG1") used by optional DRAM region tables (count-prefixed VramRegionMeta entries).
+// Magic tag ("DRAMREG1") prefixing the optional DRAM region table after mBounceHandshake.
+// Omitted when mDramRegions is empty so legacy wire bytes stay identical.
 constexpr uint64_t kDramRegionsTag = 0x4452414D52454731ULL;
+// Magic tag ("FABREG01") prefixing the optional length-prefixed fabric-region tail.
+// Omitted when mFabricRegions is empty so legacy wire bytes stay identical.
+constexpr uint64_t kFabricRegionsTag = 0x4641425245473031ULL;
 } // namespace
 
 std::string AgentDesc::serialize() const
@@ -121,6 +122,18 @@ std::string AgentDesc::serialize() const
         su::serialize(r.chunkSize, os);
     }
     su::serialize(mBounceHandshake, os); // NIXL-bounce capability handshake (empty when bounce disabled)
+    if (!mDramRegions.empty())
+    {
+        su::serialize(kDramRegionsTag, os);
+        size_t const numDramRegions = mDramRegions.size();
+        su::serialize(numDramRegions, os);
+        for (auto const& r : mDramRegions)
+        {
+            su::serialize(r.baseAddr, os);
+            su::serialize(r.totalLen, os);
+            su::serialize(r.chunkSize, os);
+        }
+    }
     if (!mFabricRegions.empty())
     {
         su::serialize(kFabricRegionsTag, os);
@@ -157,25 +170,27 @@ AgentDesc AgentDesc::deserialize(std::string const& data)
         return bytes;
     };
     auto backendAgentDesc = readBytes("backend descriptor");
-    auto const numRegions = readSize("region table");
     constexpr size_t regionBytes = sizeof(uintptr_t) + 2 * sizeof(size_t);
+    auto const numRegions = readSize("region table");
     TLLM_CHECK_WITH_INFO(numRegions <= remainingBytes() / regionBytes,
-        "AgentDesc::deserialize failed: %zu regions declared but the record holds %zu more bytes (data size=%zu)",
+        "AgentDesc::deserialize failed: %zu regions declared in region table but the record holds %zu more bytes "
+        "(data size=%zu)",
         numRegions, remainingBytes(), data.size());
     std::vector<VramRegionMeta> regions;
     regions.reserve(numRegions);
     for (size_t i = 0; i < numRegions; ++i)
     {
-        auto baseAddr = su::deserialize<uintptr_t>(is);
-        auto totalLen = su::deserialize<size_t>(is);
-        auto chunkSize = su::deserialize<size_t>(is);
+        auto const baseAddr = su::deserialize<uintptr_t>(is);
+        auto const totalLen = su::deserialize<size_t>(is);
+        auto const chunkSize = su::deserialize<size_t>(is);
         // Transfers to and from the peer are split at its chunk boundaries, so a chunk size below 4 KiB would
         // multiply the descriptors of every transfer. A chunk size of 0 marks memory that is not split.
         TLLM_CHECK_WITH_INFO(chunkSize == 0 || chunkSize >= kMinRegionChunkBytes,
-            "AgentDesc::deserialize failed: region %zu declares a chunk size of %zu bytes (must be 0 or at least %zu)",
+            "AgentDesc::deserialize failed: region table region %zu declares a chunk size of %zu bytes (must be 0 or "
+            "at least %zu)",
             i, chunkSize, kMinRegionChunkBytes);
         TLLM_CHECK_WITH_INFO(totalLen <= std::numeric_limits<uintptr_t>::max() - baseAddr,
-            "AgentDesc::deserialize failed: region %zu ends beyond the address space", i);
+            "AgentDesc::deserialize failed: region table region %zu ends beyond the address space", i);
         regions.push_back({baseAddr, totalLen, chunkSize});
     }
     // Peers built before the handshake field existed end the stream right after the regions. An empty handshake
@@ -185,9 +200,10 @@ AgentDesc AgentDesc::deserialize(std::string const& data)
     {
         bounceHandshake = readBytes("bounce handshake");
     }
-    // Optional tagged extension sections after the bounce handshake. Parsed in a loop so sections can
-    // appear in any order and unknown TLV sections ({uint64_t tag, size_t byteLen, bytes}) are skipped
-    // without rejecting the peer's core backend descriptor, VRAM regions, or bounce handshake.
+    // Optional tagged extension sections after the bounce handshake (DRAMREG1, FABREG01, or future
+    // TLV sections). Parsed leniently in a loop in any order so unknown or malformed optional tails
+    // never reject the peer's valid backend blob, VRAM table, or bounce handshake.
+    std::vector<VramRegionMeta> dramRegions;
     std::string fabricRegions;
     while (is.peek() != std::char_traits<char>::eof())
     {
@@ -200,9 +216,64 @@ AgentDesc AgentDesc::deserialize(std::string const& data)
         auto const tailTag = su::deserialize<uint64_t>(is);
         if (is.fail())
         {
+            TLLM_LOG_WARNING_ONCE("agent_desc_tail_tag_read_fail",
+                "AgentDesc::deserialize: failed to read optional tail tag; ignoring remaining tail");
             break;
         }
-        if (tailTag == kFabricRegionsTag)
+        if (tailTag == kDramRegionsTag)
+        {
+            if (remainingBytes() < sizeof(size_t))
+            {
+                TLLM_LOG_WARNING_ONCE("agent_desc_dram_truncated_count",
+                    "AgentDesc::deserialize: truncated DRAM region count (%zu bytes remaining); DRAM coalescing "
+                    "disabled for this peer",
+                    remainingBytes());
+                break;
+            }
+            auto const numDramRegions = su::deserialize<size_t>(is);
+            if (is.fail() || numDramRegions > remainingBytes() / regionBytes)
+            {
+                TLLM_LOG_WARNING_ONCE("agent_desc_dram_bad_count",
+                    "AgentDesc::deserialize: invalid DRAM region count %zu (%zu bytes remaining); DRAM coalescing "
+                    "disabled for this peer",
+                    numDramRegions, remainingBytes());
+                break;
+            }
+            std::vector<VramRegionMeta> parsedDram;
+            parsedDram.reserve(numDramRegions);
+            bool dramValid = true;
+            for (size_t i = 0; i < numDramRegions; ++i)
+            {
+                auto const baseAddr = su::deserialize<uintptr_t>(is);
+                auto const totalLen = su::deserialize<size_t>(is);
+                auto const chunkSize = su::deserialize<size_t>(is);
+                if (is.fail() || chunkSize != 0 || totalLen > std::numeric_limits<uintptr_t>::max() - baseAddr)
+                {
+                    TLLM_LOG_WARNING_ONCE("agent_desc_dram_bad_region",
+                        "AgentDesc::deserialize: invalid DRAM region entry %zu (chunkSize=%zu); DRAM "
+                        "coalescing disabled for this peer",
+                        i, chunkSize);
+                    dramValid = false;
+                    // Skip any remaining unread entries so following tagged sections stay aligned.
+                    auto const unreadEntries = numDramRegions - i - 1;
+                    if (!is.fail() && unreadEntries > 0)
+                    {
+                        is.seekg(static_cast<std::streamoff>(unreadEntries * regionBytes), std::ios::cur);
+                    }
+                    break;
+                }
+                parsedDram.push_back({baseAddr, totalLen, chunkSize});
+            }
+            if (dramValid)
+            {
+                dramRegions = std::move(parsedDram);
+            }
+            if (is.fail())
+            {
+                break;
+            }
+        }
+        else if (tailTag == kFabricRegionsTag)
         {
             if (remainingBytes() < sizeof(size_t))
             {
@@ -227,39 +298,26 @@ AgentDesc AgentDesc::deserialize(std::string const& data)
             }
             fabricRegions = std::move(parsed);
         }
-        else if (tailTag == kDramRegionsTag)
-        {
-            if (remainingBytes() < sizeof(size_t))
-            {
-                break;
-            }
-            auto const numDramRegions = su::deserialize<size_t>(is);
-            if (is.fail() || numDramRegions > remainingBytes() / regionBytes)
-            {
-                break;
-            }
-            is.seekg(static_cast<std::streamoff>(numDramRegions * regionBytes), std::ios::cur);
-        }
         else
         {
             if (remainingBytes() < sizeof(size_t))
             {
-                TLLM_LOG_DEBUG("AgentDesc::deserialize: stopping on short unknown tail tag 0x%llx",
+                TLLM_LOG_DEBUG("AgentDesc::deserialize: ignoring unrecognized short optional tail tag 0x%llx",
                     static_cast<unsigned long long>(tailTag));
                 break;
             }
             auto const skipLen = su::deserialize<size_t>(is);
             if (is.fail() || skipLen > remainingBytes())
             {
-                TLLM_LOG_DEBUG("AgentDesc::deserialize: stopping on unknown tail tag 0x%llx (len=%zu, rem=%zu)",
+                TLLM_LOG_DEBUG("AgentDesc::deserialize: stopping on unrecognized tail tag 0x%llx (len=%zu, rem=%zu)",
                     static_cast<unsigned long long>(tailTag), skipLen, remainingBytes());
                 break;
             }
             is.seekg(static_cast<std::streamoff>(skipLen), std::ios::cur);
         }
     }
-    return AgentDesc{
-        std::move(backendAgentDesc), std::move(regions), std::move(bounceHandshake), std::move(fabricRegions)};
+    return AgentDesc{std::move(backendAgentDesc), std::move(regions), std::move(bounceHandshake),
+        std::move(dramRegions), std::move(fabricRegions)};
 }
 
 // ── VmmDescSplitter utilities (backend-agnostic, no NIXL dependency) ──
@@ -320,14 +378,31 @@ std::pair<MemoryDescs, MemoryDescs> VmmDescSplitter::splitAndCoalesceTransferDes
     MemoryDescs const& dstDescs, VramRegionMap const& localRegionMap, VramRegionMap const& remoteRegionMap,
     bool enableCoalesce)
 {
-    if (srcDescs.getType() != MemoryType::kVRAM)
+    bool const isVram = (srcDescs.getType() == MemoryType::kVRAM);
+    bool const isDramCoalesceEligible
+        = (srcDescs.getType() == MemoryType::kDRAM && dstDescs.getType() == MemoryType::kDRAM && enableCoalesce
+            && !localRegionMap.empty() && !remoteRegionMap.empty());
+    if (!isVram && !isDramCoalesceEligible)
+    {
         return {srcDescs, dstDescs};
+    }
 
     auto const& srcVec = srcDescs.getDescs();
     auto const& dstVec = dstDescs.getDescs();
     TLLM_CHECK(srcVec.size() == dstVec.size());
     if (srcVec.empty())
         return {srcDescs, dstDescs};
+
+    if (!isVram)
+    {
+        for (size_t i = 0; i < srcVec.size(); ++i)
+        {
+            if (srcVec[i].getLen() != dstVec[i].getLen() || srcVec[i].getLen() == 0)
+            {
+                return {srcDescs, dstDescs};
+            }
+        }
+    }
 
     // Sort pair indices by (src deviceId, src addr) so pairs that are contiguous in memory become
     // adjacent, maximizing coalescing regardless of input order. Pairs are independent transfers,
@@ -352,14 +427,16 @@ std::pair<MemoryDescs, MemoryDescs> VmmDescSplitter::splitAndCoalesceTransferDes
     outDst.reserve(dstVec.size());
 
     // Region info of the last emitted piece. Invariant: every emitted desc lies within a single
-    // chunk on both sides, so a merge is legal iff the new piece is contiguous, in the same region,
-    // and does not start on a chunk boundary (starting on a boundary means the merge would cross it).
+    // chunk and a single registered region on both sides, so a merge is legal iff the new piece
+    // is contiguous, in the same region, stays within that region's totalLen, and does not start
+    // on a chunk boundary (starting on a boundary means the merge would cross it).
     size_t prevSrcChunkSize = 0, prevDstChunkSize = 0;
     uintptr_t prevSrcBase = 0, prevDstBase = 0;
+    size_t prevSrcTotalLen = 0, prevDstTotalLen = 0;
 
-    auto emitPiece
-        = [&](uintptr_t srcAddr, uintptr_t dstAddr, size_t len, uint32_t srcDev, uint32_t dstDev, size_t srcChunkSize,
-              uintptr_t srcBase, size_t dstChunkSize, uintptr_t dstBase, bool regionsKnown)
+    auto emitPiece = [&](uintptr_t srcAddr, uintptr_t dstAddr, size_t len, uint32_t srcDev, uint32_t dstDev,
+                         size_t srcChunkSize, uintptr_t srcBase, size_t srcTotalLen, size_t dstChunkSize,
+                         uintptr_t dstBase, size_t dstTotalLen, bool regionsKnown)
     {
         if (enableCoalesce && regionsKnown && !outSrc.empty())
         {
@@ -367,11 +444,20 @@ std::pair<MemoryDescs, MemoryDescs> VmmDescSplitter::splitAndCoalesceTransferDes
             auto const& lastDst = outDst.back();
             bool contiguous = lastSrc.getAddr() + lastSrc.getLen() == srcAddr && lastSrc.getDeviceId() == srcDev
                 && lastDst.getAddr() + lastDst.getLen() == dstAddr && lastDst.getDeviceId() == dstDev;
-            bool sameSrcRegion = srcChunkSize == prevSrcChunkSize && srcBase == prevSrcBase;
-            bool sameDstRegion = dstChunkSize == prevDstChunkSize && dstBase == prevDstBase;
+            bool sameSrcRegion
+                = srcChunkSize == prevSrcChunkSize && srcBase == prevSrcBase && srcTotalLen == prevSrcTotalLen;
+            bool sameDstRegion
+                = dstChunkSize == prevDstChunkSize && dstBase == prevDstBase && dstTotalLen == prevDstTotalLen;
             bool srcWithinChunk = srcChunkSize == 0 || (srcAddr - srcBase) % srcChunkSize != 0;
             bool dstWithinChunk = dstChunkSize == 0 || (dstAddr - dstBase) % dstChunkSize != 0;
-            if (contiguous && sameSrcRegion && sameDstRegion && srcWithinChunk && dstWithinChunk)
+            bool const srcWithinRegion = lastSrc.getAddr() >= prevSrcBase
+                && lastSrc.getLen() <= prevSrcTotalLen - (lastSrc.getAddr() - prevSrcBase)
+                && len <= prevSrcTotalLen - (lastSrc.getAddr() - prevSrcBase) - lastSrc.getLen();
+            bool const dstWithinRegion = lastDst.getAddr() >= prevDstBase
+                && lastDst.getLen() <= prevDstTotalLen - (lastDst.getAddr() - prevDstBase)
+                && len <= prevDstTotalLen - (lastDst.getAddr() - prevDstBase) - lastDst.getLen();
+            if (contiguous && sameSrcRegion && sameDstRegion && srcWithinChunk && dstWithinChunk && srcWithinRegion
+                && dstWithinRegion)
             {
                 outSrc.back() = MemoryDesc{lastSrc.getAddr(), lastSrc.getLen() + len, srcDev};
                 outDst.back() = MemoryDesc{lastDst.getAddr(), lastDst.getLen() + len, dstDev};
@@ -382,8 +468,10 @@ std::pair<MemoryDescs, MemoryDescs> VmmDescSplitter::splitAndCoalesceTransferDes
         outDst.emplace_back(dstAddr, len, dstDev);
         prevSrcChunkSize = srcChunkSize;
         prevSrcBase = srcBase;
+        prevSrcTotalLen = srcTotalLen;
         prevDstChunkSize = dstChunkSize;
         prevDstBase = dstBase;
+        prevDstTotalLen = dstTotalLen;
     };
 
     // One-entry region cache per side: after sorting, consecutive pairs almost always fall in the
@@ -396,27 +484,36 @@ std::pair<MemoryDescs, MemoryDescs> VmmDescSplitter::splitAndCoalesceTransferDes
         bool valid = false;
     };
 
-    // Returns {chunkSize, regionBase, found}. A miss means the address is not covered by any
-    // region metadata (e.g. the peer did not send its region info). Two misses both look like
-    // {0, 0} yet may belong to two distinct regions, so pieces with a missed lookup on either
-    // side are never merged — a merge could silently cross a chunk or registration boundary.
-    auto cachedLookup = [](uintptr_t addr, VramRegionMap const& regionMap, RegionCache& cache)
+    // Returns {chunkSize, regionBase, totalLen, found}. A miss means the address (or full span when
+    // requireFullSpan is true) is not covered by a single known registration (e.g. overlapping DRAM
+    // registrations or a peer without region metadata). Two misses both look like {0, 0, 0} yet may
+    // belong to distinct regions, so pieces with a missed lookup on either side are never merged.
+    auto const cachedLookup
+        = [](uintptr_t addr, size_t len, bool requireFullSpan, VramRegionMap const& regionMap, RegionCache& cache)
     {
-        if (cache.valid && addr >= cache.base && addr - cache.base < cache.totalLen)
+        auto const covers = [addr, len, requireFullSpan](uintptr_t base, size_t totalLen) noexcept -> bool
         {
-            return std::tuple<size_t, uintptr_t, bool>{cache.chunkSize, cache.base, true};
+            if (addr < base || addr - base >= totalLen)
+            {
+                return false;
+            }
+            return !requireFullSpan || len <= totalLen - (addr - base);
+        };
+        if (cache.valid && covers(cache.base, cache.totalLen))
+        {
+            return std::tuple<size_t, uintptr_t, size_t, bool>{cache.chunkSize, cache.base, cache.totalLen, true};
         }
         auto it = regionMap.upper_bound(addr);
         if (it != regionMap.begin())
         {
             --it;
-            if (addr >= it->first && addr - it->first < it->second.totalLen)
+            if (covers(it->first, it->second.totalLen))
             {
                 cache = {it->first, it->second.totalLen, it->second.chunkSize, true};
-                return std::tuple<size_t, uintptr_t, bool>{cache.chunkSize, cache.base, true};
+                return std::tuple<size_t, uintptr_t, size_t, bool>{cache.chunkSize, cache.base, cache.totalLen, true};
             }
         }
-        return std::tuple<size_t, uintptr_t, bool>{0, 0, false};
+        return std::tuple<size_t, uintptr_t, size_t, bool>{0, 0, 0, false};
     };
 
     RegionCache srcCache, dstCache;
@@ -425,8 +522,10 @@ std::pair<MemoryDescs, MemoryDescs> VmmDescSplitter::splitAndCoalesceTransferDes
     {
         auto const& src = srcVec[idx];
         auto const& dst = dstVec[idx];
-        auto [srcChunkSize, srcBase, srcFound] = cachedLookup(src.getAddr(), localRegionMap, srcCache);
-        auto [dstChunkSize, dstBase, dstFound] = cachedLookup(dst.getAddr(), remoteRegionMap, dstCache);
+        auto [srcChunkSize, srcBase, srcTotalLen, srcFound]
+            = cachedLookup(src.getAddr(), src.getLen(), /*requireFullSpan=*/!isVram, localRegionMap, srcCache);
+        auto [dstChunkSize, dstBase, dstTotalLen, dstFound]
+            = cachedLookup(dst.getAddr(), dst.getLen(), /*requireFullSpan=*/!isVram, remoteRegionMap, dstCache);
 
         uintptr_t srcAddr = src.getAddr();
         uintptr_t dstAddr = dst.getAddr();
@@ -448,7 +547,7 @@ std::pair<MemoryDescs, MemoryDescs> VmmDescSplitter::splitAndCoalesceTransferDes
 
             size_t pieceSize = std::min({remaining, srcPieceSize, dstPieceSize});
             emitPiece(srcAddr, dstAddr, pieceSize, src.getDeviceId(), dst.getDeviceId(), srcChunkSize, srcBase,
-                dstChunkSize, dstBase, srcFound && dstFound);
+                srcTotalLen, dstChunkSize, dstBase, dstTotalLen, srcFound && dstFound);
             srcAddr += pieceSize;
             dstAddr += pieceSize;
             remaining -= pieceSize;
