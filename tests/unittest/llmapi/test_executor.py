@@ -743,6 +743,89 @@ def test_decode_places_resent_prompt_embeds_by_the_context_layout(decode_reuse):
     assert call.kwargs["prompt_embeds"] is identity
 
 
+def test_decode_places_resent_prompt_embeds_by_its_own_items():
+    from dataclasses import replace
+
+    import torch
+
+    from tensorrt_llm._torch.pyexecutor import llm_request
+    from tensorrt_llm.inputs.prompt_embeds import (build_prompt_embeds,
+                                                   remap_prompt_embeds)
+    from tensorrt_llm.llmapi.llm import BaseLLM, RequestOutput
+
+    gen_only = llm_request.LlmRequestType.LLMREQUEST_TYPE_GENERATION_ONLY
+    llm = object.__new__(BaseLLM)
+    llm.shutdown = Mock()
+    llm._encode_only = False
+    llm._executor = Mock()
+    llm._executor.is_shutdown.return_value = False
+    llm._check_arguments = Mock()
+    llm._is_encoder_decoder_model = Mock(return_value=False)
+    llm._tokenizer = None
+    llm._post_processor_hook = None
+    llm.args = SimpleNamespace(
+        kv_cache_config=SimpleNamespace(enable_block_reuse=True),
+        mm_encoder_only=False,
+        return_perf_metrics=False,
+        backend="pytorch")
+    sampling = SamplingParams(max_tokens=1)
+    llm._prepare_sampling_params = Mock(return_value=sampling)
+    # Decode expands two images itself. The embeddings stand on the text
+    # token after each image.
+    ids, expanded = [1, 7, 2, 7, 3], [1, 7, 7, 2, 7, 3]
+    embeds, mask = torch.ones(2, 4), [False, False, True, False, True]
+    _, snapshot = build_prompt_embeds(ids, embeds, mask)
+    identity = remap_prompt_embeds(snapshot, ids, expanded,
+                                   [(1, 3), (4, 5)]).identity_only()
+    placed = MultimodalInput([[9] * 8, [8] * 8], [1, 4], [2, 1],
+                             multimodal_item_run_cu_offsets=[0, 1, 2],
+                             multimodal_run_positions=[1, 4],
+                             multimodal_run_lengths=[2, 1])
+    llm.input_processor = Mock(return_value=(expanded, {
+        "multimodal_input": placed,
+        "multimodal_data": {
+            "image": {
+                "pixels": [1]
+            }
+        }
+    }))
+    # The context result has no layout, and no hashes or hashes without the
+    # spans to check them against.
+    handoff = DisaggregatedParams(request_type="generation_only",
+                                  ctx_request_id=1,
+                                  first_gen_tokens=[3],
+                                  opaque_state=b"state",
+                                  prompt_embeds=identity)
+    for params in (handoff,
+                   replace(handoff, multimodal_hashes=[[5] * 8, [6] * 8])):
+        with patch("tensorrt_llm.llmapi.llm.create_input_processor_with_hash",
+                   return_value=llm.input_processor), \
+                patch.object(RequestOutput, "_from_generation_result"):
+            llm.generate_async(
+                {
+                    "prompt_token_ids": ids,
+                    "multi_modal_data": {
+                        "image": ["a.png", "b.png"]
+                    },
+                    "prompt_embeds": embeds,
+                    "prompt_embeds_mask": mask
+                },
+                sampling,
+                disaggregated_params=params)
+        call = llm._executor.generate_async.call_args
+        assert call.args[0] == expanded
+        assert call.kwargs["prompt_embeds"] is identity
+        # The items decode placed are not submitted: the request runs in a
+        # private cache scope.
+        media = call.kwargs["multimodal_params"]
+        sent = call.kwargs["disaggregated_params"]
+        assert media.multimodal_input is None
+        assert sent.multimodal_hashes is None
+        assert sent.multimodal_positions == []
+        assert llm_request._missing_mm_identity({"llm_request_type": gen_only},
+                                                media.multimodal_data, sent)
+
+
 @pytest.mark.parametrize("postproc", [False, True])
 def test_encoder_reply_preserves_digest_and_handles(postproc):
     from tensorrt_llm._torch.pyexecutor.llm_request import (LlmResponse,
