@@ -579,17 +579,22 @@ _NOT_A_LEADER_CARD = (
 
 
 def _leader_rail_card(
-    topology: remote_wake.Topology, device: str, link: str | None, vrf: str | None
+    topology: remote_wake.Topology,
+    device: str,
+    link: str | None,
+    vrf: str | None,
+    port: int | None = None,
 ) -> remote_wake.Card | None:
-    """The leader's card on a follower's rail: the follower's card is ``device``.
+    """The leader's card on a follower's rail: the follower's card is ``device``'s ``port``.
 
     The card of the same name and link layer (an adapter of one name is
     cabled to the same rail on every host, the convention NCCL's rail-matched
-    channels rely on), the one in the follower's VRF where the device's ports
-    sit in several; else one of the same link layer in the same VRF. Only
-    a card that is up with an address, that is a fabric card here (on either
-    socket) or one an operator's list names, and that no never rule and no
-    device list (the operator's or the job's) excludes. ``None``: no card
+    channels rely on); of a device's ports that qualify, the one in the
+    follower's VRF and of its port, else one in its VRF, else the one of its
+    port, else the first. Else one of the same link layer in the same VRF.
+    Only a card that is up with an address, that is a fabric card here (on
+    either socket) or one an operator's list names, and that no never rule and
+    no device list (the operator's or the job's) excludes. ``None``: no card
     here reaches that rail.
     """
     usable = [
@@ -603,7 +608,7 @@ def _leader_rail_card(
         card for card in usable if card.device == device and (link is None or card.link == link)
     ]
     if named:
-        return next((card for card in named if card.vrf == (vrf or "")), named[0])
+        return min(named, key=lambda card: (card.vrf != (vrf or ""), card.port != port))
     rail = [card for card in usable if card.link == link and card.vrf == (vrf or "")]
     if rail:
         return min(rail, key=lambda card: (card.tier == 0, card.tier, card.device))
@@ -611,7 +616,11 @@ def _leader_rail_card(
 
 
 def _leader_card(
-    topology: remote_wake.Topology | None, device: str, link: str | None, vrf: str | None
+    topology: remote_wake.Topology | None,
+    device: str,
+    link: str | None,
+    vrf: str | None,
+    port: int | None = None,
 ) -> tuple[str, int] | None:
     """The device and port of the leader's card on a follower's rail (:func:`_leader_rail_card`).
 
@@ -623,7 +632,7 @@ def _leader_card(
     """
     if topology is None:
         return None
-    card = _leader_rail_card(topology, device, link, vrf)
+    card = _leader_rail_card(topology, device, link, vrf, port)
     return None if card is None else (card.device, card.port)
 
 
@@ -740,12 +749,17 @@ def _remote_followers_line(
 
 
 def _leader_socket_source(
-    topology: remote_wake.Topology | None, device: str, link: str | None, vrf: str | None
+    topology: remote_wake.Topology | None,
+    device: str,
+    link: str | None,
+    vrf: str | None,
+    port: int | None = None,
 ) -> tuple[str | None, str | None, str | None]:
     """Where the leader's TCP connection to a follower whose address is on its card ``device`` leaves.
 
-    From the leader's own card on that rail (:func:`_leader_rail_card`), at
-    that card's IPv4 address (``remote_wake.card_address``).
+    From the leader's own card on that rail (:func:`_leader_rail_card`, for the
+    follower's card's ``port``), at that card's IPv4 address
+    (``remote_wake.card_address``).
 
     Returns:
         ``(address, vrf, None)``, with the card's VRF (``None`` without one);
@@ -756,7 +770,7 @@ def _leader_socket_source(
     """
     if topology is None:
         return None, None, None
-    card = _leader_rail_card(topology, device, link, vrf)
+    card = _leader_rail_card(topology, device, link, vrf, port)
     if card is None:
         return None, None, _no_rail_card(device, link, vrf)
     address = remote_wake.card_address(card)
@@ -806,7 +820,7 @@ def _own_endpoint(
 def _leader_choice(
     topology: remote_wake.Topology | None,
     gpu_pci: str | None,
-    card: tuple[str, str | None, str | None],
+    card: tuple[str, str | None, str | None, int | None],
     data: bytes,
     address: str | None,
     described: dict[tuple[str, int, str], tuple[remote_wake.Endpoint | None, str | None]],
@@ -822,7 +836,7 @@ def _leader_choice(
     Args:
         topology: The leader's card verdict.
         gpu_pci: The leader's GPU.
-        card: The follower's card: its device, link layer and VRF.
+        card: The follower's card: its device, link layer, VRF and port.
         data: The follower's descriptor.
         address: The leader's own address on that rail.
         described: The leader's descriptors so far, by card (device and port) and address.
@@ -1288,8 +1302,8 @@ class IdleNotificationRuntime:
         allow_frontend: Whether the leader's TCP connections may leave from
             the front end (``TLLM_MPI_IDLE_NOTIFICATION_FRONTEND_TCP=1``).
         card: The card that holds a remote follower's socket address, as
-            ``(device, link layer, VRF)``: the leader connects to it from its
-            own card on that rail. ``None`` when no card holds it (the
+            ``(device, link layer, VRF, port)``: the leader connects to it
+            from its own card on that rail. ``None`` when no card holds it (the
             front-end opt-in's address): the main routing table decides.
         measure: Whether a follower that both RDMA and TCP can serve safely
             gets both, timed against each other at setup, and keeps the
@@ -1310,7 +1324,7 @@ class IdleNotificationRuntime:
         address_note: str | None = None,
         addressless: Iterable[int] = (),
         allow_frontend: bool = False,
-        card: tuple[str, str, str] | None = None,
+        card: tuple[str, str, str, int] | None = None,
         measure: bool = False,
     ) -> None:
         self._comm = comm
@@ -1511,6 +1525,7 @@ class IdleNotificationRuntime:
                         channel.blob(),
                         key,
                         info["device"],
+                        info["port"],
                         None if card is None else card.link,
                         None if card is None else card.vrf,
                         info.get("fabric_tier", 0),
@@ -1524,10 +1539,10 @@ class IdleNotificationRuntime:
                 for follower in followers:
                     if offers[follower] is None:
                         continue  # its own failure arrives in the allgather
-                    blob, key, device, link, vrf, tier = offers[follower]
+                    blob, key, device, port, link, vrf, tier = offers[follower]
                     self._rdma_tiers[follower] = tier
                     self._rdma_cards[follower] = device
-                    card = _leader_card(topology, device, link, vrf)
+                    card = _leader_card(topology, device, link, vrf, port)
                     if card is None:
                         led[follower] = (
                             _NO_LEADER_CARDS
@@ -2550,7 +2565,7 @@ def prepare_idle_notification(executor: PyExecutor) -> IdleNotificationRuntime |
         )
         address, address_note = found.address, found.note
         if found.card is not None:
-            card = (found.card.device, found.card.link, found.card.vrf)
+            card = (found.card.device, found.card.link, found.card.vrf, found.card.port)
         if address is None:
             # Only a follower without RDMA needs a socket address.
             if "rdma" in candidates and found.choice is not None:
