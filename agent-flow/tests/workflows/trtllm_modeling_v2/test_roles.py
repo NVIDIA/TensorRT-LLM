@@ -525,3 +525,12 @@ def test_all_template_resources_are_declared_as_package_data() -> None:
     for name in loaded:
         assert (resources / name).is_file()
         _render._ENVIRONMENT.get_template(name)
+
+
+def test_prompts_state_cumulative_features_unit_test_constraints_and_ci_lists() -> None:
+    from agent_flow.workflows.trtllm_modeling_v2.agents.prompts import planner
+
+    assert "cumulative in list order" in planner.SYSTEM_PROMPT
+    assert "tests/unittest/pytest.ini" in WORKER_BASE
+    assert "test_every_test_is_in_a_test_list" in WORKER_BASE
+    assert "architecture_allowlist.py" in WORKER_BASE

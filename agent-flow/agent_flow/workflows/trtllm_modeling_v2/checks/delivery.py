@@ -994,8 +994,10 @@ def _no_ci_stage_prefixes(repo_root: Path) -> set[str]:
     for node in tree.body:
         target_name = None
         value = None
-        if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(
-            node.targets[0], ast.Name
+        if (
+            isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name)
         ):
             target_name, value = node.targets[0].id, node.value
         elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
@@ -1015,10 +1017,7 @@ def check_unit_test_registration(repo_root: Path, family: str) -> list[Check]:
     if not family_tests.is_dir():
         return []
     unit_root = repo_root / "tests"
-    files = [
-        p.relative_to(unit_root).as_posix()
-        for p in sorted(family_tests.rglob("test_*.py"))
-    ]
+    files = [p.relative_to(unit_root).as_posix() for p in sorted(family_tests.rglob("test_*.py"))]
     if not files:
         return []
     exempt = _no_ci_stage_prefixes(repo_root)
@@ -1042,7 +1041,10 @@ def check_unit_test_registration(repo_root: Path, family: str) -> list[Check]:
         and (
             not any(_at_or_under_test_db(f, where) for f in files)
             or any(
-                _unit_entry_runs(e, f) for e in entries for f in files if _at_or_under_test_db(f, where)
+                _unit_entry_runs(e, f)
+                for e in entries
+                for f in files
+                if _at_or_under_test_db(f, where)
             )
         )
     )

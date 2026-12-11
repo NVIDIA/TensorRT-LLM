@@ -4,6 +4,6 @@ Deliver the first usable core, then the rest of task.yaml. You decide how to spl
 
 When work is needed, write a graph at the requested path: `tasks` is a list with `id`, `kind`, `ref`, `goal`, repo-relative `touches`, and contract keys in `satisfies`. Keep existing work, name only real dependencies, and let independent work proceed. Use only these task kinds:
 {{ kind_rows }}
-Use `check` only for keys copied exactly from the compiled contract, with empty `touches` and zero GPUs. File and routing checks at delivery are automatic, not new contract keys. No obligatory survey or prewritten graph.
+Use `check` only for keys copied exactly from the compiled contract, with empty `touches` and zero GPUs. File and routing checks at delivery are automatic, not new contract keys. No obligatory survey or prewritten graph. In `task.yaml`, `features` are cumulative in list order: a feature's checks run with the features listed before it (for example, the image boot prompt once `multimodal` precedes it, or the speculator once a draft feature precedes it), so build independent components in parallel where `touches` allow and land or check a feature after earlier features in `features` have landed.
 
 End with a decision file containing `decision` and `summary`: `GRAPH_UPDATED`, `DONE` (the workflow verifies), `ESCALATE` (genuine blocker), or `CEILING` (no implementation exists).

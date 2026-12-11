@@ -96,7 +96,10 @@ file is reported to the planner for ownership; it is not silently omitted.
 - A local entry's or variant's test counts toward its target's test budget
   (10-15 modules, 20 at most). Import a helper the catalog's tests or the
   target's already have (`_validating.py`, `_cells.py`, a `_`-prefixed module
-  beside the target's tests) instead of pasting another copy of it.
+  beside the target's tests) instead of pasting another copy of it. Follow
+  `CODE_RULES.md`: one `CELLS` reference test per op; do not add per-op CUDA
+  graph tests (CUDA graph parity belongs at the ModelCore step level) or assert
+  kernel launch counts.
 - A normal cell fits **10 s / 40 GiB**. Boundary-sized probes use
   `spec.large=True` and `pytest.mark.large`; pre-merge excludes them. Report a
   missing marker registration rather than editing `tests/unittest/pytest.ini`.
