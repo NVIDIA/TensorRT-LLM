@@ -1579,7 +1579,7 @@ repos:
         pass_filenames: false
     -   id: niql-vendor-check
         name: verify the vendored NIQL copy against its NIQL_VERSION manifest
-        entry: python scripts/check_niql_vendor.py
+        entry: python scripts/check_niql_vendor.py --index
         language: python
         always_run: true
         pass_filenames: false
