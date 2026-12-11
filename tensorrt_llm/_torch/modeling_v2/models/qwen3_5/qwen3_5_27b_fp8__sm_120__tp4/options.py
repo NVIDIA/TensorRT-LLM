@@ -37,7 +37,7 @@ class Sm120Tp4Options:
     # Host-memory all-reduce for <= host_allreduce_max_tokens rows; sums in rank order.
     host_allreduce: bool = False
     host_allreduce_max_tokens: int = 16
-    host_allreduce_num_blocks: int = 4
+    host_allreduce_num_blocks: int = 32
     # JSON file with the token ids the MTP drafter's lm_head is restricted to; None = full vocab.
     draft_vocab_file: Optional[str] = None
 
@@ -50,7 +50,7 @@ class Sm120Tp4Options:
         for name in ("ba_kernel", "keep_fp8_qkvz", "host_allreduce"):
             if not isinstance(getattr(self, name), bool):
                 raise ValueError(f"{name} must be a bool, got {getattr(self, name)!r}")
-        for name, high in (("host_allreduce_max_tokens", 64), ("host_allreduce_num_blocks", 16)):
+        for name, high in (("host_allreduce_max_tokens", 64), ("host_allreduce_num_blocks", 64)):
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= high:
                 raise ValueError(f"{name} must be an int in [1, {high}], got {value!r}")
