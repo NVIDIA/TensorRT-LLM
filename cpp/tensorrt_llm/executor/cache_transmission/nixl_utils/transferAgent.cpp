@@ -1478,6 +1478,18 @@ void NixlTransferAgent::deregisterMemory(RegisterDescs const& descs)
     // Split using per-region registry info to match what was registered
     auto splitDescs = VmmDescSplitter::splitDescsWithRegionMap(descs, mLocalVramRegionInfo);
 
+    // Pre-allocate the local-region removal list before calling deregisterMem so an OOM cannot
+    // leave NIXL deregistered while stale entries remain in mLocalVramRegionInfo or mPostXferFabric.
+    std::vector<std::uint64_t> removedBases;
+    if (descs.getType() == MemoryType::kVRAM && mPostXferFabric)
+    {
+        removedBases.reserve(descs.getDescs().size());
+        for (auto const& desc : descs.getDescs())
+        {
+            removedBases.push_back(desc.getAddr());
+        }
+    }
+
     nixl_status_t status;
     status = mRawAgent->deregisterMem(NixlHelper::convertRegDlist(splitDescs), &mExtraParams);
     TLLM_CHECK(status == NIXL_SUCCESS);
@@ -1485,18 +1497,9 @@ void NixlTransferAgent::deregisterMemory(RegisterDescs const& descs)
     // Remove entries from registry
     if (descs.getType() == MemoryType::kVRAM)
     {
-        std::vector<std::uint64_t> removedBases;
-        if (mPostXferFabric)
-        {
-            removedBases.reserve(descs.getDescs().size());
-        }
         for (auto const& desc : descs.getDescs())
         {
             mLocalVramRegionInfo.erase(desc.getAddr());
-            if (mPostXferFabric)
-            {
-                removedBases.push_back(desc.getAddr());
-            }
         }
         if (mPostXferFabric && !removedBases.empty())
         {

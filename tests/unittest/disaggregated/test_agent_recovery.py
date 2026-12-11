@@ -1174,6 +1174,7 @@ def test_recovery_and_prepare_shutdown_respect_unproven_fabric_quiescence(worker
     # prepare_shutdown while fabric teardown is unproven must raise and keep roots retained.
     worker._agent_recovery_stop = threading.Event()
     worker._agent_recovery_thread = None
+    worker._receiver.shutdown = Mock()
     with pytest.raises(RuntimeError, match="failed to drain"):
         worker.prepare_shutdown()
     assert not retirement_event.is_set()
@@ -1188,3 +1189,60 @@ def test_recovery_and_prepare_shutdown_respect_unproven_fabric_quiescence(worker
     assert task._native_inflight == 0
     assert not sender._unreleased_statuses
     transfer._create_nixl_agent.assert_called_once()
+
+
+def test_prepare_shutdown_retry_succeeds_after_retained_fabric_agent_quiesces(worker, task):
+    """Retrying prepare_shutdown() directly rechecks retained agents/statuses and completes."""
+    sender, old = worker._sender, worker._agent
+    retirement_event = threading.Event()
+    status = Mock(in_progress=False)
+    status.release.return_value = False
+    with task.lock:
+        task._native_inflight = 1
+    sender._unreleased_statuses.append((status, task, retirement_event))
+    old.fabric_d2d_quiesced = False
+    worker._agent_recovery_stop = threading.Event()
+    worker._agent_recovery_thread = None
+    worker._receiver.shutdown = Mock()
+    worker._sender.shutdown = Mock()
+
+    with pytest.raises(RuntimeError, match="failed to drain"):
+        worker.prepare_shutdown()
+    assert worker._agent is None
+    assert sender._fabric_teardown_unproven is True
+    assert not retirement_event.is_set()
+    assert task._native_inflight == 1
+
+    # Once the retained old agent's copy stream finishes draining, retrying prepare_shutdown()
+    # directly (without recovery) must recognize quiescence, retire roots, and finish cleanly.
+    old.fabric_d2d_quiesced = True
+    worker.prepare_shutdown()
+    assert sender._fabric_teardown_unproven is False
+    assert retirement_event.is_set()
+    assert task._native_inflight == 0
+    assert not sender._unreleased_statuses
+    worker._sender.shutdown.assert_called_once()
+    worker._receiver.shutdown.assert_called_once()
+
+
+def test_rootless_recovery_with_unquiesced_old_agent_does_not_block_shutdown(worker):
+    """Recovery with nothing rooted leaves _fabric_teardown_unproven False so shutdown succeeds."""
+    sender, old = worker._sender, worker._agent
+    sender._agent_failed = True
+    old.fabric_d2d_quiesced = False
+    worker._receiver.shutdown = Mock()
+    worker._sender.shutdown = Mock()
+    worker._agent_recovery_stop = threading.Event()
+    worker._agent_recovery_thread = None
+
+    assert worker._recover_transfer_agent(0) is True
+    replacement = worker._agent
+    assert replacement is not old
+    assert sender._fabric_teardown_unproven is False
+
+    # Subsequent graceful prepare_shutdown must not raise and leaves replacement for shutdown().
+    worker.prepare_shutdown()
+    assert worker._agent is replacement
+    replacement.shutdown.assert_not_called()
+    worker._sender.shutdown.assert_called_once()
+    worker._receiver.shutdown.assert_called_once()

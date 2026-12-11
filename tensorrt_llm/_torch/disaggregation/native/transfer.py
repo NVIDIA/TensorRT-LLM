@@ -3002,7 +3002,7 @@ class Sender(SenderBase):
 
         self._messenger.start_listener(handle_message)
 
-    def _register_peer_rank(self, send_id: bytes, message: list[bytes]):
+    def _register_peer_rank(self, _send_id: bytes, message: list[bytes]):
         if self._shutdown_requested:
             return
         torch.cuda.set_device(self._device_id)
@@ -3018,7 +3018,6 @@ class Sender(SenderBase):
             if self._shutdown_requested:
                 return
             getattr(self, "_deregistering_peers", set()).discard(agent_name)
-            self.__dict__.setdefault("_peer_register_send_ids", {})[agent_name] = send_id
             self._registrar.register(ri.instance_name, ri.instance_rank, ri)
             self.__dict__.setdefault("_peer_instance_names", {})[agent_name] = ri.instance_name
             refresh_enabled = (
@@ -3071,7 +3070,7 @@ class Sender(SenderBase):
             f"Completed handling REGISTER_RANK_INFO for instance='{ri.instance_name}', rank={ri.instance_rank}"
         )
 
-    def _deregister_peer_rank(self, send_id: Optional[bytes], message: list[bytes]) -> None:
+    def _deregister_peer_rank(self, _send_id: Optional[bytes], message: list[bytes]) -> None:
         """Drop a departing peer's descriptors and release its imported fabric handles."""
         if self._shutdown_requested or len(message) < 2:
             return
@@ -3085,15 +3084,6 @@ class Sender(SenderBase):
             )
             if not fabric_on:
                 return
-            reg_ids = getattr(self, "_peer_register_send_ids", None)
-            expected_send_id = reg_ids.get(agent_name) if reg_ids is not None else None
-            if send_id is not None and expected_send_id != send_id:
-                logger.warning(
-                    f"Sender: rejecting unauthenticated DEREGISTER_RANK_INFO for peer '{agent_name}'"
-                )
-                return
-            if reg_ids is not None:
-                reg_ids.pop(agent_name, None)
             # Prune immediately (including while _agent_failed) so agent recovery cannot re-import
             # a departed generation worker's fabric handles.
             self._remote_agent_descriptors.pop(agent_name, None)
@@ -7033,7 +7023,10 @@ class TransferWorker:
                     if old_agent is not None:
                         old_agent.shutdown()
                         self._agent = None
-                        if getattr(old_agent, "fabric_d2d_quiesced", True) is False:
+                        if (
+                            sender._unreleased_statuses
+                            and getattr(old_agent, "fabric_d2d_quiesced", True) is False
+                        ):
                             sender._fabric_teardown_unproven = True
                             sender.__dict__.setdefault("_unquiesced_agents", []).append(old_agent)
                     check_deadline()
@@ -7180,13 +7173,47 @@ class TransferWorker:
             or getattr(sender, "_fabric_teardown_unproven", False) is True
         ):
             with sender._loaded_remote_agents_lock, sender._agent_operation_gate.metadata():
+                # Re-poll any rooted statuses on retry so a recovered drain clears quiescence.
+                pending = []
+                for status, task, retired in sender._unreleased_statuses:
+                    try:
+                        released = not status.in_progress and status.release()
+                    except RuntimeError:
+                        released = False
+                    if released:
+                        with task.lock:
+                            task._native_inflight -= 1
+                        retired.set()
+                    else:
+                        pending.append((status, task, retired))
+                sender._unreleased_statuses[:] = pending
+
+                # Re-check any previously retained unquiesced agents on shutdown retry.
+                retained_agents = getattr(sender, "_unquiesced_agents", None)
+                if retained_agents is not None:
+                    retained_agents[:] = [
+                        agent
+                        for agent in retained_agents
+                        if getattr(agent, "fabric_d2d_quiesced", True) is False
+                    ]
+
                 if self._agent is not None:
                     old_agent = self._agent
                     old_agent.shutdown()
                     self._agent = None
-                    if getattr(old_agent, "fabric_d2d_quiesced", True) is False:
+                    if (
+                        sender._unreleased_statuses
+                        and getattr(old_agent, "fabric_d2d_quiesced", True) is False
+                    ):
                         sender._fabric_teardown_unproven = True
                         sender.__dict__.setdefault("_unquiesced_agents", []).append(old_agent)
+
+                still_unquiesced = bool(getattr(sender, "_unquiesced_agents", ()))
+                if not sender._unreleased_statuses or not still_unquiesced:
+                    sender._fabric_teardown_unproven = False
+                    if retained_agents is not None:
+                        retained_agents.clear()
+
                 if getattr(sender, "_fabric_teardown_unproven", False) is True:
                     raise RuntimeError(
                         "PostXfer Fabric copy stream failed to drain during shutdown; "

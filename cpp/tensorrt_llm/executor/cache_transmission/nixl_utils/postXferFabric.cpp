@@ -84,6 +84,7 @@ struct MappedRegion
 struct PeerMapping
 {
     std::uint32_t deviceId{0};
+    bool retired{false};
     std::string rawBlob;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> registered;
     std::vector<MappedRegion> regions;
@@ -398,13 +399,14 @@ public:
         mEvent = event;
     }
 
+    //! Track a failed cuMemcpyBatchAsync behind its copy-stream fence event.
+    //! Stays kIN_PROGRESS until the fence completes, then reports a quiescent kFAILURE so only
+    //! this request fails without triggering rank-wide agent recovery.
     void armFailedWithEvent(CUevent event, StatusFailureKind kind, CUresult st) noexcept
     {
         mEvent = event;
-        mState = TransferState::kFAILURE;
-        mQuiescent = false;
-        mFailureKind = kind;
-        mFailureResult = st;
+        mPendingFailureKind = kind;
+        mPendingFailureResult = st;
     }
 
     void armUnresolvedFailure(StatusFailureKind kind, CUresult st, std::uint64_t seq) noexcept
@@ -542,7 +544,7 @@ public:
         // Unresolved drain-tracked status: never block the sender thread in cuStreamSynchronize
         // while the background worker is alive. Poll atomic drained sequence and re-request async
         // drain non-blockingly; only after shutdown (when the worker has exited) retry a direct
-        // non-blocking try_to_lock drain during recovery polling.
+        // try_to_lock drain during recovery polling.
         if (t->isSeqDrained(mSeq))
         {
             mQuiescent = true;
@@ -589,13 +591,17 @@ private:
         auto t = mTransport.lock();
         if (mEvent == nullptr || !t)
         {
-            mFailureKind = StatusFailureKind::kTransportUnavailable;
+            mFailureKind = mPendingFailureKind != StatusFailureKind::kNone ? mPendingFailureKind
+                                                                           : StatusFailureKind::kTransportUnavailable;
+            mFailureResult = mPendingFailureKind != StatusFailureKind::kNone ? mPendingFailureResult : CUDA_SUCCESS;
             mState = TransferState::kFAILURE;
             return mState;
         }
         if (t->isShutdown())
         {
-            mFailureKind = StatusFailureKind::kTransportUnavailable;
+            mFailureKind = mPendingFailureKind != StatusFailureKind::kNone ? mPendingFailureKind
+                                                                           : StatusFailureKind::kTransportUnavailable;
+            mFailureResult = mPendingFailureKind != StatusFailureKind::kNone ? mPendingFailureResult : CUDA_SUCCESS;
             mState = TransferState::kFAILURE;
             if (t->isStreamDrained())
             {
@@ -607,7 +613,16 @@ private:
         if (st == CUDA_SUCCESS)
         {
             mQuiescent = true;
-            mState = TransferState::kSUCCESS;
+            if (mPendingFailureKind != StatusFailureKind::kNone)
+            {
+                mFailureKind = mPendingFailureKind;
+                mFailureResult = mPendingFailureResult;
+                mState = TransferState::kFAILURE;
+            }
+            else
+            {
+                mState = TransferState::kSUCCESS;
+            }
         }
         else if (st != CUDA_ERROR_NOT_READY)
         {
@@ -627,6 +642,8 @@ private:
     mutable bool mQuiescent{false};
     mutable StatusFailureKind mFailureKind{StatusFailureKind::kNone};
     mutable CUresult mFailureResult{CUDA_SUCCESS};
+    mutable StatusFailureKind mPendingFailureKind{StatusFailureKind::kNone};
+    mutable CUresult mPendingFailureResult{CUDA_SUCCESS};
 };
 
 } // namespace
@@ -910,22 +927,7 @@ void PostXferFabricTransport::startWorker()
 PostXferFabricTransport::~PostXferFabricTransport() noexcept
 {
     shutdown();
-    if (!mWorkerDetached)
-    {
-        if (!mStreamDrained.load(std::memory_order_acquire))
-        {
-            (void) tryDrainCopyStream();
-        }
-        if (mStreamDrained.load(std::memory_order_acquire))
-        {
-            std::unique_lock<std::shared_mutex> lock(mStateMutex);
-            std::lock_guard<std::mutex> streamLock(mStreamMutex);
-            if (!mResourcesReleased)
-            {
-                releaseAllResourcesLocked();
-            }
-        }
-    }
+    drainAndReleaseOnShutdown();
 }
 
 void PostXferFabricTransport::recycleEventLocked(CUevent event) noexcept
@@ -962,6 +964,7 @@ void PostXferFabricTransport::reapRetiredEventsLocked() noexcept
 
 void PostXferFabricTransport::releaseAllResourcesLocked() noexcept
 {
+    // Caller holds mWorkerCtx->mutex, mStateMutex (unique), and mStreamMutex in lock order.
     if (mResourcesReleased)
     {
         return;
@@ -988,39 +991,71 @@ void PostXferFabricTransport::releaseAllResourcesLocked() noexcept
         }
         mWorkerCtx->detached.clear();
 
-        if (mCopyStream != nullptr)
+        if (mCopyStream != nullptr && mActiveStreamSyncs.load(std::memory_order_acquire) == 0)
         {
             (void) mOps->streamDestroy(mCopyStream);
             mCopyStream = nullptr;
         }
     }
-    if (mCuContext != nullptr && !mWorkerDetached)
+    if (mCuContext != nullptr && !mWorkerDetached.load(std::memory_order_acquire))
     {
         (void) mOps->devicePrimaryCtxRelease(mCuDevice);
         mCuContext = nullptr;
     }
 }
 
+void PostXferFabricTransport::drainAndReleaseOnShutdown() noexcept
+{
+    bool drained
+        = mStreamDrained.load(std::memory_order_acquire) || !mHasSubmittedCopies.load(std::memory_order_acquire);
+    if (!drained)
+    {
+        // tryDrainCopyStream uses try_to_lock on mDrainMutex: if a detached worker is still stuck
+        // inside cuStreamSynchronize, this returns false immediately without blocking shutdown.
+        drained = tryDrainCopyStream();
+    }
+    if (!drained)
+    {
+        return;
+    }
+    // Acquire locks in strict documented order (mWorkerCtx->mutex -> mStateMutex -> mStreamMutex)
+    // because a detached worker may still inspect ctx->detached under mWorkerCtx->mutex.
+    std::lock_guard<std::mutex> jobLock(mWorkerCtx->mutex);
+    std::unique_lock<std::shared_mutex> stateLock(mStateMutex);
+    std::lock_guard<std::mutex> streamLock(mStreamMutex);
+    mDrainedSeq.store(mSubmitSeq.load(std::memory_order_acquire), std::memory_order_release);
+    mStreamDrained.store(true, std::memory_order_release);
+    releaseAllResourcesLocked();
+}
+
 void PostXferFabricTransport::detachPeerLocked(std::string const& peerName) noexcept
 {
-    // Caller holds mWorkerCtx->mutex. Lock order: mWorkerCtx->mutex -> mStateMutex -> mStreamMutex.
-    // Pre-reserve detached vector capacity before removing from mPeers->map so OOM can never drop
-    // ownership of the CUDA mapping record.
+    // Caller holds mWorkerCtx->mutex.
+    // Lock order: mWorkerCtx->mutex -> mStateMutex -> mStreamMutex.
+    // Never acquire mWorkerCtx->mutex while holding mStateMutex.
+    bool reserved = true;
     try
     {
         mWorkerCtx->detached.reserve(mWorkerCtx->detached.size() + 1);
     }
     catch (...)
     {
-        return;
+        reserved = false;
     }
     PeerMapping detachedMapping;
     bool hadPublished = false;
     {
         std::unique_lock<std::shared_mutex> stateLock(mStateMutex);
         auto it = mPeers->map.find(peerName);
-        if (it != mPeers->map.end())
+        if (it != mPeers->map.end() && !it->second.retired)
         {
+            if (!reserved)
+            {
+                // Even if retirement bookkeeping cannot grow under OOM, immediately fence the
+                // mapping from new writes while retaining its CUDA ownership in-place until drain.
+                it->second.retired = true;
+                return;
+            }
             detachedMapping = std::move(it->second);
             mPeers->map.erase(it);
             hadPublished = true;
@@ -1086,15 +1121,32 @@ void PostXferFabricTransport::reapDetachedPeers() noexcept
     std::vector<Candidate> candidates;
     {
         std::lock_guard<std::mutex> jobLock(mWorkerCtx->mutex);
-        if (mWorkerCtx->detached.empty())
+        if (!mWorkerCtx->detached.empty())
         {
-            return;
+            candidates.reserve(mWorkerCtx->detached.size());
+            for (auto const& dp : mWorkerCtx->detached)
+            {
+                candidates.push_back({dp.id, dp.fenceEvent, dp.needsDrain});
+            }
         }
-        candidates.reserve(mWorkerCtx->detached.size());
-        for (auto const& dp : mWorkerCtx->detached)
+    }
+
+    // Check whether any peer mapping was retired in-place under OOM.
+    bool hasRetiredInPlace = false;
+    {
+        std::shared_lock<std::shared_mutex> stateLock(mStateMutex);
+        for (auto const& [_, pm] : mPeers->map)
         {
-            candidates.push_back({dp.id, dp.fenceEvent, dp.needsDrain});
+            if (pm.retired)
+            {
+                hasRetiredInPlace = true;
+                break;
+            }
         }
+    }
+    if (candidates.empty() && !hasRetiredInPlace)
+    {
+        return;
     }
 
     std::vector<std::uint64_t> readyIds;
@@ -1126,6 +1178,42 @@ void PostXferFabricTransport::reapDetachedPeers() noexcept
             }
         }
     }
+
+    if (hasRetiredInPlace)
+    {
+        if (!streamDrainedThisPass)
+        {
+            streamDrainedThisPass = tryDrainCopyStream();
+        }
+        if (streamDrainedThisPass)
+        {
+            std::vector<PeerMapping> retiredToUnmap;
+            {
+                std::unique_lock<std::shared_mutex> stateLock(mStateMutex);
+                for (auto it = mPeers->map.begin(); it != mPeers->map.end();)
+                {
+                    if (it->second.retired)
+                    {
+                        retiredToUnmap.push_back(std::move(it->second));
+                        it = mPeers->map.erase(it);
+                    }
+                    else
+                    {
+                        ++it;
+                    }
+                }
+            }
+            ScopedCudaContext ctxScope(mOps, mCuContext);
+            if (ctxScope.ok())
+            {
+                for (auto& pm : retiredToUnmap)
+                {
+                    unmapPeer(mOps, pm);
+                }
+            }
+        }
+    }
+
     if (readyIds.empty())
     {
         return;
@@ -1400,17 +1488,25 @@ void PostXferFabricTransport::workerLoop(
                             if (!self->mShutdown.load(std::memory_order_acquire))
                             {
                                 // Allocate map slot BEFORE releasing RAII owner so OOM never leaks CUDA resources
-                                // or kills the background worker thread.
-                                try
-                                {
-                                    auto [it, _] = self->mPeers->map.try_emplace(job.peerName);
-                                    it->second = owner.release();
-                                    metaIt->second.state = PeerFabricState::kPublished;
-                                    published = true;
-                                }
-                                catch (...)
+                                // or kills the background worker thread; never overwrite an in-place retired entry.
+                                auto existingIt = self->mPeers->map.find(job.peerName);
+                                if (existingIt != self->mPeers->map.end() && existingIt->second.retired)
                                 {
                                     metaIt->second.state = PeerFabricState::kFailed;
+                                }
+                                else
+                                {
+                                    try
+                                    {
+                                        auto [it, _] = self->mPeers->map.try_emplace(job.peerName);
+                                        it->second = owner.release();
+                                        metaIt->second.state = PeerFabricState::kPublished;
+                                        published = true;
+                                    }
+                                    catch (...)
+                                    {
+                                        metaIt->second.state = PeerFabricState::kFailed;
+                                    }
                                 }
                             }
                         }
@@ -1428,6 +1524,18 @@ void PostXferFabricTransport::workerLoop(
                 TLLM_LOG_INFO(
                     "NixlTransferAgent(%s): imported PostXfer Fabric regions for peer %s (%zu chunks, remote dev %d)",
                     ctx->agentName.c_str(), job.peerName.c_str(), parsed.chunks.size(), parsed.deviceId);
+            }
+        }
+
+        // Perform the final shutdown copy-stream drain on the worker thread so shutdown()'s bounded
+        // exit wait bounds both worker teardown and a potentially stalled cuStreamSynchronize.
+        if (auto self = weakSelf.lock())
+        {
+            if (self->mShutdown.load(std::memory_order_acquire)
+                && self->mHasSubmittedCopies.load(std::memory_order_acquire)
+                && !self->mStreamDrained.load(std::memory_order_acquire))
+            {
+                (void) self->tryDrainCopyStream();
             }
         }
     }
@@ -1491,16 +1599,17 @@ void PostXferFabricTransport::shutdown() noexcept
         }
         else
         {
-            // Worker is blocked inside a CUDA driver call past the bounded shutdown grace; detach
-            // safely (worker holds shared_ptr<WorkerContext> and weak_ptr<this>) and leave
-            // mStreamDrained false so recovery fail-stop protects unproven DMA.
-            mWorkerDetached = true;
+            // Worker did not exit within the bounded shutdown grace (e.g. blocked inside a CUDA
+            // driver call). Detach it safely (worker holds shared_ptr<WorkerContext> and weak_ptr
+            // to transport); drainAndReleaseOnShutdown() still releases peer mappings if the copy
+            // stream can be proven idle, while keeping the primary context alive for the worker.
+            mWorkerDetached.store(true, std::memory_order_release);
             mWorkerThread.detach();
             try
             {
                 TLLM_LOG_ERROR(
                     "NixlTransferAgent(%s): PostXfer Fabric worker did not exit within %lld ms during shutdown; "
-                    "detaching worker and keeping quiescence fence active",
+                    "detaching worker and proceeding with bounded shutdown cleanup",
                     mAgentName.c_str(), static_cast<long long>(mWorkerShutdownTimeoutMs));
             }
             catch (...)
@@ -1509,58 +1618,19 @@ void PostXferFabricTransport::shutdown() noexcept
         }
     }
 
-    if (mWorkerDetached)
+    drainAndReleaseOnShutdown();
+    if (!mStreamDrained.load(std::memory_order_acquire))
     {
-        return;
-    }
-
-    // Drain mCopyStream outside mStateMutex while holding mStreamMutex so concurrent release()
-    // calls never falsely treat mShutdown alone as proof of DMA quiescence before drain completes.
-    bool drained = !mHasSubmittedCopies.load(std::memory_order_acquire);
-    if (!drained)
-    {
-        std::lock_guard<std::mutex> streamLock(mStreamMutex);
-        ScopedCudaContext ctxScope(mOps, mCuContext);
-        if (ctxScope.ok() && mCopyStream != nullptr)
+        try
         {
-            CUresult const syncSt = mOps->streamSynchronize(mCopyStream);
-            drained = (syncSt == CUDA_SUCCESS);
-            if (!drained)
-            {
-                try
-                {
-                    TLLM_LOG_WARNING(
-                        "NixlTransferAgent(%s): PostXfer Fabric shutdown cuStreamSynchronize failed (%s); retaining "
-                        "mappings and quiescence fence",
-                        mAgentName.c_str(), cuErrName(mOps, syncSt).c_str());
-                }
-                catch (...)
-                {
-                }
-            }
+            TLLM_LOG_WARNING(
+                "NixlTransferAgent(%s): PostXfer Fabric shutdown copy stream not proven drained; retaining mappings "
+                "and quiescence fence",
+                mAgentName.c_str());
         }
-        else
+        catch (...)
         {
-            try
-            {
-                TLLM_LOG_WARNING(
-                    "NixlTransferAgent(%s): PostXfer Fabric shutdown context bind failed; retaining mappings and "
-                    "quiescence fence",
-                    mAgentName.c_str());
-            }
-            catch (...)
-            {
-            }
         }
-    }
-
-    if (drained)
-    {
-        std::unique_lock<std::shared_mutex> stateLock(mStateMutex);
-        std::lock_guard<std::mutex> streamLock(mStreamMutex);
-        mDrainedSeq.store(mSubmitSeq.load(std::memory_order_acquire), std::memory_order_release);
-        mStreamDrained.store(true, std::memory_order_release);
-        releaseAllResourcesLocked();
     }
 }
 
@@ -1794,7 +1864,7 @@ void PostXferFabricTransport::enqueueImportPeer(
         if (meta.registered != mergedReg)
         {
             std::unique_lock<std::shared_mutex> stateLock(mStateMutex);
-            if (auto it = mPeers->map.find(peerName); it != mPeers->map.end())
+            if (auto it = mPeers->map.find(peerName); it != mPeers->map.end() && !it->second.retired)
             {
                 it->second.registered = mergedReg;
             }
@@ -1851,7 +1921,12 @@ void PostXferFabricTransport::forgetPeer(std::string const& peerName)
 bool PostXferFabricTransport::hasPeer(std::string const& peerName) const
 {
     std::shared_lock<std::shared_mutex> lock(mStateMutex);
-    return !mShutdown.load(std::memory_order_acquire) && mPeers->map.find(peerName) != mPeers->map.end();
+    if (mShutdown.load(std::memory_order_acquire))
+    {
+        return false;
+    }
+    auto const it = mPeers->map.find(peerName);
+    return it != mPeers->map.end() && !it->second.retired;
 }
 
 PeerFabricState PostXferFabricTransport::getPeerState(std::string const& peerName) const
@@ -1869,6 +1944,12 @@ std::size_t PostXferFabricTransport::pendingDetachedPeerCount() const noexcept
 {
     std::lock_guard<std::mutex> jobLock(mWorkerCtx->mutex);
     return mWorkerCtx->detached.size();
+}
+
+bool PostXferFabricTransport::isWorkerExited() const noexcept
+{
+    std::lock_guard<std::mutex> jobLock(mWorkerCtx->mutex);
+    return mWorkerCtx->exited;
 }
 
 void PostXferFabricTransport::requestAsyncDrain(std::uint64_t targetSeq) noexcept
@@ -1915,7 +1996,7 @@ std::unique_ptr<TransferStatus> PostXferFabricTransport::trySubmitWrite(
         return nullptr;
     }
     auto const peerIt = mPeers->map.find(peerName);
-    if (peerIt == mPeers->map.end())
+    if (peerIt == mPeers->map.end() || peerIt->second.retired)
     {
         return fallback();
     }
@@ -2015,9 +2096,9 @@ std::unique_ptr<TransferStatus> PostXferFabricTransport::trySubmitWrite(
         {
             // cuMemcpyBatchAsync does not guarantee zero copies were enqueued on error, and
             // blocking in cuStreamSynchronize here would stall mLock past the sender's retirement
-            // deadline. Probe non-blockingly with a fence event first: only fall back to NIXL if
-            // the stream is already instantaneously idle; otherwise return the armed failure status
-            // so caller-side bounded retirement tracks quiescence without blocking submit.
+            // deadline. Probe non-blockingly with a fence event: fall back to NIXL when the copy
+            // stream is already idle; otherwise keep the status kIN_PROGRESS until the fence clears
+            // and report a quiescent failure so only this request fails (no rank-wide recovery).
             logCopySt = copySt;
             CUresult const fenceRecSt = mOps->eventRecord(ev, mCopyStream);
             if (fenceRecSt == CUDA_SUCCESS && mOps->eventQuery(ev) == CUDA_SUCCESS)
@@ -2068,6 +2149,10 @@ std::unique_ptr<TransferStatus> PostXferFabricTransport::trySubmitWrite(
         }
     }
 
+    // Release mStateMutex BEFORE calling requestAsyncDrain() (which acquires mWorkerCtx->mutex)
+    // to preserve lock order (mWorkerCtx->mutex -> mStateMutex) and prevent publish deadlocks.
+    lock.unlock();
+
     if (needAsyncDrain)
     {
         requestAsyncDrain(asyncDrainSeq);
@@ -2077,12 +2162,20 @@ std::unique_ptr<TransferStatus> PostXferFabricTransport::trySubmitWrite(
         // Best-effort diagnostics AFTER status is armed so logging allocation cannot discard status.
         try
         {
-            if (logCopySt != CUDA_SUCCESS)
+            if (logCopySt != CUDA_SUCCESS && logRecSt == CUDA_SUCCESS)
             {
                 TLLM_LOG_WARNING(
-                    "NixlTransferAgent(%s): cuMemcpyBatchAsync to peer %s failed (%s); stream not immediately idle, "
-                    "returning failure status to fence concurrent NIXL fallback",
+                    "NixlTransferAgent(%s): cuMemcpyBatchAsync to peer %s failed (%s); copy stream busy, waiting for "
+                    "stream fence to fail only this transfer without NIXL fallback",
                     mAgentName.c_str(), peerName.c_str(), cuErrName(mOps, logCopySt).c_str());
+            }
+            else if (logCopySt != CUDA_SUCCESS)
+            {
+                TLLM_LOG_WARNING(
+                    "NixlTransferAgent(%s): cuMemcpyBatchAsync (%s) and fence cuEventRecord (%s) to peer %s failed; "
+                    "scheduled background copy-stream drain",
+                    mAgentName.c_str(), cuErrName(mOps, logCopySt).c_str(), cuErrName(mOps, logRecSt).c_str(),
+                    peerName.c_str());
             }
             else if (logRecSt != CUDA_SUCCESS)
             {
@@ -2216,40 +2309,70 @@ bool PostXferFabricTransport::tryDrainCopyStream() noexcept
     {
         return true;
     }
-    std::shared_lock<std::shared_mutex> lock(mStateMutex);
-    if (mStreamDrained.load(std::memory_order_acquire))
-    {
-        return true;
-    }
     if (!mHasSubmittedCopies.load(std::memory_order_acquire))
     {
         return true;
     }
-    // Use try_to_lock so a release() while shutdown() is mid-streamSynchronize returns false
-    // immediately rather than deadlocking or claiming premature quiescence.
-    std::unique_lock<std::mutex> streamLock(mStreamMutex, std::try_to_lock);
-    if (!streamLock.owns_lock())
+    // Serialize drains via dedicated mDrainMutex (try_to_lock) and NEVER hold mStateMutex or
+    // mStreamMutex across cuStreamSynchronize so submit, other status releases, and shutdown stay unblocked.
+    std::unique_lock<std::mutex> drainLock(mDrainMutex, std::try_to_lock);
+    if (!drainLock.owns_lock())
     {
         return false;
     }
-    std::uint64_t const seqBefore = mSubmitSeq.load(std::memory_order_acquire);
-    ScopedCudaContext ctxScope(mOps, mCuContext);
-    if (!ctxScope.ok() || mCopyStream == nullptr)
+    CUstream stream = nullptr;
+    CUcontext ctx = nullptr;
+    std::uint64_t seqBefore = 0;
+    {
+        std::shared_lock<std::shared_mutex> stateLock(mStateMutex);
+        if (mStreamDrained.load(std::memory_order_acquire))
+        {
+            return true;
+        }
+        std::lock_guard<std::mutex> streamLock(mStreamMutex);
+        stream = mCopyStream;
+        ctx = mCuContext;
+        seqBefore = mSubmitSeq.load(std::memory_order_acquire);
+        if (stream == nullptr)
+        {
+            return false;
+        }
+        mActiveStreamSyncs.fetch_add(1, std::memory_order_acq_rel);
+    }
+
+    CUresult syncSt = CUDA_ERROR_INVALID_CONTEXT;
+    {
+        ScopedCudaContext ctxScope(mOps, ctx);
+        if (ctxScope.ok())
+        {
+            syncSt = mOps->streamSynchronize(stream);
+        }
+    }
+    mActiveStreamSyncs.fetch_sub(1, std::memory_order_acq_rel);
+    if (syncSt != CUDA_SUCCESS)
     {
         return false;
     }
-    if (mOps->streamSynchronize(mCopyStream) != CUDA_SUCCESS)
+
     {
-        return false;
-    }
-    reapRetiredEventsLocked();
-    std::uint64_t prevDrained = mDrainedSeq.load(std::memory_order_acquire);
-    while (prevDrained < seqBefore && !mDrainedSeq.compare_exchange_weak(prevDrained, seqBefore))
-    {
-    }
-    if (mShutdown.load(std::memory_order_acquire) && !mWorkerDetached)
-    {
-        mStreamDrained.store(true, std::memory_order_release);
+        std::shared_lock<std::shared_mutex> stateLock(mStateMutex);
+        if (!mStreamDrained.load(std::memory_order_acquire))
+        {
+            std::lock_guard<std::mutex> streamLock(mStreamMutex);
+            ScopedCudaContext ctxScope(mOps, mCuContext);
+            if (ctxScope.ok())
+            {
+                reapRetiredEventsLocked();
+            }
+            std::uint64_t prevDrained = mDrainedSeq.load(std::memory_order_acquire);
+            while (prevDrained < seqBefore && !mDrainedSeq.compare_exchange_weak(prevDrained, seqBefore))
+            {
+            }
+            if (mShutdown.load(std::memory_order_acquire))
+            {
+                mStreamDrained.store(true, std::memory_order_release);
+            }
+        }
     }
     return true;
 }

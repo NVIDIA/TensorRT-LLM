@@ -1812,6 +1812,16 @@ _GIB = 1 << 30
         # CacheTransceiverConfig: bounce and fabric D2D mutual exclusion
         (
             "cache_transceiver_config",
+            {"backend": "NIXL", "enable_fabric_d2d_transfer": True},
+            True,
+        ),
+        (
+            "cache_transceiver_config",
+            {"backend": "NIXL", "kv_cache_bounce_size_mb": 64},
+            True,
+        ),
+        (
+            "cache_transceiver_config",
             {"backend": "NIXL", "kv_cache_bounce_size_mb": 0, "enable_fabric_d2d_transfer": True},
             True,
         ),

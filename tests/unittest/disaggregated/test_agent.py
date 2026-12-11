@@ -438,7 +438,9 @@ class TestBindingsNixlTransferAgentShutdown(TestCase):
     @patch(f"{_AGENT_CPP_MODULE}.CppNixlTransferAgent")
     @patch(f"{_AGENT_CPP_MODULE}.BaseAgentConfig")
     def test_fabric_d2d_true_is_forwarded_to_config(self, base_config, cpp_agent):
-        BindingsNixlTransferAgent("fabricAgent", enable_fabric_d2d_transfer=True)
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("TRTLLM_NIXL_NUM_WORKERS", None)
+            BindingsNixlTransferAgent("fabricAgent", enable_fabric_d2d_transfer=True)
 
         base_config.assert_called_once_with(
             "fabricAgent",

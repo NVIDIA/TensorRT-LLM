@@ -133,6 +133,8 @@ add_tllm_gtest(
   postXferFabricTest
   OWNER
   executor
+  TIMEOUT
+  30
   SOURCES
   postXferFabricTest.cpp
   LINK_LIBRARIES

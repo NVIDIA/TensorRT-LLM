@@ -132,9 +132,10 @@ public:
     PostXferFabricTransport(PostXferFabricTransport const&) = delete;
     PostXferFabricTransport& operator=(PostXferFabricTransport const&) = delete;
 
-    //! Idempotently stop the background worker (within a bounded wait), fence new submissions,
-    //! drain the copy stream, and release all peer mappings, events, stream, and primary context
-    //! once quiescence is proven and the worker has exited.
+    //! Idempotently fence new submissions, request the background worker to cancel pending imports
+    //! and drain the copy stream within the bounded grace (`mWorkerShutdownTimeoutMs`), and release
+    //! all peer mappings and events once copy-stream quiescence is proven (even if the worker had to
+    //! be detached; the primary context stays retained while a detached worker may still use it).
     void shutdown() noexcept;
 
     //! Inspect newly registered local VRAM regions and record those backed by CUDA VMM allocations
@@ -189,11 +190,12 @@ public:
     //! Retire an event whose status object was destroyed before completion was confirmed.
     void retireInFlightEvent(CUevent event) noexcept;
 
-    //! Synchronize the copy stream and prove all prior Fabric copies quiescent.
-    //! Returns true only when `cuStreamSynchronize` succeeded (or no copies were ever submitted).
+    //! Synchronize the copy stream without holding `mStateMutex` or `mStreamMutex` across the
+    //! driver wait. Returns true only when `cuStreamSynchronize` succeeded (or no copies were submitted).
     [[nodiscard]] bool tryDrainCopyStream() noexcept;
 
     //! Non-blockingly request the background worker to drain `mCopyStream` up to at least `targetSeq`.
+    //! Must never be called while holding `mStateMutex`.
     void requestAsyncDrain(std::uint64_t targetSeq) noexcept;
 
     //! Non-blocking check whether all copy-stream submissions through `seq` have been proven drained.
@@ -204,6 +206,9 @@ public:
 
     //! True only once `shutdown()` (or a later drain retry) has proven the copy stream drained.
     [[nodiscard]] bool isStreamDrained() const noexcept;
+
+    //! True once the background worker thread has finished executing `workerLoop`.
+    [[nodiscard]] bool isWorkerExited() const noexcept;
 
     //! Number of detached peer mappings still awaiting copy-stream quiescence before unmap.
     [[nodiscard]] std::size_t pendingDetachedPeerCount() const noexcept;
@@ -218,6 +223,7 @@ private:
     void startWorker();
     static void workerLoop(
         std::weak_ptr<PostXferFabricTransport> weakSelf, std::shared_ptr<WorkerContext> ctx) noexcept;
+    void drainAndReleaseOnShutdown() noexcept;
     void detachPeerLocked(std::string const& peerName) noexcept;
     void reapDetachedPeers() noexcept;
     void reapRetiredEventsLocked() noexcept;
@@ -238,9 +244,11 @@ private:
     std::atomic<bool> mHasSubmittedCopies{false};
     std::atomic<std::uint64_t> mSubmitSeq{0};
     std::atomic<std::uint64_t> mDrainedSeq{0};
+    std::atomic<bool> mWorkerDetached{false};
+    std::atomic<std::uint32_t> mActiveStreamSyncs{0};
     bool mResourcesReleased{false};
-    bool mWorkerDetached{false};
 
+    mutable std::mutex mDrainMutex;
     mutable std::mutex mStreamMutex;
     std::vector<CUevent> mAllEvents;
     std::vector<CUevent> mFreeEvents;

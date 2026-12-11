@@ -1227,9 +1227,9 @@ def test_fabric_d2d_receiver_deregister_and_sender_peer_cleanup() -> None:
         ("tcp://ctx:5002", [MessageType.DEREGISTER_RANK_INFO, b"gen_inst1"]),
     ]
 
-    # Sender._deregister_peer_rank binds deregistration to the registered ZMQ send_id, prunes all
-    # peer tables immediately (even when _agent_failed), and defers invalidate_remote_agent until
-    # in-flight peer leases drain.
+    # Sender._deregister_peer_rank prunes all peer tables immediately (even when _agent_failed
+    # or after a ZMQ DEALER reconnect with a new routing id) and defers invalidate_remote_agent
+    # until in-flight peer leases drain.
     sender = object.__new__(Sender)
     sender._shutdown_requested = False
     sender._agent_failed = False
@@ -1243,15 +1243,11 @@ def test_fabric_d2d_receiver_deregister_and_sender_peer_cleanup() -> None:
     sender._peer_rebuild_descriptors = {"gen_inst1": b"d1", "gen_inst2": b"d2"}
     sender._peer_transfer_counts = {"gen_inst1": 1}
     sender._deregistering_peers = set()
-    sender._peer_register_send_ids = {"gen_inst1": b"id_gen1", "gen_inst2": b"id_gen2"}
 
-    # Mismatched send_id must be rejected without mutating peer state.
-    sender._deregister_peer_rank(b"spoofed_id", [MessageType.DEREGISTER_RANK_INFO, b"gen_inst1"])
-    assert "gen_inst1" in sender._remote_agent_descriptors
-    assert "gen_inst1" not in sender._deregistering_peers
-
-    # Authenticated deregistration with an active lease defers invalidation and fences new leases.
-    sender._deregister_peer_rank(b"id_gen1", [MessageType.DEREGISTER_RANK_INFO, b"gen_inst1"])
+    # Active lease on gen_inst1 defers invalidation and fences new leases, even from a new send_id.
+    sender._deregister_peer_rank(
+        b"reconnected_id1", [MessageType.DEREGISTER_RANK_INFO, b"gen_inst1"]
+    )
     assert "gen_inst1" not in sender._remote_agent_descriptors
     assert "gen_inst1" not in sender._deferred_remote_agents
     assert "gen_inst1" not in sender._peer_load_failures
@@ -1270,7 +1266,9 @@ def test_fabric_d2d_receiver_deregister_and_sender_peer_cleanup() -> None:
 
     # Even while _agent_failed is True, deregistration prunes descriptors so recovery won't replay.
     sender._agent_failed = True
-    sender._deregister_peer_rank(b"id_gen2", [MessageType.DEREGISTER_RANK_INFO, b"gen_inst2"])
+    sender._deregister_peer_rank(
+        b"reconnected_id2", [MessageType.DEREGISTER_RANK_INFO, b"gen_inst2"]
+    )
     assert "gen_inst2" not in sender._remote_agent_descriptors
     assert "gen_inst2" not in sender._deferred_remote_agents
     assert "gen_inst2" not in sender._loaded_remote_agents
@@ -1285,17 +1283,18 @@ def test_fabric_d2d_receiver_shutdown_delivers_deregister_over_real_zmq() -> Non
     router = ZMQMessenger(mode="ROUTER")
     ready_ev = threading.Event()
     dereg_ev = threading.Event()
-    received: list[tuple[bytes, list[bytes]]] = []
+    received: list[list[bytes]] = []
 
     def on_msg(frames: list[bytes]) -> None:
-        send_id, payload = frames[0], frames[1:]
-        received.append((send_id, payload))
+        payload = frames[1:]
+        received.append(payload)
         if payload and payload[0] == MessageType.REGISTER_RANK_INFO:
             ready_ev.set()
         elif payload and payload[0] == MessageType.DEREGISTER_RANK_INFO:
             dereg_ev.set()
 
     router.start_listener(on_msg)
+    dealer = None
     try:
         dealer = ZMQMessenger(mode="DEALER", endpoint=router.endpoint)
         dealer.send([MessageType.REGISTER_RANK_INFO, b"probe"])
@@ -1317,10 +1316,11 @@ def test_fabric_d2d_receiver_shutdown_delivers_deregister_over_real_zmq() -> Non
         receiver.shutdown()
 
         assert dereg_ev.wait(timeout=5.0), f"DEREGISTER_RANK_INFO not delivered: {received}"
-        reg_ids = [sid for sid, p in received if p[0] == MessageType.REGISTER_RANK_INFO]
-        dereg_frames = [(sid, p) for sid, p in received if p[0] == MessageType.DEREGISTER_RANK_INFO]
-        assert dereg_frames == [(reg_ids[0], [MessageType.DEREGISTER_RANK_INFO, b"zmq_gen0"])]
+        dereg_payloads = [p for p in received if p[0] == MessageType.DEREGISTER_RANK_INFO]
+        assert dereg_payloads == [[MessageType.DEREGISTER_RANK_INFO, b"zmq_gen0"]]
     finally:
+        if dealer is not None:
+            dealer.stop()
         router.stop()
 
 
