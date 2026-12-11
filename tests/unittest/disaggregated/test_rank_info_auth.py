@@ -129,7 +129,7 @@ def test_rank_info_server_rejects_wrong_key_and_consumes_challenge():
     server._rank_info.to_bytes.assert_not_called()
 
 
-@pytest.mark.parametrize("peer_version", [3, 4])
+@pytest.mark.parametrize("peer_version", [3, 4, 5, 6, 7])
 def test_receiver_rejects_older_protocol_before_registration(peer_version: int) -> None:
     receiver = _make_receiver()
     receiver._rank_info_timeout_s = 60.0
@@ -138,11 +138,10 @@ def test_receiver_rejects_older_protocol_before_registration(peer_version: int) 
     receiver._extract_info_endpoint = Mock(return_value=_ENDPOINT)
     receiver._should_register_peer = Mock(return_value=True)
     receiver._registrar = Mock()
-    receiver._get_or_connect_dealer = Mock()
     messenger = Mock()
     messenger.receive.return_value = [msgpack.packb({"protocol_version": peer_version})]
 
-    with patch(f"{_TRANSFER_MODULE}.ZMQMessenger", return_value=messenger):
+    with patch(f"{_TRANSFER_MODULE}.ZMQMessenger", return_value=messenger) as make_messenger:
         with pytest.raises(
             PeerIncompatibleError,
             match=f"local={NATIVE_TRANSFER_PROTOCOL_VERSION}, peer={peer_version}",
@@ -151,7 +150,7 @@ def test_receiver_rejects_older_protocol_before_registration(peer_version: int) 
 
     assert _ENDPOINT in receiver._incompatible_peers
     assert not receiver._registrar.mock_calls
-    receiver._get_or_connect_dealer.assert_not_called()
+    make_messenger.assert_called_once_with(mode="DEALER", endpoint=_ENDPOINT)
 
 
 @pytest.mark.parametrize("key", [None, _AUTH_KEY])
