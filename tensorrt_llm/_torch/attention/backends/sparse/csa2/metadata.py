@@ -279,6 +279,11 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
     # Compute-tile metadata only: the shared converted-KV plan of an eager
     # context phase, or None for independent-query staging.
     shared_plan: CSA2SharedKVPlan | None = None
+    _csa2_shared_format: str | None = None
+    _csa2_shared_owner_serial: tuple | None = None
+    _csa2_wl_rows: torch.Tensor | None = None
+    _csa2_wl_slots: torch.Tensor | None = None
+    _csa2_wl_meta: torch.Tensor | None = None
     _csa2_defer_decode_outputs: bool = False
     _csa2_deferred_decode_outputs: bool = False
     _csa2_pending_owner_tables: tuple | None = None
@@ -1257,7 +1262,7 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
                 or main_logical.device != inputs.topk_indices.device
             ):
                 raise ValueError("CSA2 shared MAIN logical indices must match selected indices")
-            from .kernel import can_use_sm103_shared_stage, stage_shared_rows
+            from .kernel import _SM103_SHARED_FORMAT, can_use_sm103_shared_stage, stage_shared_rows
 
             # Layers sharing a KV owner and an index source select the same bank
             # rows, so only the group's first layer of a forward compacts. Every
@@ -1268,8 +1273,8 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
                 sg, ep = inputs.stage_group, getattr(source, "_csa2_stage_epoch", 0)
                 idx_id, mp = id(source.csa2_indices), inputs.main_pool
                 serial = (sg, idx_id, ep, count)
-                is_owner = isinstance(sg, tuple) and len(sg) >= 3 and sg[0] is not None
-                if is_owner and self.shared_plan.main_rows > 0 and mp is not None:
+                has_kv_owner = isinstance(sg, tuple) and len(sg) >= 3 and sg[0] is not None
+                if has_kv_owner and self.shared_plan.main_rows > 0 and mp is not None:
                     mr = self.shared_plan.main_rows
                     owner_serial = (sg[0], sg[2], idx_id, ep, count, mp.data_ptr(), mr)
             compact = serial is None or serial != getattr(self, "_csa2_shared_serial", None)
@@ -1277,12 +1282,12 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
             use_sm103 = can_use_sm103_shared_stage(
                 sp, inputs.swa_pool, inputs.main_pool, plan, self, count
             )
-            prev_fmt = getattr(self, "_csa2_shared_format", None)
-            prev_own = getattr(self, "_csa2_shared_owner_serial", None)
+            prev_fmt = self._csa2_shared_format
+            prev_own = self._csa2_shared_owner_serial
             reuse_main = (
                 compact
                 and use_sm103
-                and prev_fmt == "sm103_worklist"
+                and prev_fmt == _SM103_SHARED_FORMAT
                 and owner_serial == prev_own
                 and owner_serial is not None
             )
@@ -1513,7 +1518,12 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         self.set_source_batch([0] * len(ends), ends)
         self._csa2_pending_query_layer_start = first_layer
 
-    def global_source_gather_indices(self, owner: int, x: torch.Tensor, g=None):
+    def global_source_gather_indices(
+        self,
+        owner: int,
+        x: torch.Tensor,
+        g: torch.Tensor | None = None,
+    ) -> torch.Tensor | None:
         """Return replay gather indices when ``select_global_source`` would index-select ``x``."""
         if self.csa2_replay_mode is None or g is not None:
             return None
@@ -3905,8 +3915,11 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         if getattr(sparse, "use_fp8_staging", None) is False:
             fp8 = False
         # SM103 FP8 worklist allocates at most 8 bytes/row (wl_rows + wl_slots) plus 16-byte meta.
+        from .sm103_support import sm103_indexer_disabled
+
         sm = get_sm_version()
-        staged = _HEAD_DIM * (1 if fp8 else 2) + 4 + (8 if fp8 and sm == 103 else 0)
+        wl_bytes = 8 if fp8 and sm == 103 and not sm103_indexer_disabled() else 0
+        staged = _HEAD_DIM * (1 if fp8 else 2) + 4 + wl_bytes
         key = (
             512
             if layout.index_head_dim != 128 or sm < 100

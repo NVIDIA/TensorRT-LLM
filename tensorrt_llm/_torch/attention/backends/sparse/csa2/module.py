@@ -1192,28 +1192,61 @@ class DeepseekV41Attention(nn.Module):
         )
         return x
 
-    def _select_global_inputs(self, x, metadata, global_hidden_states=None):
-        get_idx, comp = getattr(metadata, "global_source_gather_indices", None), self.compressor
-        neox = getattr(self.rotary_emb, "is_neox", True)
-        ok_m = get_idx is not None and getattr(comp, "ratio", None) == 1
-        ok_m = ok_m and getattr(comp, "head_dim", None) == 512 and not neox
-        if ok_m and x.is_cuda and x.dtype == torch.bfloat16 and x.dim() == 2:
-            from tensorrt_llm._torch.modules.rms_norm import IS_FLASHINFER_AVAILABLE, RMSNorm
+    # GB300 crossover where projecting M rows + fused gather-RMSNorm beats index_select + GEMM.
+    _SM103_GATHER_RMSNORM_MIN_FRACTION = 0.65
+
+    def _select_global_inputs(
+        self,
+        x: torch.Tensor,
+        metadata: CSA2TrtllmMetadata,
+        global_hidden_states: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+        cand = metadata.global_source_gather_indices(self.layer.layer_idx, x, global_hidden_states)
+        comp = self.compressor
+        if (
+            cand is not None
+            and comp is not None
+            and comp.ratio == 1
+            and comp.head_dim == 512
+            and not self.rotary_emb.is_neox
+            and x.is_cuda
+            and x.dtype == torch.bfloat16
+            and x.dim() == 2
+        ):
+            from tensorrt_llm._torch.modules.rms_norm import IS_FLASHINFER_AVAILABLE
 
             from .compressor import COMPRESS_DECODE_MAX_ROWS
-            from .kernel import sm103_aux_supported
+            from .sm103_support import sm103_aux_supported
 
-            norm, cand = comp.norm, get_idx(self.layer.layer_idx, x, global_hidden_states)
-            ok = IS_FLASHINFER_AVAILABLE and isinstance(norm, RMSNorm) and not norm.use_gemma
-            ok = ok and not norm.use_cuda_tile and norm.nvfp4_scale is None
-            ok = ok and not norm.fp8_per_token_out and norm.fp8_scale is None
+            norm = comp.norm
+            ok = (
+                IS_FLASHINFER_AVAILABLE
+                and isinstance(norm, RMSNorm)
+                and not norm.use_gemma
+                and not norm.use_cuda_tile
+                and not norm.return_hp_output
+                and not (norm.is_nvfp4 and norm.nvfp4_scale is not None)
+                and not norm.fp8_per_token_out
+                and norm.fp8_scale is None
+            )
             w = norm.weight if ok else None
-            ok = w is not None and w.is_cuda and w.device == x.device and w.is_contiguous()
-            ok = ok and w.dtype == torch.bfloat16 and w.numel() == 512 and w.data_ptr() % 16 == 0
-            ok = ok and cand is not None and cand.is_cuda and cand.device == x.device
-            ok = ok and cand.is_contiguous() and cand.dim() == 1
-            n_sel = cand.numel() if ok and cand.dtype in (torch.int32, torch.int64) else 0
-            if n_sel > COMPRESS_DECODE_MAX_ROWS and n_sel >= int(0.65 * x.shape[0]):
+            ok = (
+                w is not None
+                and w.is_cuda
+                and w.device == x.device
+                and w.is_contiguous()
+                and w.dtype == torch.bfloat16
+                and w.numel() == 512
+                and w.data_ptr() % 16 == 0
+                and cand.is_cuda
+                and cand.device == x.device
+                and cand.is_contiguous()
+                and cand.dim() == 1
+                and cand.dtype in (torch.int32, torch.int64)
+            )
+            n_sel = cand.numel() if ok else 0
+            min_rows = int(self._SM103_GATHER_RMSNORM_MIN_FRACTION * x.shape[0])
+            if n_sel > COMPRESS_DECODE_MAX_ROWS and n_sel >= min_rows:
                 if sm103_aux_supported(x.device.index):
                     return None, cand
         return metadata.select_global_source(self.layer.layer_idx, x, global_hidden_states), None
@@ -1905,7 +1938,6 @@ class DeepseekV41Attention(nn.Module):
             if self.compressor is not None and not precomputed
             else (None, None)
         )
-        aux_kw = {"global_source_indices": gi} if gi is not None else {}
         overlap = (
             self.aux_stream is not None
             and do_multi_stream()
@@ -1967,7 +1999,7 @@ class DeepseekV41Attention(nn.Module):
                     compressed_positions,
                     skip_global=precomputed,
                     skip_weights=weights_stream is not None,
-                    **aux_kw,
+                    global_source_indices=gi,
                 )
                 self._prepare_done.record()
             if weights_stream is not None:
@@ -2169,7 +2201,7 @@ class DeepseekV41Attention(nn.Module):
                 compression,
                 compressed_positions,
                 skip_global=precomputed,
-                **aux_kw,
+                global_source_indices=gi,
             )
         index_weights, main_kv, index_k = auxiliary
         from tensorrt_llm._torch.attention.backends.interface import (

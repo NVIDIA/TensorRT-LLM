@@ -1807,10 +1807,32 @@ def test_shared_active_rows_preserve_compaction_and_decode_once(dtype, monkeypat
             bank[selected_main].view(torch.uint8), expected_main.view(torch.uint8), atol=0, rtol=0
         )
         if getattr(torch.ops.trtllm, "csa2_aux_sm103_supported", lambda: False)():
-            kg = stage_shared_rows.__globals__
-            main_a = pack_rows(torch.randn(32, 512, device="cuda", dtype=torch.bfloat16), "main")
-            assert not kg["can_use_sm103_shared_stage"](bank, swa, main_a, plan, metadata, 5)
-            monkeypatch.setitem(kg, "_SM103_SHARED_STAGE_MIN_MAIN_ROWS", 1)
+            from tensorrt_llm._torch.attention.backends.sparse.csa2 import kernel as csa2_kernel
+
+            monkeypatch.delenv("TRTLLM_CSA2_DISABLE_SM103_INDEXER", raising=False)
+            main_raw = torch.randn(32, 512, device="cuda", dtype=torch.bfloat16)
+            # Reused MAIN row 1 holds the largest group scale to exercise reuse-mode scale folding.
+            main_raw[1] *= 12.0
+            main_a = pack_rows(main_raw, "main")
+            assert not csa2_kernel.can_use_sm103_shared_stage(bank, swa, main_a, plan, metadata, 5)
+            assert csa2_kernel.can_use_sm103_shared_stage(
+                bank, swa, main_a, SimpleNamespace(main_rows=32768), metadata, 5
+            )
+            monkeypatch.setattr(csa2_kernel, "_SM103_SHARED_STAGE_MIN_MAIN_ROWS", 1)
+            sm103_calls = [0, 0]
+            orig_cmp = torch.ops.trtllm.csa2_shared_compact_worklist_sm103
+            orig_dec = torch.ops.trtllm.csa2_shared_decode_worklist_sm103
+
+            def wrap_cmp(*a):
+                sm103_calls[0] += 1
+                return orig_cmp(*a)
+
+            def wrap_dec(*a):
+                sm103_calls[1] += 1
+                return orig_dec(*a)
+
+            monkeypatch.setattr(torch.ops.trtllm, "csa2_shared_compact_worklist_sm103", wrap_cmp)
+            monkeypatch.setattr(torch.ops.trtllm, "csa2_shared_decode_worklist_sm103", wrap_dec)
             b_rows = [[0, 1, 3, -1], [2, 3, 0, -1], [-1] * 4, [0, 2, 3, -1], [0] * 4]
             log_b = torch.tensor(b_rows, device="cuda", dtype=torch.int32)
             vis_m, np2 = torch.full((5,), 4, device="cuda"), torch.tensor([0.3], device="cuda")
@@ -1821,6 +1843,8 @@ def test_shared_active_rows_preserve_compaction_and_decode_once(dtype, monkeypat
                 it = vars(metadata).items()
                 d = {k: (v.clone() if isinstance(v, torch.Tensor) else v) for k, v in it}
                 d.pop("_csa2_wl_rows", None)
+                d.pop("_csa2_wl_slots", None)
+                d.pop("_csa2_wl_meta", None)
                 z2, z17 = (torch.zeros(n, device="cuda", dtype=torch.int32) for n in (2, 17))
                 d["shared_pool"], d["_csa2_shared_format"] = torch.zeros_like(bank), None
                 d["_csa2_shared_selected"] = torch.zeros_like(metadata._csa2_shared_selected)
@@ -1861,21 +1885,40 @@ def test_shared_active_rows_preserve_compaction_and_decode_once(dtype, monkeypat
                     log_b,
                     m._csa2_stage_kv_quant,
                     m._csa2_stage_kv_dequant,
+                    scale=(qd, True, -12, 12),
                     reuse_main=s,
                     **kw1,
                 ),
                 lambda m, s: st(m, s, swa_sb0, None, log_b, q_hi, q_hi.reciprocal(), **kw2),
                 lambda m, s: st(m, s, swa, None, log_b, np2.reciprocal(), np2, reuse_main=s, **kw1),
+                lambda m, s: st(
+                    m,
+                    s,
+                    other_swa,
+                    None,
+                    log_b,
+                    m._csa2_stage_kv_quant,
+                    m._csa2_stage_kv_dequant,
+                    scale=(qd, True, -12, 12),
+                    reuse_main=s,
+                    main_mapping=mp_arg,
+                    parity=0,
+                ),
             ):
                 step(rm, False)
                 step(vm, True)
+                assert vm._csa2_shared_format == "sm103_worklist"
                 eq(vm, rm)
+            assert sm103_calls[0] >= 4 and sm103_calls[1] >= 5
             om._csa2_wl_rows = z1 = torch.empty(1, dtype=torch.int32, device="cuda")
-            om._csa2_wl_slots, om._csa2_wl_cap = z1.clone(), 100
+            om._csa2_wl_slots = z1.clone()
             om._csa2_wl_meta = torch.zeros(4, dtype=torch.int32, device="cuda")
             s2, f1 = (other_swa, main_slots, logical, 2 * unit, unit / 2), dict(compact=False)
             f1["parity"] = 1
-            for m, a in ((om, (True,)), (rm0, (False,)), (rm2, (False, *s2)), (gm, (True,))):
+            with monkeypatch.context() as mp:
+                mp.setattr(csa2_kernel, "_shared_worklist_cap", lambda _m, _c: 1)
+                st(om, True)
+            for m, a in ((rm0, (False,)), (rm2, (False, *s2)), (gm, (True,))):
                 st(m, *a)
             assert om._csa2_wl_meta[3].item() == 1
             eq(om, rm0)
@@ -1896,6 +1939,7 @@ def test_shared_active_rows_preserve_compaction_and_decode_once(dtype, monkeypat
             cg, swa_bk, ref_g = torch.cuda.CUDAGraph(), swa.clone(), cm()
             with torch.cuda.graph(cg):
                 st(gm, True)
+            assert gm._csa2_shared_format == "sm103_worklist"
             swa.copy_(other_swa)
             cg.replay()
             st(ref_g, False)
@@ -2776,25 +2820,34 @@ def test_prefix_gather_matches_reference(visible_dtype, monkeypatch):
         assert torch.equal(bounds.cpu(), expected[3])
         assert expected[2].any() and not expected[2].all()
     if getattr(torch.ops.trtllm, "csa2_aux_sm103_supported", lambda: False)():
+        from tensorrt_llm._torch.attention.backends.sparse.csa2 import kernel as csa2_kernel
+
+        monkeypatch.delenv("TRTLLM_CSA2_DISABLE_SM103_INDEXER", raising=False)
+        pg_calls = []
+        orig_pg = torch.ops.trtllm.csa2_prefix_gather_sm103
+        monkeypatch.setattr(
+            torch.ops.trtllm,
+            "csa2_prefix_gather_sm103",
+            lambda *a: (pg_calls.append(1), orig_pg(*a))[1],
+        )
         g, fb = torch.cuda.CUDAGraph(), [t.clone() for t in (data, scales, valid, bounds)]
         with torch.cuda.graph(g):
             gather_prefix_keys_(
                 pages, table, visible, descriptors, page_size, 90, data, scales, valid, bounds
             )
+        assert len(pg_calls) == 1
         visible.fill_(30)
         pages.bitwise_xor_(0x3C)
         g.replay()
         with monkeypatch.context() as mp:
-            mp.setattr(torch.ops.trtllm, "csa2_prefix_gather_sm103", None)
-            mp.setitem(gather_prefix_keys_.__globals__, "_SM103_PREFIX_GATHER_MAX_KEYS", keys - 1)
+            mp.setattr(csa2_kernel, "_SM103_PREFIX_GATHER_MAX_KEYS", keys - 1)
             gather_prefix_keys_(pages, table, visible, descriptors, page_size, 90, *fb)
+        assert len(pg_calls) == 1
         assert all(torch.equal(a, b) for a, b in zip((data, scales, valid, bounds), fb))
         ed = torch.empty((0, 5), dtype=torch.int32, device="cuda")
         with pytest.raises(RuntimeError):
-            torch.ops.trtllm.csa2_prefix_gather_sm103(
-                pages, table, visible, ed, data, scales, valid, bounds, page_size, 90
-            )
-        torch.ops.trtllm.csa2_prefix_gather_sm103(
+            orig_pg(pages, table, visible, ed, data, scales, valid, bounds, page_size, 90)
+        orig_pg(
             pages, table, visible, ed, data[:0], scales[:0], valid[:0], bounds[:, :0], page_size, 90
         )
 
@@ -3399,7 +3452,11 @@ def test_sm103_gather_rmsnorm_bf16_d512():
         torch.testing.assert_close(act, exp, atol=2e-2, rtol=2e-2)
         if IS_FLASHINFER_AVAILABLE:
             fi = custom_ops.flashinfer_rmsnorm(g_bf16, w, 1e-6)
-            assert torch.equal(act, fi)
+            assert torch.equal(act[:4], fi[:4])
+            # Reduction order differs from flashinfer 0.7.3 (16-col lane vs 2x8-col), so random
+            # rows match within 1 BF16 ULP while order-invariant rows match byte-for-byte.
+            ulp = (act.view(torch.int16).int() - fi.view(torch.int16).int()).abs()
+            assert ulp.max().item() <= 1
     with torch.cuda.graph(cg):
         g_out = op(src, idx, w, 1e-6)
     cg.replay()

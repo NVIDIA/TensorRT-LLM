@@ -3164,9 +3164,92 @@ def test_shared_stage_reuse_parity_failure_and_workspace_rate(
         sparse_attention_config=None,
         extra_attrs={"kv_cache_dtype": "fp8"},
     )
+    monkeypatch.delenv("TRTLLM_CSA2_DISABLE_SM103_INDEXER", raising=False)
     monkeypatch.setattr(CSA2Layout, "from_hf_config", lambda _: layout)
     monkeypatch.setattr("tensorrt_llm._utils.get_sm_version", lambda: 100)
     sm100_rate = CSA2TrtllmMetadata.context_workspace_bytes_per_token(cfg)
     monkeypatch.setattr("tensorrt_llm._utils.get_sm_version", lambda: 103)
     sm103_rate = CSA2TrtllmMetadata.context_workspace_bytes_per_token(cfg)
     assert sm103_rate - sm100_rate == 8
+    monkeypatch.setenv("TRTLLM_CSA2_DISABLE_SM103_INDEXER", "1")
+    assert CSA2TrtllmMetadata.context_workspace_bytes_per_token(cfg) == sm100_rate
+    monkeypatch.delenv("TRTLLM_CSA2_DISABLE_SM103_INDEXER", raising=False)
+
+    # Escape hatch overrides cached auxiliary support and restores when cleared.
+    from tensorrt_llm._torch.attention.backends.sparse.csa2 import sm103_support
+
+    monkeypatch.setattr(sm103_support, "_NATIVE_SUPPORT_CACHE", {})
+    monkeypatch.setattr(torch.ops.trtllm, "csa2_aux_sm103_supported", lambda: True)
+    monkeypatch.setattr(torch.cuda, "device", lambda _: nullcontext())
+    assert csa2_kernel.sm103_aux_supported(0) is True
+    monkeypatch.setenv("TRTLLM_CSA2_DISABLE_SM103_INDEXER", "1")
+    assert csa2_kernel.sm103_aux_supported(0) is False
+    monkeypatch.delenv("TRTLLM_CSA2_DISABLE_SM103_INDEXER", raising=False)
+    assert csa2_kernel.sm103_aux_supported(0) is True
+
+    # Real replay gather selector across owners and negative branches.
+    md.csa2_replay_mode = "encoder"
+    md.csa2_positions = torch.arange(6, dtype=torch.int32)
+    idx0, idx1 = torch.tensor([1, 4]), torch.tensor([0, 2, 5])
+    md.csa2_global_source_indices = {0: idx0, 1: idx1, 2: torch.empty(0, dtype=torch.int64)}
+    x6 = torch.empty((6, 4))
+    assert md.global_source_gather_indices(0, x6) is idx0
+    assert md.global_source_gather_indices(1, x6) is idx1
+    assert md.global_source_gather_indices(2, x6) is None
+    assert md.global_source_gather_indices(0, x6[:4]) is None
+    assert md.global_source_gather_indices(0, x6, x6) is None
+    md.csa2_replay_mode = None
+    assert md.global_source_gather_indices(0, x6) is None
+
+    # Real stage_shared_rows downgrade when compact=False encounters missing worklist buffers.
+    monkeypatch.undo()
+    monkeypatch.setattr(csa2_quant, "_fused_gather_supported", lambda _: False)
+    monkeypatch.setattr(csa2_kernel, "can_use_sm103_shared_stage", lambda *a: True)
+    monkeypatch.setattr(
+        csa2_kernel, "_cache_kernels", lambda: SimpleNamespace(SharedDecodeKernel=lambda *a: None)
+    )
+    launch_tags = []
+    monkeypatch.setattr(csa2_kernel, "_launch", lambda key, *a, **kw: launch_tags.append(key[0]))
+    monkeypatch.setattr(csa2_kernel, "_ptr", lambda *a, **kw: 0)
+    md2 = object.__new__(CSA2TrtllmMetadata)
+    md2._num_tokens, md2.num_sparse_topk = 2, 256
+    md2.swa_pool = torch.empty((1, 512), dtype=torch.bfloat16)
+    md2.shared_pool = torch.empty((6, 512), dtype=torch.float8_e4m3fn)
+    md2._csa2_shared_selected = torch.zeros(6, dtype=torch.int32)
+    md2._csa2_shared_main_scales = torch.zeros(2, dtype=torch.int32)
+    md2.prepared_counter = torch.zeros(1, dtype=torch.uint32)
+    md2.prepared_indices = torch.zeros((2, 256), dtype=torch.int32)
+    md2.prepared_lens = torch.zeros(2, dtype=torch.int32)
+    md2.mla_bmm1_scale = torch.zeros(2, dtype=torch.float32)
+    md2.mla_bmm2_scale = torch.zeros(1, dtype=torch.float32)
+    md2.shared_plan = SimpleNamespace(
+        swa_rows=2,
+        main_rows=3,
+        swa_pages=torch.zeros((1, 1), dtype=torch.int32),
+        main_pages=torch.zeros((1, 1), dtype=torch.int32),
+        swa_starts=torch.zeros(1, dtype=torch.int64),
+        swa_offsets=torch.zeros(2, dtype=torch.int64),
+        main_offsets=torch.zeros(2, dtype=torch.int64),
+        swa_page_size=8,
+        main_page_size=8,
+        num_requests=1,
+    )
+    md2._csa2_shared_format = "sm103_worklist"
+    md2._csa2_shared_serial = ((0, 0, 0), id(src.csa2_indices), src._csa2_stage_epoch, 2)
+    md2._csa2_shared_parity = 0
+    md2.stage_selected(
+        CSA2BackendForwardArgs(
+            swa_pool=swa_pool,
+            swa_indices=swa_idx,
+            main_pool=main_a,
+            topk_indices=topk_idx,
+            stage_group=(0, 0, 0),
+            state=state,
+        ),
+        main_logical=logical,
+        kv_scale_orig_quant=torch.ones(1),
+        kv_scale_quant_orig=torch.ones(1),
+        q_scale_quant_orig=torch.ones(1),
+    )
+    assert md2._csa2_shared_format == "fallback"
+    assert launch_tags == ["shared_decode"]

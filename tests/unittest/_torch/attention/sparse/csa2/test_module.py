@@ -119,6 +119,7 @@ def test_module_sends_whole_context_and_generation_phases(monkeypatch, implement
         csa2_indices={},
         get_compression_batch=lambda layer: None,
         get_compressed_positions=lambda layer: positions,
+        global_source_gather_indices=lambda layer, local, global_hidden=None: None,
         select_global_source=lambda layer, local, global_hidden: local,
         enter_layer=lambda layer: entered.append(layer.layer_idx),
     )
@@ -236,10 +237,12 @@ def test_module_sends_whole_context_and_generation_phases(monkeypatch, implement
     )
     model._rope = lambda values, position, heads: values
     model._project_index_q = lambda qr, position: (position.float().reshape(-1, 1, 1), None)
-    model._prepare_auxiliary = lambda local, global_hidden, batch, position, skip_global: (
-        torch.ones(count, 1),
-        global_hidden,
-        global_hidden[:, :128],
+    model._prepare_auxiliary = (
+        lambda local, global_hidden, batch, position, skip_global, global_source_indices=None: (
+            torch.ones(count, 1),
+            global_hidden,
+            global_hidden[:, :128],
+        )
     )
     model._project_output = lambda output, position, inverse_rope_applied, rotated_back: (
         output.flatten(1)
@@ -4233,8 +4236,13 @@ def test_sm103_ratio1_replay_uses_gather_rmsnorm(monkeypatch):
     """Ratio-1 CSA2 owner in bounded replay engages gather_rmsnorm_bf16_d512_sm103."""
     from types import SimpleNamespace
 
+    monkeypatch.delenv("TRTLLM_CSA2_DISABLE_SM103_INDEXER", raising=False)
     torch.manual_seed(1032)
     attn = _native_model(projection_quantization="bf16", max_positions=256)[0].eval()
+    # Non-uniform norm weight so substituting the wrong 512-wide weight fails.
+    attn.compressor.norm.weight.copy_(
+        torch.linspace(0.5, 1.8, 512, device="cuda", dtype=torch.bfloat16)
+    )
     hidden, cap, calls = torch.randn(128, 128, device="cuda", dtype=torch.bfloat16), {}, []
     mgr = SimpleNamespace(write_global=lambda o, s, mkv, ik, *_: cap.update(mkv=mkv, ik=ik))
 
@@ -4276,11 +4284,35 @@ def test_sm103_ratio1_replay_uses_gather_rmsnorm(monkeypatch):
     # <=64 selected rows preserve decode-sized fused _compress_project.
     attn.prepare_global_cache(hidden[:80], mk(80, 56))
     assert len(calls) == 1
-    # >64 rows but below 65% fraction (80/128 = 62.5%) stays on fallback.
+    # >64 rows but below 65% fraction (80/128 = 62.5%) stays on fallback and matches compressor.
     attn.prepare_global_cache(hidden, mk(128, 80))
     assert len(calls) == 1
-    fb_mkv, fb_ik = cap["mkv"].clone(), cap["ik"].clone()
-    with monkeypatch.context() as mp:
-        mp.setattr(torch.ops.trtllm, "csa2_aux_sm103_supported", lambda: False)
-        attn.prepare_global_cache(hidden, mk(128, 80))
-    assert torch.equal(fb_mkv, cap["mkv"]) and torch.equal(fb_ik, cap["ik"])
+    ref_mkv, ref_ik = attn.compressor.project(hidden[-80:], None, attn.index_wk)
+    torch.testing.assert_close(cap["mkv"], ref_mkv, atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(cap["ik"], ref_ik, atol=2e-2, rtol=2e-2)
+    # Auxiliary-stream + CUDA Graph replay of indexed _prepare_auxiliary matches serial output.
+    m_aux = mk(128, 112)
+    gs, gi = attn._select_global_inputs(hidden, m_aux)
+    assert gs is None and gi is not None
+    _, s_mkv, s_ik = attn._prepare_auxiliary(
+        hidden, gs, None, m_aux.get_compressed_positions(0), global_source_indices=gi
+    )
+    assert len(calls) == 2
+    aux_s = torch.cuda.Stream()
+    with torch.cuda.stream(aux_s):
+        _, a_mkv, a_ik = attn._prepare_auxiliary(
+            hidden, gs, None, m_aux.get_compressed_positions(0), global_source_indices=gi
+        )
+    torch.cuda.current_stream().wait_stream(aux_s)
+    assert torch.equal(a_mkv, s_mkv) and torch.equal(a_ik, s_ik)
+    cg, h_buf = torch.cuda.CUDAGraph(), hidden.clone()
+    with torch.cuda.graph(cg):
+        _, g_mkv, g_ik = attn._prepare_auxiliary(
+            h_buf, gs, None, m_aux.get_compressed_positions(0), global_source_indices=gi
+        )
+    h_buf.mul_(-1.5).add_(0.25)
+    cg.replay()
+    _, exp_mkv, exp_ik = attn._prepare_auxiliary(
+        h_buf, gs, None, m_aux.get_compressed_positions(0), global_source_indices=gi
+    )
+    assert torch.equal(g_mkv, exp_mkv) and torch.equal(g_ik, exp_ik)

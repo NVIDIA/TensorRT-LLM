@@ -557,6 +557,12 @@ def _register_fake():
         # Writes ``output`` (and ``output_scale``) in place and uses ``workspace`` as scratch.
         return None
 
+    @torch.library.register_fake("trtllm::csa2_gather_rmsnorm_bf16_d512_sm103")
+    def _(src: torch.Tensor, indices: torch.Tensor, weight: torch.Tensor,
+          eps: float) -> torch.Tensor:
+        del weight, eps
+        return src.new_empty((indices.numel(), 512))
+
     @torch.library.register_fake("trtllm::minimax_m3_fp8_indexer_qk_norm_rope")
     def minimax_m3_fp8_indexer_qk_norm_rope_fake(
         qk: torch.Tensor,

@@ -238,8 +238,9 @@ and multi-query verification invalidate unsafe hints. Emission state resets
 before replay when row ownership changes and on target/draft transitions. Candidate-restricted Reindex does not consume temporal hints from
 an incompatible selection domain.
 
-On SM103 (GB300), bitwise-exact native CUDA and CuTe DSL fast paths accelerate
-decode while retaining the upstream CuTe DSL / DeepGEMM paths as fallbacks:
+On SM103 (GB300), native CUDA and CuTe DSL fast paths accelerate decode,
+context staging, and bounded replay while retaining the upstream CuTe DSL /
+DeepGEMM / PyTorch paths as fallbacks:
 block-mapped Top-K (`csa2_sparse_topk_blocks_sm103`, width 16384 -> 512),
 single-CTA mapped radix Top-K (`csa2_mapped_radix_topk_sm103`, width <= 16384 -> 512),
 1-wave multi-CTA/SM ReindexSelect (`csa2_reindex_select_sm103` for batches above
@@ -247,10 +248,17 @@ one 8-CTA CuTe DSL wave, `num_sms // 8 < rows <= 48`, while `1..num_sms // 8`
 stay on the CuTe DSL cluster kernel), fused Pre-MQA metadata + DeepGEMM schedule
 (`csa2_pre_mqa_metadata_sm103`), fused FP8 staging compaction/dedup and
 dynamic-scale dequantization (`csa2_stage_compact_dedup_sm103`,
-`csa2_stage_dequant_sm103`), and work-balanced multi-request paged MQA full
-logits (`full_logits.py`, up to 4 requests x 8 rows, width >= 512). Setting
-`TRTLLM_CSA2_DISABLE_SM103_INDEXER=1` disables all six SM103 fast paths at
-runtime and restores the upstream CuTe DSL / DeepGEMM implementations.
+`csa2_stage_dequant_sm103`), work-balanced multi-request paged MQA full
+logits (`full_logits.py`, up to 4 requests x 8 rows, width >= 512),
+prefill prefix-key gather (`csa2_prefix_gather_sm103`, `total_keys <= 65536`,
+bitwise-exact), context worklist FP8 shared-bank staging
+(`csa2_shared_compact_worklist_sm103`, `csa2_shared_decode_worklist_sm103`,
+`plan.main_rows >= 32768`, bitwise-exact with cross-group MAIN reuse), and
+ratio-1 bounded-replay BF16 D=512 gather-RMSNorm
+(`csa2_gather_rmsnorm_bf16_d512_sm103`, selected rows `> 64` and `>= 65%` of
+packed rows, single FP32 rounding matching `flashinfer_rmsnorm` within 1 BF16
+ULP). Setting `TRTLLM_CSA2_DISABLE_SM103_INDEXER=1` disables all nine SM103
+fast paths at runtime and restores the upstream implementations.
 
 ## Cache lifecycle and speculation
 
@@ -289,7 +297,9 @@ The default staged attention path uses CuTe DSL gather/dequantization on SM100
 to read selected packed rows directly into the BF16 or FP8 staging pools,
 including strided main/index views; the staging kernels resolve logical main
 selections through the owner's live page table. Invalid read slots produce
-zero rows. The packing and
+zero rows. On SM103, large FP8 shared-bank context plans (`main_rows >= 32768`)
+use the worklist staging kernels to decode only selected MAIN rows and reuse
+unchanged MAIN rows across index-source groups of the same KV owner. The packing and
 unpacking helpers in `quantization.py` remain the reference fallback for
 unsupported gather layouts or hardware.
 

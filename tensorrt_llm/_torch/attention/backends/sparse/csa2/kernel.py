@@ -3178,45 +3178,51 @@ def map_selection_(
     return indices
 
 
-_SM103_AUX_SUPPORT_CACHE: dict[int, tuple[object, bool]] = {}
-_SM103_PREFIX_GATHER_MAX_KEYS, _SM103_SHARED_STAGE_MIN_MAIN_ROWS = 65536, 32768
+# Tag written to metadata._csa2_shared_format when SM103 worklist staging owns the bank.
+_SM103_SHARED_FORMAT = "sm103_worklist"
+# GB300 crossover where 4-lane/key SM103 prefix gather beats 1-lane/key CuTe DSL.
+_SM103_PREFIX_GATHER_MAX_KEYS = 65536
+# GB300 crossover where selected-only MAIN decode saves more than the extra worklist launch.
+_SM103_SHARED_STAGE_MIN_MAIN_ROWS = 32768
+# Worklist capacity bounds: keeps per-owner allocation <= 16 MB while covering active MAIN rows.
+_SM103_WORKLIST_MIN_CAP = 65536
+_SM103_WORKLIST_MAX_CAP = 2_000_000
+_SM103_WORKLIST_ROWS_PER_QUERY = 1024
 
 
 def sm103_aux_supported(device_index: int | None) -> bool:
     """Whether the SM103 CUDA CSA2 auxiliary kernels are built and supported on this device."""
-    from .sm103_support import sm103_indexer_disabled
+    from .sm103_support import sm103_aux_supported as _supported
 
-    if sm103_indexer_disabled():
-        return False
-    op = getattr(torch.ops.trtllm, "csa2_aux_sm103_supported", None)
-    if op is None or not torch.cuda.is_available():
-        return False
-    idx = torch.cuda.current_device() if device_index is None else int(device_index)
-    if (entry := _SM103_AUX_SUPPORT_CACHE.get(idx)) is not None and entry[0] is op:
-        return entry[1]
-    ok = False
-    try:
-        if torch.cuda.get_device_capability(idx) == (10, 3):
-            with torch.cuda.device(idx):
-                ok = bool(op())
-    except (RuntimeError, AssertionError):
-        pass
-    _SM103_AUX_SUPPORT_CACHE[idx] = (op, ok)
-    return ok
+    return _supported(device_index)
 
 
 def _shared_worklist_cap(main_rows: int, count: int) -> int:
-    return min(int(main_rows), max(65536, min(2_000_000, int(count) * 1024)))
+    scaled = min(_SM103_WORKLIST_MAX_CAP, int(count) * _SM103_WORKLIST_ROWS_PER_QUERY)
+    return min(int(main_rows), max(_SM103_WORKLIST_MIN_CAP, scaled))
 
 
-def _wl_ready(m, device: torch.device, need: int) -> bool:
-    wr, ws = getattr(m, "_csa2_wl_rows", None), getattr(m, "_csa2_wl_slots", None)
-    wm, cap = getattr(m, "_csa2_wl_meta", None), getattr(m, "_csa2_wl_cap", 0)
+def _wl_ready(metadata: object, device: torch.device, need: int) -> bool:
+    wr = getattr(metadata, "_csa2_wl_rows", None)
+    ws = getattr(metadata, "_csa2_wl_slots", None)
+    wm = getattr(metadata, "_csa2_wl_meta", None)
     ok = wr is not None and ws is not None and wm is not None
-    return ok and wr.device == ws.device == wm.device == device and cap >= need
+    return (
+        ok
+        and wr.device == ws.device == wm.device == device
+        and wr.numel() >= need
+        and ws.numel() >= wr.numel()
+    )
 
 
-def can_use_sm103_shared_stage(bank, swa_pool, main_pool, plan, metadata, count: int) -> bool:
+def can_use_sm103_shared_stage(
+    bank: torch.Tensor,
+    swa_pool: torch.Tensor,
+    main_pool: torch.Tensor | None,
+    plan: object,
+    metadata: object,
+    count: int,
+) -> bool:
     """Whether SM103 worklist kernels can serve this shared-bank FP8 staging call."""
     ok = bank.dtype == torch.float8_e4m3fn and main_pool is not None and bank.stride(0) == 512
     ok = ok and plan.main_rows >= _SM103_SHARED_STAGE_MIN_MAIN_ROWS and bank.data_ptr() % 32 == 0
@@ -8641,6 +8647,12 @@ def stage_shared_rows(
     are still to be derived: the marked SWA rows and the selected main rows the
     compaction folded, then Q's amax when they need more than ``minimum``, are reduced before
     decode into ``metadata``'s staging-scale buffers.
+
+    When ``use_sm103_worklist`` is True and the SM103 FP8 worklist kernels are eligible,
+    compaction populates ``metadata._csa2_wl_{rows,slots,meta}``, sets
+    ``metadata._csa2_shared_format`` to ``_SM103_SHARED_FORMAT`` (or ``"fallback"`` on the
+    CuTe path), and—when ``reuse_main`` is True—keeps previously marked MAIN bank rows from
+    an earlier index-source group of the same KV owner instead of clearing them.
     """
     count = metadata.num_tokens
     capacity = metadata.num_sparse_topk
@@ -8700,7 +8712,7 @@ def stage_shared_rows(
         )
 
     prev_format = getattr(metadata, "_csa2_shared_format", None)
-    use_sm103 = use_sm103_worklist and has_main and (compact or prev_format == "sm103_worklist")
+    use_sm103 = use_sm103_worklist and has_main and (compact or prev_format == _SM103_SHARED_FORMAT)
     use_sm103 = use_sm103 and can_use_sm103_shared_stage(
         bank, swa_pool, main_pool, plan, metadata, count
     )
@@ -8712,9 +8724,9 @@ def stage_shared_rows(
             m._csa2_wl_rows = torch.empty(need_wl, dtype=torch.int32, device=device)
             m._csa2_wl_slots = torch.empty(need_wl, dtype=torch.int32, device=device)
             m._csa2_wl_meta = torch.zeros(4, dtype=torch.int32, device=device)
-            m._csa2_wl_cap, reuse_main = need_wl, False
+            reuse_main = False
     if use_sm103:
-        reuse_main = reuse_main and (not compact or prev_format == "sm103_worklist")
+        reuse_main = reuse_main and (not compact or prev_format == _SM103_SHARED_FORMAT)
         m._csa2_shared_format = None
         if compact:
             swa_slots = swa_slots if swa_slots.dtype == torch.int64 else swa_slots.long()
@@ -8723,34 +8735,78 @@ def stage_shared_rows(
                 premapped, ps, mp = True, 1, 2**62
                 slots = main_slots if main_slots.dtype == torch.int64 else main_slots.long()
                 logical = main_logical if main_logical is not None else slots
-                tbl, vis = _constant_zeros(device, (1, 1), torch.int32), p.query_requests
+                tbl = _constant_zeros(device, (1, 1), torch.int32)
+                vis_arg = _constant_zeros(device, (count,), torch.int64)
             else:
                 premapped = False
                 tbl, ps, mp, _, vis = main_mapping
                 if tbl.dtype != torch.int32 or (tbl.shape[1] > 1 and tbl.stride(1) != 1):
                     tbl = tbl.to(torch.int32).contiguous()
-                vis, logical = _as_int64(vis).contiguous(), main_logical
-                ok_s = main_slots is not None and main_slots.dtype == torch.int64
-                slots = main_slots if ok_s else _constant_zeros(device, (1, 1), torch.int64)
-            ro = [main_pool, swa_slots, logical, slots, p.query_positions, tbl, p.query_requests]
-            ro += [p.swa_first, p.swa_floors, p.swa_offsets, p.main_offsets, vis]
-            dims = [int(bank.shape[0]), main_base, int(swa_pool.shape[0]), int(ps), int(mp)]
-            dims += [int(p.num_requests), int(capacity), int(p.window)]
-            outs = (p.swa_starts, selected, m.prepared_indices, m.prepared_lens)
-            wl = (m._csa2_wl_rows, m._csa2_wl_slots, m._csa2_wl_meta)
-            op_c = torch.ops.trtllm.csa2_shared_compact_worklist_sm103
-            op_c(ro, *outs, *wl, dims, bool(reuse_main), premapped)
+                vis_arg, logical = _as_int64(vis).contiguous(), main_logical
+                slots = _constant_zeros(device, (1, 1), torch.int64)
+            cmp_ro = [
+                main_pool,
+                swa_slots,
+                logical,
+                slots,
+                p.query_positions,
+                tbl,
+                p.query_requests,
+                p.swa_first,
+                p.swa_floors,
+                p.swa_offsets,
+                p.main_offsets,
+                vis_arg,
+            ]
+            cmp_dims = [
+                int(bank.shape[0]),
+                main_base,
+                int(swa_pool.shape[0]),
+                int(ps),
+                int(mp),
+                int(p.num_requests),
+                int(capacity),
+                int(p.window),
+            ]
+            cmp_outs = (p.swa_starts, selected, m.prepared_indices, m.prepared_lens)
+            cmp_wl = (m._csa2_wl_rows, m._csa2_wl_slots, m._csa2_wl_meta)
+            torch.ops.trtllm.csa2_shared_compact_worklist_sm103(
+                cmp_ro, *cmp_outs, *cmp_wl, cmp_dims, bool(reuse_main), premapped
+            )
 
-        def decode_sm103():
-            ro = [swa_pool, main_pool, swa_pages, main_pages, p.swa_starts, p.swa_offsets]
-            ro += [p.main_offsets, selected, m._csa2_wl_rows, m._csa2_wl_slots, quant, q_dequant]
-            ro.append(kv_scale_quant_orig)
-            dims = [main_base, int(p.swa_page_size), int(p.main_page_size), int(p.num_requests)]
-            dims += [int((not compact) or reuse_main), int(parity)]
-            outs = (m._csa2_wl_meta, bank, m.mla_bmm1_scale, m.mla_bmm2_scale)
-            tail = (m.prepared_counter, m._csa2_shared_main_scales, dims, float(softmax_scale))
-            torch.ops.trtllm.csa2_shared_decode_worklist_sm103(ro, *outs, *tail)
-            m._csa2_shared_format = "sm103_worklist"
+        def decode_sm103() -> None:
+            dec_ro = [
+                swa_pool,
+                main_pool,
+                swa_pages,
+                main_pages,
+                p.swa_starts,
+                p.swa_offsets,
+                p.main_offsets,
+                selected,
+                m._csa2_wl_rows,
+                m._csa2_wl_slots,
+                quant,
+                q_dequant,
+                kv_scale_quant_orig,
+            ]
+            dec_dims = [
+                main_base,
+                int(p.swa_page_size),
+                int(p.main_page_size),
+                int(p.num_requests),
+                int((not compact) or reuse_main),
+                int(parity),
+            ]
+            dec_outs = (m._csa2_wl_meta, bank, m.mla_bmm1_scale, m.mla_bmm2_scale)
+            dec_tail = (
+                m.prepared_counter,
+                m._csa2_shared_main_scales,
+                dec_dims,
+                float(softmax_scale),
+            )
+            torch.ops.trtllm.csa2_shared_decode_worklist_sm103(dec_ro, *dec_outs, *dec_tail)
+            m._csa2_shared_format = _SM103_SHARED_FORMAT
 
         if scale is None:
             decode_sm103()
