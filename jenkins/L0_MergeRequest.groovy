@@ -104,9 +104,9 @@ def getContainerURIs()
 {
     // available tags can be found in: https://artifactory.nvidia.com/artifactory/sw-tensorrt-llm-docker-local/tensorrt-llm/
     // [base_image_name]-[arch]-[os](-[python_version])-[trt_version]-[torch_install_type]-[stage]-[date]-[mr_id]
-    tagProps = readProperties file: "${LLM_ROOT}/jenkins/current_image_tags.properties", interpolate: true
-    uris = [:]
-    keys = [
+    def tagProps = readProperties file: "${LLM_ROOT}/jenkins/current_image_tags.properties", interpolate: true
+    def uris = [:]
+    def keys = [
         "LLM_DOCKER_IMAGE",
         "LLM_SBSA_DOCKER_IMAGE",
         "LLM_SBSA_WHEEL_DOCKER_IMAGE",
@@ -145,7 +145,7 @@ def trimForStageList(stageNameList)
     if (stageNameList == null) {
         return null
     }
-    trimedList = []
+    def trimedList = []
     stageNameList.each { stageName ->
         trimedList.add(stageName.trim().replaceAll('\\\\', ''))
     }
@@ -332,6 +332,8 @@ def BUILD_BRANCH = "build_branch"
 @Field
 def MAINTENANCE_ENTRIES = "maintenance_entries"
 @Field
+def STORED_WHEEL_BUILD = "stored_wheel_build"
+@Field
 def BOLT_CONSUME_BUILD = "bolt_consume_build"
 // The one BOLT profile bundle every consumer in this pipeline applies. Resolved
 // once (see resolveBoltProfileRef) rather than each consumer reading the mutable
@@ -366,9 +368,9 @@ def BOLT_PRODUCER_TRIPLE = "aarch64-linux-gnu"
 // independent questions, and answering the second from the first made the
 // x86_64 path behave differently depending on whether the pin happened to
 // resolve -- an unresolvable pin is non-fatal by design, so x86_64 would then
-// go on to stage llvm-bolt and request a bundle that does not exist before
-// giving up. Both consumers are launched for both architectures off this one
-// map, so the scope has to travel with it.
+// go on to request a bundle that does not exist before giving up. Both
+// consumers are launched for both architectures off this one map, so the scope
+// has to travel with it.
 //
 // Adding a triple here also needs a per-triple pin: BOLT_PROFILE_REF names one
 // bundle under one promote directory, so a second architecture reading it would
@@ -426,6 +428,15 @@ globalVars[BOLT_CONSUME_BUILD] = resolveBoltConsume(
         gitlabParamsFromBot.get(BOLT_CONSUME, false).toString() == "true"),
     globalVars[TARGET_BRANCH],
     globalVars[BOLT_PUBLISH_VARIANT])
+// Builds for bot-triggered GitHub PR runs pack the wheel without compression. That
+// wheel reaches the test stages only inside the build tarball, which is compressed as
+// a whole, so deflating the wheel as well only slows the build. This is opt-in, so
+// every other run type -- post-merge, nightly release, image builds and any type added
+// later -- keeps the default for a wheel that may leave the pipeline. A PR run that
+// requests an image build keeps it too, because the image installs the wheel.
+globalVars[STORED_WHEEL_BUILD] = globalVars[GITHUB_PR_API_URL] ?
+    (!imageBuildRequested && !isBoltReleasePipeline() &&
+        !(env.JOB_NAME ==~ /.*BuildDockerImageSanityTest.*/)) : false
 if (runMode == "nightly_release") {
     globalVars[TRTLLM_VERSION_OVERRIDE] = params.version
 }
@@ -560,6 +571,19 @@ def echoNodeAndGpuInfo(pipeline, stageName)
     pipeline.echo "HOST_NODE_NAME = ${hostNodeName} ; GPU_UUIDS = ${gpuUuids} ; STAGE_NAME = ${stageName}"
 }
 
+// Checks LLM_REPO out into LLM_ROOT with LFS files left as pointers, for pods that
+// read only scripts, configs, test lists and Python sources. GitSCM runs git in the
+// jnlp container; these are the settings `git lfs install --skip-smudge` writes, so
+// an LFS filter installed in that image cannot download the objects during checkout.
+def checkoutSourceWithoutLfs(String ref)
+{
+    container("jnlp") {
+        sh "git config --global filter.lfs.smudge 'git-lfs smudge --skip -- %f'"
+        sh "git config --global filter.lfs.process 'git-lfs filter-process --skip'"
+    }
+    trtllm_utils.checkoutSource(LLM_REPO, ref, LLM_ROOT, true, false)
+}
+
 def setupPipelineEnvironment(pipeline, testFilter, globalVars)
 {
     sh "env | sort"
@@ -568,11 +592,11 @@ def setupPipelineEnvironment(pipeline, testFilter, globalVars)
     // NB: getContainerURIs reads files in ${LLM_ROOT}/jenkins/
     if (env.gitlabMergeRequestLastCommit) {
         env.gitlabCommit = env.gitlabMergeRequestLastCommit
-        trtllm_utils.checkoutSource(LLM_REPO, env.gitlabCommit, LLM_ROOT, true, true)
+        checkoutSourceWithoutLfs(env.gitlabCommit)
     } else {
-        branch = env.gitlabBranch ? env.gitlabBranch : "main"
-        trtllm_utils.checkoutSource(LLM_REPO, branch, LLM_ROOT, true, true)
-        checkoutCommit = sh (script: "cd ${LLM_ROOT} && git rev-parse HEAD",returnStdout: true).trim()
+        def branch = env.gitlabBranch ? env.gitlabBranch : "main"
+        checkoutSourceWithoutLfs(branch)
+        def checkoutCommit = sh (script: "cd ${LLM_ROOT} && git rev-parse HEAD",returnStdout: true).trim()
         env.gitlabCommit = checkoutCommit
     }
     if (params.program_version_name) {
@@ -674,9 +698,9 @@ def mergeWaiveList(pipeline, globalVars)
     sh "cp ${LLM_ROOT}/jenkins/scripts/mergeWaiveList.py ./"
 
     // Get TOT waive list
-    LLM_TOT_ROOT = "llm-tot"
+    def LLM_TOT_ROOT = "llm-tot"
     // Post-merge runs set only gitlabBranch; GitHub PR runs leave it unset and use the bot's target_branch.
-    targetBranch = env.gitlabTargetBranch ?: (env.gitlabBranch ?: globalVars[TARGET_BRANCH])
+    def targetBranch = env.gitlabTargetBranch ?: (env.gitlabBranch ?: globalVars[TARGET_BRANCH])
     echo "Target branch: ${targetBranch}"
 
     def targetBranchTOTCommit = ""
@@ -707,6 +731,7 @@ def mergeWaiveList(pipeline, globalVars)
         }
         return [targetBranch: targetBranch, targetCommit: targetBranchTOTCommit]
     }
+    def snapshotTime = new Date().format("yyyy-MM-dd'T'HH:mm:ss.SSSXXX", TimeZone.getTimeZone('UTC'))
 
     try {
         // Get waive list diff in current MR
@@ -723,6 +748,11 @@ def mergeWaiveList(pipeline, globalVars)
             --diff-file=diff_content.txt \
             --output-file=waives.txt
         """
+        // Failed stages only trust waives recorded after this TOT download.
+        writeFile file: "waives_TOT_initial_${env.gitlabCommit}.txt",
+            text: "# snapshot-time: ${snapshotTime}\n" +
+                "# target-branch: ${targetBranch}\n" +
+                "# target-branch-commit: ${targetBranchTOTCommit ?: 'unknown'}\n" + readFile(waiveTot)
         trtllm_utils.uploadArtifacts("waives*.txt", testResultsDirTarget("waive_list"), "aws")
         def waiveListUrl = trtllm_utils.llmArtifactsUrl("aws", "${UPLOAD_PATH}/waive_list/waives.txt")
         echo "New merged test waive list: ${waiveListUrl}"
@@ -792,8 +822,8 @@ def getMaintenanceStageList(pipeline, globalVars, Map targetBranchInfo)
 
 def preparation(pipeline, testFilter, globalVars)
 {
-    image = "artifactory.pdx.nvidia.com/docker-remote/buildpack-deps:trixie-scm"
-    setupPipelineSpec = createKubernetesPodConfig(image, "package", "amd64", "Setup Environment")
+    def image = "artifactory.pdx.nvidia.com/docker-remote/buildpack-deps:trixie-scm"
+    def setupPipelineSpec = createKubernetesPodConfig(image, "package", "amd64", "Setup Environment")
     trtllm_utils.launchKubernetesPod(pipeline, setupPipelineSpec, "trt-llm", {
         def targetBranchInfo = [:]
         stage("Setup Environment") {
@@ -858,7 +888,7 @@ def preparation(pipeline, testFilter, globalVars)
 
 def launchReleaseCheck(pipeline, globalVars)
 {
-    stages = {
+    def stages = {
         trtllm_utils.llmExecStepWithRetry(pipeline, script: "apt-get update && apt-get install -y python3-pip")
         sh "pip3 config set global.break-system-packages true"
         sh "git config --global --add safe.directory \"*\""
@@ -872,7 +902,7 @@ def launchReleaseCheck(pipeline, globalVars)
             trtllm_utils.checkoutSource(SCAN_REPO, SCAN_COMMIT, SCAN_ROOT, false, true)
             trtllm_utils.llmExecStepWithRetry(pipeline, script: "cd ${SCAN_ROOT} && pip3 install -e .")
             try {
-                ignoreList = [
+                def ignoreList = [
                     "*/.git/*",
                     "*/3rdparty/*",
                     "*/cpp/tensorrt_llm/deep_ep/nvshmem_src_*.txz",
@@ -951,7 +981,7 @@ def launchReleaseCheck(pipeline, globalVars)
     }
 
     def image = "artifactory.pdx.nvidia.com/docker-remote/golang:1.23"
-    stageName = "Release-Check"
+    def stageName = "Release-Check"
     trtllm_utils.launchKubernetesPod(pipeline, createKubernetesPodConfig(image, "package", "amd64", stageName), "trt-llm", {
         stage("[${stageName}] Run") {
             if (RELEASE_CHECK_CHOICE == STAGE_CHOICE_SKIP) {
@@ -1956,6 +1986,7 @@ def getMultiGpuFileChanged(pipeline, testFilter, globalVars)
         "tensorrt_llm/bench/benchmark/visual_gen.py",
         "tensorrt_llm/evaluate/json_mode_eval.py",
         "tensorrt_llm/evaluate/mmlu.py",
+        "tensorrt_llm/disaggregated_params.py",
         "tensorrt_llm/executor/",
         "tensorrt_llm/functional.py",
         "tensorrt_llm/inputs/registry.py",
@@ -1964,7 +1995,6 @@ def getMultiGpuFileChanged(pipeline, testFilter, globalVars)
         "tensorrt_llm/llmapi/engine_client/",
         "tensorrt_llm/llmapi/mgmn_leader_node.py",
         "tensorrt_llm/llmapi/mgmn_worker_node.py",
-        "tensorrt_llm/llmapi/mpi_session.py",
         "tensorrt_llm/llmapi/trtllm-llmapi-launch",
         "tensorrt_llm/mapping.py",
         "tensorrt_llm/models/llama/",
@@ -2205,7 +2235,7 @@ def uploadArchCoverage(String arch, pipeline, testFilter) {
                         sh "find . -type f -name '.cbtscov.*.sqlite' -exec mv -t cov/ {} + || true"
                         def fileCount = sh(returnStdout: true, script: 'find cov -name ".cbtscov.*.sqlite" | wc -l').replaceAll("\\s","").toInteger()
                         if (fileCount > 0) {
-                            trtllm_utils.checkoutSource(LLM_REPO, env.gitlabCommit, LLM_ROOT, true, true)
+                            checkoutSourceWithoutLfs(env.gitlabCommit)
                             // This is minimal alpine pod, install the libraries needed by CBTS utilities manually
                             trtllm_utils.llmExecStepWithRetry(pipeline, script: "pip3 install -r ${LLM_ROOT}/jenkins/scripts/cbts/requirements.txt")
                             sh """
@@ -2246,7 +2276,7 @@ def uploadArchCoverage(String arch, pipeline, testFilter) {
 
 def collectTestResults(pipeline, testFilter, globalVars)
 {
-    collectResultPodSpec = createKubernetesPodConfig("", "agent", "amd64", "Collect Test Result")
+    def collectResultPodSpec = createKubernetesPodConfig("", "agent", "amd64", "Collect Test Result")
     trtllm_utils.launchKubernetesPod(pipeline, collectResultPodSpec, "alpine", {
         // 1. Serial: download tarballs, extract, and run junit
         stage ("Collect Test Result") {
@@ -2262,9 +2292,9 @@ def collectTestResults(pipeline, testFilter, globalVars)
             sh "ls -l | grep \"tar.gz\" || true"
 
             sh "find . -name results-\\*.tar.gz -type f -exec tar -zxvf {} \\; || true"
-            trtllm_utils.checkoutSource(LLM_REPO, env.gitlabCommit, LLM_ROOT, true, true)
+            checkoutSourceWithoutLfs(env.gitlabCommit)
 
-            junit(testResults: '**/results*.xml', allowEmptyResults : true)
+            junit(testResults: '**/results*.xml', allowEmptyResults : true, keepProperties: true)
 
             // Pre-install shared dependencies for parallel tasks
             trtllm_utils.llmExecStepWithRetry(pipeline, script: "apk add py3-pip")
@@ -2273,7 +2303,7 @@ def collectTestResults(pipeline, testFilter, globalVars)
             trtllm_utils.llmExecStepWithRetry(pipeline, script: "pip3 install -r ${LLM_ROOT}/jenkins/scripts/cbts/requirements.txt")
         } // Collect test result stage
 
-        // 2. Parallel: Rerun Report, Test Coverage, and AI Failure Analysis
+        // Process reports and run agent-side failure analysis concurrently.
         def parallelTasks = [:]
         parallelTasks["Rerun Report"] = {
             try {
@@ -2333,7 +2363,7 @@ def collectTestResults(pipeline, testFilter, globalVars)
                         echo "CBTS coverage skipped: no PY_START data files."
                         return
                     }
-                    // Merge into the indexed touch DB, a per-file HTML report, and the coverage rate.
+                    // Merge into the indexed touch DB and the summary consumed by web/history readers.
                     sh """
                         PYTHONPATH=llm/jenkins/scripts/cbts \
                         python3 -m cbts.command coverage collection pystart-report \
@@ -2375,8 +2405,26 @@ def collectTestResults(pipeline, testFilter, globalVars)
                                 prNumber = prMatch[0][1]
                             }
                         }
-                        def analysis = trtllm_utils.analyzePipelineFailureWithAgent(
-                            pipeline, env.JOB_NAME, env.BUILD_NUMBER, prNumber)
+                        def message = "Analyze the build failure in \"${env.JOB_NAME}\" run #${env.BUILD_NUMBER}."
+                        if (prNumber) {
+                            message += " This build was triggered by GitHub PR #${prNumber} in the NVIDIA/TensorRT-LLM repository."
+                        }
+                        writeFile file: 'ai_failure_analysis_request.json',
+                            text: groovy.json.JsonOutput.toJson([input_message: message])
+                        def requestStatus = sh(returnStatus: true, label: 'Request AI failure analysis on agent', script: '''
+                            exec curl --silent --show-error --fail --location \\
+                                --connect-timeout 15 --max-time 540 \\
+                                --header 'Content-Type: application/json' \\
+                                --data-binary @ai_failure_analysis_request.json \\
+                                --output ai_failure_analysis_response.json \\
+                                --write-out 'Agent response code: %{http_code}\\n' \\
+                                https://traci-deploy-backend.prd.astra.nvidia.com/generate
+                        ''')
+                        def analysis = requestStatus == 0 ?
+                            readJSON(file: 'ai_failure_analysis_response.json', returnPojo: true).value : null
+                        if (requestStatus != 0) {
+                            echo "AI failure analysis request failed (curl exit ${requestStatus})."
+                        }
                         if (analysis) {
                             def bucket = 'sw-tensorrt-ci-analysis'
                             def key = "${env.JOB_NAME}/${env.BUILD_NUMBER}/failure_analysis.html"
@@ -2663,6 +2711,7 @@ def launchJob(pipeline, jobName, reuseBuild, enableFailFast, globalVars, additio
         jobName = jobName.substring(1)
     } else {
         def pos = env.JOB_NAME.lastIndexOf("/")
+        def jobDir
         if (pos != -1) {
             jobDir = env.JOB_NAME.substring(0, pos + 1)
         } else {
@@ -2716,7 +2765,7 @@ def launchStages(pipeline, reuseBuild, testFilter, enableFailFast, globalVars)
     def buildAllDockerImages = false
     def dockerImagesOnly = false
     def runContainerScanning = false
-    stages = [
+    def stages = [
         "Release-Check": {
             script {
                 if (testFilter[INFRA_DRY_RUN]) {
@@ -3428,7 +3477,7 @@ def launchStages(pipeline, reuseBuild, testFilter, enableFailFast, globalVars)
     }
 
     def alwaysFailFastStages = ["Release-Check", "Check-Test-List"] as Set
-    parallelJobs = stages.collectEntries{key, value -> [key, {
+    def parallelJobs = stages.collectEntries{key, value -> [key, {
         script {
             stage(key) {
                 if (enableFailFast || key in alwaysFailFastStages) {

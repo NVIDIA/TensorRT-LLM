@@ -1128,6 +1128,30 @@ def test_resolve_class_reads_the_decision_off_the_config():
     assert AutoModelForCausalLM._resolve_class(decided) is target
 
 
+def test_model_loader_preserves_routing_metadata(monkeypatch: pytest.MonkeyPatch) -> None:
+    from tensorrt_llm._torch.pyexecutor import model_loader
+
+    config = _model_config(_gpt_oss_config())
+    llm_args = _llm_args("require")
+
+    class Target:
+        pass
+
+    def resolve(routed_config: ModelConfig, args: TorchLlmArgs) -> type:
+        assert routed_config is config and args is llm_args
+        routed_config.extra_attrs["kimi_k3_ull_pin_executor"] = False
+        return Target
+
+    monkeypatch.setattr(model_loader, "modeling_v2_resolve_on_all_ranks", resolve)
+    checkpoint_loader = Mock(load_config=Mock(return_value=config))
+    loader = model_loader.ModelLoader(llm_args, config.mapping, None, None, 128, 128)
+    resolved = loader._load_and_validate_config(_DUMMY_MODEL, checkpoint_loader)
+
+    assert resolved.modeling_v2_target is Target
+    assert resolved.extra_attrs["kimi_k3_ull_pin_executor"] is False
+    assert resolved.extra_attrs is not config.extra_attrs
+
+
 @pytest.mark.parametrize(
     "config_kwargs, mapping_kwargs, missed",
     [
@@ -2211,26 +2235,26 @@ def test_eplb_at_dep4_keeps_the_builtin_gpt_oss(eplb_mode):
 _R1_EPLB_LAYOUTS = {"dep4": _layout(4, True, 1, 4), "dep8": _layout(8, True, 1, 8)}
 
 
+@pytest.mark.parametrize("eplb_mode", ["static", "online"])
 @pytest.mark.parametrize("spec_config", [None, _MTP3], ids=["no_spec", "mtp3"])
 @pytest.mark.parametrize(
     "mapping_kwargs", list(_R1_EPLB_LAYOUTS.values()), ids=list(_R1_EPLB_LAYOUTS)
 )
-def test_r1_static_eplb_matches_at_dep4_and_dep8(mapping_kwargs, spec_config):
-    """The default target implements static EPLB, measured at dep4 and dep8, with and
-    without its MTP layer."""
+def test_r1_eplb_matches_at_dep4_and_dep8(mapping_kwargs, spec_config, eplb_mode):
+    """The default target implements static and online EPLB, measured at dep4 and dep8,
+    with and without its MTP layer."""
     config = _balanced(
-        _model_config(_r1_config(), spec_config=spec_config, **mapping_kwargs), "static"
+        _model_config(_r1_config(), spec_config=spec_config, **mapping_kwargs), eplb_mode
     )
     assert _qualified(modeling_v2_resolve(config, _llm_args("require"))) == _R1_DEFAULT_TARGET
 
 
-@pytest.mark.parametrize("eplb_mode", ["online", "per_layer_dynamic"])
-def test_r1_eplb_beyond_static_keeps_the_builtin_model(eplb_mode):
-    config = _balanced(_model_config(_r1_config(), **_DEP4), eplb_mode)
+def test_r1_per_layer_dynamic_eplb_keeps_the_builtin_model():
+    config = _balanced(_model_config(_r1_config(), **_DEP4), "per_layer_dynamic")
     assert modeling_v2_resolve(config, _llm_args("auto")) is None
     with pytest.raises(
         ValueError,
-        match=f"R10528Nvfp4Sm10xDefault's PrefillTarget does not support {eplb_mode} EPLB",
+        match="R10528Nvfp4Sm10xDefault's PrefillTarget does not support per_layer_dynamic EPLB",
     ):
         modeling_v2_resolve(config, _llm_args("require"))
 
@@ -2244,12 +2268,13 @@ def test_r1_eplb_beyond_static_keeps_the_builtin_model(eplb_mode):
         pytest.param(_layout(16, True, 1, 16), id="dep16"),
     ],
 )
-def test_r1_static_eplb_is_refused_where_it_was_not_measured(mapping_kwargs):
+@pytest.mark.parametrize("eplb_mode", ["static", "online"])
+def test_r1_eplb_is_refused_where_it_was_not_measured(mapping_kwargs, eplb_mode):
     """EPLB balances attention DP over ranks that hold whole experts; the target runs it at
     the layouts it was measured at and declines the rest, which keep the built-in model."""
-    config = _balanced(_model_config(_r1_config(), **mapping_kwargs), "static")
+    config = _balanced(_model_config(_r1_config(), **mapping_kwargs), eplb_mode)
     assert modeling_v2_resolve(config, _llm_args("auto")) is None
-    with pytest.raises(ValueError, match="static EPLB at parallel layout"):
+    with pytest.raises(ValueError, match=f"{eplb_mode} EPLB at parallel layout"):
         modeling_v2_resolve(config, _llm_args("require"))
 
 
@@ -2535,56 +2560,32 @@ def test_minimax_m3_1_route_declines_another_speculative_mode(_m31_route):
         _m31_route.route(_m31_model_config("tp2", _NGRAM), _m3_llm_args("auto", "nvfp4"), (10, 7))
 
 
-def test_minimax_m3_1_route_declines_a_windowed_draft_pool_that_needs_a_resize(
-    _m31_route, tmp_path
+@pytest.mark.parametrize("topology", sorted(_M31_TARGETS))
+@pytest.mark.parametrize("role", ["context", "generation", None])
+def test_minimax_m3_1_route_takes_the_disaggregated_windowed_drafter_deployment(
+    _m31_route, monkeypatch, tmp_path, topology, role
 ):
-    """A windowed drafter with chunked prefill and no host KV cache needs the separate draft pool's history-first
-    resize, which this engine does not have; a host KV cache, or no chunked prefill, keeps the target."""
-    from tensorrt_llm._torch.modeling_v2._router_index import NoTarget
-
-    spec_config = _m31_dspark(tmp_path, sliding_window=4096)
-    config = _m31_model_config("tp2", spec_config)
-    chunked = _llm_args(
-        "auto", kv_cache_config=dict(dtype="nvfp4"), enable_chunked_prefill=True, max_seq_len=65536
-    )
-    with pytest.raises(NoTarget, match="history-first resize"):
-        _m31_route.route(config, chunked, (10, 7))
-    with_host_cache = _llm_args(
-        "auto",
-        kv_cache_config=dict(dtype="nvfp4", host_cache_size=1 << 30),
-        enable_chunked_prefill=True,
-        max_seq_len=65536,
-    )
-    assert _m31_route.route(config, with_host_cache, (10, 7)).__name__ == _M31_TARGETS["tp2"][1]
-    unchunked = _llm_args("auto", kv_cache_config=dict(dtype="nvfp4"), max_seq_len=65536)
-    assert _m31_route.route(config, unchunked, (10, 7)).__name__ == _M31_TARGETS["tp2"][1]
-
-
-@pytest.mark.parametrize("topology", ["tp2", "dep"])
-def test_minimax_m3_1_route_declines_a_windowed_drafter_on_a_generation_worker(
-    _m31_route, monkeypatch, tmp_path, topology
-):
-    """A disaggregated generation worker does not receive the drafter's windowed KV from the context worker on this
-    engine; the context worker itself is unaffected."""
-    from tensorrt_llm._torch.modeling_v2._router_index import NoTarget
-
+    """The disaggregated deployment with the windowed DSpark drafter (a 4096-token window, chunked prefill, no host
+    KV cache, a KV cache transceiver) lands on every target: each one runs the drafter's separate draft pool and
+    ships or receives its context window."""
     spec_config = _m31_dspark(tmp_path, sliding_window=4096)
     config = _m31_model_config(topology, spec_config)
-    args = _llm_args("auto", kv_cache_config=dict(dtype="nvfp4"), max_seq_len=65536)
-    monkeypatch.setenv("TRTLLM_DISAGG_ROLE", "generation")
-    with pytest.raises(NoTarget, match="disaggregated generation worker"):
-        _m31_route.route(config, args, (10, 7))
-    monkeypatch.setenv("TRTLLM_DISAGG_ROLE", "context")
+    args = _llm_args(
+        "require",
+        kv_cache_config=dict(dtype="nvfp4", host_cache_size=0),
+        enable_chunked_prefill=True,
+        max_seq_len=1048576,
+        cache_transceiver_config=dict(backend="NIXL"),
+    )
+    if role is not None:
+        monkeypatch.setenv("TRTLLM_DISAGG_ROLE", role)
     assert _m31_route.route(config, args, (10, 7)).__name__ == _M31_TARGETS[topology][1]
 
 
 def test_minimax_m3_1_route_declines_when_the_kv_pool_is_not_zeroed(_m31_route, monkeypatch):
-    """The targets rely on the engine's zero-initialized MSA KV pool when the engine has no hook for it."""
+    """The targets read unwritten page tails of the MSA KV pool, which the engine zero-initializes by default."""
     from tensorrt_llm._torch.modeling_v2._router_index import NoTarget
-    from tensorrt_llm._torch.modeling_v2.models.minimax_m3 import runtime_hooks_compat
 
-    if runtime_hooks_compat.has_hook("msa_kv_cache_fixes"):
-        pytest.skip("this engine carries the MSA KV cache fixes as a hook")
     monkeypatch.setenv("TRTLLM_M3_KV_POOL_ZERO_INIT", "0")
     with pytest.raises(NoTarget, match="must be zero-initialized"):
         _m31_route.route(_m31_model_config("tp2"), _m3_llm_args("auto", "nvfp4"), (10, 7))

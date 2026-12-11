@@ -304,19 +304,27 @@ def test_disagg_prealloc_credit_consumption_revert_fallback_and_exclusions(
     assert mgr._prepare_disagg_gen_init_cache(_make_req(8, 100, 100))
     assert kv_tight.capacity == 100 and 8 not in mgr._disagg_prealloc_credit
 
-    # Speculative rewind with overlap scheduler returns unused slots back to credit without shrinking.
+    # Speculative rewind with overlap scheduler: use distinct per-step credit amounts (6 then 0)
+    # so popping FIFO vs LIFO produces distinguishable capacity/credit outcomes.
+    mgr_fifo = _make_stub_manager(
+        tpb=32, max_seq_len=512, max_draft_len=5, disagg_gen_prealloc_tokens=6
+    )
+    mgr_fifo.prepare_context_cache = lambda req: 0
     kv_ov = _FakeKvCache(capacity=0, history_length=0)
-    mgr.kv_cache_map[9] = kv_ov
-    assert mgr._prepare_disagg_gen_init_cache(_make_req(9, 100, 100))
-    assert kv_ov.capacity == 196 and mgr._disagg_prealloc_credit[9] == 96
+    mgr_fifo.kv_cache_map[9] = kv_ov
+    assert mgr_fifo._prepare_disagg_gen_init_cache(_make_req(9, 100, 100))
+    assert kv_ov.capacity == 106 and mgr_fifo._disagg_prealloc_credit[9] == 6
     s1 = _make_req(9, 100, 100, draft_len=5)
-    assert mgr.try_allocate_generation(s1)
+    assert mgr_fifo.try_allocate_generation(s1)  # consumes all 6 credits, capacity stays 106
+    assert kv_ov.capacity == 106 and 9 not in mgr_fifo._disagg_prealloc_credit
     s2 = _make_req(9, 100, 100, draft_len=5)
-    assert mgr.try_allocate_generation(s2)
-    assert kv_ov.capacity == 196 and mgr._disagg_prealloc_credit[9] == 84
+    assert mgr_fifo.try_allocate_generation(s2)  # consumes 0 credits, grows capacity to 112
+    assert kv_ov.capacity == 112
+    # Finishing s1 with 4 unused slots pops s1's 6-credit entry (FIFO) and restores 4 credits
+    # without shrinking; popping s2's 0-credit entry (LIFO) would shrink kv_ov to 108.
     s1.max_beam_num_tokens, s1.py_num_accepted_draft_tokens, s1.py_rewind_len = 102, 1, 4
-    mgr.update_resources(types.SimpleNamespace(generation_requests=[s1]))
-    assert kv_ov.capacity == 196 and mgr._disagg_prealloc_credit[9] == 88
+    mgr_fifo.update_resources(types.SimpleNamespace(generation_requests=[s1]))
+    assert kv_ov.capacity == 112 and mgr_fifo._disagg_prealloc_credit[9] == 4
 
     # Prealloc cap must never shrink base_target when base_target already exceeds max_cap.
     kv_near_max = _FakeKvCache(capacity=0, history_length=0)
@@ -325,13 +333,15 @@ def test_disagg_prealloc_credit_consumption_revert_fallback_and_exclusions(
     assert mgr._prepare_disagg_gen_init_cache(req_near_max)
     assert kv_near_max.capacity == 514 and 101 not in mgr._disagg_prealloc_credit
 
-    # revert_unexecuted_context_chunk must drop prealloc credit when rolling back capacity.
+    # revert_unexecuted_context_chunk must drop prealloc credit and release extra capacity.
     kv_ctx = _FakeKvCache(capacity=0, history_length=0)
     mgr.kv_cache_map[10] = kv_ctx
     req_ctx = _make_req(10, 100, 100)
     assert mgr._prepare_disagg_gen_init_cache(req_ctx)
-    assert 10 in mgr._disagg_prealloc_credit and req_ctx.py_ctx_pre_resize_cap == 0
+    assert kv_ctx.capacity == 196 and 10 in mgr._disagg_prealloc_credit
+    assert req_ctx.py_ctx_pre_resize_cap == 0
     mgr.revert_unexecuted_context_chunk(req_ctx)
+    assert kv_ctx.capacity == kv_ctx.history_length == 100
     assert 10 not in mgr._disagg_prealloc_credit and 10 not in mgr._disagg_prealloc_inflight_used
 
     # Sparse KV offload and KV compression managing history (e.g. TriAttention) must be excluded.
@@ -571,12 +581,102 @@ def test_early_donor_rank_gate_wiring(monkeypatch: pytest.MonkeyPatch) -> None:
     assert started_calls == [{"dev": 0, "prefer_gpu_numa_node": False}]
 
 
+@pytest.mark.cpu_only
+def test_constructor_donor_min_rank_host_tier_sizing(monkeypatch: pytest.MonkeyPatch) -> None:
+    """KVCacheManagerV2.__init__ subtracts only unstarted donating co-located ranks when min_rank > 0."""
+    import socket
+
+    from tensorrt_llm._torch.pyexecutor.kv_cache import kv_cache_manager_v2 as kv2_mod
+
+    gib = 1 << 30
+    donor_size = 10 * gib
+    gpu_quota = 40 * gib
+    mem_available = 60 * gib
+    host = socket.gethostname()
+
+    # 4 co-located ranks, min_rank=2: ranks 0-1 skipped, rank 2 already started, rank 3 pending.
+    # Subtracting only the 1 pending donor leaves 50 GiB available (vs 20 GiB if 4*10 GiB subtracted).
+    entries = [
+        (host, False, False),
+        (host, False, False),
+        (host, True, True),
+        (host, True, False),
+    ]
+    fake_dist = types.SimpleNamespace(
+        local_world_size=4,
+        allgather=lambda _v: entries,
+        allreduce=lambda v, **_kw: v,
+    )
+    monkeypatch.setattr(kv2_mod.Distributed, "get", staticmethod(lambda _m: fake_dist))
+    monkeypatch.setattr(
+        kv2_mod,
+        "get_host_memory_limits",
+        lambda _m: kv2_mod.HostMemoryLimits(4, float(mem_available), float("inf")),
+    )
+    monkeypatch.setattr(kv2_mod, "is_device_integrated", lambda: False)
+    monkeypatch.setattr(torch.cuda, "Stream", lambda: types.SimpleNamespace(cuda_stream=0))
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+
+    class _CapturedQuota(Exception):
+        def __init__(self, host_quota: int) -> None:
+            self.host_quota = host_quota
+
+    def capture_alloc(
+        self: KVCacheManagerV2, config: KVCacheManagerConfig, **_kwargs: object
+    ) -> None:
+        host_tiers = [t for t in config.cache_tiers if isinstance(t, HostCacheTierConfig)]
+        raise _CapturedQuota(host_tiers[0].quota if host_tiers else 0)
+
+    monkeypatch.setattr(KVCacheManagerV2, "_allocate_cache_pools", capture_alloc)
+    monkeypatch.setattr(KVCacheManagerV2, "_add_remote_level", lambda self, _rc, _tiers: None)
+
+    expected_host_quota = kv2_mod._compute_auto_host_tier_quota(
+        gpu_quota,
+        4,
+        float(mem_available - donor_size),
+        float("inf"),
+        shares_device_memory=False,
+        pins_offloaded_history=False,
+    )
+    wrong_all_ranks_quota = kv2_mod._compute_auto_host_tier_quota(
+        gpu_quota,
+        4,
+        float(mem_available - 4 * donor_size),
+        float("inf"),
+        shares_device_memory=False,
+        pins_offloaded_history=False,
+    )
+    assert expected_host_quota > wrong_all_ranks_quota
+
+    with pytest.raises(_CapturedQuota) as exc_info:
+        KVCacheManagerV2(
+            KvCacheConfig(
+                max_gpu_total_bytes=gpu_quota,
+                remote_cache_config=RemoteCacheConfig(
+                    directory="d", donor=RemoteDonorConfig(size=donor_size, min_rank=2)
+                ),
+            ),
+            CacheType.SELF,
+            num_layers=1,
+            num_kv_heads=2,
+            head_dim=64,
+            tokens_per_block=16,
+            max_seq_len=128,
+            max_batch_size=2,
+            mapping=Mapping(world_size=4, rank=0, tp_size=4, pp_size=1),
+            dtype=DataType.HALF,
+            vocab_size=1024,
+            execution_stream=types.SimpleNamespace(cuda_stream=0),
+        )
+    assert exc_info.value.host_quota == expected_host_quota
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @pytest.mark.parametrize("windows", [[64, 512], [64, 70]])
 def test_gpu_swa_lazy_sync_bitwise_equivalent_to_default(windows: list[int]) -> None:
     from cuda.bindings import driver as drv
 
-    def run_trace(lazy_sync: bool) -> tuple[int, list[bytes]]:
+    def run_trace(lazy_sync: bool) -> tuple[int, list[bytes], list[bytes]]:
         mgr = KVCacheManagerV2(
             KvCacheConfig(
                 max_gpu_total_bytes=64 << 20,
@@ -600,65 +700,94 @@ def test_gpu_swa_lazy_sync_bitwise_equivalent_to_default(windows: list[int]) -> 
         try:
             assert mgr._can_defer_decode_resize() is lazy_sync
             kv = mgr.impl.create_kv_cache(id=1)
-            kv.stop_committing()
-            assert kv.resume(mgr._stream.cuda_stream) and kv.resize(20, 20)
             mgr.kv_cache_map[1] = kv
             mgr.index_mapper.add_new_sequence(1)
-            base_addr = int(mgr.impl.get_mem_pool_base_address(0, Role.KEY))
-            stride = int(mgr.impl.get_page_stride(0, Role.KEY))
-            key_bytes = mgr.get_layer_bytes_per_token(0, Role.KEY) * 16
-            window_size = windows[0]
-            written_blocks: set[int] = set()
+            kv.stop_committing()
+            assert kv.resume(mgr._stream.cuda_stream) and kv.resize(20, 20)
+            base_addrs = [int(mgr.impl.get_mem_pool_base_address(i, Role.KEY)) for i in range(2)]
+            strides = [int(mgr.impl.get_page_stride(i, Role.KEY)) for i in range(2)]
+            key_bytes = [mgr.get_layer_bytes_per_token(i, Role.KEY) * 16 for i in range(2)]
+            written_blocks: list[set[int]] = [set(), set()]
             saw_deferred = False
+            checked_second_boundary = False
             cur_tokens = 20
             for step in range(36):
                 accepted = step % 4
                 req = _make_req(1, 20, cur_tokens, draft_len=3)
                 assert mgr.try_allocate_generation(req)
-                swa_indices = list(kv.get_base_page_indices(0))
-                first_live = max(0, (cur_tokens - window_size) // 16)
-                last_live = (cur_tokens - 1) // 16
-                for blk in range(first_live, last_live + 1):
-                    assert swa_indices[blk] >= 0
-                    if blk not in written_blocks:
-                        payload = torch.full((key_bytes,), (blk * 29 + 7) & 0xFF, dtype=torch.uint8)
-                        (err,) = drv.cuMemcpyHtoDAsync(
-                            base_addr + int(swa_indices[blk]) * stride,
-                            payload.data_ptr(),
-                            key_bytes,
-                            mgr._stream.cuda_stream,
-                        )
-                        assert err == drv.CUresult.CUDA_SUCCESS
-                        written_blocks.add(blk)
+                for layer_idx, w in enumerate(windows):
+                    indices = list(kv.get_base_page_indices(layer_idx))
+                    first_live = 0 if w >= 256 else max(0, (cur_tokens - w) // 16)
+                    last_live = (cur_tokens - 1) // 16
+                    for blk in range(first_live, last_live + 1):
+                        assert indices[blk] >= 0
+                        if blk not in written_blocks[layer_idx]:
+                            val = (blk * (29 + layer_idx * 14) + 7) & 0xFF
+                            payload = torch.full((key_bytes[layer_idx],), val, dtype=torch.uint8)
+                            (err,) = drv.cuMemcpyHtoDAsync(
+                                base_addrs[layer_idx] + int(indices[blk]) * strides[layer_idx],
+                                payload.data_ptr(),
+                                key_bytes[layer_idx],
+                                mgr._stream.cuda_stream,
+                            )
+                            assert err == drv.CUresult.CUDA_SUCCESS
+                            written_blocks[layer_idx].add(blk)
                 cur_tokens += 1 + accepted
                 req.max_beam_num_tokens, req.py_num_accepted_draft_tokens = cur_tokens, accepted
                 req.py_rewind_len = 3 - accepted
                 mgr.update_resources(types.SimpleNamespace(generation_requests=[req]))
                 if kv.history_length < (mgr.get_history_length(req) or 0):
                     saw_deferred = True
-            assert saw_deferred is lazy_sync
+                # Verify layer 1 immediately at its own SWA boundary (history >= 85 for window=70).
+                logical_hist = mgr.get_history_length(req) or 0
+                if not checked_second_boundary and logical_hist >= 85:
+                    checked_second_boundary = True
+                    l1_indices = list(kv.get_base_page_indices(1))
+                    if windows[1] == 70:
+                        assert l1_indices[0] < 0
+                        readback = torch.empty((key_bytes[1],), dtype=torch.uint8)
+                        for blk in range(1, logical_hist // 16 + 1):
+                            if blk in written_blocks[1]:
+                                assert l1_indices[blk] >= 0
+                                (err,) = drv.cuMemcpyDtoHAsync(
+                                    readback.data_ptr(),
+                                    base_addrs[1] + int(l1_indices[blk]) * strides[1],
+                                    key_bytes[1],
+                                    mgr._stream.cuda_stream,
+                                )
+                                assert err == drv.CUresult.CUDA_SUCCESS
+                                mgr._stream.synchronize()
+                                expected_val = (blk * 43 + 7) & 0xFF
+                                assert torch.all(readback == expected_val)
+                    else:
+                        assert l1_indices[0] >= 0
+            assert saw_deferred is lazy_sync and checked_second_boundary
             done = _make_req(1, 20, cur_tokens, state=LlmRequestState.GENERATION_COMPLETE)
             mgr.update_resources(types.SimpleNamespace(generation_requests=[done]))
             final_hist = kv.history_length
-            swa_indices = list(kv.get_base_page_indices(0))
-            first_live = max(0, (final_hist - window_size) // 16)
-            assert first_live > 0 and all(swa_indices[b] < 0 for b in range(first_live))
-            live_bytes: list[bytes] = []
-            readback = torch.empty((key_bytes,), dtype=torch.uint8)
-            for blk in range(first_live, (final_hist - 1) // 16 + 1):
-                assert swa_indices[blk] >= 0
-                (err,) = drv.cuMemcpyDtoHAsync(
-                    readback.data_ptr(),
-                    base_addr + int(swa_indices[blk]) * stride,
-                    key_bytes,
-                    mgr._stream.cuda_stream,
-                )
-                assert err == drv.CUresult.CUDA_SUCCESS
-                mgr._stream.synchronize()
-                live_bytes.append(bytes(readback.tolist()))
-            mgr._remove_kv_cache(1)
-            return final_hist, live_bytes
+            layer_live_bytes: list[list[bytes]] = [[], []]
+            for layer_idx, w in enumerate(windows):
+                indices = list(kv.get_base_page_indices(layer_idx))
+                first_live = 0 if w >= 256 else max(0, (final_hist - w) // 16)
+                if w < 256:
+                    assert first_live > 0 and all(indices[b] < 0 for b in range(first_live))
+                else:
+                    assert indices[0] >= 0
+                readback = torch.empty((key_bytes[layer_idx],), dtype=torch.uint8)
+                for blk in range(first_live, (final_hist - 1) // 16 + 1):
+                    assert indices[blk] >= 0
+                    (err,) = drv.cuMemcpyDtoHAsync(
+                        readback.data_ptr(),
+                        base_addrs[layer_idx] + int(indices[blk]) * strides[layer_idx],
+                        key_bytes[layer_idx],
+                        mgr._stream.cuda_stream,
+                    )
+                    assert err == drv.CUresult.CUDA_SUCCESS
+                    mgr._stream.synchronize()
+                    layer_live_bytes[layer_idx].append(bytes(readback.tolist()))
+            return final_hist, layer_live_bytes[0], layer_live_bytes[1]
         finally:
+            mgr._remove_kv_cache(1)
             mgr.shutdown()
 
     assert run_trace(lazy_sync=True) == run_trace(lazy_sync=False)
@@ -691,11 +820,11 @@ def test_gpu_swa_lazy_sync_exhausted_pool_releases_stale_block_on_growth() -> No
     try:
         assert mgr._can_defer_decode_resize()
         kv = mgr.impl.create_kv_cache(id=1)
+        mgr.kv_cache_map[1] = kv
+        mgr.index_mapper.add_new_sequence(1)
         kv.stop_committing()
         # Start at history=64, capacity=80 (5 blocks: 0..4). At history=79 block 0 is stale.
         assert kv.resume(mgr._stream.cuda_stream) and kv.resize(80, 64)
-        mgr.kv_cache_map[1] = kv
-        mgr.index_mapper.add_new_sequence(1)
         mgr._logical_cap[1] = 80
         mgr._cpp_cap[1] = 80
         # Hold deferred history=79 where SWA layer 0 block 0 is newly stale (stale=[0,1)).
@@ -713,6 +842,7 @@ def test_gpu_swa_lazy_sync_exhausted_pool_releases_stale_block_on_growth() -> No
             next_id += 1
             f.stop_committing()
             assert f.resume(mgr._stream.cuda_stream) and f.resize(take_blks * 16, take_blks * 16)
+            assert mgr.impl.get_storage_statistics(CacheLevel(0))[swa_pg].free < free_swa
         assert mgr.impl.get_storage_statistics(CacheLevel(0))[swa_pg].free == 0
 
         # Growth to 81 -> target_cpp=96 needs 1 SWA slot with 0 free; fallback flushes history=79

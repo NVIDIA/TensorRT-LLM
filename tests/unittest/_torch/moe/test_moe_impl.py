@@ -908,8 +908,13 @@ def test_fp4_block_scale_moe_decode_tuning(
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("do_finalize", [False, True])
+@pytest.mark.parametrize("decode_tuning", [False, True])
+@pytest.mark.parametrize("sm103_lowm_moe_rows", [0, 48])
 def test_fp4_block_scale_decode_tactic_key_matches_tuning(
-    monkeypatch: pytest.MonkeyPatch, do_finalize: bool
+    monkeypatch: pytest.MonkeyPatch,
+    do_finalize: bool,
+    decode_tuning: bool,
+    sm103_lowm_moe_rows: int,
 ) -> None:
     """``decode_tactic`` finds the entry the MoE op's own lookup finds for a call of that ``do_finalize``: the
     entry is stored under the runner, tuning config and shapes that ``_run_fp4_block_scale_moe`` builds. A
@@ -917,12 +922,14 @@ def test_fp4_block_scale_decode_tactic_key_matches_tuning(
     from tensorrt_llm._torch.autotuner import AutoTunerProfilingCache
     from tensorrt_llm._torch.custom_ops.trtllm_gen_custom_ops import _run_fp4_block_scale_moe
     from tensorrt_llm._torch.moe.fused_moe.routing import RenormalizeMoeRoutingMethod
+    from tensorrt_llm._torch.moe.fused_moe.trtllm_gen import decode_moe
     from tensorrt_llm._torch.moe.fused_moe.trtllm_gen.fp4_block_scale import (
         TRTLLMGenFp4BlockScaleBase,
     )
     from tensorrt_llm._torch.moe.fused_moe.trtllm_gen.kernel_inputs import to_trtllm_gen_act_type
     from tensorrt_llm._torch.utils import ActivationType
 
+    monkeypatch.setattr(decode_moe, "sm103_lowm_moe_supported", lambda *_a, **_kw: True)
     tuned_tactic = [8, 3]
     # Bypasses __init__, which queries the device.
     cache = AutoTunerProfilingCache.__new__(AutoTunerProfilingCache)
@@ -950,7 +957,7 @@ def test_fp4_block_scale_decode_tactic_key_matches_tuning(
         "get",
         (classmethod(lambda cls: tuner)),
     )
-    num_slots, top_k, num_local, inter, hidden, m = 512, 10, 64, 512, 4096, 14
+    num_slots, top_k, num_local, inter, hidden, m = 512, 10, 64, 512, 4096, 20
 
     def meta(*shape):
         return torch.empty(shape, dtype=torch.uint8, device="meta")
@@ -964,7 +971,9 @@ def test_fp4_block_scale_decode_tactic_key_matches_tuning(
         activation_type=ActivationType.Swiglu,
         max_num_tokens=8192,
         use_dp=False,
-        decode_tuning=True,
+        decode_tuning=decode_tuning,
+        cute_fc2_rows=16,
+        sm103_lowm_moe_rows=sm103_lowm_moe_rows,
         bias=False,
         act_alpha=None,
         act_beta=None,
@@ -1016,6 +1025,8 @@ def test_fp4_block_scale_decode_tactic_key_matches_tuning(
             tune_max_num_tokens=backend.max_num_tokens,
             use_dp=backend.use_dp,
             decode_tuning=backend.decode_tuning,
+            cute_fc2_rows=0 if decode_tuning else backend.cute_fc2_rows,
+            sm103_lowm_moe_rows=backend.sm103_lowm_moe_rows,
         )
     assert (
         TRTLLMGenFp4BlockScaleBase.decode_tactic(
@@ -1025,15 +1036,158 @@ def test_fp4_block_scale_decode_tactic_key_matches_tuning(
         )
         == tuned_tactic
     )
-    # The other do_finalize runs other kernels and is tuned apart.
-    assert (
-        TRTLLMGenFp4BlockScaleBase.decode_tactic(
-            (backend),
-            m,
-            not do_finalize,
+    if decode_tuning or sm103_lowm_moe_rows > 0:
+        # The other do_finalize runs other kernels and is tuned apart.
+        assert (
+            TRTLLMGenFp4BlockScaleBase.decode_tactic(
+                (backend),
+                m,
+                not do_finalize,
+            )
+            is None
         )
-        is None
+
+
+@pytest.mark.cpu_only
+def test_fp4_block_scale_sm103_cache_key_gating(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The SM103 tuning cache key tag is added only when native SM103 kernels can run:
+    non-SM103 GPUs (e.g., B200) and finalized/ADP calls keep the stock key so existing caches hit,
+    while unfinalized GB300 calls with ``decode_tuning=False`` are keyed apart from finalized ones."""
+    from tensorrt_llm._torch.custom_ops.trtllm_gen_custom_ops import FP4BlockScaleMoERunner
+    from tensorrt_llm._torch.moe.fused_moe.trtllm_gen import decode_moe
+
+    def _uid(
+        *,
+        sm103: bool,
+        sm103_rows: int,
+        do_finalize: bool = False,
+        decode_tuning: bool = False,
+        use_dp: bool = False,
+        inter: int = 576,
+        act_type: int = 0,
+    ):
+        with monkeypatch.context() as mp:
+            mp.setattr(decode_moe, "sm103_lowm_moe_supported", lambda *_a, **_kw: sm103)
+            runner = FP4BlockScaleMoERunner(
+                384, 6, None, None, inter, 0, 192, 2.5, 1, do_finalize, act_type,
+                use_dp=use_dp, decode_tuning=decode_tuning,
+                cute_fc2_rows=16, sm103_lowm_moe_rows=sm103_rows,
+            )  # fmt: skip
+        return runner.unique_id()
+
+    # B200 (non-SM103): declaring sm103_lowm_moe_rows=48 must preserve the exact stock cache key.
+    for do_finalize in (False, True):
+        for decode_tuning in (False, True):
+            assert _uid(
+                sm103=False, sm103_rows=48, do_finalize=do_finalize, decode_tuning=decode_tuning
+            ) == _uid(
+                sm103=False, sm103_rows=0, do_finalize=do_finalize, decode_tuning=decode_tuning
+            )
+
+    # GB300 with decode_tuning=False: finalized keeps the stock key; unfinalized is keyed apart.
+    stock_key = _uid(sm103=True, sm103_rows=0, do_finalize=True, decode_tuning=False)
+    gb300_fin = _uid(sm103=True, sm103_rows=48, do_finalize=True, decode_tuning=False)
+    gb300_unfin = _uid(sm103=True, sm103_rows=48, do_finalize=False, decode_tuning=False)
+    assert gb300_fin == stock_key
+    assert gb300_unfin != gb300_fin
+    assert ("sm103_lowm", 48) == gb300_unfin[4:6]
+
+    # ADP, non-SwiGlu, and unaligned intermediate sizes never run native kernels -> stock key.
+    assert _uid(sm103=True, sm103_rows=48, use_dp=True) == _uid(
+        sm103=True, sm103_rows=0, use_dp=True
     )
+    assert _uid(sm103=True, sm103_rows=48, act_type=1) == _uid(sm103=True, sm103_rows=0, act_type=1)
+    assert _uid(sm103=True, sm103_rows=48, inter=544) == _uid(sm103=True, sm103_rows=0, inter=544)
+
+
+@pytest.mark.cpu_only
+def test_fp4_block_scale_split_rows_tuning_buckets(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``split_rows`` gives rows right above each SM103 kernel-switch cutoff their own tuning
+    bucket so cubin runs above a cutoff never inherit a tactic profiled on native kernels."""
+    from tensorrt_llm._torch.custom_ops.trtllm_gen_custom_ops import FP4BlockScaleMoERunner
+    from tensorrt_llm._torch.moe.fused_moe.trtllm_gen import decode_moe
+
+    cfg_std = FP4BlockScaleMoERunner.get_tuning_config(1, decode_tuning=False, split_rows=(16, 48))
+    spec_std = cfg_std.dynamic_tensor_specs[0]
+    assert 17 in spec_std.gen_tuning_buckets and 49 in spec_std.gen_tuning_buckets
+    rule_std = spec_std.map_to_tuning_buckets
+    assert (
+        rule_std(16),
+        rule_std(17),
+        rule_std(31),
+        rule_std(32),
+        rule_std(48),
+        rule_std(49),
+        rule_std(63),
+        rule_std(64),
+    ) == (16, 17, 17, 32, 32, 49, 49, 64)
+
+    cfg_dec = FP4BlockScaleMoERunner.get_tuning_config(1, decode_tuning=True, split_rows=(48,))
+    spec_dec = cfg_dec.dynamic_tensor_specs[0]
+    assert 49 in spec_dec.gen_tuning_buckets
+    rule_dec = spec_dec.map_to_tuning_buckets
+    assert (rule_dec(48), rule_dec(49), rule_dec(55), rule_dec(56)) == (48, 49, 49, 56)
+
+    # Verify the split points FP4BlockScaleMoERunner.__init__ constructs for each mode.
+    def _runner_rule(
+        *, sm103: bool, decode_tuning: bool = False, use_dp: bool = False, do_finalize: bool = False
+    ):
+        with monkeypatch.context() as mp:
+            mp.setattr(decode_moe, "sm103_lowm_moe_supported", lambda *_a, **_kw: sm103)
+            runner = FP4BlockScaleMoERunner(
+                256, 8, None, None, 512, 0, 256, None, 1, do_finalize, 0,
+                use_dp=use_dp, decode_tuning=decode_tuning, cute_fc2_rows=16, sm103_lowm_moe_rows=48,
+            )  # fmt: skip
+        return runner.tuning_config.dynamic_tensor_specs[0].map_to_tuning_buckets
+
+    r_sm103 = _runner_rule(sm103=True)
+    assert (r_sm103(17), r_sm103(31), r_sm103(49)) == (17, 17, 49)
+    r_dec = _runner_rule(sm103=True, decode_tuning=True)
+    assert (r_dec(17), r_dec(49)) == (16, 49)
+    r_fin = _runner_rule(sm103=True, do_finalize=True)
+    assert (r_fin(17), r_fin(49)) == (16, 32)
+    r_dp = _runner_rule(sm103=True, use_dp=True)
+    assert (r_dp(17), r_dp(49)) == (16, 32)
+    r_off = _runner_rule(sm103=False)
+    assert (r_off(17), r_off(49)) == (16, 32)
+
+
+@pytest.mark.cpu_only
+def test_sm103_lowm_moe_supported_device_probing(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Device probing fails closed on CPU and SM100 while probing explicit CUDA indices."""
+    import contextlib
+
+    from tensorrt_llm._torch.moe.fused_moe.trtllm_gen import decode_moe
+
+    assert not decode_moe.sm103_lowm_moe_supported(torch.device("cpu"))
+    active_dev = [-1]
+
+    @contextlib.contextmanager
+    def _track_device(idx):
+        prev = active_dev[0]
+        active_dev[0] = idx
+        try:
+            yield
+        finally:
+            active_dev[0] = prev
+
+    try:
+        with monkeypatch.context() as mp:
+            decode_moe._sm103_lowm_moe_supported_for_device.cache_clear()
+            caps = {0: (10, 0), 1: (10, 3)}
+            mp.setattr(torch.cuda, "is_available", lambda: True)
+            mp.setattr(torch.cuda, "get_device_capability", lambda idx: caps[idx])
+            mp.setattr(torch.cuda, "device", _track_device)
+            mp.setattr(
+                torch.ops.trtllm,
+                "sm103_lowm_moe_supported",
+                lambda: active_dev[0] == 1,
+                raising=False,
+            )
+            assert not decode_moe.sm103_lowm_moe_supported(torch.device("cuda:0"))
+            assert decode_moe.sm103_lowm_moe_supported(torch.device("cuda:1"))
+    finally:
+        decode_moe._sm103_lowm_moe_supported_for_device.cache_clear()
 
 
 @pytest.mark.cpu_only
@@ -5882,6 +6036,101 @@ def test_megamoe_genphase_defaults_build_the_genphase_kernel(
     assert properties.supports_direct_inputs
 
 
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    ("opt_in", "world_size", "max_tokens_per_rank", "hidden_size", "expected_sf_plain"),
+    [
+        # Default OFF (env unset or "0"), including large EP32 workloads.
+        (None, 32, 1024, 6144, False),
+        ("0", 32, 1024, 4608, False),
+        # Explicit opt-in ("1"): enabled on measured EP32 shapes >= 4 MiB and row <= 512 B.
+        ("1", 32, 342, 6144, True),
+        ("1", 32, 1024, 4608, True),
+        ("1", 32, 1024, 8192, True),
+        # Explicit opt-in boundaries that stay on LL: < 4 MiB, non-EP32, hidden > 8192.
+        ("1", 32, 341, 6144, False),
+        ("1", 4, 1024, 6144, False),
+        ("1", 16, 1024, 6144, False),
+        ("1", 64, 256, 6144, False),
+        ("1", 32, 1024, 8448, False),
+    ],
+)
+def test_megamoe_genphase_sf_plain_transport_selection(
+    monkeypatch: pytest.MonkeyPatch,
+    opt_in: Optional[str],
+    world_size: int,
+    max_tokens_per_rank: int,
+    hidden_size: int,
+    expected_sf_plain: bool,
+) -> None:
+    from tensorrt_llm._torch.moe.custom_ops import cute_dsl_megamoe_custom_op as megamoe_op
+
+    if not megamoe_op.IS_MEGAMOE_OP_AVAILABLE:
+        pytest.skip(str(megamoe_op.MEGAMOE_OP_UNAVAILABLE_REASON))
+    from tensorrt_llm._torch.moe.kernels import megamoe_kernels
+
+    if opt_in is None:
+        monkeypatch.delenv("MEGAMOE_GENPHASE_SF_PLAIN_TRANSPORT", raising=False)
+    else:
+        monkeypatch.setenv("MEGAMOE_GENPHASE_SF_PLAIN_TRANSPORT", opt_in)
+
+    built = []
+
+    class ObservedGenphase(megamoe_kernels.RubinInferenceGenphaseMegaMoE):
+        def __init__(self, problem_desc: Any, impl_desc: Any) -> None:
+            super().__init__(problem_desc, impl_desc)
+            built.append(self)
+
+    monkeypatch.setattr(megamoe_kernels, "RubinInferenceGenphaseMegaMoE", ObservedGenphase)
+    monkeypatch.setattr(megamoe_op, "RubinInferenceGenphaseMegaMoE", ObservedGenphase)
+    monkeypatch.setattr(megamoe_op, "get_sm_version", lambda: 107)
+    monkeypatch.setattr(megamoe_op, "_max_active_clusters", lambda size, *args: 184 // size)
+    properties = megamoe_op.query_megamoe_kernel_properties(
+        world_size=world_size,
+        num_topk=4,
+        num_experts_per_rank=4,
+        hidden_size=hidden_size,
+        intermediate_size_per_partition=3072,
+        expand_intermediate_size_per_partition=6144,
+        max_tokens_per_rank=max_tokens_per_rank,
+        apply_topk_in_fc1=True,
+        swiglu_alpha=1.702,
+        swiglu_beta=1.0,
+    )
+    assert properties.supports_direct_inputs
+    assert built and built[-1].token_comm.sf_plain_transport is expected_sf_plain
+
+
+@pytest.mark.cpu_only
+def test_megamoe_genphase_sf_plain_transport_unique_id_separates_caches(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tensorrt_llm._torch.moe.custom_ops import cute_dsl_megamoe_custom_op as megamoe_op
+
+    if not megamoe_op.IS_MEGAMOE_OP_AVAILABLE:
+        pytest.skip(str(megamoe_op.MEGAMOE_OP_UNAVAILABLE_REASON))
+    monkeypatch.setattr(megamoe_op, "get_sm_version", lambda: 107)
+    kwargs = dict(
+        world_size=32,
+        local_rank=0,
+        num_topk=4,
+        num_experts_per_rank=4,
+        hidden_size=6144,
+        intermediate_size_per_partition=3072,
+        expand_intermediate_size_per_partition=6144,
+        max_tokens_per_rank=1024,
+        output_dtype=torch.bfloat16,
+        apply_topk_in_fc1=True,
+        swiglu_alpha=1.702,
+        swiglu_beta=1.0,
+    )
+    monkeypatch.delenv("MEGAMOE_GENPHASE_SF_PLAIN_TRANSPORT", raising=False)
+    default_runner = megamoe_op.Sm100MegaMoENvfp4Runner(**kwargs)
+    monkeypatch.setenv("MEGAMOE_GENPHASE_SF_PLAIN_TRANSPORT", "1")
+    opt_in_runner = megamoe_op.Sm100MegaMoENvfp4Runner(**kwargs)
+    assert default_runner.unique_id() != opt_in_runner.unique_id()
+
+
 # A small launch, and the per-rank prefill bucket of DeepSeek-V4-Pro under per-layer dynamic EPLB.
 _MEGAMOE_HELPER_TOKENS = 256
 _MEGAMOE_PREFILL_TOKENS = 8192
@@ -10237,3 +10486,450 @@ def test_cutedsl_mxfp8_fused_fc12_accuracy_ab(
     )
     assert fused_vs_oracle["cos"] >= 0.999, fused_vs_oracle
     assert fused_vs_ref["cos"] >= 0.999 and fused_vs_ref["rms_rel"] <= 0.05, fused_vs_ref
+
+
+@pytest.mark.cpu_only
+def test_megamoe_nvlink_barrier_mode_guards_and_fallback(monkeypatch):
+    from tensorrt_llm._torch.moe.custom_ops import cute_dsl_megamoe_custom_op as op
+
+    monkeypatch.delenv(op._NVLINK_BARRIER_MODE_ENV, raising=False)
+    assert op._megamoe_nvlink_barrier_mode(103, 4) == "lockfree_double_buffered"
+    assert op._megamoe_nvlink_barrier_mode(103, 32) == "lockfree_double_buffered"
+    assert op._megamoe_nvlink_barrier_mode(100, 16) == "lockfree_double_buffered"
+    # Fail-closed guards: world_size > 32 and Rubin SM107 must stay on standard barrier.
+    assert op._megamoe_nvlink_barrier_mode(103, 64) == "standard"
+    assert op._megamoe_nvlink_barrier_mode(107, 16) == "standard"
+
+    monkeypatch.setenv(op._NVLINK_BARRIER_MODE_ENV, "lockfree")
+    assert op._megamoe_nvlink_barrier_mode(103, 16) == "lockfree"
+    assert op._megamoe_nvlink_barrier_mode(103, 64) == "standard"
+    assert op._megamoe_nvlink_barrier_mode(107, 8) == "standard"
+
+    for off_value in ("standard", "0", "off", "false"):
+        monkeypatch.setenv(op._NVLINK_BARRIER_MODE_ENV, off_value)
+        assert op._megamoe_nvlink_barrier_mode(103, 16) == "standard"
+
+    monkeypatch.setenv(op._NVLINK_BARRIER_MODE_ENV, "bogus")
+    with pytest.raises(ValueError, match=op._NVLINK_BARRIER_MODE_ENV):
+        op._megamoe_nvlink_barrier_mode(103, 16)
+    # SM107 ignores the variable and never aborts on an invalid spelling.
+    assert op._megamoe_nvlink_barrier_mode(107, 16) == "standard"
+
+    # DEP32 and extra hot-expert slots resolve through the public default-tactic helper.
+    monkeypatch.delenv(op._NVLINK_BARRIER_MODE_ENV, raising=False)
+    for extra_slots in (0, 1, 2, 3):
+        for max_t, expected_table in (
+            (48, op._SM103_DSV41_FLASH_SMALL_RUNG_TACTICS),
+            (1024, op._SM103_DSV41_FLASH_DEFAULT_TACTICS),
+        ):
+            problem_key = op._megamoe_problem_key(
+                sm_version=103,
+                world_size=32,
+                num_topk=6,
+                num_experts_per_rank=384 // 32 + extra_slots,
+                hidden_size=5120,
+                intermediate_size_per_partition=2304,
+                expand_intermediate_size_per_partition=4608,
+                max_tokens_per_rank=max_t,
+                output_dtype=torch.bfloat16,
+                apply_topk_in_fc1=True,
+                gate_up_clamp=10.0,
+                swiglu_alpha=None,
+                swiglu_beta=None,
+                situ_beta=None,
+                situ_linear_beta=None,
+                in_kernel_fc2_reduce=False,
+                combine_format="bf16",
+            )
+            table_key = problem_key[:7] + problem_key[8:]
+            assert op._default_megamoe_tactic_for_key(
+                problem_key, num_tokens=max_t
+            ) == op._unpack_tactic(expected_table[table_key])
+
+
+@pytest.mark.cpu_only
+def test_megamoe_device_workspace_local_tail_parity_and_nvlink_barrier_guards():
+    cutlass = pytest.importorskip("cutlass")
+    from tensorrt_llm._torch.moe.kernels.cutedsl_megamoe.helpers.device_workspace import (
+        DeviceWorkspace,
+    )
+    from tensorrt_llm._torch.moe.kernels.cutedsl_megamoe.helpers.software_sync import NvlinkBarrier
+
+    for separate_tmp in (False, True):
+        ws_single = DeviceWorkspace(separate_tmp=separate_tmp)
+        ws_double = DeviceWorkspace(separate_tmp=separate_tmp)
+        ws_single.enable_tail_parity(local_tail_parity=False)
+        ws_double.enable_tail_parity(local_tail_parity=True)
+        for ws in (ws_single, ws_double):
+            ws.register("local_ctr", cutlass.Int32, (8,), buffer_space="local", reset="tail_reset")
+            ws.register(
+                "local_persist",
+                cutlass.Int32,
+                (1,),
+                buffer_space="local",
+                byte_alignment=16,
+                reset="zero_on_first_allocate",
+            )
+            ws.register("local_data", cutlass.Int32, (64,), buffer_space="local", reset="data")
+            ws.register(
+                "shared_ctr", cutlass.Int32, (8,), buffer_space="shared", reset="tail_reset"
+            )
+            ws.finalize()
+
+        tail_bytes = ws_single.tail_reset_bytes("local")
+        assert tail_bytes == 32
+        assert ws_double.offset("local_persist") == ws_single.offset("local_persist") + tail_bytes
+        assert (
+            ws_double.zero_on_allocate_bytes("local")
+            == ws_single.zero_on_allocate_bytes("local") + tail_bytes
+        )
+        assert ws_double.total_bytes("local") == ws_single.total_bytes("local") + tail_bytes
+        assert ws_double.tmp_bytes == ws_single.tmp_bytes
+
+    # NvlinkBarrier registers signal_ranks_region iff lockfree and world_size <= 32.
+    ws_lf = DeviceWorkspace()
+    bar_lf = NvlinkBarrier(world_size=32, barrier_id=1, lockfree_barrier=True, grid_sync_spin_ns=64)
+    assert bar_lf.lockfree_barrier is True
+    assert bar_lf.grid_sync_spin_ns == 64
+    bar_lf.register_device_workspace(ws_lf)
+    ws_lf.finalize()
+    assert ws_lf.nbytes(NvlinkBarrier.signal_ranks_region) == 32 * 32
+    assert ws_lf.offset(NvlinkBarrier.signal_ranks_region) + ws_lf.nbytes(
+        NvlinkBarrier.signal_ranks_region
+    ) <= ws_lf.zero_on_allocate_bytes("shared")
+
+    ws_wide = DeviceWorkspace()
+    bar_wide = NvlinkBarrier(world_size=64, barrier_id=1, lockfree_barrier=True)
+    assert bar_wide.lockfree_barrier is False
+    bar_wide.register_device_workspace(ws_wide)
+    ws_wide.finalize()
+    assert NvlinkBarrier.signal_ranks_region not in ws_wide._region_by_name
+
+
+@pytest.mark.cpu_only
+def test_megamoe_cache_key_and_fence_protocol_split_by_barrier_mode(monkeypatch):
+    from tensorrt_llm._torch.moe.custom_ops import cute_dsl_megamoe_custom_op as op
+
+    if not op.IS_MEGAMOE_OP_AVAILABLE:
+        pytest.skip("MegaMoE op unavailable")
+
+    class _FakeKernel:
+        require_zero_workspace_leading_bytes = (64, 128)
+
+        def __init__(self, mode: str) -> None:
+            self.nvlink_barrier_mode = mode
+
+    _, _, _, _, proto_v6 = op._megamoe_barrier_reset_slices(_FakeKernel("lockfree_double_buffered"))
+    _, _, _, _, proto_v5 = op._megamoe_barrier_reset_slices(_FakeKernel("lockfree"))
+    _, _, _, _, proto_std = op._megamoe_barrier_reset_slices(_FakeKernel("standard"))
+    assert len({proto_v6, proto_v5, proto_std}) == 3
+
+    runner = op.Sm100MegaMoENvfp4Runner.__new__(op.Sm100MegaMoENvfp4Runner)
+    runner.sm_version = 103
+    runner.world_size = 16
+    runner.weight_evict_first = True
+    runner.ugpu_weight_layout = "none"
+    runner.unique_id = lambda: ("fake",)
+    tactic = op._SM103_DSV41_FLASH_DEFAULT_TACTICS[
+        next(iter(op._SM103_DSV41_FLASH_DEFAULT_TACTICS))
+    ]
+
+    monkeypatch.setattr(op, "_max_active_clusters", lambda size, *args: 184 // size)
+    monkeypatch.setenv(op._NVLINK_BARRIER_MODE_ENV, "auto")
+    key_v6 = runner._tactic_cache_key(tactic)
+    monkeypatch.setenv(op._NVLINK_BARRIER_MODE_ENV, "lockfree")
+    key_v5 = runner._tactic_cache_key(tactic)
+    monkeypatch.setenv(op._NVLINK_BARRIER_MODE_ENV, "standard")
+    key_std = runner._tactic_cache_key(tactic)
+    assert len({key_v6, key_v5, key_std}) == 3
+
+    class _FakeDist:
+        ReduceOp = SimpleNamespace(MAX="MAX")
+
+        def __init__(self, peer_protocols):
+            self.peer_codes = [op._megamoe_protocol_tag_code(p) for p in peer_protocols]
+            self.calls = 0
+            self.last_group = None
+
+        def get_backend(self, group=None):
+            del group
+            return "gloo"
+
+        def all_reduce(self, tensor, op, group=None):
+            assert op == self.ReduceOp.MAX
+            assert tensor.dtype == torch.int64 and tensor.shape == (2,)
+            self.calls += 1
+            self.last_group = group
+            local_code = int(tensor[0].item())
+            codes = [local_code, *self.peer_codes]
+            tensor[0] = max(codes)
+            tensor[1] = max(-c for c in codes)
+
+    single_dist = _FakeDist([])
+    op._verify_megamoe_barrier_protocol_consensus(single_dist, 1, proto_v6)
+    assert single_dist.calls == 0
+
+    ep_group = object()
+    matching_dist = _FakeDist([proto_v6, proto_v6, proto_v6])
+    op._verify_megamoe_barrier_protocol_consensus(matching_dist, 4, proto_v6, group=ep_group)
+    assert matching_dist.calls == 1
+    assert matching_dist.last_group is ep_group
+
+    mismatched_dist = _FakeDist([proto_std, proto_v6, proto_v6])
+    with pytest.raises(RuntimeError, match=op._NVLINK_BARRIER_MODE_ENV):
+        op._verify_megamoe_barrier_protocol_consensus(mismatched_dist, 4, proto_v6)
+
+
+@pytest.mark.cpu_only
+def test_megamoe_kernel_barrier_mode_resolution_and_pdl_env_guard(monkeypatch):
+    cutlass = pytest.importorskip("cutlass")
+    import cutlass.utils as cutlass_utils
+    from cutlass.cute.nvgpu import OperandMajorMode
+
+    from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
+    from tensorrt_llm._torch.moe.kernels.cutedsl_megamoe.api import ImplDesc, ProblemDesc
+    from tensorrt_llm._torch.moe.kernels.cutedsl_megamoe.kernel_src.blackwell.inference.mega.block_scaled_swap_ab_mega_moe_kernel import (  # noqa: E501
+        BlockScaledSwapAbMegaMoeKernel,
+    )
+    from tensorrt_llm._torch.moe.kernels.cutedsl_megamoe.quant_def import CombineFormat
+
+    monkeypatch.setattr(
+        cutlass_utils,
+        "HardwareInfo",
+        lambda: SimpleNamespace(get_device_multiprocessor_count=lambda: 148),
+    )
+
+    reqs = BlockScaledSwapAbMegaMoeKernel.impl_desc_require()
+    assert {"nvlink_barrier_mode", "grid_sync_spin_ns", "sm_arch"} <= set(reqs)
+
+    def _build(*, world_size=4, **impl_overrides):
+        problem = ProblemDesc(
+            {
+                "expert_count": world_size * 4,
+                "intermediate_gateup_size": 512,
+                "hidden_size": 1024,
+                "quant_kind": "nvfp4",
+                "a_major_mode": OperandMajorMode.K,
+                "b_major_mode": OperandMajorMode.K,
+                "combine_format": CombineFormat.parse("bf16"),
+                "gate_up_clamp": None,
+                "world_size": world_size,
+                "topk": 4,
+                "topk_index_dtype": cutlass.Int64,
+                "max_tokens_per_rank": 128,
+                "apply_topk_at_fc1": True,
+            }
+        )
+        impl = {
+            "mma_tiler_mnk": (256, 128, 256),
+            "cluster_shape_mn": (2, 1),
+            "use_2cta_instrs": True,
+            "schedule_policy": ("grouped", 512),
+            "token_padding_block": 64,
+            "sf_padding_block": 128,
+            "work_id_mode": "atomic_counter",
+            "fc2_use_bulk": False,
+            "epi_flag_batches": (2, 4),
+            "launch_cluster_count": 64,
+            "token_in_flag_batch": 1,
+            "token_back_mode": "standalone_warps",
+            "reduce_topk_in_kernel": False,
+        }
+        impl.update(impl_overrides)
+        return BlockScaledSwapAbMegaMoeKernel(problem, ImplDesc(impl))
+
+    k_v6 = _build()
+    assert k_v6.nvlink_barrier_mode == "lockfree_double_buffered"
+    assert k_v6.grid_sync_spin_ns == 64
+    assert k_v6.relaxed_poll is True
+    assert k_v6.token_comm.use_local_tail_parity is True
+    assert "_nvlbar_lockfree_double_buffered_gss64" in k_v6.name()
+
+    k_std = _build(nvlink_barrier_mode="standard")
+    assert k_std.nvlink_barrier_mode == "standard"
+    assert k_std.grid_sync_spin_ns == 0
+    assert k_std.relaxed_poll is False
+    assert k_std.token_comm._nvlink_barrier.lockfree_barrier is False
+    assert "_nvlbar_" not in k_std.name() and "_gss" not in k_std.name()
+
+    k_pers = _build(topk_reduce_persistent=True)
+    assert k_pers.nvlink_barrier_mode == "lockfree"
+    assert k_pers.grid_sync_spin_ns == 64
+    assert k_pers.token_comm.use_local_tail_parity is False
+
+    k_wide = _build(world_size=64)
+    assert k_wide.nvlink_barrier_mode == "standard"
+    assert k_wide.grid_sync_spin_ns == 0
+    assert k_wide.relaxed_poll is False
+
+    monkeypatch.setenv("TRTLLM_ENABLE_PDL", "0")
+    assert get_env_enable_pdl() is False
+    monkeypatch.setenv("TRTLLM_ENABLE_PDL", "1")
+    assert get_env_enable_pdl() is True
+
+
+@pytest.mark.gpu
+def test_megamoe_topk_reduce_fast_fp4_indexed_routes_beyond_31():
+    if not torch.cuda.is_available() or get_sm_version() < 100:
+        pytest.skip("requires SM100+ GPU")
+    from tensorrt_llm._torch.moe.custom_ops import cute_dsl_megamoe_custom_op as op
+
+    if not op.IS_MEGAMOE_OP_AVAILABLE:
+        pytest.skip("MegaMoE op unavailable")
+
+    import cuda.bindings.driver as cuda
+    import cutlass
+    import cutlass.cute as cute
+    from cutlass.cute.runtime import from_dlpack
+
+    from tensorrt_llm._torch.moe.kernels.cutedsl_megamoe.helpers.constants import Nvfp4E2M1RcpLimit
+    from tensorrt_llm._torch.moe.kernels.cutedsl_megamoe.helpers.topk_reduce import TopkReduce
+    from tensorrt_llm._torch.moe.kernels.cutedsl_megamoe.quant_def import CombineFormat
+
+    hidden_size = 512
+    num_tokens = 2
+    num_experts = 64
+    scale_blocks = hidden_size // 16
+    e2m1_lut = torch.tensor(
+        [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0],
+        dtype=torch.float32,
+        device="cuda",
+    )
+    sm_arch = f"sm_{get_sm_version()}"
+    stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
+
+    for num_topk, active_slots_by_token, dynamic_out in (
+        (6, ((0, 5), (2, 4)), False),
+        (6, ((0, 5), (2, 4)), True),
+        (16, ((15,), (0, 7, 15)), False),
+        (33, ((32,), (0, 31, 32)), False),
+        (32, ((31,), (0, 31)), False),
+        (31, ((30,), (0, 30)), False),
+    ):
+        gen = torch.Generator(device="cuda").manual_seed(100 + num_topk)
+        q_bytes = torch.randint(
+            1,
+            256,
+            (num_tokens, num_topk, hidden_size // 2),
+            generator=gen,
+            dtype=torch.uint8,
+            device="cuda",
+        )
+        topk_indices = torch.full((num_tokens, num_topk), -1, dtype=torch.int32, device="cuda")
+        # Poison invalid slots with out-of-range expert ids and NaN scales to verify masking.
+        topk_indices[:, 1::2] = num_experts
+        sf = torch.full(
+            (num_tokens, num_topk, scale_blocks),
+            float("nan"),
+            dtype=torch.bfloat16,
+            device="cuda",
+        )
+        valid_sf = (
+            torch.rand(
+                (num_tokens, num_topk, scale_blocks),
+                generator=gen,
+                dtype=torch.float32,
+                device="cuda",
+            )
+            * 3.0
+            + 0.25
+        ).to(torch.bfloat16)
+        for tok, slots in enumerate(active_slots_by_token):
+            for slot in slots:
+                topk_indices[tok, slot] = (tok * 7 + slot) % num_experts
+                sf[tok, slot] = valid_sf[tok, slot]
+
+        out = torch.empty((num_tokens, hidden_size), dtype=torch.bfloat16, device="cuda")
+        reducer = TopkReduce(
+            hidden_size,
+            num_topk,
+            CombineFormat.parse("16e2m1xbf16"),
+            sm_arch=sm_arch,
+            num_experts=num_experts,
+        )
+        assert reducer._use_bf16_e2m1_cvt == (get_sm_version() >= 103)
+        assert reducer.prefetch == (num_topk <= 16)
+
+        @cute.jit
+        def _launch_fp4_reduce(q_u8, sf_t, out_t, idx_t, st):
+            q_fp4 = cute.make_tensor(
+                cute.recast_ptr(q_u8.iterator, dtype=cutlass.Float4E2M1FN),
+                cute.make_layout(
+                    (q_u8.shape[0], num_topk, hidden_size),
+                    stride=(num_topk * hidden_size, hidden_size, 1),
+                ),
+            )
+            reducer(q_fp4, sf_t, out_t, None, st, topk_indices=idx_t)
+
+        q_cute = from_dlpack(q_bytes, assumed_align=16)
+        sf_cute = from_dlpack(sf, assumed_align=16)
+        out_cute = from_dlpack(out, assumed_align=32)
+        if dynamic_out:
+            out_cute = out_cute.mark_layout_dynamic(leading_dim=1)
+        idx_cute = from_dlpack(topk_indices, assumed_align=4)
+        compiled = cute.compile(_launch_fp4_reduce, q_cute, sf_cute, out_cute, idx_cute, stream)
+        compiled(q_cute, sf_cute, out_cute, idx_cute, stream)
+        torch.cuda.synchronize()
+
+        # Dense reference: sequential FP32 accumulation in k order matching TopkReduce.
+        lo = (q_bytes & 0x0F).to(torch.long)
+        hi = ((q_bytes >> 4) & 0x0F).to(torch.long)
+        unpacked = torch.stack((e2m1_lut[lo], e2m1_lut[hi]), dim=-1).reshape(
+            num_tokens, num_topk, hidden_size
+        )
+        acc = torch.zeros((num_tokens, hidden_size), dtype=torch.float32, device="cuda")
+        rcp = torch.tensor(Nvfp4E2M1RcpLimit, dtype=torch.float32, device="cuda")
+        for k in range(num_topk):
+            valid = (topk_indices[:, k] >= 0) & (topk_indices[:, k] < num_experts)
+            scale_k = torch.where(
+                valid[:, None],
+                sf[:, k].float() * rcp,
+                torch.zeros((num_tokens, scale_blocks), dtype=torch.float32, device="cuda"),
+            ).repeat_interleave(16, dim=-1)
+            val_k = torch.where(valid[:, None], unpacked[:, k], torch.zeros_like(acc))
+            term_k = val_k * scale_k
+            acc = term_k + 0.0 if k == 0 else acc + term_k
+        expected = acc.to(torch.bfloat16)
+
+        assert torch.equal(out.view(torch.int16), expected.view(torch.int16)), (
+            f"Bitwise mismatch for num_topk={num_topk}: "
+            f"max_diff={(out.float() - expected.float()).abs().max().item()}"
+        )
+
+
+@pytest.mark.cpu_only
+def test_megamoe_symm_provider_separates_distinct_expert_counts(monkeypatch) -> None:
+    """Layers with distinct num_experts_per_rank must not alias shared_workspace."""
+    from types import SimpleNamespace
+
+    from tensorrt_llm._torch.moe.custom_ops import cute_dsl_megamoe_custom_op as megamoe
+
+    if not megamoe.IS_MEGAMOE_OP_AVAILABLE:
+        pytest.skip("MegaMoE CuteDSL op unavailable")
+
+    created = []
+    monkeypatch.setattr(megamoe, "_MEGAMOE_SYMM_PROVIDER_CACHE", {})
+    monkeypatch.setattr(megamoe, "_register_megamoe_symm_buffer", lambda _buf: None)
+    monkeypatch.setattr(
+        megamoe,
+        "MegaMoeSymmMemProvider",
+        lambda **kw: created.append(kw) or SimpleNamespace(_buf=object(), **kw),
+    )
+    pg = SimpleNamespace(group_name="ep_test")
+    base = dict(
+        process_group=pg,
+        world_size=4,
+        rank=0,
+        hidden_size=5120,
+        max_tokens_per_rank=156,
+        num_topk=6,
+        output_dtype=torch.bfloat16,
+        combine_format="bf16",
+        shared_workspace_bytes=9712768,
+    )
+    p_96 = megamoe.get_megamoe_symm_provider(**base, num_experts_per_rank=96)
+    p_96_again = megamoe.get_megamoe_symm_provider(**base, num_experts_per_rank=96)
+    p_97 = megamoe.get_megamoe_symm_provider(**base, num_experts_per_rank=97)
+    assert p_96 is p_96_again
+    assert p_96 is not p_97
+    assert len(created) == 2

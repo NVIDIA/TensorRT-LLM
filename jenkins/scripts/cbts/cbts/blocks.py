@@ -147,6 +147,15 @@ def _extract_k_keyword(entry: str) -> Optional[str]:
     return m.group(1) if m else None
 
 
+def _entry_ignores_path(entry: str, target: str) -> bool:
+    """True iff any `--ignore` option on `entry` covers `target`."""
+    for match in _IGNORE_VALUE_RE.finditer(entry):
+        ignored_path = next(path for path in match.groups() if path is not None)
+        if _target_in_filter_subtree(target, ignored_path.removeprefix("./")):
+            return True
+    return False
+
+
 def _entry_applies_to_waive(entry: str, waive_id: str) -> bool:
     """Best-effort check: would this entry's pytest options run the waived test.
 
@@ -160,10 +169,10 @@ def _entry_applies_to_waive(entry: str, waive_id: str) -> bool:
                    from the test id string alone).
     No options:    always accept.
     """
-    for match in _IGNORE_VALUE_RE.finditer(entry):
-        ignored_path = next(path for path in match.groups() if path is not None)
-        if _target_in_filter_subtree(_entry_target(waive_id), ignored_path.removeprefix("./")):
-            return False
+    if _entry_ignores_path(entry, _entry_target(waive_id)):
+        return False
+    if _entry_ignores_path(waive_id, _entry_target(entry)):
+        return False
     kw = _extract_k_keyword(entry)
     if kw is None:
         return True
@@ -224,6 +233,18 @@ def _entry_in_filter_subtree(entry: str, filter_prefix: str) -> bool:
         else _entry_target(entry)
     )
     return _target_in_filter_subtree(target, filter_prefix)
+
+
+def _entry_matches_filter(entry: str, filter_prefix: str) -> bool:
+    """True when `entry` sits at/under `filter_prefix` or covers it without ignoring it."""
+    if _entry_in_filter_subtree(entry, filter_prefix):
+        return True
+    bare = _strip_pytest_options(normalize_test_id(entry))
+    return bool(
+        bare
+        and _target_in_filter_subtree(filter_prefix, bare)
+        and not _entry_ignores_path(entry, filter_prefix)
+    )
 
 
 def _path_lookup_anchor(yaml_path: str) -> str:
@@ -351,16 +372,8 @@ class YAMLIndex:
     def _lookup_at_anchor(self, anchor: str) -> Optional[list[tuple[Block, str]]]:
         result: list[tuple[Block, str]] = []
         for block in self.blocks:
-            covering: list[str] = []
-            for entry in block.tests:
-                t = _entry_target(entry)
-                if _target_in_filter_subtree(t, anchor) or _target_in_filter_subtree(anchor, t):
-                    covering.append(t)
-            if not covering:
-                continue
-            ancestors = [t for t in covering if _target_in_filter_subtree(anchor, t)]
-            prefix = min(ancestors, key=len) if ancestors else anchor
-            result.append((block, prefix))
+            if any(_entry_matches_filter(entry, anchor) for entry in block.tests):
+                result.append((block, anchor))
         return result or None
 
     def find_match_for_path(self, path: str) -> Optional[list[tuple[Block, str]]]:
@@ -453,6 +466,11 @@ def _classify_map_var(var_name: str) -> Optional[str]:
     return None
 
 
+# The `cpu` value trt-test-db renders a stage's list with, per cpu_arch bucket: renderTestDB
+# passes the build architecture for CPU- stages, and the node's sysinfo gives it elsewhere.
+_RENDER_CPU = {"x86": "x86_64", "sbsa": "aarch64"}
+
+
 # Stages CBTS always runs, whatever the decision.
 ALWAYS_RUN_STAGE_PREFIX = "CPU-"
 
@@ -525,7 +543,9 @@ def parse_stages_from_groovy(
     - cpu_arch is determined by which map literal (x86TestConfigs,
       SBSATestConfigs, ...) the entry lives in; falls back to stage-name
       heuristic if the map var is unfamiliar.
-    - mako is derived via `derive_mako_from_stage` (pure stage-name logic).
+    - mako is derived via `derive_mako_from_stage` (pure stage-name logic), plus
+      `cpu`, the architecture trt-test-db renders the stage's list with, so a
+      block conditioned on `cpu` matches only the stages of that architecture.
     - Post-Merge stages are excluded by default (CBTS runs in pre-merge CI).
     """
     stages: dict[str, Stage] = {}
@@ -560,7 +580,7 @@ def parse_stages_from_groovy(
             cpu_arch=arch,
             split_id=int(m.group("split_id") or 1),
             total_splits=int(m.group("total_splits") or 1),
-            mako=derive_mako_from_stage(stage_name),
+            mako={**derive_mako_from_stage(stage_name), "cpu": _RENDER_CPU[arch]},
         )
 
     for match in _STAGE_BUILDER_RE.finditer(source):
@@ -573,13 +593,14 @@ def parse_stages_from_groovy(
                 if "{split}" in prefix
                 else f"{prefix}-{split_id}"
             )
+            arch = _classify_map_var(match.group("var")) or "x86"
             stages[stage_name] = Stage(
                 name=stage_name,
                 yaml_stem=match.group("yml"),
-                cpu_arch=_classify_map_var(match.group("var")) or "x86",
+                cpu_arch=arch,
                 split_id=split_id,
                 total_splits=int(match.group("total_splits")),
-                mako=derive_mako_from_stage(stage_name),
+                mako={**derive_mako_from_stage(stage_name), "cpu": _RENDER_CPU[arch]},
             )
     return stages
 
@@ -600,7 +621,8 @@ def block_matches_stage(block: Block, stage: Stage) -> bool:
     When a key referenced by the block is NOT present in stage.mako, we treat
     it as "unknown -> assume match". The mako we receive is derived from the
     stage name (stage/backend/auto_trigger/orchestrator/gpu/system_gpu_count)
-    and doesn't include runtime sysinfo fields like `linux_distribution_name`
+    plus the stage's `cpu` architecture (`parse_stages_from_groovy`), and
+    doesn't include other runtime sysinfo fields like `linux_distribution_name`
     that trt-test-db adds at execution time. Over-including in this case is
     safe (might launch one extra stage); under-including would mean silently
     skipping a test that should have run.
@@ -663,7 +685,7 @@ def _kept_entries_for_stage(
         for t in block.tests:
             matched_waives: set[str] = set()
             for prefix, waives in prefix_to_waives.items():
-                if _entry_in_filter_subtree(t, prefix):
+                if _entry_matches_filter(t, prefix):
                     matched_waives |= waives
             if not matched_waives:
                 continue
@@ -713,12 +735,21 @@ def _estimate_entries_seconds(entries: list[str], durations: dict[str, float], a
     matched: set[str] = set()
     unknown = 0
     for entry in entries:
-        bare = _strip_pytest_options(normalize_test_id(entry))
+        full = normalize_test_id(entry)
+        if full in durations:
+            matched.add(full)
+            continue
+        bare = _strip_pytest_options(full)
         if bare in durations:
             matched.add(bare)
             continue
         target = _strip_params(bare)
-        subtree = [nid for nid in durations if _target_in_filter_subtree(nid, target)]
+        subtree = [
+            nid
+            for nid in durations
+            if _target_in_filter_subtree(nid, target)
+            and not _entry_ignores_path(entry, _entry_target(nid))
+        ]
         if subtree:
             matched.update(subtree)
         else:
@@ -734,7 +765,7 @@ def compute_stage_split_counts(
     durations: dict[str, float],
     target_seconds: int = TARGET_SHARD_SECONDS,
 ) -> dict[str, int]:
-    """Per-stage k = clamp(ceil(est_seconds / target_seconds), 1, stage.total_splits)."""
+    """Per-stage k = clamp(ceil(est_seconds / target_seconds), 1, min(stage.total_splits, len(entries)))."""
     block_by_key: dict[tuple[str, int], Block] = {
         (b.yaml_stem, b.block_index): b for b in yaml_index.blocks
     }
@@ -746,7 +777,8 @@ def compute_stage_split_counts(
             continue
         entries = _kept_entries_for_stage(block_by_key, stage, block_filters)
         seconds = _estimate_entries_seconds(entries, durations, avg)
-        k = max(1, min(math.ceil(seconds / target_seconds), stage.total_splits))
+        max_splits = min(stage.total_splits, max(1, len(entries)))
+        k = max(1, min(math.ceil(seconds / target_seconds), max_splits))
         splits[stage_name] = k
     return splits
 
@@ -817,7 +849,7 @@ def write_filtered_test_db(
             for t in original:
                 matched_waives: set[str] = set()
                 for prefix, waives in prefix_to_waives.items():
-                    if _entry_in_filter_subtree(t, prefix):
+                    if _entry_matches_filter(t, prefix):
                         matched_waives |= waives
                 if not matched_waives:
                     continue

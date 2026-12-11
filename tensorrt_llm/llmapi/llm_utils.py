@@ -16,6 +16,7 @@ from ..bindings.executor import (CapacitySchedulerPolicy, ContextChunkingPolicy,
                                  KvCacheRetentionConfig)
 from ..checkpoint_format import CheckpointFormat
 # yapf: enable
+from ..executor.mpi_session import MpiSession
 from ..logger import logger
 from ..models.modeling_utils import QuantAlgo, QuantConfig
 from ..models.quant_config_utils import \
@@ -36,10 +37,31 @@ from .llm_args import (CalibConfig, CudaGraphConfig, DecodeCudaGraphConfig,
                        _ParallelConfig, update_llm_args_with_extra_dict,
                        update_llm_args_with_extra_options)
 # yapf: enable
-from .mpi_session import MpiSession
 from .tokenizer import TransformersTokenizer, load_hf_tokenizer
 # TODO[chunweiy]: move the following symbols back to utils scope, and remove the following import
-from .utils import download_hf_model, print_traceback_on_error
+from .utils import (download_hf_model, download_hf_partial,
+                    print_traceback_on_error)
+
+_REMOTE_METADATA_PATTERNS: list[str] = [
+    "config.json",
+    "generation_config.json",
+    "tokenizer*",
+    "special_tokens_map.json",
+    "added_tokens.json",
+    "vocab*",
+    "merges.txt",
+    "*.model",
+    "*.tiktoken",
+    "chat_template*",
+    "*.jinja",
+    "preprocessor_config.json",
+    "processor_config.json",
+    "image_processor_config.json",
+    "video_preprocessor_config.json",
+    "feature_extractor_config.json",
+    "tekken.json",
+    "params.json",
+]
 
 
 class ModelLoader:
@@ -399,10 +421,12 @@ class CachedModelLoader:
     def __init__(self,
                  llm_args: LlmArgs,
                  mpi_session: Optional[MpiSession] = None,
-                 is_attached_frontend: bool = False):
+                 is_attached_frontend: bool = False,
+                 metadata_only_download: bool = False) -> None:
         self.llm_args = llm_args
         self.mpi_session = mpi_session
         self._is_attached_frontend = is_attached_frontend
+        self._metadata_only_download = metadata_only_download
         self._hf_model_dir: Optional[Path] = None
 
     def _submit_to_all_workers(
@@ -424,7 +448,14 @@ class CachedModelLoader:
         Also updates the model_obj.model_dir with the local model dir.
         """
         if model_obj.is_hub_model:
-            if self._is_attached_frontend:
+            if self._metadata_only_download:
+                patterns = list(_REMOTE_METADATA_PATTERNS)
+                if getattr(self.llm_args, "trust_remote_code", False):
+                    patterns.append("*.py")
+                model_dir = download_hf_partial(model_obj.model_name,
+                                                allow_patterns=patterns,
+                                                revision=revision)
+            elif self._is_attached_frontend:
                 # Attached frontends have no MPI session; resolve the cached
                 # snapshot locally, independent of their CUDA device index.
                 model_dir = download_hf_model(model_obj.model_name, revision)
@@ -441,7 +472,8 @@ class CachedModelLoader:
     def __call__(self) -> Optional[Path]:
 
         # Download speculative model from HuggingFace if needed (all backends)
-        if (self.llm_args.speculative_config is not None and
+        if (not self._metadata_only_download
+                and self.llm_args.speculative_config is not None and
                 self.llm_args.speculative_config.speculative_model is not None):
             spec_model_obj = _ModelWrapper(
                 self.llm_args.speculative_config.speculative_model)
@@ -475,13 +507,14 @@ class CachedModelLoader:
         self._hf_model_dir = self._download_hf_model_if_needed(
             self.model_loader.model_obj, revision=self.llm_args.revision)
 
-        if self.llm_args.quant_config.quant_algo is not None:
-            logger.warning(
-                "QuantConfig for pytorch backend is ignored. You can load "
-                "quantized model with hf_quant_config.json directly.")
-        # Currently, this is to make updated quant_config visible by llm.args.quant_config
-        # TODO: Unify the logics with those in tensorrt_llm/_torch/model_config.py
-        self.model_loader._update_from_hf_quant_config()
+        if not self._metadata_only_download:
+            if self.llm_args.quant_config.quant_algo is not None:
+                logger.warning(
+                    "QuantConfig for pytorch backend is ignored. You can load "
+                    "quantized model with hf_quant_config.json directly.")
+            # Currently, this is to make updated quant_config visible by llm.args.quant_config
+            # TODO: Unify the logics with those in tensorrt_llm/_torch/model_config.py
+            self.model_loader._update_from_hf_quant_config()
 
         return self._hf_model_dir
 
@@ -757,6 +790,16 @@ def _resolve_kv_cache_manager_v2_auto(llm_args: 'TorchLlmArgs',
             llm_args.kv_cache_config.block_reuse_config.enable_branch_snapshot):
         raise ValueError(
             "block_reuse_config.enable_branch_snapshot requires KV cache "
+            "manager v2, but use_kv_cache_manager_v2='auto' resolved to V1. "
+            "Set kv_cache_config.use_kv_cache_manager_v2=True explicitly.")
+    if not use_v2 and llm_args.kv_cache_config.defer_decode_resize:
+        raise ValueError(
+            "kv_cache_config.defer_decode_resize requires KV cache "
+            "manager v2, but use_kv_cache_manager_v2='auto' resolved to V1. "
+            "Set kv_cache_config.use_kv_cache_manager_v2=True explicitly.")
+    if not use_v2 and llm_args.kv_cache_config.disagg_gen_prealloc_tokens > 0:
+        raise ValueError(
+            "kv_cache_config.disagg_gen_prealloc_tokens requires KV cache "
             "manager v2, but use_kv_cache_manager_v2='auto' resolved to V1. "
             "Set kv_cache_config.use_kv_cache_manager_v2=True explicitly.")
     llm_args.kv_cache_config.use_kv_cache_manager_v2 = use_v2
