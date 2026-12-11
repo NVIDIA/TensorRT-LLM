@@ -4282,14 +4282,61 @@ def test_sm103_ratio1_replay_uses_gather_rmsnorm(monkeypatch):
         cos = torch.nn.functional.cosine_similarity(a.float().flatten(), b.float().flatten(), 0)
         assert cos > thr
     # <=64 selected rows preserve decode-sized fused _compress_project.
+    fused_calls = []
+    orig_fused = attn.compressor._compress_project
+    monkeypatch.setattr(
+        attn.compressor, "_compress_project", lambda *a: (fused_calls.append(1), orig_fused(*a))[1]
+    )
     attn.prepare_global_cache(hidden[:80], mk(80, 56))
+    assert len(calls) == 1 and len(fused_calls) == 1
+    # Exact 65% threshold without floor rounding: 65/101 (64.36%) falls back, 65/100 (65.0%) runs.
+    attn.prepare_global_cache(hidden[:101], mk(101, 65))
     assert len(calls) == 1
+    attn.prepare_global_cache(hidden[:100], mk(100, 65))
+    assert len(calls) == 2
     # >64 rows but below 65% fraction (80/128 = 62.5%) stays on fallback and matches compressor.
     attn.prepare_global_cache(hidden, mk(128, 80))
-    assert len(calls) == 1
+    assert len(calls) == 2
     ref_mkv, ref_ik = attn.compressor.project(hidden[-80:], None, attn.index_wk)
     torch.testing.assert_close(cap["mkv"], ref_mkv, atol=2e-2, rtol=2e-2)
     torch.testing.assert_close(cap["ik"], ref_ik, atol=2e-2, rtol=2e-2)
+    # Full forward() path (overlap off and on) forwards global_source_indices and publishes 112 rows.
+    from tensorrt_llm._torch.attention.backends.sparse.csa2 import module as csa2_mod
+
+    pub = {}
+
+    def _cap_backend(q, _k, _v, _md, *, forward_args=None, **_kw):
+        st = forward_args.sparse_backend_args.state
+        pub["mkv"], pub["ik"] = st.main_kv.clone(), st.index_k.clone()
+        forward_args.output.zero_()
+        return forward_args.output
+
+    m_fwd = mk(128, 112)
+    m_fwd.num_ctx_tokens = 128
+    m_fwd.csa2_swa_write_slots = {0: torch.arange(128, device="cuda")}
+    m_fwd.csa2_swa_indices = {0: torch.arange(128, device="cuda")[:, None]}
+    m_fwd.csa2_visible_lengths = {0: torch.arange(1, 129, device="cuda")}
+    m_fwd.csa2_indices = {}
+    m_fwd.enter_layer = lambda _l: None
+    m_fwd.resolve_swa_slots = lambda: None
+    m_fwd.get_query_tile_metadata = lambda q, _ew, query_start, **_kw: SimpleNamespace(
+        num_contexts=1, num_tokens=q.shape[0]
+    )
+    monkeypatch.setattr(attn.backend, "forward", _cap_backend)
+    monkeypatch.setattr(attn, "_project_output", lambda out, *_a, **_kw: out.flatten(1)[:, :128])
+    for overlap_on in (False, True):
+        monkeypatch.setattr(csa2_mod, "do_multi_stream", lambda flag=overlap_on: flag)
+        if overlap_on and attn.aux_stream is None:
+            monkeypatch.setattr(attn, "aux_stream", torch.cuda.Stream())
+            monkeypatch.setattr(attn, "_prepare_start", torch.cuda.Event())
+            monkeypatch.setattr(attn, "_prepare_done", torch.cuda.Event())
+        pub.clear()
+        before = len(calls)
+        attn.forward(hidden, m_fwd.csa2_positions, m_fwd)
+        assert len(calls) == before + 1
+        assert pub["mkv"].shape == (112, 512) and pub["ik"].shape[0] == 112
+        torch.testing.assert_close(pub["mkv"], sm_mkv, atol=5e-2, rtol=2e-2)
+        torch.testing.assert_close(pub["ik"], sm_ik, atol=5e-2, rtol=2e-2)
     # Auxiliary-stream + CUDA Graph replay of indexed _prepare_auxiliary matches serial output.
     m_aux = mk(128, 112)
     gs, gi = attn._select_global_inputs(hidden, m_aux)
@@ -4297,9 +4344,11 @@ def test_sm103_ratio1_replay_uses_gather_rmsnorm(monkeypatch):
     _, s_mkv, s_ik = attn._prepare_auxiliary(
         hidden, gs, None, m_aux.get_compressed_positions(0), global_source_indices=gi
     )
-    assert len(calls) == 2
     aux_s = torch.cuda.Stream()
+    aux_s.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(aux_s):
+        hidden.record_stream(aux_s)
+        gi.record_stream(aux_s)
         _, a_mkv, a_ik = attn._prepare_auxiliary(
             hidden, gs, None, m_aux.get_compressed_positions(0), global_source_indices=gi
         )

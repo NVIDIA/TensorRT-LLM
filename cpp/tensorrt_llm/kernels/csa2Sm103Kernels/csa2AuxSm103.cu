@@ -342,7 +342,7 @@ __launch_bounds__(128) __global__
         i64 const reqN = p.d[5];
         i64 const cap = p.d[6];
         i64 const win = p.d[7];
-        bool const reqOk = (reqN > 0) && (req >= 0) && (req < reqN);
+        bool reqOk = (reqN > 0) && (req >= 0) && (req < reqN);
         int32_t const sReq = reqOk ? static_cast<int32_t>(req) : 0;
         int32_t const cap32 = static_cast<int32_t>(cap);
         i64 swaStart = 0;
@@ -353,15 +353,23 @@ __launch_bounds__(128) __global__
         if (reqOk)
         {
             i64 const first = __ldg(p.p64[1] + sReq);
-            swaStart = max(i64{0}, max(__ldg(p.p64[2] + sReq), static_cast<i64>(__ldg(p.positions + first)) - win + 1));
-            if (q == first && lane == 0)
+            if (first >= 0 && first < p.count)
             {
-                p.swaStarts[sReq] = swaStart;
+                swaStart
+                    = max(i64{0}, max(__ldg(p.p64[2] + sReq), static_cast<i64>(__ldg(p.positions + first)) - win + 1));
+                if (q == first && lane == 0)
+                {
+                    p.swaStarts[sReq] = swaStart;
+                }
+                swaBeg = __ldg(p.p64[3] + sReq);
+                swaEnd = min(__ldg(p.p64[3] + sReq + 1), p.d[1]);
+                mainBeg = __ldg(p.p64[4] + sReq);
+                mainEnd = (mainBeg >= p.d[1]) ? min(__ldg(p.p64[4] + sReq + 1), p.d[0]) : mainBeg;
             }
-            swaBeg = __ldg(p.p64[3] + sReq);
-            swaEnd = __ldg(p.p64[3] + sReq + 1);
-            mainBeg = __ldg(p.p64[4] + sReq);
-            mainEnd = __ldg(p.p64[4] + sReq + 1);
+            else
+            {
+                reqOk = false;
+            }
         }
         uint32_t const below = (1U << lane) - 1U;
         int32_t total = 0;
@@ -371,7 +379,8 @@ __launch_bounds__(128) __global__
             int32_t const col = chunk + lane;
             i64 const sl = (col < p.swaWidth) ? __ldg(p.swaSlots + q * p.swaRs + col * p.swaCs) : -1LL;
             i64 const br = swaBeg + (pos - p.swaWidth + 1 + col) - swaStart;
-            bool const ok = reqOk && col < p.swaWidth && sl >= 0 && sl < swaCap && br >= swaBeg && br < swaEnd;
+            bool const ok
+                = reqOk && col < p.swaWidth && sl >= 0 && sl < swaCap && br >= max(swaBeg, i64{1}) && br < swaEnd;
             if (ok)
             {
                 stRelaxedGpu(p.selected + br, 1);

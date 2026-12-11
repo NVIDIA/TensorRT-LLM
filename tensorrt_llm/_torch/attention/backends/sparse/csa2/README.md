@@ -257,8 +257,11 @@ bitwise-exact), context worklist FP8 shared-bank staging
 ratio-1 bounded-replay BF16 D=512 gather-RMSNorm
 (`csa2_gather_rmsnorm_bf16_d512_sm103`, selected rows `> 64` and `>= 65%` of
 packed rows, single FP32 rounding matching `flashinfer_rmsnorm` within 1 BF16
-ULP). Setting `TRTLLM_CSA2_DISABLE_SM103_INDEXER=1` disables all nine SM103
-fast paths at runtime and restores the upstream implementations.
+ULP). Set `TRTLLM_CSA2_DISABLE_SM103_INDEXER=1` before worker startup to
+disable all nine SM103 fast paths and restore the upstream implementations
+(changing the flag after startup neither replaces already-captured CUDA graph
+nodes nor recomputes the startup workspace reserve; restart the worker when
+toggling it).
 
 ## Cache lifecycle and speculation
 

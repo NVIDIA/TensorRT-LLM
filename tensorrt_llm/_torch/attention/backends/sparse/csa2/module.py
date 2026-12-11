@@ -1193,7 +1193,7 @@ class DeepseekV41Attention(nn.Module):
         return x
 
     # GB300 crossover where projecting M rows + fused gather-RMSNorm beats index_select + GEMM.
-    _SM103_GATHER_RMSNORM_MIN_FRACTION = 0.65
+    _SM103_GATHER_RMSNORM_MIN_PCT = 65
 
     def _select_global_inputs(
         self,
@@ -1245,8 +1245,10 @@ class DeepseekV41Attention(nn.Module):
                 and cand.dtype in (torch.int32, torch.int64)
             )
             n_sel = cand.numel() if ok else 0
-            min_rows = int(self._SM103_GATHER_RMSNORM_MIN_FRACTION * x.shape[0])
-            if n_sel > COMPRESS_DECODE_MAX_ROWS and n_sel >= min_rows:
+            if (
+                n_sel > COMPRESS_DECODE_MAX_ROWS
+                and 100 * n_sel >= self._SM103_GATHER_RMSNORM_MIN_PCT * x.shape[0]
+            ):
                 if sm103_aux_supported(x.device.index):
                     return None, cand
         return metadata.select_global_source(self.layer.layer_idx, x, global_hidden_states), None

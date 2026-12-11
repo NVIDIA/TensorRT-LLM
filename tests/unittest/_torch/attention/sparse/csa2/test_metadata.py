@@ -3175,17 +3175,34 @@ def test_shared_stage_reuse_parity_failure_and_workspace_rate(
     assert CSA2TrtllmMetadata.context_workspace_bytes_per_token(cfg) == sm100_rate
     monkeypatch.delenv("TRTLLM_CSA2_DISABLE_SM103_INDEXER", raising=False)
 
-    # Escape hatch overrides cached auxiliary support and restores when cleared.
+    # Escape hatch overrides cached auxiliary support and restores when cleared;
+    # indexer and auxiliary capability probes maintain independent cache entries.
     from tensorrt_llm._torch.attention.backends.sparse.csa2 import sm103_support
 
     monkeypatch.setattr(sm103_support, "_NATIVE_SUPPORT_CACHE", {})
     monkeypatch.setattr(torch.ops.trtllm, "csa2_aux_sm103_supported", lambda: True)
+    monkeypatch.setattr(torch.ops.trtllm, "csa2_indexer_sm103_supported", lambda: False)
     monkeypatch.setattr(torch.cuda, "device", lambda _: nullcontext())
     assert csa2_kernel.sm103_aux_supported(0) is True
+    assert sm103_support.sm103_indexer_supported(0) is False
+    # Second query hits cache and must preserve distinct values per op.
+    assert csa2_kernel.sm103_aux_supported(0) is True
+    assert sm103_support.sm103_indexer_supported(0) is False
     monkeypatch.setenv("TRTLLM_CSA2_DISABLE_SM103_INDEXER", "1")
     assert csa2_kernel.sm103_aux_supported(0) is False
     monkeypatch.delenv("TRTLLM_CSA2_DISABLE_SM103_INDEXER", raising=False)
     assert csa2_kernel.sm103_aux_supported(0) is True
+
+    # Fake kernel returns contiguous gathered [N, 512] BF16 metadata on source device.
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    with FakeTensorMode():
+        f_src = torch.empty((3, 512), dtype=torch.bfloat16, device="cuda")
+        f_idx = torch.empty((2,), dtype=torch.int64, device="cuda")
+        f_w = torch.empty((512,), dtype=torch.bfloat16, device="cuda")
+        f_out = torch.ops.trtllm.csa2_gather_rmsnorm_bf16_d512_sm103(f_src, f_idx, f_w, 1e-6)
+        assert f_out.shape == (2, 512) and f_out.dtype == torch.bfloat16
+        assert f_out.device == f_src.device and f_out.is_contiguous()
 
     # Real replay gather selector across owners and negative branches.
     md.csa2_replay_mode = "encoder"
@@ -3211,6 +3228,7 @@ def test_shared_stage_reuse_parity_failure_and_workspace_rate(
     launch_tags = []
     monkeypatch.setattr(csa2_kernel, "_launch", lambda key, *a, **kw: launch_tags.append(key[0]))
     monkeypatch.setattr(csa2_kernel, "_ptr", lambda *a, **kw: 0)
+    monkeypatch.setattr(csa2_kernel, "_stream", lambda *a, **kw: 0)
     md2 = object.__new__(CSA2TrtllmMetadata)
     md2._num_tokens, md2.num_sparse_topk = 2, 256
     md2.swa_pool = torch.empty((1, 512), dtype=torch.bfloat16)
