@@ -19,6 +19,10 @@ slurm_setup_runtime_env() {
         containerLDLibPath="$containerPipLLMLibPath:$containerLDLibPath"
         containerLDLibPath="${containerLDLibPath%:}"
     fi
+    if [[ -d "${containerPipLLMLibPath}/ucx" && "$containerLDLibPath" != *"${containerPipLLMLibPath}/ucx"* ]]; then
+        containerLDLibPath="${containerPipLLMLibPath}/ucx:$containerLDLibPath"
+        containerLDLibPath="${containerLDLibPath%:}"
+    fi
     export LD_LIBRARY_PATH=$containerLDLibPath
 
     # Slurm ENROOT/pyxis may inject UCX_TLS=tcp from the host MPI stack
