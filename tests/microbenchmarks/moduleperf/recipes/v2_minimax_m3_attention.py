@@ -232,7 +232,6 @@ def make_inputs(run: Any, handle: Any, ctx: Any) -> Any:
         values[1],
         None,
         quant,
-        layer_idx=0,
     )
     if not written:
         raise RuntimeError("fused_write_layer_caches_nvfp4 refused the synthetic NVFP4 pool")
