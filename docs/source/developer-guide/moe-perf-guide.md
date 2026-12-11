@@ -219,6 +219,12 @@ On DeepSeek-V4 and DeepSeek-V4.1, `moe_config.megamoe_fuse_shared_expert: true` 
 On DeepSeek-V4.1 Modeling V2 SM103, quantized combine requires one shared expert with hidden and intermediate widths divisible by 128.
 To restore BF16, set `MEGAMOE_COMBINE_FORMAT=bf16` on every EP rank. Fusion requires both the hidden width and twice the intermediate width to be divisible by 512. Otherwise, also set `moe_config.megamoe_fuse_shared_expert: false`.
 
+Set `TRTLLM_DEEPGEMM_MOE_DISPATCH_OPT=1` before model initialization to enable
+zero-skip dispatch and an early programmatic dependent launch (PDL) trigger
+for `MEGAMOE_DEEPGEMM` on GB300. The option defaults to off. The backend uses
+the standard launch if DeepGEMM lacks `MegaMoEDispatchOptions`.
+`TRTLLM_ENABLE_PDL=0` disables PDL and keeps zero-skip active.
+
 ##### How to pin an implementation with `tactic`? (prototype)
 
 A backend names a family of implementations, picks one of them per layer, and falls back to CUTLASS when none of them can serve the layer. `moe_config.tactic` names the implementations themselves, by their id `provider.technique.kernel_name.quant`, and never falls back: a layer it applies to runs one of them or fails to build. (A MoE tactic selects implementations; it is unrelated to the autotuner's kernel tactics, which are still tuned inside the chosen implementation.)

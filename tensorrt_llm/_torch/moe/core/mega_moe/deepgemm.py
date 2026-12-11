@@ -22,7 +22,7 @@ from typing import TYPE_CHECKING, NamedTuple
 import torch
 
 if TYPE_CHECKING:
-    from tensorrt_llm.deep_gemm.mega import SymmBuffer
+    from tensorrt_llm.deep_gemm.mega import MegaMoEDispatchOptions, SymmBuffer
 
 
 def _ue8m0_uint8_to_fp32(sf_uint8: torch.Tensor) -> torch.Tensor:
@@ -87,6 +87,7 @@ def run_deepgemm_mega_moe(
     situ_beta: float | None,
     situ_linear_beta: float | None,
     deep_gemm: ModuleType,
+    dispatch_options: MegaMoEDispatchOptions | None = None,
 ) -> None:
     """Stage local rows and launch DeepGEMM's EP collective on every rank.
 
@@ -127,4 +128,5 @@ def run_deepgemm_mega_moe(
         fast_math=fast_math,
         situ_beta=situ_beta,
         situ_linear_beta=situ_linear_beta,
+        **({"dispatch_options": dispatch_options} if dispatch_options is not None else {}),
     )

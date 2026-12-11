@@ -1,0 +1,176 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+diff --git a/csrc/apis/mega_moe.hpp b/csrc/apis/mega_moe.hpp
+index d440ad1..55fdadb 100644
+--- a/csrc/apis/mega_moe.hpp
++++ b/csrc/apis/mega_moe.hpp
+@@ -180,4 +180,6 @@ static void fp8_fp4_mega_moe(
+     const std::optional<float>& situ_beta_opt,
+-    const std::optional<float>& situ_linear_beta_opt
++    const std::optional<float>& situ_linear_beta_opt,
++    const std::tuple<bool, std::optional<bool>>& dispatch_options
+ ) {
++    const auto [zero_skip, enable_pdl] = dispatch_options;
+     const auto [l1_weights, l1_weights_sf] = l1_weights_tuple;
+@@ -300,3 +302,4 @@ static void fp8_fp4_mega_moe(
+                                activation_clamp, fast_math,
+-                               use_situ, situ_beta, situ_linear_beta);
++                               use_situ, situ_beta, situ_linear_beta,
++                               zero_skip, enable_pdl);
+     } else {
+@@ -425,3 +428,10 @@ static void register_apis(pybind11::module_& m) {
+     m.def("fp4_fp4_mega_moe", &nvfp4::fp4_fp4_mega_moe);
+-    m.def("fp8_fp4_mega_moe", &fp8_fp4_mega_moe);
++    using pybind11::arg;
++    m.def("fp8_fp4_mega_moe", &fp8_fp4_mega_moe,
++          arg("y"), arg("l1"), arg("l2"), arg("shared_l1"), arg("shared_l2"),
++          arg("cumulative_local_expert_recv_stats"), arg("sym_buffer"), arg("sym_buffer_ptrs"),
++          arg("rank_idx"), arg("num_max_tokens_per_rank"), arg("num_experts"), arg("num_topk"),
++          arg("recipe"), arg("activation"), arg("activation_clamp"), arg("fast_math"),
++          arg("situ_beta"), arg("situ_linear_beta"),
++          arg("dispatch_options") = std::make_tuple(false, std::optional<bool>{}));
+     m.def("bf16_mega_moe", &bf16_mega_moe);
+diff --git a/csrc/jit_kernels/impls/sm100_fp8_fp4_mega_moe.hpp b/csrc/jit_kernels/impls/sm100_fp8_fp4_mega_moe.hpp
+index 8f93050..239dbca 100644
+--- a/csrc/jit_kernels/impls/sm100_fp8_fp4_mega_moe.hpp
++++ b/csrc/jit_kernels/impls/sm100_fp8_fp4_mega_moe.hpp
+@@ -36,3 +36,4 @@ static void sm100_fp8_fp4_mega_moe(
+     const float& situ_beta,
+-    const float& situ_linear_beta
++    const float& situ_linear_beta,
++    bool zero_skip, const std::optional<bool>& enable_pdl
+ ) {
+@@ -189,3 +190,4 @@ static void __instantiate_kernel() {{
+         {}, {}, {},
+-        {}
++        {},
++        {}, {}
+     >);
+@@ -209,3 +211,5 @@ static void __instantiate_kernel() {{
+         to_string(situ_beta), to_string(situ_linear_beta),
+-        to_string(l1_weights.scalar_type())));
++        to_string(l1_weights.scalar_type()),
++        zero_skip ? "true" : "false",
++        enable_pdl.value_or(false) ? "true" : "false"));
+ 
+@@ -218,2 +222,3 @@ static void __instantiate_kernel() {{
+             .cluster_dim = dim3(2, 1, 1),
++            .enable_pdl = enable_pdl,
+         },
+diff --git a/deep_gemm/__init__.py b/deep_gemm/__init__.py
+index 4d6887d..c65fdaf 100644
+--- a/deep_gemm/__init__.py
++++ b/deep_gemm/__init__.py
+@@ -93,2 +93,3 @@ from ._C import (
+ from .mega import (
++    MegaMoEDispatchOptions,
+     SymmBuffer,
+diff --git a/deep_gemm/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh b/deep_gemm/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh
+index 9abdfd8..95737ff 100644
+--- a/deep_gemm/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh
++++ b/deep_gemm/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh
+@@ -41,2 +41,3 @@ template <
+     typename weight_dtype_t,
++    bool kZeroSkip = false, bool kEnablePDL = false,
+     bool kHasShared = (kNumSharedExperts > 0),
+@@ -367,25 +368,30 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
+ 
+-        // Count experts' tokens
+-        read_topk_idx([&](const uint32_t& token_topk_idx, const int& expert_idx) {
+-           atomicAdd_block(shared_storage.expert_token_count + expert_idx, 1);
+-        });
+-        ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx);
++        if (not kZeroSkip or sm_idx * kNumDispatchWarps * kNumTokensPerWarp < num_tokens) {
++            // Count experts' tokens
++            read_topk_idx([&](const uint32_t& token_topk_idx, const int& expert_idx) {
++               atomicAdd_block(shared_storage.expert_token_count + expert_idx, 1);
++            });
++            ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx);
+ 
+-        // Get SM offset (~6.5 us)
+-        #pragma unroll
+-        for (uint32_t i = thread_idx; i < kNumExperts; i += kNumDispatchThreads) {
+-            const uint64_t send_value = (1ull << 32) | static_cast<uint64_t>(shared_storage.expert_token_count[i]);
+-            shared_storage.expert_token_count[i] = static_cast<uint32_t>(
+-                ptx::atomic_add(workspace.get_expert_send_count_ptr(i), send_value));
++            // Get SM offset (~6.5 us)
++            #pragma unroll
++            for (uint32_t i = thread_idx; i < kNumExperts; i += kNumDispatchThreads) {
++                const uint32_t count = shared_storage.expert_token_count[i];
++                if (not kZeroSkip or count != 0) {
++                    const uint64_t send_value = (kZeroSkip ? 0ull : (1ull << 32)) | count;
++                    shared_storage.expert_token_count[i] = static_cast<uint32_t>(
++                        ptx::atomic_add(workspace.get_expert_send_count_ptr(i), send_value));
++                }
++            }
++            ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx);
++
++            // Write source indices (~2 us with 512 tokens)
++            read_topk_idx([&](const uint32_t& token_topk_idx, const int& expert_idx) {
++                const auto dst_rank_idx = expert_idx / kNumExpertsPerRank;
++                const auto dst_slot_idx = atomicAdd_block(shared_storage.expert_token_count + expert_idx, 1);
++                const auto dst_ptr = workspace.get_src_token_topk_idx_ptr(
++                    expert_idx % kNumExpertsPerRank, sym_buffer.rank_idx, dst_slot_idx);
++                *sym_buffer.map(dst_ptr, dst_rank_idx) = token_topk_idx;
++            });
+         }
+-        ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx);
+-
+-        // Write source indices (~2 us with 512 tokens)
+-        read_topk_idx([&](const uint32_t& token_topk_idx, const int& expert_idx) {
+-            const auto dst_rank_idx = expert_idx / kNumExpertsPerRank;
+-            const auto dst_slot_idx = atomicAdd_block(shared_storage.expert_token_count + expert_idx, 1);
+-            const auto dst_ptr = workspace.get_src_token_topk_idx_ptr(
+-                expert_idx % kNumExpertsPerRank, sym_buffer.rank_idx, dst_slot_idx);
+-            *sym_buffer.map(dst_ptr, dst_rank_idx) = token_topk_idx;
+-        });
+ 
+@@ -409,3 +415,5 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
+                 const auto dst_local_expert_idx = i % kNumExpertsPerRank;
+-                const auto expert_status = *workspace.get_expert_send_count_ptr(i);
++                // The grid sync accounts for all CTAs, including those that skipped zero counts.
++                const auto sent = *workspace.get_expert_send_count_ptr(i);
++                const auto expert_status = kZeroSkip ? (static_cast<uint64_t>(kNumSMs) << 32) | sent : sent;
+                 *sym_buffer.map(
+@@ -1511,2 +1519,9 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
+         }
++        if constexpr (kEnablePDL) {
++            ptx::tma_store_wait<0>();
++            // Only epilogue warps participate in this barrier.
++            ptx::sync_unaligned(kNumEpilogueThreads, kEpilogueFullBarrierIdx);
++            if (epilogue_thread_idx == 0)
++                cudaTriggerProgrammaticLaunchCompletion();
++        }
+     }
+diff --git a/deep_gemm/mega/__init__.py b/deep_gemm/mega/__init__.py
+index 0482ef5..ff51e3c 100644
+--- a/deep_gemm/mega/__init__.py
++++ b/deep_gemm/mega/__init__.py
+@@ -3,3 +3,3 @@ import types
+ import warnings
+-from typing import Tuple, Optional, Union
++from typing import NamedTuple, Tuple, Optional, Union
+ from ..utils.math import align
+@@ -230,2 +230,9 @@ def _validate_nvfp4_weights(buffer, l1, l2):
+ 
++class MegaMoEDispatchOptions(NamedTuple):
++    """Set enable_pdl to None to inherit the launch policy without an early trigger."""
++
++    zero_skip: bool = False
++    enable_pdl: Optional[bool] = None
++
++
+ def fp8_fp4_mega_moe(y: torch.Tensor,
+@@ -242,3 +249,5 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
+                      situ_beta: Optional[float] = None,
+-                     situ_linear_beta: Optional[float] = None):
++                     situ_linear_beta: Optional[float] = None,
++                     *,
++                     dispatch_options: MegaMoEDispatchOptions = MegaMoEDispatchOptions()):
+     if not isinstance(sym_buffer, SymmBuffer):
+@@ -259,3 +268,3 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
+         activation, activation_clamp,
+-        fast_math, situ_beta, situ_linear_beta
++        fast_math, situ_beta, situ_linear_beta, dispatch_options
+     )
