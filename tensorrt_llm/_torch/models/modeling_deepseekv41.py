@@ -2085,6 +2085,8 @@ class DeepseekV41Model(DeepseekV4Model):
     overrides the stream boundaries and schedules eligible Engram projections.
     """
 
+    _supports_csa2_peer_offload: bool = True
+
     decoder_layer_cls = DeepseekV41DecoderLayer
     uses_hc_head = False
     splits_mhc_boundaries = True
@@ -4665,10 +4667,14 @@ class DeepseekV41ForCausalLM(DeepseekV4ForCausalLM):
 
         mc = getattr(self, "model_config", None)
         mapping = getattr(mc, "mapping", None)
+        negotiated = bool(
+            getattr(self, "_peer_offload_negotiated", False)
+            or getattr(mc, "_peer_offload_negotiated", False)
+        )
         session = getattr(self, "_peer_offload_session", None) or getattr(
             mc, "_peer_offload_session", None
         )
-        if session is None or not session.is_allocated:
+        if not negotiated and (session is None or not session.is_allocated):
             pretrained = getattr(mc, "pretrained_config", None)
             layout = (
                 CSA2Layout.from_hf_config(pretrained)
