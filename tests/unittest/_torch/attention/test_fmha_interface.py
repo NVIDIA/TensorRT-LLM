@@ -460,6 +460,30 @@ def test_metadata_host_len_caches_reuse_and_invalidate(monkeypatch: pytest.Monke
         assert metadata.generation_max_kv_len() == 20
     assert metadata.generation_max_kv_len() == 15
 
+    # Steady decode advances kv_lens_runtime in place without calling prepare().
+    metadata._num_contexts = 0
+    metadata._num_generations = 2
+    metadata.mamba_metadata = None
+    metadata.seq_lens = torch.tensor([1, 1], dtype=torch.int32)
+    steady_kv = torch.tensor([9, 12], dtype=torch.int32)
+    metadata.kv_lens = steady_kv.clone()
+    metadata.kv_lens_cuda = steady_kv.clone()
+    metadata.host_total_kv_lens = torch.zeros(2, dtype=torch.int64)
+    metadata._bind_runtime_views(
+        kv_lens_cuda=metadata.kv_lens_cuda,
+        kv_lens=steady_kv,
+        prompt_lens_cuda=prompt[:2],
+        prompt_lens_cpu=prompt[:2],
+        host_request_types=torch.tensor([1, 1], dtype=torch.int32),
+    )
+    calls_before = host_max.call_count
+    assert metadata.generation_max_kv_len() == 12
+    assert metadata.generation_max_kv_len() == 12
+    assert host_max.call_count == calls_before + 1
+    metadata.prepare_steady_gen_step(2, refresh_block_offsets=False)
+    assert metadata.generation_max_kv_len() == 13
+    assert host_max.call_count == calls_before + 2
+
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("separate_kv", [False, True], ids=["fused_qkv", "separate_kv"])
