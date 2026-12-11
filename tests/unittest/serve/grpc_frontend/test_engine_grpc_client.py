@@ -2980,9 +2980,13 @@ def test_grpc_proxy_structured_errors_engine_fatal_and_prompt_truncation(
     assert typed_untyped[0].error_msg.engine_message == _PUB_INTERNAL
     assert "10.23.45.67" not in str(typed_untyped[0].error_msg)
 
-    # _on_session_disconnect classifies slow-consumer UNAVAILABLE as SLOW_CONSUMER (503).
+    # _on_session_disconnect classifies slow-consumer UNAVAILABLE as SLOW_CONSUMER (503) with
+    # PHASE_AGGREGATED retry scope and delivers distinct EngineRequestError instances per pending
+    # request (avoiding shared-traceback O(N^2) growth when re-raised across concurrent callers).
     proxy_sc = _make_proxy()
-    res_sc = _register(proxy_sc, 1, 701)
+    res_sc_1 = _register(proxy_sc, 1, 701)
+    res_sc_2 = _register(proxy_sc, 2, 702)
+    res_sc_3 = _register(proxy_sc, 3, 703)
     proxy_sc._on_session_disconnect(
         grpc.aio.AioRpcError(
             grpc.StatusCode.UNAVAILABLE,
@@ -2991,11 +2995,16 @@ def test_grpc_proxy_structured_errors_engine_fatal_and_prompt_truncation(
             details="session closed: slow consumer on 10.23.45.67:50051",
         )
     )
-    with pytest.raises(EngineRequestError) as sc_exc:
-        res_sc.result(timeout=5.0)
-    assert sc_exc.value.code == pb.common_pb2.ERROR_CODE_SLOW_CONSUMER
-    assert sc_exc.value.http_status == HTTPStatus.SERVICE_UNAVAILABLE
-    assert "10.23.45.67" not in str(sc_exc.value)
+    sc_errs: list[EngineRequestError] = []
+    for pending_res in (res_sc_1, res_sc_2, res_sc_3):
+        with pytest.raises(EngineRequestError) as sc_exc:
+            pending_res.result(timeout=5.0)
+        assert sc_exc.value.code == pb.common_pb2.ERROR_CODE_SLOW_CONSUMER
+        assert sc_exc.value.http_status == HTTPStatus.SERVICE_UNAVAILABLE
+        assert sc_exc.value.retry_scope == pb.common_pb2.RETRY_SCOPE_SAME_REQUEST
+        assert "10.23.45.67" not in str(sc_exc.value)
+        sc_errs.append(sc_exc.value)
+    assert len({id(e) for e in sc_errs}) == 3
 
     # truncate_prompt_tokens on a token-id prompt is reflected in the GenerationResult.
     proxy_trunc = _make_proxy()
@@ -3971,7 +3980,17 @@ def test_public_error_policy_categories_disagg_dynamo_and_logging(
             HTTPStatus.BAD_REQUEST,
             PublicErrorCategory.CLIENT_FAULT,
         ),
+        (
+            pb.common_pb2.ERROR_CODE_FAILED_PRECONDITION,
+            HTTPStatus.CONFLICT,
+            PublicErrorCategory.CLIENT_FAULT,
+        ),
     ]
+    assert {code for code, _, _ in withheld_cases} == {
+        val.number
+        for val in pb.common_pb2.ErrorCode.DESCRIPTOR.values
+        if val.number != pb.common_pb2.ERROR_CODE_UNSPECIFIED
+    }
     for code, expected_status, expected_cat in withheld_cases:
         caplog.clear()
         with caplog.at_level(

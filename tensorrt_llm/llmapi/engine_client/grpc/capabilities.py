@@ -289,7 +289,7 @@ def check_param_domain(
         if not ok:
             raise EngineValidationError(
                 f"{field_name}={value!r} is not accepted by this engine (allowed: {allowed})",
-                code=pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT,
+                code=pb.common_pb2.ERROR_CODE_UNSUPPORTED,
                 field=field_name,
             )
         return

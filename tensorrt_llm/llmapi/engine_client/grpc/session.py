@@ -45,13 +45,21 @@ __all__ = [
     "SessionClient",
     "SessionState",
     "classify_disconnect_error",
+    "retry_scope_for_phase",
 ]
 
 logger = logging.getLogger(__name__)
 
 
 def classify_disconnect_error(exc: BaseException | None) -> tuple[int, str]:
-    """Classify a broken gRPC session stream into ``(ErrorCode, endpoint_free_public_msg)``."""
+    """Classify a broken gRPC session stream into ``(ErrorCode, endpoint_free_public_msg)``.
+
+    Args:
+        exc: Exception that terminated the gRPC session stream, or ``None`` for EOF/clean close.
+
+    Returns:
+        Tuple of ``(trtllm.engine.v1.ErrorCode, public_message)`` without endpoint details.
+    """
     if isinstance(exc, grpc.aio.AioRpcError):
         rpc_code = exc.code()
         rpc_detail = exc.details() or rpc_code.name
@@ -112,12 +120,23 @@ class _SubmitAckProto(Protocol):
     rejected: Sequence[_RejectedRequestProto]
 
 
-def _retry_scope_for_phase(phase: int) -> int:
+def retry_scope_for_phase(phase: int) -> int:
+    """Return the protocol ``RetryScope`` for a disconnect or failure during ``phase``.
+
+    Args:
+        phase: ``trtllm.engine.v1.RequestPhase`` integer.
+
+    Returns:
+        ``trtllm.engine.v1.RetryScope`` integer matching ``contracts/engine/v1/common.proto``.
+    """
     if phase == pb.common_pb2.PHASE_CONTEXT_ONLY:
         return pb.common_pb2.RETRY_SCOPE_NEW_DISAGG_ID
     if phase == pb.common_pb2.PHASE_GENERATION_ONLY:
         return pb.common_pb2.RETRY_SCOPE_FROM_PREFILL
     return pb.common_pb2.RETRY_SCOPE_SAME_REQUEST
+
+
+_retry_scope_for_phase = retry_scope_for_phase
 
 
 def _decode_server_message(

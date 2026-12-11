@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import copy
 import dataclasses
 import ipaddress
 import math
@@ -69,6 +70,7 @@ from tensorrt_llm.llmapi.engine_client.grpc.session import (
     RequestStream,
     SessionClient,
     classify_disconnect_error,
+    retry_scope_for_phase,
 )
 from tensorrt_llm.llmapi.engine_client.result import GenerationResult
 from tensorrt_llm.llmapi.engine_client.zmq_wire import finalize_step_responses
@@ -1174,7 +1176,7 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
                 item: EngineDeadError | ErrorResponse = (
                     payload
                     if isinstance(payload, EngineDeadError)
-                    else ErrorResponse(client_id, payload, client_id)
+                    else ErrorResponse(client_id, copy.copy(payload), client_id)
                 )
                 queue = result.queue
                 try:
@@ -1211,7 +1213,13 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
         if self._engine_dead or self._fatal_error is not None:
             self._fail_all_pending_results(EngineDeadError(self._fatal_error))
         else:
-            self._fail_all_pending_results(EngineRequestError(err_code, public_reason))
+            self._fail_all_pending_results(
+                EngineRequestError(
+                    err_code,
+                    public_reason,
+                    retry_scope=retry_scope_for_phase(pb.common_pb2.PHASE_AGGREGATED),
+                )
+            )
 
     def _on_session_sink_error(self, handle: int, exc: Exception) -> None:
         """Fail the GenerationResult mapped to ``handle`` if frame_sink raised unexpectedly."""
@@ -1495,7 +1503,10 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
                     )
                 )
                 continue
-            proto_info = pb.common_pb2.ErrorInfo(message=str(item.error_msg))
+            raw_msg = info.get("message")
+            proto_info = pb.common_pb2.ErrorInfo(
+                message=raw_msg if isinstance(raw_msg, str) else str(item.error_msg)
+            )
             for key in ("code", "retry_scope"):
                 value = info.get(key)
                 if isinstance(value, int) and not isinstance(value, bool):

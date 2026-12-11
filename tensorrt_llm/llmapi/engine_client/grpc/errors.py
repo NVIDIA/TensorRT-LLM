@@ -114,7 +114,6 @@ _LOCAL_VALIDATION_FIELD_NAMES: frozenset[str] = _REMOTE_REQUEST_FIELD_PATHS | fr
         "prompt_embeds",
         "thinking_token_budget",
         "truncate_prompt_tokens",
-        "watermarking",
     }
 )
 
@@ -208,6 +207,11 @@ _ERROR_CODE_POLICY: dict[int, _ErrorCodePolicy] = {
         allow_field=True,
     ),
     pb.common_pb2.ERROR_CODE_INTERNAL: _DEFAULT_ERROR_POLICY,
+    pb.common_pb2.ERROR_CODE_FAILED_PRECONDITION: _ErrorCodePolicy(
+        HTTPStatus.CONFLICT,
+        PublicErrorCategory.CLIENT_FAULT,
+        "Request conflicts with the current engine state.",
+    ),
     # Disagg error codes (100..149)
     pb.common_pb2.ERROR_CODE_DISAGG_UNAVAILABLE: _ErrorCodePolicy(
         HTTPStatus.SERVICE_UNAVAILABLE,
@@ -379,6 +383,16 @@ class EngineValidationError(EngineRequestError, ValueError):
         code: int = pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT,
         field: str | None = None,
     ) -> None:
+        """Initialize a synchronous client-side validation error.
+
+        Args:
+            message: Client-authored validation message normalized via
+                ``sanitize_public_client_message``.
+            code: ``trtllm.engine.v1.ErrorCode`` integer (defaults to
+                ``ERROR_CODE_INVALID_ARGUMENT``) determining HTTP status and fallback text.
+            field: Optional logical field path validated against ``_LOCAL_VALIDATION_FIELD_NAMES``
+                and ``_REMOTE_EXTENSION_FIELD_PATTERNS``; unrecognized values are dropped.
+        """
         safe_field = sanitize_logical_field_name(
             field,
             allowed_fields=_LOCAL_VALIDATION_FIELD_NAMES,

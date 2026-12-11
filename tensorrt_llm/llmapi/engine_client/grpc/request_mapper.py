@@ -451,7 +451,7 @@ class RequestMapper:
                 raise EngineValidationError(
                     "watermarking is not supported over trtllm.engine.v1",
                     code=pb.common_pb2.ERROR_CODE_UNSUPPORTED,
-                    field="watermarking",
+                    field="sampling.watermarking",
                 )
             if getattr(sp, "apply_batched_logits_processor", False):
                 raise EngineValidationError(
@@ -469,6 +469,7 @@ class RequestMapper:
                 raise EngineValidationError(
                     "_decoder_output_token_prefix is not supported over trtllm.engine.v1",
                     code=pb.common_pb2.ERROR_CODE_UNSUPPORTED,
+                    field="sampling.decoder_output_token_prefix",
                 )
             raw_lp = getattr(sp, "logits_processor", None)
             if raw_lp is not None and not (isinstance(raw_lp, (list, tuple)) and not raw_lp):

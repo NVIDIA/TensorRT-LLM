@@ -105,6 +105,14 @@ def sanitize_public_client_message(
 
     Strips ASCII control characters, collapses line breaks into single spaces, enforces
     a bounded length, and falls back to ``fallback`` when the cleaned message is empty.
+
+    Args:
+        message: Raw client-authored message text.
+        fallback: Fallback message returned when ``message`` becomes empty after cleanup.
+        max_chars: Maximum output length in characters (values <= 0 disable truncation).
+
+    Returns:
+        Single-line bounded public message string.
     """
     cleaned = _LINE_BREAKS_RE.sub(" ", _CONTROL_CHARS_RE.sub("", message)).strip()
     if not cleaned:
