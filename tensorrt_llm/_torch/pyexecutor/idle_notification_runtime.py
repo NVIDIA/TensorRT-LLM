@@ -915,6 +915,7 @@ def _listener_ports(channel: remote_wake.Channel) -> tuple[int, int]:
 def _port_refusal(
     address: str,
     source: str | None,
+    vrf: str | None,
     ports: tuple[int, int],
     device: str | None,
     strict: bool,
@@ -925,9 +926,10 @@ def _port_refusal(
     The early screen runs before the follower's sockets have ports, and policy
     routing can pick a route by destination port, so the listeners the leader
     dials are screened again with their ports: the plain one (from ``source``,
-    as the early screen) unless the pair is strict, and the pinned one, through
-    the pin's ``device``, where it is. A strict pair whose follower offers no
-    pinned listener is left to NIQL, whose strict dial then refuses with no
+    bound inside ``vrf`` where it has one, as the early screen) unless the pair
+    is strict, and the pinned one, through the pin's ``device``, where it is.
+    A strict pair whose follower offers no pinned listener is left to NIQL,
+    whose strict dial then refuses with no
     connection at all. A pair that may fall back to its plain path, and whose
     pin binds a device, is dialed unpinned when only its pinned listener is
     refused: NIQL would otherwise dial that listener first and fail.
@@ -945,7 +947,10 @@ def _port_refusal(
     elif not plain:
         return f"{_LEADER_PATH} (its listener's port is unknown)", None
     else:
-        why = remote_wake.refused_egress(address, source, allow_frontend, port=plain)
+        if vrf:
+            why = remote_wake.refused_egress(address, source, allow_frontend, oif=vrf, port=plain)
+        else:
+            why = remote_wake.refused_egress(address, source, allow_frontend, port=plain)
         if why is None and device and pinned:
             pin_why = remote_wake.refused_egress(
                 address, None, allow_frontend, oif=device, port=pinned
@@ -1681,8 +1686,9 @@ class IdleNotificationRuntime:
         # descriptor for each follower (or why there is none).
         dialing = None
         plans: dict[int, tuple[str | None, remote_wake.PairChoice | None, str | None]] = {}
-        # Each dialed follower's address and the plain dial's source, for the port screen.
-        screens: dict[int, tuple[str, str | None]] = {}
+        # Each dialed follower's address, and the plain dial's source and its VRF, for the port
+        # screen.
+        screens: dict[int, tuple[str, str | None, str | None]] = {}
         # The leader's: each measured follower given no TCP channel, and why.
         unmeasured: dict[int, str] = {}
         if rank == 0:
@@ -1705,7 +1711,14 @@ class IdleNotificationRuntime:
                 # Bound to its card's address only where a VRF alone holds it: elsewhere the main
                 # table picks the source, which the screen judges, unless the pair pins (below).
                 bound = local if vrf else None
-                refused = remote_wake.refused_egress(address, bound, self._allow_frontend)
+                if bound is not None:
+                    # Bound inside the VRF, the connection takes the VRF's route, whose device
+                    # the screen judges too.
+                    refused = remote_wake.refused_egress(
+                        address, bound, self._allow_frontend, oif=vrf
+                    )
+                else:
+                    refused = remote_wake.refused_egress(address, None, self._allow_frontend)
                 source = choice = None
                 note = f"the follower: {why or 'no descriptor'}"
                 if data is not None and (refused is None or not vrf):
@@ -1745,7 +1758,7 @@ class IdleNotificationRuntime:
                 gap = 0 if choice is None else choice.measure_gap_ns
                 dialing[follower] = (None if source is None else source.data, note, gap, strict)
                 plans[follower] = (bound, choice, note)
-                screens[follower] = (address, local if vrf else None)
+                screens[follower] = (address, local if vrf else None, vrf)
         dialing = self._comm.bcast(dialing, root=0)
         # Each pair's follower card, as this rank knows it: the leader all, a follower its own.
         offers_card = (
