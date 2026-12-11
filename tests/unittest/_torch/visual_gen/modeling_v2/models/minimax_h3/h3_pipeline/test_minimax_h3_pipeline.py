@@ -327,13 +327,14 @@ def test_offloaded_fused_text_encoder_switches_to_vision_checkpoint(
 
 
 @pytest.mark.parametrize(
-    "failure,enabled,stages",
+    "failure,enabled,stages,cleanup_error",
     [
-        ("load", True, None),
-        ("encode", True, [["text_encoder", "transformer"]]),
-        ("encode", False, None),
-        ("interrupt", True, None),
-        ("interrupt", False, None),
+        ("load", True, None, None),
+        ("encode", True, [["text_encoder", "transformer"]], None),
+        ("encode", True, [["text_encoder", "transformer"]], "sync"),
+        ("encode", False, None, None),
+        ("interrupt", True, None, None),
+        ("interrupt", False, None, None),
     ],
 )
 def test_fused_text_encoder_failure_restores_offload_pipeline(
@@ -341,6 +342,7 @@ def test_fused_text_encoder_failure_restores_offload_pipeline(
     failure: str,
     enabled: bool,
     stages: list[list[str]] | None,
+    cleanup_error: Literal["sync"] | None,
 ) -> None:
     offload = CpuOffloadConfig(enable=enabled, stages=stages, pin_memory=False)
     with _checkpoint_text_pipeline(monkeypatch, offload, failure=failure) as (pipeline, _):
@@ -418,7 +420,7 @@ def test_fused_text_encoder_failure_restores_offload_pipeline(
                         pipeline,
                         release=True,
                         recovery=True,
-                        cache_error="sync" if completion == "cleanup" else None,
+                        cache_error=cleanup_error if completion == "cleanup" else None,
                     ) as cache_releases:
                         with pytest.raises(RuntimeError, match="original CPU rebind rejected"):
                             pipeline._encode_text_tokens([1, 2], {"pixel_values": torch.ones(1)})
