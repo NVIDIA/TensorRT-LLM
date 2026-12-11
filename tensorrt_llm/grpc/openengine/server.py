@@ -95,6 +95,12 @@ def _kv_transfer_backend(llm: Any) -> str:
     """
     cache_config = getattr(getattr(llm, "args", None), "cache_transceiver_config", None)
     if cache_config is None:
+        executor = getattr(llm, "_executor", None)
+        remote_caps = getattr(executor, "capabilities", None)
+        if remote_caps is not None:
+            caps = remote_caps.capabilities
+            if caps.HasField("disagg") and caps.disagg.transfer_backend:
+                return str(caps.disagg.transfer_backend)
         return ""
     backend = getattr(cache_config, "backend", None)
     return str(backend) if backend else "DEFAULT"

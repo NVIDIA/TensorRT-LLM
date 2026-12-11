@@ -461,6 +461,13 @@ class OpenEngineInferenceServicer(openengine_pb2_grpc.InferenceServicer):
                     raise ValueError(
                         "A stable conversation ID is required with conversation affinity and a DP-rank hint"
                     )
+            else:
+                executor = getattr(self._llm, "_executor", None)
+                remote_caps = getattr(executor, "capabilities", None)
+                if remote_caps is not None:
+                    caps = remote_caps.capabilities
+                    if not (caps.HasField("sched") and caps.sched.conversation_id):
+                        conversation_params = None
             if target_dp_rank is not None:
                 if sampling_params.n > 1:
                     raise ValueError(

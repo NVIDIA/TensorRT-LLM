@@ -1752,7 +1752,9 @@ def serve(
         "TLLM_ENGINE_CONTROL_TIMEOUT")
     if engine_endpoint is not None:
         conflicting = {
-            "--grpc": grpc,
+            "--grpc (--grpc-protocol smg)": grpc
+            and grpc_protocol != "openengine",
+            "--openengine-enable-load-metrics": openengine_enable_load_metrics,
             "--enable_sleep_mode": enable_sleep_mode,
             "--enable_checkpoint_mode": enable_checkpoint_mode,
             "--metadata_server_config_file": metadata_server_config_file,

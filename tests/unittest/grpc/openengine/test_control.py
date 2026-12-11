@@ -439,6 +439,35 @@ async def test_model_info_capabilities_match_the_generate_path():
 
 
 @pytest.mark.asyncio
+async def test_remote_engine_capabilities_forwarded_to_openengine_info():
+    """Remote engine.v1 capabilities govern dp_targeting, cache_salt, and kv transfer backend."""
+    from tensorrt_llm.contracts.engine.v1 import bindings as engine_pb
+    from tensorrt_llm.grpc.openengine.server import _kv_transfer_backend
+    from tensorrt_llm.llmapi.engine_client.grpc.capabilities import CapabilityCache
+
+    caps_proto = engine_pb.capabilities_pb2.Capabilities(
+        sched=engine_pb.capabilities_pb2.SchedulingCapabilities(
+            dp_targeting=False, conversation_id=True
+        ),
+        kv=engine_pb.capabilities_pb2.KvCapabilities(cache_salt=False),
+        disagg=engine_pb.capabilities_pb2.DisaggCapabilities(transfer_backend="nvlink_fabric"),
+    )
+    llm = _llm()
+    llm._executor.capabilities = CapabilityCache(caps_proto)
+    servicer = OpenEngineControlServicer(
+        llm, MODEL, _inference(), kv_transfer_backend=_kv_transfer_backend(llm)
+    )
+
+    server_info = await servicer.GetServerInfo(
+        server_pb2.GetServerInfoRequest(), FakeServicerContext()
+    )
+    model_info = await servicer.GetModelInfo(model_pb2.GetModelInfoRequest(), FakeServicerContext())
+    assert server_info.extra["trtllm_supports_dp_rank_targeting"] is False
+    assert model_info.generation.supports_cache_salt is False
+    assert _kv_transfer_backend(llm) == "nvlink_fabric"
+
+
+@pytest.mark.asyncio
 async def test_abort_leaves_cleanup_to_the_generate_stream():
     """The id must stay in the table until Generate's finally removes it.
 

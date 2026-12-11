@@ -1815,3 +1815,48 @@ def test_detokenize_extension_rejects_string_boolean() -> None:
     request.extra.update({"detokenize": "false"})
     with pytest.raises(ValueError, match="extra.detokenize must be a boolean"):
         sampling_params_from_request(request)
+
+
+@pytest.mark.parametrize("supports_conv", [False, True])
+def test_remote_engine_conversation_id_filtered_by_capability(supports_conv: bool) -> None:
+    """Drop conversation_params when the remote engine does not advertise sched.conversation_id."""
+    from tensorrt_llm.contracts.engine.v1 import bindings as engine_pb
+    from tensorrt_llm.llmapi.engine_client.grpc.capabilities import CapabilityCache
+
+    output = SimpleNamespace(
+        index=0,
+        token_ids=[10],
+        text="A",
+        logprobs=[],
+        finish_reason="length",
+        stop_reason=None,
+    )
+    result = SimpleNamespace(prompt_token_ids=[1], outputs=[output], cached_tokens=0, error=None)
+    llm = _FakeLlm([result])
+    llm._executor = SimpleNamespace(
+        capabilities=CapabilityCache(
+            engine_pb.capabilities_pb2.Capabilities(
+                sched=engine_pb.capabilities_pb2.SchedulingCapabilities(
+                    conversation_id=supports_conv
+                )
+            )
+        )
+    )
+    servicer = OpenEngineInferenceServicer(llm, model="test-model")
+    context = FakeServicerContext()
+    request = generation_pb2.GenerateRequest(
+        request_id="request-remote-conv",
+        model="test-model",
+        prompt="hello",
+    )
+    request.extra.update({"conversation_id": "conv-1"})
+
+    async def collect() -> list[generation_pb2.GenerateResponse]:
+        return [response async for response in servicer.Generate(request, context)]
+
+    asyncio.run(collect())
+    conv = llm.generate_kwargs["conversation_params"]
+    if supports_conv:
+        assert conv is not None and conv.conversation_id == "conv-1"
+    else:
+        assert conv is None

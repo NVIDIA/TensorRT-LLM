@@ -261,7 +261,14 @@ class OpenEngineControlServicer(openengine_pb2_grpc.ControlServicer):
 
         # A rank hint places the first turn; conversation affinity preserves
         # that binding on later turns, even if their hints differ.
-        info.extra.update({"trtllm_supports_dp_rank_targeting": True})
+        remote_caps = getattr(executor, "capabilities", None)
+        supports_dp_targeting = True
+        if remote_caps is not None:
+            caps_proto = remote_caps.capabilities
+            supports_dp_targeting = bool(
+                caps_proto.HasField("sched") and caps_proto.sched.dp_targeting
+            )
+        info.extra.update({"trtllm_supports_dp_rank_targeting": supports_dp_targeting})
         info.extra.update(
             {
                 "trtllm_supports_subagent_affinity": bool(
@@ -354,7 +361,13 @@ class OpenEngineControlServicer(openengine_pb2_grpc.ControlServicer):
         # search, so max_beam_width is not its limit.
         generation.supports_priority = False  # Generate rejects openengine-priority
         generation.supports_stop_in_output = True
-        generation.supports_cache_salt = True
+        executor = getattr(self._llm, "_executor", None)
+        remote_caps = getattr(executor, "capabilities", None)
+        supports_cache_salt = True
+        if remote_caps is not None:
+            caps_proto = remote_caps.capabilities
+            supports_cache_salt = bool(caps_proto.HasField("kv") and caps_proto.kv.cache_salt)
+        generation.supports_cache_salt = supports_cache_salt
         generation.supports_prefix_cache_bypass = False  # Generate rejects it
         info.generation.CopyFrom(generation)
 
