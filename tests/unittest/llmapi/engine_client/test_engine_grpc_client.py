@@ -1735,6 +1735,8 @@ def test_grpc_proxy_edge_cases_and_contracts(
         proxy.doing_shutdown = False
         proxy._engine_dead = False
         proxy._engine_lost_notified = False
+        proxy._on_engine_lost = None
+        proxy._engine_lost_close_task = None
         proxy._fatal_error = None
         proxy._error_queue = Queue()
         proxy._healthy = True
@@ -1823,6 +1825,44 @@ def test_grpc_proxy_edge_cases_and_contracts(
             return [e async for e in proxy.aget_stats(timeout=None)]
 
         assert asyncio.run(_drain_none_timeout()) == [{"iter": 7}]
+
+        # get_stats(0) drains buffered session stats without issuing any control RPC.
+        monkeypatch.undo()
+        rpc_calls: list[str] = []
+        buffered_stats: list[pb.stats_pb2.IterationStats] = []
+
+        async def _rec_get_iter_stats(**kwargs: object) -> object:
+            del kwargs
+            rpc_calls.append("get_iteration_stats")
+            return SimpleNamespace(stats=[])
+
+        async def _rec_get_load(**kwargs: object) -> object:
+            del kwargs
+            rpc_calls.append("get_load")
+            return pb.control_pb2.LoadInfo(running_requests=1)
+
+        def _drain_buffered_stats() -> list[pb.stats_pb2.IterationStats]:
+            drained = list(buffered_stats)
+            buffered_stats.clear()
+            return drained
+
+        proxy._control = SimpleNamespace(
+            get_iteration_stats=_rec_get_iter_stats,
+            get_load=_rec_get_load,
+        )
+        proxy._session = SimpleNamespace(drain_iteration_stats=_drain_buffered_stats)
+        try:
+            assert proxy.get_stats(0) == []
+            assert rpc_calls == []
+
+            buffered_stats.append(pb.stats_pb2.IterationStats(iter=9))
+            drained_zero = proxy.get_stats(0)
+            assert len(drained_zero) == 1
+            assert drained_zero[0]["iter"] == 9
+            assert rpc_calls == []
+        finally:
+            proxy._session = None
+            proxy._control = None
 
         # _run_coro_sync raises RuntimeError on loop thread & reentrant shutdown completes.
         async def _check_loop_thread_guard() -> None:

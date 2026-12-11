@@ -857,12 +857,30 @@ def launch_server(
                 if os.getenv("TRTLLM_SERVER_DISABLE_GC", "0") == "1":
                     gc.disable()
 
+                executor = getattr(llm, "_executor", None)
+                set_on_engine_lost = getattr(executor, "set_on_engine_lost",
+                                             None)
+                if callable(set_on_engine_lost):
+
+                    def _stop_on_engine_lost(proxy: object) -> None:
+                        if not getattr(proxy, "doing_shutdown", False):
+                            setattr(proxy, "doing_shutdown", True)
+                            endpoint = getattr(proxy, "endpoint", "<engine>")
+                            logger.error(
+                                f"External trtllm.engine.v1 engine {endpoint} was lost; "
+                                "initiating frontend shutdown")
+                            signal.raise_signal(signal.SIGINT)
+
+                    set_on_engine_lost(_stop_on_engine_lost)
+
                 _signal_frontend_ready(multi_frontend)
                 server_started = True
                 uvloop.run(server(host, port, sockets=sockets))
             finally:
                 if not server_started:
-                    llm.shutdown()
+                    shutdown = getattr(llm, "shutdown", None)
+                    if callable(shutdown):
+                        shutdown()
                 if stop_watching_frontends is not None:
                     stop_watching_frontends.set()
                 if frontend_children:

@@ -29,7 +29,6 @@ from tensorrt_llm.llmapi.engine_client.grpc_proxy import GenerationExecutorGrpcP
 from tensorrt_llm.llmapi.llm_args import MemoryMonitorConfig
 from tensorrt_llm.llmapi.tokenizer import TokenizerBase
 from tensorrt_llm.sampling_params import SamplingParams
-from tensorrt_llm.serve import engine_endpoint as engine_endpoint_mod
 from tensorrt_llm.serve import openai_server as openai_server_mod
 from tensorrt_llm.serve.runtime_control_auth import build_runtime_control_auth_headers
 
@@ -826,11 +825,10 @@ def test_external_custom_engine_subprocess_openai_asgi_e2e(
 
         async def _run_e2e() -> None:
             try:
-                assert engine_endpoint_mod.is_external_grpc_engine(llm) is True
-                # Adaptation is automatic inside OpenAIServer.__init__ and idempotent.
-                assert engine_endpoint_mod.adapt_engine_endpoint_server(server) is True
+                assert proxy.is_external_grpc_engine is True
+                assert server._is_external_grpc_engine() is True
 
-                # Verify adapted 501 routes do not leak a synthetic `?_msg` query param in OpenAPI.
+                # Verify unsupported routes keep clean native OpenAPI schemas.
                 openapi_paths = server.app.openapi().get("paths", {})
                 for route_path, method_key in (
                     ("/start_profile", "post"),
@@ -1381,7 +1379,9 @@ def test_grpc_proxy_engine_exit_unblocks_pending_request(tmp_path: Path) -> None
                 engine_lost_timeout=1.0,
                 health_poll_interval=0.2,
                 check_tokenizer_fingerprint=False,
-                start_health_watcher=True,
+                # Disable the health watcher so session disconnect deterministically owns the
+                # terminal EngineRequestError(ERROR_CODE_ENGINE_DEAD, http_status=503) path.
+                start_health_watcher=False,
             )
             res = proxy.submit(
                 GenerationRequest(
@@ -1399,10 +1399,9 @@ def test_grpc_proxy_engine_exit_unblocks_pending_request(tmp_path: Path) -> None
             proc.terminate()
             proc.wait(timeout=5.0)
 
-            with pytest.raises((errors_mod.EngineRequestError, RuntimeError)) as exc_info:
+            with pytest.raises(errors_mod.EngineRequestError) as exc_info:
                 res.result(timeout=10.0)
-            if isinstance(exc_info.value, errors_mod.EngineRequestError):
-                assert exc_info.value.http_status == 503
+            assert exc_info.value.http_status == 503
         finally:
             if proxy is not None:
                 proxy.shutdown()
@@ -1484,14 +1483,17 @@ def test_llm_rejects_malformed_env_endpoint_before_downloads(
     assert downloads == []
 
 
-def test_engine_endpoint_adapter_status_mapping_and_engine_lost_signal(
+def test_external_engine_status_mapping_context_length_and_engine_lost_signal(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """adapt_engine_endpoint_server maps proxy/dead/client errors to HTTP status and raises SIGINT on engine loss."""
+    """OpenAIServer maps engine exceptions natively and launch_server wires set_on_engine_lost."""
     import signal
     from http import HTTPStatus
+    from types import SimpleNamespace
 
-    from tensorrt_llm.executor.utils import EngineDeadError
+    from tensorrt_llm.contracts.engine.v1 import wire_codec
+    from tensorrt_llm.executor import GenerationRequest, GenerationResult
+    from tensorrt_llm.executor.utils import CONTEXT_LENGTH_EXCEEDED_CODE, EngineDeadError
 
     OpenAIServer = openai_server_mod.OpenAIServer
     model_dir = _make_minimal_model_dir(tmp_path / "status_model")
@@ -1513,9 +1515,10 @@ def test_engine_endpoint_adapter_status_mapping_and_engine_lost_signal(
         try:
             proxy = llm._executor
             assert isinstance(proxy, GenerationExecutorGrpcProxy)
-            assert proxy._on_engine_lost is engine_endpoint_mod._stop_frontend_on_engine_lost
+            # Constructing OpenAIServer directly must not arm SIGINT on engine loss.
+            assert proxy._on_engine_lost is None
 
-            # Status mapping when create_error_response is called inside an exception handler
+            # Status mapping via _create_error_response_for_exception (without sys.exc_info).
             cases: list[tuple[Exception, HTTPStatus]] = [
                 (errors_mod.EngineUnsupportedError("no"), HTTPStatus.NOT_IMPLEMENTED),
                 (
@@ -1531,19 +1534,112 @@ def test_engine_endpoint_adapter_status_mapping_and_engine_lost_signal(
                 (errors_mod.EngineClientError("internal"), HTTPStatus.INTERNAL_SERVER_ERROR),
             ]
             for exc, expected_status in cases:
-                try:
-                    raise exc
-                except Exception as caught:
-                    resp = server.create_error_response(str(caught))
-                    assert resp.status_code == expected_status, (type(exc), resp.status_code)
+                resp = server._create_error_response_for_exception(exc)
+                assert resp.status_code == expected_status, (type(exc), resp.status_code)
 
-            # Engine-lost callback triggers SIGINT once, sets doing_shutdown=True so subsequent
-            # /health probes do not stack a second SIGINT, and new ASGI requests return HTTP 503.
+            # Non-template ERROR_CODE_CONTEXT_TOO_LONG still produces code="context_length_exceeded".
+            ctx_exc = errors_mod.EngineRequestError(
+                pb.common_pb2.ERROR_CODE_CONTEXT_TOO_LONG, "input too long"
+            )
+            ctx_resp = server._create_error_response_for_exception(ctx_exc)
+            assert ctx_resp.status_code == HTTPStatus.BAD_REQUEST
+            assert json.loads(ctx_resp.body)["code"] == CONTEXT_LENGTH_EXCEEDED_CODE
+
+            # Both frame-row errors and SubmitAck rejections normalize ERROR_CODE_CONTEXT_TOO_LONG.
+            class _RejectedStream:
+                def __init__(self, exc: BaseException) -> None:
+                    self._exc = exc
+
+                async def wait_accepted(self) -> None:
+                    raise self._exc
+
+            for idx, is_row_error in enumerate((True, False), start=9001):
+                req = GenerationRequest(
+                    prompt_token_ids=[10, 20, 30],
+                    sampling_params=SamplingParams(max_tokens=4, end_id=2, pad_id=0),
+                )
+                req.set_id(idx)
+                res = GenerationResult(
+                    req,
+                    background_error_handler=proxy._handle_background_error,
+                    executor=proxy,
+                )
+                with proxy._results_lock:
+                    proxy._results[idx] = res
+                    proxy._client_to_handle[idx] = idx
+                    proxy._handle_to_client[idx] = idx
+                    proxy._client_session_gen[idx] = proxy._session_gen
+                if is_row_error:
+                    err_row = wire_codec.FrameRow(
+                        handle=idx,
+                        seq=0,
+                        tokens=[],
+                        finish=pb.common_pb2.FINISH_REASON_ERROR,
+                        row_flags=(
+                            wire_codec.ROW_FLAG_FIRST_ROW
+                            | wire_codec.ROW_FLAG_SEQ_FINAL
+                            | wire_codec.ROW_FLAG_REQUEST_DONE
+                            | wire_codec.ROW_FLAG_HAS_EXTRA
+                        ),
+                        extra=pb.output_pb2.RowExtra(
+                            error=pb.common_pb2.ErrorInfo(
+                                code=pb.common_pb2.ERROR_CODE_CONTEXT_TOO_LONG,
+                                message="input too long",
+                            )
+                        ),
+                    )
+                    proxy._on_frame_rows(1, [err_row])
+                else:
+                    fake_stream = _RejectedStream(
+                        errors_mod.EngineRequestError(
+                            pb.common_pb2.ERROR_CODE_CONTEXT_TOO_LONG, "input too long"
+                        )
+                    )
+                    asyncio.run(proxy._watch_stream_accepted(idx, fake_stream))
+                with pytest.raises(errors_mod.EngineRequestError) as norm_exc:
+                    res.result(timeout=5.0)
+                assert norm_exc.value.code == pb.common_pb2.ERROR_CODE_CONTEXT_TOO_LONG
+                resp_norm = server._create_error_response_for_exception(norm_exc.value)
+                assert resp_norm.status_code == HTTPStatus.BAD_REQUEST
+                body_norm = json.loads(resp_norm.body)
+                assert body_norm["code"] == CONTEXT_LENGTH_EXCEEDED_CODE
+                assert "maximum context length" in body_norm["message"]
+                assert "resulted in 3 tokens" in body_norm["message"]
+                assert "input too long" in body_norm["message"]
+
+            # Wire the launcher callback via set_on_engine_lost: SIGINT fires once and subsequent
+            # set_on_engine_lost() calls after loss raise EngineDeadError atomically.
             signals_sent: list[int] = []
             monkeypatch.setattr(signal, "raise_signal", signals_sent.append)
+            registered_cb: list[object] = []
+
+            class _StopBeforeUvicorn(RuntimeError):
+                pass
+
+            def _fake_uvloop_run(coro: object) -> None:
+                close_fn = getattr(coro, "close", None)
+                if callable(close_fn):
+                    close_fn()
+                registered_cb.append(proxy._on_engine_lost)
+                raise _StopBeforeUvicorn()
+
+            monkeypatch.setattr(serve_mod, "PyTorchLLM", lambda **kwargs: llm)
+            monkeypatch.setattr(serve_mod, "OpenAIServer", lambda **kwargs: server)
+            monkeypatch.setattr(serve_mod.uvloop, "run", _fake_uvloop_run)
+            with pytest.raises(_StopBeforeUvicorn):
+                serve_mod.launch_server(
+                    "127.0.0.1",
+                    0,
+                    {"model": str(model_dir), "backend": "pytorch"},
+                    report_addr=str(tmp_path / "addr"),
+                )
+            assert len(registered_cb) == 1 and callable(registered_cb[0])
+
             proxy._mark_engine_lost("simulated loss")
             assert signals_sent == [signal.SIGINT]
             assert proxy.doing_shutdown is True
+            with pytest.raises(EngineDeadError):
+                proxy.set_on_engine_lost(lambda _p: None)
 
             async def _check_post_loss_http() -> None:
                 transport = httpx.ASGITransport(app=server.app)
@@ -1570,3 +1666,144 @@ def test_engine_endpoint_adapter_status_mapping_and_engine_lost_signal(
                 llm.shutdown()
             finally:
                 _teardown_openai_server(server)
+
+    # Verify _iteration_stats_collector_loop uses a positive polling timeout on timer wakeups
+    # for external gRPC engines (so GetLoad / GetIterationStats fallback runs when session pushes
+    # are unavailable), while preserving 0-timeout timer polling for local executors.
+    async def _check_collector_timer_poll(external: bool) -> list[float]:
+        poll_timeouts: list[float] = []
+        recorded: list[dict[str, object]] = []
+        loop = asyncio.get_running_loop()
+        done = asyncio.Event()
+
+        def _fake_get_stats(timeout: float = 2.0) -> list[dict[str, object]]:
+            poll_timeouts.append(timeout)
+            loop.call_soon_threadsafe(done.set)
+            return [{"iter": 1, "numActiveRequests": 3}] if timeout > 0 else []
+
+        stub = object.__new__(OpenAIServer)
+        stub.generator = SimpleNamespace(
+            _executor=SimpleNamespace(is_external_grpc_engine=external),
+            get_stats=_fake_get_stats,
+        )
+        stub._iteration_stats_poll_interval = 0.01
+        stub._iteration_stats_wakeup_event = asyncio.Event()
+        stub._metrics_stats_executor = None
+        stub._record_iteration_stat = recorded.append
+
+        task = asyncio.create_task(stub._iteration_stats_collector_loop())
+        try:
+            await asyncio.wait_for(done.wait(), timeout=2.0)
+            await asyncio.sleep(0.02)
+        finally:
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+        if external:
+            assert recorded and recorded[0]["numActiveRequests"] == 3
+        else:
+            assert recorded == []
+        return poll_timeouts
+
+    ext_timeouts = asyncio.run(_check_collector_timer_poll(external=True))
+    assert ext_timeouts and all(t > 0 for t in ext_timeouts)
+    local_timeouts = asyncio.run(_check_collector_timer_poll(external=False))
+    assert local_timeouts and all(t == 0 for t in local_timeouts)
+
+
+def test_remote_tokenizer_revision_resolved_before_llm_args(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Remote Hub tokenizer_revision resolves before TorchLlmArgs so load & CAP-02 match."""
+    from tensorrt_llm.llmapi import llm as llm_mod
+    from tensorrt_llm.llmapi import utils as llmapi_utils
+
+    model_dir = _make_minimal_model_dir(tmp_path / "rev_model")
+    tok_snap_dir = _make_minimal_model_dir(tmp_path / "tok_rev_snapshot")
+    download_calls: list[tuple[str, str | None]] = []
+
+    def _fake_download(
+        repo_id: str,
+        allow_patterns: object = None,
+        revision: str | None = None,
+    ) -> Path:
+        del allow_patterns
+        download_calls.append((repo_id, revision))
+        if revision == "bad-rev":
+            raise RuntimeError("revision not found")
+        return tok_snap_dir
+
+    captured_tok_dir: list[tuple[Path | None, object]] = []
+    factory_inputs: list[object] = []
+
+    class _StopAfterArgs(RuntimeError):
+        pass
+
+    def _fake_tokenizer_factory(tok_input: object, **kwargs: object) -> TokenizerBase:
+        del kwargs
+        factory_inputs.append(tok_input)
+        return _WrappedChatTokenizer()
+
+    def _fake_build_model(self: object) -> None:
+        captured_tok_dir.append(
+            (getattr(self, "_tokenizer_dir", None), getattr(self.args, "tokenizer", None))
+        )
+        raise _StopAfterArgs()
+
+    from tensorrt_llm.llmapi import llm_args as llm_args_mod
+
+    monkeypatch.setattr(llmapi_utils, "download_hf_partial", _fake_download)
+    monkeypatch.setattr(llm_args_mod, "tokenizer_factory", _fake_tokenizer_factory)
+    monkeypatch.setattr(llm_mod._TorchLLM, "_build_model", _fake_build_model)
+    monkeypatch.setenv("TLLM_ENGINE_ENDPOINT", "127.0.0.1:50051")
+
+    # 1. Explicit Hub tokenizer + tokenizer_revision resolves to snapshot before TorchLlmArgs.
+    with pytest.raises(_StopAfterArgs):
+        LLM(
+            model=str(model_dir),
+            tokenizer="org/custom-tokenizer",
+            tokenizer_revision="v2-tok",
+            skip_tokenizer_init=False,
+        )
+    assert download_calls == [("org/custom-tokenizer", "v2-tok")]
+    assert factory_inputs == [tok_snap_dir]
+    assert len(captured_tok_dir) == 1 and captured_tok_dir[0][0] == tok_snap_dir
+
+    # 2. Distinct Hub tokenizer does NOT inherit model revision when tokenizer_revision is omitted.
+    download_calls.clear()
+    factory_inputs.clear()
+    captured_tok_dir.clear()
+    with pytest.raises(_StopAfterArgs):
+        LLM(
+            model="org/base-model",
+            revision="model-only-rev",
+            tokenizer="org/separate-tokenizer",
+            skip_tokenizer_init=False,
+        )
+    assert download_calls == [("org/separate-tokenizer", None)]
+    assert factory_inputs == [tok_snap_dir]
+
+    # 3. tokenizer=None + explicit tokenizer_revision resolves model repo at tokenizer_revision.
+    download_calls.clear()
+    factory_inputs.clear()
+    captured_tok_dir.clear()
+    with pytest.raises(_StopAfterArgs):
+        LLM(
+            model="org/base-model",
+            revision="model-rev",
+            tokenizer=None,
+            tokenizer_revision="tok-only-rev",
+            skip_tokenizer_init=False,
+        )
+    assert download_calls == [("org/base-model", "tok-only-rev")]
+    assert factory_inputs == [tok_snap_dir]
+    assert len(captured_tok_dir) == 1 and captured_tok_dir[0][0] == tok_snap_dir
+
+    # 4. Failed explicit tokenizer_revision fails fast with ValueError instead of silent fallback.
+    download_calls.clear()
+    with pytest.raises(ValueError, match="Failed to resolve tokenizer snapshot"):
+        LLM(
+            model=str(model_dir),
+            tokenizer="org/custom-tokenizer",
+            tokenizer_revision="bad-rev",
+        )

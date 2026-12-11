@@ -32,6 +32,8 @@ from tensorrt_llm.executor.utils import (
     ErrorResponse,
     PostprocWorkerConfig,
     ResponseWrapper,
+    context_length_exceeded_message,
+    is_context_length_exceeded_message,
 )
 from tensorrt_llm.executor.zmq_wire.codec import (
     ZmqFinishReason,
@@ -116,6 +118,7 @@ if TYPE_CHECKING:
     class _ModelCapsProto(_ProtoMessageLike, Protocol):
         eos_token_ids: Sequence[int]
         max_batch_size: int
+        max_seq_len: int
         engine_name: str
         engine_build: str
 
@@ -628,6 +631,8 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
     ``call_soon_threadsafe`` and deliver responses into each ``GenerationResult.queue``.
     """
 
+    is_external_grpc_engine: bool = True
+
     @staticmethod
     def _resolve_hub_tokenizer_dir(
         tokenizer_spec: str,
@@ -643,8 +648,12 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
         patterns = list(_REMOTE_METADATA_PATTERNS)
         if bool(getattr(llm_args, "trust_remote_code", False)):
             patterns.append("*.py")
-        revision = getattr(llm_args, "tokenizer_revision", None) or getattr(
-            llm_args, "revision", None
+        model_spec = getattr(llm_args, "model", None)
+        same_as_model = (
+            isinstance(model_spec, (str, Path)) and str(model_spec).strip() == tokenizer_spec
+        )
+        revision = getattr(llm_args, "tokenizer_revision", None) or (
+            getattr(llm_args, "revision", None) if same_as_model else None
         )
         try:
             cached = download_hf_partial(
@@ -1276,19 +1285,37 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
             except RuntimeError:
                 pass
 
+    def set_on_engine_lost(
+        self,
+        callback: Callable[[GenerationExecutorGrpcProxy], None] | None,
+    ) -> None:
+        """Atomically register the callback invoked when the remote engine is declared lost.
+
+        Raises ``EngineDeadError`` if the engine was already declared lost before registration.
+        """
+        with self._shutdown_lock:
+            if self._engine_lost_notified:
+                raise EngineDeadError(
+                    self._fatal_error
+                    or RuntimeError("External trtllm.engine.v1 engine was lost during startup")
+                )
+            self._on_engine_lost = callback
+
     def _mark_engine_lost(self, reason: str, *, log_detail: str | None = None) -> None:
-        if self._engine_lost_notified:
-            return
-        self._engine_lost_notified = True
+        with self._shutdown_lock:
+            if self._engine_lost_notified:
+                return
+            self._engine_lost_notified = True
+            callback = self._on_engine_lost
         detail = log_detail if log_detail is not None else reason
         logger.error(f"GenerationExecutorGrpcProxy lost engine {self.endpoint}: {detail}")
         self._healthy = False
         self._verified_ready = False
         self._set_fatal_error(RuntimeError(reason))
         self._stop_background_after_engine_lost()
-        if self._on_engine_lost is not None:
+        if callback is not None:
             try:
-                self._on_engine_lost(self)
+                callback(self)
             except Exception as cb_exc:
                 logger.warning(f"on_engine_lost callback failed (ignored): {cb_exc!r}")
 
@@ -1430,6 +1457,45 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
         with self._results_lock:
             return self._clear_client_state_locked(client_id)
 
+    def _normalize_request_error(
+        self, client_id: int, error: EngineRequestError
+    ) -> EngineRequestError:
+        """Normalize ``ERROR_CODE_CONTEXT_TOO_LONG`` errors into the standard context-length text."""
+        if error.code != pb.common_pb2.ERROR_CODE_CONTEXT_TOO_LONG:
+            return error
+        if is_context_length_exceeded_message(str(error)):
+            return error
+        prompt_len: int | None = None
+        with self._results_lock:
+            res = self._results.get(client_id)
+            if res is not None:
+                req_tokens = getattr(
+                    getattr(res, "_generation_request", None), "prompt_token_ids", None
+                )
+                if isinstance(req_tokens, Sequence):
+                    prompt_len = len(req_tokens)
+        caps = self._caps_proto()
+        cap_max_seq = int(caps.model.max_seq_len) if caps.HasField("model") else 0
+        if prompt_len is None or prompt_len <= 0:
+            return error
+        max_ctx = cap_max_seq if cap_max_seq > 0 else prompt_len
+        if max_ctx <= 0:
+            return error
+        msg = context_length_exceeded_message(
+            max_context_length=max_ctx,
+            num_prompt_tokens=prompt_len,
+        )
+        detail = error.engine_message.strip()
+        if detail:
+            msg = f"{msg} ({detail})"
+        return EngineRequestError(
+            error.code,
+            msg,
+            retry_scope=error.retry_scope,
+            field=error.field,
+            engine_fatal=error.engine_fatal,
+            http_status=error.http_status,
+        )
     def _typed_row_errors(
         self,
         finalized: list[ZmqStepResponse | ErrorResponse | ResponseWrapper],
@@ -1515,7 +1581,10 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
             field = info.get("field")
             if isinstance(field, str) and field:
                 proto_info.field = field
-            typed = error_info_to_exception(proto_info, target=self.endpoint)
+            typed = self._normalize_request_error(
+                int(item.client_id),
+                error_info_to_exception(proto_info, target=self.endpoint),
+            )
             out.append(ErrorResponse(item.client_id, typed, item.request_id))
         return out
 
@@ -1952,8 +2021,8 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
                 error: EngineRequestError
                 if isinstance(exc, EngineRequestError):
                     # SessionClient already translated ErrorInfo through the public error policy;
-                    # forward the typed EngineRequestError verbatim without rewriting its fields.
-                    error = exc
+                    # only normalize ERROR_CODE_CONTEXT_TOO_LONG into standard context-length text.
+                    error = self._normalize_request_error(client_id, exc)
                 else:
                     logger.error(
                         "Unexpected wait_accepted error for request %d on %s: %r",
@@ -2459,6 +2528,24 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
     def stop_profile(self) -> None:
         raise EngineUnsupportedError(
             "/stop_profile is not supported on external trtllm.engine.v1 frontends"
+        )
+
+    def collective_rpc(
+        self,
+        method: str,
+        args: tuple[object, ...] = (),
+        kwargs: dict[str, object] | None = None,
+        non_block: bool = False,
+        unique_reply_rank: int | None = None,
+        target_ranks: int | list[int] | None = None,
+    ) -> list[object]:
+        del args, kwargs, non_block, unique_reply_rank, target_ranks
+        if method == "get_memory_report":
+            raise EngineUnsupportedError(
+                "/memory_report is not supported on external trtllm.engine.v1 frontends"
+            )
+        raise EngineUnsupportedError(
+            f"collective_rpc({method!r}) is not supported on external trtllm.engine.v1 frontends"
         )
 
     def engine_server_info(self) -> dict[str, object]:

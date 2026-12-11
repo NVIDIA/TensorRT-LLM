@@ -1102,6 +1102,12 @@ class OpenAIServer(_VideoRoutesMixin):
                     len(detail) - 4096)
             return JSONResponse(status_code=400, content={"error": detail})
 
+        @self.app.exception_handler(NotImplementedError)
+        async def not_implemented_exception_handler(
+                request: Request, exc: NotImplementedError) -> Response:
+            del request
+            return self._create_not_supported_error(str(exc))
+
         # Every role serves the system endpoints. The composition root owns
         # the health probe's executor inspection and shutdown side effects.
         self.app.state.ops_serving_system = SystemServing(
@@ -1134,11 +1140,6 @@ class OpenAIServer(_VideoRoutesMixin):
             self.register_routes()
             if self.server_role is None:
                 mount_decision_endpoints(self.app, self)
-
-        if self._is_external_grpc_engine():
-            from .engine_endpoint import adapt_engine_endpoint_server
-
-            adapt_engine_endpoint_server(self)
 
         if self._collect_perf_metrics:
             register_middlewares(self.app,
@@ -1342,15 +1343,7 @@ class OpenAIServer(_VideoRoutesMixin):
     def _is_external_grpc_engine(self) -> bool:
         """Whether the generator is backed by an external trtllm.engine.v1 gRPC proxy."""
         executor = getattr(self.generator, "_executor", None)
-        if executor is None:
-            return False
-        # Fast-path guard: avoid importing gRPC proxy modules when the executor is
-        # a standard ZMQ/local proxy or test double.
-        if "tensorrt_llm.llmapi.engine_client.grpc_proxy" not in sys.modules:
-            return False
-        from .engine_endpoint import is_external_grpc_engine
-
-        return is_external_grpc_engine(self.generator)
+        return getattr(executor, "is_external_grpc_engine", False) is True
 
     @staticmethod
     def _priority_kwargs(request: object) -> Dict[str, object]:
@@ -1467,22 +1460,72 @@ class OpenAIServer(_VideoRoutesMixin):
 
         return True if self.generator.args.num_postprocess_workers > 0 else False
 
+    _HTTP_ERROR_TYPES: Dict[HTTPStatus, str] = {
+        HTTPStatus.BAD_REQUEST: "BadRequestError",
+        HTTPStatus.CONFLICT: "ConflictError",
+        HTTPStatus.NOT_IMPLEMENTED: "NotImplementedError",
+        HTTPStatus.SERVICE_UNAVAILABLE: "ServiceUnavailableError",
+        HTTPStatus.GATEWAY_TIMEOUT: "GatewayTimeoutError",
+        HTTPStatus.INTERNAL_SERVER_ERROR: "InternalServerError",
+    }
+
     @staticmethod
     def create_error_response(
             message: str,
             err_type: str = "BadRequestError",
-            status_code: HTTPStatus = HTTPStatus.BAD_REQUEST) -> Response:
+            status_code: HTTPStatus = HTTPStatus.BAD_REQUEST,
+            error_code: Optional[Union[int, str]] = None) -> Response:
         # Over-length prompts are detected from the message text because they
         # cross the executor IPC boundary as plain strings (RequestError), so
         # no exception type survives to here.
-        code: Union[int, str] = status_code.value
-        if is_context_length_exceeded_message(message):
+        code: Union[int, str] = (error_code if error_code is not None else
+                                 status_code.value)
+        if error_code is None and is_context_length_exceeded_message(message):
             code = CONTEXT_LENGTH_EXCEEDED_CODE
         error_response = ErrorResponse(message=message,
                                        type=err_type,
                                        code=code)
         return JSONResponse(content=error_response.model_dump(),
                             status_code=status_code.value)
+
+    def _create_error_response_for_exception(
+            self,
+            exc: BaseException,
+            *,
+            default_err_type: str = "BadRequestError",
+            default_status_code: HTTPStatus = HTTPStatus.BAD_REQUEST
+    ) -> Response:
+        """Map an exception to an OpenAI error response using duck-typed status metadata."""
+        status_code = default_status_code
+        err_type = default_err_type
+        raw_status = getattr(exc, "http_status", None)
+        if (isinstance(raw_status, int) and not isinstance(raw_status, bool)
+                and 400 <= raw_status < 600):
+            try:
+                status_code = HTTPStatus(raw_status)
+            except ValueError:
+                pass
+            else:
+                err_type = self._HTTP_ERROR_TYPES.get(status_code,
+                                                      "InternalServerError")
+        elif isinstance(exc, NotImplementedError):
+            status_code = HTTPStatus.NOT_IMPLEMENTED
+            err_type = "NotImplementedError"
+        elif isinstance(exc, RuntimeError) and self._is_external_grpc_engine():
+            executor = getattr(self.generator, "_executor", None)
+            is_shutdown = getattr(executor, "is_shutdown", None)
+            if callable(is_shutdown) and is_shutdown():
+                # BaseLLM.generate_async() checks executor.is_shutdown() before submit()
+                # and raises plain RuntimeError("LLM is shutting down"); preserve 503.
+                status_code = HTTPStatus.SERVICE_UNAVAILABLE
+                err_type = "ServiceUnavailableError"
+        error_code: Optional[Union[int, str]] = None
+        if getattr(exc, "code_name", None) == "ERROR_CODE_CONTEXT_TOO_LONG":
+            error_code = CONTEXT_LENGTH_EXCEEDED_CODE
+        return self.create_error_response(str(exc),
+                                          err_type=err_type,
+                                          status_code=status_code,
+                                          error_code=error_code)
 
     def _create_invalid_response_id_error(self, response_id: str) -> Response:
         return self.create_error_response(
@@ -2453,11 +2496,16 @@ class OpenAIServer(_VideoRoutesMixin):
                 # metrics thread, which /metrics leaves idle while this loop runs.
                 try:
                     # A timer wakeup (multi-frontend launcher poll) reads
-                    # without waiting.
+                    # without waiting on local executors; on external gRPC
+                    # engines, pass a bounded positive timeout so periodic
+                    # GetIterationStats/GetLoad fallback still runs when the
+                    # session does not push stats.
+                    poll_timeout = (0 if woken_by_timer
+                                    and not self._is_external_grpc_engine() else
+                                    0.5)
                     for llm_stat in await asyncio.get_running_loop(
                     ).run_in_executor(self._metrics_stats_executor,
-                                      self.generator.get_stats,
-                                      0 if woken_by_timer else 0.5):
+                                      self.generator.get_stats, poll_timeout):
                         self._record_iteration_stat(llm_stat)
                 except Exception as e:
                     # Log errors but continue collecting stats
@@ -3195,7 +3243,7 @@ class OpenAIServer(_VideoRoutesMixin):
             return self.create_error_response(str(e))
         except Exception as e:
             logger.error(traceback.format_exc())
-            return self.create_error_response(str(e))
+            return self._create_error_response_for_exception(e)
         finally:
             _record_input_processing("total", input_started)
 
@@ -3648,7 +3696,7 @@ class OpenAIServer(_VideoRoutesMixin):
             signal.raise_signal(signal.SIGINT)
         except Exception as e:
             logger.error(traceback.format_exc())
-            return self.create_error_response(str(e))
+            return self._create_error_response_for_exception(e)
         finally:
             _record_input_processing("total", input_started)
 
@@ -3902,7 +3950,7 @@ class OpenAIServer(_VideoRoutesMixin):
             signal.raise_signal(signal.SIGINT)
         except Exception as e:
             logger.error(traceback.format_exc())
-            return self.create_error_response(str(e))
+            return self._create_error_response_for_exception(e)
         finally:
             _record_input_processing("total", input_started)
 
@@ -4071,8 +4119,8 @@ class OpenAIServer(_VideoRoutesMixin):
         except Exception as e:
             logger.error("Error in harmony chat completion: %s", e)
             logger.debug("Error details: %s", traceback.format_exc())
-            return self.create_error_response(message=str(e),
-                                              err_type="internal_error")
+            return self._create_error_response_for_exception(
+                e, default_err_type="internal_error")
         finally:
             _record_input_processing("total", input_started)
 
@@ -4410,7 +4458,7 @@ class OpenAIServer(_VideoRoutesMixin):
             signal.raise_signal(signal.SIGINT)
         except Exception as e:
             logger.error(traceback.format_exc())
-            return self.create_error_response(str(e))
+            return self._create_error_response_for_exception(e)
 
         finally:
             _record_input_processing("total", input_started)
@@ -4497,6 +4545,8 @@ class OpenAIServer(_VideoRoutesMixin):
                 start_step=request.start_step,
                 activities=request.activities,
             )
+        except NotImplementedError as e:
+            return self._create_not_supported_error(str(e))
         except RuntimeError as e:
             # ``PyExecutor.start_profile`` raises RuntimeError when a
             # profile window is already active or pending. Surface this
@@ -4550,6 +4600,8 @@ class OpenAIServer(_VideoRoutesMixin):
         """
         try:
             await asyncio.to_thread(self.generator.stop_profile)
+        except NotImplementedError as e:
+            return self._create_not_supported_error(str(e))
         except (RuntimeError, OSError, TimeoutError) as e:
             # RuntimeError: backend rejected the stop or broadcast
             # enqueue failed. OSError: filesystem error flushing the
@@ -4634,6 +4686,8 @@ class OpenAIServer(_VideoRoutesMixin):
             # Shielded: a client that disconnects must not cancel the
             # gather other requests are waiting on.
             reports = await asyncio.shield(task)
+        except NotImplementedError as error:
+            return self._create_not_supported_error(str(error))
         except Exception as error:
             return JSONResponse(status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
                                 content={"error": {
@@ -4740,6 +4794,13 @@ class OpenAIServer(_VideoRoutesMixin):
                 content["tokens_per_block"] = live_tokens_per_block
         content["startup_metrics"] = getattr(self.generator, "startup_metrics",
                                              {})
+        if self._is_external_grpc_engine():
+            executor = getattr(self.generator, "_executor", None)
+            engine_server_info = getattr(executor, "engine_server_info", None)
+            engine_block = getattr(executor, "engine_block", None)
+            if callable(engine_server_info) and callable(engine_block):
+                content.update(engine_server_info())
+                content["engine"] = engine_block()
         return JSONResponse(content=content)
 
     async def openai_image_generation(self, request: ImageGenerationRequest,
