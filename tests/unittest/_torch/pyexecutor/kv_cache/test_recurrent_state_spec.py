@@ -786,6 +786,7 @@ def test_manager_state_buffers_match_declaration(monkeypatch, family, mapping_kw
         manager.shutdown()
 
 
+@pytest.mark.cpu_only
 def test_model_config_caches_recurrent_state_spec_and_invalidates_on_mutation(monkeypatch):
     import tensorrt_llm._torch.models.modeling_utils as modeling_utils_mod
 
@@ -879,6 +880,7 @@ def test_model_config_caches_recurrent_state_spec_and_invalidates_on_mutation(mo
     assert calls == 10
 
 
+@pytest.mark.cpu_only
 def test_model_config_caches_none_spec_for_non_recurrent_model(monkeypatch):
     import tensorrt_llm._torch.models.modeling_utils as modeling_utils_mod
 
@@ -906,6 +908,7 @@ def test_model_config_caches_none_spec_for_non_recurrent_model(monkeypatch):
     assert calls == 1
 
 
+@pytest.mark.cpu_only
 def test_model_config_invalidates_cached_none_after_register_auto_model(monkeypatch):
     import tensorrt_llm._torch.models.modeling_utils as modeling_utils_mod
 
@@ -926,6 +929,7 @@ def test_model_config_invalidates_cached_none_after_register_auto_model(monkeypa
     assert model_config.get_num_mamba_layers() == 2
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("family", sorted(_MANAGER_LAYOUT))
 @pytest.mark.parametrize(
     "mapping",
@@ -976,6 +980,7 @@ def test_resolve_mamba_base_geometry_and_layout_match_params(family, mapping):
     assert layout.conv_state_layout == expected_conv_layout
 
 
+@pytest.mark.cpu_only
 def test_v2_constructor_requires_exactly_one_of_state_layout_or_mamba_params():
     config = _text_config("nemotron")
     spec = resolve_recurrent_state_spec(config, quant_config=QuantConfig())
@@ -1071,6 +1076,7 @@ def test_v2_constructor_requires_exactly_one_of_state_layout_or_mamba_params():
         )
 
 
+@pytest.mark.cpu_only
 def test_v2_resolver_rejects_nonstandard_ssm_sharding():
     tp2 = Mapping(world_size=2, tp_size=2)
     conv_plane = StatePlaneSpec(
@@ -1188,6 +1194,7 @@ def test_v2_constructor_state_layout_matches_mamba_params(family):
         assert mgr_from_params._min_reserved_dummy_slots == 3
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("explicit", [0, 3])
 def test_state_layout_keeps_explicit_reservation_apart_from_padding_dummies(explicit):
     from tensorrt_llm.llmapi.llm_args import MTPDecodingConfig
@@ -1319,6 +1326,7 @@ def _encoded_ssm_target(
     )
 
 
+@pytest.mark.cpu_only
 def test_target_encoded_plane_flows_through_spec_geometry_and_estimation():
     config = _text_config("gdn")
     quant_config = QuantConfig(mamba_ssm_cache_dtype="int8")
@@ -1451,6 +1459,7 @@ def test_target_encoded_plane_flows_through_spec_geometry_and_estimation():
     assert intercept_with_geom - intercept_no_geom == 3 * 2 * expected_per_layer_delta
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize(
     ("family", "expected_auto_dtype"),
     [
@@ -1476,6 +1485,7 @@ def test_validate_and_set_mamba_ssm_cache_dtype_auto_across_families(family, exp
     assert all(plane.dtype == expected_auto_dtype for plane in ssm_planes)
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("requested_dtype", ["bfloat16", "float16"])
 def test_glm5_next_legacy_ssm_cache_dtype_resolves_to_float32(requested_dtype):
     from tensorrt_llm._torch.pyexecutor.model_loader import validate_and_set_mamba_ssm_cache_dtype
@@ -1489,6 +1499,7 @@ def test_glm5_next_legacy_ssm_cache_dtype_resolves_to_float32(requested_dtype):
     assert resolve_mamba_base_geometry(spec, model_config.mapping).ssm_state_dtype == torch.float32
 
 
+@pytest.mark.cpu_only
 def test_glm5_next_rejects_int8_ssm_cache_dtype():
     from tensorrt_llm._torch.pyexecutor.model_loader import validate_and_set_mamba_ssm_cache_dtype
 
@@ -1502,6 +1513,7 @@ def test_glm5_next_rejects_int8_ssm_cache_dtype():
     assert model_config.quant_config.mamba_ssm_cache_dtype is None
 
 
+@pytest.mark.cpu_only
 def test_state_layout_disagg_rejects_indivisible_conv_sections():
     config = _text_config("nemotron")
     # Global sections (40, 6, 6): total 52 is divisible by TP=4, while B/C sections are not.
@@ -1593,6 +1605,7 @@ def test_kimi_appended_draft_layers_with_pp(
         manager.shutdown()
 
 
+@pytest.mark.cpu_only
 def test_model_config_copy_with_and_in_place_field_mutations_invalidate_spec_cache(monkeypatch):
     import tensorrt_llm._torch.models.modeling_utils as modeling_utils_mod
 
@@ -1639,6 +1652,7 @@ def test_model_config_copy_with_and_in_place_field_mutations_invalidate_spec_cac
     assert conv_fp16.dtype == torch.float16
 
 
+@pytest.mark.cpu_only
 def test_resolve_base_geometry_from_source_honors_default_ssm_dtype():
     from tensorrt_llm._torch.pyexecutor.config_utils import MambaKVCacheParams
     from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.common import (
@@ -1668,6 +1682,7 @@ def test_resolve_base_geometry_from_source_honors_default_ssm_dtype():
     assert geom.conv_state_dtype == torch.bfloat16
 
 
+@pytest.mark.cpu_only
 def test_replay_estimators_skip_encoded_ssm_storage(monkeypatch):
     import tensorrt_llm._torch.modules.fla.cache_manager as fla_cm_mod
     import tensorrt_llm._torch.modules.mamba.cache_manager as mamba_cm_mod
@@ -1746,6 +1761,7 @@ def test_replay_estimators_skip_encoded_ssm_storage(monkeypatch):
     )
 
 
+@pytest.mark.cpu_only
 def test_mamba_kv_cache_params_validates_encoding_and_storage_shape():
     from tensorrt_llm._torch.pyexecutor.config_utils import MambaKVCacheParams
 
@@ -1861,6 +1877,7 @@ def test_v2_state_layout_preserves_int8_ssm_state_encoding_and_guards():
         Qwen35HybridCacheManager(state_layout=bf16_encoded_layout, is_disagg=True, **common_kwargs)
 
 
+@pytest.mark.cpu_only
 def test_with_plane_storage_validation_and_unsharded_plane():
     from tensorrt_llm.runtime.kv_cache_manager_v2 import DataRole
 
@@ -1914,6 +1931,7 @@ def test_with_plane_storage_validation_and_unsharded_plane():
         )
 
 
+@pytest.mark.cpu_only
 def test_v2_estimation_reads_recurrent_state_spec_without_extract_mamba_params(monkeypatch):
     from tensorrt_llm._torch.pyexecutor import config_utils
 
