@@ -11,7 +11,7 @@ rounding, and an expert whose two scales are equal keeps its bytes."""
 import pytest
 import torch
 
-from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.flash_nvfp4__sm_103__dep.ops.moe.megamoe_pack_experts import (
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.moe.megamoe_pack_experts import (
     megamoe_expert_scalars,
     megamoe_pack_experts,
 )

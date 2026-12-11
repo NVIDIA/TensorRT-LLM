@@ -54,7 +54,8 @@ from tensorrt_llm.commands._config_overrides import (ConfigOverride,
                                                      apply_config_overrides,
                                                      parse_config_overrides)
 from tensorrt_llm.commands._serve_stability import stability_option
-from tensorrt_llm.commands.mooncake import mooncake_master, mooncake_pool_report
+from tensorrt_llm.commands.mooncake import (mooncake_donor, mooncake_master,
+                                            mooncake_pool_report)
 from tensorrt_llm.commands.serve_cli._net import (_bind_listener,
                                                   _diagnose_port_in_use,
                                                   _listener_address_family,
@@ -681,7 +682,8 @@ def launch_server(
         report_addr: Optional[str] = None,
         enable_runtime_control_endpoints: bool = False,
         runtime_control_api_key: Optional[str] = None,
-        enable_checkpoint_mode: bool = False) -> None:
+        enable_checkpoint_mode: bool = False,
+        enable_prompt_embeds: bool = False) -> None:
 
     # Model validation normalizes graph settings; keep those changes local to
     # this launch as well as edits to the outer mapping.
@@ -846,7 +848,8 @@ def launch_server(
                     enable_checkpoint_mode=enable_checkpoint_mode,
                     multi_frontend_serving=multi_frontend_serving,
                     graceful_shutdown_timeout=llm.args.
-                    serve_graceful_shutdown_timeout_s)
+                    serve_graceful_shutdown_timeout_s,
+                    enable_prompt_embeds=enable_prompt_embeds)
                 _apply_fastapi_middlewares(server.app, middleware)
 
                 # Optionally disable GC (default: not disabled)
@@ -1539,6 +1542,15 @@ def launch_visual_gen_server(
     "Only enable this for trusted clients.",
     status="prototype")
 @stability_option(
+    "--enable_prompt_embeds",
+    is_flag=True,
+    default=False,
+    help="Accept precomputed input embeddings (prompt_embeds) on "
+    "/v1/completions and as chat content parts. Payloads are torch.save "
+    "files of one tensor, decoded without unpickling; only enable this for "
+    "trusted clients.",
+    status="prototype")
+@stability_option(
     "--middleware",
     multiple=True,
     type=str,
@@ -1681,6 +1693,7 @@ def serve(
     custom_module_dirs: list[Path],
     chat_template: Optional[str],
     allow_request_chat_template: bool,
+    enable_prompt_embeds: bool,
     middleware: tuple[str, ...],
     grpc: bool,
     grpc_protocol: str,
@@ -1750,6 +1763,7 @@ def serve(
             "--media_io_kwargs": media_io_kwargs is not None,
             "--video_pruning_rate": video_pruning_rate is not None,
             "--post_processor_hook": post_processor_hook,
+            "--enable_prompt_embeds": enable_prompt_embeds,
         }
         used = [name for name, value in conflicting.items() if value]
         if used:
@@ -1955,6 +1969,10 @@ def serve(
             "--set configures LlmArgs and is not supported by VisualGen.",
             param_hint="--set")
     parsed_config_overrides = _parse_config_overrides(config_overrides)
+
+    if enable_prompt_embeds and is_visual_gen:
+        raise click.UsageError(
+            "--enable_prompt_embeds is not supported by VisualGen.")
 
     if (enable_sleep_mode or enable_checkpoint_mode) and is_visual_gen:
         raise click.UsageError(
@@ -2225,6 +2243,8 @@ def serve(
                 "allow_request_chat_template":
                 allow_request_chat_template
                 if allow_request_chat_template else None,
+                "enable_prompt_embeds":
+                enable_prompt_embeds if enable_prompt_embeds else None,
                 "metadata_server_config_file":
                 metadata_server_config_file,
                 "server_role":
@@ -2337,6 +2357,7 @@ def serve(
                 num_media_load_workers=num_media_load_workers,
                 internal_disagg_auth_key=internal_disagg_auth_key,
                 report_addr=report_addr,
+                enable_prompt_embeds=enable_prompt_embeds,
                 enable_runtime_control_endpoints=enable_sleep_mode,
                 enable_checkpoint_mode=enable_checkpoint_mode,
                 runtime_control_api_key=runtime_control_api_key)
@@ -3881,7 +3902,9 @@ main = DefaultGroup(
         "mm_embedding_serve": serve_encoder,
         "embeddings": serve_embedding,
         # The part of a Mooncake pool that outlives and is shared by every
-        # server, and the report of what they collectively contributed to it.
+        # server, a donor lending a node's memory to it, and the report of
+        # what they collectively contributed to it.
+        "mooncake_donor": mooncake_donor,
         "mooncake_master": mooncake_master,
         "mooncake_pool_report": mooncake_pool_report,
         "rerank": serve_rerank,

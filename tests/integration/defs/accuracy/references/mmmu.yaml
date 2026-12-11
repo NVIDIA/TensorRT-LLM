@@ -106,3 +106,11 @@ mistralai/Mistral-Large-4-1T-A52B:
     extra_acc_spec: native-mm-full
     num_samples: 900
     accuracy: 64.55555555555556
+# DeepSeek-V4.1-Flash-NVFP4 (hf_quant_config MIXED_PRECISION, FP8 KV cache), image + text through the modeling_v2
+# deepseek_v41 targets' image classes. Reference: the built-in implementation on the same engine (dep2 layout: TP2 +
+# attention DP + MoE EP2, GB300), lm_eval's mmmu_val prompts and scoring, the checkpoint's chat template in its
+# non-thinking mode, greedy, 512 generated tokens: 65.00 and 64.67 over two runs (n=900).
+deepseek-ai/DeepSeek-V4.1-Flash:
+  - quant_algo: MIXED_PRECISION
+    kv_cache_quant_algo: FP8
+    accuracy: 64.83

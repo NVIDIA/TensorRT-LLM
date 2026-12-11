@@ -386,8 +386,15 @@ class GenerationResultBase:
         output._last_logprobs_len = len(output.logprobs)
         output._spec_dec_counters = _SpecDecCounters()
         decoder_output_prefix = ()
-        if (self.sampling_params.exclude_input_from_output
-                or getattr(self, "_streaming", False)):
+        # A sequence cancelled before its first token reports no output, so
+        # it gets no forced decoder prefix (and no prefix logprob to match).
+        cancelled_without_tokens = (finish_reasons and finish_reasons[src_idx]
+                                    == tllm.FinishReason.CANCELLED
+                                    and not output.token_ids
+                                    and not output_token_ids[src_idx])
+        if (not cancelled_without_tokens
+                and (self.sampling_params.exclude_input_from_output
+                     or getattr(self, "_streaming", False))):
             decoder_output_prefix = \
                 self.sampling_params._decoder_output_token_prefix
         if self.sampling_params.use_beam_search:
@@ -815,7 +822,7 @@ class GenerationResultBase:
                     handler := self._background_error_handler()):
                 handler()
         elif isinstance(response, ErrorResponse):
-            self._error_msg = response.error_msg
+            self._error_msg = str(response.error_msg)
             self._done = True
             if self._background_error_handler is not None and (
                     handler := self._background_error_handler()):

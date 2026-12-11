@@ -221,15 +221,6 @@ class IdentityReasoningParser(BaseReasoningParser):
 
 @register_reasoning_parser("deepseek-r1", reasoning_at_start=True)
 @register_reasoning_parser("qwen3")
-# Qwen3.5 (and forced-thinking Qwen3 variants) use a chat template that
-# pre-injects `<think>\n` into the assistant prompt prefix, so the model
-# output begins inside the reasoning block with no opening tag to search
-# for. That requires `reasoning_at_start=True`. The existing `qwen3` key
-# keeps `reasoning_at_start=False` for back-compat, and `parse()` is
-# binary on this flag (it either requires `<think>` to be present in the
-# output, or assumes the output begins at the start of reasoning) - so
-# the two behaviors must be registered under separate keys.
-@register_reasoning_parser("qwen3_5", reasoning_at_start=True)
 @register_reasoning_parser("minimax_m2", reasoning_at_start=True)
 @register_reasoning_parser("minimax_m2_append_think", reasoning_at_start=True)
 class DeepSeekR1Parser(BaseReasoningParser):
@@ -530,6 +521,11 @@ class Qwen4ReasoningParser(GlmReasoningParser):
         )
 
 
+@register_reasoning_parser("qwen3_5", reasoning_at_start=True)
+class Qwen35ReasoningParser(GlmReasoningParser):
+    """Reasoning parser for Qwen3.5/Qwen3.8 (prefills ``<think>``, or ``<think></think>`` when off)."""
+
+
 @register_reasoning_parser("deepseek_v4")
 class DeepSeekV4ReasoningParser(BaseReasoningParser):
     """DeepSeek-V4 parser selected by thinking-mode chat template kwargs."""
@@ -755,6 +751,9 @@ MODEL_TYPE_TO_REASONING_PARSER: dict[str, str] = {
     "nemotron_h": "nemotron-v3",
     "nemotron_h_puzzle": "nemotron-v3",
     "nemotron_h_omni": "nemotron-v3",
+    # The chat template uses the same reasoning delimiters.
+    "nemotron4": "nemotron-v3",
+    "nemotron4_text": "nemotron-v3",
     "exaone_moe": "k-exaone",
     "gemma4": "gemma4",
     "glm_moe_dsa": "glm_moe_dsa",
@@ -766,6 +765,8 @@ MODEL_TYPE_TO_REASONING_PARSER: dict[str, str] = {
     "minimax_m3_vl": "minimax_m3",
     "mistral_large_4": "mistral_large_4",
     "muse_spark": "musespark",
+    "qwen3_5_moe_text": "qwen3_5",
+    "qwen4_exp": "qwen3_5",
     "qwen4_moe": "qwen4",
 }
 
