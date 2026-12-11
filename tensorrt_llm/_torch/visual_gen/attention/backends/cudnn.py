@@ -983,7 +983,9 @@ class CuDNNAttention(AttentionBackend):
         )
         return output
 
-    def forward_head_group(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, **kwargs):
+    def forward_head_group(
+        self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, **kwargs: Any
+    ) -> torch.Tensor:
         output, _ = self._run(q, k, v, is_causal=False, with_lse=False, head_group=True)
         return output
 

@@ -680,7 +680,9 @@ def test_shared_visualgen_kernel_selects_catalog_and_legacy_consumers(provider, 
         ("parallel/ulysses_head_plan.py", "test_visual_gen_args.py"),
     ],
 )
-def test_shared_ulysses_ce_source_selects_legacy_and_catalog_consumers(source, legacy_test):
+def test_shared_ulysses_ce_source_selects_legacy_and_catalog_consumers(
+    source: str, legacy_test: str
+) -> None:
     selected = _visualgen_selection(f"tensorrt_llm/_torch/visual_gen/{source}")
     unit = "unittest/_torch/visual_gen/"
     assert {
@@ -697,7 +699,9 @@ def test_shared_ulysses_ce_source_selects_legacy_and_catalog_consumers(source, l
     assert unit + "modeling_v2/catalog/attention/test_cute_fmha.py" not in selected
 
 
-def test_shared_ulysses_ce_source_selects_only_importing_family_dependency_checks(tmp_path):
+def test_shared_ulysses_ce_source_selects_only_importing_family_dependency_checks(
+    tmp_path: Path,
+) -> None:
     source_root = "tensorrt_llm/_torch/visual_gen/modeling_v2/models"
     unit_root = "unittest/_torch/visual_gen/modeling_v2/models"
     ce_import = (
@@ -739,7 +743,7 @@ def test_shared_ulysses_ce_source_selects_only_importing_family_dependency_check
 
 
 @pytest.mark.parametrize("source", ["_wait_many.py", "ce_transport.py", "symm_mem_pool.py"])
-def test_generic_ce_source_keeps_broad_visualgen_selection(source):
+def test_generic_ce_source_keeps_broad_visualgen_selection(source: str) -> None:
     selected = _visualgen_selection(f"tensorrt_llm/_torch/visual_gen/parallel/{source}")
     assert "unittest/_torch/visual_gen/multi_gpu/test_flux_ulysses.py" in selected
     catalog = "unittest/_torch/visual_gen/modeling_v2/catalog/comm/test_ulysses_ce_exchange.py"
