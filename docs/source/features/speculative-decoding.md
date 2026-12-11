@@ -117,6 +117,7 @@ MTP is supported by DeepSeek models and other architectures that ship native MTP
 * `use_relaxed_acceptance_for_thinking`: If true, use relaxed decoding for reasoning models in the thinking phase. In this mode, speculation requirements are relaxed for the thinking phase - a draft token may be accepted if it appears in a candidate set constructed with `relaxed_topk` and `relaxed_delta`.
 * `relaxed_topk`: The top K tokens are sampled from the target model's logits to create the initial candidate set for relaxed decoding.
 * `relaxed_delta`: Used to further filter the top K candidate set for relaxed decoding. We remove tokens `t` for which `log(P(top 1 token)) - log(P(t)) > relaxed_delta`.
+* `draft_vocab_file`: Path to a JSON list of target-vocabulary token ids. Greedy MTP-Eagle draft tokens are then the argmax over only those ids, so the draft projection reads a fraction of the LM head. The target still verifies every draft token against its full vocabulary, so the output is unchanged and only the acceptance rate can change. See [Building the draft vocabulary file](../deployment-guide/deployment-guide-for-qwen3.8-qwen3.5-on-trtllm.md#building-the-draft-vocabulary-file) (default: `None`).
 
 ```python
 from tensorrt_llm.llmapi import MTPDecodingConfig
@@ -175,6 +176,7 @@ Reference: [DFlash: Distilled Flash Speculative Decoding](https://arxiv.org/pdf/
 * `speculative_model`: Path or HuggingFace model ID for the DFlash draft model.
 * `mask_token_id`: Token ID used as the mask token for parallel prediction. If not set, it is read from the draft model config.
 * `target_layer_ids`: List of target model layer indices whose hidden states are captured for cross-attention in the draft model. If not set, read from the draft model config.
+* `draft_vocab_file`: Path to a JSON list of target-vocabulary token ids. When set, draft tokens are the greedy argmax over only these ids; the target still verifies every draft token, so only the acceptance rate can change. See [Building the draft vocabulary file](../deployment-guide/deployment-guide-for-qwen3.8-qwen3.5-on-trtllm.md#building-the-draft-vocabulary-file) (default: `None`).
 * `attention_backend`: Cross-attention backend for the draft model, independent of the drafter's standard attention modules. `"VANILLA"` (the default) uses FlashAttention with a contiguous context K/V cache and runs anywhere. `"TRTLLM"` uses TRTLLM-Gen FMHA (via FlashInfer) over a paged context K/V cache held by the KV cache manager (see [Draft KV cache](#dflash-draft-kv-cache)) and supports SM100/SM103 only. `"FA4"` uses the flash-attn CuTe DSL kernels on the same paged cache and supports SM90 only.
 
 ```python

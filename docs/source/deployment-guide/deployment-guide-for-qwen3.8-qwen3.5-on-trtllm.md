@@ -203,6 +203,60 @@ The target honors `FORCE_DETERMINISTIC` and `FORCE_ATTENTION_KERNEL_DETERMINISTI
 
 Set `modeling_v2: off` to keep the built-in numerics. Because `int8` recurrent state is only accepted by the target, also set `mamba_ssm_cache_dtype` to another value in that case.
 
+## Qwen3.6-27B FP8 on RTX PRO 4500 Blackwell (SM120, TP4)
+
+The dense Qwen3.6-27B FP8 checkpoint (FP8 weights with 128x128 block scales) can be served on four RTX PRO 4500 Blackwell GPUs (SM120, PCIe only) with `tensor_parallel_size: 4` and MTP speculative decoding. At small decode batches this model is bound by reading weights from GPU memory, so a few opt-in options trim bytes and launches from each decode step. They are all off by default, and none of them changes any other model, GPU architecture or parallelism: each one raises an error at startup if it is enabled on a setup it does not support.
+
+| Option | What it does | Exactness | Requirements |
+|---|---|---|---|
+| `speculative_config.draft_vocab_file` | The MTP layer picks each draft token from a subset of the vocabulary (for example the 32K most frequent token ids) instead of the full vocabulary, so the draft projection reads a fraction of the LM head. The target model still verifies every draft token against its full vocabulary. | The output tokens are those of the target model. Only the acceptance rate can change: -0.2% mean acceptance length with a 32K list built from the replay traffic. | A JSON list of unique target-vocabulary token ids, each below 2^24 and below the vocabulary size. A plain vocabulary-sharded BF16 or FP16 LM head, and greedy MTP drafting without guided decoding (DFlash: its vocabulary-parallel greedy draft path). |
+| `host_allreduce_config.enabled` | Replaces the NCCL all-reduce with a shared pinned host buffer that the four ranks write and poll, for decode batches of up to `max_tokens` tokens. Larger batches use the regular all-reduce. | Not bit-identical to NCCL (the sum is taken in rank order). Mean acceptance length stayed within measurement noise (+0.1%). | SM120, `tensor_parallel_size: 4`, `pipeline_parallel_size: 1`, `context_parallel_size: 1`, no attention data parallelism, a single node, BF16. Each rank compiles the kernel when the model loads (not on first use), which needs `ninja`, `nvcc` from CUDA 12.8 or newer (`CUDA_HOME`) and a private, user-owned build directory under `$TMPDIR` (mode 0700); the ranks communicate through a file in `/dev/shm`. All calls must be on one CUDA stream; this has been validated on dense Qwen3.5 only. If a peer rank dies, the kernel spins for minutes before it aborts the CUDA context. |
+| `host_allreduce_config.max_tokens` | Largest number of tokens per all-reduce that takes the host-memory path (default `16`). | | |
+| `host_allreduce_config.num_blocks` | CUDA thread blocks of the host-memory all-reduce kernel (default `32`). | | At most 256 and at most the number of SMs of the GPU (checked at startup), because the kernel spins on data from the other ranks. |
+| `linear_attention_config.sm120_ba_kernel` | Runs the tiny `in_proj_ba` projection of each linear-attention layer (24 outputs by 5,120 inputs per GPU) with a split-K Triton kernel instead of cuBLAS. | Not bit-identical to cuBLAS (different summation order); its error against an FP64 reference is no larger than cuBLAS's. Mean acceptance length: -1.6% at concurrency 1 and +0.2% at concurrency 8 on the replay trace. | SM120; a contiguous, non-quantized BF16 `in_proj_ba` weight whose input size is divisible by 2560 (up to 128 outputs) or by 256, so a model with another hidden size fails when its weights are loaded; at most 64 rows per call (larger batches use cuBLAS). Calls must be on one CUDA stream; validated on dense Qwen3.5 only. |
+| `linear_attention_config.replay_value_tile` | Set to `32` to use a 32-wide value tile in the GDN cached-replay kernel. | Bitwise identical to the default tiling. | 128x128 GDN heads (K = V = 128). |
+| `linear_attention_config.keep_fp8_qkvz` | Keeps the fused `in_proj_qkvz` weights of the linear-attention layers in FP8 with FP32 block scales, as the checkpoint stores them, instead of dequantizing them to BF16 at load time. This halves the bytes read for that projection. | Lossy: output can differ from the BF16 path. Mean acceptance length: -0.3%. | A Qwen3.5 or Qwen3.6 checkpoint (dense or MoE) with native FP8 block scales; any other architecture or quantization raises an error at startup. |
+
+Acceptance-length changes are measured as the change in mean accepted tokens per decode step (about 3.2 with `max_draft_len: 3`) over a replay of a long-context agentic trace, against the same configuration without that option. They are specific to that trace; measure them on your own traffic before relying on them.
+
+### Building the draft vocabulary file
+
+`draft_vocab_file` is a JSON file holding a flat list of token ids, for example `[13, 198, 11, 279, ...]`. Any list works, because the target verifies every draft. To get a high acceptance rate, rank the token ids by how often the target model emits them on representative traffic (count the output token ids of a few hundred requests) and keep the most frequent 32,768. A list that does not match your traffic lowers the acceptance rate, and with it the speedup, but never changes the generated text.
+
+The option is available on `MTPDecodingConfig`, and on `DFlashDecodingConfig` for the DFlash drafter.
+
+### Example configuration
+
+```yaml
+tensor_parallel_size: 4
+pipeline_parallel_size: 1
+enable_attention_dp: false
+dtype: bfloat16
+max_batch_size: 8
+max_num_tokens: 8192
+enable_chunked_prefill: true
+speculative_config:
+  decoding_type: MTP
+  max_draft_len: 3
+  draft_vocab_file: /path/to/draft_vocab_32k.json
+kv_cache_config:
+  free_gpu_memory_fraction: 0.9
+  use_kv_cache_manager_v2: true
+  mamba_ssm_cache_dtype: float32
+linear_attention_config:
+  keep_fp8_qkvz: true
+  sm120_ba_kernel: true
+  replay_value_tile: 32
+host_allreduce_config:
+  enabled: true
+```
+
+Start the server as in [Launch the TensorRT LLM Server](#launch-the-tensorrt-llm-server), with `--config` pointing at this file. Drop any option from the file to turn it off; the remaining ones are independent of each other.
+
+### Unsupported configurations
+
+Each option is validated at startup. Enabling an option on a setup it does not support (a non-SM120 GPU for the BA kernel or the host-memory all-reduce, a tensor-parallel size other than 4 or a pipeline-parallel or context-parallel size other than 1, attention data parallelism or more than one node for the host-memory all-reduce, head sizes other than 128x128 for `replay_value_tile`, a checkpoint that is not a Qwen3.5/3.6 model with native FP8 block scales for `keep_fp8_qkvz`, a `host_allreduce_config.num_blocks` above the SM count, or an invalid draft vocabulary file or LM head) raises an error that names the option, instead of being ignored. Leave the options unset, which is the default, for every other model and GPU.
+
 ## Qwen3.5 GB300 NVL72 Agentic Disaggregated Serving
 
 Use this profile for long, multi-turn **text** conversations with
