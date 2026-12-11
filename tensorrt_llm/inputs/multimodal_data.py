@@ -153,7 +153,7 @@ class MultimodalHasher:
         yield from cls._iter_serialized_item((audio.samples, audio.sample_rate))
 
     @classmethod
-    def _video_chunks(cls, video: "VideoData") -> Iterator[_Chunk | BaseModalityData]:
+    def _video_chunks(cls, video: "VideoData") -> Iterator[_Chunk]:
         yield b"<video>"
         yield from cls._iter_serialized_item(
             {
@@ -174,19 +174,6 @@ class MultimodalHasher:
                 # A seek can return other pixels than the in-order decode of this source.
                 yield b"<decode_mode>"
                 yield from cls._iter_serialized_item(video.decode_mode)
-        if video.audio is not None:
-            yield from cls._modality_chunks(video.audio)
-
-    @classmethod
-    def _modality_chunks(cls, item: "BaseModalityData") -> Iterator[_Chunk | BaseModalityData]:
-        implementation = getattr(item.update_hash, "__func__", None)
-        if isinstance(item, VideoData) and implementation is VideoData.update_hash:
-            yield from cls._video_chunks(item)
-        elif isinstance(item, AudioData) and implementation is AudioData.update_hash:
-            yield from cls._audio_chunks(item)
-        else:
-            # Third-party payloads provide their own byte stream through update_hash.
-            yield item
 
     @classmethod
     def _item_chunks(
@@ -201,7 +188,8 @@ class MultimodalHasher:
             yield from cls._iter_serialized_item(uuid)
         yield cls._HASH_SCHEME_TAG
         if isinstance(item, BaseModalityData):
-            yield from cls._modality_chunks(item)
+            # `_update_chunks` hands the hasher to the payload's own update_hash.
+            yield item
         else:
             yield from cls._iter_serialized_item(item)
 
@@ -693,3 +681,5 @@ class VideoData(BaseModalityData):
 
     def update_hash(self, hasher: ContentHasher) -> None:
         MultimodalHasher._update_chunks(hasher, MultimodalHasher._video_chunks(self))
+        if self.audio is not None:
+            self.audio.update_hash(hasher)
