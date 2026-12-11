@@ -477,6 +477,9 @@ class _LogicalOutcomes:
         self._terminal: Optional[_LogicalOutcome] = None
         self._results: list[Optional[_LogicalOutcome]] = []
         self._sealed = False
+        # Whether every expected KV and AUX piece is registered (mark_registered), with or
+        # without a retirement deadline.
+        self._registered = False
         if retirement is not None:
             retirement.bind_timeout_outcome(self._timeout_locked)
 
@@ -515,6 +518,15 @@ class _LogicalOutcomes:
         with self._lock:
             self._sealed = True
             self._complete_session_locked()
+
+    def mark_registered(self) -> None:
+        """Record that every expected KV and AUX piece has been registered, for ``settled_in_full``.
+
+        ``seal`` declares it under a retirement deadline, where it also completes the pieces and
+        refuses later ones; this only records it, with or without a deadline.
+        """
+        with self._lock:
+            self._registered = True
 
     def _complete_session_locked(self) -> None:
         if (
@@ -561,6 +573,14 @@ class _LogicalOutcomes:
             return self._terminal is not None or all(result is not None for result in self._results)
 
     @property
+    def settled_in_full(self) -> bool:
+        """Whether every expected piece is registered and decided, or the session ended."""
+        with self._lock:
+            return self._terminal is not None or (
+                self._registered and all(result is not None for result in self._results)
+            )
+
+    @property
     def failed(self) -> bool:
         """Whether the first terminal decision was a failure; a later cancel does not change it."""
         with self._lock:
@@ -596,8 +616,9 @@ class _LogicalTask:
 
     @property
     def session_settled(self) -> bool:
-        """Whether nothing of this task's session is pending: every result is decided, or it ended."""
-        return self._logical_outcomes.settled
+        """Whether nothing of this task's session is left: every piece it expects is registered and
+        decided, or it ended."""
+        return self._logical_outcomes.settled_in_full
 
 
 class AgentResult(Enum):
@@ -2244,9 +2265,10 @@ class Sender(SenderBase):
                     )
                     write_meta.task.fail(e)
                 if write_meta.task.session_settled:
-                    # Once per session: the item left nothing of its session
-                    # pending (it finished or failed), which the executor's send
-                    # status poll reads. An earlier chunk changes nothing it reads.
+                    # Once per session: the item decided the last of the pieces
+                    # its session expects, or ended the session, which the
+                    # executor's send status poll reads. A piece decided while a
+                    # later one is still to come changes nothing it reads.
                     TRANSFER_PROGRESS.ring()
         finally:
             # Clean up this thread's DEALER sockets. threading.local storage
@@ -4195,8 +4217,9 @@ class TxSession(TxSessionBase):
             task.bind_logical_outcomes(self._logical_outcomes)
             self.kv_tasks.append(task)
             self._has_last_slice |= chunk.is_last
-            if self._retirement is not None and self._has_last_slice:
-                if not self._need_aux or self.aux_task is not None:
+            if self._has_last_slice and (not self._need_aux or self.aux_task is not None):
+                self._logical_outcomes.mark_registered()
+                if self._retirement is not None:
                     self._logical_outcomes.seal()
             req_info_snapshot = dict(self._sender._get_req_info(task._unique_rid) or {})
         self._sender.dispatch_task(task, req_info_snapshot)
@@ -4225,8 +4248,10 @@ class TxSession(TxSessionBase):
                 task._enforce_physical_ownership = self._enforce_physical_ownership
                 task.bind_logical_outcomes(self._logical_outcomes)
                 self.aux_task = task
-                if self._retirement is not None and self._has_last_slice:
-                    self._logical_outcomes.seal()
+                if self._has_last_slice:
+                    self._logical_outcomes.mark_registered()
+                    if self._retirement is not None:
+                        self._logical_outcomes.seal()
         self._report_unsubmitted_aux_failures(aux_failures)
         if terminal_error is not None:
             raise terminal_error
