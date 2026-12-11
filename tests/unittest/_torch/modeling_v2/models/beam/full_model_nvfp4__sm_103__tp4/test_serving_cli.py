@@ -508,7 +508,8 @@ def _expected_settings(mode: str) -> dict:
 def _engine_tokenizer(args):
     from tensorrt_llm.llmapi.llm import BaseLLM
 
-    return BaseLLM._try_load_tokenizer(SimpleNamespace(args=args))
+    frontend = SimpleNamespace(args=args, _is_remote_engine_frontend=False)
+    return BaseLLM._try_load_tokenizer(frontend)
 
 
 def _effective(args) -> dict:
