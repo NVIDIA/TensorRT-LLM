@@ -1344,10 +1344,13 @@ class OpenAIServer(_VideoRoutesMixin):
         executor = getattr(self.generator, "_executor", None)
         if executor is None:
             return False
-        from tensorrt_llm.llmapi.engine_client.grpc_proxy import \
-            GenerationExecutorGrpcProxy
+        # Fast-path guard: avoid importing gRPC proxy modules when the executor is
+        # a standard ZMQ/local proxy or test double.
+        if "tensorrt_llm.llmapi.engine_client.grpc_proxy" not in sys.modules:
+            return False
+        from .engine_endpoint import is_external_grpc_engine
 
-        return isinstance(executor, GenerationExecutorGrpcProxy)
+        return is_external_grpc_engine(self.generator)
 
     @staticmethod
     def _priority_kwargs(request: object) -> Dict[str, object]:
