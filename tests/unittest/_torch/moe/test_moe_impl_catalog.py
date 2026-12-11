@@ -18,6 +18,7 @@ from pathlib import Path
 
 import pytest
 
+from tensorrt_llm._torch.moe.fused_moe import moe_resolution
 from tensorrt_llm._torch.moe.fused_moe.impl_catalog import (
     CATALOG_BEGIN,
     CATALOG_END,
@@ -75,3 +76,22 @@ def test_the_perf_guide_examples_resolve_as_it_says(tactic, quant, families):
         assert resolved == families
     else:
         assert set(resolved) == families
+
+
+def test_a_repeated_registration_is_validated_before_it_is_a_no_op():
+    priority = moe_resolution.IMPL_PRIORITY
+    family, first, second = next(
+        (name, a, b)
+        for a, b in zip(priority, priority[1:])
+        for name, members in moe_resolution.BACKEND_FAMILY.items()
+        if a in members and b in members
+    )
+    moe_resolution.register_impl_ahead_of(first, ahead_of=second, family=family)
+    assert moe_resolution.IMPL_PRIORITY == priority
+
+    with pytest.raises(ValueError, match="already ranked"):
+        moe_resolution.register_impl_ahead_of(second, ahead_of=first, family=family)
+    other_family = next(name for name in moe_resolution.BACKEND_FAMILY if name != family)
+    with pytest.raises(ValueError, match="not a ranked member"):
+        moe_resolution.register_impl_ahead_of(first, ahead_of=second, family=other_family)
+    assert moe_resolution.IMPL_PRIORITY == priority

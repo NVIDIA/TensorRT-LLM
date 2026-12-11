@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import collections
 import contextlib
 import json
 import struct
@@ -17,10 +18,12 @@ from types import SimpleNamespace
 
 import grpc
 import pytest
+from google.protobuf.message import Message as ProtoMessage
 from grpc_health.v1 import health_pb2, health_pb2_grpc
 
 from tensorrt_llm.contracts.engine.v1 import bindings as pb
 from tensorrt_llm.contracts.engine.v1 import grpc_stubs, wire_codec
+from tensorrt_llm.llmapi.engine_client.grpc import frame_decoder as frame_decoder_mod
 from tensorrt_llm.llmapi.engine_client.grpc.capabilities import (
     CapabilityCache,
     check_param_domain,
@@ -39,14 +42,20 @@ from tensorrt_llm.llmapi.engine_client.grpc.errors import (
     EngineProtocolError,
     EngineRequestError,
     EngineStartupError,
+    EngineValidationError,
+    PublicErrorCategory,
+    error_code_to_category,
     error_code_to_http_status,
+    error_code_to_public_message,
     error_info_to_exception,
     is_client_fault_error_code,
-    redact_addresses,
 )
 from tensorrt_llm.llmapi.engine_client.grpc.frame_decoder import (
+    _MAX_CONTINUATION_ENTRIES,
+    _MAX_PROMPT_LOGPROBS_TOPK_ENTRIES,
     DecodedRow,
     FrameDecoder,
+    decode_prompt_logprobs_proto,
     finish_reason_to_str,
 )
 from tensorrt_llm.llmapi.engine_client.grpc.request_mapper import (
@@ -175,40 +184,53 @@ def test_package_lazy_exports_and_error_mappings() -> None:
     assert is_client_fault_error_code(pb.common_pb2.ERROR_CODE_CONTEXT_TOO_LONG)
     assert not is_client_fault_error_code(pb.common_pb2.ERROR_CODE_ENGINE_DEAD)
     assert (
-        redact_addresses("failed connecting ipv4:10.0.0.1:9000 at 10.0.0.1:9000", "10.0.0.1:9000")
-        == "failed connecting <engine> at <engine>"
-    )
-    # Bare short hostnames must be boundary-anchored so common words are never corrupted.
-    assert (
-        redact_addresses("unsupported feature on port:50051 (host port)", "port:50051")
-        == "unsupported feature on <engine> (host <engine>)"
+        error_code_to_category(pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT)
+        == PublicErrorCategory.CLIENT_FAULT
     )
     assert (
-        redact_addresses(
-            "failed dns://10.0.0.2/my-engine.local:50051 at my-engine.local",
-            "dns://10.0.0.2/my-engine.local:50051",
-        )
-        == "failed <engine> at <engine>"
+        error_code_to_category(pb.common_pb2.ERROR_CODE_KV_TRANSFER_TIMEOUT)
+        == PublicErrorCategory.OVERLOAD
     )
     assert (
-        redact_addresses(
-            "unsupported on dns://port/my-engine.local:50051 (authority port)",
-            "dns://port/my-engine.local:50051",
-        )
-        == "unsupported on <engine> (authority <engine>)"
+        error_code_to_category(pb.common_pb2.ERROR_CODE_ENGINE_DEAD)
+        == PublicErrorCategory.TRANSPORT
     )
+    assert error_code_to_category(pb.common_pb2.ERROR_CODE_INTERNAL) == PublicErrorCategory.INTERNAL
+    assert not hasattr(pkg, "redact_addresses")
 
-    err = error_info_to_exception(
+    # All remote ErrorInfo payloads emit static endpoint-free text and proto-allowlisted fields.
+    client_err = error_info_to_exception(
         pb.common_pb2.ErrorInfo(
             code=pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT,
-            message="bad field at 127.0.0.1:9999",
+            message="validation failed on 127.0.0.1:9999 via unix:///run/private/engine.sock",
             field="sampling.temperature",
         ),
         target="127.0.0.1:9999",
     )
-    assert err.http_status == HTTPStatus.BAD_REQUEST
-    assert err.field == "sampling.temperature"
-    assert "127.0.0.1:9999" not in str(err)
+    assert client_err.http_status == HTTPStatus.BAD_REQUEST
+    assert client_err.category == PublicErrorCategory.CLIENT_FAULT
+    assert client_err.field == "sampling.temperature"
+    assert client_err.engine_message == error_code_to_public_message(
+        pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT
+    )
+    assert "127.0.0.1" not in str(client_err)
+    assert "/run/private/engine.sock" not in str(client_err)
+
+    internal_err = error_info_to_exception(
+        pb.common_pb2.ErrorInfo(
+            code=pb.common_pb2.ERROR_CODE_INTERNAL,
+            message="dial failed at 127.0.0.1:9999",
+            field="internal.host",
+        ),
+        target="127.0.0.1:9999",
+    )
+    assert internal_err.http_status == HTTPStatus.INTERNAL_SERVER_ERROR
+    assert internal_err.category == PublicErrorCategory.INTERNAL
+    assert internal_err.field is None
+    assert internal_err.engine_message == error_code_to_public_message(
+        pb.common_pb2.ERROR_CODE_INTERNAL
+    )
+    assert "127.0.0.1" not in str(internal_err)
 
 
 def test_tokenizer_fingerprint_and_param_domains(tmp_path: Path) -> None:
@@ -614,6 +636,18 @@ def test_request_mapper_dp_targeting_kept_when_it_has_effect() -> None:
         req = _map_sched(targeting_caps, sched_rank0, validate=True)
         assert req.sched.HasField("attention_dp_rank") and req.sched.attention_dp_rank == 0
         assert req.sched.HasField("attention_dp_relax") and not req.sched.attention_dp_relax
+
+    with pytest.raises(ValueError, match=r"attention_dp_rank must be in \[0, 4\), got 4"):
+        _map_sched(
+            _make_sched_caps(
+                parallel=pb.capabilities_pb2.ParallelCapabilities(
+                    attention_dp_size=4, attention_dp_enabled=True
+                ),
+                dp_targeting=True,
+            ),
+            SchedulingParams(attention_dp_rank=4, attention_dp_relax=False),
+            validate=True,
+        )
 
 
 @pytest.mark.parametrize(
@@ -2028,7 +2062,7 @@ def test_grpc_proxy_edge_cases_and_contracts(
     assert out_c_wrap.outputs[0].stop_reason == "STOP"
     assert out_c_wrap.outputs[0].text == "foo"
 
-    # RowExtra.error.message containing raw endpoint/IP is redacted before reaching caller.
+    # Internal ERROR rows emit stable, endpoint-free messages without leaking engine addresses.
     proxy_redact = _make_stub_proxy()
     req_redact = GenerationRequest(
         prompt_token_ids=[1],
@@ -2067,7 +2101,7 @@ def test_grpc_proxy_edge_cases_and_contracts(
     err_text = str(exc_info.value)
     assert "10.23.45.67" not in err_text
     assert "192.168.1.9" not in err_text
-    assert "<engine>" in err_text
+    assert error_code_to_public_message(pb.common_pb2.ERROR_CODE_INTERNAL) in err_text
 
     # Non-inline SHM PromptLogprobs and OutputTensor payloads are rejected before decode_shm_bytes
     # or open_cuda_ipc_ref can ever be called, even when the SHM file exists on disk.
@@ -2521,7 +2555,7 @@ def test_grpc_proxy_regressions(monkeypatch: pytest.MonkeyPatch, tmp_path: Path)
             await ch.close()
 
     asyncio.run(_run_sink_error_direct())
-    with pytest.raises(RequestError, match="Failed to decode response payload"):
+    with pytest.raises(RequestError, match="Failed to decode engine response"):
         res_r4.result(timeout=5.0)
 
     # Generation guard blocks stale cancel / abort from pre-reconnect session handle.
@@ -2659,7 +2693,7 @@ def test_grpc_proxy_regressions(monkeypatch: pytest.MonkeyPatch, tmp_path: Path)
             )
         ],
     )
-    with pytest.raises(RequestError, match="Failed to decode response payload"):
+    with pytest.raises(RequestError, match="Failed to decode engine response"):
         res_r12.result(timeout=5.0)
 
 
@@ -2731,7 +2765,14 @@ def test_grpc_proxy_structured_errors_engine_fatal_and_prompt_truncation(
         proxy._client_session_gen[client_id] = 1
         return res
 
-    def _error_row(handle: int, *, engine_fatal: bool) -> wire_codec.FrameRow:
+    def _error_row(
+        handle: int,
+        *,
+        engine_fatal: bool,
+        code: int = pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT,
+        message: str = "top_k must be >= 0",
+        field: str = "sampling.top_k",
+    ) -> wire_codec.FrameRow:
         return wire_codec.FrameRow(
             handle=handle,
             seq=0,
@@ -2740,39 +2781,87 @@ def test_grpc_proxy_structured_errors_engine_fatal_and_prompt_truncation(
             row_flags=wire_codec.ROW_FLAG_REQUEST_DONE | wire_codec.ROW_FLAG_HAS_EXTRA,
             extra=pb.output_pb2.RowExtra(
                 error=pb.common_pb2.ErrorInfo(
-                    code=pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT,
+                    code=code,
                     retry_scope=pb.common_pb2.RETRY_SCOPE_NONE,
-                    field="sampling.top_k",
-                    message="bad value from 10.23.45.67:50051",
+                    field=field,
+                    message=message,
                     engine_fatal=engine_fatal,
                 )
             ),
         )
 
-    # A non-fatal ERROR row reaches the caller as EngineRequestError with its ErrorInfo
-    # fields and a redacted message; GenerationResult.error stays a str.
+    # A non-fatal client-fault ERROR row reaches the caller as EngineRequestError with its
+    # proto-allowlisted field and static public message (never echoing embedded endpoints).
     proxy = _make_proxy()
+    proxy.endpoint = "dns:///sampling"
     res_row = _register(proxy, 1, 101)
-    proxy._on_frame_rows(1, [_error_row(101, engine_fatal=False)])
+    proxy._on_frame_rows(
+        1,
+        [
+            _error_row(
+                101,
+                engine_fatal=False,
+                message="bad value from 10.23.45.67:50051 via unix:///run/private/engine.sock",
+            )
+        ],
+    )
     with pytest.raises(EngineRequestError) as row_exc:
         res_row.result(timeout=5.0)
     assert isinstance(row_exc.value, RequestError)
     assert row_exc.value.code == pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT
     assert row_exc.value.field == "sampling.top_k"
     assert row_exc.value.status_code == HTTPStatus.BAD_REQUEST
+    assert row_exc.value.engine_message == error_code_to_public_message(
+        pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT
+    )
     assert "10.23.45.67" not in str(row_exc.value)
-    assert isinstance(res_row.error, str) and "10.23.45.67" not in res_row.error
+    assert "/run/private/engine.sock" not in str(row_exc.value)
+    assert isinstance(res_row.error, str) and "sampling.top_k" in res_row.error
     assert proxy._fatal_error is None and not proxy._engine_dead
 
-    # An engine_fatal ERROR row fails the request with its typed error, then fails every
-    # other pending request and blocks new submissions.
+    # A non-client (5xx/503) ERROR row replaces any raw endpoint text with a static public message.
+    res_overload = _register(proxy, 2, 102)
+    proxy._on_frame_rows(
+        2,
+        [
+            _error_row(
+                102,
+                engine_fatal=False,
+                code=pb.common_pb2.ERROR_CODE_OVERLOADED,
+                message="queue full on 10.23.45.67:50051",
+                field="output.tensors",
+            )
+        ],
+    )
+    with pytest.raises(EngineRequestError) as overload_exc:
+        res_overload.result(timeout=5.0)
+    assert overload_exc.value.code == pb.common_pb2.ERROR_CODE_OVERLOADED
+    assert overload_exc.value.field == "output.tensors"
+    assert "10.23.45.67" not in str(overload_exc.value)
+    assert isinstance(res_overload.error, str) and "10.23.45.67" not in res_overload.error
+
+    # An engine_fatal ERROR row fails the request with its typed error (withholding raw detail
+    # and suppressing field), then fails every other pending request and blocks new submissions.
     proxy_fatal = _make_proxy()
     res_fatal = _register(proxy_fatal, 1, 201)
     res_other = _register(proxy_fatal, 2, 202)
-    proxy_fatal._on_frame_rows(1, [_error_row(201, engine_fatal=True)])
+    proxy_fatal._on_frame_rows(
+        1,
+        [
+            _error_row(
+                201,
+                engine_fatal=True,
+                field="route.internal.corp.example",
+                message="fatal internal failure on 10.23.45.67:50051",
+            )
+        ],
+    )
     with pytest.raises(EngineRequestError) as fatal_exc:
         res_fatal.result(timeout=5.0)
     assert fatal_exc.value.engine_fatal
+    assert fatal_exc.value.field is None
+    assert "10.23.45.67" not in str(fatal_exc.value)
+    assert "internal.corp.example" not in str(fatal_exc.value)
     assert proxy_fatal._engine_dead and proxy_fatal._fatal_error is not None
     assert not proxy_fatal._healthy
     with pytest.raises(EngineDeadError):
@@ -2816,17 +2905,23 @@ def test_grpc_proxy_structured_errors_engine_fatal_and_prompt_truncation(
         proxy_ack = _make_proxy()
         res_ack = _register(proxy_ack, 1, 301)
         res_ack_other = _register(proxy_ack, 2, 302)
-        rejected = EngineRequestError(
-            pb.common_pb2.ERROR_CODE_OVERLOADED,
-            "queue full at 10.23.45.67:50051",
-            retry_scope=pb.common_pb2.RETRY_SCOPE_SAME_REQUEST,
-            engine_fatal=fatal,
+        rejected = error_info_to_exception(
+            pb.common_pb2.ErrorInfo(
+                code=pb.common_pb2.ERROR_CODE_OVERLOADED,
+                message="queue full at 10.23.45.67:50051",
+                retry_scope=pb.common_pb2.RETRY_SCOPE_SAME_REQUEST,
+                field="output.tensors",
+                engine_fatal=fatal,
+            ),
+            target=proxy_ack.endpoint,
+            accepted=False,
         )
         asyncio.run(proxy_ack._watch_stream_accepted(1, _RejectedStream(rejected)))
         with pytest.raises(EngineRequestError) as ack_exc:
             res_ack.result(timeout=5.0)
         assert ack_exc.value.code == pb.common_pb2.ERROR_CODE_OVERLOADED
         assert ack_exc.value.retry_scope == pb.common_pb2.RETRY_SCOPE_SAME_REQUEST
+        assert ack_exc.value.field == (None if fatal else "output.tensors")
         assert ack_exc.value.status_code == rejected.status_code
         assert "10.23.45.67" not in str(ack_exc.value)
         assert isinstance(res_ack.error, str)
@@ -2848,6 +2943,68 @@ def test_grpc_proxy_structured_errors_engine_fatal_and_prompt_truncation(
         )
     )
     assert proxy_ack_gone._engine_dead
+
+    # Untyped str passed to _fail_all_pending_results is converted to a static INTERNAL error,
+    # and _typed_row_errors maps post-processing decode failures vs untyped strings distinctly.
+    proxy_str = _make_proxy()
+    res_str = _register(proxy_str, 1, 601)
+    proxy_str._fail_all_pending_results("raw disconnect on 10.23.45.67:50051")
+    with pytest.raises(EngineRequestError) as str_exc:
+        res_str.result(timeout=5.0)
+    assert str_exc.value.code == pb.common_pb2.ERROR_CODE_INTERNAL
+    assert "10.23.45.67" not in str(str_exc.value)
+
+    from tensorrt_llm.executor.utils import ErrorResponse as _ErrorResponse
+    from tensorrt_llm.llmapi.engine_client._error_policy import (
+        PUBLIC_DECODE_ERROR_MESSAGE as _PUB_DECODE,
+    )
+    from tensorrt_llm.llmapi.engine_client._error_policy import (
+        PUBLIC_INTERNAL_ERROR_MESSAGE as _PUB_INTERNAL,
+    )
+
+    typed_dec = proxy_str._typed_row_errors(
+        [_ErrorResponse(11, "Failed to decode response payload", 11)],
+        [],
+        decode_error_client_ids={11},
+    )
+    assert isinstance(typed_dec[0], _ErrorResponse)
+    assert isinstance(typed_dec[0].error_msg, EngineRequestError)
+    assert typed_dec[0].error_msg.engine_message == _PUB_DECODE
+
+    typed_untyped = proxy_str._typed_row_errors(
+        [_ErrorResponse(12, "leak 10.23.45.67:50051", 12)],
+        [],
+    )
+    assert isinstance(typed_untyped[0], _ErrorResponse)
+    assert isinstance(typed_untyped[0].error_msg, EngineRequestError)
+    assert typed_untyped[0].error_msg.engine_message == _PUB_INTERNAL
+    assert "10.23.45.67" not in str(typed_untyped[0].error_msg)
+
+    # _on_session_disconnect classifies slow-consumer UNAVAILABLE as SLOW_CONSUMER (503) with
+    # PHASE_AGGREGATED retry scope and delivers distinct EngineRequestError instances per pending
+    # request (avoiding shared-traceback O(N^2) growth when re-raised across concurrent callers).
+    proxy_sc = _make_proxy()
+    res_sc_1 = _register(proxy_sc, 1, 701)
+    res_sc_2 = _register(proxy_sc, 2, 702)
+    res_sc_3 = _register(proxy_sc, 3, 703)
+    proxy_sc._on_session_disconnect(
+        grpc.aio.AioRpcError(
+            grpc.StatusCode.UNAVAILABLE,
+            grpc.aio.Metadata(),
+            grpc.aio.Metadata(),
+            details="session closed: slow consumer on 10.23.45.67:50051",
+        )
+    )
+    sc_errs: list[EngineRequestError] = []
+    for pending_res in (res_sc_1, res_sc_2, res_sc_3):
+        with pytest.raises(EngineRequestError) as sc_exc:
+            pending_res.result(timeout=5.0)
+        assert sc_exc.value.code == pb.common_pb2.ERROR_CODE_SLOW_CONSUMER
+        assert sc_exc.value.http_status == HTTPStatus.SERVICE_UNAVAILABLE
+        assert sc_exc.value.retry_scope == pb.common_pb2.RETRY_SCOPE_SAME_REQUEST
+        assert "10.23.45.67" not in str(sc_exc.value)
+        sc_errs.append(sc_exc.value)
+    assert len({id(e) for e in sc_errs}) == 3
 
     # truncate_prompt_tokens on a token-id prompt is reflected in the GenerationResult.
     proxy_trunc = _make_proxy()
@@ -3213,3 +3370,1244 @@ def test_grpc_proxy_engine_lost_overflow_perf_gating_and_cleanup() -> None:
     loop_thread.join(timeout=5.0)
     assert not loop_thread.is_alive()
     assert looped._loop is None and looped._thread is None
+
+
+def test_prompt_logprobs_bounds_and_strict_column_validation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Reject oversized start/count/topk, trailing column bytes, and payload_ref."""
+    # Oversized start with count=0 (e.g. 0xFFFFFFFF) must be rejected before allocation.
+    plp_huge_start = pb.output_pb2.PromptLogprobs(start=0xFFFFFFFF, count=0, has_more=False)
+    with pytest.raises(EngineProtocolError, match="start\\+count"):
+        decode_prompt_logprobs_proto(plp_huge_start)
+
+    # Oversized count must be rejected before unpacking inline bytes.
+    plp_huge_count = pb.output_pb2.PromptLogprobs(
+        start=0, count=_MAX_CONTINUATION_ENTRIES + 1, has_more=False
+    )
+    with pytest.raises(EngineProtocolError, match="start\\+count"):
+        decode_prompt_logprobs_proto(plp_huge_count)
+
+    # start + count exceeding limit across valid pieces is rejected before unpacking.
+    plp_range_overflow = pb.output_pb2.PromptLogprobs(
+        start=_MAX_CONTINUATION_ENTRIES, count=1, has_more=False
+    )
+    with pytest.raises(EngineProtocolError, match="start\\+count"):
+        decode_prompt_logprobs_proto(plp_range_overflow)
+
+    # Topk candidate count exceeding limit is rejected before unpacking topk columns.
+    plp_huge_topk = pb.output_pb2.PromptLogprobs(
+        start=0,
+        count=1,
+        ids=struct.pack("<i", 10),
+        sampled=struct.pack("<f", -0.5),
+        topk_offsets=struct.pack("<2I", 0, _MAX_PROMPT_LOGPROBS_TOPK_ENTRIES + 1),
+    )
+    with pytest.raises(EngineProtocolError, match="topk candidates"):
+        decode_prompt_logprobs_proto(plp_huge_topk)
+
+    # Cumulative topk count across continuation fragments is bounded in FrameDecoder.
+    # Use a small budget of 5 and send three 2-candidate fragments so the counter must genuinely
+    # accumulate across fragments (2 + 2 <= 5, then + 2 > 5).
+    monkeypatch.setattr(frame_decoder_mod, "_MAX_PROMPT_LOGPROBS_TOPK_ENTRIES", 5)
+    decoder = FrameDecoder()
+    frag1 = pb.output_pb2.PromptLogprobs(
+        start=0,
+        count=1,
+        ids=struct.pack("<i", 10),
+        sampled=struct.pack("<f", -0.1),
+        topk_offsets=struct.pack("<2I", 0, 2),
+        topk_ids=struct.pack("<2i", 10, 11),
+        topk_logprobs=struct.pack("<2f", -0.1, -0.2),
+        has_more=True,
+    )
+    frag2 = pb.output_pb2.PromptLogprobs(
+        start=1,
+        count=1,
+        ids=struct.pack("<i", 12),
+        sampled=struct.pack("<f", -0.3),
+        topk_offsets=struct.pack("<2I", 0, 2),
+        topk_ids=struct.pack("<2i", 12, 13),
+        topk_logprobs=struct.pack("<2f", -0.3, -0.4),
+        has_more=True,
+    )
+    frag3 = pb.output_pb2.PromptLogprobs(
+        start=2,
+        count=1,
+        ids=struct.pack("<i", 14),
+        sampled=struct.pack("<f", -0.5),
+        topk_offsets=struct.pack("<2I", 0, 2),
+        topk_ids=struct.pack("<2i", 14, 15),
+        topk_logprobs=struct.pack("<2f", -0.5, -0.6),
+        has_more=False,
+    )
+    frame1 = wire_codec.encode_frame(
+        [
+            wire_codec.FrameRow(
+                handle=10,
+                seq=0,
+                tokens=[1],
+                row_flags=wire_codec.ROW_FLAG_FIRST_ROW | wire_codec.ROW_FLAG_HAS_EXTRA,
+                extra=pb.output_pb2.RowExtra(
+                    prompt_info=pb.output_pb2.PromptInfo(prompt_logprobs=frag1)
+                ),
+            )
+        ],
+        frame_seq=1,
+    )
+    decoder.decode(frame1)
+    st = decoder.get_state(10, 0)
+    assert st is not None
+    assert st.prompt_logprobs_topk_entries == 2
+    frame2 = wire_codec.encode_frame(
+        [
+            wire_codec.FrameRow(
+                handle=10,
+                seq=0,
+                tokens=[2],
+                row_flags=wire_codec.ROW_FLAG_HAS_EXTRA,
+                extra=pb.output_pb2.RowExtra(
+                    prompt_info=pb.output_pb2.PromptInfo(prompt_logprobs=frag2)
+                ),
+            )
+        ],
+        frame_seq=2,
+    )
+    decoder.decode(frame2)
+    st = decoder.get_state(10, 0)
+    assert st is not None
+    assert st.prompt_logprobs_topk_entries == 4
+    frame3 = wire_codec.encode_frame(
+        [
+            wire_codec.FrameRow(
+                handle=10,
+                seq=0,
+                tokens=[3],
+                row_flags=wire_codec.ROW_FLAG_HAS_EXTRA,
+                extra=pb.output_pb2.RowExtra(
+                    prompt_info=pb.output_pb2.PromptInfo(prompt_logprobs=frag3)
+                ),
+            )
+        ],
+        frame_seq=3,
+    )
+    with pytest.raises(EngineProtocolError, match="topk candidates"):
+        decoder.decode(frame3)
+    assert decoder.get_state(10, 0) is None
+
+    # count=0 accepts either omitted topk_offsets or a single [0] CSR offset, while rejecting
+    # non-zero offsets, bad offset lengths, or non-empty data columns.
+    for empty_offsets in (b"", struct.pack("<I", 0)):
+        plp_zero_csr = pb.output_pb2.PromptLogprobs(
+            start=0, count=0, topk_offsets=empty_offsets, has_more=False
+        )
+        decoded_zero_csr = decode_prompt_logprobs_proto(plp_zero_csr)
+        assert decoded_zero_csr.start == 0
+        assert decoded_zero_csr.ids == []
+        assert decoded_zero_csr.complete is True
+
+    plp_zero_bad_offset = pb.output_pb2.PromptLogprobs(
+        start=0, count=0, topk_offsets=struct.pack("<I", 1), has_more=False
+    )
+    with pytest.raises(EngineProtocolError, match="topk_offsets"):
+        decode_prompt_logprobs_proto(plp_zero_bad_offset)
+
+    plp_zero_extra_offsets = pb.output_pb2.PromptLogprobs(
+        start=0, count=0, topk_offsets=struct.pack("<2I", 0, 0), has_more=False
+    )
+    with pytest.raises(EngineProtocolError, match="topk_offsets"):
+        decode_prompt_logprobs_proto(plp_zero_extra_offsets)
+
+    plp_zero_trailing = pb.output_pb2.PromptLogprobs(
+        start=0, count=0, ids=struct.pack("<i", 1), has_more=False
+    )
+    with pytest.raises(EngineProtocolError, match="must be empty when count=0"):
+        decode_prompt_logprobs_proto(plp_zero_trailing)
+
+    # payload_ref (shm / blob) must be rejected inside decode_prompt_logprobs_proto even when count=0.
+    plp_shm = pb.output_pb2.PromptLogprobs(
+        start=0,
+        count=0,
+        shm=pb.common_pb2.ShmLocation(name="/trtllm_se_test", size=16),
+    )
+    with pytest.raises(EngineProtocolError, match="payload_ref=shm"):
+        decode_prompt_logprobs_proto(plp_shm)
+
+    plp_blob = pb.output_pb2.PromptLogprobs(
+        start=0,
+        count=1,
+        blob=pb.common_pb2.BlobLocation(blob_id=1, size=16),
+    )
+    with pytest.raises(EngineProtocolError, match="payload_ref=blob"):
+        decode_prompt_logprobs_proto(plp_blob)
+
+    # topk_offsets=[0, 0] with non-empty topk_ids/topk_logprobs must raise EngineProtocolError.
+    plp_zero_total_trailing = pb.output_pb2.PromptLogprobs(
+        start=0,
+        count=1,
+        ids=struct.pack("<i", 10),
+        sampled=struct.pack("<f", -0.5),
+        topk_offsets=struct.pack("<2I", 0, 0),
+        topk_ids=struct.pack("<i", 99),
+    )
+    with pytest.raises(EngineProtocolError, match="topk_ids"):
+        decode_prompt_logprobs_proto(plp_zero_total_trailing)
+
+    # Absent topk_offsets with non-empty topk_ids/topk_logprobs must raise EngineProtocolError.
+    plp_no_offsets_trailing = pb.output_pb2.PromptLogprobs(
+        start=0,
+        count=1,
+        ids=struct.pack("<i", 10),
+        sampled=struct.pack("<f", -0.5),
+        topk_logprobs=struct.pack("<f", -0.5),
+    )
+    with pytest.raises(EngineProtocolError, match="topk_offsets is absent"):
+        decode_prompt_logprobs_proto(plp_no_offsets_trailing)
+
+    # Column length mismatch raises EngineProtocolError (not raw ValueError).
+    plp_bad_len = pb.output_pb2.PromptLogprobs(
+        start=0,
+        count=2,
+        ids=struct.pack("<i", 10),
+        sampled=struct.pack("<2f", -0.5, -0.4),
+    )
+    with pytest.raises(EngineProtocolError, match="prompt_logprobs.ids"):
+        decode_prompt_logprobs_proto(plp_bad_len)
+
+
+def test_frame_decoder_sibling_continuation_check_and_state_cleanup() -> None:
+    """Detect unfinished sibling continuations on REQUEST_DONE and clean up on errors."""
+    decoder = FrameDecoder()
+
+    # seq=0 starts a PromptLogprobs continuation (has_more=True), then seq=1 arrives with
+    # REQUEST_DONE -> must raise EngineProtocolError and clear all sequence states for the handle.
+    partial_plp = pb.output_pb2.PromptLogprobs(
+        start=0,
+        count=1,
+        ids=struct.pack("<i", 10),
+        sampled=struct.pack("<f", -0.2),
+        has_more=True,
+    )
+    f_start = wire_codec.encode_frame(
+        [
+            wire_codec.FrameRow(
+                handle=20,
+                seq=0,
+                tokens=[5],
+                row_flags=wire_codec.ROW_FLAG_FIRST_ROW | wire_codec.ROW_FLAG_HAS_EXTRA,
+                extra=pb.output_pb2.RowExtra(
+                    prompt_info=pb.output_pb2.PromptInfo(prompt_logprobs=partial_plp)
+                ),
+            ),
+            wire_codec.FrameRow(
+                handle=20,
+                seq=1,
+                tokens=[6],
+                row_flags=wire_codec.ROW_FLAG_FIRST_ROW,
+            ),
+        ],
+        frame_seq=1,
+    )
+    decoder.decode(f_start)
+    assert decoder.get_state(20, 0) is not None
+    assert decoder.get_state(20, 1) is not None
+
+    f_done_on_sibling = wire_codec.encode_frame(
+        [
+            wire_codec.FrameRow(
+                handle=20,
+                seq=1,
+                tokens=[7],
+                finish=pb.common_pb2.FINISH_REASON_END_ID,
+                row_flags=wire_codec.ROW_FLAG_SEQ_FINAL | wire_codec.ROW_FLAG_REQUEST_DONE,
+            )
+        ],
+        frame_seq=2,
+    )
+    with pytest.raises(EngineProtocolError, match="Incomplete PromptLogprobs.*seq=0"):
+        decoder.decode(f_done_on_sibling)
+    assert decoder.get_state(20, 0) is None
+    assert decoder.get_state(20, 1) is None
+
+    # Same check for sibling TimeBreakdown continuation when REQUEST_DONE arrives on another seq.
+    partial_tb = pb.output_pb2.TimeBreakdown(has_more=True)
+    f_tb_start = wire_codec.encode_frame(
+        [
+            wire_codec.FrameRow(
+                handle=21,
+                seq=0,
+                tokens=[5],
+                row_flags=wire_codec.ROW_FLAG_FIRST_ROW | wire_codec.ROW_FLAG_HAS_EXTRA,
+                extra=pb.output_pb2.RowExtra(
+                    final_info=pb.output_pb2.FinalInfo(time_breakdown=partial_tb)
+                ),
+            )
+        ],
+        frame_seq=3,
+    )
+    decoder.decode(f_tb_start)
+    f_tb_done_sibling = wire_codec.encode_frame(
+        [
+            wire_codec.FrameRow(
+                handle=21,
+                seq=1,
+                tokens=[8],
+                finish=pb.common_pb2.FINISH_REASON_END_ID,
+                row_flags=wire_codec.ROW_FLAG_SEQ_FINAL | wire_codec.ROW_FLAG_REQUEST_DONE,
+            )
+        ],
+        frame_seq=4,
+    )
+    with pytest.raises(EngineProtocolError, match="Incomplete TimeBreakdown.*seq=0"):
+        decoder.decode(f_tb_done_sibling)
+    assert decoder.get_state(21, 0) is None
+    assert decoder.get_state(21, 1) is None
+
+    # FINISH_REASON_ERROR without ROW_FLAG_REQUEST_DONE clears only that sequence's state,
+    # keeping sibling sequence state intact until its own terminal / REQUEST_DONE row arrives.
+    f_err_start = wire_codec.encode_frame(
+        [
+            wire_codec.FrameRow(
+                handle=22, seq=0, tokens=[1], row_flags=wire_codec.ROW_FLAG_FIRST_ROW
+            ),
+            wire_codec.FrameRow(
+                handle=22, seq=1, tokens=[2], row_flags=wire_codec.ROW_FLAG_FIRST_ROW
+            ),
+        ],
+        frame_seq=5,
+    )
+    decoder.decode(f_err_start)
+    assert decoder.get_state(22, 0) is not None
+    assert decoder.get_state(22, 1) is not None
+
+    f_err_no_done = wire_codec.encode_frame(
+        [
+            wire_codec.FrameRow(
+                handle=22,
+                seq=0,
+                tokens=[],
+                finish=pb.common_pb2.FINISH_REASON_ERROR,
+                row_flags=wire_codec.ROW_FLAG_SEQ_FINAL | wire_codec.ROW_FLAG_HAS_EXTRA,
+                extra=pb.output_pb2.RowExtra(
+                    error=pb.common_pb2.ErrorInfo(
+                        code=pb.common_pb2.ERROR_CODE_INTERNAL, message="boom"
+                    )
+                ),
+            )
+        ],
+        frame_seq=6,
+    )
+    err_rows = decoder.decode(f_err_no_done)
+    assert len(err_rows) == 1
+    assert err_rows[0].finish == pb.common_pb2.FINISH_REASON_ERROR
+    assert decoder.get_state(22, 0) is None
+    assert decoder.get_state(22, 1) is not None
+
+    # Decode exception inside _apply_row cleans up handle state without leaking _states.
+    f_bad_row = wire_codec.encode_frame(
+        [wire_codec.FrameRow(handle=23, seq=0, tokens=[9], replace_from=0)],
+        frame_seq=7,
+    )
+    with pytest.raises(EngineProtocolError, match="replace_from"):
+        decoder.decode(f_bad_row)
+    assert decoder.get_state(23, 0) is None
+
+    # Multi-row frame: seq 0 ERROR|SEQ_FINAL does not drop seq 1's ERROR|SEQ_FINAL|REQUEST_DONE
+    # (which preserves seq 1's earlier tokens), while duplicate rows after REQUEST_DONE are skipped
+    # and all handle state is cleared.
+    f_multi_err_init = wire_codec.encode_frame(
+        [
+            wire_codec.FrameRow(
+                handle=24, seq=0, tokens=[11], row_flags=wire_codec.ROW_FLAG_FIRST_ROW
+            ),
+            wire_codec.FrameRow(
+                handle=24, seq=1, tokens=[42], row_flags=wire_codec.ROW_FLAG_FIRST_ROW
+            ),
+        ],
+        frame_seq=8,
+    )
+    decoder.decode(f_multi_err_init)
+    f_err_and_sibling = wire_codec.encode_frame(
+        [
+            wire_codec.FrameRow(
+                handle=24,
+                seq=0,
+                tokens=[],
+                finish=pb.common_pb2.FINISH_REASON_ERROR,
+                row_flags=wire_codec.ROW_FLAG_SEQ_FINAL | wire_codec.ROW_FLAG_HAS_EXTRA,
+                extra=pb.output_pb2.RowExtra(
+                    error=pb.common_pb2.ErrorInfo(
+                        code=pb.common_pb2.ERROR_CODE_INTERNAL, message="seq 0 error"
+                    )
+                ),
+            ),
+            wire_codec.FrameRow(
+                handle=24,
+                seq=1,
+                tokens=[],
+                finish=pb.common_pb2.FINISH_REASON_ERROR,
+                row_flags=(
+                    wire_codec.ROW_FLAG_SEQ_FINAL
+                    | wire_codec.ROW_FLAG_REQUEST_DONE
+                    | wire_codec.ROW_FLAG_HAS_EXTRA
+                ),
+                extra=pb.output_pb2.RowExtra(
+                    error=pb.common_pb2.ErrorInfo(
+                        code=pb.common_pb2.ERROR_CODE_INTERNAL, message="seq 1 done"
+                    )
+                ),
+            ),
+            wire_codec.FrameRow(
+                handle=24,
+                seq=1,
+                tokens=[],
+                finish=pb.common_pb2.FINISH_REASON_ERROR,
+                row_flags=(
+                    wire_codec.ROW_FLAG_SEQ_FINAL
+                    | wire_codec.ROW_FLAG_REQUEST_DONE
+                    | wire_codec.ROW_FLAG_HAS_EXTRA
+                ),
+                extra=pb.output_pb2.RowExtra(
+                    error=pb.common_pb2.ErrorInfo(
+                        code=pb.common_pb2.ERROR_CODE_INTERNAL, message="duplicate done"
+                    )
+                ),
+            ),
+        ],
+        frame_seq=9,
+    )
+    multi_err_rows = decoder.decode(f_err_and_sibling)
+    assert [r.seq for r in multi_err_rows] == [0, 1]
+    assert multi_err_rows[1].is_request_done is True
+    assert multi_err_rows[1].error is not None
+    assert multi_err_rows[1].error.message == "seq 1 done"
+    assert multi_err_rows[1].all_token_ids == [42]
+    assert decoder.get_state(24, 0) is None
+    assert decoder.get_state(24, 1) is None
+
+
+def test_public_error_policy_categories_disagg_dynamo_and_logging(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Public error policy hides endpoints, keeps 4xx/disagg/Dynamo semantics, and logs raw detail."""
+    import logging
+    import pickle
+
+    from tensorrt_llm.executor.utils import RequestError
+    from tensorrt_llm.llmapi.engine_client._error_policy import (
+        DEFAULT_MAX_PUBLIC_MESSAGE_CHARS,
+        PUBLIC_DECODE_ERROR_MESSAGE,
+        PUBLIC_STARTUP_TIMEOUT_MESSAGE,
+        format_engine_disconnected_message,
+        format_startup_rpc_error_message,
+        sanitize_logical_field_name,
+        sanitize_public_client_message,
+    )
+
+    # 1. Pure-stdlib helpers: strict logical-field allowlist & bounded client-message cleanup.
+    assert sanitize_logical_field_name("sampling.top_k") == "sampling.top_k"
+    assert sanitize_logical_field_name("mm.io.video.num_frames") == "mm.io.video.num_frames"
+    assert (
+        sanitize_logical_field_name(
+            "internal.corp.example",
+            allowed_fields={"sampling.top_k"},
+            allowed_prefixes=("mm.io.",),
+        )
+        is None
+    )
+    assert (
+        sanitize_logical_field_name(
+            "mm.io.video.num_frames",
+            allowed_fields={"sampling.top_k"},
+            allowed_prefixes=("mm.io.",),
+        )
+        == "mm.io.video.num_frames"
+    )
+    for bad_field in (
+        "",
+        "   ",
+        "route[10.0.0.2:50052]",
+        "ipv6:[fd00::1]:50051",
+        "unix:///run/engine.sock",
+        "10.0.0.1",
+        "a" * 129,
+        "sampling.top-k",
+    ):
+        assert sanitize_logical_field_name(bad_field) is None
+
+    assert sanitize_public_client_message("  bad\x00\nvalue\r\n ", fallback="fallback") == (
+        "bad value"
+    )
+    assert sanitize_public_client_message("bad\r\n\r\nvalue", fallback="fallback") == "bad value"
+    assert sanitize_public_client_message("   \x00  ", fallback="fallback") == "fallback"
+    long_msg = sanitize_public_client_message(
+        "x" * (DEFAULT_MAX_PUBLIC_MESSAGE_CHARS + 50), fallback="f"
+    )
+    assert len(long_msg) == DEFAULT_MAX_PUBLIC_MESSAGE_CHARS
+    assert long_msg.endswith("...")
+    assert format_startup_rpc_error_message("UNAVAILABLE") == (
+        "Engine session handshake failed (UNAVAILABLE)."
+    )
+    assert format_startup_rpc_error_message("http://10.0.0.1:50051") == (
+        "Engine session handshake failed."
+    )
+    assert format_engine_disconnected_message("UNAVAILABLE") == (
+        "Engine session disconnected (UNAVAILABLE)."
+    )
+    assert format_engine_disconnected_message("10.0.0.1:50051") == "Engine session disconnected."
+
+    # 2. Every remote ErrorCode (including all 4xx client-fault codes, overload, disagg peer/KV
+    #    transfer, transport, and internal) never echoes raw engine free text or non-schema fields
+    #    (IPv4/IPv6/zone/UDS/URL/Unicode/internal DNS hostnames) and always logs raw detail.
+    exotic_detail = (
+        "dial ipv6:[2001:0db8::1%25eth0]:50051 / gpu-node-unix-abstract:8001 / "
+        "unix:///run/secret/engine.sock / http://10.23.45.67:8001/v1 / 错误:fd00::2 refused"
+    )
+    exotic_target = "dns:///gpu-node-unix-abstract:50051"
+    withheld_cases = [
+        (
+            pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT,
+            HTTPStatus.BAD_REQUEST,
+            PublicErrorCategory.CLIENT_FAULT,
+        ),
+        (
+            pb.common_pb2.ERROR_CODE_UNSUPPORTED,
+            HTTPStatus.BAD_REQUEST,
+            PublicErrorCategory.CLIENT_FAULT,
+        ),
+        (
+            pb.common_pb2.ERROR_CODE_CONTEXT_TOO_LONG,
+            HTTPStatus.BAD_REQUEST,
+            PublicErrorCategory.CLIENT_FAULT,
+        ),
+        (
+            pb.common_pb2.ERROR_CODE_LORA_NOT_LOADED,
+            HTTPStatus.BAD_REQUEST,
+            PublicErrorCategory.CLIENT_FAULT,
+        ),
+        (
+            pb.common_pb2.ERROR_CODE_PHASE_NOT_SUPPORTED,
+            HTTPStatus.BAD_REQUEST,
+            PublicErrorCategory.CLIENT_FAULT,
+        ),
+        (
+            pb.common_pb2.ERROR_CODE_UNSUPPORTED_IN_DISAGG,
+            HTTPStatus.BAD_REQUEST,
+            PublicErrorCategory.CLIENT_FAULT,
+        ),
+        (
+            pb.common_pb2.ERROR_CODE_ALREADY_EXISTS,
+            HTTPStatus.CONFLICT,
+            PublicErrorCategory.CLIENT_FAULT,
+        ),
+        (
+            pb.common_pb2.ERROR_CODE_OVERLOADED,
+            HTTPStatus.SERVICE_UNAVAILABLE,
+            PublicErrorCategory.OVERLOAD,
+        ),
+        (
+            pb.common_pb2.ERROR_CODE_DRAINING,
+            HTTPStatus.SERVICE_UNAVAILABLE,
+            PublicErrorCategory.OVERLOAD,
+        ),
+        (
+            pb.common_pb2.ERROR_CODE_SLOW_CONSUMER,
+            HTTPStatus.SERVICE_UNAVAILABLE,
+            PublicErrorCategory.OVERLOAD,
+        ),
+        (
+            pb.common_pb2.ERROR_CODE_ENGINE_DEAD,
+            HTTPStatus.SERVICE_UNAVAILABLE,
+            PublicErrorCategory.TRANSPORT,
+        ),
+        (
+            pb.common_pb2.ERROR_CODE_INTERNAL,
+            HTTPStatus.INTERNAL_SERVER_ERROR,
+            PublicErrorCategory.INTERNAL,
+        ),
+        (
+            pb.common_pb2.ERROR_CODE_DUPLICATE_HANDLE,
+            HTTPStatus.INTERNAL_SERVER_ERROR,
+            PublicErrorCategory.INTERNAL,
+        ),
+        (
+            pb.common_pb2.ERROR_CODE_DISAGG_UNAVAILABLE,
+            HTTPStatus.SERVICE_UNAVAILABLE,
+            PublicErrorCategory.OVERLOAD,
+        ),
+        (
+            pb.common_pb2.ERROR_CODE_PEER_INCOMPATIBLE,
+            HTTPStatus.INTERNAL_SERVER_ERROR,
+            PublicErrorCategory.INTERNAL,
+        ),
+        (
+            pb.common_pb2.ERROR_CODE_HANDOFF_NOT_FOUND,
+            HTTPStatus.SERVICE_UNAVAILABLE,
+            PublicErrorCategory.OVERLOAD,
+        ),
+        (
+            pb.common_pb2.ERROR_CODE_PEER_UNREACHABLE,
+            HTTPStatus.SERVICE_UNAVAILABLE,
+            PublicErrorCategory.OVERLOAD,
+        ),
+        (
+            pb.common_pb2.ERROR_CODE_KV_TRANSFER_FAILED,
+            HTTPStatus.SERVICE_UNAVAILABLE,
+            PublicErrorCategory.OVERLOAD,
+        ),
+        (
+            pb.common_pb2.ERROR_CODE_KV_TRANSFER_TIMEOUT,
+            HTTPStatus.GATEWAY_TIMEOUT,
+            PublicErrorCategory.OVERLOAD,
+        ),
+        (
+            pb.common_pb2.ERROR_CODE_LORA_CONFLICT,
+            HTTPStatus.BAD_REQUEST,
+            PublicErrorCategory.CLIENT_FAULT,
+        ),
+        (
+            pb.common_pb2.ERROR_CODE_LORA_LOAD_FAILED,
+            HTTPStatus.BAD_REQUEST,
+            PublicErrorCategory.CLIENT_FAULT,
+        ),
+        (
+            pb.common_pb2.ERROR_CODE_BLOB_UNAVAILABLE,
+            HTTPStatus.BAD_REQUEST,
+            PublicErrorCategory.CLIENT_FAULT,
+        ),
+        (
+            pb.common_pb2.ERROR_CODE_HANDOFF_INVALID,
+            HTTPStatus.BAD_REQUEST,
+            PublicErrorCategory.CLIENT_FAULT,
+        ),
+        (
+            pb.common_pb2.ERROR_CODE_FAILED_PRECONDITION,
+            HTTPStatus.CONFLICT,
+            PublicErrorCategory.CLIENT_FAULT,
+        ),
+    ]
+    assert {code for code, _, _ in withheld_cases} == {
+        val.number
+        for val in pb.common_pb2.ErrorCode.DESCRIPTOR.values
+        if val.number != pb.common_pb2.ERROR_CODE_UNSPECIFIED
+    }
+    for code, expected_status, expected_cat in withheld_cases:
+        caplog.clear()
+        with caplog.at_level(
+            logging.WARNING, logger="tensorrt_llm.llmapi.engine_client.grpc.errors"
+        ):
+            err = error_info_to_exception(
+                pb.common_pb2.ErrorInfo(
+                    code=code,
+                    message=exotic_detail,
+                    field="route[10.23.45.67:50051]",
+                ),
+                target=exotic_target,
+                phase=pb.common_pb2.PHASE_GENERATION_ONLY,
+                accepted=True,
+            )
+        assert err.http_status == expected_status
+        assert err.category == expected_cat
+        assert err.field is None
+        assert err.engine_message == error_code_to_public_message(code)
+        for leaked in (
+            "2001:0db8",
+            "gpu-node-unix-abstract",
+            "/run/secret",
+            "10.23.45.67",
+            "fd00::2",
+        ):
+            assert leaked not in str(err)
+        assert exotic_detail in caplog.text
+        assert exotic_target in caplog.text
+
+    # 3. Disaggregated phase-aware RetryScope rules survive for generation/context legs.
+    for disagg_code in (
+        pb.common_pb2.ERROR_CODE_HANDOFF_NOT_FOUND,
+        pb.common_pb2.ERROR_CODE_PEER_UNREACHABLE,
+        pb.common_pb2.ERROR_CODE_KV_TRANSFER_FAILED,
+        pb.common_pb2.ERROR_CODE_KV_TRANSFER_TIMEOUT,
+    ):
+        gen_err = error_info_to_exception(
+            pb.common_pb2.ErrorInfo(code=disagg_code, message="peer 10.0.0.9:50051 failed"),
+            target="10.0.0.9:50051",
+            phase=pb.common_pb2.PHASE_GENERATION_ONLY,
+            accepted=True,
+        )
+        assert gen_err.retry_scope == pb.common_pb2.RETRY_SCOPE_FROM_PREFILL
+        assert "10.0.0.9" not in str(gen_err)
+
+    ctx_err = error_info_to_exception(
+        pb.common_pb2.ErrorInfo(
+            code=pb.common_pb2.ERROR_CODE_ALREADY_EXISTS,
+            retry_scope=pb.common_pb2.RETRY_SCOPE_SAME_REQUEST,
+            message="duplicate disagg_request_id",
+        ),
+        phase=pb.common_pb2.PHASE_CONTEXT_ONLY,
+        accepted=False,
+    )
+    assert ctx_err.http_status == HTTPStatus.CONFLICT
+    assert ctx_err.retry_scope == pb.common_pb2.RETRY_SCOPE_NEW_DISAGG_ID
+
+    # 4. Known proto logical field paths survive target-name collision, while dotted DNS hostnames
+    #    and engine_fatal=True fields are rejected/suppressed and raw diagnostics are logged.
+    for logical_target in ("dns:///sampling:50051", "dns:///sampling", "sampling:50051"):
+        for logical_field in ("sampling.top_k", "sampling", "mm.io.video.num_frames"):
+            logical_err = error_info_to_exception(
+                pb.common_pb2.ErrorInfo(
+                    code=pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT,
+                    message="validation failed on 10.23.45.67:50051 via unix:///run/private/engine.sock",
+                    field=logical_field,
+                ),
+                target=logical_target,
+            )
+            assert logical_err.field == logical_field
+            assert logical_err.engine_message == error_code_to_public_message(
+                pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT
+            )
+            assert "10.23.45.67" not in str(logical_err)
+            assert "/run/private/engine.sock" not in str(logical_err)
+
+    for hostname_field in (
+        "internal.corp.example",
+        "route.internal.corp.example",
+        "mm.io.internal.corp.example",
+        "mm.processor.secret.internal.corp.example",
+    ):
+        for host_code, host_fatal in (
+            (pb.common_pb2.ERROR_CODE_OVERLOADED, False),
+            (pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT, False),
+            (pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT, True),
+        ):
+            caplog.clear()
+            with caplog.at_level(
+                logging.WARNING, logger="tensorrt_llm.llmapi.engine_client.grpc.errors"
+            ):
+                host_err = error_info_to_exception(
+                    pb.common_pb2.ErrorInfo(
+                        code=host_code,
+                        field=hostname_field,
+                        message="backend error on internal.corp.example:50051",
+                        engine_fatal=host_fatal,
+                    ),
+                    target="dns:///internal.corp.example:50051",
+                )
+            assert host_err.field is None
+            assert "internal.corp.example" not in str(host_err)
+            assert hostname_field in caplog.text
+
+    # Even a valid proto field is suppressed when engine_fatal=True.
+    fatal_valid_field_err = error_info_to_exception(
+        pb.common_pb2.ErrorInfo(
+            code=pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT,
+            field="sampling.top_k",
+            message="fatal engine crash",
+            engine_fatal=True,
+        ),
+        target="dns:///internal.corp.example:50051",
+    )
+    assert fatal_valid_field_err.field is None
+    assert fatal_valid_field_err.engine_fatal is True
+
+    # 5. Overloaded keeps allowlisted field (e.g. output.tensors) while dropping raw message.
+    ov_err = error_info_to_exception(
+        pb.common_pb2.ErrorInfo(
+            code=pb.common_pb2.ERROR_CODE_OVERLOADED,
+            field="output.tensors",
+            message="quota exceeded on 10.0.0.5:50051",
+        ),
+        target="10.0.0.5:50051",
+    )
+    assert ov_err.field == "output.tensors"
+    assert "10.0.0.5" not in str(ov_err)
+
+    # 6. Pre-submit validation/capability rejections raise EngineValidationError, which subclasses
+    #    both RequestError (for Dynamo -> HTTP 400 InvalidArgument) and ValueError (backward compat),
+    #    keeps local non-proto logical fields, omits remote engine_name, and maps beam/bad fields.
+    caps_with_host_name = _make_caps()
+    caps_with_host_name.model.engine_name = "pod-secret.internal.corp.example:50051"
+    cache = CapabilityCache(caps_with_host_name)
+    mapper = RequestMapper(cache, tokenizer=_DummyTokenizer())
+    with pytest.raises(EngineValidationError) as cap_exc:
+        mapper.prepare_request(
+            handle=1,
+            prompt_token_ids=[1, 2, 3],
+            sampling_params=SimpleNamespace(
+                end_id=2,
+                max_tokens=4,
+                guided_decoding=SimpleNamespace(structural_tag="tag"),
+            ),
+            validate=True,
+        )
+    assert isinstance(cap_exc.value, RequestError)
+    assert isinstance(cap_exc.value, ValueError)
+    assert cap_exc.value.code == pb.common_pb2.ERROR_CODE_UNSUPPORTED
+    assert cap_exc.value.http_status == HTTPStatus.BAD_REQUEST
+    assert cap_exc.value.field == "guided.structural_tag"
+    assert cap_exc.value.category == PublicErrorCategory.CLIENT_FAULT
+    cloned_val = pickle.loads(pickle.dumps(cap_exc.value))
+    assert type(cloned_val) is EngineValidationError
+    assert cloned_val.code == cap_exc.value.code
+    assert cloned_val.field == cap_exc.value.field
+    assert str(cloned_val) == str(cap_exc.value)
+
+    # Unregistered logits_processors and unsupported kv.hints.protocol_version errors must not
+    # reflect untrusted remote Capabilities strings (engine_name / kv.hints.versions).
+    with pytest.raises(EngineValidationError) as lp_exc:
+        mapper.prepare_request(
+            handle=2,
+            prompt_token_ids=[1, 2, 3],
+            sampling_params=SimpleNamespace(end_id=2, max_tokens=4),
+            logits_processor_names=["unknown_proc"],
+            validate=True,
+        )
+    assert lp_exc.value.field == "logits_processors"
+    assert "pod-secret.internal.corp.example" not in str(lp_exc.value)
+
+    caps_kv_hints = _make_caps()
+    caps_kv_hints.kv.hints.versions.extend(["1.0", "pod-secret.internal.corp.example:50051"])
+    kv_req = pb.request_pb2.Request(
+        handle=6,
+        prompt_tokens=[1, 2],
+        stop=pb.request_pb2.StopParams(end_id=2),
+        kv=pb.request_pb2.KvParams(hints=pb.request_pb2.KvHints(protocol_version="9.9")),
+    )
+    with pytest.raises(EngineValidationError) as kv_exc:
+        CapabilityCache(caps_kv_hints).validate_request(kv_req)
+    assert kv_exc.value.field == "kv.hints.protocol_version"
+    assert "pod-secret.internal.corp.example" not in str(kv_exc.value)
+
+    # Local frontend-only validation fields survive EngineValidationError allowlist, while
+    # bad_token_ids reports stop.bad_sequences and beam_width_array reports sampling.beam_width_array.
+    local_val_err = EngineValidationError("bad prompt_embeds", field="prompt_embeds")
+    assert local_val_err.field == "prompt_embeds"
+    assert EngineValidationError("bad host", field="internal.corp.example").field is None
+    with pytest.raises(EngineValidationError) as bad_word_exc:
+        mapper.prepare_request(
+            handle=3,
+            prompt_token_ids=[1, 2, 3],
+            sampling_params=SimpleNamespace(end_id=2, max_tokens=4, bad_token_ids=[-1]),
+            validate=True,
+        )
+    assert bad_word_exc.value.field == "stop.bad_sequences"
+    with pytest.raises(EngineValidationError) as bwa_exc:
+        mapper.prepare_request(
+            handle=4,
+            prompt_token_ids=[1, 2, 3],
+            sampling_params=SimpleNamespace(
+                end_id=2, max_tokens=4, use_beam_search=False, beam_width_array=[2]
+            ),
+            validate=True,
+        )
+    assert bwa_exc.value.field == "sampling.beam_width_array"
+    beam_req = pb.request_pb2.Request(
+        handle=5,
+        prompt_tokens=[1, 2],
+        stop=pb.request_pb2.StopParams(end_id=2),
+        sampling=pb.request_pb2.SamplingParams(beam_width=2),
+    )
+    with pytest.raises(EngineValidationError) as bw_exc:
+        cache.validate_request(beam_req)
+    assert bw_exc.value.field == "sampling.beam_width"
+
+    # 7. Session handshake RPC/timeout errors and per-row decode errors emit endpoint-free messages
+    #    while preserving full endpoint/detail diagnostics in server logs.
+    async def _check_session_errors() -> None:
+        class _FailHandshakeSvc(grpc_stubs.SessionServiceServicer):
+            async def Stream(
+                self,
+                request_iterator: grpc.aio.StreamStreamCall[object, object],
+                context: grpc.aio.ServicerContext[object, object],
+            ) -> None:
+                await request_iterator.__anext__()
+                await context.abort(
+                    grpc.StatusCode.UNAVAILABLE,
+                    "backend down at ipv6:[fd00::99]:50051 and /run/engine.sock",
+                )
+
+        server = grpc.aio.server()
+        grpc_stubs.add_SessionServiceServicer_to_server(_FailHandshakeSvc(), server)
+        port = server.add_insecure_port("127.0.0.1:0")
+        await server.start()
+        channel = grpc.aio.insecure_channel(f"127.0.0.1:{port}")
+        endpoint = f"127.0.0.1:{port}"
+        sess = SessionClient(channel, endpoint=endpoint)
+        try:
+            caplog.clear()
+            with caplog.at_level(
+                logging.WARNING, logger="tensorrt_llm.llmapi.engine_client.grpc.session"
+            ):
+                with pytest.raises(EngineStartupError) as rpc_exc:
+                    await sess.open(timeout=5.0)
+            assert str(rpc_exc.value) == "Engine session handshake failed (UNAVAILABLE)."
+            assert "fd00::99" not in str(rpc_exc.value)
+            assert "/run/engine.sock" not in str(rpc_exc.value)
+            assert endpoint not in str(rpc_exc.value)
+            assert "fd00::99" in caplog.text
+            assert endpoint in caplog.text
+
+            # Per-row decode failure isolates with static message and logs raw exception.
+            s = RequestStream(sess, 77, pb.common_pb2.PHASE_AGGREGATED)
+            sess._inflight[77] = s
+            caplog.clear()
+            with caplog.at_level(
+                logging.WARNING, logger="tensorrt_llm.llmapi.engine_client.grpc.session"
+            ):
+                sess._fail_inflight_decode_error(
+                    77,
+                    raw_row_flags=wire_codec.ROW_FLAG_REQUEST_DONE,
+                    exc=EngineProtocolError("bad frame from 10.99.88.77:50051"),
+                )
+            assert isinstance(s._terminal_error, EngineRequestError)
+            assert s._terminal_error.engine_message == PUBLIC_DECODE_ERROR_MESSAGE
+            assert "10.99.88.77" not in str(s._terminal_error)
+            assert "10.99.88.77" in caplog.text
+            assert PUBLIC_STARTUP_TIMEOUT_MESSAGE == "Engine session handshake timed out."
+        finally:
+            await sess.close(cancel_inflight=False)
+            await channel.close()
+            await server.stop(grace=0.5)
+
+    asyncio.run(_check_session_errors())
+
+
+def test_session_writer_loop_does_not_swallow_progress_on_oversized_submit() -> None:
+    """Oversized single-request rejection in _writer_loop must not swallow unreported progress."""
+
+    async def _run() -> None:
+        caps = _make_caps()
+        received_standalone_progress: list[int] = []
+        progress_seen = asyncio.Event()
+
+        class _AcceptOnlySvc(grpc_stubs.SessionServiceServicer):
+            async def Stream(
+                self,
+                request_iterator: grpc.aio.StreamStreamCall[object, object],
+                context: grpc.aio.ServicerContext[object, object],
+            ) -> None:
+                first = await request_iterator.__anext__()
+                assert first.WhichOneof("payload") == "open"
+                await context.write(
+                    pb.session_pb2.ServerMessage(
+                        accepted=pb.session_pb2.SessionAccepted(
+                            version=pb.common_pb2.ProtocolVersion(
+                                major=pb.PROTOCOL_MAJOR, minor=pb.PROTOCOL_MINOR
+                            ),
+                            session_id=91,
+                            capabilities=caps,
+                            limits=pb.session_pb2.SessionLimits(
+                                max_submit_batch=16,
+                                max_submit_bytes=1 << 20,
+                                max_request_bytes=1 << 20,
+                                progress_interval_frames=100,
+                                progress_interval_ms=60_000,
+                                session_stall_timeout_ms=120_000,
+                            ),
+                        )
+                    )
+                )
+                async for msg in request_iterator:
+                    if msg.WhichOneof("payload") == "progress":
+                        received_standalone_progress.append(int(msg.progress.consumed_frame_seq))
+                        progress_seen.set()
+
+        server = grpc.aio.server()
+        grpc_stubs.add_SessionServiceServicer_to_server(_AcceptOnlySvc(), server)
+        port = server.add_insecure_port("127.0.0.1:0")
+        await server.start()
+
+        channel = grpc.aio.insecure_channel(f"127.0.0.1:{port}")
+        sess: SessionClient | None = None
+        try:
+            sess = SessionClient(channel, endpoint=f"127.0.0.1:{port}")
+            await sess.open(timeout=5.0)
+            assert sess.state is not None
+
+            # Record unreported frame consumption while keeping standalone progress below threshold.
+            sess._local_consumed_frame_seq = 5
+            sess._last_reported_frame_seq = 0
+            sess._unreported_frame_bytes = 512
+
+            # Submit two requests that pass submit() checks, then tighten max_submit_bytes before
+            # the writer loop runs so the single-request guard rejects them without writing.
+            req1 = pb.request_pb2.Request(
+                prompt_tokens=[1] * 32,
+                phase=pb.common_pb2.PHASE_AGGREGATED,
+                stop=pb.request_pb2.StopParams(end_id=2, pad_id=0, max_tokens=4),
+            )
+            req2 = pb.request_pb2.Request(
+                prompt_tokens=[2] * 32,
+                phase=pb.common_pb2.PHASE_AGGREGATED,
+                stop=pb.request_pb2.StopParams(end_id=2, pad_id=0, max_tokens=4),
+            )
+            s1 = sess.submit(req1, validate=False)
+            s2 = sess.submit(req2, validate=False)
+
+            tight_limit = req1.ByteSize() // 2
+            sess.state.limits.max_submit_bytes = tight_limit
+
+            with pytest.raises(EngineRequestError) as exc1:
+                await asyncio.wait_for(s1.wait_accepted(), timeout=5.0)
+            assert exc1.value.code == pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT
+            with pytest.raises(EngineRequestError) as exc2:
+                await asyncio.wait_for(s2.wait_accepted(), timeout=5.0)
+            assert exc2.value.code == pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT
+
+            # Nothing was written to the wire, so progress state must remain unreported.
+            assert sess.reported_frame_seq == 0
+            assert sess._unreported_frame_bytes == 512
+            assert not received_standalone_progress
+
+            # Directly trigger the post-shrink single-request guard (after the initial single_sb
+            # check passes): keep _local_consumed_frame_seq below progress_interval_frames when
+            # bumped across a varint boundary (127 -> 128 adds 1 byte, while 128 - 100 = 28 < 100)
+            # so standalone Progress does NOT fire, proving the guard itself leaves progress
+            # untouched when rejecting req4.
+            req4 = pb.request_pb2.Request(
+                handle=1000,
+                prompt_tokens=[4] * 16,
+                phase=pb.common_pb2.PHASE_AGGREGATED,
+                stop=pb.request_pb2.StopParams(end_id=2, pad_id=0, max_tokens=4),
+            )
+            exact_req4 = pb.session_pb2.SubmitBatch(
+                requests=[req4], consumed_frame_seq=127
+            ).ByteSize()
+            sess.state.limits.max_submit_bytes = exact_req4
+            sess._local_consumed_frame_seq = 127
+            sess._last_reported_frame_seq = 100
+            sess._unreported_frame_bytes = 384
+            s4 = RequestStream(sess, 1000, pb.common_pb2.PHASE_AGGREGATED)
+            sess._inflight[1000] = s4
+            orig_pending = sess._pending_submits
+
+            class _BumpConsumedDeque(collections.deque[tuple[ProtoMessage, RequestStream]]):
+                def __init__(self, target_sess: SessionClient, target_seq: int) -> None:
+                    super().__init__()
+                    self._target_sess = target_sess
+                    self._target_seq = target_seq
+                    self._bumped = False
+
+                def popleft(self) -> tuple[ProtoMessage, RequestStream]:
+                    item = super().popleft()
+                    if not self._bumped:
+                        self._bumped = True
+                        self._target_sess._local_consumed_frame_seq = self._target_seq
+                    return item
+
+            bump_queue = _BumpConsumedDeque(sess, 128)
+            bump_queue.append((req4, s4))
+            sess._pending_submits = bump_queue
+            try:
+                sess._schedule_flush()
+                with pytest.raises(EngineRequestError) as exc4:
+                    await asyncio.wait_for(s4.wait_accepted(), timeout=5.0)
+                assert exc4.value.code == pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT
+                # Progress must remain unconsumed because req4 was never written to the wire.
+                assert sess.reported_frame_seq == 100
+                assert sess._unreported_frame_bytes == 384
+                assert not received_standalone_progress
+            finally:
+                sess._pending_submits = orig_pending
+
+            # When the post-shrink guard rejects a request and unreported frames ALSO exceed
+            # progress_interval_frames, a real standalone Progress message must reach the server
+            # instead of being silently swallowed before the continue.
+            req5 = pb.request_pb2.Request(
+                handle=1001,
+                prompt_tokens=[5] * 16,
+                phase=pb.common_pb2.PHASE_AGGREGATED,
+                stop=pb.request_pb2.StopParams(end_id=2, pad_id=0, max_tokens=4),
+            )
+            exact_req5 = pb.session_pb2.SubmitBatch(
+                requests=[req5], consumed_frame_seq=127
+            ).ByteSize()
+            sess.state.limits.max_submit_bytes = exact_req5
+            sess._local_consumed_frame_seq = 127
+            sess._last_reported_frame_seq = 100
+            sess._unreported_frame_bytes = 256
+            s5 = RequestStream(sess, 1001, pb.common_pb2.PHASE_AGGREGATED)
+            sess._inflight[1001] = s5
+            bump_queue_hi = _BumpConsumedDeque(sess, 1 << 40)
+            bump_queue_hi.append((req5, s5))
+            sess._pending_submits = bump_queue_hi
+            try:
+                sess._schedule_flush()
+                with pytest.raises(EngineRequestError) as exc5:
+                    await asyncio.wait_for(s5.wait_accepted(), timeout=5.0)
+                assert exc5.value.code == pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT
+                await asyncio.wait_for(progress_seen.wait(), timeout=5.0)
+                assert received_standalone_progress[-1] == (1 << 40)
+                assert sess.reported_frame_seq == (1 << 40)
+            finally:
+                sess._pending_submits = orig_pending
+        finally:
+            if sess is not None:
+                await sess.close(cancel_inflight=False)
+            await channel.close()
+            await server.stop(grace=0.5)
+
+    asyncio.run(_run())
+
+
+def test_session_reconnect_does_not_retry_fatal_or_protocol_errors() -> None:
+    """SessionClient.reconnect() must fail immediately on fatal EngineStartupError or EngineProtocolError."""
+
+    async def _run() -> None:
+        attempts = 0
+        mode = "fatal_precondition"
+
+        class _HandshakeFailSvc(grpc_stubs.SessionServiceServicer):
+            async def Stream(
+                self,
+                request_iterator: grpc.aio.StreamStreamCall[object, object],
+                context: grpc.aio.ServicerContext[object, object],
+            ) -> None:
+                nonlocal attempts
+                attempts += 1
+                await request_iterator.__anext__()
+                if mode == "fatal_precondition":
+                    await context.abort(grpc.StatusCode.FAILED_PRECONDITION, "bad major")
+                elif mode == "bad_major":
+                    await context.write(
+                        pb.session_pb2.ServerMessage(
+                            accepted=pb.session_pb2.SessionAccepted(
+                                version=pb.common_pb2.ProtocolVersion(
+                                    major=pb.PROTOCOL_MAJOR + 99, minor=0
+                                ),
+                                session_id=1,
+                            )
+                        )
+                    )
+                elif mode == "protocol_err":
+                    await context.write(
+                        pb.session_pb2.ServerMessage(
+                            submit_ack=pb.common_pb2.SubmitAck(batch_seq=1)
+                        )
+                    )
+                elif mode == "transient":
+                    await context.abort(grpc.StatusCode.UNAVAILABLE, "try again")
+
+        server = grpc.aio.server()
+        grpc_stubs.add_SessionServiceServicer_to_server(_HandshakeFailSvc(), server)
+        port = server.add_insecure_port("127.0.0.1:0")
+        await server.start()
+
+        channel = grpc.aio.insecure_channel(f"127.0.0.1:{port}")
+        sess = SessionClient(channel, endpoint=f"127.0.0.1:{port}")
+        try:
+            # 1. FAILED_PRECONDITION -> EngineStartupError(fatal=True), 1 attempt only.
+            attempts = 0
+            mode = "fatal_precondition"
+            with pytest.raises(EngineStartupError) as exc_fp:
+                await sess.reconnect(timeout=5.0, max_attempts=3, backoff_s=0.01)
+            assert exc_fp.value.fatal is True
+            assert attempts == 1
+
+            # 2. Protocol major mismatch -> EngineStartupError(fatal=True), 1 attempt only.
+            attempts = 0
+            mode = "bad_major"
+            with pytest.raises(EngineStartupError) as exc_maj:
+                await sess.reconnect(timeout=5.0, max_attempts=3, backoff_s=0.01)
+            assert exc_maj.value.fatal is True
+            assert attempts == 1
+
+            # 3. Non-accepted first ServerMessage -> EngineProtocolError, 1 attempt only.
+            attempts = 0
+            mode = "protocol_err"
+            with pytest.raises(EngineProtocolError):
+                await sess.reconnect(timeout=5.0, max_attempts=3, backoff_s=0.01)
+            assert attempts == 1
+
+            # 4. Transient UNAVAILABLE -> EngineStartupError(fatal=False), retried max_attempts times.
+            attempts = 0
+            mode = "transient"
+            with pytest.raises(EngineStartupError) as exc_tr:
+                await sess.reconnect(timeout=5.0, max_attempts=3, backoff_s=0.01)
+            assert exc_tr.value.fatal is False
+            assert attempts == 3
+        finally:
+            await sess.close(cancel_inflight=False)
+            await channel.close()
+            await server.stop(grace=0.5)
+
+    asyncio.run(_run())
+
+
+def test_session_apply_submit_ack_batch_seq_zero_with_multiple_inflight_batches() -> None:
+    """SubmitAck(batch_seq=0) preserves one-to-one FIFO alignment without queue drift."""
+
+    async def _run() -> None:
+        channel = grpc.aio.insecure_channel("127.0.0.1:1")
+        sess = SessionClient(channel, endpoint="127.0.0.1:1")
+        try:
+            s1 = RequestStream(sess, 1, pb.common_pb2.PHASE_AGGREGATED)
+            s2 = RequestStream(sess, 2, pb.common_pb2.PHASE_AGGREGATED)
+            s2_live = RequestStream(sess, 20, pb.common_pb2.PHASE_AGGREGATED)
+            s3 = RequestStream(sess, 3, pb.common_pb2.PHASE_AGGREGATED)
+            sess._inflight[1] = s1
+            sess._inflight[2] = s2
+            sess._inflight[20] = s2_live
+            sess._inflight[3] = s3
+            sess._pending_batches.append((1, [1]))
+            sess._pending_batches.append((2, [2, 20]))
+            sess._pending_batches.append((3, [3]))
+
+            # First batch_seq=0 ack pops head batch 1 (accepting handle 1) and rejects handle 2
+            # by handle without pruning batch 2, preserving FIFO alignment for subsequent acks.
+            ack1 = pb.common_pb2.SubmitAck(
+                batch_seq=0,
+                rejected=[
+                    pb.common_pb2.RejectedRequest(
+                        handle=2,
+                        error=pb.common_pb2.ErrorInfo(
+                            code=pb.common_pb2.ERROR_CODE_OVERLOADED, message="later rejected"
+                        ),
+                    )
+                ],
+            )
+            sess._apply_submit_ack(ack1)
+
+            assert s1.accepted is True
+            assert s2.done is True
+            assert isinstance(s2._terminal_error, EngineRequestError)
+            assert s2._terminal_error.code == pb.common_pb2.ERROR_CODE_OVERLOADED
+            assert 2 not in sess._inflight
+            assert s2_live.accepted is False
+            assert s3.accepted is False
+            assert list(sess._pending_batches) == [(2, [2, 20]), (3, [3])]
+
+            # Second batch_seq=0 ack pops batch 2 and rejects its live handle 20 (verifying that
+            # rejected handles in the matched head batch fail wait_accepted instead of being marked
+            # accepted); batch 3 stays pending until the third batch_seq=0 ack arrives.
+            ack2 = pb.common_pb2.SubmitAck(
+                batch_seq=0,
+                rejected=[
+                    pb.common_pb2.RejectedRequest(
+                        handle=20,
+                        error=pb.common_pb2.ErrorInfo(
+                            code=pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT,
+                            message="batch 2 live rejected",
+                        ),
+                    )
+                ],
+            )
+            sess._apply_submit_ack(ack2)
+            assert s2_live.accepted is False
+            with pytest.raises(EngineRequestError) as s2_live_exc:
+                await asyncio.wait_for(s2_live.wait_accepted(), timeout=1.0)
+            assert s2_live_exc.value.code == pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT
+            assert s2_live_exc.value.engine_message == error_code_to_public_message(
+                pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT
+            )
+            assert 20 not in sess._inflight
+            assert s3.accepted is False
+            assert list(sess._pending_batches) == [(3, [3])]
+
+            # Third batch_seq=0 ack pops batch 3 and accepts handle 3 cleanly with no stale entries.
+            sess._apply_submit_ack(pb.common_pb2.SubmitAck(batch_seq=0))
+            assert s3.accepted is True
+            assert not sess._pending_batches
+        finally:
+            await channel.close()
+
+    asyncio.run(_run())
