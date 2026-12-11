@@ -1150,16 +1150,45 @@ def _governor_executor(queue):
 
 
 def _governor_queues(kind):
-    """The governor's end and the executor's end of a resource governor queue."""
+    """The governor's end and the executor's end of a resource governor queue.
+
+    The multi-process queue's sender gives up a send after 5 s instead of blocking for a peer that
+    never connects, so a test's putter always ends, and the sockets close only after it.
+    """
     if kind == "in_process":
         from tensorrt_llm.executor.utils import IntraProcessQueue
 
         queue = IntraProcessQueue()
         return queue, queue
+    import zmq
+
     from tensorrt_llm.executor.ipc import ZeroMqQueue
 
-    sender = ZeroMqQueue(is_server=True, name="test_resource_governor")
+    sender = ZeroMqQueue(
+        is_server=True, name="test_resource_governor", socket_options={zmq.SNDTIMEO: 5000}
+    )
     return sender, ZeroMqQueue(sender.address, is_server=False, name="test_resource_governor")
+
+
+def _putter(sender, ready) -> tuple[threading.Thread, list]:
+    """A thread that puts one governor request once ``ready()`` returns True; ``outcome`` gets None
+    once the put returns, or what it raised."""
+    outcome: list = []
+
+    def put():
+        if not ready():
+            outcome.append(TimeoutError("the put never became ready"))
+            return
+        try:
+            sender.put("truncate")
+        except Exception as error:
+            outcome.append(error)
+        else:
+            outcome.append(None)
+
+    thread = threading.Thread(target=put, daemon=True)
+    thread.start()
+    return thread, outcome
 
 
 @pytest.mark.parametrize("kind", ["in_process", "zeromq"])
@@ -1188,18 +1217,17 @@ def test_a_resource_governor_request_ends_the_single_rank_pace(doorbell, monkeyp
 
     monkeypatch.setattr(doorbell, "wait", wait)
     sender, governor = _governor_queues(kind)
+    putter = None
     try:
         executor = _governor_executor(governor)
         executor._sync_and_process_resource_governor_queue()  # the loop head: nothing yet
         c = _paced_single_rank(coordinator_module, doorbell, lambda: False)
-        putter = threading.Thread(
-            target=lambda: poll.armed.wait(5) and sender.put("truncate"), daemon=True
-        )
-        putter.start()
+        putter, outcome = _putter(sender, lambda: poll.armed.wait(5))
         start = time.monotonic()
         c.pace_idle()
         elapsed = time.monotonic() - start
-        putter.join(5)
+        putter.join(15)
+        assert not putter.is_alive() and outcome == [None], f"the put: {outcome}"
         assert poll.armed.is_set(), "the pace never parked"
         assert waits and waits[-1] is True and False not in waits, f"waits: {waits}"
         assert elapsed < 1.0, "the governor's request did not end the pace"
@@ -1208,7 +1236,11 @@ def test_a_resource_governor_request_ends_the_single_rank_pace(doorbell, monkeyp
         assert {fd for events in poll.returned for fd, _ in events} == {expected}
         assert governor.drain() == ["truncate"]
     finally:
-        if kind == "zeromq":
+        # ZeroMQ sockets are not thread-safe: they close only once the putter has ended, and stay
+        # open for the process's exit otherwise.
+        if putter is not None:
+            putter.join(15)
+        if kind == "zeromq" and (putter is None or not putter.is_alive()):
             governor.close()
             sender.close()
 
@@ -1488,6 +1520,11 @@ def test_a_swapped_resource_governor_queue_takes_over_at_the_next_drain(doorbell
     old, _ = _governor_queues("in_process")
     sender, new = _governor_queues("zeromq")
     putter = None
+
+    def after_50_ms():
+        time.sleep(0.05)
+        return True
+
     try:
         executor = _governor_executor(old)
         executor._sync_and_process_resource_governor_queue()
@@ -1500,21 +1537,21 @@ def test_a_swapped_resource_governor_queue_takes_over_at_the_next_drain(doorbell
         since = doorbell.rings()
         old.put("stale")
         assert doorbell.rings() == since
-        putter = threading.Timer(0.05, sender.put, ("truncate",))
-        putter.start()
+        putter, outcome = _putter(sender, after_50_ms)
         start = time.monotonic()
         assert doorbell.wait(since, 5.0) is True
         assert time.monotonic() - start < 1.0
-        putter.join()
+        putter.join(10)
+        assert not putter.is_alive() and outcome == [None], f"the put: {outcome}"
         assert new.drain() == ["truncate"]
     finally:
-        # ZeroMQ sockets are not thread-safe: the putter is stopped and joined before they close.
+        # ZeroMQ sockets are not thread-safe: they close only once the putter has ended, and stay
+        # open for the process's exit otherwise.
         if putter is not None:
-            putter.cancel()
-            if putter.ident is not None:
-                putter.join(5)
-        new.close()
-        sender.close()
+            putter.join(10)
+        if putter is None or not putter.is_alive():
+            new.close()
+            sender.close()
 
 
 def test_a_queued_resource_governor_request_is_work_the_next_pass_takes():

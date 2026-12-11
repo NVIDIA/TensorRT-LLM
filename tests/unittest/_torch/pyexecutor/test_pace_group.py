@@ -88,14 +88,26 @@ def _needs_niql():
     _helper_or_skip(remote_wake.remote_library, "NIQL's helper")
 
 
+def _wake_channel(receive: bool) -> remote_wake.Channel:
+    """A wake-only NIQL TCP channel on loopback, in a domain of its own that closes with it. A
+    domain whose channel fails to open is released."""
+    domain = remote_wake.TcpDomain("127.0.0.1")
+    try:
+        return remote_wake.Channel(domain, receive=receive, wake=True)
+    except BaseException:
+        domain.release()
+        raise
+
+
 def _wake_pair():
     """A connected wake-only NIQL TCP pair on loopback: (writer, reader). A setup that fails
-    closes what it opened, once its admit thread has ended."""
+    closes what it opened, except a reader whose admit thread may still be in NIQL's connect on
+    it, which stays open for the process's exit."""
     _needs_niql()
-    reader = remote_wake.Channel(remote_wake.TcpDomain("127.0.0.1"), receive=True, wake=True)
+    reader = _wake_channel(receive=True)
     writer = admit = None
     try:
-        writer = remote_wake.Channel(remote_wake.TcpDomain("127.0.0.1"), receive=False, wake=True)
+        writer = _wake_channel(receive=False)
         deadline = time.monotonic() + 5
         admitted = []
         admit = threading.Thread(
@@ -106,11 +118,16 @@ def _wake_pair():
         admit.join(5)
         assert admitted == [None]
     except BaseException:
+        # The admit thread's connect runs on the reader with the GIL released, until its deadline:
+        # the reader is not freed under it.
+        admitting = False
         if admit is not None and admit.ident is not None:
             admit.join(10)
-        for channel in (writer, reader):
-            if channel is not None:
-                channel.close()
+            admitting = admit.is_alive()
+        if writer is not None:
+            writer.close()
+        if not admitting:
+            reader.close()
         raise
     return writer, reader
 
@@ -191,17 +208,24 @@ def ranks(request):
     yield lead, follow, leader, follower
     # The leader closes first: its word's or go end's close wakes a follower still pacing. The
     # follower's word or endpoint closes only once no pace of it runs; one still running keeps
-    # them for the process's exit, and fails the test.
-    leader.close()
-    pacing = list(_pacers)
-    _pacers.clear()
-    for thread in pacing:
-        thread.join(5)
-    stuck = any(thread.is_alive() for thread in pacing)
-    if not stuck:
-        follower.close()
-        _close_doorbells(follow)
-    _close_doorbells(lead)
+    # them for the process's exit, and fails the test. A close that raises still leaves the rest
+    # of this order to run, and its error is raised after it.
+    try:
+        leader.close()
+    finally:
+        pacing = list(_pacers)
+        _pacers.clear()
+        for thread in pacing:
+            thread.join(5)
+        stuck = any(thread.is_alive() for thread in pacing)
+        try:
+            if not stuck:
+                try:
+                    follower.close()
+                finally:
+                    _close_doorbells(follow)
+        finally:
+            _close_doorbells(lead)
     assert not stuck, "a follower's pace outlived the leader's close"
 
 
@@ -1312,9 +1336,13 @@ def test_a_relay_landing_between_the_poll_and_the_reads_ends_the_next_pace():
         polling = _poll_signal(leader)
         since = progress.rings()
         relayer = _once_polling(polling, relay_on_first)
-        start = time.monotonic()
-        leader.pace(1, since, 5.0)
-        relayer.join(5)
+        try:
+            start = time.monotonic()
+            leader.pace(1, since, 5.0)
+        finally:
+            # The relayer writes the first end: it ends, within its 5 s wait for the poll, before
+            # the leader's close closes that end.
+            relayer.join(10)
         assert polling.is_set(), "the leader never polled"
         assert time.monotonic() - start < 0.5
         assert (first.reads, late.reads, len(late.records)) == (2, 0, 1)
@@ -1351,6 +1379,7 @@ def test_a_tcp_relay_landing_while_the_leader_reads_another_end_ends_the_next_pa
         return read_first()
 
     first.receive_nowait = read_first_and_land_on_second
+    relayer = None
     try:
         # The first relay comes once the leader polls (after its arms found nothing); the second
         # lands while the leader reads the first.
@@ -1370,8 +1399,13 @@ def test_a_tcp_relay_landing_while_the_leader_reads_another_end_ends_the_next_pa
         assert time.monotonic() - start >= 0.25
     finally:
         leader.close()
-        for writer, _ in pairs:
-            writer.close()
+        # The relayer sends on the first writer, which closes only once the relayer has ended;
+        # otherwise it stays open for the process's exit.
+        if relayer is not None:
+            relayer.join(5)
+        for k, (writer, _) in enumerate(pairs):
+            if k or relayer is None or not relayer.is_alive():
+                writer.close()
         os.close(lead.fileno())
 
 
@@ -1402,9 +1436,13 @@ def test_a_failed_relay_end_ends_the_leaders_pace_at_once():
                 # poll reports it, and the read that follows fails.
                 writer = _once_polling(_poll_signal(leader), broken.event)
             start = time.monotonic()
-            leader.pace(1, since, 5.0)
-            if writer is not None:
-                writer.join(5)
+            try:
+                leader.pace(1, since, 5.0)
+            finally:
+                # The writer writes the broken end: it ends, within its 5 s wait for the poll,
+                # before the leader's close closes that end.
+                if writer is not None:
+                    writer.join(10)
             assert time.monotonic() - start < 0.5
             assert c.pace_vote()[0] == 0, "the leader still let the group park"
             assert leader.link_failed
