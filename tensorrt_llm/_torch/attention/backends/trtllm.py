@@ -2777,6 +2777,7 @@ class TrtllmAttentionMetadata(AttentionMetadata):
         # of its own without the extra kv tokens, not to self.kv_lens: move it
         # with the others or eager attention launches keep the stale bound.
         self.kv_lens_runtime[:num_real].add_(1)
+        _invalidate_host_len_caches(self)
         self.host_total_kv_lens[1] += num_real
 
         if refresh_block_offsets:

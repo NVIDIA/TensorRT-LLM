@@ -175,6 +175,24 @@ def test_prepare_sparse_runtime_params_without_predictions(sparse_params) -> Non
 
     assert runtime_params == SparseRuntimeParams()
 
+    caller_kv_lens = torch.tensor([3], dtype=torch.int32)
+    populated = SparseRuntimeParams(
+        sparse_kv_indices=torch.tensor([1], dtype=torch.int32),
+        sparse_attn_indices_block_size=1,
+        sparse_attn_kv_lens=caller_kv_lens,
+    )
+    cleared = prepare_sparse_runtime_params(
+        attention,
+        torch.empty(0),
+        None,
+        None,
+        None,
+        AttentionForwardArgs(sparse_runtime_params=populated),
+    )
+    assert cleared.sparse_kv_indices is None
+    assert cleared.sparse_attn_indices_block_size == 0
+    assert cleared.sparse_attn_kv_lens is caller_kv_lens
+
 
 def test_prepare_sparse_runtime_params_runs_index_hooks_once() -> None:
     attention = _StaticPredictionAttention.__new__(_StaticPredictionAttention)
