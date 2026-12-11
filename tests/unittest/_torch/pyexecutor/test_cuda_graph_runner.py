@@ -1021,6 +1021,24 @@ def test_forward_scratch_is_released_with_runner(monkeypatch: pytest.MonkeyPatch
         reentrant_view = local_bufs.get_buffer([4], torch.uint8, "reentrant", False)
         assert reentrant_view.shape == (4,)
         assert "reentrant" not in local_bufs.buffers
+
+        # 6. Re-entrant clear_for_pool triggered during another clear (via __del__ on a
+        #    released buffer) must defer and flush cleanly without restoring buffer=None blocks.
+        class _ClearOnDel:
+            def __del__(self) -> None:
+                local_bufs.clear_for_pool((3, 2))
+
+        local_bufs.buffers["clear_outer"] = [
+            BufferBlock(buffer=_ClearOnDel(), is_reserved=True, pool_id=(3, 1))
+        ]
+        local_bufs.buffers["clear_inner"] = [
+            BufferBlock(
+                buffer=orig_empty((8,), dtype=torch.uint8), is_reserved=True, pool_id=(3, 2)
+            )
+        ]
+        local_bufs.clear_for_pool((3, 1))
+        assert "clear_outer" not in local_bufs.buffers
+        assert "clear_inner" not in local_bufs.buffers
     finally:
         global_buffers.buffers.pop("__test_graph_pool_lifecycle__", None)
 

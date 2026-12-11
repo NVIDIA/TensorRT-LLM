@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import contextlib
+import gc
 import math
 import operator
 import threading
@@ -14,6 +15,56 @@ from tensorrt_llm.logger import logger
 
 GraphPoolHandle = tuple[int, int]
 GraphPoolLike = Union[GraphPoolHandle, "torch.cuda.MemPool"]
+
+_gc_defer_lock = threading.Lock()
+_gc_defer_depth = 0
+_gc_defer_was_enabled = False
+
+
+class _DeferCyclicGC:
+    """Process-wide reference-counted cyclic GC deferral context manager.
+
+    Disables automatic cyclic GC until every overlapping scope (CUDA graph
+    capture or ``Buffers`` critical section) exits, then restores the enabled
+    state observed at the outermost entry. Uses explicit ``acquire()`` /
+    ``release()`` rather than ``with lock:`` so Python 3.12 cannot allocate a
+    bound ``__exit__`` method or fire a scheduled cyclic GC while the lock is
+    held.
+    """
+
+    __slots__ = ()
+
+    def __enter__(self) -> None:
+        global _gc_defer_depth, _gc_defer_was_enabled
+        # Entering this Python frame executes a RESUME eval-breaker before
+        # acquiring _gc_defer_lock, draining any already-scheduled cyclic GC
+        # outside the lock.
+        _gc_defer_lock.acquire()
+        try:
+            if _gc_defer_depth == 0:
+                _gc_defer_was_enabled = gc.isenabled()
+                gc.disable()
+            _gc_defer_depth += 1
+        finally:
+            _gc_defer_lock.release()
+
+    def __exit__(self, *args: object) -> None:
+        global _gc_defer_depth
+        _gc_defer_lock.acquire()
+        try:
+            _gc_defer_depth -= 1
+            if _gc_defer_depth == 0 and _gc_defer_was_enabled:
+                gc.enable()
+        finally:
+            _gc_defer_lock.release()
+
+
+_DEFER_CYCLIC_GC = _DeferCyclicGC()
+
+
+def defer_cyclic_gc() -> _DeferCyclicGC:
+    """Disable automatic cyclic GC process-wide until every overlapping scope exits."""
+    return _DEFER_CYCLIC_GC
 
 
 def get_size_in_byte(target_shape: list[int], target_dtype: torch.dtype):
@@ -128,21 +179,30 @@ class Buffers:
 
     def _release_blocks(self, should_release: Callable[[BufferBlock],
                                                        bool]) -> None:
-        """Release blocks matching ``should_release`` and prune empty entries."""
-        for buffer_name, blocks in list(self.buffers.items()):
-            remaining: list[BufferBlock] = []
-            for block in blocks:
-                if should_release(block):
-                    del block.buffer
+        """Release blocks matching ``should_release`` and prune empty entries.
+
+        Counts as an active use so a re-entrant ``clear_for_pool`` (for example
+        from a finalizer run during ``del block.buffer``) is queued and flushed
+        after the loop finishes.
+        """
+        self._in_use_depth += 1
+        try:
+            for buffer_name, blocks in list(self.buffers.items()):
+                remaining: list[BufferBlock] = []
+                for block in blocks:
+                    if should_release(block):
+                        del block.buffer
+                    else:
+                        remaining.append(block)
+                if remaining:
+                    self.buffers[buffer_name] = remaining
                 else:
-                    remaining.append(block)
-            if remaining:
-                self.buffers[buffer_name] = remaining
-            else:
-                del self.buffers[buffer_name]
+                    del self.buffers[buffer_name]
+        finally:
+            self._in_use_depth -= 1
 
     def _flush_pending_pool_clears(self) -> None:
-        """Apply any pool clears deferred while a ``get_buffer`` call was active."""
+        """Apply any pool clears deferred while a ``get_buffer`` call or a clear was active."""
         while self._pending_clear_pools and self._in_use_depth == 0:
             pending = self._pending_clear_pools.copy()
             self._pending_clear_pools.clear()
@@ -160,114 +220,122 @@ class Buffers:
         addresses, which may allocate a fresh uninitialized block. Overwrite
         the data before use if needed.
         """
-        with self._lock:
-            self._in_use_depth += 1
-            try:
-                # all buffers are allocated with 1 byte element size
-                required_memory_size = math.prod(tensor_shape) * dtype.itemsize
+        with _DEFER_CYCLIC_GC:
+            with self._lock:
+                self._in_use_depth += 1
+                try:
+                    # all buffers are allocated with 1 byte element size
+                    required_memory_size = math.prod(
+                        tensor_shape) * dtype.itemsize
 
-                candidate_blocks = self.buffers.get(buffer_name, [])
-                active_capture_pool = _active_capture_pool_id()
+                    candidate_blocks = self.buffers.get(buffer_name, [])
+                    active_capture_pool = _active_capture_pool_id()
 
-                # Find the best-fit available buffer.
-                best_fit_block: Optional[BufferBlock] = None
-                smallest_sufficient_size = float('inf')
-                for block in candidate_blocks:
-                    # Never bake a tensor from another private CUDA graph pool into a
-                    # newly captured graph: resetting the first pool would invalidate
-                    # addresses recorded by the second graph.
-                    if (active_capture_pool is not None
-                            and block.pool_id is not None
-                            and block.pool_id != active_capture_pool):
-                        continue
-
-                    # Skip buffers that are too small.
-                    if block.buffer.numel() < required_memory_size:
-                        continue
-
-                    # Find the smallest buffer that is still large enough (best-fit).
-                    if block.buffer.numel() < smallest_sufficient_size:
-                        # Use reserved block if find one.
-                        if best_fit_block is not None and best_fit_block.is_reserved and not block.is_reserved:
+                    # Find the best-fit available buffer.
+                    best_fit_block: Optional[BufferBlock] = None
+                    smallest_sufficient_size = float('inf')
+                    for block in candidate_blocks:
+                        # Never bake a tensor from another private CUDA graph pool into a
+                        # newly captured graph: resetting the first pool would invalidate
+                        # addresses recorded by the second graph.
+                        if (active_capture_pool is not None
+                                and block.pool_id is not None
+                                and block.pool_id != active_capture_pool):
                             continue
 
-                        best_fit_block = block
-                        smallest_sufficient_size = block.buffer.numel()
+                        # Skip buffers that are too small.
+                        if block.buffer.numel() < required_memory_size:
+                            continue
 
-                if best_fit_block is not None:
-                    if reserve_buffer:
-                        best_fit_block.is_reserved = True
-                    # A suitable buffer was found, so reuse it.
-                    return self._view_as(best_fit_block.buffer, tensor_shape,
-                                         dtype)
+                        # Find the smallest buffer that is still large enough (best-fit).
+                        if block.buffer.numel() < smallest_sufficient_size:
+                            # Use reserved block if find one.
+                            if best_fit_block is not None and best_fit_block.is_reserved and not block.is_reserved:
+                                continue
 
-                for block in list(candidate_blocks):
-                    if (active_capture_pool is not None
-                            and block.pool_id is not None
-                            and block.pool_id != active_capture_pool):
-                        continue
-                    if not block.is_reserved:
-                        # Need to call del BufferBlock.buffer, otherwise memory isn't
-                        # released and OOM may happen.
-                        buffer_size = block.buffer.numel()
-                        del block.buffer
-                        if buffer_size >= 1024 * 1024 * 1024:
-                            torch.cuda.empty_cache()
-                        candidate_blocks.remove(block)
+                            best_fit_block = block
+                            smallest_sufficient_size = block.buffer.numel()
 
-                # No suitable buffer was found, so allocate a new one.
-                # The new buffer is created with uint8 to represent raw bytes.
-                new_buffer_tensor = None
-                allocated_pool_id = active_capture_pool
-                shared_pool = get_shared_pool()
-                if isinstance(shared_pool, torch.cuda.MemPool):
-                    try:
-                        with torch.cuda.memory.use_mem_pool(shared_pool):
-                            new_buffer_tensor = torch.empty(
-                                (required_memory_size, ),
-                                device='cuda',
-                                dtype=torch.uint8)
-                        if allocated_pool_id is None:
-                            allocated_pool_id = _normalize_pool_id(shared_pool)
-                    except Exception as ex:
-                        # Need to check if this is an OOM exception
-                        logger.debug(
-                            f"Exception happened to create tensor from given memory pool: {str(ex)}"
-                        )
-                if new_buffer_tensor is None:
-                    # Allocate from the default pool when no MemPool is active
-                    # or when allocating from the shared MemPool failed.
-                    new_buffer_tensor = torch.empty((required_memory_size, ),
-                                                    device='cuda',
-                                                    dtype=torch.uint8)
+                    if best_fit_block is not None:
+                        if reserve_buffer:
+                            best_fit_block.is_reserved = True
+                        # A suitable buffer was found, so reuse it.
+                        return self._view_as(best_fit_block.buffer,
+                                             tensor_shape, dtype)
 
-                new_block = BufferBlock(buffer=new_buffer_tensor,
-                                        is_reserved=reserve_buffer,
-                                        pool_id=allocated_pool_id)
+                    for block in list(candidate_blocks):
+                        if (active_capture_pool is not None
+                                and block.pool_id is not None
+                                and block.pool_id != active_capture_pool):
+                            continue
+                        if not block.is_reserved:
+                            # Need to call del BufferBlock.buffer, otherwise memory isn't
+                            # released and OOM may happen.
+                            buffer_size = block.buffer.numel()
+                            del block.buffer
+                            if buffer_size >= 1024 * 1024 * 1024:
+                                torch.cuda.empty_cache()
+                            candidate_blocks.remove(block)
 
-                # Add the new buffer to the pool for this name.
-                self.buffers.setdefault(buffer_name, []).append(new_block)
-                return self._view_as(new_block.buffer, tensor_shape, dtype)
-            finally:
-                self._in_use_depth -= 1
-                self._flush_pending_pool_clears()
+                    # No suitable buffer was found, so allocate a new one.
+                    # The new buffer is created with uint8 to represent raw bytes.
+                    new_buffer_tensor = None
+                    allocated_pool_id = active_capture_pool
+                    shared_pool = get_shared_pool()
+                    if isinstance(shared_pool, torch.cuda.MemPool):
+                        try:
+                            with torch.cuda.memory.use_mem_pool(shared_pool):
+                                new_buffer_tensor = torch.empty(
+                                    (required_memory_size, ),
+                                    device='cuda',
+                                    dtype=torch.uint8)
+                            if allocated_pool_id is None:
+                                allocated_pool_id = _normalize_pool_id(
+                                    shared_pool)
+                        except Exception as ex:
+                            # Need to check if this is an OOM exception
+                            logger.debug(
+                                f"Exception happened to create tensor from given memory pool: {str(ex)}"
+                            )
+                    if new_buffer_tensor is None:
+                        # Allocate from the default pool when no MemPool is active
+                        # or when allocating from the shared MemPool failed.
+                        new_buffer_tensor = torch.empty(
+                            (required_memory_size, ),
+                            device='cuda',
+                            dtype=torch.uint8)
+
+                    new_block = BufferBlock(buffer=new_buffer_tensor,
+                                            is_reserved=reserve_buffer,
+                                            pool_id=allocated_pool_id)
+
+                    # Add the new buffer to the pool for this name.
+                    self.buffers.setdefault(buffer_name, []).append(new_block)
+                    return self._view_as(new_block.buffer, tensor_shape, dtype)
+                finally:
+                    self._in_use_depth -= 1
+                    self._flush_pending_pool_clears()
 
     def clear_unreserved(self) -> None:
         """Release all non-reserved buffers in this pool."""
-        with self._lock:
-            self._release_blocks(lambda block: not block.is_reserved)
+        with _DEFER_CYCLIC_GC:
+            with self._lock:
+                self._release_blocks(lambda block: not block.is_reserved)
+                self._flush_pending_pool_clears()
 
     def clear_all(self) -> None:
         """Release all buffers (including reserved ones) in this pool."""
-        with self._lock:
-            self._release_blocks(lambda _block: True)
+        with _DEFER_CYCLIC_GC:
+            with self._lock:
+                self._release_blocks(lambda _block: True)
+                self._flush_pending_pool_clears()
 
     def clear_for_pool(self, pool: Optional[GraphPoolLike]) -> None:
         """Release all buffers owned by ``pool`` (including reserved ones).
 
-        If called re-entrantly (for example from a GC finalizer while this
-        thread is inside ``get_buffer``), the pool is queued and cleared as
-        soon as the active ``get_buffer`` call exits.
+        If called re-entrantly (for example from a finalizer while this
+        thread is inside ``get_buffer`` or a clear), the pool is queued and
+        cleared as soon as the active ``get_buffer`` call or clear exits.
 
         Args:
             pool: CUDA graph pool handle ``(int, int)``, ``torch.cuda.MemPool``,
@@ -276,11 +344,13 @@ class Buffers:
         pool_id = _normalize_pool_id(pool)
         if pool_id is None:
             return
-        with self._lock:
-            if self._in_use_depth > 0:
-                self._pending_clear_pools.add(pool_id)
-                return
-            self._release_blocks(lambda block: block.pool_id == pool_id)
+        with _DEFER_CYCLIC_GC:
+            with self._lock:
+                if self._in_use_depth > 0:
+                    self._pending_clear_pools.add(pool_id)
+                    return
+                self._release_blocks(lambda block: block.pool_id == pool_id)
+                self._flush_pending_pool_clears()
 
 
 _buffer = Buffers()

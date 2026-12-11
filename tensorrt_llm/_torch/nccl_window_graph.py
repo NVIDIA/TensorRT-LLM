@@ -15,14 +15,13 @@ disabled, it falls back to an unregistered buffer to prevent unsafe reuse.
 """
 
 import contextlib
-import gc
 import operator
 import threading
 from typing import Any, Iterator
 
 import torch
 
-from .memory_buffer_utils import clear_memory_buffers_for_pool, with_capture_pool
+from .memory_buffer_utils import clear_memory_buffers_for_pool, defer_cyclic_gc, with_capture_pool
 
 _EAGER_OWNER = -1
 _OWNER_BASE = 1 << 62
@@ -30,33 +29,17 @@ _next_pool_owner = _OWNER_BASE
 _pool_owners: dict[tuple[int, int], int] = {}
 _pool_owners_lock = threading.Lock()
 _capture_owner = threading.local()
-_capture_gc_lock = threading.Lock()
-_capture_gc_depth = 0
-_capture_gc_was_enabled = False
 
 
-@contextlib.contextmanager
-def defer_capture_gc() -> Iterator[None]:
+def defer_capture_gc() -> contextlib.AbstractContextManager[None]:
     """Disable automatic cyclic GC process-wide until every overlapping capture exits.
 
     Enter before ``capture_begin`` and exit only after ``capture_end`` (or
     ``torch.cuda.graph``'s exit) returns or raises; the last exit restores the
-    GC state seen at the first entry.
+    GC state seen at the first entry. Shares the process-wide deferral depth
+    with ``Buffers`` so concurrent buffer operations cannot re-enable GC mid-capture.
     """
-    global _capture_gc_depth, _capture_gc_was_enabled
-
-    with _capture_gc_lock:
-        if _capture_gc_depth == 0:
-            _capture_gc_was_enabled = gc.isenabled()
-            gc.disable()
-        _capture_gc_depth += 1
-    try:
-        yield
-    finally:
-        with _capture_gc_lock:
-            _capture_gc_depth -= 1
-            if _capture_gc_depth == 0 and _capture_gc_was_enabled:
-                gc.enable()
+    return defer_cyclic_gc()
 
 
 def _pool_key(pool: Any) -> tuple[int, int]:
