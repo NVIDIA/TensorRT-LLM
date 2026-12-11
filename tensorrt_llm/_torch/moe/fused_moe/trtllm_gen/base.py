@@ -116,6 +116,8 @@ class TrtllmGenFusedMoEBase(MoEImplBase):
     decode_early_release_rows: int = 0
     cute_fc2_rows: int = 0
     one_cluster_route: bool = False
+    sm103_lowm_moe_rows: int = 0
+    sm103_lowm_route_quant: bool = False
 
     def __init_subclass__(cls, **kwargs: object) -> None:
         """Take the provider off the descriptor a leaf already publishes.
@@ -224,6 +226,8 @@ class TrtllmGenFusedMoEBase(MoEImplBase):
         self.decode_early_release_rows = decode.early_release_rows
         self.cute_fc2_rows = decode.cute_fc2_rows
         self.one_cluster_route = decode.one_cluster_route
+        self.sm103_lowm_moe_rows = decode.sm103_lowm_moe_rows
+        self.sm103_lowm_route_quant = decode.sm103_lowm_route_quant
 
         self.op_backend: MoEOpBackend = get_op_backend(self.provider)
 

@@ -20,6 +20,7 @@ __all__ = [
     "MappedRequest",
     "RequestMapper",
     "apply_prompt_truncation",
+    "perf_metrics_emitted",
     "tokenize_stop_sequences",
 ]
 
@@ -44,6 +45,36 @@ class MappedRequest:
     stop_sequence_entries: list[tuple[int | str, tuple[int, ...]]] = dataclasses.field(
         default_factory=list
     )
+
+
+def perf_metrics_emitted(
+    sp: object | None, *, default_perf: bool, perf_supported: bool, forced_perf: bool
+) -> bool:
+    """Return whether a request asks the engine for perf metrics.
+
+    An explicit ``return_perf_metrics`` is always sent; a default (from ``LLM`` args or
+    ``default_perf``) only when the engine advertises perf metrics.  Nothing is sent when the
+    engine forces perf metrics on but does not support returning them.
+
+    Args:
+        sp: Sampling params; ``return_perf_metrics`` and ``_return_perf_metrics_from_llm_args``
+            are read when present.
+        default_perf: Whether perf metrics are requested by default for this frontend.
+        perf_supported: The engine advertises ``metrics.perf``.
+        forced_perf: The engine advertises ``metrics.forced_perf``.
+
+    Returns:
+        True when the request should set ``output.metrics.perf``.
+    """
+    sp_perf_flag = bool(getattr(sp, "return_perf_metrics", False)) if sp is not None else False
+    from_llm_args = (
+        bool(getattr(sp, "_return_perf_metrics_from_llm_args", False)) if sp is not None else False
+    )
+    if forced_perf and not perf_supported:
+        return False
+    explicit_perf = sp_perf_flag and not from_llm_args
+    defaulted_perf = default_perf or (sp_perf_flag and from_llm_args)
+    return explicit_perf or (defaulted_perf and perf_supported)
 
 
 def apply_prompt_truncation(
@@ -662,16 +693,40 @@ class RequestMapper:
 
         stop_entries: list[tuple[int | str, tuple[int, ...]]] = []
         if not ignore_eos:
+            model_eos_set_raw = (
+                getattr(sp, "_model_eos_stop_token_ids", None) if sp is not None else None
+            )
+            model_eos_set: set[int] = (
+                {int(x) for x in model_eos_set_raw} if model_eos_set_raw else set()
+            )
+            raw_stop_ids = getattr(sp, "stop_token_ids", None) if sp is not None else None
+            user_stop_ids: list[int] | None = None
+            sp_model_extra_eos: list[int] = []
+            if raw_stop_ids is not None:
+                user_stop_ids = []
+                for tid in raw_stop_ids:
+                    tid_int = int(tid)
+                    if tid_int == end_id:
+                        # end_id already goes out as stop.end_id; also listing it in
+                        # stop.sequences could report STOP_SEQUENCE where the native
+                        # executor reports END_ID.
+                        continue
+                    if tid_int in model_eos_set:
+                        sp_model_extra_eos.append(tid_int)
+                    else:
+                        user_stop_ids.append(tid_int)
             user_entries = (
                 tokenize_stop_sequences(
                     tokenizer,
-                    stop_token_ids=getattr(sp, "stop_token_ids", None),
+                    stop_token_ids=user_stop_ids or None,
                     stop_strings=getattr(sp, "stop", None),
                 )
                 if sp is not None
                 else []
             )
-            extra_eos = [x for x in self._extra_eos_token_ids if x != end_id]
+            extra_eos = [
+                x for x in (*self._extra_eos_token_ids, *sp_model_extra_eos) if x != end_id
+            ]
             seen_seqs = {seq for _label, seq in user_entries}
             dedup_extra: list[int] = []
             for tid in extra_eos:
@@ -725,13 +780,12 @@ class RequestMapper:
         caps_metrics = (
             self._caps.capabilities.metrics if self._caps.capabilities.HasField("metrics") else None
         )
-        perf_supported = bool(caps_metrics is not None and caps_metrics.perf)
-        forced_perf = bool(caps_metrics is not None and caps_metrics.forced_perf)
-        explicit_perf = bool(getattr(sp, "return_perf_metrics", False)) if sp is not None else False
-        if forced_perf and not perf_supported:
-            emit_perf = False
-        else:
-            emit_perf = explicit_perf or (self._return_perf_metrics_default and perf_supported)
+        emit_perf = perf_metrics_emitted(
+            sp,
+            default_perf=bool(self._return_perf_metrics_default),
+            perf_supported=bool(caps_metrics is not None and caps_metrics.perf),
+            forced_perf=bool(caps_metrics is not None and caps_metrics.forced_perf),
+        )
         want_tb = bool(return_time_breakdown)
         if sp is None and not (emit_perf or want_tb or return_decoding_stats):
             return
@@ -848,20 +902,6 @@ class RequestMapper:
                 )
             req.guided.choice.choices.extend(str(c) for c in val)
 
-    def _engine_lacks_attention_dp(self) -> bool:
-        """Return True when the engine reports a topology without attention DP.
-
-        Engines that accept DP targeting, or that do not report their parallel
-        topology, return False.
-        """
-        caps = self._caps.capabilities
-        if caps.HasField("sched") and caps.sched.dp_targeting:
-            return False
-        if not caps.HasField("parallel"):
-            return False
-        parallel = caps.parallel
-        return not parallel.attention_dp_enabled or parallel.attention_dp_size == 1
-
     def _fill_scheduling(
         self,
         req: ProtoMessage,
@@ -896,7 +936,9 @@ class RequestMapper:
             # Without attention DP, rank 0 and the relax flag have no effect (the
             # native executor ignores them too), so they are left off the wire
             # rather than tripping the engine's dp_targeting capability check.
-            omit_dp_fields = (dp_rank is None or dp_rank == 0) and self._engine_lacks_attention_dp()
+            omit_dp_fields = (
+                dp_rank is None or dp_rank == 0
+            ) and self._caps.parallelism.omit_dp_hints
             if not omit_dp_fields:
                 if dp_rank is not None:
                     sched.attention_dp_rank = int(dp_rank)

@@ -23,7 +23,7 @@ from tensorrt_llm.scheduling_params import SchedulingParams
 
 from .affinity import validate_parent_affinity
 from .bindings import error_pb2, generation_pb2, openengine_pb2_grpc
-from .capabilities import MediaCapabilities
+from .capabilities import MediaCapabilities, remote_engine_capabilities
 from .coordinator import (
     CoordinationError,
     DuplicateRequestError,
@@ -48,6 +48,7 @@ from .errors import (
     UnsupportedFeatureError,
 )
 from .formatting import _engine_error_response, _stop_texts
+from .kv_events import data_parallel_size
 from .metrics import OpenEngineMetrics, RequestMetrics
 from .preparation import _decode_preparation, _prepared_decode_from_request
 from .request_mapping import (
@@ -427,6 +428,16 @@ class OpenEngineInferenceServicer(openengine_pb2_grpc.InferenceServicer):
             trace_headers, target_dp_rank, affinity_headers = _metadata_from_context(context)
             conversation_params = conversation_params_from_request(request)
             disaggregated_params = disaggregated_params_from_request(request)
+            remote_caps = remote_engine_capabilities(self._llm)
+            if remote_caps is not None:
+                if disaggregated_params is not None:
+                    if disaggregated_params.request_type != "context_and_generation":
+                        raise UnsupportedFeatureError(
+                            "Remote OpenEngine supports aggregated requests only"
+                        )
+                    disaggregated_params = None
+                if not remote_caps.supports_conversation_id:
+                    conversation_params = None
             if encoder_action and disaggregated_params is not None:
                 if encoder_action != "consume" or disaggregated_params.request_type not in (
                     "context_only",
@@ -450,11 +461,14 @@ class OpenEngineInferenceServicer(openengine_pb2_grpc.InferenceServicer):
                 None if disaggregated_params is None else disaggregated_params.request_type,
                 affinity_headers,
             )
-            if parent_affinity_id is not None and not conversation_affinity_enabled(self._llm):
+            local_conversation_affinity = remote_caps is None and conversation_affinity_enabled(
+                self._llm
+            )
+            if parent_affinity_id is not None and not local_conversation_affinity:
                 raise UnsupportedFeatureError(
                     "Subagent affinity requires conversation-aware attention DP"
                 )
-            if conversation_affinity_enabled(self._llm):
+            if local_conversation_affinity:
                 if target_dp_rank is not None and (
                     conversation_params is None or not conversation_params.conversation_id.strip()
                 ):
@@ -466,13 +480,19 @@ class OpenEngineInferenceServicer(openengine_pb2_grpc.InferenceServicer):
                     raise ValueError(
                         "openengine-target-dp-rank does not support multiple output sequences"
                     )
-                args = getattr(self._llm, "args", None)
-                dp_size = (
-                    max(1, int(getattr(args, "tensor_parallel_size", 1) or 1))
-                    if getattr(args, "enable_attention_dp", False)
-                    else 1
-                )
-                if target_dp_rank >= dp_size:
+                if remote_caps is None:
+                    dp_size = data_parallel_size(self._llm)
+                else:
+                    topology = remote_caps.parallelism
+                    if not (
+                        topology.supports_dp_targeting
+                        or (target_dp_rank == 0 and topology.omit_dp_hints)
+                    ):
+                        raise UnsupportedFeatureError(
+                            "openengine-target-dp-rank is not supported by this engine"
+                        )
+                    dp_size = topology.attention_dp_size
+                if dp_size is not None and target_dp_rank >= dp_size:
                     raise ValueError(
                         f"openengine-target-dp-rank must be in [0, {dp_size}), got {target_dp_rank}"
                     )

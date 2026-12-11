@@ -4035,6 +4035,10 @@ class TestQwen3_8_Flash_Next(LlmapiAccuracyTestHarness):
     @pytest.mark.skip_less_device(4)
     @pytest.mark.skip_less_device_memory(82000)
     @pytest.mark.skip_less_host_memory(98304)
+    # Fails on Rubin with R610 (610.47.04) and passes with R620 (620.70.10).
+    @pytest.mark.skip_less_driver_version("620",
+                                          sm_version=107,
+                                          reason="https://nvbugs/7180233")
     def test_fp8_adp4_mtp3_trtllm_ple_offload(self,
                                               monkeypatch: pytest.MonkeyPatch,
                                               mocker) -> None:

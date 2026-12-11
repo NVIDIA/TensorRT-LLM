@@ -655,3 +655,165 @@ class TestCompressionCompatibility:
             SimpleNamespace(enable_block_reuse=True),
             None,
         )
+
+
+class TestColdPageCodecIdentity:
+    """The name a store outside the cache keys encoded pages by."""
+
+    @staticmethod
+    def _provider(model_type: str = "qwen3_5", **fields):
+        from tensorrt_llm._torch.kv_cache_compression.quantization_for_cold_page.nvfp4_quantization import (
+            Nvfp4ColdPageQuantizationCompression,
+        )
+
+        return Nvfp4ColdPageQuantizationCompression(
+            ColdPageQuantizationCompressionConfig(**fields),
+            pretrained_config=SimpleNamespace(model_type=model_type),
+        )
+
+    @classmethod
+    def _identity(cls, **fields) -> str:
+        return cls._provider(**fields).cold_page_encoding_fingerprint()
+
+    def test_equal_settings_give_equal_identities(self):
+        assert self._identity() == self._identity()
+        assert self._identity().startswith("quantization_for_cold_page-")
+
+    @pytest.mark.parametrize(
+        "model_type, fields",
+        [
+            ("qwen3_5", {"skip_rope_quantization": True}),
+            ("deepseek_v4", {"nvfp4_residual_dim": 0}),
+            ("qwen3_5", {"mixed_precision_last_n": 64}),
+        ],
+    )
+    def test_any_setting_that_changes_the_encoding_changes_the_identity(self, model_type, fields):
+        assert self._identity(model_type=model_type, **fields) != self._identity(
+            model_type=model_type
+        )
+
+    def test_settings_the_model_ignores_leave_the_identity(self):
+        """Dropped for models they do not apply to, so servers writing the same bytes share pages."""
+        assert self._identity(model_type="llama", skip_rope_quantization=True) == self._identity(
+            model_type="llama"
+        )
+        # The residual dimension shapes only the DeepSeek-V4 layout.
+        assert self._identity(nvfp4_residual_dim=0) == self._identity()
+
+    def test_scales_count_by_value_not_by_where_they_came_from(self, monkeypatch):
+        from tensorrt_llm._torch.kv_cache_compression.quantization_for_cold_page import (
+            nvfp4_quantization,
+        )
+
+        monkeypatch.setattr(nvfp4_quantization, "_load_modelopt_nvfp4_scales", lambda _path: {})
+        uncalibrated = self._identity()
+        # A checkpoint that yields no scales encodes like none at all.
+        assert self._identity(scale_checkpoint_path="/ckpt/a") == uncalibrated
+
+        provider = self._provider(scale_checkpoint_path="/ckpt/a")
+        provider._model_scales = {0: {"k": (0.5, 2.0)}}
+        calibrated = provider.cold_page_encoding_fingerprint()
+        assert calibrated != uncalibrated
+        provider._model_scales = {0: {"k": (0.25, 4.0)}}
+        assert provider.cold_page_encoding_fingerprint() != calibrated
+
+    def test_the_encoded_format_version_is_part_of_the_identity(self, monkeypatch):
+        from tensorrt_llm._torch.kv_cache_compression.quantization_for_cold_page.nvfp4_quantization import (
+            Nvfp4ColdPageQuantizationCompression,
+        )
+
+        before = self._identity()
+        monkeypatch.setattr(
+            Nvfp4ColdPageQuantizationCompression,
+            "cold_page_format_version",
+            Nvfp4ColdPageQuantizationCompression.cold_page_format_version + 1,
+        )
+        assert self._identity() != before
+
+    def test_a_codec_without_a_format_version_cannot_be_named(self):
+        """A later release changing the format would otherwise reuse the name."""
+        manager = SimpleNamespace(
+            config=ColdPageQuantizationCompressionConfig(), cold_page_format_version=None
+        )
+        manager.cold_page_fingerprint_settings = lambda: {}
+        with pytest.raises(NotImplementedError, match="cold_page_format_version"):
+            KVCacheCompressionManager.cold_page_encoding_fingerprint(manager)
+
+    def test_the_default_covers_every_config_field(self):
+        """A method that derives nothing at runtime is named by its config alone."""
+
+        def identity(config) -> str:
+            manager = SimpleNamespace(config=config, cold_page_format_version=1)
+            manager.cold_page_fingerprint_settings = (
+                lambda: KVCacheCompressionManager.cold_page_fingerprint_settings(manager)
+            )
+            return KVCacheCompressionManager.cold_page_encoding_fingerprint(manager)
+
+        default = ColdPageQuantizationCompressionConfig()
+        assert identity(default) == identity(ColdPageQuantizationCompressionConfig())
+        assert identity(default) != identity(
+            ColdPageQuantizationCompressionConfig(mixed_precision_first_n=4)
+        )
+
+    @staticmethod
+    def _turboquant_identity(model_type: str = "qwen3_5", **fields) -> str:
+        from tensorrt_llm._torch.kv_cache_compression.quantization_for_cold_page.turboquant_quantization import (
+            TurboQuantColdPageQuantizationCompression,
+        )
+
+        return TurboQuantColdPageQuantizationCompression(
+            ColdPageQuantizationCompressionConfig(quant="turboquant", **fields),
+            pretrained_config=SimpleNamespace(model_type=model_type),
+        ).cold_page_encoding_fingerprint()
+
+    def test_turboquant_pages_are_named_apart_from_nvfp4_pages(self):
+        turboquant = self._turboquant_identity()
+        assert turboquant.startswith("quantization_for_cold_page-")
+        assert turboquant == self._turboquant_identity()
+        assert turboquant != self._identity()
+
+    @pytest.mark.parametrize(
+        "model_type, fields",
+        [
+            ("qwen3_5", {"turboquant_bits": 3}),
+            ("qwen3_5", {"turboquant_seed": 1}),
+            ("qwen3_5", {"skip_rope_quantization": True}),
+            ("qwen3_5", {"mixed_precision_last_n": 64}),
+        ],
+    )
+    def test_any_turboquant_setting_that_changes_the_encoding_changes_the_identity(
+        self, model_type, fields
+    ):
+        assert self._turboquant_identity(model_type, **fields) != self._turboquant_identity(
+            model_type
+        )
+
+    def test_turboquant_settings_the_model_ignores_leave_the_identity(self):
+        assert self._turboquant_identity(
+            "llama", skip_rope_quantization=True
+        ) == self._turboquant_identity("llama")
+
+    def test_a_codec_that_cannot_name_its_pages_leaves_them_unencoded(self):
+        """The manager reports no identity, so a store outside the cache keeps raw pages."""
+        from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
+
+        def identity(provider):
+            manager = SimpleNamespace(
+                _cold_page_codec_provider=provider, is_estimating_kv_cache=False
+            )
+            return KVCacheManagerV2.cold_page_encoding_fingerprint.fget(manager)
+
+        unversioned = SimpleNamespace(
+            config=ColdPageQuantizationCompressionConfig(), cold_page_format_version=None
+        )
+        unversioned.cold_page_fingerprint_settings = lambda: {}
+        unversioned.cold_page_encoding_fingerprint = (
+            lambda: KVCacheCompressionManager.cold_page_encoding_fingerprint(unversioned)
+        )
+        assert identity(unversioned) is None
+        # A provider outside the compression framework, with no naming method at all.
+        assert identity(SimpleNamespace(provides_cold_page_codec=True)) is None
+        named = SimpleNamespace(
+            cold_page_encoding_fingerprint=lambda: "quantization_for_cold_page-ab"
+        )
+        assert identity(named) == "quantization_for_cold_page-ab"
