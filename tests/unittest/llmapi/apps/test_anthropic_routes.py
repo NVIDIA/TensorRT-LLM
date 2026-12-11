@@ -1546,10 +1546,10 @@ def test_count_tokens_rejects_a_malformed_request(validation_env: ServeTestEnv) 
 
 @pytest.mark.parametrize("user_has_image", [False, True], ids=["exact", "length_fallback"])
 def test_count_tokens_counts_omitted_tool_result_image_note_for_text_only_model(
-    user_has_image, monkeypatch
+    user_has_image, monkeypatch, validation_env: ServeTestEnv
 ):
     """A tool_result image on a text-only model is rendered as an omission note and counted."""
-    client = _count_tokens_client()
+    client = _count_tokens_client(validation_env=validation_env)
     fallback_calls = 0
     real_render_for_length = openai_server_module.render_chat_for_length
 
