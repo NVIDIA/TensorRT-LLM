@@ -3194,6 +3194,7 @@ def _serve_coordinator_and_fleet(disagg_cfg, config_file,
     # startup.
     coord_socket = None
     fleet = []
+    gc_was_enabled = gc.isenabled()
     # The socket lives in a new directory that only this user can enter; the
     # permissions uvicorn sets on the socket file itself do not widen that.
     coord_uds_dir = _make_coordinator_uds_dir(public_port) if use_uds else None
@@ -3288,6 +3289,8 @@ def _serve_coordinator_and_fleet(disagg_cfg, config_file,
 
         asyncio.run(_serve_and_monitor())
     finally:
+        if gc_was_enabled and not gc.isenabled():
+            gc.enable()
         if coord_socket is not None:
             coord_socket.close()
         for process in fleet:

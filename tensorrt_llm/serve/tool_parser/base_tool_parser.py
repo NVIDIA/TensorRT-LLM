@@ -478,6 +478,10 @@ class BaseToolParser(ABC):
         """Return True if this detector supports structural tag format."""
         return True
 
+    # Set True on parsers whose build_strict_structural_tag_format() can apply
+    # a server-side strict default even when tools omit strict=True.
+    has_strict_tool_default: bool = False
+
     def build_strict_structural_tag_format(
             self, tools: List[Tool]) -> Optional[Dict[str, Any]]:
         """Build a complete structural-tag format for strict-tool decoding.

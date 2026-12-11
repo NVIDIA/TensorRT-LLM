@@ -28,7 +28,9 @@ def gc_enabled():
         gc.disable()
 
 
-def _gc_enabled_when_coordinator_serves(monkeypatch: pytest.MonkeyPatch) -> bool:
+def _gc_enabled_when_coordinator_serves(
+    monkeypatch: pytest.MonkeyPatch, *, fail: bool = False
+) -> bool:
     """Run the coordinator path without sockets, fleet or server; return its GC state at serve."""
     monkeypatch.delenv(serve.DisaggWorkerEnvs.TLLM_DISAGG_COORDINATOR_PORT, raising=False)
     disagg_config = SimpleNamespace(
@@ -43,6 +45,8 @@ def _gc_enabled_when_coordinator_serves(monkeypatch: pytest.MonkeyPatch) -> bool
     def _run(coroutine):
         observed.append(gc.isenabled())
         coroutine.close()
+        if fail:
+            raise RuntimeError("boom")
 
     with (
         mock.patch.object(serve.socket, "socket"),
@@ -51,7 +55,15 @@ def _gc_enabled_when_coordinator_serves(monkeypatch: pytest.MonkeyPatch) -> bool
         mock.patch("tensorrt_llm.serve.coordinator_server.CoordinatorServer"),
         mock.patch.object(serve.asyncio, "run", side_effect=_run),
     ):
-        serve._serve_coordinator_and_fleet(disagg_config, "disagg.yaml", None, None, 180, 180, 2)
+        if fail:
+            with pytest.raises(RuntimeError, match="boom"):
+                serve._serve_coordinator_and_fleet(
+                    disagg_config, "disagg.yaml", None, None, 180, 180, 2
+                )
+        else:
+            serve._serve_coordinator_and_fleet(
+                disagg_config, "disagg.yaml", None, None, 180, 180, 2
+            )
 
     launch_fleet.assert_called_once()
     assert len(observed) == 1
@@ -59,14 +71,28 @@ def _gc_enabled_when_coordinator_serves(monkeypatch: pytest.MonkeyPatch) -> bool
 
 
 @pytest.mark.parametrize("value", [None, "1"])
-def test_coordinator_disables_gc_by_default(monkeypatch, gc_enabled, value) -> None:
+def test_coordinator_disables_gc_by_default_and_restores(monkeypatch, gc_enabled, value) -> None:
     if value is None:
         monkeypatch.delenv(_DISABLE_GC_ENV, raising=False)
     else:
         monkeypatch.setenv(_DISABLE_GC_ENV, value)
     assert _gc_enabled_when_coordinator_serves(monkeypatch) is False
+    assert gc.isenabled() is True
+
+
+def test_coordinator_restores_gc_on_exception_and_keeps_disabled_state(
+    monkeypatch, gc_enabled
+) -> None:
+    monkeypatch.delenv(_DISABLE_GC_ENV, raising=False)
+    assert _gc_enabled_when_coordinator_serves(monkeypatch, fail=True) is False
+    assert gc.isenabled() is True
+
+    gc.disable()
+    assert _gc_enabled_when_coordinator_serves(monkeypatch) is False
+    assert gc.isenabled() is False
 
 
 def test_coordinator_keeps_gc_when_opted_out(monkeypatch, gc_enabled) -> None:
     monkeypatch.setenv(_DISABLE_GC_ENV, "0")
     assert _gc_enabled_when_coordinator_serves(monkeypatch) is True
+    assert gc.isenabled() is True

@@ -79,6 +79,7 @@ class KimiK3ToolParser(BaseToolParser):
     # support), so the model output still carries preamble + markup and the
     # serving layer must extract instead of passing raw text through.
     extracts_forced_tool_calls = True
+    has_strict_tool_default = True
 
     _CALL_CLOSE = "<|close|>call<|sep|>"
 

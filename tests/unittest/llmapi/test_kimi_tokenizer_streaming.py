@@ -41,6 +41,10 @@ class TikTokenTokenizer(PreTrainedTokenizer):
         return bytes(self.byte_decoder[c] for c in "".join(tokens)).decode("utf-8", "replace")
 
 
+# Match the checkpoint class identity checked by the streaming guard.
+TikTokenTokenizer.__module__ = "tests.tokenization_kimi"
+
+
 @pytest.mark.parametrize("chunk_size", [1, 8])
 @pytest.mark.parametrize(
     "text", ["normal text", "\n \t  ", "中文🙂\n", 'key="   \n\t     ', "a b\r\n", "é"]
@@ -101,8 +105,27 @@ def test_non_kimi_streaming_defers_whitespace() -> None:
     class OtherTokenizer(TikTokenTokenizer):
         pass
 
-    tokenizer = TransformersTokenizer(OtherTokenizer())
-    text, states = tokenizer.decode_incrementally([32])
-    assert text == ""
-    text, _ = tokenizer.decode_incrementally([ord("a")], text, states)
-    assert text == " a"
+    OtherTokenizer.__module__ = "tests.tokenization_kimi"
+    for cls in (
+        OtherTokenizer,
+        type("TikTokenTokenizer", (TikTokenTokenizer,), {"__module__": "other.tokenizer"}),
+    ):
+        tokenizer = TransformersTokenizer(cls())
+        text, states = tokenizer.decode_incrementally([32])
+        assert text == ""
+        text, _ = tokenizer.decode_incrementally([ord("a")], text, states)
+        assert text == " a"
+
+
+def test_kimi_streaming_defers_whitespace_when_cleanup_enabled() -> None:
+    tokenizer = TransformersTokenizer(TikTokenTokenizer())
+    text, states = tokenizer.decode_incrementally([ord("a")], clean_up_tokenization_spaces=True)
+    assert text == "a"
+    text, states = tokenizer.decode_incrementally(
+        [ord(" ")], text, states, clean_up_tokenization_spaces=True
+    )
+    assert text == "a"
+    text, _ = tokenizer.decode_incrementally(
+        [ord(".")], text, states, clean_up_tokenization_spaces=True
+    )
+    assert text == "a."
