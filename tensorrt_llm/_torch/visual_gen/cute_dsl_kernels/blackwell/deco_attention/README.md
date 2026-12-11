@@ -77,9 +77,10 @@ with `rows` and `basis`. A pair (`rank`, `rows`, `basis`) is a tuple or a list o
   across calls as described below.
 - **Compilation.** Kernels compile on first use and are cached per device and key. A key holds what changes the
   generated code: arguments of the call (the rank, the bases kind, the rescale threshold, valid lengths and the
-  form of their rows, a passed basis, the Q heads per K/V head) and what a family derives from the shape and the SM count. The visual weight,
-  the row counts and the values of a passed basis are run-time values. CuTe DSL compilations are logged with
-  their key and time (logger `tensorrt_llm.logger`). Triton manages the tagged Gram kernel's compile cache.
+  form of their rows, a passed basis, the Q heads per K/V head) and what a family derives from the shape and the
+  SM count. The visual weight, the row counts and the values of a passed basis are run-time values. CuTe DSL
+  compilations are logged with their key and time (logger `tensorrt_llm.logger`). Triton manages the tagged Gram
+  kernel's compile cache.
 - **Reproducibility.** A call returns the same bits for the same inputs on one GPU, whatever the workspace held.
   On sm_100a and sm_103a the work units of a last partial wave of the attention (a unit is two 128-row query tiles
   of one head; the wave has fewer units than the GPU has SMs) are split into pieces of the key sequence over the

@@ -172,7 +172,8 @@ def _vscan_gs(
         k0 = gg * 16
         nk = valid_len(lens_p, bb, SK)
         cnt = cutlass.min(nk - k0, 16)
-        base = tok_addr(v_p, bb, k0, hh // head_groups, SK, VP) + Int64(cc * 16)
+        hv = hh // head_groups
+        base = tok_addr(v_p, bb, k0, hv, SK, VP) + Int64(cc * 16)
         # with lengths: a 16-key group without a valid key is skipped
         live = cutlass.const_expr(lens_p is None) or k0 < nk
         if live:
@@ -288,7 +289,7 @@ def basis_kernel(
     """The basis launch of the NVFP4-PV kernel: basis_cta with the scan and the pass of V'. ut_q_p, ut_k_p,
     those from rows_q_p to weight_k, rows_mode, rank and separate: the arguments of its eigenproblems. lens_p,
     rows_mode: None, or the global address of the valid prefix lengths and the rows mode of the eigensolver.
-    head_groups: the Q heads per head of k and v, which hold H / head_groups heads (_eig, stage_rows)."""
+    head_groups: the Q heads per head of k and v (chain.make_host)."""
     basis_cta(
         q_p,
         k_p,
@@ -382,9 +383,8 @@ def v_kernel(
         k0 = tile * 128 + 16 * grp
         nk = valid_len(lens_p, bb, SK)
         cnt = key_count(k0, nk)
-        base = tok_addr(v_p, bb, cutlass.min(k0, SK - 1), hh // head_groups, SK, VP) + Int64(
-            cc * 16
-        )
+        hv = hh // head_groups
+        base = tok_addr(v_p, bb, cutlass.min(k0, SK - 1), hv, SK, VP) + Int64(cc * 16)
         img = img_p + Int64(item) * STAGE
         live = cutlass.const_expr(lens_p is None) or tile * 128 < nk
         if live:

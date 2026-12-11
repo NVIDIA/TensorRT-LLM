@@ -235,7 +235,8 @@ class DeCoAttention(AttentionBackend):
                 dim=1, dtype=torch.int32
             )
 
-        # With grouped K/V heads, Q head i attends K/V head i // (num_heads // k.shape[2]) in the kernels.
+        # The kernels take grouped K/V heads as they are: Q head i attends K/V head
+        # i // (num_heads // num_kv_heads).
         q, k, v = map(_as_kernel_input, (q, k, v))
         config = self.quant_attention_config
         rows, grams = kernels.basis_inputs(

@@ -297,8 +297,7 @@ def qk_kernel(
       element on are then read as zeros (zero codes and block scales, outside the group maxima), and a tile
       without a valid token is left as it is.
     * tile_pitch: None, or K' goes to tile images.
-    * head_groups: the Q heads per head of k, which holds H / head_groups heads: the k tile of head h reads head
-      h // head_groups.
+    * head_groups: the Q heads per head of k (chain.make_host): the k tile of head h reads head h // head_groups.
     * rank, separate: the channels of the two compensation terms and whether each has a basis of its own.
     * ut_q_p, ut_k_p: the basis of the Q-residual term and that of the K-residual term, FP32
       [B H][directions][128] with the leading direction last; with bases "shared" the one address, twice.

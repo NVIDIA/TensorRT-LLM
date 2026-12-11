@@ -442,7 +442,7 @@ def _load_warp(st, ut_addrs, scales):
       the copy of that tile, with one stage after it. The one stage is released by the projections of the tile
       before, and the MMA warp rotates the first tile ahead of them: its copy must be on the way.
     * A tile waits XEMPTY of its ring stage (the rotation that read the stage is done); its TMA copy completes XFULL.
-    * The k tile of head h is that of head h // st.GROUPS of k, which holds H / GROUPS heads.
+    * The k tile of head h is copied from head h // st.HEAD_GROUPS of k (st.HEAD_GROUPS: the Q heads per head of k).
     """
     gQ = cute.local_tile(st.tma_q.tma_tensor, (128, 128), (None, 0, None))
     gK = cute.local_tile(st.tma_k.tma_tensor, (128, 128), (None, 0, None))
@@ -474,7 +474,7 @@ def _load_warp(st, ut_addrs, scales):
         else:
             cute.copy(
                 st.tma_k.atom,
-                tKg[(None, sblk, (h // st.GROUPS, b))],
+                tKg[(None, sblk, (h // st.HEAD_GROUPS, b))],
                 tKs[(None, xs)],
                 tma_bar_ptr=st.bars_p + (B_XFULL + xs),
             )
@@ -963,7 +963,7 @@ def _qk_body(
     ntiles,
     RANK,
     lens,
-    GROUPS,
+    HEAD_GROUPS,
 ):
     """Run the Q'/K' pass of the CTA's share of the ntiles tiles: the setup, the role of the thread's warp, the release.
 
@@ -972,7 +972,7 @@ def _qk_body(
       Q-residual term and that of the K-residual term.
     * lens: None, or the global address of the valid prefix lengths: the block scales of the tokens past the length of
       their batch element are then zero and stay out of the maxima, and the CTAs share the live tiles (_live_tiles).
-    * GROUPS: the Q heads per head of k (_load_warp).
+    * HEAD_GROUPS: the Q heads per head of k (_load_warp).
     """
     tidx, _, _ = cute.arch.thread_idx()
     bidx, _, _ = cute.arch.block_idx()
@@ -1064,7 +1064,7 @@ def _qk_body(
         B=batch,
         # trace-time constants
         RANK=RANK,
-        GROUPS=GROUPS,
+        HEAD_GROUPS=HEAD_GROUPS,
         comp=comp,
         comp_blocks=comp_blocks,
         directions=eig_directions(RANK),
@@ -1163,14 +1163,14 @@ def qk_kernel(
     RANK: cutlass.Constexpr,
     LENS: cutlass.Constexpr,
     SEPARATE: cutlass.Constexpr,
-    GROUPS: cutlass.Constexpr,
+    HEAD_GROUPS: cutlass.Constexpr,
 ):
     """Run the Q'/K' pass (_qk_body) of RANK = (r_q, r_k).
 
     * ut_q: the basis U^T of both terms; with SEPARATE that of the Q-residual term, and ut_k the address of that of
       the K-residual term (else ut_k is not read).
     * With LENS the call has valid prefix lengths, int32 [B] at the address lens.
-    * GROUPS: tma_k copies a tensor of H / GROUPS heads, and head h takes the tiles of its head h // GROUPS.
+    * HEAD_GROUPS: the Q heads per head of k (_load_warp).
     """
     _qk_body(
         tiled_mma,
@@ -1191,5 +1191,5 @@ def qk_kernel(
         ntiles,
         RANK,
         lens if LENS else None,
-        GROUPS,
+        HEAD_GROUPS,
     )

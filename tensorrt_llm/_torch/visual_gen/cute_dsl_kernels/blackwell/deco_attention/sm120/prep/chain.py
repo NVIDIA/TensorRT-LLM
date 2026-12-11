@@ -72,7 +72,7 @@ def _compile(
     * Key: the device; the chain form (fused: the V pass in the basis launch), which _grids takes from the
       eigenproblems of the call against the SM count, so it follows the shape; with_lens (the kernels read valid
       prefix lengths); rank (the channels of the two terms); separate (each term on a basis of its own);
-      with_grams (the caller supplied Q/K matrices); head_groups (the Q heads per head of k and v).
+      with_grams (the caller supplied Q/K matrices); head_groups (the Q heads per K/V head).
     * A first use of a key compiles (runtime.compiled); the rule of a capture is that of api.py.
     """
     key = (device.index, fused, with_lens, rank, separate, with_grams, head_groups)
@@ -96,10 +96,10 @@ def make_host(
 ) -> Callable:
     """Return the host function of the chain of a kernel package.
 
-    * Every launch takes the shape at run time: SQ tokens and T key tiles of q, SK and TK of k and v. FUSED, LENS,
-      RANK, SEPARATE, WITH_GRAMS and GROUPS are trace-time switches.
-    * GROUPS: the Q heads per head of k and v, which hold H / GROUPS heads. The basis launch, the V pass and the
-      Q'/K' pass read head h // GROUPS of them for head h; every operand keeps H heads.
+    * Every launch takes the shape at run time: SQ tokens and T 128-token tiles of q, SK and TK of k and v. FUSED, LENS,
+      RANK, SEPARATE, WITH_GRAMS and HEAD_GROUPS are trace-time switches.
+    * HEAD_GROUPS: the Q heads per K/V head. k and v hold H / HEAD_GROUPS heads, and the basis launch, the V pass
+      and the Q'/K' pass read their head h // HEAD_GROUPS for head h of q. Every operand keeps H heads.
     * ut_q_p, ut_k_p: the addresses of the basis of the Q-residual term and of that of the K-residual term
       (basis_rows); with bases "shared" the one address, twice.
     * Basis launch (basis_kernel): the eigenproblems of the compensation basis, neig of them (none when the caller
@@ -166,7 +166,7 @@ def make_host(
         RANK: cutlass.Constexpr,
         SEPARATE: cutlass.Constexpr,
         WITH_GRAMS: cutlass.Constexpr,
-        GROUPS: cutlass.Constexpr,
+        HEAD_GROUPS: cutlass.Constexpr,
     ):
         # LENS: the kernels read the lengths at lens_p in place and take the rows mode; otherwise both are None
         lens_p = lens_p if cutlass.const_expr(LENS) else None
@@ -211,7 +211,7 @@ def make_host(
             grams,
             rank=RANK,
             separate=SEPARATE,
-            head_groups=GROUPS,
+            head_groups=HEAD_GROUPS,
         ).launch(grid=(neig + nspare, 1, 1), block=(EIG_THREADS, 1, 1), stream=stream)
         if cutlass.const_expr(not FUSED):
             v_kernel(
@@ -226,7 +226,7 @@ def make_host(
                 nv_items,
                 nv_cta,
                 lens_p,
-                head_groups=GROUPS,
+                head_groups=HEAD_GROUPS,
             ).launch(grid=(nv_cta, 1, 1), block=(v_threads, 1, 1), stream=stream)
         qk_kernel(
             q_p,
@@ -252,7 +252,7 @@ def make_host(
             tile_pitch=k_pitch,
             rank=RANK,
             separate=SEPARATE,
-            head_groups=GROUPS,
+            head_groups=HEAD_GROUPS,
         ).launch(grid=(nqk_cta, 1, 1), block=(QK_THREADS, 1, 1), stream=stream)
         encode_kernel(
             prov_p,
@@ -359,11 +359,11 @@ def run(
     lens: torch.Tensor | None,
     comp: Compensation,
 ) -> None:
-    """Run the launches of a chain on the current stream: raw BF16 q [B, SQ, H, 128] and k, v
-    [B, SK, H / head_groups, 128] into the buffers of the call.
+    """Run the launches of a chain on the current stream: raw BF16 q [B, SQ, H, 128] and k, v [B, SK, Hkv, 128] into
+    the buffers of the call.
 
     * q, k, v: contiguous, or views of a fused projection; the kernels read their tokens at the pitch of each tensor.
-    * Head h of q attends head h // head_groups of k and v, which the kernels read in place.
+    * H is a multiple of Hkv: the chain compiles for H / Hkv Q heads per K/V head (make_host: HEAD_GROUPS).
 
     * host, cache, host_buffers: the host function of the kernel package (make_host), its compile cache and the
       workspace buffers in host argument order after Q/K/V, sampled rows, Grams, bases and the rotation

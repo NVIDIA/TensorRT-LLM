@@ -125,9 +125,8 @@ def _vscan_gs(
         k0 = tt * 128 + 16 * grp
         nk = valid_len(lens_p, bb, SK)
         cnt = key_count(k0, nk)
-        base = tok_addr(v_p, bb, cutlass.min(k0, SK - 1), hh // head_groups, SK, VP) + Int64(
-            cc * 16
-        )
+        hv = hh // head_groups
+        base = tok_addr(v_p, bb, cutlass.min(k0, SK - 1), hv, SK, VP) + Int64(cc * 16)
         # with lengths: a tile without a valid key is skipped
         live = cutlass.const_expr(lens_p is None) or tt * 128 < nk
         if live:
@@ -262,7 +261,7 @@ def basis_kernel(
 ):
     """Run the basis launch of the FP8-PV kernel: basis_cta with the scan and the pass of the smoothed V. ut_q_p,
     ut_k_p, those from rows_q_p to weight_k, rows_mode, rank and separate: the arguments of its eigenproblems.
-    head_groups: the Q heads per head of k and v, which hold H / head_groups heads (_eig, stage_rows)."""
+    head_groups: the Q heads per head of k and v (chain.make_host)."""
     basis_cta(
         q_p,
         k_p,
@@ -372,7 +371,8 @@ def v_kernel(
         nk = valid_len(lens_p, bb, SK)
         cnt = cnt_s if cutlass.const_expr(lens_p is None) else key_count(k0, nk)
         kb = cutlass.min(k0, SK - 1)
-        base = tok_addr(v_p, bb, kb, hh // head_groups, SK, VP) + Int64(cc * 16)
+        hv = hh // head_groups
+        base = tok_addr(v_p, bb, kb, hv, SK, VP) + Int64(cc * 16)
         live = cutlass.const_expr(lens_p is None) or tile * 128 < nk
         if live:
             wv = cute.make_rmem_tensor((64,), Uint32)

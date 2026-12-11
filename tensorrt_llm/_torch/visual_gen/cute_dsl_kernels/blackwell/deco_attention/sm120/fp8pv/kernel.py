@@ -515,16 +515,17 @@ def last_pv_phase(st, n, nzp):
 def run_phases(st, ops, rng, SQ, SK, H):
     """Run the phases 0 .. n of a CTA over the key tiles of its range rng; return the softmax state. A single tile goes
     from its QK straight to the last phase."""
-    nT = (SQ + QT - 1) // QT
+    nQ = (SQ + QT - 1) // QT
+    nT = (SK + KT - 1) // KT
     n = rng[1]()
     refill = lambda old, k, stage: refill_loop(st, old, k, stage, rng)  # noqa: E731
-    start_ring(st, ops, H, (SK + KT - 1) // KT)
+    start_ring(st, ops, H, nT)
     if st.warp == 4:
         first_stages(st, rng)
     if st.grp == 1:
         # warp w takes the first turn of its pair
         pass_turn(st)
-    load_operands(st, ops, SQ, H, nT)
+    load_operands(st, ops, SQ, H, nQ)
     sm = softmax_init()
     nzp = Int32(0)  # step k - 2's P had a nonzero byte (or V / v_mean a non-finite value)
     # ---- phase 0: QK(0)

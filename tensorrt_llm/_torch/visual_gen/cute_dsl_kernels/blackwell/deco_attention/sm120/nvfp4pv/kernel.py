@@ -417,11 +417,10 @@ def attn_kernel(
 ):
     """One work unit per CTA, NTHREADS threads: thread (warp, g, t) holds the query rows 16 warp + g and + 8 of the
     unit's tile, as the warp-level MMAs lay out their fragments. SQ, SK: the sequence lengths of q and of k and v.
-    NFULL, RSPLIT, KMID: split_plan of the grid; ws_ptr:
-    the split units' partials and arrival counters. lens_ptr: None, or the valid prefix lengths: the keys of the
-    unit's batch element then end at its length (the tiles after the one that holds it are not run), and the query
-    rows from there on are zero in o. rescale_threshold: the rescale threshold of the softmax, from 0 to log2(448)
-    (ValueError while the kernel is traced otherwise)."""
+    NFULL, RSPLIT, KMID: split_plan of the grid; ws_ptr: the split units' partials and arrival counters. lens_ptr:
+    None, or the valid prefix lengths: the keys of the unit's batch element then end at its length (the tiles after
+    the one that holds it are not run), and the query rows from there on are zero in o. rescale_threshold: the
+    rescale threshold of the softmax, from 0 to log2(448) (ValueError while the kernel is traced otherwise)."""
     nT = key_tiles(SQ)
 
     tidx, _, _ = cute.arch.thread_idx()

@@ -840,8 +840,7 @@ def _eig(
       (s...) covers a regular array of one scalar type, for the scalar loads and stores that index it; the 16-byte
       vector loads and stores, the asynchronous copies, ldmatrix and the predicated loads take the region addresses.
     * SQ, SK: the tokens of q and of k. QP, KP: the bytes between consecutive tokens of q and of k.
-    * head_groups: the Q heads per head of k, which holds H / head_groups heads: head h samples head
-      h // head_groups of k.
+    * head_groups: the Q heads per head of k (chain.make_host): head h samples head h // head_groups of k.
     * lens_p, rows_mode: None, or the global address of the valid prefix lengths and the rows mode of
       sampled_token: the sampled tokens then lie in the valid prefix of the batch element.
     """
@@ -1206,21 +1205,19 @@ def stage_rows(v_p, vin, tid_h, tl, SK, H, VP, head_groups, T, lens_p=None):
     vin by the 256 threads of a V-pass half, thread tid_h eight of the 16-byte parts: row `key` at key * 256, its part p
     at (p ^ (key >> 4)) % 16. The keys past SK are zeros, and with lens_p (the global address of the valid prefix
     lengths) those from the length of the batch element on. VP: the bytes between consecutive tokens of V.
-    head_groups: the Q heads per head of V, which holds H / head_groups heads: the tile of head h reads head
-    h // head_groups of V."""
+    head_groups: the Q heads per head of V (chain.make_host): the tile of head h reads head h // head_groups of V."""
     bh = tl // T
     tt = tl - bh * T
     bb = bh // H
     hh = bh - bb * H
+    hv = hh // head_groups
     nk = valid_len(lens_p, bb, SK)
     for it in range(8):
         c = it * 256 + tid_h
         key = c >> 4
         part = c & 15
         kg = tt * 128 + key
-        src = tok_addr(v_p, bb, cutlass.min(kg, SK - 1), hh // head_groups, SK, VP) + Int64(
-            part * 16
-        )
+        src = tok_addr(v_p, bb, cutlass.min(kg, SK - 1), hv, SK, VP) + Int64(part * 16)
         cp_async16(
             vin + key * 256 + ((part ^ (key >> 4)) & 15) * 16,
             src,
@@ -1251,9 +1248,8 @@ def vscan_tiles(v_p, done_p, SK, H, VP, head_groups, T, ntiles, tid, sb, lens_p,
         k0 = tt * 128 + 16 * grp
         nk = valid_len(lens_p, bb, SK)
         cnt = key_count(k0, nk) * tv
-        base = tok_addr(v_p, bb, cutlass.min(k0, SK - 1), hh // head_groups, SK, VP) + Int64(
-            cc * 16
-        )
+        hv = hh // head_groups
+        base = tok_addr(v_p, bb, cutlass.min(k0, SK - 1), hv, SK, VP) + Int64(cc * 16)
         # with lengths: a tile without a valid key is skipped
         live = cutlass.const_expr(lens_p is None) or tt * 128 < nk
         if live:

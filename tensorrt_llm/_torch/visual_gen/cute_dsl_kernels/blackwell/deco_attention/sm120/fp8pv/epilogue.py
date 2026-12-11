@@ -31,7 +31,7 @@ from cutlass.cute.typing import BFloat16, Float32, Int32, Int64
 from ...common.expmath import RN
 from ...common.mem import gptr, load_invariant, load_vector, sptr, store_vector
 from ..valid_len import valid_len
-from .layout import EP, KT, NTHR, QT
+from .layout import EP, NTHR, QT
 
 PART_N = 68  # FP32 words per thread of a piece's partials: 64 of O, 2 anchors, 2 row sums
 
@@ -181,7 +181,7 @@ def merge_partial_kernel(
     tidx_, _, _ = cute.arch.thread_idx()
     bid = Int32(bid_)
     tidx = Int32(tidx_)
-    nT = (SQ + KT - 1) // KT
+    nT = (SQ + QT - 1) // QT
     unit = unit0 + bid
     qt = unit % nT
     hh = (unit // nT) % H

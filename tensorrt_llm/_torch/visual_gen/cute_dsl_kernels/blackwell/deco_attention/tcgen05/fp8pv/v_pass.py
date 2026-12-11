@@ -89,14 +89,14 @@ def _take_piece(units: Int32, taken: Int32, gb: Int64, tidx: Int32, pieces: Int3
 
 
 @cute.jit
-def _v_scan_body(v, v_mean, gmax, SK, H, VP, NB, nunits, counted, lens, GROUPS):
+def _v_scan_body(v, v_mean, gmax, SK, H, VP, NB, nunits, counted, lens, HEAD_GROUPS):
     """The scan: per chunk (8 channels of a head) of every block the sum, minimum and maximum over the block's valid
     keys, the BF16 mean mu into v_mean (row = block) and max(max - mu, mu - min) into the grid's maximum (_grid_max).
-    VP: the bytes between consecutive tokens of v. GROUPS: the Q heads per head of v, which holds H / GROUPS heads:
-    head h reads head h // GROUPS of v. lens: None, or the global address of the valid prefix lengths: the
-    valid keys of a block are then those below the length of its batch element, and a block without valid keys gets
-    a zero mean. A piece of work (_take_piece) is V_THREADS chunks of a unit, one per thread; counted: nonzero when
-    the CTAs take their pieces from the counter of the call."""
+    VP: the bytes between consecutive tokens of v. HEAD_GROUPS: the Q heads per head of v (prep._make_host): head h
+    reads head h // HEAD_GROUPS of v. lens: None, or the global address of the valid prefix lengths: the valid keys
+    of a block are then those below the length of its batch element, and a block without valid keys gets a zero
+    mean. A piece of work (_take_piece) is V_THREADS chunks of a unit, one per thread; counted: nonzero when the
+    CTAs take their pieces from the counter of the call."""
     tidx, _, _ = cute.arch.thread_idx()
     lane = tidx & 31
     warp = tidx >> 5
@@ -131,7 +131,7 @@ def _v_scan_body(v, v_mean, gmax, SK, H, VP, NB, nunits, counted, lens, GROUPS):
             cg = q & 15
             base = (
                 (Int64(b) * Int64(SK) + Int64(s0)) * row_bytes
-                + Int64(hh // GROUPS) * Int64(256)
+                + Int64(hh // HEAD_GROUPS) * Int64(256)
                 + Int64(cg) * Int64(16)
             )
             # the sums as FP32; the minima and maxima as BF16 pairs in the words of the keys, from +inf and -inf
@@ -181,10 +181,10 @@ def _v_scan_body(v, v_mean, gmax, SK, H, VP, NB, nunits, counted, lens, GROUPS):
 
 
 @cute.jit
-def _v_encode_body(v, v8, v_mean, gmax, SK, H, VP, NB, nunits, lens, GROUPS):
+def _v_encode_body(v, v8, v_mean, gmax, SK, H, VP, NB, nunits, lens, HEAD_GROUPS):
     """The encode: v8 = E4M3((V - mu) / s), s the power-of-two scale of the maximum of the scan (the encode launch's
-    v8_scale), and v_mean = mu / s (exact). GROUPS, lens: as for _v_scan_body; the keys from the length on get zero
-    codes."""
+    v8_scale), and v_mean = mu / s (exact). HEAD_GROUPS, lens: as for _v_scan_body; the keys from the length on get
+    zero codes."""
     tidx, _, _ = cute.arch.thread_idx()
     bidx, _, _ = cute.arch.block_idx()
     gdim, _, _ = cute.arch.grid_dim()
@@ -218,7 +218,7 @@ def _v_encode_body(v, v8, v_mean, gmax, SK, H, VP, NB, nunits, lens, GROUPS):
                 mu += [u2f(mw[e] << Uint32(16)), u2f(mw[e] & Uint32(0xFFFF0000))]
             base = (
                 (Int64(b) * Int64(SK) + Int64(s0)) * row_bytes
-                + Int64(hh // GROUPS) * Int64(256)
+                + Int64(hh // HEAD_GROUPS) * Int64(256)
                 + Int64(cg) * Int64(16)
             )
             obase = ((Int64(b) * Int64(SK) + Int64(s0)) * Int64(H) + Int64(hh)) * Int64(
@@ -262,11 +262,13 @@ def v_scan_kernel(
     counted: Int32,
     lens: Int64,
     LENS: cutlass.Constexpr,
-    GROUPS: cutlass.Constexpr,
+    HEAD_GROUPS: cutlass.Constexpr,
 ):
     """The scan (_v_scan_body); counted: nonzero when its CTAs take their work from the counter of the call; with
-    LENS the call has valid prefix lengths, int32 [B] at the address lens; GROUPS: the Q heads per head of v."""
-    _v_scan_body(v, v_mean, gmax, SK, H, VP, NB, nunits, counted, lens if LENS else None, GROUPS)
+    LENS the call has valid prefix lengths, int32 [B] at the address lens; HEAD_GROUPS: as for _v_scan_body."""
+    _v_scan_body(
+        v, v_mean, gmax, SK, H, VP, NB, nunits, counted, lens if LENS else None, HEAD_GROUPS
+    )
 
 
 @cute.kernel
@@ -282,8 +284,8 @@ def v_encode_kernel(
     nunits: Int32,
     lens: Int64,
     LENS: cutlass.Constexpr,
-    GROUPS: cutlass.Constexpr,
+    HEAD_GROUPS: cutlass.Constexpr,
 ):
     """The encode (_v_encode_body); with LENS the call has valid prefix lengths, int32 [B] at the address lens;
-    GROUPS: the Q heads per head of v."""
-    _v_encode_body(v, v8, v_mean, gmax, SK, H, VP, NB, nunits, lens if LENS else None, GROUPS)
+    HEAD_GROUPS: as for _v_scan_body."""
+    _v_encode_body(v, v8, v_mean, gmax, SK, H, VP, NB, nunits, lens if LENS else None, HEAD_GROUPS)
