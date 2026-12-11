@@ -264,6 +264,40 @@ def dep2_refused(model_config: ModelConfig, llm_args: Optional[TorchLlmArgs] = N
     return refused
 
 
+def cep2_refused(model_config: ModelConfig, llm_args: Optional[TorchLlmArgs] = None) -> List[str]:
+    """What the cep2 target (context role: 2 ranks scheduled as tensor parallelism, attention context
+    parallelism, CuTe-DSL grouped-GEMM experts over its own NVLink one-sided all-to-all) does not run."""
+    refused = _common_refused(model_config, llm_args)
+    spec_config = getattr(model_config, "spec_config", None)
+    if spec_config is not None:
+        refused.append(
+            f"speculative decoding {spec_config.spec_dec_mode.name} (cep2 is the context role and has no "
+            "speculative path)"
+        )
+    if model_config.extra_attrs.get("breakable_prefill_cuda_graph", False):
+        refused.append("breakable_prefill_cuda_graph (cep2 runs context steps eagerly)")
+    refused += _backend_refused(model_config, llm_args, ("CUTEDSL",), "cep2's MoE")
+    refused += _balancer_refused(model_config, llm_args, "cep2's MoE")
+    moe_config = _moe_config(llm_args)
+    if getattr(moe_config, "use_low_precision_moe_combine", False):
+        refused.append(
+            "moe_config.use_low_precision_moe_combine (cep2's all-to-all combines in bf16)"
+        )
+    refused += _env_refused(_ONE_SIDED_A2A_ENV, "cep2's all-to-all")
+    # The experts exchange their rows only over the NVLink one-sided all-to-all, which needs MNNVL (the engine's
+    # strategy selection, `NVLinkOneSided.is_platform_supported`, asks the same; GB300 NVL72 always has it).
+    if _no_mnnvl():
+        refused.append(
+            "a platform without MNNVL (cep2's experts run over the NVLink one-sided all-to-all)"
+        )
+    # The attention block is replicated on both ranks (attention context parallelism), so every rank runs all the
+    # query heads: the sparse decode and shared-bank context kernels serve 64.
+    heads = getattr(_text_config(model_config), "num_attention_heads", None)
+    if heads is not None and heads != 64:
+        refused.append(f"num_attention_heads {heads} (cep2's attention kernels run 64 query heads)")
+    return refused
+
+
 def dep_refused(model_config: ModelConfig, llm_args: Optional[TorchLlmArgs] = None) -> List[str]:
     """What the dep target (generation role: 8 or 32 ranks, attention DP; the TRTLLM fp4 runner over the NVLink
     one-sided all-to-all, or the fused MegaMoE kernel) does not run."""

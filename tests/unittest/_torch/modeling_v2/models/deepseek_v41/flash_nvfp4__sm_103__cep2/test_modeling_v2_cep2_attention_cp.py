@@ -1,0 +1,430 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""Two-rank attention-CP tests of the cep2 target (`flash_nvfp4__sm_103__cep2`).
+
+Covers the context-parallel KV publication across two SM103 ranks (`_Attention.forward`,
+`_Attention.publish_global`, `_cp_publish`, `_cp_publish_compressed_only`, `_cp_publish_state`):
+
+* a split long prompt chunk paired with an unsplit odd-length chunk (which leaves an unpaired
+  ratio-2 compressor-state row) across SWA-only (layer 0), ratio-2 KV/index owner (layer 2),
+  ratio-2 reuse (layer 3) and ratio-1 KV/index/candidate owner (layer 20);
+* a mixed step where one rank holds zero context rows (only replicated generation rows) and the
+  other holds a single-row or short context chunk (regression coverage for empty remote scatter,
+  collective ordering and one-row packed slice strides).
+
+Asserts both ranks hold bit-identical SWA, GLOBAL, INDEX and ratio-2 compressor-state pools after
+every layer, and that their outputs match a single-rank unsplit run of the same layers.
+"""
+
+import importlib
+import pickle
+import sys
+import traceback
+from types import SimpleNamespace as NS
+
+import cloudpickle
+import numpy as np
+import pytest
+import torch
+from mpi4py import MPI
+
+import tensorrt_llm
+from tensorrt_llm.mapping import Mapping
+
+cloudpickle.register_pickle_by_value(sys.modules[__name__])
+MPI.pickle.__init__(cloudpickle.dumps, cloudpickle.loads, pickle.HIGHEST_PROTOCOL)
+
+pytestmark = [
+    pytest.mark.threadleak(enabled=False),
+    pytest.mark.skipif(
+        not torch.cuda.is_available()
+        or torch.cuda.device_count() < 2
+        or torch.cuda.get_device_capability() != (10, 3),
+        reason="needs 2 SM103 GPUs",
+    ),
+]
+
+_CEP2_PKG = "tensorrt_llm._torch.modeling_v2.models.deepseek_v41.flash_nvfp4__sm_103__cep2"
+_ROPE_MOD = "tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_rope"
+_MAXSEQ = 4096
+_RATIOS = [0, 0] + [2] * 18 + [1] * 20 + [0, 0, 0]
+_CFG = NS(
+    rms_norm_eps=1e-6,
+    hidden_size=5120,
+    head_dim=512,
+    qk_rope_head_dim=64,
+    num_attention_heads=64,
+    q_lora_rank=1280,
+    o_lora_rank=1024,
+    o_groups=8,
+    sliding_window=128,
+    compress_ratios=_RATIOS,
+    kv_source_layer_ids=[2, 8, 14, 20],
+    index_source_layer_ids=[2, 8, 14, 20, 24, 28, 32, 36],
+    candidate_source_layer_id=20,
+    candidate_block_size=8,
+    candidate_topk_blocks=64,
+    index_topk=64,
+    index_n_heads=32,
+    index_head_dim=128,
+)
+
+
+class _Kvm:
+    """Minimal per-layer KV pools and page tables matching `KvPools`."""
+
+    def __init__(self, nreq: int, device: torch.device, seed: int = 7):
+        g = torch.Generator(device=device).manual_seed(seed)
+        self.device = device
+        self.kvm = NS(max_seq_len=_MAXSEQ)
+        self.blocks = _MAXSEQ // 128 + 1
+        self.pages = max(64, nreq * self.blocks)
+        self.pools: dict[tuple[int, str], torch.Tensor] = {}
+        self._g = g
+        self.swa_tables = torch.stack(
+            [self.step_table(layer, "SWA", nreq) for layer in range(len(_RATIOS))]
+        ).contiguous()
+
+    def pool(self, layer: int, role: str) -> torch.Tensor:
+        key = (layer, role)
+        if key not in self.pools:
+            r = max(_RATIOS[layer], 1)
+            shape, dt = {
+                "SWA": ((self.pages, 128, 528), torch.uint8),
+                "GLOBAL": ((max(128, self.pages), 128 // r, 288), torch.uint8),
+                "INDEX": ((max(128, self.pages), 128 // r, 68), torch.uint8),
+                "COMPRESSOR_KV": ((self.pages, 128, 512), torch.float32),
+                "COMPRESSOR_SCORE": ((self.pages, 128, 512), torch.float32),
+            }[role]
+            if dt == torch.uint8:
+                p = torch.randint(0, 100, shape, dtype=dt, device=self.device, generator=self._g)
+                if role == "GLOBAL":
+                    p[..., 256:] = 56
+                if role == "SWA":
+                    p[..., 512:] = 120
+            else:
+                p = torch.randn(shape, device=self.device, generator=self._g)
+            self.pools[key] = p
+        return self.pools[key]
+
+    def step_table(self, layer: int, role: str, nreq: int) -> torch.Tensor:
+        n = self.pool(layer, role).shape[0]
+        return (torch.arange(nreq * self.blocks, device=self.device, dtype=torch.int32) % n).view(
+            nreq, -1
+        )
+
+
+def _build_layer(att, layer_idx: int, mapping, device: torch.device):
+    torch.manual_seed(100 + layer_idx)
+    m = att._Attention(_CFG, layer_idx, mapping).to(device)
+    for p in m.parameters():
+        if p.dtype == torch.float8_e4m3fn:
+            p.data.copy_(torch.randn(p.shape, device=device).to(p.dtype))
+        elif p.dtype == torch.uint8:
+            p.data.fill_(121)
+        elif p.dtype.is_floating_point:
+            p.data.normal_(0, 0.02)
+    m.attn_sink.data.normal_(0, 1)
+    m.wo_a_scale.data.fill_(2.0**-6)
+    for nm in ("q_norm", "kv_norm", "c_norm", "i_knorm"):
+        if hasattr(m, nm):
+            getattr(m, nm).data.fill_(1.0)
+    m.prep_projections(device)
+    return m
+
+
+def _rope(rope_mod, device: torch.device) -> dict[int, torch.Tensor]:
+    return {
+        0: rope_mod.csa2_rope_table(64, _MAXSEQ + 8, 0, 10000.0, 1.0, 32, 1, device),
+        1: rope_mod.csa2_rope_table(64, _MAXSEQ + 8, 65536, 160000.0, 16.0, 32, 1, device),
+    }
+
+
+def _group_tensors(starts, lengths, device: torch.device):
+    pos = torch.cat(
+        [torch.arange(s, s + L, dtype=torch.int32, device=device) for s, L in zip(starts, lengths)]
+    )
+    rid = torch.cat(
+        [torch.full((L,), r, dtype=torch.int64, device=device) for r, L in enumerate(lengths)]
+    )
+    cs = torch.cat(
+        [torch.full((L,), s, dtype=torch.int32, device=device) for s, L in zip(starts, lengths)]
+    )
+    ce = torch.cat(
+        [torch.full((L,), s + L, dtype=torch.int32, device=device) for s, L in zip(starts, lengths)]
+    )
+    offs = np.concatenate([[0], np.cumsum(lengths)])
+    segs = [
+        (int(offs[r]), int(offs[r + 1]), r, int(starts[r] + lengths[r]))
+        for r in range(len(lengths))
+    ]
+    return pos, rid, cs, ce, segs
+
+
+def _cp_ctx(att, mod, plan, mapping, kvm, rope, device: torch.device):
+    entries = plan.local_entries
+    nreq = plan.num_requests
+    lens = [e.length for e in entries]
+    firsts = [e.start for e in entries]
+    offs = np.concatenate([[0], np.cumsum(lens)])
+    pos = (
+        torch.cat(
+            [
+                torch.arange(e.start, e.start + e.length, dtype=torch.int32, device=device)
+                for e in entries
+                if e.length
+            ]
+        )
+        if sum(lens)
+        else torch.empty(0, dtype=torch.int32, device=device)
+    )
+    rid = torch.tensor(np.repeat(np.arange(nreq), lens), dtype=torch.int64, device=device)
+    cs = torch.tensor(np.repeat(firsts, lens), dtype=torch.int32, device=device)
+    ce = torch.tensor(
+        np.repeat([s + L for s, L in zip(firsts, lens)], lens), dtype=torch.int32, device=device
+    )
+    segs = [(int(offs[r]), int(offs[r + 1]), r, firsts[r] + lens[r]) for r in range(nreq)]
+    state = mod.ModelingV2Core._cp_state(plan, device)
+    ctx_counts = [
+        sum(e.length for e in plan.entries[r][: plan.num_contexts]) for r in range(plan.cp_size)
+    ]
+    ranges = plan.group_row_ranges()
+    cp_rows = (
+        np.concatenate([np.arange(b, b + L) for b, L in ranges]).astype(np.int64)
+        if ranges
+        else np.zeros(0, dtype=np.int64)
+    )
+    return (
+        att.StepCtx(
+            pos=pos,
+            rid=rid,
+            cs=cs,
+            ce=ce,
+            segs=segs,
+            kvm=kvm,
+            rope=rope,
+            nreq=nreq,
+            paged=False,
+            cp_mapping=mapping,
+            cp_counts=ctx_counts,
+            cp_state_rows=state["cp_state_rows"],
+            cp_state_counts=state["cp_state_counts"],
+        ),
+        torch.tensor(cp_rows, dtype=torch.int64, device=device),
+    )
+
+
+def _assert_replicas_equal(kvm: _Kvm, checks: list[tuple[int, str]], rank: int) -> None:
+    torch.cuda.synchronize()
+    comm = MPI.COMM_WORLD
+    errors = []
+    for layer, role in checks:
+        mine = kvm.pool(layer, role).cpu()
+        ref = comm.bcast(mine if rank == 0 else None, root=0)
+        if not torch.equal(mine, ref):
+            errors.append(
+                f"rank {rank} replica mismatch at layer={layer} role={role}: "
+                f"{(mine != ref).sum().item()} differing elements"
+            )
+    all_errors = [e for errs in comm.allgather(errors) for e in errs]
+    assert not all_errors, "\n".join(all_errors)
+
+
+def _assert_unpaired_state_equal(
+    kvm: _Kvm,
+    kvm_ref: _Kvm | None,
+    layer: int,
+    unpaired: list[tuple[int, int]],
+    rank: int,
+) -> None:
+    """Verify ratio-2 unpaired chunk-end compressor-state rows match bit-for-bit across ranks and
+    against the single-rank reference (already-paired state rows are never read by later steps)."""
+    if not unpaired:
+        return
+    from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_rows_io import (
+        csa2_gather_rows,
+        csa2_row_addr,
+    )
+
+    torch.cuda.synchronize()
+    comm = MPI.COMM_WORLD
+    rids = torch.tensor([r for r, _ in unpaired], dtype=torch.int64, device=kvm.device)
+    poss = torch.tensor([p for _, p in unpaired], dtype=torch.int64, device=kvm.device)
+    errors = []
+    for role in ("COMPRESSOR_KV", "COMPRESSOR_SCORE"):
+        addr = csa2_row_addr(kvm.step_table(layer, role, kvm.swa_tables.shape[1]), rids, poss, 128)
+        mine = csa2_gather_rows(kvm.pool(layer, role), addr).cpu()
+        ref = comm.bcast(mine if rank == 0 else None, root=0)
+        if not torch.equal(mine, ref):
+            errors.append(
+                f"rank {rank} unpaired state mismatch at layer={layer} role={role}: "
+                f"{(mine != ref).sum().item()} differing elements"
+            )
+        if rank == 0 and kvm_ref is not None:
+            ref_addr = csa2_row_addr(
+                kvm_ref.step_table(layer, role, kvm_ref.swa_tables.shape[1]), rids, poss, 128
+            )
+            single = csa2_gather_rows(kvm_ref.pool(layer, role), ref_addr).cpu()
+            if not torch.allclose(mine, single, rtol=1e-4, atol=1e-4):
+                errors.append(
+                    f"unpaired state vs single-rank mismatch at layer={layer} role={role}: "
+                    f"max diff {(mine - single).abs().max().item():.5f}"
+                )
+    all_errors = [e for errs in comm.allgather(errors) for e in errs]
+    assert not all_errors, "\n".join(all_errors)
+
+
+def _assert_close(got: torch.Tensor, ref: torch.Tensor, label: str, max_rel: float = 0.05) -> None:
+    assert torch.isfinite(got).all(), f"non-finite output in {label}"
+    rel = (got.float() - ref.float()).norm() / ref.float().norm().clamp(min=1e-6)
+    assert float(rel) < max_rel, f"{label}: relative L2 error {float(rel):.4f} >= {max_rel}"
+
+
+def _rank_body(case: str) -> bool:
+    rank = tensorrt_llm.mpi_rank()
+    torch.cuda.set_device(rank)
+    device = torch.device("cuda", rank)
+    try:
+        att = importlib.import_module(f"{_CEP2_PKG}.attention")
+        mod = importlib.import_module(f"{_CEP2_PKG}.modeling")
+        cp_plan = importlib.import_module(f"{_CEP2_PKG}.cp_plan")
+        rope_mod = importlib.import_module(_ROPE_MOD)
+
+        mapping = Mapping(world_size=2, tp_size=2, moe_ep_size=2, rank=rank)
+        rope = _rope(rope_mod, device)
+
+        if case == "split_and_unpaired_state":
+            # Req 0: 2048 rows split across both ranks on a 128-token boundary.
+            # Req 1: 257 rows from pos 128 -> unsplit, ends at even pos 384 (unpaired ratio-2 state).
+            ctx_starts, ctx_lens, ctx_keys = [0, 128], [2048, 257], [10, 11]
+            gen_starts, gen_lens, gen_keys = [], [], []
+            layers = [0, 2, 3, 20]
+        elif case == "mixed_one_empty_context_rank":
+            # One short context chunk (whole on one rank, 0 context rows on the other) + 1 gen row.
+            ctx_starts, ctx_lens, ctx_keys = [128], [64], [21]
+            gen_starts, gen_lens, gen_keys = [256], [1], [22]
+            layers = [0, 2, 20]
+        else:
+            assert case == "mixed_single_row_context"
+            # One 1-row context chunk on one rank + 1 gen row (one-row packed exchange stride edge).
+            ctx_starts, ctx_lens, ctx_keys = [128], [1], [31]
+            gen_starts, gen_lens, gen_keys = [256], [1], [32]
+            layers = [0, 2, 20]
+
+        plan = cp_plan.build_attention_cp_plan(
+            ctx_starts,
+            ctx_lens,
+            ctx_keys,
+            gen_starts,
+            gen_lens,
+            gen_keys,
+            cp_size=2,
+            cp_rank=rank,
+            min_split_tokens=1024,
+            alignment=128,
+        )
+        starts = ctx_starts + gen_starts
+        lengths = ctx_lens + gen_lens
+        nreq = len(lengths)
+        total = sum(lengths)
+
+        kvm_cp = _Kvm(nreq, device, seed=7)
+        ctx_cp, cp_rows = _cp_ctx(att, mod, plan, mapping, kvm_cp, rope, device)
+
+        kvm_ref = _Kvm(nreq, device, seed=7) if rank == 0 else None
+        ctx_ref = None
+        if rank == 0:
+            pos_g, rid_g, cs_g, ce_g, segs_g = _group_tensors(starts, lengths, device)
+            ctx_ref = att.StepCtx(
+                pos=pos_g,
+                rid=rid_g,
+                cs=cs_g,
+                ce=ce_g,
+                segs=segs_g,
+                kvm=kvm_ref,
+                rope=rope,
+                nreq=nreq,
+                paged=False,
+            )
+
+        unpaired_ctx = [
+            (r, s + L - 1)
+            for r, (s, L) in enumerate(zip(ctx_starts, ctx_lens))
+            if (s + L - 1) % 2 == 0
+        ]
+
+        comm = MPI.COMM_WORLD
+        # Run all layers of the 2-rank CP pass before the single-rank reference pass on rank 0:
+        # `csa2_shared_stage` reuses a module-level compacted bank across layers of one forward pass.
+        built_layers = {L: _build_layer(att, L, mapping, device) for L in layers}
+        x_by_layer = {}
+        cp_outputs = {}
+        for L in layers:
+            layer = built_layers[L]
+            g_in = torch.Generator(device=device).manual_seed(500 + L)
+            x_group = torch.randn(
+                total, _CFG.hidden_size, device=device, dtype=torch.bfloat16, generator=g_in
+            )
+            x_by_layer[L] = x_group
+            out_cp = layer(x_group.index_select(0, cp_rows), ctx_cp)
+
+            checks = [(L, "SWA")]
+            if layer.is_owner:
+                checks += [(L, "GLOBAL"), (L, "INDEX")]
+            _assert_replicas_equal(kvm_cp, checks, rank)
+            cp_outputs[L] = comm.gather((cp_rows.cpu(), out_cp.cpu()), root=0)
+
+        parity_err = None
+        if rank == 0:
+            try:
+                for L in layers:
+                    out_ref = built_layers[L](x_by_layer[L], ctx_ref)
+                    torch.cuda.synchronize()
+                    out_ref_cpu = out_ref.cpu()
+                    for r, (rows_r, got_r) in enumerate(cp_outputs[L]):
+                        # Layers with compressed attention attend top-k rows among random near-equal
+                        # scores; use a wider gate matching dep2's attention-layer test.
+                        tol = 0.05 if L == 0 else 0.35
+                        _assert_close(
+                            got_r, out_ref_cpu.index_select(0, rows_r), f"{case} L{L} r{r}", tol
+                        )
+            except AssertionError as exc:
+                parity_err = str(exc)
+        parity_err = comm.bcast(parity_err, root=0)
+        assert parity_err is None, parity_err
+        for L in layers:
+            if built_layers[L].is_owner and built_layers[L].ratio == 2:
+                _assert_unpaired_state_equal(kvm_cp, kvm_ref, L, unpaired_ctx, rank)
+
+        # Also verify `publish_global` on the replay-boundary owner layer (layer 20) on fresh pools.
+        layer20 = _build_layer(att, 20, mapping, device)
+        g_pg = torch.Generator(device=device).manual_seed(920)
+        x_pg = torch.randn(
+            total, _CFG.hidden_size, device=device, dtype=torch.bfloat16, generator=g_pg
+        )
+        kvm_pg = _Kvm(nreq, device, seed=19)
+        ctx_pg, pg_rows = _cp_ctx(att, mod, plan, mapping, kvm_pg, rope, device)
+        layer20.publish_global(x_pg.index_select(0, pg_rows), ctx_pg)
+        _assert_replicas_equal(kvm_pg, [(20, "GLOBAL"), (20, "INDEX")], rank)
+        torch.cuda.synchronize()
+    except Exception:
+        traceback.print_exc()
+        raise
+    return True
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "split_and_unpaired_state",
+        "mixed_one_empty_context_rank",
+        "mixed_single_row_context",
+    ],
+)
+@pytest.mark.parametrize("mpi_pool_executor", [2], indirect=True)
+def test_cep2_attention_cp_replicas_and_parity(mpi_pool_executor, case):
+    """Two-rank cep2 attention-CP produces bit-identical KV replicas and matches single-rank outputs."""
+    world = mpi_pool_executor.num_workers
+    results = mpi_pool_executor.map(_rank_body, [case] * world)
+    for r in results:
+        assert r is True

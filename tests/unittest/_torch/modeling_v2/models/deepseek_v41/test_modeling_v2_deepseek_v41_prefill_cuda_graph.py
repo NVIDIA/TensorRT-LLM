@@ -16,7 +16,7 @@ import pytest
 pytestmark = pytest.mark.cpu_only
 
 
-@pytest.mark.parametrize("target", ["dep2", "dep", "tep8_moe_tp4_ep2"])
+@pytest.mark.parametrize("target", ["dep2", "cep2", "dep", "tep8_moe_tp4_ep2"])
 def test_no_whole_body_prefill_graph(target):
     module = importlib.import_module(
         f"tensorrt_llm._torch.modeling_v2.models.deepseek_v41.flash_nvfp4__sm_103__{target}.modeling"

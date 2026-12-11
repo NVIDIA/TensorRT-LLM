@@ -100,6 +100,9 @@ l0_gb300_multi_gpus:
   - unittest/_torch/modeling_v2/models/deepseek_v41/ops/moe/test_modeling_v2_moe_a2a.py TIMEOUT (30)
   # The same all-to-all against the engine's NVLinkOneSided (its sentinel transport for small steps): bitwise; runs alone.
   - unittest/_torch/modeling_v2/models/deepseek_v41/ops/moe/test_modeling_v2_moe_a2a_vs_stock.py TIMEOUT (20)
+  # DeepSeek-V4.1-Flash cep2 (opt-in attention-CP context role): 2-rank KV replica & parity unit test, and whole-model GSM8K + long-context gate.
+  - unittest/_torch/modeling_v2/models/deepseek_v41/flash_nvfp4__sm_103__cep2/test_modeling_v2_cep2_attention_cp.py TIMEOUT (30)
+  - accuracy/modeling_v2/deepseek_v41/flash_nvfp4__sm_103__cep2/test_accuracy.py::TestModelingV2DeepseekV41FlashNvfp4Sm103Cep2::test_gsm8k_and_long_context TIMEOUT (60)
   # Covers the GPU cases of tests/unittest/_torch/attention/ on GB300, kernels/ and
   # multi_gpu/ included; its cpu_only cases run on CPU (l0_cpu). The GPU cases of
   # kernels/parallel_hw_agnostic/ run here too, although l0_b200 and l0_b300 ignore that

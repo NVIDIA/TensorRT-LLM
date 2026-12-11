@@ -507,6 +507,11 @@
 # with @NVIDIA/trt-llm-modeling-fallback as a secondary fallback group (only ping
 # this group for review when the primary owner(s) are OOTO).
 
+# DeepSeek-V4.1 CEP2 target (opt-in)
+/tensorrt_llm/_torch/modeling_v2/models/deepseek_v41/flash_nvfp4__sm_103__cep2 @tianyuz-nv @NVIDIA/trt-llm-modeling-fallback
+/tests/unittest/_torch/modeling_v2/models/deepseek_v41/flash_nvfp4__sm_103__cep2 @tianyuz-nv @NVIDIA/trt-llm-modeling-fallback
+/tests/integration/defs/accuracy/modeling_v2/deepseek_v41/flash_nvfp4__sm_103__cep2 @tianyuz-nv @NVIDIA/trt-llm-modeling-fallback
+
 # Qwen3.5 (Qwen3.8-27B), including its native code in csrc/
 /tensorrt_llm/_torch/modeling_v2/models/qwen3_5 @nvchenghaoz @NVIDIA/trt-llm-modeling-fallback
 /tests/unittest/_torch/modeling_v2/models/qwen3_5 @nvchenghaoz @NVIDIA/trt-llm-modeling-fallback

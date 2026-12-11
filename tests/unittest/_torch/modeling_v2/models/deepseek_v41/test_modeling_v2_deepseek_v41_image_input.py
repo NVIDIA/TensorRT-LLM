@@ -25,6 +25,7 @@ _IMG = 129264
 _PKG = "tensorrt_llm._torch.modeling_v2.models.deepseek_v41"
 _TARGETS = {
     "dep2": ("flash_nvfp4__sm_103__dep2", "ModelingV2DeepseekV41FlashNvfp4Sm103Dep2"),
+    "cep2": ("flash_nvfp4__sm_103__cep2", "ModelingV2DeepseekV41FlashNvfp4Sm103Cep2"),
     "dep": ("flash_nvfp4__sm_103__dep", "ModelingV2DeepseekV41FlashNvfp4Sm103Dep"),
     "tep8": (
         "flash_nvfp4__sm_103__tep8_moe_tp4_ep2",

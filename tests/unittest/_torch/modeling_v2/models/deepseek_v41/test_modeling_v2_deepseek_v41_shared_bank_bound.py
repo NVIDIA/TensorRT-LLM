@@ -22,7 +22,7 @@ def _ctx(history: int, rows: int):
     return NS(pos=pos, rid=rid, segs=[(0, rows, 0, history + rows)], nreq=1, floor=None, cache={})
 
 
-@pytest.mark.parametrize("target", ["dep", "dep2"])
+@pytest.mark.parametrize("target", ["dep", "dep2", "cep2"])
 def test_shared_bank_bound(target):
     attn = importlib.import_module(
         f"tensorrt_llm._torch.modeling_v2.models.deepseek_v41.flash_nvfp4__sm_103__{target}.attention"

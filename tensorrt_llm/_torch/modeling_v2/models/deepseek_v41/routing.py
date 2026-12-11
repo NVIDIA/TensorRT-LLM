@@ -23,7 +23,7 @@ from typing import TYPE_CHECKING, Tuple
 from tensorrt_llm.quantization.mode import QuantAlgo
 
 from ..._router_index import NoTarget, engine_kv_cache_quant_algo, routes
-from .limits import dep2_refused, dep_refused, tep8_refused
+from .limits import cep2_refused, dep2_refused, dep_refused, tep8_refused
 
 # sm is part of a target's identity, not a knob: the targets' kernels and their
 # tactics are measured on GB300 only.
@@ -208,12 +208,24 @@ def route(
         # tep8 with the experts split 4 (tensor) x 2 (expert): the generation role. Attention heads are split eight
         # ways, so attention DP must be off. It drives DSpark through the engine's one-model draft worker, or nothing.
         name, refused = "tep8", tep8_refused(model_config, llm_args)
+    elif (
+        mapping.world_size == 2
+        and mapping.tp_size == 2
+        and not mapping.enable_attention_dp
+        and mapping.moe_ep_size == 2
+        and mapping.moe_tp_size == 1
+    ):
+        # cep2: the context role at 2 ranks, scheduled as tensor parallelism. Every rank holds the whole attention
+        # block and the whole KV cache, computes its own slice of each long prompt chunk and writes the other rank's
+        # rows into its cache; the experts are split two ways.
+        name, refused = "cep2", cep2_refused(model_config, llm_args)
     else:
         raise NoTarget(
             f"parallel layout {split}; the deepseek_v41 targets are dep2 (2 ranks, attention DP, "
-            "moe ep2: the context role), dep (8 or 32 ranks, attention DP, moe ep = world "
-            "size: the generation role) and tep8 (8 ranks, tensor-parallel attention without attention "
-            "DP, moe tp4 x ep2: the generation role)"
+            "moe ep2: the context role), cep2 (2 ranks, TP-scheduled attention context parallelism "
+            "without attention DP, moe ep2: the context role, opt-in), dep (8 or 32 ranks, "
+            "attention DP, moe ep = world size: the generation role) and tep8 (8 ranks, "
+            "tensor-parallel attention without attention DP, moe tp4 x ep2: the generation role)"
         )
     if refused:
         raise NoTarget(
@@ -225,6 +237,9 @@ def route(
     if name == "dep2":
         from .flash_nvfp4__sm_103__dep2.modeling import ModelingV2DeepseekV41FlashNvfp4Sm103Dep2
         return ModelingV2DeepseekV41FlashNvfp4Sm103Dep2
+    if name == "cep2":
+        from .flash_nvfp4__sm_103__cep2.modeling import ModelingV2DeepseekV41FlashNvfp4Sm103Cep2
+        return ModelingV2DeepseekV41FlashNvfp4Sm103Cep2
     if name == "dep":
         from .flash_nvfp4__sm_103__dep.modeling import ModelingV2DeepseekV41FlashNvfp4Sm103Dep
         return ModelingV2DeepseekV41FlashNvfp4Sm103Dep

@@ -20,12 +20,12 @@ CORE = NS(_decode="decode", _prefill="prefill")
 WIDE = "wide"  # `_PAGED_MAX_ROWS + 4` rows
 
 
-@pytest.mark.parametrize("target", ["dep", "tep8_moe_tp4_ep2", "dep2"])
+@pytest.mark.parametrize("target", ["dep", "tep8_moe_tp4_ep2", "dep2", "cep2"])
 @pytest.mark.parametrize(
     "rows, uniform, md, want",
     [
         (8, True, dict(num_contexts=0), "decode"),
-        (7, False, dict(num_contexts=0), "decode"),  # dep2: "prefill"
+        (7, False, dict(num_contexts=0), "decode"),  # dep2 / cep2: "prefill"
         (8, True, dict(num_contexts=1), "prefill"),
         (WIDE, True, dict(num_contexts=0), "prefill"),
         (WIDE, True, dict(num_contexts=0, is_cuda_graph=False), "prefill"),
@@ -37,7 +37,7 @@ def test_select_target(target, rows, uniform, md, want):
     mod = importlib.import_module(
         f"tensorrt_llm._torch.modeling_v2.models.deepseek_v41.flash_nvfp4__sm_103__{target}.modeling"
     )
-    if target == "dep2" and not uniform:
-        want = "prefill"  # dep2's decode path takes uniform steps only
+    if target in ("dep2", "cep2") and not uniform:
+        want = "prefill"  # dep2 / cep2 decode path takes uniform steps only
     n = mod._PAGED_MAX_ROWS + 4 if rows == WIDE else rows
     assert mod.ModelingV2Core._select_target(CORE, NS(n=n, uniform=uniform), NS(**md)) == want

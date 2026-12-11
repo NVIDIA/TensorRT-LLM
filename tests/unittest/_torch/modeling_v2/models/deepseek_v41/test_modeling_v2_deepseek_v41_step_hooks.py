@@ -21,6 +21,7 @@ pytestmark = pytest.mark.cpu_only
 _PKG = "tensorrt_llm._torch.modeling_v2.models.deepseek_v41"
 _TARGETS = {
     "dep2": ("flash_nvfp4__sm_103__dep2", "ModelingV2DeepseekV41FlashNvfp4Sm103Dep2"),
+    "cep2": ("flash_nvfp4__sm_103__cep2", "ModelingV2DeepseekV41FlashNvfp4Sm103Cep2"),
     "dep": ("flash_nvfp4__sm_103__dep", "ModelingV2DeepseekV41FlashNvfp4Sm103Dep"),
     "tep8": (
         "flash_nvfp4__sm_103__tep8_moe_tp4_ep2",
@@ -44,6 +45,6 @@ def test_target_declares_the_builtin_hooks(name, spec):
     # The property reads only `spec_config`; a bare stand-in avoids building the model.
     stub = SimpleNamespace(spec_config=object() if spec else None)
     hooks = cls.runtime_hooks.fget(stub)
-    expected = SPEC_STEP_HOOKS if spec and name != "dep2" else STEP_HOOKS
+    expected = SPEC_STEP_HOOKS if spec and name not in ("dep2", "cep2") else STEP_HOOKS
     assert hooks == expected
     assert runtime_hooks_of(SimpleNamespace(runtime_hooks=hooks)) is hooks
