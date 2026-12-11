@@ -67,6 +67,11 @@ def _remap_checkpoint_keys(weights: dict) -> dict:
 
 
 class _FluxLayerNorm(LayerNorm):
+    """LayerNorm with a FLUX-local deterministic compilation policy.
+
+    When inlined, the enclosing compiled caller supplies the compiler options.
+    """
+
     @maybe_compile(dynamic=True, options={"deterministic": True})
     def forward(
         self,
