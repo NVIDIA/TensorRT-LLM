@@ -81,6 +81,31 @@ def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def _mkdir_0700(path: Path) -> None:
+    """Create ``path`` and any missing parent directories with mode 0700 regardless of umask."""
+    if path.is_dir():
+        return
+    if path.exists():
+        path.mkdir(mode=0o700, exist_ok=True)
+        return
+    missing: list[Path] = []
+    cur = path
+    while not cur.exists():
+        missing.append(cur)
+        parent = cur.parent
+        if parent == cur:
+            break
+        cur = parent
+    for directory in reversed(missing):
+        try:
+            os.mkdir(directory, 0o700)
+        except FileExistsError:
+            if not directory.is_dir():
+                raise
+            continue
+        os.chmod(directory, 0o700)
+
+
 class ShardedJsonlRecordWriter(JsonlRecordWriter):
     """Append records to one durable file per shard and account for every record.
 
@@ -168,6 +193,7 @@ class ShardedJsonlRecordWriter(JsonlRecordWriter):
         self._shards: dict[str, dict[str, Any]] = {}
         self._superseded_shards: list[dict[str, Any]] = []
         self._sidecar_task: Optional[asyncio.Task[None]] = None
+        self._finalizing = False
         self._publications = 0
         self._sidecar_errors = 0
         self._publishing: Optional[asyncio.Future[None]] = None
@@ -194,10 +220,10 @@ class ShardedJsonlRecordWriter(JsonlRecordWriter):
 
     async def start(self) -> None:
         """Create the output directory, the drain task and the first sidecar."""
-        if self._output_dir is None or self._task is not None:
+        if self._output_dir is None or self._task is not None or self._closing or self._finalizing:
             return
         try:
-            self._output_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+            _mkdir_0700(self._output_dir)
         except OSError as error:
             logger.error("Disabling %s JSONL output: %s", self._subject, error)
             self._output_dir = None
@@ -232,32 +258,38 @@ class ShardedJsonlRecordWriter(JsonlRecordWriter):
         as ``shutdown``; a batch the write thread still holds may yet land, so its records
         are ``unknown`` rather than claimed either way.
         """
-        if self._task is None or self._closing:
+        if self._task is None or self._closing or self._finalizing:
             return
-        if self._sidecar_task is not None:
-            self._sidecar_task.cancel()
-            await asyncio.gather(self._sidecar_task, return_exceptions=True)
+        self._finalizing = True
+        try:
+            sidecar_task = self._sidecar_task
             self._sidecar_task = None
-        old_queue = self._queue
-        await super().close()
-        leftover = 0
-        while True:
-            try:
-                item = old_queue.get_nowait()
-            except asyncio.QueueEmpty:
-                break
-            if item is not _STOP_SENTINEL:
-                leftover += 1
-        self.dropped["shutdown"] += leftover
-        self.dropped_records += leftover
-        self.unknown += self._in_flight
-        self._in_flight = 0
-        if self._publishing is not None and not self._publishing.done():
-            with contextlib.suppress(Exception):
-                await asyncio.wait_for(
-                    asyncio.shield(self._publishing), timeout=self._shutdown_timeout
-                )
-        await self._publish(closed=True)
+            if sidecar_task is not None:
+                sidecar_task.cancel()
+            old_queue = self._queue
+            await super().close()
+            if sidecar_task is not None:
+                await asyncio.gather(sidecar_task, return_exceptions=True)
+            leftover = 0
+            while True:
+                try:
+                    item = old_queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    break
+                if item is not _STOP_SENTINEL:
+                    leftover += 1
+            self.dropped["shutdown"] += leftover
+            self.dropped_records += leftover
+            self.unknown += self._in_flight
+            self._in_flight = 0
+            if self._publishing is not None and not self._publishing.done():
+                with contextlib.suppress(Exception):
+                    await asyncio.wait_for(
+                        asyncio.shield(self._publishing), timeout=self._shutdown_timeout
+                    )
+            await self._publish(closed=True)
+        finally:
+            self._finalizing = False
 
     # -- serialization --------------------------------------------------------------
 
@@ -362,8 +394,8 @@ class ShardedJsonlRecordWriter(JsonlRecordWriter):
         self.dropped_records += count
 
     def _drop_malformed(self, error: Exception) -> None:
-        self._drop("unserializable", 1)
-        if self.dropped_records == 1 or self.dropped_records % 1000 == 0:
+        self.dropped["unserializable"] += 1
+        if self._record_drop("malformed", 1):
             logger.warning("Dropped malformed %s record: %s", self._subject, error)
 
     def _note_write_error(self, error: str) -> None:
@@ -393,7 +425,7 @@ class ShardedJsonlRecordWriter(JsonlRecordWriter):
         self.unknown += outcome["unknown"]
         if outcome["size_before"] is None:
             return  # nothing reached the file
-        shard = self._shards.get(outcome["file"])
+        shard: Optional[dict[str, Any]] = self._shards.get(outcome["file"])
         if shard is not None and outcome["size_before"] < shard["persisted_end"]:
             # The file is shorter than the last durable append left it: it was replaced or
             # truncated under the writer. The old entry describes bytes that are gone; it
@@ -402,7 +434,7 @@ class ShardedJsonlRecordWriter(JsonlRecordWriter):
             self._superseded_shards.append(shard)
             shard = None
         if shard is None:
-            shard = self._shards[outcome["file"]] = {
+            new_shard: dict[str, Any] = {
                 "file": outcome["file"],
                 # Where this generation's first append to the shard began.
                 "start_offset": outcome["size_before"],
@@ -413,13 +445,16 @@ class ShardedJsonlRecordWriter(JsonlRecordWriter):
                 # many records those bytes touch.
                 "unknown_extents": [],
             }
+            self._shards[outcome["file"]] = new_shard
+            shard = new_shard
         if outcome["isolated"]:
             shard["fragments_isolated"] += 1
         if outcome["end"] is not None:
             shard["persisted_end"] = outcome["end"]
             shard["persisted_records"] += outcome["persisted"]
         if outcome["extent"] is not None:
-            shard["unknown_extents"].append(outcome["extent"])
+            unknown_extents: list[dict[str, Any]] = shard["unknown_extents"]
+            unknown_extents.append(outcome["extent"])
 
     def _append_groups(self, groups: dict[str, list[Any]]) -> None:
         """Encode each group and append it to its shard, durably. Runs on a worker thread.
@@ -487,7 +522,7 @@ class ShardedJsonlRecordWriter(JsonlRecordWriter):
             payload_start: Optional[int] = None
             try:
                 path = self._output_dir / outcome["file"]
-                path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                _mkdir_0700(path.parent)
                 needs_newline = False
                 try:
                     size = path.stat().st_size
@@ -588,7 +623,13 @@ class ShardedJsonlRecordWriter(JsonlRecordWriter):
                 "pending": self.pending,
             },
             "attributes": {"sanitized": self.sanitized_records},
-            "shards": [dict(shard) for shard in (*self._superseded_shards, *self._shards.values())],
+            "shards": [
+                {
+                    **shard,
+                    "unknown_extents": [dict(extent) for extent in shard["unknown_extents"]],
+                }
+                for shard in (*self._superseded_shards, *self._shards.values())
+            ],
             "errors": {
                 "write_errors": self._write_error_count,
                 "last_error": self._last_error,
@@ -652,9 +693,10 @@ class ShardedJsonlRecordWriter(JsonlRecordWriter):
     def _write_sidecar(self, document: dict[str, Any]) -> None:
         assert self._output_dir is not None
         directory = self._output_dir / SIDECAR_DIR
-        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-        final = directory / f"{self.generation}.json"
-        partial = directory / f".{self.generation}.json.partial"
+        _mkdir_0700(directory)
+        generation = document["generation"]
+        final = directory / f"{generation}.json"
+        partial = directory / f".{generation}.json.partial"
         descriptor = os.open(partial, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(descriptor, "w", encoding="utf-8") as output:
             json.dump(document, output, separators=(",", ":"))

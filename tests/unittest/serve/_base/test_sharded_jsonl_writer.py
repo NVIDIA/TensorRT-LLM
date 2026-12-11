@@ -33,8 +33,8 @@ import threading
 from pathlib import Path
 
 import pytest
+from test_common.serve.logging_utils import capture_trtllm_logs, wait_until
 
-from tensorrt_llm.logger import logger
 from tensorrt_llm.serve._base import sharded_jsonl_writer
 from tensorrt_llm.serve._base.sharded_jsonl_writer import (
     DROP_REASONS,
@@ -127,35 +127,14 @@ def totals_agree(writer):
     return writer.dropped_records == sum(writer.dropped.values())
 
 
-async def until(predicate, timeout=5.0):
-    deadline = asyncio.get_running_loop().time() + timeout
-    while not predicate():
-        assert asyncio.get_running_loop().time() < deadline, "condition never became true"
-        await asyncio.sleep(0.01)
+until = wait_until
 
 
 @pytest.fixture()
-def logged():
+def logged(monkeypatch):
     """Capture the warnings and errors the TRT-LLM logger emits, as (level, message) pairs."""
-    messages = []
-
-    class Capture(logging.Handler):
-        def emit(self, record):
-            messages.append((record.levelname, record.getMessage()))
-
-    handler = Capture(level=logging.WARNING)
-    stdlib_logger = logger._logger
-    previous_level = stdlib_logger.level
-    previous_min_severity = logger._min_severity
-    stdlib_logger.addHandler(handler)
-    stdlib_logger.setLevel(logging.WARNING)
-    logger._min_severity = "warning"
-    try:
+    with capture_trtllm_logs(monkeypatch, level=logging.WARNING) as messages:
         yield messages
-    finally:
-        logger._min_severity = previous_min_severity
-        stdlib_logger.setLevel(previous_level)
-        stdlib_logger.removeHandler(handler)
 
 
 class _CutWrite:
@@ -804,3 +783,55 @@ def test_verify_shards_reports_a_missing_file_and_a_short_range(tmp_path):
     present, missing = verify_shards(str(tmp_path), document)
     assert (present["records"], present["short"], present["size"]) == (1, True, 8)
     assert missing["error"].startswith("FileNotFoundError")
+
+
+@pytest.mark.asyncio
+async def test_nested_directories_all_get_0700_under_permissive_umask(tmp_path):
+    nested_root = tmp_path / "outer" / "inner"
+    previous_umask = os.umask(0o022)
+    try:
+        writer = await started(nested_root)
+        writer.submit(record(0, key="a/b/c/requests"))
+        await writer.close()
+    finally:
+        os.umask(previous_umask)
+
+    for directory in (
+        tmp_path / "outer",
+        nested_root,
+        nested_root / "a",
+        nested_root / "a" / "b",
+        nested_root / "a" / "b" / "c",
+        nested_root / SIDECAR_DIR,
+    ):
+        assert directory.stat().st_mode & 0o777 == 0o700, directory
+
+
+@pytest.mark.asyncio
+async def test_malformed_warning_is_not_suppressed_by_earlier_queue_drop(tmp_path, logged):
+    writer = await started(tmp_path)
+    writer._drop("queue_full", 1)
+    writer.submit({"shard": KEY, "bad": float("nan")})
+    await writer.close()
+
+    assert any("malformed" in msg.lower() for _, msg in logged), logged
+
+
+@pytest.mark.asyncio
+async def test_accounting_deep_copies_unknown_extents_and_concurrent_close_is_safe(tmp_path):
+    writer = await started(tmp_path)
+    writer._shards[SHARD] = {
+        "file": SHARD,
+        "start_offset": 0,
+        "persisted_end": 0,
+        "persisted_records": 0,
+        "fragments_isolated": 0,
+        "unknown_extents": [{"start": 0, "landed": 4, "records": 1}],
+    }
+    snapshot = writer.accounting(closed=False)
+    writer._shards[SHARD]["unknown_extents"].append({"start": 4, "landed": 2, "records": 1})
+    assert len(snapshot["shards"][0]["unknown_extents"]) == 1
+
+    await asyncio.gather(writer.close(), writer.close())
+    assert writer._task is None
+    assert not writer._closing
