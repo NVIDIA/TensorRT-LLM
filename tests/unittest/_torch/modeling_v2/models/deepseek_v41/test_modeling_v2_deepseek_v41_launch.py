@@ -37,8 +37,8 @@ def test_an_installed_wheel_keeps_the_checkout_off_the_path(monkeypatch, tmp_pat
     "launcher, entry",
     [
         (
-            "flash_nvfp4__sm_103__dep/ops/moe/_cute_dsl_megamoe_nvfp4_op_matrix.py",
-            "flash_nvfp4__sm_103__dep/ops/moe/test_modeling_v2_cute_dsl_megamoe_nvfp4.py",
+            "ops/moe/_cute_dsl_megamoe_nvfp4_op_matrix.py",
+            "ops/moe/test_modeling_v2_cute_dsl_megamoe_nvfp4.py",
         ),
         ("ops/moe/_moe_a2a_op_matrix.py", "ops/moe/test_modeling_v2_moe_a2a.py"),
         ("ops/moe/_moe_a2a_vs_stock.py", "ops/moe/test_modeling_v2_moe_a2a_vs_stock.py"),
@@ -66,26 +66,69 @@ def test_deadlines_end_before_the_ci_timeouts(launcher, entry):
 
 
 @pytest.mark.parametrize(
-    "launcher",
+    "launcher, devices, extra_env",
     [
-        "flash_nvfp4__sm_103__dep/ops/moe/_cute_dsl_megamoe_nvfp4_op_matrix.py",
-        "ops/moe/_moe_a2a_op_matrix.py",
-        "ops/moe/_moe_a2a_vs_stock.py",
-        "_megamoe_target_layer_matrix.py",
-        "_megamoe_placement_invariance.py",
+        ("ops/moe/_cute_dsl_megamoe_nvfp4_op_matrix.py", "0,1,2,3", {}),
+        ("ops/moe/_moe_a2a_op_matrix.py", "0,1", {}),
+        ("ops/moe/_moe_a2a_vs_stock.py", "0,1", {}),
+        ("_megamoe_target_layer_matrix.py", "0,1,2,3", {"TARGET": "dep"}),
+        ("_megamoe_placement_invariance.py", "0,1,2,3", {"TARGET": "dep"}),
     ],
 )
-def test_mpirun_launchers_allow_root_containers(launcher):
-    """CI containers run as root; every standalone mpirun launcher must pass --allow-run-as-root."""
-    src = (_HERE / launcher).read_text()
-    assert "--allow-run-as-root" in src, f"{launcher} omits --allow-run-as-root for PRRTE"
+def test_mpirun_launchers_allow_root_containers(monkeypatch, launcher, devices, extra_env):
+    """CI containers run as root; every standalone mpirun launcher must pass --allow-run-as-root before Python."""
+    import importlib.util
+    import subprocess
+    import sys
+
+    import torch
+
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", devices)
+    for key, value in extra_env.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    seen = []
+
+    class _Done:
+        pid = 1
+
+        def wait(self, timeout=None):
+            return 0
+
+    def fake_popen(cmd, *args, **kwargs):
+        seen.append(list(cmd))
+        return _Done()
+
+    monkeypatch.setattr(subprocess, "Popen", fake_popen)
+    path = _HERE / launcher
+    spec = importlib.util.spec_from_file_location(f"_launch_check_{path.stem}", path)
+    mod = importlib.util.module_from_spec(spec)
+    assert spec is not None and spec.loader is not None
+    spec.loader.exec_module(mod)
+    mod._spawn_ranks()
+    assert len(seen) == 1, seen
+    cmd = seen[0]
+    assert cmd[0] == "mpirun", cmd
+    assert "--allow-run-as-root" in cmd, f"{launcher} omits --allow-run-as-root: {cmd}"
+    assert cmd.index("--allow-run-as-root") < cmd.index(sys.executable), cmd
 
 
 def test_moe_a2a_worker_adds_modeling_v2_root_for_fp4_helpers():
-    """`_fp4_moe_test_utils` imports `_precision` / `_validating` from `tests/unittest/_torch/modeling_v2`."""
+    """`_add_moe_test_helper_paths` makes `_precision` and `_validating` importable in an isolated worker process."""
+    import subprocess
+    import sys
+
     launcher = _HERE / "ops/moe/_moe_a2a_op_matrix.py"
-    mv2_tests = launcher.resolve().parents[4]
-    assert (mv2_tests / "_precision.py").is_file()
-    assert (mv2_tests / "moe" / "_fp4_moe_test_utils.py").is_file()
-    src = launcher.read_text()
-    assert "mv2_tests" in src and 'mv2_tests / "moe"' in src
+    code = (
+        "import importlib.util, sys, types; "
+        "t = types.ModuleType('torch'); t.Generator = t.Tensor = object; sys.modules['torch'] = t; "
+        f"spec = importlib.util.spec_from_file_location('_m', {str(launcher)!r}); "
+        "mod = importlib.util.module_from_spec(spec); "
+        "spec.loader.exec_module(mod); "
+        "mod._add_moe_test_helper_paths(); "
+        "assert importlib.util.find_spec('_precision') is not None; "
+        "assert importlib.util.find_spec('_validating') is not None; "
+        "assert importlib.util.find_spec('_fp4_moe_test_utils') is not None"
+    )
+    done = subprocess.run([sys.executable, "-I", "-c", code], capture_output=True, text=True)
+    assert done.returncode == 0, done.stderr

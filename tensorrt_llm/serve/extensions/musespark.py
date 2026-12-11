@@ -70,6 +70,10 @@ class MuseSparkServingExtension(ServingExtension):
     def normalize_reasoning_effort(self, effort: str) -> Optional[str]:
         return normalize_musespark_effort(effort)
 
+    def decision_unavailable_reason(self) -> Optional[str]:
+        """Muse Spark always opens a recipient/reasoning header before the answer."""
+        return "Muse Spark emits reasoning and recipient headers before the answer token"
+
     def apply_chat_extensions(self, request: ChatCompletionRequest) -> None:
         """Route a request-level `reasoning_effort` to the template kwargs.
 
