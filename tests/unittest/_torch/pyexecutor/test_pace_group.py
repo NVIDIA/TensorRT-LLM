@@ -105,7 +105,8 @@ def _wake_channel(receive: bool) -> remote_wake.Channel:
 def _wake_pair():
     """A connected wake-only NIQL TCP pair on loopback: (writer, reader). A setup that fails
     closes what it opened, except a reader whose admit thread may still be in NIQL's connect on
-    it, which stays open for the process's exit."""
+    it, which stays open for the process's exit. The admit thread uses the reader and the
+    writer's blob alone, so the writer can close whatever that thread is doing."""
     _needs_niql()
     reader = _wake_channel(receive=True)
     writer = admit = None
@@ -113,9 +114,8 @@ def _wake_pair():
         writer = _wake_channel(receive=False)
         deadline = time.monotonic() + 5
         admitted = []
-        admit = threading.Thread(
-            target=lambda: admitted.append(reader.connect(writer.blob(), deadline))
-        )
+        blob = writer.blob()
+        admit = threading.Thread(target=lambda: admitted.append(reader.connect(blob, deadline)))
         admit.start()
         writer.connect(reader.blob(), deadline)
         admit.join(5)
@@ -432,13 +432,15 @@ def test_a_relay_under_backpressure_does_not_keep_the_follower_from_go():
         assert relay.calls == ["send_nowait"]
     finally:
         relay.release.set()
-        leader.close()  # its go end's close wakes a follower still waiting
-        if thread is not None:
-            thread.join(5)
-        if thread is None or not thread.is_alive():
-            follower.close()
-            _close_doorbells(follow)
-        _close_doorbells(lead)
+        try:
+            leader.close()  # its go end's close wakes a follower still waiting
+        finally:
+            if thread is not None:
+                thread.join(5)
+            if thread is None or not thread.is_alive():
+                follower.close()
+                _close_doorbells(follow)
+            _close_doorbells(lead)
 
 
 def test_a_deadline_the_leader_registered_ends_the_groups_pace_by_then(ranks):
@@ -498,7 +500,7 @@ def test_a_follower_leaves_within_its_bound_when_the_leader_is_killed_on_the_nod
     holder.start()
     # The holder has its own end, so a holder that fails before it sends ends the receive.
     child.close()
-    progress = None
+    progress = follower = thread = None
     try:
         if not parent.poll(10):
             raise TimeoutError("no word from the holder process")
@@ -514,10 +516,16 @@ def test_a_follower_leaves_within_its_bound_when_the_leader_is_killed_on_the_nod
         assert ended, "the follower's pace did not return normally"
         took = ended[0] - start
         assert pace_group.FOLLOWER_BOUND_S - 0.05 <= took < pace_group.FOLLOWER_BOUND_S + 1.0
-        follower.close()
     finally:
-        if progress is not None:
-            _close_doorbells(progress)
+        # The follower's word and doorbell close only once its pace has left them; a pace still
+        # waiting keeps them for the process's exit.
+        if thread is not None:
+            thread.join(5)
+        if thread is None or not thread.is_alive():
+            if follower is not None:
+                follower.close()
+            if progress is not None:
+                _close_doorbells(progress)
         parent.close()
         holder.join(5)
         if holder.is_alive():
@@ -608,14 +616,16 @@ def test_a_follower_leaves_at_once_when_the_leaders_tcp_end_closes():
         thread.join(5)
         assert ended and ended[0] - start < pace_group.FOLLOWER_BOUND_S / 4
     finally:
-        leader.close()
-        if thread is not None:
-            thread.join(5)
-        # The follower's endpoint closes only once its pace has left it.
-        if thread is None or not thread.is_alive():
-            follower.close()
-            _close_doorbells(follow)
-        _close_doorbells(lead)
+        try:
+            leader.close()
+        finally:
+            if thread is not None:
+                thread.join(5)
+            # The follower's endpoint closes only once its pace has left it.
+            if thread is None or not thread.is_alive():
+                follower.close()
+                _close_doorbells(follow)
+            _close_doorbells(lead)
 
 
 def test_a_relay_from_a_closed_follower_does_not_raise():
@@ -894,14 +904,16 @@ def test_go_reaches_every_remote_follower_and_the_node_in_one_call():
         for (_, reader), (_, _, key) in zip(pairs, go):
             assert remote_wake.open_pace(key, reader.receive(time.monotonic() + 5), go=True) == 3
     finally:
-        leader.close()  # its word's close wakes a waiter still parked
-        if waiter is not None and waiter.ident is not None:
-            waiter.join(35)
-        if waiter is None or not waiter.is_alive():
-            peer.close()
-        for _, reader in pairs:
-            reader.close()
-        os.close(lead.fileno())
+        try:
+            leader.close()  # its word's close wakes a waiter still parked
+        finally:
+            if waiter is not None and waiter.ident is not None:
+                waiter.join(35)
+            if waiter is None or not waiter.is_alive():
+                peer.close()
+            for _, reader in pairs:
+                reader.close()
+            os.close(lead.fileno())
 
 
 def test_a_gone_tcp_follower_does_not_hold_up_another_ones_go():
@@ -1443,15 +1455,17 @@ def test_a_tcp_relay_landing_while_the_leader_reads_another_end_ends_the_next_pa
         leader.pace(3, lead.rings(), 0.3)
         assert time.monotonic() - start >= 0.25
     finally:
-        leader.close()
-        # The relayer sends on the first writer, which closes only once the relayer has ended;
-        # otherwise it stays open for the process's exit.
-        if relayer is not None:
-            relayer.join(5)
-        for k, (writer, _) in enumerate(pairs):
-            if k or relayer is None or not relayer.is_alive():
-                writer.close()
-        os.close(lead.fileno())
+        try:
+            leader.close()
+        finally:
+            # The relayer sends on the first writer, which closes only once the relayer has
+            # ended; otherwise it stays open for the process's exit.
+            if relayer is not None:
+                relayer.join(5)
+            for k, (writer, _) in enumerate(pairs):
+                if k or relayer is None or not relayer.is_alive():
+                    writer.close()
+            os.close(lead.fileno())
 
 
 def test_a_failed_relay_end_ends_the_leaders_pace_at_once():
@@ -2700,7 +2714,14 @@ def _relaying_follower(relay: _HeldRelay):
     follower._relayed = False
     sender = threading.Thread(target=follower.relay)
     sender.start()
-    assert relay.sending.wait(5), "the relay did not start sending"
+    if not relay.sending.wait(5):
+        # Release the sender; its channel and doorbell close only once it has left.
+        relay.release.set()
+        sender.join(5)
+        if not sender.is_alive():
+            follower.close()
+            _close_doorbells(follow)
+        pytest.fail("the relay did not start sending")
     return follow, follower, sender
 
 
@@ -2768,22 +2789,26 @@ def test_relays_on_one_channel_never_overlap_and_never_wait():
     follow, follower, sender = _relaying_follower(relay)
     second = None
     try:
-        with follower._lock:  # the next pace opens its claim, as _follow does
-            follower._epoch, follower._relayed = 2, False
-        second = threading.Thread(target=follower.relay)
-        second.start()
-        second.join(1)
-        assert not second.is_alive(), "the second relay waited for the first"
-        assert relay.most == 1, "two relays were in the channel's send at once"
-        assert relay.events == ["send"]
+        try:
+            with follower._lock:  # the next pace opens its claim, as _follow does
+                follower._epoch, follower._relayed = 2, False
+            second = threading.Thread(target=follower.relay)
+            second.start()
+            second.join(1)
+            assert not second.is_alive(), "the second relay waited for the first"
+            assert relay.most == 1, "two relays were in the channel's send at once"
+            assert relay.events == ["send"]
+        finally:
+            relay.release.set()
+            sender.join(5)
+            if second is not None and second.ident is not None:
+                second.join(5)
+        with follower._lock:
+            follower._epoch, follower._relayed = 3, False
+        follower.relay()
+        assert relay.events == ["send", "sent", "send", "sent"] and relay.most == 1
     finally:
-        relay.release.set()
-        sender.join(5)
-        if second is not None and second.ident is not None:
-            second.join(5)
-    with follower._lock:
-        follower._epoch, follower._relayed = 3, False
-    follower.relay()
-    assert relay.events == ["send", "sent", "send", "sent"] and relay.most == 1
-    follower.close()
-    _close_doorbells(follow)
+        # The channel and doorbell close only once no relay is still in them.
+        if not sender.is_alive() and (second is None or not second.is_alive()):
+            follower.close()
+            _close_doorbells(follow)
