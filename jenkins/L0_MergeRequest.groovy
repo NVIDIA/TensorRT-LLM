@@ -1986,6 +1986,8 @@ def getMultiGpuFileChanged(pipeline, testFilter, globalVars)
         "tensorrt_llm/bench/benchmark/visual_gen.py",
         "tensorrt_llm/evaluate/json_mode_eval.py",
         "tensorrt_llm/evaluate/mmlu.py",
+        "tensorrt_llm/commands/serve_cli/_disagg_fleet.py",
+        "tensorrt_llm/commands/serve_cli/disaggregated.py",
         "tensorrt_llm/disaggregated_params.py",
         "tensorrt_llm/executor/",
         "tensorrt_llm/functional.py",
