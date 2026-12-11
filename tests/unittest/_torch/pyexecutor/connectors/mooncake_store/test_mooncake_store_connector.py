@@ -1418,6 +1418,64 @@ def test_worker_reports_a_pass_with_only_confirmations(store_config, fake_store,
         assert worker.take_submitted_saves() == {4, 7}
 
 
+# ---- put retries ----
+
+
+def _fail_first_put(fake_store, monkeypatch, index, *, raises=False):
+    """Refuse key ``index`` of the first put, or raise after storing it; later puts succeed."""
+    store_put = fake_store.batch_put_from_multi_buffers
+
+    def put(keys, *args, **kwargs):
+        results = store_put(keys, *args, **kwargs)
+        if len(fake_store.put_calls) == 1:
+            if raises:
+                raise RuntimeError("put timed out")
+            fake_store.objects.discard(keys[index])
+            results[index] = -200
+        return results
+
+    monkeypatch.setattr(fake_store, "batch_put_from_multi_buffers", put)
+    # Keep the retry window open however slow the test runs.
+    monkeypatch.setattr(worker_module, "SAVE_RETRY_WINDOW_SECONDS", 3600.0)
+
+
+def test_worker_retries_only_a_refused_page(store_config, fake_store, monkeypatch):
+    _fail_first_put(fake_store, monkeypatch, 1)
+    with make_worker(fake_store, layout=make_layout()) as worker:
+        _save_two_pages(worker)
+        first, retry = [call[0] for call in fake_store.put_calls]
+        assert retry == first[1:]
+        assert set(first) <= fake_store.objects
+
+
+def test_worker_does_not_put_again_a_page_a_raising_put_stored(
+    store_config, fake_store, monkeypatch
+):
+    _fail_first_put(fake_store, monkeypatch, 0, raises=True)
+    with make_worker(fake_store, layout=make_layout()) as worker:
+        _save_two_pages(worker)
+        assert len(fake_store.put_calls) == 1
+
+
+def test_worker_starts_no_retry_past_the_window(store_config, fake_store, monkeypatch):
+    _fail_first_put(fake_store, monkeypatch, 1)
+    monkeypatch.setattr(worker_module, "SAVE_RETRY_WINDOW_SECONDS", 0.0)
+    with make_worker(fake_store, layout=make_layout()) as worker:
+        _save_two_pages(worker)
+        assert len(fake_store.put_calls) == 1
+
+
+def test_worker_retry_names_only_the_retried_pages_groups(store_config, fake_store, monkeypatch):
+    built = _record_put_configs(monkeypatch)
+    set_pool_setting(store_config, soft_pin_ttl_ms=5000, group_blocks=True)
+    _fail_first_put(fake_store, monkeypatch, 0)
+    with make_worker(fake_store, layout=make_layout()) as worker:
+        hashes = [bytes([index]) * 16 for index in range(2)]
+        _save_two_pages(worker)
+        groups = [worker._namespaces[0].group(digest) for digest in hashes]
+    assert [entry.group_ids for entry in built] == [["probe"], groups, groups[:1]]
+
+
 # ---- soft-pinned and grouped puts ----
 
 
