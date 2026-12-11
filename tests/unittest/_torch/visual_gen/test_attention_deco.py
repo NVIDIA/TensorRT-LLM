@@ -952,7 +952,8 @@ def test_deco_basis_spans_the_leading_eigenspace(
     of as many leading eigenvectors. The rows give a Gram matrix whose nearly equal eigenvalues
     run across the last direction of a term, and then fewer distinct rows than directions. Two
     further cases give each operand its own row set and exceed one Gram part in both kernel
-    families. A last call is cross-attention, with the rows of K in a longer sequence."""
+    families. The last calls are cross-attention, with the rows of K in a longer sequence, as a pair
+    and as one tensor for both operands."""
     device = require_deco_kernels()
     max_channels = deco_attention.max_comp_channels()
     r_q, r_k = rank or (max_channels // 2, max_channels // 2)
@@ -986,6 +987,15 @@ def test_deco_basis_spans_the_leading_eigenspace(
     basis = operands.basis if isinstance(operands.basis, tuple) else (operands.basis,)
     share_gap, deviation = _basis_gaps(q, k, rows, basis, terms)
     assert share_gap <= 1e-5 and deviation <= 1e-5, (share_gap, deviation)
+    # One row tensor for both operands gives the basis of a pair of equal tensors: K takes its
+    # rows past the length of Q, and Q takes its last row for them.
+    shared = rounds + (seq_len - HEAD_DIM)
+    bases_of_calls = []
+    for rows in (shared, (shared, shared.clone())):
+        operands = deco_attention.prepare(q, k, v, workspace, "fp8", rank, rows=rows, bases=bases)
+        basis = operands.basis if isinstance(operands.basis, tuple) else (operands.basis,)
+        bases_of_calls.append([u.clone() for u in basis])
+    assert all(torch.equal(a, b) for a, b in zip(*bases_of_calls))
 
 
 def test_deco_large_caller_draw_follows_the_scores(require_deco_kernels) -> None:

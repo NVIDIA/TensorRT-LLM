@@ -848,6 +848,7 @@ def test_static_fp8_gen_attention_runs_on_deco(
     assert kernel_calls == [(q_shape, (1, text_len + gen_len, num_heads, head_dim))]
     (q, k, v, attn_out) = backend_calls[0]
     assert q.shape == q_shape and k.shape == v.shape == (1, text_len + gen_len, *und_shape[2:])
+    assert torch.equal(k[:, :text_len], k_und) and torch.equal(v[:, :text_len], v_und)
     k, v = (x.float().repeat_interleave(num_heads // num_kv_heads, dim=2) for x in (k, v))
     ref = torch.nn.functional.scaled_dot_product_attention(
         q.float().transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
