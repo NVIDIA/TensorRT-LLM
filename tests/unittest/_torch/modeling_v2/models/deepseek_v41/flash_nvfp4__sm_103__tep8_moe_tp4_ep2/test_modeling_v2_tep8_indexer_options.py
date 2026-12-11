@@ -21,9 +21,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[3]))  # _validating
 from _v41_util import overlap  # noqa: E402
 from test_modeling_v2_csa2_indexer_decode import TOPK, _decode_cell  # noqa: E402
 
-from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.flash_nvfp4__sm_103__tep8_moe_tp4_ep2.ops.attention.csa2_logits_schedule import (  # noqa: E402,E501
-    csa2_logits_schedule,
-)
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_consumer_schedule import (  # noqa: E402
     csa2_consumer_schedule,
 )
@@ -32,6 +29,9 @@ from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_inde
 )
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_indexer_descriptors import (  # noqa: E402,E501
     csa2_indexer_descriptors,
+)
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_logits_schedule import (  # noqa: E402,E501
+    csa2_logits_schedule,
 )
 
 pytestmark = pytest.mark.skipif(

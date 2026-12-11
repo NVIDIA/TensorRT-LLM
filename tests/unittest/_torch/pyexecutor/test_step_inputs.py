@@ -715,11 +715,11 @@ def test_threads_with_their_own_packs_keep_them_apart():
     assert dsts[1].tolist() == [2] * 4
 
 
-def _random_pack_run(parallel: bool, seed: int, overlap: bool):
+def _random_pack_run(parallel: bool, seed: int, overlap: bool, cpp: bool = False):
     """Stage a fixed random mix of host copies (2-D page-table rows included) and device copies that read a host
     copy's destination; return every destination after the flush."""
     g = torch.Generator().manual_seed(seed)
-    pack = StepInputPack(_device(), parallel_scatter=parallel)
+    pack = StepInputPack(_device(), parallel_scatter=parallel, cpp_scatter=cpp)
     big = _zeros(4096)
     table = torch.zeros((8, 64), dtype=torch.int32, device=_device())
     out = _zeros(256)
@@ -787,6 +787,30 @@ def test_parallel_scatter_is_bitwise_for_every_copy_count(count):
     assert torch.equal(mirror.cpu(), values.flatten())
     variants = _compiled_variants(step_inputs._parallel_scatter_kernel)
     assert variants in (-1, 1, 2), variants  # at most one per DEVICE_SRC
+
+
+@pytest.mark.parametrize("overlap", [False, True], ids=["disjoint", "overlapping"])
+@pytest.mark.parametrize("seed", [0])
+def test_cpp_scatter_writes_what_the_parallel_scatter_writes_without_triton(
+    seed, overlap, monkeypatch
+):
+    """cpp_scatter: an order-free pack takes the native serial scatter instead of the Triton parallel one."""
+    from triton.runtime import jit
+
+    parallel = _random_pack_run(True, seed, overlap)
+    launches = []
+    run = jit.JITFunction.run
+
+    def counted(fn, *args, **kwargs):
+        launches.append(fn)
+        return run(fn, *args, **kwargs)
+
+    monkeypatch.setattr(jit.JITFunction, "run", counted)
+    native = _random_pack_run(True, seed, overlap, cpp=True)
+    monkeypatch.undo()
+    for a, b in zip(parallel, native):
+        assert torch.equal(a, b)
+    assert launches == []
 
 
 def test_parallel_scatter_only_for_order_free_packs():

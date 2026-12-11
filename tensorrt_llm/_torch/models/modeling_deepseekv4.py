@@ -1741,11 +1741,17 @@ def full_tp_shared_expert_weights(shared_experts: GatedMLP, piece: int, pieces: 
 
 
 def full_tp_shared_expert_forward(
-    x: torch.Tensor, weights, swiglu_limit: Optional[float]
+    x: torch.Tensor,
+    weights,
+    swiglu_limit: Optional[float],
+    *,
+    use_sm103_fast_fc1: bool = False,
 ) -> torch.Tensor:
     """One rank's piece of the shared expert: its unscaled share of the TP all-reduce's sum."""
+    from ..flashinfer_utils import get_env_enable_pdl
     from ..modules.low_m_gemm import mxfp8_lowm_linear, swiglu_out_supported
     from ..modules.swiglu import swiglu
+    from ..moe.fused_moe.trtllm_gen.decode_moe import sm103_lowm_moe_supported
 
     w13, s13, w2, s2 = weights
     sm107_fusion = (
@@ -1758,6 +1764,36 @@ def full_tp_shared_expert_forward(
     if (is_blackwell_datacenter() or sm107_fusion) and swiglu_out_supported(
         x.shape[0], x.shape[1], w13, swiglu_limit
     ):
+        if (
+            use_sm103_fast_fc1
+            and 1 <= x.shape[0] <= 8
+            and x.shape[1] == 5120
+            and w13.shape[0] % 16 == 0
+            and swiglu_limit is not None
+            and swiglu_limit < float("inf")
+            and sm103_lowm_moe_supported(x.device)
+            and x.dtype == torch.bfloat16
+            and x.is_contiguous()
+            and x.data_ptr() % 16 == 0
+            and w13.dtype == torch.float8_e4m3fn
+            and w13.is_contiguous()
+            and w13.data_ptr() % 16 == 0
+            and s13.dtype == torch.uint8
+            and s13.is_contiguous()
+            and s13.shape == (w13.shape[0], 160)
+        ):
+            hidden = torch.empty(
+                (x.shape[0], w13.shape[0] // 2), dtype=torch.bfloat16, device=x.device
+            )
+            torch.ops.trtllm.sm103_fast_shared_fc1_swiglu(
+                x,
+                w13.view(torch.uint8),
+                s13,
+                float(swiglu_limit),
+                hidden,
+                enable_pdl=bool(get_env_enable_pdl()),
+            )
+            return mxfp8_lowm_linear(hidden, w2, s2, mma_options=mma_options)
         # Dependents wait before reading hidden; SM107 lets their weight loads start earlier.
         hidden = mxfp8_lowm_linear(
             x,
@@ -1923,6 +1959,11 @@ class DeepseekV4MoE(nn.Module):
         )
         # (piece, pieces) of this rank's shared-expert shard that its decode forwards run, and
         # their weights once built; the shard's tp_size // shared_tp_size replicas take one each.
+        from ..moe.fused_moe.impl_contract import MoEDecodeOptions
+
+        self._sm103_fast_shared_fc1 = MoEDecodeOptions.of(
+            model_config.extra_attrs
+        ).sm103_fast_shared_fc1
         self._full_tp_shared_piece = None
         self._full_tp_shared_weights = None
         if self.shared_output_scale is not None:
@@ -2323,7 +2364,10 @@ class DeepseekV4MoE(nn.Module):
             weights = None if fp8_1x128 is not None else self._full_tp_shared(hidden_states)
             if weights is not None:
                 return full_tp_shared_expert_forward(
-                    hidden_states, weights, self.shared_experts.swiglu_limit
+                    hidden_states,
+                    weights,
+                    self.shared_experts.swiglu_limit,
+                    use_sm103_fast_fc1=self._sm103_fast_shared_fc1,
                 )
             # The FP8 projection would quantize these same bytes itself.
             shared_output = self.shared_experts(
@@ -3548,6 +3592,7 @@ class DeepseekV4Model(DecoderModel):
             request_ids=attn_metadata.request_ids,
             seq_lens_host=attn_metadata.seq_lens,
             max_seq_len=getattr(attn_metadata.kv_cache_manager, "max_seq_len", None),
+            graph_shape=getattr(attn_metadata, "is_cuda_graph", False),
             **({"token_mask": token_mask} if token_mask is not None else {}),
         )
 
