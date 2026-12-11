@@ -32,7 +32,7 @@ from tensorrt_llm._torch.visual_gen.pipeline_registry import PipelineComponent
 from tensorrt_llm._utils import mpi_disabled
 from tensorrt_llm.logger import logger
 
-from ..components.dense_attention import PADDED_ATTENTION
+from ..components.attention_adapters import PADDED_ATTENTION
 from ..components.linear import TensorParallelSubgroup
 from ..components.text_encoder import encode_text_tokens
 from ..components.transformer import (

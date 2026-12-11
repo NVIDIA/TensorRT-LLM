@@ -881,7 +881,8 @@ class FlashInferMXFP8GemmRunner(TunableRunner):
 
 
 def _choose_mxfp8_tactic(custom_op: str,
-                         runner: TunableRunner,
+                         runner: Union[MXFP8GemmUnifiedRunner,
+                                       MXFP8QuantizeRunner],
                          inputs: List[torch.Tensor],
                          tune: Optional[bool] = None):
     """Pick this token bucket's tactic; ``tune`` profiles on a cache miss (None: inside

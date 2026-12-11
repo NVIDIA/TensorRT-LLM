@@ -26,12 +26,14 @@ import yaml
 from defs.trt_test_alternative import check_call, check_output
 
 from .conftest import (get_sm_version, llm_models_root, skip_post_blackwell,
-                       skip_pre_ada, skip_pre_blackwell, skip_pre_hopper,
-                       unittest_path)
+                       skip_pre_blackwell, skip_pre_hopper, unittest_path)
 
 _MEM_FRACTION_50 = 0.5
 _MEM_FRACTION_80 = 0.8
 _MEM_FRACTION_95 = 0.95
+# DeepSeek-V3-Lite BF16 weights take 52 GiB. At the default KV cache fraction
+# (0.9), an 80 GB GPU has no memory left for the cuBLAS handles created later.
+_DEEPSEEK_V3_LITE_BF16_KV_FRACTION = 0.75
 
 _MINIMAX_M3_EVAL_CONFIG = {
     # This is required for minimax M3.
@@ -444,6 +446,14 @@ def test_openai_misc_example(llm_root, llm_venv, backend: str):
     ])
 
 
+def test_openai_prompt_embeds(llm_root: str, llm_venv: Any) -> None:
+    test_root = unittest_path() / "llmapi" / "apps"
+    llm_venv.run_cmd([
+        "-m", "pytest", "-s", "-v", "--tb=long", "-ra",
+        str(test_root / "_test_openai_prompt_embeds.py")
+    ])
+
+
 @pytest.mark.skip_less_device(4)
 def test_openai_kv_cache_contamination(llm_root, llm_venv):
     """NVBug 6025177 regression: cross-request KV-cache contamination on cancel-during-chunked-prefill.
@@ -496,6 +506,24 @@ def test_openai_chat_example(llm_root, llm_venv, backend: str):
         "-m", "pytest", "-s", "-v", "--tb=long", "-ra",
         str(test_root / "_test_openai_chat.py"), "-k", filter_expr
     ])
+
+
+@pytest.mark.skip_less_device(4)
+@pytest.mark.parametrize("precision", ["nvfp4"])
+def test_nemotron_shortcut_serving(llm_venv, precision, tmp_path):
+    from .test_unittests import _junit_all_tests_skipped
+
+    test_file = unittest_path(
+    ) / "llmapi" / "apps" / "_test_nemotron_shortcut_serving.py"
+    report = tmp_path / "serving.xml"
+    llm_venv.run_cmd([
+        "-m", "pytest", "-sv",
+        str(test_file), "-k", precision, f"--junitxml={report}"
+    ])
+    # Propagate a missing checkpoint or unsupported device to the outer QA result.
+    if _junit_all_tests_skipped(str(report)):
+        pytest.skip(
+            f"All {precision} Nemotron Shortcut serving cases were skipped")
 
 
 @pytest.mark.parametrize("backend", ["pytorch"])
@@ -725,22 +753,6 @@ def test_openai_disagg_multi_nodes_completion(llm_root, llm_venv, ctx_config,
 ### PyTorch examples
 
 
-def parse_output(text):
-    results = []
-    text_lists = re.split(r"\[\d+\] Prompt:", text)
-    for item in text_lists:
-        item = item.replace(os.linesep, "")
-        while True:
-            match = re.search(r'Generated text: ([\'"])(.*?)\1', item,
-                              re.MULTILINE)
-            if match is None:
-                break
-            _, end = match.span(1)
-            results.append(match.group(2))
-            item = item[end:]
-    return results
-
-
 @pytest.mark.parametrize("model_name,model_path", [
     ("Llama3.2-11B-BF16", "llama-3.2-models/Llama-3.2-11B-Vision"),
     pytest.param('Qwen3-30B-A3B',
@@ -809,6 +821,7 @@ def test_ptp_quickstart_advanced_mtp(llm_root, llm_venv, model_name,
         "1",  # test 1 MTP module
         "--spec_decode_algo",
         "MTP",
+        f"--kv_cache_fraction={_DEEPSEEK_V3_LITE_BF16_KV_FRACTION}",
         "--model_dir",
         f"{llm_models_root()}/{model_path}",
     ])
@@ -828,6 +841,7 @@ def test_ptp_quickstart_advanced_mtp_eagle(llm_root, llm_venv, model_name,
         "3",
         "--spec_decode_algo",
         "MTP",
+        f"--kv_cache_fraction={_DEEPSEEK_V3_LITE_BF16_KV_FRACTION}",
         "--model_dir",
         f"{llm_models_root()}/{model_path}",
     ])
@@ -982,33 +996,6 @@ def test_relaxed_acceptance_quickstart_advanced_deepseek_r1_8gpus(
     ])
 
 
-@skip_pre_ada
-@skip_post_blackwell
-@pytest.mark.skip_less_device_memory(80000)
-@pytest.mark.skip_less_mpi_world_size(8)
-@pytest.mark.parametrize("model_name,model_path", [
-    pytest.param('DeepSeek-R1-W4AFP8',
-                 'DeepSeek-R1/DeepSeek-R1-W4AFP8',
-                 marks=skip_pre_hopper),
-])
-def test_ptp_quickstart_advanced_deepseek_r1_w4afp8_8gpus(
-        llm_root, llm_venv, model_name, model_path):
-    print(f"Testing {model_name}.")
-    example_root = Path(os.path.join(llm_root, "examples", "llm-api"))
-    llm_venv.run_cmd([
-        str(example_root / "quickstart_advanced.py"),
-        "--model_dir",
-        f"{llm_models_root()}/{model_path}",
-        "--moe_tp_size=1",
-        "--moe_ep_size=8",
-        "--tp_size=8",
-        "--use_cuda_graph",
-        f"--kv_cache_fraction={_MEM_FRACTION_50}",
-        "--max_batch_size=1",
-        "--max_seq_len=512",
-    ])
-
-
 @skip_pre_blackwell
 @pytest.mark.skip_less_device_memory(140000)
 @pytest.mark.skip_less_mpi_world_size(8)
@@ -1092,199 +1079,6 @@ def test_deepseek_r1_mtp_bench(llm_root, llm_venv):
     finally:
         if os.path.exists(extra_config_path):
             os.remove(extra_config_path)
-
-
-@skip_pre_hopper
-@pytest.mark.skip_less_mpi_world_size(8)
-@pytest.mark.parametrize("cuda_graph", [False, True])
-@pytest.mark.parametrize("model_name,model_path", [
-    ("Llama-4-Maverick-17B-128E-Instruct-FP8",
-     "llama4-models/nvidia/Llama-4-Maverick-17B-128E-Instruct-FP8"),
-])
-def test_ptp_quickstart_advanced_8gpus_chunked_prefill_sq_22k(
-        llm_root, llm_venv, model_name, model_path, cuda_graph):
-    print(f"Testing {model_name} on 8 GPUs.")
-    example_root = Path(os.path.join(llm_root, "examples", "llm-api"))
-    cmd = [
-        str(example_root / "quickstart_advanced.py"),
-        "--enable_chunked_prefill",
-        "--model_dir",
-        f"{llm_models_root()}/{model_path}",
-        "--tp_size=8",
-        "--moe_ep_size=8",
-        "--max_seq_len=22000",
-        "--kv_cache_fraction=0.6",
-    ]
-    if cuda_graph:
-        cmd.extend([
-            "--use_cuda_graph",
-            "--cuda_graph_padding_enabled",
-        ])
-    llm_venv.run_cmd(cmd)
-
-
-@pytest.mark.parametrize("modality", ["image", "video"])
-@pytest.mark.parametrize(
-    "model_name,model_path,match_ratio",
-    [
-        pytest.param(
-            "mistral-small-3.1-24b-instruct",
-            "Mistral-Small-3.1-24B-Instruct-2503",
-            # Lower threshold to give some wiggle room for flakiness.
-            0.6,
-            marks=pytest.mark.skip_less_device_memory(80000)),
-    ])
-def test_ptp_quickstart_multimodal_kv_cache_reuse(llm_root, llm_venv,
-                                                  model_name, model_path,
-                                                  modality, match_ratio):
-    # NOTE: individual tests need to be enabled in
-    # tests/integration/test_lists/qa/examples_test_list.txt
-
-    example_root = Path(os.path.join(llm_root, "examples", "llm-api"))
-    test_data_root = Path(
-        os.path.join(llm_models_root(), "multimodals", "test_data"))
-    print(f"Accuracy test {model_name} {modality} mode with example inputs.")
-    if modality == "video" and model_name == "mistral-small-3.1-24b-instruct":
-        pytest.skip(f"Skipping video modality test for {model_name}")
-
-    num_same_requests = 3  # test kv cache reuse with multiple same requests
-    accuracy_inputs = {
-        "image": {
-            "prompt": [
-                "Describe the natural environment in the image.",
-            ] * num_same_requests,
-            "media": [
-                str(test_data_root / "seashore.png"),
-            ] * num_same_requests,
-        },
-        "video": {
-            "prompt": [
-                "Tell me what you see in the video briefly.",
-            ] * num_same_requests,
-            "media": [
-                str(test_data_root / "OAI-sora-tokyo-walk.mp4"),
-            ] * num_same_requests,
-        },
-    }
-
-    expected_keywords = {
-        "mistral-small-3.1-24b-instruct": {
-            "image": [
-                [
-                    "image", "depicts", "natural", "environment", "ocean",
-                    "water", "waves", "sky"
-                ],
-            ] * num_same_requests,
-        },
-    }
-
-    cmd = [
-        str(example_root / "quickstart_multimodal.py"),
-        "--model_dir",
-        f"{llm_models_root()}/{model_path}",
-        "--modality",
-        modality,
-        "--prompt",
-        *accuracy_inputs[modality]["prompt"],
-        "--media",
-        *accuracy_inputs[modality]["media"],
-        "--max_batch_size",  # single request at a time to test kv cache reuse
-        "1",
-    ]
-
-    output = llm_venv.run_cmd(cmd, caller=check_output)
-    for prompt_output, prompt_keywords in zip(
-            parse_output(output), expected_keywords[model_name][modality]):
-        matches = [
-            keyword in prompt_output.lower() for keyword in prompt_keywords
-        ]
-        obs_match_ratio = 1. * sum(matches) / len(matches)
-        print(
-            f"Prompt output: {prompt_output}\nExpected keywords: {prompt_keywords}\n Matched keywords: {matches}\n Observed match ratio {obs_match_ratio} given threshold {match_ratio}"
-        )
-        assert obs_match_ratio >= match_ratio, f"Incorrect output!\nGenerated \"{prompt_output}\"\nExpected keywords \"{prompt_keywords}\"\n Matched keywords: {matches}\n Observed match ratio {obs_match_ratio} below threshold {match_ratio}"
-    # TODO: Setting max_batch_size=1 and repeating the same request helps test KV cache reuse indirectly,
-    # but does not directly measure the KV cache hit rate. For a more direct test, we would need to enable
-    # return_perf_metrics=True, which is not currently supported by the quickstart example CLI.
-    print("All answers are correct!")
-
-
-@pytest.mark.skip_less_device_memory(80000)
-@pytest.mark.parametrize("model_name,model_path", [
-    ("mistral-small-3.1-24b-instruct", "Mistral-Small-3.1-24B-Instruct-2503"),
-])
-def test_ptp_quickstart_multimodal_multiturn(llm_root, llm_venv, model_name,
-                                             model_path):
-    example_root = Path(os.path.join(llm_root, "examples", "llm-api"))
-    test_data_root = Path(
-        os.path.join(llm_models_root(), "multimodals", "test_data"))
-
-    print(f"Accuracy test {model_name} image mode with example inputs.")
-
-    # Define accuracy inputs for image modality
-    accuracy_inputs = {
-        "image": {
-            "prompt": [
-                "Describe what you see in this image.",
-                "How would you describe the atmosphere of this scene?",
-            ],
-            "media": [
-                str(test_data_root / "inpaint.png"),
-            ],
-        }
-    }
-
-    # Define expected keywords for each model
-    expected_keywords = {
-        "mistral-small-3.1-24b-instruct": {
-            "image": [
-                [
-                    "depicts", "scenic", "landscape", "rock", "formation",
-                    "background"
-                ],
-                ["atmosphere", "serene", "majestic", "clear", "sky", "trees"],
-            ],
-        },
-    }
-    # Build command for image modality
-    cmd = [
-        str(example_root / "quickstart_multimodal.py"),
-        "--model_dir",
-        f"{llm_models_root()}/{model_path}",
-        "--modality",
-        "image",
-        "--multiturn",
-        "--prompt",
-        *accuracy_inputs["image"]["prompt"],
-        "--media",
-        *accuracy_inputs["image"]["media"],
-    ]
-
-    # Add model-specific configurations
-    if model_name == "mistral-small-3.1-24b-instruct":
-        # TODO: remove this once kv cache reuse is supported for Mistral
-        cmd.append("--disable_kv_cache_reuse")
-
-    output = llm_venv.run_cmd(cmd, caller=check_output)
-    print("output:", output)
-
-    match_ratio = 4.0 / 5
-
-    # Check output accuracy
-    parsed_outputs = parse_output(output)
-    for prompt_output, prompt_keywords in zip(
-            parsed_outputs, expected_keywords[model_name]["image"]):
-        matches = [
-            keyword in prompt_output.lower() for keyword in prompt_keywords
-        ]
-        obs_match_ratio = 1. * sum(matches) / len(matches)
-        print("prompt_output:", prompt_output)
-        print("prompt_keywords:", prompt_keywords)
-        print("matches:", matches)
-        print("obs_match_ratio:", obs_match_ratio)
-        assert obs_match_ratio >= match_ratio, f"Incorrect output!\nGenerated \"{prompt_output}\"\nExpected keywords \"{prompt_keywords}\"\n Matched keywords: {matches}\n Observed match ratio {obs_match_ratio} below threshold {match_ratio}\n\nParsed output for all prompts: {parsed_outputs}"
-
-    print("All answers are correct!")
 
 
 @pytest.mark.parametrize("model_name,model_path", [

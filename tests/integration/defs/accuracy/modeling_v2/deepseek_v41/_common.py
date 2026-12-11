@@ -52,7 +52,12 @@ from tensorrt_llm.llmapi import (
 )
 
 from ....conftest import llm_models_root
-from ...accuracy_core import GSM8K, LlmapiAccuracyTestHarness, assert_acceptance_length_for_llm
+from ...accuracy_core import (
+    GSM8K,
+    MMMU,
+    LlmapiAccuracyTestHarness,
+    assert_acceptance_length_for_llm,
+)
 from .._env import scoped_env_overrides
 
 # The targets assert their own SM at construction: certification is per GPU architecture.
@@ -99,6 +104,31 @@ class _DeepseekV41Gate(LlmapiAccuracyTestHarness):
             if acceptance_key is not None:
                 assert_acceptance_length_for_llm(acceptance_key, llm)
 
+    def _mmmu(self, **engine_kwargs):
+        """MMMU with the image encoder on (``disable_mm_encoder`` left off): the target's image class."""
+        with (
+            scoped_env_overrides({MODELING_V2_VALIDATE_ENV: "1"}) as rank_env,
+            LLM(
+                self.MODEL_PATH,
+                modeling_v2="require",
+                trust_remote_code=True,
+                custom_tokenizer="deepseek_v41",
+                enable_chunked_prefill=True,
+                sparse_attention_config={"algorithm": "csa2", "enable_heuristic_topk": True},
+                env_overrides=rank_env,
+                **engine_kwargs,
+            ) as llm,
+        ):
+            task = MMMU(self.MODEL_NAME)
+            task.evaluate(
+                llm,
+                sampling_params=SamplingParams(
+                    max_tokens=MMMU.MAX_OUTPUT_LEN,
+                    truncate_prompt_tokens=MMMU.MAX_INPUT_LEN,
+                    temperature=0,
+                ),
+            )
+
 
 class _AttentionDpGenerationGate(_DeepseekV41Gate):
     """The aggregated engine of an attention-DP generation role: TP = EP = world, lm_head split over the ranks."""
@@ -106,6 +136,28 @@ class _AttentionDpGenerationGate(_DeepseekV41Gate):
     WORLD = 0
     DRAFT_LEN = 0
     BATCH = 16
+
+    def _run_mmmu(self, moe_config=None):
+        moe_config = moe_config or MoeConfig(backend="TRTLLM")
+        self._mmmu(
+            tensor_parallel_size=self.WORLD,
+            moe_expert_parallel_size=self.WORLD,
+            enable_attention_dp=True,
+            enable_lm_head_tp_in_adp=True,
+            moe_config=moe_config,
+            cuda_graph_config=CudaGraphConfig(
+                batch_sizes=[1, 2, 4, 8, self.BATCH], enable_padding=True
+            ),
+            max_batch_size=self.BATCH,
+            max_num_tokens=8192,
+            max_seq_len=10240,
+            kv_cache_config=KvCacheConfig(
+                dtype="fp8",
+                tokens_per_block=128,
+                enable_block_reuse=False,
+                free_gpu_memory_fraction=0.6,
+            ),
+        )
 
     def _run(self, mocker, dspark, moe_config=None, draft_moe_backend=None, acceptance_key=None):
         speculative_config = (

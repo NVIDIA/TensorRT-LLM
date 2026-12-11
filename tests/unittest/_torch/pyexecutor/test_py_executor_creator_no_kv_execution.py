@@ -48,6 +48,7 @@ def _encoder_args(**overrides):
         moe_config=SimpleNamespace(load_balancer=None),
         enable_resource_governor=False,
         sleep_config=None,
+        store_host_donor=None,
         orchestrator_type=None,
         enable_client_io_during_gpu_wait=False,
     )
@@ -83,6 +84,7 @@ def test_scheduled_encoder_rejects_unsupported_parallelism(mapping, error):
         (dict(moe_config=SimpleNamespace(load_balancer=object())), "moe_config.load_balancer"),
         (dict(enable_resource_governor=True), "enable_resource_governor"),
         (dict(sleep_config=object()), "sleep_config"),
+        (dict(store_host_donor=object()), "store_host_donor"),
         (dict(orchestrator_type="ray"), "orchestrator_type='ray'"),
         (dict(enable_client_io_during_gpu_wait=True), "enable_client_io_during_gpu_wait"),
     ],

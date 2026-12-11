@@ -23,14 +23,14 @@ __extra_import_path__ = ["../../../.."]
 from _validating import assert_within_ulp, certifying, validating  # noqa: E402,F401
 
 from tensorrt_llm._torch.distributed.ops import AllReduceStrategy
-from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.flash_nvfp4__sm_103__dep.ops.residual.hc_lagged_coefficients import (  # noqa: E501
-    hc_lagged_coefficients,
-)
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.residual.hc_boundary import hc_boundary
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.residual.hc_coefficients import (
     hc_coefficients,
     hc_coefficients_fma,
     hc_fma_state,
+)
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.residual.hc_lagged_coefficients import (  # noqa: E501
+    hc_lagged_coefficients,
 )
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.residual.hc_lowm import (  # noqa: E501
     hc_lamport_workspace,
