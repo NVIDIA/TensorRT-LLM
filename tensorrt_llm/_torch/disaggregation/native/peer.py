@@ -146,6 +146,9 @@ class PeerRegistrar:
         if key in self._peer_ext_cache:
             del self._peer_ext_cache[key]
         self._aux_transfer_layout_cache.pop(key, None)
+        for overlap_key in tuple(self._overlap_cache):
+            if overlap_key[:2] == (peer_name, peer_rank):
+                del self._overlap_cache[overlap_key]
         # Clean up kv_map_cache entries for this peer
         keys_to_remove = [k for k in self._kv_map_cache if k[0] == key]
         for k in keys_to_remove:

@@ -8371,11 +8371,96 @@
     },
     "SleepConfig": {
       "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "restore_modes": {
+                "not": {
+                  "additionalProperties": {
+                    "not": {
+                      "const": "DISK"
+                    }
+                  }
+                }
+              }
+            },
+            "required": [
+              "restore_modes"
+            ]
+          },
+          "then": {
+            "properties": {
+              "disk_backup_dir": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "disk_backup_dir"
+            ]
+          }
+        }
+      ],
       "description": "Configuration for the LLM sleep/wakeup feature.",
       "properties": {
+        "disk_backup_dir": {
+          "anyOf": [
+            {
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Local direct-I/O directory for DISK backups and preserved allocations inside discard scopes.",
+          "pattern": "^/",
+          "telemetry": {
+            "exclude": true
+          },
+          "title": "Disk Backup Dir"
+        },
         "restore_modes": {
-          "description": "Per-component RestoreMode for the sleep feature. Keys are ExecutorMemoryType values (e.g. 'model', 'kv_cache'), values can be RestoreMode names (NONE, MEMSET, CPU, PINNED) or RestoreMode enum values. Unlisted entries default to the suitable mode selected between PINNED and CPU.",
-          "title": "Restore Modes"
+          "additionalProperties": {
+            "enum": [
+              "NONE",
+              "CPU",
+              "PINNED",
+              "MEMSET",
+              "DISK"
+            ]
+          },
+          "description": "Per-component RestoreMode for the sleep feature. Keys are ExecutorMemoryType values (e.g. 'model', 'kv_cache'), values can be RestoreMode names (NONE, MEMSET, CPU, PINNED, DISK) or RestoreMode enum values. Unlisted entries default to the suitable mode selected between PINNED and CPU.",
+          "properties": {
+            "kv_cache": {
+              "enum": [
+                "NONE",
+                "CPU",
+                "PINNED",
+                "MEMSET"
+              ]
+            }
+          },
+          "propertyNames": {
+            "enum": [
+              "sampler",
+              "drafter",
+              "guided_decoder",
+              "spec_resource_manager",
+              "_no_capture_init_kv_cache",
+              "_no_capture_init_extra_resources",
+              "model_extra",
+              "executor_extra",
+              "kv_cache",
+              "model",
+              "draft_model",
+              "model_weights",
+              "draft_model_weights"
+            ]
+          },
+          "title": "Restore Modes",
+          "type": "object"
         }
       },
       "title": "SleepConfig",

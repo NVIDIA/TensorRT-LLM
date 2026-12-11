@@ -1012,6 +1012,10 @@ class BaseWorker(GenerationExecutor):
         has_mnnvl_resources = getattr(self.engine,
                                       "_has_mnnvl_checkpoint_resources",
                                       lambda _tags: False)(tags)
+        needs_resume = getattr(self.engine, "needs_transport_resume", None)
+        rebuild_transport = (target_action == _SleepWakeupAction.WAKEUP
+                             and needs_resume is not None
+                             and needs_resume(tags) is True)
         rebuilding_peers: set[int] = set()
         prepare_msg = {
             "action": _SleepWakeupAction.PREPARE,
@@ -1026,11 +1030,23 @@ class BaseWorker(GenerationExecutor):
             "op_id": op_id,
         }
 
+        control = self._check_standby_memory_owner()
+        deadline = getattr(control.thread, "deadline",
+                           None) if control else None
+        collect_backup = action == "sleep" and control is not None
+        if collect_backup:
+            commit_msg["collect_backup"] = True
+        peer_backups = []
+        local_backup = {}
+
         # Serialize the whole group protocol, including PREPARE and ACK handling.
         # control_action() separately owns the local scheduler boundary; a
         # checkpoint can retain that boundary across multiple RPC calls.
+        options: dict[str, Any] = {"control_id": op_id}
+        if deadline is not None:
+            options["timeout"] = max(0., deadline - time.monotonic())
         with self.engine._sleep_wakeup_lock, self.engine.control_action(
-                control_id=op_id):
+                **options):
             prepared_ranks = []
             errors = []
             local_error = None
@@ -1076,8 +1092,12 @@ class BaseWorker(GenerationExecutor):
                            phase: _SleepWakeupAction) -> list[dict]:
                 nonlocal abort_incomplete
                 received_acks = []
+                ack_deadline = (deadline if deadline is not None
+                                and phase != _SleepWakeupAction.ABORT else
+                                time.monotonic() + _SLEEP_WAKEUP_ACK_TIMEOUT_S)
                 if target_action == _SleepWakeupAction.WAKEUP and phase in (
                         _SleepWakeupAction.COMMIT,
+                        _SleepWakeupAction.REGISTER_TRANSPORT,
                         _SleepWakeupAction.MATERIALIZE):
                     if not errors:
                         try:
@@ -1086,13 +1106,14 @@ class BaseWorker(GenerationExecutor):
                                 and commit_msg.get("materialized", False))
                             return _wait_for_wakeup_commits(
                                 sleep_wakeup_comm, ranks, op_id, phase,
-                                time.monotonic() + _SLEEP_WAKEUP_ACK_TIMEOUT_S,
-                                set()
-                                if already_materialized else rebuilding_peers)
+                                ack_deadline,
+                                set() if deadline is not None
+                                or already_materialized or phase
+                                == _SleepWakeupAction.REGISTER_TRANSPORT else
+                                rebuilding_peers)
                         except Exception as exc:
                             errors.append(f"wake {phase.name} failed: {exc}")
                     return received_acks
-                ack_deadline = time.monotonic() + _SLEEP_WAKEUP_ACK_TIMEOUT_S
                 for src in ranks:
                     try:
                         ack = _recv_sleep_wakeup_ack_until(sleep_wakeup_comm,
@@ -1112,6 +1133,19 @@ class BaseWorker(GenerationExecutor):
                         )
                         continue
                     received_acks.append(ack)
+                    if (collect_backup and phase == _SleepWakeupAction.COMMIT
+                            and ack.get("status") == "ok"):
+                        backup = ack.get("backup")
+                        if (not isinstance(backup, dict) or any(
+                                type(backup.get(key)) is not int
+                                or backup[key] < 0
+                                for key in ("host_backup_bytes",
+                                            "disk_backup_bytes"))):
+                            errors.append(
+                                f"rank {src} returned invalid backup counts")
+                        else:
+                            peer_backups.append(backup)
+
                     if ack.get("status") != "ok":
                         if phase == _SleepWakeupAction.ABORT:
                             abort_incomplete = True
@@ -1180,6 +1214,10 @@ class BaseWorker(GenerationExecutor):
                                 prepared_ranks, prepare_acks, strict=True)
                             if ack.get("rebuilding_v2_kv", False)
                         }
+                    if not errors and any(
+                            bool(ack.get("rebuild_transport")) !=
+                            rebuild_transport for ack in prepare_acks):
+                        errors.append("Ranks disagree on KV transport resume")
                     has_mnnvl_resources = has_mnnvl_resources or any(
                         ack.get("has_mnnvl_resources", False)
                         for ack in prepare_acks)
@@ -1188,7 +1226,8 @@ class BaseWorker(GenerationExecutor):
                     self._validate_sleep_config(tags)
                     self._validate_memory_release(tags)
 
-                if not errors and has_mnnvl_resources and action == _SleepWakeupAction.WAKEUP:
+                if (not errors and action == _SleepWakeupAction.WAKEUP
+                        and (has_mnnvl_resources or rebuild_transport)):
                     # Slow host/KV reconstruction must not consume a faster
                     # peer's bounded MNNVL handle-exchange budget.
                     materialize_msg = {
@@ -1197,6 +1236,8 @@ class BaseWorker(GenerationExecutor):
                     torch.cuda.synchronize()
                     materialize_started = True
                     local_commit_started = True
+                    if control is not None:
+                        control.begin_mutation()
                     for dest in prepared_ranks:
                         sleep_wakeup_comm.send(materialize_msg,
                                                dest=dest,
@@ -1204,6 +1245,24 @@ class BaseWorker(GenerationExecutor):
                     materialize_with_tag(*tags, resource=self.engine)
                     torch.cuda.synchronize()
                     drain_acks(prepared_ranks, _SleepWakeupAction.MATERIALIZE)
+                    if rebuild_transport and not errors:
+                        register = _SleepWakeupAction.REGISTER_TRANSPORT
+                        for dest in prepared_ranks:
+                            sleep_wakeup_comm.send(
+                                {
+                                    **commit_msg, "action": register
+                                },
+                                dest=dest,
+                                tag=_SleepWakeupTag.ACTION)
+                        self.engine.kv_cache_transceiver.rebuild_after_kv_map()
+                        transport_acks = drain_acks(prepared_ranks, register)
+                        if not errors:
+                            commit_msg["transport_endpoints"] = [
+                                self.engine.kv_cache_transceiver.wake_endpoints(
+                                ),
+                                *(ack["transport_endpoint"]
+                                  for ack in transport_acks),
+                            ]
                     commit_msg["materialized"] = True
 
                 if not errors:
@@ -1213,11 +1272,15 @@ class BaseWorker(GenerationExecutor):
                         # A failed MPI send has uncertain delivery, so any
                         # attempted COMMIT requires the bounded local phase.
                         commit_sent_early = bool(prepared_ranks)
+                        if control is not None:
+                            control.begin_mutation()
                         commit_ranks = send_commits()
 
                 if not errors or commit_sent_early:
                     torch.cuda.synchronize()
                     local_commit_started = True
+                    if control is not None:
+                        control.begin_mutation()
                     if action == _SleepWakeupAction.SLEEP:
                         run_mnnvl = (getattr(
                             self.engine, "_run_mnnvl_checkpoint_resources",
@@ -1229,7 +1292,14 @@ class BaseWorker(GenerationExecutor):
                         torch.cuda.synchronize()
                         gc.collect()
                         torch.cuda.empty_cache()
+                        if collect_backup:
+                            from tensorrt_llm._torch.virtual_memory import \
+                                backup_bytes
+                            local_backup = backup_bytes(tag_strings)
                     else:
+                        if rebuild_transport:
+                            self.engine.kv_cache_transceiver.publish_wake_endpoints(
+                                commit_msg["transport_endpoints"])
                         if not commit_msg.get("materialized", False):
                             materialize_with_tag(*tags, resource=self.engine)
                             torch.cuda.synchronize()
@@ -1269,6 +1339,13 @@ class BaseWorker(GenerationExecutor):
                         self._fail_stop_divergent_sleep_wakeup(operation_error)
                     raise operation_error
 
+        if collect_backup:
+            with control.queue.enqueue_lock:
+                control.backup = {
+                    key: value + sum(rank[key] for rank in peer_backups)
+                    for key, value in local_backup.items()
+                }
+
     def _fail_stop_divergent_sleep_wakeup(self, error: RuntimeError) -> None:
         """Stop every rank after a sleep/wakeup operation may have diverged."""
         from tensorrt_llm._torch.pyexecutor.hang_detector import \
@@ -1291,6 +1368,23 @@ class BaseWorker(GenerationExecutor):
                             f"hard-killing all ranks: {error}")
         finally:
             propagate_hard_kill()
+
+    def standby_control(self, action: str, payload: dict) -> dict:
+        """Execute a fenced command on the worker owning public admission."""
+        from .standby import StandbyConflictError
+        queue = getattr(self.engine, "executor_request_queue", None)
+        control = getattr(queue, "standby", None)
+        if control is None:
+            return {
+                "_error": "disabled",
+                "message": "Standby controls are disabled."
+            }
+        try:
+            return control.execute(self, action, payload)
+        except (StandbyConflictError, ValueError) as error:
+            kind = "conflict" if isinstance(error,
+                                            StandbyConflictError) else "invalid"
+            return {"_error": kind, "message": str(error)}
 
     def get_memory_status(self) -> dict[str, object]:
         """Return the authoritative runtime-memory state for this worker."""
@@ -1385,6 +1479,18 @@ class BaseWorker(GenerationExecutor):
         parked_tags = {ExecutorMemoryType(tag) for tag in status["parked_tags"]}
         return [tag for tag in tags if tag in parked_tags]
 
+    def _check_standby_memory_owner(self):
+        from tensorrt_llm.executor.standby import StandbyInstance
+
+        control = getattr(getattr(self.engine, "executor_request_queue", None),
+                          "standby", None)
+        if isinstance(control, StandbyInstance):
+            with control.queue.enqueue_lock:
+                control.check_memory_owner()
+                if getattr(control.thread, "authorized", False):
+                    return control
+        return None
+
     def sleep(self, sleep_tags: list[str]) -> None:
         """Release GPU memory for the specified memory type tags.
 
@@ -1419,6 +1525,7 @@ class BaseWorker(GenerationExecutor):
                 ``sleep_config`` is not set.
         """
         self._check_sleep_wakeup_preconditions("sleep")
+        control = self._check_standby_memory_owner()
 
         from tensorrt_llm._torch.virtual_memory import (
             MemoryReleaseAbortedError, release_with_tag)
@@ -1436,17 +1543,33 @@ class BaseWorker(GenerationExecutor):
             if self.llm_args.parallel_config.world_size > 1:
                 self._multi_rank_sleep_wakeup("sleep", tags)
             else:
+                options = {}
+                if control is not None:
+                    options = {
+                        "control_id":
+                        uuid.uuid4().hex,
+                        "timeout":
+                        max(0., control.thread.deadline - time.monotonic())
+                    }
                 with self.engine._sleep_wakeup_lock, self.engine.control_action(
-                ):
+                        **options):
                     torch.cuda.synchronize()
                     self._validate_sleep_config(tags)
                     self._validate_memory_release(tags)
                     local_mutation_started = True
+                    if control is not None:
+                        control.begin_mutation()
                     self._invalidate_v1_prefix_cache_for_sleep(tags)
                     release_with_tag(*tags, resource=self.engine)
                     torch.cuda.synchronize()
                     gc.collect()
                     torch.cuda.empty_cache()
+                    if control is not None:
+                        from tensorrt_llm._torch.virtual_memory import \
+                            backup_bytes
+                        backup = backup_bytes([tag.value for tag in tags])
+                        with control.queue.enqueue_lock:
+                            control.backup = backup
         except Exception as error:
             if local_mutation_started and not isinstance(
                     error, MemoryReleaseAbortedError):
@@ -1483,6 +1606,7 @@ class BaseWorker(GenerationExecutor):
                 ``sleep_config`` is not set.
         """
         self._check_sleep_wakeup_preconditions("wakeup")
+        control = self._check_standby_memory_owner()
 
         from tensorrt_llm._torch.virtual_memory import materialize_with_tag
 
@@ -1497,10 +1621,20 @@ class BaseWorker(GenerationExecutor):
             if self.llm_args.parallel_config.world_size > 1:
                 self._multi_rank_sleep_wakeup("wakeup", tags)
             else:
+                options = {}
+                if control is not None:
+                    options = {
+                        "control_id":
+                        uuid.uuid4().hex,
+                        "timeout":
+                        max(0., control.thread.deadline - time.monotonic())
+                    }
                 with self.engine._sleep_wakeup_lock, self.engine.control_action(
-                ):
+                        **options):
                     torch.cuda.synchronize()
                     local_mutation_started = True
+                    if control is not None:
+                        control.begin_mutation()
                     materialize_with_tag(*tags, resource=self.engine)
                     torch.cuda.synchronize()
         except Exception:

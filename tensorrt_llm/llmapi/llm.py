@@ -740,7 +740,9 @@ class BaseLLM:
     @property
     @set_api_status("beta")
     def disaggregated_params(self) -> dict:
-        if self._disaggregated_params is None:
+        # Waking a Python transfer worker publishes a new rank-info endpoint.
+        if (self._disaggregated_params is None
+                or getattr(self.args, "sleep_config", None) is not None):
             self._disaggregated_params = self._executor.get_disaggregated_params(
             ) if self._executor else {}
         return self._disaggregated_params
@@ -2365,6 +2367,28 @@ class _TorchLLM(BaseLLM):
         return [
             report for reply in replies if reply for report in reply if report
         ]
+
+    def _standby_control(self, action: str, payload: dict) -> dict:
+        """Read or change this live MPI instance's managed placement state."""
+        from tensorrt_llm.executor.standby import (STANDBY_ACTIONS,
+                                                   StandbyConflictError,
+                                                   StandbyDisabledError)
+
+        if action not in STANDBY_ACTIONS and action != "status":
+            raise ValueError("Unknown standby action.")
+        if getattr(self.args, "orchestrator_type", None) == "ray":
+            raise StandbyDisabledError(
+                "Standby controls require an MPI worker group.")
+
+        reply, = self._collective_rpc("standby_control", args=(action, payload))
+        errors = {
+            "conflict": StandbyConflictError,
+            "disabled": StandbyDisabledError,
+            "invalid": ValueError
+        }
+        if "_error" in reply:
+            raise errors[reply["_error"]](reply["message"])
+        return reply
 
     @set_api_status("prototype")
     def get_memory_status(self) -> RuntimeMemoryStatus:
