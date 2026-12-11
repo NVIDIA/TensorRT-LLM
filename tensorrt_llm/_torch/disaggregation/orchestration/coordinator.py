@@ -2339,19 +2339,19 @@ class DisaggTransferCoordinator:
         pending work here advances only when polled, which rules a park out.
         A closed gate on the leader alone means no rank parks, so the leader
         then votes 0 and checks nothing else: at high ring rates this runs on
-        every pass. So does a failed relay end of the leader's group
-        (``PaceGroup.relay_failed``): that follower's relays end no pace, so
-        the group keeps the fixed sleep. The executor carries the leader's
-        vote on the request count broadcast. With attention DP every rank votes, on the loop head's TP
-        allgather or the packed loop-head exchange (``loop_head_pace_vote``)
-        or, with CP, on the batch-size allgather over TP and CP
-        (``pace_vote_columns``).
+        every pass. So does a failed link of the leader's group
+        (``PaceGroup.link_failed``): a follower's relay end that failed, or a
+        go that did not go out whole, so the group keeps the fixed sleep. The
+        executor carries the leader's vote on the request count broadcast.
+        With attention DP every rank votes, on the loop head's TP allgather or
+        the packed loop-head exchange (``loop_head_pace_vote``) or, with CP,
+        on the batch-size allgather over TP and CP (``pace_vote_columns``).
         """
         rings = TRANSFER_PROGRESS.rings()
         bits = 0
         if self._pace_leader:
             quiet = self._progress_quiet_paces
-            if not quiet or not self._gate_open(quiet) or self._pace_group.relay_failed:
+            if not quiet or not self._gate_open(quiet) or self._pace_group.link_failed:
                 return 0, rings
             bits = 2
         if self._waiting_on_transfer():
