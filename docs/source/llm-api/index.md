@@ -303,6 +303,15 @@ TensorRT-LLM does not add cache locking or cleanup; per-rank isolation is
 enabled only for the exceptions described below. The
 configured values are forwarded to dynamically spawned MPI workers.
 
+Set `TLLM_RANK_LOCAL_CACHE=1` before importing TensorRT-LLM to isolate
+`TRITON_CACHE_DIR` and `TORCHINDUCTOR_CACHE_DIR` per rank on node-local disk
+(default `/tmp/trtllm_rank_cache_<uid>`, override with
+`TLLM_RANK_LOCAL_CACHE_BASE`). Unlike the defaults table above, this opt-in
+overrides individually configured `TRITON_CACHE_DIR` and
+`TORCHINDUCTOR_CACHE_DIR` values and uses the prior Triton cache path as a
+read-only seed (`TLLM_RANK_LOCAL_CACHE_SEED=<dir>|0`) and write-once publish
+target for local rank 0.
+
 Configuring `TRTLLM_DG_CACHE_DIR`, either directly or through
 `TRTLLM_CACHE_DIR`, also defaults `TRTLLM_DG_JIT_DUMP_CUBIN` to `1` so its
 NVRTC-generated cubins are persisted. An explicitly configured dump setting
