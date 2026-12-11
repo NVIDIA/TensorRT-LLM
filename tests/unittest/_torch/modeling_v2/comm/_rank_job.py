@@ -26,8 +26,10 @@ from __future__ import annotations
 
 import importlib.util
 import os
+import signal
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 WORLD_SIZE = 4
@@ -61,7 +63,7 @@ def adopt_srun_env() -> int:
     return int(os.environ["SLURM_LOCALID"])
 
 
-def _devices(world_size: int) -> str:
+def visible_devices(world_size: int) -> str:
     visible = os.environ.get("CUDA_VISIBLE_DEVICES")
     if visible:
         devices = [d for d in visible.split(",") if d.strip()]
@@ -73,6 +75,62 @@ def _devices(world_size: int) -> str:
         f"this run is at world size {world_size}; only {len(devices)} device(s) are visible"
     )
     return ",".join(devices[:world_size])
+
+
+def spawn_pg(launcher: str, deadline_s: int, world_size: int | None = None) -> None:
+    """Run one c10d worker per device; reap every rank if a sibling fails or hangs."""
+    import torch.distributed as dist
+
+    if world_size is None:
+        visible = os.environ.get("CUDA_VISIBLE_DEVICES")
+        assert visible, "set CUDA_VISIBLE_DEVICES to the devices this run owns"
+        world_size = len([d for d in visible.split(",") if d.strip()])
+    assert world_size >= 2, f"a collective needs at least two visible devices, got {world_size}"
+    # Holding the store keeps the rendezvous port reserved until every rank exits.
+    store = dist.TCPStore("127.0.0.1", 0, is_master=True, wait_for_workers=False)
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.startswith(("PMIX_", "PMI_", "OMPI_", "SLURM_"))
+    }
+    env.update(
+        MASTER_ADDR="127.0.0.1",
+        MASTER_PORT=str(store.port),
+        WORLD_SIZE=str(world_size),
+        CUDA_VISIBLE_DEVICES=visible_devices(world_size),
+        TLLM_DISABLE_MPI="1",
+        TORCHELASTIC_USE_AGENT_STORE="True",
+    )
+    deadline = time.monotonic() + deadline_s
+    workers = []
+    try:
+        for rank in range(world_size):
+            workers.append(
+                subprocess.Popen(
+                    [sys.executable, str(Path(launcher).resolve()), "--rank-worker"],
+                    env=dict(env, RANK=str(rank)),
+                    start_new_session=True,
+                )
+            )
+        while True:
+            codes = [worker.poll() for worker in workers]
+            for rank, code in enumerate(codes):
+                if code not in (0, None):
+                    raise AssertionError(f"{world_size}-rank run failed: rank {rank} exited {code}")
+            if None not in codes:
+                return
+            if time.monotonic() >= deadline:
+                raise AssertionError(f"{world_size}-rank run did not finish in {deadline_s}s")
+            time.sleep(0.5)
+    finally:
+        for worker in workers:
+            if worker.poll() is None:
+                try:
+                    os.killpg(worker.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+        for worker in workers:
+            worker.wait()
 
 
 def _load_launcher_constants(launcher: Path):
@@ -101,7 +159,7 @@ def run(entry: str, world_size: int = WORLD_SIZE, directory: Path | None = None)
     """
     base = Path(__file__).resolve().parent if directory is None else Path(directory).resolve()
     launcher = base / f"_{entry}_op_matrix.py"
-    env = dict(os.environ, CUDA_VISIBLE_DEVICES=_devices(world_size))
+    env = dict(os.environ, CUDA_VISIBLE_DEVICES=visible_devices(world_size))
 
     # The ranks import tensorrt_llm absolutely, and a source checkout is not
     # necessarily installed. Hand them the checkout only when it is the
