@@ -3,8 +3,11 @@
 """Host-prepared scheduling metadata for packed KDA prefill: the Mamba metadata class the Kimi K3.1 targets declare.
 
 The engine builds the class a model declares as ``mamba_metadata_cls`` and reads only its ``prefill_chunk_alignment``;
-the targets' KDA operations read ``kda_seq_order``, ``kda_cu_chunks``, ``kda_max_seqlen``,
-``generation_state_indices`` and ``generation_replay_state_indices``.
+the targets read ``state_indices``, ``has_initial_states``, ``query_start_loc``, ``query_start_loc_long``,
+``kda_seq_order``, ``kda_cu_chunks``, ``kda_max_seqlen`` and ``generation_state_indices``.
+
+This is the family's copy of the engine's ``KimiK3MambaMetadata`` without the KDA MTP replay slot pairs, because the
+targets run their own KDA verify.
 """
 
 from itertools import accumulate
