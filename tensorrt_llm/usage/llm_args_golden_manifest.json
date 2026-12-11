@@ -750,6 +750,11 @@
     {
       "capture_policy": "bool",
       "kind": "value",
+      "path": "kv_cache_config.defer_decode_resize"
+    },
+    {
+      "capture_policy": "bool",
+      "kind": "value",
       "path": "kv_cache_config.defer_generation_only_release"
     },
     {
@@ -818,11 +823,6 @@
       "capture_policy": "bool",
       "kind": "value",
       "path": "kv_cache_config.enable_partial_reuse"
-    },
-    {
-      "capture_policy": "bool",
-      "kind": "value",
-      "path": "kv_cache_config.enable_swa_lazy_sync"
     },
     {
       "capture_policy": "bool",

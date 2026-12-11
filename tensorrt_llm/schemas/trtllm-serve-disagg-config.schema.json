@@ -6008,12 +6008,12 @@
         {
           "if": {
             "properties": {
-              "enable_swa_lazy_sync": {
+              "defer_decode_resize": {
                 "const": true
               }
             },
             "required": [
-              "enable_swa_lazy_sync"
+              "defer_decode_resize"
             ]
           },
           "then": {
@@ -6142,6 +6142,13 @@
           "description": "The fraction of the KV Cache memory should be reserved for cross attention. If set to p, self attention will use 1-p of KV Cache memory and cross attention will use p of KV Cache memory. Defaults to None (unset); must be set when using an encoder-decoder model and must not be set otherwise.",
           "title": "Cross Kv Cache Fraction"
         },
+        "defer_decode_resize": {
+          "default": false,
+          "description": "Round decode KV cache capacity growth to block boundaries and defer per-step history synchronization until the next block growth or exact per-lifecycle SWA stale-block boundary (works for both full-attention and SWA models). Only used by base KV cache manager v2 (SELF/SELFKONLY, non-draft, max_beam_width=1, tokens_per_block>1, non-Batch-seated) when enable_block_reuse=False and host_cache_size=0; ignored with a warning otherwise.",
+          "status": "prototype",
+          "title": "Defer Decode Resize",
+          "type": "boolean"
+        },
         "defer_generation_only_release": {
           "default": false,
           "description": "Release the KV cache of a finished generation-only request (disaggregated generation server) after the next forward is enqueued, so that the host-side release overlaps GPU work. The pages return one iteration later, or as soon as the scheduler runs out of pages, before it suspends or recompute-pauses a running request. Their KV cache events are published one iteration later too, or in the same iteration when the server goes idle. Requires KV cache manager v2 and the overlap scheduler without pipeline parallelism.",
@@ -6260,13 +6267,6 @@
           "default": true,
           "description": "Whether blocks that are only partially matched can be reused.",
           "title": "Enable Partial Reuse",
-          "type": "boolean"
-        },
-        "enable_swa_lazy_sync": {
-          "default": false,
-          "description": "Defer per-step KV cache history synchronization to exact per-lifecycle SWA stale-block boundaries and round decode capacity growth to block boundaries. Only used by base KV cache manager v2 (SELF/SELFKONLY, non-draft, max_beam_width=1, tokens_per_block>1, non-Batch-seated) when enable_block_reuse=False and host_cache_size=0; ignored with a warning otherwise.",
-          "status": "prototype",
-          "title": "Enable Swa Lazy Sync",
           "type": "boolean"
         },
         "enable_swa_scratch_reuse": {

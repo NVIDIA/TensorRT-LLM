@@ -86,7 +86,7 @@ def _make_stub_manager(
     max_draft_len: int = 0,
     windows: Optional[list[Optional[int]]] = None,
     sink_tokens: int = 0,
-    enable_swa_lazy_sync: bool = False,
+    defer_decode_resize: bool = False,
     disagg_gen_prealloc_tokens: int = 0,
 ) -> KVCacheManagerV2:
     mgr = KVCacheManagerV2.__new__(KVCacheManagerV2)
@@ -100,7 +100,7 @@ def _make_stub_manager(
     ).split()
     none_attrs = (
         "_sharing _fresh_page_fill kv_connector_manager _sparse_kv_offload "
-        "_swa_lazy_sync_flag _swa_life_cycles_cached"
+        "_defer_decode_resize_flag _swa_life_cycles_cached"
     ).split()
     dict_attrs = (
         "kv_cache_map _allocated_draft_lens _retained_generation_allocations _inflight_draft_lens "
@@ -141,7 +141,7 @@ def _make_stub_manager(
         _ensure_generation_beam_width=lambda req, kv: True,
         _effective_draft_len=lambda req: len(req.py_draft_tokens),
         _generation_history_length=lambda req: req.max_beam_num_tokens - 1,
-        _enable_swa_lazy_sync_requested=enable_swa_lazy_sync,
+        _defer_decode_resize_requested=defer_decode_resize,
         _disagg_prealloc_tokens_cached=disagg_gen_prealloc_tokens,
     )
     return mgr
@@ -207,20 +207,20 @@ def test_kv_cache_and_remote_donor_config_validation() -> None:
         RemoteDonorConfig(size=1 << 30, min_rank=-1)
 
     default_cfg = KvCacheConfig()
-    assert default_cfg.enable_swa_lazy_sync is False
+    assert default_cfg.defer_decode_resize is False
     assert default_cfg.disagg_gen_prealloc_tokens == 0
 
     for v2 in (True, "auto"):
         cfg = KvCacheConfig(
             use_kv_cache_manager_v2=v2,
-            enable_swa_lazy_sync=True,
+            defer_decode_resize=True,
             disagg_gen_prealloc_tokens=96,
         )
-        assert cfg.enable_swa_lazy_sync is True
+        assert cfg.defer_decode_resize is True
         assert cfg.disagg_gen_prealloc_tokens == 96
 
-    with pytest.raises(ValidationError, match="enable_swa_lazy_sync requires"):
-        KvCacheConfig(use_kv_cache_manager_v2=False, enable_swa_lazy_sync=True)
+    with pytest.raises(ValidationError, match="defer_decode_resize requires"):
+        KvCacheConfig(use_kv_cache_manager_v2=False, defer_decode_resize=True)
     with pytest.raises(ValidationError, match="disagg_gen_prealloc_tokens requires"):
         KvCacheConfig(use_kv_cache_manager_v2=False, disagg_gen_prealloc_tokens=96)
     with pytest.raises(ValidationError):
@@ -230,7 +230,7 @@ def test_kv_cache_and_remote_donor_config_validation() -> None:
 @pytest.mark.cpu_only
 def test_swa_lazy_sync_reduces_resizes_and_preserves_invariants() -> None:
     mgr = _make_stub_manager(
-        tpb=32, max_seq_len=256, max_draft_len=3, windows=[64], enable_swa_lazy_sync=True
+        tpb=32, max_seq_len=256, max_draft_len=3, windows=[64], defer_decode_resize=True
     )
     kv = _FakeKvCache(capacity=28, history_length=28)
     mgr.kv_cache_map[1] = kv
@@ -364,7 +364,7 @@ def test_swa_lazy_sync_combined_with_disagg_prealloc_and_gating(
         max_seq_len=512,
         max_draft_len=3,
         windows=[64],
-        enable_swa_lazy_sync=True,
+        defer_decode_resize=True,
         disagg_gen_prealloc_tokens=96,
     )
     kv = _FakeKvCache(capacity=0, history_length=0)
@@ -417,9 +417,9 @@ def test_swa_lazy_sync_combined_with_disagg_prealloc_and_gating(
     class _SubManager(KVCacheManagerV2):
         pass
 
-    sub = _make_stub_manager(tpb=32, max_seq_len=256, enable_swa_lazy_sync=True)
+    sub = _make_stub_manager(tpb=32, max_seq_len=256, defer_decode_resize=True)
     sub.__class__ = _SubManager
-    assert not sub._can_swa_lazy_sync()
+    assert not sub._can_defer_decode_resize()
 
     for attr, val in (
         ("kv_cache_type", CacheType.CROSS),
@@ -435,13 +435,13 @@ def test_swa_lazy_sync_combined_with_disagg_prealloc_and_gating(
         ("kv_connector_manager", types.SimpleNamespace()),
         ("_sparse_kv_offload", types.SimpleNamespace()),
     ):
-        ineligible = _make_stub_manager(tpb=32, max_seq_len=256, enable_swa_lazy_sync=True)
+        ineligible = _make_stub_manager(tpb=32, max_seq_len=256, defer_decode_resize=True)
         setattr(ineligible, attr, val)
-        assert not ineligible._can_swa_lazy_sync(), f"expected rejection for {attr}={val!r}"
+        assert not ineligible._can_defer_decode_resize(), f"expected rejection for {attr}={val!r}"
 
-    konly = _make_stub_manager(tpb=32, max_seq_len=256, enable_swa_lazy_sync=True)
+    konly = _make_stub_manager(tpb=32, max_seq_len=256, defer_decode_resize=True)
     konly.kv_cache_type = CacheType.SELFKONLY
-    assert konly._can_swa_lazy_sync()
+    assert konly._can_defer_decode_resize()
 
     kv_seated = _FakeKvCache(capacity=32, history_length=32)
     kv_seated.batch_row = 0
@@ -462,7 +462,7 @@ def test_swa_lazy_sync_combined_with_disagg_prealloc_and_gating(
     # Bare instances built via object.__new__ (without __init__) must not raise AttributeError.
     bare = object.__new__(KVCacheManagerV2)
     bare.kv_cache_map = {99: _FakeKvCache(capacity=32, history_length=32)}
-    assert not bare._can_swa_lazy_sync()
+    assert not bare._can_defer_decode_resize()
     assert bare._get_disagg_prealloc_tokens() == 0
     assert bare.get_history_length(_make_req(99, 32, 32)) == 32
     bare._clear_deferred_tracking(99)
@@ -582,7 +582,7 @@ def test_gpu_swa_lazy_sync_bitwise_equivalent_to_default(windows: list[int]) -> 
                 host_cache_size=0,
                 enable_block_reuse=False,
                 max_attention_window=windows,
-                enable_swa_lazy_sync=lazy_sync,
+                defer_decode_resize=lazy_sync,
             ),
             CacheType.SELF,
             num_layers=len(windows),
@@ -597,7 +597,7 @@ def test_gpu_swa_lazy_sync_bitwise_equivalent_to_default(windows: list[int]) -> 
             spec_config=MTPDecodingConfig(num_nextn_predict_layers=3),
         )
         try:
-            assert mgr._can_swa_lazy_sync() is lazy_sync
+            assert mgr._can_defer_decode_resize() is lazy_sync
             kv = mgr.impl.create_kv_cache(id=1)
             kv.stop_committing()
             assert kv.resume(mgr._stream.cuda_stream) and kv.resize(20, 20)
@@ -673,7 +673,7 @@ def test_gpu_swa_lazy_sync_exhausted_pool_releases_stale_block_on_growth() -> No
             enable_block_reuse=False,
             max_attention_window=[64],
             max_util_for_resume=1.0,
-            enable_swa_lazy_sync=True,
+            defer_decode_resize=True,
         ),
         CacheType.SELF,
         num_layers=1,
@@ -688,7 +688,7 @@ def test_gpu_swa_lazy_sync_exhausted_pool_releases_stale_block_on_growth() -> No
     )
     fillers = []
     try:
-        assert mgr._can_swa_lazy_sync()
+        assert mgr._can_defer_decode_resize()
         kv = mgr.impl.create_kv_cache(id=1)
         kv.stop_committing()
         # Start at history=64, capacity=80 (5 blocks: 0..4). At history=79 block 0 is stale.

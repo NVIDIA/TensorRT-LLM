@@ -1596,10 +1596,10 @@ _GIB = 1 << 30
             {"defer_generation_only_release": True, "use_kv_cache_manager_v2": False},
             False,
         ),
-        ("kv_cache_config", {"enable_swa_lazy_sync": True}, True),
+        ("kv_cache_config", {"defer_decode_resize": True}, True),
         (
             "kv_cache_config",
-            {"enable_swa_lazy_sync": True, "use_kv_cache_manager_v2": False},
+            {"defer_decode_resize": True, "use_kv_cache_manager_v2": False},
             False,
         ),
         ("kv_cache_config", {"disagg_gen_prealloc_tokens": 96}, True),

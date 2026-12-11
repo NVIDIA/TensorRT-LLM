@@ -2531,11 +2531,11 @@ class KVCacheManagerV2(BaseResourceManager):
     # need snapshotted (request_prefix_snapshot); kept apart from the request's
     # own expect_snapshot_points, which other code rewrites. Created on first use.
     _waiter_snapshot_points: Optional[Dict[int, set[int]]] = None
-    # Opt-in SWA deferred history sync and disaggregated preallocation state;
+    # Opt-in deferred decode resize and disaggregated preallocation state;
     # declared on the class so stubs built without __init__ read safe defaults.
     # __init__ replaces every map with a fresh per-instance dict.
-    _enable_swa_lazy_sync_requested: bool = False
-    _swa_lazy_sync_flag: Optional[bool] = None
+    _defer_decode_resize_requested: bool = False
+    _defer_decode_resize_flag: Optional[bool] = None
     _swa_life_cycles_cached: list[tuple[int, int]] | None = None
     _lazy_max_cap: Optional[int] = None
     _disagg_prealloc_tokens_cached: int = 0
@@ -3703,9 +3703,9 @@ class KVCacheManagerV2(BaseResourceManager):
         self._keep_growth_block = False
         # Per request, the slots kept above the rewound capacity; the next update gives them back.
         self._kept_growth_slack: dict[int, int] = {}
-        # Opt-in SWA deferred history sync / block-granular lazy allocation state.
-        self._enable_swa_lazy_sync_requested = bool(kv_cache_config.enable_swa_lazy_sync)
-        self._swa_lazy_sync_flag: Optional[bool] = None
+        # Opt-in block-granular deferred decode resize / history sync state.
+        self._defer_decode_resize_requested = bool(kv_cache_config.defer_decode_resize)
+        self._defer_decode_resize_flag: Optional[bool] = None
         self._swa_life_cycles_cached: list[tuple[int, int]] | None = None
         self._lazy_max_cap: Optional[int] = None
         self._logical_cap: dict[int, int] = {}
@@ -7087,10 +7087,10 @@ class KVCacheManagerV2(BaseResourceManager):
             return max_cap if logical_cap <= max_cap else logical_cap
         return target
 
-    def _can_swa_lazy_sync(self) -> bool:
-        if self._swa_lazy_sync_flag is None:
-            if not self._enable_swa_lazy_sync_requested:
-                self._swa_lazy_sync_flag = False
+    def _can_defer_decode_resize(self) -> bool:
+        if self._defer_decode_resize_flag is None:
+            if not self._defer_decode_resize_requested:
+                self._defer_decode_resize_flag = False
                 return False
             ineligible_reason: Optional[str] = None
             if type(self) is not KVCacheManagerV2:
@@ -7119,18 +7119,18 @@ class KVCacheManagerV2(BaseResourceManager):
                 ineligible_reason = "kv_connector_manager enabled"
             elif self._sparse_kv_offload is not None:
                 ineligible_reason = "sparse KV offload enabled"
-            self._swa_lazy_sync_flag = ineligible_reason is None
+            self._defer_decode_resize_flag = ineligible_reason is None
             if self.mapping.rank == 0:
-                if self._swa_lazy_sync_flag:
+                if self._defer_decode_resize_flag:
                     logger.info(
-                        f"KV cache manager v2: enable_swa_lazy_sync enabled "
+                        f"KV cache manager v2: defer_decode_resize enabled "
                         f"(swa_life_cycles={self._get_swa_life_cycles()}, tpb={self.tokens_per_block})"
                     )
                 else:
                     logger.warning(
-                        f"KV cache manager v2: enable_swa_lazy_sync ignored ({ineligible_reason})"
+                        f"KV cache manager v2: defer_decode_resize ignored ({ineligible_reason})"
                     )
-        return self._swa_lazy_sync_flag
+        return self._defer_decode_resize_flag
 
     def _get_disagg_prealloc_tokens(self) -> int:
         return self._disagg_prealloc_tokens_cached
@@ -7260,7 +7260,7 @@ class KVCacheManagerV2(BaseResourceManager):
         if kv_cache is None:
             return False
 
-        if self._can_swa_lazy_sync():
+        if self._can_defer_decode_resize():
             draft_slots = self._generation_draft_slots(req)
             prev_logical = self._logical_cap.get(request_id)
             if prev_logical is not None:
@@ -11797,7 +11797,7 @@ class KVCacheManagerV2(BaseResourceManager):
             )
         # Context request KV cache updates are handled by
         # update_context_resources, called separately from the executor loop.
-        swa_lazy = self._can_swa_lazy_sync()
+        swa_lazy = self._can_defer_decode_resize()
         for req in scheduled_batch.generation_requests:
             rid = req.py_request_id
             kv_cache = self.kv_cache_map.get(rid)
