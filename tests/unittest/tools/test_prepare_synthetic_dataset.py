@@ -90,7 +90,7 @@ _COMMANDS = [
 @pytest.mark.parametrize("command, args", _COMMANDS)
 def test_input_and_output_lengths_are_not_correlated(tmp_path, command, args):
     input_lens, output_lens = _lengths(tmp_path, command, args)
-    # Both lengths used to come from one random sequence, which made them perfectly correlated.
+    # Output lengths come from their own random stream, so they do not track the input lengths.
     assert len(set(input_lens)) > 1 and len(set(output_lens)) > 1
     assert abs(np.corrcoef(input_lens, output_lens)[0, 1]) < 0.3
 
