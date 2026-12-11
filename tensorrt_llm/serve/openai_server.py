@@ -25,7 +25,7 @@ from http import HTTPStatus
 from pathlib import Path
 from typing import (TYPE_CHECKING, Annotated, Any, AsyncGenerator,
                     AsyncIterator, Callable, Dict, List, Optional, Tuple,
-                    TypeVar, Union)
+                    TypeVar, Union, cast)
 
 import msgspec
 import torch
@@ -1533,7 +1533,8 @@ class OpenAIServer(_VideoRoutesMixin):
             # VisualGen has no check_health(), so its /health always
             # answers 200.
             return True
-        return self.generator.check_health()
+        return cast(Union[LLM, MultimodalEncoder],
+                    self.generator).check_health()
 
     def register_routes(self):
         self.app.add_api_route("/health", self.health, methods=["GET"])
@@ -2204,9 +2205,10 @@ class OpenAIServer(_VideoRoutesMixin):
             # its graceful shutdown sequence.  The doing_shutdown guard
             # ensures we only send SIGINT once — repeated health probes
             # won't stack signals during an in-progress teardown.
-            fatal_error = (None if self._is_visual_gen else
-                           self.generator.fatal_error)
-            if fatal_error is not None and not self.generator.shutdown_started:
+            generator = None if self._is_visual_gen else cast(
+                Union[LLM, MultimodalEncoder], self.generator)
+            fatal_error = (None if generator is None else generator.fatal_error)
+            if fatal_error is not None and generator is not None and not generator.shutdown_started:
                 logger.error(
                     "Health check detected fatal engine error, initiating "
                     f"server shutdown: {fatal_error}")

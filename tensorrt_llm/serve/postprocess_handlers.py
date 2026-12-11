@@ -508,7 +508,7 @@ def chat_stream_post_processor(rsp: GenerationResultBase,
                 )
         args.first_iteration = False
 
-    if not ranks_stable and not rsp._done:
+    if not ranks_stable and not rsp.finished:
         return res
 
     for output in rsp.outputs:
@@ -517,8 +517,8 @@ def chat_stream_post_processor(rsp: GenerationResultBase,
         if finish_reason_sent.get(i, False):
             continue
 
-        emit_finish = (ranks_stable or rsp._done) and (output.finish_reason
-                                                       is not None)
+        emit_finish = (ranks_stable or rsp.finished) and (output.finish_reason
+                                                          is not None)
         token_ids = output.token_ids_diff if ranks_stable else output.token_ids
         logprobs = output.logprobs_diff if ranks_stable else output.logprobs
         has_token_delta = bool(token_ids)
@@ -1050,15 +1050,15 @@ def completion_stream_post_processor(rsp: DetokenizedGenerationResultBase,
         include_usage = False
         include_continuous_usage = False
 
-    if not ranks_stable and not rsp._done:
+    if not ranks_stable and not rsp.finished:
         return res
 
     for output in rsp.outputs:
         i = output.index
         if finish_reason_sent.get(i, False):
             continue
-        emit_finish = (ranks_stable or rsp._done) and (output.finish_reason
-                                                       is not None)
+        emit_finish = (ranks_stable or rsp.finished) and (output.finish_reason
+                                                          is not None)
         delta_text = output.text_diff if ranks_stable else output.text
         token_ids = output.token_ids_diff if ranks_stable else output.token_ids
         logprobs = output.logprobs_diff if ranks_stable else output.logprobs

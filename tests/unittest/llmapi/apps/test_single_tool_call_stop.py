@@ -406,7 +406,7 @@ def test_a_streamed_chat_reply_reports_its_call_and_no_stop_the_server_added():
     frames = []
     for diff, done in [(head, False), ("<｜DSML｜ invoke" + tail, True)]:
         output = _output(diff, "stop" if done else None, V41_STOPS[0] if done else None)
-        rsp = SimpleNamespace(id=1, outputs=[output], cached_tokens=0, _done=done)
+        rsp = SimpleNamespace(id=1, outputs=[output], cached_tokens=0, finished=done)
         frames += chat_stream_post_processor(rsp, args)
 
     choices = [json.loads(frame[len("data: ") :])["choices"][0] for frame in frames]

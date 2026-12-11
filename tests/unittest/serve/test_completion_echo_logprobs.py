@@ -85,7 +85,7 @@ def _args(stream=False, n=1):
 
 def _rsp(output):
     return SimpleNamespace(
-        outputs=[output], context_logits=None, cached_tokens=0, id=1, _done=False
+        outputs=[output], context_logits=None, cached_tokens=0, id=1, finished=False
     )
 
 
@@ -334,7 +334,9 @@ def _stream_output(index, **fields):
 
 
 def _stream_choices(args, outputs):
-    rsp = SimpleNamespace(outputs=outputs, context_logits=None, cached_tokens=0, id=1, _done=False)
+    rsp = SimpleNamespace(
+        outputs=outputs, context_logits=None, cached_tokens=0, id=1, finished=False
+    )
     events = completion_stream_post_processor(rsp, args)
     return [json.loads(event[len("data: ") :])["choices"][0] for event in events]
 
@@ -404,7 +406,9 @@ def test_response_with_n_reports_the_prompt_logprobs_for_every_choice():
             [(" blue", 20, -0.25), (" green", 21, -1.5)]
         )
     ]
-    rsp = SimpleNamespace(outputs=outputs, context_logits=None, cached_tokens=0, id=1, _done=False)
+    rsp = SimpleNamespace(
+        outputs=outputs, context_logits=None, cached_tokens=0, id=1, finished=False
+    )
     choices = completion_response_post_processor(rsp, _args(n=2)).choices
 
     assert [choice.logprobs.tokens for choice in choices] == [
