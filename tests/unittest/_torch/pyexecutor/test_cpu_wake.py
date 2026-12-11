@@ -216,12 +216,19 @@ def test_a_waiter_that_exits_before_it_parks_fails_rather_than_skips() -> None:
     )
     child = multiprocessing.get_context("fork").Process(target=lambda: None)
     child.start()
-    child.join(_WAIT_S)
-    assert not child.is_alive()
-    where = (child.pid, child.pid, 0)
-    assert _observed(lambda: _wait_for_child_park(where, child)) == (
-        "The child exited before it parked"
-    )
+    try:
+        child.join(_WAIT_S)
+        assert not child.is_alive()
+        where = (child.pid, child.pid, 0)
+        assert _observed(lambda: _wait_for_child_park(where, child)) == (
+            "The child exited before it parked"
+        )
+    finally:
+        # A child that outlives its bound fails the test and is stopped here, so it cannot hold
+        # up the test process's exit.
+        if child.is_alive():
+            child.terminate()
+            child.join(10)
 
 
 @needs_node_wake

@@ -959,27 +959,31 @@ def test_context_parallel_mapping_mismatch_and_pipeline_remain_rejected(
 
 
 def test_context_parallel_broadcaster_uses_same_idle_count_and_payload_route() -> None:
-    broadcaster = RequestBroadcaster(
-        SimpleNamespace(
-            rank=0,
-            world_size=4,
-            tp_size=2,
-            cp_size=2,
-            has_pp=False,
-            supports_single_round_broadcast=False,
-        ),
-        SimpleNamespace(pause=nullcontext),
+    """Under TP x CP without PP, the notification's count and the payload go through the
+    broadcaster's own route, which takes the world's broadcasts: they reach every TP and CP rank.
+    The distribution has no TP-only collective, so a route that took one fails here."""
+    dist = SimpleNamespace(
+        rank=0,
+        world_size=4,
+        tp_size=2,
+        cp_size=2,
+        has_pp=False,
+        supports_single_round_broadcast=False,
+        broadcast_int64=Mock(side_effect=lambda header, root, prefer_cpu: header),
+        broadcast=Mock(side_effect=lambda payloads, root: payloads),
     )
+    broadcaster = RequestBroadcaster(dist, SimpleNamespace(pause=nullcontext))
     broadcaster.idle_notification = IdleRequestNotification(Mock(), Mock())
-    broadcaster._broadcast_header = Mock(side_effect=lambda header, **kwargs: header)
-    broadcaster._broadcast_requests = Mock()
-    requests = [object()]
+    requests = [_QueueItem()]
 
     result = broadcaster.broadcast([], prefer_cpu=True, idle_fetch=lambda: requests)
 
     assert result is requests
-    assert [call.args[0] for call in broadcaster._broadcast_header.call_args_list] == [[-1], [1]]
-    broadcaster._broadcast_requests.assert_called_once_with(requests)
+    assert [call.args[0] for call in dist.broadcast_int64.call_args_list] == [[-1], [1]]
+    assert [call.kwargs for call in dist.broadcast_int64.call_args_list] == [
+        {"root": 0, "prefer_cpu": True}
+    ] * 2
+    dist.broadcast.assert_called_once_with(requests, root=0)
 
 
 @pytest.mark.parametrize("public_pool", [False, True])
@@ -1942,8 +1946,8 @@ def test_a_follower_drops_frames_that_fail_its_queue_hmac_check(monkeypatch, pha
     goes on to the leader's frame; a setup that never gets the hello names the drops. A peer that
     keeps such a frame ready does not hold the setup past the hello's bound ("flood"). The drop
     goes by FrameAuthError, the check's error: any other error, a plain RuntimeError with the
-    same message among them, still ends the wait. The flood runs on a fake clock that only the
-    queue's reads move, so no pause of the test's process can end the wait early. Fail-before:
+    same message among them, still ends the wait. Every phase runs on a fake clock that only the
+    flood's reads move, so no pause of the test's process can end a wait early. Fail-before:
     the check's error kept every rank on the existing wait at setup and ended a parked follower's
     loop; with a forged frame always ready, the wait read again with no time left, which takes a
     ready frame, so it outlived its bound; and a wait that matched the error's message dropped the
@@ -1989,10 +1993,9 @@ def test_a_follower_drops_frames_that_fail_its_queue_hmac_check(monkeypatch, pha
 
     _fake_zmq_queue(monkeypatch, Queue)
     monkeypatch.setattr(runtime, "_REMOTE_HELLO_S", 0.2)
-    if phase == "flood":
-        monkeypatch.setattr(
-            runtime, "time", SimpleNamespace(monotonic=lambda: clock[0], sleep=time.sleep)
-        )
+    monkeypatch.setattr(
+        runtime, "time", SimpleNamespace(monotonic=lambda: clock[0], sleep=time.sleep)
+    )
     warning, info = Mock(), Mock()
     monkeypatch.setattr(logger, "warning", warning)
     monkeypatch.setattr(logger, "info", info)
@@ -2041,11 +2044,19 @@ def test_a_follower_drops_a_frame_that_fails_a_real_queues_hmac_check(monkeypatc
     """Over real ZeroMqQueues, a frame whose HMAC does not match, ahead of the leader's hello,
     is dropped where the follower waits for the hello, and the follower then takes the hello and
     a notice. The other drop tests raise FrameAuthError themselves; this one gets the error from
-    ZeroMqQueue, so a queue that raised another error for such a frame fails here."""
+    ZeroMqQueue, so a queue that raised another error for such a frame fails here. The runtime
+    waits for a notice without a bound; here each wait has one, so a notice that never arrives
+    fails the test with queue.Empty instead of holding it."""
     from tensorrt_llm._torch.pyexecutor import idle_notification_runtime as runtime
     from tensorrt_llm.executor import ipc
     from tensorrt_llm.logger import logger
 
+    get = ipc.ZeroMqQueue.get
+
+    def bounded_get(zmq_queue, timeout=None):
+        return get(zmq_queue, 10.0 if timeout is None else timeout)
+
+    monkeypatch.setattr(ipc.ZeroMqQueue, "get", bounded_get)
     leaders = []
 
     def gather(value, root=0):
