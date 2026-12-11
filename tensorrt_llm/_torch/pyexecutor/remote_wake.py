@@ -1211,13 +1211,14 @@ class Endpoint:
 
     ``data`` is the descriptor itself: the bytes that cross the bootstrap. They
     hold no secret. The other fields are read from it: the short ``host`` name,
-    the card's ``device``, the ``netdev`` that holds the card's IPv4
+    the card's ``device`` and ``port``, the ``netdev`` that holds the card's IPv4
     ``address`` (``""`` none) and that netdev's ``vrf`` (``""`` none).
     """
 
     data: bytes
     host: str
     device: str
+    port: int
     netdev: str
     address: str
     vrf: str
@@ -1234,6 +1235,7 @@ class Endpoint:
             data=bytes(data),
             host=desc.host.decode(errors="replace"),
             device=desc.card.device.decode(errors="replace"),
+            port=desc.card.port,
             netdev=desc.card.netdev.decode(errors="replace"),
             address=desc.card.ipv4.decode(errors="replace"),
             vrf=desc.card.vrf.decode(errors="replace"),
@@ -1244,20 +1246,24 @@ def describe(
     gpu_pci: str | None,
     device: str,
     *,
+    port: int | None = None,
     local_ip: str | None = None,
     sys_root: str | None = None,
 ) -> Endpoint:
-    """This thread's endpoint on the card ``device`` (``niql_endpoint_describe``).
+    """This thread's endpoint on the card ``device``'s ``port`` (``niql_endpoint_describe``).
 
-    The device list holds ``device`` alone, so the descriptor's card is the
-    card whose address the caller's TCP channel uses, whatever NIQL's own pick
-    for the GPU would be. Its pin facts are that card's netdev's, read without
-    privilege, with the pin asked for (NIQL's default), which NIQL's verdict
-    for the pair reads from both ends' descriptors.
+    The device list holds that card alone (NIQL's ``device:port`` entry), so
+    the descriptor's card is the card whose address the caller's TCP channel
+    uses, whatever NIQL's own pick for the GPU would be. Its pin facts are that
+    card's netdev's, read without privilege, with the pin asked for (NIQL's
+    default), which NIQL's verdict for the pair reads from both ends'
+    descriptors.
 
     Args:
         gpu_pci: The caller's GPU (:func:`gpu_pci_address`), ``None`` if unknown.
         device: The card's RDMA device name.
+        port: The card's port; ``None`` lists every port of ``device``, of
+            which NIQL describes the first that ranks highest.
         local_ip: The address the caller's channel uses, which picks the card's
             GID where it holds several (a RoCE card); ``None``: NIQL's pick.
         sys_root: A root for the ``/sys`` and ``/proc`` reads (tests).
@@ -1273,7 +1279,7 @@ def describe(
         numa=-1,
         gpu_pci=None if gpu_pci is None else gpu_pci.encode(),
         local_ip=None if local_ip is None else local_ip.encode(),
-        devices=device.encode(),
+        devices=(device if port is None else f"{device}:{port}").encode(),
         sys_root=None if sys_root is None else sys_root.encode(),
     )
     out = _EndpointDesc(size=ctypes.sizeof(_EndpointDesc))
