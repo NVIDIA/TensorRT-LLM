@@ -13,6 +13,8 @@ from tensorrt_llm._torch.attention.backends.interface import (
     AttentionInputType,
     PredefinedAttentionMask,
 )
+from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttention, TrtllmAttentionMetadata
+from tensorrt_llm._torch.models.modeling_multimodal_encoder import prepare_encoder_attn_metadata
 from tensorrt_llm.functional import PositionEmbeddingType
 
 pytestmark = pytest.mark.skipif(
@@ -107,3 +109,41 @@ def test_context_declines_unsupported_requests(unsupported: str) -> None:
         args.output = padded[:, : args.output.shape[1]]
     assert not fmha.is_supported(*operands, metadata, args)
     assert fmha.attn is owner
+
+
+@torch.inference_mode()
+def test_full_window_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Run the encoder metadata through the backend that resolves the default window."""
+    monkeypatch.setenv("TLLM_FMHA_LIBS", "+flash_attn4_context")
+    attention = TrtllmAttention(layer_idx=0, num_heads=16, num_kv_heads=16, head_dim=72)
+    assert FlashAttn4ContextFmha.is_available(attention)
+    lengths = [8, 13]
+    metadata = TrtllmAttentionMetadata(max_num_requests=8, max_num_tokens=32, kv_cache_manager=None)
+    prepare_encoder_attn_metadata(lengths, metadata, max_seq_len=32)
+    qkv = torch.randn(
+        sum(lengths),
+        3 * 16 * 72,
+        dtype=torch.bfloat16,
+        device="cuda",
+        generator=torch.Generator(device="cuda").manual_seed(42),
+    )
+    used = []
+    forward = FlashAttn4ContextFmha.forward
+
+    def record_dispatch(self, q, k, v, metadata, forward_args):
+        used.append(forward_args.attention_window_size)
+        return forward(self, q, k, v, metadata, forward_args)
+
+    monkeypatch.setattr(FlashAttn4ContextFmha, "forward", record_dispatch)
+    for window, expected in ((None, [32]), (4, [32]), (None, [32, 32])):
+        output = attention.forward(
+            qkv,
+            None,
+            None,
+            metadata,
+            forward_args=AttentionForwardArgs(
+                attention_mask=PredefinedAttentionMask.FULL, attention_window_size=window
+            ),
+        )
+        assert output.shape == (sum(lengths), 16 * 72)
+        assert used == expected
