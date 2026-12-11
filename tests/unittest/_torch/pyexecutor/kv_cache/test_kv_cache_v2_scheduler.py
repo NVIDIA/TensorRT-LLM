@@ -690,12 +690,15 @@ def make_scheduler(
 
 
 @pytest.mark.parametrize(
-    ("count", "request_limit", "token_limit", "draft_refusal", "expected"),
+    ("count", "request_limit", "token_limit", "draft_refusal", "expected", "native_result"),
     [
-        (0, 3, None, None, []),
-        (4, 2, None, None, [0, 1]),
-        (4, 4, 5, None, [0, 1]),
-        (4, 4, None, 1, [0]),
+        (0, 3, None, None, [], None),
+        (4, 2, None, None, [0, 1], None),
+        (4, 4, 1, None, [0], None),
+        (4, 4, 5, None, [0, 1], (1, 2, None)),
+        (4, 4, None, 0, [], None),
+        (4, 4, None, 1, [0], (0, 0, 2)),
+        (4, 4, None, 3, [0, 1, 2], (2, 5, 4)),
     ],
 )
 def test_native_generation_prefix_scheduler_parity(
@@ -705,6 +708,7 @@ def test_native_generation_prefix_scheduler_parity(
     token_limit: int | None,
     draft_refusal: int | None,
     expected: list[int],
+    native_result: tuple[int, int, int | None] | None,
 ) -> None:
     def run(enabled: bool):
         monkeypatch.setenv("TLLM_V2_GEN_HOST_CPP", str(int(enabled)))
@@ -743,12 +747,7 @@ def test_native_generation_prefix_scheduler_parity(
             request.state = LlmRequestState.GENERATION_IN_PROGRESS
             requests.append(request)
         output = scheduler.schedule_request(requests, set())
-        if enabled and count:
-            assert len(results) == 1
-            assert results[0][0] == len(expected)
-            assert results[0][2] == (None if draft_refusal is None else 1 + draft_refusal)
-        else:
-            assert results == []
+        assert results == ([native_result] if enabled and native_result is not None else [])
         calls = (
             target.try_allocate_generation.call_args_list,
             draft.try_allocate_generation.call_args_list,
