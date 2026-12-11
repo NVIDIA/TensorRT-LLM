@@ -68,6 +68,7 @@ def _first_stream_text(args):
         index=0,
         text_diff="ab",
         token_ids_diff=[7, 8],
+        logprobs_diff=None,
         length=2,
         stop_reason=None,
         finish_reason=None,

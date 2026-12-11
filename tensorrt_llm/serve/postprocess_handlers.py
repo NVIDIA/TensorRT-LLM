@@ -1033,7 +1033,7 @@ def _echoed_text_length(args: CompletionPostprocArgs) -> int:
     The response text still starts with the prompt text (on the TensorRT
     backend, for example), so generated offsets start after it.
     """
-    return len(args.prompt) if args.echo and isinstance(args.prompt, str) else 0
+    return len(_echo_text(args)) if args.echo and args.prompt is not None else 0
 
 
 def _join_completion_logprobs(first: CompletionLogProbs,
