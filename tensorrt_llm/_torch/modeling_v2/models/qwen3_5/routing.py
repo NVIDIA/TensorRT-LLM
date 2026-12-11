@@ -317,7 +317,7 @@ def route(
         # fmt: on
         return ModelingV2Qwen3827BNvfp4Sm120Tp1
 
-    # Qwen3.5/3.6-27B-FP8 (128x128 block scales) on four sm120 GPUs, tp4, with or without MTP.
+    # Qwen3.5/3.6-27B-FP8 (128x128 block scales) on four sm120 GPUs, tp4, with or without MTP or DFlash.
     if (
         compute_capability == (12, 0)
         and shape == _TEXT_SHAPE
@@ -333,9 +333,14 @@ def route(
 
         # fmt: off
         # isort: off
-        from .qwen3_5_27b_fp8__sm_120__tp4.modeling import ModelingV2Qwen3527BFp8Sm120Tp4
+        from .qwen3_5_27b_fp8__sm_120__tp4.modeling import (
+            ModelingV2Qwen3527BFp8Sm120Tp4,
+            ModelingV2Qwen3527BFp8Sm120Tp4DFlash,
+        )
         # isort: on
         # fmt: on
+        if spec_config is not None and spec_config.spec_dec_mode.is_dflash():
+            return ModelingV2Qwen3527BFp8Sm120Tp4DFlash
         return ModelingV2Qwen3527BFp8Sm120Tp4
 
     raise NoTarget(

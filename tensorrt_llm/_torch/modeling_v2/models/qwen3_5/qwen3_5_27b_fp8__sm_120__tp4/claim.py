@@ -53,17 +53,24 @@ def check_topology(model_config: ModelConfig) -> None:
 
 
 def check_speculative(spec_config) -> None:
-    """No speculation, or MTP one-model with up to `MAX_DRAFT_LEN` draft tokens."""
+    """No speculation, or one-model MTP or DFlash with up to `MAX_DRAFT_LEN` draft tokens."""
     if spec_config is None:
         return
     mode = spec_config.spec_dec_mode
-    if not mode.is_mtp_eagle_one_model():
-        raise NoTarget(f"speculative decoding {mode.name}; the target runs MTP one-model only")
+    if not (mode.is_mtp_eagle_one_model() or mode.is_dflash()):
+        raise NoTarget(f"speculative decoding {mode.name}; the target runs MTP and DFlash one-model")
     draft_len = getattr(spec_config, "max_draft_len", None)
     if not draft_len or not 1 <= draft_len <= MAX_DRAFT_LEN:
         raise NoTarget(
             f"max_draft_len={draft_len}; the target runs 1..{MAX_DRAFT_LEN} draft tokens"
         )
+    if mode.is_dflash():
+        backend = getattr(spec_config, "attention_backend", "AUTO")
+        if backend not in ("AUTO", "VANILLA"):
+            raise NoTarget(
+                f"DFlash attention_backend={backend!r}; the drafter runs the contiguous-cache "
+                "attention (AUTO or VANILLA)"
+            )
 
 
 def check_engine(model_config: ModelConfig, llm_args: TorchLlmArgs) -> None:
