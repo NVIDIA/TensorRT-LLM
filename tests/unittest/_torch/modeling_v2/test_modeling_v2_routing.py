@@ -167,6 +167,20 @@ def _r1_config(**overrides):
     return PretrainedConfig(**fields)
 
 
+def _r1_quant_config(kv_cache_quant_algo=QuantAlgo.FP8, exclude_modules=None):
+    """DeepSeek-R1-0528-NVFP4's hf_quant_config: NVFP4 with lm_head, the MTP layer and every
+    attention block left bf16."""
+    if exclude_modules is None:
+        exclude_modules = ["lm_head", "model.layers.61*"] + [
+            f"model.layers.{i}.self_attn*" for i in range(61)
+        ]
+    return QuantConfig(
+        quant_algo=QuantAlgo.NVFP4,
+        kv_cache_quant_algo=kv_cache_quant_algo,
+        exclude_modules=exclude_modules,
+    )
+
+
 def _glm52_config(**overrides):
     """The shape GLM-5.2-NVFP4's own config.json declares."""
     fields = dict(
@@ -325,11 +339,15 @@ def _model_config(
             "MistralLarge4ForCausalLM",
         )
         kv_cache_quant_algo = QuantAlgo.FP8 if fp8_kv else None
+    if pretrained_config.architectures[0] == "DeepseekV3ForCausalLM":
+        quant_config = _r1_quant_config(kv_cache_quant_algo)
+    else:
+        quant_config = QuantConfig(kv_cache_quant_algo=kv_cache_quant_algo)
     return ModelConfig(
         pretrained_config=pretrained_config,
         mapping=mapping,
         spec_config=spec_config,
-        quant_config=QuantConfig(kv_cache_quant_algo=kv_cache_quant_algo),
+        quant_config=quant_config,
         sparse_attention_config=(
             DeepSeekSparseAttentionConfig(index_n_heads=32, index_head_dim=128, index_topk=2048)
             if pretrained_config.architectures[0] == "GlmMoeDsaForCausalLM"
@@ -1064,6 +1082,33 @@ def test_r1_default_matches(mapping_kwargs):
     before the mode is read, so `require` alone covers `auto`.)"""
     config = _model_config(_r1_config(), **mapping_kwargs)
     assert _qualified(modeling_v2_resolve(config, _llm_args("require"))) == _R1_DEFAULT_TARGET
+
+
+# DeepSeek-R1-0528-FP4-v2's hf_quant_config leaves the attention projections bf16 except o_proj.
+_R1_V2_EXCLUDES = ["lm_head", "model.layers.61*"] + [
+    f"model.layers.{i}.self_attn.{proj}"
+    for i in range(61)
+    for proj in ("q_a_proj", "q_b_proj", "kv_a_proj_with_mqa", "kv_b_proj")
+]
+
+
+@pytest.mark.parametrize(
+    "quant_config",
+    [
+        _r1_quant_config(exclude_modules=_R1_V2_EXCLUDES),
+        QuantConfig(quant_algo=QuantAlgo.FP8_BLOCK_SCALES, kv_cache_quant_algo=QuantAlgo.FP8),
+    ],
+    ids=["nvfp4_o_proj", "fp8"],
+)
+def test_r1_shape_with_other_quantization_falls_back(quant_config):
+    """A checkpoint of R1's shape that does not store NVFP4 experts and bf16 attention
+    projections is not the target's: ``auto`` falls back to the built-in model."""
+    config = replace(
+        _model_config(_r1_config(), **_R1_DEFAULT_LAYOUTS["tp4"]), quant_config=quant_config
+    )
+    assert modeling_v2_resolve(config, _llm_args("auto")) is None
+    with pytest.raises(ValueError, match="bf16 attention projections"):
+        modeling_v2_resolve(config, _llm_args("require"))
 
 
 @pytest.mark.parametrize("layout", _R1_MTP_LAYOUTS)
