@@ -934,7 +934,7 @@ class BeamSharedPrefixFmha(PhasedFmha):
         workspace: torch.Tensor,
     ) -> None:
         """Context rows use the regular library's workspace."""
-        self._context_impl._ensure_workspace_prepared(q, k, v, metadata, forward_args, workspace)
+        self._context_impl.prepare_workspace(q, k, v, metadata, forward_args, workspace)
 
     def run_context(self, params: FmhaParams) -> None:
         """Context rows run on the regular library."""

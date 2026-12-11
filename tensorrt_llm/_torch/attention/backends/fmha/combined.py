@@ -104,7 +104,7 @@ class CombinedFmha(PhasedFmha):
     ) -> None:
         context_impl = self._get_context_impl()
         generation_impl = self._get_generation_impl()
-        context_impl._ensure_workspace_prepared(
+        context_impl.prepare_workspace(
             q,
             k,
             v,
@@ -112,7 +112,7 @@ class CombinedFmha(PhasedFmha):
             forward_args,
             workspace,
         )
-        generation_impl._ensure_workspace_prepared(
+        generation_impl.prepare_workspace(
             q,
             k,
             v,

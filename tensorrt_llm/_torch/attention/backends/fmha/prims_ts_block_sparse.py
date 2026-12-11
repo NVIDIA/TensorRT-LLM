@@ -493,19 +493,6 @@ class PrimsTSBlockSparseFmha(PrimsTSFmha):
         )
         return key.unsupported_reason()
 
-    def _workspace_prepare_key(
-        self,
-        q: torch.Tensor,
-        k: torch.Tensor | None,
-        v: torch.Tensor | None,
-        metadata: "TrtllmAttentionMetadata",
-        forward_args: AttentionForwardArgs,
-    ) -> tuple | None:
-        del k, v, forward_args
-        if metadata.kv_cache_manager is None:
-            return (q.device, False)
-        return (q.device, True, q.dtype, int(metadata.num_generations), int(q.shape[0]))
-
     def prepare_workspace(
         self,
         q: torch.Tensor,

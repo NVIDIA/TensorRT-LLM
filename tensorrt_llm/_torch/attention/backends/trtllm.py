@@ -169,6 +169,11 @@ class _CachedGenMaxKvLen:
     result: int
 
 
+def _invalidate_host_len_caches(metadata: Any) -> None:
+    metadata._cached_ctx_max_lens = None
+    metadata._cached_gen_max_kv_len = None
+
+
 @functools.cache
 def generate_spec_decoding_position_offsets(max_num_requests: int,
                                             draft_len: int) -> torch.Tensor:
@@ -674,7 +679,7 @@ class TrtllmAttentionMetadata(AttentionMetadata):
         self.beam_shared_prefix_enabled = is_fmha_lib_enabled(
             "beam_shared_prefix")
         self.fmha_step_caches = {}
-        self._invalidate_host_len_caches()
+        _invalidate_host_len_caches(self)
         # Each copy records and restores its own draft swaps.
         self.draft_replay_swapped_attrs = {}
         self._post_init_with_buffers(self.cuda_graph_buffers)
@@ -998,10 +1003,6 @@ class TrtllmAttentionMetadata(AttentionMetadata):
             )
             self._helix_spec_tokens_valid = False
 
-    def _invalidate_host_len_caches(self) -> None:
-        self._cached_ctx_max_lens = None
-        self._cached_gen_max_kv_len = None
-
     def context_max_lens(self) -> Tuple[int, int]:
         """(max_q_len, max_kv_len) of the step's context requests, cached per forward."""
         prompt_lens = self.prompt_lens_cpu_runtime
@@ -1037,7 +1038,7 @@ class TrtllmAttentionMetadata(AttentionMetadata):
 
     def on_update_kv_lens(self):
         # KV lengths can change between speculative decoding sub-steps.
-        self._invalidate_host_len_caches()
+        _invalidate_host_len_caches(self)
         if self.enable_flash_mla:
             self._flash_mla_metadata_valid = False
         self._invalidate_mla_scheduler_buffers()
@@ -1085,7 +1086,7 @@ class TrtllmAttentionMetadata(AttentionMetadata):
             ] * num_locality_domains
 
     def update_for_spec_dec(self) -> None:
-        self._invalidate_host_len_caches()
+        _invalidate_host_len_caches(self)
         if self.enable_flash_mla:
             self._flash_mla_metadata_valid = False
         self._invalidate_mla_scheduler_buffers()
@@ -1204,7 +1205,7 @@ class TrtllmAttentionMetadata(AttentionMetadata):
 
     def restore_from_spec_dec(self) -> None:
         super().restore_from_spec_dec()
-        self._invalidate_host_len_caches()
+        _invalidate_host_len_caches(self)
         if self.fp4_mla_state is not None:
             self.fp4_mla_state.restore_from_spec_dec(self)
 
@@ -1419,7 +1420,7 @@ class TrtllmAttentionMetadata(AttentionMetadata):
         Shared by ``prepare``, ``prepare_encoder_only`` and the encoder CUDA
         graph binding so the set of runtime views stays in sync across paths.
         """
-        self._invalidate_host_len_caches()
+        _invalidate_host_len_caches(self)
         self.kv_lens_cuda_runtime = kv_lens_cuda
         self.kv_lens_runtime: torch.Tensor = kv_lens
         self.prompt_lens_cuda_runtime: torch.Tensor = prompt_lens_cuda
@@ -1522,7 +1523,7 @@ class TrtllmAttentionMetadata(AttentionMetadata):
         """Rebind name to draft_value, recording the original first."""
         self.record_draft_swap(name)
         setattr(self, name, draft_value)
-        self._invalidate_host_len_caches()
+        _invalidate_host_len_caches(self)
 
     def restore_draft_swaps(self) -> None:
         """Rebind every recorded attribute to its original and clear the record.
@@ -1532,7 +1533,7 @@ class TrtllmAttentionMetadata(AttentionMetadata):
         for name, original in self.draft_replay_swapped_attrs.items():
             setattr(self, name, original)
         self.draft_replay_swapped_attrs = {}
-        self._invalidate_host_len_caches()
+        _invalidate_host_len_caches(self)
 
     def prepare_for_draft_forward(self) -> dict | None:
         """Prepare backend state shared by draft-forward execution paths."""
@@ -2122,7 +2123,7 @@ class TrtllmAttentionMetadata(AttentionMetadata):
 
     def prepare(self) -> None:
         super().prepare()
-        self._invalidate_host_len_caches()
+        _invalidate_host_len_caches(self)
         self.fmha_step_caches = {}
         # Recomputed on first use this iteration; see mla_prepare_scheduler_buffers.
         self._invalidate_mla_scheduler_buffers()
@@ -3203,7 +3204,7 @@ class TrtllmAttentionMetadata(AttentionMetadata):
                 metadata only describes the gen rows, so we must source from
                 ``[num_contexts:batch_size]`` rather than ``[:batch_size]``.
         '''
-        self._invalidate_host_len_caches()
+        _invalidate_host_len_caches(self)
 
         # Blackwell trtllm-gen spec-dec is enabled only for dynamic-tree masks.
         self.is_spec_decoding_enabled = is_spec_decoding_enabled and (

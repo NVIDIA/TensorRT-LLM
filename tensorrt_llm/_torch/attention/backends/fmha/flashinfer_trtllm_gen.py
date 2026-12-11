@@ -1015,32 +1015,6 @@ class FlashInferTrtllmGenFmha(PhasedFmha):
             )
         )
 
-    def _workspace_prepare_key(
-        self,
-        q: torch.Tensor,
-        k: Optional[torch.Tensor],
-        v: Optional[torch.Tensor],
-        metadata: "TrtllmAttentionMetadata",
-        forward_args: AttentionForwardArgs,
-    ) -> Optional[tuple]:
-        output = forward_args.output
-        if output is None:
-            return None
-        max_num_sequences = metadata.max_num_sequences or metadata.max_num_requests
-        num_tokens = q.size(0)
-        attention_input_type = forward_args.attention_input_type
-        is_gen_only = attention_input_type == AttentionInputType.generation_only
-        num_gen_tokens = num_tokens if is_gen_only else num_tokens - metadata.num_ctx_tokens
-        return (
-            q.device,
-            q.dtype,
-            output.dtype,
-            attention_input_type,
-            max_num_sequences,
-            max(num_tokens, metadata.max_context_length, max_num_sequences),
-            max(num_gen_tokens, max_num_sequences),
-        )
-
     def prepare_workspace(
         self,
         q: torch.Tensor,

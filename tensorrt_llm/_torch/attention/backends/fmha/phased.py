@@ -13,7 +13,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import weakref
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, ClassVar, Optional, cast
 
@@ -198,11 +197,6 @@ class PhasedFmha(Fmha):
         self.generation_out_head_size = attn.out_head_size(is_gen_only=True)
         self.context_out_head_size = attn.out_head_size(is_gen_only=False)
         self._v1_total_num_blocks_cache: Optional[tuple[object, int, int]] = None
-        self._has_prepare_workspace: bool = (
-            type(self).prepare_workspace is not PhasedFmha.prepare_workspace
-        )
-        self._workspace_prepare_ref: Optional[weakref.ref[torch.Tensor]] = None
-        self._workspace_prepare_watermark: Optional[tuple[int, int, tuple]] = None
 
     def _get_total_num_blocks(
         self,
@@ -267,51 +261,6 @@ class PhasedFmha(Fmha):
             total_num_blocks,
         )
         return total_num_blocks
-
-    def _workspace_prepare_key(
-        self,
-        q: torch.Tensor,
-        k: Optional[torch.Tensor],
-        v: Optional[torch.Tensor],
-        metadata: "TrtllmAttentionMetadata",
-        forward_args: AttentionForwardArgs,
-    ) -> Optional[tuple]:
-        """Scalar key of inputs ``prepare_workspace`` depends on; ``None`` disables watermark reuse."""
-        return None
-
-    def _ensure_workspace_prepared(
-        self,
-        q: torch.Tensor,
-        k: Optional[torch.Tensor],
-        v: Optional[torch.Tensor],
-        metadata: "TrtllmAttentionMetadata",
-        forward_args: AttentionForwardArgs,
-        workspace: torch.Tensor,
-    ) -> None:
-        """Run ``prepare_workspace`` unless this layer already prepared the same workspace allocation and key."""
-        if "prepare_workspace" in self.__dict__:
-            self.prepare_workspace(q, k, v, metadata, forward_args, workspace)
-            return
-        if not self._has_prepare_workspace:
-            return
-        key = self._workspace_prepare_key(q, k, v, metadata, forward_args)
-        if key is not None and workspace is not None:
-            ws_ref = self._workspace_prepare_ref
-            if (
-                ws_ref is not None
-                and ws_ref() is workspace
-                and self._workspace_prepare_watermark
-                == (workspace.data_ptr(), workspace.numel(), key)
-            ):
-                return
-        self.prepare_workspace(q, k, v, metadata, forward_args, workspace)
-        if key is not None and workspace is not None:
-            self._workspace_prepare_ref = weakref.ref(workspace)
-            self._workspace_prepare_watermark = (
-                workspace.data_ptr(),
-                workspace.numel(),
-                key,
-            )
 
     def prepare_workspace(
         self,
@@ -568,7 +517,7 @@ class PhasedFmha(Fmha):
                 f"num_ctx_tokens={num_ctx_tokens}, attention_input_type={attention_input_type}."
             )
 
-        self._ensure_workspace_prepared(
+        self.prepare_workspace(
             q,
             k,
             v,
