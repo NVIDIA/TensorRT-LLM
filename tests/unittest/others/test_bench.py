@@ -25,6 +25,7 @@ import pytest
 import torch
 from safetensors.torch import save_file
 
+from tensorrt_llm.bench import benchmark as benchmark_module
 from tensorrt_llm.bench.benchmark import get_general_cli_options
 from tensorrt_llm.bench.benchmark.utils.general import get_settings
 from tensorrt_llm.bench.dataclasses.configuration import RuntimeConfig
@@ -923,3 +924,63 @@ def test_report_reads_config_json_in_the_hugging_face_format(tmp_path):
     engine = _engine_report(checkpoint, None)
     assert engine["dtype"] == "bfloat16"
     assert engine["quantization"] is None
+
+
+_RELEASE_ENV = "TRTLLM_RELEASE_CHECKPOINT_PAGE_CACHE"
+
+
+@pytest.fixture
+def lustre_checkpoint(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
+    """A checkpoint directory on Lustre, on a node whose Lustre client ages idle locks out.
+
+    The locks age out after 10 minutes. ``get_llm`` returns the LLM's keyword arguments.
+    """
+    monkeypatch.delenv(_RELEASE_ENV, raising=False)
+    monkeypatch.setattr(benchmark_module, "lustre_lock_max_age_ms", lambda: 600_000)
+    monkeypatch.setattr(benchmark_module, "is_on_lustre", lambda path: path == str(tmp_path))
+    monkeypatch.setattr(benchmark_module, "PyTorchLLM", lambda **kwargs: kwargs)
+    return tmp_path
+
+
+def _llm_kwargs(model: Path | str, **kwargs: object) -> dict:
+    runtime_config = SimpleNamespace(iteration_log=None, backend="pytorch")
+    return benchmark_module.get_llm(runtime_config, {"model": model, **kwargs})
+
+
+def test_get_llm_releases_the_page_cache_of_a_checkpoint_on_lustre(
+    lustre_checkpoint: Path,
+) -> None:
+    llm_kwargs = _llm_kwargs(lustre_checkpoint, env_overrides={"OTHER": "x"})
+
+    assert llm_kwargs["env_overrides"] == {"OTHER": "x", _RELEASE_ENV: "1"}
+
+
+@pytest.mark.parametrize("max_age_ms", [600_001, None])
+def test_get_llm_keeps_the_page_cache_where_lustre_keeps_idle_pages_longer(
+    monkeypatch: pytest.MonkeyPatch, lustre_checkpoint: Path, max_age_ms: int | None
+) -> None:
+    # None: no Lustre client.
+    monkeypatch.setattr(benchmark_module, "lustre_lock_max_age_ms", lambda: max_age_ms)
+
+    assert "env_overrides" not in _llm_kwargs(lustre_checkpoint)
+
+
+def test_get_llm_keeps_the_page_cache_of_a_checkpoint_elsewhere(
+    tmp_path: Path, lustre_checkpoint: Path
+) -> None:
+    local = tmp_path / "local"
+    local.mkdir()
+
+    assert "env_overrides" not in _llm_kwargs(local)
+    # A model name, not a directory.
+    assert "env_overrides" not in _llm_kwargs("org/model")
+
+
+def test_get_llm_keeps_an_explicit_page_cache_setting(
+    monkeypatch: pytest.MonkeyPatch, lustre_checkpoint: Path
+) -> None:
+    llm_kwargs = _llm_kwargs(lustre_checkpoint, env_overrides={_RELEASE_ENV: "0"})
+    assert llm_kwargs["env_overrides"] == {_RELEASE_ENV: "0"}
+
+    monkeypatch.setenv(_RELEASE_ENV, "0")
+    assert "env_overrides" not in _llm_kwargs(lustre_checkpoint)
