@@ -546,7 +546,8 @@ def decoder_pass_buckets(window: int, max_rows: int) -> tuple[int, ...]:
     if window <= 0:
         raise ValueError("The decoder replay window must be positive")
     limit = (max_rows - 1) // window
-    small_and_medium = (*range(1, 10), *range(11, 34, 2), 36, 40)
+    # Keep the coarse grid's exact fits at 28 and 42 windows to avoid extra replay work.
+    small_and_medium = (*range(1, 10), *range(11, 27, 2), 28, 29, 31, 33, 36, 42)
     buckets = [units * window for units in small_and_medium if units <= limit]
     units = 44
     while units <= limit:

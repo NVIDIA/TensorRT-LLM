@@ -4,31 +4,42 @@
 captures every bucket on first use and replays with eager breaks over the live rows."""
 
 from bisect import bisect_left
+from types import SimpleNamespace
+from typing import TYPE_CHECKING, cast
+from unittest.mock import Mock
 
 import pytest
 import torch
 
+from tensorrt_llm._torch.configs.deepseek_v41 import decoder_pass_buckets
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.flash_nvfp4__sm_103__dep2 import (
     prefill_graphs as pg,
 )
 from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph import eager_on_graph
 
+if TYPE_CHECKING:
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.metadata import CSA2TrtllmMetadata
+
 
 @pytest.mark.parametrize(
     ("window", "limit", "count"), [(128, 8064, 27), (140, 8064, 26), (140, 560, 4), (128, 127, 1)]
 )
-def test_decoder_buckets_match_stock(window: int, limit: int, count: int) -> None:
-    from tensorrt_llm._torch.models.deepseekv41_decoder_graph import decoder_pass_buckets as stock
-
-    buckets = pg.decoder_pass_buckets(window, limit)
-    assert buckets == stock(window, limit)
+def test_decoder_pass_buckets(window: int, limit: int, count: int) -> None:
+    buckets = decoder_pass_buckets(window, limit)
     assert len(buckets) == count
     assert buckets[-1] == limit
     assert buckets == tuple(sorted(set(buckets)))
     assert all(0 < bucket < limit and bucket % window == 0 for bucket in buckets[:-1])
+    assert {units * window for units in (28, 42) if units * window <= limit}.issubset(buckets)
     for rows in range(1, limit + 1):
         padding = buckets[bisect_left(buckets, rows)] - rows
         assert padding <= max(window - 1, rows // 4)
+
+
+@pytest.mark.parametrize("window", [0, -1])
+def test_decoder_pass_buckets_rejects_nonpositive_window(window: int) -> None:
+    with pytest.raises(ValueError, match="The decoder replay window must be positive"):
+        decoder_pass_buckets(window, 8064)
 
 
 @pytest.mark.parametrize(
@@ -48,14 +59,29 @@ def test_encoder_select(counts, want):
     assert g.buckets[-1] == 32768
 
 
-def test_decoder_select():
-    g = pg.DecoderPassGraph(lambda *a: None, pg.PassGraphPool(), 2, 140)
-    assert g.select([560, 700], 32768, 256) == 700
-    assert g.select([4000, 3000], 32768, 256) == 4060
-    assert g.select([0, 0], 32768, 256) is None
-    assert g.select([8064, 10], 32768, 256) == 8064
-    assert g.select([8065, 10], 32768, 256) is None
-    assert g.buckets[-1] == 8064
+def test_decoder_select(monkeypatch: pytest.MonkeyPatch) -> None:
+    from tensorrt_llm._torch.models import deepseekv41_decoder_graph as stock
+
+    tune = Mock()
+    monkeypatch.setattr(stock.MXFP8GemmRunner, "tune_exact_rows", tune)
+    stock_graph = stock.DecoderPassGraph(Mock(), 140, stock.PassGraphPool())
+    dep2_graph = pg.DecoderPassGraph(Mock(), pg.PassGraphPool(), 2, 140)
+    for counts, expected in (
+        ([560, 700], 700),
+        ([3000, 3920], 3920),
+        ([4000, 3000], 4060),
+        ([5880, 3000], 5880),
+        ([0, 0], None),
+        ([8064, 10], 8064),
+        ([8065, 10], None),
+    ):
+        metadata = cast(
+            "CSA2TrtllmMetadata",
+            SimpleNamespace(all_rank_num_tokens=counts, max_num_tokens=32768, max_num_requests=256),
+        )
+        assert stock_graph.select(metadata) == expected
+        assert dep2_graph.select(counts, 32768, 256) == expected
+    tune.assert_called_once_with(stock_graph.buckets)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA graphs")
