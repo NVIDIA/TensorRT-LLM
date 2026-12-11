@@ -425,22 +425,32 @@ class GenerationResultBase:
         output._spec_dec_counters = _SpecDecCounters()
         decoder_output_prefix = ()
         prompt_prefix = ()
-        if (not self.sampling_params.exclude_input_from_output
-                and getattr(getattr(self, "_generation_request", None),
-                            "_wire_generated_only", False)):
-            prompt_prefix = getattr(self, "prompt_token_ids", ())
-            output._wire_prompt_len = len(prompt_prefix)
         # A sequence cancelled before its first token reports no output, so
         # it gets no forced decoder prefix (and no prefix logprob to match).
         cancelled_without_tokens = (finish_reasons and finish_reasons[src_idx]
                                     == tllm.FinishReason.CANCELLED
                                     and not output.token_ids
                                     and not output_token_ids[src_idx])
-        if (not prompt_prefix and not cancelled_without_tokens
+        if (not cancelled_without_tokens
                 and (self.sampling_params.exclude_input_from_output
                      or getattr(self, "_streaming", False))):
             decoder_output_prefix = \
                 self.sampling_params._decoder_output_token_prefix
+        if (not cancelled_without_tokens
+                and not self.sampling_params.exclude_input_from_output
+                and getattr(getattr(self, "_generation_request", None),
+                            "_wire_generated_only", False)):
+            prompt_prefix = getattr(self, "prompt_token_ids", ())
+            # When the forced decoder prefix (e.g. BART/mBART BOS) is already
+            # the tail of prompt_token_ids, strip it from the echoed prompt so
+            # decoder_output_prefix emits it once and keeps it counted in
+            # output.length and output.logprobs.
+            if (decoder_output_prefix
+                    and len(prompt_prefix) >= len(decoder_output_prefix)
+                    and tuple(prompt_prefix[-len(decoder_output_prefix):])
+                    == tuple(decoder_output_prefix)):
+                prompt_prefix = prompt_prefix[:-len(decoder_output_prefix)]
+            output._wire_prompt_len = len(prompt_prefix)
         if self._logprobs_reported_cumulatively:
             # Beam search enforces returning all generated tokens
             previous_token_ids = output.token_ids

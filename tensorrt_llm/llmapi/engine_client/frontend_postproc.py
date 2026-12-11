@@ -89,7 +89,8 @@ def _snapshot_formatter_output(value: object) -> object:
 def _snapshot_completion(output: CompletionOutput) -> CompletionOutput:
     chunk = copy(output)
     chunk.token_ids = copy(chunk.token_ids)
-    chunk.logprobs = copy(chunk.logprobs)
+    chunk.logprobs = deepcopy(chunk.logprobs)
+    chunk.prompt_logprobs = deepcopy(chunk.prompt_logprobs)
     return chunk
 
 

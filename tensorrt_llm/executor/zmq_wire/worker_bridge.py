@@ -957,7 +957,7 @@ def _reconstruct_generation_request(dreq: DecodedRequest, worker: object = None)
 
     omitted = dreq.prompt_tail_omitted_tokens
     req_kwargs: dict[str, object] = {
-        "prompt_token_ids": [0] * omitted + dreq.prompt_tokens,
+        "prompt_token_ids": dreq.prompt_tokens,
         "sampling_params": sp,
         "encoder_input_token_ids": (
             list(dreq.encoder_input_tokens) if dreq.encoder_input_tokens else None
@@ -979,6 +979,12 @@ def _reconstruct_generation_request(dreq: DecodedRequest, worker: object = None)
     if arrival_time_ns is not None:
         req_kwargs["arrival_time"] = datetime.timedelta(microseconds=int(arrival_time_ns) / 1000.0)
     gen_req = GenerationRequest(**req_kwargs)
+    if omitted:
+        import numpy as np
+
+        gen_req._prompt_token_ids_i32 = np.asarray(dreq.prompt_tokens, dtype=np.int32)
+        gen_req._prompt_token_ids = None
+        gen_req._prompt_trimmed_prefix = omitted
     gen_req.set_id(int(dreq.handle))
     gen_req._decoded_from_proto_wire = True
     if dreq.trace:
@@ -989,7 +995,7 @@ def _reconstruct_generation_request(dreq: DecodedRequest, worker: object = None)
             _CLIENT_STREAM_STATE[(worker_key, int(dreq.handle))] = _ClientStreamState(
                 is_beam=bool(getattr(sp, "use_beam_search", False)),
                 is_streaming=bool(dreq.streaming),
-                prompt_len=len(gen_req.prompt_token_ids),
+                prompt_len=gen_req.prompt_len,
             )
     return gen_req
 

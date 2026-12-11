@@ -77,16 +77,39 @@ def _response(
 
 @pytest.mark.parametrize("streaming", [False, True])
 @pytest.mark.parametrize("log_probs", [None, []], ids=["no_logprobs", "empty_logprobs"])
+@pytest.mark.parametrize("wire_echo", [False, True], ids=["native", "wire_echo"])
 def test_cancel_before_first_token_has_no_forced_prefix(
-    streaming: bool, log_probs: Optional[list[float]]
+    streaming: bool, log_probs: Optional[list[float]], wire_echo: bool
 ) -> None:
     result = _result(streaming)
+    if wire_echo:
+        result.sampling_params.exclude_input_from_output = False
+        result._generation_request = SimpleNamespace(
+            _wire_generated_only=True, prompt_token_ids=[0, FORCED_BOS]
+        )
+        result.prompt_token_ids = [0, FORCED_BOS]
     result._handle_response(_response([], FinishReason.CANCELLED, log_probs, is_final=True))
 
     output = result.outputs[0]
     assert output.finish_reason == "cancelled"
     assert output.token_ids == []
     assert output.logprobs == []
+
+
+def test_wire_echo_preserves_forced_bos_length_and_logprob() -> None:
+    """BART/mBART streaming with wire prompt echo keeps forced BOS in length and logprobs."""
+    result = _result(streaming=True)
+    result.sampling_params.exclude_input_from_output = False
+    result._generation_request = SimpleNamespace(
+        _wire_generated_only=True, prompt_token_ids=[0, FORCED_BOS]
+    )
+    result.prompt_token_ids = [0, FORCED_BOS]
+    result._handle_response(_response([5], FinishReason.END_ID, [-0.2], is_final=True))
+
+    output = result.outputs[0]
+    assert output.token_ids == [0, FORCED_BOS, 5]
+    assert output.length == 2
+    assert output.logprobs == [0.0, -0.2]
 
 
 def test_beam_search_cancel_before_first_token_has_no_forced_prefix() -> None:

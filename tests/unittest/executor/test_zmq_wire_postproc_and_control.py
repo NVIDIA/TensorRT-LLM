@@ -1636,6 +1636,22 @@ def test_frontend_snapshots_streaming_formatter_containers(
         second_outs = out_list_result.queue.get(timeout=2).res
         assert first_outs[0].token_ids == [97] and second_outs[0].token_ids == [97, 98]
         assert first_outs[0].text == "a" and second_outs[0].text == "ab"
+
+        # Mutating top-k logprob dicts on a delivered chunk must not mutate subsequent chunks.
+        from tensorrt_llm.executor.logprobs import Logprob
+        from tensorrt_llm.llmapi.engine_client.frontend_postproc import _snapshot_formatter_output
+        from tensorrt_llm.llmapi.engine_client.result import CompletionOutput
+
+        topk_out = CompletionOutput(
+            index=0,
+            token_ids=[97],
+            logprobs=[{97: Logprob(-0.1, 1), 98: Logprob(-1.2, 2)}],
+        )
+        snap1 = _snapshot_formatter_output([topk_out])
+        del snap1[0].logprobs[0][98]
+        assert set(topk_out.logprobs[0]) == {97, 98}
+        snap2 = _snapshot_formatter_output([topk_out])
+        assert set(snap2[0].logprobs[0]) == {97, 98}
     finally:
         proxy.shutdown()
 

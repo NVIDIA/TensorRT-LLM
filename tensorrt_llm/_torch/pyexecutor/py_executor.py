@@ -10776,6 +10776,7 @@ class PyExecutor:
         """
         if not rows:
             return
+        self._queue_snapshot_counters = None
         with self.stats_lock:
             previous = self._idle_heartbeat_rows
             count = len(previous)
@@ -10783,8 +10784,12 @@ class PyExecutor:
                     kept is row
                     for kept, row in zip(self.stats[-count:], previous)):
                 del self.stats[-count:]
-        self._append_stats_rows(rows, take_encoder_stats=False)
-        self._idle_heartbeat_rows = list(rows)
+            for row in rows:
+                if (not _stats_buffer_is_unbounded(self.max_stats_len)
+                        and len(self.stats) > self.max_stats_len):
+                    self.stats.pop(0)
+                self.stats.append(row)
+            self._idle_heartbeat_rows = list(rows)
 
     def _export_adp_fanout(self, rows: List[str]) -> None:
         """Export the rows rank 0 fanned out for one attention-DP iteration."""

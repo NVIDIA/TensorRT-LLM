@@ -685,8 +685,12 @@ def test_strict_proxy_trims_prompt_tail_and_worker_restores_length() -> None:
 
     reset_global_wire_stats()
     rebuilt = _send_and_decode(req, "strict")
-    assert list(rebuilt.prompt_token_ids) == [0, 0, 7, 8]
+    assert rebuilt._prompt_trimmed_prefix == 2
+    assert rebuilt._prompt_token_ids_i32 is not None
+    assert rebuilt._prompt_token_ids_i32.tolist() == [7, 8]
     assert rebuilt.prompt_len == req.prompt_len == 4
+    with pytest.raises(RuntimeError, match="gen_prompt_tail_tokens"):
+        _ = rebuilt.prompt_token_ids
     assert list(req.prompt_token_ids) == [5, 6, 7, 8]
     assert get_global_wire_stats()["pickle_fallbacks"] == 0
     reset_global_wire_stats()
