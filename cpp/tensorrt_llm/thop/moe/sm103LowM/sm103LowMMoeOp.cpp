@@ -275,7 +275,8 @@ void sm103LowMRouteQuant(at::Tensor const& parts, at::Tensor const& bias, at::Te
     std::optional<at::Tensor> const& stagedIds, std::optional<at::Tensor> const& slotOfExpert,
     std::optional<at::Tensor> const& countHist, std::optional<at::Tensor> const& countFlag,
     std::optional<at::Tensor> const& countBound, std::optional<at::Tensor> const& countRows, int64_t countRowOffset,
-    std::optional<at::Tensor> const& liveRowWord, double routedScalingFactor, bool replicas, bool enablePdl)
+    std::optional<at::Tensor> const& liveRowWord, double routedScalingFactor, bool replicas, bool enablePdl,
+    bool useHighM, std::optional<at::Tensor> const& xMx, std::optional<at::Tensor> const& xMxScale)
 {
     TORCH_CHECK(x.is_cuda() && x.scalar_type() == at::kBFloat16 && x.dim() == 2 && x.is_contiguous(),
         "sm103_lowm_route_quant: x must be contiguous CUDA bfloat16 [M, H]");
@@ -370,6 +371,29 @@ void sm103LowMRouteQuant(at::Tensor const& parts, at::Tensor const& bias, at::Te
             "sm103_lowm_route_quant: live_row_word must be a single contiguous CUDA int32 element");
     }
 
+    if (useHighM)
+    {
+        TORCH_CHECK((splits == 1 || splits == 2 || splits == 4) && rowStride % 4 == 0 && splitStride % 4 == 0
+                && hiddenSize == 5120 && numExperts == 384 && topK == 6
+                && reinterpret_cast<uintptr_t>(parts.data_ptr()) % 16 == 0
+                && reinterpret_cast<uintptr_t>(bias.data_ptr()) % 16 == 0,
+            "SM103 high-M RouteQuant expects aligned logits with 1, 2, or 4 splits, E=384, H=5120 and topK=6");
+    }
+    TORCH_CHECK(xMx.has_value() == xMxScale.has_value() && (useHighM || !xMx.has_value()),
+        "RouteQuant requires both MXFP8 outputs on the high-M path");
+    if (xMx.has_value())
+    {
+        checkSameDevice(dev, *xMx, "sm103_lowm_route_quant", "x_mx");
+        checkSameDevice(dev, *xMxScale, "sm103_lowm_route_quant", "x_mx_scale");
+        TORCH_CHECK(xMx->element_size() == 1 && xMx->is_contiguous() && xMx->dim() == 2 && xMx->size(0) >= numRows
+                && xMx->size(1) == hiddenSize && reinterpret_cast<uintptr_t>(xMx->data_ptr()) % 16 == 0,
+            "SM103 high-M RouteQuant expects aligned MXFP8 activations [>=M, H]");
+        TORCH_CHECK(xMxScale->element_size() == 1 && xMxScale->is_contiguous()
+                && xMxScale->numel() >= (numRows + 127) / 128 * 128 * (hiddenSize / 32)
+                && reinterpret_cast<uintptr_t>(xMxScale->data_ptr()) % 4 == 0,
+            "SM103 high-M RouteQuant expects aligned MXFP8 scales in 128x4 atoms");
+    }
+
     c10::cuda::CUDAGuard const deviceGuard(dev);
     sm103Moe::LowMRouteQuantParams params{};
     params.parts = parts.data_ptr<float>();
@@ -392,6 +416,12 @@ void sm103LowMRouteQuant(at::Tensor const& parts, at::Tensor const& bias, at::Te
     params.routedScalingFactor = static_cast<float>(routedScalingFactor);
     params.replicas = replicas;
     params.enablePdl = enablePdl;
+    params.useHighM = useHighM;
+    if (xMx.has_value())
+    {
+        params.xMx = static_cast<uint8_t*>(xMx->data_ptr());
+        params.xMxScale = static_cast<uint8_t*>(xMxScale->data_ptr());
+    }
 
     if (hasStaged)
     {
@@ -492,7 +522,8 @@ TORCH_LIBRARY_FRAGMENT(trtllm, m)
         "Tensor(b!) weights, Tensor(c!) x_fp4, Tensor(d!) x_sf, Tensor(e!)? staged_ids=None, "
         "Tensor? slot_of_expert=None, Tensor(f!)? count_hist=None, Tensor? count_flag=None, Tensor? count_bound=None, "
         "Tensor? count_rows=None, int count_row_offset=0, Tensor? live_row_word=None, "
-        "float routed_scaling_factor=1.0, bool replicas=False, bool enable_pdl=True) -> ()");
+        "float routed_scaling_factor=1.0, bool replicas=False, bool enable_pdl=True, bool use_high_m=False, "
+        "Tensor(g!)? x_mx=None, Tensor(h!)? x_mx_scale=None) -> ()");
     m.def(
         "sm103_fast_shared_fc1_swiglu(Tensor x, Tensor w13, Tensor s13, float swiglu_limit, Tensor(a!) out, "
         "bool enable_pdl=True) -> ()");
