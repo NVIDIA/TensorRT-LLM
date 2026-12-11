@@ -140,10 +140,10 @@ l0_gb300_multi_gpus:
   # Attached dense DWDP beside the expert prefetch on real streams and copies.
   - unittest/_torch/modules/dwdp/test_dense_attached_gpu.py
   # ------------- MoE components tests ---------------
-  - unittest/_torch/moe/test_moe_load_balancer.py
+  - unittest/_torch/moe/features/test_moe_load_balancer.py
   # Per-layer dynamic EPLB on MegaMoE CuteDSL: the HALO-Q plan, the in-switch
   # copy of hot experts into helper slots, and the MoE output.
-  - unittest/_torch/moe/test_per_layer_dynamic_eplb_gpu.py
+  - unittest/_torch/moe/features/test_per_layer_dynamic_eplb_gpu.py
   - unittest/_torch/moe/test_moe_routing.py
   # MegaMoE on four ranks drops padding rows on the SM103 kernel too (SM100: l0_dgx_b200).
   - unittest/_torch/moe/test_megamoe_live_rows_gpu.py::test_megamoe_cutedsl_drops_padding_rows
@@ -217,7 +217,7 @@ l0_gb300_multi_gpus:
   # DeepSeek-V4.1 on SM103: MegaMoE serving path, online expert placement, attention-DP
   # graph passes and breakable prefill graphs against eager prefill.
   - unittest/_torch/moe/test_megamoe_e2e.py
-  - unittest/_torch/moe/test_moe_warmup_placement.py::test_megamoe_placement[mid]
+  - unittest/_torch/moe/features/test_moe_warmup_placement.py::test_megamoe_placement[mid]
   - unittest/_torch/multi_gpu/test_deepseek_v41_attention_dp.py::test_attention_dp_decoder_pass_graph[world2]
   - unittest/_torch/multi_gpu/test_deepseek_v41_attention_dp.py::test_attention_dp_encoder_pass_graph[world2]
   - accuracy/test_llm_api_pytorch.py::TestDeepSeekV41::test_breakable_prefill_cuda_graph TIMEOUT (60)

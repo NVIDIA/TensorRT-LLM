@@ -22,7 +22,7 @@ import pytest
 
 pytestmark = pytest.mark.cpu_only
 
-_ROOT = Path(__file__).resolve().parents[4]
+_ROOT = Path(__file__).resolve().parents[5]
 # Worker shutdown contracts below cover the collective path, which per-layer
 # dynamic EPLB and online expert placement take.
 _PER_LAYER_DYNAMIC_SHUTDOWN = {"uses_collective_shutdown": lambda llm_args: True}
