@@ -15,8 +15,9 @@
  * limitations under the License.
  */
 
-// SM103 (sm_103a) TP8 8-head CSA2 sparse decode attention (BF16 and fused inverse-RoPE + MXFP8)
-// and low-M PDL RMSNorm-MXFP8 (N=1280) / InvRoPE-MXFP8 (N=4096) kernels (2 CTAs/SM, zero spills).
+// SM103 (sm_103a) TP8 8-head CSA2 sparse decode attention (BF16 and fused inverse-RoPE + MXFP8,
+// 2 CTAs/SM) and low-M PDL RMSNorm-MXFP8 (N=1280, 4 CTAs/SM) / InvRoPE-MXFP8 (N=4096, 2 CTAs/SM),
+// zero register spills.
 
 #include "tensorrt_llm/common/assert.h"
 #include "tensorrt_llm/common/cudaUtils.h"
@@ -49,36 +50,91 @@ bool isSupported()
 
 void runH8SparseDecode(H8SparseDecodeParams const&, cudaStream_t)
 {
-    TLLM_THROW("SM103 required");
+    TLLM_THROW("CSA2 SM103 H8 sparse decode requires an SM103 (sm_103a) build and GPU");
 }
 
 void runLowMMxfp8(bool, void const*, void const*, int32_t const*, float const*, void*, uint8_t*, uint8_t*, int32_t,
     int64_t, float, bool, cudaStream_t)
 {
-    TLLM_THROW("SM103 required");
+    TLLM_THROW("CSA2 SM103 low-M MXFP8 requires an SM103 (sm_103a) build and GPU");
 }
 #else // !defined(PLACEHOLDER_KERNELS)
 namespace
 {
-constexpr int kKeyRowBf16 = 520, kThreads = 256, kMaxDevices = 64;
+constexpr int kKeyRowBf16 = kH8KeyRowBytes / 2, kThreads = 256, kMaxDevices = 64;
+constexpr float kLog2EF = 1.4426950408889634F;
 #if defined(CSA2_SM103_H8_ARCH_SUPPORTED)
-#define CSA2_SMEM(ptr) static_cast<uint32_t>(__cvta_generic_to_shared(ptr))
-#define CSA2_SF_ROW(r, nb)                                                                                             \
-    (static_cast<int64_t>((r) / 128) * ((nb) *128) + static_cast<int64_t>((r) &31) * 16                                \
-        + static_cast<int64_t>(((r) &127) >> 5) * 4)
-#define CSA2_MBAR_WAIT(sc, a, ph)                                                                                      \
-    asm volatile("{.reg .pred p; W_%=: mbarrier.try_wait.parity.acquire." sc                                           \
-                 ".shared::cta.b64 p,[%0],%1; @!p bra W_%=;}" ::"r"(a),                                                \
-                 "r"(static_cast<uint32_t>(ph))                                                                        \
-                 : "memory")
-#define CSA2_MMA(a0, a1, a2, a3, b0, b1, c)                                                                            \
-    asm volatile(                                                                                                      \
-        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%"          \
-        "3};"                                                                                                          \
-        : "+f"((c)[0]), "+f"((c)[1]), "+f"((c)[2]), "+f"((c)[3])                                                       \
-        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1))
-#define CSA2_BF16X2(w, lo, hi) asm("cvt.rn.bf16x2.f32 %0,%2,%1;" : "=r"(w) : "f"(lo), "f"(hi))
-#define CSA2_MAPA(res, a, r) asm("mapa.shared::cluster.u32 %0,%1,%2;" : "=r"(res) : "r"(a), "r"(r))
+__device__ __forceinline__ uint32_t smemAddr(void const* ptr)
+{
+    return static_cast<uint32_t>(__cvta_generic_to_shared(ptr));
+}
+
+__device__ __forceinline__ int64_t sfRowOffset(int row, int numBlks)
+{
+    return static_cast<int64_t>(row / 128) * (numBlks * 128) + static_cast<int64_t>(row & 31) * 16
+        + static_cast<int64_t>((row & 127) >> 5) * 4;
+}
+
+template <bool kClusterScope>
+__device__ __forceinline__ void mbarWait(uint32_t addr, uint32_t parity)
+{
+    if constexpr (kClusterScope)
+    {
+        asm volatile(
+            "{.reg .pred p; W_%=: mbarrier.try_wait.parity.acquire.cluster.shared::cta.b64 p,[%0],%1; "
+            "@!p bra W_%=;}" ::"r"(addr),
+            "r"(parity)
+            : "memory");
+    }
+    else
+    {
+        asm volatile(
+            "{.reg .pred p; W_%=: mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 p,[%0],%1; "
+            "@!p bra W_%=;}" ::"r"(addr),
+            "r"(parity)
+            : "memory");
+    }
+}
+
+__device__ __forceinline__ void mmaM16N8K16(
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0, uint32_t b1, float c[4])
+{
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%"
+        "3};"
+        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+
+__device__ __forceinline__ uint32_t packBf16x2(float lo, float hi)
+{
+    uint32_t w;
+    asm("cvt.rn.bf16x2.f32 %0,%2,%1;" : "=r"(w) : "f"(lo), "f"(hi));
+    return w;
+}
+
+__device__ __forceinline__ uint32_t mapaCluster(uint32_t addr, int rank)
+{
+    uint32_t res;
+    asm("mapa.shared::cluster.u32 %0,%1,%2;" : "=r"(res) : "r"(addr), "r"(rank));
+    return res;
+}
+
+__device__ __forceinline__ void unpackBf16x2(float dst[2], uint32_t u)
+{
+    dst[0] = __uint_as_float((u & 0xFFFFU) << 16);
+    dst[1] = __uint_as_float(u & 0xFFFF0000U);
+}
+
+__device__ __forceinline__ float warpSum(float v)
+{
+#pragma unroll
+    for (int off = 16; off >= 1; off >>= 1)
+    {
+        v += __shfl_xor_sync(0xFFFFFFFFU, v, off);
+    }
+    return v;
+}
 
 __device__ __forceinline__ float exp2Approx(float x)
 {
@@ -276,7 +332,7 @@ __global__ __cluster_dims__(kCluster, 1, 1)
     int const tidx = threadIdx.x, warp = tidx >> 5, lane = tidx & 31, g = lane >> 2;
     int const ha = 2 * (lane & 3), hb = ha + 1, hPair[2] = {ha, hb};
     int const rank = static_cast<int>(blockIdx.x), row = static_cast<int>(blockIdx.y);
-    uint32_t const kSmem = CSA2_SMEM(sm.sK), qSmem = CSA2_SMEM(sm.sQ), pSmem = CSA2_SMEM(sm.sP);
+    uint32_t const kSmem = smemAddr(sm.sK), qSmem = smemAddr(sm.sQ), pSmem = smemAddr(sm.sP);
     bool const useRowsIn = (kPassMain > 0) && (p.rowsIn != nullptr),
                useRowsOut = (kPassMain > 0) && (p.rowsOut != nullptr) && !useRowsIn;
     bool const qEarly = (p.flags & kH8FlagInputsReady) != 0U, mainEarly = (p.flags & kH8FlagMainReady) != 0U;
@@ -285,12 +341,12 @@ __global__ __cluster_dims__(kCluster, 1, 1)
         asm volatile(
             "mbarrier.init.shared::cta.b64 [%0],1; mbarrier.arrive.expect_tx.shared::cta.b64 _,[%0],%2; "
             "mbarrier.init.shared::cta.b64 [%1],1; mbarrier.arrive.expect_tx.shared::cta.b64 _,[%1],%3; "
-            "fence.mbarrier_init.release.cluster;" ::"r"(CSA2_SMEM(&sm.sMbarO)),
-            "r"(CSA2_SMEM(&sm.sMbarML)), "r"(4096U * 4U), "r"(static_cast<uint32_t>(kCluster) * 64U)
+            "fence.mbarrier_init.release.cluster;" ::"r"(smemAddr(&sm.sMbarO)),
+            "r"(smemAddr(&sm.sMbarML)), "r"(4096U * 4U), "r"(static_cast<uint32_t>(kCluster) * 64U)
             : "memory");
         if (useRowsIn)
         {
-            asm volatile("mbarrier.init.shared::cta.b64 [%0],1;" ::"r"(CSA2_SMEM(&sm.sMbarTma)) : "memory");
+            asm volatile("mbarrier.init.shared::cta.b64 [%0],1;" ::"r"(smemAddr(&sm.sMbarTma)) : "memory");
         }
     }
     asm volatile("barrier.cluster.arrive.relaxed.aligned;" ::: "memory");
@@ -303,7 +359,7 @@ __global__ __cluster_dims__(kCluster, 1, 1)
             asm volatile(
                 "mbarrier.arrive.expect_tx.shared::cta.b64 _,[%0],%3; fence.proxy.async.shared::cta; "
                 "cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes [%1],[%2],%3,[%0];" ::"r"(
-                    CSA2_SMEM(&sm.sMbarTma)),
+                    smemAddr(&sm.sMbarTma)),
                 "r"(kSmem), "l"(src), "r"(static_cast<uint32_t>(kMainPassBytes))
                 : "memory");
         }
@@ -326,7 +382,7 @@ __global__ __cluster_dims__(kCluster, 1, 1)
     };
     if (tidx < kH8Heads)
     {
-        sm.sSink[tidx] = __ldg(p.sink + tidx) * 1.4426950408889634F;
+        sm.sSink[tidx] = __ldg(p.sink + tidx) * kLog2EF;
         sm.sRunMax[tidx] = -CUDART_INF_F;
         sm.sRunSum[tidx] = 0.0F;
     }
@@ -383,7 +439,7 @@ __global__ __cluster_dims__(kCluster, 1, 1)
             uint32_t* const p32 = reinterpret_cast<uint32_t*>(sm.sQ + (tidx >> 5) * kKeyRowBf16 + 448 + 2 * pair);
             float const a = __uint_as_float((*p32 & 0xFFFFU) << 16), b = __uint_as_float(*p32 & 0xFFFF0000U),
                         c = sm.sRope[pair], sn = sm.sRope[32 + pair];
-            CSA2_BF16X2(*p32, __fmaf_rn(c, a, -__fmul_rn(sn, b)), __fmaf_rn(sn, a, __fmul_rn(c, b)));
+            *p32 = packBf16x2(__fmaf_rn(c, a, -__fmul_rn(sn, b)), __fmaf_rn(sn, a, __fmul_rn(c, b)));
         }
         if (kPassMain > 0 && !useRowsIn)
         {
@@ -399,7 +455,7 @@ __global__ __cluster_dims__(kCluster, 1, 1)
         }
         if (kPassMain > 0 && useRowsIn)
         {
-            CSA2_MBAR_WAIT("cta", CSA2_SMEM(&sm.sMbarTma), pass & 1);
+            mbarWait<false>(smemAddr(&sm.sMbarTma), static_cast<uint32_t>(pass & 1));
         }
         __syncthreads();
         if (kPassMain > 0 && useRowsOut && tidx == 0)
@@ -424,7 +480,7 @@ __global__ __cluster_dims__(kCluster, 1, 1)
                     "ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%4,%5}, [%7];"
                     : "=r"(a0), "=r"(a1), "=r"(a2), "=r"(a3), "=r"(b0), "=r"(b1)
                     : "r"(aRow + 32 * j), "r"(bRow + 32 * j));
-                CSA2_MMA(a0, a1, a2, a3, b0, b1, acc[j & 3]);
+                mmaM16N8K16(a0, a1, a2, a3, b0, b1, acc[j & 3]);
             }
             int const kl = 16 * warp + g;
 #pragma unroll
@@ -502,19 +558,18 @@ __global__ __cluster_dims__(kCluster, 1, 1)
             {
                 float const mn = fmaxf(rm, tm);
                 rl = ((rm == -CUDART_INF_F) ? 0.0F : exp2Approx(rm - mn)) * rl + ts;
-                sm.sRunMax[tidx] = rm = mn;
+                rm = mn;
+                sm.sRunMax[tidx] = mn;
                 sm.sRunSum[tidx] = rl;
             }
             if (isLastPass)
             {
-                uint32_t const mlOff = CSA2_SMEM(&sm.sClusML[(rank * kH8Heads + tidx) * 2]),
-                               mbMl = CSA2_SMEM(&sm.sMbarML);
+                uint32_t const mlOff = smemAddr(&sm.sClusML[(rank * kH8Heads + tidx) * 2]),
+                               mbMl = smemAddr(&sm.sMbarML);
 #pragma unroll
                 for (int dest = 0; dest < kCluster; ++dest)
                 {
-                    uint32_t dMl, dMb;
-                    CSA2_MAPA(dMl, mlOff, dest);
-                    CSA2_MAPA(dMb, mbMl, dest);
+                    uint32_t const dMl = mapaCluster(mlOff, dest), dMb = mapaCluster(mbMl, dest);
                     asm volatile(
                         "st.async.shared::cluster.mbarrier::complete_tx::bytes.v2.f32 [%0],{%1,%2},[%3];" ::"r"(dMl),
                         "f"(rm), "f"(rl), "r"(dMb)
@@ -522,7 +577,7 @@ __global__ __cluster_dims__(kCluster, 1, 1)
                 }
             }
         }
-        uint32_t pb0[kKt], pb1[kKt], mbO;
+        uint32_t pb0[kKt], pb1[kKt];
 #pragma unroll
         for (int ks = 0; ks < kKt; ++ks)
         {
@@ -531,7 +586,7 @@ __global__ __cluster_dims__(kCluster, 1, 1)
                          : "r"(pbLaneBase + 32 * ks));
         }
         int const destCta = warp / kWarpsPerOwner, subW = warp % kWarpsPerOwner;
-        CSA2_MAPA(mbO, CSA2_SMEM(&sm.sMbarO), destCta);
+        uint32_t const mbO = mapaCluster(smemAddr(&sm.sMbarO), destCta);
 #pragma unroll
         for (int half = 0; half < 2; ++half)
         {
@@ -545,7 +600,7 @@ __global__ __cluster_dims__(kCluster, 1, 1)
                     asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3},[%4];"
                                  : "=r"(v0), "=r"(v1), "=r"(v2), "=r"(v3)
                                  : "r"(vLaneBase + (16 * ks) * kH8KeyRowBytes + 32 * i));
-                    CSA2_MMA(v0, v1, v2, v3, pb0[ks], pb1[ks], oc[i]);
+                    mmaM16N8K16(v0, v1, v2, v3, pb0[ks], pb1[ks], oc[i]);
                 }
             }
             if (isLastPass)
@@ -553,9 +608,8 @@ __global__ __cluster_dims__(kCluster, 1, 1)
 #pragma unroll
                 for (int i = 2 * half; i < 2 * half + 2; ++i)
                 {
-                    uint32_t d;
-                    CSA2_MAPA(
-                        d, CSA2_SMEM(&sm.sClusO[(rank * kTilesPerOwner + subW * 4 + i) * 128 + lane * 4]), destCta);
+                    uint32_t const d = mapaCluster(
+                        smemAddr(&sm.sClusO[(rank * kTilesPerOwner + subW * 4 + i) * 128 + lane * 4]), destCta);
                     asm volatile(
                         "st.async.shared::cluster.mbarrier::complete_tx::bytes.v4.f32 [%0],{%1,%2,%3,%4},[%5];" ::"r"(
                             d),
@@ -574,7 +628,7 @@ __global__ __cluster_dims__(kCluster, 1, 1)
         }
     }
     asm volatile("barrier.cluster.arrive.relaxed.aligned;" ::: "memory");
-    CSA2_MBAR_WAIT("cluster", CSA2_SMEM(&sm.sMbarML), 0);
+    mbarWait<true>(smemAddr(&sm.sMbarML), 0U);
     if (tidx < kH8Heads * kCluster)
     {
         constexpr uint32_t kClusMask = (kH8Heads * kCluster < 32) ? ((1U << (kH8Heads * kCluster)) - 1U) : 0xFFFFFFFFU;
@@ -602,10 +656,10 @@ __global__ __cluster_dims__(kCluster, 1, 1)
         }
     }
     __syncthreads();
-    CSA2_MBAR_WAIT("cluster", CSA2_SMEM(&sm.sMbarO), 0);
+    mbarWait<true>(smemAddr(&sm.sMbarO), 0U);
     int const chStart = rank * kChPerCta;
     float* const sAmax = reinterpret_cast<float*>(sm.sQ);
-    int64_t const rowElemBase = static_cast<int64_t>(row) * (kH8Heads * kHeadDim), rowSfBase = CSA2_SF_ROW(row, 128);
+    int64_t const rowElemBase = static_cast<int64_t>(row) * (kH8Heads * kHeadDim), rowSfBase = sfRowOffset(row, 128);
     for (int base = 0; base < kTilesPerOwner; base += kNumWarps)
     {
         int const ti = base + warp, ch = chStart + 16 * ti + g;
@@ -620,7 +674,7 @@ __global__ __cluster_dims__(kCluster, 1, 1)
                 float y0, y1, y2, y3;
                 asm volatile("ld.shared.v4.f32 {%0,%1,%2,%3}, [%4];"
                              : "=f"(y0), "=f"(y1), "=f"(y2), "=f"(y3)
-                             : "r"(CSA2_SMEM(&sm.sClusO[(src * kTilesPerOwner + ti) * 128 + lane * 4])));
+                             : "r"(smemAddr(&sm.sClusO[(src * kTilesPerOwner + ti) * 128 + lane * 4])));
                 x[0] = __fmaf_rn(fa, y0, x[0]);
                 x[1] = __fmaf_rn(fb, y1, x[1]);
                 x[2] = __fmaf_rn(fa, y2, x[2]);
@@ -713,7 +767,7 @@ __global__ __cluster_dims__(kCluster, 1, 1)
             int64_t const off = static_cast<int64_t>(b >> 2) * 512 + (b & 3);
             for (int pr = p.rows + row; pr < p.sfRows; pr += p.rows)
             {
-                *reinterpret_cast<std::conditional_t<kC8, uint16_t, uint32_t>*>(p.outSf + CSA2_SF_ROW(pr, 128) + off)
+                *reinterpret_cast<std::conditional_t<kC8, uint16_t, uint32_t>*>(p.outSf + sfRowOffset(pr, 128) + off)
                     = 0U;
             }
         }
@@ -733,30 +787,31 @@ __global__ __cluster_dims__(kCluster, 1, 1)
 }
 
 template <int kN, bool kIsNorm, bool kStoreNorm, bool kUsePdl>
-__global__ void __launch_bounds__(kN / 8, kIsNorm ? 4 : 2) lowMMxfp8Sm103Kernel(uint16_t const* __restrict__ x,
-    uint16_t const* __restrict__ w, int32_t const* __restrict__ positions, float const* __restrict__ cosSin,
+__global__ void __launch_bounds__(kN / 8, kIsNorm ? 4 : 2) lowMMxfp8Sm103Kernel(uint16_t const* x,
+    uint16_t const* __restrict__ w, int32_t const* positions, float const* __restrict__ cosSin,
     uint16_t* __restrict__ y, uint8_t* __restrict__ q, uint8_t* __restrict__ s, int32_t m, int64_t strideXm, float eps)
 {
 #if defined(CSA2_SM103_H8_ARCH_SUPPORTED)
-#define CSA2_PDL(op)                                                                                                   \
-    if constexpr (kUsePdl)                                                                                             \
-    {                                                                                                                  \
-        asm volatile("griddepcontrol." op ";" ::: "memory");                                                           \
-    }
     constexpr int kNumBlks = kN / 32;
     int const row = static_cast<int>(blockIdx.x), tidx = static_cast<int>(threadIdx.x);
     if (row >= m)
     {
-        CSA2_PDL("wait; griddepcontrol.launch_dependents");
+        if constexpr (kUsePdl)
+        {
+            asm volatile("griddepcontrol.wait; griddepcontrol.launch_dependents;" ::: "memory");
+        }
         if (tidx < kN / 128)
         {
-            *reinterpret_cast<uint32_t*>(s + CSA2_SF_ROW(row, kNumBlks) + static_cast<int64_t>(tidx) * 512) = 0U;
+            *reinterpret_cast<uint32_t*>(s + sfRowOffset(row, kNumBlks) + static_cast<int64_t>(tidx) * 512) = 0U;
         }
         return;
     }
     uint4 const wr = kIsNorm ? *reinterpret_cast<uint4 const*>(w + tidx * 8) : uint4{};
     __shared__ float sBuf[64];
-    CSA2_PDL("wait");
+    if constexpr (kUsePdl)
+    {
+        asm volatile("griddepcontrol.wait;" ::: "memory");
+    }
     uint4 const xRaw = *reinterpret_cast<uint4 const*>(x + static_cast<int64_t>(row) * strideXm + tidx * 8);
     if constexpr (!kIsNorm)
     {
@@ -766,18 +821,16 @@ __global__ void __launch_bounds__(kN / 8, kIsNorm ? 4 : 2) lowMMxfp8Sm103Kernel(
         }
         __syncthreads();
     }
-    CSA2_PDL("launch_dependents");
-#define CSA2_UNPK(dst, u)                                                                                              \
-    ((dst)[0] = __uint_as_float(((u) &0xFFFFU) << 16), (dst)[1] = __uint_as_float((u) &0xFFFF0000U))
-#define CSA2_WSUM(v)                                                                                                   \
-    for (int _o = 16; _o >= 1; _o >>= 1)                                                                               \
-    (v) += __shfl_xor_sync(0xFFFFFFFFU, (v), _o)
+    if constexpr (kUsePdl)
+    {
+        asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+    }
     uint32_t const xW[4] = {xRaw.x, xRaw.y, xRaw.z, xRaw.w}, wW[4] = {wr.x, wr.y, wr.z, wr.w};
     float xv[8], sq = 0.0F, amax = 0.0F, recip = 0.0F;
 #pragma unroll
     for (int i = 0; i < 4; ++i)
     {
-        CSA2_UNPK(xv + 2 * i, xW[i]);
+        unpackBf16x2(xv + 2 * i, xW[i]);
         if constexpr (kIsNorm)
         {
             sq = __fmaf_rn(xv[2 * i], xv[2 * i], __fmaf_rn(xv[2 * i + 1], xv[2 * i + 1], sq));
@@ -785,7 +838,7 @@ __global__ void __launch_bounds__(kN / 8, kIsNorm ? 4 : 2) lowMMxfp8Sm103Kernel(
     }
     if constexpr (kIsNorm)
     {
-        CSA2_WSUM(sq);
+        sq = warpSum(sq);
         if ((tidx & 31) == 0)
         {
             sBuf[tidx >> 5] = sq;
@@ -798,10 +851,10 @@ __global__ void __launch_bounds__(kN / 8, kIsNorm ? 4 : 2) lowMMxfp8Sm103Kernel(
         for (int i = 0; i < 4; ++i)
         {
             float wv[2];
-            CSA2_UNPK(wv, wW[i]);
-            CSA2_BF16X2(
-                yp[i], __fmul_rn(__fmul_rn(xv[2 * i], inv), wv[0]), __fmul_rn(__fmul_rn(xv[2 * i + 1], inv), wv[1]));
-            CSA2_UNPK(xv + 2 * i, yp[i]);
+            unpackBf16x2(wv, wW[i]);
+            yp[i] = packBf16x2(
+                __fmul_rn(__fmul_rn(xv[2 * i], inv), wv[0]), __fmul_rn(__fmul_rn(xv[2 * i + 1], inv), wv[1]));
+            unpackBf16x2(xv + 2 * i, yp[i]);
             amax = fmaxf(amax, fmaxf(fabsf(xv[2 * i]), fabsf(xv[2 * i + 1])));
         }
         if constexpr (kStoreNorm)
@@ -818,16 +871,13 @@ __global__ void __launch_bounds__(kN / 8, kIsNorm ? 4 : 2) lowMMxfp8Sm103Kernel(
             if (chH >= 448)
             {
                 float const c = sBuf[pb + p], sn = sBuf[32 + pb + p];
-                uint32_t pk;
-                CSA2_BF16X2(pk, __fmaf_rn(xv[2 * p], c, __fmul_rn(xv[2 * p + 1], sn)),
+                uint32_t const pk = packBf16x2(__fmaf_rn(xv[2 * p], c, __fmul_rn(xv[2 * p + 1], sn)),
                     __fmaf_rn(xv[2 * p + 1], c, -__fmul_rn(xv[2 * p], sn)));
-                CSA2_UNPK(xv + 2 * p, pk);
+                unpackBf16x2(xv + 2 * p, pk);
             }
             amax = fmaxf(amax, fmaxf(fabsf(xv[2 * p]), fabsf(xv[2 * p + 1])));
         }
     }
-#undef CSA2_UNPK
-#undef CSA2_WSUM
     amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFU, amax, 1));
     amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFU, amax, 2));
     uint32_t exp = 0;
@@ -844,21 +894,14 @@ __global__ void __launch_bounds__(kN / 8, kIsNorm ? 4 : 2) lowMMxfp8Sm103Kernel(
         = uint2{uint32_t{h[0]} | (uint32_t{h[1]} << 16), uint32_t{h[2]} | (uint32_t{h[3]} << 16)};
     if ((tidx & 3) == 0)
     {
-        s[CSA2_SF_ROW(row, kNumBlks) + static_cast<int64_t>(tidx >> 4) * 512 + ((tidx >> 2) & 3)] = uint8_t(exp);
+        s[sfRowOffset(row, kNumBlks) + static_cast<int64_t>(tidx >> 4) * 512 + ((tidx >> 2) & 3)]
+            = static_cast<uint8_t>(exp);
     }
-#undef CSA2_PDL
 #else
     asm volatile("trap;");
 #endif
 }
-#if defined(CSA2_SM103_H8_ARCH_SUPPORTED)
-#undef CSA2_SMEM
-#undef CSA2_SF_ROW
-#undef CSA2_MBAR_WAIT
-#undef CSA2_MMA
-#undef CSA2_BF16X2
-#undef CSA2_MAPA
-#endif
+
 template <typename KernelFn, typename... Args>
 void launchEx(dim3 grid, dim3 block, size_t smem, cudaStream_t stream, bool pdl, int clus, KernelFn fn, Args&&... args)
 {
@@ -887,19 +930,33 @@ bool prepH8(Fn fn, size_t sm, size_t maxOptin)
                        == cudaSuccess))
         || (static_cast<void>(cudaGetLastError()), false);
 }
-} // namespace
 
-#define CSA2_P2(M, S, P, C)                                                                                            \
-    (prepH8(&h8SparseDecodeKernel<M, S, P, C, false>, sizeof(SmemH8Tile<M, S, C>), m)                                  \
-        && prepH8(&h8SparseDecodeKernel<M, S, P, C, true>, sizeof(SmemH8Tile<M, S, C>), m))
-#define CSA2_RUN_H8(M, S, P, C)                                                                                        \
-    launchEx(dim3(C, params.rows, 1), dim3(kThreads, 1, 1), sizeof(SmemH8Tile<M, S, C>), stream, pdl, C,               \
-        &h8SparseDecodeKernel<M, S, P, C, kMx>, params)
-#define CSA2_RUN_LM(N, A, B)                                                                                           \
-    launchEx(dim3(((numRows + 127) / 128) * 128, 1, 1), dim3((N) / 8, 1, 1), 0, stream, enablePdl, 1,                  \
-        enablePdl ? &lowMMxfp8Sm103Kernel<N, A, B, true> : &lowMMxfp8Sm103Kernel<N, A, B, false>,                      \
-        static_cast<uint16_t const*>(x), static_cast<uint16_t const*>(weight), positions, cosSin,                      \
-        static_cast<uint16_t*>(yOpt), qOut, sOut, numRows, strideXm, eps)
+template <int kM, int kS, int kP, int kC>
+bool prepPair(size_t maxOptin)
+{
+    constexpr size_t kSmem = sizeof(SmemH8Tile<kM, kS, kC>);
+    return prepH8(&h8SparseDecodeKernel<kM, kS, kP, kC, false>, kSmem, maxOptin)
+        && prepH8(&h8SparseDecodeKernel<kM, kS, kP, kC, true>, kSmem, maxOptin);
+}
+
+template <int kM, int kS, int kP, int kC, bool kMx>
+void launchH8Cfg(H8SparseDecodeParams const& params, bool pdl, cudaStream_t stream)
+{
+    launchEx(dim3(kC, params.rows, 1), dim3(kThreads, 1, 1), sizeof(SmemH8Tile<kM, kS, kC>), stream, pdl, kC,
+        &h8SparseDecodeKernel<kM, kS, kP, kC, kMx>, params);
+}
+
+template <int kN, bool kIsNorm, bool kStoreNorm>
+void launchLowMCfg(void const* x, void const* weight, int32_t const* positions, float const* cosSin, void* yOpt,
+    uint8_t* qOut, uint8_t* sOut, int32_t numRows, int64_t strideXm, float eps, bool enablePdl, cudaStream_t stream)
+{
+    auto const fn = enablePdl ? &lowMMxfp8Sm103Kernel<kN, kIsNorm, kStoreNorm, true>
+                              : &lowMMxfp8Sm103Kernel<kN, kIsNorm, kStoreNorm, false>;
+    launchEx(dim3(((numRows + 127) / 128) * 128, 1, 1), dim3(kN / 8, 1, 1), 0, stream, enablePdl, 1, fn,
+        static_cast<uint16_t const*>(x), static_cast<uint16_t const*>(weight), positions, cosSin,
+        static_cast<uint16_t*>(yOpt), qOut, sOut, numRows, strideXm, eps);
+}
+} // namespace
 
 bool isSupported()
 {
@@ -917,9 +974,9 @@ bool isSupported()
         return s > 0;
     }
     bool const is103 = (common::getSMVersion() == 103);
-    size_t const m = is103 ? static_cast<size_t>(common::getMaxSharedMemoryPerBlockOptin()) : 0;
-    bool const ok
-        = is103 && CSA2_P2(64, 16, 1, 8) && CSA2_P2(64, 16, 2, 4) && CSA2_P2(0, 32, 1, 4) && CSA2_P2(0, 64, 1, 2);
+    size_t const maxOptin = is103 ? static_cast<size_t>(common::getMaxSharedMemoryPerBlockOptin()) : 0;
+    bool const ok = is103 && prepPair<64, 16, 1, 8>(maxOptin) && prepPair<64, 16, 2, 4>(maxOptin)
+        && prepPair<0, 32, 1, 4>(maxOptin) && prepPair<0, 64, 1, 2>(maxOptin);
     if (inR && (ok || !is103))
     {
         devState[dev].store(ok ? 1 : -1, std::memory_order_release);
@@ -931,13 +988,22 @@ void runH8SparseDecode(H8SparseDecodeParams const& params, cudaStream_t stream)
 {
     TLLM_CHECK_WITH_INFO(isSupported() && params.rows > 0 && params.swaWidth == 128
             && (params.mainWidth == 0 || params.mainWidth == 512),
-        "CSA2 H8 requires SM103, rows>0, swaWidth=128, mainWidth in {0,512}");
+        "CSA2 H8 requires SM103, rows>0, swaWidth=128, mainWidth in {0,512} (got rows=%d, swaWidth=%d, mainWidth=%d)",
+        params.rows, params.swaWidth, params.mainWidth);
     bool const pdl = ((params.flags & kH8FlagUsePdl) != 0U) && ((params.flags & kH8FlagPlainEdge) == 0U);
     auto go = [&](auto outMx)
     {
         constexpr bool kMx = decltype(outMx)::value;
-        params.mainWidth == 0 ? (params.rows <= 32 ? CSA2_RUN_H8(0, 32, 1, 4) : CSA2_RUN_H8(0, 64, 1, 2))
-                              : (params.rows <= 32 ? CSA2_RUN_H8(64, 16, 1, 8) : CSA2_RUN_H8(64, 16, 2, 4));
+        if (params.mainWidth == 0)
+        {
+            params.rows <= 32 ? launchH8Cfg<0, 32, 1, 4, kMx>(params, pdl, stream)
+                              : launchH8Cfg<0, 64, 1, 2, kMx>(params, pdl, stream);
+        }
+        else
+        {
+            params.rows <= 32 ? launchH8Cfg<64, 16, 1, 8, kMx>(params, pdl, stream)
+                              : launchH8Cfg<64, 16, 2, 4, kMx>(params, pdl, stream);
+        }
     };
     params.outMxfp8 ? go(std::true_type{}) : go(std::false_type{});
 }
@@ -948,15 +1014,22 @@ void runLowMMxfp8(bool isNorm1280, void const* x, void const* weight, int32_t co
 {
     if (numRows > 0)
     {
-        TLLM_CHECK_WITH_INFO(isSupported(), "CSA2 SM103 low-M MXFP8 requires SM103");
-        isNorm1280 ? (yOpt ? CSA2_RUN_LM(1280, true, true) : CSA2_RUN_LM(1280, true, false))
-                   : CSA2_RUN_LM(4096, false, false);
+        TLLM_CHECK_WITH_INFO(
+            isSupported(), "CSA2 SM103 low-M MXFP8 requires an SM103 (sm_103a) build and GPU (rows=%d)", numRows);
+        if (isNorm1280)
+        {
+            yOpt ? launchLowMCfg<1280, true, true>(
+                x, weight, positions, cosSin, yOpt, qOut, sOut, numRows, strideXm, eps, enablePdl, stream)
+                 : launchLowMCfg<1280, true, false>(
+                     x, weight, positions, cosSin, yOpt, qOut, sOut, numRows, strideXm, eps, enablePdl, stream);
+        }
+        else
+        {
+            launchLowMCfg<4096, false, false>(
+                x, weight, positions, cosSin, yOpt, qOut, sOut, numRows, strideXm, eps, enablePdl, stream);
+        }
     }
 }
-
-#undef CSA2_P2
-#undef CSA2_RUN_H8
-#undef CSA2_RUN_LM
 #endif // defined(PLACEHOLDER_KERNELS)
 } // namespace kernels::csa2Sm103
 
