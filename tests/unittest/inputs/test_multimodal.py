@@ -718,21 +718,44 @@ def test_unplaced_hashes_after_a_hashed_request_run_without_identity() -> None:
     class Processor(_KwargsHashFakeProcessor):
         multimodal_hashing_supported = None
 
+        def get_num_tokens_per_image(self, *, image: np.ndarray) -> int:
+            return image.size
+
         def __call__(self, inputs: dict, sampling_params: object) -> tuple[list[int], dict]:
-            # A per-request resize changes the processed layout, while
-            # get_num_tokens_per_image counts two tokens from defaults.
-            tokens = [101] if inputs.get("mm_processor_kwargs") else [101, 102]
-            return [10, *tokens, 20], {"multimodal_data": {"image": {}}}
+            # A per-request size changes the processed layout, while
+            # get_num_tokens_per_image counts from defaults.
+            size = (inputs.get("mm_processor_kwargs") or {}).get("size")
+            lengths = [size or image.size for image in inputs["multi_modal_data"]["image"]]
+            ids = [10]
+            for length in lengths:
+                ids += [101] * length + [20]
+            return ids, {"multimodal_data": {"image": {"lengths": lengths}}}
+
+        def get_mm_item_metadata(
+            self, prompt_token_ids: list[int], multimodal_data: dict, mm_item_order: object = None
+        ) -> MultimodalItemMetadata:
+            lengths = multimodal_data["image"]["lengths"]
+            refs = [("image", index) for index in range(len(lengths))]
+            return MultimodalItemMetadata(refs, output_embedding_lengths=lengths)
+
+    def request(sizes: tuple[int, ...], size: int | None = None) -> dict:
+        images = [np.arange(n, dtype=np.uint8) for n in sizes]
+        kwargs = {"mm_processor_kwargs": {"size": size}} if size else {}
+        return {"prompt": "x", "multi_modal_data": {"image": images}, **kwargs}
 
     processor = Processor()
     wrapped = create_input_processor_with_hash(processor)
-    default = {"prompt": "x", "multi_modal_data": {"image": [np.array([1], dtype=np.uint8)]}}
-    resized = {**default, "mm_processor_kwargs": {"size": {"longest_edge": 1}}}
-    # The resized request is served the same before and after another hashed.
-    for inputs, hashed in ((resized, False), (default, True), (resized, False)):
+    default, resized = request((2,)), request((2,), size=1)
+    # Images of 1 and 3 tokens by default, both resized to 2: the total
+    # stays 4 and only the split between the items differs.
+    pair = request((1, 3), size=2)
+    # The resized requests are served the same before and after another hashed.
+    for inputs, hashed in ((resized, False), (default, True), (resized, False), (pair, False)):
         _, extra = wrapped(inputs, None)
         assert ("multimodal_input" in extra) is hashed
     assert processor.multimodal_hashing_supported is True
+    metadata = extra["multimodal_data"][MULTIMODAL_ENCODER_ITEM_METADATA_KEY]
+    assert metadata.output_embedding_lengths == (2, 2)
     # Without per-request settings a count that does not fit stays an error.
     processor.get_num_tokens_per_image = lambda *, image: 3
     with pytest.raises(AssertionError, match="does not match sum of per-unit lengths"):

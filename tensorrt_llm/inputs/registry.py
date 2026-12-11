@@ -1796,6 +1796,24 @@ def create_input_processor_with_hash(
                                                       num_mm_tokens))
         prepared_metadata = MultimodalItemMetadata(
             item_refs, output_embedding_lengths=multimodal_embedding_lengths)
+        if inputs.get("mm_processor_kwargs"):
+            # Counts with the right total can still divide the slots between
+            # the items in another way than the request's settings did. The
+            # processor reports the items it processed.
+            get_item_metadata = getattr(input_processor, "get_mm_item_metadata",
+                                        None)
+            processed = metadata
+            if processed is None and get_item_metadata is not None:
+                processed = get_item_metadata(prompt_token_ids, multimodal_data,
+                                              mm_item_order)
+            lengths = getattr(processed, "output_embedding_lengths", None)
+            if (lengths is not None and processed.item_refs == item_refs
+                    and lengths != prepared_metadata.output_embedding_lengths
+                    and sum(lengths) == sum(multimodal_embedding_lengths)):
+                raise _MediaTokenCountMismatch(
+                    f"The processed items fill {list(lengths)} embedding "
+                    "slots; counted without mm_processor_kwargs: "
+                    f"{multimodal_embedding_lengths}")
         multimodal_data[
             MULTIMODAL_ENCODER_ITEM_METADATA_KEY] = _merge_mm_item_metadata(
                 prepared_metadata, metadata)
