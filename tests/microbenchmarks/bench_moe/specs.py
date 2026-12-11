@@ -547,6 +547,15 @@ BUILT_IN_MODELS: Dict[str, ModelSpec] = {
         quant_algo=None,
         routing_method="RENORMALIZE",
     ),
+    "qwen4_35b_a3b": ModelSpec(
+        name="qwen4_35b_a3b",
+        num_experts=256,
+        top_k=8,
+        hidden_size=2048,
+        intermediate_size=512,
+        quant_algo=None,
+        routing_method="RENORMALIZE",
+    ),
     # Kimi-K3. SiTU is gated, so ``activation_type`` stays SWIGLU (same fc1
     # geometry). ``build._situ_kwargs`` switches the epilogue for the backends
     # that implement it (TRTLLM / MEGAMOE_DEEPGEMM on W4A8_MXFP4_MXFP8,
