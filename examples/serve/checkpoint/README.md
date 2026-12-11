@@ -161,8 +161,9 @@ An operator can override the bundled backend with `--host-adapter /absolute/path
 when qualifying another deployment. Never accept the executable from a workload.
 The coordinator sends one JSON request on stdin and reads one final JSON object
 on stdout. A nonzero exit, a timeout, a mismatched receipt, or a progress marker
-is not success. The adapter must supervise host jobs independently of the CLI's
-lifetime. The engine key is not forwarded to the executable. The bundled backend
+is not success. Ctrl-C can interrupt the coordinator before it records the final
+receipt. Do not assume that the adapter will finish or that host work has stopped.
+The engine key is not forwarded to the executable. The bundled backend
 also binds the control port to an immutable `control_container`; it never treats
 an unverified host loopback port as the restored engine.
 
@@ -225,8 +226,10 @@ also requires the coordinator's record of an on-time capture commit. On failure 
 coordinator keeps the attempt fenced for operator reconciliation. A custom adapter can
 confirm containment synchronously. Neither opens ingress on timeout. If publication might have occurred, do not blindly discard or
 retry. Use the recorded attempt and target to reconcile the host's durable outcome.
-An unresolved deployment record blocks new operations, including ones for other
-templates. Once the original CLI has exited, use the recorded state and template:
+After Ctrl-C, the coordinator does not report an unconfirmed target as published. An unresolved
+deployment record blocks new operations, including ones for other templates.
+Do not retry the operation or clear the record. Once the original CLI has exited,
+use the recorded state and template:
 
 ```sh
 python examples/serve/checkpoint/coordinator.py \
