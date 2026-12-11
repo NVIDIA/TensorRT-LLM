@@ -5,12 +5,16 @@ DSL paged logits).
 
 The keys live on random physical pages of a [pages, P, 1, 132] cache view; the schedule comes from
 DeepGEMM's schedule builder over the cell's atom rows, as the K3.1 DSA metadata builds it. Only
-each row's causal keys are compared with the entry's reference.
+each row's causal keys are compared with the entry's reference. A native tile of the plain entry is
+also checked on every row over all of its request's keys, which the Helix key shard reads.
 """
 
 import pytest
 import torch
 
+from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.cute_dsl_fp8_paged_mqa_logits import (
+    cute_dsl_fp8_paged_mqa_logits as op,
+)
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.cute_dsl_fp8_paged_mqa_logits import (
     cute_dsl_fp8_paged_mqa_logits_pdl as pdl_op,
 )
@@ -86,3 +90,44 @@ def test_pdl_certified_cells(cell, certifying):  # noqa: F811
         assert torch.equal(out[causal], ref[causal])
     else:
         inputs.check_paged_logits(out, ref, args, args["q"].shape[1], args["context_lens"])
+
+
+@pytest.mark.parametrize("next_n", [1, 5, 8])
+def test_native_tile_scores_every_row_over_all_the_request_keys(next_n, certifying):  # noqa: F811
+    """A native tile reads a request's keys once for all its rows, so every row holds its logits over all of
+    them, past its causal end too. The Helix key shard relies on it: it scores a verify window as one tile over
+    this rank's keys of the request, and a row's bound among those is not the tile's causal end. With a request
+    of fewer keys than the window has rows, and one without keys."""
+    certifying(op)
+    gen = torch.Generator().manual_seed(next_n)
+    lens = torch.tensor([3000, 130, 2, 0, 700], dtype=torch.int32)
+    batch, width = lens.numel(), 4096
+    kv_cache, table = inputs.paged_cache(lens.tolist(), 64, "int", gen)
+    args = dict(
+        q=inputs.queries(batch * next_n, "int", gen).view(
+            batch, next_n, inputs.NUM_INDEX_HEADS, inputs.HEAD_DIM
+        ),
+        kv_cache=kv_cache,
+        weights=inputs.weights(batch * next_n, "int", gen),
+        context_lens=lens.cuda(),
+        block_table=table,
+        schedule_meta=get_paged_mqa_logits_metadata(
+            lens.reshape(-1, 1).cuda(), inputs.SCHEDULE_BLOCK_KV, inputs.num_sms()
+        ),
+        max_context_len=width,
+        num_next_n_atoms=1,
+        atom=None,
+        out=_out(batch * next_n, width),
+    )
+    out = op(**args)
+    # Each row as a request of its own: the reference then covers all the keys of the row's request.
+    per_row = dict(
+        args,
+        q=args["q"].view(batch * next_n, 1, inputs.NUM_INDEX_HEADS, inputs.HEAD_DIM),
+        context_lens=args["context_lens"].repeat_interleave(next_n),
+        block_table=table.repeat_interleave(next_n, dim=0),
+    )
+    ref = op.reference(**per_row)
+    torch.cuda.synchronize()
+    covered = torch.isfinite(ref)
+    assert torch.equal(out[covered], ref[covered])

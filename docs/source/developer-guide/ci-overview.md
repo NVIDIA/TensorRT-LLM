@@ -28,6 +28,7 @@ This page explains how TensorRT‑LLM's CI is organized and how individual tests
 6. [Waiving tests](#waiving-tests)
 7. [Multi-GPU Tests](#multi-gpu-tests)
 8. [Triggering CI Best Practices](#triggering-ci-best-practices)
+9. [Experimental disaggregated QA timeout budgets](#experimental-disaggregated-qa-timeout-budgets)
 
 ## CI pipelines
 
@@ -72,32 +73,32 @@ Integration tests are listed under `tests/integration/test_lists/test-db/`. Most
 - `stage`: either `pre_merge` or `post_merge`.
 - `backend`: for example `pytorch`, `cpp`, or `fmha`. Grep the YAML files for `backend:` to see the values currently in use.
 
-Example from `l0_a30.yml`:
+Example from `l0_a100.yml`:
 
 ```yaml
       terms:
         stage: pre_merge
         backend: pytorch
   tests:
-  - unittest/_torch/sampler/test_beam_search.py
+  - unittest/_torch/modeling/test_modeling_speculative.py
 ```
 
 ## Unit tests
 
-Unit tests live under `tests/unittest/`. They are listed in the same test-db YAML files as integration tests, as entries starting with `unittest/` (see the `l0_a30.yml` example above), and run in the `jenkins/L0_Test.groovy` stages mapped to those files, like any other test.
+Unit tests live under `tests/unittest/`. They are listed in the same test-db YAML files as integration tests, as entries starting with `unittest/` (see the `l0_a100.yml` example above), and run in the `jenkins/L0_Test.groovy` stages mapped to those files, like any other test.
 
 ## Jenkins stage names
 
 `jenkins/L0_Test.groovy` maps stage names to these YAML files.  For A100 the mapping includes:
 
 ```groovy
-    "A100X-PyTorch-1": ["a100x", "l0_a100", 1, 1],
-    "A100X-PyTorch-Post-Merge-1": ["a100x", "l0_a100", 1, 1],
+    "DGX_A100-PyTorch-1": ["auto:dgx-a100-x1", "l0_a100", 1, 6, 1, 1, true],
+    "DGX_A100-PyTorch-Post-Merge-1": ["auto:dgx-a100-x1", "l0_a100", 1, 2, 1, 1, true],
 ```
 
-The array elements are: GPU type, test list (here the YAML file name without extension), shard index, and total number of shards. Only tests with `stage: post_merge` from that YAML file are selected when a `Post-Merge` stage runs.
+The array elements are: GPU type, test list (here the YAML file name without extension), shard index, and total number of shards (with optional GPU count, node count, and `runWithSbatch` flag for SLURM stages). Only tests with `stage: post_merge` from that YAML file are selected when a `Post-Merge` stage runs.
 
-Stage names are unbracketed, with `Post-Merge` embedded directly in the name. Copy the name exactly as it appears in the Groovy map. Jenkins `stage_list` matches names without a `*` wildcard exactly, so a stale spelling such as `A100X-Triton-[Post-Merge]-1` silently selects nothing. The mapping script's `--stages` option is stricter: it reports unknown names and near-match suggestions on stderr.
+Stage names are unbracketed, with `Post-Merge` embedded directly in the name. Copy the name exactly as it appears in the Groovy map. Jenkins `stage_list` matches names without a `*` wildcard exactly, so a stale spelling such as `DGX_A100-Triton-[Post-Merge]-1` silently selects nothing. The mapping script's `--stages` option is stricter: it reports unknown names and near-match suggestions on stderr.
 
 ## Finding the stage for a test
 
@@ -113,7 +114,7 @@ Manually searching YAML and Groovy files can be tedious.  The helper script
 ```bash
 python scripts/test_to_stage_mapping.py --tests "unittest/_torch/sampler/test_beam_search.py"
 python scripts/test_to_stage_mapping.py --tests test_beam_search
-python scripts/test_to_stage_mapping.py --stages A100X-PyTorch-Post-Merge-1
+python scripts/test_to_stage_mapping.py --stages DGX_A100-PyTorch-Post-Merge-1
 python scripts/test_to_stage_mapping.py --test-list my_tests.txt
 python scripts/test_to_stage_mapping.py --test-list my_tests.yml
 ```
@@ -130,7 +131,7 @@ tests in a newline‑separated text file or a YAML list and supply it with
 To run the same tests on your pull request, comment:
 
 ```bash
-/bot run --stage-list "A100X-PyTorch-Post-Merge-1"
+/bot run --stage-list "DGX_A100-PyTorch-Post-Merge-1"
 ```
 
 This executes the same tests that run post-merge for this hardware/backend.
@@ -221,3 +222,51 @@ Being selective keeps CI turnaround fast and conserves hardware resources.
 ### Avoiding unnecessary `--disable-fail-fast` usage
 
 Avoid habitually using `--disable-fail-fast` as it wastes scarce hardware resources. The CI system automatically reuses successful test stages when commits remain unchanged, and subsequent `/bot run` commands only retry failed stages. Overusing `--disable-fail-fast` keeps failed pipelines consuming resources (like DGX-H100s), increasing queue backlogs and reducing team efficiency.
+
+## Experimental disaggregated QA timeout budgets
+
+The normal CI timeout includes weight loading. For a targeted run, set
+`TRTLLM_TEST_DISAGG_SPLIT_TIMEOUT=1` in the pytest environment and use
+`--timeout-method=thread` with a whole-test timeout. This enables separate
+budgets for the four cases marked with `@pytest.mark.disagg_weight_loading(seconds)`
+in `tests/integration/test_lists/qa/functional/llm_function_core.txt`.
+
+1. From pytest setup until every context and generation rank has returned from
+   loading its main model, including checkpoint preparation and weight finalization.
+2. From the last rank's loading completion until the test finishes, including
+   remaining communication initialization, compilation, warmup, registration,
+   inference or accuracy evaluation, and teardown. This budget is the existing
+   `pytest.mark.timeout` value (or `--timeout` for cases without that marker).
+
+The markers on individual tests define the loading budgets for opted-in runs. Set
+`TRTLLM_TEST_WEIGHT_LOADING_TIMEOUT` to a positive number of seconds to override
+the loading budget for every marked test.
+
+While any rank's loading event is missing, the launchers reserve up to 60
+seconds or one quarter of the loading budget, whichever is smaller, to report
+the failure and clean up workers. The coordinator's address wait and each
+initial worker's startup probe also observe this deadline. The watchdog still
+enforces the hard loading budget if a blocked launcher or a short override
+leaves too little time for cleanup. After all ranks have loaded, the test's
+service readiness limit applies within the execution budget.
+
+This version supports one cluster launch per test attempt and single-host
+PyTorch workers with the main/one-model checkpoint. It does not separate the
+loading of an additional external draft model or later worker reloads. Each
+attempt has its own shared state directory. The runtime's startup timer publishes
+an atomic `model_weight_loading` completion event for each rank that finishes
+loading successfully. The phase boundary uses the last event on the shared
+host clock. Some initialization precedes or overlaps loading and is included in
+the first budget. A separate Python process checks for startup event support
+before launching each supervised worker with `trtllm-serve`. Build the wheel
+from the same checkout as the tests and use a PATH that selects Python 3 and
+`trtllm-serve` from the same environment.
+
+The supervisor emits `[disagg-timeout] phase=weight_loading` and
+`phase=post_loading` messages and preserves exact-nodeid timeout evidence and
+hang tracebacks. Local signal timeouts and `func_only=True` use pytest-timeout's
+single timer. Slurm, Jenkins process, and group wall-clock limits include both
+phases, cleanup, and any configured retries.
+
+CPU regression checks are in `tests/unittest/tools/test_disagg_timeout.py`,
+already covered by the `unittest/tools` parent entry in the CPU test list.

@@ -16,6 +16,7 @@
 import contextlib
 import copy
 import errno
+import importlib
 import json
 import os
 import struct
@@ -32,7 +33,9 @@ from transformers.utils import HF_MODULES_CACHE
 
 from tensorrt_llm._errors import ModelLoadError
 from tensorrt_llm._torch.locality_domain.policy import LocalityDomainPolicy
-from tensorrt_llm._torch.pyexecutor.config_utils import (is_nemotron_hybrid,
+from tensorrt_llm._torch.pyexecutor.config_utils import (SSMStatePoolGeometry,
+                                                         is_nemotron_hybrid,
+                                                         is_nemotron_shortcut,
                                                          load_pretrained_config)
 from tensorrt_llm._utils import (get_sm_version, is_sm_100f, is_sm_120f,
                                  torch_dtype_to_binding)
@@ -185,33 +188,8 @@ def _try_take_lock(lock: "filelock.BaseFileLock") -> bool:
 
 
 @contextlib.contextmanager
-def hf_remote_code_lock(timeout: int = 10) -> Iterator[None]:
-    """
-    Serialize only the first load of HuggingFace ``trust_remote_code`` files.
-
-    ``transformers.dynamic_module_utils.get_cached_module_file`` publishes a
-    checkpoint's .py files into the shared ``HF_MODULES_CACHE`` with a plain
-    ``shutil.copy``, which truncates the destination before writing it. That
-    copy takes no lock at all, and the ``threading.Lock`` transformers holds
-    over the subsequent import does not span processes. So a rank can import a
-    file another rank is still writing and observe it as empty: the module
-    loads, but the class it should define is missing.
-
-    Only writes are dangerous. Once the cache is complete, transformers
-    compares each file against the checkpoint and copies nothing, so the
-    remaining ranks can load concurrently. This is therefore a two-step gate
-    rather than a queue: the first arrival fills the cache while holding the
-    lock, and everyone else waits for it, steps aside, then loads in parallel.
-    Cost is one fill plus one concurrent load, independent of the rank count.
-
-    Every caller must share this one lock instead of defining its own:
-    ``AutoTokenizer`` and ``AutoProcessor`` internally call
-    ``AutoConfig.from_pretrained``, so config and processor loads write
-    overlapping sets of files into the same directory.
-
-    Args:
-        timeout: Maximum time to wait for the filling rank, in seconds.
-    """
+def _serialize_first_hf_remote_code_load(timeout: int) -> Iterator[None]:
+    """Acquire or wait on the first-load HuggingFace remote-code lock."""
     # One lock file inside the cache directory it guards, so that every rank
     # sharing that cache contends on the same file.
     lock = filelock.FileLock(str(
@@ -266,6 +244,45 @@ def hf_remote_code_lock(timeout: int = 10) -> Iterator[None]:
     else:
         _release_lock_ignoring_infra_errors(lock)
     yield
+
+
+@contextlib.contextmanager
+def hf_remote_code_lock(timeout: int = 10) -> Iterator[None]:
+    """
+    Serialize only the first load of HuggingFace ``trust_remote_code`` files.
+
+    ``transformers.dynamic_module_utils.get_cached_module_file`` publishes a
+    checkpoint's .py files into the shared ``HF_MODULES_CACHE`` with a plain
+    ``shutil.copy``, which truncates the destination before writing it. That
+    copy takes no lock at all, and the ``threading.Lock`` transformers holds
+    over the subsequent import does not span processes. So a rank can import a
+    file another rank is still writing and observe it as empty: the module
+    loads, but the class it should define is missing.
+
+    Only writes are dangerous. Once the cache is complete, transformers
+    compares each file against the checkpoint and copies nothing, so the
+    remaining ranks can load concurrently. This is therefore a two-step gate
+    rather than a queue: the first arrival fills the cache while holding the
+    lock, and everyone else waits for it, steps aside, then loads in parallel.
+    Cost is one fill plus one concurrent load, independent of the rank count.
+
+    Every caller must share this one lock instead of defining its own:
+    ``AutoTokenizer`` and ``AutoProcessor`` internally call
+    ``AutoConfig.from_pretrained``, so config and processor loads write
+    overlapping sets of files into the same directory.
+
+    Every path also refreshes Python's import caches before yielding:
+    ``transformers`` calls ``importlib.invalidate_caches()`` only in the
+    process that creates or copies the module files, so a rank loading files
+    another rank published can still hold a stale ``sys.path_importer_cache``
+    entry for ``HF_MODULES_CACHE``.
+
+    Args:
+        timeout: Maximum time to wait for the filling rank, in seconds.
+    """
+    with _serialize_first_hf_remote_code_load(timeout):
+        importlib.invalidate_caches()
+        yield
 
 
 @dataclass(frozen=True)
@@ -547,6 +564,7 @@ class ModelConfig(Generic[TConfig]):
     # The modeling_v2 target class to build, or None for the built-in
     # implementation. Set by the model loader, read by `_resolve_class`.
     modeling_v2_target: Optional[type] = None
+    ssm_state_pool_geometry: Optional[SSMStatePoolGeometry] = None
 
     def get_encoder_attention_backend(self, encoder: str, default: str) -> str:
         """Return the attention backend selected for a logical encoder.
@@ -618,6 +636,8 @@ class ModelConfig(Generic[TConfig]):
         and 'pretrained_config' attributes for mutimodal models.
         'quant_config' is allowed to be modified to set different quantization for VLM.
         '_kv_cache_layer_specs' is set by models that publish per-layer KV geometry.
+        'ssm_state_pool_geometry' is set with the recurrent-state cache dtype, which
+        is resolved against the selected target after the config is built.
         '_preserve_kv_cache_quant_algo' scopes an explicit draft KV precision override.
         All the other attributes are frozen.
         This can be bypassed by manually setting '_frozen' to False. The design is
@@ -627,6 +647,7 @@ class ModelConfig(Generic[TConfig]):
             if key not in ('_frozen', 'extra_attrs', 'pretrained_config',
                            'quant_config', '_kv_cache_layer_specs',
                            '_mm_encoder_parallel_layout',
+                           'ssm_state_pool_geometry',
                            '_preserve_kv_cache_quant_algo'):
                 raise AttributeError(
                     f"Cannot modify ModelConfig.'{key}' - instance is frozen")
@@ -2001,6 +2022,7 @@ class ModelConfig(Generic[TConfig]):
     def from_pretrained(cls,
                         checkpoint_dir: str,
                         trust_remote_code=False,
+                        checkpoint_format: Optional[str] = None,
                         **kwargs):
 
         def update_sparse_attention_indexer_config(pretrained_config, kwargs):
@@ -2079,6 +2101,7 @@ class ModelConfig(Generic[TConfig]):
                 pretrained_config = load_pretrained_config(
                     checkpoint_dir,
                     trust_remote_code=trust_remote_code,
+                    checkpoint_format=checkpoint_format,
                     **kwargs,
                 )
                 # transformers 5 leaves `_name_or_path` empty when the config
@@ -2090,7 +2113,8 @@ class ModelConfig(Generic[TConfig]):
                 if not getattr(pretrained_config, '_name_or_path', None):
                     pretrained_config._name_or_path = str(checkpoint_dir)
                 if pretrained_config.architectures[0] in [
-                        "DeepseekV32ForCausalLM", "GlmMoeDsaForCausalLM"
+                        "DeepseekV32ForCausalLM", "GlmMoeDsaForCausalLM",
+                        "MistralLarge4ForCausalLM"
                 ]:
                     sparse_attention_config = kwargs.get(
                         'sparse_attention_config')
@@ -2587,7 +2611,8 @@ class ModelConfig(Generic[TConfig]):
         # For hybrid models (e.g., Nemotron-H with Mamba + Attention), LoRA can be applied
         # to non-attention layers (e.g., Mamba in_proj/out_proj). Set num_lora_layers to
         # total layers so the C++ LoRA validation accepts all layer indices.
-        if is_nemotron_hybrid(self.pretrained_config):
+        if is_nemotron_hybrid(self.pretrained_config) or is_nemotron_shortcut(
+                self.pretrained_config):
             model_config_cpp.set_num_lora_layers(num_layers)
 
         mlp_hidden_size = None

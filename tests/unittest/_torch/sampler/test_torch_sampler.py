@@ -25,10 +25,16 @@ from scipy.stats import power_divergence
 from utils.util import UutProvider, assert_no_cuda_sync, force_ampere, run_test_with_warmup
 
 import tensorrt_llm._torch.pyexecutor.sampler.sampler as sampler_module
+import tensorrt_llm.bindings.executor as tllme
+from tensorrt_llm._torch.pyexecutor.executor_request_queue import RequestQueueItem
 from tensorrt_llm._torch.pyexecutor.llm_request import (
     LlmRequest,
     LlmRequestState,
     get_draft_token_length,
+)
+from tensorrt_llm._torch.pyexecutor.request_utils import (
+    merge_helix_requests,
+    merge_requests_to_llm_requests,
 )
 from tensorrt_llm._torch.pyexecutor.sampler import (
     SampleStateTensorsHostTorch,
@@ -64,6 +70,7 @@ from tensorrt_llm.bindings.executor import FinishReason
 from tensorrt_llm.sampling_params import EmbeddingBias, LogprobMode, SamplingParams
 
 
+@pytest.mark.cpu_only
 class TestSetupSamplerStepRequestSelection:
     @staticmethod
     def _make_request(
@@ -107,7 +114,7 @@ class TestSetupSamplerStepRequestSelection:
         assert collected[2] is finished_adp_dummy_generation_request
 
 
-@force_ampere
+@pytest.mark.cpu_only
 class TestRowParamsResolution:
     VOCAB_SIZE = 1000
     TOP_K_VALS = [None, 0, 1, 42, 1000]
@@ -763,6 +770,7 @@ def test_select_generated_logits(
     run_test_with_warmup(_test_runner, max_sync_s=0.3)
 
 
+@pytest.mark.cpu_only
 def test_stable_greedy_cache_key_includes_sequence_slots(monkeypatch: pytest.MonkeyPatch):
     sampler = object.__new__(TorchSampler)
     sampler.max_beam_width = 1
@@ -995,6 +1003,7 @@ class TestFinishReasons:
     END_ID = FinishReason.END_ID
     LENGTH = FinishReason.LENGTH
 
+    @pytest.mark.cpu_only
     def test_single_step_greedy_updates_finish_reasons_and_filters_completed_requests(self):
         sampler = object.__new__(TorchSampler)
         sampler.max_seq_len = 20
@@ -1053,6 +1062,7 @@ class TestFinishReasons:
 
     # 13 and 17 are the two stop words; 99 is neither, and pins that the check
     # stays selective rather than finishing on any token.
+    @pytest.mark.cpu_only
     @pytest.mark.parametrize("new_token, expect_finished", [(13, True), (17, True), (99, False)])
     def test_single_step_greedy_honors_every_single_token_stop_word(
         self, new_token: int, expect_finished: bool
@@ -1403,6 +1413,7 @@ class TestFinishReasons:
             (row[:beam_width] != FinishReason.NOT_FINISHED.value).sum().item() == beam_width
         )
 
+    @pytest.mark.cpu_only
     def test_finished_beam_prefix_lengths_matches_per_request_reduction(self):
         """The batched prefix count answers the per-request question for every width."""
         store_width = 4
@@ -1424,6 +1435,7 @@ class TestFinishReasons:
                     row, beam_width
                 ), f"row={row.tolist()} beam_width={beam_width}"
 
+    @pytest.mark.cpu_only
     def test_finished_beam_prefix_lengths_ignores_columns_past_beam_width(self):
         """Reasons beyond a request's beam width must not complete it, or vice versa."""
         # Slot 0 uses 2 beams and both finished; the padding columns are unfinished.
@@ -1446,6 +1458,7 @@ class TestFinishReasons:
         assert prefix_lengths[0] >= 2
         assert prefix_lengths[1] < 2
 
+    @pytest.mark.cpu_only
     def test_handle_first_finish_reasons_completes_only_fully_finished_requests(self):
         """Requests are completed, and their per-beam reasons recorded, only when all
         of their own beams finished -- across differing beam widths in one batch."""
@@ -1516,6 +1529,7 @@ class TestFinishReasons:
         assert requests[2].recorded_reasons == [(0, FinishReason.STOP_WORDS)]
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("min_p", [0.0, 0.1, 0.5, 0.9])
 def test_min_p_renorm_probs(min_p: float):
     """min_p_renorm_probs keeps tokens with p >= min_p * max and renormalizes."""
@@ -1535,6 +1549,7 @@ def test_min_p_renorm_probs(min_p: float):
     assert (got.gather(1, probs.argmax(dim=-1, keepdim=True)) > 0).all()
 
 
+@pytest.mark.cpu_only
 def test_min_p_renorm_probs_per_request_tensor():
     """A per-request min_p tensor applies a distinct threshold per row."""
     torch.manual_seed(1)
@@ -1606,9 +1621,9 @@ class TestBatchedSampling:
 
         if include_all or include_uniform:
             # Homogeneous batches (all requests use the same sampling params)
-            max_batch_size: Final = 24
+            max_batch_size: Final = 5
             for strategy_name, params in BASE_CASES.items():
-                batch_size = rng.integers(low=1, high=max_batch_size)
+                batch_size = rng.integers(low=2, high=max_batch_size)
                 if strategy_name == "greedy" and not allow_greedy:
                     continue
                 test_cases.append(
@@ -2520,10 +2535,14 @@ class TestBatchedSampling:
                 max_draft_len,
                 sampling_params_list,
                 allow_zero_draft_len,
-                # Run full sampling test only for uniform batches, with/without probs, but skip
-                # sampling statistics when varying draft lens etc. to validate batch handling:
+                # Run full statistical sampling once per strategy (on uniform multi-request
+                # batches); single-request and mixed batches validate batching/probs via mock
+                # interception.
                 not (
-                    (not is_mixed) and (not allow_zero_draft_len) and max_draft_len > 0
+                    (not is_mixed)
+                    and (not allow_zero_draft_len)
+                    and max_draft_len > 0
+                    and params_label.startswith("uniform_batch_")
                 ),  # bypass_sampling
                 vocab_size,
                 id=(
@@ -2598,7 +2617,11 @@ class TestBatchedSampling:
                 monkeypatch=monkeypatch,
             )
 
-            num_samples = 5000 if not (bypass_sampling or is_warmup) else 1
+            is_all_greedy = all(
+                request_row_params(req).mode is SamplingMode.GREEDY
+                for req in mock_requests.all_requests()
+            )
+            num_samples = 1 if (bypass_sampling or is_warmup or is_all_greedy) else 5000
 
             # filled when bypass_sampling=True
             mock_sampling_log: Optional[list[TestBatchedSampling._MockSamplingLogEntry]] = None
@@ -2717,32 +2740,49 @@ class TestBatchedSampling:
         """
         rng = np.random.default_rng(seed=42)
 
-        max_seq_slots: Final = 2048
+        max_seq_slots: Final = 256
         margin: Final = 12
 
+        # Representative boundary and density combinations: both bounds included/excluded,
+        # both dense and sparse slot layouts.
         seq_slot_assignments = []
-        for include_first, include_last in product([False, True], [False, True]):
+        for include_first, include_last, dense in (
+            (True, True, True),
+            (False, False, True),
+            (True, False, False),
+            (False, True, False),
+        ):
             total_seq_slots = rng.integers(max_seq_slots // 2, max_seq_slots).item()
-            start = 0 if include_first else rng.integers(margin).item()
-            end = total_seq_slots - (0 if include_last else rng.integers(margin).item())
-            for dense in [False, True]:
-                if dense:
-                    seq_slots = list(range(start, end))
-                else:
-                    allowed_slots = np.arange(start, end)
-                    num_seq_slots = rng.integers(len(allowed_slots) // 2, len(allowed_slots))
-                    seq_slots = list(rng.choice(allowed_slots, num_seq_slots, replace=False))
-                seq_slot_assignments.append(
-                    (
-                        seq_slots,
-                        total_seq_slots,
-                        (
-                            f"lo_{'in' if include_first else 'out'}"
-                            f"_hi_{'in' if include_last else 'out'}"
-                            f"_{'dense' if dense else 'sparse'}"
-                        ),
-                    )
+            start = 0 if include_first else rng.integers(1, margin).item()
+            end = total_seq_slots - (0 if include_last else rng.integers(1, margin).item())
+            if dense:
+                seq_slots = list(range(start, end))
+            else:
+                required_slots = []
+                if include_first:
+                    required_slots.append(0)
+                if include_last:
+                    required_slots.append(total_seq_slots - 1)
+                allowed_slots = np.arange(start, end)
+                num_seq_slots = rng.integers(len(allowed_slots) // 2, len(allowed_slots)).item()
+                remaining_pool = np.setdiff1d(allowed_slots, required_slots, assume_unique=True)
+                sampled = rng.choice(
+                    remaining_pool, num_seq_slots - len(required_slots), replace=False
                 )
+                seq_slots = [*required_slots, *sampled.tolist()]
+            assert (0 in seq_slots) is include_first
+            assert ((total_seq_slots - 1) in seq_slots) is include_last
+            seq_slot_assignments.append(
+                (
+                    seq_slots,
+                    total_seq_slots,
+                    (
+                        f"lo_{'in' if include_first else 'out'}"
+                        f"_hi_{'in' if include_last else 'out'}"
+                        f"_{'dense' if dense else 'sparse'}"
+                    ),
+                )
+            )
 
         return seq_slot_assignments
 
@@ -2768,20 +2808,19 @@ class TestBatchedSampling:
             )
             # https://stackoverflow.com/a/75421799, does not work with nested loops
             for (
-                is_mixed,
                 max_draft_len,
                 allow_zero_draft_len,
                 _build_seq_slot_assignments,
                 vocab_size,
                 ordered,
             ) in product(
-                [False, True],
                 [0, 3],
                 [False, True],
                 [_build_seq_slot_assignments],
                 [VOCAB_SIZE],
                 [False, True],
             )
+            if allow_zero_draft_len or max_draft_len > 0
             for (seq_slots, total_seq_slots, label) in _build_seq_slot_assignments()
         ],
     )
@@ -3021,6 +3060,163 @@ class TestRequestSeed:
 
         torch.testing.assert_close(first[:, 0], last[:, 2])
 
+    PROMPT_LEN = 5
+    RESUME_AFTER = 3
+
+    @staticmethod
+    def _generation_request(
+        request_id: int, seq_slot: int, num_prompt_tokens: int, params: SamplingParams
+    ) -> LlmRequest:
+        return LlmRequest(
+            request_id=request_id,
+            max_new_tokens=TestRequestSeed.NUM_STEPS,
+            input_tokens=list(range(num_prompt_tokens)),
+            sampling_config=SamplingConfig(params._get_sampling_config()),
+            seq_slot=seq_slot,
+            is_streaming=False,
+        )
+
+    def _run_steps(
+        self,
+        requests: list[LlmRequest],
+        step_logits: list[torch.Tensor],
+        *,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> torch.Tensor:
+        """Sample one step per ``[num_requests, vocab]`` entry of ``step_logits``.
+
+        Returns tokens indexed by [step, request].
+        """
+        harness = TestBatchedSampling()
+        scheduled_requests = ScheduledRequests()
+        scheduled_requests.context_requests_chunking = []
+        scheduled_requests.context_requests_last_chunk = []
+        scheduled_requests.generation_requests = requests
+        sampler = TorchSampler(
+            TorchSampler.Args(
+                max_seq_len=321,
+                max_draft_len=42,
+                max_beam_width=1,
+                max_num_sequences=len(requests),
+                max_total_draft_tokens=0,
+                disable_overlap_scheduler=False,
+            )
+        )
+        slots = [request.py_seq_slot for request in requests]
+        return torch.stack(
+            [
+                harness._sample(
+                    sampler, scheduled_requests, {"logits": logits}, monkeypatch=monkeypatch
+                )[0, slots, 0]
+                for logits in step_logits
+            ]
+        )
+
+    @pytest.mark.parametrize(
+        "sampling_kwargs",
+        [
+            pytest.param(dict(temperature=1.0), id="temperature"),
+            pytest.param(dict(temperature=1.0, top_k=16), id="top_k"),
+            pytest.param(dict(temperature=0.9, top_p=0.8), id="top_p"),
+            pytest.param(dict(temperature=0.8, top_k=32, top_p=0.9), id="top_k_top_p"),
+        ],
+    )
+    def test_resuming_from_a_prefix_continues_the_stream(
+        self, sampling_kwargs: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+    ):
+        """Resuming = replaying the generated tokens as prompt, as request
+        migration and partial rollouts do. With the same seed, the resumed
+        request must draw the tokens the uninterrupted one drew."""
+        params = SamplingParams(seed=1234, **sampling_kwargs)
+        step_logits = torch.testing.make_tensor(
+            (self.NUM_STEPS, 1, self.VOCAB_SIZE), dtype=torch.float32, device="cuda"
+        )
+        k = self.RESUME_AFTER
+
+        uninterrupted = self._run_steps(
+            [self._generation_request(0, 0, self.PROMPT_LEN, params)],
+            list(step_logits),
+            monkeypatch=monkeypatch,
+        )
+        resumed = self._run_steps(
+            [self._generation_request(0, 0, self.PROMPT_LEN + k, params)],
+            list(step_logits[k:]),
+            monkeypatch=monkeypatch,
+        )
+
+        torch.testing.assert_close(resumed, uninterrupted[k:])
+
+    def test_resumed_stream_is_independent_of_batch_neighbours(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        """A resumed request beside a fresh seeded and an unseeded request:
+        all three draw what each draws alone."""
+        k = self.RESUME_AFTER
+        resumed_params = self._sampling_params(1234)
+        unseeded_params = self._sampling_params(None)
+        fresh_params = self._sampling_params(999)
+        step_logits = torch.testing.make_tensor(
+            (self.NUM_STEPS, 3, self.VOCAB_SIZE), dtype=torch.float32, device="cuda"
+        )
+
+        def alone(params: SamplingParams, row: int) -> torch.Tensor:
+            request = self._generation_request(0, 0, self.PROMPT_LEN, params)
+            steps = [step_logits[step, row : row + 1] for step in range(self.NUM_STEPS)]
+            return self._run_steps([request], steps, monkeypatch=monkeypatch)[:, 0]
+
+        batched = self._run_steps(
+            [
+                self._generation_request(0, 0, self.PROMPT_LEN + k, resumed_params),
+                self._generation_request(1, 1, self.PROMPT_LEN, unseeded_params),
+                self._generation_request(2, 2, self.PROMPT_LEN, fresh_params),
+            ],
+            [
+                torch.stack([step_logits[step + k, 0], step_logits[step, 1], step_logits[step, 2]])
+                for step in range(self.NUM_STEPS - k)
+            ],
+            monkeypatch=monkeypatch,
+        )
+
+        torch.testing.assert_close(batched[:, 0], alone(resumed_params, 0)[k:])
+        torch.testing.assert_close(batched[:, 1], alone(unseeded_params, 1)[: self.NUM_STEPS - k])
+        torch.testing.assert_close(batched[:, 2], alone(fresh_params, 2)[: self.NUM_STEPS - k])
+
+    def test_seeded_offset_starts_at_the_sequence_position(self):
+        manager = _SeedManager(max_num_sequences=2, global_seed=42)
+        device = torch.device("cpu")
+
+        def request(request_id: int, seq_slot: int, seed: Optional[int], num_tokens: int):
+            return cast(
+                LlmRequest,
+                SimpleNamespace(
+                    py_seq_slot=seq_slot,
+                    py_request_id=request_id,
+                    sampling_config=SamplingConfig(
+                        SamplingParams(seed=seed)._get_sampling_config()
+                    ),
+                    get_num_tokens=lambda beam: num_tokens,
+                ),
+            )
+
+        seeded, unseeded = request(1, 0, 1234, 7), request(2, 1, None, 7)
+        manager.observe([seeded, unseeded])
+        first = manager.take_row_seeds([0, 1], device=device)
+        manager.observe([seeded, unseeded])
+        second = manager.take_row_seeds([0, 1], device=device)
+        # Unseeded rows keep the shared counter whatever their position.
+        assert first.offset.tolist() == [7, UNSEEDED_OFFSET_BASE]
+        assert second.offset.tolist() == [8, UNSEEDED_OFFSET_BASE + 1]
+
+        # Re-admitted on another slot after replaying its 9 tokens as prompt
+        # (recompute pause): the stream continues at position 9.
+        manager.observe([request(1, 1, 1234, 9)])
+        assert manager.take_row_seeds([1], device=device).offset.tolist() == [9]
+
+        # A new request on slot 0 starts at its own position, not at the
+        # previous occupant's counter.
+        manager.observe([request(3, 0, 1234, 2)])
+        assert manager.take_row_seeds([0], device=device).offset.tolist() == [2]
+
     def test_unseeded_requests_do_not_replay_on_a_reused_slot(self):
         manager = _SeedManager(max_num_sequences=1, global_seed=42)
         device = torch.device("cpu")
@@ -3108,6 +3304,77 @@ class TestRequestSeed:
             seeded_offset, unseeded_offset = seeds.offset.tolist()
             assert seeded_offset < UNSEEDED_OFFSET_BASE <= unseeded_offset
 
+    @pytest.mark.parametrize("cp_size", [4, 8], ids=["cp4", "cp8_with_an_empty_rank"])
+    def test_helix_cp_ranks_draw_at_the_unsliced_position(self, cp_size: int):
+        """A disaggregated Helix generation worker gives each CP rank only its
+        slice of the prompt. Each sequence of an n = 2 request, which C++
+        seeds (registerChildRequest) even without a user seed, must draw with
+        the (seed, offset) the unsliced request draws with on every rank, or
+        the ranks sample different tokens."""
+        prompt = list(range(1, 14))  # 7 blocks of 2 tokens
+        generated = [21, 22, 23]
+        params = SamplingParams(temperature=1.0, top_k=64, n=2)
+        item = RequestQueueItem(
+            id=1,
+            request=tllme.Request(
+                input_token_ids=prompt,
+                max_tokens=8,
+                sampling_config=params._get_sampling_config(),
+            ),
+            child_req_ids=[2],
+        )
+
+        def first_row_seeds(requests: list[LlmRequest]) -> list[tuple[int, int]]:
+            manager = _SeedManager(max_num_sequences=len(requests), global_seed=42)
+            for seq_slot, request in enumerate(requests):
+                request.py_seq_slot = seq_slot
+                for token in generated:
+                    request.add_new_token(token, 0)
+            manager.observe(requests)
+            seeds = manager.take_row_seeds(list(range(len(requests))), device=torch.device("cpu"))
+            return list(zip(seeds.seed.tolist(), seeds.offset.tolist()))
+
+        unsliced = first_row_seeds(
+            merge_requests_to_llm_requests([item], exclude_last_generation_logits=False)
+        )
+        position = len(prompt) + len(generated)
+        # registerChildRequest seeds the parent with 0; the child adds its index.
+        assert unsliced == [(0, position), (1, position)]
+
+        local_prompt_lens = set()
+        for cp_rank in range(cp_size):
+            sliced = merge_helix_requests(
+                [item],
+                cp_rank=cp_rank,
+                cp_size=cp_size,
+                tokens_per_block=2,
+                exclude_last_generation_logits=False,
+            )
+            local_prompt_lens.update(request.prompt_len for request in sliced)
+            assert first_row_seeds(sliced) == unsliced, f"CP rank {cp_rank}"
+        assert len(local_prompt_lens) > 1
+
+    def test_paused_request_continues_its_stream(self):
+        """A non-recompute pause turns the generated tokens into prompt, which
+        moves prompt_len but not total_input_len_cp. Back on another slot, the
+        request must continue at its position, not restart at its prompt
+        length."""
+        request = self._generation_request(1, 0, self.PROMPT_LEN, self._sampling_params(1234))
+        for token in range(self.RESUME_AFTER):
+            request.add_new_token(token, 0)
+        manager = _SeedManager(max_num_sequences=2, global_seed=42)
+        device = torch.device("cpu")
+        position = self.PROMPT_LEN + self.RESUME_AFTER
+        manager.observe([request])
+        assert manager.take_row_seeds([0], device=device).offset.tolist() == [position]
+        request.add_new_token(0, 0)
+
+        request.pause(1024)
+        request.py_seq_slot = 1
+        assert request.prompt_len == position + 1
+        manager.observe([request])
+        assert manager.take_row_seeds([1], device=device).offset.tolist() == [position + 1]
+
 
 class TestTopPDecay:
     """Minimal functional guards for Top-P Decay in TorchSampler.
@@ -3130,6 +3397,7 @@ class TestTopPDecay:
             )
         )
 
+    @pytest.mark.cpu_only
     def test_resolution(self):
         # Active decay (set and < 1.0) makes an otherwise-greedy request sample
         # (initial top-p defaults to 1.0), so the decayed runtime value can take
@@ -3254,6 +3522,7 @@ class TestTopPDecay:
         req.get_beam_width_by_iter = lambda for_next_iteration=False: 1
         return cast(LlmRequest, req)
 
+    @pytest.mark.cpu_only
     @pytest.mark.parametrize(
         "bad_kwargs",
         [

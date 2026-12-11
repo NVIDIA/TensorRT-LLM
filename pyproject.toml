@@ -64,6 +64,7 @@ exclude = [
     "tensorrt_llm/_torch/moe/kernels/rubin/manual_mma_128dp.py",
     "tensorrt_llm/_torch/moe/kernels/rubin/rubin_contiguous_grouped_blockscaled_gemm_fused_fc12.py",
     "tensorrt_llm/grpc/openengine/_generated/**",
+    "tensorrt_llm/contracts/engine/v1/_generated/**",
 ]
 
 
@@ -404,20 +405,16 @@ exclude = [
     "tensorrt_llm/evaluate/mmlu.py",
     "tensorrt_llm/executor/__init__.py",
     "tensorrt_llm/executor/base_worker.py",
-    "tensorrt_llm/executor/executor.py",
     "tensorrt_llm/executor/ipc.py",
-    "tensorrt_llm/executor/postproc_worker.py",
-    "tensorrt_llm/executor/ray/executor.py",
+    "tensorrt_llm/executor/mpi_session.py",
     "tensorrt_llm/executor/ray/gpu_worker.py",
     "tensorrt_llm/executor/ray/stub.py",
     "tensorrt_llm/executor/ray/utils.py",
     "tensorrt_llm/executor/request.py",
-    "tensorrt_llm/executor/result.py",
     "tensorrt_llm/executor/rpc/__init__.py",
     "tensorrt_llm/executor/rpc/rpc_client.py",
     "tensorrt_llm/executor/rpc/rpc_common.py",
     "tensorrt_llm/executor/rpc/rpc_server.py",
-    "tensorrt_llm/executor/rpc_proxy.py",
     "tensorrt_llm/executor/rpc_worker.py",
     "tensorrt_llm/executor/utils.py",
     "tensorrt_llm/executor/worker.py",
@@ -430,7 +427,12 @@ exclude = [
     "tensorrt_llm/inputs/utils.py",
     "tensorrt_llm/llmapi/__init__.py",
     "tensorrt_llm/llmapi/disagg_utils.py",
+    "tensorrt_llm/llmapi/engine_client/executor.py",
+    "tensorrt_llm/llmapi/engine_client/postproc_worker.py",
     "tensorrt_llm/llmapi/engine_client/proxy.py",
+    "tensorrt_llm/llmapi/engine_client/ray_executor.py",
+    "tensorrt_llm/llmapi/engine_client/result.py",
+    "tensorrt_llm/llmapi/engine_client/rpc_proxy.py",
     "tensorrt_llm/llmapi/kv_cache_type.py",
     "tensorrt_llm/llmapi/llm.py",
     "tensorrt_llm/llmapi/llm_args.py",
@@ -438,7 +440,6 @@ exclude = [
     "tensorrt_llm/llmapi/mgmn_leader_node.py",
     "tensorrt_llm/llmapi/mgmn_worker_node.py",
     "tensorrt_llm/llmapi/mm_encoder.py",
-    "tensorrt_llm/llmapi/mpi_session.py",
     "tensorrt_llm/llmapi/reasoning_parser.py",
     "tensorrt_llm/llmapi/serialization.py",
     "tensorrt_llm/llmapi/tokenizer.py",
@@ -490,6 +491,7 @@ exclude = [
     "tensorrt_llm/scaffolding/worker.py",
     "tensorrt_llm/scheduling_params.py",
     "tensorrt_llm/serve/__init__.py",
+    "tensorrt_llm/serve/_base/msgspec_route.py",
     "tensorrt_llm/serve/chat_utils.py",
     "tensorrt_llm/serve/cluster_storage.py",
     "tensorrt_llm/serve/disagg_auto_scaling.py",
@@ -847,7 +849,7 @@ convention = "google"
 
 [tool.ruff.lint.isort]
 known-first-party = ["tensorrt_llm"]
-known-third-party = ["triton_kernels"]
+known-third-party = ["nccl", "triton_kernels"]
 split-on-trailing-comma = false
 
 
@@ -879,6 +881,7 @@ infer-return-types = "never"
 # Tolerate unavailable optional modules while retaining types when installed.
 ignore-missing-imports = [
     "torch.*",
+    "nccl.bindings.nccl",
     "tensorrt_llm.bindings",
     "tensorrt_llm.bindings.*",
     "tensorrt_llm.llmapi.tracer",

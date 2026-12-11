@@ -33,6 +33,7 @@ with a self-test, not as a private fake in its own test file.
 import asyncio
 import collections
 import itertools
+from concurrent.futures import Future
 from dataclasses import dataclass, field
 from types import SimpleNamespace
 from typing import Any, AsyncIterator, Optional, Sequence, Union
@@ -42,10 +43,10 @@ from tokenizers.models import WordLevel
 from tokenizers.pre_tokenizers import Whitespace
 from transformers import PreTrainedTokenizerFast
 
-from tensorrt_llm._torch.async_llm import AsyncLLM
-from tensorrt_llm.executor.result import GenerationResultBase
 from tensorrt_llm.inputs.registry import DefaultInputProcessor
 from tensorrt_llm.llmapi import MultimodalEncoder
+from tensorrt_llm.llmapi.async_llm import AsyncLLM
+from tensorrt_llm.llmapi.engine_client.result import GenerationResultBase
 from tensorrt_llm.llmapi.llm import LLM, PreprocessedInputs
 from tensorrt_llm.llmapi.tokenizer import TransformersTokenizer
 from tensorrt_llm.sampling_params import SamplingParams
@@ -53,6 +54,7 @@ from tensorrt_llm.sampling_params import SamplingParams
 __all__ = [
     "FAKE_CHAT_TEMPLATE",
     "FakeAsyncLLM",
+    "FakeCheckpointExecutor",
     "FakeEncodeOnlyLLM",
     "FakeEncoderExecutor",
     "FakeExecutor",
@@ -130,6 +132,9 @@ class FakeLlmArgs:
     prometheus_metrics_config: Any = None
     quant_config: Any = None
     max_seq_len: Optional[int] = None
+    max_num_tokens: Optional[int] = 8192
+    enable_chunked_prefill: bool = False
+    context_parallel_size: int = 1
     max_batch_size: Optional[int] = 2048  # get_server_info reads it
     parallel_config: Any = field(
         default_factory=lambda: SimpleNamespace(
@@ -145,6 +150,7 @@ class FakeLlmArgs:
     sleep_config: Any = None
     memory_monitor_config: Any = None  # the /memory_report route reads it
     num_serve_frontends: int = 1
+    env_overrides: dict[str, str] | None = None
     max_beam_width: int = 1
     reasoning_parser: Optional[str] = None  # chat, completions, Responses
     gather_generation_logits: bool = False  # to_sampling_params in chat and completions
@@ -174,6 +180,50 @@ class FakeExecutor:
         self.doing_shutdown = True
 
 
+class FakeCheckpointExecutor(FakeExecutor):
+    """Supply startup profile evidence, not native lifecycle mutations, on CPU."""
+
+    def collective_rpc(
+        self,
+        method: str,
+        args: tuple = (),
+        kwargs: dict | None = None,
+        non_block: bool = False,
+        unique_reply_rank: int | None = None,
+        target_ranks: int | list[int] | None = None,
+    ) -> list:
+        """Return the fixed profile used to construct checkpoint HTTP routes.
+
+        Args:
+            method: Only the read-only checkpoint profile query is supported.
+            args: Empty profile-query arguments.
+            kwargs: Empty profile-query keyword arguments.
+            non_block: Whether to return a completed future as the RPC bridge does.
+            unique_reply_rank: Optional rank-zero reply selection.
+            target_ranks: Optional rank-zero target selection.
+
+        Returns:
+            One profile, wrapped in a future for a nonblocking call.
+
+        Raises:
+            NotImplementedError: If a test attempts native mutations or other ranks.
+        """
+        if (
+            method != "checkpoint_profile"
+            or args
+            or kwargs
+            or unique_reply_rank not in (None, 0)
+            or target_ranks not in (None, 0, [0])
+        ):
+            raise NotImplementedError("The fake only supports the rank-zero checkpoint profile.")
+        profile = {"profile_digest": "a" * 64, "cohort_digest": "b" * 64, "ranks": [0]}
+        if non_block:
+            future = Future()
+            future.set_result(profile)
+            return [future]
+        return [profile]
+
+
 class FakeEncoderExecutor:
     """Stands in for the encoder executor of an encode-only LLM."""
 
@@ -193,6 +243,7 @@ class ScriptedStep:
 
     text: str = ""
     token_ids: tuple = ()
+    logprobs: tuple = ()  # one entry per token in token_ids, as the engine returns them
     finish_reason: Optional[str] = None  # set on the last step: "stop", "length", ...
     stop_reason: Optional[Union[int, str]] = None
     index: Optional[int] = None  # output index; None applies the step to every output
@@ -207,6 +258,7 @@ class ScriptedOutput:
     raise_after_steps: Optional[BaseException] = None  # raised once the steps are replayed
     hold_after_steps: bool = False  # wait until release(), abort() or cancellation
     prompt_token_ids: Optional[tuple] = None  # default: derived from the inputs
+    prompt_logprobs: Optional[tuple] = None  # what the engine returns for prompt_logprobs
 
 
 @dataclass
@@ -276,6 +328,9 @@ class ScriptedRequestOutput(GenerationResultBase):
                 self.prompt = None
         else:
             self.prompt_token_ids, self.prompt = _derive_prompt_fields(inputs, tokenizer)
+        if script.prompt_logprobs is not None:
+            for output in self._outputs:
+                output.prompt_logprobs = list(script.prompt_logprobs)
         self._pending = collections.deque(script.steps)
         self._release_event = asyncio.Event()
         self._after_steps_raised = False
@@ -310,6 +365,7 @@ class ScriptedRequestOutput(GenerationResultBase):
             output._last_logprobs_len = len(output.logprobs)
             output.text += step.text
             output.token_ids = list(output.token_ids) + list(step.token_ids)
+            output.logprobs = list(output.logprobs) + list(step.logprobs)
             if step.finish_reason is not None:
                 output.finish_reason = step.finish_reason
                 output.stop_reason = step.stop_reason
@@ -366,6 +422,7 @@ class _FakeGeneratorMixin:
     ) -> None:
         self.args = args
         self._hf_model_dir = args.model  # read by OpenAIServer._init_llm
+        self._generation_config = None
         self._tokenizer = make_fake_tokenizer()
         # BaseLLM.tokenizer returns input_processor.tokenizer; completions call
         # the input processor for text prompts. The real DefaultInputProcessor

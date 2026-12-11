@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 """
 Symmetric Memory AllReduce
 
@@ -134,6 +134,7 @@ class SymmetricMemoryAllReduce(nn.Module):
                 device=device,
                 dtype=self.dtype,
             )
+
             # Pass group name string
             group_name_str = str(self.group.group_name)
             handle = torch_symm_mem.rendezvous(self.buffer, group_name_str)
@@ -142,6 +143,7 @@ class SymmetricMemoryAllReduce(nn.Module):
                 logger.warning(
                     "SymmetricMemoryAllReduce: MULTIMEM operations not supported (multicast_ptr is 0)"
                 )
+                self.buffer = None
                 return
 
             # Only enable if MULTIMEM is supported
@@ -156,8 +158,19 @@ class SymmetricMemoryAllReduce(nn.Module):
                     f"world_size={self.world_size}, SM={self.device_capability}. "
                     f"Falling back to standard allreduce strategies."
                 )
+                self.buffer = None
                 return
 
+            from tensorrt_llm._torch.memory.monitor import providers
+
+            buf_device_index = (
+                self.buffer.device.index if self.buffer.device.index is not None else device.index
+            )
+            providers.register_component(
+                providers.SymmMemProvider,
+                self.buffer,
+                buf_device_index,
+            )
             self.disabled = False
             logger.info(
                 f"SymmetricMemoryAllReduce (MULTIMEM) initialized: "
@@ -167,6 +180,8 @@ class SymmetricMemoryAllReduce(nn.Module):
             )
 
         except Exception as e:
+            self.disabled = True
+            self.buffer = None
             logger.warning(f"SymmetricMemoryAllReduce initialization failed: {e}")
             return
 

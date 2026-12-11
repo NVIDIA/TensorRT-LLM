@@ -86,14 +86,16 @@ removeNetrc
 # Write the install script into WORK_DIR (mounted as /work inside the container).
 # Quoted heredoc (<<'INSTALL_EOF') prevents outer-shell expansion of LLM_TAR_ARTIFACT_PATH
 # and TAR_NAME; values are passed as positional arguments when the script is invoked.
-# All work is done inside /tmp/ in the container filesystem (not in the /work mount),
-# so the source tree (/tmp/TensorRT-LLM/) and installed packages are baked into the exported sqsh image.
+# All work is done under /opt/trtllm-fat inside the container rootfs (not /work and not /tmp,
+# since some Enroot/Pyxis clusters mount a job-private /tmp that is excluded from container rootfs),
+# so the source tree (/opt/trtllm-fat/TensorRT-LLM/) and installed packages are baked into the exported sqsh image.
 cat > "$WORK_DIR/install.sh" <<'INSTALL_EOF'
 #!/bin/bash
 set -euo pipefail
 LLM_TAR_ARTIFACT_PATH="$1"
 TAR_NAME="$2"
-cd /tmp
+mkdir -p /opt/trtllm-fat
+cd /opt/trtllm-fat
 tar -zxf "/work/$TAR_NAME"
 echo "[fat_build] Python/pip versions:"
 python3 --version
@@ -107,7 +109,6 @@ pip3 install --no-user --retries 10 -r TensorRT-LLM/src/requirements-dev.txt
 # Keep this list in sync with the non-fat-sqsh install paths (slurm_install.sh and
 # the !isFatSqsh branch in L0_Test.groovy); anything they install must be baked in
 # here too, or fat-sqsh jobs run against a smaller environment than everyone else.
-# The one exception is install_mamba.sh, which the Ray jobs run themselves.
 echo "[fat_build] Installing requirements-grpc-smg.txt..."
 pip3 install --no-user --retries 10 -r TensorRT-LLM/src/requirements-grpc-smg.txt
 echo "[fat_build] Installing trtllm wheel..."
@@ -121,7 +122,7 @@ echo "[fat_build] Installing ray (required for --run-ray test jobs)..."
 pip3 install --no-user --retries 10 "ray[default]==2.55.1"
 echo "[fat_build] Installed TensorRT-LLM version:"
 pip3 show tensorrt-llm || true
-echo "$LLM_TAR_ARTIFACT_PATH" > /tmp/trtllm_installed.txt
+echo "$LLM_TAR_ARTIFACT_PATH" > /opt/trtllm-fat/trtllm_installed.txt
 echo "[fat_build] Install complete."
 INSTALL_EOF
 
@@ -129,9 +130,14 @@ echo "[fat_build] Creating writable container from base sqsh..."
 enroot create --name "$FAT_CONTAINER" "$BASE_SQSH_PATH"
 
 echo "[fat_build] Running install inside container..."
+enroot_env_args=()
+if [ -n "${PIP_INDEX_URL:-}" ]; then
+    enroot_env_args+=(--env PIP_INDEX_URL)
+fi
 enroot start \
     --rw \
     --mount "$WORK_DIR:/work" \
+    ${enroot_env_args[@]+"${enroot_env_args[@]}"} \
     "$FAT_CONTAINER" -- bash /work/install.sh "$LLM_TAR_ARTIFACT_PATH" "$TAR_NAME"
 
 echo "[fat_build] Exporting fat sqsh..."

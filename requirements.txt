@@ -13,32 +13,30 @@ cuda-python>=13
 diffusers>=0.40.0,<0.41
 safetensors>=0.8.0
 ftfy
-lark
 lazy_loader~=0.5
 mpi4py
 numpy>=2.0.0,<2.4 # numba 0.63.1 requires numpy<2.4
 graphviz
-openai
+# tensorrt_llm/serve imports Responses API types at load time; PartReasoningText needs 1.108.1.
+openai>=1.108.1
 polygraphy
 psutil
 nvidia-ml-py>=13
 pandas
-h5py==3.12.1
+h5py==3.12.1; python_version < "3.14"
+h5py==3.16.0; python_version >= "3.14"
 StrEnum
 # sentencepiece>=0.2.3 bundles protobuf 7.36.1 gencode that fails to import on the protobuf<7
 # runtime below; it does not declare this, so pip cannot resolve around it. Lift with the protobuf pin.
 sentencepiece>=0.1.99,<0.2.3
-# https://docs.nvidia.com/deeplearning/frameworks/pytorch-release-notes/rel-26-09.html#rel-26-09 uses 2.14.0a0.
-# The floor is the NGC alpha, which PEP 440 orders below the public release of the same
-# series; the ceiling is that public release, which is what the resolver picks off the public
-# index. Ordered comparisons drop the local version, so the container's +nv build stays
-# admissible against the floor.
-torch>=2.14.0a0,<=2.14.0
+# Admit public PyTorch 2.15.0 and the preinstalled NGC 26.11 2.15 alpha builds.
+# Both installation paths use Triton 3.9; exclude later PyTorch releases.
+torch>=2.15.0a0,<=2.15.0
 torchvision
 # The floor is the exact pin of the public torch above; the ceiling is the NCCL that
-# https://docs.nvidia.com/deeplearning/frameworks/pytorch-release-notes/rel-26-09.html#rel-26-09
+# https://docs.nvidia.com/deeplearning/frameworks/pytorch-release-notes/rel-26-11.html#rel-26-11
 # ships, so the resolver lands on the container's own NCCL version there instead of an older one.
-nvidia-nccl-cu13>=2.30.7,<=2.31.2
+nvidia-nccl-cu13>=2.30.7,<=2.32.6
 # NCCL-EP uses nccl4py's nccl.ep package. The nccl-extensions wheel is built
 # from pinned source by CMake so it links against the container's NCCL.
 nccl4py>=0.4,<=0.5
@@ -49,12 +47,10 @@ prometheus_client
 # and can no longer resolve against the starlette floor below.
 prometheus_fastapi_instrumentator>=8.1.0
 pydantic>=2.9.1
-pydantic-settings[yaml]
+pyyaml>=6.0.1
 msgspec
-omegaconf
 pillow
 PyNvVideoCodec>=2.2.0
-optimum
 datasets
 evaluate
 mpmath>=1.3.0
@@ -63,8 +59,12 @@ click_option_group>=0.5.3
 aenum
 pyzmq
 fastapi>=0.136.3,<0.140.0
-starlette>=1.3.1
+# Starlette 1.10+ preserves partial streams in TestClient and requires Python 3.11+.
+starlette>=1.3.1; python_version < "3.11"
+starlette>=1.10.0; python_version >= "3.11"
 uvicorn
+# Decodes zstd request bodies for /v1/systemone; Python 3.14 provides compression.zstd.
+backports.zstd>=1.0.0; python_version < "3.14"
 setuptools<80
 # FlashInfer source builds (--no-build-isolation) need packaging>=24.2 for setuptools license-expression validation
 packaging>=24.2
@@ -72,7 +72,7 @@ ordered-set
 peft>=0.18.1,<0.19.0
 patchelf
 einops
-fla-core==0.5.2 # the Kimi Linear / Kimi K3 KDA layers import fla.modules and fla.ops when they load
+fla-core==0.6.0 # the Kimi Linear / Kimi K3 KDA layers import fla.modules and fla.ops when they load
 flashinfer-python==0.7.3
 xgrammar==0.2.8
 llguidance==1.7.6
@@ -83,33 +83,32 @@ matplotlib # FIXME: this is added to make nvtx happy
 meson
 ninja
 blake3
-soundfile
-# https://docs.nvidia.com/deeplearning/frameworks/pytorch-release-notes/rel-26-09.html#rel-26-09
-# ships 3.8.0 and the torch pin above requires the same series, so floor and ceiling coincide.
+soundfile>=0.11
+# Public PyTorch 2.15.0 and NGC PyTorch 26.11 both use Triton 3.9.
 # The pin carries no local version, which keeps the container's own +nv build admissible -- it
 # must not be reinstalled underneath the rest of the stack that was built against it. This is
 # also the version the vendored triton_kernels below track.
-triton==3.8.0 # NOTE: if you update this, you must also run scripts/vendor_triton_kernels.py to vendor the new version of triton_kernels
+triton==3.9.0 # NOTE: if you update this, you must also run scripts/vendor_triton_kernels.py to vendor the new version of triton_kernels
 tiktoken
 blobfile
 openai-harmony==0.0.4
 # 4.8.0 is the first final release exposing Rubin/SM107 (replaces the 4.8.0.dev0 pre-release pin).
 nvidia-cutlass-dsl[cu13]==4.8.0; python_version >= "3.10" # required by PrimTS task-scheduled kernels and Rubin CuTe DSL kernels
 nvidia-matmul-heuristics==0.2.0.6; python_version >= "3.10" # analytic GEMM heuristics for CuTe DSL autotuner tactic pruning
-quack-kernels==0.5.0; python_version >= "3.10" # required for MiniMax-M3 MSA, FlashAttention 4 and the opt-in GatedMLP SwiGLU GEMM epilogue; only published release compatible with CUTLASS DSL >= 4.7
+quack-kernels==0.5.0; python_version >= "3.10" # required for MiniMax-M3 MSA, FlashAttention 4 and the VisualGen gate/up SwiGLU GEMM epilogue; only published release compatible with CUTLASS DSL >= 4.7
 jinja2 # required for MinimaxM3 MSA
 plotly
 numexpr
 partial_json_parser
 mcp>=1.30.0,<2.0.0 # 2.0.0 removed mcp.server.fastmcp; scaffolding still uses the 1.x APIs
-apache-tvm-ffi==0.1.13.post2 # required by the CUTLASS DSL TVM-FFI provider
-torch-c-dlpack-ext==0.1.3 # used for reduce nvidia-cutlass-dsl host overhead, optional package for improved torch tensor calling perf
+apache-tvm-ffi==0.1.13.post2; python_version < "3.14" # required by the CUTLASS DSL TVM-FFI provider
+apache-tvm-ffi==0.1.13.post3; python_version >= "3.14"
+torch-c-dlpack-ext==0.1.5 # used for reduce nvidia-cutlass-dsl host overhead, optional package for improved torch tensor calling perf
 flash-attn-4==4.0.0b19
 mistral-common[opencv]>=1.13.0; python_version >= "3.11"
 mistral-common[opencv]>=1.12.0; python_version < "3.11" # 1.13.0 requires Python 3.11+
 torchao>=0.14.1,<0.16.0
 cuda-core
-llist
 cuda-tile>=1.0.1
 nvidia-cuda-tileiras>=13.1,<13.2
 nvidia-cudnn-frontend>=1.32.0,<1.33
@@ -119,10 +118,11 @@ grpcio>=1.73.1,<2
 # Provides the standard async gRPC Health service used by OpenEngine.
 grpcio-health-checking>=1.73.1,<1.82
 # etcd-sdk-python imports google.protobuf but omits it from its package metadata.
-# The binding lower bound comes from the CUTLASS DSL libraries, which need protobuf 6.x.
+# The binding lower bound matches the CMake-bundled protobuf (v33.6) used to
+# generate the trtllm.engine.v1 Python bindings at build time (6.33.6 gencode).
 # sentencepiece>=0.2.3 needs a protobuf>=7.36.1 runtime; drop the sentencepiece<0.2.3 cap
 # above only once this floor reaches 7.36.1.
-protobuf>=6.30.2,<7
+protobuf>=6.33.6,<7
 python-multipart
 cache-dit>=1.3.5
 librosa
