@@ -380,14 +380,15 @@ Tier-1-owned files are ignored. This check is independent of whether the DB is o
 to, or newer than the PR base. A residual conflict or an unmeasurable check declines before the
 large DB artifacts are downloaded. If it passes, Tier 2 uses the original forge PR payload.
 
-The PR job passes the exact PR head, resolved base, and pinned DB commit to
+The main PR job passes the exact PR head, resolved base, and pinned DB commit to
 `/LLM/trusted-cbts/CoverageMirrorFetch`, which runs from the protected infrastructure
 repository. That job binds its read-only GitLab credential only for fetching from the CI
 mirror. It publishes the base and DB objects absent from the PR head as a Git pack. The PR job
 copies the pack from that exact build and imports it without the GitLab credential. A failed
 mirror job or invalid or unavailable pack declines Tier 2 without a public Git fallback.
 
-Standalone callers fetch from public upstream by default and can set `CBTS_COVERAGE_GIT_REPO`.
+Other jobs and standalone callers fetch from public upstream by default and can set
+`CBTS_COVERAGE_GIT_REPO`.
 Their fetch diagnostics include the stage, source host, exact revisions, elapsed time, and a
 bounded stderr tail with HTTP(S) URLs redacted. A failed or timed-out fetch leaves compatibility
 `unknown` and declines Tier 2.

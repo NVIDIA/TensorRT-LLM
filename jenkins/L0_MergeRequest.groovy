@@ -1670,33 +1670,39 @@ def _cbtsCoverageAudit(pipeline, globalVars, String residualPath)
             pipeline.echo("CBTS audit: reusing pinned coverage DB build ${pinPlan.build}")
         }
 
-        revisionPackDir = "${pwd(tmp: true)}/cbts-revisions-${UUID.randomUUID()}"
-        def mirrorJob = "/LLM/trusted-cbts/CoverageMirrorFetch"
-        try {
-            timeout(time: 3, unit: 'MINUTES') {
-                def fetched = build(job: mirrorJob, wait: true, propagate: false, parameters: [
-                    string(name: 'PR_HEAD', value: prHead),
-                    string(name: 'PR_BASE', value: baseCommit),
-                    string(name: 'COVERAGE_COMMIT', value: coverageCommit),
-                ])
-                if (fetched.result != "SUCCESS") {
-                    error("Coverage mirror fetch build ${fetched.number} finished ${fetched.result}")
+        def revisionPackArgs = ""
+        // The mirror helper grants artifact access to the main PR job.
+        if (env.JOB_NAME == "LLM/main/L0_MergeRequest_PR") {
+            revisionPackDir = "${pwd(tmp: true)}/cbts-revisions-${UUID.randomUUID()}"
+            def mirrorJob = "/LLM/trusted-cbts/CoverageMirrorFetch"
+            try {
+                timeout(time: 3, unit: 'MINUTES') {
+                    def fetched = build(job: mirrorJob, wait: true, propagate: false, parameters: [
+                        string(name: 'PR_HEAD', value: prHead),
+                        string(name: 'PR_BASE', value: baseCommit),
+                        string(name: 'COVERAGE_COMMIT', value: coverageCommit),
+                    ])
+                    if (fetched.result != "SUCCESS") {
+                        error("Coverage mirror fetch build ${fetched.number} finished ${fetched.result}")
+                    }
+                    dir(revisionPackDir) {
+                        copyArtifacts(projectName: mirrorJob, selector: specific("${fetched.number}"),
+                                      filter: "cbts-revisions.pack")
+                    }
                 }
-                dir(revisionPackDir) {
-                    copyArtifacts(projectName: mirrorJob, selector: specific("${fetched.number}"),
-                                  filter: "cbts-revisions.pack")
+            } catch (FlowInterruptedException e) {
+                if (e.isActualInterruption()) {
+                    throw e
                 }
-            }
-        } catch (FlowInterruptedException e) {
-            if (e.isActualInterruption()) {
+                return _cbtsCoverageDecline(pilotEligible, "trusted coverage mirror fetch timed out")
+            } catch (InterruptedException e) {
                 throw e
+            } catch (Exception e) {
+                pipeline.echo("CBTS audit: trusted coverage mirror fetch failed (${e.message})")
+                return _cbtsCoverageDecline(pilotEligible, "trusted coverage mirror fetch failed")
             }
-            return _cbtsCoverageDecline(pilotEligible, "trusted coverage mirror fetch timed out")
-        } catch (InterruptedException e) {
-            throw e
-        } catch (Exception e) {
-            pipeline.echo("CBTS audit: trusted coverage mirror fetch failed (${e.message})")
-            return _cbtsCoverageDecline(pilotEligible, "trusted coverage mirror fetch failed")
+            artifactEnv.add("CBTS_REVISION_PACK=${revisionPackDir}/cbts-revisions.pack")
+            revisionPackArgs = " --pr-base ${baseCommit} --revision-pack \"\${CBTS_REVISION_PACK}\""
         }
 
         withCredentials([usernamePassword(
@@ -1704,14 +1710,14 @@ def _cbtsCoverageAudit(pipeline, globalVars, String residualPath)
             usernameVariable: 'NOT_USED_YET',
             passwordVariable: 'GITHUB_API_TOKEN'),
         ]) {
-            withEnv(artifactEnv + ["CBTS_REVISION_PACK=${revisionPackDir}/cbts-revisions.pack"]) {
+            withEnv(artifactEnv) {
                 readyJson = sh(
                     script: "cd ${LLM_ROOT} && PYTHONPATH=jenkins/scripts/cbts " +
                             "python3 -m cbts.command coverage selection artifact " +
                             "--prepare cbts_cov --paths-json cbts_coverage_residual.json" +
                             " --pr-head ${prHead}" +
                             " --build ${coverageBuild} --expected-commit ${coverageCommit}" +
-                            " --pr-base ${baseCommit} --revision-pack \"\${CBTS_REVISION_PACK}\" || true",
+                            revisionPackArgs + " || true",
                     returnStdout: true,
                 ).trim()
             }
