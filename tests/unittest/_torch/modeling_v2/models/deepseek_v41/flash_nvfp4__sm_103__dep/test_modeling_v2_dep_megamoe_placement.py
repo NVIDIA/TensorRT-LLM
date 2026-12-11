@@ -101,10 +101,8 @@ def _rank_body(world: int, target: str):
     import importlib
 
     import tensorrt_llm
-    from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.flash_nvfp4__sm_103__dep.ops.moe import (
-        megamoe_placement,
-    )
-    from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.flash_nvfp4__sm_103__dep.ops.moe.megamoe_expert_slots import (  # noqa: E501
+    from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.moe import megamoe_placement
+    from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.moe.megamoe_expert_slots import (  # noqa: E501
         megamoe_slot_table,
     )
     from tensorrt_llm._torch.moe.fused_moe.moe_warmup_placement import WarmupPlacementController
@@ -121,8 +119,8 @@ def _rank_body(world: int, target: str):
             min_gain=0.0,
         )  # fmt: skip
         controller = WarmupPlacementController(settings, ep_rank=rank, ep_size=world)
-        megamoe_placement.megamoe_placement_controller = (
-            lambda: controller
+        megamoe_placement.megamoe_placement_controller = lambda: (
+            controller
         )  # the engine's, in a real build
         one = _layer(megamoe, rank, EXPERTS, 0)
         rep = _layer(megamoe, rank, EXPERTS + WORLD, 1)

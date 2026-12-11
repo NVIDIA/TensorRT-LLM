@@ -13,6 +13,7 @@ from tensorrt_llm._torch.attention.backends.sparse.glm_kpool.cache_manager impor
     Glm5NextCacheManager,
     get_glm5_next_cache_params,
 )
+from tensorrt_llm._torch.configs.nemotron_shortcut import NemotronShortcutTextConfig
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.models.modeling_utils import (
     MODEL_CLASS_MAPPING,
@@ -31,6 +32,10 @@ from tensorrt_llm._torch.modules.kimi_kda.cache_manager import (
 from tensorrt_llm._torch.modules.mamba.cache_manager import (
     NemotronHybridCacheManager,
     get_nemotron_cache_params,
+)
+from tensorrt_llm._torch.modules.nemotron_shortcut.cache_manager import (
+    NemotronShortcutCacheManager,
+    get_nemotron_shortcut_cache_params,
 )
 from tensorrt_llm._torch.modules.qwen4_exp.cache_manager import (
     PLE_CONV_STATE,
@@ -68,6 +73,10 @@ _TEXT_MODELS = {
     "qwen4": ("Qwen4ExpForCausalLM", "qwen4_exp_text"),
     "kimi": ("KimiLinearForCausalLM", "kimi_linear"),
     "glm": ("Glm5NextForCausalLM", "glm5_next_text"),
+    "shortcut": (
+        NemotronShortcutTextConfig.causal_lm_architecture,
+        NemotronShortcutTextConfig.model_type,
+    ),
 }
 
 # Family -> function of its cache manager module that reads the geometry from a text config.
@@ -77,6 +86,7 @@ _FAMILY_CACHE_PARAMS = {
     "qwen4": get_gdn_cache_params,
     "kimi": get_kimi_cache_params,
     "glm": get_glm5_next_cache_params,
+    "shortcut": get_nemotron_shortcut_cache_params,
 }
 
 # Family -> V2 cache manager class that holds its recurrent state.
@@ -86,9 +96,11 @@ _FAMILY_MANAGERS = {
     "qwen4": Qwen4ExpHybridCacheManager,
     "kimi": KimiK3HybridCacheManager,
     "glm": Glm5NextCacheManager,
+    "shortcut": NemotronShortcutCacheManager,
 }
 
-# Every architecture name registered for a text model of a recurrent family.
+# Every architecture name registered or declared for a text model of a recurrent family.
+
 _TEXT_ARCHITECTURES = [
     ("nemotron", "NemotronHForCausalLM"),
     ("nemotron", "NemotronHPuzzleForCausalLM"),
@@ -98,6 +110,7 @@ _TEXT_ARCHITECTURES = [
     ("qwen4", "Qwen4ExpForCausalLM"),
     ("kimi", "KimiLinearForCausalLM"),
     ("glm", "Glm5NextForCausalLM"),
+    ("shortcut", NemotronShortcutTextConfig.causal_lm_architecture),
 ]
 
 # Wrapper architecture -> (family, architecture of the language model, field that holds its
@@ -196,6 +209,14 @@ _MANAGER_LAYOUT = {
         torch.float32,
         {1: ((96, 3), (32, 32, 32), (4, 8, 8)), 2: ((48, 3), (16, 16, 16), (2, 8, 8))},
     ),
+    "shortcut": (
+        torch.bfloat16,
+        torch.float32,
+        {
+            1: ((176, 3), (16, 16, 16, 32, 32, 32, 32), (4, 4, 8)),
+            2: ((88, 3), (8, 8, 8, 16, 16, 16, 16), (2, 4, 8)),
+        },
+    ),
 }
 
 
@@ -229,6 +250,14 @@ def _text_config(
         if family == "qwen4":
             config.ple_layer_ids = [1] if recurrent else []
             config.ple_conv_kernel_size, config.ngram_size, config.hc_count = 2, 3, 1
+    elif family == "shortcut":
+        config.layer_types = (
+            ["linear_attention", "full_attention"] * 2 if recurrent else ["full_attention"] * 4
+        )
+        config.gdp_num_heads, config.gdp_head_dim, config.gdp_key_head_dim = 4, 4, 8
+        config.gdp_conv_kernel, config.gdp_conv_dim = 4, 176
+        config.gdp_conv_section_widths = [16] * 3 + [32] * 4
+        config.head_dim, config.index_topk, config.index_head_dim = 16, None, 16
     else:
         config.kv_lora_rank, config.qk_rope_head_dim, config.index_head_dim = 32, 8, 16
         config.linear_attn_config = {
@@ -367,17 +396,32 @@ _SSM_PLANE = StatePlaneSpec(MambaRole.SSM_STATE, (4, 8, 8), torch.bfloat16, Plan
             [(_CONV_PLANE, _SSM_PLANE), (_CONV_PLANE, replace(_SSM_PLANE, dtype=torch.float32))],
             "different convolution or SSM planes",
         ),
+        # The convolution width cannot be smaller than the value-head width (32).
         (
-            [(replace(_CONV_PLANE, shard=PlaneShard(axis=0, sections=(40, 8))), _SSM_PLANE)],
+            [
+                (
+                    replace(_CONV_PLANE, shape=(16, 3), shard=PlaneShard(axis=0, sections=(8, 8))),
+                    _SSM_PLANE,
+                )
+            ],
+            "cannot express",
+        ),
+        # The remaining width must represent pairs of groups with state size 8.
+        (
+            [
+                (
+                    replace(
+                        _CONV_PLANE,
+                        shape=(47, 3),
+                        shard=PlaneShard(axis=0, sections=(31, 8, 8)),
+                    ),
+                    _SSM_PLANE,
+                )
+            ],
             "cannot express",
         ),
         (
-            [(replace(_CONV_PLANE, shard=PlaneShard(axis=0, sections=(32, 6, 10))), _SSM_PLANE)],
-            "cannot express",
-        ),
-        # Two groups of state size 8 would stand for 64 channels, not the declared 48.
-        (
-            [(replace(_CONV_PLANE, shard=PlaneShard(axis=0, sections=(16, 16, 16))), _SSM_PLANE)],
+            [(replace(_CONV_PLANE, shard=PlaneShard(axis=0, sections=(32, -8, 24))), _SSM_PLANE)],
             "cannot express",
         ),
         # The parameters split the heads across ranks; this plane is whole on every rank.
@@ -386,9 +430,9 @@ _SSM_PLANE = StatePlaneSpec(MambaRole.SSM_STATE, (4, 8, 8), torch.bfloat16, Plan
     ids=[
         "missing_plane",
         "layers_differ",
-        "two_sections",
-        "ungrouped_section",
-        "no_inner_section",
+        "conv_width_below_inner",
+        "ungrouped_conv_width",
+        "negative_section",
         "ssm_not_sharded",
     ],
 )
@@ -399,6 +443,21 @@ def test_cache_params_need_one_mamba_style_geometry(layers, message):
 
     with pytest.raises(ValueError, match=message):
         mamba_params_from_recurrent_state_spec(spec)
+
+
+def test_shortcut_explicit_convolution_sections_round_trip():
+    config = _text_config("shortcut")
+    spec = resolve_recurrent_state_spec(config, quant_config=QuantConfig())
+
+    params = mamba_params_from_recurrent_state_spec(spec, num_draft_layers=1)
+
+    assert params.num_draft_layers == 1
+    assert (
+        recurrent_state_spec_from_mamba_params(
+            params, conv_sections=tuple(config.gdp_conv_section_widths)
+        )
+        == spec
+    )
 
 
 @pytest.mark.parametrize("family, architecture", _TEXT_ARCHITECTURES)

@@ -924,6 +924,44 @@ _SM107_GENERIC_KERNEL_BUCKETS: frozenset[int] = frozenset()
 _SM107_IN_KERNEL_FC2_REDUCE_BUCKETS: frozenset[int] = frozenset({32})
 
 
+# Plain TMA bulk scale-factor transport (sf_plain_transport=True) avoids the 2x LL wire bloat and
+# word-by-word LL polling once the received plain SF plane reaches 4 MiB (16 MiB double-buffered LL
+# inbox). Smaller launches keep tagged LL words, whose fence latency is lower, and so do EP sizes
+# other than 32, none of which has been measured at or above 4 MiB (plain's per-call flag fan-in
+# grows as 8 * world_size). Capping row width at 512 B (hidden <= 8192) bounds plain refine staging
+# SMEM at 132 KiB (~148 KiB refine lifetime, safely within
+# GenphaseTokenComm.default_smem_limit_bytes = 227 KiB).
+# Off by default: MEGAMOE_GENPHASE_SF_PLAIN_TRANSPORT=1 opts in; set it uniformly on every rank
+# before the process starts. Not safe for general serving yet: the plain refine and SF pushers 1-7
+# read the tail epoch without ordering against the main kernel's tail, which can advance it first
+# (most likely on a launch where a rank receives no rows, including warmup's zero-token bucket
+# priming), and a late read can hang every EP rank in unbounded spin_wait.
+# TODO(https://nvbugs/7191647): re-sync the upstream GenphaseTokenComm epoch-ordering fix before
+# considering default enablement (this opt-in PR leaves NVBug 7191647 open to track that fix).
+_SM107_GENPHASE_SF_PLAIN_ENV_VAR = "MEGAMOE_GENPHASE_SF_PLAIN_TRANSPORT"
+_SM107_GENPHASE_SF_PLAIN_WORLD_SIZES: frozenset[int] = frozenset({32})
+_SM107_GENPHASE_SF_PLAIN_MIN_BYTES = 4 << 20
+_SM107_GENPHASE_SF_PLAIN_MAX_ROW_BYTES = 512
+
+
+def _sm107_genphase_sf_plain_transport(
+    world_size: int, max_tokens_per_rank: int, hidden_size: int
+) -> bool:
+    import os
+
+    if os.environ.get(_SM107_GENPHASE_SF_PLAIN_ENV_VAR, "0") != "1":
+        return False
+    if int(world_size) not in _SM107_GENPHASE_SF_PLAIN_WORLD_SIZES:
+        return False
+    sf_row_bytes = megamoe_activation_sf_bytes_per_row(int(hidden_size))
+    if sf_row_bytes > _SM107_GENPHASE_SF_PLAIN_MAX_ROW_BYTES:
+        return False
+    return (
+        int(world_size) * int(max_tokens_per_rank) * sf_row_bytes
+        >= _SM107_GENPHASE_SF_PLAIN_MIN_BYTES
+    )
+
+
 def _sm107_tactic_bucket(max_tokens_per_rank: int) -> Optional[int]:
     if (
         min(_SM107_GENPHASE_TACTICS) <= max_tokens_per_rank
@@ -1464,7 +1502,7 @@ def _construct_megamoe_kernel(
             ugpu_kernel_cls = RubinInferenceMegaMoE
     impl_desc = ImplDesc(impl_values)
 
-    def construct(kernel_cls):
+    def construct(kernel_cls: type, desc: ImplDesc = impl_desc) -> Any:
         # ProblemDesc.validate ignores undeclared keys, so a kernel without the SwiGLU
         # constants would silently run plain SwiGLU.
         if (
@@ -1472,10 +1510,17 @@ def _construct_megamoe_kernel(
             and "swiglu_alpha" not in kernel_cls.problem_desc_require()
         ):
             raise NotImplementedError(f"{kernel_cls.__name__} does not support swiglu_alpha.")
-        return kernel_cls(problem_desc, impl_desc)
+        return kernel_cls(problem_desc, desc)
 
     def construct_genphase():
-        kernel = construct(RubinInferenceGenphaseMegaMoE)
+        gen_impl_desc = (
+            ImplDesc({**impl_values, "sf_plain_transport": True})
+            if _sm107_genphase_sf_plain_transport(
+                common["world_size"], common["max_tokens_per_rank"], hidden_size
+            )
+            else impl_desc
+        )
+        kernel = construct(RubinInferenceGenphaseMegaMoE, gen_impl_desc)
         # The gen kernel addresses activation rows by its padded strides, while the backend
         # stages compact rows (megamoe_activation_sf_bytes_per_row); with dynamic layouts a
         # mismatch is only caught by a trap at launch, so reject it here (e.g. hidden 2880).
@@ -3105,6 +3150,9 @@ if IS_MEGAMOE_OP_AVAILABLE:
             self.weight_evict_first = _megamoe_weight_evict_first(
                 self.sm_version, self.max_tokens_per_rank, self.num_topk, self.num_experts_per_rank
             )
+            self.sf_plain_transport = self.sm_version == 107 and _sm107_genphase_sf_plain_transport(
+                self.world_size, self.max_tokens_per_rank, self.hidden_size
+            )
             # The fused FP8 shared expert changes the generated kernel and its local workspace.
             if shared_intermediate_size is not None and self.sm_version not in (100, 103):
                 raise ValueError("The fused shared expert requires SM100 or SM103.")
@@ -3151,6 +3199,8 @@ if IS_MEGAMOE_OP_AVAILABLE:
                 )
             if self.ugpu_weight_layout != "none":
                 key = (*key, self.ugpu_weight_layout)
+            if self.sf_plain_transport:
+                key = (*key, "sf_plain_transport")
             return key
 
         def _tactic_lookup_key(self):
