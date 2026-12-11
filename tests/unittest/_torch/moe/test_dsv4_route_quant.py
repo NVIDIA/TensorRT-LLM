@@ -627,3 +627,84 @@ def test_sm103_splitk_route_quant_is_bitwise_and_cuda_graph_safe(
                     weights_dtype,
                 )
                 _assert_equal(sl_got[:4], sl_want[:4])
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 3),
+    reason="SM103 non-table PDL specialization test requires SM 10.3",
+)
+@torch.inference_mode()
+def test_large_batch_pdl_warp_scoring_has_no_exit_barrier(tmp_path, monkeypatch):
+    """Large-batch SM103 non-table PDL launches wait on upstream grids without stalling idle warps
+    on a CTA exit barrier or emitting an explicit launch_dependents signal."""
+    from tensorrt_llm._torch.moe.kernels.blackwell import dsv4_route_quant as rq
+    from tensorrt_llm._torch.moe.kernels.blackwell.dsv4_route_quant import (
+        dsv4_route,
+        dsv4_route_nvfp4_quant,
+    )
+
+    num_tokens = rq.CTA_SCORING_MAX_TOKENS + 768
+    logits_a, bias_a, x_a, global_scale = _inputs(num_tokens, seed=41)
+    logits_b, bias_b, x_b, _ = _inputs(num_tokens, seed=42)
+    downstream_logits = logits_a[:64].contiguous()
+
+    orig_cute_compile = rq.cute.compile
+    dump_idx = 0
+    dumped_dirs = []
+
+    def _compile_with_ptx(*args, **kwargs):
+        nonlocal dump_idx
+        sub = tmp_path / f"k_{dump_idx}"
+        sub.mkdir()
+        dump_idx += 1
+        dumped_dirs.append(sub)
+        opts = kwargs.get("options", "")
+        kwargs["options"] = f"{opts} --keep-ptx --dump-dir {sub}".strip()
+        return orig_cute_compile(*args, **kwargs)
+
+    rq._compile.cache_clear()
+    try:
+        monkeypatch.setattr(rq, "TRTLLM_ENABLE_PDL", True)
+        monkeypatch.setattr(rq.cute, "compile", _compile_with_ptx)
+
+        logits_buf = logits_a.clone()
+        bias_buf = bias_a.clone()
+        x_buf = x_a.clone()
+
+        # Warm both kernels before CUDA Graph capture; first call compiles warp-scored route+quant.
+        dsv4_route_nvfp4_quant(
+            logits_buf, bias_buf, x_buf, global_scale, TOP_K, SCALING, torch.bfloat16
+        )
+        dsv4_route(downstream_logits, bias_buf, TOP_K, SCALING, torch.bfloat16, HIDDEN)
+        torch.cuda.synchronize()
+
+        assert len(dumped_dirs) == 2
+        ptx_files = sorted(dumped_dirs[0].glob("*.ptx"))
+        assert len(ptx_files) == 1
+        ptx = ptx_files[0].read_text()
+        assert "griddepcontrol.wait;" in ptx
+        assert "griddepcontrol.launch_dependents" not in ptx
+        assert "bar.sync" not in ptx
+
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            got = dsv4_route_nvfp4_quant(
+                logits_buf, bias_buf, x_buf, global_scale, TOP_K, SCALING, torch.bfloat16
+            )
+            got_route = dsv4_route(
+                downstream_logits, bias_buf, TOP_K, SCALING, torch.bfloat16, HIDDEN
+            )
+
+        logits_buf.copy_(logits_b)
+        bias_buf.copy_(bias_b)
+        x_buf.copy_(x_b)
+        downstream_logits.copy_(logits_b[:64])
+        graph.replay()
+        torch.cuda.synchronize()
+
+        routing_b = _routing(bias_b)
+        _assert_equal(got[:4], _unfused(routing_b, logits_b, x_b, global_scale, torch.bfloat16))
+        want_ids, want_weights = routing_b.apply(logits_b[:64])
+        _assert_equal(got_route[:2], (want_ids, want_weights.to(torch.bfloat16)))
+    finally:
+        rq._compile.cache_clear()
