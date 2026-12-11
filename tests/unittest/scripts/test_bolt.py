@@ -409,6 +409,7 @@ def test_tar_exports_the_already_processed_wheel(
 ) -> None:
     args = _tar_apply_args(tmp_path)
     original_tar = args.tarball.read_bytes()
+    monkeypatch.setattr(shutil, "which", lambda _name: "/usr/bin/llvm-bolt")
     monkeypatch.setattr(apply_bolt, "is_bolt_applicable", lambda _path: True)
     monkeypatch.setattr(apply_bolt, "bolt_elf", _fake_bolt)
     original_process = apply_bolt.process_wheel
@@ -421,7 +422,29 @@ def test_tar_exports_the_already_processed_wheel(
         return original_process(wheel, profiles, flags, strip, dry_run)
 
     monkeypatch.setattr(apply_bolt, "process_wheel", process_once)
-    assert apply_bolt._apply(args, tmp_path / "work") == 0
+    reused_workdir = tmp_path / "work"
+    # Pre-seed an older wheel in the shared workdir to verify reused --workdir isolation.
+    stale_dir = reused_workdir / "extract" / "TensorRT-LLM"
+    stale_dir.mkdir(parents=True)
+    (stale_dir / "tensorrt_llm-0.0.1-cp312-cp312-manylinux_2_39_aarch64.whl").write_bytes(b"old")
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "apply_bolt.py",
+            "--tarball",
+            str(args.tarball),
+            "--profiles",
+            str(args.profiles),
+            "--output",
+            str(args.output),
+            "--output-wheel",
+            str(args.output_wheel),
+            "--workdir",
+            str(reused_workdir),
+        ],
+    )
+    assert apply_bolt.main() == 0
     assert processed == [args.output_wheel.name]
     assert args.tarball.read_bytes() == original_tar
     with tarfile.open(args.output) as archive:
@@ -458,8 +481,10 @@ def test_tar_export_requires_one_release_wheel(
 def test_tar_export_preserves_the_release_filename(apply_bolt: ModuleType, tmp_path: Path) -> None:
     args = _tar_apply_args(tmp_path)
     args.output_wheel = args.output_wheel.with_name("retagged.whl")
+    args.output_wheel.parent.mkdir(parents=True, exist_ok=True)
+    args.output_wheel.write_bytes(b"existing wheel")
     assert apply_bolt._apply(args, tmp_path / "work") == 2
-    assert not args.output_wheel.exists()
+    assert args.output_wheel.read_bytes() == b"existing wheel"
 
 
 def test_tar_dry_run_does_not_export(
@@ -532,14 +557,14 @@ def test_apply_latest_optional_wheel_argument(tmp_path: Path, export_wheel: bool
     input_tar.touch()
     command = ["bash", str(script), "main", "aarch64-linux-gnu", str(input_tar), "out.tar.gz"]
     if export_wheel:
-        command.append("published-wheel/original.whl")
+        command.append("published wheels/original.whl")
     result = subprocess.run(command, capture_output=True, text=True, timeout=10)
     assert result.returncode == 0, result.stdout + result.stderr
     arguments = captured.read_text().splitlines()
     assert arguments[:2] == ["--tarball", str(input_tar)]
     if export_wheel:
         index = arguments.index("--output-wheel")
-        assert arguments[index + 1] == "published-wheel/original.whl"
+        assert arguments[index + 1] == "published wheels/original.whl"
     else:
         assert "--output-wheel" not in arguments
 

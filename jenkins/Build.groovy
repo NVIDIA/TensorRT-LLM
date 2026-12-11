@@ -802,7 +802,7 @@ def runLLMBuild(pipeline, buildFlags, cpuArch, versionOverride, artifacts)
     if (BOLT_CONSUME_ENABLED) {
         boltApplied = applyLatestBolt(pipeline, tarName ?: wheelPath, is_linux_x86_64, artifacts, optimizedWheel)
     }
-    if (publishWheel) {
+    if (publishWheel && (boltApplied || !consumesBoltForArch(cpuArch))) {
         def publishedWheel = boltApplied && optimizedWheel ? optimizedWheel : wheelPath
         artifacts["${cpuArch}/${buildFlags.wheelDirectory}${wheelName}"] = [
             path: publishedWheel,
@@ -817,6 +817,8 @@ def runLLMBuild(pipeline, buildFlags, cpuArch, versionOverride, artifacts)
                 artifacts["${cpuArch}/attribution/${wheelBase}/${f}"] = [path: attrFile, flat: true]
             }
         }
+    } else if (publishWheel) {
+        echo "[bolt-consume] withholding unoptimized release wheel ${wheelName}; BOLT profiles are unavailable"
     }
 }
 
@@ -874,7 +876,8 @@ def applyLatestBolt(pipeline, artifact, is_linux_x86_64, artifacts=null, String 
         } finally {
             sh(label: "Remove Artifactory netrc", script: "rm -f '${netrcPath}'")
         }
-        if (rc in [3, 4] && !boltRef && !requiresBoltedWheel) {
+        def coldStartAllowed = BOLT_PUBLISH_VARIANT && !boltRef && rc == 3
+        if ((rc in [3, 4] && !boltRef && !requiresBoltedWheel) || coldStartAllowed) {
             def reason = rc == 3 ? "no promoted bundle" : "profile store unreadable"
             echo "[bolt-consume] ${reason} for ${branches.join(', ')}/${triple}; keeping ${artifact} unoptimized"
         } else {

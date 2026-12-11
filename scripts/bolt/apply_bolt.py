@@ -546,8 +546,6 @@ def _apply(args: argparse.Namespace, workdir: Path) -> int:
         ):
             err("--output-wheel must be a separate .whl output path")
             return 2
-        if not args.dry_run:
-            output_wheel.unlink(missing_ok=True)
 
     profiles_dir = resolve_profiles(args.profiles, workdir)
     log(
@@ -570,9 +568,9 @@ def _apply(args: argparse.Namespace, workdir: Path) -> int:
             args.wheel, args.output, profiles_dir, args.strip, args.dry_run, manifest, args.strict
         )
 
-    # Extract the tarball.
-    extract = workdir / "extract"
-    extract.mkdir(parents=True, exist_ok=True)
+    # Extract the tarball into a fresh directory so a reused --workdir cannot leak old wheels.
+    workdir.mkdir(parents=True, exist_ok=True)
+    extract = Path(tempfile.mkdtemp(prefix="extract-", dir=workdir))
     log(f"Extracting {args.tarball.name}")
     rc, out = run(["tar", "-xf", str(args.tarball), "-C", str(extract)])
     if rc != 0:
@@ -592,6 +590,8 @@ def _apply(args: argparse.Namespace, workdir: Path) -> int:
         if output_wheel.name != release_wheel.name:
             err("--output-wheel filename must match the release wheel; tags are preserved")
             return 2
+        if not args.dry_run:
+            output_wheel.unlink(missing_ok=True)
 
     if manifest:
         verify_manifest(manifest, tree, args.strict)
