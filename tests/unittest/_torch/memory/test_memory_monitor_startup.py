@@ -221,10 +221,37 @@ def test_steps_only_in_startup_reports(monkeypatch: pytest.MonkeyPatch) -> None:
     assert "+1.00 GiB  Model (this process)" in text
     assert startup.DEVICE_WIDE_NOTE in text
 
+    # Verify host PID namespace detection directly before monkeypatching it.
+    startup._host_pid_namespace_verified.cache_clear()
+    try:
+        with monkeypatch.context() as m:
+            m.setattr(
+                startup.os,
+                "stat",
+                lambda _path: types.SimpleNamespace(st_ino=startup._LINUX_HOST_PID_NS_INO),
+            )
+            assert startup._host_pid_namespace_verified() is True
+        startup._host_pid_namespace_verified.cache_clear()
+        with monkeypatch.context() as m:
+            m.setattr(
+                startup.os,
+                "stat",
+                lambda _path: types.SimpleNamespace(st_ino=startup._LINUX_HOST_PID_NS_INO + 1),
+            )
+            assert startup._host_pid_namespace_verified() is False
+        startup._host_pid_namespace_verified.cache_clear()
+        with monkeypatch.context() as m:
+            m.setattr(startup.os, "stat", lambda _path: (_ for _ in ()).throw(FileNotFoundError()))
+            assert startup._host_pid_namespace_verified() is False
+    finally:
+        startup._host_pid_namespace_verified.cache_clear()
+
     # Outside full mode, begin_stage/record_stage still build a StageSample
-    # per step without mutating module-level startup state.
+    # per step without mutating module-level startup state when the host PID
+    # namespace is verified.
     startup.clear()
     monkeypatch.setenv("TLLM_MEM_MONITOR", "oom")
+    monkeypatch.setattr(startup, "_host_pid_namespace_verified", lambda: True)
     used = iter([0, 8 * GIB, 8 * GIB, None, 10 * GIB, 12 * GIB])
     monkeypatch.setattr(startup, "_process_used", lambda: next(used))
     startup.set_stage_advice({"model": "Model", "sampler": "Sampler", "kv_cache": "KV cache"}, {})
@@ -237,8 +264,23 @@ def test_steps_only_in_startup_reports(monkeypatch: pytest.MonkeyPatch) -> None:
     assert not startup.stages() and startup.failed_stage() is None
     assert startup._first is None and startup._active_stage is None
 
+    # In default oom mode, when the host PID namespace cannot be verified (e.g.
+    # container without --pid=host), skip NVML and fall back to device-wide so a
+    # container-local PID cannot match another GPU process.
+    monkeypatch.setattr(startup, "_host_pid_namespace_verified", lambda: False)
+    monkeypatch.setattr(
+        startup,
+        "_process_used",
+        lambda: pytest.fail("oom mode must not call NVML with unverified host PID namespace"),
+    )
+    unverified_before = startup.begin_stage("model")
+    assert unverified_before is None
+    unverified_sample = startup.record_stage("model", 50 * GIB, 38 * GIB, unverified_before)
+    assert unverified_sample.format_completed() == "      +12.00 GiB  Model (device-wide)"
+
     # In off mode, begin_stage skips NVML entirely and steps fall back to device-wide.
     monkeypatch.setenv("TLLM_MEM_MONITOR", "0")
+    monkeypatch.setattr(startup, "_host_pid_namespace_verified", lambda: True)
     monkeypatch.setattr(
         startup, "_process_used", lambda: pytest.fail("off mode must not call NVML")
     )

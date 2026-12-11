@@ -731,6 +731,7 @@ def test_startup_explains_the_oom_errors_the_monitor_reports(
         startup.clear()
         try:
             monkeypatch.setenv("TLLM_MEM_MONITOR", "oom")
+            monkeypatch.setattr(startup, "_host_pid_namespace_verified", lambda: True)
             free_reads = iter([80 * GIB, 80 * GIB, 68 * GIB, 68 * GIB, 70 * GIB, 10 * GIB])
             proc_reads = iter([0, 8 * GIB, 8 * GIB, None, 10 * GIB, 12 * GIB])
             monkeypatch.setattr(torch.cuda, "mem_get_info", lambda: (next(free_reads), 80 * GIB))
