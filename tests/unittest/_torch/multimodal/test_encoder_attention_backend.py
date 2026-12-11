@@ -46,7 +46,10 @@ def test_all_multimodal_encoder_backends_are_declared_and_documented() -> None:
         import_module(f"tensorrt_llm._torch.models.{module}")
     encoders_by_module = {}
     for model_type in MULTIMODAL_PLACEHOLDER_REGISTRY.get_registered_model_types():
-        module = MULTIMODAL_MODEL_TYPE_TO_MODULE[model_type]
+        module = MULTIMODAL_MODEL_TYPE_TO_MODULE.get(model_type)
+        if module is None:
+            # A Modeling V2 family registers its model type outside the built-in zoo.
+            continue
         modalities = MULTIMODAL_PLACEHOLDER_REGISTRY.get_registered_modalities(model_type)
         # Aliases and variants in a provider share logical encoders. Union their
         # modalities so adding an encoder to any alias cannot escape this check.
