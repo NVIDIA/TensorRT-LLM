@@ -4481,11 +4481,12 @@ def test_receiver_setup_rejection_releases_aux_slot() -> None:
 
 
 @pytest.mark.cpu_only
-def test_sender_ignores_remote_agent_registration_after_shutdown_request(
+def test_sender_replies_with_retryable_registration_error_after_shutdown_request(
     monkeypatch,
 ) -> None:
     sender = _make_owned_sender()
     sender._shutdown_requested = True
+    sender._messenger = Mock()
     sender._device_id, sender._registrar, sender._agent = 0, Mock(), Mock()
     set_device, cuda_set_device, cuassert, decode = Mock(), Mock(), Mock(), Mock()
     monkeypatch.setattr(transfer_mod.torch.cuda, "set_device", set_device)
@@ -4493,8 +4494,11 @@ def test_sender_ignores_remote_agent_registration_after_shutdown_request(
     monkeypatch.setattr(transfer_mod, "CUASSERT", cuassert)
     monkeypatch.setattr(transfer_mod.RankInfo, "from_bytes", decode)
 
-    sender._register_peer_rank(b"", [b"", b"rank"])
+    sender._register_peer_rank(b"route-1", [transfer_mod.MessageType.REGISTER_RANK_INFO, b"rank"])
 
+    sender._messenger.send.assert_called_once_with(
+        [b"route-1", transfer_mod.MessageType.REGISTER_RANK_INFO_RETRYABLE_ERROR]
+    )
     set_device.assert_not_called()
     cuda_set_device.assert_not_called()
     cuassert.assert_not_called()

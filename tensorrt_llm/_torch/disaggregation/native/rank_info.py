@@ -28,7 +28,7 @@ from tensorrt_llm._utils import get_size_in_bytes
 # Native transfer wire-protocol version. Bumped whenever the control-plane
 # frames change so a mismatched peer is rejected at registration instead of
 # failing or hanging per request. Version 5 requires every sender rank to reply
-# to REGISTER_RANK_INFO with ACK, deterministic ERROR, or RETRYABLE_ERROR.
+# to REGISTER_RANK_INFO with a single status frame: ACK, ERROR, or RETRYABLE_ERROR.
 NATIVE_TRANSFER_PROTOCOL_VERSION = 5
 # A peer whose RankInfo carries no version field predates the versioned frames.
 _LEGACY_PROTOCOL_VERSION = 1

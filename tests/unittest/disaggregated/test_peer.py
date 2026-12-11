@@ -849,8 +849,63 @@ def _make_mamba_stage_page_table(
     )
 
 
+def test_receiver_revalidates_endpoint_after_protocol_rollback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import tensorrt_llm._torch.disaggregation.native.transfer as transfer_module
+
+    local_ri, sender_ri = [
+        make_rankinfo(
+            instance_name=name,
+            tp_size=1,
+            kv_heads_per_rank=2,
+            tokens_per_block=2,
+            dims_per_head=2,
+            page_table=_make_per_view_page_table([2, 1], MapperKind.INDEXED),
+        )
+        for name in ("receiver", "sender")
+    ]
+    sender_ri.sender_endpoints = ["tcp://sender"]
+    sender_ri.protocol_version = NATIVE_TRANSFER_PROTOCOL_VERSION - 1
+    endpoint = "tcp://info"
+    params = SimpleNamespace(ctx_info_endpoint=endpoint)
+    receiver, messengers, messenger_factory = _make_receiver_for_view_validation(
+        monkeypatch, _make_peer_registrar(local_ri), {endpoint: sender_ri}, False
+    )
+    try:
+        with pytest.raises(
+            transfer_module.PeerIncompatibleError, match="protocol version mismatch"
+        ):
+            receiver._get_sender_info(params)
+
+        sender_ri.protocol_version = NATIVE_TRANSFER_PROTOCOL_VERSION
+        with pytest.raises(
+            transfer_module.PeerIncompatibleError, match="protocol version mismatch"
+        ):
+            receiver._get_sender_info(params)
+        assert messenger_factory.call_count == 2  # Receiver listener and one info lookup.
+        assert endpoint not in receiver._sender_ep_instance_map
+
+        real_time = transfer_module.time
+        clock = Mock(wraps=real_time)
+        clock.monotonic.side_effect = lambda: (
+            real_time.monotonic() + transfer_module._PEER_INCOMPATIBILITY_RECHECK_S
+        )
+        monkeypatch.setattr(transfer_module, "time", clock)
+        restored = receiver._get_sender_info(params)
+        assert restored.protocol_version == NATIVE_TRANSFER_PROTOCOL_VERSION
+        assert endpoint not in receiver._incompatible_peers
+        assert receiver._get_sender_info(params) is restored
+        assert messenger_factory.call_count == 4  # Rediscovery and registration.
+        messengers["tcp://sender"].send.assert_called_once_with(
+            [transfer_module.MessageType.REGISTER_RANK_INFO, local_ri.to_bytes()]
+        )
+    finally:
+        receiver.shutdown()
+
+
 @pytest.mark.parametrize("enforce_physical_ownership", [False, True])
-def test_receiver_rejects_incompatible_nonzero_ctx_pp_stage(
+def test_receiver_revalidates_incompatible_nonzero_ctx_pp_stage(
     monkeypatch: pytest.MonkeyPatch,
     enforce_physical_ownership: bool,
 ) -> None:
@@ -939,8 +994,8 @@ def test_receiver_rejects_incompatible_nonzero_ctx_pp_stage(
         is_last=True,
     )
     try:
+        params = SimpleNamespace(ctx_info_endpoint=info_server.endpoint, ctx_dp_rank=0)
         for rid in (1, 2):
-            params = SimpleNamespace(ctx_info_endpoint=info_server.endpoint, ctx_dp_rank=0)
             task = KVRecvTask(rid, chunk, slice_id=0, params=params, aux_slot=None)
             task._enforce_physical_ownership = enforce_physical_ownership
             if enforce_physical_ownership:
@@ -951,9 +1006,10 @@ def test_receiver_rejects_incompatible_nonzero_ctx_pp_stage(
             assert task.status == TaskStatus.ERROR
             assert task.is_done
             assert isinstance(task._exception, PeerIncompatibleError)
-            assert "roles differ on overlapping layers" in str(task._exception)
-            assert "conv_state" in str(task._exception)
-            assert "[101]" in str(task._exception)
+            assert f"sender rank at '{ctx1_sender.endpoint}' rejected registration" in str(
+                task._exception
+            )
+            assert "conv_state" not in str(task._exception)
             if enforce_physical_ownership:
                 assert task.resources_drained
 
@@ -963,6 +1019,30 @@ def test_receiver_rejects_incompatible_nonzero_ctx_pp_stage(
         receiver._request_sender_data.assert_not_called()
         with pytest.raises(KeyError):
             ctx1_reg.get_peer_rank_info(gen_ri.instance_name, gen_ri.instance_rank)
+
+        ctx1_sender.shutdown()
+        ctx1_ri.page_table = _make_mamba_stage_page_table(
+            attn_global_ids=[1], mamba_global_ids=[101]
+        )
+        ctx1_reg = _make_peer_registrar(ctx1_ri)
+        ctx1_sender = Sender(
+            ctx1_reg, Mock(), enforce_physical_ownership=enforce_physical_ownership
+        )
+        ctx1_ri.self_endpoint = ctx1_sender.endpoint
+        ctx0_ri.sender_endpoints = ctx1_ri.sender_endpoints = [
+            ctx0_sender.endpoint,
+            ctx1_sender.endpoint,
+        ]
+        real_time = transfer_module.time
+        clock = Mock(wraps=real_time)
+        clock.monotonic.side_effect = lambda: (
+            real_time.monotonic() + transfer_module._PEER_INCOMPATIBILITY_RECHECK_S
+        )
+        monkeypatch.setattr(transfer_module, "time", clock)
+
+        assert receiver._get_sender_info(params).sender_endpoints == ctx0_ri.sender_endpoints
+        assert info_server.endpoint not in receiver._incompatible_peers
+        assert ctx1_reg.get_peer_rank_info(gen_ri.instance_name, gen_ri.instance_rank) is not None
     finally:
         receiver.shutdown()
         info_server.shutdown()
@@ -983,7 +1063,7 @@ def test_receiver_transient_sender_load_failure_fails_promptly_and_is_retryable(
     from tensorrt_llm._torch.disaggregation.native.transfer import (
         KVRecvTask,
         PeerIncompatibleError,
-        RankInfoAuthenticationError,
+        PeerRegistrationError,
         RankInfoServer,
         Receiver,
         Sender,
@@ -1088,9 +1168,10 @@ def test_receiver_transient_sender_load_failure_fails_promptly_and_is_retryable(
         assert elapsed_fail < 5.0
         assert task1.status == TaskStatus.ERROR
         assert task1.is_done
-        assert isinstance(task1._exception, RankInfoAuthenticationError)
+        assert isinstance(task1._exception, PeerRegistrationError)
         assert not isinstance(task1._exception, PeerIncompatibleError)
-        assert "transient NIXL handshake failure" in str(task1._exception)
+        assert "Peer registration failed transiently" in str(task1._exception)
+        assert "transient NIXL handshake failure" not in str(task1._exception)
         if enforce_physical_ownership:
             assert task1.resources_drained
         assert flaky_info.endpoint not in receiver._incompatible_peers
@@ -1117,7 +1198,7 @@ def test_receiver_transient_sender_load_failure_fails_promptly_and_is_retryable(
         existing_dealer = receiver._get_or_connect_dealer(healthy_sender.endpoint)
         receiver._sender_ep_instance_map.clear()
         healthy_agent.load_remote_agent.side_effect = RuntimeError("transient reload failure")
-        with pytest.raises(RankInfoAuthenticationError, match="transient reload failure"):
+        with pytest.raises(PeerRegistrationError, match="Peer registration failed transiently"):
             receiver._get_sender_info(healthy_params)
         assert receiver._dealers.get(healthy_sender.endpoint) is existing_dealer
     finally:
@@ -1132,7 +1213,7 @@ def test_receiver_registration_timeout_is_retryable(monkeypatch: pytest.MonkeyPa
     import tensorrt_llm._torch.disaggregation.native.transfer as transfer_module
     from tensorrt_llm._torch.disaggregation.native.transfer import (
         MessageType,
-        RankInfoAuthenticationError,
+        PeerRegistrationError,
     )
 
     local_ri, sender_ri = [
@@ -1169,7 +1250,7 @@ def test_receiver_registration_timeout_is_retryable(monkeypatch: pytest.MonkeyPa
     monkeypatch.setattr(transfer_module, "ZMQMessenger", Mock(side_effect=make_dealer))
     try:
         params = SimpleNamespace(ctx_info_endpoint="tcp://info", ctx_dp_rank=0)
-        with pytest.raises(RankInfoAuthenticationError, match="Peer registration timed out"):
+        with pytest.raises(PeerRegistrationError, match="Peer registration timed out"):
             receiver._get_sender_info(params)
 
         assert "tcp://info" not in receiver._incompatible_peers
