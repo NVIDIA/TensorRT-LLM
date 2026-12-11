@@ -168,9 +168,10 @@ An empty sequence is the only sequence of its side. No item starts or
 ends with a framed part that holds no embedding slot. The item order and the
 lengths that the processor publishes describe the items in the order it
 expanded them. An item is not placed when no declared opening stands directly
-before its first slot or no declared closing directly after its last one, or
-when declared sequences of different lengths match on one side. An item
-whose bounds enclose a run of framing tokens without an embedding slot is
+before its first slot or no declared closing directly after its last one, for
+example after prompt truncation cut that token, or when declared sequences of
+different lengths match on one side. An item whose bounds enclose a run of
+framing tokens without an embedding slot is
 still not placed. Nemotron-H declares `<img>` and `</img>` for images and
 videos and `<so_start>` and `<so_end>` for audio; a video whose audio the
 processor includes ends with `<so_end>`. With EVS only the first framed part

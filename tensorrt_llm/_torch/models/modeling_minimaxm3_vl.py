@@ -2343,33 +2343,33 @@ class MiniMaxM3VLInputProcessor:
             }
 
         # Grids are emitted per source item even when several timestamped
-        # frame groups belong to the same video.
-        if len(images) + len(videos) > 1:
-            from tensorrt_llm.inputs.multimodal import (
-                MULTIMODAL_ENCODER_ITEM_METADATA_KEY,
-                MultimodalItemMetadata,
-            )
+        # frame groups belong to the same video. One item publishes its length
+        # too, so that the item search checks the embedding slots of the prompt.
+        from tensorrt_llm.inputs.multimodal import (
+            MULTIMODAL_ENCODER_ITEM_METADATA_KEY,
+            MultimodalItemMetadata,
+        )
 
-            items = []
-            for modality, marker in (
-                ("image", MINIMAX_M3_VL_IMAGE_TOKEN),
-                ("video", MINIMAX_M3_VL_VIDEO_TOKEN),
-            ):
-                data = multimodal_data.get(modality)
-                if data is None:
-                    continue
-                grids = data[f"{modality}_grid_thw"]
-                merge = getattr(self.processor, f"{modality}_processor").merge_size
-                counts = compute_visual_token_counts(_flatten_grids(grids), merge)
-                start = 0
-                for i, count in enumerate(counts):
-                    start = templated_text.index(marker, start)
-                    items.append((start, (modality, i), count))
-                    start += len(marker)
-            items.sort()
-            multimodal_data[MULTIMODAL_ENCODER_ITEM_METADATA_KEY] = MultimodalItemMetadata(
-                [ref for _, ref, _ in items], output_embedding_lengths=[n for _, _, n in items]
-            )
+        items = []
+        for modality, marker in (
+            ("image", MINIMAX_M3_VL_IMAGE_TOKEN),
+            ("video", MINIMAX_M3_VL_VIDEO_TOKEN),
+        ):
+            data = multimodal_data.get(modality)
+            if data is None:
+                continue
+            grids = data[f"{modality}_grid_thw"]
+            merge = getattr(self.processor, f"{modality}_processor").merge_size
+            counts = compute_visual_token_counts(_flatten_grids(grids), merge)
+            start = 0
+            for i, count in enumerate(counts):
+                start = templated_text.index(marker, start)
+                items.append((start, (modality, i), count))
+                start += len(marker)
+        items.sort()
+        multimodal_data[MULTIMODAL_ENCODER_ITEM_METADATA_KEY] = MultimodalItemMetadata(
+            [ref for _, ref, _ in items], output_embedding_lengths=[n for _, _, n in items]
+        )
         fused_input_ids = processed["input_ids"][0]
         return fused_input_ids.to(torch.int32).tolist(), {
             "multimodal_data": multimodal_data,
