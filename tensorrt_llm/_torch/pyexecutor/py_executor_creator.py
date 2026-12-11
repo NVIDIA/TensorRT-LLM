@@ -2202,14 +2202,16 @@ def _register_store_host_donor_late(py_executor: PyExecutor,
 
     The startup registrations were joined before KV sizing; joining again is
     a no-op whose vote holds every rank until all have finished warmup. Then
-    (with no late delay) the late ones run, each step followed by a vote so
-    that one rank's failure fails all ranks instead of leaving them in a
-    collective.
+    (with no late delay) the late ones run, then the GPU memory lend, each
+    step followed by a vote so that one rank's failure fails all ranks
+    instead of leaving them in a collective.
     """
     py_executor.store_host_donor = donor
     _fleet_vote(dist, donor.wait_startup)
     if donor.late_delay_seconds == 0:
         _fleet_vote(dist, donor.register_late)
+    if donor.hbm_lend is not None:
+        _fleet_vote(dist, donor.lend_hbm)
 
 
 def _start_worker(py_executor: PyExecutor, donor: Optional[StoreHostDonor],

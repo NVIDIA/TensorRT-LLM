@@ -109,6 +109,8 @@ from typing import (
 
 from tensorrt_llm.logger import logger
 
+from .store_hbm_lend import StoreHbmLend
+
 if TYPE_CHECKING:
     from tensorrt_llm.llmapi.llm_args import StoreHostDonorConfig
 
@@ -1185,6 +1187,7 @@ class StoreHostDonor:
         meminfo: Callable[[int], Dict[str, int]] = node_meminfo,
         egm: bool = False,
         egm_usable: Callable[[int], Optional[int]] = node_egm_usable_bytes,
+        hbm_lend: Optional[StoreHbmLend] = None,
     ) -> None:
         if late_mode not in ("auto", "same_client", "new_client"):
             raise ValueError(f"{LOG_TAG}: unknown late_mode {late_mode!r}")
@@ -1251,6 +1254,8 @@ class StoreHostDonor:
         #: Late shares left short: [phase, home, short bytes, {node: kept bytes}].
         self._egm_late_short: List[List[Any]] = []
         self._egm_late_retry_thread: Optional[threading.Thread] = None
+        #: GPU memory this rank lends next to the host shares, or None.
+        self.hbm_lend = hbm_lend
         if self.egm:
             egm_wheel_check(None if store_factory is _default_store_factory else store_factory)
             record = {
@@ -2442,6 +2447,11 @@ class StoreHostDonor:
                 self._late_thread = None
             raise
 
+    def lend_hbm(self) -> None:
+        """Lend this rank's GPU memory (after warmup, before serving)."""
+        if self.hbm_lend is not None:
+            self.hbm_lend.mount(self._hostname())
+
     # -- shutdown -------------------------------------------------------------
 
     def close(self) -> bool:
@@ -2479,6 +2489,8 @@ class StoreHostDonor:
         with self._lock:
             pending = list(self._registrations)
         ok = True
+        if self.hbm_lend is not None:
+            ok = self.hbm_lend.close()
         # Segments mounted on another registration's client go first; a client
         # is closed only once nothing mounted on it is left.
         for reg in sorted(pending, key=lambda r: r.own_client):
@@ -2724,13 +2736,33 @@ def _build_donor(
             "donation needs an rdma pool (a tcp segment is committed only when the pool "
             "writes it, so no room check can hold)"
         )
+    hbm = _parse(config.hbm_lend_size_per_gpu)
     device_name = ""
-    if shares and not egm:
+    if (shares or hbm) and not egm:
         from .connectors.mooncake_store.master import resolve_donor_devices
 
         device_name = resolve_donor_devices(
             config.device_name, "store_host_donor.device_name", environ
         )
+    if hbm > 0:
+        if not egm:
+            from .connectors.mooncake_store.gpudirect import select_registration_path
+
+            # The lend registers a CUDA buffer over RDMA: fix the registration
+            # path (dma-buf where needed) before this process's first client.
+            select_registration_path(config.protocol, registers_device_memory=True)
+        donor_kwargs = {
+            "hbm_lend": StoreHbmLend(
+                size=hbm,
+                master=master,
+                protocol=EGM_PROTOCOL if egm else config.protocol,
+                device_name=device_name,
+                metadata_server=pool.metadata_server,
+                rank=rank,
+                store_factory=donor_kwargs.get("store_factory", _default_store_factory),
+            ),
+            **donor_kwargs,
+        }
     donor = StoreHostDonor(
         master=master,
         metadata_server=pool.metadata_server,
@@ -2766,6 +2798,7 @@ def _build_donor(
         "pool_source": pool.source,
         "late_mode": config.late_mode,
         "late_delay_seconds": config.late_delay_seconds,
+        "hbm_lend_per_gpu": hbm,
     }
     if egm:
         plan.update(memory="egm", protocol=EGM_PROTOCOL, late_mode=donor.late_mode)

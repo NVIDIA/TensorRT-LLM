@@ -369,6 +369,7 @@ def test_start_from_config_with_the_switch(logs):
         local_hostname="10.0.0.2",
         late_mode="auto",
         late_delay_seconds=0.0,
+        hbm_lend_size_per_gpu=0,
     )
     node = Node()
     driver = Driver(node, {0: 10**15, 1: 10**15})
