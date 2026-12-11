@@ -17,6 +17,7 @@ from tensorrt_llm._torch.pyexecutor.warmup_timer import _WarmupTimer
 from tensorrt_llm._utils import release_gc
 from tensorrt_llm.inputs.registry import BaseMultimodalInputProcessor, create_input_processor
 from tensorrt_llm.llmapi.llm_args import (
+    _DEFAULT_PREFILL_CAPTURE_NUM_TOKENS,
     DecodingBaseConfig,
     EncodeCudaGraphConfig,
     PrefillCudaGraphBackend,
@@ -112,6 +113,51 @@ def _spec_samples_sharded_temperature(model: torch.nn.Module) -> bool:
     return _language_model_flag(model, "spec_samples_sharded_temperature")
 
 
+def speculation_defaults_to_breakable_prefill(
+    llm_args: TorchLlmArgs,
+    spec_config: DecodingBaseConfig | None,
+    mapping: Mapping,
+) -> bool:
+    """Whether one-model speculation should capture prefill steps by default.
+
+    A step that carries a context request cannot replay the decode CUDA graph,
+    so it runs eagerly. Speculation finishes a request in fewer target steps,
+    so a larger share of steps carries a context request, and an eager
+    speculative step also runs the draft model. Under load those steps leave
+    the GPU idle. Breakable prefill CUDA graphs replay them instead.
+
+    Only a backend the user left unset is changed, and only for EAGLE-3 and
+    MTP one-model speculation on a configuration the breakable backend
+    supports. The model is checked once it is loaded.
+    """
+    if (
+        llm_args.prefill_cuda_graph_backend != PrefillCudaGraphBackend.DISABLED
+        or "prefill_cuda_graph_backend" in llm_args.model_fields_set
+    ):
+        return False
+    if spec_config is None or llm_args.cuda_graph_config is None:
+        return False
+    spec_dec_mode = spec_config.spec_dec_mode
+    if not (spec_dec_mode.is_eagle3_one_model() or spec_dec_mode.is_mtp_one_model()):
+        return False
+    from tensorrt_llm.executor.checkpoint import checkpoint_enabled
+
+    return (
+        llm_args.torch_compile_config is None
+        and not llm_args.enable_lora
+        and llm_args.lora_config is None
+        and not llm_args.encode_only
+        and llm_args.attn_backend == "TRTLLM"
+        and llm_args.sparse_attention_config is None
+        and llm_args.max_beam_width == 1
+        and llm_args.moe_config.load_balancer is None
+        and mapping.pp_size == 1
+        and mapping.cp_size == 1
+        and not mapping.enable_attention_dp
+        and not checkpoint_enabled(llm_args.env_overrides)
+    )
+
+
 # Refit only needs the compile wrapper removed before weights are loaded: the
 # wrapper inserts "_orig_mod" into every parameter path, and load_weights()
 # matches checkpoint tensors by dotted path (modeling_utils.py:1141-1160). With
@@ -154,6 +200,7 @@ class ModelEngine:
         self._cleanup_done = False
         self.model_loader: ModelLoader | None = None
         self._runner: ModelRunner | None = None
+        self._prefill_graphs_selected_by_default = False
         self._torch_compile_backend: Backend | None = None
         configured_encoder_max_num_tokens = self._init_from_args(
             model_path=model_path,
@@ -176,6 +223,7 @@ class ModelEngine:
                 "Non-generation models run through ScheduledEncoderExecutor, which does not "
                 "use ModelEngine."
             )
+        self._default_speculation_to_breakable_prefill()
         self._validate_breakable_cuda_graph_compatibility()
         self._init_from_model()
         self._size_cuda_graphs()
@@ -963,9 +1011,57 @@ class ModelEngine:
         self._configure_allreduce_tuning()
         assert resource_manager is not None, "scheduled warmup requires a resource manager"
         assert isinstance(self._runner, ScheduledModelRunner)
-        self._runner.warmup(resource_manager)
+        try:
+            self._runner.warmup(resource_manager)
+        except torch.OutOfMemoryError:
+            if self._prefill_graphs_selected_by_default:
+                logger.error(
+                    "Out of memory during warmup, which captures the breakable prefill CUDA "
+                    "graphs that speculative decoding selected by default. Set "
+                    "prefill_cuda_graph_backend='disabled' to run prefill steps eagerly."
+                )
+            raise
 
     ### Helper methods promoted from the original warmup method ###
+
+    def _default_speculation_to_breakable_prefill(self) -> None:
+        """Use breakable prefill CUDA graphs for one-model speculation by default.
+
+        See ``speculation_defaults_to_breakable_prefill``. The engine keeps its
+        own copy of the arguments, and a model the breakable backend does not
+        support keeps eager prefill steps.
+        """
+        if not speculation_defaults_to_breakable_prefill(
+            self.llm_args, self.spec_config, self.mapping
+        ):
+            return
+        # A modeling_v2 target was resolved for eager prefill steps, and the checkpoint can turn
+        # on sparse attention that the arguments leave unset.
+        model_config = getattr(self.model, "model_config", None)
+        if (
+            not isinstance(self.model, DecoderModelForCausalLM)
+            or isinstance(self.model, MultimodalModelMixin)
+            or isinstance(self.input_processor, BaseMultimodalInputProcessor)
+            or getattr(model_config, "modeling_v2_target", None) is not None
+            or getattr(model_config, "sparse_attention_config", None) is not None
+        ):
+            return
+        requested_args = self.llm_args
+        update: dict[str, Any] = {"prefill_cuda_graph_backend": PrefillCudaGraphBackend.BREAKABLE}
+        if requested_args.prefill_capture_num_tokens is None:
+            update["prefill_capture_num_tokens"] = list(_DEFAULT_PREFILL_CAPTURE_NUM_TOKENS)
+        self.llm_args = requested_args.model_copy(update=update)
+        try:
+            self._validate_breakable_cuda_graph_compatibility()
+        except ValueError as error:
+            self.llm_args = requested_args
+            logger.info(f"Speculative decoding keeps eager prefill steps: {error}")
+            return
+        self._prefill_graphs_selected_by_default = True
+        logger.info(
+            "Speculative decoding captures prefill steps with breakable CUDA graphs. "
+            "Set prefill_cuda_graph_backend='disabled' to run them eagerly."
+        )
 
     def _validate_breakable_cuda_graph_compatibility(self) -> None:
         if self.llm_args.prefill_cuda_graph_backend != PrefillCudaGraphBackend.BREAKABLE:
