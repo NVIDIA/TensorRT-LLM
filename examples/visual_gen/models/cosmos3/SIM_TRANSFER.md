@@ -6,6 +6,8 @@ The offline pipeline converts one precomputed depth, segmentation (`seg`), edge,
 or blur video and a text prompt into RGB video. It uses the checkpoint's four-step
 stochastic sampler, one latent frame at a time. No starting RGB frame is required.
 This implementation targets single-GPU BF16 inference with eager execution.
+Synthetic warmup is skipped even when compilation resolutions or frame counts
+are configured, because generation requires a real control clip.
 
 Install PyAV (`pip install av`) and the system `ffmpeg` encoder before running.
 

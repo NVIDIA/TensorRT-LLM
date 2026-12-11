@@ -141,11 +141,11 @@ def decode_control(
 class Cosmos3NanoSimTransferPipeline(Cosmos3OmniMoTPipeline):
     transformer: Cosmos3SimTransferTransformer
 
-    @property
-    def default_warmup_resolutions(self) -> list[tuple[int, int]]:
+    def resolve_warmup_plan(self) -> tuple[list[tuple[int, int, int]], int]:
+        """Skip synthetic warmup, including explicitly configured shapes."""
         # Offline requests provide the control clip; there is no synthetic
         # control-independent warmup request for this pipeline.
-        return []
+        return [], 0
 
     def _init_transformer(self) -> None:
         self.transformer = Cosmos3SimTransferTransformer(

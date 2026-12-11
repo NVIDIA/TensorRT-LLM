@@ -11,6 +11,7 @@ import pytest
 import torch
 
 from tensorrt_llm._torch.visual_gen.models.cosmos3.pipeline_sim_transfer import (
+    Cosmos3NanoSimTransferPipeline,
     decode_control,
     format_transfer_prompt,
     validate_transfer_control,
@@ -18,6 +19,22 @@ from tensorrt_llm._torch.visual_gen.models.cosmos3.pipeline_sim_transfer import 
 from tensorrt_llm._torch.visual_gen.models.cosmos3.transformer_sim_transfer import TransferHistory
 
 pytestmark = [pytest.mark.cpu_only, pytest.mark.cosmos3]
+
+
+@pytest.mark.parametrize("explicit_shapes", [False, True])
+def test_warmup_skips_synthetic_inference(explicit_shapes: bool) -> None:
+    from tensorrt_llm._torch.visual_gen.config import DiffusionPipelineConfig
+    from tensorrt_llm.visual_gen.args import CompilationConfig
+
+    compilation = CompilationConfig(
+        resolutions=[(480, 832)] if explicit_shapes else None,
+        num_frames=[121] if explicit_shapes else None,
+    )
+    pipeline = object.__new__(Cosmos3NanoSimTransferPipeline)
+    pipeline.pipeline_config = DiffusionPipelineConfig.model_construct(compilation=compilation)
+    # Startup must return before touching model components or creating dummy inputs.
+    assert pipeline.resolve_warmup_plan()[0] == []
+    pipeline.warmup()
 
 
 @pytest.mark.parametrize("window,sinks", [(1, 0), (4, 0), (4, 2), (4, 3)])
