@@ -144,7 +144,7 @@ class GpuTimestamp:
             if self._stamp is None:
                 self._stamp = torch.empty(1, dtype=torch.int64, device=stream.device)
                 self._host = torch.empty(1, dtype=torch.int64, pin_memory=prefer_pinned())
-                self._done = torch.cuda.Event()
+                self._done = host_completion_event("fence")
             _STAMP_OP(self._stamp)
             self._host.copy_(self._stamp, non_blocking=True)
             self._done.record(follower)
