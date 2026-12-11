@@ -28,6 +28,7 @@ from transformers import PretrainedConfig
 from tensorrt_llm._torch.attention.backends.interface import AttentionMetadata, RopeParams
 from tensorrt_llm._torch.distributed.ops import allgather
 from tensorrt_llm._torch.model_config import ModelConfig
+from tensorrt_llm._utils import mpi_barrier, mpi_broadcast
 from tensorrt_llm._torch.modeling_v2._router_index import disable_v2_by_default
 from tensorrt_llm._torch.models.modeling_speculative import SpecDecOneEngineForCausalLM
 from tensorrt_llm._torch.models.modeling_utils import DecoderModel
@@ -252,7 +253,7 @@ class Qwen3527BTp4ModelingV2(DecoderModel):
         )
 
     def attach_drafter(self, draft_model, spec_worker) -> None:
-        """Hand the drafter layer its services (once, after `post_load_weights`)."""
+        """Hand the drafter layer its services (once, after `finalize_load`)."""
         services = MtpHostServices(
             weights=self.w,
             eps=self.eps,
@@ -273,7 +274,7 @@ class Qwen3527BTp4ModelingV2(DecoderModel):
             layer.attach(services)
         install_reduced_draft_head(spec_worker, self.runtime.draft_head)
 
-    def post_load_weights(self, *, broadcast=None, barrier=None, all_gather=None) -> None:
+    def finalize_load(self, *, broadcast=None, barrier=None, all_gather=None) -> None:
         """Collective, once, after the weights are loaded and before CUDA-graph capture."""
         device = self.w["embed_tokens.weight"].device
         self._cos_sin = (
@@ -402,6 +403,9 @@ class Qwen3527BTp4ModelingV2(DecoderModel):
         return fp8_block_scale_mm(x, self.w[f"{name}.weight"], self.w[f"{name}.weight_scale"])
 
     def _allreduce(self, x: torch.Tensor) -> torch.Tensor:
+        rt = self.runtime
+        if rt is not None and rt.host_allreduce is not None and rt.host_allreduce.supports(x):
+            return rt.host_allreduce(x)
         return tp_allreduce(
             x,
             None,
@@ -737,6 +741,13 @@ class ModelingV2Qwen3527BFp8Sm120Tp4(
 
     def post_load_weights(self):
         super().post_load_weights()
-        self.model.post_load_weights()
+        # The gating of both options keeps the TP group the whole MPI world (TP4, one node), so
+        # the world-wide object collectives are the group's.
+        mapping = self.model.mapping
+        self.model.finalize_load(
+            broadcast=mpi_broadcast,
+            barrier=mpi_barrier,
+            all_gather=lambda t: allgather(t, mapping, dim=0),
+        )
         if self.spec_worker is not None:
             self.model.attach_drafter(self.draft_model, self.spec_worker)
