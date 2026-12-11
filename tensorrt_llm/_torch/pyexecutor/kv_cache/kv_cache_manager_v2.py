@@ -2546,6 +2546,8 @@ def resolve_fork_join_attn(
 
 class KVCacheManagerV2(BaseResourceManager):
     gen_preemption_headroom: int = 0
+    # kv_cache_config.enable_kv_pool_rebalance; on the class for instances built without __init__.
+    enable_kv_pool_rebalance: bool = False
     # The model's generation-init completion reservation opt-in
     # (RuntimeHooks.disagg_gen_completion_reservation, passed by the KV cache creator).
     gen_completion_reservation: bool = False
@@ -3891,6 +3893,9 @@ class KVCacheManagerV2(BaseResourceManager):
         self.max_blocks_per_seq = self._get_max_blocks_per_seq(self.max_seq_len)
 
         self.enable_block_reuse = kv_cache_config.enable_block_reuse
+        # Rebalancing grows pools in place after startup; attention sizes the KV pool
+        # extents it keeps across steps by it.
+        self.enable_kv_pool_rebalance = bool(kv_cache_config.enable_kv_pool_rebalance)
         # With no eviction tier, an admitted full-attention request must keep
         # the pages it needs to finish its output growth. Bounds are logical;
         # no page is allocated early.
