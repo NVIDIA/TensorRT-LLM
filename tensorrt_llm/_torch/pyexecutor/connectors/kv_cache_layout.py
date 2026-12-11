@@ -185,6 +185,12 @@ class KvCacheLayout:
     groups: Tuple[KvCacheLayerGroupLayout, ...]
     #: Element type of the KV data, for typed views over a region.
     dtype: torch.dtype = torch.uint8
+    #: Whether a copy-based rebalancing arena holds pool groups with several
+    #: pools. A pool after a group's first then has slot ids of its own, which
+    #: its group's page indices do not address directly; a connector that
+    #: addresses regions by page index cannot serve such a layout.
+    has_bound_pools: bool = False
+
     #: The cache manager's cold-page codec, when a `kv_cache_compression_config`
     #: method gives it one. A connector that stores pages outside the cache can
     #: keep them in that encoding. None when the cache keeps cold pages as-is,
@@ -286,6 +292,24 @@ def build_kv_cache_layout_v2(manager: "KVCacheManagerV2") -> KvCacheLayout:
     impl = manager.impl
     init_config = impl.init_config
 
+    # Copy-based rebalancing keeps the GPU pools in one arena that is mapped once
+    # and never moves. An arena pool's base is the arena start and its page
+    # indices are arena-wide slot ids; the slot count its pool group reports is
+    # only the size of its current window, which may start anywhere in the arena
+    # and which a rebalance moves. Such a region is described over the whole
+    # arena instead, so every index it can be handed is in range and the
+    # description holds across rebalances.
+    get_arena_extent = getattr(impl, "get_gpu_arena_extent", None)
+    arena = get_arena_extent() if get_arena_extent is not None else None
+    arena_base, arena_bytes, has_bound_pools = (
+        (int(arena[0]), int(arena[1]), bool(arena[2])) if arena is not None else (0, 0, False)
+    )
+
+    def region_slots(base: int, stride: int, num_slots: int) -> int:
+        if arena is not None and arena_base <= base < arena_base + arena_bytes:
+            return arena_bytes // stride
+        return num_slots
+
     # A pool group's slot count applies to every layer group drawn from it.
     # Note LayerGroupId and PoolGroupIndex are distinct index spaces; the
     # variants of a pool group name the layer groups it backs.
@@ -318,7 +342,7 @@ def build_kv_cache_layout_v2(manager: "KVCacheManagerV2") -> KvCacheLayout:
                     base=int(desc.base),
                     size=int(desc.size),
                     stride=int(desc.stride),
-                    num_slots=num_slots,
+                    num_slots=region_slots(int(desc.base), int(desc.stride), num_slots),
                     buffers=tuple(
                         KvCacheBufferRef(
                             layer_id=global_by_local[int(b.id.layer_id)],
@@ -363,5 +387,6 @@ def build_kv_cache_layout_v2(manager: "KVCacheManagerV2") -> KvCacheLayout:
         tokens_per_block=int(manager.tokens_per_block),
         groups=tuple(groups),
         dtype=dtype,
+        has_bound_pools=has_bound_pools,
         page_codec=page_codec,
     )

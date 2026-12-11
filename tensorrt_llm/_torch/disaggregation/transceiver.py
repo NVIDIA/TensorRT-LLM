@@ -18,9 +18,21 @@ import time
 import traceback
 import uuid
 from collections import Counter, defaultdict
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from itertools import chain, islice
-from typing import TYPE_CHECKING, Any, Callable, Dict, List, Literal, Optional, Tuple, cast
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Callable,
+    Dict,
+    Iterator,
+    List,
+    Literal,
+    Optional,
+    Tuple,
+    cast,
+)
 
 import numpy as np
 import torch
@@ -421,6 +433,8 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
     # Helix GEN idle probe; _init_sync_policy sets the instance value.
     _gen_idle_probe: bool = False
     _gen_deferred_receives: int = 0
+    # kv_pool_rebalance_config.allow_cross_node_disagg, as the last drain passed it.
+    _kv_pool_rebalance_allow_cross_node: bool = False
     _pending_rank_info_admissions: Optional[dict[int, tuple[LlmRequest, Optional[str]]]] = None
     _rank_info_start_failures: Optional[dict[int, LlmRequest]] = None
 
@@ -1846,6 +1860,119 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
     def has_retired_send_session(self, req: LlmRequest) -> bool:
         """Whether req's send session was torn down before its last slice."""
         return req.py_kv_send_session_retired and get_unique_rid(req) not in self._send_sessions
+
+    # -- KV pool rebalance ---------------------------------------------------
+    #
+    # With VMM resizing, context-only. The context side is the RDMA initiator,
+    # so a resize of its pools needs only a local re-registration. Generation
+    # peers read nothing from its RankInfo that a resize changes. A rank that
+    # has sent REGISTER_RANK_INFO to a context peer is a different matter: the
+    # peer writes into its pools from a cached extent and cached keys.
+    #
+    # With copy-based rebalancing (CoReba) the pools live in one arena that is
+    # registered once and never remapped, and slot ids keep their addresses,
+    # so a peer's cached layout and keys stay valid: generation instances may
+    # rebalance as well, once their in-flight receives have drained.
+
+    def kv_pool_rebalance_unsupported_reason(self) -> Optional[str]:
+        if self._enable_pipelined_transfer:
+            # Intermediate chunks are sent while the request is still active,
+            # so they are not covered by the drain over finished requests.
+            return "pipelined prefill transfer is enabled"
+        if self._fp4_mla_bridge_enabled:
+            return "the FP4 MLA ownership bridge is enabled"
+        if use_pure_python_transfer_agent():
+            # Its transfer descriptors are not split at registered-region
+            # boundaries, so the segmented re-registration a resize uses does
+            # not cover them; that agent with V2's VMM pools is not validated.
+            return "the pure-Python NIXL agent (TRTLLM_USE_PY_NIXL_KVCACHE=1) is in use"
+        return None
+
+    def kv_pool_layout_shared_with_peers(self) -> bool:
+        if self._transfer_worker.kv_pool_layout_fixed:
+            # Peers hold it, but a rebalance does not change it.
+            return False
+        return self._transfer_worker.has_registered_with_peers
+
+    def kv_pool_rebalance_veto_reason(self, allow_cross_node: bool = False) -> Optional[str]:
+        # The drain asks this before every resize; end_kv_pool_resize passes it on.
+        self._kv_pool_rebalance_allow_cross_node = allow_cross_node
+        reason = super().kv_pool_rebalance_veto_reason(allow_cross_node)
+        if reason is not None:
+            return reason
+        if (
+            self._transfer_worker.has_cross_node_peer
+            and not self._transfer_worker.kv_pool_layout_fixed
+            and not allow_cross_node
+        ):
+            # A resize unmaps and remaps the pools' tails; whether RDMA
+            # registrations stay coherent across that has only been checked for
+            # intra-node transfers.
+            return (
+                "a KV transfer peer is on another node, and rebalance is "
+                "validated for intra-node transfers only (set "
+                "kv_cache_config.kv_pool_rebalance_config.allow_cross_node_disagg "
+                "to allow it)"
+            )
+        return None
+
+    def has_inflight_transfers(self) -> bool:
+        # A cancelled generation receive outlives its session: its fence and group vote stay
+        # until remote writes into its pages are proven over, and a resize must not move those
+        # pages first (check_gen_transfer_complete covers receive sessions, fences, votes and
+        # fatal admissions). A failed agent counts too: its recovery replaces the agent and
+        # re-registers every region, which a resize must not overlap. _agent_failed is set by
+        # the fence before recovery starts and cleared only by a completed one.
+        return (
+            bool(self._send_sessions)
+            or not self.check_gen_transfer_complete()
+            or not self._local_agent_ready()
+        )
+
+    def has_gen_first_receives(self) -> bool:
+        return any(
+            session.status in (SessionStatus.INIT, SessionStatus.TRANSFERRING)
+            and rid in self._recv_reqs
+            and self._need_aux_transfer(self._recv_reqs[rid])
+            for rid, session in self._recv_sessions.items()
+        )
+
+    def oldest_send_waiting_for_peer_s(self) -> float:
+        now = time.monotonic()
+        return max(
+            (
+                now - s.created_monotonic
+                for s in self._send_sessions.values()
+                if s.status is SessionStatus.INIT
+            ),
+            default=0.0,
+        )
+
+    @contextmanager
+    def kv_pool_resize(self) -> Iterator[None]:
+        """Bracket ``adjust()`` as the base class does, holding the sender's descriptor lock and
+        then its writer gate, the order NIXL agent recovery and ``prepare_shutdown`` take them:
+        recovery replaces the agent and edits the registrations, so it must not overlap a resize.
+        """
+        sender = getattr(self._transfer_worker, "_sender", None)
+        with ExitStack() as locks:
+            if sender is not None:
+                locks.enter_context(sender._loaded_remote_agents_lock)
+                locks.enter_context(sender._agent_operation_gate.metadata())
+            self.begin_kv_pool_resize()
+            try:
+                yield
+            finally:
+                self.end_kv_pool_resize()
+
+    def begin_kv_pool_resize(self) -> None:
+        self._transfer_worker.begin_kv_pool_resize()
+
+    def end_kv_pool_resize(self) -> None:
+        self._transfer_worker.end_kv_pool_resize(
+            intra_node_only=not self._kv_pool_rebalance_allow_cross_node
+        )
+        self._page_table = self._transfer_worker.page_table
 
     def _build_prefill_extent(
         self,

@@ -336,3 +336,13 @@ def validate_layout(layout: "KvCacheLayout") -> None:
             "The KV cache layout describes no layer groups, so there is nothing "
             "for the mooncake-store connector to transfer."
         )
+
+    if layout.has_bound_pools:
+        raise NotImplementedError(
+            "The mooncake-store connector does not support copy-based KV pool "
+            "rebalancing for this model: its rebalancing arena holds pool groups "
+            "with several pools, whose later pools have slot ids of their own "
+            "that a page index does not address. Set "
+            "kv_cache_config.kv_pool_rebalance_config.copy_based_rebalancing=False "
+            "or kv_cache_config.enable_kv_pool_rebalance=False."
+        )

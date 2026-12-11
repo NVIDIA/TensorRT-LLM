@@ -24,9 +24,11 @@ are computed, so a failed load is a wrong answer rather than a slow one.
 
 Saves are asynchronous and gated on a CUDA event, since the pages are complete
 only once the forward pass that wrote them has retired and blocking the
-executor loop on an RDMA write is the cost the store exists to avoid. The
-scheduler reports such a request as saving asynchronously, which keeps its
-pages pinned until `get_finished` says the writes landed. A save that fails is
+executor loop on an RDMA write is the cost the store exists to avoid. Their
+addresses are resolved on the executor thread before the handoff, so the save
+thread only reads the bytes. The scheduler reports such a request as saving
+asynchronously, which keeps its pages pinned until `get_finished` says the
+writes landed. A save that fails is
 logged and dropped: a write that did not land costs a future cache miss and
 nothing else, so the request retires either way. Only the save thread failing
 to start is fatal, because that would strand every request behind pages
@@ -47,14 +49,18 @@ after a get, so the store never touches the KV pools themselves.
 import threading
 import traceback
 from collections import defaultdict
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from itertools import groupby
 from queue import Queue
-from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Sequence, Set, Tuple, Union
 
 import torch
 
 from tensorrt_llm._utils import mpi_rank, mpi_world_size
 from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
 from tensorrt_llm.logger import logger
+from tensorrt_llm.runtime.kv_cache_manager_v2 import BAD_PAGE_INDEX
 
 from ..kv_cache_connector import KvCacheConnectorWorker
 from ..kv_cache_layout import KvCacheLayout
@@ -85,6 +91,28 @@ from .validation import validate_layout, validate_llm_args, validate_node_budget
 __all__ = ["MooncakeStoreConnectorWorker", "resolve_local_worker"]
 
 _GIB = 1 << 30
+
+
+@dataclass
+class _ResolvedPages:
+    """Store call arguments for a list of pages, resolved to this rank's addresses."""
+
+    keys: List[str] = field(default_factory=list)
+    addresses: List[List[int]] = field(default_factory=list)
+    sizes: List[List[int]] = field(default_factory=list)
+
+
+#: `(key, layer group, page slot index)` of one page, resolved on this rank.
+_PageSlot = Tuple[str, int, int]
+
+#: Pages to save, resolved on the executor thread: addresses for a raw save,
+#: page slots for an encoded one (the codec reads the slots on the GPU).
+_ResolvedSave = Union[_ResolvedPages, List[_PageSlot]]
+
+#: What `wait_for_save` hands the save thread: the pass's event, the requests
+#: whose pages are saved, and the pages resolved on this rank.
+_SaveItem = Tuple[torch.cuda.Event, List[int], _ResolvedSave]
+
 
 #: Set by the worker's constructor so the leader, which the executor builds in
 #: the same process on rank 0, can reach the store handle without a second
@@ -298,9 +326,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             model_key=self._model_key,
         )
 
-        self._save_queue: "Queue[Optional[Tuple[torch.cuda.Event, List[RequestTransfers]]]]" = (
-            Queue()
-        )
+        self._save_queue: "Queue[Optional[_SaveItem]]" = Queue()
         self._save_thread: Optional[threading.Thread] = None
         #: Set once the save thread has finished its device and stream setup,
         #: whether or not that succeeded.
@@ -711,7 +737,8 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             self._load_encoded(metadata.loads, stream)
             return
 
-        keys, addresses, sizes, total_pages = self._resolve(metadata.loads)
+        resolved = self._resolve(metadata.loads, for_load=True)
+        keys, addresses, sizes = resolved.keys, resolved.addresses, resolved.sizes
         if not keys:
             return
 
@@ -767,7 +794,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 # these pages, so the scatter has to complete before either.
                 _sync_stream(handle)
 
-        logger.debug(f"mooncake-store rank {self._rank} loaded {total_pages} pages")
+        logger.debug(f"mooncake-store rank {self._rank} loaded {len(keys)} pages")
 
     def _load_encoded(self, transfers: Sequence[RequestTransfers], stream: Any) -> None:
         """Read encoded pages into the arena, then decode them into their GPU slots.
@@ -782,7 +809,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         while the GPU decodes the previous batch out of the other. A half is
         reused only after the decode that read it has finished.
         """
-        items = self._resolve_pages(transfers)
+        items = self._resolve_pages(transfers, for_load=True)
         if not items:
             return
         fence = self.get_allocation_fence()
@@ -875,6 +902,13 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         if metadata is None or not metadata.saves or not self._config.role.saves:
             return
 
+        # Resolved here, on the executor thread, while the lookup describes
+        # where the pages are: by the time the thread runs, a KV pool rebalance
+        # could have moved them. A rebalance waits for the thread first instead;
+        # see `has_inflight_transfers`.
+        resolved = self._resolve_save(metadata.saves)
+        request_ids = [transfers.request_id for transfers in metadata.saves]
+
         # The pages are written by kernels still queued on this stream, so the
         # event is the handoff: the thread reads GPU memory only after the
         # pass retires, without the executor loop waiting for it.
@@ -882,9 +916,61 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         event.record(stream)
 
         with self._save_lock:
-            for transfers in metadata.saves:
-                self._outstanding_saves[transfers.request_id] += 1
-        self._save_queue.put((event, list(metadata.saves)))
+            for request_id in request_ids:
+                self._outstanding_saves[request_id] += 1
+        self._save_queue.put((event, request_ids, resolved))
+
+    @property
+    def supports_kv_pool_rebalance(self) -> bool:
+        """Under copy-based rebalancing, or for a capacity-only worker.
+
+        Copy-based rebalancing moves pages between slots of an arena that is
+        mapped and registered once and never moves, and the layout describes
+        each arena region over the whole arena, so neither the registration nor
+        the addressing changes. Pages are resolved when they move (see
+        `_resolve`), and the executor waits for `has_inflight_transfers` before
+        moving them. A VMM rebalance remaps the pools, which would need the
+        registration redone; that is not supported yet. A capacity-only worker
+        addresses nothing.
+        """
+        if self.capacity_only:
+            return True
+        kv_cache_config = self._llm_args.kv_cache_config
+        return bool(
+            kv_cache_config.enable_kv_pool_rebalance
+            and kv_cache_config.kv_pool_rebalance_config.copy_based_rebalancing
+        )
+
+    @contextmanager
+    def kv_pool_resize(self) -> Iterator[None]:
+        """Check that nothing is in flight; afterwards, order later loads behind the move.
+
+        A zero-copy load waits only for its own request's allocation fence,
+        while the rebalance copies pages on the execution stream; a slot one of
+        those copies still reads could be handed to a connector-served request
+        allocated on the side stream. One device synchronize after the rare
+        rebalance closes that.
+        """
+        if self.has_inflight_transfers():
+            raise RuntimeError(
+                f"mooncake-store rank {self._rank}: a KV pool rebalance started while a "
+                "save was still in flight; the executor must drain the connector first"
+            )
+        try:
+            yield
+        finally:
+            if self._addressing is not None and torch.cuda.is_available():
+                torch.cuda.synchronize()
+
+    def has_inflight_transfers(self) -> bool:
+        """Whether a save is queued or being written from the KV pools.
+
+        Loads complete inside `start_load_kv`, so only saves can be in flight
+        between iterations. A save counts until the save thread is done with
+        it, whether it landed or was dropped.
+        """
+        with self._save_lock:
+            return bool(self._outstanding_saves)
 
     def get_finished(
         self, finished_gen_req_ids: List[int], started_loading_req_ids: List[int]
@@ -946,10 +1032,10 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             item = self._save_queue.get()
             if item is None:
                 return
-            event, transfers = item
+            event, request_ids, resolved = item
             try:
                 event.synchronize()
-                self._put(transfers)
+                self._put(resolved)
             except Exception as exc:
                 # Broad on purpose: this is the thread boundary. The batch is
                 # dropped and the request retired by the `finally` below, the
@@ -960,18 +1046,18 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 )
             finally:
                 with self._save_lock:
-                    for entry in transfers:
-                        remaining = self._outstanding_saves.get(entry.request_id, 0) - 1
+                    for request_id in request_ids:
+                        remaining = self._outstanding_saves.get(request_id, 0) - 1
                         if remaining <= 0:
-                            self._outstanding_saves.pop(entry.request_id, None)
+                            self._outstanding_saves.pop(request_id, None)
                         else:
-                            self._outstanding_saves[entry.request_id] = remaining
+                            self._outstanding_saves[request_id] = remaining
 
-    def _put(self, transfers: Sequence[RequestTransfers]) -> None:
-        if self._codec is not None:
-            self._put_encoded(transfers)
+    def _put(self, resolved: _ResolvedSave) -> None:
+        if not isinstance(resolved, _ResolvedPages):
+            self._put_encoded(resolved)
             return
-        keys, addresses, sizes, _ = self._resolve(transfers)
+        keys, addresses, sizes = resolved.keys, resolved.addresses, resolved.sizes
         if not keys:
             return
 
@@ -1019,13 +1105,15 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                     f"{len(pending)} pages"
                 )
 
-    def _put_encoded(self, transfers: Sequence[RequestTransfers]) -> None:
+    def _put_encoded(self, items: List[_PageSlot]) -> None:
         """Encode the pages the pool lacks into the arena, then write them.
 
         The arena's two halves alternate: the GPU encodes the next batch into
         one while the store writes the previous batch out of the other.
+
+        Args:
+            items: The pages, resolved on the executor thread (`wait_for_save`).
         """
-        items = self._resolve_pages(transfers)
         if not items:
             return
         # Filtered first, so a page already in the pool costs no encode.
@@ -1093,56 +1181,97 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
 
     # ---- shared ----
 
-    def _resolve_pages(self, transfers: Sequence[RequestTransfers]) -> List[Tuple[str, int, int]]:
-        """`(key, layer group, page slot)` per page, in transfer order."""
+    def _resolve_pages(
+        self, transfers: Sequence[RequestTransfers], *, for_load: bool
+    ) -> List[_PageSlot]:
+        """`(key, layer group, page slot)` per page, in transfer order.
+
+        Each block ordinal is resolved to its page slot index on this rank now,
+        through `get_page_index_lookup`: rank 0's indices need not match this
+        rank's, and a KV pool rebalance moves pages between iterations.
+
+        Args:
+            transfers: Pages to move, by request.
+            for_load: Whether the pages are about to be loaded. A block that has
+                no page on this rank is then an error, since the runtime already
+                counted its tokens as computed; a save leaves it out instead,
+                which only costs a future cache miss.
+
+        Returns:
+            One entry per page.
+        """
         if self._addressing is None:
             raise RuntimeError("KV cache layout has not been registered")
-        items: List[Tuple[str, int, int]] = []
+        lookup = self.get_page_index_lookup()
+        if lookup is None:
+            raise RuntimeError(
+                "mooncake-store: the KV cache manager offers no page index lookup, so "
+                "block ordinals cannot be resolved to pages on this rank. "
+                "KVCacheManagerV2 offers page_indices_by_layer_group."
+            )
+        items: List[_PageSlot] = []
         for entry in transfers:
-            for page in entry.pages:
-                namespace = self._namespaces.get(page.layer_group_id)
-                if namespace is None:
-                    raise KeyError(
-                        f"layer group {page.layer_group_id} is not in the registered "
-                        "layout; the scheduler and worker disagree about the model"
-                    )
-                num_slots = self._addressing.num_slots(page.layer_group_id)
-                if not 0 <= page.page_index < num_slots:
-                    # The codec addresses pages unchecked, so an index out of
-                    # range would be a wild access rather than an error.
-                    raise IndexError(
-                        f"page index {page.page_index} out of range [0, {num_slots}) "
-                        f"for layer group {page.layer_group_id}"
-                    )
-                items.append((namespace.key(page.block_hash), page.layer_group_id, page.page_index))
+            indices_by_group = lookup(entry.request_id)
+            # The leader emits a block's pages together, one per layer group,
+            # and a block is moved whole or not at all.
+            for block, block_pages in groupby(entry.pages, key=lambda page: page.block):
+                pages = list(block_pages)
+                page_indices = []
+                for page in pages:
+                    group = page.layer_group_id
+                    indices = indices_by_group[group] if group < len(indices_by_group) else []
+                    page_index = indices[block] if block < len(indices) else BAD_PAGE_INDEX
+                    if page_index == BAD_PAGE_INDEX:
+                        break
+                    page_indices.append(page_index)
+                if len(page_indices) != len(pages):
+                    if for_load:
+                        raise RuntimeError(
+                            f"mooncake-store: request {entry.request_id} has no page for "
+                            f"block {block} in layer group {page.layer_group_id} on rank "
+                            f"{self._rank}, but the runtime already counted its tokens as "
+                            "computed"
+                        )
+                    continue
+                for page, page_index in zip(pages, page_indices):
+                    namespace = self._namespaces.get(page.layer_group_id)
+                    if namespace is None:
+                        raise KeyError(
+                            f"layer group {page.layer_group_id} is not in the registered "
+                            "layout; the scheduler and worker disagree about the model"
+                        )
+                    num_slots = self._addressing.num_slots(page.layer_group_id)
+                    if not 0 <= page_index < num_slots:
+                        # The codec addresses pages unchecked, so an index out of
+                        # range would be a wild access rather than an error.
+                        raise IndexError(
+                            f"page index {page_index} out of range [0, {num_slots}) "
+                            f"for layer group {page.layer_group_id}"
+                        )
+                    items.append((namespace.key(page.block_hash), page.layer_group_id, page_index))
         return items
 
-    def _resolve(
-        self, transfers: Sequence[RequestTransfers]
-    ) -> Tuple[List[str], List[List[int]], List[List[int]], int]:
-        """Expand per-request page transfers into parallel store call arguments."""
-        if self._addressing is None:
-            raise RuntimeError("KV cache layout has not been registered")
-        keys: List[str] = []
-        addresses: List[List[int]] = []
-        sizes: List[List[int]] = []
-        pages = 0
-        for entry in transfers:
-            for page in entry.pages:
-                namespace = self._namespaces.get(page.layer_group_id)
-                if namespace is None:
-                    raise KeyError(
-                        f"layer group {page.layer_group_id} is not in the registered "
-                        "layout; the scheduler and worker disagree about the model"
-                    )
-                page_addresses, page_sizes = self._addressing.buffers(
-                    page.layer_group_id, page.page_index
-                )
-                keys.append(namespace.key(page.block_hash))
-                addresses.append(page_addresses)
-                sizes.append(page_sizes)
-                pages += 1
-        return keys, addresses, sizes, pages
+    def _resolve_save(self, transfers: Sequence[RequestTransfers]) -> _ResolvedSave:
+        """Resolve pages to save on this rank: page slots for the codec, else addresses."""
+        if self._codec is not None:
+            return self._resolve_pages(transfers, for_load=False)
+        return self._resolve(transfers, for_load=False)
+
+    def _resolve(self, transfers: Sequence[RequestTransfers], *, for_load: bool) -> _ResolvedPages:
+        """Expand per-request page transfers into parallel store call arguments.
+
+        Pages are resolved on this rank as `_resolve_pages` describes.
+
+        Returns:
+            Keys, addresses and sizes, one entry per page.
+        """
+        resolved = _ResolvedPages()
+        for key, layer_group_id, page_index in self._resolve_pages(transfers, for_load=for_load):
+            page_addresses, page_sizes = self._addressing.buffers(layer_group_id, page_index)
+            resolved.keys.append(key)
+            resolved.addresses.append(page_addresses)
+            resolved.sizes.append(page_sizes)
+        return resolved
 
     def shutdown(self) -> None:
         """Stop the save thread, then release what it was reading. Idempotent."""

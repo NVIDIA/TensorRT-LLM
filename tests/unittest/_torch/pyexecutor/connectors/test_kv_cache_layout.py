@@ -496,6 +496,80 @@ class TestKvCacheRegionAliasing(unittest.TestCase):
         )
 
 
+_ARENA_BASE = 0x10000
+_ARENA_BYTES = 4096
+_FIXED_BASE = 0x40000
+
+
+def _arena_manager(arena):
+    """A manager whose layer group 0 lives in a copy-based rebalancing arena and
+    group 1 in a fixed pool beside it, as ``build_kv_cache_layout_v2`` reads them.
+
+    Group 0's pool group reports 10 slots, the size of its current window; its
+    page indices are arena-wide slot ids.
+    """
+
+    def buffer(layer_id):
+        return unittest.mock.Mock(layer_id=layer_id, role="key")
+
+    def desc(layer_group_id, base, stride):
+        return unittest.mock.Mock(
+            layer_group_id=layer_group_id,
+            base=base,
+            size=64,
+            stride=stride,
+            buffers=[unittest.mock.Mock(id=buffer(layer_group_id), expansion=1)],
+        )
+
+    def pool_group(num_slots, layer_group_id):
+        variant = unittest.mock.Mock(layer_group_id=layer_group_id)
+        return unittest.mock.Mock(
+            num_slots=num_slots, slot_desc=unittest.mock.Mock(variants=[variant])
+        )
+
+    impl = unittest.mock.Mock(
+        init_config=unittest.mock.Mock(layers=[unittest.mock.Mock(window_size=None)] * 2),
+        pool_group_descs=[pool_group(10, 0), pool_group(6, 1)],
+        all_buffer_ids=[buffer(0), buffer(1)],
+        layer_grouping=[[0], [1]],
+    )
+    impl.get_aggregated_pages.return_value = [desc(0, _ARENA_BASE, 128), desc(1, _FIXED_BASE, 256)]
+    impl.get_gpu_arena_extent.return_value = arena
+    manager = unittest.mock.Mock(
+        spec=["impl", "pp_layers", "tokens_per_block", "dtype"],
+        impl=impl,
+        pp_layers=[0, 1],
+        tokens_per_block=8,
+        dtype=DataType.HALF,
+    )
+    return manager
+
+
+@pytest.mark.parametrize("has_bound_pools", [False, True])
+def test_arena_regions_span_the_whole_arena(has_bound_pools):
+    """An arena pool's page indices are arena-wide slot ids, not window-relative.
+
+    The window its pool group reports may start anywhere in the arena, and a
+    rebalance moves it, so the region must address every slot that fits in the
+    arena. A fixed pool beside the arena keeps its own slot count.
+    """
+    layout = build_kv_cache_layout_v2(_arena_manager((_ARENA_BASE, _ARENA_BYTES, has_bound_pools)))
+    (arena_region,) = layout.group(0).regions
+    (fixed_region,) = layout.group(1).regions
+    assert arena_region.num_slots == _ARENA_BYTES // 128
+    # Slot ids past the window are addressable, and still inside the arena.
+    last = arena_region.address_of(arena_region.num_slots - 1)
+    assert last + arena_region.stride <= _ARENA_BASE + _ARENA_BYTES
+    assert fixed_region.num_slots == 6
+    assert layout.has_bound_pools is has_bound_pools
+
+
+def test_without_an_arena_regions_keep_the_pool_group_slot_count():
+    layout = build_kv_cache_layout_v2(_arena_manager(None))
+    assert [group.regions[0].num_slots for group in layout.groups] == [10, 6]
+    assert layout.has_bound_pools is False
+
+
 @unittest.skipUnless(torch.cuda.is_available(), "allocates real device memory")
 class TestBuildKvCacheLayoutV2(unittest.TestCase):
     """The builder against a real cache manager."""

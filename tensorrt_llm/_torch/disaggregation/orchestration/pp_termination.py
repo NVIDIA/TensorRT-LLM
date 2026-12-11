@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-from typing import Callable
+from typing import Callable, List
 
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
 from tensorrt_llm._torch.pyexecutor.pp_utils import PPCommTag
@@ -27,6 +27,10 @@ class DisaggPPTerminationHandler:
 
     def terminate(self, request: LlmRequest):
         self._pending_termination[request.py_request_id] = request
+
+    def pending_requests(self) -> List[LlmRequest]:
+        """Requests handed to ``terminate`` whose resources are not freed yet."""
+        return list(self._pending_termination.values())
 
     @nvtx_range("_disagg_pp_termination_handler_sync")
     def terminate_pending_requests(self):

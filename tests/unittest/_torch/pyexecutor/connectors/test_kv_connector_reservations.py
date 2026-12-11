@@ -454,3 +454,39 @@ def test_allocation_fence_is_the_cache_managers(manager):
     manager.build_scheduler_output(ScheduledRequests(), None)
     manager.handle_metadata()
     assert manager.worker.get_allocation_fence() is None
+
+
+def test_manager_reports_connector_transfers_in_flight(manager):
+    """A save the manager accepted counts until get_finished retires it everywhere."""
+    manager.worker.has_inflight_transfers = lambda: False
+    assert not manager.has_inflight_transfers()
+
+    manager.new_async_requests.saving[7] = SimpleNamespace(request_id=7)
+    assert manager.has_inflight_transfers()
+    manager.new_async_requests.saving.clear()
+
+    # The worker's own transfers count too, and a worker that cannot say is busy.
+    del manager.worker.has_inflight_transfers
+    assert manager.has_inflight_transfers()
+
+
+def test_connectors_do_not_support_rebalancing_unless_they_say_so(manager):
+    assert manager.supports_kv_pool_rebalance is False
+    with manager.kv_pool_resize():
+        pass
+
+
+def test_page_index_lookup_is_the_cache_managers(manager):
+    def page_indices_by_layer_group(request_id):
+        return [[request_id, 7]]
+
+    cache_manager = SimpleNamespace(page_indices_by_layer_group=page_indices_by_layer_group)
+    manager.build_scheduler_output(ScheduledRequests(), cache_manager)
+    assert manager.worker.get_page_index_lookup() is None
+    manager.handle_metadata()
+    assert manager.worker.get_page_index_lookup()(3) == [[3, 7]]
+
+    # A manager that offers no lookup leaves the worker none to resolve with.
+    manager.build_scheduler_output(ScheduledRequests(), None)
+    manager.handle_metadata()
+    assert manager.worker.get_page_index_lookup() is None

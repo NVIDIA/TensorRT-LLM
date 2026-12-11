@@ -36,8 +36,20 @@ To implement a custom KV connector, you need to implement both the scheduler and
 
 from abc import ABC, abstractmethod
 from collections import defaultdict
+from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Callable, Dict, Iterable, List, Optional, Set, Tuple, TypeVar
+from typing import (
+    TYPE_CHECKING,
+    Callable,
+    Dict,
+    Iterable,
+    Iterator,
+    List,
+    Optional,
+    Set,
+    Tuple,
+    TypeVar,
+)
 
 import torch
 
@@ -64,6 +76,8 @@ _SchedulerResult = TypeVar("_SchedulerResult")
 
 #: See `KvCacheConnectorWorker.get_allocation_fence`.
 AllocationFence = Callable[[Iterable[int]], None]
+#: See `KvCacheConnectorWorker.get_page_index_lookup`.
+PageIndexLookup = Callable[[int], List[List[int]]]
 
 
 def _is_dummy_request(request: LlmRequest) -> bool:
@@ -222,6 +236,7 @@ class KvCacheConnectorWorker(ABC):
         self._llm_args = llm_args
         self._metadata = None
         self._allocation_fence: Optional[AllocationFence] = None
+        self._page_index_lookup: Optional[PageIndexLookup] = None
         super().__init__()
 
     def __init_subclass__(cls, **kwargs):
@@ -270,6 +285,57 @@ class KvCacheConnectorWorker(ABC):
             The fence, or None when the KV cache manager offers none.
         """
         return self._allocation_fence
+
+    def bind_page_index_lookup(self, lookup: Optional[PageIndexLookup]):
+        self._page_index_lookup = lookup
+
+    def get_page_index_lookup(self) -> Optional[PageIndexLookup]:
+        """A callable giving a request's current page indices on this rank.
+
+        Called with a request id, it returns that request's page slot indices per
+        layer group, by block ordinal, as
+        ``KVCacheManagerV2.get_page_indices_by_layer_group`` does. It reads this
+        rank's own KV cache manager at the time of the call, so a worker that
+        resolves pages through it uses where they are now rather than the
+        indices rank 0 reported when they were allocated.
+
+        Returns:
+            The lookup, or None when the KV cache manager offers none.
+        """
+        return self._page_index_lookup
+
+    def has_inflight_transfers(self) -> bool:
+        """Whether a transfer started by this worker may still touch the KV pools.
+
+        Per rank. The default is True: a worker that cannot say has to be
+        assumed busy.
+        """
+        return True
+
+    @property
+    def supports_kv_pool_rebalance(self) -> bool:
+        """Whether KV pool rebalancing may run while this worker is attached.
+
+        A rebalance moves pages between slots and can change the pools' slot
+        counts; with copy-based rebalancing the memory itself stays where it is.
+        A worker that says True resolves page indices when it uses them (see
+        `get_page_index_lookup`), keeps no transfer running across iterations
+        that `has_inflight_transfers` does not report, and handles any change to
+        its registrations in `kv_pool_resize`.
+
+        Must depend on configuration only, so that every rank answers the same:
+        the executor uses it in a rank-uniform gate. The default is False.
+        """
+        return False
+
+    @contextmanager
+    def kv_pool_resize(self) -> Iterator[None]:
+        """Bracket a KV pool rebalance's ``adjust()``.
+
+        Entered only after the executor's drain found no transfer in flight on
+        any rank; the body moves pages. The default does nothing.
+        """
+        yield
 
     def register_forward_pass_callable(self) -> Callable:
         """
@@ -946,6 +1012,7 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
 
         self._scheduler_output = None
         self._allocation_fence: Optional[AllocationFence] = None
+        self._page_index_lookup: Optional[PageIndexLookup] = None
         self.scheduler_output_manager = KvCacheConnectorSchedulerOutputManager()
         self.prefix_reservations_enabled = False
         self._prefix_capability = None
@@ -1698,6 +1765,7 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
         # Every page of this batch is allocated by now; see
         # `KvCacheConnectorWorker.get_allocation_fence`.
         self._allocation_fence = getattr(kv_cache_manager, "wait_allocation_fences", None)
+        self._page_index_lookup = getattr(kv_cache_manager, "page_indices_by_layer_group", None)
         self._scheduler_output.prefix_loads = [
             load
             for reservation_id, load in self._prefix_loads.items()
@@ -1760,6 +1828,8 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
 
         self.worker.bind_allocation_fence(self._allocation_fence)
         self._allocation_fence = None
+        self.worker.bind_page_index_lookup(self._page_index_lookup)
+        self._page_index_lookup = None
         self.worker.bind_connector_meta(metadata)
 
     def request_finished(
@@ -1819,6 +1889,36 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
             self.scheduler_output_manager.reset_request(req.request_id)
 
         return saving_async
+
+    @property
+    def supports_kv_pool_rebalance(self) -> bool:
+        """See `KvCacheConnectorWorker.supports_kv_pool_rebalance`."""
+        return self.worker.supports_kv_pool_rebalance
+
+    def has_inflight_transfers(self) -> bool:
+        """Whether this rank still has a connector transfer that touches the KV pools.
+
+        Per rank: the worker's own answer, or any load or save this manager has
+        accepted and not yet seen finish everywhere. A request saving
+        asynchronously keeps its pages until `get_finished` returns it, outside
+        the executor's active requests.
+        """
+        return (
+            self.worker.has_inflight_transfers()
+            or self.has_pending_loads()
+            or any(
+                requests.saving
+                for requests in (
+                    self.new_async_requests,
+                    self.pending_async_requests,
+                    self.local_finished_async_requests,
+                )
+            )
+        )
+
+    def kv_pool_resize(self):
+        """See `KvCacheConnectorWorker.kv_pool_resize`."""
+        return self.worker.kv_pool_resize()
 
     def has_outstanding_save(self, request_id: int) -> bool:
         """Whether a save this manager accepted for `request_id` is still open.
