@@ -443,12 +443,12 @@ class CapabilityCache:
                     f"max_request_bytes={max_request_bytes}"
                 )
 
-        if int(req.phase) != pb.common_pb2.PHASE_AGGREGATED:
-            raise ValueError(
-                f"phase={req.phase} is not supported (only aggregated requests are enabled)"
-            )
-        if req.HasField("disagg"):
-            raise ValueError("disaggregated requests are not supported on this engine client")
+        if int(req.phase) not in (
+            pb.common_pb2.PHASE_AGGREGATED,
+            pb.common_pb2.PHASE_CONTEXT_ONLY,
+            pb.common_pb2.PHASE_GENERATION_ONLY,
+        ):
+            raise ValueError(f"Unsupported request.phase={req.phase}")
         if req.HasField("lora"):
             raise ValueError("lora is not supported by this engine")
         if req.HasField("mm"):
@@ -569,6 +569,7 @@ class CapabilityCache:
 
         self._validate_scheduling(req)
         self._validate_kv(req)
+        self._validate_disagg(req)
 
     def _validate_sampling(self, req: ProtoMessage) -> None:
         if not req.HasField("sampling"):
@@ -731,6 +732,19 @@ class CapabilityCache:
         if sched.HasField("subagent_affinity_id"):
             if sc is None or not sc.subagent_affinity:
                 raise ValueError("sched.subagent_affinity_id is not supported by this engine")
+            parent_id = sched.subagent_affinity_id
+            if not parent_id.strip() or parent_id != parent_id.strip():
+                raise ValueError("sched.subagent_affinity_id must be non-empty and trimmed")
+            if caps.HasField("disagg") and caps.disagg.phases:
+                conv_id = sched.conversation_id if sched.HasField("conversation_id") else ""
+                if not conv_id.strip() or conv_id != conv_id.strip():
+                    raise ValueError(
+                        "sched.subagent_affinity_id requires a non-empty trimmed sched.conversation_id"
+                    )
+                if int(req.phase) != pb.common_pb2.PHASE_CONTEXT_ONLY:
+                    raise ValueError(
+                        "sched.subagent_affinity_id is supported on PHASE_CONTEXT_ONLY requests only"
+                    )
         if sched.HasField("conversation_id"):
             if sc is None or not sc.conversation_id:
                 raise ValueError("sched.conversation_id is not supported by this engine")
@@ -761,3 +775,82 @@ class CapabilityCache:
             max_hb = int(kc.hints.max_bytes)
             if max_hb > 0 and kv.hints.ByteSize() > max_hb:
                 raise ValueError(f"kv.hints size {kv.hints.ByteSize()} exceeds max_bytes={max_hb}")
+
+    def _validate_disagg(self, req: ProtoMessage) -> None:
+        caps = self._caps
+        phase = int(req.phase)
+        if phase == pb.common_pb2.PHASE_AGGREGATED:
+            if req.HasField("disagg"):
+                raise ValueError("disagg must not be set when phase is PHASE_AGGREGATED")
+            return
+        if not caps.HasField("disagg"):
+            raise ValueError(f"disagg phase={phase} is not supported by this engine")
+        dc = caps.disagg
+        if dc.phases and phase not in dc.phases:
+            raise ValueError(f"phase={phase} is not in engine CAP-15 phases={list(dc.phases)}")
+        if not req.HasField("disagg"):
+            raise ValueError(f"disagg params are required for phase={phase}")
+        dp = req.disagg
+        if phase == pb.common_pb2.PHASE_CONTEXT_ONLY:
+            if dp.schedule_style == pb.common_pb2.SCHEDULE_STYLE_UNSPECIFIED:
+                raise ValueError(
+                    "disagg.schedule_style must be explicitly set for PHASE_CONTEXT_ONLY"
+                )
+            if dc.schedule_styles and dp.schedule_style not in dc.schedule_styles:
+                raise ValueError(
+                    f"disagg.schedule_style={dp.schedule_style} not supported by engine"
+                )
+            if (
+                dp.schedule_style == pb.common_pb2.SCHEDULE_STYLE_GENERATION_FIRST
+                and not dp.HasField("request_id")
+            ):
+                raise ValueError(
+                    "disagg.request_id is required for PHASE_CONTEXT_ONLY with GENERATION_FIRST"
+                )
+        elif phase == pb.common_pb2.PHASE_GENERATION_ONLY:
+            if not dp.HasField("handoff") or not dp.handoff.handoff_bytes:
+                raise ValueError("disagg.handoff is required for PHASE_GENERATION_ONLY")
+            kv_check = pb.disagg_pb2.KvHandoff()
+            try:
+                kv_check.ParseFromString(dp.handoff.handoff_bytes)
+            except Exception as exc:
+                raise ValueError(f"invalid disagg.handoff payload: {exc}") from exc
+            gen_first = pb.common_pb2.SCHEDULE_STYLE_GENERATION_FIRST
+            dp_is_gen_first = dp.schedule_style == gen_first
+            kv_is_gen_first = kv_check.schedule_style == gen_first
+            if dp_is_gen_first != kv_is_gen_first:
+                raise ValueError(
+                    "disagg.schedule_style and disagg.handoff.schedule_style must agree "
+                    "on SCHEDULE_STYLE_GENERATION_FIRST"
+                )
+            if (
+                not kv_check.first_gen_tokens
+                and not dp_is_gen_first
+                and not kv_check.HasField("remote_tail_start")
+                and not dc.benchmark_gen_only
+            ):
+                raise ValueError(
+                    "disagg.handoff.first_gen_tokens must be non-empty for PHASE_GENERATION_ONLY"
+                )
+            if dc.max_handoff_bytes > 0:
+                hsize = dp.handoff.ByteSize()
+                if hsize > dc.max_handoff_bytes:
+                    raise ValueError(
+                        f"disagg.handoff size {hsize} exceeds CAP-15 "
+                        f"max_handoff_bytes={dc.max_handoff_bytes}"
+                    )
+        sp = req.sampling if req.HasField("sampling") else None
+        if sp is not None:
+            num_seq = int(sp.num_sequences) if sp.num_sequences else 1
+            max_disagg_n = int(dc.max_num_sequences) if dc.max_num_sequences else 1
+            if num_seq > max_disagg_n:
+                raise ValueError(
+                    f"sampling.num_sequences={num_seq} exceeds disagg "
+                    f"max_num_sequences={max_disagg_n}"
+                )
+            beam_w = int(sp.beam_width) if sp.beam_width else 1
+            max_disagg_beam = int(dc.max_beam_width) if dc.max_beam_width else 1
+            if beam_w > max_disagg_beam:
+                raise ValueError(
+                    f"sampling.beam_width={beam_w} exceeds disagg max_beam_width={max_disagg_beam}"
+                )

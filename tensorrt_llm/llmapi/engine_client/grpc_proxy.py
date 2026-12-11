@@ -37,6 +37,7 @@ from tensorrt_llm.executor.zmq_wire.codec import (
     ZmqStepResponse,
     ZmqStepResult,
     _decode_frame_rows,
+    _resolve_finish_reason_enum,
 )
 from tensorrt_llm.llmapi.engine_client.executor import GenerationExecutor
 from tensorrt_llm.llmapi.engine_client.grpc.capabilities import CapabilityCache
@@ -1762,7 +1763,8 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
         n_rows = len(remapped_rows)
         while idx < n_rows:
             row = remapped_rows[idx]
-            if int(row.finish) == pb.common_pb2.FINISH_REASON_CONTEXT_DONE:
+            is_context_done_batch = int(row.finish) == pb.common_pb2.FINISH_REASON_CONTEXT_DONE
+            if is_context_done_batch:
                 batch = [row]
                 cid = int(row.handle)
                 idx += 1
@@ -1790,8 +1792,32 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
                     unlink_shm=False,
                     failed_handles_out=row_errors,
                 )
+                max_tokens = (
+                    getattr(getattr(gen_res, "sampling_params", None), "max_tokens", None)
+                    if is_context_done_batch and gen_res is not None
+                    else None
+                )
+                length_reason = (
+                    _resolve_finish_reason_enum(int(pb.common_pb2.FINISH_REASON_LENGTH))
+                    if max_tokens is not None and max_tokens > 0
+                    else None
+                )
                 for step_rsp in decoded_batch:
                     if not step_rsp.has_error():
+                        if length_reason is not None and isinstance(step_rsp.result, ZmqStepResult):
+                            step_res = step_rsp.result
+                            out_tokens = step_res.output_token_ids or ()
+                            if step_res.finish_reasons and out_tokens:
+                                updated = list(step_res.finish_reasons)
+                                for b_idx, fr in enumerate(updated):
+                                    if (
+                                        b_idx < len(out_tokens)
+                                        and len(out_tokens[b_idx]) >= max_tokens
+                                        and getattr(fr, "value", fr)
+                                        == int(ZmqFinishReason.NOT_FINISHED)
+                                    ):
+                                        updated[b_idx] = length_reason
+                                step_res.finish_reasons = updated
                         self._reassemble_step_fragments(step_rsp)
                 step_rsps.extend(decoded_batch)
             except (

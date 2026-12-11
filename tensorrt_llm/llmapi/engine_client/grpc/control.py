@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import datetime
 import json
+from collections.abc import Sequence
 
 import grpc
 from google.protobuf.message import Message as ProtoMessage
@@ -288,3 +289,30 @@ class ControlClient:
         if since_iter is not None:
             req.since_iter = int(since_iter)
         return await self._stub.GetIterationStats(req, timeout=self._eff_timeout(timeout))
+
+    async def release_handoffs(
+        self,
+        keys: Sequence[tuple[str, int] | ProtoMessage],
+        *,
+        timeout: float | None = None,
+    ) -> ProtoMessage:
+        items = []
+        for item in keys:
+            if isinstance(item, tuple):
+                items.append(
+                    pb.disagg_pb2.HandoffKey(
+                        ctx_instance_id=str(item[0]),
+                        disagg_request_id=int(item[1]),
+                    )
+                )
+            else:
+                items.append(item)
+        req = pb.control_pb2.ReleaseHandoffsRequest(items=items)
+        return await self._stub.ReleaseHandoffs(req, timeout=self._eff_timeout(timeout))
+
+    async def get_transceiver_state(self, *, timeout: float | None = None) -> bytes:
+        resp = await self._stub.GetTransceiverState(
+            pb.control_pb2.GetTransceiverStateRequest(),
+            timeout=self._eff_timeout(timeout),
+        )
+        return bytes(resp.state)

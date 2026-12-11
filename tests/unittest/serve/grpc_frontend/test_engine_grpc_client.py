@@ -55,6 +55,13 @@ from tensorrt_llm.llmapi.engine_client.grpc.frame_decoder import (
     decode_prompt_logprobs_proto,
     finish_reason_to_str,
 )
+from tensorrt_llm.llmapi.engine_client.grpc.handoff import (
+    ClientDisaggregatedParams,
+    ClientScheduleStyle,
+    disaggregated_params_to_proto,
+    signed_handoff_to_disaggregated_params,
+    signed_handoff_to_http_dict,
+)
 from tensorrt_llm.llmapi.engine_client.grpc.request_mapper import (
     RequestMapper,
     apply_prompt_truncation,
@@ -353,9 +360,15 @@ def test_request_mapper_and_capability_validation() -> None:
     with pytest.raises(ValueError, match="sampling.temperature"):
         mapper.prepare_request(handle=9, prompt_token_ids=[1, 2], sampling_params=sp_bad_temp)
 
-    # Disagg / LoRA / Beam / ThinkingBudget / MM are rejected cleanly on the aggregated client.
-    with pytest.raises(ValueError, match="disaggregated_params"):
-        mapper.prepare_request(handle=10, prompt_token_ids=[1, 2], disaggregated_params=object())
+    # Disagg on an engine without CAP-15 fails fast; LoRA / Beam / ThinkingBudget are rejected.
+    with pytest.raises(ValueError, match="disagg"):
+        mapper.prepare_request(
+            handle=10,
+            prompt_token_ids=[1, 2],
+            disaggregated_params=ClientDisaggregatedParams(
+                request_type="context_only", disagg_request_id=42
+            ),
+        )
     with pytest.raises(ValueError, match="lora_request"):
         mapper.prepare_request(handle=11, prompt_token_ids=[1, 2], lora_request=object())
     with pytest.raises(ValueError, match="beam search"):
@@ -4696,3 +4709,310 @@ def test_session_apply_submit_ack_batch_seq_zero_with_multiple_inflight_batches(
             await channel.close()
 
     asyncio.run(_run())
+
+
+def _make_disagg_caps() -> pb.capabilities_pb2.Capabilities:
+    caps = _make_caps()
+    caps.sched.queue_age = True
+    caps.sched.subagent_affinity = True
+    caps.sched.conversation_id = True
+    caps.disagg.CopyFrom(
+        pb.capabilities_pb2.DisaggCapabilities(
+            phases=[
+                pb.common_pb2.PHASE_AGGREGATED,
+                pb.common_pb2.PHASE_CONTEXT_ONLY,
+                pb.common_pb2.PHASE_GENERATION_ONLY,
+            ],
+            schedule_styles=[
+                pb.common_pb2.SCHEDULE_STYLE_CONTEXT_FIRST,
+                pb.common_pb2.SCHEDULE_STYLE_GENERATION_FIRST,
+            ],
+            transfer_backend="nvlink_fabric",
+            instance_id="ctx-0",
+            rendezvous=[
+                pb.disagg_pb2.RendezvousTicket(
+                    ctx_instance_id="ctx-0",
+                    transfer_backend="nvlink_fabric",
+                    endpoint="tcp://10.0.0.1:29700",
+                    attention_dp_rank=0,
+                )
+            ],
+            max_handoff_bytes=4096,
+            kv_transfer_timeout_ms=5000,
+            supports_release=True,
+            max_num_sequences=1,
+            max_beam_width=1,
+        )
+    )
+    return caps
+
+
+def test_disagg_handoff_round_trip_request_mapping_and_validation() -> None:
+    """Verify CAP-15 validation, KvHandoff unpack/pack round-trip, and FrameDecoder handoff."""
+    kv = pb.disagg_pb2.KvHandoff(
+        disagg_request_id=9001,
+        ctx_instance_id="ctx-0",
+        ctx_engine_request_id=77,
+        ctx_dp_rank=2,
+        ctx_endpoint="tcp://10.0.0.1:29700",
+        transfer_backend="nvlink_fabric",
+        opaque_state=b"\xde\xad\xbe\xef",
+        first_gen_tokens=[15],
+        draft_tokens=[16, 17],
+        schedule_style=pb.common_pb2.SCHEDULE_STYLE_CONTEXT_FIRST,
+        engine_state=b"dsv4-state",
+    )
+    signed = wire_codec.sign_handoff(kv, key=None, key_id="")
+    prefill_usage = pb.common_pb2.PrefillUsage(prompt_tokens=12, cached_tokens=4)
+
+    unpacked = signed_handoff_to_disaggregated_params(signed, prefill_usage=prefill_usage)
+    assert unpacked.request_type == "context_only"
+    assert unpacked.disagg_request_id == 9001
+    assert unpacked.ctx_request_id == 77
+    assert unpacked.ctx_dp_rank == 2
+    assert unpacked.ctx_info_endpoint == "tcp://10.0.0.1:29700"
+    assert unpacked.opaque_state == b"\xde\xad\xbe\xef"
+    assert unpacked.first_gen_tokens == [15]
+    assert unpacked.draft_tokens == [16, 17]
+    assert unpacked.ctx_usage == {
+        "prompt_tokens": 12,
+        "completion_tokens": 0,
+        "total_tokens": 12,
+        "prompt_tokens_details": {"cached_tokens": 4},
+    }
+    assert unpacked.engine_state == b"dsv4-state"
+
+    http_dict = signed_handoff_to_http_dict(signed, prefill_usage=prefill_usage)
+    assert http_dict["disagg_request_id"] == 9001
+    assert http_dict["ctx_request_id"] == 77
+    assert http_dict["first_gen_tokens"] == [15]
+    assert http_dict["draft_tokens"] == [16, 17]
+    assert http_dict["encoded_opaque_state"] is not None
+
+    # Pack back into PHASE_GENERATION_ONLY and verify RequestMapper + CAP-15 validation.
+    unpacked.request_type = "generation_only"
+    unpacked.orig_elapsed_s = 0.25
+    caps = _make_disagg_caps()
+    mapper = RequestMapper(
+        CapabilityCache(caps), tokenizer=_DummyTokenizer(), server_role="CONTEXT"
+    )
+
+    ctx_mapped = mapper.prepare_request(
+        handle=100,
+        prompt_token_ids=[1, 2, 3],
+        sampling_params=SimpleNamespace(max_tokens=8),
+        disaggregated_params=ClientDisaggregatedParams(
+            request_type="context_only",
+            disagg_request_id=9001,
+            schedule_style=ClientScheduleStyle.CONTEXT_FIRST,
+        ),
+        conversation_params=SimpleNamespace(conversation_id="conv-1"),
+        scheduling_params=SimpleNamespace(subagent_affinity_id="parent-1"),
+        validate=True,
+    )
+    assert ctx_mapped.request.phase == pb.common_pb2.PHASE_CONTEXT_ONLY
+    assert ctx_mapped.request.disagg.request_id == 9001
+    assert ctx_mapped.request.disagg.schedule_style == pb.common_pb2.SCHEDULE_STYLE_CONTEXT_FIRST
+    assert ctx_mapped.request.sched.subagent_affinity_id == "parent-1"
+
+    gen_mapped = mapper.prepare_request(
+        handle=101,
+        prompt_token_ids=[1, 2, 3],
+        sampling_params=SimpleNamespace(max_tokens=8),
+        disaggregated_params=unpacked,
+        validate=True,
+    )
+    assert gen_mapped.request.phase == pb.common_pb2.PHASE_GENERATION_ONLY
+    assert gen_mapped.request.queue_age_us == 250_000
+    assert gen_mapped.request.disagg.request_id == 9001
+    assert gen_mapped.request.disagg.prefill_usage.prompt_tokens == 12
+    assert gen_mapped.request.disagg.prefill_usage.cached_tokens == 4
+    repacked_kv = pb.disagg_pb2.KvHandoff()
+    repacked_kv.ParseFromString(gen_mapped.request.disagg.handoff.handoff_bytes)
+    assert list(repacked_kv.first_gen_tokens) == [15]
+    assert list(repacked_kv.draft_tokens) == [16, 17]
+    assert repacked_kv.engine_state == b"dsv4-state"
+
+    # subagent_affinity_id is forbidden outside PHASE_CONTEXT_ONLY.
+    with pytest.raises(ValueError, match="PHASE_CONTEXT_ONLY"):
+        mapper.prepare_request(
+            handle=102,
+            prompt_token_ids=[1, 2, 3],
+            sampling_params=SimpleNamespace(max_tokens=8),
+            conversation_params=SimpleNamespace(conversation_id="conv-1"),
+            scheduling_params=SimpleNamespace(subagent_affinity_id="parent-1"),
+            validate=True,
+        )
+
+    # GENERATION_ONLY without first_gen_tokens fails unless gen-first / remote_tail / benchmark.
+    phase_missing, dp_missing = disaggregated_params_to_proto(
+        ClientDisaggregatedParams(request_type="generation_only", disagg_request_id=9002),
+        transfer_backend="nvlink_fabric",
+    )
+    assert phase_missing == pb.common_pb2.PHASE_GENERATION_ONLY
+    assert dp_missing is not None
+    with pytest.raises(ValueError, match="first_gen_tokens"):
+        CapabilityCache(caps).validate_request(
+            pb.request_pb2.Request(
+                handle=103,
+                prompt_tokens=[1, 2],
+                phase=phase_missing,
+                disagg=dp_missing,
+                stop=pb.request_pb2.StopParams(end_id=2, pad_id=0, max_tokens=4),
+            )
+        )
+
+    # FrameDecoder extracts RowExtra.handoff on FINISH_REASON_CONTEXT_DONE.
+    frame = wire_codec.encode_frame(
+        [
+            wire_codec.FrameRow(
+                handle=100,
+                seq=0,
+                tokens=[],
+                finish=pb.common_pb2.FINISH_REASON_CONTEXT_DONE,
+                row_flags=(
+                    wire_codec.ROW_FLAG_FIRST_ROW
+                    | wire_codec.ROW_FLAG_SEQ_FINAL
+                    | wire_codec.ROW_FLAG_REQUEST_DONE
+                    | wire_codec.ROW_FLAG_HAS_EXTRA
+                ),
+                extra=pb.output_pb2.RowExtra(
+                    handoff=signed,
+                    final_info=pb.output_pb2.FinalInfo(prefill_usage=prefill_usage),
+                ),
+            )
+        ],
+        frame_seq=1,
+    )
+    decoded = FrameDecoder().decode(frame)
+    assert len(decoded) == 1
+    assert decoded[0].finish == pb.common_pb2.FINISH_REASON_CONTEXT_DONE
+    assert decoded[0].handoff is not None
+    assert decoded[0].handoff.handoff_bytes == signed.handoff_bytes
+
+
+def test_control_client_release_handoffs_and_get_transceiver_state() -> None:
+    """Verify ControlClient CTL-08 ReleaseHandoffs and CTL-09 GetTransceiverState."""
+
+    async def _run() -> None:
+        recorded: dict[str, object] = {}
+
+        class _DisaggControlSvc(grpc_stubs.ControlServiceServicer):
+            async def ReleaseHandoffs(self, request, context):
+                recorded["items"] = [
+                    (item.ctx_instance_id, int(item.disagg_request_id)) for item in request.items
+                ]
+                return pb.control_pb2.ReleaseHandoffsResponse(
+                    results=[
+                        pb.control_pb2.ReleaseHandoffResult(
+                            key=item,
+                            status=pb.control_pb2.RELEASE_HANDOFF_STATUS_RELEASED,
+                        )
+                        for item in request.items
+                    ]
+                )
+
+            async def GetTransceiverState(self, request, context):
+                return pb.control_pb2.GetTransceiverStateResponse(state=b"transceiver-blob")
+
+        server = grpc.aio.server()
+        grpc_stubs.add_ControlServiceServicer_to_server(_DisaggControlSvc(), server)
+        port = server.add_insecure_port("127.0.0.1:0")
+        await server.start()
+
+        channel = grpc.aio.insecure_channel(f"127.0.0.1:{port}")
+        try:
+            ctrl = ControlClient(channel, timeout=5.0)
+            resp = await ctrl.release_handoffs([("ctx-0", 11), ("ctx-0", 22)])
+            assert len(resp.results) == 2
+            assert all(
+                r.status == pb.control_pb2.RELEASE_HANDOFF_STATUS_RELEASED for r in resp.results
+            )
+            assert recorded == {"items": [("ctx-0", 11), ("ctx-0", 22)]}
+            state = await ctrl.get_transceiver_state()
+            assert state == b"transceiver-blob"
+        finally:
+            await channel.close()
+            await server.stop(grace=0.5)
+
+    asyncio.run(_run())
+
+
+def test_grpc_proxy_context_done_normalizes_finish_reason_at_max_tokens() -> None:
+    """CONTEXT_DONE rows reaching max_tokens emit FinishReason.LENGTH instead of NOT_FINISHED."""
+    import threading
+    from types import SimpleNamespace
+
+    from tensorrt_llm.executor.request import GenerationRequest
+    from tensorrt_llm.executor.zmq_wire.codec import ZmqFinishReason
+    from tensorrt_llm.llmapi.engine_client.grpc_proxy import GenerationExecutorGrpcProxy
+    from tensorrt_llm.llmapi.engine_client.result import GenerationResult
+    from tensorrt_llm.sampling_params import SamplingParams
+
+    def _run_case(max_tokens: int) -> int:
+        p = object.__new__(GenerationExecutorGrpcProxy)
+        p.endpoint = "127.0.0.1:50051"
+        p._results_lock = threading.Lock()
+        p._results = {}
+        p._client_to_handle = {}
+        p._handle_to_client = {}
+        p._client_session_gen = {}
+        p._stop_entries_by_client = {}
+        p._frag_states = {}
+        p._wire_decode_logged_handles = set()
+        p._control = None
+        p._session = None
+        p._session_gen = 1
+        p._closing = False
+        p._engine_dead = False
+        p._engine_lost_notified = False
+        p._engine_lost_error = None
+        p._llm_args = None
+        p._max_queued_responses = 16384
+        p._loop = None
+        p._thread = threading.current_thread()
+        p._cap_notice_gen = 0
+        p._server_info_cache = None
+        p._capabilities = CapabilityCache()
+        p.postproc_config = SimpleNamespace(num_postprocess_workers=0)
+
+        req = GenerationRequest(
+            prompt_token_ids=[1, 2],
+            sampling_params=SamplingParams(max_tokens=max_tokens, end_id=2, pad_id=0),
+            streaming=True,
+        )
+        req.set_id(1)
+        res = GenerationResult(req, background_error_handler=p._handle_background_error, executor=p)
+        p._results[1] = res
+        p._client_to_handle[1] = 11
+        p._handle_to_client[11] = 1
+        p._client_session_gen[1] = 1
+
+        kv = pb.disagg_pb2.KvHandoff(
+            disagg_request_id=77,
+            ctx_instance_id="ctx-0",
+            ctx_engine_request_id=11,
+            transfer_backend="nvlink_fabric",
+            first_gen_tokens=[42],
+        )
+        signed = wire_codec.sign_handoff(kv, key=None, key_id="")
+        row = wire_codec.FrameRow(
+            handle=11,
+            seq=0,
+            tokens=[42],
+            finish=pb.common_pb2.FINISH_REASON_CONTEXT_DONE,
+            row_flags=(
+                wire_codec.ROW_FLAG_FIRST_ROW
+                | wire_codec.ROW_FLAG_SEQ_FINAL
+                | wire_codec.ROW_FLAG_REQUEST_DONE
+                | wire_codec.ROW_FLAG_HAS_EXTRA
+            ),
+            extra=pb.output_pb2.RowExtra(handoff=signed),
+        )
+        p._on_frame_rows(1, [row])
+        step_rsp = res.queue.get_nowait()
+        fr = step_rsp.result.finish_reasons[0]
+        return int(getattr(fr, "value", fr))
+
+    assert _run_case(max_tokens=1) == int(ZmqFinishReason.LENGTH)
+    assert _run_case(max_tokens=4) == int(ZmqFinishReason.NOT_FINISHED)
