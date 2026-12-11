@@ -1007,17 +1007,20 @@ def test_registered_multimodal_breakable_cuda_graph_support() -> None:
     from _torch.helpers import check_breakable_prefill_startup, make_stand_in_multimodal_model
 
     from tensorrt_llm._torch.models._arch_index import MODEL_ARCH_TO_MODULE
+    from tensorrt_llm._torch.models.modeling_musespark_open import MuseSparkOpenForCausalLM
     from tensorrt_llm._torch.models.modeling_utils import (
         DecoderModelForCausalLM,
         get_registered_model_class,
     )
 
+    # A decoder without an architecture registration of its own is given as its class.
     expected_decoders = {
         "Cosmos3EdgeForConditionalGeneration": "Cosmos3EdgeForCausalLM",
         "Cosmos3ForConditionalGeneration": "Qwen3ForCausalLM",
         "Exaone4_5_ForConditionalGeneration": "Exaone4ForCausalLM",
         "Gemma4ForConditionalGeneration": "Gemma4ForCausalLM",
         "Gemma4UnifiedForConditionalGeneration": "Gemma4ForCausalLM",
+        "MuseSparkForConditionalGeneration": MuseSparkOpenForCausalLM,
         "NemotronH_Nano_Omni_Reasoning_V3": "NemotronHForCausalLM",
         "NemotronH_Nano_VL_V2": "NemotronHForCausalLM",
         "NemotronH_Omni_Reasoning_V3": "NemotronHForCausalLM",
@@ -1041,7 +1044,9 @@ def test_registered_multimodal_breakable_cuda_graph_support() -> None:
             with pytest.raises(ValueError, match=f"does not support {model.__name__}"):
                 check_breakable_prefill_startup(wrapper)
             continue
-        decoder = get_registered_model_class(expected_decoders[arch])
+        decoder = expected_decoders[arch]
+        if isinstance(decoder, str):
+            decoder = get_registered_model_class(decoder)
         assert decoder is not None, arch
         wrapper = make_stand_in_multimodal_model(model, decoder, torch.nn.Identity())
         check_breakable_prefill_startup(wrapper)

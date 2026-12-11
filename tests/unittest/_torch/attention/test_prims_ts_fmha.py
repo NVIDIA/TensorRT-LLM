@@ -15,7 +15,7 @@
 
 import math
 from collections.abc import Iterator
-from dataclasses import asdict, replace
+from dataclasses import MISSING, asdict, fields, replace
 from types import SimpleNamespace
 from unittest.mock import Mock, create_autospec
 
@@ -29,7 +29,7 @@ import tensorrt_llm._torch.attention.backends.prims_ts as prims_ts_package
 import tensorrt_llm._torch.attention.backends.prims_ts.context as prims_context_module
 import tensorrt_llm._torch.attention.backends.prims_ts.decode as prims_decode_module
 import tensorrt_llm._torch.attention.backends.prims_ts.mla_decode as prims_mla_module
-from tensorrt_llm._torch.attention.backends.fmha.fallback import FallbackFmha
+from tensorrt_llm._torch.attention.backends.fmha.fallback import NATIVE_FMHA_LIBS
 from tensorrt_llm._torch.attention.backends.fmha.interface import FmhaPhase
 from tensorrt_llm._torch.attention.backends.fmha.phased import FmhaParams
 from tensorrt_llm._torch.attention.backends.fmha.prims_ts import PrimsTSFmha
@@ -1232,7 +1232,8 @@ def test_unsupported_cutlass_compiler_excludes_prims_ts_from_fmha_selection(
         if fmha_cls.is_available(_Attention())
     ]
 
-    assert available_classes == [FallbackFmha]
+    assert available_classes
+    assert all(fmha_cls in NATIVE_FMHA_LIBS for fmha_cls in available_classes)
     target_version.assert_called_once_with(min_version="13.3")
 
 
@@ -2176,6 +2177,84 @@ def test_workspace_allocation_change_invalidates_only_workspace_bound_wrappers()
     assert fmha._mla_decode_wrappers == {}
 
 
+def _plan_state_with(state_type: type, **values: object) -> object:
+    """A ``state_type`` plan state holding ``values``, with None in its other required fields."""
+    required = {
+        field.name: None
+        for field in fields(state_type)
+        if field.default is MISSING and field.default_factory is MISSING
+    }
+    return state_type(**{**required, **values})
+
+
+def test_workspace_grown_in_place_rebinds_the_cached_decode_plans(monkeypatch) -> None:
+    """A workspace grown in place (a later CUDA graph warmup shape resized the same tensor) keeps
+    every cached decode plan: its views are bound again on the new allocation without planning, a
+    standard decode's at the tail its batch reserves and an MLA decode's on the whole workspace.
+    This is safe inside a capture, which then finds each shape the warmup-only pass planned. A plan
+    whose scratch no longer fits is dropped."""
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    decode_layout = prims_decode_module._make_decode_workspace_layout(
+        ((2, 4), (2,), (4,)), torch.bfloat16, use_separate_reduction_kernel=False
+    )
+    mla_layout = prims_mla_module._make_mla_workspace_layout(64, 1, 1, include_lse=False)
+    scratch = decode_layout.total_bytes
+    # Sizes off the 32-byte grid, so the tail's offset rounds down to it.
+    before, after = max(scratch, mla_layout.total_bytes) + 100, 3 * scratch + 1000
+    attn = _Attention()
+    fmha = PrimsTSFmha(attn)
+    workspace = torch.empty(before, dtype=torch.uint8)
+    fmha._update_workspace_allocation(workspace)
+    tail = workspace[(before - scratch) // 32 * 32 :][:scratch]
+    decode = Mock()
+    decode._plan_state = _plan_state_with(
+        prims_decode_module._DecodePlanState,
+        device=workspace.device,
+        workspace_buffer=tail,
+        workspace_layout=decode_layout,
+        workspace=prims_decode_module._bind_decode_workspace(tail, decode_layout),
+    )
+    mla = Mock()
+    mla._plan_state = _plan_state_with(
+        prims_mla_module._MLADecodePlanState,
+        device=workspace.device,
+        workspace_buffer=workspace,
+        workspace_layout=mla_layout,
+        workspace_views=prims_mla_module._bind_mla_workspace(workspace, mla_layout),
+    )
+    fmha._decode_wrappers[4] = decode
+    fmha._mla_decode_wrappers[(4, 1)] = mla
+
+    workspace.resize_(after)
+    fmha._update_workspace_allocation(workspace)
+
+    decode.plan.assert_not_called()
+    mla.plan.assert_not_called()
+    assert fmha._decode_wrappers == {4: decode}
+    assert fmha._mla_decode_wrappers == {(4, 1): mla}
+    tail = workspace[(after - scratch) // 32 * 32 :][:scratch]
+    assert tail.numel() == scratch
+    state = decode._plan_state
+    assert (state.workspace_buffer.data_ptr(), state.workspace_buffer.numel()) == (
+        tail.data_ptr(),
+        scratch,
+    )
+    views = prims_decode_module._bind_decode_workspace(tail, decode_layout)
+    assert state.workspace.partial_o.data_ptr() == views.partial_o.data_ptr()
+    assert state.workspace.split_kv_counter.data_ptr() == views.split_kv_counter.data_ptr()
+    state = mla._plan_state
+    assert (state.workspace_buffer.data_ptr(), state.workspace_buffer.numel()) == (
+        workspace.data_ptr(),
+        after,
+    )
+    assert state.workspace_views.kernel_workspace.data_ptr() == workspace.data_ptr()
+
+    workspace.resize_(16)
+    fmha._update_workspace_allocation(workspace)
+    assert fmha._decode_wrappers == {}
+    assert fmha._mla_decode_wrappers == {}
+
+
 def _get_test_mla_wrapper(
     fmha: PrimsTSFmha,
     block_tables: torch.Tensor,
@@ -2936,6 +3015,7 @@ def test_mla_workspace_size_cache_tracks_request_geometry(
         tokens_per_block=32,
     )
     workspace = torch.empty(0, dtype=torch.uint8)
+    q = forward_args = None
     for index, (batch, query_width) in enumerate(((2, 1), (2, 6), (4, 8), (2, 1))):
         metadata.num_generations = batch
         metadata.max_num_requests = 4 * (index + 1)
@@ -2956,6 +3036,7 @@ def test_mla_workspace_size_cache_tracks_request_geometry(
     assert all(call.kwargs["validate"] is False for call in workspace_size.call_args_list)
     assert all(call.kwargs["cp_world"] == 1 for call in workspace_size.call_args_list)
     assert all(call.kwargs["cp_interleave_size"] == 1 for call in workspace_size.call_args_list)
+    assert q is not None and forward_args is not None
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
     fmha.prepare_workspace(q, None, None, metadata, forward_args, workspace)
     assert workspace_size.call_count == 3

@@ -25,6 +25,8 @@ from typing import Optional
 from unittest.mock import Mock
 
 import pytest
+from test_common.host_cache_manager import make_host_cache_manager
+from test_common.llm_request_stubs import make_llm_request_stub
 
 import tensorrt_llm._torch.disaggregation.native.transfer as transfer_mod
 import tensorrt_llm._torch.disaggregation.transceiver as transceiver_mod
@@ -48,8 +50,11 @@ from tensorrt_llm._torch.disaggregation.native.transfer import (
 )
 from tensorrt_llm._torch.disaggregation.transceiver import KvCacheTransceiverV2
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
-from tensorrt_llm.bindings import LlmRequestState
+from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
+from tensorrt_llm.bindings import LlmRequestState, SamplingConfig
 from tensorrt_llm.disaggregated_params import DisaggregatedParams
+from tensorrt_llm.llmapi.llm_args import CacheTransceiverConfig
+from tensorrt_llm.mapping import Mapping
 
 pytestmark = pytest.mark.cpu_only
 
@@ -351,7 +356,7 @@ def test_timeout_description_selects_local_session_without_polling(context: bool
     session.wait_complete = Mock(side_effect=AssertionError("timeout description must not poll"))
     transceiver = _make_transceiver({16: session} if context else {})
     transceiver._recv_sessions = {} if context else {16: session}
-    req = SimpleNamespace(
+    req = make_llm_request_stub(
         py_request_id=16,
         request_id=16,
         py_disaggregated_params=None,
@@ -503,6 +508,7 @@ def test_context_transfer_status_never_sent_no_sync_is_a_noop() -> None:
 
 def test_gen_transfer_status_enters_consensus_when_sync_required() -> None:
     transceiver = object.__new__(KvCacheTransceiverV2)
+    transceiver._init_receive_cancellation_state()
     transceiver._ever_had_recv_session = False
     transceiver._gen_need_sync = True
     transceiver._init_gen_idle_poll(False)
@@ -923,11 +929,11 @@ def test_tx_session_first_send_anchors_deadline_once(monkeypatch) -> None:
     )
 
     assert session._deadline_monotonic_s is None
-    session.send(Mock(is_last=False))
+    session.send((Mock(is_last=False)))
     assert session._deadline_monotonic_s == 12.0
 
     clock.advance(0.5)
-    session.send(Mock(is_last=False))
+    session.send((Mock(is_last=False)))
     assert session._deadline_monotonic_s == 12.0
     assert sender.dispatch_task.call_count == 2
     session.close()
@@ -945,6 +951,9 @@ def _make_cache_config(**overrides) -> SimpleNamespace:
         kv_transfer_sender_future_timeout_ms=1_000,
         kv_cache_bounce_size_mb=0,
         agent_bounce_params=None,
+        nixl_progress_thread_delay_us=2000,
+        nixl_num_workers=None,
+        enable_nixl_numa_affinity=True,
         enable_pipelined_transfer=False,
     )
     fields.update(overrides)
@@ -977,15 +986,23 @@ def _construct_worker_config(
     monkeypatch.setattr(
         KvCacheTransceiverV2,
         "_broadcast_instance_name",
-        lambda _self: "ctx",
+        (lambda _self: "ctx"),
     )
     monkeypatch.setattr(
         KvCacheTransceiverV2,
         "_broadcast_context_endpoint",
-        lambda _self: "endpoint",
+        (lambda _self: "endpoint"),
     )
-    monkeypatch.setattr(KvCacheTransceiverV2, "_init_sync_policy", lambda _self: None)
-    monkeypatch.setattr(KvCacheTransceiverV2, "_exchange_rank_info", lambda _self: None)
+    monkeypatch.setattr(
+        KvCacheTransceiverV2,
+        "_init_sync_policy",
+        (lambda _self: None),
+    )
+    monkeypatch.setattr(
+        KvCacheTransceiverV2,
+        "_exchange_rank_info",
+        (lambda _self: None),
+    )
     # Everything the constructor can reach, not only what it reaches with these values: the
     # world-size and helix reads sit behind an env check, a monkeypatch and `cp_size == 1`.
     mapping = SimpleNamespace(
@@ -1003,7 +1020,7 @@ def _construct_worker_config(
     KvCacheTransceiverV2(
         mapping=mapping,
         dist=Mock(allgather=Mock(side_effect=allgather or (lambda value: [value] * world_size))),
-        kv_cache_manager=Mock(spec=KVCacheManagerV2, max_batch_size=4, is_disagg=False),
+        kv_cache_manager=make_host_cache_manager(max_batch_size=4),
         cache_transceiver_config=cache_config,
     )
 
@@ -1061,14 +1078,27 @@ def test_transceiver_activates_fail_stop_only_for_ownership_bridge(
     """Only an opt-in bridge with a qualified executor world enables fail-stop."""
     from tensorrt_llm._torch.disaggregation import transceiver as transceiver_module
 
+    def _mock_bridge_profile(
+        mapping: Mapping,
+        kv_cache_manager: KVCacheManagerV2,
+        cache_transceiver_config: CacheTransceiverConfig,
+        *,
+        enabled: bool | None = None,
+    ) -> bool:
+        return ownership_enabled
+
     monkeypatch.setattr(
         transceiver_module,
         "_validate_fp4_mla_bridge_profile",
-        lambda *_args: ownership_enabled,
+        _mock_bridge_profile,
     )
     communicator = Mock()
     qualify_world = Mock(return_value=communicator)
-    monkeypatch.setattr(transceiver_module, "_retirement_executor_comm", qualify_world)
+    monkeypatch.setattr(
+        transceiver_module,
+        "_retirement_executor_comm",
+        (qualify_world),
+    )
     config = _construct_worker_config(monkeypatch, _make_cache_config())
     assert config.enforce_physical_ownership is ownership_enabled
     callback = config.quiescence_fatal_callback
@@ -1122,6 +1152,62 @@ def test_transceiver_routes_bounce_capacity_to_agent_buffer(
     assert worker_config.agent_bounce_params == params
 
 
+@pytest.mark.parametrize(
+    ("delay_us", "num_workers", "enable_numa"),
+    [
+        (None, None, False),
+        (1500, 4, True),
+    ],
+)
+def test_transceiver_routes_nixl_tuning_to_worker_config(
+    monkeypatch, delay_us: Optional[int], num_workers: Optional[int], enable_numa: bool
+) -> None:
+    default_worker_cfg = TransferWorkerConfig(
+        kv_cache_manager=make_host_cache_manager(),
+        device_id=0,
+        instance_name="ctx",
+    )
+    assert default_worker_cfg.agent_progress_thread_delay_us is None
+    assert default_worker_cfg.agent_num_workers is None
+    assert default_worker_cfg.agent_enable_numa_affinity is False
+
+    worker_config = _construct_worker_config(
+        monkeypatch,
+        _make_cache_config(
+            nixl_progress_thread_delay_us=delay_us,
+            nixl_num_workers=num_workers,
+            enable_nixl_numa_affinity=enable_numa,
+        ),
+    )
+    assert worker_config.agent_progress_thread_delay_us == delay_us
+    assert worker_config.agent_num_workers == num_workers
+    assert worker_config.agent_enable_numa_affinity is enable_numa
+
+
+def test_transceiver_warns_when_pure_python_agent_ignores_explicit_nixl_tuning(
+    monkeypatch,
+) -> None:
+    import tensorrt_llm._torch.disaggregation.nixl.agent as nixl_agent_mod
+
+    class _FakePurePyAgent:
+        pass
+
+    warnings: list[str] = []
+    monkeypatch.setattr(nixl_agent_mod, "NixlTransferAgent", _FakePurePyAgent)
+    monkeypatch.setattr(
+        transceiver_mod.logger, "warning", lambda msg, *a, **kw: warnings.append(msg)
+    )
+
+    cfg = _make_cache_config(nixl_progress_thread_delay_us=0, enable_nixl_numa_affinity=False)
+    cfg.model_fields_set = {"nixl_progress_thread_delay_us", "enable_nixl_numa_affinity"}
+    _construct_worker_config(monkeypatch, cfg)
+
+    assert any(
+        "enable_nixl_numa_affinity" in msg and "nixl_progress_thread_delay_us" in msg
+        for msg in warnings
+    ), warnings
+
+
 def test_transceiver_rejects_unset_transfer_timeout() -> None:
     cache_config = SimpleNamespace(
         kv_transfer_timeout_ms=None,
@@ -1136,7 +1222,7 @@ def test_transceiver_rejects_unset_transfer_timeout() -> None:
         KvCacheTransceiverV2(
             mapping=Mock(),
             dist=Mock(),
-            kv_cache_manager=Mock(spec=KVCacheManagerV2),
+            kv_cache_manager=make_host_cache_manager(),
             cache_transceiver_config=cache_config,
         )
 
@@ -1157,12 +1243,14 @@ def test_transfer_worker_passes_overall_timeout_to_tx_session(monkeypatch) -> No
     )
     worker._sender = Mock()
     worker._aux_buffer = Mock()
-    request = SimpleNamespace(
-        py_disaggregated_params=Mock(),
-        py_request_id=41,
-        prompt_len=128,
-        py_beam_width=1,
+    request = LlmRequest(
+        request_id=41,
+        max_new_tokens=1,
+        input_tokens=[0] * 128,
+        sampling_config=SamplingConfig(1),
+        is_streaming=False,
     )
+    request.py_disaggregated_params = DisaggregatedParams(disagg_request_id=41)
 
     worker.create_tx_session(request)
 
@@ -1549,7 +1637,7 @@ class _RecvFetch:
 
 
 def _gen_request(rid: int) -> SimpleNamespace:
-    return SimpleNamespace(
+    return make_llm_request_stub(
         py_request_id=rid,
         request_id=rid,
         state=LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS,
@@ -1566,6 +1654,7 @@ def _make_gen_ranks(world_size: int, fail_fetch: bool = False):
     ranks = []
     for rank in range(world_size):
         transceiver = object.__new__(KvCacheTransceiverV2)
+        transceiver._init_receive_cancellation_state()
         transceiver._ever_had_recv_session = True
         transceiver._gen_need_sync = True
         transceiver._gen_allgather = collective.allgather_for(rank)

@@ -16,6 +16,7 @@
 import contextlib
 import copy
 import errno
+import importlib
 import json
 import os
 import struct
@@ -32,11 +33,10 @@ from transformers.utils import HF_MODULES_CACHE
 
 from tensorrt_llm._errors import ModelLoadError
 from tensorrt_llm._torch.locality_domain.policy import LocalityDomainPolicy
-from tensorrt_llm._torch.pyexecutor.config_utils import (
-    get_glm5_next_layer_masks, get_glm5_next_num_attention_layers,
-    get_kimi_linear_num_attention_layers, get_qwen3_hybrid_num_attention_layers,
-    is_glm5_next, is_kimi_linear, is_nemotron_hybrid, is_qwen3_hybrid,
-    is_qwen4_exp, load_pretrained_config)
+from tensorrt_llm._torch.pyexecutor.config_utils import (SSMStatePoolGeometry,
+                                                         is_nemotron_hybrid,
+                                                         is_nemotron_shortcut,
+                                                         load_pretrained_config)
 from tensorrt_llm._utils import (get_sm_version, is_sm_100f, is_sm_120f,
                                  torch_dtype_to_binding)
 from tensorrt_llm.bindings import LayerType as LayerTypeCpp
@@ -50,7 +50,8 @@ from tensorrt_llm.llmapi.llm_args import (CSA2SparseAttentionConfig,
                                           EncoderAttentionBackend,
                                           KvCacheConfig,
                                           MoeLoadBalancerConfigType,
-                                          MultimodalConfig)
+                                          MultimodalConfig,
+                                          auto_moe_backend_for_load_balancer)
 # yapf: enable
 from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
@@ -59,9 +60,9 @@ from tensorrt_llm.models.quant_config_utils import \
     update_quant_config_from_compressed_tensors
 from tensorrt_llm.quantization.mode import QuantAlgo
 from tensorrt_llm.quantization.modelopt_config import (
-    canonicalize_quant_algo, is_modelopt_quant_config,
-    read_modelopt_quant_config, reject_checkpoint_nvfp4_plus,
-    warn_if_inline_diverges)
+    canonicalize_quant_algo, is_foreign_hf_quant_config,
+    is_modelopt_quant_config, read_modelopt_quant_config,
+    reject_checkpoint_nvfp4_plus, warn_if_inline_diverges)
 from tensorrt_llm.quantization.utils.fp4_utils import (
     NVFP4_SF_VEC_SIZE, W4A16_NVFP4_LINEAR_SF_VEC_SIZES,
     nvfp4_scaling_vector_size)
@@ -70,6 +71,7 @@ if TYPE_CHECKING:
     from tensorrt_llm._torch.models.multimodal_encoder_data_parallel import \
         EncoderParallelLayout
     from tensorrt_llm._torch.moe.fused_moe.moe_resolution import MoEImplRequest
+    from tensorrt_llm._torch.recurrent_state_spec import RecurrentStateSpec
     from tensorrt_llm.bindings import ModelConfig as ModelConfigCpp
     from tensorrt_llm.llmapi.llm_args import (DecodingBaseConfig,
                                               KvCacheCompressionConfig,
@@ -108,9 +110,12 @@ _DEEPSEEK_V41_ARCHITECTURES = {
     "DeepseekV41ForCausalLM",
     "DeepseekV41ForConditionalGeneration",
 }
-# Shared by V4 and V4.1: both name the first routed expert identically, and both
-# encode the routed-MoE format in its dtype (I8 -> MXFP4, U8 -> NVFP4).
-_DEEPSEEK_V4_ROUTED_EXPERT_WEIGHT = "layers.0.ffn.experts.0.w1.weight"
+# Shared by V4 and V4.1: both name the first routed expert of a MoE block
+# identically, and both encode the routed-MoE format in its dtype (I8 -> MXFP4,
+# U8 -> NVFP4). A block is ``layers.{i}`` or, for an MTP layer, ``mtp.{j}``.
+_DEEPSEEK_V4_BLOCK_ROUTED_EXPERT_WEIGHT_TEMPLATE = "{block}.ffn.experts.0.w1.weight"
+_DEEPSEEK_V4_ROUTED_EXPERT_WEIGHT = (
+    _DEEPSEEK_V4_BLOCK_ROUTED_EXPERT_WEIGHT_TEMPLATE.format(block="layers.0"))
 
 _KIMI_K3_ARCHITECTURES = {
     "KimiK3ForConditionalGeneration",
@@ -183,33 +188,8 @@ def _try_take_lock(lock: "filelock.BaseFileLock") -> bool:
 
 
 @contextlib.contextmanager
-def hf_remote_code_lock(timeout: int = 10) -> Iterator[None]:
-    """
-    Serialize only the first load of HuggingFace ``trust_remote_code`` files.
-
-    ``transformers.dynamic_module_utils.get_cached_module_file`` publishes a
-    checkpoint's .py files into the shared ``HF_MODULES_CACHE`` with a plain
-    ``shutil.copy``, which truncates the destination before writing it. That
-    copy takes no lock at all, and the ``threading.Lock`` transformers holds
-    over the subsequent import does not span processes. So a rank can import a
-    file another rank is still writing and observe it as empty: the module
-    loads, but the class it should define is missing.
-
-    Only writes are dangerous. Once the cache is complete, transformers
-    compares each file against the checkpoint and copies nothing, so the
-    remaining ranks can load concurrently. This is therefore a two-step gate
-    rather than a queue: the first arrival fills the cache while holding the
-    lock, and everyone else waits for it, steps aside, then loads in parallel.
-    Cost is one fill plus one concurrent load, independent of the rank count.
-
-    Every caller must share this one lock instead of defining its own:
-    ``AutoTokenizer`` and ``AutoProcessor`` internally call
-    ``AutoConfig.from_pretrained``, so config and processor loads write
-    overlapping sets of files into the same directory.
-
-    Args:
-        timeout: Maximum time to wait for the filling rank, in seconds.
-    """
+def _serialize_first_hf_remote_code_load(timeout: int) -> Iterator[None]:
+    """Acquire or wait on the first-load HuggingFace remote-code lock."""
     # One lock file inside the cache directory it guards, so that every rank
     # sharing that cache contends on the same file.
     lock = filelock.FileLock(str(
@@ -266,6 +246,45 @@ def hf_remote_code_lock(timeout: int = 10) -> Iterator[None]:
     yield
 
 
+@contextlib.contextmanager
+def hf_remote_code_lock(timeout: int = 10) -> Iterator[None]:
+    """
+    Serialize only the first load of HuggingFace ``trust_remote_code`` files.
+
+    ``transformers.dynamic_module_utils.get_cached_module_file`` publishes a
+    checkpoint's .py files into the shared ``HF_MODULES_CACHE`` with a plain
+    ``shutil.copy``, which truncates the destination before writing it. That
+    copy takes no lock at all, and the ``threading.Lock`` transformers holds
+    over the subsequent import does not span processes. So a rank can import a
+    file another rank is still writing and observe it as empty: the module
+    loads, but the class it should define is missing.
+
+    Only writes are dangerous. Once the cache is complete, transformers
+    compares each file against the checkpoint and copies nothing, so the
+    remaining ranks can load concurrently. This is therefore a two-step gate
+    rather than a queue: the first arrival fills the cache while holding the
+    lock, and everyone else waits for it, steps aside, then loads in parallel.
+    Cost is one fill plus one concurrent load, independent of the rank count.
+
+    Every caller must share this one lock instead of defining its own:
+    ``AutoTokenizer`` and ``AutoProcessor`` internally call
+    ``AutoConfig.from_pretrained``, so config and processor loads write
+    overlapping sets of files into the same directory.
+
+    Every path also refreshes Python's import caches before yielding:
+    ``transformers`` calls ``importlib.invalidate_caches()`` only in the
+    process that creates or copies the module files, so a rank loading files
+    another rank published can still hold a stale ``sys.path_importer_cache``
+    entry for ``HF_MODULES_CACHE``.
+
+    Args:
+        timeout: Maximum time to wait for the filling rank, in seconds.
+    """
+    with _serialize_first_hf_remote_code_load(timeout):
+        importlib.invalidate_caches()
+        yield
+
+
 @dataclass(frozen=True)
 class MoESelection:
     """How MoE implementations are configured to be chosen: one ``moe_backend``
@@ -309,6 +328,48 @@ class MoESelection:
         if moe_tactic is not None:
             return cls(tactic=moe_tactic)
         return cls(backend=moe_backend or "AUTO")
+
+    @classmethod
+    def for_draft(
+        cls, spec_config: object, *, target_pinned: bool,
+        load_balancer: Optional[MoeLoadBalancerConfigType]
+    ) -> Optional["MoESelection"]:
+        """The selection a draft model or MTP layers make for themselves, or
+        None when they inherit the target's.
+
+        ``speculative_config.moe_tactic`` pins, else
+        ``speculative_config.moe_backend`` selects. With neither the draft
+        inherits the target's literal, unless ``moe_config.tactic`` pins the
+        target: that tactic names implementations of the target's experts, so
+        the draft resolves AUTO for its own weights. AUTO never resolves to
+        VANILLA and no tactic names it, so this default never changes the
+        expert weight layout of Nemotron-H embedded MTP, which goes through
+        the target's checkpoint weight mapper.
+
+        The one rule for both which implementations the draft's layers are
+        built with and which format their MXFP4 experts are parsed as.
+
+        Args:
+            spec_config: The speculative config, read for ``moe_tactic`` and
+                ``moe_backend``.
+            target_pinned: Whether ``moe_config.tactic`` pins the target.
+            load_balancer: The EPLB config the draft's MoE layers register
+                into when they share the target's balancer, else None. An AUTO
+                selection resolves under it as the target's does
+                (``auto_moe_backend_for_load_balancer``).
+        """
+        moe_tactic = getattr(spec_config, "moe_tactic", None)
+        if moe_tactic is not None:
+            return cls(tactic=moe_tactic)
+        moe_backend = getattr(spec_config, "moe_backend", None)
+        if moe_backend is None:
+            if not target_pinned:
+                return None
+            # A tactic admits no other backend, so moe_config.backend is AUTO.
+            moe_backend = "AUTO"
+        if moe_backend == "AUTO":
+            moe_backend = auto_moe_backend_for_load_balancer(load_balancer)
+        return cls(backend=moe_backend)
 
     def loader_kwargs(self) -> Dict[str, Optional[str]]:
         """The ``moe_backend`` / ``moe_tactic`` kwargs of the config loaders
@@ -503,6 +564,7 @@ class ModelConfig(Generic[TConfig]):
     # The modeling_v2 target class to build, or None for the built-in
     # implementation. Set by the model loader, read by `_resolve_class`.
     modeling_v2_target: Optional[type] = None
+    ssm_state_pool_geometry: Optional[SSMStatePoolGeometry] = None
 
     def get_encoder_attention_backend(self, encoder: str, default: str) -> str:
         """Return the attention backend selected for a logical encoder.
@@ -574,6 +636,8 @@ class ModelConfig(Generic[TConfig]):
         and 'pretrained_config' attributes for mutimodal models.
         'quant_config' is allowed to be modified to set different quantization for VLM.
         '_kv_cache_layer_specs' is set by models that publish per-layer KV geometry.
+        'ssm_state_pool_geometry' is set with the recurrent-state cache dtype, which
+        is resolved against the selected target after the config is built.
         '_preserve_kv_cache_quant_algo' scopes an explicit draft KV precision override.
         All the other attributes are frozen.
         This can be bypassed by manually setting '_frozen' to False. The design is
@@ -583,6 +647,7 @@ class ModelConfig(Generic[TConfig]):
             if key not in ('_frozen', 'extra_attrs', 'pretrained_config',
                            'quant_config', '_kv_cache_layer_specs',
                            '_mm_encoder_parallel_layout',
+                           'ssm_state_pool_geometry',
                            '_preserve_kv_cache_quant_algo'):
                 raise AttributeError(
                     f"Cannot modify ModelConfig.'{key}' - instance is frozen")
@@ -1137,15 +1202,23 @@ class ModelConfig(Generic[TConfig]):
     @staticmethod
     def require_nvfp4_plus_moe_backend(
             moe_backend: Optional[str],
-            backend_setting: str = "moe_config.backend") -> None:
+            backend_setting: str = "moe_config.backend",
+            auto_resolved_by: Optional[str] = None) -> None:
         """Reject an explicit MoE backend that cannot run NVFP4_PLUS experts.
 
         Only the CuteDSL grouped GEMM implements NVFP4_PLUS, and AUTO resolves
         to it under the override (``resolve_moe_backend``).
+        ``auto_resolved_by`` names what resolved ``backend_setting``'s AUTO to
+        ``moe_backend`` instead, when something did.
         """
         if moe_backend is None or str(moe_backend).upper() in ("AUTO",
                                                                "CUTEDSL"):
             return
+        if auto_resolved_by is not None:
+            raise ValueError(
+                "OVERRIDE_QUANT_ALGO=NVFP4_PLUS runs MXFP4 experts on the "
+                f"CuteDSL MoE only, but {backend_setting} is AUTO, which "
+                f"{auto_resolved_by} resolves to {moe_backend}.")
         raise ValueError(
             "OVERRIDE_QUANT_ALGO=NVFP4_PLUS runs MXFP4 experts on the CuteDSL "
             f"MoE only, but {backend_setting} is {moe_backend}; set "
@@ -1171,16 +1244,27 @@ class ModelConfig(Generic[TConfig]):
     @staticmethod
     def _mxfp4_quant_algo_for(
             moe_request: Optional["MoEImplRequest"],
-            is_dynamic_quant: bool = False) -> Optional[QuantAlgo]:
-        """``get_mxfp4_quant_algo`` for a request already built."""
+            is_dynamic_quant: bool = False,
+            setting: Optional[str] = None,
+            auto_resolved_by: Optional[str] = None) -> Optional[QuantAlgo]:
+        """``get_mxfp4_quant_algo`` for a request already built.
+
+        ``setting`` names the config field that made the request, for errors
+        (``moe_config.backend`` or the MoE tactic when None);
+        ``auto_resolved_by`` is passed to ``require_nvfp4_plus_moe_backend``.
+        """
+        label = getattr(moe_request, "label", None)
+        tactic = f"{setting or 'MoE tactic'} {label}"
         quant_algo = ModelConfig.override_quant_algo()
         if quant_algo == QuantAlgo.NVFP4_PLUS and moe_request is not None:
             if not moe_request.pinned:
-                ModelConfig.require_nvfp4_plus_moe_backend(moe_request.label)
+                ModelConfig.require_nvfp4_plus_moe_backend(
+                    moe_request.label, setting or "moe_config.backend",
+                    auto_resolved_by)
             elif "nvfp4_plus" not in moe_request.identity_quants():
                 raise ValueError(
                     "OVERRIDE_QUANT_ALGO=NVFP4_PLUS runs MXFP4 experts on the "
-                    f"CuteDSL MoE only, but the MoE tactic {moe_request.label} "
+                    f"CuteDSL MoE only, but the {tactic} "
                     "names no NVFP4_PLUS implementation.")
         if quant_algo is not None or is_dynamic_quant:
             return quant_algo
@@ -1192,7 +1276,7 @@ class ModelConfig(Generic[TConfig]):
                 hint = (" Set OVERRIDE_QUANT_ALGO=NVFP4_PLUS to run them as "
                         "NVFP4_PLUS." if "nvfp4_plus" in published else "")
                 raise ValueError(
-                    f"The MoE tactic {moe_request.label} names no "
+                    f"The {tactic} names no "
                     "implementation of a format MXFP4 experts run as "
                     "(W4A8_MXFP4_MXFP8, W4A8_MXFP4_FP8 or W4A16_MXFP4); it "
                     f"names {sorted(published)}.{hint}")
@@ -1327,34 +1411,57 @@ class ModelConfig(Generic[TConfig]):
             return json.loads(f.read(header_size))
 
     @staticmethod
-    def _get_safetensors_header_for_tensor(checkpoint_dir: str,
-                                           tensor_name: str) -> Optional[Dict]:
+    def _get_safetensors_headers_for_tensors(
+            checkpoint_dir: str,
+            tensor_names: Sequence[str]) -> dict[str, dict[str, Any]]:
+        """Return the safetensors header entry of each named tensor found.
+
+        A tensor is looked up first in the shard that
+        ``model.safetensors.index.json`` assigns it, then in the remaining
+        shards in sorted order until every name is found. Each shard header is
+        read at most once and only the entries of the named tensors are kept;
+        a shard path that does not exist (a dangling symlink) is skipped.
+        """
         checkpoint_path = Path(checkpoint_dir)
-        candidates = []
+        weight_map = {}
         index_path = checkpoint_path / "model.safetensors.index.json"
         if index_path.exists():
             with open(index_path) as f:
-                index = json.load(f)
-            shard_name = index.get("weight_map", {}).get(tensor_name)
-            if shard_name is not None:
-                candidates.append(checkpoint_path / shard_name)
+                weight_map = json.load(f).get("weight_map", {})
 
-        candidates.extend(sorted(checkpoint_path.glob("*.safetensors")))
-        seen = set()
-        for candidate in candidates:
-            if candidate in seen or not candidate.exists():
-                continue
-            seen.add(candidate)
-            header = ModelConfig._read_safetensors_header(candidate)
-            if tensor_name in header:
-                return header[tensor_name]
-        return None
+        wanted = set(tensor_names)
+        found: dict[str, dict[str, Any]] = {}
+        read: set[Path] = set()
+
+        def take_entries(path: Path) -> None:
+            if path in read or not path.exists():
+                return
+            read.add(path)
+            header = ModelConfig._read_safetensors_header(path)
+            for tensor_name in wanted - found.keys():
+                if tensor_name in header:
+                    found[tensor_name] = header[tensor_name]
+
+        for tensor_name in tensor_names:
+            shard_name = weight_map.get(tensor_name)
+            if shard_name is not None and tensor_name not in found:
+                take_entries(checkpoint_path / shard_name)
+        for shard_path in sorted(checkpoint_path.glob("*.safetensors")):
+            if found.keys() >= wanted:
+                break
+            take_entries(shard_path)
+        return found
 
     @staticmethod
-    def _detect_deepseek_v4_routed_moe_layout(
-            checkpoint_dir: str) -> Optional[str]:
-        tensor_info = ModelConfig._get_safetensors_header_for_tensor(
-            checkpoint_dir, _DEEPSEEK_V4_ROUTED_EXPERT_WEIGHT)
+    def _get_safetensors_header_for_tensor(checkpoint_dir: str,
+                                           tensor_name: str) -> Optional[Dict]:
+        return ModelConfig._get_safetensors_headers_for_tensors(
+            checkpoint_dir, [tensor_name]).get(tensor_name)
+
+    @staticmethod
+    def _deepseek_v4_routed_moe_layout_of(
+            tensor_info: dict[str, Any] | None) -> str | None:
+        """Routed-MoE format encoded by a first routed expert weight's header."""
         if tensor_info is None:
             return None
 
@@ -1367,14 +1474,42 @@ class ModelConfig(Generic[TConfig]):
         return None
 
     @staticmethod
+    def _detect_deepseek_v4_routed_moe_layout(
+            checkpoint_dir: str) -> Optional[str]:
+        return ModelConfig._deepseek_v4_routed_moe_layout_of(
+            ModelConfig._get_safetensors_header_for_tensor(
+                checkpoint_dir, _DEEPSEEK_V4_ROUTED_EXPERT_WEIGHT))
+
+    @staticmethod
+    def _get_deepseek_v4_routed_expert_headers(
+            checkpoint_dir: str,
+            blocks: Sequence[str]) -> dict[str, dict[str, Any] | None]:
+        """Header entry of each checkpoint block's first routed expert weight.
+
+        A block is ``layers.{i}`` or ``mtp.{j}``; it maps to ``None`` when the
+        checkpoint has no such weight.
+        """
+        weight_names = {
+            block:
+            _DEEPSEEK_V4_BLOCK_ROUTED_EXPERT_WEIGHT_TEMPLATE.format(block=block)
+            for block in blocks
+        }
+        headers = ModelConfig._get_safetensors_headers_for_tensors(
+            checkpoint_dir, list(weight_names.values()))
+        return {
+            block: headers.get(name)
+            for block, name in weight_names.items()
+        }
+
+    @staticmethod
     def _is_deepseek_v4_base_checkpoint(checkpoint_dir: str) -> bool:
         tensor_info = ModelConfig._get_safetensors_header_for_tensor(
             checkpoint_dir, _DEEPSEEK_V4_ROUTED_EXPERT_WEIGHT)
         if tensor_info is None:
             return False
 
-        return ModelConfig._detect_deepseek_v4_routed_moe_layout(
-            checkpoint_dir) not in ("mxfp4", "nvfp4")
+        return ModelConfig._deepseek_v4_routed_moe_layout_of(
+            tensor_info) not in ("mxfp4", "nvfp4")
 
     @staticmethod
     def _build_deepseek_v41_quant_config(hf_quant_config: dict) -> QuantConfig:
@@ -1413,15 +1548,89 @@ class ModelConfig(Generic[TConfig]):
                 quantization_config.get('quantized_layers', None) is not None)
 
     @staticmethod
+    def _mtp_moe_request(
+        spec_config, moe_request: Optional["MoEImplRequest"],
+        load_balancer: Optional[MoeLoadBalancerConfigType]
+    ) -> Tuple[Optional["MoEImplRequest"], Dict[str, str]]:
+        """The request the MXFP4 format of the MTP layers' routed experts is
+        picked for: the target's ``moe_request`` when the MTP layers inherit
+        it, else the request of the selection they make
+        (``MoESelection.for_draft``, which the MTP layers are built with). An
+        AUTO selection is not resolved against the architecture yet (None).
+
+        Also returns the ``_mxfp4_quant_algo_for`` naming of the
+        ``speculative_config`` field that made the selection, for errors.
+        """
+        target_pinned = moe_request is not None and moe_request.pinned
+        selection = MoESelection.for_draft(spec_config,
+                                           target_pinned=target_pinned,
+                                           load_balancer=load_balancer)
+        if selection is None:
+            return moe_request, {}
+        if selection.tactic is not None:
+            return selection.request(), {
+                "setting": "speculative_config.moe_tactic"
+            }
+        setting = {"setting": "speculative_config.moe_backend"}
+        if (getattr(spec_config, "moe_backend", None) in (None, "AUTO")
+                and selection.backend != "AUTO"):
+            setting["auto_resolved_by"] = (
+                "moe_config.load_balancer (per-layer dynamic EPLB)")
+        return selection.request(), setting
+
+    @staticmethod
+    def _without_mtp_layers(layer_quant_config: Optional[Dict[str,
+                                                              QuantConfig]],
+                            num_hidden_layers: int):
+        """``layer_quant_config`` without the modules of MoE layers numbered
+        from ``num_hidden_layers`` on, the MTP layers."""
+        if layer_quant_config is None:
+            return None
+
+        def is_mtp_module(name: str) -> bool:
+            parts = name.split(".")
+            return (len(parts) > 2 and parts[:2] == ["model", "layers"]
+                    and parts[2].isdigit()
+                    and int(parts[2]) >= num_hidden_layers)
+
+        return {
+            name: config
+            for name, config in layer_quant_config.items()
+            if not is_mtp_module(name)
+        }
+
+    @staticmethod
     def _set_deepseek_v4_routed_moe_quant_config(
-            pretrained_config,
-            checkpoint_dir: str,
-            moe_request: Optional["MoEImplRequest"],
-            layer_quant_config,
-            spec_config=None,
-            require_layout: bool = False) -> Optional[Dict[str, QuantConfig]]:
-        layout = ModelConfig._detect_deepseek_v4_routed_moe_layout(
-            checkpoint_dir)
+        pretrained_config,
+        checkpoint_dir: str,
+        moe_request: Optional["MoEImplRequest"],
+        layer_quant_config,
+        spec_config=None,
+        require_layout: bool = False,
+        *,
+        load_balancer: Optional[MoeLoadBalancerConfigType] = None
+    ) -> Optional[Dict[str, QuantConfig]]:
+        # MoE layer i < num_hidden_layers is body block layers.{i}; every body
+        # layer takes the format of layers.0. With one-model MTP, MoE layer
+        # num_hidden_layers + j, for j < spec_config.num_nextn_predict_layers,
+        # loads checkpoint block mtp.{j % C}, C being the checkpoint's own
+        # num_nextn_predict_layers (the MTP weight mapping of
+        # DeepseekV4ForCausalLM), and takes that block's format.
+        num_mtp_layers = 0
+        if (spec_config is not None
+                and spec_config.spec_dec_mode.is_mtp_one_model()):
+            num_mtp_layers = spec_config.num_nextn_predict_layers
+        num_checkpoint_mtp_blocks = getattr(
+            pretrained_config, "num_nextn_predict_layers", None) or 1
+        mtp_blocks = [
+            f"mtp.{mtp_idx % num_checkpoint_mtp_blocks}"
+            for mtp_idx in range(num_mtp_layers)
+        ]
+        expert_headers = ModelConfig._get_deepseek_v4_routed_expert_headers(
+            checkpoint_dir, ["layers.0", *sorted(set(mtp_blocks))])
+
+        layout = ModelConfig._deepseek_v4_routed_moe_layout_of(
+            expert_headers["layers.0"])
         if layout not in ("mxfp4", "nvfp4"):
             if require_layout:
                 raise ValueError(
@@ -1432,37 +1641,76 @@ class ModelConfig(Generic[TConfig]):
                     "for MXFP4 or U8 for NVFP4.")
             return layer_quant_config
 
-        experts_quant_config = QuantConfig()
-        if layout == "mxfp4":
-            experts_quant_config.quant_algo = ModelConfig._mxfp4_quant_algo_for(
-                moe_request)
-            experts_quant_config.group_size = 32
-        else:
-            experts_quant_config.quant_algo = QuantAlgo.NVFP4
-            experts_quant_config.group_size = 16
-        experts_quant_config.exclude_modules = [
-            'block.*.attn.out', 'block.*.mlp.gate', 'block.*.attn.qkv',
-            'embedding', 'unembedding'
-        ]
+        def build_experts_quant_config(layout_name: str, request,
+                                       **setting) -> QuantConfig:
+            experts_quant_config = QuantConfig()
+            if layout_name == "mxfp4":
+                experts_quant_config.quant_algo = (
+                    ModelConfig._mxfp4_quant_algo_for(request, **setting))
+                experts_quant_config.group_size = 32
+            else:
+                experts_quant_config.quant_algo = QuantAlgo.NVFP4
+                experts_quant_config.group_size = 16
+            experts_quant_config.exclude_modules = [
+                'block.*.attn.out', 'block.*.mlp.gate', 'block.*.attn.qkv',
+                'embedding', 'unembedding'
+            ]
+            return experts_quant_config
+
+        experts_quant_configs = {
+            layout: build_experts_quant_config(layout, moe_request)
+        }
+        logger.info(
+            "Detected DeepSeek-V4 routed MoE %s checkpoint layout in layers.0; "
+            "using %s for the routed experts of the %d body MoE layers.",
+            layout.upper(), experts_quant_configs[layout].quant_algo,
+            pretrained_config.num_hidden_layers)
 
         if layer_quant_config is None:
             layer_quant_config = {}
         else:
             layer_quant_config = dict(layer_quant_config)
 
-        num_moe_layers = pretrained_config.num_hidden_layers
-        if (spec_config is not None
-                and spec_config.spec_dec_mode.is_mtp_one_model()):
-            num_moe_layers += spec_config.num_nextn_predict_layers
+        for layer_idx in range(pretrained_config.num_hidden_layers):
+            layer_quant_config[f"model.layers.{layer_idx}.mlp.experts"] = (
+                experts_quant_configs[layout])
 
-        for layer_idx in range(num_moe_layers):
-            layer_quant_config[
-                f"model.layers.{layer_idx}.mlp.experts"] = experts_quant_config
-
-        logger.info(
-            "Detected DeepSeek-V4 routed MoE %s checkpoint layout; using "
-            "%s for routed experts.", layout.upper(),
-            experts_quant_config.quant_algo)
+        # The MTP layers make their own MoE selection, so the MXFP4 format of
+        # their experts follows it.
+        mtp_request, mtp_setting = ModelConfig._mtp_moe_request(
+            spec_config, moe_request, load_balancer)
+        mtp_quant_configs = (experts_quant_configs
+                             if mtp_request is moe_request else {})
+        for mtp_idx, block in enumerate(mtp_blocks):
+            layer_idx = pretrained_config.num_hidden_layers + mtp_idx
+            header = expert_headers[block]
+            block_layout = ModelConfig._deepseek_v4_routed_moe_layout_of(header)
+            if block_layout is None and header is not None:
+                message = (
+                    f"DeepSeek-V4 checkpoint block {block} stores its routed "
+                    f"experts as {header.get('dtype')} "
+                    f"{header.get('shape')}, which is neither MXFP4 (I8) nor "
+                    f"NVFP4 (U8)")
+                if require_layout:
+                    raise ValueError(
+                        f"{message}; MoE layer {layer_idx} cannot be "
+                        f"configured from it.")
+                logger.warning(
+                    "%s; MoE layer %d keeps the %s format of layers.0.",
+                    message, layer_idx, layout.upper())
+            # A checkpoint without the block keeps the layers.0 format.
+            block_layout = block_layout or layout
+            if block_layout not in mtp_quant_configs:
+                mtp_quant_configs[block_layout] = (build_experts_quant_config(
+                    block_layout, mtp_request, **mtp_setting))
+            if block_layout != layout:
+                logger.info(
+                    "DeepSeek-V4 routed MoE block %s has the %s checkpoint "
+                    "layout; using %s for the routed experts of MoE layer %d.",
+                    block, block_layout.upper(),
+                    mtp_quant_configs[block_layout].quant_algo, layer_idx)
+            layer_quant_config[f"model.layers.{layer_idx}.mlp.experts"] = (
+                mtp_quant_configs[block_layout])
         return layer_quant_config
 
     @staticmethod
@@ -1774,6 +2022,7 @@ class ModelConfig(Generic[TConfig]):
     def from_pretrained(cls,
                         checkpoint_dir: str,
                         trust_remote_code=False,
+                        checkpoint_format: Optional[str] = None,
                         **kwargs):
 
         def update_sparse_attention_indexer_config(pretrained_config, kwargs):
@@ -1852,6 +2101,7 @@ class ModelConfig(Generic[TConfig]):
                 pretrained_config = load_pretrained_config(
                     checkpoint_dir,
                     trust_remote_code=trust_remote_code,
+                    checkpoint_format=checkpoint_format,
                     **kwargs,
                 )
                 # transformers 5 leaves `_name_or_path` empty when the config
@@ -1863,7 +2113,8 @@ class ModelConfig(Generic[TConfig]):
                 if not getattr(pretrained_config, '_name_or_path', None):
                     pretrained_config._name_or_path = str(checkpoint_dir)
                 if pretrained_config.architectures[0] in [
-                        "DeepseekV32ForCausalLM", "GlmMoeDsaForCausalLM"
+                        "DeepseekV32ForCausalLM", "GlmMoeDsaForCausalLM",
+                        "MistralLarge4ForCausalLM"
                 ]:
                     sparse_attention_config = kwargs.get(
                         'sparse_attention_config')
@@ -2137,11 +2388,25 @@ class ModelConfig(Generic[TConfig]):
                                                    architecture)
         parse_request = MoESelection.of(moe_backend_hint, moe_tactic).request()
 
+        hf_quant_config_file = cached_file(checkpoint_dir,
+                                           'hf_quant_config.json')
+        hf_quant_config_raw = None
+        if hf_quant_config_file:
+            with open(hf_quant_config_file) as f:
+                hf_quant_config_raw = json.load(f)
+        if is_foreign_hf_quant_config(hf_quant_config_raw):
+            # The checkpoint's own format lists per-tensor precisions that its
+            # model implementation reads. The file is authoritative, so an
+            # inline ModelOpt quantization_config in config.json does not
+            # apply either, and no module-wide quantization is configured.
+            logger.info(
+                "hf_quant_config.json declares quant_method="
+                f"{hf_quant_config_raw['quant_method']!r}, which is not a "
+                "ModelOpt config; leaving the checkpoint's quantization to the "
+                "model implementation")
         # quantized ckpt in modelopt format
-        if quant_config_file := cached_file(checkpoint_dir,
-                                            'hf_quant_config.json'):
-            with open(quant_config_file) as f:
-                normalized = read_modelopt_quant_config(json.load(f))
+        elif quant_config_file := hf_quant_config_file:
+            normalized = read_modelopt_quant_config(hf_quant_config_raw)
             # The file is authoritative; warn if the inline copy disagrees.
             # Done before _build_modelopt_quant_config since the builder may
             # mutate ``normalized`` via ``.update`` from quant_cfg.json.
@@ -2235,7 +2500,8 @@ class ModelConfig(Generic[TConfig]):
                 moe_request,
                 layer_quant_config,
                 kwargs.get('spec_config', None),
-                require_layout=require_deepseek_v4_routed_moe_layout)
+                require_layout=require_deepseek_v4_routed_moe_layout,
+                load_balancer=kwargs.get('moe_load_balancer', None))
 
         if architecture in _MINIMAX_M3_ARCHITECTURES:
             quant_config, layer_quant_config = cls._set_minimax_m3_layer_quant_config(
@@ -2245,9 +2511,16 @@ class ModelConfig(Generic[TConfig]):
             # The literal model code is built for, derived from the tactic
             # (see MoEImplRequest.backend_for). The Mistral config loader
             # (checkpoints/mistral/config_loader.py) repeats this derivation.
-            moe_backend = moe_selection.resolve_backend(architecture,
-                                                        quant_config,
-                                                        layer_quant_config)
+            tactic_layer_quant_config = layer_quant_config
+            if (architecture in _DEEPSEEK_V4_ARCHITECTURES
+                    or architecture in _DEEPSEEK_V41_ARCHITECTURES):
+                # The tactic names the target's implementations; the MTP
+                # layers select their own (_mtp_moe_request), so their
+                # experts do not narrow it.
+                tactic_layer_quant_config = cls._without_mtp_layers(
+                    layer_quant_config, pretrained_config.num_hidden_layers)
+            moe_backend = moe_selection.resolve_backend(
+                architecture, quant_config, tactic_layer_quant_config)
         kwargs['moe_backend'] = moe_backend
         kwargs['moe_backend_requested'] = requested_moe_backend
 
@@ -2338,7 +2611,8 @@ class ModelConfig(Generic[TConfig]):
         # For hybrid models (e.g., Nemotron-H with Mamba + Attention), LoRA can be applied
         # to non-attention layers (e.g., Mamba in_proj/out_proj). Set num_lora_layers to
         # total layers so the C++ LoRA validation accepts all layer indices.
-        if is_nemotron_hybrid(self.pretrained_config):
+        if is_nemotron_hybrid(self.pretrained_config) or is_nemotron_shortcut(
+                self.pretrained_config):
             model_config_cpp.set_num_lora_layers(num_layers)
 
         mlp_hidden_size = None
@@ -2430,39 +2704,35 @@ class ModelConfig(Generic[TConfig]):
         """Number of full-attention layers in the model.
 
         Pure model property: independent of which KV cache manager will run.
-        For non-hybrid models this equals num_hidden_layers. For hybrid Mamba
-        models (Nemotron-hybrid, Qwen3-hybrid, Qwen4-Exp) it returns only the attention
-        count derived from the layer pattern; mamba layers are reported by
-        ``get_num_mamba_layers``.
+        For a model that declares recurrent state it counts the attention
+        layers of the declaration; recurrent layers are reported by
+        ``get_num_mamba_layers``. Otherwise it equals num_hidden_layers.
+        The model class builds the declaration from the whole config, so the
+        config needs the state geometry fields beside the layer pattern.
         """
-        cfg = self.pretrained_config
-        if is_nemotron_hybrid(cfg):
-            return cfg.hybrid_override_pattern.count("*")
-        if is_qwen3_hybrid(cfg) or is_qwen4_exp(cfg):
-            return get_qwen3_hybrid_num_attention_layers(cfg)
-        if is_kimi_linear(cfg):
-            return get_kimi_linear_num_attention_layers(cfg)
-        if is_glm5_next(cfg):
-            return get_glm5_next_num_attention_layers(cfg)
-        return cfg.num_hidden_layers
+        spec = self._recurrent_state_spec()
+        if spec is None:
+            assert self.pretrained_config is not None
+            return self.pretrained_config.num_hidden_layers
+        return sum(spec.attention_layer_mask)
 
     def get_num_mamba_layers(self) -> int:
-        """Number of Mamba / linear-attention layers (0 for non-hybrid)."""
-        cfg = self.pretrained_config
-        if is_nemotron_hybrid(cfg):
-            return cfg.hybrid_override_pattern.count("M")
-        if is_qwen3_hybrid(cfg) or is_qwen4_exp(cfg):
-            return cfg.num_hidden_layers - get_qwen3_hybrid_num_attention_layers(
-                cfg)
-        if is_kimi_linear(cfg):
-            return cfg.num_hidden_layers - get_kimi_linear_num_attention_layers(
-                cfg)
-        if is_glm5_next(cfg):
-            # From the literal layer_types list: the composite config may not
-            # carry num_hidden_layers at the top level before normalization.
-            _, kda_mask = get_glm5_next_layer_masks(cfg)
-            return sum(kda_mask)
-        return 0
+        """Number of Mamba / linear-attention layers (0 for non-hybrid).
+
+        Counted on the model's declaration; ``get_num_attention_layers`` says
+        what the config has to carry.
+        """
+        spec = self._recurrent_state_spec()
+        if spec is None:
+            return 0
+        return sum(spec.recurrent_layer_mask)
+
+    def _recurrent_state_spec(self) -> Optional["RecurrentStateSpec"]:
+        """Layer kinds that the model class of ``pretrained_config`` declares."""
+        # Imported lazily: the model registry imports this module.
+        from tensorrt_llm._torch.models.modeling_utils import \
+            resolve_recurrent_state_spec
+        return resolve_recurrent_state_spec(self.pretrained_config)
 
 
 def _mirror_text_subconfig_attrs(

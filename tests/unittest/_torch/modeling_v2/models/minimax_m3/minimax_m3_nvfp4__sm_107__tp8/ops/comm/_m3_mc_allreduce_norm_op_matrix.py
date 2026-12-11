@@ -15,7 +15,7 @@ world size is a runtime argument of the kernel and no cell's spec names one, so
 the cells are certified at the world size of the job (``_rank_job.WORLD_SIZES``).
 
 Op: the entries call the image's op by default and this target's own copy
-(``trtllm::minimax_m3_sm107_tp8_mc_allreduce_norm``) with ``own_op``, which is
+(``mv2_minimax_m3::minimax_m3_sm107_tp8_mc_allreduce_norm``) with ``own_op``, which is
 what the target's boundaries call when it is loaded. Every cell is driven
 through each op the build has.
 
@@ -35,7 +35,6 @@ one to the next. The collected entry point is
 
 import os
 import signal
-import socket
 import subprocess
 import sys
 import time
@@ -730,15 +729,18 @@ def _spawn_ranks() -> None:
     assert world_size in WORLD_SIZES, (
         f"CUDA_VISIBLE_DEVICES names {world_size} device(s); the matrix runs at {WORLD_SIZES}"
     )
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        port = s.getsockname()[1]
+    # The launcher hosts the rendezvous store, so the port stays bound until
+    # the ranks are reaped. TORCHELASTIC_USE_AGENT_STORE makes every rank,
+    # rank 0 included, join it as a client (the switch torchrun sets).
+    store = dist.TCPStore("127.0.0.1", 0, is_master=True, wait_for_workers=False)
+    port = store.port
     env = dict(
         os.environ,
         MASTER_ADDR="127.0.0.1",
         MASTER_PORT=str(port),
         WORLD_SIZE=str(world_size),
         TLLM_DISABLE_MPI="1",
+        TORCHELASTIC_USE_AGENT_STORE="True",
     )
     env = {k: v for k, v in env.items() if not k.startswith(("PMIX_", "PMI_", "OMPI_", "SLURM_"))}
     print(f"[launcher] spawning {world_size} ranks, rendezvous on :{port}", flush=True)

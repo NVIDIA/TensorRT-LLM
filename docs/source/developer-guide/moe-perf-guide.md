@@ -107,7 +107,7 @@ Default selection (`AUTO`)
 ├─ TRTLLM_FORCE_COMM_METHOD set              → that method
 │     (forced: no fallback if it fails to initialize)
 │
-└─ else, try in order — keep the first that initializes on this platform
+└─ else, try in order — keep the first supported strategy
        │
        ├─ NVLINK_ONE_SIDED     needs MNNVL, and moe_ep_size == world_size
        │
@@ -115,12 +115,14 @@ Default selection (`AUTO`)
        │     (candidates below are skipped when not divisible)
        │
        ├─ NVLINK_TWO_SIDED     needs MNNVL
-       ├─ NCCL_EP              needs NCCL-EP 0.2+, BF16 activations
+       ├─ NCCL_EP              needs NCCL-EP 0.2+, BF16 activations, NCCL Device API and GIN between LSA teams
        ├─ DEEPEP               needs BF16 activations
        ├─ DEEPEPLOWLATENCY     needs BF16 activations, top_k <= 16
        │
        └─ ALLGATHER            final fallback
 ```
+
+NCCL EP requires NCCL Device API support and, across multiple load/store-accessible (LSA) teams (NVLink load/store domains), GPU-Initiated Networking (GIN). Unsupported capabilities skip NCCL EP and log the reason at INFO as `NCCL EP disabled: ...`. A communicator initialization or capability-query error aborts AUTO selection; set `TRTLLM_FORCE_COMM_METHOD` to another method to skip NCCL EP. Capability selection assumes uniform NCCL configuration and platform capabilities across EP ranks.
 
 To override the default, set `TRTLLM_FORCE_COMM_METHOD` on every rank:
 
@@ -163,7 +165,7 @@ TensorRT-LLM provides many MoE implementations, differing in supported quantizat
 |---|---|---|
 | `CUTLASS` | SM80+ | unquantized, FP8 QDQ, FP8 block-scale, NVFP4, W4A16_NVFP4, W4A8_AWQ, W8A16, MXFP4, MXFP8 |
 | `TRTLLM` | SM100 / SM103 / SM107 | NVFP4, FP8 block-scale, W4A8_NVFP4_FP8 (SM100 / SM103), W4A16_MXFP4, W4A8_MXFP4_FP8, W4A8_MXFP4_MXFP8, BF16 |
-| `CUTEDSL` | SM100 / SM103 / SM107, SM120 / SM121 (CUTLASS prefill / FlashInfer decode) | NVFP4, BF16 (SM107), W4A16_NVFP4 (SM120 / SM121) |
+| `CUTEDSL` | SM100 / SM103 / SM107, SM120 / SM121 (CUTLASS prefill / FlashInfer decode) | NVFP4, BF16 (SM107), MXFP8 (SM100 / SM103 / SM107; fused FC1 + FC2, `hidden_size % 512 == 0`, no EPLB), W4A16_NVFP4 (SM120 / SM121) |
 | `CUTEDSL_FC12` | SM107 | NVFP4 |
 | `DEEPGEMM` | SM100 / SM103 / SM107 | FP8 block-scale |
 | `DENSEGEMM` | SM100 / SM103 | NVFP4 |
@@ -250,7 +252,7 @@ Every implementation a tactic can pin, generated from the implementation registr
 | `trtllm.cutedsl.grouped_gemm.nvfp4` | `cutedsl.grouped_gemm.nvfp4` | `CUTEDSL` | 5 | CuTe DSL NVFP4 grouped GEMM: gather + FC1 + fused activation, then FC2 + finalize; SM100/SM103/SM107. |
 | `trtllm.cutedsl.grouped_gemm.nvfp4_plus` | `nvfp4_plus` | `CUTEDSL` | 6 | CuTe DSL NVFP4_PLUS (E2M1 with UE5M3 scales per 32 values) grouped GEMM: gather + FC1 + fused SwiGLU, then FC2 + finalize; SM107. |
 | `trtllm.cutedsl.grouped_gemm.none` | `cutedsl.none` | `CUTEDSL` | 7 | CuTe DSL BF16 grouped GEMM on Rubin (SM107): gather + FC1 + fused SwiGLU, then FC2 + fused finalize. |
-| `trtllm.cutedsl.fused_fc12.mxfp8` | `cutedsl.mxfp8` | `CUTEDSL` | 9 | Rubin (SM107) MXFP8 fused FC1 + SwiGLU + FC2 + finalize persistent CuTe DSL grouped GEMM. |
+| `trtllm.cutedsl.fused_fc12.mxfp8` | `cutedsl.mxfp8` | `CUTEDSL` | 9 | Rubin (SM107) / Blackwell (SM100/SM103) MXFP8 fused FC1 + SwiGLU + FC2 + finalize persistent CuTe DSL grouped GEMM. |
 | `trtllm.cutedsl.fused_fc12.nvfp4` | `fused_fc12.nvfp4` | `CUTEDSL_FC12` | 8 | Rubin (SM107) NVFP4 fused FC1 + SwiGLU/SiTU + FC2 + finalize persistent CuTe DSL grouped GEMM. |
 | `deepgemm.cuda.grouped_gemm.fp8_block_scales` | `deepgemm.grouped_gemm` | `DEEPGEMM` | 17 | DeepGEMM masked grouped GEMM over FP8 block scales, SM100/SM103/SM107. |
 | `trtllm.cutedsl.dense_gemm.nvfp4` | `dense_gemm` | `DENSEGEMM` | 18 | CuTe DSL dense GEMM with fused SwiGLU over NVFP4, SM100/SM103 min-latency. |
@@ -618,9 +620,9 @@ Every server of a DWDP group must set the same `enable_dense`: setup compares it
 
 ### MoE Perf Dashboard
 
-The **MoE Perf Dashboard** publishes MoE performance of typical workloads on key models. The recommended configuration in this guide is summarized from these sweeps. Browse it at [MoE Perf Dashboard](./moe-perf-dashboard.md).
+The **MoE Perf Dashboard** publishes the latest sweep results for typical workloads on key models. The backend recommendations in this guide are based on the `1.4.0rc3` sweeps. Browse it at [MoE Perf Dashboard](./moe-perf-dashboard.md).
 
-Covered Models with MoE Configuration:
+MoE configurations used for the `1.4.0rc3` backend recommendations
 
 | Model | `num_experts` | `top_k` | `hidden_size` | `intermediate_size` |
 |---|---|---|---|---|

@@ -74,6 +74,7 @@ def _disagg_request(
 
 def _diagnostic_transceiver() -> KvCacheTransceiverV2:
     transceiver = object.__new__(KvCacheTransceiverV2)
+    transceiver._init_receive_cancellation_state()
     transceiver._mapping = SimpleNamespace(rank=4, tp_rank=1, pp_rank=0, cp_rank=0, cp_size=1)
     transceiver._instance_name = "diagnostic-test"
     transceiver._dp_rank = 2
@@ -109,7 +110,9 @@ def _coordinator(
 ) -> DisaggTransferCoordinator:
     return DisaggTransferCoordinator(
         transceiver=SimpleNamespace(
-            consumes_transfer_buffer=consumes_transfer_buffer, set_gen_deferred_receives=Mock()
+            consumes_transfer_buffer=consumes_transfer_buffer,
+            set_gen_deferred_receives=Mock(),
+            supports_group_receive_cancellation=lambda: False,
         ),
         transfer_manager=None,
         kv_cache_manager=None,
@@ -464,6 +467,8 @@ def test_gen_timeout_start_and_observation_share_request_identity(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     request = _disagg_request(21, 2021)
+    request.is_generation_only_request = True
+    request.is_context_only_request = False
     request.state = LlmRequestState.DISAGG_GENERATION_INIT
     request.py_kv_transfer_start_time = None
     request.py_kv_transfer_timed_out = False
@@ -1400,6 +1405,7 @@ def test_gen_settlement_continues_when_diagnostic_emission_fails(
     request.set_kv_cache_size = Mock()
     request.set_kv_cache_transfer_local_size = Mock()
     transceiver = object.__new__(KvCacheTransceiverV2)
+    transceiver._init_receive_cancellation_state()
     transceiver._ever_had_recv_session = True
     transceiver._gen_idle_agreed = False
     transceiver._gen_need_sync = False
@@ -1496,11 +1502,16 @@ def test_request_cleanup_continues_when_diagnostic_emission_fails(
         is_context_only_request=True,
         py_request_id=51,
         request_id=51,
+        py_request_termination_requested=False,
+        py_request_terminated=False,
+        py_request_resources_released=False,
+        py_request_pp_termination_agreed=False,
         py_disaggregated_params=SimpleNamespace(disagg_request_id=5051),
         prompt_len=128,
         state=SimpleNamespace(name="DISAGG_CONTEXT_COMPLETE"),
     )
     executor = object.__new__(PyExecutor)
+    executor.kv_connector_manager = None
     executor.sampler = SimpleNamespace(release_request=Mock())
     executor.enable_attention_dp = False
     executor.resource_manager = SimpleNamespace(free_resources=Mock())

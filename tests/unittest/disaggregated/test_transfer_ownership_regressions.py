@@ -341,6 +341,7 @@ def test_remote_cancelled_session_is_retained_until_writers_drain() -> None:
         close=Mock(return_value=False),
     )
     transceiver = object.__new__(KvCacheTransceiverV2)
+    transceiver._init_receive_cancellation_state()
     transceiver._ever_had_recv_session = True
     transceiver._gen_need_sync = False
     transceiver._init_gen_idle_poll(False)
@@ -376,6 +377,7 @@ def test_failed_receive_session_is_retained_until_writers_drain() -> None:
         close=Mock(return_value=True),
     )
     transceiver = object.__new__(KvCacheTransceiverV2)
+    transceiver._init_receive_cancellation_state()
     transceiver._ever_had_recv_session = True
     transceiver._gen_need_sync = False
     transceiver._init_gen_idle_poll(False)
@@ -419,6 +421,7 @@ def test_failed_receive_consensus_waits_for_every_rank_to_drain() -> None:
         close=Mock(return_value=True),
     )
     transceiver = object.__new__(KvCacheTransceiverV2)
+    transceiver._init_receive_cancellation_state()
     transceiver._ever_had_recv_session = True
     transceiver._gen_need_sync = True
     transceiver._init_gen_idle_poll(False)
@@ -995,6 +998,7 @@ def _legacy_cancel_transceiver(rid: int, session: RxSession) -> tuple[KvCacheTra
         py_kv_transfer_committed_cause=None,
     )
     transceiver = object.__new__(KvCacheTransceiverV2)
+    transceiver._init_receive_cancellation_state()
     transceiver._wait_reqs = {}
     transceiver._send_sessions = {}
     transceiver._send_reqs = {}
@@ -1431,6 +1435,7 @@ def test_completed_session_is_not_reported_retired_when_close_refuses() -> None:
         close=Mock(return_value=False),
     )
     transceiver = object.__new__(KvCacheTransceiverV2)
+    transceiver._init_receive_cancellation_state()
     transceiver._ever_had_recv_session = True
     transceiver._gen_need_sync = False
     transceiver._init_gen_idle_poll(False)
@@ -1474,6 +1479,7 @@ def test_cancelled_session_close_refusal_fails_stop_after_consensus() -> None:
         close=Mock(return_value=False),
     )
     transceiver = object.__new__(KvCacheTransceiverV2)
+    transceiver._init_receive_cancellation_state()
     transceiver._ever_had_recv_session = True
     transceiver._gen_need_sync = False
     transceiver._init_gen_idle_poll(False)
@@ -1525,6 +1531,7 @@ def test_shutdown_refuses_to_drop_active_receive_owner() -> None:
         close=Mock(return_value=True),
     )
     transceiver = object.__new__(KvCacheTransceiverV2)
+    transceiver._init_receive_cancellation_state()
     transceiver._shutdown_complete = False
     transceiver._wait_reqs = {}
     transceiver._send_sessions = {}
@@ -1561,6 +1568,7 @@ def test_shutdown_fails_stop_when_receive_close_refuses_after_preflight() -> Non
         close=Mock(return_value=False),
     )
     transceiver = object.__new__(KvCacheTransceiverV2)
+    transceiver._init_receive_cancellation_state()
     transceiver._shutdown_complete = False
     transceiver._send_sessions = {rid + 1: send_session}
     transceiver._send_reqs = {rid + 1: object()}
@@ -1602,6 +1610,7 @@ def test_concurrent_shutdown_is_serialized() -> None:
         assert release.wait(timeout=10)
 
     transceiver = object.__new__(KvCacheTransceiverV2)
+    transceiver._init_receive_cancellation_state()
     transceiver._shutdown_complete = False
     transceiver._shutdown_lock = _TrackingLock(lock_events)
     transceiver._send_sessions = {}
@@ -3189,6 +3198,7 @@ def test_cleared_session_failure_reaches_the_waiting_receive(
 
     request = SimpleNamespace(request_id=gen_rid)
     transceiver = object.__new__(KvCacheTransceiverV2)
+    transceiver._init_receive_cancellation_state()
     transceiver._ever_had_recv_session = True
     transceiver._gen_need_sync = False
     transceiver._mapping = SimpleNamespace(pp_size=1, enable_attention_dp=False, world_size=1)
@@ -3346,6 +3356,7 @@ def _two_writer_receive_failed_by_one(
         py_disaggregated_params=DisaggregatedParams(disagg_request_id=rid),
     )
     transceiver = object.__new__(KvCacheTransceiverV2)
+    transceiver._init_receive_cancellation_state()
     transceiver._ever_had_recv_session = True
     transceiver._gen_need_sync = False
     transceiver._mapping = SimpleNamespace(pp_size=1, enable_attention_dp=False, world_size=1)
@@ -4470,11 +4481,12 @@ def test_receiver_setup_rejection_releases_aux_slot() -> None:
 
 
 @pytest.mark.cpu_only
-def test_sender_ignores_remote_agent_registration_after_shutdown_request(
+def test_sender_replies_with_retryable_registration_error_after_shutdown_request(
     monkeypatch,
 ) -> None:
     sender = _make_owned_sender()
     sender._shutdown_requested = True
+    sender._messenger = Mock()
     sender._device_id, sender._registrar, sender._agent = 0, Mock(), Mock()
     set_device, cuda_set_device, cuassert, decode = Mock(), Mock(), Mock(), Mock()
     monkeypatch.setattr(transfer_mod.torch.cuda, "set_device", set_device)
@@ -4482,8 +4494,11 @@ def test_sender_ignores_remote_agent_registration_after_shutdown_request(
     monkeypatch.setattr(transfer_mod, "CUASSERT", cuassert)
     monkeypatch.setattr(transfer_mod.RankInfo, "from_bytes", decode)
 
-    sender._register_peer_rank(b"", [b"", b"rank"])
+    sender._register_peer_rank(b"route-1", [transfer_mod.MessageType.REGISTER_RANK_INFO, b"rank"])
 
+    sender._messenger.send.assert_called_once_with(
+        [b"route-1", transfer_mod.MessageType.REGISTER_RANK_INFO_RETRYABLE_ERROR]
+    )
     set_device.assert_not_called()
     cuda_set_device.assert_not_called()
     cuassert.assert_not_called()
@@ -5392,18 +5407,24 @@ def test_registration_raced_by_agent_recovery_publishes_the_new_descriptor(monke
             receiver._sender_ep_instance_map.clear()
             sender._agent_generation += 1
 
-    def dealer(endpoint):
+    def make_messenger(*, mode, endpoint=None):
+        if endpoint == "ctx-info":
+            messenger = Mock()
+            messenger.receive.return_value = [b"rank-info"]
+            return messenger
+
         def send(message):
             registrations[endpoint].append(message[1])
             if registrations == {"ctx0": [b"agent-0"], "ctx1": []}:
                 recover()
 
-        return SimpleNamespace(send=send)
+        return SimpleNamespace(
+            send=send,
+            receive=lambda timeout_ms=None: [transfer_mod.MessageType.REGISTER_RANK_INFO_ACK],
+            stop=lambda: None,
+        )
 
-    receiver._get_or_connect_dealer = dealer
-    messenger = Mock()
-    messenger.receive.return_value = [b"rank-info"]
-    monkeypatch.setattr(transfer_mod, "ZMQMessenger", Mock(return_value=messenger))
+    monkeypatch.setattr(transfer_mod, "ZMQMessenger", make_messenger)
     monkeypatch.setattr(transfer_mod.RankInfo, "from_bytes", Mock(return_value=sender_info))
     monkeypatch.setattr(transfer_mod, "validate_protocol_version", Mock())
     monkeypatch.setattr(transfer_mod.MambaPolicy, "validate_peer_compatible", Mock())
@@ -5414,6 +5435,37 @@ def test_registration_raced_by_agent_recovery_publishes_the_new_descriptor(monke
     # Both context ranks hold the recovered descriptor before any write is requested.
     assert registrations == {"ctx0": [b"agent-0", b"agent-1"], "ctx1": [b"agent-0", b"agent-1"]}
     assert not receiver._should_register_peer(params)
+
+
+@pytest.mark.cpu_only
+def test_bounce_registration_fast_path_sends_routed_ack_without_reload(monkeypatch):
+    sender = _make_owned_sender()
+    sender._device_id = 0
+    sender._registrar = Mock()
+    sender._messenger = Mock()
+    sender._agent = Mock(bounce_enabled=True)
+    sender._fabric = Mock()
+    sender._agent.peer_supports_bounce.return_value = True
+    sender._loaded_remote_agents.add("gen2")
+    sender._remote_agent_descriptors = {"gen2": b"descriptor"}
+    peer = SimpleNamespace(
+        instance_name="gen",
+        instance_rank=2,
+        transfer_engine_info=b"descriptor",
+        fabric_export=b"fabric-export",
+    )
+    monkeypatch.setattr(transfer_mod.torch.cuda, "set_device", Mock())
+    monkeypatch.setattr(transfer_mod.cudart, "cudaSetDevice", Mock(return_value=0))
+    monkeypatch.setattr(transfer_mod, "CUASSERT", Mock())
+    monkeypatch.setattr(transfer_mod.RankInfo, "from_bytes", Mock(return_value=peer))
+
+    sender._register_peer_rank(b"route-1", [transfer_mod.MessageType.REGISTER_RANK_INFO, b"rank"])
+
+    sender._fabric.add_peer.assert_called_once_with("gen2", b"fabric-export")
+    sender._agent.load_remote_agent.assert_not_called()
+    sender._messenger.send.assert_called_once_with(
+        [b"route-1", transfer_mod.MessageType.REGISTER_RANK_INFO_ACK]
+    )
 
 
 @pytest.mark.cpu_only

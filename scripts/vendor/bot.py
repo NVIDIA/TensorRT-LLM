@@ -925,9 +925,7 @@ class Monitor:
         self.store.put(f"promotion:{number}", followup["number"])
         latest = self.gh.get(f"{self.prefix}/pulls/{followup['number']}")
         if latest.get("merged"):
-            promote._verify_remote_commit(
-                self.gh, plan, self.gh.consumer_repo, latest["merge_commit_sha"]
-            )
+            promote._verify_followup(self.gh, plan, latest)
             self.store.put(f"complete:{number}", latest["html_url"])
         self._transition(
             number, "completed" if latest.get("merged") else "promotion_pending", latest["html_url"]

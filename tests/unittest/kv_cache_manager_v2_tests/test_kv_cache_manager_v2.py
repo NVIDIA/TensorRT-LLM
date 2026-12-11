@@ -786,11 +786,16 @@ class TestSparseBufferConfig(unittest.TestCase):
                         # per entry.
                         entries = num_layers * units_per_buffer
                         metadata_bytes = aligned(entries * 4) + aligned(entries)
-                        self.assertEqual(
-                            batch.sparse_arena_bytes,
+                        layout_bytes = (
                             sum(aligned(payload + tail) for _, payload, tail in regions)
                             + 3 * 256
-                            + max_leases * metadata_bytes,
+                            + max_leases * metadata_bytes
+                        )
+                        chunk = _introspection.tier_allocation_granularity(
+                            CacheTier.GPU_MEM, layout_bytes
+                        )
+                        self.assertEqual(
+                            batch.sparse_arena_bytes, -(-layout_bytes // chunk) * chunk
                         )
                         self.assertEqual(manager.get_sparse_cache_max_units(0), units_per_buffer)
                         for base, payload, tail in regions:
@@ -4361,8 +4366,10 @@ class TestSparseDataPath(unittest.TestCase):
                     chunks=chunks,
                     buffer_bytes=size,
                     write_back_granularity=grain,
+                    host_sparse_pool_quota=128 << 20,
                 )
                 cache = None
+                batch = None
                 try:
                     group = manager.get_layer_group_id(0)
                     pool = int(manager.get_mem_pool_base_address(LayerId(0), "key"))
@@ -4414,7 +4421,10 @@ class TestSparseDataPath(unittest.TestCase):
                         self.assertEqual(actual, bytes(expected))
                 finally:
                     if cache is not None:
+                        if batch is not None and batch.row_of(cache) is not None:
+                            batch.remove_kv_cache(cache)
                         cache.close()
+                    del batch
                     manager.shutdown()
 
     def test_partial_unit_settings_are_rejected_where_they_cannot_apply(self) -> None:
@@ -4538,6 +4548,7 @@ class TestSparseDataPath(unittest.TestCase):
                 cache.close()
             manager.shutdown()
 
+    @pytest.mark.no_xdist
     def test_leases_4_gib_apart_fetch_into_their_own_cells(self):
         """Two requests whose leases start 4 GiB apart in the cell arena.
 
@@ -4630,7 +4641,8 @@ class TestSparseDataPath(unittest.TestCase):
                 cache.close()
             manager.shutdown()
 
-    def test_a_flushed_cell_lands_in_its_hot_page(self):
+    @parameterized.expand([(0,), (2,)])
+    def test_a_flushed_cell_lands_in_its_hot_page(self, sleep_cycles):
         ctypes, cudart, torch = self._deps()
         manager = self._manager()
         cache = None
@@ -4673,6 +4685,24 @@ class TestSparseDataPath(unittest.TestCase):
                     cudart.cudaMemcpyKind.cudaMemcpyHostToDevice,
                 )
                 self.assertEqual(int(err), 0)
+
+                # The arena holds the only current copy. Preserving sleep must keep its
+                # bytes and lease metadata even though no write-back has happened yet.
+                backing_bytes = batch.sparse_arena_bytes
+                for _ in range(sleep_cycles):
+                    manager.release_gpu_memory(discard=False)
+                    self.assertEqual(batch.sparse_arena_bytes, backing_bytes)
+                    self.assertEqual(batch.row_of(cache), 0)
+                    with self.assertRaisesRegex(RuntimeError, "Batch memory is released"):
+                        batch.publish()
+                    manager.materialize_gpu_memory()
+                    self.assertEqual(
+                        int(batch.get_sparse_cache_base_address(LayerId(0), "key")), arena
+                    )
+                    self.assertEqual(
+                        _introspection.sparse_cache_resident_ordinals(cache, lg), resident
+                    )
+                    self.assertTrue(cache.is_active)
 
                 batch.wait_published()
                 # The watermark crosses unit 0, so its cell is written back. The flush runs
@@ -6038,6 +6068,33 @@ class TestBatch(unittest.TestCase):
         finally:
             manager.shutdown()
 
+    def test_batch_destruction_releases_python_callback_with_gil(self):
+        """The final cache reference can own a Python callback through native code."""
+        import weakref
+
+        class Priority:
+            def __call__(self, ordinal, lifecycle):
+                return 0
+
+        manager = self._manager()
+        try:
+            with TemporaryCudaStream([]) as stream:
+                handle = cast(CudaStream, stream.handle)
+                batch = Batch(
+                    manager, handle, index_tables=[], max_batch_size=1, max_blocks_per_seq=4
+                )
+                callback = Priority()
+                reference = weakref.ref(callback)
+                cache = manager.create_kv_cache(custom_priority_callback=callback)
+                self.assertTrue(cache.resume(handle))
+                batch.add_kv_cache(cache)
+                del cache, callback
+                self.assertIsNotNone(reference())
+                del batch
+                self.assertIsNone(reference())
+        finally:
+            manager.shutdown()
+
     def test_membership_is_exclusive(self):
         manager = self._manager()
         try:
@@ -6855,7 +6912,7 @@ class TestRetention(TestKVCacheManagerV2):
         for mode in (KvCacheTransferMode.GDS, KvCacheTransferMode.POSIX_DEBUG_FALLBACK):
             config = KvCacheRetentionConfig([], transfer_mode=mode, directory="/tmp")
             with (
-                self.subTest(mode=mode),
+                self.subTest(mode=mode.name),
                 self.assertRaisesRegex(ValueError, "per-request GDS/POSIX"),
             ):
                 self.manager.create_kv_cache(input_tokens=tokens, kv_cache_retention_config=config)
@@ -6971,6 +7028,66 @@ class TestNoBatching(TestKVCacheManagerV2):
                 self.manager.prefetch_reuse(ReuseScope(), [1, 2, 3, 4], CacheLevel(target))
             )
 
+    def test_rejected_discard_preserves_reuse_version(self) -> None:
+        self.prepare(8 << 20, 8 << 20, 0, 1, 0, 0, tokens_per_block=4, kv_buf_size=4096)
+        cache = self.manager.create_kv_cache(id=1)
+        version = self.manager.get_reuse_state_version()
+        try:
+            for operation in (
+                self.manager.validate_memory_release,
+                self.manager.release_gpu_memory,
+            ):
+                with self.assertRaisesRegex(RuntimeError, "user requests to be drained"):
+                    operation(discard=True)
+                self.assertEqual(self.manager.get_reuse_state_version(), version)
+                self.assertTrue(self.manager.is_memory_ready())
+            self.manager.mark_stats_excluded(1)
+            self.manager.validate_memory_release(discard=True)
+            self.assertEqual(self.manager.get_reuse_state_version(), version)
+        finally:
+            cache.close()
+        self.manager.clear_reusable_blocks()
+        self.assertEqual(self.manager.get_reuse_state_version(), version + 1)
+
+    def test_sleep_capacity_rejection_keeps_batch_usable(self) -> None:
+        import torch
+
+        self.manager = KVCacheManager(
+            KVCacheManagerConfig(
+                tokens_per_block=4,
+                cache_tiers=[GpuCacheTierConfig(4 << 20)],
+                layers=[AttentionLayerConfig(0, [BufferConfig("key", 4096)])],
+            )
+        )
+        stream = torch.cuda.Stream()
+        cache = self.manager.create_kv_cache()
+        batch = Batch(
+            self.manager,
+            stream.cuda_stream,
+            index_tables=[IndexTableSpec([BufferId(0, "key")])],
+            max_batch_size=1,
+            max_blocks_per_seq=4,
+        )
+        try:
+            self.assertTrue(cache.resume(stream.cuda_stream))
+            self.assertTrue(cache.resize(4, 0))
+            batch.add_kv_cache(cache)
+            batch.publish()
+            batch.wait_published()
+            for _ in range(2):
+                with self.assertRaises(OutOfPagesError):
+                    self.manager.release_gpu_memory(discard=False)
+                self.assertTrue(self.manager.is_memory_ready())
+                self.assertTrue(cache.is_active)
+                self.assertEqual(batch.row_of(cache), 0)
+                batch.publish()
+                batch.wait_published()
+            self.assertTrue(cache.resize(8, 0))
+        finally:
+            batch.remove_kv_cache(cache)
+            cache.close()
+            stream.synchronize()
+
     def test_side_stream_waits_for_a_busy_recycled_slot(self) -> None:
         """A full pool hands out a slot its previous owner's stream still writes.
 
@@ -7014,6 +7131,209 @@ class TestNoBatching(TestKVCacheManagerV2):
         finally:
             loader.close()
         execution_stream.synchronize()
+
+    @parameterized.expand(
+        [
+            (f"{name}_{'sparse' if sparse_fetch else 'swa'}", zero, discard, sparse_fetch)
+            for name, zero, discard in [
+                ("none", False, True),
+                ("memset", True, True),
+                ("preserve", False, False),
+            ]
+            for sparse_fetch in (False, True)
+        ]
+    )
+    def test_sleep_preserves_native_batch_state(
+        self, _name: str, zero: bool, discard: bool, sparse_fetch: bool
+    ) -> None:
+        import ctypes
+
+        import torch
+        from cuda.bindings import runtime as cudart
+
+        self.manager = KVCacheManager(
+            KVCacheManagerConfig(
+                tokens_per_block=4,
+                cache_tiers=[GpuCacheTierConfig(8 << 20), HostCacheTierConfig(32 << 20)],
+                layers=[
+                    AttentionLayerConfig(
+                        0,
+                        [
+                            BufferConfig("key", 4096, is_sparse=True),
+                            BufferConfig("index", 256),
+                        ],
+                        sparse_cache=SparseCacheConfig(
+                            num_selected_blocks=2, max_cached_units=4, unit_tokens=4
+                        )
+                        if sparse_fetch
+                        else None,
+                    ),
+                    AttentionLayerConfig(1, [BufferConfig("key", 4096)], sliding_window_size=4),
+                    SsmLayerConfig(2, [BufferConfig("ssm_state", 4096)]),
+                ],
+                swa_scratch_reuse=SwaScratchReuseConfig(),
+                commit_min_snapshot=True,
+            )
+        )
+        cache = self.manager.create_kv_cache(id=1)
+        never_resumed = self.manager.create_kv_cache(id=2)
+        hole = self.manager.create_kv_cache(id=3)
+        self.manager.mark_stats_excluded(1)
+        self.manager.mark_stats_excluded(2)
+        sparse = self.manager.get_layer_group_id(0)
+        swa = self.manager.get_layer_group_id(1)
+        ssm = self.manager.get_layer_group_id(2)
+        stream = torch.cuda.Stream()
+        batch = Batch(
+            self.manager,
+            stream.cuda_stream,
+            index_tables=[IndexTableSpec([BufferId(0, "key")])],
+            max_batch_size=3,
+            max_blocks_per_seq=4,
+        )
+        table = graph = None
+        with torch.cuda.stream(stream):
+            try:
+                self.assertTrue(hole.resume(stream.cuda_stream))
+                self.assertTrue(hole.resize(1 if sparse_fetch else 4, 0))
+                self.assertTrue(cache.resume(stream.cuda_stream))
+                cache.stop_committing()
+                if sparse_fetch:
+                    # Sparse fetch currently admits one token per step. A separate
+                    # chunked path exercises SWA scratch without enabling sparse fetch.
+                    for capacity in range(1, 17):
+                        self.assertTrue(cache.resize(capacity, capacity - 1))
+                else:
+                    self.assertTrue(cache.resize(8, 0))
+                    self.assertTrue(cache.resize(16, 8))
+                logical_state = (cache.capacity, cache.history_length)
+                self.assertEqual(cache.has_scratch_slots, not sparse_fetch)
+                hole.close()
+                batch.add_kv_cache(cache, 2)
+                batch.move(1, 2)
+                batch.publish()
+                table = torch.from_dlpack(batch.converted_index_table(0))
+                table_address = table.data_ptr()
+                arena_address = (
+                    batch.get_sparse_cache_base_address(LayerId(0), "key") if sparse_fetch else None
+                )
+                lease = _introspection.sparse_cache_base_cell(cache, sparse)
+                scratch_count = len(cache.get_scratch_slots(swa))
+                swa_valid = [i != BAD_PAGE_INDEX for i in cache.get_base_page_indices(swa)]
+                addresses = [
+                    pool.base_address
+                    for group in self.manager.pool_group_descs
+                    for pool in group.pools
+                ]
+                capacities = [
+                    [stat.total for stat in self.manager.get_storage_statistics(CacheLevel(level))]
+                    for level in range(2)
+                ]
+                observed = torch.empty_like(table)
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph, stream=stream):
+                    observed.copy_(table)
+
+                for _ in range(2):
+                    stream.synchronize()
+                    version = self.manager.get_reuse_state_version()
+                    self.manager.validate_memory_release(discard=discard)
+                    self.manager.release_gpu_memory(discard=discard)
+                    self.assertEqual(self.manager.get_reuse_state_version(), version + 1)
+                    for operation in (
+                        self.manager.adjust,
+                        lambda: self.manager.resize(CacheLevel(0), 8 << 20),
+                        self.manager.create_kv_cache,
+                        lambda: self.manager.prefetch_reuse(
+                            ReuseScope(), [1, 2, 3, 4], CacheLevel(0)
+                        ),
+                    ):
+                        with self.assertRaisesRegex(RuntimeError, "Cache memory is not ready"):
+                            operation()
+                    self.assertEqual(
+                        cache.status,
+                        _KVCache.Status.UNMATERIALIZED if discard else _KVCache.Status.SUSPENDED,
+                    )
+                    self.assertEqual((cache.capacity, cache.history_length), logical_state)
+                    self.assertEqual(batch.row_of(cache), 1)
+                    self.assertEqual(
+                        list(cache.get_base_page_indices(sparse)), [BAD_PAGE_INDEX] * 4
+                    )
+                    self.assertTrue(
+                        all(
+                            stat.total == 0
+                            for level in range(2 if discard else 1)
+                            for stat in self.manager.get_storage_statistics(CacheLevel(level))
+                        )
+                    )
+                    with self.assertRaisesRegex(RuntimeError, "Batch memory is released"):
+                        batch.publish()
+
+                    self.manager.materialize_gpu_memory(zero=zero)
+                    self.assertEqual(
+                        [
+                            [
+                                stat.total
+                                for stat in self.manager.get_storage_statistics(CacheLevel(level))
+                            ]
+                            for level in range(2)
+                        ],
+                        capacities,
+                    )
+                    self.assertEqual(never_resumed.status, _KVCache.Status.SUSPENDED)
+                    self.assertTrue(cache.is_active)
+                    self.assertEqual(batch.row_of(cache), 1)
+                    self.assertEqual(_introspection.sparse_cache_base_cell(cache, sparse), lease)
+                    self.assertEqual(len(cache.get_scratch_slots(swa)), scratch_count)
+                    self.assertEqual(
+                        [
+                            pool.base_address
+                            for group in self.manager.pool_group_descs
+                            for pool in group.pools
+                        ],
+                        addresses,
+                    )
+                    if sparse_fetch:
+                        self.assertEqual(
+                            batch.get_sparse_cache_base_address(LayerId(0), "key"), arena_address
+                        )
+                        # The kernel's over-read tail must be zero even for zero=False.
+                        units = self.manager.get_sparse_cache_max_units(LayerId(0))
+                        unit_bytes = 4096 // self.manager.get_sparse_cache_units_per_page(
+                            LayerId(0)
+                        )
+                        tail = bytearray(unit_bytes)
+                        sink = (ctypes.c_ubyte * unit_bytes).from_buffer(tail)
+                        (error,) = cudart.cudaMemcpy(
+                            ctypes.addressof(sink),
+                            int(arena_address) + 3 * units * unit_bytes,
+                            unit_bytes,
+                            cudart.cudaMemcpyKind.cudaMemcpyDeviceToHost,
+                        )
+                        self.assertEqual(int(error), 0)
+                        self.assertEqual(tail, bytearray(unit_bytes))
+                    self.assertEqual(
+                        [i != BAD_PAGE_INDEX for i in cache.get_base_page_indices(swa)], swa_valid
+                    )
+                    self.assertNotEqual(cache.get_ssm_block_base_index(ssm), BAD_PAGE_INDEX)
+                    self.assertEqual(table.data_ptr(), table_address)
+                    graph.replay()
+                    stream.synchronize()
+                    self.assertTrue(torch.equal(observed, table))
+                    converted = self.manager.get_page_index_converter(LayerId(0), "key")(
+                        list(cache.get_base_page_indices(sparse))
+                    )
+                    self.assertEqual(table[1, 0].cpu().tolist(), list(converted))
+                    self.assertTrue(bool((table[0] == BAD_PAGE_INDEX).all()))
+                    self.assertTrue(bool((table[2] == BAD_PAGE_INDEX).all()))
+            finally:
+                stream.synchronize()
+                if cache.is_active and batch.row_of(cache) is not None:
+                    batch.remove_kv_cache(cache)
+                del table, graph, batch
+                cache.close()
+                never_resumed.close()
+                hole.close()
 
     class Request(NamedTuple):
         id: int
@@ -7513,7 +7833,10 @@ class TestNoBatching(TestKVCacheManagerV2):
         self.assertEqual(kv2.num_committed_tokens, len(prompt))
         kv2.close()
 
-    def test_reuse_match_backoff_trims_the_tail_of_every_match(self) -> None:
+    @parameterized.expand([("tokens", 1, True), ("blocks", 8, False)])
+    def test_reuse_match_backoff_trims_the_tail_of_every_match(
+        self, _case: str, alignment: int, partial_reuse: bool
+    ) -> None:
         """A pool holding state that reads D tokens ahead cannot use the last D.
 
         Set for a one-model speculative decoding draft pool, whose KV at position
@@ -7521,6 +7844,8 @@ class TestNoBatching(TestKVCacheManagerV2):
         the first m - D positions. Applied inside match(), so probe_reuse and the
         claim agree and neither needs a second tree walk. Commit is untouched --
         the blocks are stored in full; only what a later match may use shrinks.
+
+        With `reuse_match_alignment`, the trimmed match is then aligned down.
         """
         tokens_per_block = 8
         backoff = 3
@@ -7539,6 +7864,8 @@ class TestNoBatching(TestKVCacheManagerV2):
                     )
                 ],
                 reuse_match_backoff=backoff,
+                reuse_match_alignment=alignment,
+                enable_partial_reuse=partial_reuse,
             )
         )
 
@@ -7555,15 +7882,45 @@ class TestNoBatching(TestKVCacheManagerV2):
         # Every other test in this file runs with the default backoff of 0 and
         # matches the full prompt, so the delta here is the backoff alone. The
         # trim crosses a block boundary rather than stopping at one.
-        self.assertEqual(self.manager.probe_reuse(None, prompt), len(prompt) - backoff)
+        expected = (len(prompt) - backoff) // alignment * alignment
+        self.assertEqual(self.manager.probe_reuse(None, prompt), expected)
 
         # A match shorter than the backoff collapses to nothing, not negative.
         self.assertEqual(self.manager.probe_reuse(None, prompt[: backoff - 1]), 0)
 
+        # The first new block holds the first token past the trimmed, aligned match.
+        keys = list(sequence_to_blockchain_keys(tokens_per_block, ReuseScope(), prompt))
+        self.assertEqual(
+            self.manager.probe_first_new_block_key(None, prompt),
+            keys[expected // tokens_per_block + 1][1],
+        )
+
         # The claim agrees with the probe: same trim, no second tree walk.
         kv2 = self.manager.create_kv_cache(input_tokens=prompt)
-        self.assertEqual(kv2.num_committed_tokens, len(prompt) - backoff)
+        self.assertEqual(kv2.num_committed_tokens, expected)
         kv2.close()
+
+    def test_replace_preserves_reuse_match_alignment(self) -> None:
+        """`dataclasses.replace()` on the binding config keeps `reuse_match_alignment`.
+
+        A field missing from the spec in `tensorrt_llm/runtime/kv_cache_manager_v2/__init__.py`
+        is silently reset to its default.
+        """
+        layers = [
+            AttentionLayerConfig(
+                layer_id=LayerId(0),
+                buffers=[BufferConfig(role=Role.KEY, size=1024)],
+            )
+        ]
+        config = KVCacheManagerConfig(
+            tokens_per_block=8,
+            cache_tiers=[GpuCacheTierConfig(quota=16 << 20)],
+            layers=layers,
+            reuse_match_alignment=8,
+        )
+        self.assertEqual(config.reuse_match_alignment, 8)
+        self.assertEqual(replace(config, layers=config.layers).reuse_match_alignment, 8)
+        self.assertEqual(replace(config).reuse_match_alignment, 8)
 
     @parameterized.expand([("backoff_0", 0), ("backoff_1", 1)])
     def test_planned_drop_handle(self, _case: str, reuse_match_backoff: int) -> None:
@@ -8015,6 +8372,29 @@ class TestLivingKvCacheGuard(TestKVCacheManagerV2):
 
         self.manager.shutdown()
         del self.manager
+
+    def test_clear_reusable_blocks_keeps_private_padding(self) -> None:
+        """Clear stale weight-dependent prefixes without closing graph padding."""
+        self.prepare(32 << 20, 32 << 20, 1 << 30, 4, 128, 1)
+        prompt = self._seed_reusable_prompt()
+        padding = self.manager.create_kv_cache(id=123)
+        self.manager.mark_stats_excluded(123)
+        stream_holder = CachedCudaStream()
+        try:
+            # Stats exclusion alone must not permit a cache that can still commit.
+            with self.assertRaises(self.GuardError):
+                self.manager.clear_reusable_blocks()
+            padding.stop_committing()
+            self.assertTrue(padding.resume(cast(CudaStream, stream_holder.handle)))
+            padding.capacity = 32
+            self.manager.clear_reusable_blocks()
+            self.assertTrue(padding.is_active)
+            self.assertEqual(padding.capacity, 32)
+            self.assertEqual(self.manager.probe_reuse(input_tokens=prompt), 0)
+            with self.assertRaises(self.GuardError):
+                self.manager.shutdown()
+        finally:
+            padding.close()
 
     def test_guard_counts_only_open_caches(self) -> None:
         """The guard counts sequences still open, not objects still referenced."""
@@ -9421,6 +9801,76 @@ class TestSSMSupport(unittest.TestCase):
         self.assertTrue(claimed.resume(stream))
         claimed.close()
 
+    def test_reuse_match_alignment_applies_after_snapshot_pruning(self) -> None:
+        """Alignment trims the snapshot-pruned match and the attention-only diagnostic.
+
+        SSM snapshots sit at 32 and 40, so block alignment cuts the 40-token match to 32.
+        The manager copies its config, so each alignment needs its own manager.
+        """
+        tokens_per_block = 32
+        prompt = [self.next_token() for _ in range(64)]
+        for alignment, expected in ((1, 40), (tokens_per_block, 32)):
+            cfg = self._make_ssm_config(
+                tokens_per_block=tokens_per_block, enable_partial_reuse=True
+            )
+            cfg.reuse_match_alignment = alignment
+            self.manager = KVCacheManager(cfg)
+            stream_holder = CachedCudaStream()
+            stream = cast(CudaStream, stream_holder.handle)
+
+            seed = self.manager.create_kv_cache()
+            self.assertTrue(seed.resume(stream))
+            seed.capacity = 32
+            seed.commit(prompt[:32])
+            seed.capacity = 40
+            seed.commit(prompt[32:40])
+            seed.close()
+
+            kv = self.manager.create_kv_cache(input_tokens=prompt[:48])
+            self.assertEqual(kv.num_committed_tokens, expected, f"alignment {alignment}")
+            self.assertEqual(
+                kv._get_num_reusable_tokens_before_hybrid_pruning(),
+                expected,
+                f"alignment {alignment}",
+            )
+            self.assertTrue(kv.resume(stream))
+            kv.close()
+
+            del seed, kv
+            gc.collect()
+            stream_holder.synchronize()
+            self.manager.shutdown()
+            del self.manager
+
+    def test_reuse_alignment_retries_after_unaligned_snapshot(self) -> None:
+        """An aligned attention match pruned to an SSM snapshot must be aligned again."""
+        cfg = self._make_ssm_config(tokens_per_block=32, enable_partial_reuse=True)
+        cfg.reuse_match_alignment = 16
+        self.manager = KVCacheManager(cfg)
+        prompt = [self.next_token() for _ in range(96)]
+        stream_holder = CachedCudaStream()
+        stream = cast(CudaStream, stream_holder.handle)
+
+        seed = self.manager.create_kv_cache()
+        try:
+            self.assertTrue(seed.resume(stream))
+            for start, end in ((0, 32), (32, 40), (40, 96)):
+                seed.capacity = end
+                seed.commit(prompt[start:end])
+        finally:
+            seed.close()
+
+        # Attention reaches 48 but the last SSM snapshot is at 40; realigning selects 32.
+        kv = self.manager.create_kv_cache(input_tokens=prompt[:48])
+        try:
+            self.assertEqual(kv.num_committed_tokens, 32)
+            # The attention-only diagnostic excludes SSM snapshot pruning.
+            self.assertEqual(kv._get_num_reusable_tokens_before_hybrid_pruning(), 48)
+            self.assertTrue(kv.resume(stream))
+        finally:
+            kv.close()
+            stream_holder.synchronize()
+
     def test_reuse_match_reports_content_divergence_depth(self) -> None:
         """The raw walk depth locates the fork, even where pruning shortens reuse."""
         cfg = self._make_ssm_config(tokens_per_block=32, enable_partial_reuse=True)
@@ -10272,22 +10722,27 @@ class TestInitRatioConfig(unittest.TestCase):
         self.assertEqual(slots[attn_pg], 2)
         manager.shutdown()
 
+    @pytest.mark.no_xdist
     def test_constraints_floor_typical_step(self):
         """Constraints clamp the typical_step ratio from below."""
         typical = BatchDesc(kv_caches=[KVCacheDesc(capacity=4096, history_length=4000)] * 32)
         constraint = BatchDesc(kv_caches=[KVCacheDesc(capacity=256, history_length=128)] * 256)
         cfg_unconstrained = self._make_config(typical_step=typical)
         mgr_unconstrained = KVCacheManager(cfg_unconstrained)
-        ratio_unconstrained = _introspection.current_gpu_ratio(mgr_unconstrained)
+        try:
+            ratio_unconstrained = _introspection.current_gpu_ratio(mgr_unconstrained)
+        finally:
+            mgr_unconstrained.shutdown()
 
         cfg_constrained = self._make_config(typical_step=typical, constraints=[constraint])
         mgr_constrained = KVCacheManager(cfg_constrained)
-        ratio_constrained = _introspection.current_gpu_ratio(mgr_constrained)
+        try:
+            ratio_constrained = _introspection.current_gpu_ratio(mgr_constrained)
+        finally:
+            mgr_constrained.shutdown()
 
         self.assertGreater(ratio_constrained[0], ratio_unconstrained[0])
         self.assertAlmostEqual(sum(ratio_constrained), 1.0, places=6)
-        mgr_unconstrained.shutdown()
-        mgr_constrained.shutdown()
 
     def test_constraint_reserves_resume_headroom(self):
         """A full constraint batch must stay below the resume utilization gate."""
@@ -10314,6 +10769,7 @@ class TestInitRatioConfig(unittest.TestCase):
             kv_cache.close()
         manager.shutdown()
 
+    @pytest.mark.no_xdist
     def test_constraint_floor_overrides_infeasible_initial_pool_ratio(self):
         """A constraint's feasibility floor overrides an infeasible initial_pool_ratio.
 
@@ -10332,12 +10788,14 @@ class TestInitRatioConfig(unittest.TestCase):
             initial_pool_ratio=[0.8, 0.2],
         )
         manager = KVCacheManager(cfg)
-        ratio = _introspection.current_gpu_ratio(manager)
+        try:
+            ratio = _introspection.current_gpu_ratio(manager)
+        finally:
+            manager.shutdown()
 
         self.assertGreater(ratio[1], 0.2)
         self.assertLess(ratio[0], 0.8)
         self.assertAlmostEqual(sum(ratio), 1.0, places=6)
-        manager.shutdown()
 
     def test_initial_ratio_is_per_layer_group_when_hot_group_is_shared(self):
         config = KVCacheManagerConfig(
@@ -10638,6 +11096,7 @@ class TestInitRatioConfig(unittest.TestCase):
 
     # ----- scratch-aware capacity planning tests -----
 
+    @pytest.mark.no_xdist
     def test_typical_step_scratch_reduces_windowed_ratio(self):
         """With scratch reuse, windowed PG needs fewer slots during prefill.
 
@@ -10662,16 +11121,19 @@ class TestInitRatioConfig(unittest.TestCase):
             gpu_quota=big_quota, typical_step=step, enable_swa_scratch_reuse=True, **multi
         )
         mgr_no = KVCacheManager(cfg_no)
+        try:
+            ratio_no = _introspection.current_gpu_ratio(mgr_no)
+        finally:
+            mgr_no.shutdown()
         mgr_yes = KVCacheManager(cfg_yes)
-        ratio_no = _introspection.current_gpu_ratio(mgr_no)
-        ratio_yes = _introspection.current_gpu_ratio(mgr_yes)
+        try:
+            ratio_yes = _introspection.current_gpu_ratio(mgr_yes)
+        finally:
+            mgr_yes.shutdown()
 
         # With scratch: PG0 (windowed) needs far fewer slots.
         self.assertLess(ratio_yes[0], ratio_no[0])
         self.assertGreater(ratio_yes[1], ratio_no[1])
-
-        mgr_no.shutdown()
-        mgr_yes.shutdown()
 
     def test_constraint_with_scratch_accounts_for_scratch(self):
         """Constraint clamping uses scratch-aware slot counts.
@@ -11389,6 +11851,7 @@ class TestPartialCoverageReuse(TestKVCacheManagerV2):
         window_size: int | None = None,
         reuse_match_backoff: int = 0,
         event_manager=None,
+        reuse_match_alignment: int = 1,
     ) -> None:
         kv_buf_size = 8192
         window_size = self.WINDOW_SIZE if window_size is None else window_size
@@ -11415,6 +11878,7 @@ class TestPartialCoverageReuse(TestKVCacheManagerV2):
             enable_partial_reuse=True,
             commit_min_snapshot=True,
             reuse_match_backoff=reuse_match_backoff,
+            reuse_match_alignment=reuse_match_alignment,
         )
         self.engine = FakeEngine(self.cfg)
         self.manager = KVCacheManager(self.cfg, event_manager=event_manager)
@@ -11432,7 +11896,13 @@ class TestPartialCoverageReuse(TestKVCacheManagerV2):
     def _swa_lc_id(self) -> int:
         return _introspection.swa_life_cycle_ids(self.manager)[0]
 
-    def run_turn(self, prompt: list[TokenIdExt], refcheck: bool = False) -> int:
+    def run_turn(
+        self,
+        prompt: list[TokenIdExt],
+        refcheck: bool = False,
+        *,
+        initialize_full_attention: bool = False,
+    ) -> int:
         """Reuse what we can, prefill the rest, commit, close. Returns the reused count.
 
         `refcheck` runs FakeEngine, which validates the reused history KV against the
@@ -11442,6 +11912,8 @@ class TestPartialCoverageReuse(TestKVCacheManagerV2):
         window; without it the manager is told the final length up front and skips
         allocating out-of-window blocks -- which is exactly the situation that leaves a
         partial page behind, so the two cannot be combined in the same turn.
+        `initialize_full_attention` writes only full-attention pages and keeps that
+        partial SWA page, for a later reference-checked turn.
         """
         with TemporaryCudaStream([]) as s:
             stream = cast(CudaStream, s.handle)
@@ -11453,6 +11925,14 @@ class TestPartialCoverageReuse(TestKVCacheManagerV2):
             inp = list(prompt[num_reused:])
             if refcheck:
                 self.engine.execute([Step(kv_cache, inp, history)], stream)
+            elif initialize_full_attention:
+                full_attention = [
+                    layer
+                    for layer in self.cfg.layers
+                    if isinstance(layer, AttentionLayerConfig) and layer.sliding_window_size is None
+                ]
+                engine = FakeEngine(replace(self.cfg, layers=full_attention))
+                engine.execute([Step(kv_cache, inp, history)], stream)
             kv_cache.commit(inp)
             kv_cache.close()
         s.take_finish_event().synchronize()
@@ -11649,12 +12129,26 @@ class TestPartialCoverageReuse(TestKVCacheManagerV2):
         boundary = base + [TokenId(i) for i in range(1000, 1048)]
 
         self.assertEqual(self.run_turn(base, refcheck=True), 0)
-        self.run_turn(boundary)
+        self.run_turn(boundary, initialize_full_attention=True)
         self.assertEqual(self._tail_coverage(base, self._swa_lc_id), 16)
 
         # Backing off from 96 to 95 makes block 1's partial SWA page active, but
         # it only covers 16 of the required 32 tokens. The maximal safe endpoint
         # is the previously committed 48-token prefix.
+        self.assertEqual(self.manager.probe_reuse(input_tokens=boundary), len(base))
+        self.assertEqual(self.run_turn(boundary, refcheck=True), len(base))
+
+    def test_reuse_alignment_rechecks_swa_coverage_at_final_endpoint(self) -> None:
+        self.prepare_partial(window_size=33, reuse_match_backoff=1, reuse_match_alignment=16)
+        base = [TokenId(i) for i in range(48)]
+        boundary = base + [TokenId(i) for i in range(1000, 1048)]
+
+        self.assertEqual(self.run_turn(base, refcheck=True), 0)
+        self.run_turn(boundary, initialize_full_attention=True)
+        self.assertEqual(self._tail_coverage(base, self._swa_lc_id), 16)
+
+        # Backing off from 96 and aligning to 80 needs block 1's partial SWA page,
+        # which covers only 16 of 32 tokens, so the safe endpoint is the 48-token base.
         self.assertEqual(self.manager.probe_reuse(input_tokens=boundary), len(base))
         self.assertEqual(self.run_turn(boundary, refcheck=True), len(base))
 
@@ -12729,6 +13223,12 @@ class TestNoBatchingDiskOptions(TestNoBatching):
         self.manager.clear_reusable_blocks()
 
     def test_held_pages_take_kept_copy_slots_on_a_full_disk(self) -> None:
+        self._held_pages_on_full_disk(sleep=False)
+
+    def test_sleep_reclaims_kept_copy_slots_for_held_pages(self) -> None:
+        self._held_pages_on_full_disk(sleep=True)
+
+    def _held_pages_on_full_disk(self, *, sleep: bool) -> None:
         # Held pages of a suspended request and droppable pages whose disk copies are kept fall into a disk tier
         # filled with exactly those copies. A kept copy only saves a write, so the held pages must get its slot.
         self.disk_tier_options = {"num_io_threads": 4, "keep_copy_after_restore": True}
@@ -12765,19 +13265,40 @@ class TestNoBatchingDiskOptions(TestNoBatching):
                 _introspection.disk_copy_counters(self.manager)["retained"], disk_pages
             )
             # A suspended request holds as many GPU pages as the disk has.
-            held = self.manager.create_kv_cache(None, tokens(disk_pages))
+            held_tokens = tokens(disk_pages)
+            held = self.manager.create_kv_cache(None, held_tokens)
             self.assertTrue(held.resume(stream))
             self.assertTrue(held.resize(32 * disk_pages))
-            held.suspend()
-            # Taking the whole GPU pushes A and the held pages to disk together.
-            last = self.manager.create_kv_cache(None, tokens(gpu_pages))
             try:
-                self.assertTrue(last.resume(stream))
-                self.assertTrue(last.resize(32 * gpu_pages))
+                if sleep:
+                    # A retained copy contributes exactly one slot, even when its
+                    # primary is also an evictable GPU page.
+                    self.assertTrue(held.resize(32 * (disk_pages + 1)))
+                    with self.assertRaises(OutOfPagesError):
+                        self.manager.validate_memory_release()
+                    self.assertTrue(held.resize(32 * disk_pages))
+                    self.engine.execute([Step(held, held_tokens, [])], stream)
+                held.suspend()
+                if sleep:
+                    before = _introspection.disk_copy_counters(self.manager)
+                    self.assertEqual(before["retained"], disk_pages)
+                    self.manager.validate_memory_release()
+                    self.assertEqual(_introspection.disk_copy_counters(self.manager), before)
+                    self.manager.release_gpu_memory()
+                    self.manager.materialize_gpu_memory()
+                else:
+                    # Taking the whole GPU pushes A and the held pages to disk together.
+                    last = self.manager.create_kv_cache(None, tokens(gpu_pages))
+                    try:
+                        self.assertTrue(last.resume(stream))
+                        self.assertTrue(last.resize(32 * gpu_pages))
+                    finally:
+                        last.close()
+                self.assertTrue(held.resume(stream))
+                if sleep:
+                    self.engine.execute([Step(held, [], held_tokens)], stream)
             finally:
-                last.close()
-            self.assertTrue(held.resume(stream))
-            held.close()
+                held.close()
         s.take_finish_event()
         self.manager.clear_reusable_blocks()
 
@@ -12786,6 +13307,7 @@ class TestResizeQuotaDiskOptions(TestResizeQuota):
     disk_tier_options = _ALL_DISK_OPTIONS
 
 
+@pytest.mark.no_xdist
 class TestTeardownWithoutCudaContext(TestKVCacheManagerV2):
     """Finalization on a thread that has no CUDA context must not poison the process.
 
@@ -12798,7 +13320,8 @@ class TestTeardownWithoutCudaContext(TestKVCacheManagerV2):
     Each test here leaves no manager alive, so a failure is blamed on it rather than on the test
     that happens to run next. Where the teardown releases device memory, the test also checks
     that the memory came back: a teardown that could not push the context leaks instead of
-    poisoning, and would otherwise pass unnoticed.
+    poisoning, and would otherwise pass unnoticed. That check reads device-wide free memory,
+    which other processes on the GPU change, so the class is marked no_xdist.
     """
 
     #: A teardown that deadlocks cannot be killed; failing here beats hanging the shard.

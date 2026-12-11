@@ -588,6 +588,7 @@ class _GenRequest(TransferRequest):
             decoding_iter=0,
             py_decoding_iter=0,
             py_draft_tokens=None,
+            py_spec_sampling_params=None,
             py_beam_width=1,
             py_seq_slot=None,
             context_phase_params=SimpleNamespace(first_gen_tokens=[40 + rid], draft_tokens=None),
@@ -693,13 +694,15 @@ def test_try_finish_gen_receive_declines_requests_that_did_not_complete(state) -
 
 
 def _executor_over(coordinator: DisaggTransferCoordinator, events: list) -> PyExecutor:
-    """Bare executor whose receive tail runs for real over ``coordinator``.
+    """Build an executor that runs the receive tail over ``coordinator``.
 
     Seq-slot preparation, sampler setup, each finish attempt and the
     first-token logprobs step append to ``events`` in call order; the two
     batch-level steps record the request states they observed.
     """
     executor = object.__new__(PyExecutor)
+    executor.kv_connector_manager = None
+    executor.dense_dwdp_manager = None
     executor._disagg_coordinator = coordinator
 
     def record_batch(name):
@@ -777,6 +780,46 @@ def test_receive_tail_prepares_the_batch_before_finishing_each_request() -> None
     executor._handle_errors.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    "rejection, ctx_drafts, expected, onehot, temperature",
+    [
+        (False, [5], [5, 0, 0], False, 1.0),  # a narrower context server: padded
+        (True, [5, 6, 7], [5, 6, 7], True, 1.0),  # rejection: drafts kept on the one-hot row
+        (True, [5], [5, 0, 0], True, 0.0),  # rejection, greedy request: drafts kept, padded
+    ],
+)
+def test_receive_tail_sets_the_first_draft_tokens(
+    rejection, ctx_drafts, expected, onehot, temperature
+) -> None:
+    """The first step's draft tokens of a received request, through the receive tail: the
+    context server's drafts padded to this server's width. Under rejection sampling they are
+    verified against the one-hot placeholder row (no proposal row exists on this server),
+    which is exact for any fixed draft token."""
+    h = CoordinatorHarness()
+    events = []
+    executor = _executor_over(h.coordinator, events)
+    executor.enable_spec_decode = True
+    executor.model_engine = SimpleNamespace(
+        spec_config=SimpleNamespace(use_rejection_sampling=rejection), max_total_draft_tokens=3
+    )
+    request = _GenRequest(
+        1,
+        events=events,
+        context_phase_params=SimpleNamespace(first_gen_tokens=[41], draft_tokens=ctx_drafts),
+        # Read under rejection sampling to tell a greedy request from a sampled one.
+        sampling_config=SimpleNamespace(
+            temperature=temperature, top_k=None, top_p=None, min_p=None, seed=None
+        ),
+    )
+    _received(h, request)
+
+    executor._prepare_disagg_gen_transmission_complete(_batch(request))
+
+    assert request.py_draft_tokens == expected
+    assert getattr(request, "py_needs_onehot_draft_probs", False) is onehot
+    assert request.new_tokens == [(41, 0)]
+
+
 @pytest.mark.parametrize("coordinator_kind", ["real", "noop"])
 def test_receive_tail_does_nothing_without_a_completed_receive(coordinator_kind) -> None:
     """With nothing to finish the batch-level preparation is skipped and no
@@ -784,6 +827,7 @@ def test_receive_tail_does_nothing_without_a_completed_receive(coordinator_kind)
     that reports itself complete but whose receive this coordinator never
     started is not visited, and the no-op coordinator reports nothing."""
     events = []
+    receiving = None
     if coordinator_kind == "real":
         h = CoordinatorHarness()
         coordinator = h.coordinator
@@ -896,8 +940,10 @@ class _ClosingRequest(_GenRequest):
 def _closing_executor(
     coordinator: DisaggTransferCoordinator, active, attention_dp=False, max_seq_len=64, cp_size=1
 ) -> PyExecutor:
-    """Bare executor over ``coordinator`` whose response and termination sinks are mocks."""
+    """Build an executor with mock response and termination sinks."""
     executor = object.__new__(PyExecutor)
+    executor.kv_connector_manager = None
+    executor.dense_dwdp_manager = None
     executor._disagg_coordinator = coordinator
     executor.active_requests = list(active)
     executor.enable_attention_dp = attention_dp
@@ -1490,6 +1536,8 @@ def _adp_stats_rank(
     stats for ``pending_iters``; fanned-out rows reach ``_append_stats_rows``,
     a mock."""
     executor = object.__new__(PyExecutor)
+    executor.kv_connector_manager = None
+    executor.dense_dwdp_manager = None
     executor.enable_iter_perf_stats = executor.enable_attention_dp = True
 
     executor.disable_overlap_scheduler = True

@@ -13,8 +13,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import math
 from enum import Enum
-from typing import Any, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Optional, Tuple
 
 import torch
 import torch.nn as nn
@@ -24,11 +25,27 @@ from tensorrt_llm.visual_gen.sparse_attention import SkipSoftmaxAttentionConfig,
 
 from ...modules.linear import Linear, TensorParallelMode, WeightMode, WeightsLoadingConfig
 from ...utils import Fp4QuantizedTensor
-from ..config import DiffusionModelConfig
+from ..config import DiffusionModelConfig, create_attention_metadata_state
 from ..modules.rms_norm import RMSNormTPAware
-from .backends.interface import AttentionTensorLayout
+from .backends.dense_fp8 import LOG2E, dense_fp8_serves
+from .backends.interface import AttentionBackend, AttentionTensorLayout
 from .backends.parallel import wrap_parallel_attention
-from .backends.utils import create_attention, get_quant_algorithm
+from .backends.utils import create_attention, get_quant_algorithm, is_quant_excluded
+
+if TYPE_CHECKING:
+    from tensorrt_llm.visual_gen.args import AttentionConfig
+
+
+def _needs_cudnn_fp8_fallback(attention_config: Optional["AttentionConfig"]) -> bool:
+    """Whether TRTLLM per-tensor FP8 runs on the trtllm-gen dense FP8 kernels, which take
+    neither cross-attention nor LSE, so cross-attention and context-parallel (Attention2D/Ring)
+    layers run the same recipe on cuDNN FP8."""
+    if attention_config is None:
+        return False
+    return dense_fp8_serves(
+        attention_config.quant_attention_config,
+        attention_config.sparse_attention_config is not None,
+    )
 
 
 class QKVMode(str, Enum):
@@ -130,11 +147,26 @@ class Attention(nn.Module):
             base_backend == "CUTEDSL"
             and get_quant_algorithm(quant_attention_config) == "deco_attention"
         )
+        cudnn_fp8_fallback = base_backend == "TRTLLM" and _needs_cudnn_fp8_fallback(
+            config.attention
+        )
 
         # Cross-attention fallback: every TRTLLM backend and every VSA backend are
         # self-attention only. The CuTeDSL SOL backend delegates cross-attention per
-        # call instead; see SOLCuTeDSLAttention._can_serve.
-        if is_separate_qkv_cross_attention and (base_backend == "TRTLLM" or is_vsa):
+        # call instead; see SOLCuTeDSLAttention._can_serve. The trtllm-gen dense FP8
+        # recipe keeps cross-attention in FP8 on cuDNN.
+        # cuDNN takes no key_padding_mask, so cross-attention routed to cuDNN FP8 keeps a
+        # VANILLA backend for calls that pass one.
+        masked_fallback_backend = None
+        if is_separate_qkv_cross_attention and cudnn_fp8_fallback:
+            backend_name = "CUDNN"
+            masked_fallback_backend = "VANILLA"
+            logger.warning_once(
+                f"{type(self).__name__}: TRTLLM per-tensor FP8 attention runs cross-attention "
+                "on CUDNN FP8 (VANILLA for calls with a key_padding_mask).",
+                key=(type(self).__name__, "dense_fp8_cross_attention"),
+            )
+        elif is_separate_qkv_cross_attention and (base_backend == "TRTLLM" or is_vsa):
             backend_name = "VANILLA"
             requested = (
                 f"{base_backend} (VSA)"
@@ -155,6 +187,15 @@ class Attention(nn.Module):
             # VANILLA. The module knows the kind of the layer; the backend only sees shapes, and
             # a cross-attention call with as many queries as keys looks like one sequence to it.
             backend_name = "VANILLA"
+        elif cudnn_fp8_fallback and cp_size > 1 and enable_sequence_parallel:
+            # Attention2D and Ring merge partial results by LSE, which the trtllm-gen dense
+            # FP8 path does not return; cuDNN FP8 runs the same recipe with LSE.
+            backend_name = "CUDNN"
+            logger.warning_once(
+                f"{type(self).__name__}: TRTLLM per-tensor FP8 attention runs on CUDNN FP8 "
+                f"under context parallelism (cp_size={cp_size}).",
+                key=(type(self).__name__, "dense_fp8_context_parallel"),
+            )
         else:
             backend_name = base_backend
 
@@ -172,6 +213,10 @@ class Attention(nn.Module):
         self.qk_norm_mode = qk_norm_mode
         self.layer_idx = layer_idx if layer_idx is not None else 0
         self.module_name = self._qualified_module_name(config.component_name, module_name)
+        recipe = config.attention.quant_attention_config
+        self._quantization_excluded = recipe is not None and is_quant_excluded(
+            recipe, self.module_name
+        )
         self.eps = eps
 
         self.q_dim = self.num_attention_heads * self.head_dim
@@ -201,7 +246,7 @@ class Attention(nn.Module):
             and not config.dynamic_weight_quant
         )
 
-        attention_metadata_state = getattr(config, "attention_metadata_state", None)
+        self._attention_metadata_state = config.attention_metadata_state
 
         if self.qk_norm:
             # "full": norm over all heads combined (e.g. WAN, dim=q_dim)
@@ -289,20 +334,6 @@ class Attention(nn.Module):
             sparse_params = sparse_config.to_sparse_params()
         self.sparse_params = sparse_params
 
-        # Create compute backend
-        self.attn = create_attention(
-            backend=backend_name,
-            layer_idx=self.layer_idx,
-            num_heads=backend_num_heads,
-            head_dim=self.head_dim,
-            num_kv_heads=backend_num_kv_heads,
-            quant_config=self.quant_config,
-            dtype=self.dtype,
-            attention_config=config.attention,
-            attention_metadata_state=attention_metadata_state,
-            sparse_params=sparse_params,
-        )
-
         if enable_sequence_parallel and is_separate_qkv_cross_attention and vgm is not None:
             ring_size = vgm.ring_size
             if ring_size > 1:
@@ -311,13 +342,104 @@ class Attention(nn.Module):
                     "parallelism; use enable_sequence_parallel=False or Ulysses/Attention2D."
                 )
 
-        self.attn = wrap_parallel_attention(
-            self.attn,
-            visual_gen_mapping=vgm,
+        self._attn, self._bf16_attn = self._create_attention_backends(
+            config,
+            num_heads=backend_num_heads,
+            num_kv_heads=backend_num_kv_heads,
             enable_sequence_parallel=enable_sequence_parallel,
             use_ulysses=use_ulysses,
             async_ulysses=use_ulysses and async_ulysses,
         )
+        self._masked_attn = None
+        if masked_fallback_backend is not None:
+            self._masked_attn, _ = self._create_attention_backends(
+                config,
+                backend=masked_fallback_backend,
+                num_heads=backend_num_heads,
+                num_kv_heads=backend_num_kv_heads,
+                enable_sequence_parallel=enable_sequence_parallel,
+                use_ulysses=use_ulysses,
+                async_ulysses=use_ulysses and async_ulysses,
+            )
+
+        # FUSE_QKV self-attention with full-dim QK norm hands e4m3 Q/K/V straight to a backend
+        # that accepts them: one kernel normalizes, rotates and quantizes the packed QKV. Off
+        # for a layer excluded from attention quantization, and in the steps that ignore it.
+        self._fp8_qkv_producer = (
+            self.qkv_mode == QKVMode.FUSE_QKV
+            and self.fuse_qk_norm_rope
+            and self.qk_norm
+            and qk_norm_mode == "full"
+            and self.tp_size == 1
+            and sparse_config is None
+            and self.num_attention_heads == self.num_key_value_heads
+            and self._attn.accepts_fp8_qkv()
+            and torch.ops.trtllm.fused_dit_qk_norm_rope_fp8_supported(
+                self.num_attention_heads, self.head_dim
+            )
+        )
+        # sqrt(softmax_scale * log2(e)) on Q and K: the FP16-softmax kernels take no softmax scale.
+        self._fp8_qk_mul = math.sqrt(LOG2E / math.sqrt(self.head_dim))
+        # The FP8 attention output is quantized with to_out's static input scale; BF16 while False.
+        self._fp8_output = False
+
+    def _create_attention_backends(
+        self,
+        config: DiffusionModelConfig,
+        *,
+        num_heads: int,
+        num_kv_heads: int,
+        backend: Optional[str] = None,
+        **parallel_kwargs,
+    ) -> tuple[AttentionBackend, AttentionBackend | None]:
+        """Build native backend stacks with fixed recipes and independent plan caches."""
+
+        def build(attention_config, metadata_state):
+            inner = create_attention(
+                backend=backend or self.attn_backend,
+                layer_idx=self.layer_idx,
+                num_heads=num_heads,
+                head_dim=self.head_dim,
+                num_kv_heads=num_kv_heads,
+                quant_config=self.quant_config,
+                dtype=self.dtype,
+                attention_config=attention_config,
+                attention_metadata_state=metadata_state,
+                sparse_params=self.sparse_params,
+            )
+            return wrap_parallel_attention(
+                inner, visual_gen_mapping=config.visual_gen_mapping, **parallel_kwargs
+            )
+
+        if self._quantization_excluded:
+            attention = config.attention.model_copy(update={"quant_attention_config": None})
+            return build(attention, self._attention_metadata_state), None
+
+        default = build(config.attention, self._attention_metadata_state)
+        recipe = config.attention.quant_attention_config
+        bf16 = None
+        if recipe is not None and recipe.ignore_steps:
+            metadata = self._attention_metadata_state.setdefault(
+                "bf16_attention_metadata_state", create_attention_metadata_state()
+            )
+            bf16 = build(
+                config.attention.model_copy(update={"quant_attention_config": None}), metadata
+            )
+        return default, bf16
+
+    @property
+    def attention_quantization_enabled(self) -> bool:
+        """Also controls producer-fused Q/K/V quantization before attention runs."""
+        return not self._quantization_excluded and not (
+            self._bf16_attn is not None
+            and self._attention_metadata_state.get("attention_quant_ignored", False)
+        )
+
+    @property
+    def attn(self) -> AttentionBackend:
+        if self._bf16_attn is not None and not self.attention_quantization_enabled:
+            return self._bf16_attn
+        return self._attn
 
     @staticmethod
     def _qualified_module_name(
@@ -595,6 +717,20 @@ class Attention(nn.Module):
             tokens_per_batch,
         )
 
+    def enable_fp8_output(self) -> bool:
+        """Quantize the FP8 attention output to e4m3 with to_out's static input scale, so to_out
+        skips its own quantization. Call after weights are loaded; returns whether it applies
+        (FP8 Q/K/V producer on, an e4m3-output kernel for this head layout and a static FP8
+        to_out). Off with step exclusions, whose steps return BF16 from the BF16 backend."""
+        to_out = self.to_out[0]
+        self._fp8_output = bool(
+            self._fp8_qkv_producer
+            and self._bf16_attn is None
+            and self._attn.accepts_fp8_qkv(fp8_output=True)
+            and to_out.quant_method.supports_cublas_epilogues(to_out)
+        )
+        return self._fp8_output
+
     def apply_packed_qk_norm_rope_fp8(
         self,
         qkv: torch.Tensor,
@@ -625,6 +761,28 @@ class Attention(nn.Module):
             qk_mul,
             v_amax,
         )
+
+    def _fp8_self_attention(
+        self, qkv: torch.Tensor, freqs_cos: torch.Tensor, freqs_sin: torch.Tensor
+    ) -> torch.Tensor:
+        """Packed BF16 QKV [B, S, 3*H*D] to the attention output [B, S, H*D] through FP8 Q/K/V."""
+        batch_size, seq_len, _ = qkv.shape
+        num_heads, head_dim = self.num_attention_heads, self.head_dim
+        v_amax = self.attn.fp8_v_amax(qkv.view(batch_size * seq_len, -1), num_heads, head_dim)
+        q8, k8, v8, v_descale = self.apply_packed_qk_norm_rope_fp8(
+            qkv, freqs_cos, freqs_sin, self._fp8_qk_mul, v_amax
+        )
+        shape = (batch_size, seq_len, num_heads, head_dim)
+        out = self.attn.forward_fp8(
+            q8.view(shape),
+            k8.view(shape),
+            v8.view(shape),
+            v_descale,
+            batch_size,
+            seq_len,
+            out_scale=self.to_out[0].input_scale if self._fp8_output else None,
+        )
+        return out.reshape(batch_size, seq_len, num_heads * head_dim)
 
     def apply_split_norm_rope(
         self,
@@ -722,7 +880,12 @@ class Attention(nn.Module):
         end; a padding row written as history would be attended by every later forward
         of the rollout.
         """
-        backend_layout = getattr(self.attn, "preferred_layout", AttentionTensorLayout.NHD)
+        attn = (
+            self._masked_attn
+            if self._masked_attn is not None and kwargs.get("key_padding_mask") is not None
+            else self.attn
+        )
+        backend_layout = getattr(attn, "preferred_layout", AttentionTensorLayout.NHD)
 
         batch_size = q.shape[0]
         seq_len = q.shape[1]
@@ -755,12 +918,12 @@ class Attention(nn.Module):
             if kwargs.get(gate_key) is not None:
                 kwargs[gate_key] = _reshape_gate(kwargs[gate_key])
 
-        if kwargs.get("kv") is not None and not self.attn.support_kv_cache():
+        if kwargs.get("kv") is not None and not attn.support_kv_cache():
             raise NotImplementedError(
-                f"{type(self.attn).__name__} does not support a K/V cache "
+                f"{type(attn).__name__} does not support a K/V cache "
                 "(support_kv_cache() is False for this backend/parallel configuration)."
             )
-        out = self.attn.forward(q=q, k=k, v=v, **kwargs)
+        out = attn.forward(q=q, k=k, v=v, **kwargs)
 
         # Flatten back to [B, S, H*D]
         if backend_layout == AttentionTensorLayout.HND:
@@ -774,12 +937,16 @@ class Attention(nn.Module):
         encoder_hidden_states: Optional[torch.Tensor] = None,
         freqs: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
         timestep: Optional[torch.Tensor] = None,
+        defer_out_bias: bool = False,
         **kwargs: Any,
     ) -> torch.Tensor:
+        """With defer_out_bias, returns the output projection without its bias (the caller adds
+        it, for example in a fused residual kernel)."""
         # hidden_states may be [B, S, H] or an Fp4QuantizedTensor from an upstream
         # fused norm+quant kernel; downstream Linear accepts either.
         if not isinstance(hidden_states, Fp4QuantizedTensor):
             assert hidden_states.ndim == 3, "hidden_states must be a 3D tensor"
+        to_out = self.to_out[0].forward_without_bias if defer_out_bias else self.to_out[0]
 
         # Fused path: QKV projection → fused QK norm + RoPE → attention
         if (
@@ -790,10 +957,19 @@ class Attention(nn.Module):
         ):
             qkv = self.qkv_proj(hidden_states)
             freqs_cos, freqs_sin = freqs
+            if (
+                self._fp8_qkv_producer
+                and self.attention_quantization_enabled
+                and encoder_hidden_states is None
+                and not kwargs
+                and qkv.dtype == torch.bfloat16
+            ):
+                out = self._fp8_self_attention(qkv, freqs_cos, freqs_sin)
+                return to_out(out)
             self.apply_packed_qk_norm_rope(qkv, freqs_cos, freqs_sin)
             q, k, v = qkv.split([self.local_q_dim, self.local_kv_dim, self.local_kv_dim], dim=-1)
             out = self._attn_impl(q, k, v, timestep=timestep, **kwargs)
-            return self.to_out[0](out)
+            return to_out(out)
 
         # Unfused path: separate QK norm → separate RoPE → attention
         q, k, v = self.get_qkv(hidden_states, encoder_hidden_states)
@@ -815,7 +991,7 @@ class Attention(nn.Module):
             k = k.flatten(2)
 
         out = self._attn_impl(q, k, v, timestep=timestep, **kwargs)
-        out = self.to_out[0](out)
+        out = to_out(out)
         return out
 
     def forward_async(
