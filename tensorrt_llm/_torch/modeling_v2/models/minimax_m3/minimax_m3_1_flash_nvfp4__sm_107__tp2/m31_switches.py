@@ -32,7 +32,6 @@ ITEMS: Dict[str, str] = {
     "AGG_SP": "the ordinary prefill layer boundaries (same as TP2AGG_SP)",
     "AGG_SP_PREMOE": "the gathered residual before the pre-MoE boundary (sequence parallel after the MoE only)",
     "AGG_TSEL": "the built-in prefill tile selector",
-    "BATCH_CHANGED_ONLY": "the every-step copies of the drafter's batch indices and batch-to-slot map",
     "BLOCKOFF_GUARD": "the drafter KV cache manager's block-table copy on every step",
     "BLOCKOFF_PATCH": "the full-width block-table copy on steps that change one page index per row",
     "CTXNORMQ": "the fused all-reduce + norm and the consumers' own quantize at large prefill layer boundaries",
@@ -78,8 +77,7 @@ ITEMS: Dict[str, str] = {
     "GQAMIX": "the in-tree block-sparse decode for the generation rows of mixed steps",
     "H2D_CHANGED_SPAN": "the whole packed 2-D upload (instead of each row's changed column span)",
     "HOSTTAIL": (
-        "the stock host step loop: turns off HOST_D2H_SIDE, SMALL_H2D, BATCH_CHANGED_ONLY, SKIP_ACCEPTED_UPLOAD, "
-        "PHILOX_PACK and KV_LENS_ONCE together"
+        "the stock host step loop: turns off HOST_D2H_SIDE, SMALL_H2D, PHILOX_PACK and KV_LENS_ONCE together"
     ),
     "HOST_CAPTURE_TAIL": (
         "the in-line capture copies and the in-tree tail bookkeeping (FRONT_CAPFORK and TAIL_BOOKKEEP together)"
@@ -295,9 +293,6 @@ OPT_INS: Dict[str, str] = {
     "MOE_ENGINE_FC2_LAG": "the 8-row MoE engine's FC2 six groups behind FC1 (scheduling only, bitwise)",
     "MOE_ROUTE_IDS_9_TO_16_ROWS": "the 9..16-row generation step's MoE routed from top-4 ids computed by one kernel",
     "R6_DENSE_PREQUANT": "the dense-MLP boundary's MXFP8 QKV hand-off to the next layer (not bitwise)",
-    "SLOT_IDS_CHANGED": (
-        "the spec sampler's slot-id table uploaded only when it changes (RuntimeHooks spec_slot_ids_changed_only)"
-    ),
     "TAIL_DEFER_CAPTURE": (
         "the MC finalize boundary's capture residuals kept by reference and written before the drafter reads them"
     ),

@@ -29,7 +29,6 @@ _UNSET = frozenset(("", "0", "false", "off", "no"))
 # Item id -> what TRTLLM_M31_DISABLE_<id>=1 restores.
 ITEMS: Dict[str, str] = {
     "ADV_PAR": "the serial drafter context advance (instead of the parallel advance + read view)",
-    "BATCH_CHANGED_ONLY": "the every-step copies of the drafter's batch indices and batch-to-slot map",
     "BLOCKOFF_GUARD": "the drafter KV cache manager's block-table copy on every step",
     "BLOCKOFF_PATCH": "the full-width block-table copy on steps that change one page index per row",
     "CTXNORMQ": "the fused all-reduce + norm and the consumers' own quantize at large prefill layer boundaries",

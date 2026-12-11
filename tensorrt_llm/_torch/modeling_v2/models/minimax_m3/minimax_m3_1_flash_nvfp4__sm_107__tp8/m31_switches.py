@@ -26,7 +26,6 @@ _UNSET = frozenset(("", "0", "false", "off", "no"))
 # Item id -> what TRTLLM_M31_DISABLE_<id>=1 restores.
 ITEMS: Dict[str, str] = {
     "ADV_PAR": "the serial drafter context advance (instead of the parallel advance + read view)",
-    "BATCH_CHANGED_ONLY": "the every-step copies of the drafter's batch indices and batch-to-slot map",
     "BLOCKOFF_GUARD": "the drafter KV cache manager's block-table copy on every step",
     "BLOCKOFF_PATCH": "the full-width block-table copy on steps that change one page index per row",
     "CTXNORMQ": "the fused all-reduce + norm and the consumers' own quantize at large prefill layer boundaries",
@@ -65,8 +64,7 @@ ITEMS: Dict[str, str] = {
     "FRONT_CAPFORK": "the hidden-state capture copy in line on the main stream",
     "GQAMIX": "the in-tree block-sparse decode for the generation rows of mixed steps",
     "H2D_CHANGED_SPAN": "the whole packed 2-D upload (instead of each row's changed column span)",
-    "HOSTTAIL": "the stock host step loop: turns off HOST_D2H_SIDE, SMALL_H2D, BATCH_CHANGED_ONLY, "
-    "SKIP_ACCEPTED_UPLOAD, PHILOX_PACK and KV_LENS_ONCE together",
+    "HOSTTAIL": "the stock host step loop: turns off HOST_D2H_SIDE, SMALL_H2D, PHILOX_PACK and KV_LENS_ONCE together",
     "HOST_D2H_SIDE": "the stock device-to-host copies on the main stream",
     "KV_LENS_ONCE": "both KV-length passes of the step",
     "LINEAR_CUBLASLT": "FlashInfer's MXFP8 GEMM for the 33..64-row projections cuBLASLt takes",
@@ -194,13 +192,9 @@ OPT_INS: Dict[str, str] = {
     "DRAFT_WINDOW_CAPPED_DECODE": "the window-capped max_seq_len for the drafter's sliding-window decode (not bitwise)",
     "LC8_ONEDIV": "the long-context decode's split-K merge dividing once per output (not bitwise)",
     "R6_DENSE_PREQUANT": "the dense-MLP boundary's MXFP8 QKV hand-off to the next layer (not bitwise)",
-    "SLOT_IDS_CHANGED": (
-        "the spec sampler's slot-id table uploaded only when it changes (RuntimeHooks spec_slot_ids_changed_only)"
-    ),
     "TP8_ANCESTRAL_DRAFT": "the in-tree DSpark ancestral draft under advanced draft sampling",
     "TP8_CAUSAL_DRAFT": "the drafter's causal in-block window decode (not bitwise: changes the draft distribution)",
     "TP8_DRAFT_HEAD_MXFP8": "the drafter head's MXFP8 shard copy (not bitwise; default off: the head stays BF16)",
-    "TP8_SHORT_FAMILY": "a separate decode CUDA graph family for short steps (not bitwise)",
 }
 
 
