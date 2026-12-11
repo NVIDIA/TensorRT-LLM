@@ -25,7 +25,7 @@ import threading
 import time
 import weakref
 from collections import OrderedDict, defaultdict
-from concurrent.futures import Future
+from concurrent.futures import Future, wait
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from enum import Enum
@@ -6941,11 +6941,11 @@ class TransferWorker:
             ):
                 raise RuntimeError("KV transfer worker has unretired transfer handles")
             with self._receiver._sessions_lock:
-                if (
-                    self._receiver._sessions
-                    or self._receiver._unproven_sleep_retirement
-                    or self._receiver._ownership_poisoned is not None
-                ):
+                if self._receiver._unproven_sleep_retirement:
+                    raise RuntimeError(
+                        "KV writer retirement unconfirmed; restart the worker before sleep"
+                    )
+                if self._receiver._sessions or self._receiver._ownership_poisoned is not None:
                     raise RuntimeError("KV transfer worker has unretired receives")
                 self._receiver._sleep_fenced = True
             if self._retirement_watchdog is not None:
@@ -6990,7 +6990,7 @@ class TransferWorker:
         result: Future[TransferWorker] = Future()
         config = replace(self._config, instance_name=instance_name, generation=instance_name)
 
-        def register():
+        def register() -> None:
             try:
                 # CUDA device selection is thread-local.
                 torch.cuda.set_device(config.device_id)
@@ -6999,10 +6999,14 @@ class TransferWorker:
                 result.set_exception(error)
 
         threading.Thread(target=register, daemon=True, name="kv-transport-register").start()
-        try:
-            return result.result(timeout=_FALLBACK_TX_OVERALL_TIMEOUT_S)
-        except TimeoutError as error:
-            raise RuntimeError("Timed out re-registering KV transport memory") from error
+        completed, _ = wait((result,), timeout=_FALLBACK_TX_OVERALL_TIMEOUT_S)
+        if not completed:
+            # Native registration cannot be cancelled while it owns KV memory.
+            from tensorrt_llm._torch.pyexecutor.hang_detector import propagate_hard_kill
+
+            propagate_hard_kill(diagnostics=False)
+            raise RuntimeError("Timed out re-registering KV transport memory")
+        return result.result()
 
     def request_shutdown(self) -> None:
         """Close admission and start drain before any potentially blocking teardown."""

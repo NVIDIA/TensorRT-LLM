@@ -292,8 +292,11 @@ Process restore and transport re-registration are separate capabilities.
 | --- | --- | --- |
 | `CPU` | Copy to pageable host RAM, then release GPU physical memory | Copy the host backup to new GPU memory |
 | `PINNED` | Copy to pinned host RAM, then release GPU physical memory | Copy the pinned backup to new GPU memory |
+| `DISK` | Save contents to local disk and release GPU physical memory | Read the backup into new GPU memory |
 | `NONE` | Release GPU physical memory without preserving contents | Map new memory without restoring old contents |
 | `MEMSET` | Release GPU physical memory without a host copy | Map and zero new GPU memory |
+
+For `DISK`, set `sleep_config.disk_backup_dir` to an absolute path on each worker with enough space on a writable filesystem supporting direct I/O. KV cache does not support this restore mode.
 
 For example, preserve model weights in pinned host memory and discard the KV
 cache:

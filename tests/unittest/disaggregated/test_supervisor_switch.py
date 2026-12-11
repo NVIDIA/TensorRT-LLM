@@ -21,8 +21,8 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from tensorrt_llm.commands import standby_capacity, standby_launch, supervisor_switch
-from tensorrt_llm.commands.standby_launch import Control, ControlError
+from tensorrt_llm.commands import supervisor
+from tensorrt_llm.commands.supervisor import Control, ControlError
 
 pytestmark = pytest.mark.cpu_only
 
@@ -90,11 +90,9 @@ async def test_operator_selects_complete_profile_and_reconciles_lost_reply(concu
 
     control = Mock(spec=Control, call=api)
     with pytest.raises(ValueError, match="Unknown profile"):
-        await supervisor_switch.switch(control, "elastic", "decode-0")
-    assert (await supervisor_switch.switch(control, "elastic", "decode"))["routes"] == committed[
-        "routes"
-    ]
-    assert (await supervisor_switch.switch(control, "elastic", "decode"))["revision"] == 5
+        await supervisor.switch(control, "elastic", "decode-0")
+    assert (await supervisor.switch(control, "elastic", "decode"))["routes"] == committed["routes"]
+    assert (await supervisor.switch(control, "elastic", "decode"))["revision"] == 5
     assert calls.count("/switch") == 1
 
 
@@ -104,7 +102,6 @@ async def test_operator_cli_recovers_lost_wake_ack_and_repeated_commit(monkeypat
     from fastapi import FastAPI
     from test_switch_transaction import Deployment
 
-    from tensorrt_llm.commands import supervisor
     from tensorrt_llm.serve.switch_transaction import mount_switch_routes
 
     fleet = Deployment()
@@ -136,8 +133,9 @@ async def test_operator_cli_recovers_lost_wake_ack_and_repeated_commit(monkeypat
             ]
             available = fleet.free.copy()
             fleet.free.update(dict.fromkeys(available, 0))
-            with pytest.raises(ControlError, match="409"):
+            with pytest.raises(SystemExit) as failure:
                 await asyncio.wait_for(asyncio.to_thread(supervisor.main, args), 5)
+            assert failure.value.code == 1 and "409" in capfd.readouterr().err
             parked = await fleet.tx.status("G")
             assert parked["phase"] == "CHECK_CAPACITY"
             assert fleet.published[-1] == set()
@@ -146,8 +144,9 @@ async def test_operator_cli_recovers_lost_wake_ack_and_repeated_commit(monkeypat
             fleet.failure = ("after", "B1", "wake")
             # Each invocation resumes the parked plan and reports a persistent failure promptly.
             for count in (1, 2):
-                with pytest.raises(ControlError, match="lost acknowledgement"):
+                with pytest.raises(SystemExit) as failure:
                     await asyncio.wait_for(asyncio.to_thread(supervisor.main, args), 5)
+                assert failure.value.code == 1 and "lost acknowledgement" in capfd.readouterr().err
                 assert fleet.trace.count(("B1", "wake")) == count
                 assert fleet.published[-1] == set()
             fleet.failure = None
@@ -196,17 +195,15 @@ async def test_allocation_reader_reuses_nodes_and_requires_fresh_complete_sample
         finally:
             closed.append(host)
 
-    monkeypatch.setattr(standby_capacity.standby_nvml, "nvml_reader", local)
-    monkeypatch.setattr(standby_capacity, "_remote_reader", remote)
+    monkeypatch.setattr(supervisor, "nvml_reader", local)
+    monkeypatch.setattr(supervisor, "_remote_reader", remote)
     allocation = {"localhost": ["GPU-0"], "worker1": ["GPU-1"]}
-    async with standby_capacity.allocation_reader(allocation) as measure:
+    async with supervisor.allocation_reader(allocation) as measure:
         assert await measure() == {"GPU-0": 1, "GPU-1": 1}
         assert await measure() == {"GPU-0": 2, "GPU-1": 2}
     assert opened == list(reversed(closed)) == ["local", "worker1"]
     with pytest.raises(ValueError, match="distinct physical GPU UUIDs"):
-        async with standby_capacity.allocation_reader(
-            {"localhost": ["GPU-0"], "worker1": ["GPU-0"]}
-        ):
+        async with supervisor.allocation_reader({"localhost": ["GPU-0"], "worker1": ["GPU-0"]}):
             pytest.fail("duplicate device accepted")
 
 
@@ -236,7 +233,7 @@ async def test_grouped_worker_exit_keeps_other_resident_groups_alive(monkeypatch
         members[group] = {
             name: dict(command=["trtllm-serve"], nodes={"localhost": dict(gpu_uuids=[gpu])})
         }
-    topology = standby_launch.SupervisorTopology.model_validate(dict(groups=groups, launch=members))
+    topology = supervisor.SupervisorTopology.model_validate(dict(groups=groups, launch=members))
 
     async def control_call(path, payload=None):
         if path == "/switch/fleet_exited":
@@ -266,9 +263,9 @@ async def test_grouped_worker_exit_keeps_other_resident_groups_alive(monkeypatch
             processes[group] = "exited"
             exits[name] = group
 
-    monkeypatch.setattr(standby_launch, "launch", worker)
+    monkeypatch.setattr(supervisor, "launch", worker)
     task = asyncio.create_task(
-        standby_launch.supervise(
+        supervisor.supervise(
             Mock(spec=Control, call=control_call),
             topology,
             1,
@@ -294,11 +291,11 @@ async def test_slurm_exit_proof_requires_one_generation_and_all_ranks(monkeypatc
         ["71.3", "COMPLETED", "4", "trtllm-other"],
         ["71.4", "CANCELLED by 101", "4", "trtllm-a"],
     ]
-    monkeypatch.setattr(standby_launch, "_slurm_rows", AsyncMock(return_value=rows))
-    monkeypatch.setattr(standby_launch.asyncio, "sleep", AsyncMock())
-    assert await standby_launch._slurm_launch_exited("71", 4, "a")
-    assert not await standby_launch._slurm_launch_exited("71", 8, "a")
+    monkeypatch.setattr(supervisor, "_slurm_rows", AsyncMock(return_value=rows))
+    monkeypatch.setattr(supervisor.asyncio, "sleep", AsyncMock())
+    assert await supervisor._slurm_launch_exited("71", 4, "a")
+    assert not await supervisor._slurm_launch_exited("71", 8, "a")
     rows.append(["71.5", "RUNNING", "4", "trtllm-a"])
-    assert not await standby_launch._slurm_launch_exited("71", 4, "a")
+    assert not await supervisor._slurm_launch_exited("71", 4, "a")
     rows.pop(-2)
-    assert not await standby_launch._slurm_launch_exited("71", 4, "a")
+    assert not await supervisor._slurm_launch_exited("71", 4, "a")

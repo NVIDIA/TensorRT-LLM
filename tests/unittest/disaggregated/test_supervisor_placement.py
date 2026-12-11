@@ -7,8 +7,8 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from tensorrt_llm.commands import supervisor_placement as placement
-from tensorrt_llm.commands.standby_launch import _node_command
+from tensorrt_llm.commands import supervisor as placement
+from tensorrt_llm.commands.supervisor import _node_command
 
 pytestmark = pytest.mark.cpu_only
 

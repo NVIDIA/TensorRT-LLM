@@ -31,7 +31,7 @@ from aiohttp import web
 from fastapi import FastAPI
 
 from tensorrt_llm._torch.pyexecutor.executor_request_queue import ExecutorRequestQueue
-from tensorrt_llm.commands import standby_launch as launcher
+from tensorrt_llm.commands import supervisor as launcher
 from tensorrt_llm.executor.standby import StandbyInstance
 from tensorrt_llm.serve.runtime_control_auth import (
     RuntimeControlReplayCache,
@@ -151,8 +151,6 @@ async def coordinator_endpoint(tx):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("switchable", [False, True])
 async def test_group_bootstrap(tmp_path, monkeypatch, switchable):
-    from tensorrt_llm.commands import standby_capacity
-
     gpu = "GPU-id"
     names = ("backup", "primary") if switchable else ("primary",)
     events = {name: [] for name in names}
@@ -174,7 +172,7 @@ async def test_group_bootstrap(tmp_path, monkeypatch, switchable):
 
         yield measure
 
-    monkeypatch.setattr(standby_capacity, "allocation_reader", reader)
+    monkeypatch.setattr(launcher, "allocation_reader", reader)
     publications = []
 
     async def publish(group, state, strict):
@@ -327,8 +325,6 @@ def test_group_exit_requires_this_supervisors_proofs():
 
 
 def test_local_reaper_waits_for_detached_descendants(tmp_path):
-    from tensorrt_llm.commands import standby_local_worker
-
     marker = tmp_path / "pid"
     child = [
         sys.executable,
@@ -340,7 +336,13 @@ def test_local_reaper_waits_for_detached_descendants(tmp_path):
     ]
     with tempfile.TemporaryFile() as receipt:
         result = subprocess.run(
-            [sys.executable, standby_local_worker.__file__, str(receipt.fileno()), *child],
+            [
+                sys.executable,
+                "-c",
+                launcher._node_script(launcher._reap_worker),
+                str(receipt.fileno()),
+                *child,
+            ],
             pass_fds=(receipt.fileno(),),
             timeout=10,
         )
@@ -353,7 +355,8 @@ def test_local_reaper_waits_for_detached_descendants(tmp_path):
         result = subprocess.run(
             [
                 sys.executable,
-                standby_local_worker.__file__,
+                "-c",
+                launcher._node_script(launcher._reap_worker),
                 str(receipt.fileno()),
                 str(tmp_path / "missing"),
             ],

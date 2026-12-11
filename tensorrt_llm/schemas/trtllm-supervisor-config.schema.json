@@ -119,6 +119,6 @@
   "required": [
     "instances"
   ],
-  "title": "TensorRT-LLM 1.4.0rc6 trtllm-supervisor --config",
+  "title": "TensorRT-LLM 1.4.0rc6 trtllm-supervisor launch --config",
   "type": "object"
 }

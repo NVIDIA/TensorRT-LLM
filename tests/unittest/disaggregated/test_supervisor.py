@@ -26,9 +26,8 @@ from aiohttp import web
 from aiohttp.test_utils import TestServer
 from pydantic import ValidationError
 
-from tensorrt_llm.commands import supervisor, supervisor_control
-from tensorrt_llm.commands.supervisor_config import FleetConfig
-from tensorrt_llm.commands.supervisor_control import worker_control
+from tensorrt_llm.commands import supervisor
+from tensorrt_llm.commands.supervisor import FleetConfig, worker_control
 from tensorrt_llm.serve.runtime_control_auth import (
     RuntimeControlReplayCache,
     build_runtime_control_auth_headers,
@@ -98,7 +97,7 @@ def test_named_fleet_compiles_profiles_and_restores_placement(monkeypatch, tmp_p
         yield "localhost:9000"
 
     monkeypatch.setattr(supervisor, "worker_control", worker_control)
-    args = ["checkpoint", "--config", str(config)]
+    args = ["launch", "checkpoint", "--config", str(config)]
     supervisor.main(args)
     control, deployment, _ = warm.await_args.args
     assert control.url == "http://127.0.0.1:7999"
@@ -202,7 +201,7 @@ def test_supervisor_dispatches_signed_commands_to_owned_workers(monkeypatch) -> 
                 finally:
                     closed.append(True)
 
-            monkeypatch.setattr(supervisor_control, "allocation_reader", open_reader)
+            monkeypatch.setattr(supervisor, "allocation_reader", open_reader)
             async with worker_control(
                 {"elastic": group}, allocations, key, "http://127.0.0.1"
             ) as endpoint:

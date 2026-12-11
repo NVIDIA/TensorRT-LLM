@@ -39,7 +39,7 @@ _SCHEMA_COMMANDS = {
     SERVE_SCHEMA: "trtllm-serve --config",
     DISAGG_SCHEMA: "trtllm-serve disaggregated --config",
     VISUAL_GEN_SCHEMA: "trtllm-serve --visual_gen_args",
-    SUPERVISOR_SCHEMA: "trtllm-supervisor --config",
+    SUPERVISOR_SCHEMA: "trtllm-supervisor launch --config",
 }
 
 
@@ -957,7 +957,7 @@ def generate_visual_gen_schema() -> dict:
 
 def generate_supervisor_schema() -> dict:
     """Describe the fleet YAML consumed by the worker supervisor."""
-    from tensorrt_llm.commands.supervisor_config import FleetConfig
+    from tensorrt_llm.commands.supervisor import FleetConfig
 
     return _schema_for(FleetConfig)
 

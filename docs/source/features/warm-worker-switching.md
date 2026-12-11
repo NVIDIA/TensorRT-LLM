@@ -43,7 +43,7 @@ Enable `enable_warm_switching: true` in the disaggregated frontend configuration
 With the coordinator’s TCP management listener running, start one supervisor in the allocation. Set `MODEL` to the checkpoint path or model ID. On a single host the supervisor uses the visible GPUs. For a multi-node fleet, run it inside a Slurm allocation where `srun` can launch job steps and every node can read the worker YAMLs and model.
 
 ```bash
-trtllm-supervisor "$MODEL" --config fleet.yaml
+trtllm-supervisor launch "$MODEL" --config fleet.yaml
 ```
 
 The supervisor selects the physical hosts and GPUs, retains the rank assignments, and reports the placement to the coordinator. It warms and parks both decode jobs before starting the primary prefill job. The three jobs keep their processes and MPI worlds across switches. For a group with multiple profiles, the supervisor measures the GPU memory required to restore each replica during startup. A single-profile group goes directly into service.
@@ -71,3 +71,5 @@ trtllm-supervisor switch --group elastic --to prefill
 On the return switch, both decode replicas must drain and park before the eight-rank prefill job wakes. Other groups keep their existing placement.
 
 If the command loses its reply, rerun the same command with the same group and target. It resumes the recorded operation or returns its committed result. A different target is rejected while a switch is in progress. If the GPUs have insufficient free memory, the source stays parked. Once memory is available, rerun the command to take a fresh measurement and continue.
+
+After coordinator takeover, rerun the same switch command if progress stops after a transient error. If a worker reports unconfirmed KV writer retirement, restart the affected worker group before retrying.
