@@ -11,9 +11,9 @@ Modeling V2 implements models for specific deployments. Its goals are
 performance, flexibility and isolation between models. Performance comes first.
 The rules are the design patterns that serve these goals, written so that a pull
 request can be checked against them. They cover five code layers (routing,
-ModelCore, Target, op and kernel) and two kinds of tests (unit tests and
-accuracy tests). Each layer section names where its code is. The README's [Code
-layout](README.md#code-layout) shows the directories.
+ModelCore, Target, op and kernel), two kinds of tests (unit tests and accuracy
+tests), and the user-facing support matrix. Each layer section names where its
+code is. The README's [Code layout](README.md#code-layout) shows the directories.
 
 ## When the rules apply
 
@@ -554,3 +554,57 @@ in the stage that fits its cost and its value.
 
 - If no CI stage can start a ModelCore's deployments,
   `_WAIVED_ACCURACY_TARGETS` lists the ModelCore and the reason.
+
+## Support matrix
+
+**Docs.** `docs/source/models/supported-models.md` and
+`tensorrt_llm/usage/architecture_allowlist.py`.
+
+**Purpose.** Keep the user-facing model list, hardware/modality notes,
+Model-Feature Support Matrix and Multimodal Feature Support Matrix aligned with
+what is actually routed and validated on `main`, and keep public model
+architecture identifiers in sync with telemetry.
+
+**Rules**
+
+- When a pull request adds a new routed Modeling V2 family or architecture,
+  promotes a model from a side branch onto `main` (or removes
+  `@disable_v2_by_default`), or adds/validates user-visible support on `main`
+  (such as a GPU family, modality, speculative decoding method, disaggregated
+  serving, chunked prefill, KV cache reuse, logits post-processor or guided
+  decoding), update `docs/source/models/supported-models.md` in the same pull
+  request (or in a linked companion docs pull request reviewed before merge):
+  - **Supported Models**: add or update the architecture, model name,
+    HuggingFace example and footnotes.
+  - **Models Supported outside main branch**: remove the side-branch entry once
+    the model's support and deployment guide are merged onto `main`.
+  - **Model-Feature Support Matrix (Key Models)** and **Multimodal Feature
+    Support Matrix (PyTorch Backend)**: add or update the architecture's row. Mark
+    `Yes` only for features verified by tests on `main`, `No` for unsupported,
+    `N/A` where inapplicable, and `Untested` where unverified. Multimodal matrix
+    entries require test evidence with a non-language modality.
+  - **Visual Generation Models**: update when applicable for VisualGen Modeling V2
+    changes.
+- When adding or renaming a public model architecture identifier, update
+  `PUBLIC_MODEL_ARCHITECTURES` in `tensorrt_llm/usage/architecture_allowlist.py`
+  with its exact identifier per `AGENTS.md`.
+- Before merge, both the pull request author (developer) and the reviewer must
+  confirm in the pull request description / review that the support matrix was
+  checked and updated, or state why no update is needed.
+
+**Allowed exceptions**
+
+- An intermediate pull request whose family is not yet routed (`routing.py` not
+  registered in `models/__init__.py`) or whose ModelCore stays behind
+  `@disable_v2_by_default` and is not yet user-facing on `main` does not add
+  user-facing support entries yet; state this in the pull request description.
+- An internal refactor, bug fix or deployment-specific optimization that adds no
+  new architecture, GPU family, modality or matrix feature needs no support
+  matrix change; state this in the pull request description.
+
+**Not an exception**
+
+- Merging a newly routed Modeling V2 architecture, a promoted side-branch model
+  or a newly validated modality / matrix feature onto `main` without updating
+  `docs/source/models/supported-models.md`, or leaving a merged model listed
+  under **Models Supported outside main branch**.

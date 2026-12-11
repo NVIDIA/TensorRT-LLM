@@ -216,6 +216,13 @@ example that uses no Modeling V1 model code.
 7. Add the new paths to [CODEOWNERS](../../../.github/CODEOWNERS). Families
    with their own owners list three paths: the package directory, the unit
    test directory and the accuracy test directory.
+8. Update the support matrix in
+   [Supported Models](../../../docs/source/models/supported-models.md) (and
+   [the architecture allowlist](../../usage/architecture_allowlist.py) for new
+   public architecture identifiers) when adding a routed family or architecture,
+   promoting a model from a side branch onto `main`, or adding newly validated
+   hardware, modalities or matrix features; see
+   [Support matrix](CODE_RULES.md#support-matrix).
 
 ## Model lifecycle
 
