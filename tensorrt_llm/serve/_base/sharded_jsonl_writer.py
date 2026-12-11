@@ -53,7 +53,7 @@ from pathlib import Path
 from typing import IO, Any, Optional
 
 from tensorrt_llm.logger import logger
-from tensorrt_llm.serve._base.jsonl_writer import JsonlRecordWriter
+from tensorrt_llm.serve._base.jsonl_writer import _STOP_SENTINEL, JsonlRecordWriter
 
 __all__ = [
     "DROP_REASONS",
@@ -123,11 +123,11 @@ class ShardedJsonlRecordWriter(JsonlRecordWriter):
             sidecar_interval: Seconds between publications of the accounting while the
                 books move.
         """
-        # The base names one file from ``file_stem``; this layout names its files from
-        # ``_shard_key`` instead, so the stem is unused.
+        # The base names one file from ``file_prefix``; this layout names its files from
+        # ``_shard_key`` instead, so the prefix is unused.
         super().__init__(
             output_dir,
-            file_stem="",
+            file_prefix="",
             subject=subject,
             queue_size=queue_size,
             batch_size=batch_size,
@@ -156,6 +156,7 @@ class ShardedJsonlRecordWriter(JsonlRecordWriter):
         #: When the last batch persisted in full, in the ISO form the records carry, so a
         #: monitor can tell an idle writer from one whose writes stopped landing.
         self.last_write_at: Optional[str] = None
+        self._write_error_count = 0
         self._last_error: Optional[str] = None
         # Records of the batch handed to the write thread and not yet classified.
         self._in_flight = 0
@@ -216,7 +217,7 @@ class ShardedJsonlRecordWriter(JsonlRecordWriter):
 
     def submit(self, record: Any) -> None:
         """Queue ``record`` without blocking; a record the full queue refuses is counted."""
-        if self._task is None:
+        if self._task is None or self._closing:
             return
         self.submitted += 1
         dropped_before = self.dropped_records
@@ -231,25 +232,31 @@ class ShardedJsonlRecordWriter(JsonlRecordWriter):
         as ``shutdown``; a batch the write thread still holds may yet land, so its records
         are ``unknown`` rather than claimed either way.
         """
-        if self._task is None:
+        if self._task is None or self._closing:
             return
         if self._sidecar_task is not None:
             self._sidecar_task.cancel()
             await asyncio.gather(self._sidecar_task, return_exceptions=True)
             self._sidecar_task = None
+        old_queue = self._queue
         await super().close()
         leftover = 0
         while True:
             try:
-                item = self._queue.get_nowait()
+                item = old_queue.get_nowait()
             except asyncio.QueueEmpty:
                 break
-            if item is not None:
+            if item is not _STOP_SENTINEL:
                 leftover += 1
         self.dropped["shutdown"] += leftover
         self.dropped_records += leftover
         self.unknown += self._in_flight
         self._in_flight = 0
+        if self._publishing is not None and not self._publishing.done():
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(
+                    asyncio.shield(self._publishing), timeout=self._shutdown_timeout
+                )
         await self._publish(closed=True)
 
     # -- serialization --------------------------------------------------------------
@@ -293,6 +300,13 @@ class ShardedJsonlRecordWriter(JsonlRecordWriter):
         for record in records:
             try:
                 key = self._shard_key(record)
+                if not isinstance(key, str) or not key:
+                    raise ValueError(
+                        f"shard key must be a non-empty string, got {type(key).__name__}"
+                    )
+                key_path = Path(key)
+                if key_path.is_absolute() or ".." in key_path.parts:
+                    raise ValueError(f"shard key must stay under output_dir: {key!r}")
             except self.malformed_record_errors as error:
                 self._drop_malformed(error)
                 continue
@@ -671,26 +685,30 @@ def verify_shards(output_dir: str, sidecar: dict[str, Any]) -> list[dict[str, An
         path = Path(output_dir) / shard["file"]
         result = dict(shard, records=0, bad_lines=0, unknown_lines=0, size=None, short=False)
         begin, end = shard["start_offset"], shard["persisted_end"]
+        extents = shard.get("unknown_extents", [])
+        read_end = max([end, *(e["start"] + e["landed"] for e in extents)])
         try:
             with path.open("rb") as handle:
                 handle.seek(0, os.SEEK_END)
                 result["size"] = handle.tell()
                 handle.seek(begin)
-                data = bytearray(handle.read(end - begin))
+                full_data = bytearray(handle.read(max(0, read_end - begin)))
         except OSError as error:
             result["error"] = f"{type(error).__name__}: {error}"
             results.append(result)
             continue
-        result["short"] = len(data) < end - begin
-        for extent in shard.get("unknown_extents", []):
+        persisted_len = max(0, end - begin)
+        result["short"] = len(full_data) < persisted_len
+        for extent in extents:
             lo = extent["start"] - begin
-            hi = min(len(data), lo + extent["landed"])
-            if lo < 0 or lo >= len(data):
+            hi = min(len(full_data), lo + extent["landed"])
+            if lo < 0 or lo >= len(full_data):
                 continue
-            result["unknown_lines"] += bytes(data[lo:hi]).count(b"\n") + (
-                1 if hi > lo and data[hi - 1 : hi] != b"\n" else 0
+            result["unknown_lines"] += bytes(full_data[lo:hi]).count(b"\n") + (
+                1 if hi > lo and full_data[hi - 1 : hi] != b"\n" else 0
             )
-            data[lo:hi] = b"\n" * (hi - lo)  # neither persisted nor bad
+            full_data[lo:hi] = b"\n" * (hi - lo)  # neither persisted nor bad
+        data = full_data[:persisted_len]
         for line in bytes(data).split(b"\n"):
             if not line:
                 continue
