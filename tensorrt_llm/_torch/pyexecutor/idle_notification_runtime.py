@@ -581,7 +581,8 @@ def _leader_rail_card(
 
     The card of the same name and link layer (an adapter of one name is
     cabled to the same rail on every host, the convention NCCL's rail-matched
-    channels rely on), else one of the same link layer in the same VRF. Only
+    channels rely on), the one in the follower's VRF where the device's ports
+    sit in several; else one of the same link layer in the same VRF. Only
     a card that is up with an address, that is a fabric card here (on either
     socket) or one an operator's list names, and that no never rule and no
     device list (the operator's or the job's) excludes. ``None``: no card
@@ -594,9 +595,11 @@ def _leader_rail_card(
         and card.why not in _NOT_A_LEADER_CARD
         and (card.fabric or card.tier > 0)
     ]
-    for card in usable:
-        if card.device == device and (link is None or card.link == link):
-            return card
+    named = [
+        card for card in usable if card.device == device and (link is None or card.link == link)
+    ]
+    if named:
+        return next((card for card in named if card.vrf == (vrf or "")), named[0])
     rail = [card for card in usable if card.link == link and card.vrf == (vrf or "")]
     if rail:
         return min(rail, key=lambda card: (card.tier == 0, card.tier, card.device))
@@ -802,15 +805,15 @@ def _leader_choice(
     card: tuple[str, str | None, str | None],
     data: bytes,
     address: str | None,
-    described: dict[str, tuple[remote_wake.Endpoint | None, str | None]],
+    described: dict[tuple[str, int, str], tuple[remote_wake.Endpoint | None, str | None]],
 ) -> tuple[remote_wake.Endpoint | None, remote_wake.PairChoice | None, str | None]:
     """The leader's side of NIQL's verdict on a TCP pair: its own descriptor on the follower's rail.
 
     The leader describes its card on the follower's rail (:func:`_leader_rail_card`,
-    each card once), whose address its channel to that follower connects
-    from, and takes NIQL's verdict for the pair from both descriptors
-    (``remote_wake.pair_choice``): the pin, and whether RDMA and TCP are both
-    safe for it.
+    each card at its address once, each port of a device being a card of its own),
+    whose address its channel to that follower connects from, and takes NIQL's
+    verdict for the pair from both descriptors (``remote_wake.pair_choice``): the
+    pin, and whether RDMA and TCP are both safe for it.
 
     Args:
         topology: The leader's card verdict.
@@ -818,7 +821,7 @@ def _leader_choice(
         card: The follower's card: its device, link layer and VRF.
         data: The follower's descriptor.
         address: The leader's own address on that rail.
-        described: The leader's descriptors so far, by card.
+        described: The leader's descriptors so far, by card (device and port) and address.
 
     Returns:
         ``(source, choice, None)``, or ``None`` in place of what is missing,
@@ -827,9 +830,10 @@ def _leader_choice(
     rail = None if topology is None else _leader_rail_card(topology, *card)
     if rail is None or address is None:
         return None, None, "the leader: no card on the follower's rail"
-    if rail.device not in described:
-        described[rail.device] = _own_endpoint(gpu_pci, rail.device, address)
-    source, note = described[rail.device]
+    key = (rail.device, rail.port, address)
+    if key not in described:
+        described[key] = _own_endpoint(gpu_pci, rail.device, address)
+    source, note = described[key]
     if source is None:
         return None, None, f"the leader: {note}"
     try:
@@ -1626,7 +1630,9 @@ class IdleNotificationRuntime:
             dialing = {}
             railed = [f for f in wanted if offers[f] is not None and offers[f][1] is not None]
             topology = self._topology() if railed else None
-            described: dict[str, tuple[remote_wake.Endpoint | None, str | None]] = {}
+            described: dict[
+                tuple[str, int, str], tuple[remote_wake.Endpoint | None, str | None]
+            ] = {}
             for follower in wanted:
                 if offers[follower] is None:
                     continue  # its own failure arrives in the allgather
