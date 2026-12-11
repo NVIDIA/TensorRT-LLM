@@ -10189,7 +10189,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
                      context_lens, schedule_meta, num_phys_blocks, exp_B)
             return logits
 
-    # Guard one-time debug log so the 7-tensor f-string is not formatted per call.
+    # Guard the one-time debug log below.
     _logged_fp8_paged_mqa_logits_inputs = False
 
     def run_cute_dsl_fp8_paged_mqa_logits(
@@ -10231,7 +10231,8 @@ if IS_CUTLASS_DSL_AVAILABLE:
                 f"CuteDSL FP8 Paged MQA Logits only supports SM 100 family.")
         # Callers (sparse/dsa/indexer.py, sparse/csa2/indexer.py) prepare all tensors
         # with metadata-guaranteed dtype/shape; skip per-call validation to keep
-        # decode-hot-path latency low. Log inputs once for debugging.
+        # decode-hot-path latency low.
+        # Manually log once so the heavy f-string expression is not evaluated every time.
         if not _logged_fp8_paged_mqa_logits_inputs:
             _logged_fp8_paged_mqa_logits_inputs = True
             logger.info(
@@ -13999,7 +14000,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
                      block_max32_out, row_visible)
             return logits
 
-    # Guard one-time debug log so the 7-tensor f-string is not formatted per call.
+    # Guard the one-time debug log below.
     _logged_fp4_paged_mqa_logits_inputs = False
 
     def run_cute_dsl_fp4_paged_mqa_logits(
@@ -14067,7 +14068,8 @@ if IS_CUTLASS_DSL_AVAILABLE:
             )
         # Callers (sparse/dsa/indexer.py, sparse/csa2/indexer.py) prepare all tensors
         # with metadata-guaranteed dtype/shape; skip per-call validation to keep
-        # decode-hot-path latency low. Log inputs once for debugging.
+        # decode-hot-path latency low.
+        # Manually log once so the heavy f-string expression is not evaluated every time.
         if not _logged_fp4_paged_mqa_logits_inputs:
             _logged_fp4_paged_mqa_logits_inputs = True
             logger.info(
