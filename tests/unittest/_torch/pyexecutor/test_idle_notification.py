@@ -4505,6 +4505,73 @@ def test_one_remote_setup_failure_keeps_zeromq_queue_on_every_rank(monkeypatch, 
     assert message == f"MPI idle notification remote followers: {expected}"
 
 
+def test_a_failed_close_of_a_discarded_link_still_reaches_the_zeromq_fallback(monkeypatch) -> None:
+    """Followers 1 and 2 have TCP and follower 3 has none, so every rank discards its links and the
+    group falls back to ZeroMqQueue. The leader's first close fails: it is logged, the other link
+    still closes, and every rank reaches the fallback together. Fail-before: the close's OSError
+    left the leader's setup, its other link open, while the followers waited in the fallback's
+    first collective."""
+    from tensorrt_llm._torch.pyexecutor import idle_notification_runtime as runtime
+    from tensorrt_llm.logger import logger
+
+    boxes = {}
+
+    class Queue:
+        """ZeroMqQueue between threads: a server's address names its box, by its rank."""
+
+        def __init__(self, address, is_server, name, socket_options):
+            _check_queue_limits(socket_options)
+            if is_server:
+                self.address = (f"tcp://fake:{_RANK.value}", b"key")
+                boxes[self.address[0]] = queue.Queue()
+            self._box = boxes[self.address[0] if is_server else address[0]]
+            self.socket = Mock()
+
+        def put(self, notice) -> None:
+            self._box.put(notice)
+
+        def get(self, timeout=None):
+            return self._box.get(timeout=5 if timeout is None else timeout)
+
+        def close(self) -> None:
+            pass
+
+    _fake_zmq_queue(monkeypatch, Queue)
+    monkeypatch.setattr(runtime, "_REMOTE_SETUP_S", 1.0)
+    warning = Mock()
+    monkeypatch.setattr(logger, "warning", warning)
+    fabric = _FakeNiql(
+        tcp_refused={"192.0.2.77": OSError(errno.EADDRNOTAVAIL, "not available")},
+        close_fails={0: OSError(errno.EIO, "the socket's close failed")},
+    )
+    _use_fake_niql(monkeypatch, fabric)
+    addresses = [None, "127.0.0.1", "127.0.0.1", "192.0.2.77"]
+    world = _ThreadWorld(4)
+    tiers = [runtime.WakeTier.REMOTE] * 4
+
+    def run(rank):
+        _RANK.value = rank
+        comm = world.comm(rank)
+        worker = IdleNotificationRuntime(comm, addresses[rank], tiers, None, remote=("tcp",))
+        executor = _remote_executor(rank)
+        with worker.worker(executor):
+            result = executor.request_broadcaster.idle_notification.count(
+                rank,
+                [],
+                lambda count: comm.bcast(count),
+                (lambda: ["request"]) if rank == 0 else None,
+            )
+        return worker.remote_transport, result
+
+    results = _run_ranks(4, run)
+    assert [transport for transport, _ in results] == ["zmq"] * 4
+    assert [result for _, result in results] == [(["request"], 1)] + [([], 1)] * 3
+    assert len(fabric.channels) == 4 and all(channel.closed for channel in fabric.channels)
+    assert [
+        call.args[0] for call in warning.call_args_list if "a link's close" in call.args[0]
+    ] == ["MPI idle notification: a link's close ([Errno 5] the socket's close failed)"]
+
+
 @pytest.mark.parametrize(
     "values,expected",
     [
@@ -4600,7 +4667,8 @@ class _FakeNiql:
     channel whose pin outcome is -1 took the plain path (``plain_dials``),
     unless it is strict: its connect then fails, as NIQL's does. A channel's
     blob read raises ``blob_fails[(rank, device)]``, by the rank that opened
-    it and its RDMA device, or ``"tcp"``.
+    it and its RDMA device, or ``"tcp"``. The first channel close of a rank in
+    ``close_fails`` closes it, then raises that rank's error.
     """
 
     def __init__(
@@ -4622,10 +4690,12 @@ class _FakeNiql:
         ports=None,
         cards=None,
         blob_fails=None,
+        close_fails=None,
     ) -> None:
         self.ports = ports or {}
         self.cards = cards
         self.blob_fails = blob_fails or {}
+        self.close_fails = dict(close_fails or {})
         self.tcp_refused = tcp_refused or {}
         self.tcp_unreached = tcp_unreached
         self.pins = pins or {}
@@ -4845,8 +4915,11 @@ class _FakeChannel:
             with self.fabric.lock:
                 self.domain.channels -= 1
                 last = self.domain.channels == 0
+                failure = self.fabric.close_fails.pop(self.rank, None)
             if last:
                 self.domain.close()
+            if failure is not None:
+                raise failure
 
 
 def _use_fake_niql(monkeypatch, fabric: _FakeNiql) -> None:
