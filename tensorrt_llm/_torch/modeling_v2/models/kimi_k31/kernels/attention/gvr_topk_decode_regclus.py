@@ -1058,11 +1058,7 @@ class GvrRegClusKernel:
                                     nlo = cutlass.Uint32(rlo) + (
                                         cutlass.Uint32(b_lv) << cutlass.Uint32(sh2)
                                     )
-                                    if b_lv != cutlass.Int32(NB__regclus - 1):
-                                        rhi = nlo + (
-                                            (cutlass.Uint32(1) << cutlass.Uint32(sh2))
-                                            - cutlass.Uint32(1)
-                                        )
+                                    rhi = C._radix_bin_hi(nlo, rhi, cutlass.Uint32(sh2))
                                     rlo = nlo
                                     lev = lev + cutlass.Int32(1)
                             cute.arch.barrier()  # narrowing done
@@ -1473,6 +1469,11 @@ class GvrRegClusKernel:
             smem=SMEM_BYTES,
             min_blocks_per_mp=1,
         )
+
+
+GvrRegClusKernel.kern.set_name_prefix(
+    GvrRegClusKernel.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+)
 
 
 # ---------------------------------------------------------------------------
