@@ -477,7 +477,6 @@ class MistralLarge4DefaultModelingV2(DecoderModel):
         (eager, ahead of any capture) and again for a replaced KV cache manager."""
         if md.kv_cache_manager is self._derived_for:
             return
-        dev = torch.cuda.current_device()
         mgr = md.kv_cache_manager
         # The pool layout is the KV cache manager's, which routing cannot see; every latent
         # op here reads and writes fp8_ds_mla rows addressed by owner row.
@@ -490,6 +489,7 @@ class MistralLarge4DefaultModelingV2(DecoderModel):
             )
         if list(mgr.kv_source_layers) != self.kv_source:
             raise RuntimeError("the KV cache manager's kv_source_layers differ from the config's")
+        dev = torch.cuda.current_device()
         # A table shorter than max_seq_len is read past its end with no check.
         if md.max_seq_len > self._rope.rows:
             self.rope_rows = md.max_seq_len
