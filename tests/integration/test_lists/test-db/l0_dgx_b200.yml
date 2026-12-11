@@ -44,23 +44,27 @@ l0_dgx_b200:
   - unittest/_torch/visual_gen/multi_gpu/test_ce_transport.py
   - unittest/_torch/visual_gen/multi_gpu/test_wan22_t2v_a14b_component_parallel.py
   - examples/visual_gen/test_visual_gen_ltx23.py::test_ltx23_lpips_against_golden[bf16-2gpu]
-  - examples/visual_gen/test_visual_gen_ltx23.py::test_ltx23_retake_lpips_against_golden[bf16-2gpu]
   - unittest/_torch/visual_gen/multi_gpu/test_ltx2_parallel_vae.py
   - unittest/_torch/visual_gen/multi_gpu/test_flux3_pipeline_parallel.py
   - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/ops/test_ulysses_qkv.py
   - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/components/test_distributed_transformer_and_vae.py::test_h3_tensor_parallel[VANILLA-2-1]
-  - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/components/test_distributed_transformer_and_vae.py::test_h3_tensor_parallel[FA4-2-1]
-  - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/components/test_distributed_transformer_and_vae.py::test_h3_tensor_parallel[TRTLLM-2-1]
-  - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/components/test_distributed_transformer_and_vae.py::test_h3_tensor_parallel[FLASHINFER-2-1]
   - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/components/test_distributed_transformer_and_vae.py::test_h3_ulysses_and_parallel_vae
   - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/h3_pipeline/multi_gpu/test_minimax_h3_text_encoder_tp.py::test_minimax_h3_text_encoder_tp[tp2_world2]
   - visual_gen/modeling_v2/minimax_h3/h3_pipeline/test_parallel_quality.py::test_minimax_h3_tp2_example_lpips TIMEOUT (30)
   - visual_gen/modeling_v2/minimax_h3/h3_pipeline/test_parallel_quality.py::test_minimax_h3_text_encoder_tp_lpips[2] TIMEOUT (30)
   - visual_gen/modeling_v2/minimax_h3/h3_pipeline/test_parallel_quality.py::test_minimax_h3_ulysses_parallel_vae_lpips[2-2-VANILLA] TIMEOUT (30)
-  - unittest/_torch/visual_gen/test_flux_pipeline.py::TestFluxParallelism::test_ulysses_2gpu_correctness
-  - visual_gen/test_dynamic_batching.py::test_dynamic_batching_multi_gpu[flux1-ulysses2] TIMEOUT (15)
   - visual_gen/test_dynamic_batching.py::test_dynamic_batching_multi_gpu[flux2-tp2] TIMEOUT (20)
-  - unittest/_torch/visual_gen/test_flux_pipeline.py::TestFluxCombinedOptimizations::test_all_optimizations_combined
+  - unittest/_torch/visual_gen/multi_gpu/test_block_causal_attention_ulysses.py
+  - unittest/_torch/visual_gen/multi_gpu/test_parallel_attention.py
+  - unittest/_torch/visual_gen/multi_gpu/test_parallel_group_norm.py
+  - unittest/_torch/visual_gen/multi_gpu/test_parallel_vae.py
+  - unittest/_torch/visual_gen/multi_gpu/test_ulysses_async.py
+  - unittest/_torch/visual_gen/multi_gpu/test_ulysses_sage_attention.py
+  - unittest/_torch/visual_gen/multi_gpu/test_wan_async_ulysses.py
+  - unittest/_torch/visual_gen/multi_gpu/test_cosmos3_transformer_parallel.py -m "not gpu4"
+  - unittest/_torch/visual_gen/multi_gpu/test_parallel_conv.py -k "2gpu or TestHaloExchangeValidation or TestSpatialChannelsLastFormat"
+  - unittest/_torch/visual_gen/multi_gpu/test_ulysses_attention.py -k "TestAllToAll4D or TestAllToAll5D or (TestUlyssesAttention and not TestUlyssesAttentionEdgeCases) or test_different_batch_sizes or test_different_head_dims or test_forward_async_redistributes_vsa_gates or test_ulysses_fp8_matches_single_gpu[2-1] or test_ulysses_fp8_cuda_graph_replay"
+  - unittest/_torch/visual_gen/multi_gpu/test_wan_tp.py -k "test_wan_vsa_gates_follow_ulysses_aligned_tp_q_shard or (TestWanT2VTP and not TestWanT2VTPUlyssesCombined) or TestWanI2VTP"
 - condition:
     ranges:
       system_gpu_count:
@@ -82,16 +86,23 @@ l0_dgx_b200:
   - unittest/disaggregated/test_transfer_lifecycle_gpu.py -k "test_transfer_lifecycle_gpu and not [cancel_late_kv]"
   - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/components/test_distributed_transformer_and_vae.py::test_h3_tensor_parallel[VANILLA-4-1]
   - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/components/test_distributed_transformer_and_vae.py::test_h3_tensor_parallel[FA4-4-1]
-  - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/components/test_distributed_transformer_and_vae.py::test_h3_tensor_parallel[TRTLLM-4-1]
-  - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/components/test_distributed_transformer_and_vae.py::test_h3_tensor_parallel[FLASHINFER-4-1]
   - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/components/test_distributed_transformer_and_vae.py::test_h3_tensor_parallel[VANILLA-2-2]
   - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/components/test_distributed_transformer_and_vae.py::test_h3_tensor_parallel[FA4-2-2]
-  - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/components/test_distributed_transformer_and_vae.py::test_h3_tensor_parallel[TRTLLM-2-2]
-  - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/components/test_distributed_transformer_and_vae.py::test_h3_tensor_parallel[FLASHINFER-2-2]
   - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/components/test_distributed_transformer_and_vae.py::test_h3_partial_vae_groups
   - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/h3_pipeline/multi_gpu/test_minimax_h3_text_encoder_tp.py::test_minimax_h3_text_encoder_tp[tp2_world4]
-  - visual_gen/modeling_v2/minimax_h3/h3_pipeline/test_parallel_quality.py::test_minimax_h3_text_encoder_tp_lpips[4] TIMEOUT (30)
-  - visual_gen/modeling_v2/minimax_h3/h3_pipeline/test_parallel_quality.py::test_minimax_h3_ulysses_parallel_vae_lpips[4-3-VANILLA] TIMEOUT (30)
+  - unittest/_torch/visual_gen/multi_gpu/test_attn2d_attention.py
+  - unittest/_torch/visual_gen/multi_gpu/test_cosmos3_transformer_parallel.py -m "gpu4"
+  - unittest/_torch/visual_gen/multi_gpu/test_parallel_conv.py -k "not (2gpu or TestHaloExchangeValidation or TestSpatialChannelsLastFormat)"
+  - unittest/_torch/visual_gen/multi_gpu/test_parallel_wino_vae.py
+  - unittest/_torch/visual_gen/multi_gpu/test_ring_attention.py
+  - unittest/_torch/visual_gen/multi_gpu/test_tp_attention.py -k "TestTPAttention or test_tp_ulysses_combined"
+  - unittest/_torch/visual_gen/multi_gpu/test_token_sharded_tp_collectives.py -k "nccl and not [8]"
+  - unittest/_torch/visual_gen/multi_gpu/test_ulysses_attention.py -k "not (TestAllToAll4D or TestAllToAll5D or (TestUlyssesAttention and not TestUlyssesAttentionEdgeCases) or test_different_batch_sizes or test_different_head_dims or test_forward_async_redistributes_vsa_gates or test_ulysses_fp8_matches_single_gpu[2-1] or test_ulysses_fp8_cuda_graph_replay)"
+  - unittest/_torch/visual_gen/multi_gpu/test_visual_gen_mapping.py -k "test_default_order_cfg2_ulysses2 or test_allreduce_over_tp_group or test_attn2d_mesh_rank_and_group or test_vae_group_and_adj_groups or test_vae_group_full_world_cfg2_ulysses2 or test_tp2_attn2d_2x1_groups"
+  - unittest/_torch/visual_gen/multi_gpu/test_wan_pipeline_parallel.py::TestWanPipelineParallel::test_cfg2_ulysses2_pvae2
+  - unittest/_torch/visual_gen/multi_gpu/test_wan_token_sharded_tp.py -k "not tp8"
+  - unittest/_torch/visual_gen/multi_gpu/test_wan_tp.py -k "not (test_wan_vsa_gates_follow_ulysses_aligned_tp_q_shard or (TestWanT2VTP and not TestWanT2VTPUlyssesCombined) or TestWanI2VTP)"
+  - unittest/_torch/visual_gen/multi_gpu/test_wan_transformer_parallel.py -k "not 8gpu"
   # Synthetic weights cover Engram head/row shards and TP/EP shared-expert collectives.
   - unittest/_torch/multi_gpu/test_engram_sharding.py::test_engram_shard_roundtrip -k "world:4"
   # Vocab-parallel token selection over TP2/TP4 vocab shards (default all-reduce),
@@ -197,34 +208,12 @@ l0_dgx_b200:
   # ------------- MoE communication unit tests (multi-GPU) ---------------
   - unittest/_torch/moe/multi_gpu/test_nvlink_one_sided.py TIMEOUT (30)
   # ------------- VisualGen multi-GPU tests ---------------
-  - unittest/_torch/visual_gen/multi_gpu/test_attn2d_attention.py
-  - unittest/_torch/visual_gen/multi_gpu/test_cosmos3_transformer_parallel.py
-  - unittest/_torch/visual_gen/multi_gpu/test_parallel_wino_vae.py
-  - unittest/_torch/visual_gen/multi_gpu/test_flux2_transformer_parallel.py
-  - unittest/_torch/visual_gen/multi_gpu/test_flux_tp.py
-  - unittest/_torch/visual_gen/multi_gpu/test_flux_ulysses.py
-  - unittest/_torch/visual_gen/multi_gpu/test_block_causal_attention_ulysses.py
-  - unittest/_torch/visual_gen/multi_gpu/test_ltx2_async_ulysses.py
-  - unittest/_torch/visual_gen/multi_gpu/test_ltx2_parallel_vae.py
-  - unittest/_torch/visual_gen/multi_gpu/test_ltx2_ulysses.py
-  - unittest/_torch/visual_gen/multi_gpu/test_parallel_attention.py
-  - unittest/_torch/visual_gen/multi_gpu/test_parallel_conv.py
-  - unittest/_torch/visual_gen/multi_gpu/test_parallel_group_norm.py
-  - unittest/_torch/visual_gen/multi_gpu/test_parallel_vae.py
-  - unittest/_torch/visual_gen/multi_gpu/test_qwen_image_attention_parallel.py
-  - unittest/_torch/visual_gen/multi_gpu/test_qwen_image_edit_ulysses.py
-  - unittest/_torch/visual_gen/multi_gpu/test_ring_attention.py
-  - unittest/_torch/visual_gen/multi_gpu/test_tp_attention.py
-  - unittest/_torch/visual_gen/multi_gpu/test_token_sharded_tp_collectives.py -k "nccl"
-  - unittest/_torch/visual_gen/multi_gpu/test_ulysses_attention.py
-  - unittest/_torch/visual_gen/multi_gpu/test_ulysses_async.py
-  - unittest/_torch/visual_gen/multi_gpu/test_ulysses_sage_attention.py
-  - unittest/_torch/visual_gen/multi_gpu/test_visual_gen_mapping.py
-  - unittest/_torch/visual_gen/multi_gpu/test_wan_async_ulysses.py
-  - unittest/_torch/visual_gen/multi_gpu/test_wan_pipeline_parallel.py
-  - unittest/_torch/visual_gen/multi_gpu/test_wan_tp.py
-  - unittest/_torch/visual_gen/multi_gpu/test_wan_token_sharded_tp.py
-  - unittest/_torch/visual_gen/multi_gpu/test_wan_transformer_parallel.py
+  - unittest/_torch/visual_gen/multi_gpu/test_tp_attention.py -k "not (TestTPAttention or test_tp_ulysses_combined)"
+  - unittest/_torch/visual_gen/multi_gpu/test_token_sharded_tp_collectives.py -k "nccl and [8]"
+  - unittest/_torch/visual_gen/multi_gpu/test_visual_gen_mapping.py -k "not (test_default_order_cfg2_ulysses2 or test_allreduce_over_tp_group or test_attn2d_mesh_rank_and_group or test_vae_group_and_adj_groups or test_vae_group_full_world_cfg2_ulysses2 or test_tp2_attn2d_2x1_groups)"
+  - unittest/_torch/visual_gen/multi_gpu/test_wan_pipeline_parallel.py -k "not test_cfg2_ulysses2_pvae2"
+  - unittest/_torch/visual_gen/multi_gpu/test_wan_token_sharded_tp.py -k "tp8"
+  - unittest/_torch/visual_gen/multi_gpu/test_wan_transformer_parallel.py -k "8gpu"
   - accuracy/test_glm52.py::TestGLM53FP8::test_dep_mtp[tp_size=8-ep_size=8]
 - condition:
     ranges:
@@ -320,3 +309,38 @@ l0_dgx_b200:
   - accuracy/modeling_v2/glm5_next/glm_5_3_flash_nvfp4__sm_10x__tp4/test_glm5_next.py::TestModelingV2Glm53FlashNvfp4Sm10xTp4::test_gsm8k_identity_vs_mtp3_and_acceptance[tp4_ep4] TIMEOUT (45)
   - accuracy/test_llm_api_pytorch.py::TestDeepSeekR1::test_nvfp4_multi_gpus[latency_adp_lmtp_tp4]
   - accuracy/test_llm_api_pytorch.py::TestDeepSeekV4Flash::test_tep_mtp_separate_draft_kv_cache
+  - examples/visual_gen/test_visual_gen_ltx23.py::test_ltx23_retake_lpips_against_golden[bf16-2gpu]
+  - unittest/_torch/visual_gen/test_flux_pipeline.py::TestFluxParallelism::test_ulysses_2gpu_correctness
+  - unittest/_torch/visual_gen/test_flux_pipeline.py::TestFluxCombinedOptimizations::test_all_optimizations_combined
+  - visual_gen/test_dynamic_batching.py::test_dynamic_batching_multi_gpu[flux1-ulysses2] TIMEOUT (15)
+  - unittest/_torch/visual_gen/multi_gpu/test_flux_ulysses.py
+  - unittest/_torch/visual_gen/multi_gpu/test_flux_tp.py
+  - unittest/_torch/visual_gen/multi_gpu/test_ltx2_async_ulysses.py
+  - unittest/_torch/visual_gen/multi_gpu/test_ltx2_ulysses.py
+  - unittest/_torch/visual_gen/multi_gpu/test_qwen_image_attention_parallel.py
+  - unittest/_torch/visual_gen/multi_gpu/test_qwen_image_edit_ulysses.py
+  - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/components/test_distributed_transformer_and_vae.py::test_h3_tensor_parallel[FA4-2-1]
+  - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/components/test_distributed_transformer_and_vae.py::test_h3_tensor_parallel[TRTLLM-2-1]
+  - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/components/test_distributed_transformer_and_vae.py::test_h3_tensor_parallel[FLASHINFER-2-1]
+  - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/components/test_distributed_transformer_and_vae.py::test_h3_tensor_parallel[TRTLLM-4-1]
+  - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/components/test_distributed_transformer_and_vae.py::test_h3_tensor_parallel[FLASHINFER-4-1]
+  - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/components/test_distributed_transformer_and_vae.py::test_h3_tensor_parallel[TRTLLM-2-2]
+  - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/components/test_distributed_transformer_and_vae.py::test_h3_tensor_parallel[FLASHINFER-2-2]
+  - visual_gen/modeling_v2/minimax_h3/h3_pipeline/test_parallel_quality.py::test_minimax_h3_text_encoder_tp_lpips[4] TIMEOUT (30)
+  - visual_gen/modeling_v2/minimax_h3/h3_pipeline/test_parallel_quality.py::test_minimax_h3_ulysses_parallel_vae_lpips[4-3-VANILLA] TIMEOUT (30)
+- condition:
+    ranges:
+      system_gpu_count:
+        gte: 8
+        lte: 8
+    wildcards:
+      gpu:
+      - '*b200*'
+      linux_distribution_name: ubuntu*
+      cpu: x86_64
+    terms:
+      stage: post_merge
+      backend: pytorch
+      orchestrator: mpi
+  tests:
+  - unittest/_torch/visual_gen/multi_gpu/test_flux2_transformer_parallel.py

@@ -143,7 +143,8 @@ def test_receiver_rejects_pre_recovery_protocol_before_registration() -> None:
 
     with patch(f"{_TRANSFER_MODULE}.ZMQMessenger", return_value=messenger):
         with pytest.raises(
-            PeerIncompatibleError, match=f"local={NATIVE_TRANSFER_PROTOCOL_VERSION}, peer=3"
+            PeerIncompatibleError,
+            match=f"local={NATIVE_TRANSFER_PROTOCOL_VERSION}, peer=3",
         ):
             receiver._get_sender_info(Mock())
 

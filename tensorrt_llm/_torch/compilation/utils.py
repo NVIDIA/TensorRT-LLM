@@ -229,6 +229,13 @@ def inplace_info():
         "mla_custom_op_inplace": {
             1: "output"
         },
+        # These return a placeholder (index 0) when given the output buffer.
+        "fp8_block_scale_moe_runner": {
+            1: "output"
+        },
+        "mxe4m3_mxe2m1_block_scale_moe_runner": {
+            1: "output"
+        },
         "mla_dsa_attn_inplace": {
             1: "output"
         },
