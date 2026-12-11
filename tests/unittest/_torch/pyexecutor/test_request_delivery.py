@@ -6,6 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from tensorrt_llm._torch.pyexecutor import request_delivery
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmResponse
 from tensorrt_llm._torch.pyexecutor.request_delivery import ResponseChannel
 
@@ -129,3 +130,14 @@ def test_a_routed_response_reaches_its_queue_after_the_request_is_released():
 
     assert wait_queue.received == [(70, staged)]
     assert _await_single(channel, 7, timeout=0) == [staged]
+
+
+def test_a_repeated_error_keeps_its_ended_key_past_eviction(monkeypatch):
+    monkeypatch.setattr(request_delivery, "_MAX_ENDED_KEYS", 2)
+    channel = ResponseChannel()
+    channel.publish([(key, _response(key)) for key in (1, 2, 1, 3)])
+    channel.await_any(0, is_shutdown=lambda: False)
+
+    channel.publish([(key, LlmResponse(request_id=key)) for key in (1, 2)])
+
+    assert [r.request_id for r in channel.await_any(0, is_shutdown=lambda: False)] == [2]

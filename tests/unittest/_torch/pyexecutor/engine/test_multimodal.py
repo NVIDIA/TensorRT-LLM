@@ -1274,6 +1274,23 @@ def test_attached_items_on_different_devices_are_attached_whole() -> None:
     assert "multimodal_embedding_is_chunk" not in multimodal_data
 
 
+class _OptOutModel(_FloatModel):
+    slices_attached_embeddings = False
+
+
+@pytest.mark.parametrize(
+    "model, embedding", [(_OptOutModel(), torch.ones(5, 2)), (_FloatModel(), [0])]
+)
+def test_attachment_the_scheduler_cannot_slice_is_attached_whole(model, embedding) -> None:
+    request = _attached_request(embedding, [0, 1, 2, 2, 2, 3, 4, 5])
+    cumsum = request.py_multimodal_data["multimodal_embed_mask_cumsum"]
+    runtime = MultimodalRuntimeData(
+        embed_mask_cumsum=cumsum, past_seen_token_num=2, chunk_end_pos=7
+    )
+    built = bare_mm_item_scheduler(model).build_multimodal_data_for_llm(request, runtime)
+    assert built is request.py_multimodal_data
+
+
 def test_attached_embedding_without_row_placement_is_attached_whole() -> None:
     mm_item_scheduler = bare_mm_item_scheduler(_FloatModel())
     request = make_llm_request(1, multimodal_data={"multimodal_embedding": torch.ones(2, 2)})
