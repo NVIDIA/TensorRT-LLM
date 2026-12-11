@@ -15,7 +15,7 @@
  * limitations under the License.
  */
 
-// FC_SHARD (the MiniMax-M3.1 SM107 TP2 / TP4 DSpark drafters): y[M, N] = x[M, K] @ w[N, K]^T in bf16 (fp32 accumulate)
+// FC_SHARD (the MiniMax-M3.1 SM107 TP2 / TP4 / TP8 drafters): y[M, N] = x[M, K] @ w[N, K]^T in bf16 (fp32 accumulate)
 // through cuBLASLt with a caller-given algo config (ALGO_ID, TILE_ID, SPLITK_NUM, REDUCTION_SCHEME, CTA_SWIZZLING,
 // CUSTOM_OPTION, STAGES_ID, INNER_SHAPE_ID, CLUSTER_SHAPE_ID). Pinning a column shard of the drafter's fc to the algo
 // cuBLASLt picks for the full fc makes every output column the same sum of the same K-split partials as the full GEMM,

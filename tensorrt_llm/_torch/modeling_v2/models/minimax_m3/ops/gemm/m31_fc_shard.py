@@ -34,7 +34,9 @@ PINNED_CFG = (66, 393, 22, 2, 0, 1, 35, 0, 3)
 MAX_ROWS = 8  # capacity: fixed: the verify rows of one request at draft length 7
 HEURISTIC_CANDIDATES = 16  # the heuristic's top configs tried per row count before PINNED_CFG
 # Probes of each kind per row count. A config with another K split or reduction order differs from the full fc in
-# about 1e-4 of the outputs per probe, so a few probes can miss it; 2 x 32 make a chance pass negligible.
+# about 1e-4 of its outputs, so 2 x 32 probes compare about 64 x rows x cols outputs: a wrong config ranked ahead of
+# the right one passes with probability about exp(-64 x rows x cols x 1e-4), about 0.7% at 1 row of a TP8 shard (768
+# columns). Such a pass changes about 1e-4 of the drafter fc's outputs by one bf16 rounding step, not the served output.
 PROBES_PER_KIND = 32
 
 Cfg = tuple[int, ...]
@@ -141,13 +143,12 @@ class FcShard:
     """The fc split by output columns over the tensor-parallel group; ``__call__(x)`` = the full fc's output."""
 
     def __init__(
-        self, w: torch.Tensor, w_shard: torch.Tensor, mapping: object, op: Callable, check: Callable
+        self, w: torch.Tensor, w_shard: torch.Tensor, mapping: object, op: Callable
     ) -> None:
         self.source = w
         self.w_shard = w_shard
         self.mapping = mapping
         self._op = op
-        self._check_op = check
         self._cfgs: dict[
             int, list[int]
         ] = {}  # rows -> the config the self-check chose at that row count
@@ -210,7 +211,7 @@ class FcShard:
         ):
             return None, f"fc shape / dtype / tp do not apply (tp {tp})"
         cols = w.shape[0] // tp
-        shard = cls(w, w[rank * cols : (rank + 1) * cols].contiguous(), mapping, op, check)
+        shard = cls(w, w[rank * cols : (rank + 1) * cols].contiguous(), mapping, op)
         try:
             with torch.no_grad():
                 for rows in range(1, MAX_ROWS + 1):
