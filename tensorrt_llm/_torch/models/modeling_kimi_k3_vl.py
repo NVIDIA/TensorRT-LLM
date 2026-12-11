@@ -37,7 +37,7 @@ reuses everything numerically identical from the K2.5 implementation:
 """
 
 import copy
-from typing import Optional, Tuple
+from typing import TYPE_CHECKING, Any, Optional, Tuple
 
 import torch
 import torch.nn as nn
@@ -55,6 +55,7 @@ from ..model_config import ModelConfig
 from ..modules.linear import Linear, TensorParallelMode
 from ..modules.mlp import MLP
 from ..pyexecutor.config_utils import resolve_hf_torch_dtype
+from .kimi_k3_processor_utils import KimiK3TokenIdExpansionMixin
 from .modeling_kimi_k25 import (
     _MEDIA_PLACEHOLDER_TOKEN_ID,
     DISAGG,
@@ -76,6 +77,9 @@ from .modeling_utils import (
     register_auto_model,
     register_vision_encoder,
 )
+
+if TYPE_CHECKING:
+    from ..recurrent_state_spec import RecurrentStateSpec
 
 # ---------------------------------------------------------------------------
 # Native MoonViT3d Vision Encoder Components (K3 deltas)
@@ -291,6 +295,9 @@ class KimiK3VisionModel(KimiK25VisionModel):
         self.model_config = copy.copy(model_config)
         self.model_config.extra_attrs = copy.copy(model_config.extra_attrs)
         self.model_config._frozen = False
+        self.model_config.attn_backend = model_config.get_encoder_attention_backend(
+            "vision", model_config.attn_backend
+        )
         # Vision tower is not quantized (checkpoint quant ignore list covers
         # vision_tower.* / mm_projector.*), and its encoder layers keep no KV
         # cache — so do not carry the text model's kv_cache_quant_algo over:
@@ -415,7 +422,7 @@ class KimiK3VisionModel(KimiK25VisionModel):
 # ---------------------------------------------------------------------------
 
 
-class KimiK3InputProcessor(KimiK25InputProcessor):
+class KimiK3InputProcessor(KimiK3TokenIdExpansionMixin, KimiK25InputProcessor):
     """Image-only input processor for Kimi K3.
 
     Reuses the K2.5 processor: the K3 ``AutoProcessor`` (``KimiK3Processor``,
@@ -426,6 +433,9 @@ class KimiK3InputProcessor(KimiK25InputProcessor):
     below), which ``KimiK3Processor.update_raw_text`` expands into the
     ``<|media_pad|>`` (id 163605) run that ``call_with_text_prompt`` then
     duplicates to ``(h // merge_kh) * (w // merge_kw)`` tokens per image.
+    Pre-tokenized prompts may use either canonical single-token
+    ``<|media_pad|>`` placeholders or tokenized ``<|kimi_image_placeholder|>``
+    sequences via ``call_with_token_ids``.
     """
 
 
@@ -458,8 +468,39 @@ class KimiK3ForConditionalGeneration(KimiK25ForConditionalGeneration):
     backbone classes).
     """
 
+    # fmt: off
+    supported_encoder_attention_backends = KimiK25ForConditionalGeneration.supported_encoder_attention_backends
+    # fmt: on
+
     _VISION_MODEL_CLS = KimiK3VisionModel
     mamba_metadata_cls = KimiLinearForCausalLM.mamba_metadata_cls
+
+    @classmethod
+    def supports_ragged_verification(cls, model_config: ModelConfig[PretrainedConfig]) -> bool:
+        """Validated with the standalone DSpark drafter.
+
+        Declared on this wrapper rather than on the text backbone, so a target that
+        subclasses the backbone and brings its own speculative worker does not inherit it.
+        """
+        return True
+
+    @staticmethod
+    def get_recurrent_state_spec(
+        pretrained_config: Any,
+        *,
+        quant_config: Optional[QuantConfig] = None,
+    ) -> "RecurrentStateSpec":
+        """Return the text backbone's declaration, read from ``text_config``."""
+        text_config = getattr(pretrained_config, "text_config", None) or pretrained_config
+        return KimiLinearForCausalLM.get_recurrent_state_spec(
+            text_config, quant_config=quant_config
+        )
+
+    @staticmethod
+    def get_recurrent_kv_cache_manager_cls(pretrained_config: Any) -> type:
+        """Return the text backbone's cache manager class."""
+        text_config = getattr(pretrained_config, "text_config", None) or pretrained_config
+        return KimiLinearForCausalLM.get_recurrent_kv_cache_manager_cls(text_config)
 
     def __init__(
         self,

@@ -15,10 +15,12 @@
 import contextlib
 import enum
 import errno
+import gc
 import itertools
 import json
 import math
 import os
+import pathlib
 import pickle
 import re
 import statistics
@@ -26,7 +28,9 @@ import subprocess
 import sys
 import tempfile
 import threading
-from typing import Any, List
+import weakref
+from types import SimpleNamespace
+from typing import Any, List, Optional
 
 import cloudpickle
 import pytest
@@ -38,13 +42,16 @@ import tensorrt_llm._torch.autotuner as autotuner
 from tensorrt_llm import _jit_share as jit_share
 from tensorrt_llm._torch.autotuner import (AutoTuner, DistributedTuningStrategy,
                                            DynamicDim, DynamicTensorSpec,
-                                           FakeTensor, OptimizationProfile,
-                                           StaticDim, TunableRunner,
-                                           TuningConfig, autotune)
+                                           FakeTensor, NvMMHConfig,
+                                           OptimizationProfile, StaticDim,
+                                           TunableRunner, TuningConfig,
+                                           autotune)
+from tensorrt_llm._torch.build_pool import BuildStrategy
 from tensorrt_llm._torch.distributed import Distributed
 from tensorrt_llm._torch.utils import (deep_gemm_jit_warmup_buckets,
                                        get_power_of_2_num_tokens_buckets,
                                        next_positive_power_of_2)
+from tensorrt_llm._utils import is_blackwell_datacenter
 from tensorrt_llm.bindings.internal.runtime import delay_kernel
 from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
@@ -58,6 +65,16 @@ MPI.pickle.__init__(
 
 # needed since we reuse the mpi executor pool, first test running will leak a thread
 pytestmark = pytest.mark.threadleak(enabled=False)
+
+
+@pytest.fixture(autouse=True)
+def _build_pool_off(monkeypatch):
+    """The tests here build and time in this process, as with TLLM_KERNEL_BUILDER=0; the
+    tests that take ``tune_mode_workers`` build on worker processes."""
+    from tensorrt_llm._torch import build_pool
+
+    monkeypatch.setattr(build_pool.BuildPool, "_instance",
+                        build_pool.BuildPool(enabled=False))
 
 
 def test_multi_dynamic_dims():
@@ -1205,6 +1222,78 @@ def test_autotuner_distributed_strategy(strategy, mpi_pool_executor):
         assert r is True
 
 
+def _rank_disagreeing_cache_worker(world_size, strategy, seeded_rank):
+    """Only ``seeded_rank`` starts with the cache entry, and the ranks' token counts build different
+    profile lists, as under attention DP; tuning must not deadlock."""
+    rank = tensorrt_llm.mpi_rank()
+    mapping = Mapping(world_size=world_size,
+                      rank=rank,
+                      tp_size=world_size,
+                      pp_size=1)
+    dist = Distributed.get(mapping)
+
+    tuner = AutoTuner.get()
+    tuner.clear_cache()
+    tuner.setup_distributed_state(mapping)
+
+    x = torch.randn(16, 32, device='cuda')
+    w = torch.randn(32, 64, device='cuda')
+    runner = DistributedGemmRunner(prefer_tactics=[0, 1, 2, 3])
+    config = TuningConfig(distributed_tuning_strategy=strategy)
+    custom_op = f"test_rank_disagreeing_cache_{strategy.value}"
+    if rank == seeded_rank:
+        key = tuner.profiling_cache.get_cache_key(custom_op, runner,
+                                                  (x.size(), w.size()), config)
+        tuner.profiling_cache[key] = (0, 2, 1e-9)
+    bucketed_config = TuningConfig(dynamic_tensor_specs=(DynamicTensorSpec(
+        0, 0, get_power_of_2_num_tokens_buckets, next_positive_power_of_2), ),
+                                   distributed_tuning_strategy=strategy)
+    bucketed_op = f"{custom_op}_bucketed"
+
+    with autotune():
+        _, tactic = tuner.choose_one(custom_op=custom_op,
+                                     runners=[runner],
+                                     tuning_config=config,
+                                     inputs=[x, w])
+        tuner.choose_one(
+            custom_op=bucketed_op,
+            runners=[runner],
+            tuning_config=bucketed_config,
+            inputs=[torch.randn(16 + 8 * rank, 32, device='cuda'), w])
+    # The 16-row bucket, which every rank profiled.
+    _, bucketed_tactic = tuner.choose_one(custom_op=bucketed_op,
+                                          runners=[runner],
+                                          tuning_config=bucketed_config,
+                                          inputs=[x, w])
+    tactics = dist.tp_cp_allgather(obj=(tactic, bucketed_tactic))
+    dist.barrier()
+    return rank, tactics
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 2,
+                    reason="Requires at least 2 GPUs for this test")
+@pytest.mark.parametrize("seeded_rank", [1])
+@pytest.mark.parametrize(
+    "strategy",
+    [
+        DistributedTuningStrategy.BROADCAST,
+        DistributedTuningStrategy.PARALLEL,
+    ],
+)
+@pytest.mark.parametrize("mpi_pool_executor", [2], indirect=True)
+def test_rank_disagreeing_cache_does_not_deadlock(strategy, seeded_rank,
+                                                  mpi_pool_executor):
+    world_size = 2
+    results = list(
+        mpi_pool_executor.map(_rank_disagreeing_cache_worker,
+                              *zip(*[(world_size, strategy, seeded_rank)] *
+                                   world_size),
+                              timeout=300))
+    assert len(results) == world_size
+    for _, tactics in results:
+        assert len(set(tactics)) == 1, f"ranks disagree: {tactics}"
+
+
 @pytest.mark.parametrize("use_cuda_graph", [False, True])
 def test_global_timer_vs_cuda_event(use_cuda_graph, monkeypatch):
     """Verify globaltimer and cuda-event backends are statistically indistinguishable."""
@@ -1519,12 +1608,13 @@ def test_single_pair_shortcut_failure_is_logged_as_inf(monkeypatch):
 
 
 def test_cutedsl_nvfp4_heuristic_matches_full_sweep(monkeypatch):
-    """End-to-end guard for the nvMatmulHeuristics tactic pruning.
+    """End-to-end guard for the nvMatmulHeuristics tactic generation.
 
     For one representative problem size, the tactic the AutoTuner selects when
-    nvMatmulHeuristics prunes the tile/cluster candidates must be no slower (up
-    to a small tolerance) than the tactic it selects from the full CuteDSL
-    NVFP4 tactic sweep. This validates that pruning does not cost performance.
+    ``AutoTuner.nvmmh_config`` builds the candidates from nvMatmulHeuristics'
+    top configurations must be no slower (up to a small tolerance) than the
+    tactic it selects from the full CuteDSL NVFP4 tactic sweep. This validates
+    that the nvMMH guidance does not cost performance.
 
     It additionally compares the heuristic-chosen CuteDSL kernel against the
     cuBLASLt NVFP4 GEMM on the same fp4 inputs: the CuteDSL kernel-only device
@@ -1533,9 +1623,9 @@ def test_cutedsl_nvfp4_heuristic_matches_full_sweep(monkeypatch):
     kernel's CTA tile / cluster shape, so that is not asserted.
 
     Note: the sweep and heuristic paths do NOT profile identical candidate sets
-    -- the heuristic path is a strict validated subset of the sweep -- so the
-    exact winning tactic can differ. Only the achieved runtime is a meaningful
-    invariant, hence the tolerance comparisons.
+    -- nvMMH may also pick rasterization orders or swizzles the sweep does not
+    enumerate -- so the exact winning tactic can differ. Only the achieved
+    runtime is a meaningful invariant, hence the tolerance comparisons.
 
     Blackwell only (SM100/SM103) and requires the nvMatmulHeuristics library;
     skipped otherwise.
@@ -1607,15 +1697,13 @@ def test_cutedsl_nvfp4_heuristic_matches_full_sweep(monkeypatch):
                 best_name, best_total, best_count = e.key, t, max(1, e.count)
         return best_name, best_total / best_count
 
-    # Full sweep: heuristics disabled.
-    monkeypatch.delenv("TRTLLM_CUTEDSL_NVMMH_ENABLE", raising=False)
+    # Full sweep: no nvMMH guidance.
+    tuner = AutoTuner.get()
+    monkeypatch.setattr(tuner, "nvmmh_config", None)
     sweep_tactic = _best_tactic()
 
-    # Pruned: nvMatmulHeuristics drives the (coupled) tile+cluster candidates.
-    # Pin MAX_TACTICS so the tolerance below is not affected by an env override.
-    monkeypatch.setenv("TRTLLM_CUTEDSL_NVMMH_ENABLE", "1")
-    monkeypatch.setenv("TRTLLM_CUTEDSL_NVMMH_FIELDS", "tile,cluster")
-    monkeypatch.setenv("TRTLLM_CUTEDSL_NVMMH_MAX_TACTICS", "5")
+    # nvMatmulHeuristics builds the candidates from its top 5 configurations.
+    monkeypatch.setattr(tuner, "nvmmh_config", NvMMHConfig(max_tactics=5))
     heuristic_tactic = _best_tactic()
 
     # cuBLASLt runs its own heuristic auto-tuning; warm it under autotune().
@@ -1634,10 +1722,10 @@ def test_cutedsl_nvfp4_heuristic_matches_full_sweep(monkeypatch):
         lambda: runner(inputs, tactic=heuristic_tactic))
     _, cublas_us = _dominant_kernel(_cublas_call)
 
-    # Pruning must not degrade the achieved kernel runtime beyond this tolerance.
-    # With the default MAX_TACTICS=5 the heuristic set includes the empirical
-    # best tile (its cluster ranking can still be slightly off, ~2-3% on square
-    # 4096), so a tight bound catches gross regressions while allowing that.
+    # The guidance must not degrade the achieved kernel runtime beyond this
+    # tolerance. With the default max_tactics=5 the nvMMH set includes the
+    # empirical best tile (its cluster ranking can still be slightly off, ~2-3%
+    # on square 4096), so a tight bound catches gross regressions.
     tolerance = 1.05
     assert heuristic_us <= sweep_us * tolerance, (
         f"heuristic-pruned tactic {heuristic_tactic} ({heuristic_us:.2f} us) is "
@@ -1656,6 +1744,352 @@ def test_cutedsl_nvfp4_heuristic_matches_full_sweep(monkeypatch):
         f"({cublas_us:.2f} us) for M={m}, N={n}, K={k}")
 
 
+def _nvmmh_problem(case, sm_version):
+    """(runner, inputs, run, reference) of one nvMMH-aware CuTe DSL runner of
+    this GPU, or None if it has none for the case; run(tactic) returns that
+    tactic's output."""
+    from _torch.helpers import per_block_cast_to_fp8, per_block_cast_to_fp8_e8m0
+
+    import tensorrt_llm.quantization.utils.fp8_utils as fp8_utils
+    from tensorrt_llm._torch.custom_ops import cute_dsl_custom_ops as ops
+
+    torch.manual_seed(0)
+    bf16 = torch.bfloat16
+    rubin = sm_version == 107
+
+    def randn(*shape):
+        return torch.randn(*shape, device="cuda", dtype=bf16)
+
+    def into(runner, inputs):
+
+        def run(tactic):
+            inputs[-1].fill_(float("nan"))
+            runner(inputs, tactic=tactic)
+            return inputs[-1]
+
+        return run
+
+    def returned(runner, inputs):
+        return lambda tactic: runner(inputs, tactic=tactic)
+
+    if case in ("bf16_gemm", "bf16_gemm_fp32_out"):
+        # nvMMH splits K of the FP32-output router GEMM and tiles the
+        # BF16-output decode GEMM narrowly.
+        fp32_out = case == "bf16_gemm_fp32_out"
+        m, n, k = (64, 256, 7168) if fp32_out else (64, 2112, 7168)
+        c_dtype = torch.float32 if fp32_out else bf16
+        a, b = randn(m, k), randn(n, k)
+        runner_class = (ops.CuteDSLBf16RubinGemmRunner
+                        if rubin else ops.CuteDSLBf16BlackwellGemmRunner)
+        runner = runner_class(output_dtype=c_dtype)
+        inputs = [a, b, torch.empty(m, n, device="cuda", dtype=c_dtype)]
+        return runner, inputs, into(runner, inputs), a.float() @ b.float().t()
+    if case in ("bf16_bmm", "bf16_bmm_fp8_out"):
+        fp8_out = case == "bf16_bmm_fp8_out"
+        if fp8_out and rubin:
+            return None
+        batch, m, n, k = 8, 300, 256, 512
+        a, b = randn(batch, m, k), randn(batch, n, k)
+        if rubin:
+            runner = ops.CuteDSLBf16RubinBmmRunner()
+        elif fp8_out:
+            runner = ops.CuteDSLBf16BlackwellBmmFp8OutRunner()
+        else:
+            runner = ops.CuteDSLBf16BlackwellBmmRunner()
+        c_dtype = torch.float8_e4m3fn if fp8_out else bf16
+        inputs = [a, b, torch.empty(batch, m, n, device="cuda", dtype=c_dtype)]
+        reference = torch.bmm(a.float(), b.float().transpose(1, 2))
+        if fp8_out:
+            reference = reference.to(c_dtype).float()
+        return runner, inputs, into(runner, inputs), reference
+    if case == "fp8_gemm":
+        m, n, k = 64, 2048, 7168
+        a, b = randn(m, k) / k, randn(n, k) / k
+        a_fp8, a_sf = torch.ops.trtllm.fp8_quantize_1x128(a)
+        b_fp8, b_sf = per_block_cast_to_fp8(b)
+        runner = (ops.CuteDSLFp8RubinGemmRunner()
+                  if rubin else ops.CuteDSLFp8BlackwellRunner())
+        inputs = [a_fp8, b_fp8, a_sf, b_sf]
+        reference = a.float() @ b.float().t()
+        return runner, inputs, returned(runner, inputs), reference
+    if case == "fp8_bmm":
+        # On SM100 nvMMH splits the 64 K tiles in 3 (unequal slices).
+        batch, m, n, k = 4, 64, 512, 8192
+        a, b = randn(m, batch, k) / k, randn(batch, n, k) / k
+        a_fp8, a_sf = torch.ops.trtllm.fp8_batched_quantize_1x128_permute102(a)
+        b_fp8 = torch.empty_like(b, dtype=torch.float8_e4m3fn)
+        b_sf = torch.empty(batch,
+                           n // 128,
+                           k // 128,
+                           device="cuda",
+                           dtype=torch.float32)
+        for group in range(batch):
+            b_fp8[group], b_sf[group] = per_block_cast_to_fp8(b[group])
+        runner = (ops.CuteDSLFp8RubinBmmRunner()
+                  if rubin else ops.CuteDSLFp8BlackwellBmmRunner())
+        inputs = [
+            a_fp8, b_fp8, a_sf, b_sf,
+            torch.empty(batch, m, n, device="cuda", dtype=bf16)
+        ]
+        reference = torch.einsum("mgk,gnk->gmn", a.float(), b.float())
+        return runner, inputs, into(runner, inputs), reference
+    if case == "mxfp8_gemm":
+        if not rubin:
+            return None
+        # A DeepSeek-V4 decode projection; nvMMH splits its 56 K tiles.
+        m, n, k = 32, 2048, 7168
+        a, b = randn(m, k) / k, randn(n, k) / k
+        a_fp8, a_sf = torch.ops.trtllm.fp8_quantize_1x128_packed_ue8m0(a)
+        b_fp8, b_sf_k128 = per_block_cast_to_fp8_e8m0(b)
+        b_sf = fp8_utils.transform_k128_scales_to_cutedsl_mxfp8_layout(
+            b_sf_k128, mn=n, k=k)
+        alpha = ops._get_mxfp8_gemm_alpha(a.device)
+        runner = ops.CuteDSLMXFP8RubinLinear(output_dtype=bf16)
+        inputs = [a_fp8, b_fp8, a_sf, b_sf, alpha]
+        reference = a.float() @ b.float().t()
+        return runner, inputs, returned(runner, inputs), reference
+    assert case == "nvfp4_gemm"
+    # nvMMH splits the 64 K blocks in 2 and 3 on SM100.
+    m, n, k = 64, 2048, 16384
+    x, w = randn(m, k), randn(n, k)
+    x_scale = 2688 / x.abs().max().float()
+    w_scale = 2688 / w.abs().max().float()
+    x_fp4, x_sf = torch.ops.trtllm.fp4_quantize(x, x_scale, 16, False)
+    w_fp4, w_sf = torch.ops.trtllm.fp4_quantize(w, w_scale, 16, False)
+    alpha = (1 / (x_scale * w_scale)).reshape(1)
+    inputs = [x_fp4, w_fp4, x_sf, w_sf, alpha]
+    runner = (ops.CuteDSLNVFP4RubinLinear(bf16)
+              if rubin else ops.CuteDSLNVFP4BlackwellRunner(bf16))
+    reference = torch.ops.trtllm.nvfp4_gemm_cutlass(*inputs, bf16).float()
+    return runner, inputs, returned(runner, inputs), reference
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "bf16_gemm",
+        "bf16_gemm_fp32_out",
+        "bf16_bmm",
+        "bf16_bmm_fp8_out",
+        "fp8_gemm",
+        "fp8_bmm",
+        "mxfp8_gemm",
+        "nvfp4_gemm",
+    ],
+)
+def test_nvmmh_tactics_compute_the_product(case, monkeypatch):
+    """Every nvMMH-guided tactic of the SM100/SM103 or SM107 CuTe DSL
+    GEMM/BMM runners is correct, including tiles, rasters and split-K
+    factors outside their full sweeps."""
+    from tensorrt_llm._torch.custom_ops import \
+        cutedsl_matmul_heuristics as nvmmh
+    from tensorrt_llm._torch.cute_dsl_utils import (
+        IS_CUTLASS_DSL_AVAILABLE, IS_CUTLASS_DSL_RUBIN_AVAILABLE)
+    from tensorrt_llm._utils import get_sm_version
+
+    sm_version = get_sm_version()
+    if not IS_CUTLASS_DSL_AVAILABLE or sm_version not in (100, 103, 107):
+        pytest.skip("The test requires SM100/SM103/SM107 and CuTe DSL.")
+    if sm_version == 107 and not IS_CUTLASS_DSL_RUBIN_AVAILABLE:
+        pytest.skip("The test requires the SM107 CuTe DSL helpers.")
+    if not nvmmh.IS_NVMMH_AVAILABLE:
+        pytest.skip("nvMatmulHeuristics is not installed")
+    from _torch.helpers import calc_diff
+
+    problem = _nvmmh_problem(case, sm_version)
+    if problem is None:
+        pytest.skip(f"No nvMMH-aware {case} runner on SM{sm_version}.")
+    runner, inputs, run, reference = problem
+    selected = []
+    select_tactics = nvmmh.select_tactics
+
+    def recording_select_tactics(ranked, max_tactics):
+        selected.append(select_tactics(ranked, max_tactics))
+        return selected[-1]
+
+    monkeypatch.setattr(nvmmh, "select_tactics", recording_select_tactics)
+    monkeypatch.setattr(AutoTuner.get(), "nvmmh_config",
+                        NvMMHConfig(max_tactics=3))
+    tactics = runner.get_valid_tactics(inputs, None)
+    # The tactics come from nvMMH, not from the full-sweep fallback.
+    assert tactics and tactics == selected[-1]
+    # FP8 inputs are quantized from the BF16 reference operands.
+    max_diff = 1e-3 if case.startswith(("fp8", "mxfp8")) else 1e-4
+    for tactic in tactics:
+        output = run(tactic).float()
+        torch.cuda.synchronize()
+        assert torch.isfinite(output).all(), tactic
+        assert calc_diff(output, reference) < max_diff, tactic
+
+
+class _TacticSpaceRunner(TunableRunner):
+    """Runner whose tactic space key is set by the test."""
+
+    def __init__(self, space_key=None):
+        self.space_key = space_key
+
+    def unique_id(self):
+        return ()
+
+    def tactic_space_key(self):
+        return self.space_key
+
+    def get_valid_tactics(self, inputs: List[FakeTensor],
+                          profile: OptimizationProfile, **kwargs) -> List[int]:
+        return [0]
+
+    def forward(self,
+                /,
+                inputs: List[torch.Tensor],
+                *,
+                tactic: int = -1,
+                **kwargs) -> torch.Tensor:
+        return inputs[0]
+
+
+_TACTIC_SPACE_SHAPES = (torch.Size([16, 64]), )
+
+
+def _tactic_space_cache_key(cache, runner):
+    return cache.get_cache_key("test_tactic_space", runner,
+                               _TACTIC_SPACE_SHAPES, TuningConfig())
+
+
+def test_tactic_space_key_extends_the_cache_key():
+    cache = autotuner.AutoTuner().profiling_cache
+    default = _tactic_space_cache_key(cache, _TacticSpaceRunner())
+    assert default == ("test_tactic_space", "_TacticSpaceRunner", "()",
+                       ((16, 64), ))
+    guided = _tactic_space_cache_key(cache, _TacticSpaceRunner(
+        ("nvmmh", "x", 3)))
+    assert guided == default + (("nvmmh", "x", 3), )
+    assert _tactic_space_cache_key(cache, _TacticSpaceRunner(
+        ("nvmmh", "x", 5))) != guided
+
+
+def test_search_cache_misses_across_tactic_spaces():
+    cache = autotuner.AutoTuner().profiling_cache
+    guided = _TacticSpaceRunner(("nvmmh", "x", 3))
+    cache.cache[_tactic_space_cache_key(cache, guided)] = (0, 7, 1.0)
+
+    def search(runner):
+        return cache.search_cache("test_tactic_space", [runner],
+                                  _TACTIC_SPACE_SHAPES, TuningConfig())
+
+    assert search(guided) == (True, 0, 7, 1.0)
+    assert not search(_TacticSpaceRunner())[0]
+    assert not search(_TacticSpaceRunner(("nvmmh", "x", 5)))[0]
+
+
+def test_tactic_space_key_survives_cache_save_and_load(tmp_path):
+    src = autotuner.AutoTuner().profiling_cache
+    key = _tactic_space_cache_key(src,
+                                  _TacticSpaceRunner(("nvmmh", "0.1.0.27", 3)))
+    src.cache[key] = (0, 7, 1.0)
+    path = str(tmp_path / "cache.json")
+    src.save_cache(path, rank=0)
+
+    dst = autotuner.AutoTuner().profiling_cache
+    dst.load_cache(path, rank=0)
+    assert dst.cache[key][1] == 7
+
+
+def test_nvmmh_tactic_space_key_follows_the_policy(monkeypatch):
+    from tensorrt_llm._torch.custom_ops import cute_dsl_custom_ops as ops
+
+    tuner = AutoTuner.get()
+    monkeypatch.setattr(ops.cutedsl_nvmmh, "IS_NVMMH_AVAILABLE", True)
+    monkeypatch.setattr(ops.cutedsl_nvmmh, "library_version", lambda: "x")
+    monkeypatch.setattr(tuner, "nvmmh_config", None)
+    assert ops._nvmmh_tactic_space_key() is None
+    monkeypatch.setattr(tuner, "nvmmh_config", NvMMHConfig(max_tactics=3))
+    assert ops._nvmmh_tactic_space_key() == ("nvmmh", "x", 3)
+    monkeypatch.setattr(ops.cutedsl_nvmmh, "IS_NVMMH_AVAILABLE", False)
+    assert ops._nvmmh_tactic_space_key() is None
+
+
+def test_nvfp4_unified_runner_keys_only_the_cutedsl_tactic_space(monkeypatch):
+    from tensorrt_llm._torch.custom_ops import torch_custom_ops
+
+    monkeypatch.setattr(torch_custom_ops, "IS_CUTLASS_DSL_AVAILABLE", True)
+    monkeypatch.setattr(torch_custom_ops,
+                        "_nvmmh_tactic_space_key",
+                        lambda: ("nvmmh", "x", 3),
+                        raising=False)
+    runner = torch_custom_ops.NVFP4GemmUnifiedRunner
+    assert runner(0, torch.bfloat16,
+                  ["cutlass", "cutedsl"]).tactic_space_key() == ("nvmmh", "x",
+                                                                 3)
+    assert runner(0, torch.bfloat16,
+                  ["cutlass", "cublaslt"]).tactic_space_key() is None
+
+
+def test_locality_domain_runner_forwards_the_tactic_space_key():
+    from tensorrt_llm._torch.locality_domain.autotune import \
+        LocalityDomainConcurrentTunableRunner
+
+    inner = _TacticSpaceRunner()
+    wrapper = LocalityDomainConcurrentTunableRunner(
+        inner, SimpleNamespace(num_partitions=2), 2, lambda *args: None)
+    assert wrapper.tactic_space_key() is None
+    inner.space_key = ("nvmmh", "x", 3)
+    assert wrapper.tactic_space_key() == ("nvmmh", "x", 3)
+
+
+def test_configure_autotuner_nvmmh_installs_the_engine_policy(monkeypatch):
+    from tensorrt_llm._torch.pyexecutor.engine.model_setup import \
+        configure_autotuner_nvmmh
+    from tensorrt_llm.llmapi.llm_args import AutoTunerNvMMHConfig
+
+    tuner = AutoTuner.get()
+    monkeypatch.setattr(tuner, "nvmmh_config", None)
+    configure_autotuner_nvmmh(
+        SimpleNamespace(autotuner_nvmmh_config=AutoTunerNvMMHConfig(
+            max_tactics=7)))
+    assert tuner.nvmmh_config == NvMMHConfig(max_tactics=7)
+    configure_autotuner_nvmmh(SimpleNamespace(autotuner_nvmmh_config=None))
+    assert tuner.nvmmh_config is None
+
+
+def test_merge_nvmmh_rankings_picks_the_lowest_scoring_head():
+    from tensorrt_llm._torch.custom_ops.cute_dsl_custom_ops import \
+        _merge_nvmmh_rankings
+
+    def ranking(name, *scores):
+        return [(SimpleNamespace(score=score), f"{name}{i}")
+                for i, score in enumerate(scores)]
+
+    def merge(*rankings):
+        return [name for _, name in _merge_nvmmh_rankings(list(rankings))]
+
+    # Each ranking keeps its own order, even where it is not sorted by score.
+    assert merge(ranking("a", 1, 4, 2),
+                 ranking("b", 3, 5)) == ["a0", "b0", "a1", "a2", "b1"]
+    # Ties go to the earlier ranking.
+    assert merge(ranking("a", 1, 1), ranking("b", 1)) == ["a0", "a1", "b0"]
+    assert merge(ranking("a"), ranking("b", 2)) == ["b0"]
+    assert merge() == []
+
+
+def test_select_tactics_counts_configs_with_new_tactics():
+    from tensorrt_llm._torch.custom_ops.cutedsl_matmul_heuristics import \
+        select_tactics
+
+    ranked = [(None, ["a", "b"]), (None, ["b"]), (None, ["b", "c"]),
+              (None, ["d"])]
+    # The second config only repeats "b", so it is not counted.
+    assert select_tactics(ranked, 1) == ["a", "b"]
+    assert select_tactics(ranked, 2) == ["a", "b", "c"]
+    assert select_tactics(ranked, 10) == ["a", "b", "c", "d"]
+    assert select_tactics([], 3) == []
+
+
+@pytest.mark.parametrize("max_tactics", [True, 0, -1, "5", 2.0])
+def test_nvmmh_config_rejects_non_positive_integers(max_tactics):
+    with pytest.raises(ValueError, match="positive integer"):
+        NvMMHConfig(max_tactics=max_tactics)
+
+
 @pytest.mark.parametrize("distribution", ["random", "balanced"])
 def test_trtllm_gen_moe_dummy_topk_local_experts_less_than_topk(
         distribution, monkeypatch):
@@ -1664,11 +2098,12 @@ def test_trtllm_gen_moe_dummy_topk_local_experts_less_than_topk(
     EP64 -> 2 local experts per rank, attention-DP => use_dp=True).
     Dummy rows keep the production shape: top_k distinct ids per row, all
     local experts present, remaining slots padded with out-of-shard ids."""
+    from tensorrt_llm._torch.custom_ops import trtllm_gen_custom_ops
     from tensorrt_llm._torch.custom_ops.trtllm_gen_custom_ops import \
         prepare_dummy_topk_and_hook
 
-    monkeypatch.setenv("TRTLLM_GEN_MOE_AUTOTUNE_DUMMY_DISTRIBUTION",
-                       distribution)
+    monkeypatch.setattr(trtllm_gen_custom_ops, "_dummy_distribution",
+                        lambda: distribution)
     num_tokens, top_k = 8, 4
     num_experts, local_num_experts, local_expert_offset = 128, 2, 6
     hidden_states = torch.randn(num_tokens,
@@ -1748,6 +2183,202 @@ def test_trtllm_gen_moe_dummy_topk_is_redrawn_at_every_bucket():
     assert larger
 
 
+@pytest.mark.parametrize("use_dp", [False, True])
+def test_trtllm_gen_moe_dummy_topk_is_deterministic_per_bucket(
+        use_dp: bool, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Per-bucket dummy routing is seeded by bucket row count, so it is
+    independent of global CUDA RNG state, tuned call size, and supplied logits,
+    and does not advance the global CUDA RNG."""
+    from tensorrt_llm._torch.custom_ops import trtllm_gen_custom_ops
+    from tensorrt_llm._torch.custom_ops.trtllm_gen_custom_ops import (
+        FP8BlockScaleMoERunner, prepare_dummy_topk_and_hook)
+    from tensorrt_llm._torch.moe.fused_moe.routing import RoutingMethodType
+
+    monkeypatch.setattr(trtllm_gen_custom_ops, "_dummy_distribution",
+                        lambda: "random")
+    top_k, hidden, num_experts = 4, 128, 128
+    weights_stack = [torch.zeros(1, device="cuda")] * 4
+    tuner = AutoTuner.get()
+
+    def collect_buckets(
+            num_tokens: int, seed: int,
+            with_logits: bool) -> dict[int, tuple[torch.Tensor, torch.Tensor]]:
+        hidden_states = torch.zeros(num_tokens, hidden, device="cuda")
+        topk_ids = torch.zeros(num_tokens,
+                               top_k,
+                               dtype=torch.int32,
+                               device="cuda")
+        topk_weights = torch.ones(num_tokens, top_k, device="cuda")
+        scale = torch.ones(hidden // 128, num_tokens, device="cuda")
+        routing_logits = None
+        if with_logits:
+            routing_logits = torch.full((num_tokens, num_experts),
+                                        -80.0,
+                                        device="cuda")
+            routing_logits[:, 0] = 80.0
+        with torch.random.fork_rng(devices=[torch.cuda.current_device()]):
+            torch.cuda.manual_seed(seed)
+            rng_start = torch.cuda.get_rng_state()
+            with autotune():
+                logits, weights, ids, config = prepare_dummy_topk_and_hook(
+                    topk_weights,
+                    topk_ids,
+                    hidden_states,
+                    routing_logits,
+                    RoutingMethodType.Llama4,
+                    FP8BlockScaleMoERunner.get_tuning_config(1),
+                    top_k,
+                    num_experts,
+                    num_experts,
+                    None,
+                    None,
+                    None,
+                    use_dp=use_dp)
+            assert logits is None
+            assert torch.equal(torch.cuda.get_rng_state(), rng_start)
+            inputs = [
+                logits, None, hidden_states, scale, *weights_stack, weights, ids
+            ]
+            out = {}
+            for profile in tuner._optimization_profiles(config, inputs):
+                tensors = tuner._prepare_input_tensors(profile, inputs)
+                rng_before = torch.cuda.get_rng_state()
+                tensors = config.inputs_pre_hook(tensors)
+                assert torch.equal(torch.cuda.get_rng_state(), rng_before)
+                rows = tensors[2].shape[0]
+                if rows == num_tokens:
+                    assert tensors[-2] is weights
+                    assert tensors[-1] is ids
+                out[rows] = (tensors[-2].clone(), tensors[-1].clone())
+        return out
+
+    ref = collect_buckets(32, seed=111, with_logits=False)
+    diff_seed_and_logits = collect_buckets(32, seed=999, with_logits=True)
+    diff_call_size = collect_buckets(16, seed=777, with_logits=False)
+
+    assert {16, 32, 64} <= ref.keys()
+    for rows in (16, 32, 64):
+        for other in (diff_seed_and_logits, diff_call_size):
+            torch.testing.assert_close(other[rows][0],
+                                       ref[rows][0],
+                                       rtol=0,
+                                       atol=0)
+            torch.testing.assert_close(other[rows][1],
+                                       ref[rows][1],
+                                       rtol=0,
+                                       atol=0)
+    assert not torch.equal(ref[16][1], ref[32][1][:16])
+    assert len({tuple(row) for row in ref[64][1].tolist()}) > 32
+
+
+def test_trtllm_gen_moe_dummy_routing_logits_is_deterministic_per_bucket(
+) -> None:
+    """With need_dummy_topk=False, generated routing_logits are seeded per
+    token count and do not advance the global CUDA RNG."""
+    from tensorrt_llm._torch.custom_ops.trtllm_gen_custom_ops import \
+        prepare_dummy_topk_and_hook
+    from tensorrt_llm._torch.moe.fused_moe.routing import RoutingMethodType
+
+    top_k, hidden, num_experts = 4, 128, 128
+
+    def run_once(num_tokens: int,
+                 seed: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        hidden_states = torch.zeros(num_tokens, hidden, device="cuda")
+        with torch.random.fork_rng(devices=[torch.cuda.current_device()]):
+            torch.cuda.manual_seed(seed)
+            rng_start = torch.cuda.get_rng_state()
+            with autotune():
+                logits, weights, ids, config = prepare_dummy_topk_and_hook(
+                    None, None, hidden_states, None, RoutingMethodType.Llama4,
+                    TuningConfig(), top_k, num_experts, num_experts, None, None,
+                    None)
+            assert weights is None and ids is None
+            assert logits is not None
+            assert logits.shape == (num_tokens, num_experts)
+            assert logits.dtype == torch.bfloat16
+            assert torch.equal(torch.cuda.get_rng_state(), rng_start)
+
+            resized_hidden = torch.zeros(64, hidden, device="cuda")
+            rng_before = torch.cuda.get_rng_state()
+            out_none = config.inputs_pre_hook([None, None, resized_hidden])[0]
+            assert torch.equal(torch.cuda.get_rng_state(), rng_before)
+
+            rng_before = torch.cuda.get_rng_state()
+            out_mismatch = config.inputs_pre_hook(
+                [logits, None, resized_hidden])[0]
+            assert torch.equal(torch.cuda.get_rng_state(), rng_before)
+        return logits.clone(), out_none.clone(), out_mismatch.clone()
+
+    init_a, hook_none_a, hook_mismatch_a = run_once(32, seed=111)
+    init_b, hook_none_b, hook_mismatch_b = run_once(32, seed=999)
+    init_64, _, _ = run_once(64, seed=777)
+
+    torch.testing.assert_close(init_a, init_b, rtol=0, atol=0)
+    torch.testing.assert_close(hook_none_a, hook_none_b, rtol=0, atol=0)
+    torch.testing.assert_close(hook_none_a, hook_mismatch_a, rtol=0, atol=0)
+    torch.testing.assert_close(hook_none_a, hook_mismatch_b, rtol=0, atol=0)
+    torch.testing.assert_close(hook_none_a, init_64, rtol=0, atol=0)
+    assert not torch.equal(init_a, init_64[:32])
+
+
+@pytest.mark.parametrize(
+    "routing_case",
+    [
+        ("deepseek_ungrouped", 384, 6, 1, 1, 1.5),
+        ("deepseek_grouped", 256, 8, 8, 4, 2.5),
+        ("minimax2", 256, 8, None, None, None),
+    ],
+    ids=lambda case: case[0],
+)
+def test_trtllm_gen_moe_dummy_topk_bias_does_not_collapse_experts(
+    routing_case: tuple[str, int, int, Optional[int], Optional[int],
+                        Optional[float]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """DeepSeekV3 and MiniMax2 dummy routing must use zero correction bias so
+    sigmoid(logits) + bias spreads tokens across experts instead of collapsing
+    onto ~top_k random-bias winners."""
+    from tensorrt_llm._torch.custom_ops import trtllm_gen_custom_ops
+    from tensorrt_llm._torch.custom_ops.trtllm_gen_custom_ops import \
+        prepare_dummy_topk_and_hook
+    from tensorrt_llm._torch.moe.fused_moe.routing import RoutingMethodType
+
+    monkeypatch.setattr(trtllm_gen_custom_ops, "_dummy_distribution",
+                        lambda: "random")
+    name, num_experts, top_k, n_group, topk_group, scale = routing_case
+    routing_type = (RoutingMethodType.MiniMax2
+                    if name == "minimax2" else RoutingMethodType.DeepSeekV3)
+    num_tokens = 256
+    hidden_states = torch.zeros(num_tokens, 128, device="cuda")
+    topk_ids = torch.zeros(num_tokens, top_k, dtype=torch.int32, device="cuda")
+    topk_weights = torch.ones(num_tokens, top_k, device="cuda")
+
+    with autotune():
+        _, _, ids, _ = prepare_dummy_topk_and_hook(topk_weights,
+                                                   topk_ids,
+                                                   hidden_states,
+                                                   None,
+                                                   routing_type,
+                                                   TuningConfig(),
+                                                   top_k,
+                                                   num_experts,
+                                                   num_experts,
+                                                   n_group,
+                                                   topk_group,
+                                                   scale,
+                                                   use_dp=False)
+
+    counts = torch.bincount(ids.reshape(-1), minlength=num_experts)
+    active = int((counts > 0).sum().item())
+    max_load = int(counts.max().item())
+    # Expected active experts > 95% of num_experts and max load << num_tokens;
+    # a unit-normal bias collapses active experts to ~15-30 with max_load ~256.
+    assert active > int(0.8 * num_experts), (
+        f"{name}: only {active}/{num_experts} active experts (max={max_load})")
+    assert max_load < num_tokens // 4, (
+        f"{name}: collapsed expert load max={max_load} for {num_tokens} tokens")
+
+
 def test_fp4_moe_tunes_on_dummy_topk_and_runs_on_runtime_topk(monkeypatch):
     """With precomputed top-k (attention DP), the tuner gets the local-shard dummy top-k and the
     kernel the runtime top-k: restoring the runtime tensors must not reach the tuner's inputs."""
@@ -1761,7 +2392,12 @@ def test_fp4_moe_tunes_on_dummy_topk_and_runs_on_runtime_topk(monkeypatch):
         seen["tuner"] = list(inputs)
         return runners[0], -1
 
-    def fake_forward(self, inputs, tactic, output=None, prerouted=None):
+    def fake_forward(self,
+                     inputs,
+                     tactic,
+                     output=None,
+                     prerouted=None,
+                     lamport_out=None):
         seen["kernel"] = list(inputs)
         return [torch.zeros(1, device="cuda")]
 
@@ -1802,7 +2438,88 @@ def test_fp4_moe_tunes_on_dummy_topk_and_runs_on_runtime_topk(monkeypatch):
     assert seen["kernel"][-2] is topk_weights
 
 
-def test_post_tune_merge_tactics_min_time_and_subset_kept():
+_FP8_MOE_OP = "trtllm::fp8_block_scale_moe_runner"
+_needs_trtllm_gen_moe = pytest.mark.skipif(
+    not is_blackwell_datacenter(),
+    reason="TRTLLM-Gen MoE kernels need SM100 or SM103")
+
+
+def _fp8_block_scale_moe(num_experts: int, use_dp: bool = False) -> None:
+    """One pre-routed TRTLLM-Gen FP8 block-scale MoE call on an 8-expert shard of random weights."""
+    from tensorrt_llm._torch.custom_ops.trtllm_gen_custom_ops import \
+        fp8_block_scale_moe_runner
+    from tensorrt_llm._torch.moe.fused_moe.routing import RoutingMethodType
+
+    tokens, hidden, inter, top_k, local = 64, 512, 512, 2, 8
+    gen = torch.Generator(device="cuda").manual_seed(0)
+
+    def fp8(*shape: int) -> torch.Tensor:
+        return torch.randn(*shape, device="cuda",
+                           generator=gen).to(torch.float8_e4m3fn)
+
+    def scale(*shape: int) -> torch.Tensor:
+        return torch.rand(*shape, device="cuda", generator=gen) + 0.5
+
+    weights, ids = torch.rand(tokens, num_experts, device="cuda",
+                              generator=gen).topk(top_k)
+    fp8_block_scale_moe_runner(None,
+                               None,
+                               fp8(tokens, hidden),
+                               scale(hidden // 128, tokens),
+                               fp8(local, 2 * inter, hidden),
+                               scale(local, 2 * inter // 128, hidden // 128),
+                               fp8(local, hidden, inter),
+                               scale(local, hidden // 128, inter // 128),
+                               num_experts,
+                               top_k,
+                               None,
+                               None,
+                               None,
+                               inter,
+                               0,
+                               local,
+                               None,
+                               int(RoutingMethodType.Renormalize),
+                               topk_weights=weights.to(torch.bfloat16),
+                               topk_ids=ids.to(torch.int32),
+                               use_dp=use_dp)
+
+
+@_needs_trtllm_gen_moe
+def test_trtllm_gen_moe_tactics_file_keeps_routing_configurations_apart(
+        tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A tactics file reused under another EP size, attention-DP mode or dummy distribution re-tunes that
+    configuration instead of serving it another one's tactics; the first one still reuses its own."""
+    from tensorrt_llm._torch.custom_ops import trtllm_gen_custom_ops
+
+    tuner = AutoTuner.get()
+    path = str(tmp_path / "tactics.json")
+
+    def profiled(num_experts: int = 8,
+                 use_dp: bool = False,
+                 distribution: str = "random") -> int:
+        monkeypatch.setattr(trtllm_gen_custom_ops, "_dummy_distribution",
+                            lambda: distribution)
+        tuner.clear_cache()
+        tuner.reset_statistics()
+        # One bucket per pass: the key is the one a full sweep writes.
+        with autotune(cache_path=path, skip_dynamic_tuning_buckets=True):
+            _fp8_block_scale_moe(num_experts, use_dp=use_dp)
+        return tuner.stats.tuned_op_profiled_configs.get(_FP8_MOE_OP, 0)
+
+    try:
+        assert profiled() > 0
+        for other in (dict(num_experts=16), dict(use_dp=True),
+                      dict(distribution="balanced")):
+            assert profiled(**other) > 0, f"{other} took another's tactics"
+        assert profiled() == 0, "the first configuration re-tuned"
+    finally:
+        tuner.clear_cache()
+        tuner.reset_statistics()
+
+
+@pytest.mark.parametrize("custom_op_prefix", [None, "gemm"])
+def test_post_tune_merge_tactics_min_time_and_subset_kept(custom_op_prefix):
     tuner = autotuner.AutoTuner()
     tuner.mapping = Mapping(world_size=2, rank=0, tp_size=2)
 
@@ -1812,22 +2529,36 @@ def test_post_tune_merge_tactics_min_time_and_subset_kept():
     }
     r1 = {
         ("gemm", "X"): (0, ("cublaslt", 0), 0.5),
+        ("gemm:helper", "Y"): (0, ("cutlass", 5), 1.0),
         ("vae", "B"): (0, ("cutlass", 2), 1.0)
     }
 
     class _FakeDist:
 
         def tp_cp_allgather(self, obj):
-            return [r0, r1]
+            if custom_op_prefix is None:
+                assert obj == r0
+                return [r0, r1]
+            assert obj == {("gemm", "X"): r0[("gemm", "X")]}
+            return [
+                obj, {
+                    key: val
+                    for key, val in r1.items() if key[0].startswith("gemm")
+                }
+            ]
 
     tuner._dist = _FakeDist()
     tuner.profiling_cache.cache = dict(r0)
-    tuner.post_tune_merge_tactics()
+    tuner.post_tune_merge_tactics(custom_op_prefix=custom_op_prefix)
 
     cache = tuner.profiling_cache.cache
     assert cache[("gemm", "X")] == (0, ("cublaslt", 0), 0.5)
+    assert cache[("gemm:helper", "Y")] == r1[("gemm:helper", "Y")]
     assert cache[("q", "A")] == r0[("q", "A")]
-    assert cache[("vae", "B")] == r1[("vae", "B")]
+    if custom_op_prefix is None:
+        assert cache[("vae", "B")] == r1[("vae", "B")]
+    else:
+        assert ("vae", "B") not in cache
 
 
 def test_post_tune_merge_tactics_single_rank_noop():
@@ -1838,6 +2569,25 @@ def test_post_tune_merge_tactics_single_rank_noop():
     tuner.profiling_cache.cache = dict(original)
     tuner.post_tune_merge_tactics()
     assert tuner.profiling_cache.cache == original
+
+
+def test_post_tune_merge_tactics_counts_a_changed_runner():
+    """A merge that hands this rank another runner's tactic of the same id changes its choice;
+    one that only takes a peer's faster time for the same choice does not."""
+    tuner = autotuner.AutoTuner()
+    tuner.mapping = Mapping(world_size=2, rank=0, tp_size=2)
+    r0 = {("gemm", "X"): (0, 3, 1.0), ("q", "A"): (0, -1, 2.0)}
+    r1 = {("gemm", "X"): (1, 3, 0.5), ("q", "A"): (0, -1, 1.0)}
+
+    class _FakeDist:
+
+        def tp_cp_allgather(self, obj):
+            return [obj, r1]
+
+    tuner._dist = _FakeDist()
+    tuner.profiling_cache.cache = dict(r0)
+    assert tuner.post_tune_merge_tactics() == 1
+    assert tuner.profiling_cache.cache == r1
 
 
 @pytest.mark.parametrize("tp_size,cp_size", [(1, 4), (2, 2)])
@@ -1997,35 +2747,38 @@ def test_post_tune_merge_tactics_multi_rank(mpi_pool_executor):
         assert r["has_r0"] and r["has_r1"]
 
 
-def _autotune_dist_allgather_worker(world_size):
+def _autotune_dist_allgather_worker(world_size, init_file):
     import torch.distributed as dist
 
     from tensorrt_llm._torch.visual_gen.mapping import _VisualGenAutotuneDist
     rank = tensorrt_llm.mpi_rank()
-    os.environ["RANK"] = str(rank)
-    os.environ["WORLD_SIZE"] = str(world_size)
-    os.environ.setdefault("MASTER_ADDR", "127.0.0.1")
-    os.environ.setdefault("MASTER_PORT", "29557")
-    if not dist.is_initialized():
-        dist.init_process_group(backend="gloo",
-                                world_size=world_size,
-                                rank=rank)
-    # VG's real mesh has tp_size=1; the communicator must gather over the whole
-    # world regardless, so the mapping's tp axis is irrelevant to the gather.
-    d = _VisualGenAutotuneDist(
-        Mapping(world_size=world_size, rank=rank, tp_size=world_size))
-    return d.tp_cp_allgather(f"rank{rank}")
+    dist.init_process_group(backend="gloo",
+                            init_method=f"file://{init_file}",
+                            world_size=world_size,
+                            rank=rank)
+    try:
+        # A TP-only gather would return one rank instead of the whole world.
+        d = _VisualGenAutotuneDist(
+            Mapping(world_size=world_size,
+                    rank=rank,
+                    tp_size=1,
+                    pp_size=world_size))
+        return d.tp_cp_allgather(f"rank{rank}")
+    finally:
+        dist.destroy_process_group()
 
 
 @pytest.mark.parametrize("mpi_pool_executor", [2], indirect=True)
-def test_visual_gen_autotune_dist_world_allgather(mpi_pool_executor):
+def test_visual_gen_autotune_dist_world_allgather(mpi_pool_executor, tmp_path):
     # _VisualGenAutotuneDist.tp_cp_allgather must gather every rank's object over
     # the default world group (not the single-rank tp subgroup), and construct
     # without running TorchDist.__init__.
     world_size = 2
+    init_file = str(tmp_path / "gloo-store")
     results = list(
         mpi_pool_executor.map(_autotune_dist_allgather_worker,
-                              *zip(*[(world_size, )] * world_size)))
+                              [world_size] * world_size,
+                              [init_file] * world_size))
     for got in results:
         assert got == ["rank0", "rank1"]
 
@@ -2253,14 +3006,18 @@ def test_parallel_rank_dealt_no_pair_runs_the_merged_winner(
     gathered = {}
 
     class _AllgatherDist:
-        """tp_cp_allgather of the ranks run so far, in rank order."""
+        """tp_cp_allgather of the ranks run so far, in rank order, matched call by call."""
 
         def __init__(self, rank):
             self.rank = rank
 
         def tp_cp_allgather(self, obj):
-            gathered[self.rank] = obj
-            return [gathered[r] for r in sorted(gathered)]
+            calls = gathered.setdefault(self.rank, [])
+            calls.append(obj)
+            n = len(calls) - 1
+            return [
+                gathered[r][n] for r in sorted(gathered) if len(gathered[r]) > n
+            ]
 
     op = "autotuner_test::parallel_rank_without_pairs"
     config = TuningConfig(
@@ -2288,6 +3045,94 @@ def test_parallel_rank_dealt_no_pair_runs_the_merged_winner(
     assert profiled == [(profiling_rank, 7)], profiled
     assert all(result == (runner, 7) for result in results.values()), results
     assert warnings == [], warnings
+
+
+def _parallel_rank1_timings(
+        monkeypatch: pytest.MonkeyPatch, op: str, config: TuningConfig,
+        rows: int,
+        peer_rows: int) -> tuple[dict[int, list[int]], dict[int, list[int]]]:
+    """What rank 1 of a PARALLEL group of two times in a tune-mode ``choose_one`` of ``rows``
+    rows while rank 0 tunes a call of ``peer_rows`` rows and has nothing cached: the tactics
+    it times for each profile (by row count), and the share of them a deal of that profile
+    gives it."""
+
+    class FourTacticRunner(TunableRunner):
+
+        def get_valid_tactics(self, inputs, profile, **kwargs) -> List[int]:
+            return [0, 1, 2, 3]
+
+        def forward(self, /, inputs, *, tactic: int = -1, **kwargs):
+            return inputs[0]
+
+    timed: dict[int, list[int]] = {}
+
+    def record_pair(self, runner: TunableRunner, inputs: List[torch.Tensor],
+                    tactic: int, **kwargs) -> float:
+        timed.setdefault(inputs[0].shape[0], []).append(tactic)
+        return 1.0
+
+    monkeypatch.setattr(AutoTuner, "_profile_single_kernel", record_pair)
+    tuner = autotuner.AutoTuner()
+
+    class PeerDist:
+
+        def tp_cp_allgather(self, obj: Any) -> list:
+            # A tuple: the profiles each rank tunes and their cache hits.
+            if isinstance(obj, tuple):
+                keys = [
+                    p.get_opt_shapes() for p in tuner._optimization_profiles(
+                        config, [torch.zeros(peer_rows, 64)])
+                ]
+                return [(keys, [False] * len(keys)), obj]
+            return [obj, obj]
+
+    tuner.setup_distributed_state(Mapping(world_size=2, rank=1, tp_size=2),
+                                  dist=PeerDist())
+    tuner.is_tuning_mode = True
+    inputs = [torch.zeros(rows, 64)]
+    tuner.choose_one(op, [FourTacticRunner()], config, inputs)
+    shares = {
+        p.get_opt_shapes()[0][0]:
+        tuner._maybe_parallelize_tactics(
+            [0, 1, 2, 3],
+            DistributedTuningStrategy.PARALLEL,
+            offset=tuner._parallel_deal_start(
+                op, p, DistributedTuningStrategy.PARALLEL))
+        for p in tuner._optimization_profiles(config, inputs)
+    }
+    return timed, shares
+
+
+@pytest.mark.parametrize("rows,peer_rows", [(8, 8), (16, 24)])
+def test_parallel_deals_only_profiles_every_rank_profiles(
+        monkeypatch: pytest.MonkeyPatch, rows: int, peer_rows: int) -> None:
+    """Under PARALLEL a rank times its share of a profile's (runner, tactic) pairs only when
+    every rank of the group profiles it. With attention DP the ranks profile their own row
+    counts: a profile another rank does not profile is timed in full here."""
+    config = TuningConfig(
+        distributed_tuning_strategy=DistributedTuningStrategy.PARALLEL)
+    timed, shares = _parallel_rank1_timings(
+        monkeypatch, "autotuner_test::parallel_deal_shared_profiles", config,
+        rows, peer_rows)
+    assert len(shares[rows]) == 2, shares
+    expected = shares[rows] if rows == peer_rows else [0, 1, 2, 3]
+    assert timed == {rows: expected}, timed
+
+
+def test_parallel_deals_each_bucket_profile_on_its_own(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """A call with dynamic buckets tunes one profile per bucket, and each is dealt or timed in
+    full on its own: the buckets both ranks tune are dealt, and the row count only this rank
+    has (attention DP) is timed in full."""
+    config = TuningConfig(
+        dynamic_tensor_specs=(DynamicTensorSpec(0, 0, (8, 16)), ),
+        distributed_tuning_strategy=DistributedTuningStrategy.PARALLEL)
+    timed, shares = _parallel_rank1_timings(
+        monkeypatch, "autotuner_test::parallel_deal_bucket_profiles", config,
+        24, 40)
+    assert sorted(shares) == [8, 16, 24], shares
+    assert len(shares[8]) == len(shares[16]) == 2, shares
+    assert timed == {8: shares[8], 16: shares[16], 24: [0, 1, 2, 3]}, timed
 
 
 def test_parallel_search_cache_picks_fastest_runner():
@@ -2340,7 +3185,7 @@ def test_parallel_deal_start_is_stable_and_spread():
     assert set(starts) == set(range(group_size)), sorted(set(starts))
 
 
-def test_share_jit_builds_sets_aside_profiles_built_elsewhere(
+def test_shared_builds_set_aside_profiles_built_elsewhere(
         monkeypatch, tmp_path):
     """With DeepGEMM's builds shared across ranks, a rank runs the profiles it
     claims first. One whose kernel another rank is building is set aside rather
@@ -2377,10 +3222,10 @@ def test_share_jit_builds_sets_aside_profiles_built_elsewhere(
     monkeypatch.setenv(jit_share.SHARE_DIR_ENV, str(tmp_path))
     tuner = AutoTuner.get()
     tuner.clear_cache()
-    op = "autotuner_test::share_jit_builds"
+    op = "autotuner_test::shared_builds"
     config = TuningConfig(dynamic_tensor_specs=(DynamicTensorSpec(
         0, 0, (1, 2, 4, 8)), ),
-                          share_jit_builds=True)
+                          build_strategy=BuildStrategy.SHARED)
     real_claim = jit_share.SharedSweep.claim
     # Another rank holds the claim on the last profile (M = 8) and has run it.
     monkeypatch.setattr(jit_share.SharedSweep, "claim",
@@ -2397,7 +3242,7 @@ def test_share_jit_builds_sets_aside_profiles_built_elsewhere(
     assert jit_share._DEADLINE_ENV not in os.environ
 
 
-def test_share_jit_builds_sets_aside_a_timed_profile_whose_kernel_is_busy(
+def test_shared_builds_set_aside_a_timed_profile_whose_kernel_is_busy(
         monkeypatch, tmp_path):
     """The ranks split a sweep by profile when its first profile has one tactic.
     A later profile with several tactics is timed, and a tactic whose kernel
@@ -2436,10 +3281,10 @@ def test_share_jit_builds_sets_aside_a_timed_profile_whose_kernel_is_busy(
     monkeypatch.setenv(jit_share.SHARE_DIR_ENV, str(tmp_path))
     tuner = AutoTuner.get()
     tuner.clear_cache()
-    op = "autotuner_test::share_jit_builds_timed_busy"
+    op = "autotuner_test::shared_builds_timed_busy"
     config = TuningConfig(dynamic_tensor_specs=(DynamicTensorSpec(
         0, 0, (1, 2, 4)), ),
-                          share_jit_builds=True)
+                          build_strategy=BuildStrategy.SHARED)
     runners = [MixedTacticsRunner()]
     with autotune():
         tuner.choose_one(op, runners, config,
@@ -2704,6 +3549,7 @@ def test_shared_kernel_cache_exports_and_loads(monkeypatch, tmp_path):
                 f.write(name)
 
     monkeypatch.setenv(jit_share.SHARE_DIR_ENV, str(tmp_path))
+    monkeypatch.setattr(jit_share, "enabled", lambda: True)
     monkeypatch.setenv(jit_share._WAIT_ENV, "0.1")
     monkeypatch.setattr(jit_share, "_cute_identity", lambda: "test")
     monkeypatch.setattr(jit_share, "_export_kernel", export)
@@ -2744,6 +3590,7 @@ def test_shared_kernel_cache_marks_a_raised_compile_failed(
         return wait(obj, failed)
 
     monkeypatch.setenv(jit_share.SHARE_DIR_ENV, str(tmp_path))
+    monkeypatch.setattr(jit_share, "enabled", lambda: True)
     monkeypatch.setenv(jit_share._WAIT_ENV, "600")
     monkeypatch.setattr(jit_share, "_cute_identity", lambda: "test")
     monkeypatch.setattr(jit_share, "_wait", record_wait)
@@ -2762,6 +3609,7 @@ def test_jit_share_waits_end_at_the_deadline(monkeypatch, tmp_path):
     of an enclosing wait_until, however long the wait setting, so that a
     claimant that hangs delays the others by one wait at most."""
     monkeypatch.setenv(jit_share.SHARE_DIR_ENV, str(tmp_path))
+    monkeypatch.setattr(jit_share, "enabled", lambda: True)
     monkeypatch.setenv(jit_share._WAIT_ENV, "600")
     monkeypatch.setattr(jit_share, "_cute_identity", lambda: "test")
     sweep = jit_share.SharedSweep("sweep")
@@ -2786,6 +3634,7 @@ def test_jit_share_builds_here_when_the_directory_fails(monkeypatch, tmp_path):
     for name in ("slots", "sweeps", "cute"):
         (tmp_path / name).write_text("not a directory")
     monkeypatch.setenv(jit_share.SHARE_DIR_ENV, str(tmp_path))
+    monkeypatch.setattr(jit_share, "enabled", lambda: True)
     monkeypatch.setattr(jit_share, "_slot", None)
     monkeypatch.setattr(jit_share, "_cute_identity", lambda: "test")
     assert jit_share.start_fraction() == 0.0
@@ -2800,11 +3649,37 @@ def test_jit_share_builds_here_when_the_directory_fails(monkeypatch, tmp_path):
         assert (1, "tile") in cache and cache[(1, "tile")] == "kernel"
 
 
-def test_build_across_ranks_runs_only_claimed_items(monkeypatch, tmp_path):
+def test_tuning_in_a_build_pass_shares_through_the_pool_store_not_a_refused_dir(
+        monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+    """With a TLLM_JIT_SHARE_DIR that install() refused, tuning inside a build pass still shares
+    the runners' CuTe DSL kernels through the store of the rank's workers, which build them
+    there, so the rank loads them; the refused directory is never a store."""
+    from tensorrt_llm._torch.build_pool import BuildPool
+
+    monkeypatch.setenv(jit_share.SHARE_DIR_ENV, str(tmp_path / "refused"))
+    monkeypatch.setattr(jit_share, "_installed", False)
+    monkeypatch.setattr(jit_share, "_pool_store", None)
+    monkeypatch.setattr(BuildPool, "accepting", lambda self: True)
+    with autotune():
+        # No store until a worker takes a build.
+        assert jit_share._cute_store() is None
+        assert not jit_share._kernel_sharing_active()
+        monkeypatch.setattr(jit_share, "_pool_store", str(tmp_path / "store"))
+        assert jit_share._kernel_sharing_active()
+        assert jit_share._cute_store() == str(tmp_path / "store")
+    assert not (tmp_path / "refused").exists()
+
+
+@pytest.mark.parametrize("workers_on", [False, True])
+def test_build_across_ranks_runs_only_claimed_items(monkeypatch, tmp_path,
+                                                    tune_mode_workers,
+                                                    workers_on):
     """With several tactics under INDEPENDENT tuning, a build pass runs each
     (profile, runner, tactic) this process claims once, before profiling, and
     leaves the items other processes claimed to them; profiling then times
-    every pair."""
+    every pair. A runner that cannot go to the worker processes (a local class)
+    takes the same pass with them on."""
+    tune_mode_workers.enabled = workers_on
     ran: List[tuple] = []
     timed: List[tuple] = []
 
@@ -2843,8 +3718,9 @@ def test_build_across_ranks_runs_only_claimed_items(monkeypatch, tmp_path):
     tuner.clear_cache()
     config = TuningConfig(dynamic_tensor_specs=(DynamicTensorSpec(0, 0,
                                                                   (2, 4)), ),
-                          share_jit_builds=True)
-    with autotune():
+                          build_strategy=BuildStrategy.SHARED,
+                          use_build_pool_in_warmup=workers_on)
+    with tune_mode_workers.pass_scope(), autotune():
         tuner.choose_one("autotuner_test::build_across_ranks",
                          [TwoTacticRunner()], config,
                          [torch.zeros(4, 64, device="cuda")])
@@ -2966,18 +3842,43 @@ def test_parallel_jit_warmup_runs_pending_profiles_on_a_thread_pool(
     tuner.clear_cache()
 
 
-def test_parallel_jit_warmup_worker_failure_is_left_to_profiling(monkeypatch):
+@pytest.mark.parametrize("unprintable_later", [False, True])
+def test_parallel_jit_warmup_worker_failure_is_left_to_profiling(
+        monkeypatch, unprintable_later):
     """A profile that fails on the warmup pool does not fail choose_one: the
-    profiling loop still runs every profile on the calling thread."""
+    profiling loop still runs every profile on the calling thread, after the
+    failed probes' tensors have been released without cyclic GC, even when
+    a later failure's message cannot be formatted."""
     monkeypatch.delenv("TLLM_AUTOTUNER_PARALLEL_JIT_WARMUP", raising=False)
     caller = threading.get_ident()
+    warmup_tensors: list[weakref.ReferenceType[torch.Tensor]] = []
+    retained_while_profiling: list[bool] = []
+    messages: list[str] = []
+    warmup_thread_calls = threading.local()
+    unprintable_failure_raised = threading.Event()
+    monkeypatch.setattr(autotuner.logger, "info", messages.append)
+
+    class UnprintableWarmupError(RuntimeError):
+
+        def __str__(self):
+            raise ReferenceError("failure message is unavailable")
 
     class WorkerFailingRunner(ThreadRecordingRunner):
         calls: list[tuple[int, int]] = []
 
         def forward(self, /, inputs, *, tactic=-1, **kwargs):
             if threading.get_ident() != caller:
+                workspace = torch.empty_like(inputs[0])
+                warmup_tensors.extend(
+                    (weakref.ref(inputs[0]), weakref.ref(workspace)))
+                if unprintable_later:
+                    if getattr(warmup_thread_calls, "has_failed", False):
+                        unprintable_failure_raised.set()
+                        raise UnprintableWarmupError()
+                    warmup_thread_calls.has_failed = True
                 raise RuntimeError("fails on warmup threads only")
+            retained_while_profiling.append(
+                any(reference() is not None for reference in warmup_tensors))
             return super().forward(inputs, tactic=tactic, **kwargs)
 
     tuner = AutoTuner.get()
@@ -2985,18 +3886,34 @@ def test_parallel_jit_warmup_worker_failure_is_left_to_profiling(monkeypatch):
     buckets = (4, 8, 16, 32, 64, 128)
     config = TuningConfig(dynamic_tensor_specs=(DynamicTensorSpec(
         0, 0, buckets), ),
-                          parallel_jit_warmup=4)
+                          parallel_jit_warmup=2 if unprintable_later else 4)
     x = torch.randn(128, 64, device="cuda")
     w = torch.randn(64, 128, device="cuda")
-    with autotune():
-        tuner.choose_one("autotuner_test::parallel_jit_warmup_worker_failure",
-                         [WorkerFailingRunner()], config, [x, w])
+    gc_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        with autotune():
+            tuner.choose_one(
+                "autotuner_test::parallel_jit_warmup_worker_failure",
+                [WorkerFailingRunner()], config, [x, w])
 
-    assert {m for m, _ in WorkerFailingRunner.calls} == set(buckets)
-    assert all(t == caller for _, t in WorkerFailingRunner.calls)
-    assert not tuner.stats.failed_profiling_count.get(
-        "autotuner_test::parallel_jit_warmup_worker_failure")
-    tuner.clear_cache()
+        assert len(warmup_tensors) == 2 * len(buckets)
+        if unprintable_later:
+            assert unprintable_failure_raised.is_set()
+        assert retained_while_profiling and not any(retained_while_profiling)
+        assert all(reference() is None for reference in warmup_tensors)
+        assert {m for m, _ in WorkerFailingRunner.calls} == set(buckets)
+        assert all(t == caller for _, t in WorkerFailingRunner.calls)
+        assert not tuner.stats.failed_profiling_count.get(
+            "autotuner_test::parallel_jit_warmup_worker_failure")
+        assert any(f"{len(buckets)} failed and are left to profiling "
+                   "(RuntimeError: fails on warmup threads only)" in message
+                   for message in messages)
+    finally:
+        tuner.clear_cache()
+        if gc_enabled:
+            gc.enable()
+        gc.collect()
 
 
 @pytest.mark.parametrize(
@@ -3032,16 +3949,22 @@ def test_default_parallel_jit_warmup_threads(monkeypatch, host_cpus, affinity,
 
 
 @pytest.mark.parametrize("sharing", [False, True])
-def test_shared_jit_builds_replace_the_warmup_pool(monkeypatch, tmp_path,
-                                                   sharing):
-    """An op with both parallel_jit_warmup and share_jit_builds runs its sweep on
-    the warmup pool only when the processes do not share their JIT builds. When
-    they do, the claims split the builds and every profile runs on the calling
-    thread."""
+def test_the_warmup_pool_runs_the_profiles_this_process_claims(
+        monkeypatch, tmp_path, sharing):
+    """An op with both parallel_jit_warmup and the SHARED build strategy runs
+    its sweep on the warmup pool. When the processes share their JIT builds,
+    the pool runs only the profiles this process claims; the profiling then
+    runs every profile on the calling thread, a profile another process claimed
+    once that process ran it or the wait ran out."""
     monkeypatch.delenv("TLLM_AUTOTUNER_PARALLEL_JIT_WARMUP", raising=False)
     monkeypatch.setattr(jit_share, "enabled", lambda: sharing)
     monkeypatch.setattr(jit_share, "start_fraction", lambda: 0.0)
     monkeypatch.setenv(jit_share.SHARE_DIR_ENV, str(tmp_path))
+    # Another process holds the odd profiles, and never runs them.
+    monkeypatch.setenv("TLLM_JIT_SHARE_WAIT_S", "0.2")
+    real_claim = jit_share.SharedSweep.claim
+    monkeypatch.setattr(jit_share.SharedSweep, "claim",
+                        lambda self, i: i % 2 == 0 and real_claim(self, i))
     tuner = AutoTuner.get()
     tuner.clear_cache()
     ThreadRecordingRunner.calls.clear()
@@ -3049,16 +3972,209 @@ def test_shared_jit_builds_replace_the_warmup_pool(monkeypatch, tmp_path,
     config = TuningConfig(dynamic_tensor_specs=(DynamicTensorSpec(
         0, 0, buckets), ),
                           parallel_jit_warmup=4,
-                          share_jit_builds=True)
+                          build_strategy=BuildStrategy.SHARED)
     x = torch.randn(128, 64, device="cuda")
     w = torch.randn(64, 128, device="cuda")
     caller = threading.get_ident()
     with autotune():
-        tuner.choose_one(f"autotuner_test::shared_builds_or_pool_{sharing}",
+        tuner.choose_one(f"autotuner_test::shared_builds_on_pool_{sharing}",
                          [ThreadRecordingRunner()], config, [x, w])
 
     on_caller = {m for m, t in ThreadRecordingRunner.calls if t == caller}
     on_pool = sorted(m for m, t in ThreadRecordingRunner.calls if t != caller)
     assert on_caller == set(buckets)
-    assert on_pool == ([] if sharing else sorted(buckets))
+    assert on_pool == sorted(buckets[0::2] if sharing else buckets)
     tuner.clear_cache()
+
+
+@pytest.fixture
+def tune_mode_workers(monkeypatch):
+    """A BuildPool whose worker processes import autotuner_worker_targets."""
+    from tensorrt_llm._torch import build_pool
+
+    original = build_pool._worker_env
+    here = os.path.dirname(os.path.abspath(__file__))
+
+    def worker_env():
+        env = original()
+        env["PYTHONPATH"] = os.pathsep.join(p for p in (here,
+                                                        env.get("PYTHONPATH"))
+                                            if p)
+        return env
+
+    monkeypatch.setattr(build_pool, "_worker_env", worker_env)
+    rank = build_pool.BuildPool(workers=2, enabled=True)
+    monkeypatch.setattr(build_pool.BuildPool, "_instance", rank)
+    yield rank
+    rank.stop()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+@pytest.mark.parametrize("workers_on, in_build_pass", [(True, True),
+                                                       (False, True),
+                                                       (True, False)],
+                         ids=["workers", "workers_off", "no_build_pass"])
+def test_tune_mode_builds_every_tactic_in_worker_processes_before_profiling(
+        tune_mode_workers, tmp_path, monkeypatch, workers_on, in_build_pass):
+    """In tune mode inside a build pass, an op that sets ``use_build_pool_in_warmup`` has the rank's
+    worker processes build every (profile, tactic) its profiling times, before it profiles;
+    with the workers off (``TLLM_KERNEL_BUILDER=0``), or outside a build pass, none builds
+    there."""
+    import autotuner_worker_targets as targets
+
+    tune_mode_workers.enabled = workers_on
+    tuner = AutoTuner.get()
+    tuner.clear_cache()
+    runner = targets.RecordingRunner(str(tmp_path))
+    config = TuningConfig(
+        dynamic_tensor_specs=(DynamicTensorSpec(0, 0, (1, 2, 4)), ),
+        use_build_pool_in_warmup=True,
+    )
+    x = torch.randn(4, 8, device="cuda")
+    # The builds there are when the first tactic is timed.
+    built_at_profiling = []
+    profile = AutoTuner._profile_single_kernel
+
+    def profile_after_builds(self, *args, **kwargs):
+        if not built_at_profiling:
+            built_at_profiling.append(sorted(os.listdir(tmp_path)))
+        return profile(self, *args, **kwargs)
+
+    monkeypatch.setattr(AutoTuner, "_profile_single_kernel",
+                        profile_after_builds)
+    build_pass = (tune_mode_workers.pass_scope()
+                  if in_build_pass else contextlib.nullcontext())
+    with build_pass, autotune():
+        best_runner, _ = tuner.choose_one("test::tune_mode_builds", [runner],
+                                          config, [x])
+    assert best_runner is runner
+    built = sorted(os.listdir(tmp_path))
+    if workers_on and in_build_pass:
+        assert built == sorted(f"m{m}-t{t}" for m in (1, 2, 4) for t in (0, 1))
+        assert built_at_profiling == [built]
+        assert all(
+            int((tmp_path / name).read_text()) != os.getpid() for name in built)
+        # The build pass stopped the workers.
+        assert tune_mode_workers._pool is None
+    else:
+        assert built == []
+    tuner.clear_cache()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+def test_a_worker_frees_the_gpu_memory_of_a_build_once_it_ends(
+        tune_mode_workers, tmp_path):
+    """A build that runs a kernel to compile it allocates on the rank's GPU in the worker: the
+    worker frees that memory once the build ends, and the pool learns the most a build of the
+    kind allocated, to start the kind's builds only while the GPU has room for them."""
+    import autotuner_worker_targets as targets
+
+    from tensorrt_llm._torch.build_pool import Build
+
+    tune_mode_workers.max_workers = 1  # Both builds run in the same worker.
+    nbytes = 512 << 20
+    with tune_mode_workers.pass_scope():
+        [allocated] = tune_mode_workers.build(
+            [Build(f"{targets.__name__}:allocate", (nbytes, ), "allocate")])
+        [recorded] = tune_mode_workers.build([
+            Build(f"{targets.__name__}:record_reserved",
+                  (str(tmp_path / "reserved"), ), "record")
+        ])
+    assert (allocated.status, recorded.status) == ("built", "built")
+    assert allocated.peak_bytes >= nbytes
+    assert tune_mode_workers.peak_bytes("allocate") >= nbytes
+    assert int((tmp_path / "reserved").read_text()) < nbytes
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+def test_small_inputs_of_any_dtype_reach_a_worker_with_their_values(
+        tune_mode_workers, tmp_path):
+    """A worker's small inputs keep their values whatever their dtype, as a prequantized FP8
+    GEMM's activation at a small profile: a pickled CPU tensor of a float8 or float4 dtype does
+    not load in another process."""
+    import autotuner_worker_targets as targets
+
+    from tensorrt_llm._torch.build_pool import Build
+
+    tensors = [
+        torch.arange(32 * dtype.itemsize, dtype=torch.uint8,
+                     device="cuda").view(dtype).reshape(4, 8)
+        for dtype in (torch.float8_e4m3fn, torch.float8_e8m0fnu,
+                      torch.float4_e2m1fn_x2, torch.bfloat16)
+    ]
+    path = tmp_path / "made"
+    with tune_mode_workers.pass_scope():
+        [result] = tune_mode_workers.build([
+            Build(f"{targets.__name__}:record_made",
+                  (str(path), [autotuner._TensorSpec.of(t) for t in tensors]),
+                  "made")
+        ])
+    assert result.status == "built", result.error
+    assert path.read_bytes() == b"".join(
+        t.view(torch.uint8).cpu().numpy().tobytes() for t in tensors)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+def test_a_runner_that_builds_from_shapes_builds_on_meta_inputs_in_the_workers(
+        tune_mode_workers, tmp_path):
+    """A runner that ``builds_from_shapes`` builds every (profile, tactic) in the worker
+    processes on meta tensors of the profile's inputs."""
+    import autotuner_worker_targets as targets
+
+    tuner = AutoTuner.get()
+    tuner.clear_cache()
+    runner = targets.FromShapesRunner(str(tmp_path))
+    config = TuningConfig(
+        dynamic_tensor_specs=(DynamicTensorSpec(0, 0, (1, 2, 4)), ),
+        use_build_pool_in_warmup=True,
+    )
+    x = torch.randn(4, 8, device="cuda")
+    with tune_mode_workers.pass_scope(), autotune():
+        tuner.choose_one("test::builds_from_shapes", [runner], config, [x])
+    records = {
+        name: (tmp_path / name).read_text().split()
+        for name in os.listdir(tmp_path)
+    }
+    assert sorted(records) == sorted(f"m{m}-t{t}" for m in (1, 2, 4)
+                                     for t in (0, 1))
+    assert all(record[0] != str(os.getpid()) and record[1:] == ["meta", "8"]
+               for record in records.values())
+    tuner.clear_cache()
+
+
+def test_tensor_spec_remakes_the_storage_a_view_reads(monkeypatch):
+    """A worker's input has the tensor's storage, padding included, and its view of it, as a
+    TMA-aligned scale is a column-major view of a padded buffer, and a small tensor's values; a
+    small view of a large buffer keeps its own extent only."""
+    padded = torch.arange(8 * 16, dtype=torch.int32).reshape(8, 16)
+    scale = padded.t()[:12, :5]
+    remade = autotuner._TensorSpec.make(autotuner._TensorSpec.of(scale))
+    assert remade.shape == scale.shape and remade.stride() == scale.stride()
+    assert remade.storage_offset() == scale.storage_offset()
+    assert remade.untyped_storage().nbytes() == padded.untyped_storage().nbytes(
+    )
+    assert torch.equal(remade, scale)
+    # Without values, for a build from shapes: a meta tensor of the same view.
+    spec = autotuner._TensorSpec.of(scale, keep_values=False)
+    meta = autotuner._TensorSpec.make_meta(spec)
+    assert spec.values is None and meta.is_meta
+    assert (meta.shape, meta.stride(), meta.storage_offset(),
+            meta.dtype) == (scale.shape, scale.stride(), scale.storage_offset(),
+                            scale.dtype)
+    fp4 = torch.zeros(4, 8, dtype=torch.uint8).view(torch.float4_e2m1fn_x2)
+    assert autotuner._TensorSpec.make_meta(
+        autotuner._TensorSpec.of(
+            fp4, keep_values=False)).dtype == torch.float4_e2m1fn_x2
+
+    # A block scale keeps its values (powers of two, which a kernel decodes).
+    sf = torch.tensor([[0.5, 2.0], [4.0, 1.0]])
+    assert torch.equal(autotuner._TensorSpec.make(autotuner._TensorSpec.of(sf)),
+                       sf)
+
+    monkeypatch.setattr(autotuner, "_SPEC_STORAGE_SLACK_BYTES", 0)
+    buffer = torch.arange(100, dtype=torch.float16)
+    view = buffer[40:50]
+    remade = autotuner._TensorSpec.make(autotuner._TensorSpec.of(view))
+    assert torch.equal(remade, view)
+    assert remade.untyped_storage().nbytes(
+    ) == view.numel() * view.element_size()

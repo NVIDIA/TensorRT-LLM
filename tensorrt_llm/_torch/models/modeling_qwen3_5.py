@@ -15,12 +15,13 @@
 
 import re
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Dict, List, Literal
+from typing import TYPE_CHECKING, Any, Dict, List, Literal, Optional
 
 import torch
 from transformers import PretrainedConfig
 
 if TYPE_CHECKING:
+    from tensorrt_llm._torch.recurrent_state_spec import RecurrentStateSpec
     from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
 
 from tensorrt_llm._utils import get_sm_version, is_sm_100f, is_sm_120f
@@ -55,6 +56,9 @@ _LANG_PREFIX = "model.language_model."
 
 _MTP_TOP_TO_TRTLLM = {
     "fc": "fc",
+    "fc_embedding": "fc_embedding",
+    "fc_hidden": "fc_hidden",
+    "hyper_connection_mixer": "shared_head.hyper_connection_mixer",
     "norm": "shared_head.norm",
     "pre_fc_norm_embedding": "pre_fc_norm_embedding",
     "pre_fc_norm_hidden": "pre_fc_norm_hidden",
@@ -268,14 +272,16 @@ class Qwen35ConfigCompat:
         """Translate HF quantization exclude-module paths to TRT-LLM names.
 
         - Strip model.language_model. prefix -> model.
-        - Drop model.visual.* and mtp.* entries
+        - Drop model.visual.* entries
         - Map split projection names to packed TRT-LLM names
+        - Keep mtp.* in HF naming for _normalize_qwen35_exclude_modules to
+          translate once num_hidden_layers is known
         """
         normalized = set()
         for name in modules:
             if name.startswith("model.language_model."):
                 name = "model." + name[len("model.language_model.") :]
-            if name.startswith("model.visual.") or name.startswith("mtp."):
+            if name.startswith("model.visual."):
                 continue
             name = re.sub(r"\.in_proj_[ab]$", ".in_proj_ba", name)
             name = re.sub(r"\.in_proj_(q|k|v|z|qkv)$", ".in_proj_qkvz", name)
@@ -489,6 +495,7 @@ def _normalize_qwen35_exclude_modules(model_config, keep_lm_head_quant=False):
     map the MTP layer to ``model.layers.<num_hidden_layers>.*``.  This
     function translates the patterns so that
     ``apply_quant_config_exclude_modules`` can match them.
+    Dense MLP projections include the runtime adapter's ``.mlp.mlp.`` level.
 
     ``keep_lm_head_quant`` (see _lm_head_nvfp4_enabled) skips the lm_head
     force-exclusion so the quantized LMHead path can engage.
@@ -507,6 +514,12 @@ def _normalize_qwen35_exclude_modules(model_config, keep_lm_head_quant=False):
         # Drop vision tensors (not part of the language model graph)
         if name.startswith("model.visual"):
             continue
+        # Only dense _DenseMlpAdapter paths match; MoE expert paths are unchanged.
+        name = re.sub(
+            r"(\.layers\.[^.]+\.mlp)\.(gate_proj|up_proj|down_proj|gate_up_proj)(\b|\*)",
+            r"\1.mlp.\2\3",
+            name,
+        )
         # Translate MTP-namespace patterns to TRT-LLM paths so the MTP
         # layer (which the checkpoint stores unquantized) gets correctly
         # excluded from the global NVFP4/FP8 quant_config.
@@ -694,6 +707,9 @@ class Qwen3_5MoeForCausalLM(Qwen3NextForCausalLM):
     class that serves the vanilla Qwen3NextForCausalLM architecture.
     """
 
+    prefill_kernels = True
+    decode_kernels = True
+
     @classmethod
     def get_model_defaults(cls, llm_args: "TorchLlmArgs") -> dict:
         return _get_qwen35_moe_model_defaults(llm_args)
@@ -714,6 +730,8 @@ class Qwen3_5ForCausalLM(Qwen3NextForCausalLM):
     normalizer (Qwen35ConfigCompat) sets num_experts=0 so that
     Qwen3NextModel selects GatedMLP for the feed-forward layers.
     """
+
+    decode_kernels = True
 
     def __init__(self, model_config):
         keep_lm_head_quant = _lm_head_nvfp4_enabled(model_config)
@@ -751,9 +769,14 @@ class _Qwen3_5VLModel(Qwen3VLModelBase):
     decorators (outer arch string + input-processor `model_type`).
     """
 
+    supported_encoder_attention_backends = Qwen3VLModelBase.supported_encoder_attention_backends
+
     supports_encoder_cache = True
+    supports_multimodal_breakable_cuda_graph = True
     # The inner Qwen3.5 decoder implements them (see Qwen3NextForCausalLM).
     model_specific_llm_args = Qwen3NextForCausalLM.model_specific_llm_args
+    # The inner decoder's GDN layers read it.
+    mamba_metadata_cls = Qwen3NextForCausalLM.mamba_metadata_cls
 
     @classmethod
     def get_model_defaults(cls, llm_args):
@@ -774,6 +797,22 @@ class _Qwen3_5VLModel(Qwen3VLModelBase):
     ) -> Literal["PYTHON"]:
         """Match the hybrid text decoder's Python disaggregated route."""
         return "PYTHON"
+
+    @staticmethod
+    def get_recurrent_state_spec(
+        pretrained_config: Any,
+        *,
+        quant_config: Optional[QuantConfig] = None,
+    ) -> "RecurrentStateSpec":
+        """Return the hybrid text decoder's declaration, read from ``text_config``."""
+        text_config = getattr(pretrained_config, "text_config", None) or pretrained_config
+        return Qwen3NextForCausalLM.get_recurrent_state_spec(text_config, quant_config=quant_config)
+
+    @staticmethod
+    def get_recurrent_kv_cache_manager_cls(pretrained_config: Any) -> type:
+        """Return the hybrid text decoder's cache manager class."""
+        text_config = getattr(pretrained_config, "text_config", None) or pretrained_config
+        return Qwen3NextForCausalLM.get_recurrent_kv_cache_manager_cls(text_config)
 
     def __init__(self, model_config: ModelConfig[PretrainedConfig], *args, **kwargs):
         kwargs["vision_model_class"] = Qwen3VisionModel
@@ -798,6 +837,15 @@ class _Qwen3_5VLModel(Qwen3VLModelBase):
         return super().prepare_mrope_config(
             multimodal_params, num_generation_requests, None, **kwargs
         )
+
+    def prepare_breakable_cuda_graph_inputs(self, inputs: Dict[str, Any]) -> Dict[str, Any]:
+        prepared_inputs = super().prepare_breakable_cuda_graph_inputs(inputs)
+        # The Qwen3.5 body never reads these. Without a cos/sin table the MRoPE deltas
+        # appear only while a media request decodes, so keeping them would send those
+        # mixed batches eager. MTP takes `orig_input_ids` from the outer model's kwargs.
+        prepared_inputs.pop("mrope_config", None)
+        prepared_inputs.pop("orig_input_ids", None)
+        return prepared_inputs
 
     def load_weights(
         self,
@@ -847,6 +895,8 @@ class _Qwen3_5VLModel(Qwen3VLModelBase):
 class Qwen3_5MoeVLModel(_Qwen3_5VLModel):
     """VLM wrapper composing Qwen3 vision encoder with Qwen3.5 MoE text decoder."""
 
+    supported_encoder_attention_backends = _Qwen3_5VLModel.supported_encoder_attention_backends
+
     @classmethod
     def get_model_defaults(cls, llm_args: "TorchLlmArgs") -> dict:
         return _get_qwen35_moe_model_defaults(llm_args)
@@ -869,3 +919,5 @@ class Qwen3_5VLModel(_Qwen3_5VLModel):
     instead of `SparseMoeBlock` (the dense text config has a native `intermediate_size`
     and no `num_experts`).
     """
+
+    supported_encoder_attention_backends = _Qwen3_5VLModel.supported_encoder_attention_backends

@@ -15,14 +15,13 @@
 # Multi-stage Dockerfile
 ARG BASE_IMAGE=nvcr.io/nvidia/pytorch
 ARG TRITON_IMAGE=nvcr.io/nvidia/tritonserver
-ARG BASE_TAG=26.09-py3
-ARG TRITON_BASE_TAG=26.09-py3
+ARG BASE_TAG=26.11-py3
+ARG CUDA_TOOLKIT_VERSION=13.5.0
+ARG TRITON_BASE_TAG=26.11-py3
 ARG DEVEL_IMAGE=devel
-# Tag of ${BASE_IMAGE} whose CUDA forward-compatibility driver (/usr/local/cuda-<ver>/compat)
-# replaces the base image's own; it must ship the same CUDA toolkit version as BASE_TAG. The
-# 26.09-py3 compat driver (615.71.09) runs the trtllm-gen context FMHA kernels ~10% slower on
-# GB200 than the 26.08-py3 one (615.65.02). Set it equal to BASE_TAG to keep the base image's own.
-ARG CUDA_COMPAT_TAG=26.08-py3
+# Use the base image's CUDA forward-compatibility driver by default. Any override must
+# ship the same CUDA toolkit version as BASE_TAG.
+ARG CUDA_COMPAT_TAG=26.11-py3
 
 FROM ${BASE_IMAGE}:${CUDA_COMPAT_TAG} AS cuda_compat
 
@@ -60,6 +59,8 @@ FROM base AS devel
 # NB: PyTorch requires this to be < 1.0
 ENV PYTORCH_ALLOC_CONF="garbage_collection_threshold:0.99999"
 
+ARG IS_NGC_RELEASE=0
+ARG CUDA_TOOLKIT_VERSION
 ARG CUDA_VER
 ARG CUDNN_VER
 ARG NCCL_VER
@@ -74,7 +75,9 @@ RUN --mount=type=bind,source=docker/common,target=/opt/docker/common \
     echo "Using Python version: ${PYTHON_VERSION}" && \
     . /opt/docker/common/github_auth.sh && \
     GITHUB_MIRROR=${GITHUB_MIRROR} \
+    IS_NGC_RELEASE=${IS_NGC_RELEASE} \
     PYTHON_VERSION=${PYTHON_VERSION} \
+    CUDA_TOOLKIT_VERSION=${CUDA_TOOLKIT_VERSION} \
     CUDA_VER=${CUDA_VER} CUDNN_VER=${CUDNN_VER} \
     NCCL_VER=${NCCL_VER} CUBLAS_VER=${CUBLAS_VER} \
     TORCH_INSTALL_TYPE=${TORCH_INSTALL_TYPE} \
@@ -116,7 +119,7 @@ RUN --mount=type=bind,source=docker/common,target=/opt/docker/common \
     bash /opt/docker/common/install_efa_installer.sh && \
     bash /opt/docker/common/install_gdrcopy.sh && \
     GITHUB_MIRROR=${GITHUB_MIRROR} bash /opt/docker/common/install_nixl.sh && \
-    bash /opt/docker/common/install_etcd.sh && \
+    GITHUB_MIRROR=${GITHUB_MIRROR} bash /opt/docker/common/install_etcd.sh && \
     rm -rf /root/.cache/uv/archive-v0 && \
     # WAR against https://github.com/advisories/GHSA-58pv-8j8x-9vj2
     rm -rf /usr/local/lib/python3.12/dist-packages/setuptools/_vendor/jaraco.context-5.3.0.dist-info && \
@@ -164,6 +167,7 @@ RUN --mount=type=bind,source=docker/common,target=/opt/docker/common \
 
 FROM ${DEVEL_IMAGE} AS wheel
 WORKDIR /src/tensorrt_llm
+COPY contracts contracts
 COPY cpp cpp
 COPY docker docker
 COPY scripts scripts
@@ -180,10 +184,8 @@ ARG GITHUB_MIRROR=""
 ARG BUILD_WHEEL_ARGS="--clean"
 ARG BUILD_WHEEL_SCRIPT="scripts/build_wheel.py"
 # Used when BUILD_WHEEL_SCRIPT takes the wheel from a packaged build
-# (scripts/get_wheel_from_package.py): the location read first (aws or urm; empty
-# means aws) and the name of the credential behind the artifactory_netrc secret,
-# which appears only in error messages.
-ARG LLM_ARTIFACTS_PRIMARY=""
+# (scripts/get_wheel_from_package.py): the name of the credential behind the
+# artifactory_netrc secret, which appears only in error messages.
 ARG ARTIFACTORY_CREDENTIAL_ID=""
 RUN --mount=type=cache,target=/root/.cache/pip --mount=type=cache,target=${CCACHE_DIR} \
     --mount=type=secret,id=github_clone_token \
@@ -208,7 +210,6 @@ RUN --mount=type=cache,target=/root/.cache/pip --mount=type=cache,target=${CCACH
     fi && \
     TRTLLM_BUILD_SOURCE_COMMIT=${GIT_COMMIT} \
     GITHUB_MIRROR=${GITHUB_MIRROR} \
-    LLM_ARTIFACTS_PRIMARY=${LLM_ARTIFACTS_PRIMARY} \
     ARTIFACTORY_CREDENTIAL_ID=${ARTIFACTORY_CREDENTIAL_ID} \
     python3 ${BUILD_WHEEL_SCRIPT} "$@"
 

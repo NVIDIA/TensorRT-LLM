@@ -288,6 +288,16 @@ class BaseToolParser(ABC):
                 # Might be partial bot_token, keep buffering
                 return StreamingParseResult()
 
+        # Text before the first tool call is content, as in detect_and_parse.
+        # A delta can carry it together with bot_token, so it is released here
+        # and the call is parsed from a buffer that starts at bot_token.
+        first_call_pos = current_text.find(self.bot_token)
+        if first_call_pos > 0 and self.current_tool_id == -1:
+            self._buffer = current_text[first_call_pos:]
+            result = BaseToolParser.parse_streaming_increment(self, "", tools)
+            result.normal_text = current_text[:first_call_pos] + result.normal_text
+            return result
+
         # Build tool indices if not already built
         if not hasattr(self, "_tool_indices"):
             self._tool_indices = self._get_tool_indices(tools)
@@ -449,6 +459,20 @@ class BaseToolParser(ABC):
         Check if the given text contains function call markers specific to this format.
         """
         raise NotImplementedError()
+
+    @property
+    def single_call_stops(self) -> tuple[str, ...]:
+        """Texts that end one complete tool call, to stop generation on.
+
+        A request for at most one tool call per turn
+        (``parallel_tool_calls=false``) stops generating on the first of these
+        texts and keeps it in the output, so the parser reads that call as
+        complete and the output stays a prefix of what the model generated.
+        Stops match on token ids, so a text is listed in each form the model
+        tokenizes it in. Empty when the format has no such text; requests
+        then get every call the model writes.
+        """
+        return ()
 
     def supports_structural_tag(self) -> bool:
         """Return True if this detector supports structural tag format."""
