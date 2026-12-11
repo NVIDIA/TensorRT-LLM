@@ -928,8 +928,9 @@ def test_forward_scratch_is_released_with_runner(monkeypatch: pytest.MonkeyPatch
     del scratch, private_meta, pool_owned, other_pool_owned, untagged
 
     try:
-        # 1. Finalizer path (release_nccl_window_owners=False) clears only private Buffers,
-        #    leaving process-wide Buffers untouched.
+        # 1. Finalizer path (release_nccl_window_owners=False) clears only private Buffers
+        #    and queues the dead pool via lock-free retire_pool() without mutating global
+        #    Buffers in place; the next outermost Buffers operation flushes it.
         runner.clear(release_nccl_window_owners=False)
         assert scratch_ref() is None
         assert private_meta_ref() is None
@@ -938,13 +939,23 @@ def test_forward_scratch_is_released_with_runner(monkeypatch: pytest.MonkeyPatch
         assert untagged_ref() is not None
         assert not runner.forward_scratch_buffers.buffers
         assert not runner.cuda_graph_meta_buffers.buffers
+        global_buffers.clear_for_pool((77, 99))
+        assert pool_owned_ref() is None
+        assert other_pool_ref() is not None
+        assert untagged_ref() is not None
 
         # 2. Coordinated clear() with shared cuda_graph_meta_buffers releases only blocks
         #    owned by runner.memory_pool and keeps untagged and other-pool blocks intact.
+        pool_owned_coord = torch.empty(16)
+        pool_owned_coord_ref = weakref.ref(pool_owned_coord)
+        global_buffers.buffers["__test_graph_pool_lifecycle__"].append(
+            BufferBlock(buffer=pool_owned_coord, is_reserved=True, pool_id=(77, 1))
+        )
+        del pool_owned_coord
         runner.memory_pool = (77, 1)
         runner.cuda_graph_meta_buffers = global_buffers
         runner.clear()
-        assert pool_owned_ref() is None
+        assert pool_owned_coord_ref() is None
         assert other_pool_ref() is not None
         assert untagged_ref() is not None
         assert len(global_buffers.buffers["__test_graph_pool_lifecycle__"]) == 2
@@ -1076,10 +1087,25 @@ def test_encoder_runner_clear_releases_private_and_pool_owned_buffers(
     del private_meta, pool_owned
 
     try:
-        runner.clear()
+        # Finalizer path retires the pool without mutating global Buffers in place.
+        runner.clear(release_nccl_window_owners=False)
         assert private_meta_ref() is None
-        assert pool_owned_ref() is None
+        assert pool_owned_ref() is not None
         assert not runner.cuda_graph_meta_buffers.buffers
+        global_buffers.clear_for_pool((88, 99))
+        assert pool_owned_ref() is None
+        assert "__test_encoder_graph_pool_lifecycle__" not in global_buffers.buffers
+
+        # Coordinated clear() frees pool-owned blocks immediately.
+        pool_owned_coord = torch.empty(16)
+        pool_owned_coord_ref = weakref.ref(pool_owned_coord)
+        global_buffers.buffers["__test_encoder_graph_pool_lifecycle__"] = [
+            BufferBlock(buffer=pool_owned_coord, is_reserved=True, pool_id=(88, 1))
+        ]
+        del pool_owned_coord
+        runner.memory_pool = (88, 1)
+        runner.clear()
+        assert pool_owned_coord_ref() is None
         assert "__test_encoder_graph_pool_lifecycle__" not in global_buffers.buffers
     finally:
         global_buffers.buffers.pop("__test_encoder_graph_pool_lifecycle__", None)

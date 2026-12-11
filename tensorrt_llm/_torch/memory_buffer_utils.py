@@ -19,6 +19,7 @@ GraphPoolLike = Union[GraphPoolHandle, "torch.cuda.MemPool"]
 _gc_defer_lock = threading.Lock()
 _gc_defer_depth = 0
 _gc_defer_was_enabled = False
+_gc_enable_epoch = 0
 
 
 class _DeferCyclicGC:
@@ -26,34 +27,44 @@ class _DeferCyclicGC:
 
     Disables automatic cyclic GC until every overlapping scope (CUDA graph
     capture or ``Buffers`` critical section) exits, then restores the enabled
-    state observed at the outermost entry. Uses explicit ``acquire()`` /
-    ``release()`` rather than ``with lock:`` so Python 3.12 cannot allocate a
-    bound ``__exit__`` method or fire a scheduled cyclic GC while the lock is
-    held.
+    state observed at the outermost entry. Disables GC *before* acquiring
+    ``_gc_defer_lock`` (using an epoch counter to preserve the prior enabled
+    state across concurrent exits) and uses explicit ``acquire()`` /
+    ``release()`` rather than ``with lock:`` so Python 3.12 cannot fire a
+    scheduled cyclic GC while the lock is held.
     """
 
     __slots__ = ()
 
     def __enter__(self) -> None:
         global _gc_defer_depth, _gc_defer_was_enabled
-        # Entering this Python frame executes a RESUME eval-breaker before
-        # acquiring _gc_defer_lock, draining any already-scheduled cyclic GC
-        # outside the lock.
+        # Disable cyclic GC before taking _gc_defer_lock so a collection
+        # scheduled by another thread cannot fire on this thread while the
+        # lock is held. The epoch counter preserves the prior enabled state
+        # if another thread exits depth 1 -> 0 and calls gc.enable() between
+        # reading isenabled() and acquiring the lock.
+        epoch = _gc_enable_epoch
+        was_enabled = gc.isenabled()
+        gc.disable()
         _gc_defer_lock.acquire()
         try:
+            gc.disable()
             if _gc_defer_depth == 0:
-                _gc_defer_was_enabled = gc.isenabled()
-                gc.disable()
+                _gc_defer_was_enabled = was_enabled or (_gc_enable_epoch
+                                                        != epoch)
+            elif was_enabled:
+                _gc_defer_was_enabled = True
             _gc_defer_depth += 1
         finally:
             _gc_defer_lock.release()
 
     def __exit__(self, *args: object) -> None:
-        global _gc_defer_depth
+        global _gc_defer_depth, _gc_enable_epoch
         _gc_defer_lock.acquire()
         try:
             _gc_defer_depth -= 1
             if _gc_defer_depth == 0 and _gc_defer_was_enabled:
+                _gc_enable_epoch += 1
                 gc.enable()
         finally:
             _gc_defer_lock.release()
@@ -201,12 +212,35 @@ class Buffers:
         finally:
             self._in_use_depth -= 1
 
+    def retire_pool(self, pool: Optional[GraphPoolLike]) -> None:
+        """Queue ``pool``'s blocks for release on the next outermost ``get_buffer`` or clear.
+
+        Takes no lock and mutates no ``BufferBlock`` (``set.add`` is atomic), so
+        GC finalizers can call this safely without risking cross-thread or
+        re-entrant deadlocks while still preventing dead-pool blocks from
+        accumulating across repeated engine rebuilds.
+
+        Args:
+            pool: CUDA graph pool handle ``(int, int)``, ``torch.cuda.MemPool``,
+                or ``None`` (no-op).
+        """
+        pool_id = _normalize_pool_id(pool)
+        if pool_id is not None:
+            self._pending_clear_pools.add(pool_id)
+
     def _flush_pending_pool_clears(self) -> None:
-        """Apply any pool clears deferred while a ``get_buffer`` call or a clear was active."""
+        """Release any queued pools' blocks once no call on this thread is active."""
         while self._pending_clear_pools and self._in_use_depth == 0:
-            pending = self._pending_clear_pools.copy()
-            self._pending_clear_pools.clear()
-            self._release_blocks(lambda block: block.pool_id in pending)
+            pending: set[GraphPoolHandle] = set()
+            # Drain with pop() rather than copy()+clear() so a concurrent
+            # lock-free retire_pool() addition is never lost.
+            while self._pending_clear_pools:
+                try:
+                    pending.add(self._pending_clear_pools.pop())
+                except KeyError:
+                    break
+            if pending:
+                self._release_blocks(lambda block: block.pool_id in pending)
 
     def get_buffer(self, tensor_shape: list[int], dtype: torch.dtype,
                    buffer_name: str, reserve_buffer: bool):
@@ -333,9 +367,10 @@ class Buffers:
     def clear_for_pool(self, pool: Optional[GraphPoolLike]) -> None:
         """Release all buffers owned by ``pool`` (including reserved ones).
 
-        If called re-entrantly (for example from a finalizer while this
-        thread is inside ``get_buffer`` or a clear), the pool is queued and
-        cleared as soon as the active ``get_buffer`` call or clear exits.
+        Also flushes any pools queued earlier by :meth:`retire_pool`. If called
+        re-entrantly (for example from a finalizer while this thread is inside
+        ``get_buffer`` or a clear), the pool is queued and cleared as soon as
+        the active ``get_buffer`` call or clear exits.
 
         Args:
             pool: CUDA graph pool handle ``(int, int)``, ``torch.cuda.MemPool``,
@@ -344,12 +379,9 @@ class Buffers:
         pool_id = _normalize_pool_id(pool)
         if pool_id is None:
             return
+        self._pending_clear_pools.add(pool_id)
         with _DEFER_CYCLIC_GC:
             with self._lock:
-                if self._in_use_depth > 0:
-                    self._pending_clear_pools.add(pool_id)
-                    return
-                self._release_blocks(lambda block: block.pool_id == pool_id)
                 self._flush_pending_pool_clears()
 
 
@@ -387,6 +419,20 @@ def clear_memory_buffers_for_pool(pool: Optional[GraphPoolLike]) -> None:
     """
     global _buffer
     _buffer.clear_for_pool(pool)
+
+
+def retire_memory_buffers_for_pool(pool: Optional[GraphPoolLike]) -> None:
+    """GC-safe counterpart of :func:`clear_memory_buffers_for_pool`.
+
+    Queues ``pool`` without acquiring any lock or mutating any ``BufferBlock``;
+    the next outermost ``get_buffer`` or clear releases the retired blocks.
+
+    Args:
+        pool: CUDA graph pool handle ``(int, int)``, ``torch.cuda.MemPool``, or
+            ``None`` (no-op).
+    """
+    global _buffer
+    _buffer.retire_pool(pool)
 
 
 _shared_pool = None

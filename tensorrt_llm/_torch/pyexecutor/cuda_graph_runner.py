@@ -24,7 +24,8 @@ from ..attention.backends.interface import GraphVariant
 from ..attention.backends.trtllm import TrtllmAttentionMetadata
 from ..distributed import Distributed
 from ..hostfunc import HOSTFUNC_USER_DATA_HANDLES, record_hostfunc_graph_replay
-from ..memory_buffer_utils import Buffers, get_memory_buffers
+from ..memory_buffer_utils import (Buffers, get_memory_buffers,
+                                   retire_memory_buffers_for_pool)
 from ..modules.multi_stream_utils import with_multi_stream
 from ..moe.expert_statistic import ExpertStatistic
 from ..nccl_window_graph import (nccl_window_graph_capture,
@@ -2385,8 +2386,11 @@ class CUDAGraphRunner:
         self.reset_padding_dummies()
         del self.memory_pool
         self.memory_pool = None
-        if release_nccl_window_owners and graph_pool is not None:
-            release_nccl_window_graph_owner(graph_pool)
+        if graph_pool is not None:
+            if release_nccl_window_owners:
+                release_nccl_window_graph_owner(graph_pool)
+            else:
+                retire_memory_buffers_for_pool(graph_pool)
         torch.cuda.empty_cache()
 
 
@@ -3933,6 +3937,9 @@ class EncoderCUDAGraphRunner:
             meta_buffers.clear_all()
         del self.memory_pool
         self.memory_pool = None
-        if release_nccl_window_owners and graph_pool is not None:
-            release_nccl_window_graph_owner(graph_pool)
+        if graph_pool is not None:
+            if release_nccl_window_owners:
+                release_nccl_window_graph_owner(graph_pool)
+            else:
+                retire_memory_buffers_for_pool(graph_pool)
         torch.cuda.empty_cache()
