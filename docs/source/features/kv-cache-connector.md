@@ -406,7 +406,8 @@ on shutdown. The check counts free and evictable GPU pages, so droppable reusabl
 block admission. Conservative padding and copy-on-write bounds are capped at idle pool capacity
 after subtracting live CUDA-graph padding allocations, including dummies created or resized
 after warmup. Requests whose completion cannot fit that capacity fail admission individually
-without consuming the executor error budget. Once a bounded
+without consuming the executor error budget. A cancelled incoming transfer returns its unused
+headroom at once; the pages it already holds stay reserved until the transfer is safely retired. Once a bounded
 request waits for capacity, later newcomers wait behind it while admitted decoding and chunked
 prefill continue. Cancellation releases this fairness gate.
 This GPU admission budget is separate from any store capacity behind the connector.

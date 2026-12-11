@@ -637,6 +637,30 @@ def test_context_only_request_is_charged_only_the_work_before_its_handoff(
 
 
 @pytest.mark.cpu_only
+def test_cancelled_receive_returns_only_its_unused_headroom() -> None:
+    """A cancelled generation receive keeps its destination page and returns the rest of its bound.
+
+    One page is held and seven are free, so the cancelled request's eight-page bound leaves no
+    room and a two-page request waits. The transceiver releases that bound when the receive is
+    cancelled: the held page and the free-page count are unchanged, only the seven unallocated
+    pages return, and the waiting request fits.
+    """
+    manager = _context_reservation_manager(available=7)
+    cancelled = Mock(num_blocks=1)
+    manager.kv_cache_map = {5: cancelled}
+    manager._disagg_completion_limits = {5: 8}
+    assert not manager._can_reserve_disagg_completion(9, 2)
+
+    manager.release_disagg_completion_reservation(SimpleNamespace(py_request_id=5))
+
+    assert manager.kv_cache_map == {5: cancelled}
+    assert cancelled.num_blocks == 1
+    assert manager._get_storage_statistics()[0].available == 7
+    assert manager._disagg_completion_limits == {}
+    assert manager._can_reserve_disagg_completion(9, 2)
+
+
+@pytest.mark.cpu_only
 def test_helix_padding_step_is_sized_in_ledger_blocks() -> None:
     """Under helix CP a generation dummy's step is counted in CP-scaled ledger blocks."""
     manager = _context_reservation_manager(available=1)
