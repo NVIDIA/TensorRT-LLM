@@ -48,11 +48,12 @@ def test_mpi_root_broadcasts_routable_address_via_get_local_ip(
     route = MagicMock()
     route.__enter__.return_value = route
     route.getsockname.return_value = ("10.20.30.40", 54321)
-    monkeypatch.setattr(
-        socket,
-        "socket",
-        lambda family=socket.AF_INET, kind=socket.SOCK_STREAM: route,
-    )
+
+    def _udp_socket(family=socket.AF_INET, kind=socket.SOCK_STREAM):
+        assert (family, kind) == (socket.AF_INET, socket.SOCK_DGRAM)
+        return route
+
+    monkeypatch.setattr(socket, "socket", _udp_socket)
     fake_store = Mock(port=23456)
     tcp_store = Mock(return_value=fake_store)
     monkeypatch.setattr(dist, "TCPStore", tcp_store)
@@ -60,14 +61,11 @@ def test_mpi_root_broadcasts_routable_address_via_get_local_ip(
     _lamport.ensure_process_group(rank=0, world=8)
 
     route.connect.assert_called_once_with(("10.255.255.255", 1))
-    tcp_store.assert_called_once_with(
-        "10.20.30.40",
-        0,
-        8,
-        is_master=True,
-        timeout=default_pg_timeout,
-        wait_for_workers=False,
-    )
+    tcp_store.assert_called_once()
+    assert tcp_store.call_args.args == ("10.20.30.40", 0, 8)
+    assert tcp_store.call_args.kwargs["is_master"] is True
+    assert tcp_store.call_args.kwargs["timeout"] == default_pg_timeout
+    assert tcp_store.call_args.kwargs["wait_for_workers"] is False
     comm.bcast.assert_called_once_with(("10.20.30.40", 23456, False, None), root=0)
     assert os.environ["MASTER_ADDR"] == ""
     assert os.environ["MASTER_PORT"] == ""
@@ -121,13 +119,10 @@ def test_mpi_nonroot_uses_broadcast_address(monkeypatch, process_group):
     discover.assert_not_called()
     open_socket.assert_not_called()
     comm.bcast.assert_called_once_with(None, root=0)
-    tcp_store.assert_called_once_with(
-        "10.20.30.40",
-        23456,
-        8,
-        is_master=False,
-        timeout=default_pg_timeout,
-    )
+    tcp_store.assert_called_once()
+    assert tcp_store.call_args.args == ("10.20.30.40", 23456, 8)
+    assert tcp_store.call_args.kwargs["is_master"] is False
+    assert tcp_store.call_args.kwargs["timeout"] == default_pg_timeout
     assert os.environ["MASTER_ADDR"] == ""
     assert os.environ["MASTER_PORT"] == ""
     process_group.assert_called_once_with(

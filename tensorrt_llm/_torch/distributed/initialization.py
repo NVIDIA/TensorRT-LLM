@@ -54,6 +54,8 @@ def _create_mpi_tcp_store(
     tag: str,
     resolve_host: Callable[[], str] = _resolve_hostname_address,
     prefer_launcher_addr: bool = False,
+    check_multihost_loopback: bool = True,
+    honor_use_libuv: bool = False,
 ) -> tuple[dist.TCPStore, str, int]:
     """Host a fresh OS-assigned TCPStore on rank 0 and share its endpoint over MPI.
 
@@ -64,6 +66,9 @@ def _create_mpi_tcp_store(
     """
     store = None
     payload = None
+    store_kwargs: dict[str, bool] = {}
+    if honor_use_libuv and os.environ.get("USE_LIBUV", "1") != "1":
+        store_kwargs["use_libuv"] = False
     if rank == 0:
         try:
             launcher_addr = (
@@ -80,6 +85,7 @@ def _create_mpi_tcp_store(
                 is_master=True,
                 timeout=default_pg_timeout,
                 wait_for_workers=False,
+                **store_kwargs,
             )
             payload = (addr, store.port, loopback, None)
         except Exception as err:
@@ -91,7 +97,7 @@ def _create_mpi_tcp_store(
         )
     # Every rank receives the same loopback flag from the broadcast above, so
     # all ranks enter this conditional allgather in lockstep.
-    if loopback:
+    if check_multihost_loopback and loopback:
         hostnames = comm.allgather(socket.gethostname())
         if any(name != hostnames[0] for name in hostnames):
             raise RuntimeError(
@@ -102,7 +108,14 @@ def _create_mpi_tcp_store(
                 f"Map rank 0's hostname to a routable address."
             )
     if store is None:
-        store = dist.TCPStore(host, port, world_size, is_master=False, timeout=default_pg_timeout)
+        store = dist.TCPStore(
+            host,
+            port,
+            world_size,
+            is_master=False,
+            timeout=default_pg_timeout,
+            **store_kwargs,
+        )
     return store, host, port
 
 
@@ -252,7 +265,13 @@ def ensure_deepgemm_torch_distributed() -> None:
         return
 
     store, host, port = _create_mpi_tcp_store(
-        comm, rank, world_size, tag="MegaMoE", prefer_launcher_addr=True
+        comm,
+        rank,
+        world_size,
+        tag="MegaMoE",
+        prefer_launcher_addr=True,
+        check_multihost_loopback=False,
+        honor_use_libuv=True,
     )
     device_id = None
     if torch.cuda.is_available() and torch.cuda.device_count() > 0:
@@ -330,6 +349,8 @@ def ensure_lamport_torch_distributed(
         tag="Lamport",
         resolve_host=resolve_host,
         prefer_launcher_addr=True,
+        check_multihost_loopback=False,
+        honor_use_libuv=True,
     )
     init_torch_distributed(
         backend="nccl",

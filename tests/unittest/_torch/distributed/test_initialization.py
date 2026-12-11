@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import os
 import socket
+from datetime import timedelta
 from unittest.mock import Mock
 
 import pytest
@@ -15,6 +16,7 @@ from torch.distributed.constants import default_pg_timeout
 
 import tensorrt_llm._utils as utils
 from tensorrt_llm._torch.disaggregation.native import utils as native_utils
+from tensorrt_llm._torch.distributed import initialization
 from tensorrt_llm._torch.modeling_v2.models.glm_moe_dsa.glm_5_2_nvfp4__sm_103__tep4.ops.comm import (
     _lamport as glm_lamport,
 )
@@ -35,6 +37,68 @@ def _mock_comm(*, rank: int, world: int, bcast=None):
     return comm
 
 
+def _run_root_and_peer(
+    monkeypatch,
+    caller_rank0,
+    caller_rank1,
+    *,
+    root_host: str = "loopback-host",
+    peer_host: str = "loopback-host",
+) -> tuple[dist.TCPStore, dist.TCPStore]:
+    """Run rank 0 then rank 1 with real TCPStore creation and return both stores."""
+    captured_stores: list[dist.TCPStore] = []
+    broadcast_payload: list[object] = []
+
+    def _bcast_root(value, root):
+        broadcast_payload.append(value)
+        return value
+
+    monkeypatch.setattr(
+        dist, "init_process_group", lambda **kwargs: captured_stores.append(kwargs.get("store"))
+    )
+
+    comm_rank0 = _mock_comm(rank=0, world=2, bcast=_bcast_root)
+    comm_rank0.allgather.side_effect = lambda _name: [root_host, peer_host]
+    monkeypatch.setattr(socket, "gethostname", lambda: root_host)
+    monkeypatch.setattr(utils, "mpi_comm", lambda c=comm_rank0: c)
+    caller_rank0()
+    assert len(captured_stores) == 1
+    root_store = captured_stores.pop()
+    assert isinstance(root_store, dist.TCPStore)
+    assert root_store.host == "127.0.0.1"
+
+    comm_rank1 = _mock_comm(rank=1, world=2, bcast=lambda _val, root: broadcast_payload[0])
+    comm_rank1.allgather.side_effect = lambda _name: [root_host, peer_host]
+    monkeypatch.setattr(socket, "gethostname", lambda: peer_host)
+    monkeypatch.setattr(utils, "mpi_comm", lambda c=comm_rank1: c)
+    caller_rank1()
+    assert len(captured_stores) == 1
+    peer_store = captured_stores.pop()
+    assert isinstance(peer_store, dist.TCPStore)
+    assert peer_store is not root_store
+    return root_store, peer_store
+
+
+def _tcp_store_supports_libuv() -> bool:
+    """True when this PyTorch build supports the libuv TCPStore backend."""
+    try:
+        dist.TCPStore(
+            "127.0.0.1",
+            0,
+            1,
+            is_master=True,
+            timeout=timedelta(seconds=2),
+            wait_for_workers=False,
+            use_libuv=True,
+        )
+    except RuntimeError as err:
+        first_line = str(err).splitlines()[0] if str(err) else ""
+        if "without libuv support" in first_line.lower():
+            return False
+        raise
+    return True
+
+
 def test_lamport_reused_worker_uses_distinct_tcp_stores_and_fresh_namespaces(monkeypatch):
     """Repeated Lamport inits under stale launcher env get distinct real TCPStore ports."""
     for key, val in {
@@ -46,39 +110,20 @@ def test_lamport_reused_worker_uses_distinct_tcp_stores_and_fresh_namespaces(mon
         monkeypatch.setenv(key, val)
     monkeypatch.setattr(dist, "is_initialized", lambda: False)
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
-    monkeypatch.setattr(socket, "gethostname", lambda: "loopback-host")
     monkeypatch.setattr(socket, "gethostbyname", lambda _name: "127.0.0.1")
-
-    captured_stores: list[dist.TCPStore] = []
-
-    def _record_init(**kwargs):
-        captured_stores.append(kwargs.get("store"))
-
-    monkeypatch.setattr(dist, "init_process_group", _record_init)
+    monkeypatch.setattr(initialization, "default_pg_timeout", timedelta(seconds=2))
 
     retained_stores: list[dist.TCPStore] = []
     ports: list[int] = []
 
     for lifecycle in range(2):
-        broadcast_payload: list[object] = []
-
-        def _bcast_root(value, root):
-            broadcast_payload.append(value)
-            return value
-
-        comm_rank0 = _mock_comm(rank=0, world=2, bcast=_bcast_root)
-        monkeypatch.setattr(utils, "mpi_comm", lambda c=comm_rank0: c)
-        glm_lamport.ensure_process_group(rank=0, world=2)
-        root_store = captured_stores[-1]
-        assert isinstance(root_store, dist.TCPStore)
-        assert root_store.host == "127.0.0.1"
+        root_store, peer_store = _run_root_and_peer(
+            monkeypatch,
+            lambda: glm_lamport.ensure_process_group(rank=0, world=2),
+            lambda: glm_lamport.ensure_process_group(rank=1, world=2),
+        )
         ports.append(root_store.port)
         retained_stores.append(root_store)
-        comm_rank1 = _mock_comm(rank=1, world=2, bcast=lambda _val, root: broadcast_payload[0])
-        monkeypatch.setattr(utils, "mpi_comm", lambda c=comm_rank1: c)
-        glm_lamport.ensure_process_group(rank=1, world=2)
-        peer_store = captured_stores[-1]
-        assert isinstance(peer_store, dist.TCPStore)
         # Non-blocking check before writing so reconnecting to lifecycle 0's retained
         # store fails immediately instead of blocking in Store.get().
         assert not peer_store.check(["comm_id"])
@@ -172,7 +217,6 @@ def test_rank_zero_mpi_launcher_addr_selection(
     monkeypatch.setenv("WORLD_SIZE", "4")
 
     comm = _mock_comm(rank=0, world=4)
-    comm.allgather.side_effect = lambda _name: ["node0", "node0", "node1", "node1"]
     monkeypatch.setattr(utils, "mpi_comm", lambda: comm)
     monkeypatch.setattr(dist, "is_available", lambda: True)
     monkeypatch.setattr(dist, "is_initialized", lambda: False)
@@ -196,14 +240,11 @@ def test_rank_zero_mpi_launcher_addr_selection(
     caller()
 
     expected_addr = master_addr if use_launcher_addr else discovered_addr
-    tcp_store.assert_called_once_with(
-        expected_addr,
-        0,
-        4,
-        is_master=True,
-        timeout=default_pg_timeout,
-        wait_for_workers=False,
-    )
+    tcp_store.assert_called_once()
+    assert tcp_store.call_args.args == (expected_addr, 0, 4)
+    assert tcp_store.call_args.kwargs["is_master"] is True
+    assert tcp_store.call_args.kwargs["timeout"] == default_pg_timeout
+    assert tcp_store.call_args.kwargs["wait_for_workers"] is False
     comm.bcast.assert_called_once()
     init_pg.assert_called_once_with(
         backend="nccl",
@@ -240,3 +281,58 @@ def test_lamport_non_mpi_launcher_honors_matching_env(monkeypatch):
         world_size=4,
         device_id=torch.device("cuda", 2),
     )
+
+
+@pytest.mark.parametrize(
+    ("caller_rank0", "caller_rank1"),
+    [
+        (
+            lambda: glm_lamport.ensure_process_group(rank=0, world=2),
+            lambda: glm_lamport.ensure_process_group(rank=1, world=2),
+        ),
+        (
+            MegaMoEDeepGemm._maybe_init_dist_from_mpi,
+            MegaMoEDeepGemm._maybe_init_dist_from_mpi,
+        ),
+    ],
+    ids=["lamport", "deepgemm"],
+)
+@pytest.mark.parametrize(
+    ("use_libuv_env", "expected_libuv"),
+    [(None, True), ("0", False)],
+    ids=["default_libuv", "use_libuv_0"],
+)
+def test_mpi_rendezvous_honors_use_libuv_and_shared_network_loopback(
+    monkeypatch, caller_rank0, caller_rank1, use_libuv_env, expected_libuv
+):
+    """Lamport and DeepGEMM honor USE_LIBUV=0 and allow reachable loopback across distinct hostnames."""
+    for key in ("MASTER_ADDR", "MASTER_PORT", "RANK", "WORLD_SIZE"):
+        monkeypatch.delenv(key, raising=False)
+    if use_libuv_env is None:
+        if not _tcp_store_supports_libuv():
+            pytest.skip("PyTorch was built without libuv TCPStore support")
+        monkeypatch.delenv("USE_LIBUV", raising=False)
+    else:
+        monkeypatch.setenv("USE_LIBUV", use_libuv_env)
+
+    monkeypatch.setattr(dist, "is_available", lambda: True)
+    monkeypatch.setattr(dist, "is_initialized", lambda: False)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 2)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(socket, "gethostbyname", lambda _name: "127.0.0.1")
+    monkeypatch.setattr(initialization, "default_pg_timeout", timedelta(seconds=2))
+
+    root_store, peer_store = _run_root_and_peer(
+        monkeypatch,
+        caller_rank0,
+        caller_rank1,
+        root_host="container-a",
+        peer_host="container-b",
+    )
+    assert root_store.port > 0
+    assert root_store.libuvBackend is expected_libuv
+    assert peer_store.libuvBackend is expected_libuv
+
+    root_store.set("shared_ns_key", "ok")
+    assert peer_store.get("shared_ns_key") == b"ok"

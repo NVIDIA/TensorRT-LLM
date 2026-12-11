@@ -4425,7 +4425,10 @@ def test_megamoe_deepgemm_mpi_bootstrap_replaces_outer_launcher_world(monkeypatc
     MegaMoEDeepGemm._maybe_init_dist_from_mpi()
 
     mpi_comm.bcast.assert_called_once_with(None, root=0)
-    tcp_store.assert_called_once_with("model-host", 29501, 4, is_master=False, timeout=ANY)
+    tcp_store.assert_called_once()
+    assert tcp_store.call_args.args == ("model-host", 29501, 4)
+    assert tcp_store.call_args.kwargs["is_master"] is False
+    assert tcp_store.call_args.kwargs["timeout"] == ANY
     assert os.environ["MASTER_ADDR"] == "outer-host"
     assert os.environ["MASTER_PORT"] == "29400"
     assert os.environ["RANK"] == "5"
