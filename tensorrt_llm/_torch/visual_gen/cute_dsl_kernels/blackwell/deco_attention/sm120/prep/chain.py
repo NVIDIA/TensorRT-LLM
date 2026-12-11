@@ -314,7 +314,7 @@ def run(
     lens: torch.Tensor | None,
     comp: Compensation,
 ) -> None:
-    """Run the launches of a chain on the current stream: raw BF16 q, k, v [B, S, H, 128] into the buffers of the call."""
+    """Run the launches of a chain on the current stream: raw BF16 q, k, v [B, S, H, 128] into the call's buffers."""
     B, S, H, _ = q.shape
     T = key_tiles(S)
     dev = q.device

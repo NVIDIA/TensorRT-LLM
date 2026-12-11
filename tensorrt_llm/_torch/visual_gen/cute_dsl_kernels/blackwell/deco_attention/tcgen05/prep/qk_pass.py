@@ -807,7 +807,7 @@ def _ld_blocks_absmax_wait(addr, count):
 
 
 def _mxf8_scale_tile(st, bh, sblk):
-    """Return the byte offset of the MXFP8 UE8M0 scale atoms for tile (bh, sblk), widened to Int64 before multiplying."""
+    """Return the byte offset of the MXFP8 UE8M0 scale atoms for tile (bh, sblk), widened to Int64 first."""
     return (Int64(bh) * Int64(st.NB) + Int64(sblk)) * Int64(st.mxf8_sf_bytes)
 
 

@@ -89,7 +89,7 @@ def _mxfp8_codes(x: list, am: Float32) -> tuple[Uint8, Float32, list]:
 
 
 def quant32_mxf8_dq_knownmax(x: list, am0: Float32, am1: Float32) -> tuple[Uint8, list, list]:
-    """Quantize an MXFP8 block of 32 values with known half-block maxima: return (ue8m0_u8, 8 u32 E4M3 words, dq[32])."""
+    """Quantize an MXFP8 block of 32 values with known half-block maxima into (ue8m0_u8, 8 u32 E4M3 words, dq[32])."""
     am = cute.arch.fmax(am0, am1)
     ue8m0, sc, words = _mxfp8_codes(x, am)
     nsc = -sc
