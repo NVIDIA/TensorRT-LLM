@@ -85,6 +85,7 @@ struct niqlr_verbs_dom {
     struct ibv_pd *pd;
     char dev[64];
     int port, gid_index, link_layer, lid, mtu, numa;
+    uint32_t max_msg; /* the port's largest message; 0 when the provider does not say */
     union ibv_gid gid;
     int vector, irq, irq_cpu, affine, num_vectors;
 };
@@ -346,6 +347,7 @@ niqlr_verbs_domain_open(niql_remote_domain *d) {
     }
     v->lid = pa.lid;
     v->mtu = pa.active_mtu;
+    v->max_msg = pa.max_msg_sz;
     if (pa.link_layer == IBV_LINK_LAYER_ETHERNET) {
         v->link_layer = 2;
     } else if (pa.link_layer == IBV_LINK_LAYER_INFINIBAND) {
@@ -586,35 +588,29 @@ fail:
     return r;
 }
 
-void
-niqlr_verbs_blob(const niql_remote *ep, niqlr_blob *b) {
-    const struct niqlr_verbs_dom *v = ep->d->vd;
-    const struct niqlr_verbs_ep *e = ep->ve;
-    if (!v || !e) {
-        return;
+/* An RC queue pair to INIT: SEND/RECV only, no remote memory access. 0 or -errno. */
+static int
+qp_init(niql_remote_domain *d, struct ibv_qp *qp) {
+    struct niqlr_verbs_dom *v = d->vd;
+    struct ibv_qp_attr a = {.qp_state = IBV_QPS_INIT,
+                            .qp_access_flags = 0, /* SEND/RECV only: no remote memory access */
+                            .pkey_index = 0,
+                            .port_num = (uint8_t)v->port};
+    if (v->I.modify_qp(
+            qp, &a, IBV_QP_STATE | IBV_QP_PKEY_INDEX | IBV_QP_PORT | IBV_QP_ACCESS_FLAGS)) {
+        return errno ? -errno : -EIO;
     }
-    b->qpn = e->qp->qp_num;
-    b->psn = e->psn;
-    b->lid = (uint16_t)v->lid;
-    b->link_layer = (uint8_t)v->link_layer;
-    b->mtu = (uint8_t)v->mtu;
-    b->port = (uint8_t)v->port;
-    static const uint8_t zero[16];
-    b->gid_valid = memcmp(v->gid.raw, zero, 16) != 0;
-    memcpy(b->gid, v->gid.raw, 16);
+    return 0;
 }
 
-int
-niqlr_verbs_connect(niql_remote *ep, const niqlr_blob *mine, const niqlr_blob *peer) {
-    niql_remote_domain *d = ep->d;
+/* An RC queue pair from INIT to RTS toward peer: RTR, then RTS. The path MTU is the smaller of
+ * the two ports'. RoCE is routed by GID; InfiniBand by LID, with a GRH only across subnets. 0 or
+ * -errno. */
+static int
+qp_rts(niql_remote_domain *d, struct ibv_qp *qp, uint32_t my_psn, const niqlr_rl_addr *peer) {
     struct niqlr_verbs_dom *v = d->vd;
-    struct niqlr_verbs_ep *e = ep->ve;
-    if (!v || !e) {
-        return -ENODEV;
-    }
     struct ibv_qp_attr a = {.qp_state = IBV_QPS_RTR,
-                            .path_mtu =
-                                (enum ibv_mtu)(mine->mtu < peer->mtu ? mine->mtu : peer->mtu),
+                            .path_mtu = (enum ibv_mtu)(v->mtu < peer->mtu ? v->mtu : peer->mtu),
                             .rq_psn = peer->psn,
                             .dest_qp_num = peer->qpn,
                             .ah_attr = {.sl = 0, .port_num = (uint8_t)v->port},
@@ -636,25 +632,77 @@ niqlr_verbs_connect(niql_remote *ep, const niqlr_blob *mine, const niqlr_blob *p
         }
     }
     niqlr_ibv *I = &v->I;
-    if (I->modify_qp(e->qp,
+    if (I->modify_qp(qp,
                      &a,
                      IBV_QP_STATE | IBV_QP_AV | IBV_QP_PATH_MTU | IBV_QP_DEST_QPN | IBV_QP_RQ_PSN |
                          IBV_QP_MAX_DEST_RD_ATOMIC | IBV_QP_MIN_RNR_TIMER)) {
         return errno ? -errno : -EIO;
     }
     a = (struct ibv_qp_attr){.qp_state = IBV_QPS_RTS,
-                             .sq_psn = e->psn,
+                             .sq_psn = my_psn,
                              .max_rd_atomic = 0,
                              .timeout = (uint8_t)(d->o.ack_timeout < 0 ? 14 : d->o.ack_timeout),
                              .retry_cnt = (uint8_t)(d->o.retry_cnt < 0 ? 7 : d->o.retry_cnt),
                              .rnr_retry = (uint8_t)(d->o.rnr_retry < 0 ? 7 : d->o.rnr_retry)};
-    if (I->modify_qp(e->qp,
+    if (I->modify_qp(qp,
                      &a,
                      IBV_QP_STATE | IBV_QP_TIMEOUT | IBV_QP_RETRY_CNT | IBV_QP_RNR_RETRY |
                          IBV_QP_SQ_PSN | IBV_QP_MAX_QP_RD_ATOMIC)) {
         return errno ? -errno : -EIO;
     }
     return 0;
+}
+
+/* This domain's port as a peer addresses queue pair qpn, which starts at psn. */
+static void
+own_addr(const niql_remote_domain *d, uint32_t qpn, uint32_t psn, niqlr_rl_addr *out) {
+    const struct niqlr_verbs_dom *v = d->vd;
+    static const uint8_t zero[16];
+    memset(out, 0, sizeof *out);
+    out->qpn = qpn;
+    out->psn = psn;
+    out->lid = (uint16_t)v->lid;
+    out->link_layer = (uint8_t)v->link_layer;
+    out->mtu = (uint8_t)v->mtu;
+    out->port = (uint8_t)v->port;
+    out->gid_valid = memcmp(v->gid.raw, zero, 16) != 0;
+    memcpy(out->gid, v->gid.raw, 16);
+}
+
+void
+niqlr_verbs_blob(const niql_remote *ep, niqlr_blob *b) {
+    const struct niqlr_verbs_dom *v = ep->d->vd;
+    const struct niqlr_verbs_ep *e = ep->ve;
+    if (!v || !e) {
+        return;
+    }
+    b->qpn = e->qp->qp_num;
+    b->psn = e->psn;
+    b->lid = (uint16_t)v->lid;
+    b->link_layer = (uint8_t)v->link_layer;
+    b->mtu = (uint8_t)v->mtu;
+    b->port = (uint8_t)v->port;
+    static const uint8_t zero[16];
+    b->gid_valid = memcmp(v->gid.raw, zero, 16) != 0;
+    memcpy(b->gid, v->gid.raw, 16);
+}
+
+int
+niqlr_verbs_connect(niql_remote *ep, const niqlr_blob *mine, const niqlr_blob *peer) {
+    struct niqlr_verbs_ep *e = ep->ve;
+    if (!ep->d->vd || !e) {
+        return -ENODEV;
+    }
+    /* mine carries this port's MTU: the path takes the smaller of the two. */
+    niqlr_rl_addr p = {.qpn = peer->qpn,
+                       .psn = peer->psn,
+                       .lid = peer->lid,
+                       .link_layer = peer->link_layer,
+                       .mtu = mine->mtu < peer->mtu ? mine->mtu : peer->mtu,
+                       .port = peer->port,
+                       .gid_valid = peer->gid_valid};
+    memcpy(p.gid, peer->gid, 16);
+    return qp_rts(ep->d, e->qp, e->psn, &p);
 }
 
 /* Reap send completions without blocking. 0, or -ECONNRESET on an error
@@ -819,13 +867,17 @@ niqlr_verbs_live(niql_remote *ep, uint64_t now, uint64_t *wake) {
     }
     if (e->live_marker && e->done_upto >= e->live_marker) { /* acknowledged: the peer is there */
         e->live_marker = 0;
-        uint64_t gap = ep->live_gap;
-        ep->live_gap =
-            ep->live_gap < NIQLR_LIVE_MAX_GAP_NS / 2 ? ep->live_gap * 2 : NIQLR_LIVE_MAX_GAP_NS;
-        if (ep->live_gap < ep->live_idle) {
-            ep->live_gap = ep->live_idle;
+        /* rc8.30: a restart after the marker was posted (a message, niql_remote_recv) set the
+         * schedule anew; it stands, and the backoff waits for a marker of its own. */
+        if (ep->live_restart <= e->live_posted) {
+            uint64_t gap = ep->live_gap;
+            ep->live_gap =
+                ep->live_gap < NIQLR_LIVE_MAX_GAP_NS / 2 ? ep->live_gap * 2 : NIQLR_LIVE_MAX_GAP_NS;
+            if (ep->live_gap < ep->live_idle) {
+                ep->live_gap = ep->live_idle;
+            }
+            ep->live_next = e->live_posted + gap;
         }
-        ep->live_next = e->live_posted + gap;
     }
     if (!e->live_marker && now >= ep->live_next) {
         uint64_t id = e->posted + 1;
@@ -1174,6 +1226,1010 @@ niqlr_verbs_info(const niql_remote *ep, niql_remote_info *out) {
     if (ep->ve) {
         out->max_inline = ep->ve->max_inline;
     }
+}
+
+/* ------------------------------------------------------------------------------------------- the
+ * team's loopback (niql_team.c's LB: the writer finishes LB itself, with no publisher thread). Both
+ * queue pairs are this process's, so the connect needs no wire handshake: each takes the other's
+ * QPN and PSN, and the card's own LID or GID. */
+struct niqlr_verbs_loop {
+    niql_remote_domain *d;
+    struct ibv_comp_channel *ch;
+    struct ibv_cq *scq; /* the sends' completions: polled only, never armed */
+    struct ibv_cq *rcq; /* the receives': on the channel, the only CQ that is armed */
+    struct ibv_qp *tx, *rx;
+    struct ibv_mr *src_mr, *dst_mr;
+    uint8_t *src, *dst;
+    size_t src_len, dst_len;
+    uint32_t tx_psn, rx_psn;
+    uint64_t next_id; /* the receive's wr_id: one copy at a time */
+    uint32_t unacked; /* events read, not acknowledged yet */
+    int armed; /* rcq armed and its event not consumed: one may be queued from the last copy */
+    int dead; /* an error completion: the queue pairs are in error */
+};
+
+#define LOOP_DEPTH 4u /* outstanding work requests per queue: one copy, its send, the hello */
+
+/* One of the loop's two queue pairs to RTS, toward the other on this same port. */
+static int
+loop_move(niqlr_verbs_loop *lp,
+          struct ibv_qp *qp,
+          uint32_t my_psn,
+          uint32_t peer_qpn,
+          uint32_t peer_psn) {
+    niqlr_rl_addr self;
+    own_addr(lp->d, peer_qpn, peer_psn, &self);
+    int r = qp_init(lp->d, qp);
+    return r < 0 ? r : qp_rts(lp->d, qp, my_psn, &self);
+}
+
+static int
+loop_post(niqlr_verbs_loop *lp, size_t src_off, size_t dst_off, uint32_t len, uint64_t id) {
+    struct ibv_sge rs = {
+        .addr = (uintptr_t)(lp->dst + dst_off), .length = len, .lkey = lp->dst_mr->lkey};
+    struct ibv_recv_wr rw = {.wr_id = id, .sg_list = &rs, .num_sge = 1}, *rbad = NULL;
+    int rc = ibv_post_recv(lp->rx, &rw, &rbad);
+    if (rc) {
+        return -rc;
+    }
+    struct ibv_sge ss = {
+        .addr = (uintptr_t)(lp->src + src_off), .length = len, .lkey = lp->src_mr->lkey};
+    struct ibv_send_wr sw = {.wr_id = id,
+                             .sg_list = &ss,
+                             .num_sge = len ? 1 : 0,
+                             .opcode = IBV_WR_SEND,
+                             .send_flags = IBV_SEND_SIGNALED},
+                       *sbad = NULL;
+    rc = ibv_post_send(lp->tx, &sw, &sbad);
+    return rc ? -rc : 0;
+}
+
+/* The sends' completions, without blocking: 0, or -ECONNRESET on an error one. */
+static int
+loop_reap(niqlr_verbs_loop *lp) {
+    struct ibv_wc wc[8];
+    for (;;) {
+        int n = ibv_poll_cq(lp->scq, 8, wc);
+        if (n < 0) {
+            return -EIO;
+        }
+        for (int k = 0; k < n; ++k) {
+            if (wc[k].status != IBV_WC_SUCCESS) {
+                lp->dead = 1;
+                return -ECONNRESET;
+            }
+        }
+        if (n < 8) {
+            return 0;
+        }
+    }
+}
+
+/* One queued event, consumed without blocking (the channel fd is non-blocking): 1 consumed, 0 none.
+ */
+static int
+loop_event(niqlr_verbs_loop *lp) {
+    niqlr_ibv *I = &lp->d->vd->I;
+    struct ibv_cq *cq = NULL;
+    void *ctx = NULL;
+    if (I->get_cq_event(lp->ch, &cq, &ctx) != 0) {
+        return 0;
+    }
+    lp->armed = 0; /* an event disarms the CQ */
+    if (++lp->unacked >= ACK_BATCH) {
+        I->ack_cq_events(lp->rcq, lp->unacked);
+        lp->unacked = 0;
+    }
+    return 1;
+}
+
+/* rcq's next completion is the receive with wr_id id: 1 got it, 0 none yet, < 0 an error
+ * completion. */
+static int
+loop_check(niqlr_verbs_loop *lp, uint64_t id) {
+    struct ibv_wc wc;
+    int n = ibv_poll_cq(lp->rcq, 1, &wc);
+    if (n <= 0) {
+        return n < 0 ? -EIO : 0;
+    }
+    if (wc.status != IBV_WC_SUCCESS) {
+        lp->dead = 1;
+        return -ECONNRESET;
+    }
+    if (wc.opcode != IBV_WC_RECV ||
+        wc.wr_id != id) { /* one copy at a time; one QP's receives complete in order */
+        lp->dead = 1;
+        return -EPROTO;
+    }
+    return 1;
+}
+
+/* Wait for the receive with wr_id id, by NIQL's wait rule: check; arm; re-check; park on the
+ * channel; consume the event; check. An event left queued by the last copy's arm is drained first,
+ * so it costs no wake here. */
+static int
+loop_wait(niqlr_verbs_loop *lp, uint64_t id, uint64_t deadline_ns) {
+    if (lp->armed) {
+        loop_event(lp);
+    }
+    for (;;) {
+        int r = loop_check(lp, id); /* check */
+        if (r) {
+            return r < 0 ? r : 0;
+        }
+        if (!lp->armed) {
+            if (ibv_req_notify_cq(lp->rcq, 0)) {
+                return -EIO;
+            }
+            lp->armed = 1;
+            if ((r = loop_check(lp, id))) { /* re-check: it may have come before the arm */
+                return r < 0 ? r : 0;
+            }
+        }
+        struct pollfd pf = {.fd = lp->ch->fd, .events = POLLIN, .revents = 0};
+        int pr = niql__poll(&pf, 1, deadline_ns); /* park */
+        if (pr == 0) { /* the deadline: one last check */
+            r = loop_check(lp, id);
+            return r > 0 ? 0 : (r < 0 ? r : -ETIMEDOUT);
+        }
+        if (pr < 0 && pr != -EINTR) {
+            return pr;
+        }
+        if (pr > 0) {
+            loop_event(lp);
+        }
+    }
+}
+
+void
+niqlr_verbs_loop_close(niqlr_verbs_loop *lp) {
+    if (!lp) {
+        return;
+    }
+    niqlr_ibv *I = &lp->d->vd->I;
+    if (lp->unacked && lp->rcq) {
+        I->ack_cq_events(lp->rcq,
+                         lp->unacked); /* before the destroy: real libibverbs hangs otherwise */
+    }
+    if (lp->tx) {
+        I->destroy_qp(lp->tx);
+    }
+    if (lp->rx) {
+        I->destroy_qp(lp->rx);
+    }
+    if (lp->rcq) {
+        I->destroy_cq(lp->rcq);
+    }
+    if (lp->scq) {
+        I->destroy_cq(lp->scq);
+    }
+    if (lp->src_mr) {
+        I->dereg_mr(lp->src_mr);
+    }
+    if (lp->dst_mr) {
+        I->dereg_mr(lp->dst_mr);
+    }
+    if (lp->ch) {
+        I->destroy_comp_channel(lp->ch);
+    }
+    free(lp);
+}
+
+int
+niqlr_verbs_loop_open(niql_remote_domain *d,
+                      void *src,
+                      size_t src_len,
+                      void *dst,
+                      size_t dst_len,
+                      size_t max_copy,
+                      uint64_t deadline_ns,
+                      niqlr_verbs_loop **out) {
+    if (!d || !src || !dst || !src_len || !dst_len || !max_copy || !out) {
+        return -EINVAL;
+    }
+    *out = NULL;
+    struct niqlr_verbs_dom *v = d->vd;
+    if (!v || !(d->offers & NIQL_REMOTE_VERBS)) {
+        return -ENODEV;
+    }
+    /* the card cannot send a whole copy in one message */
+    if (v->max_msg && v->max_msg < max_copy) {
+        return -EMSGSIZE;
+    }
+    /* Both regions stay pinned while the loop lives. */
+    uint32_t have = niqlr_sys_memlock_kib();
+    uint64_t need = (src_len + dst_len) / 1024u + memlock_need_kib(d);
+    if (have != UINT32_MAX && niqlr_memlock_floor_override != 0 && need > have) {
+        return -ENOMEM;
+    }
+    niqlr_verbs_loop *lp = calloc(1, sizeof *lp);
+    if (!lp) {
+        return -ENOMEM;
+    }
+    lp->d = d;
+    lp->src = src, lp->src_len = src_len, lp->dst = dst, lp->dst_len = dst_len;
+    niqlr_ibv *I = &v->I;
+    int r = -EIO;
+    lp->ch = I->create_comp_channel(v->ctx);
+    if (!lp->ch) {
+        goto sys_fail;
+    }
+    int fl = fcntl(lp->ch->fd, F_GETFL);
+    if (fl < 0 || fcntl(lp->ch->fd, F_SETFL, fl | O_NONBLOCK) < 0) {
+        goto sys_fail;
+    }
+    lp->scq = I->create_cq(v->ctx, (int)(2 * LOOP_DEPTH), NULL, NULL, v->vector);
+    lp->rcq = lp->scq ? I->create_cq(v->ctx, (int)(2 * LOOP_DEPTH), NULL, lp->ch, v->vector) : NULL;
+    if (!lp->scq || !lp->rcq) {
+        goto sys_fail;
+    }
+    lp->src_mr = I->reg_mr(v->pd, src, src_len, IBV_ACCESS_LOCAL_WRITE);
+    lp->dst_mr = lp->src_mr ? I->reg_mr(v->pd, dst, dst_len, IBV_ACCESS_LOCAL_WRITE) : NULL;
+    if (!lp->src_mr || !lp->dst_mr) {
+        r = errno ? -errno : -ENOMEM;
+        goto fail;
+    }
+    struct ibv_qp_init_attr ia = {.send_cq = lp->scq,
+                                  .recv_cq = lp->scq, /* tx never receives */
+                                  .cap = {.max_send_wr = LOOP_DEPTH,
+                                          .max_recv_wr = LOOP_DEPTH,
+                                          .max_send_sge = 1,
+                                          .max_recv_sge = 1,
+                                          .max_inline_data = 0},
+                                  .qp_type = IBV_QPT_RC,
+                                  .sq_sig_all = 0};
+    lp->tx = I->create_qp(v->pd, &ia);
+    ia.cap.max_inline_data = 0; /* create_qp writes back what it allows */
+    ia.recv_cq = lp->rcq; /* rx never sends; its receives are the ones a wait parks for */
+    lp->rx = lp->tx ? I->create_qp(v->pd, &ia) : NULL;
+    if (!lp->tx || !lp->rx) {
+        goto sys_fail;
+    }
+    uint32_t psn[2] = {0, 0};
+    if (niqlr_random(psn, sizeof psn) != 0) {
+        psn[0] = 0x2a5a5, psn[1] = 0x15a5a;
+    }
+    lp->tx_psn = psn[0] & 0xffffffu, lp->rx_psn = psn[1] & 0xffffffu;
+    if ((r = loop_move(lp, lp->tx, lp->tx_psn, lp->rx->qp_num, lp->rx_psn)) < 0 ||
+        (r = loop_move(lp, lp->rx, lp->rx_psn, lp->tx->qp_num, lp->tx_psn)) < 0) {
+        goto fail;
+    }
+    /* The hello: one empty message through the loopback, so a card that cannot loop back fails
+     * here. */
+    lp->next_id = 1;
+    if ((r = loop_post(lp, 0, 0, 0, lp->next_id)) < 0 ||
+        (r = loop_wait(lp, lp->next_id, deadline_ns)) < 0) {
+        goto fail;
+    }
+    lp->next_id++;
+    *out = lp;
+    return 0;
+sys_fail:
+    r = errno ? -errno : -EIO;
+fail:
+    niqlr_verbs_loop_close(lp);
+    return r;
+}
+
+int
+niqlr_verbs_loop_copy(niqlr_verbs_loop *lp,
+                      size_t src_off,
+                      size_t dst_off,
+                      uint32_t len,
+                      uint64_t deadline_ns) {
+    if (!lp || src_off > lp->src_len || len > lp->src_len - src_off || dst_off > lp->dst_len ||
+        len > lp->dst_len - dst_off) {
+        return -EINVAL;
+    }
+    if (lp->dead) {
+        return -ECONNRESET;
+    }
+    int r = loop_reap(lp); /* the last copy's send, without blocking */
+    if (r < 0) {
+        return r;
+    }
+    uint64_t id = lp->next_id++;
+    r = loop_post(lp, src_off, dst_off, len, id);
+    return r < 0 ? r : loop_wait(lp, id, deadline_ns);
+}
+
+/* ---------------------------------------------------------------- the team's remote links */
+
+#define RL_FRAME_ROOM 64u /* a frame receive's room: a frame is 40 bytes */
+#define RL_CONTROL 4u /* the writer's sends per link beyond its credits: HELLO, PING, BYE */
+/* A reader's frames in flight: its credits (at most its slots, 64) and the rest. */
+#define RL_FRAMES 128u
+#define RL_SIGNAL_EVERY 4u /* a reader signals every 4th frame; errors complete regardless */
+
+struct niqlr_verbs_rhub {
+    niql_remote_domain *d;
+    struct ibv_comp_channel *ch;
+    struct ibv_cq *scq; /* the sends': armed only while the writer drains */
+    struct ibv_cq *rcq; /* the frames': armed only while the writer waits for one */
+    struct ibv_mr *src_mr, *rx_mr;
+    uint8_t *src, *rx;
+    size_t src_len;
+    uint32_t links, depth;
+    struct ibv_qp **qp;
+    uint32_t *psn;
+    /* per link: 1 an error completion came, or its send's completion poll failed (its sends stop;
+     * the others' go on); 2 a post it refused (the queue pair is not in error: its BYE is tried) */
+    uint8_t *dead;
+    uint64_t out; /* sends posted, not completed */
+    uint32_t unacked_s, unacked_r; /* events read, not acknowledged, per CQ */
+    int armed_s, armed_r;
+    int32_t failed; /* the link of the first failure (dead), -1 none */
+};
+
+struct niqlr_verbs_rlink {
+    niql_remote_domain *d;
+    struct ibv_comp_channel *ch;
+    struct ibv_cq *scq; /* the frames' sends: polled only */
+    struct ibv_cq *rcq; /* the messages: on the channel, armed only while the reader waits */
+    struct ibv_qp *qp;
+    struct ibv_mr *mr;
+    uint8_t *slots;
+    size_t stride;
+    uint32_t n, max_slots, psn, unacked, unsig;
+    int armed, dead;
+};
+
+static size_t
+page_round(size_t len, size_t *align) {
+    long page = sysconf(_SC_PAGESIZE);
+    *align = page > 0 ? (size_t)page : 4096;
+    return (len + *align - 1) / *align * *align;
+}
+
+/* len more bytes to pin on d's card: -ENOMEM when RLIMIT_MEMLOCK cannot hold them, as LB checks. */
+static int
+memlock_room(const niql_remote_domain *d, size_t len) {
+    uint32_t have = niqlr_sys_memlock_kib();
+    uint64_t need = len / 1024u + memlock_need_kib(d);
+    return have != UINT32_MAX && niqlr_memlock_floor_override != 0 && need > have ? -ENOMEM : 0;
+}
+
+static int
+nonblocking(int fd) {
+    int fl = fcntl(fd, F_GETFL);
+    return fl < 0 || fcntl(fd, F_SETFL, fl | O_NONBLOCK) < 0 ? -1 : 0;
+}
+
+void
+niqlr_verbs_rhub_close(niqlr_verbs_rhub *h) {
+    if (!h) {
+        return;
+    }
+    niqlr_ibv *I = &h->d->vd->I;
+    if (h->unacked_s && h->scq) { /* before the destroy: real libibverbs hangs otherwise */
+        I->ack_cq_events(h->scq, h->unacked_s);
+    }
+    if (h->unacked_r && h->rcq) {
+        I->ack_cq_events(h->rcq, h->unacked_r);
+    }
+    for (uint32_t i = 0; h->qp && i < h->links; i++) {
+        if (h->qp[i]) {
+            I->destroy_qp(h->qp[i]);
+        }
+    }
+    if (h->rcq) {
+        I->destroy_cq(h->rcq);
+    }
+    if (h->scq) {
+        I->destroy_cq(h->scq);
+    }
+    if (h->src_mr) {
+        I->dereg_mr(h->src_mr);
+    }
+    if (h->rx_mr) {
+        I->dereg_mr(h->rx_mr);
+    }
+    if (h->ch) {
+        I->destroy_comp_channel(h->ch);
+    }
+    free(h->qp);
+    free(h->psn);
+    free(h->dead);
+    free(h->rx);
+    free(h);
+}
+
+int
+niqlr_verbs_rhub_open(niql_remote_domain *d,
+                      void *src,
+                      size_t src_len,
+                      uint32_t links,
+                      uint32_t depth,
+                      size_t max_send,
+                      niqlr_verbs_rhub **out) {
+    if (!d || !src || !src_len || !links || !depth || !max_send || !out) {
+        return -EINVAL;
+    }
+    *out = NULL;
+    struct niqlr_verbs_dom *v = d->vd;
+    if (!v || !(d->offers & NIQL_REMOTE_VERBS)) {
+        return -ENODEV;
+    }
+    if (v->max_msg && v->max_msg < max_send) { /* the card cannot send a whole slot */
+        return -EMSGSIZE;
+    }
+    size_t align, rx_len = page_round((size_t)links * depth * RL_FRAME_ROOM, &align);
+    if (memlock_room(d, src_len + rx_len) < 0) {
+        return -ENOMEM;
+    }
+    niqlr_verbs_rhub *h = calloc(1, sizeof *h);
+    if (!h) {
+        return -ENOMEM;
+    }
+    h->d = d, h->src = src, h->src_len = src_len, h->links = links, h->depth = depth;
+    h->failed = -1;
+    niqlr_ibv *I = &v->I;
+    int r = -ENOMEM;
+    h->qp = calloc(links, sizeof *h->qp);
+    h->psn = calloc(links, sizeof *h->psn);
+    h->dead = calloc(links, sizeof *h->dead);
+    h->rx = aligned_alloc(align, rx_len);
+    if (!h->qp || !h->psn || !h->dead || !h->rx) {
+        goto fail;
+    }
+    memset(h->rx, 0, rx_len);
+    h->ch = I->create_comp_channel(v->ctx);
+    if (!h->ch || nonblocking(h->ch->fd) < 0) {
+        goto sys_fail;
+    }
+    h->scq = I->create_cq(v->ctx, (int)(links * (depth + RL_CONTROL)), NULL, h->ch, v->vector);
+    h->rcq =
+        h->scq ? I->create_cq(v->ctx, (int)(links * depth + 1u), NULL, h->ch, v->vector) : NULL;
+    if (!h->scq || !h->rcq) {
+        goto sys_fail;
+    }
+    h->src_mr = I->reg_mr(v->pd, src, src_len, IBV_ACCESS_LOCAL_WRITE);
+    h->rx_mr = h->src_mr ? I->reg_mr(v->pd, h->rx, rx_len, IBV_ACCESS_LOCAL_WRITE) : NULL;
+    if (!h->src_mr || !h->rx_mr) {
+        r = errno ? -errno : -ENOMEM;
+        goto fail;
+    }
+    for (uint32_t i = 0; i < links; i++) {
+        struct ibv_qp_init_attr ia = {.send_cq = h->scq,
+                                      .recv_cq = h->rcq,
+                                      .cap = {.max_send_wr = depth + RL_CONTROL,
+                                              .max_recv_wr = depth,
+                                              .max_send_sge = 1,
+                                              .max_recv_sge = 1,
+                                              .max_inline_data = 0},
+                                      .qp_type = IBV_QPT_RC,
+                                      .sq_sig_all = 0};
+        h->qp[i] = I->create_qp(v->pd, &ia);
+        if (!h->qp[i]) {
+            goto sys_fail;
+        }
+        uint32_t psn;
+        if ((r = qp_init(d, h->qp[i])) < 0 || (r = niqlr_random(&psn, sizeof psn)) < 0) {
+            goto fail;
+        }
+        h->psn[i] = psn & 0xffffffu;
+    }
+    *out = h;
+    return 0;
+sys_fail:
+    r = errno ? -errno : -EIO;
+fail:
+    niqlr_verbs_rhub_close(h);
+    return r;
+}
+
+void
+niqlr_verbs_rhub_addr(const niqlr_verbs_rhub *h, uint32_t link, niqlr_rl_addr *out) {
+    if (h && out && link < h->links) {
+        own_addr(h->d, h->qp[link]->qp_num, h->psn[link], out);
+    }
+}
+
+static int
+rhub_post_frame(niqlr_verbs_rhub *h, uint32_t link, uint32_t j) {
+    struct ibv_sge s = {.addr = (uintptr_t)(h->rx + ((size_t)link * h->depth + j) * RL_FRAME_ROOM),
+                        .length = RL_FRAME_ROOM,
+                        .lkey = h->rx_mr->lkey};
+    struct ibv_recv_wr w = {.wr_id = (uint64_t)link << 32 | j, .sg_list = &s, .num_sge = 1},
+                       *bad = NULL;
+    int rc = ibv_post_recv(h->qp[link], &w, &bad);
+    return rc ? -rc : 0;
+}
+
+int
+niqlr_verbs_rhub_connect(niqlr_verbs_rhub *h, uint32_t link, const niqlr_rl_addr *peer) {
+    if (!h || !peer || link >= h->links) {
+        return -EINVAL;
+    }
+    for (uint32_t j = 0; j < h->depth; j++) { /* before RTR: no frame can find none */
+        int r = rhub_post_frame(h, link, j);
+        if (r < 0) {
+            return r;
+        }
+    }
+    return qp_rts(h->d, h->qp[link], h->psn[link], peer);
+}
+
+/* An error completion on link i: that link is dead, and the first one is the hub's failure. */
+static void
+rhub_link_failed(niqlr_verbs_rhub *h, uint32_t i) {
+    if (i < h->links) {
+        h->dead[i] = 1;
+    }
+    if (h->failed < 0) {
+        h->failed = (int32_t)i;
+    }
+}
+
+/* The sends' completions, without waiting: 0, or -ECONNRESET once any failed. */
+static int
+rhub_reap(niqlr_verbs_rhub *h) {
+    struct ibv_wc wc[16];
+    for (;;) {
+        int n = ibv_poll_cq(h->scq, 16, wc);
+        if (n < 0) {
+            return -EIO;
+        }
+        for (int k = 0; k < n; ++k) {
+            h->out -= h->out > 0;
+            if (wc[k].status != IBV_WC_SUCCESS) {
+                rhub_link_failed(h, (uint32_t)(wc[k].wr_id >> 32));
+            }
+        }
+        if (n < 16) {
+            return h->failed >= 0 ? -ECONNRESET : 0;
+        }
+    }
+}
+
+int
+niqlr_verbs_rhub_send(niqlr_verbs_rhub *h, uint32_t link, size_t off, uint32_t len, uint32_t imm) {
+    if (!h || link >= h->links || off > h->src_len || len > h->src_len - off) {
+        return -EINVAL;
+    }
+    /* Only this link's own death stops its copy, data or control: whether a publish goes ahead is
+     * decided once, by its caller, before any link has it, so no reader has a message from both the
+     * team and the stock path; and a retiring writer's BYE reaches every live link, and a link that
+     * only refused a post (its BYE is control, without data). A completion poll that fails (a CQ
+     * error) fails this link, which then misses this copy: as an error completion does, so the
+     * next publish fails, and its reader can't take a later message for this one. */
+    const int r = rhub_reap(h);
+    if (r == -EIO) {
+        rhub_link_failed(h, link);
+        return r;
+    }
+    if (h->dead[link] && !(h->dead[link] == 2 && !len)) {
+        return -ECONNRESET;
+    }
+    struct ibv_sge s = {.addr = (uintptr_t)(h->src + off), .length = len, .lkey = h->src_mr->lkey};
+    struct ibv_send_wr w = {.wr_id = (uint64_t)link << 32,
+                            .sg_list = &s,
+                            .num_sge = len ? 1 : 0,
+                            .opcode = IBV_WR_SEND_WITH_IMM,
+                            .send_flags = IBV_SEND_SIGNALED,
+                            .imm_data = htonl(imm)},
+                       *bad = NULL;
+    int rc = ibv_post_send(h->qp[link], &w, &bad);
+    if (rc) {
+        /* A post this link refused (its send queue's state, or a full queue the credits should
+         * rule out): the link is gone for data, as after an error completion, though its queue pair
+         * is not in error, so a later BYE is still tried. The provider's errno is said here; the
+         * caller sees the link's failure rather than an EINVAL it would take as its own. */
+        if (!h->dead[link]) {
+            niql__log(NIQL_LOG_WARN,
+                      "niql_remote: a team link (%u) refused a post (%s): the link is down",
+                      link,
+                      niqlr_errno_name(-rc));
+        }
+        rhub_link_failed(h, link);
+        if (h->dead[link] == 1 && len) { /* refused, not errored: control may still go */
+            h->dead[link] = 2;
+        }
+        return -ECONNRESET;
+    }
+    h->out++;
+    return 0;
+}
+
+/* One frame, without waiting: 1 with *link and *f, 0 none, < 0 an error. */
+static int
+rhub_check(niqlr_verbs_rhub *h, uint32_t *link, niqlr_rl_frame *f) {
+    int r = rhub_reap(h);
+    if (r < 0) {
+        *link = (uint32_t)h->failed;
+        return r;
+    }
+    struct ibv_wc wc;
+    int n = ibv_poll_cq(h->rcq, 1, &wc);
+    if (n <= 0) {
+        return n < 0 ? -EIO : 0;
+    }
+    uint32_t i = (uint32_t)(wc.wr_id >> 32), j = (uint32_t)wc.wr_id;
+    if (i >= h->links || j >= h->depth) {
+        return -EPROTO;
+    }
+    *link = i;
+    if (wc.status != IBV_WC_SUCCESS) {
+        rhub_link_failed(h, i);
+        return -ECONNRESET;
+    }
+    if (wc.byte_len != sizeof *f) { /* a frame of another size: the link still carries */
+        if (h->failed < 0) {
+            h->failed = (int32_t)i;
+        }
+        return -EPROTO;
+    }
+    memcpy(f, h->rx + ((size_t)i * h->depth + j) * RL_FRAME_ROOM, sizeof *f);
+    r = rhub_post_frame(h, i, j);
+    return r < 0 ? r : 1;
+}
+
+/* One queued event, consumed without blocking: 1 consumed, 0 none. */
+static int
+rhub_event(niqlr_verbs_rhub *h) {
+    niqlr_ibv *I = &h->d->vd->I;
+    struct ibv_cq *cq = NULL;
+    void *ctx = NULL;
+    if (I->get_cq_event(h->ch, &cq, &ctx) != 0) {
+        return 0;
+    }
+    int *armed = cq == h->scq ? &h->armed_s : &h->armed_r; /* an event disarms its CQ */
+    uint32_t *unacked = cq == h->scq ? &h->unacked_s : &h->unacked_r;
+    *armed = 0;
+    if (++*unacked >= ACK_BATCH) {
+        I->ack_cq_events(cq, *unacked);
+        *unacked = 0;
+    }
+    return 1;
+}
+
+/* Arm the frames' CQ where it is not armed: 0, or -EIO. The sends' CQ stays unarmed: each signaled
+ * send would wake a waiting writer once, for nothing it waits for. A send that fails still ends
+ * the wait: its link's error state flushes the link's frame receives onto this CQ. */
+static int
+rhub_arm_frames(niqlr_verbs_rhub *h) {
+    if (!h->armed_r) {
+        if (ibv_req_notify_cq(h->rcq, 0)) {
+            return -EIO;
+        }
+        h->armed_r = 1;
+    }
+    return 0;
+}
+
+/* Park on the channel until an event or deadline_ns: 1 an event (consumed), 0 the deadline, or
+ * -errno. */
+static int
+rhub_park(niqlr_verbs_rhub *h, uint64_t deadline_ns) {
+    struct pollfd pf = {.fd = h->ch->fd, .events = POLLIN, .revents = 0};
+    int pr = niql__poll(&pf, 1, deadline_ns);
+    if (pr > 0) {
+        while (rhub_event(h)) {}
+        return 1;
+    }
+    return pr == -EINTR ? 1 : pr; /* a signal: check, then park again to the same deadline */
+}
+
+int
+niqlr_verbs_rhub_frame(niqlr_verbs_rhub *h,
+                       uint64_t deadline_ns,
+                       uint32_t *link,
+                       niqlr_rl_frame *f) {
+    if (!h || !link || !f) {
+        return -EINVAL;
+    }
+    while (rhub_event(h)) { /* events the last wait's arms left queued cost no wake here */
+    }
+    for (;;) {
+        int r = rhub_check(h, link, f); /* check */
+        if (r) {
+            return r < 0 ? r : 0;
+        }
+        if (!deadline_ns) {
+            return -EAGAIN;
+        }
+        if ((r = rhub_arm_frames(h)) < 0) {
+            return r;
+        }
+        if ((r = rhub_check(h, link, f))) { /* re-check: it may have come before the arm */
+            return r < 0 ? r : 0;
+        }
+        if ((r = rhub_park(h, deadline_ns)) <= 0) { /* park */
+            if (r < 0) {
+                return r;
+            }
+            r = rhub_check(h, link, f); /* the deadline: one last check */
+            return r > 0 ? 0 : (r < 0 ? r : -ETIMEDOUT);
+        }
+    }
+}
+
+int
+niqlr_verbs_rhub_drain(niqlr_verbs_rhub *h, uint64_t deadline_ns) {
+    if (!h) {
+        return -EINVAL;
+    }
+    while (rhub_event(h)) {}
+    /* Every send, a failed link's included (its error state completes the rest): a dead link must
+     * not cut short the wait for the live links' BYEs. */
+    for (;;) {
+        int r = rhub_reap(h);
+        if (r == -EIO || !h->out) {
+            return r;
+        }
+        if (!h->armed_s) {
+            if (ibv_req_notify_cq(h->scq, 0)) {
+                return -EIO;
+            }
+            h->armed_s = 1;
+        }
+        if ((r = rhub_reap(h)) == -EIO || !h->out) {
+            return r;
+        }
+        if ((r = rhub_park(h, deadline_ns)) <= 0) {
+            if (r < 0) {
+                return r;
+            }
+            r = rhub_reap(h);
+            return r == -EIO ? r : (h->out ? -ETIMEDOUT : r);
+        }
+    }
+}
+
+int32_t
+niqlr_verbs_rhub_failed(const niqlr_verbs_rhub *h) {
+    return h ? h->failed : -1;
+}
+
+void
+niqlr_verbs_rlink_close(niqlr_verbs_rlink *l) {
+    if (!l) {
+        return;
+    }
+    niqlr_ibv *I = &l->d->vd->I;
+    if (l->unacked && l->rcq) { /* before the destroy: real libibverbs hangs otherwise */
+        I->ack_cq_events(l->rcq, l->unacked);
+    }
+    if (l->qp) {
+        I->destroy_qp(l->qp);
+    }
+    if (l->rcq) {
+        I->destroy_cq(l->rcq);
+    }
+    if (l->scq) {
+        I->destroy_cq(l->scq);
+    }
+    if (l->mr) {
+        I->dereg_mr(l->mr);
+    }
+    if (l->ch) {
+        I->destroy_comp_channel(l->ch);
+    }
+    free(l);
+}
+
+int
+niqlr_verbs_rlink_open(niql_remote_domain *d, uint32_t max_slots, niqlr_verbs_rlink **out) {
+    if (!d || !max_slots || !out) {
+        return -EINVAL;
+    }
+    *out = NULL;
+    struct niqlr_verbs_dom *v = d->vd;
+    if (!v || !(d->offers & NIQL_REMOTE_VERBS)) {
+        return -ENODEV;
+    }
+    niqlr_verbs_rlink *l = calloc(1, sizeof *l);
+    if (!l) {
+        return -ENOMEM;
+    }
+    l->d = d, l->max_slots = max_slots;
+    niqlr_ibv *I = &v->I;
+    int r = -EIO;
+    l->ch = I->create_comp_channel(v->ctx);
+    if (!l->ch || nonblocking(l->ch->fd) < 0) {
+        goto sys_fail;
+    }
+    l->scq = I->create_cq(v->ctx, (int)RL_FRAMES, NULL, NULL, v->vector);
+    l->rcq = l->scq ? I->create_cq(v->ctx, (int)max_slots + 1, NULL, l->ch, v->vector) : NULL;
+    if (!l->scq || !l->rcq) {
+        goto sys_fail;
+    }
+    struct ibv_qp_init_attr ia = {.send_cq = l->scq,
+                                  .recv_cq = l->rcq,
+                                  .cap = {.max_send_wr = RL_FRAMES,
+                                          .max_recv_wr = max_slots,
+                                          .max_send_sge = 1,
+                                          .max_recv_sge = 1,
+                                          .max_inline_data = sizeof(niqlr_rl_frame)},
+                                  .qp_type = IBV_QPT_RC,
+                                  .sq_sig_all = 0};
+    l->qp = I->create_qp(v->pd, &ia);
+    if (!l->qp) {
+        goto sys_fail;
+    }
+    if (ia.cap.max_inline_data < sizeof(niqlr_rl_frame)) { /* frames go inline */
+        r = -EMSGSIZE;
+        goto fail;
+    }
+    uint32_t psn;
+    if ((r = qp_init(d, l->qp)) < 0 || (r = niqlr_random(&psn, sizeof psn)) < 0) {
+        goto fail;
+    }
+    l->psn = psn & 0xffffffu;
+    *out = l;
+    return 0;
+sys_fail:
+    r = errno ? -errno : -EIO;
+fail:
+    niqlr_verbs_rlink_close(l);
+    return r;
+}
+
+void
+niqlr_verbs_rlink_addr(const niqlr_verbs_rlink *l, niqlr_rl_addr *out) {
+    if (l && out) {
+        own_addr(l->d, l->qp->qp_num, l->psn, out);
+    }
+}
+
+int
+niqlr_verbs_rlink_repost(niqlr_verbs_rlink *l, uint32_t slot) {
+    if (!l || !l->mr || slot >= l->n) {
+        return -EINVAL;
+    }
+    struct ibv_sge s = {.addr = (uintptr_t)(l->slots + (size_t)slot * l->stride),
+                        .length = (uint32_t)l->stride,
+                        .lkey = l->mr->lkey};
+    struct ibv_recv_wr w = {.wr_id = slot, .sg_list = &s, .num_sge = 1}, *bad = NULL;
+    int rc = ibv_post_recv(l->qp, &w, &bad);
+    return rc ? -rc : 0;
+}
+
+int
+niqlr_verbs_rlink_slots(niqlr_verbs_rlink *l, void *slots, size_t stride, uint32_t n) {
+    if (!l || !slots || !stride || stride > UINT32_MAX || !n || n > l->max_slots || l->mr) {
+        return -EINVAL;
+    }
+    const struct niqlr_verbs_dom *v = l->d->vd;
+    if (v->max_msg && v->max_msg < stride) { /* the card cannot take a whole slot */
+        return -EMSGSIZE;
+    }
+    if (memlock_room(l->d, stride * n) < 0) {
+        return -ENOMEM;
+    }
+    l->mr = l->d->vd->I.reg_mr(l->d->vd->pd, slots, stride * n, IBV_ACCESS_LOCAL_WRITE);
+    if (!l->mr) {
+        return errno ? -errno : -ENOMEM;
+    }
+    l->slots = slots, l->stride = stride, l->n = n;
+    for (uint32_t k = 0; k < n; k++) { /* in slot order: the k-th message lands in slot k */
+        int r = niqlr_verbs_rlink_repost(l, k);
+        if (r < 0) {
+            return r;
+        }
+    }
+    return 0;
+}
+
+int
+niqlr_verbs_rlink_connect(niqlr_verbs_rlink *l, const niqlr_rl_addr *peer) {
+    return !l || !peer ? -EINVAL : qp_rts(l->d, l->qp, l->psn, peer);
+}
+
+/* The next message without waiting: 1 with its slot, length and immediate; 0 none; < 0 an error
+ * (the link is dead). */
+static int
+rlink_check(niqlr_verbs_rlink *l, uint32_t *slot, uint32_t *len, uint32_t *imm) {
+    struct ibv_wc wc;
+    int n = ibv_poll_cq(l->rcq, 1, &wc);
+    if (n <= 0) {
+        return n < 0 ? -EIO : 0;
+    }
+    if (wc.status != IBV_WC_SUCCESS) {
+        l->dead = 1;
+        return -ECONNRESET;
+    }
+    if (wc.opcode != IBV_WC_RECV || wc.wr_id >= l->n) {
+        l->dead = 1;
+        return -EPROTO;
+    }
+    *slot = (uint32_t)wc.wr_id;
+    *len = wc.byte_len;
+    *imm = (wc.wc_flags & IBV_WC_WITH_IMM) ? ntohl(wc.imm_data) : 0;
+    return 1;
+}
+
+static int
+rlink_event(niqlr_verbs_rlink *l) {
+    niqlr_ibv *I = &l->d->vd->I;
+    struct ibv_cq *cq = NULL;
+    void *ctx = NULL;
+    if (I->get_cq_event(l->ch, &cq, &ctx) != 0) {
+        return 0;
+    }
+    l->armed = 0;
+    if (++l->unacked >= ACK_BATCH) {
+        I->ack_cq_events(l->rcq, l->unacked);
+        l->unacked = 0;
+    }
+    return 1;
+}
+
+int
+niqlr_verbs_rlink_wait(niqlr_verbs_rlink *l,
+                       uint64_t deadline_ns,
+                       uint32_t *slot,
+                       uint32_t *len,
+                       uint32_t *imm) {
+    if (!l || !slot || !len || !imm) {
+        return -EINVAL;
+    }
+    if (l->armed) {
+        rlink_event(l); /* the last wait's arm may have left one queued */
+    }
+    for (;;) {
+        /* check: what landed before a failure comes first */
+        int r = rlink_check(l, slot, len, imm);
+        if (r) {
+            return r < 0 ? r : 0;
+        }
+        if (l->dead) { /* nothing left, and nothing more can come */
+            return -ECONNRESET;
+        }
+        if (!l->armed) {
+            if (ibv_req_notify_cq(l->rcq, 0)) {
+                return -EIO;
+            }
+            l->armed = 1;
+            if ((r = rlink_check(l, slot, len, imm))) { /* re-check */
+                return r < 0 ? r : 0;
+            }
+        }
+        struct pollfd pf = {.fd = l->ch->fd, .events = POLLIN, .revents = 0};
+        int pr = niql__poll(&pf, 1, deadline_ns); /* park */
+        if (pr == 0) { /* the deadline: one last check */
+            r = rlink_check(l, slot, len, imm);
+            return r > 0 ? 0 : (r < 0 ? r : -ETIMEDOUT);
+        }
+        if (pr < 0 && pr != -EINTR) {
+            return pr;
+        }
+        if (pr > 0) {
+            rlink_event(l);
+        }
+    }
+}
+
+int
+niqlr_verbs_rlink_frame(niqlr_verbs_rlink *l, const niqlr_rl_frame *f) {
+    if (!l || !f) {
+        return -EINVAL;
+    }
+    struct ibv_wc wc[8];
+    for (int n = 8; n == 8 && !l->dead;) { /* the earlier frames, without waiting */
+        if ((n = ibv_poll_cq(l->scq, 8, wc)) < 0) {
+            return -EIO;
+        }
+        for (int k = 0; k < n; ++k) {
+            l->dead |= wc[k].status != IBV_WC_SUCCESS;
+        }
+    }
+    if (l->dead) {
+        return -ECONNRESET;
+    }
+    int sig = ++l->unsig >= RL_SIGNAL_EVERY;
+    if (sig) {
+        l->unsig = 0;
+    }
+    struct ibv_sge s = {.addr = (uintptr_t)f, .length = sizeof *f, .lkey = 0};
+    struct ibv_send_wr w = {.wr_id = 0,
+                            .sg_list = &s,
+                            .num_sge = 1,
+                            .opcode = IBV_WR_SEND,
+                            .send_flags = IBV_SEND_INLINE | (sig ? IBV_SEND_SIGNALED : 0u)},
+                       *bad = NULL;
+    int rc = ibv_post_send(l->qp, &w, &bad);
+    return rc ? -rc : 0;
 }
 
 #endif /* NIQL_REMOTE_HAVE_VERBS */
