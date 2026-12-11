@@ -98,6 +98,8 @@ struct SparseCacheShape
     //! Sub-slots one page divides into. One when the life cycle has no fetch path, so the
     //! page and the unit coincide.
     int unitsPerPage = 1;
+    //! Whether a partially written unit is resident and written back each step.
+    bool includePartialUnits = false;
     //! Sparse buffers this life cycle has.
     int buffers = 0;
     //! Units a step selects per buffer.
@@ -163,8 +165,26 @@ public:
         return mCudaContext;
     }
 
-    // Clear all reusable (committed) blocks from the radix tree.
+    //! Clear reusable blocks. Reject living caches except private, noncommitting graph padding.
     void clearReusableBlocks();
+
+    //! Monotonic reuse epoch. Advances on tree reset and before preserve-mode sleep eviction.
+    [[nodiscard]] uint64_t getReuseStateVersion() const;
+
+    //! Suspend living caches and release GPU backing while retaining their logical state.
+    //! Discard also releases HOST backing, invalidates reusable blocks, and releases stats-excluded cache pages in
+    //! place.
+    void releaseGpuMemory(bool discard = false);
+
+    //! Check capacity after the specified internal caches retire, without changing cache state.
+    void validateMemoryRelease(bool discard = false, std::vector<std::shared_ptr<KvCache>> const& retiring = {}) const;
+
+    //! Whether native backing, caches and Batch bindings are usable. Not serving readiness.
+    [[nodiscard]] bool isMemoryReady() const;
+
+    //! Restore backing and discarded pages. Previously active caches resume, and Batch
+    //! members republish their indices. Unbatched consumers must refresh their own indices.
+    void materializeGpuMemory(bool zero = false);
 
     // ---- KvCache creation -------------------------------------------------
 
@@ -253,6 +273,16 @@ public:
     std::vector<AggregatedPageDesc> getAggregatedPages(std::vector<BufferId> const& buffers) const;
 
     TypedVec<PoolGroupIndex, PoolGroupDesc> poolGroupDescs() const;
+
+    // ---- Cold-page codec for external storage --------------------------------
+    //
+    // The codec the cold tiers use, so a KV connector's store can hold pages in the same encoded representation as
+    // this manager's host, disk and remote levels by running it against caller-owned memory. Its per-layer-group
+    // properties are fixed at construction, and calling it takes no API lock: the codec may call into Python, and
+    // holding the lock across that would order it against the GIL. A codec is not required to be reentrant, so
+    // callers serialize their own calls, and use it only while this manager has no cold tier of its own running the
+    // codec, and not after shutdown(), which frees the pools the codec reads and writes.
+    IKvCacheColdPageCodec& coldPageCodec() noexcept;
 
     // ---- Query / info ------------------------------------------------------
 
@@ -472,6 +502,20 @@ public:
         return _sparseCacheShape(lifeCycle).unitsPerPage;
     }
 
+    //! Tokens in one selection unit of this life cycle's sparse cache: tokens_per_block
+    //! divided by sparseCacheUnitsPerPage.
+    [[nodiscard]] int sparseCacheUnitTokens(LifeCycleId lifeCycle) const noexcept
+    {
+        return config().tokensPerBlock / sparseCacheUnitsPerPage(lifeCycle);
+    }
+
+    //! Whether this life cycle's sparse cache holds a growing unit before it is complete,
+    //! restoring its prefix on reservation and writing back appended tokens on flush.
+    [[nodiscard]] bool sparseCacheIncludesPartialUnits(LifeCycleId lifeCycle) const noexcept
+    {
+        return _sparseCacheShape(lifeCycle).includePartialUnits;
+    }
+
     //! Sparse buffers this life cycle has, one per (layer, role). Cells and cold-page
     //! offsets are per buffer, so this is what the copy walks.
     //!
@@ -587,6 +631,19 @@ private:
     //! _unlinkPagesOfFailedRemoteLevels() under the exclusive lock if a remote client failed since the last unlink; for
     //! the probes, which otherwise match under the shared lock. Without a failure it reads only atomics.
     void _unlinkPagesIfARemoteLevelFailed();
+
+    enum class MemoryState
+    {
+        kActive,    //!< Backing and bindings are usable.
+        kReleasing, //!< Suspension or backing release is in progress.
+        kReleased,  //!< Backing is released; logical caches remain.
+        kRestoring, //!< Restoration is incomplete; only eligible retries may proceed.
+        kFailed,    //!< Recovery cannot establish validity; shut down the manager.
+    };
+
+    void _validateMemoryRelease(bool discard, std::set<KvCache const*> const& retiring = {}) const;
+    void _restoreGpuMemory(bool zero);
+    void _recoverMemoryRelease();
 
     //! Units a step selects per buffer of this life cycle. The cache must hold a whole
     //! selection on top of everything in flight, so this is what the in-flight headroom is
@@ -747,6 +804,14 @@ private:
 
     // Weak references to all living KvCaches.
     std::set<KvCache*> mLivingKvCaches;
+    //! Batches outlive neither their manager nor its storage.
+    std::set<Batch*> mLivingBatches;
+    //! Fix the zeroing policy from the first restore attempt until every binding is restored.
+    std::optional<bool> mMaterializingGpuMemory;
+
+    MemoryState mMemoryState = MemoryState::kActive;
+    bool mSleepDiscard = false;
+    uint64_t mReuseStateVersion = 0;
 
     // Moving averages used for ratio rebalancing.
     MovingAverage mAvgReusedLength;

@@ -26,6 +26,7 @@ from tensorrt_llm._torch.pyexecutor.connectors.kv_cache_layout import (
     KvCacheLayout,
     KvCacheRegion,
     build_kv_cache_layout_v2,
+    has_state_layers,
     valid_page_slots,
 )
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
@@ -302,6 +303,74 @@ class TestValidPageSlots(unittest.TestCase):
         self.assertEqual(list(valid_page_slots([])), [])
 
 
+class TestBuildKvCacheLayoutColdTierCodecGuard(unittest.TestCase):
+    """CPU-only check that `build_kv_cache_layout_v2` withholds `page_codec` whenever KVCM has a
+    cache level below the hot level (HOST_MEM, DISK, REMOTE, or a second GPU_MEM tier)."""
+
+    @staticmethod
+    def _fake_manager(tiers):
+        from types import SimpleNamespace
+
+        buf = SimpleNamespace(layer_id=0, role="key")
+        desc = SimpleNamespace(
+            layer_group_id=0,
+            base=0x1000,
+            size=64,
+            stride=64,
+            buffers=[SimpleNamespace(id=buf, expansion=1)],
+        )
+        pool_group = SimpleNamespace(
+            num_slots=8,
+            slot_desc=SimpleNamespace(variants=[SimpleNamespace(layer_group_id=0)]),
+        )
+        init_config = SimpleNamespace(
+            cache_tiers=[SimpleNamespace(tier=t) for t in tiers],
+            layers=[SimpleNamespace(layer_id=0, window_size=None)],
+        )
+        impl = SimpleNamespace(
+            init_config=init_config,
+            pool_group_descs=[pool_group],
+            all_buffer_ids=[buf],
+            layer_grouping=[[0]],
+            get_aggregated_pages=lambda _ids: [desc],
+        )
+        return SimpleNamespace(
+            impl=impl,
+            tokens_per_block=16,
+            dtype=None,
+            pp_layers=[0],
+        )
+
+    def test_withholds_codec_when_any_secondary_tier_exists(self):
+        from unittest import mock
+
+        from tensorrt_llm._torch.pyexecutor.connectors.page_codec import KvCachePageCodec
+        from tensorrt_llm.runtime.kv_cache_manager_v2 import CacheTier
+
+        for secondary in (CacheTier.HOST_MEM, CacheTier.DISK, CacheTier.REMOTE, CacheTier.GPU_MEM):
+            with self.subTest(secondary=secondary):
+                mgr = self._fake_manager([CacheTier.GPU_MEM, secondary])
+                with mock.patch.object(KvCachePageCodec, "from_manager") as mock_from_manager:
+                    layout = build_kv_cache_layout_v2(mgr)
+                self.assertIsNone(layout.page_codec)
+                mock_from_manager.assert_not_called()
+
+    def test_offers_codec_for_gpu_only_cache(self):
+        from unittest import mock
+
+        from tensorrt_llm._torch.pyexecutor.connectors.page_codec import KvCachePageCodec
+        from tensorrt_llm.runtime.kv_cache_manager_v2 import CacheTier
+
+        sentinel = object()
+        mgr = self._fake_manager([CacheTier.GPU_MEM])
+        with mock.patch.object(
+            KvCachePageCodec, "from_manager", return_value=sentinel
+        ) as mock_from_manager:
+            layout = build_kv_cache_layout_v2(mgr)
+        self.assertIs(layout.page_codec, sentinel)
+        mock_from_manager.assert_called_once()
+
+
 # The classes below call `torch.cuda.init()`. `unittest/_torch/pyexecutor` is
 # listed in the GPU-less l0_cpu stage, so the requirement is declared rather
 # than left to fail there. It is per class, not module-level: the arithmetic
@@ -464,6 +533,14 @@ class TestBuildKvCacheLayoutV2(unittest.TestCase):
                 for ref in region.buffers
             ]
             self.assertCountEqual(set(in_regions), set(covered))
+        finally:
+            mgr.shutdown()
+            del mgr
+
+    def test_attention_only_cache_has_no_state_layers(self) -> None:
+        mgr = KVCacheManagerV2(**_make_kwargs())
+        try:
+            self.assertFalse(has_state_layers(mgr))
         finally:
             mgr.shutdown()
             del mgr

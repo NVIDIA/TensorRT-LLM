@@ -16,7 +16,12 @@
 reports the out-of-memory errors it catches, and unregisters when it stops."""
 
 import contextlib
+import os
 import queue
+import select
+import socket
+import threading
+import time
 from collections.abc import Iterator
 from types import SimpleNamespace
 
@@ -32,7 +37,9 @@ from tensorrt_llm._torch.memory.monitor import (
     triggers,
 )
 from tensorrt_llm._torch.visual_gen import executor as executor_module
-from tensorrt_llm._torch.visual_gen.memory_monitor import WorkerMemoryMonitor
+from tensorrt_llm._torch.visual_gen.memory_monitor import MemoryReportGatherer, WorkerMemoryMonitor
+from tensorrt_llm.visual_gen.args import ParallelConfig, VisualGenArgs
+from tensorrt_llm.visual_gen.visual_gen import VisualGen
 
 _TORCH_OOM = (
     "CUDA out of memory. Tried to allocate 2.00 GiB. GPU 0 has a total capacity of 79.10 GiB"
@@ -124,6 +131,9 @@ def test_loading_registers_the_pipeline_then_arms(monkeypatch):
         def arm(self):
             events.append("arm")
 
+        def release(self):
+            events.append("release")
+
     pipeline = torch.nn.Linear(2, 2)
 
     class _Loader:
@@ -146,37 +156,435 @@ def test_loading_registers_the_pipeline_then_arms(monkeypatch):
 
     assert events == ["startup", "load", ("claim", pipeline), "loaded", "arm"]
 
+    # If the post-arm barrier raises, _load_pipeline releases the monitor so
+    # the background listener is not leaked (critical for external-launch rank 0).
+    events.clear()
+    monkeypatch.setattr(
+        executor_module.dist, "barrier", lambda: (_ for _ in ()).throw(RuntimeError("barrier boom"))
+    )
+    with pytest.raises(RuntimeError, match="barrier boom"):
+        executor._load_pipeline()
+    assert events == ["startup", "load", ("claim", pipeline), "loaded", "arm", "release"]
+
 
 @pytest.mark.cpu_only
-def test_the_worker_is_one_monitored_executor_from_load_to_shutdown():
-    """Loading registers the worker, arming follows the load, and release undoes both."""
-    monitor = WorkerMemoryMonitor(device_id=None, rank=0, world_size=1)
-    with monitor.startup():
-        assert providers.current_executor() is not None
-    assert monitor.monitored and providers.monitor_held()
-    monitor.arm()
-    assert triggers._armed is not None, "the default mode arms OOM reporting once loaded"
+def test_the_worker_is_one_monitored_executor_from_load_to_shutdown(monkeypatch):
+    """Loading registers the worker, arming follows the load and serves on-demand reports, and release undoes both."""
+    from tensorrt_llm._torch.visual_gen import memory_monitor as mm_mod
 
-    monitor.release()
-    monitor.release()
+    startup_windows = []
+    real_window = triggers.startup_snapshot_window
+
+    @contextlib.contextmanager
+    def _track_window(rank=None):
+        startup_windows.append(rank)
+        with real_window(rank):
+            yield
+
+    monkeypatch.setattr(triggers, "startup_snapshot_window", _track_window)
+    key = os.urandom(32)
+    gatherer = MemoryReportGatherer("tcp://127.0.0.1:*", key, world_size=2)
+    endpoint = f"tcp://127.0.0.1:{gatherer.port}"
+    report_kwargs = []
+
+    def _fake_report_now(tag, rank=None, **kw):
+        report_kwargs.append((tag, rank, dict(kw)))
+        return {"tag": tag, "rank": rank, "status": "ok", "groups": {}}
+
+    monkeypatch.setattr(triggers, "report_now", _fake_report_now)
+    monitor = WorkerMemoryMonitor(
+        device_id=None, rank=0, world_size=2, report_addr=endpoint, report_hmac_key=key
+    )
+    try:
+        with monitor.startup():
+            assert providers.current_executor() is not None
+        assert startup_windows == [0]
+        assert monitor.monitored and providers.monitor_held()
+        monitor.arm()
+        assert triggers._armed is not None, "the default mode arms OOM reporting once loaded"
+
+        # Rank 0 answers over the ZMQ channel; unregistered rank 1 times out with an explicit reason.
+        reports = gatherer.gather(timeout=1.0)
+        assert [r["rank"] for r in reports] == [0, 1]
+        assert reports[0]["status"] == "ok" and reports[0]["tag"] == "on_demand"
+        assert reports[1]["status"] == "unavailable"
+        assert "not registered" in reports[1]["reason"]
+        assert report_kwargs and report_kwargs[-1][2]["force"] is True
+        assert report_kwargs[-1][2]["save"] is False
+
+        # Concurrent gather respects its own timeout budget even while the lock is held.
+        lock_held = threading.Event()
+        release_lock = threading.Event()
+
+        def _hold_lock():
+            with gatherer._lock:
+                lock_held.set()
+                release_lock.wait(5.0)
+
+        holder = threading.Thread(target=_hold_lock)
+        holder.start()
+        assert lock_held.wait(2.0)
+        try:
+            t0 = time.monotonic()
+            bounded = gatherer.gather(timeout=0.05)
+            assert time.monotonic() - t0 < 1.0
+            assert [r["rank"] for r in bounded] == [0, 1]
+            assert all(
+                r["status"] == "unavailable"
+                and "another report request is in progress" in r["reason"]
+                for r in bounded
+            )
+        finally:
+            release_lock.set()
+            holder.join(timeout=2.0)
+
+        # DiffusionRemoteClient and VisualGen expose the gathered reports and handle failure/shutdown.
+        client = object.__new__(executor_module.DiffusionRemoteClient)
+        client.n_workers = 2
+        client._worker_failure = None
+        client._memory_report_gatherer = gatherer
+        vg = object.__new__(VisualGen)
+        vg.args = VisualGenArgs(parallel_config=ParallelConfig(cfg_size=2))
+        vg.executor = client
+        assert vg.get_memory_report(timeout=0.3)[0]["status"] == "ok"
+
+        # Concurrent shutdown clearing self.executor between check and delegation must not raise AttributeError.
+        reads = [0]
+
+        class _RacingVisualGen(VisualGen):
+            @property
+            def executor(self):
+                reads[0] += 1
+                return client if reads[0] == 1 else None
+
+        racing_vg = object.__new__(_RacingVisualGen)
+        racing_vg.args = vg.args
+        assert racing_vg.get_memory_report(timeout=0.3)[0]["status"] == "ok"
+        assert reads[0] == 1, "executor must be read once"
+
+        client._worker_failure = "worker exited"
+        failed = vg.get_memory_report()
+        assert [r["reason"] for r in failed] == ["worker exited", "worker exited"]
+
+        for bad_timeout in (-1.0, float("nan"), 1e10):
+            with pytest.raises(ValueError, match="timeout"):
+                vg.get_memory_report(timeout=bad_timeout)
+
+        vg.executor = None
+        stopped = vg.get_memory_report()
+        assert [r["reason"] for r in stopped] == [
+            MemoryReportGatherer.SHUTTING_DOWN,
+            MemoryReportGatherer.SHUTTING_DOWN,
+        ]
+
+        # DiffusionExecutor.__init__ broadcasts (report_addr, report_hmac_key) from rank 0
+        # so externally launched non-zero ranks receive the same endpoint and HMAC key.
+        shared_box = []
+
+        def _fake_broadcast(obj_list, src=0):
+            if obj_list[0] != (None, None):
+                shared_box[:] = [obj_list[0]]
+            else:
+                obj_list[0] = shared_box[0]
+
+        with monkeypatch.context() as m:
+            m.setattr(executor_module.dist, "get_world_size", lambda: 2)
+            m.setattr(executor_module.dist, "broadcast_object_list", _fake_broadcast)
+            m.setattr(executor_module, "ZeroMqQueue", lambda *a, **k: SimpleNamespace())
+            m.setattr(executor_module.DiffusionExecutor, "_sender_loop", lambda self: None)
+            m.setattr(executor_module.DiffusionExecutor, "_load_pipeline", lambda self: None)
+            m.setattr(executor_module.dist, "get_rank", lambda: 0)
+            exec0 = executor_module.DiffusionExecutor(
+                request_queue_addr="tcp://127.0.0.1:1",
+                response_queue_addr="tcp://127.0.0.1:2",
+                device_id=0,
+                visual_gen_args=None,
+                req_hmac_key=b"a" * 32,
+                resp_hmac_key=b"b" * 32,
+                report_addr=endpoint,
+                report_hmac_key=key,
+            )
+            if exec0.sender_thread is not None:
+                exec0.sender_thread.join(timeout=2.0)
+            m.setattr(executor_module.dist, "get_rank", lambda: 1)
+            exec1 = executor_module.DiffusionExecutor(
+                request_queue_addr=None,
+                response_queue_addr=None,
+                device_id=1,
+                visual_gen_args=None,
+            )
+        assert exec0.memory_monitor._report_addr == endpoint
+        assert exec0.memory_monitor._report_hmac_key == key
+        assert exec1.memory_monitor._report_addr == endpoint
+        assert exec1.memory_monitor._report_hmac_key == key
+
+        # _drain_registrations bounds continuously readable traffic by count, deadline, and stop.
+        recv_count = [0]
+
+        class _AlwaysReadableQueue:
+            socket = SimpleNamespace(poll=lambda timeout=0: 1)
+
+            def setup_lazily(self):
+                pass
+
+            def _recv_data(self, return_identity=False):
+                recv_count[0] += 1
+                if recv_count[0] > 64:
+                    raise AssertionError("unbounded registration drain")
+                return ("hello", 0, recv_count[0]), b"peer-0"
+
+        fake_gatherer = object.__new__(MemoryReportGatherer)
+        fake_gatherer._world_size = 2
+        fake_gatherer._queue = _AlwaysReadableQueue()
+        fake_gatherer._stop = threading.Event()
+        fake_gatherer._peers = {}
+        fake_gatherer._peer_stamps = {}
+        fake_gatherer._drain_registrations(time.monotonic() + 10.0)
+        assert recv_count[0] == 16 and fake_gatherer._peers == {0: b"peer-0"}
+
+        recv_count[0] = 0
+        fake_gatherer._drain_registrations(time.monotonic() - 1.0)
+        assert recv_count[0] == 0, "expired deadline must stop registration drain"
+
+        fake_gatherer._stop.set()
+        fake_gatherer._drain_registrations(time.monotonic() + 10.0)
+        assert recv_count[0] == 0, "stop event must stop registration drain"
+
+        # Worker DEALER and coordinator ROUTER recover via a local TCP proxy:
+        # dropping after a gather, dropping before any gather, and freezing a live
+        # pair without closing it (recovered on both ends by ZMTP heartbeats).
+        class _TcpProxy:
+            def __init__(self, target_port: int):
+                self._target_port = target_port
+                self._srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                self._srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                self._srv.bind(("127.0.0.1", 0))
+                self._srv.listen(8)
+                self._srv.setblocking(False)
+                self.port = self._srv.getsockname()[1]
+                self._stop = threading.Event()
+                self._lock = threading.Lock()
+                self._pairs: list[tuple[socket.socket, socket.socket]] = []
+                self._frozen: list[tuple[socket.socket, socket.socket]] = []
+                self._connected = threading.Event()
+                self._thread = threading.Thread(target=self._run, daemon=True)
+                self._thread.start()
+
+            def _run(self):
+                while not self._stop.is_set():
+                    with self._lock:
+                        conns = [s for pair in self._pairs for s in pair]
+                    rlist = [self._srv] + conns
+                    try:
+                        readable, _, _ = select.select(rlist, [], [], 0.02)
+                    except (OSError, ValueError):
+                        continue
+                    for sock in readable:
+                        if sock is self._srv:
+                            try:
+                                c, _ = self._srv.accept()
+                                u = socket.create_connection(("127.0.0.1", self._target_port), 1.0)
+                                c.setblocking(False)
+                                u.setblocking(False)
+                            except OSError:
+                                continue
+                            with self._lock:
+                                self._pairs.append((c, u))
+                                self._connected.set()
+                        else:
+                            peer = None
+                            pair = None
+                            with self._lock:
+                                for p in self._pairs:
+                                    if sock is p[0]:
+                                        pair, peer = p, p[1]
+                                        break
+                                    if sock is p[1]:
+                                        pair, peer = p, p[0]
+                                        break
+                            if pair is None or peer is None:
+                                continue
+                            try:
+                                data = sock.recv(65536)
+                            except OSError:
+                                data = b""
+                            if not data:
+                                self._close_pair(pair)
+                                continue
+                            try:
+                                peer.sendall(data)
+                            except OSError:
+                                self._close_pair(pair)
+
+            def _close_pair(self, pair):
+                with self._lock:
+                    if pair in self._pairs:
+                        self._pairs.remove(pair)
+                for s in pair:
+                    with contextlib.suppress(OSError):
+                        s.close()
+
+            def drop_connections(self):
+                with self._lock:
+                    pairs, self._pairs = list(self._pairs), []
+                for p in pairs:
+                    for s in p:
+                        with contextlib.suppress(OSError):
+                            s.close()
+
+            def freeze(self) -> list[tuple[socket.socket, socket.socket]]:
+                with self._lock:
+                    frozen, self._pairs = list(self._pairs), []
+                    self._frozen.extend(frozen)
+                return frozen
+
+            def close(self):
+                self._stop.set()
+                self.drop_connections()
+                with self._lock:
+                    frozen, self._frozen = list(self._frozen), []
+                for p in frozen:
+                    for s in p:
+                        with contextlib.suppress(OSError):
+                            s.close()
+                with contextlib.suppress(OSError):
+                    self._srv.close()
+                self._thread.join(timeout=2.0)
+
+        # (a) Drop proxied connection after a first gather, (b) before any gather,
+        # and (c) freeze the live pair without closing it so ZMTP heartbeats recover
+        # the worker and close the stale connection on the coordinator router.
+        with monkeypatch.context() as m:
+            m.setattr(mm_mod, "_HEARTBEAT_IVL_MS", 200)
+            m.setattr(mm_mod, "_HEARTBEAT_TIMEOUT_MS", 600)
+            for scenario in ("after_first_gather", "before_any_gather", "heartbeat_frozen"):
+                pk = os.urandom(32)
+                pg = MemoryReportGatherer("tcp://127.0.0.1:*", pk, world_size=1)
+                proxy = _TcpProxy(pg.port)
+                pm = WorkerMemoryMonitor(
+                    device_id=None,
+                    rank=0,
+                    world_size=1,
+                    report_addr=f"tcp://127.0.0.1:{proxy.port}",
+                    report_hmac_key=pk,
+                )
+                pm._token = SimpleNamespace(monitored=True)
+                try:
+                    pm._start_report_listener()
+                    assert proxy._connected.wait(2.0), scenario
+                    frozen_pairs: list[tuple[socket.socket, socket.socket]] = []
+                    if scenario == "after_first_gather":
+                        assert pg.gather(timeout=2.0)[0]["status"] == "ok"
+                        proxy.drop_connections()
+                    elif scenario == "before_any_gather":
+                        time.sleep(0.05)
+                        proxy.drop_connections()
+                    else:
+                        assert pg.gather(timeout=2.0)[0]["status"] == "ok"
+                        # Keep both TCP legs open while forwarding nothing; new
+                        # connections still pass through once heartbeats fire.
+                        frozen_pairs = proxy.freeze()
+                        assert frozen_pairs
+                    assert pg.gather(timeout=4.0)[0]["status"] == "ok", scenario
+                    if frozen_pairs:
+                        # Coordinator ROUTER heartbeat must also close the frozen leg.
+                        router_leg = frozen_pairs[0][1]
+                        deadline = time.monotonic() + 5.0
+                        eof = False
+                        while time.monotonic() < deadline:
+                            ready, _, _ = select.select(
+                                [router_leg], [], [], max(0.0, deadline - time.monotonic())
+                            )
+                            if not ready:
+                                break
+                            try:
+                                chunk = router_leg.recv(65536)
+                            except OSError:
+                                eof = True
+                                break
+                            if chunk == b"":
+                                eof = True
+                                break
+                        assert eof, (
+                            "coordinator ROUTER must close frozen peer connection via heartbeat"
+                        )
+                finally:
+                    pm._stop_report_listener()
+                    proxy.close()
+                    pg.close()
+
+        # _stop_report_listener retains the live thread reference if a report is still in flight,
+        # then clears it and stops cleanly once the report finishes.
+        report_started = threading.Event()
+        release_report = threading.Event()
+
+        def _blocking_report(tag, rank=None, **kw):
+            report_started.set()
+            release_report.wait(10.0)
+            return {"tag": tag, "rank": rank, "status": "ok", "groups": {}}
+
+        gather_thread = None
+        try:
+            with monkeypatch.context() as m:
+                m.setattr(triggers, "report_now", _blocking_report)
+                gather_thread = threading.Thread(target=lambda: gatherer.gather(timeout=5.0))
+                gather_thread.start()
+                assert report_started.wait(2.0)
+                live_thread = monitor._report_thread
+                assert live_thread is not None
+                t0 = time.monotonic()
+                assert monitor._stop_report_listener() is False
+                assert time.monotonic() - t0 < 5.0
+                assert monitor._report_thread is live_thread and live_thread.is_alive()
+                release_report.set()
+                assert monitor._stop_report_listener() is True
+                assert monitor._report_thread is None and not live_thread.is_alive()
+        finally:
+            release_report.set()
+            if gather_thread is not None:
+                gather_thread.join(timeout=5.0)
+    finally:
+        monitor.release()
+        monitor.release()
+        gatherer.close()
     assert not providers.monitor_held()
     assert triggers._armed is None
+    assert [r["reason"] for r in gatherer.gather()] == [
+        MemoryReportGatherer.SHUTTING_DOWN,
+        MemoryReportGatherer.SHUTTING_DOWN,
+    ]
 
 
 @pytest.mark.cpu_only
-def test_a_worker_started_next_to_a_monitored_executor_runs_without_the_monitor():
-    """The monitor follows one executor per process; a second one is not armed."""
+def test_a_worker_started_next_to_a_monitored_executor_runs_without_the_monitor(monkeypatch):
+    """The monitor follows one executor per process; a second one is not armed and answers NOT_MONITORED."""
+    startup_windows = []
+    monkeypatch.setattr(
+        triggers,
+        "startup_snapshot_window",
+        lambda rank=None: startup_windows.append(rank) or contextlib.nullcontext(),
+    )
     held = providers.begin_executor()
+    key = os.urandom(32)
+    gatherer = MemoryReportGatherer("tcp://127.0.0.1:*", key, world_size=1)
+    endpoint = f"tcp://127.0.0.1:{gatherer.port}"
+    monitor = WorkerMemoryMonitor(
+        device_id=None, rank=0, world_size=1, report_addr=endpoint, report_hmac_key=key
+    )
     try:
-        monitor = WorkerMemoryMonitor(device_id=None, rank=0, world_size=1)
         with monitor.startup():
             pass
         assert not monitor.monitored
+        assert startup_windows == [], "unmonitored worker must not open a startup snapshot window"
         monitor.arm()
         assert triggers._armed is None
+        reports = gatherer.gather(timeout=2.0)
+        assert reports == [triggers.unavailable_report(0, providers.NOT_MONITORED)]
         monitor.release()
         assert providers.monitor_held(), "the first executor still holds the monitor"
     finally:
+        monitor.release()
+        gatherer.close()
         providers.end_executor(held)
 
 

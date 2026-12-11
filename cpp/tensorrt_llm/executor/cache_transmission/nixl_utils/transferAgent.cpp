@@ -25,23 +25,32 @@
 
 #include <algorithm>
 #include <arpa/inet.h>
+#include <cctype>
+#include <cerrno>
 #include <chrono>
+#include <cstdlib>
 #include <cuda.h>
+#include <cuda_runtime_api.h>
 #include <dirent.h>
 #include <fcntl.h>
+#include <fstream>
 #include <limits>
 #include <mutex>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <nixl_types.h>
 #include <numeric>
-#include <set>
 #include <shared_mutex>
+#include <string_view>
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <thread>
 #include <unistd.h>
 #include <vector>
+
+#if defined(__linux__)
+#include <sched.h>
+#endif
 
 #ifdef TLLM_BOUNCE_V2
 #include "tensorrt_llm/executor/cache_transmission/nixl_utils/bounce/BounceArena.h"
@@ -49,7 +58,6 @@
 #include "tensorrt_llm/executor/cache_transmission/nixl_utils/bounce/BounceTransport.h"
 #include "tensorrt_llm/executor/cache_transmission/nixl_utils/bounce/ExecPool.h"
 #include "tensorrt_llm/executor/cache_transmission/nixl_utils/bounce/ZmqControlChannel.h"
-#include <cuda_runtime_api.h>
 #include <future>
 #endif
 
@@ -124,6 +132,20 @@ public:
             return mFut.get().state;
         }
         return TransferState::kIN_PROGRESS;
+    }
+
+    [[nodiscard]] bool waitForBounceScatterDrain(int64_t timeoutMs) const override
+    {
+        if (!mFut.valid() || mFut.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
+        {
+            return false;
+        }
+        auto const& result = mFut.get();
+        return result.state == TransferState::kSUCCESS || result.remoteDrained
+            || (result.remoteDrain != nullptr
+                && result.remoteDrain->result.wait_for(std::chrono::milliseconds(timeoutMs))
+                    == std::future_status::ready
+                && result.remoteDrain->result.get());
     }
 
     /// Failure cause recorded by the bounce transport (empty while in flight / on success).
@@ -548,6 +570,341 @@ uint16_t getAvailablePort(std::string const& ip = "0.0.0.0")
     return port;
 }
 
+namespace
+{
+
+constexpr int kMaxParsedCpuId = 65535;
+constexpr uint64_t kDefaultListenerThreadDelayUs = 10000;
+
+[[nodiscard]] bool parsePositiveDecimalUint32(std::string const& text, uint32_t& out) noexcept
+{
+    if (text.empty())
+    {
+        return false;
+    }
+    for (unsigned char const ch : text)
+    {
+        if (!std::isdigit(ch))
+        {
+            return false;
+        }
+    }
+    errno = 0;
+    char* end = nullptr;
+    unsigned long long const parsed = std::strtoull(text.c_str(), &end, 10);
+    if (errno != 0 || end != text.c_str() + text.size() || parsed == 0 || parsed > std::numeric_limits<uint32_t>::max())
+    {
+        return false;
+    }
+    out = static_cast<uint32_t>(parsed);
+    return true;
+}
+
+[[nodiscard]] uint32_t resolveNumWorkers(BaseAgentConfig const& config)
+{
+    if (config.numWorkers > 0)
+    {
+        return config.numWorkers;
+    }
+    auto const it = config.backendParams.find("num_workers");
+    if (it == config.backendParams.end())
+    {
+        return 1U;
+    }
+    uint32_t parsed = 1U;
+    if (!parsePositiveDecimalUint32(it->second, parsed))
+    {
+        TLLM_LOG_WARNING(
+            "NixlTransferAgent(%s): ignoring invalid num_workers='%s' in backendParams "
+            "(expected positive integer); defaulting to 1",
+            config.mName.c_str(), it->second.c_str());
+        return 1U;
+    }
+    return parsed;
+}
+
+[[nodiscard]] std::optional<int> detectActiveCudaDeviceNumaNode()
+{
+    int deviceCount = 0;
+    if (cudaGetDeviceCount(&deviceCount) != cudaSuccess || deviceCount <= 0)
+    {
+        (void) cudaGetLastError();
+        return std::nullopt;
+    }
+    int deviceId = -1;
+    if (cudaGetDevice(&deviceId) != cudaSuccess || deviceId < 0)
+    {
+        (void) cudaGetLastError();
+        return std::nullopt;
+    }
+    int hostNumaId = -1;
+    if (cudaDeviceGetAttribute(&hostNumaId, cudaDevAttrHostNumaId, deviceId) == cudaSuccess && hostNumaId >= 0)
+    {
+        return hostNumaId;
+    }
+    (void) cudaGetLastError();
+#if defined(__linux__)
+    char pciBusId[64]{};
+    if (cudaDeviceGetPCIBusId(pciBusId, sizeof(pciBusId), deviceId) == cudaSuccess)
+    {
+        std::string busId(pciBusId);
+        std::transform(busId.begin(), busId.end(), busId.begin(),
+            [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+        std::ifstream numaFile("/sys/bus/pci/devices/" + busId + "/numa_node");
+        int pciNumaId = -1;
+        if (numaFile >> pciNumaId && pciNumaId >= 0)
+        {
+            return pciNumaId;
+        }
+    }
+    else
+    {
+        (void) cudaGetLastError();
+    }
+#endif
+    return std::nullopt;
+}
+
+[[nodiscard]] std::optional<int> resolveTargetNumaNode(BaseAgentConfig const& config)
+{
+    if (!config.enableNumaAffinity)
+    {
+        return std::nullopt;
+    }
+    if (config.numaNode.has_value())
+    {
+        if (*config.numaNode < 0)
+        {
+            TLLM_LOG_WARNING(
+                "NixlTransferAgent(%s): ignoring negative numaNode=%d", config.mName.c_str(), *config.numaNode);
+            return std::nullopt;
+        }
+        return config.numaNode;
+    }
+    return detectActiveCudaDeviceNumaNode();
+}
+
+#if defined(__linux__)
+class DynamicCpuSet final
+{
+public:
+    DynamicCpuSet() = default;
+
+    explicit DynamicCpuSet(size_t numCpus)
+        : mNumCpus{numCpus}
+        , mBytes{numCpus > 0 ? CPU_ALLOC_SIZE(numCpus) : 0}
+        , mSet{numCpus > 0 ? CPU_ALLOC(numCpus) : nullptr}
+    {
+        if (mSet != nullptr)
+        {
+            CPU_ZERO_S(mBytes, mSet);
+        }
+    }
+
+    ~DynamicCpuSet() noexcept
+    {
+        if (mSet != nullptr)
+        {
+            CPU_FREE(mSet);
+        }
+    }
+
+    DynamicCpuSet(DynamicCpuSet const&) = delete;
+    DynamicCpuSet& operator=(DynamicCpuSet const&) = delete;
+
+    DynamicCpuSet& operator=(DynamicCpuSet&& other) noexcept
+    {
+        if (this != &other)
+        {
+            if (mSet != nullptr)
+            {
+                CPU_FREE(mSet);
+            }
+            mNumCpus = other.mNumCpus;
+            mBytes = other.mBytes;
+            mSet = other.mSet;
+            other.mNumCpus = 0;
+            other.mBytes = 0;
+            other.mSet = nullptr;
+        }
+        return *this;
+    }
+
+    [[nodiscard]] bool valid() const noexcept
+    {
+        return mSet != nullptr;
+    }
+
+    [[nodiscard]] cpu_set_t* get() noexcept
+    {
+        return mSet;
+    }
+
+    [[nodiscard]] size_t bytes() const noexcept
+    {
+        return mBytes;
+    }
+
+    [[nodiscard]] size_t numCpus() const noexcept
+    {
+        return mNumCpus;
+    }
+
+    [[nodiscard]] int count() const noexcept
+    {
+        return mSet != nullptr ? CPU_COUNT_S(mBytes, mSet) : 0;
+    }
+
+    void set(int cpu) noexcept
+    {
+        if (mSet != nullptr && cpu >= 0 && static_cast<size_t>(cpu) < mNumCpus)
+        {
+            CPU_SET_S(static_cast<size_t>(cpu), mBytes, mSet);
+        }
+    }
+
+private:
+    size_t mNumCpus{0};
+    size_t mBytes{0};
+    cpu_set_t* mSet{nullptr};
+};
+
+/// Temporarily pins the calling thread's CPU affinity to the intersection of its current allowed
+/// CPUs and the target NUMA node's CPU list so threads spawned by nixlAgent/createBackend inherit
+/// local-socket placement. Restores the exact original affinity mask on scope exit.
+class ScopedNumaAffinity final
+{
+public:
+    ScopedNumaAffinity(std::optional<int> targetNode, std::string const& agentName)
+    {
+        if (!targetNode.has_value() || *targetNode < 0)
+        {
+            return;
+        }
+        std::string const path = "/sys/devices/system/node/node" + std::to_string(*targetNode) + "/cpulist";
+        std::ifstream file(path);
+        std::string line;
+        if (!std::getline(file, line))
+        {
+            TLLM_LOG_DEBUG(
+                "NixlTransferAgent(%s): cannot read %s; skipping NUMA affinity", agentName.c_str(), path.c_str());
+            return;
+        }
+        auto const cpus = NixlTransferAgent::parseCpuList(line);
+        if (cpus.empty())
+        {
+            TLLM_LOG_DEBUG("NixlTransferAgent(%s): empty/invalid cpulist in %s; skipping NUMA affinity",
+                agentName.c_str(), path.c_str());
+            return;
+        }
+
+        long const nprocs = ::sysconf(_SC_NPROCESSORS_CONF);
+        size_t numCpus = std::max<size_t>({static_cast<size_t>(CPU_SETSIZE),
+            static_cast<size_t>(std::max<long>(1, nprocs)), static_cast<size_t>(cpus.back()) + 1U});
+        numCpus = ((numCpus + 63U) / 64U) * 64U;
+
+        constexpr size_t kMaxCpuSetCapacity = 65536U;
+        while (numCpus <= kMaxCpuSetCapacity)
+        {
+            DynamicCpuSet candidate(numCpus);
+            if (!candidate.valid())
+            {
+                return;
+            }
+            if (::sched_getaffinity(0, candidate.bytes(), candidate.get()) == 0)
+            {
+                mOriginal = std::move(candidate);
+                break;
+            }
+            if (errno != EINVAL)
+            {
+                TLLM_LOG_DEBUG("NixlTransferAgent(%s): sched_getaffinity failed (errno=%d); skipping NUMA affinity",
+                    agentName.c_str(), errno);
+                return;
+            }
+            numCpus *= 2U;
+        }
+        if (!mOriginal.valid())
+        {
+            return;
+        }
+
+        DynamicCpuSet nodeMask(mOriginal.numCpus());
+        DynamicCpuSet effectiveMask(mOriginal.numCpus());
+        if (!nodeMask.valid() || !effectiveMask.valid())
+        {
+            return;
+        }
+        for (int const cpu : cpus)
+        {
+            nodeMask.set(cpu);
+        }
+        CPU_AND_S(mOriginal.bytes(), effectiveMask.get(), mOriginal.get(), nodeMask.get());
+
+        int const effectiveCount = effectiveMask.count();
+        if (effectiveCount == 0)
+        {
+            TLLM_LOG_DEBUG(
+                "NixlTransferAgent(%s): current CPU affinity is disjoint from NUMA node %d; "
+                "preserving caller affinity",
+                agentName.c_str(), *targetNode);
+            return;
+        }
+        if (CPU_EQUAL_S(mOriginal.bytes(), effectiveMask.get(), mOriginal.get()))
+        {
+            mAppliedNumaNode = *targetNode;
+            return;
+        }
+        if (::sched_setaffinity(0, effectiveMask.bytes(), effectiveMask.get()) != 0)
+        {
+            TLLM_LOG_WARNING(
+                "NixlTransferAgent(%s): sched_setaffinity for NUMA node %d failed (errno=%d); "
+                "continuing with default affinity",
+                agentName.c_str(), *targetNode, errno);
+            return;
+        }
+        mRestoreOnExit = true;
+        mAppliedNumaNode = *targetNode;
+        TLLM_LOG_INFO("NixlTransferAgent(%s): pinned NIXL initialization threads to NUMA node %d (%d/%d CPUs)",
+            agentName.c_str(), *targetNode, effectiveCount, mOriginal.count());
+    }
+
+    ~ScopedNumaAffinity() noexcept
+    {
+        if (mRestoreOnExit && mOriginal.valid())
+        {
+            (void) ::sched_setaffinity(0, mOriginal.bytes(), mOriginal.get());
+        }
+    }
+
+    ScopedNumaAffinity(ScopedNumaAffinity const&) = delete;
+    ScopedNumaAffinity& operator=(ScopedNumaAffinity const&) = delete;
+
+    [[nodiscard]] std::optional<int> appliedNumaNode() const noexcept
+    {
+        return mAppliedNumaNode;
+    }
+
+private:
+    DynamicCpuSet mOriginal;
+    bool mRestoreOnExit{false};
+    std::optional<int> mAppliedNumaNode{std::nullopt};
+};
+#else
+class ScopedNumaAffinity final
+{
+public:
+    ScopedNumaAffinity(std::optional<int> /*targetNode*/, std::string const& /*agentName*/) {}
+
+    [[nodiscard]] std::optional<int> appliedNumaNode() const noexcept
+    {
+        return std::nullopt;
+    }
+};
+#endif
+
+} // namespace
+
 [[nodiscard]] nixl_mem_t NixlHelper::convert(MemoryType type)
 {
     switch (type)
@@ -801,7 +1158,17 @@ nixl_status_t NixlTransferStatus::queryStatus() const
 
 NixlTransferAgent::NixlTransferAgent(BaseAgentConfig const& config)
     : mName{config.mName}
+    , mProgressThreadDelayUs{config.progressThreadDelayUs}
+    , mNumWorkers{0}
 {
+    // NIXL's UCX progress thread (nixlUcxSharedThread) casts pthrDelay to int before poll(), so
+    // values above INT_MAX would turn negative and make poll() block indefinitely.
+    TLLM_CHECK_WITH_INFO(mProgressThreadDelayUs <= static_cast<uint64_t>(std::numeric_limits<int>::max()),
+        "NIXL progressThreadDelayUs must be <= %d, got %llu", std::numeric_limits<int>::max(),
+        static_cast<unsigned long long>(mProgressThreadDelayUs));
+    uint32_t const requestedNumWorkers = resolveNumWorkers(config);
+    bool const numWorkersRequested
+        = (config.numWorkers > 0 || config.backendParams.find("num_workers") != config.backendParams.end());
     bool const mpiEnabled = !common::getBoolEnv("TLLM_DISABLE_MPI");
     TLLM_CHECK_WITH_INFO(config.rank.has_value() == config.worldSize.has_value(),
         "NIXL agent config fields 'rank' and 'worldSize' must be specified together");
@@ -824,78 +1191,220 @@ NixlTransferAgent::NixlTransferAgent(BaseAgentConfig const& config)
         TLLM_LOG_WARNING("NIXL rank parameters are not configured; defaulting to one process");
     }
 
-    nixl_status_t status;
-    if (config.useListenThread)
+    auto const targetNumaNode = resolveTargetNumaNode(config);
     {
-        FileLock lock("/tmp/trtllm_nixl_port.lock");
-        if (!lock.lock())
+        // Scope NUMA pinning strictly to nixlAgent + createBackend initialization so spawned NIXL
+        // progress, listener, and UCX threads inherit local-socket affinity without narrowing
+        // subsequent bounce v2 initialization or caller threads.
+        ScopedNumaAffinity const numaAffinity(targetNumaNode, mName);
+        mNumaNode = numaAffinity.appliedNumaNode();
+
+        nixl_status_t status;
+        if (config.useListenThread)
         {
-            TLLM_THROW("Failed to lock /tmp/trtllm_nixl_port.lock");
+            FileLock lock("/tmp/trtllm_nixl_port.lock");
+            if (!lock.lock())
+            {
+                TLLM_THROW("Failed to lock /tmp/trtllm_nixl_port.lock");
+            }
+            uint16_t const port = getAvailablePort();
+            nixlAgentConfig nixlConfig{config.useProgThread, true, port, nixl_thread_sync_t::NIXL_THREAD_SYNC_RW,
+                requestedNumWorkers, mProgressThreadDelayUs, kDefaultListenerThreadDelayUs, config.enableTelemetry};
+            std::string localIp = common::getLocalIp(common::getEnvNixlInterface(), mRank);
+            // Bracket IPv6 literals (RFC 3986) so the last ':' always separates the port;
+            // IPv4 keeps the legacy "ip:port" format for cross-version compatibility.
+            if (localIp.find(':') != std::string::npos)
+            {
+                localIp = "[" + localIp + "]";
+            }
+            mAddress = localIp + ":" + std::to_string(port);
+            mRawAgent = std::make_shared<nixlAgent>(config.mName, std::move(nixlConfig));
         }
-        uint16_t port = getAvailablePort();
-        uint32_t numWorker = config.backendParams.find("num_workers") != config.backendParams.end()
-            ? std::stoi(config.backendParams.at("num_workers"))
-            : 1;
-        nixlAgentConfig nixlConfig{config.useProgThread, true, port, nixl_thread_sync_t::NIXL_THREAD_SYNC_RW, numWorker,
-            0, 10000, config.enableTelemetry};
-        std::string localIp = common::getLocalIp(common::getEnvNixlInterface(), mRank);
-        // Bracket IPv6 literals (RFC 3986) so the last ':' always separates the port;
-        // IPv4 keeps the legacy "ip:port" format for cross-version compatibility.
-        if (localIp.find(':') != std::string::npos)
+        else
         {
-            localIp = "[" + localIp + "]";
+            mAddress.clear();
+            nixlAgentConfig nixlConfig{config.useProgThread, false, 0, nixl_thread_sync_t::NIXL_THREAD_SYNC_RW,
+                requestedNumWorkers, mProgressThreadDelayUs, kDefaultListenerThreadDelayUs, config.enableTelemetry};
+            mRawAgent = std::make_shared<nixlAgent>(config.mName, std::move(nixlConfig));
         }
-        mAddress = localIp + ":" + std::to_string(port);
-        mRawAgent = std::make_shared<nixlAgent>(config.mName, std::move(nixlConfig));
+
+        auto const requestedBackend = common::getEnvNixlBackend();
+        auto const nixlBackend = normalizeBackend(requestedBackend);
+        if (nixlBackend != requestedBackend)
+        {
+            TLLM_LOG_WARNING("Unsupported NIXL backend: %s, fallback to UCX", requestedBackend.c_str());
+        }
+
+        // Get default plugin params first, then override with user-provided backendParams
+        // NOTE: getPluginParams overwrites init1, so we must call it BEFORE setting user params
+        nixl_b_params_t init1;
+        nixl_mem_list_t mems1;
+        status = mRawAgent->getPluginParams(nixlBackend.c_str(), mems1, init1);
+        TLLM_CHECK(status == NIXL_SUCCESS);
+
+        bool const pluginSupportsNumWorkers = init1.find("num_workers") != init1.end();
+        // Override default params with user-provided backendParams (num_workers is handled below
+        // after validation so raw/invalid strings are neither logged nor forwarded to non-UCX plugins).
+        for (auto const& [key, value] : config.backendParams)
+        {
+            if (key == "num_workers")
+            {
+                continue;
+            }
+            init1[key] = value;
+            TLLM_LOG_INFO("NixlTransferAgent::NixlTransferAgent backendParams: %s: %s", key.c_str(), value.c_str());
+        }
+        if (pluginSupportsNumWorkers)
+        {
+            if (numWorkersRequested)
+            {
+                init1["num_workers"] = std::to_string(requestedNumWorkers);
+            }
+            // Mirror NIXL UCX plugin's worker-split calculation (nixlUcxEngine): dedicated
+            // num_threads workers come first, and total workers are bumped to at least
+            // num_threads + 1 so at least one shared worker exists.
+            uint32_t effectiveTotalWorkers = 1U;
+            if (auto const it = init1.find("num_workers"); it != init1.end())
+            {
+                (void) parsePositiveDecimalUint32(it->second, effectiveTotalWorkers);
+            }
+            uint32_t dedicatedWorkers = 0U;
+            if (auto const it = init1.find("num_threads"); it != init1.end())
+            {
+                (void) parsePositiveDecimalUint32(it->second, dedicatedWorkers);
+            }
+            if (effectiveTotalWorkers <= dedicatedWorkers)
+            {
+                effectiveTotalWorkers = dedicatedWorkers + 1U;
+            }
+            mNumWorkers = effectiveTotalWorkers - dedicatedWorkers;
+        }
+        else
+        {
+            mNumWorkers = 0U;
+            if (numWorkersRequested)
+            {
+                TLLM_LOG_WARNING_ONCE("nixl_backend_ignores_num_workers",
+                    "NixlTransferAgent: backend %s does not expose a num_workers parameter; ignoring requested "
+                    "num_workers=%u",
+                    nixlBackend.c_str(), requestedNumWorkers);
+            }
+        }
+
+        // Preserve "using NIXL backend: <backend>" verbatim (asserted by EFA validation tests).
+        TLLM_LOG_INFO(
+            "NixlTransferAgent::NixlTransferAgent using NIXL backend: %s (name=%s sharedWorkers=%u "
+            "progressThreadDelayUs=%llu numaNode=%d)",
+            nixlBackend.c_str(), mName.c_str(), mNumWorkers, static_cast<unsigned long long>(mProgressThreadDelayUs),
+            mNumaNode.value_or(-1));
+
+        status = mRawAgent->createBackend(nixlBackend.c_str(), init1, mRawBackend);
+        if (status != NIXL_SUCCESS || !mRawBackend)
+        {
+            TLLM_THROW("Failed to create NIXL backend: %s", nixlBackend.c_str());
+        }
+        mExtraParams.backends.push_back(mRawBackend);
+        TLLM_LOG_INFO("NixlTransferAgent::NixlTransferAgent mAddress: %s", mAddress.c_str());
     }
-    else
-    {
-        uint32_t numWorker = config.backendParams.find("num_workers") != config.backendParams.end()
-            ? std::stoi(config.backendParams.at("num_workers"))
-            : 1;
-        mAddress.clear();
-        nixlAgentConfig nixlConfig{config.useProgThread, false, 0, nixl_thread_sync_t::NIXL_THREAD_SYNC_RW, numWorker,
-            0, 10000, config.enableTelemetry};
-        mRawAgent = std::make_shared<nixlAgent>(config.mName, std::move(nixlConfig));
-    }
-
-    std::string nixlBackend = common::getEnvNixlBackend();
-    // List of supported backends - extend this list as new backends are added
-    static std::set<std::string> const kSUPPORTED_BACKENDS = {"UCX", "LIBFABRIC"};
-
-    if (kSUPPORTED_BACKENDS.find(nixlBackend) == kSUPPORTED_BACKENDS.end())
-    {
-        TLLM_LOG_WARNING("Unsupported NIXL backend: %s, fallback to UCX", nixlBackend.c_str());
-        nixlBackend = "UCX";
-    }
-
-    TLLM_LOG_INFO("NixlTransferAgent::NixlTransferAgent using NIXL backend: %s", nixlBackend.c_str());
-
-    // Get default plugin params first, then override with user-provided backendParams
-    // NOTE: getPluginParams overwrites init1, so we must call it BEFORE setting user params
-    nixl_b_params_t init1;
-    nixl_mem_list_t mems1;
-    status = mRawAgent->getPluginParams(nixlBackend.c_str(), mems1, init1);
-    TLLM_CHECK(status == NIXL_SUCCESS);
-
-    // Override default params with user-provided backendParams
-    for (auto const& [key, value] : config.backendParams)
-    {
-        init1[key] = value;
-        TLLM_LOG_INFO("NixlTransferAgent::NixlTransferAgent backendParams: %s: %s", key.c_str(), value.c_str());
-    }
-
-    status = mRawAgent->createBackend(nixlBackend.c_str(), init1, mRawBackend);
-    if (status != NIXL_SUCCESS || !mRawBackend)
-    {
-        TLLM_THROW("Failed to create NIXL backend: %s", nixlBackend.c_str());
-    }
-    mExtraParams.backends.push_back(mRawBackend);
-    TLLM_LOG_INFO("NixlTransferAgent::NixlTransferAgent mAddress: %s", mAddress.c_str());
 
     // Bring up bounce v2 now, if enabled, so its shared arena is registered before any peer fetches
     // our metadata. This is a no-op when bounce is disabled or not built.
     maybeInitBounce(config.agentBufferSizeMb, config.bounceParams);
+}
+
+std::string NixlTransferAgent::normalizeBackend(std::string const& backend)
+{
+    return backend == "LIBFABRIC" ? "LIBFABRIC" : "UCX";
+}
+
+std::vector<int> NixlTransferAgent::parseCpuList(std::string_view cpuList)
+{
+    while (!cpuList.empty() && std::isspace(static_cast<unsigned char>(cpuList.front())))
+    {
+        cpuList.remove_prefix(1);
+    }
+    while (!cpuList.empty() && std::isspace(static_cast<unsigned char>(cpuList.back())))
+    {
+        cpuList.remove_suffix(1);
+    }
+    if (cpuList.empty())
+    {
+        return {};
+    }
+
+    auto const parseNonNegInt = [](std::string_view token, int& out) noexcept -> bool
+    {
+        if (token.empty())
+        {
+            return false;
+        }
+        int val = 0;
+        for (char const ch : token)
+        {
+            if (ch < '0' || ch > '9')
+            {
+                return false;
+            }
+            val = val * 10 + (ch - '0');
+            if (val > kMaxParsedCpuId)
+            {
+                return false;
+            }
+        }
+        out = val;
+        return true;
+    };
+
+    std::vector<int> cpus;
+    size_t pos = 0;
+    while (pos < cpuList.size())
+    {
+        size_t const comma = cpuList.find(',', pos);
+        std::string_view const part
+            = (comma == std::string_view::npos) ? cpuList.substr(pos) : cpuList.substr(pos, comma - pos);
+        if (part.empty())
+        {
+            return {};
+        }
+        size_t const dash = part.find('-');
+        if (dash == std::string_view::npos)
+        {
+            int cpu = 0;
+            if (!parseNonNegInt(part, cpu))
+            {
+                return {};
+            }
+            cpus.push_back(cpu);
+        }
+        else
+        {
+            int lo = 0;
+            int hi = 0;
+            if (part.find('-', dash + 1) != std::string_view::npos || !parseNonNegInt(part.substr(0, dash), lo)
+                || !parseNonNegInt(part.substr(dash + 1), hi) || lo > hi)
+            {
+                return {};
+            }
+            cpus.reserve(cpus.size() + static_cast<size_t>(hi - lo + 1));
+            for (int cpu = lo; cpu <= hi; ++cpu)
+            {
+                cpus.push_back(cpu);
+            }
+        }
+        if (comma == std::string_view::npos)
+        {
+            break;
+        }
+        pos = comma + 1;
+        if (pos == cpuList.size())
+        {
+            return {};
+        }
+    }
+
+    std::sort(cpus.begin(), cpus.end());
+    cpus.erase(std::unique(cpus.begin(), cpus.end()), cpus.end());
+    return cpus;
 }
 
 void NixlTransferAgent::registerMemory(RegisterDescs const& descs)
@@ -914,6 +1423,17 @@ void NixlTransferAgent::registerMemory(RegisterDescs const& descs)
     nixl_status_t status;
     status = mRawAgent->registerMem(NixlHelper::convertRegDlist(splitDescs), &mExtraParams);
     TLLM_CHECK(status == NIXL_SUCCESS);
+
+    if (descs.getType() == MemoryType::kDRAM)
+    {
+        for (auto const& desc : descs.getDescs())
+        {
+            if (desc.getLen() > 0)
+            {
+                mLocalDramRegionInfo[desc.getAddr()] = {desc.getLen(), 0};
+            }
+        }
+    }
 
     std::string localMD;
     status = mRawAgent->getLocalMD(localMD);
@@ -939,6 +1459,13 @@ void NixlTransferAgent::deregisterMemory(RegisterDescs const& descs)
             mLocalVramRegionInfo.erase(desc.getAddr());
         }
     }
+    else if (descs.getType() == MemoryType::kDRAM)
+    {
+        for (auto const& desc : descs.getDescs())
+        {
+            mLocalDramRegionInfo.erase(desc.getAddr());
+        }
+    }
 }
 
 void NixlTransferAgent::loadRemoteAgent(std::string const& name, AgentDesc const& agentDesc)
@@ -961,17 +1488,35 @@ void NixlTransferAgent::loadRemoteAgent(std::string const& name, AgentDesc const
     }
 #endif
 
-    // Store remote VMM region info for chunk boundary calculations in
-    // VmmDescSplitter::splitAndCoalesceTransferDescs. Per-agent map because different remote agents may have
-    // overlapping virtual addresses.
+    // Replace per-peer VRAM and DRAM region tables wholesale so reloading a peer with fewer,
+    // moved, or empty regions never leaves stale coalescing/splitting bounds behind.
     auto const& regions = agentDesc.getVramRegions();
-    if (!regions.empty())
+    if (regions.empty())
     {
-        auto& remoteMap = mRemoteVramRegionInfo[name];
+        mRemoteVramRegionInfo.erase(name);
+    }
+    else
+    {
+        VramRegionMap remoteMap;
         for (auto const& r : regions)
         {
             remoteMap[r.baseAddr] = {r.totalLen, r.chunkSize};
         }
+        mRemoteVramRegionInfo[name] = std::move(remoteMap);
+    }
+    auto const& dramRegions = agentDesc.getDramRegions();
+    if (dramRegions.empty())
+    {
+        mRemoteDramRegionInfo.erase(name);
+    }
+    else
+    {
+        VramRegionMap remoteDramMap;
+        for (auto const& r : dramRegions)
+        {
+            remoteDramMap[r.baseAddr] = {r.totalLen, r.chunkSize};
+        }
+        mRemoteDramRegionInfo[name] = std::move(remoteDramMap);
     }
 }
 
@@ -992,6 +1537,13 @@ AgentDesc NixlTransferAgent::getLocalAgentDesc()
         regions.push_back({base, info.totalLen, info.chunkSize});
     }
 
+    std::vector<VramRegionMeta> dramRegions;
+    dramRegions.reserve(mLocalDramRegionInfo.size());
+    for (auto const& [base, info] : mLocalDramRegionInfo)
+    {
+        dramRegions.push_back({base, info.totalLen, info.chunkSize});
+    }
+
     std::string bounceHandshake;
 #ifdef TLLM_BOUNCE_V2
     // Include the capability handshake in the structured AgentDesc. Callers must exchange the full
@@ -1001,7 +1553,7 @@ AgentDesc NixlTransferAgent::getLocalAgentDesc()
         bounceHandshake = mBounce->transport->localHandshakeBlob();
     }
 #endif
-    return AgentDesc{nixlBlob, std::move(regions), std::move(bounceHandshake)};
+    return AgentDesc{nixlBlob, std::move(regions), std::move(bounceHandshake), std::move(dramRegions)};
 }
 
 void NixlTransferAgent::invalidateRemoteAgent(std::string const& name)
@@ -1012,8 +1564,9 @@ void NixlTransferAgent::invalidateRemoteAgent(std::string const& name)
         // shutdown() already cleaned everything; treat as no-op for late callers.
         return;
     }
-    // Clean up remote VMM region info before invalidating the remote agent.
+    // Clean up remote region info before invalidating the remote agent.
     mRemoteVramRegionInfo.erase(name);
+    mRemoteDramRegionInfo.erase(name);
 #ifdef TLLM_BOUNCE_V2
     // Drop bounce credits and in-flight requests tied to this peer so it cannot retain receiver
     // allocations or leave a sender request pending. forgetPeer also removes the handshake record;
@@ -1024,6 +1577,16 @@ void NixlTransferAgent::invalidateRemoteAgent(std::string const& name)
     }
 #endif
     mRawAgent->invalidateRemoteMD(name);
+}
+
+bool NixlTransferAgent::peerSupportsBounce(std::string const& name) const
+{
+#ifdef TLLM_BOUNCE_V2
+    std::shared_lock<std::shared_mutex> lock(mLock);
+    return mBounce && mBounce->transport && mBounce->transport->hasPeerHandshake(name);
+#else
+    return false;
+#endif
 }
 
 [[nodiscard]] std::unique_ptr<TransferStatus> NixlTransferAgent::submitTransferRequests(TransferRequest const& request)
@@ -1061,12 +1624,17 @@ void NixlTransferAgent::invalidateRemoteAgent(std::string const& name)
     // so an empty remote map degrades to split-only rather than risking merges across unknown
     // remote chunk/registration boundaries).
     static VramRegionMap const kEmptyMap;
-    auto remoteIt = mRemoteVramRegionInfo.find(request.getRemoteName());
-    auto const& remoteRegionMap = (remoteIt != mRemoteVramRegionInfo.end()) ? remoteIt->second : kEmptyMap;
+    bool const isDramPair = (request.getSrcDescs().getType() == MemoryType::kDRAM
+        && request.getDstDescs().getType() == MemoryType::kDRAM);
+    auto const& localRegionMap = isDramPair ? mLocalDramRegionInfo : mLocalVramRegionInfo;
+    auto const& remoteRegionTable = isDramPair ? mRemoteDramRegionInfo : mRemoteVramRegionInfo;
+    auto remoteIt = remoteRegionTable.find(request.getRemoteName());
+    auto const& remoteRegionMap = (remoteIt != remoteRegionTable.end()) ? remoteIt->second : kEmptyMap;
 
     auto [xferSrc, xferDst] = VmmDescSplitter::splitAndCoalesceTransferDescs(request.getSrcDescs(),
-        request.getDstDescs(), mLocalVramRegionInfo, remoteRegionMap, !common::getEnvNixlDisableCoalesce());
+        request.getDstDescs(), localRegionMap, remoteRegionMap, !common::getEnvNixlDisableCoalesce());
 
+    mLastSubmittedDescCount.store(xferSrc.getDescs().size(), std::memory_order_relaxed);
     auto status = postXferRequest(request.getOp(), xferSrc, xferDst, request.getRemoteName(), request.getSyncMessage());
     TLLM_CHECK_WITH_INFO(status != nullptr,
         " rank: %d createXferReq failed (see warning above) selfname: %s remoteAgent name: %s", mRank, mName.c_str(),
@@ -1268,7 +1836,7 @@ void NixlTransferAgent::shutdown() noexcept
     if (mRawAgent)
     {
         // Inline invalidate: invalidateRemoteAgent() would re-enter the non-recursive lock.
-        for (auto const& [name, _] : mRemoteVramRegionInfo)
+        auto const invalidatePeer = [this](std::string const& name)
         {
             try
             {
@@ -1281,6 +1849,17 @@ void NixlTransferAgent::shutdown() noexcept
             }
             catch (...)
             {
+            }
+        };
+        for (auto const& [name, _] : mRemoteVramRegionInfo)
+        {
+            invalidatePeer(name);
+        }
+        for (auto const& [name, _] : mRemoteDramRegionInfo)
+        {
+            if (mRemoteVramRegionInfo.find(name) == mRemoteVramRegionInfo.end())
+            {
+                invalidatePeer(name);
             }
         }
     }
@@ -1301,6 +1880,8 @@ void NixlTransferAgent::shutdown() noexcept
     }
     mLocalVramRegionInfo.clear();
     mRemoteVramRegionInfo.clear();
+    mLocalDramRegionInfo.clear();
+    mRemoteDramRegionInfo.clear();
 }
 
 NixlTransferAgent::~NixlTransferAgent()

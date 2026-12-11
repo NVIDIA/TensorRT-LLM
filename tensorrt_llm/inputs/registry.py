@@ -17,6 +17,7 @@
 
 import enum
 import importlib
+import threading
 import traceback
 from abc import ABC, abstractmethod
 from contextlib import contextmanager
@@ -64,6 +65,10 @@ if TYPE_CHECKING:
 N = TypeVar("N", bound=Type[nn.Module])
 
 ExtraProcessedInputs = Dict[str, Any]
+
+# Serializes the first-time hashing probes, which run on preprocessing thread
+# pools and share an input processor's multimodal_hashing_supported latch.
+_HASHING_PROBE_LOCK = threading.Lock()
 
 
 def _hash_mm_processor_kwargs(mm_processor_kwargs: Dict[str, Any],
@@ -261,7 +266,7 @@ class BaseMultimodalInputProcessor(ABC):
             "This processor does not support prepared decode inputs")
 
     def get_preferred_media_io_kwargs(self) -> dict[str, dict[str, Any]]:
-        """Return per-modality decode defaults, below server and request overrides."""
+        """Return sampling defaults, below server and per-request overrides."""
         return {}
 
     def get_disagg_prefill_inputs(
@@ -763,6 +768,18 @@ class BaseMultimodalInputProcessor(ABC):
         return MULTIMODAL_PLACEHOLDER_REGISTRY.get_content_format(
             model_type) != ContentFormat.PASSTHROUGH
 
+    def get_alternative_placeholder_token_ids(
+            self, modality: str) -> Tuple[Tuple[int, ...], ...]:
+        """Return additional valid placeholder token-ID sequences for tokenized prompts.
+
+        Consulted by OpenEngine placeholder validation on tokenized requests.
+        When one of the returned sequences is present in ``prompt_token_ids``,
+        it takes precedence over the raw-text placeholder registered in
+        ``MULTIMODAL_PLACEHOLDER_REGISTRY`` and must account for every item of
+        that modality.
+        """
+        return ()
+
     def get_mm_token_ids(self) -> Optional[Tensor]:
         """Token IDs for a logical multimodal unit; include framing tokens for one contiguous span per unit.
 
@@ -966,12 +983,7 @@ class BaseMultimodalDummyInputsBuilder(ABC):
         return None
 
     def get_preferred_media_io_kwargs(self) -> Dict[str, Dict[str, Any]]:
-        """Per-modality media-IO decode defaults for this model.
-
-        Applied under the server's ``--media_io_kwargs`` and any per-request
-        override, so a model can opt into a decode format it was tuned for
-        (e.g. ``{"video": {"format": "np"}}``) without operator config.
-        """
+        """Return sampling defaults, below server and per-request overrides."""
         return {}
 
     def get_dummy_mm_data(
@@ -1411,15 +1423,21 @@ def create_input_processor(
                 .get(model_cls)
         except (RuntimeError, ConfigInputError,
                 UnsupportedError):  # unregistered model
-            logger.info("Unregistered model, using DefaultInputProcessor")
-            input_processor_cls = None
+            # An architecture served only by modeling_v2 has no zoo class to
+            # key the registry by; its family declares the processor.
+            from tensorrt_llm._torch.modeling_v2._router_index import \
+                modeling_v2_input_processor
+            model_cls = None
+            input_processor_cls = modeling_v2_input_processor(config)
+            if input_processor_cls is None:
+                logger.info("Unregistered model, using DefaultInputProcessor")
         if input_processor_cls is not None:
             if "vision_gpu_normalize" in kwargs:
                 kwargs["vision_gpu_normalize"] = kwargs[
                     "vision_gpu_normalize"] and getattr(
                         model_cls, "supports_vision_gpu_normalize", False)
-            if (issubclass(input_processor_cls, BaseMultimodalInputProcessor)
-                    and input_processor_cls.supports_tokenization_cache):
+            if getattr(input_processor_cls, "supports_tokenization_cache",
+                       False):
                 kwargs["enable_tokenization_cache"] = enable_tokenization_cache
             elif enable_tokenization_cache:
                 logger.warning_once(
@@ -1580,6 +1598,35 @@ class _InputProcessorCallable(Protocol):
         self, inputs: TextPrompt, sampling_params: SamplingParams
     ) -> tuple[list[int], ExtraProcessedInputs | None]:
         ...
+
+
+def _validate_media_representations(modality: str, items: list | tuple) -> None:
+    from .multimodal_data import VideoData
+
+    float_kind = None
+    byte_kind = None
+    for item in items:
+        if modality == "video":
+            if isinstance(item, VideoData):
+                item = item.frames
+            if isinstance(item, list) and item:
+                item = item[0]
+        if isinstance(item, Image.Image):
+            byte_kind = "PIL image"
+        elif isinstance(item, torch.Tensor):
+            if item.is_floating_point():
+                float_kind = "float tensor"
+            elif item.dtype == torch.uint8:
+                byte_kind = "uint8 tensor"
+        elif isinstance(item, np.ndarray):
+            if np.issubdtype(item.dtype, np.floating):
+                float_kind = "float array"
+            elif item.dtype == np.uint8:
+                byte_kind = "uint8 array"
+        if float_kind and byte_kind:
+            raise ValueError(
+                f"{modality} inputs in one request must use one representation; "
+                f"got {float_kind} and {byte_kind}")
 
 
 def create_input_processor_with_hash(
@@ -1755,12 +1802,17 @@ def create_input_processor_with_hash(
     ) -> Tuple[List[int], Optional[ExtraProcessedInputs]]:
         try_multimodal_hashing = False  # only used for first time
         use_multimodal_hashing = False  # used for subsequent calls
+        mm_data = inputs.get("multi_modal_data", {})
+        for modality in ("image", "video"):
+            items = mm_data.get(modality)
+            if isinstance(items, (list, tuple)) and len(items) > 1:
+                _validate_media_representations(modality, items)
         # Any subset of the supported modalities is eligible for hashing.
-        # ``None`` payloads are skipped so an empty bucket doesn't gate off
-        # hashing for the modalities that are actually present.
+        # ``None`` and empty-container payloads are skipped so an empty bucket
+        # doesn't gate off hashing for the modalities that are actually present.
         modalities = [
-            m for m, d in inputs.get('multi_modal_data', {}).items()
-            if d is not None
+            m for m, d in mm_data.items()
+            if d is not None and not (isinstance(d, (list, tuple)) and not d)
         ]
         if modalities and all(m in MEDIA_MODALITIES for m in modalities):
             if input_processor.multimodal_hashing_supported is not None:
@@ -1776,13 +1828,15 @@ def create_input_processor_with_hash(
                     inputs, sampling_params)
                 if try_multimodal_hashing:
                     # if trying for first time, set the flag to True
-                    input_processor.multimodal_hashing_supported = True
+                    with _HASHING_PROBE_LOCK:
+                        input_processor.multimodal_hashing_supported = True
             except Exception as e:
                 logger.warning(f"Multimodal hashing failed: {e}.")
                 if try_multimodal_hashing:
-                    # if trying for first time, fall back to basic input processor
-                    # and set the flag to False so that we don't try again
-                    input_processor.multimodal_hashing_supported = False
+                    # If trying for the first time, fall back to the basic
+                    # input processor. Latch hashing off only when that
+                    # succeeds: a request both reject says nothing about
+                    # hashing support.
                     logger.warning("Falling back to basic input processor.")
                     try:
                         prompt_token_ids, extra_processed_inputs = input_processor(
@@ -1791,6 +1845,11 @@ def create_input_processor_with_hash(
                         logger.warning(f"Basic input processor failed: {e}.")
                         logger.debug(traceback.format_exc())
                         raise e2
+                    # A concurrent probe that succeeded meanwhile showed
+                    # hashing works; its True stands.
+                    with _HASHING_PROBE_LOCK:
+                        if input_processor.multimodal_hashing_supported is None:
+                            input_processor.multimodal_hashing_supported = False
                 else:
                     raise e
         else:

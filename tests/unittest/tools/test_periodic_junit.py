@@ -14,8 +14,8 @@
 # limitations under the License.
 """CPU-only tests for PeriodicJUnitXML reporting and hang tracebacks.
 
-These exercise the pure-Python wiring only (timeout resolution and the watchdog
-that writes output-dir/hang_traceback.txt); they need no GPU or model access.
+These exercise the pure-Python wiring only, including timeout resolution and the watchdog
+that writes output-dir/hang_traceback.txt with stderr as a fallback.
 
 The module under test lives in the integration-test helper package, which is not
 importable as a package here (its ``__init__`` pulls in torch), so it is imported
@@ -25,8 +25,10 @@ by directory the same way ``test_test_to_stage_mapping.py`` imports from
 
 import faulthandler
 import os
+import sys
 import time
 import xml.etree.ElementTree as ET
+from io import StringIO
 from pathlib import Path
 from typing import Callable
 
@@ -90,7 +92,7 @@ class _Item:
         self._marker = marker
 
     def get_closest_marker(self, name: str) -> _Marker | None:
-        return self._marker
+        return self._marker if name == "timeout" else None
 
 
 class _Report:
@@ -105,7 +107,7 @@ def _close(reporter: PeriodicJUnitXML) -> None:
     """Stop the watchdog and close the sidecar file."""
     # Timer.cancel() only stops a callback that has not started yet, so capture the
     # timer before _cancel_hang_timer() drops the reference and join it -- otherwise
-    # an in-flight _dump_hang() would write into the file closed below.
+    # an in-flight dump_hang() would write into the file closed below.
     timer = reporter._hang_timer
     reporter._cancel_hang_timer()
     if timer is not None:
@@ -156,14 +158,85 @@ def test_effective_timeout_resolution(make_reporter: ReporterFactory) -> None:
     assert reporter._effective_timeout(_Item()) is None
 
 
-def test_hang_dumps_traceback(make_reporter: ReporterFactory) -> None:
+def test_hang_dumps_traceback(
+    make_reporter: ReporterFactory, capfd: pytest.CaptureFixture[str]
+) -> None:
     reporter = make_reporter(hang_dump_fraction=0.1)
     # timeout 2s * 0.1 -> dump after ~0.2s.
     reporter.pytest_runtest_setup(_Item(timeout_opt=2.0))
-    path = reporter._hang_traceback_path()
-    assert _wait_until(lambda: "hang watchdog fired for pkg/test_x.py::test_y" in _read(path))
-    content = _read(path)
-    assert "Thread" in content or 'File "' in content
+    timer = reporter._hang_timer
+    assert timer is not None
+    timer.join(_POLL_TIMEOUT)
+    assert not timer.is_alive()
+
+    content = _read(reporter._hang_traceback_path())
+    assert "hang watchdog fired for pkg/test_x.py::test_y" in content
+    assert "dump_hang" in content
+    assert "test_hang_dumps_traceback" in content
+    assert "hang watchdog fired" not in capfd.readouterr().err
+
+
+def test_hang_watchdog_arms_when_sidecar_cannot_open(
+    tmp_path: Path, request: pytest.FixtureRequest, capfd: pytest.CaptureFixture[str]
+) -> None:
+    # A regular file where the output directory should be makes opening the
+    # sidecar fail; the watchdog must still arm and dump to stderr.
+    blocker = tmp_path / "not_a_dir"
+    blocker.write_text("")
+    reporter = PeriodicJUnitXML(
+        xmlpath=str(blocker / "results.xml"),
+        dump_hang_traceback=True,
+        hang_dump_fraction=0.1,
+    )
+    reporter._setup_hang_dump()
+    request.addfinalizer(lambda: _close(reporter))
+    assert reporter._hang_file is None
+
+    reporter.pytest_runtest_setup(_Item(timeout_opt=2.0))
+    timer = reporter._hang_timer
+    assert timer is not None
+    timer.join(_POLL_TIMEOUT)
+    assert not timer.is_alive()
+    stderr = capfd.readouterr().err
+    assert "hang watchdog fired for pkg/test_x.py::test_y" in stderr
+    assert "test_hang_watchdog_arms_when_sidecar_cannot_open" in stderr
+
+
+def test_hang_dump_to_stderr_without_fileno(
+    make_reporter: ReporterFactory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    reporter = make_reporter(hang_dump_fraction=0.1)
+    assert reporter._hang_file is not None
+    reporter._hang_file.close()
+
+    # Use a stream without fileno support alongside the suite's autouse capfd fixture.
+    stderr_stream = StringIO()
+    with monkeypatch.context() as patch:
+        patch.setattr(sys, "stderr", stderr_stream)
+        reporter.pytest_runtest_setup(_Item(timeout_opt=2.0))
+        timer = reporter._hang_timer
+        assert timer is not None
+        timer.join(_POLL_TIMEOUT)
+        assert not timer.is_alive()
+
+    stderr = stderr_stream.getvalue()
+    assert "hang watchdog fired for pkg/test_x.py::test_y" in stderr
+    # The test thread is distinct from the watchdog running the no-fileno fallback.
+    assert "test_hang_dump_to_stderr_without_fileno" in stderr
+    assert 'File "' in stderr
+
+
+def test_hang_dump_reaches_stderr_when_sidecar_fails(
+    make_reporter: ReporterFactory, capfd: pytest.CaptureFixture[str]
+) -> None:
+    reporter = make_reporter()
+    assert reporter._hang_file is not None
+    reporter._hang_file.close()
+    reporter.dump_hang("pkg/test_x.py::test_y")
+    stderr = capfd.readouterr().err
+    assert "hang watchdog fired for pkg/test_x.py::test_y" in stderr
+    assert "dump_hang" in stderr
+    assert 'File "' in stderr
 
 
 def test_subsecond_timeout_arms_before_the_kill(make_reporter: ReporterFactory) -> None:
@@ -251,6 +324,72 @@ def test_logstart_records_test_before_reports(
     assert (tmp_path / "unfinished_test.txt").read_text() == "test_example.py::test_setup\n"
     assert reporter.pending_reports == []
     assert not Path(reporter.xmlpath).exists()
+
+
+def test_logstart_keeps_records_from_other_processes(
+    unfinished_reporter: PeriodicJUnitXML, tmp_path: Path
+) -> None:
+    reporter = unfinished_reporter
+    unfinished = tmp_path / "unfinished_test.txt"
+    # The outer pytest records the wrapper test before starting the inner run.
+    unfinished.write_text("test_unittests.py::test_unittests_v2[unittest/x]\n")
+
+    reporter.pytest_runtest_logstart("test_example.py::test_inner", None)
+
+    assert unfinished.read_text().splitlines() == [
+        "test_unittests.py::test_unittests_v2[unittest/x]",
+        "test_example.py::test_inner",
+    ]
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["unfinished_test.txt"]
+
+
+def test_logstart_creates_missing_unfinished_file_and_directory(
+    make_reporter: ReporterFactory, tmp_path: Path
+) -> None:
+    unfinished = tmp_path / "nested" / "unfinished_test.txt"
+    reporter = make_reporter(
+        dump_hang_traceback=False,
+        save_unfinished_test=True,
+        unfinished_test_path=str(unfinished),
+    )
+
+    reporter.pytest_runtest_logstart("test_example.py::test_first", None)
+
+    assert unfinished.read_text() == "test_example.py::test_first\n"
+
+
+def test_logstart_records_after_invalid_utf8(
+    unfinished_reporter: PeriodicJUnitXML, tmp_path: Path
+) -> None:
+    reporter = unfinished_reporter
+    unfinished = tmp_path / "unfinished_test.txt"
+    damaged = b"test_example.py::test_other\n\xe4\xb8"
+    unfinished.write_bytes(damaged)
+
+    reporter.pytest_runtest_logstart("test_example.py::test_next", None)
+
+    assert unfinished.read_bytes() == damaged + b"test_example.py::test_next\n"
+
+
+def test_logstart_write_failure_warns_and_keeps_file(
+    unfinished_reporter: PeriodicJUnitXML,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capfd: pytest.CaptureFixture,
+) -> None:
+    reporter = unfinished_reporter
+    unfinished = tmp_path / "unfinished_test.txt"
+    unfinished.write_text("test_example.py::test_other\n")
+
+    def fail_replace(src: str, dst: str) -> None:
+        raise OSError("replace failed")
+
+    monkeypatch.setattr(os, "replace", fail_replace)
+    reporter.pytest_runtest_logstart("test_example.py::test_next", None)
+
+    assert unfinished.read_text() == "test_example.py::test_other\n"
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["unfinished_test.txt"]
+    assert "Error writing unfinished test test_example.py::test_next" in capfd.readouterr().out
 
 
 def test_publication_clears_completed_but_preserves_active(

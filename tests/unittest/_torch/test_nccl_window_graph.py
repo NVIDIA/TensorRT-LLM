@@ -72,8 +72,8 @@ def test_capture_gc_defers_cyclic_finalizers_until_last_capture() -> None:
         def __del__(self) -> None:
             finalized.append(True)
 
-    first = nccl_window_graph._defer_capture_gc()
-    second = nccl_window_graph._defer_capture_gc()
+    first = nccl_window_graph.defer_capture_gc()
+    second = nccl_window_graph.defer_capture_gc()
     try:
         gc.enable()
         with contextlib.ExitStack() as cleanup:
@@ -416,6 +416,7 @@ def tensor_scope_events(monkeypatch):
 
     monkeypatch.setattr(torch.ops.trtllm.begin_nccl_window_tensor_scope, "tracked", begin)
     monkeypatch.setattr(torch.ops.trtllm.end_nccl_window_tensor_scope, "tracked", end)
+    monkeypatch.setattr(torch.ops.trtllm, "has_requested_nccl_window_buffers", lambda: True)
     return events
 
 
@@ -630,6 +631,7 @@ def test_eager_decoder_layer_scope_consumes_mhc_activations(
 
     monkeypatch.setattr(torch.ops.trtllm.begin_nccl_window_tensor_scope, "tracked", begin)
     monkeypatch.setattr(torch.ops.trtllm.end_nccl_window_tensor_scope, "tracked", end)
+    monkeypatch.setattr(torch.ops.trtllm, "has_requested_nccl_window_buffers", lambda: True)
     layers = torch.nn.ModuleList([Producer(), Consumer()])
     handles = nccl_window_tensor_scope.install_eager_nccl_window_tensor_scopes(layers)
     try:
@@ -716,6 +718,310 @@ def test_module_hooks_scope_arbitrary_modules(tensor_scope_events):
 
     assert [event[0] for event in tensor_scope_events] == ["begin", "end"]
     assert tensor_scope_events[-1][-1] is False
+
+
+def test_eager_decoder_layer_scopes_after_first_window_request(
+    tensor_scope_events: list[tuple], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An eager layer runs unscoped until the first window request, then scopes every call.
+
+    The call that makes the first request releases what it leased, except its outputs.
+    """
+    from tensorrt_llm._torch.modules.decoder_layer import DecoderLayer
+
+    class TestLayer(DecoderLayer):
+        def forward(self, hidden_states: list[object], **kwargs: object) -> list[object]:
+            return hidden_states
+
+    # Before and after the first call, which requests nothing; before and after the second,
+    # which makes the first request.
+    requested_states = [False, False, False, True]
+    queries = []
+
+    def has_requested_nccl_window_buffers() -> bool:
+        queries.append(requested_states[len(queries)])
+        return queries[-1]
+
+    def release_nccl_window_tensor_scope_leases(
+        inputs: list[object], outputs: list[object]
+    ) -> None:
+        tensor_scope_events.append(("release", inputs, outputs))
+
+    monkeypatch.setattr(
+        torch.ops.trtllm, "has_requested_nccl_window_buffers", has_requested_nccl_window_buffers
+    )
+    monkeypatch.setattr(
+        torch.ops.trtllm,
+        "release_nccl_window_tensor_scope_leases",
+        release_nccl_window_tensor_scope_leases,
+    )
+    layer = TestLayer()
+    handles = nccl_window_tensor_scope.install_eager_nccl_window_tensor_scopes(layer)
+    output = [object()]
+    try:
+        assert layer(output) is output
+        assert tensor_scope_events == []
+        assert layer(output) is output
+        assert [event[0] for event in tensor_scope_events] == ["release"]
+        assert tensor_scope_events[0][2] == output
+        assert layer(output) is output
+        assert [event[0] for event in tensor_scope_events] == ["release", "begin", "end"]
+        assert layer(output) is output
+    finally:
+        for handle in handles:
+            handle.remove()
+
+    # A request is never undone, so the allocator is not queried again.
+    assert queries == [False, False, False, True]
+    assert [event[0] for event in tensor_scope_events] == [
+        "release",
+        "begin",
+        "end",
+        "begin",
+        "end",
+    ]
+
+
+def test_eager_decoder_layers_share_first_window_request_state(
+    tensor_scope_events: list[tuple], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tensorrt_llm._torch.modules.decoder_layer import DecoderLayer
+
+    requested = False
+    queries = []
+
+    class TestLayer(DecoderLayer):
+        def forward(self, hidden_states: list[object]) -> list[object]:
+            nonlocal requested
+            requested = True
+            return hidden_states
+
+    def has_requested_nccl_window_buffers() -> bool:
+        queries.append(requested)
+        return requested
+
+    def release_nccl_window_tensor_scope_leases(
+        inputs: list[object], outputs: list[object]
+    ) -> None:
+        tensor_scope_events.append(("release", inputs, outputs))
+
+    monkeypatch.setattr(
+        torch.ops.trtllm, "has_requested_nccl_window_buffers", has_requested_nccl_window_buffers
+    )
+    monkeypatch.setattr(
+        torch.ops.trtllm,
+        "release_nccl_window_tensor_scope_leases",
+        release_nccl_window_tensor_scope_leases,
+    )
+    model = torch.nn.Sequential(TestLayer(), TestLayer())
+    handles = nccl_window_tensor_scope.install_eager_nccl_window_tensor_scopes(model)
+    output = [object()]
+    try:
+        assert model(output) is output
+        assert model(output) is output
+    finally:
+        for handle in handles:
+            handle.remove()
+
+    assert queries == [False, True]
+    assert [event[0] for event in tensor_scope_events] == [
+        "release",
+        "begin",
+        "end",
+        "begin",
+        "end",
+        "begin",
+        "end",
+    ]
+
+
+def test_eager_decoder_layer_request_cache_does_not_reset_on_stale_query(
+    tensor_scope_events: list[tuple], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from tensorrt_llm._torch.modules.decoder_layer import DecoderLayer
+
+    class TestLayer(DecoderLayer):
+        def forward(self, hidden_states: list[object]) -> list[object]:
+            return hidden_states
+
+    first_query_started = Event()
+    second_layer_finished = Event()
+    queries = []
+
+    def has_requested_nccl_window_buffers() -> bool:
+        first_query = not first_query_started.is_set()
+        queries.append(not first_query)
+        if first_query:
+            first_query_started.set()
+            assert second_layer_finished.wait(30)
+        return not first_query
+
+    def release_nccl_window_tensor_scope_leases(
+        inputs: list[object], outputs: list[object]
+    ) -> None:
+        tensor_scope_events.append(("release", inputs, outputs))
+
+    monkeypatch.setattr(
+        torch.ops.trtllm, "has_requested_nccl_window_buffers", has_requested_nccl_window_buffers
+    )
+    monkeypatch.setattr(
+        torch.ops.trtllm,
+        "release_nccl_window_tensor_scope_leases",
+        release_nccl_window_tensor_scope_leases,
+    )
+    first_layer, second_layer = TestLayer(), TestLayer()
+    model = torch.nn.Sequential(first_layer, second_layer)
+    handles = nccl_window_tensor_scope.install_eager_nccl_window_tensor_scopes(model)
+    output = [object()]
+    try:
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            first_call = executor.submit(first_layer, output)
+            try:
+                assert first_query_started.wait(30)
+                assert second_layer(output) is output
+            finally:
+                second_layer_finished.set()
+            assert first_call.result(timeout=30) is output
+    finally:
+        for handle in handles:
+            handle.remove()
+
+    assert queries == [False, True]
+    assert [event[0] for event in tensor_scope_events] == ["begin", "end", "begin", "end"]
+
+
+def test_eager_decoder_layer_scopes_after_failed_first_window_request(
+    tensor_scope_events: list[tuple], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failed call that makes the first window request leaves its leases to the enclosing scope.
+
+    The enclosing scope's failed exit handles them, and the next call is scoped.
+    """
+    from tensorrt_llm._torch.modules.decoder_layer import DecoderLayer
+
+    class TestLayer(DecoderLayer):
+        def forward(self, hidden_states: list[object], *, fail: bool = False) -> list[object]:
+            if fail:
+                raise RuntimeError("layer failed")
+            return hidden_states
+
+    # Before the failing call, which makes the first request; before the next call.
+    requested_states = [False, True]
+    queries = []
+
+    def has_requested_nccl_window_buffers() -> bool:
+        queries.append(requested_states[len(queries)])
+        return queries[-1]
+
+    def release_nccl_window_tensor_scope_leases(
+        inputs: list[object], outputs: list[object]
+    ) -> None:
+        tensor_scope_events.append(("release", inputs, outputs))
+
+    monkeypatch.setattr(
+        torch.ops.trtllm, "has_requested_nccl_window_buffers", has_requested_nccl_window_buffers
+    )
+    monkeypatch.setattr(
+        torch.ops.trtllm,
+        "release_nccl_window_tensor_scope_leases",
+        release_nccl_window_tensor_scope_leases,
+    )
+    layer = TestLayer()
+    handles = nccl_window_tensor_scope.install_eager_nccl_window_tensor_scopes(layer)
+    forward_inputs = [object()]
+    output = [object()]
+    try:
+        with pytest.raises(RuntimeError, match="layer failed"):
+            with nccl_window_tensor_scope.nccl_window_tensor_scope(forward_inputs):
+                layer(output, fail=True)
+        assert tensor_scope_events == [
+            ("begin", forward_inputs),
+            ("end", forward_inputs, [], True),
+        ]
+        assert layer(output) is output
+    finally:
+        for handle in handles:
+            handle.remove()
+
+    assert queries == [False, True]
+    assert [event[0] for event in tensor_scope_events] == ["begin", "end", "begin", "end"]
+    assert tensor_scope_events[-1][2:] == (output, False)
+
+
+def test_nested_eager_layers_release_after_first_window_request(
+    tensor_scope_events: list[tuple], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Nested unscoped layer calls around the first window request each release their leases.
+
+    Each release gets its own call's inputs, passed by keyword or by position. The inner call
+    keeps its outputs, then the outer call keeps its own, as nested layer scopes would at their
+    exits. Later calls are scoped.
+    """
+    from tensorrt_llm._torch.modules.decoder_layer import DecoderLayer
+
+    class InnerLayer(DecoderLayer):
+        def forward(self, hidden_states: list[object]) -> list[object]:
+            return [object()]
+
+    class OuterLayer(DecoderLayer):
+        def __init__(self) -> None:
+            super().__init__()
+            self.inner = InnerLayer()
+            self.inner_inputs = [object()]
+            self.inner_outputs: list[list[object]] = []
+
+        def forward(self, hidden_states: list[object]) -> list[object]:
+            # By keyword, as models call their decoder layers.
+            self.inner_outputs.append(self.inner(hidden_states=self.inner_inputs))
+            return hidden_states
+
+    requested_states = [False, False, True]
+    queries = []
+
+    def has_requested_nccl_window_buffers() -> bool:
+        queries.append(requested_states[len(queries)])
+        return queries[-1]
+
+    def release_nccl_window_tensor_scope_leases(
+        inputs: list[object], outputs: list[object]
+    ) -> None:
+        tensor_scope_events.append(("release", inputs, outputs))
+
+    monkeypatch.setattr(
+        torch.ops.trtllm, "has_requested_nccl_window_buffers", has_requested_nccl_window_buffers
+    )
+    monkeypatch.setattr(
+        torch.ops.trtllm,
+        "release_nccl_window_tensor_scope_leases",
+        release_nccl_window_tensor_scope_leases,
+    )
+    layer = OuterLayer()
+    handles = nccl_window_tensor_scope.install_eager_nccl_window_tensor_scopes(layer)
+    output = [object()]
+    try:
+        assert layer(output) is output
+        # The fixture collects a call's inputs as [args, kwargs].
+        assert tensor_scope_events == [
+            ("release", [(), {"hidden_states": layer.inner_inputs}], layer.inner_outputs[0]),
+            ("release", [(output,), {}], output),
+        ]
+        assert layer(output) is output
+    finally:
+        for handle in handles:
+            handle.remove()
+
+    assert queries == [False, False, True]
+    assert [event[0] for event in tensor_scope_events] == [
+        "release",
+        "release",
+        "begin",
+        "begin",
+        "end",
+        "end",
+    ]
 
 
 def test_eager_decoder_layer_hook_allows_no_cuda_output(tensor_scope_events):
@@ -1049,6 +1355,7 @@ def test_decoder_warmup_scope_uses_device_buffer_for_host_only_batch(
     monkeypatch.setattr(torch.ops.trtllm.end_nccl_window_tensor_scope, "tracked", end)
     graphs = object.__new__(DecoderCudaGraphs)
     graphs._forward_warmup = forward
+    graphs._lora_cache_handoff = None
     with FakeTensorMode():
         input_buffer = torch.empty(4, device="cuda")
         output = torch.empty(4, device="cuda")
