@@ -717,25 +717,7 @@ class ScheduledEncoderExecutor:
     def _run(self, items: list[RequestQueueItem]) -> None:
         """Launch one forward over ``items``; the completion thread publishes its responses."""
         host_start = time.monotonic()
-        requests = []
-        admitted_items = []
-        rejected = []
-        for item in items:
-            try:
-                family = merge_requests_to_llm_requests(
-                    [item], exclude_last_generation_logits=False
-                )
-                # Conversion copies the parent's deferred error to each child.
-                family[0].raise_if_validation_failed()
-            except Exception as error:
-                rejected.append((item, str(error)))
-            else:
-                requests.extend(family)
-                admitted_items.append(item)
-        if rejected and self.dist.rank == 0:
-            self._respond_with_errors(rejected)
-        if not requests:
-            return
+        requests = merge_requests_to_llm_requests(items, exclude_last_generation_logits=False)
         for request in requests:
             if request.return_perf_metrics:
                 request.set_first_scheduled_time()
@@ -790,7 +772,7 @@ class ScheduledEncoderExecutor:
             self._fail(requests, error)
             return
         with self._cancel_lock:
-            self._launched_ids.update(item.id for item in admitted_items)
+            self._launched_ids.update(item.id for item in items)
         self._in_flight.put(
             _InFlight(
                 requests=requests,
@@ -798,9 +780,7 @@ class ScheduledEncoderExecutor:
                 iteration=self._iter_counter,
                 host_start=host_start,
                 forward_events=forward_events,
-                num_tokens=sum(prompt_cost(item)[1] for item in admitted_items)
-                if self._iter_log
-                else 0,
+                num_tokens=sum(prompt_cost(item)[1] for item in items) if self._iter_log else 0,
                 num_waiting=len(self._waiting_queue),
             )
         )
