@@ -24,6 +24,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cstdlib>
 #include <cuda.h>
 
 TRTLLM_NAMESPACE_BEGIN
@@ -101,7 +102,29 @@ bool nonOverlapping2D(int64_t n0, int64_t s0, int64_t n1, int64_t s1, int64_t el
     {
         return true;
     }
-    return s0 >= (n1 - 1) * s1 + elemSpan || s1 >= (n0 - 1) * s0 + elemSpan;
+    // Fast paths for standard group-major or token/block-major non-overlapping layouts.
+    if (s0 >= (n1 - 1) * s1 + elemSpan || s1 >= (n0 - 1) * s0 + elemSpan)
+    {
+        return true;
+    }
+    // Exact check for arbitrary disjoint interleaved 2D views (n0 <= kNumHeads == 64):
+    // spans (i0, i1) and (j0, j1) with dg = j0 - i0 in [1, n0 - 1] overlap iff
+    // |dg * s0 - k * s1| < elemSpan for some k in [0, n1 - 1].
+    for (int64_t dg = 1; dg < n0; ++dg)
+    {
+        int64_t const off = dg * s0;
+        int64_t const kLo = std::min(n1 - 1, off / s1);
+        if (std::abs(off - kLo * s1) < elemSpan)
+        {
+            return false;
+        }
+        int64_t const kHi = std::min(n1 - 1, kLo + 1);
+        if (std::abs(off - kHi * s1) < elemSpan)
+        {
+            return false;
+        }
+    }
+    return true;
 }
 
 OutputMode resolveOutputMode(Csa2SparseContextParams const& p)
