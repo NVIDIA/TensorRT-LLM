@@ -1090,7 +1090,9 @@ class DenseRootsProvider(Protocol):
     with ``dense_dwdp_layers()`` instead of ``layers`` and its roots as ``(path, module, names)``:
     only the module's own parameters and buffers named in ``names``.  Such a decoder may also
     define ``dense_dwdp_rebind()``, which setup calls after it repoints the bindings and after it
-    rolls them back, so derived views follow the repointed parameters.
+    rolls them back, so derived views follow the repointed parameters, and ``dense_dwdp_detach()``,
+    which teardown calls after detaching the bindings so derived views drop references to freed
+    staging slots.
     """
 
     def dense_dwdp_roots(self, segment: str) -> list[tuple]:

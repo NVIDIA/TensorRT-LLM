@@ -323,7 +323,9 @@ def test_ulysses_cp_dense_group_and_manager_deepcopy(monkeypatch: pytest.MonkeyP
     assert copy.deepcopy(manager) is manager
 
 
-def test_deferred_materialization_helpers_and_loader_checks() -> None:
+def test_deferred_materialization_helpers_and_loader_checks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Deferred meta tensors stay on meta until load_deferred_weights runs (and reject sleep)."""
     import torch
 
@@ -348,13 +350,56 @@ def test_deferred_materialization_helpers_and_loader_checks() -> None:
     with pytest.raises(RuntimeError, match="left weights on the meta device"):
         py_executor_creator._load_deferred_weights(engine, enable_sleep=False)
 
+    # Replacing with an unmarked meta tensor must still be rejected.
+    mod.load_deferred_weights = lambda: mod.register_parameter(
+        "w", nn.Parameter(torch.empty((4, 4), device="meta"))
+    )
+    with pytest.raises(RuntimeError, match="left weights on the meta device: w"):
+        py_executor_creator._load_deferred_weights(engine, enable_sleep=False)
+
+    # Re-mark and materialize onto a real device (CPU stand-in); mock CUDA-only logging/sync.
+    mod.register_parameter("w", deferred)
     mod.load_deferred_weights = lambda: mod.register_parameter("w", nn.Parameter(torch.zeros(4, 4)))
-    with MagicMock() as sync_mock:
-        orig_sync = torch.cuda.synchronize
-        torch.cuda.synchronize = sync_mock
-        try:
-            py_executor_creator._load_deferred_weights(engine, enable_sleep=False)
-        finally:
-            torch.cuda.synchronize = orig_sync
-        sync_mock.assert_called_once()
+    sync_mock = MagicMock()
+    log_mock = MagicMock()
+    monkeypatch.setattr(torch.cuda, "synchronize", sync_mock)
+    monkeypatch.setattr(py_executor_creator, "log_memory_usage", log_mock)
+    py_executor_creator._load_deferred_weights(engine, enable_sleep=False)
+    sync_mock.assert_called_once()
+    log_mock.assert_called_once_with("after loading the deferred weights")
     assert not memory_init.has_deferred_tensors(mod)
+    assert not mod.w.is_meta
+
+
+def test_init_meta_tensors_skip_deferred_is_opt_in_and_preserves_aliases(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Default init_meta_tensors_on_cuda materializes deferred tensors (GMS/DUMMY), keeping aliases."""
+    import torch
+
+    from tensorrt_llm._torch.models.checkpoints import memory_init
+
+    monkeypatch.setattr(
+        memory_init.torch,
+        "empty_like",
+        lambda t, device=None: torch.empty(t.shape, dtype=t.dtype, device="cpu"),
+    )
+
+    def _make_aliased_model() -> nn.Module:
+        m = nn.Module()
+        shared = torch.empty((4, 4), device="meta")
+        setattr(shared, memory_init.DEFER_MATERIALIZATION_ATTR, True)
+        m.register_buffer("a", shared)
+        m.register_buffer("b", shared)
+        return m
+
+    # skip_deferred=True leaves deferred buffers on meta.
+    deferred_mod = _make_aliased_model()
+    memory_init.init_meta_tensors_on_cuda(deferred_mod, skip_deferred=True)
+    assert deferred_mod.a.is_meta and deferred_mod.b.is_meta
+
+    # Default skip_deferred=False materializes both buffers to one shared storage.
+    eager_mod = _make_aliased_model()
+    memory_init.init_meta_tensors_on_cuda(eager_mod)
+    assert not eager_mod.a.is_meta and not eager_mod.b.is_meta
+    assert eager_mod.a.untyped_storage().data_ptr() == eager_mod.b.untyped_storage().data_ptr()

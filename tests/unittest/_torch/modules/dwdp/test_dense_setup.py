@@ -806,15 +806,39 @@ def test_a_rank_stuck_before_collective_one_fails_the_others_in_bounded_time(
 
 
 def test_flat_decoder_provider_and_rebind(make_group: Callable) -> None:
-    """A decoder using dense_dwdp_layers() and dense_dwdp_rebind() commits and rebinds."""
+    """A decoder using dense_dwdp_layers(), dense_dwdp_rebind(), and dense_dwdp_detach()."""
     group = make_group([RankSpec(attached=False)] * 2)
     rebinds = [0, 0]
+    detaches = [0, 0]
     for idx, rank in enumerate(group.ranks):
         dec = rank.decoder
         dec.dense_dwdp_layers = lambda d=dec: list(d.layers)
-        dec.dense_dwdp_rebind = lambda i=idx: rebinds.__setitem__(i, rebinds[i] + 1)
+
+        def _rebind(d=dec, i=idx):
+            rebinds[i] += 1
+            d._derived_view = d.layers[COVERED[0]].linear_attn.o_proj.weight.view(-1)
+
+        def _detach(d=dec, i=idx):
+            detaches[i] += 1
+            d._derived_view = None
+
+        dec.dense_dwdp_rebind = _rebind
+        dec.dense_dwdp_detach = _detach
     assert dense_setup.dense_roots_available(group.ranks[0].model)
     group.run()
     group.assert_collectives(6)
-    assert rebinds == [1, 1]
+    assert rebinds == [1, 1] and detaches == [0, 0]
     assert dense_setup.dense_dwdp_active(group.ranks[0].model)
+    assert group.ranks[0].decoder._derived_view is not None
+
+    # Release detaches bindings and invokes dense_dwdp_detach so derived views drop slot storage.
+    slot_refs = [
+        weakref.ref(slot.storage) for ring in group.ranks[0].result._slots.values() for slot in ring
+    ]
+    for rank in group.ranks:
+        rank.result.release()
+        rank.result = None
+    gc.collect()
+    assert detaches == [1, 1]
+    assert group.ranks[0].decoder._derived_view is None
+    assert all(ref() is None for ref in slot_refs)

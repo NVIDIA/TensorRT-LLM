@@ -26,6 +26,7 @@ same verdict from the same gathered payloads, and raises or returns together wit
 from __future__ import annotations
 
 import time
+import weakref
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import NamedTuple, NoReturn, Protocol
 
@@ -657,6 +658,14 @@ class _DenseSetup:
             self._ops.synchronize()
             # The first read of the copy stream, which the transfer may create here: a failure
             # is this rank's P2 report.
+            decoder_ref = weakref.ref(self._decoder) if self._decoder is not None else None
+
+            def on_detach() -> None:
+                decoder = decoder_ref() if decoder_ref is not None else None
+                detach_hook = getattr(decoder, "dense_dwdp_detach", None)
+                if callable(detach_hook):
+                    detach_hook()
+
             self._runtime = DenseDWDP(
                 layout.layers,
                 layout.segment_kinds,
@@ -668,6 +677,7 @@ class _DenseSetup:
                 ops=self._ops,
                 strict=self._config.strict,
                 store=store,
+                on_detach=on_detach,
             )
             payload = store.export()
         except Exception as exc:  # a local failure must reach collective #2, never skip it
@@ -779,6 +789,12 @@ class _DenseSetup:
         if callable(rebind):
             rebind()
 
+    def _detach_decoder(self) -> None:
+        """Let the decoder drop views derived from slot storage after bindings are detached."""
+        detach_hook = getattr(self._decoder, "dense_dwdp_detach", None)
+        if callable(detach_hook):
+            detach_hook()
+
     def _mark_active(self) -> None:
         """Flag the model and its decoder: their dense tensors are no longer their own weights.
 
@@ -809,6 +825,7 @@ class _DenseSetup:
             try:
                 if committed:
                     bindings.detach()
+                    self._detach_decoder()
                 else:
                     bindings.rollback()
                     self._rebind()

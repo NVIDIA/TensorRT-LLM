@@ -8212,8 +8212,8 @@ def _validate_dense_dwdp_launch(args: 'TorchLlmArgs') -> None:
       reads with stream events in every forward;
     * no ``sleep_config``: the moved weights live in the staging slots and the
       row store, outside the memory pools that sleep and wake-up manage;
-    * no ``lora_config``, and no ``speculative_config`` except a DSpark or
-      DFlash drafter with ``context_kv_only``;
+    * no ``lora_config`` or ``speculative_config``: they read layer weights
+      outside the layer's read window;
     * ``enable_locality_domains`` off: locality domains make ``Linear`` and
       ``MLA`` keep ``_locality_domain_*`` shard copies of their weights, which
       dense DWDP does not move, so they would stay replicated;
@@ -8266,19 +8266,9 @@ def _validate_dense_dwdp_launch(args: 'TorchLlmArgs') -> None:
         reject(
             f"prefill_cuda_graph_backend='{PrefillCudaGraphBackend.DISABLED}'",
             f"prefill_cuda_graph_backend='{prefill_graphs}'")
-    for name in ("sleep_config", "lora_config"):
+    for name in ("sleep_config", "lora_config", "speculative_config"):
         if getattr(args, name) is not None:
             reject(f"{name}=None", f"{name} is set")
-    spec = args.speculative_config
-    kv_only_drafters = (DSparkDecodingConfig, DFlashDecodingConfig)
-    if spec is not None and not (isinstance(spec, kv_only_drafters)
-                                 and getattr(spec, "context_kv_only", False)):
-        reject(
-            "speculative_config=None or a DSpark or DFlash drafter with "
-            "context_kv_only=True",
-            f"speculative_config is a {type(spec).__name__}" +
-            (" without context_kv_only"
-             if isinstance(spec, kv_only_drafters) else ""))
     if args.enable_locality_domains:
         reject("enable_locality_domains=False", "enable_locality_domains=True")
     if args.pipeline_parallel_size != 1:

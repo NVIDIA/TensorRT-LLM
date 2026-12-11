@@ -27,7 +27,8 @@ from tensorrt_llm._torch.modules.dwdp.dense.gate import validate_dense_gate
 from tensorrt_llm._torch.modules.dwdp.dense.manager import (
     DenseDwdpManager, dense_group, get_global_dense_dwdp_manager)
 from tensorrt_llm._torch.modules.dwdp.dense.types import DenseMode
-from tensorrt_llm._torch.pyexecutor.model_loader import has_deferred_tensors
+from tensorrt_llm._torch.pyexecutor.model_loader import (has_deferred_tensors,
+                                                         is_deferred_tensor)
 from tensorrt_llm._torch.pyexecutor.resource_manager import (
     BaseResourceManager, ResourceManagerType)
 from tensorrt_llm._utils import (get_sm_version, local_mpi_comm, local_mpi_size,
@@ -1049,11 +1050,26 @@ def _load_deferred_weights(model_engine, enable_sleep: bool) -> None:
         raise RuntimeError(
             f"{type(model).__name__} defers weights past the load, which "
             "sleep mode does not support")
+    deferred_params = {
+        name
+        for name, p in model.named_parameters() if is_deferred_tensor(p)
+    }
+    deferred_buffers = {
+        name
+        for name, b in model.named_buffers() if is_deferred_tensor(b)
+    }
     load()
-    if has_deferred_tensors(model):
+    still_meta = [
+        name for name, p in model.named_parameters()
+        if (name in deferred_params or is_deferred_tensor(p)) and p.is_meta
+    ] + [
+        name for name, b in model.named_buffers()
+        if (name in deferred_buffers or is_deferred_tensor(b)) and b.is_meta
+    ]
+    if still_meta:
         raise RuntimeError(
             f"{type(model).__name__}.load_deferred_weights() left weights on "
-            "the meta device")
+            f"the meta device: {', '.join(still_meta[:8])}")
     torch.cuda.synchronize()
     log_memory_usage("after loading the deferred weights")
 
@@ -1810,7 +1826,11 @@ def _create_py_executor(
         dwdp_set_up = True
         if not skip_est:
             log_memory_usage("after dense DWDP setup")
-        _load_deferred_weights(model_engine, enable_sleep)
+
+    # Materialize any deferred weights before KV cache estimation/sizing and
+    # before expert/attached DWDP setup so neither sees meta tensors or
+    # under-counts model HBM.
+    _load_deferred_weights(model_engine, enable_sleep)
 
     estimating_kv_cache = kv_cache_creator.try_prepare_estimation(
         encoder_profile_scope=functools.partial(allocation_scope,
@@ -1820,15 +1840,13 @@ def _create_py_executor(
     monitor_startup.set_sizing_pass(estimating_kv_cache)
 
     # Without the estimation, build_managers sizes the final KV cache from
-    # the device memory free now, so DWDP and deferred weights run first.
+    # the device memory free now, so expert/attached DWDP runs first.
     if not dwdp_set_up and not estimating_kv_cache and (
             dwdp_manager is not None or dense_dwdp_manager is not None):
         manager = (dwdp_manager
                    if dwdp_manager is not None else dense_dwdp_manager)
         manager.setup(model_engine.model)
         dwdp_set_up = True
-    if not estimating_kv_cache:
-        _load_deferred_weights(model_engine, enable_sleep)
 
     with allocation_scope(ExecutorMemoryType.INIT_KV_CACHE if
                           estimating_kv_cache else ExecutorMemoryType.KV_CACHE):
@@ -1842,7 +1860,6 @@ def _create_py_executor(
             dwdp_manager.setup(model_engine.model)
         elif dense_dwdp_manager is not None:
             dense_dwdp_manager.setup(model_engine.model)
-    _load_deferred_weights(model_engine, enable_sleep)
 
     # Resource managers for speculative decoding
     # For user-specified drafters, use extra_resource_managers in PyTorchBackend config

@@ -61,7 +61,7 @@ from __future__ import annotations
 
 import enum
 import operator
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from types import MappingProxyType
 from typing import TYPE_CHECKING
 
@@ -192,6 +192,7 @@ class DenseDWDP:
         ops: DeviceOps | None = None,
         strict: bool = False,
         store: DenseShardStore | None = None,
+        on_detach: Callable[[], None] | None = None,
     ) -> None:
         covered = _covered_layers(layers)
         kinds = _segment_kinds(segments)
@@ -241,6 +242,7 @@ class DenseDWDP:
         self._launcher: LayerLauncher | None = None
         self._bindings: DenseBindings | None = None
         self._store = store
+        self._on_detach = on_detach
         self._record_consume_events()
         # Set last: ``__del__`` releases nothing of an object whose constructor raised.
         self._phase = _Phase.SETUP
@@ -658,6 +660,7 @@ class DenseDWDP:
             return
         self._phase = _Phase.RELEASED
         bindings, self._bindings = self._bindings, None
+        on_detach, self._on_detach = self._on_detach, None
         store, self._store = self._store, None
         failures: list[tuple[str, Exception]] = []
         try:
@@ -669,6 +672,13 @@ class DenseDWDP:
                 bindings.detach()
             except Exception as exc:  # every teardown step runs; the first failure is raised below
                 failures.append(("detach the module bindings", exc))
+            if on_detach is not None:
+                try:
+                    on_detach()
+                except (
+                    Exception
+                ) as exc:  # every teardown step runs; the first failure is raised below
+                    failures.append(("detach derived decoder views", exc))
         self._launcher = None
         self._slots = {}
         if store is not None:

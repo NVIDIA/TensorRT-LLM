@@ -7859,8 +7859,7 @@ class TestDwdpLaunch:
          "requires lora_config=None, but lora_config is set"),
         (_DWDP_ATTACHED,
          dict(speculative_config=MTPDecodingConfig(max_draft_len=1)),
-         "requires speculative_config=None or a DSpark or DFlash drafter with "
-         "context_kv_only=True, but speculative_config is a MTPDecodingConfig"),
+         "requires speculative_config=None, but speculative_config is set"),
         (_DWDP_STANDALONE, dict(**_ATTENTION_DP, enable_locality_domains=True),
          "requires enable_locality_domains=False, but "
          "enable_locality_domains=True"),
