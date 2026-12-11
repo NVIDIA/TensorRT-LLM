@@ -19,10 +19,11 @@ from tensorrt_llm._torch.attention.backends import (FlashInferAttention,
                                                     FlashInferAttentionMetadata)
 from tensorrt_llm._torch.attention.backends import \
     flashinfer as flashinfer_backend
+from tensorrt_llm._torch.attention.backends import triton_prefill
 from tensorrt_llm._torch.attention.backends.flashinfer import (
     FlashInferWrappers, PlanParams)
-from tensorrt_llm._torch.attention.backends.interface import \
-    PredefinedAttentionMask
+from tensorrt_llm._torch.attention.backends.interface import (
+    CustomAttentionMask, PredefinedAttentionMask)
 from tensorrt_llm._torch.metadata import KVCacheParams
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import \
     KVCacheManagerV2
@@ -33,6 +34,18 @@ from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.quantization.mode import QuantAlgo
 from tensorrt_llm.runtime.kv_cache_manager_v2 import BAD_PAGE_INDEX
+
+
+@pytest.mark.cpu_only
+def test_flashinfer_rejects_swa_scratch_before_buffer_allocation() -> None:
+    manager = object.__new__(KVCacheManagerV2)
+    manager.enable_swa_scratch_reuse = True
+    metadata = object.__new__(FlashInferAttentionMetadata)
+    metadata.kv_cache_manager = manager
+    with pytest.raises(
+            ValueError,
+            match="FlashInfer attention does not support SWA scratch reuse"):
+        metadata.__post_init__()
 
 
 class TestingFlashInferAttentionMetadata(FlashInferAttentionMetadata):
@@ -71,9 +84,10 @@ class Scenario:
 class CUDAGraphTestScenario:
     batch_size: int
     num_heads: int
-    num_kv_heads: int
+    num_kv_heads: Union[int, List[int]]
     head_dim: int
     dtype: torch.dtype
+    backend: str = "fa2"
 
 
 class TestFlashInferAttention(unittest.TestCase):
@@ -1157,6 +1171,293 @@ class TestFlashInferAttention(unittest.TestCase):
                         result_3[context_sequence_lengths[1]:, :],
                     )))
 
+            # Reuse the final context+generation batch to exercise variable
+            # prefill bounds without losing the sliding window on decode.
+            if scenario.full_page_table:
+                for layer in layers:
+                    self.assertFalse(
+                        layer.supports_variable_window(attn_metadata))
+                return
+            window = 8
+            length = context_sequence_lengths[1]
+            prefix = past_seen_tokens[1]
+            positions = torch.arange(prefix,
+                                     prefix + length,
+                                     device=device,
+                                     dtype=torch.int32)
+            starts = (positions - window + 1).clamp_min(0)
+            nhd_metadata = TestingFlashInferAttentionMetadata(
+                seq_lens=attn_metadata.seq_lens,
+                num_contexts=1,
+                kv_cache_params=attn_metadata.kv_cache_params,
+                max_num_requests=2,
+                max_num_tokens=8192,
+                kv_cache_manager=kv_cache_manager,
+                request_ids=[1, 3],
+                kv_layout="NHD")
+            nhd_metadata.prepare()
+            for attn_layer_idx, flashinfer_attn in enumerate(layers):
+                context_qs, context_ks, context_vs = contexts_per_layer[
+                    attn_layer_idx]
+                gen_qs, gen_ks, gen_vs = gens_per_layer[attn_layer_idx]
+                q = torch.cat((context_qs[1], gen_qs[1]))
+                k = torch.cat((context_ks[1], gen_ks[1]))
+                v = torch.cat((context_vs[1], gen_vs[1]))
+                reference = flashinfer_attn.forward(
+                    q, k, v, attn_metadata, attention_window_size=window)
+                self.assertTrue(
+                    flashinfer_attn.supports_variable_window(attn_metadata))
+                with mock.patch.object(
+                        triton_prefill,
+                        "triton_prefill_with_custom_mask",
+                        wraps=triton_prefill.triton_prefill_with_custom_mask
+                ) as compact:
+                    actual = flashinfer_attn.forward(
+                        q,
+                        k,
+                        v,
+                        attn_metadata,
+                        attention_window_size=window,
+                        variable_window_token_starts=starts,
+                        variable_window_token_ends=positions)
+                compact.assert_called_once()
+                self.assertIs(
+                    compact.call_args.kwargs["variable_window_token_starts"],
+                    starts)
+                self.assertIs(
+                    compact.call_args.kwargs["variable_window_token_ends"],
+                    positions)
+                with mock.patch.object(flashinfer_attn, "has_fp8_kv_cache",
+                                       True), self.assertRaisesRegex(
+                                           ValueError, "without FP8 KV"):
+                    flashinfer_attn.forward(
+                        q,
+                        k,
+                        v,
+                        attn_metadata,
+                        variable_window_token_starts=starts,
+                        variable_window_token_ends=positions)
+                torch.testing.assert_close(actual[:length],
+                                           reference[:length],
+                                           atol=1e-2,
+                                           rtol=1e-2)
+                torch.testing.assert_close(actual[length:], reference[length:])
+
+                # Dense custom-mask fallback must preserve decode's sliding window too.
+                kv_positions = torch.arange(prefix + length, device=device)
+                dense_mask = ((kv_positions[None, :] >= starts[:, None])
+                              & (kv_positions[None, :] <= positions[:, None]))
+                dense_mask_flat = dense_mask.flatten().contiguous()
+                with mock.patch.object(
+                        flashinfer_attn, "flashinfer_backend",
+                        "trtllm-gen"), mock.patch.object(
+                            triton_prefill,
+                            "triton_prefill_with_custom_mask",
+                            wraps=triton_prefill.triton_prefill_with_custom_mask
+                        ) as prefill:
+                    dense_actual = flashinfer_attn.forward(
+                        q,
+                        k,
+                        v,
+                        attn_metadata,
+                        attention_window_size=window,
+                        attention_mask=CustomAttentionMask.CUSTOM,
+                        attention_mask_data=dense_mask_flat)
+                prefill.assert_called_once()
+                self.assertIs(prefill.call_args.kwargs["custom_mask"],
+                              dense_mask_flat)
+                self.assertEqual(prefill.call_args.kwargs["max_len_extend"],
+                                 length)
+                torch.testing.assert_close(dense_actual[:length],
+                                           reference[:length],
+                                           atol=1e-2,
+                                           rtol=1e-2)
+                torch.testing.assert_close(dense_actual[length:],
+                                           reference[length:],
+                                           atol=1e-2,
+                                           rtol=1e-2)
+
+                # Under trtllm-gen + FP8 KV cache, the Triton custom-mask prefill
+                # fallback must receive compute-dtype Q/K/V (while decode still uses
+                # FP8 Q when generation tokens are present).
+                fp8_kv_cache = torch.empty_like(kv_cache_manager.get_buffers(
+                    flashinfer_attn.layer_idx,
+                    kv_layout=attn_metadata.kv_layout),
+                                                dtype=torch.float8_e4m3fn)
+                with mock.patch.object(
+                        flashinfer_attn, "flashinfer_backend",
+                        "trtllm-gen"), mock.patch.object(
+                            flashinfer_attn, "has_fp8_kv_cache",
+                            True), mock.patch.object(
+                                kv_cache_manager,
+                                "get_buffers",
+                                return_value=fp8_kv_cache), mock.patch.object(
+                                    flashinfer_backend, "_append_paged_kv_cache"
+                                ) as append_kv, mock.patch.object(
+                                    triton_prefill,
+                                    "triton_prefill_with_custom_mask"
+                                ) as fp8_prefill, mock.patch.object(
+                                    attn_metadata,
+                                    "plan") as fp8_plan, mock.patch.object(
+                                        attn_metadata,
+                                        "get_decode_wrapper") as get_decode:
+                    flashinfer_attn.forward(
+                        q,
+                        k,
+                        v,
+                        attn_metadata,
+                        attention_window_size=window,
+                        attention_mask=CustomAttentionMask.CUSTOM,
+                        attention_mask_data=dense_mask_flat)
+                append_kv.assert_called_once()
+                self.assertEqual(append_kv.call_args.kwargs["append_key"].dtype,
+                                 torch.float8_e4m3fn)
+                self.assertEqual(
+                    append_kv.call_args.kwargs["append_value"].dtype,
+                    torch.float8_e4m3fn)
+                fp8_prefill.assert_called_once()
+                self.assertEqual(fp8_prefill.call_args.kwargs["q"].dtype,
+                                 q.dtype)
+                self.assertEqual(fp8_prefill.call_args.kwargs["k"].dtype,
+                                 k.dtype)
+                self.assertEqual(fp8_prefill.call_args.kwargs["v"].dtype,
+                                 v.dtype)
+                fp8_plan.assert_called_once()
+                self.assertEqual(fp8_plan.call_args.kwargs["q_dtype"],
+                                 torch.float8_e4m3fn)
+                get_decode.return_value.run.assert_called_once()
+                decode_q_arg = get_decode.return_value.run.call_args.args[0]
+                self.assertEqual(decode_q_arg.dtype, torch.float8_e4m3fn)
+                expected_decode_q = q[attn_metadata.num_ctx_tokens:].view(
+                    -1, num_heads, head_dim).to(torch.float8_e4m3fn).to(q.dtype)
+                torch.testing.assert_close(decode_q_arg.to(q.dtype),
+                                           expected_decode_q,
+                                           rtol=0,
+                                           atol=0)
+
+                # When the batch has no generation tokens, trtllm-gen + FP8 KV +
+                # Triton custom-mask prefill must skip casting Q to FP8 altogether.
+                with mock.patch.object(
+                        flashinfer_attn, "flashinfer_backend",
+                        "trtllm-gen"), mock.patch.object(
+                            flashinfer_attn, "has_fp8_kv_cache", True
+                        ), mock.patch.object(
+                            type(attn_metadata),
+                            "num_generations",
+                            new_callable=mock.PropertyMock,
+                            return_value=0), mock.patch.object(
+                                kv_cache_manager,
+                                "get_buffers",
+                                return_value=fp8_kv_cache), mock.patch.object(
+                                    flashinfer_backend, "_append_paged_kv_cache"
+                                ), mock.patch.object(
+                                    triton_prefill,
+                                    "triton_prefill_with_custom_mask"
+                                ) as fp8_ctx_only_prefill:
+                    flashinfer_attn.forward(
+                        q,
+                        k,
+                        v,
+                        attn_metadata,
+                        attention_window_size=window,
+                        attention_mask=CustomAttentionMask.CUSTOM,
+                        attention_mask_data=dense_mask_flat)
+                fp8_ctx_only_prefill.assert_called_once()
+                self.assertEqual(
+                    fp8_ctx_only_prefill.call_args.kwargs["q"].dtype, q.dtype)
+                self.assertEqual(
+                    fp8_ctx_only_prefill.call_args.kwargs["k"].dtype, k.dtype)
+                self.assertEqual(
+                    fp8_ctx_only_prefill.call_args.kwargs["v"].dtype, v.dtype)
+
+                # Without a custom mask (use_triton_prefill=False), trtllm-gen +
+                # FP8 KV must still cast Q to FP8 for both prefill and decode.
+                with (
+                        mock.patch.object(flashinfer_attn, "flashinfer_backend",
+                                          "trtllm-gen"),
+                        mock.patch.object(flashinfer_attn, "has_fp8_kv_cache",
+                                          True),
+                        mock.patch.object(kv_cache_manager,
+                                          "get_buffers",
+                                          return_value=fp8_kv_cache),
+                        mock.patch.object(flashinfer_backend,
+                                          "_append_paged_kv_cache"),
+                        mock.patch.object(attn_metadata,
+                                          "plan") as fp8_no_mask_plan,
+                        mock.patch.object(attn_metadata,
+                                          "get_prefill_wrapper") as get_prefill,
+                        mock.patch.object(attn_metadata, "get_decode_wrapper")
+                        as get_decode_no_mask,
+                ):
+                    flashinfer_attn.forward(q,
+                                            k,
+                                            v,
+                                            attn_metadata,
+                                            attention_window_size=window)
+                self.assertEqual(fp8_no_mask_plan.call_args.kwargs["q_dtype"],
+                                 torch.float8_e4m3fn)
+                self.assertEqual(
+                    get_prefill.return_value.run.call_args.args[0].dtype,
+                    torch.float8_e4m3fn)
+                self.assertEqual(
+                    get_decode_no_mask.return_value.run.call_args.args[0].dtype,
+                    torch.float8_e4m3fn)
+
+                # The same cached-prefix mixed batch must work in NHD as well.
+                nhd_reference = flashinfer_attn.forward(
+                    q, k, v, nhd_metadata, attention_window_size=window)
+                nhd_actual = flashinfer_attn.forward(
+                    q,
+                    k,
+                    v,
+                    nhd_metadata,
+                    attention_window_size=window,
+                    variable_window_token_starts=starts,
+                    variable_window_token_ends=positions)
+                torch.testing.assert_close(nhd_actual[:length],
+                                           nhd_reference[:length],
+                                           atol=1e-2,
+                                           rtol=1e-2)
+                torch.testing.assert_close(nhd_actual[length:],
+                                           nhd_reference[length:])
+
+                # Reuse the backend instance to exercise its request-time probe.
+                for owner, attribute, value in (
+                    (flashinfer_attn, "flashinfer_backend", "trtllm-gen"),
+                    (flashinfer_attn, "is_mla_enable", True),
+                    (attn_metadata, "kv_cache_manager", None),
+                ):
+                    with mock.patch.object(owner, attribute, value):
+                        self.assertFalse(
+                            flashinfer_attn.supports_variable_window(
+                                attn_metadata))
+                with mock.patch.object(type(attn_metadata),
+                                       "num_contexts",
+                                       new_callable=mock.PropertyMock,
+                                       return_value=0):
+                    self.assertFalse(
+                        flashinfer_attn.supports_variable_window(attn_metadata))
+                self.assertFalse(
+                    flashinfer_attn.supports_variable_window(SimpleNamespace()))
+                for geometry in (dict(head_dim=8), dict(num_kv_heads=0),
+                                 dict(num_heads=0),
+                                 dict(num_heads=3, num_kv_heads=2)):
+                    with mock.patch.multiple(flashinfer_attn, **geometry):
+                        self.assertFalse(
+                            flashinfer_attn.supports_variable_window(
+                                attn_metadata))
+                quant_config = flashinfer_attn.quant_config
+                try:
+                    for config, expected in ((None, True), (QuantConfig(
+                            kv_cache_quant_algo=QuantAlgo.FP8), False), (None,
+                                                                         True)):
+                        flashinfer_attn.update_quant_config(config)
+                        self.assertEqual(
+                            flashinfer_attn.supports_variable_window(
+                                attn_metadata), expected)
+                finally:
+                    flashinfer_attn.update_quant_config(quant_config)
+
         finally:
             kv_cache_manager.shutdown()
 
@@ -1182,10 +1483,21 @@ class TestFlashInferAttention(unittest.TestCase):
             head_dim=128,
             dtype=torch.bfloat16,
         ),
+        CUDAGraphTestScenario(
+            batch_size=2,
+            num_heads=8,
+            num_kv_heads=[4, 2],
+            head_dim=128,
+            dtype=torch.bfloat16,
+            backend="trtllm-gen",
+        ),
     ], lambda testcase_func, param_num, param:
                           f"{testcase_func.__name__}[{param.args[0]}]")
     def test_attention_with_cuda_graphs(
             self, test_scenario: CUDAGraphTestScenario) -> None:
+        if test_scenario.backend == "trtllm-gen" and torch.cuda.get_device_capability(
+        ) not in ((10, 0), (10, 3)):
+            self.skipTest("FlashInfer trtllm-gen requires SM100 or SM103")
         # This test exercises our CUDAGraph metadata class and makes sure
         # that the flashinfer attention layer is compatible with graph capture/replay.
         # We compare the CUDA graph results to the results without CUDA graph.
@@ -1238,6 +1550,7 @@ class TestFlashInferAttention(unittest.TestCase):
             gen_vs = []
 
             for i in range(num_layers):
+                kv_cache_manager.get_buffers(i).normal_()
                 gen_qs.append([
                     torch.randn(1,
                                 num_heads * head_dim,
@@ -1271,6 +1584,7 @@ class TestFlashInferAttention(unittest.TestCase):
                         head_dim=head_dim,
                         num_heads=num_heads,
                         num_kv_heads=kv_heads,
+                        flashinfer_backend=test_scenario.backend,
                     ))
 
             seq_lens = torch.ones((batch_size, ), dtype=torch.int)
@@ -1303,17 +1617,14 @@ class TestFlashInferAttention(unittest.TestCase):
                 request_ids=request_ids,
             )
 
-            attn_metadata_ref.prepare()
+            # Reorder the requests after warmup so reusing stale page tables or lengths
+            # produces a different result from eager attention.
+            attn_metadata_cuda_graph.request_ids = list(reversed(request_ids))
+            graph_kv_params = attn_metadata_cuda_graph.kv_cache_params
+            graph_kv_params.num_cached_tokens_per_seq = list(
+                reversed(past_seen_tokens))
             attn_metadata_cuda_graph.prepare()
-
             results_ref = []
-
-            for i in range(num_layers):
-                q = torch.cat(gen_qs[i])
-                k = torch.cat(gen_ks[i])
-                v = torch.cat(gen_vs[i])
-                layer = layers[i]
-                results_ref.append(layer.forward(q, k, v, attn_metadata_ref))
 
             graph = torch.cuda.CUDAGraph()
             for i in range(num_layers):
@@ -1321,9 +1632,18 @@ class TestFlashInferAttention(unittest.TestCase):
                 q = torch.cat(gen_qs[i])
                 k = torch.cat(gen_ks[i])
                 v = torch.cat(gen_vs[i])
-                # Warmup run, required by PT
-                for _ in range(2):
-                    layer.forward(q, k, v, attn_metadata_cuda_graph)
+                layer.forward(q, k, v, attn_metadata_cuda_graph)
+
+            attn_metadata_cuda_graph.request_ids = request_ids
+            graph_kv_params.num_cached_tokens_per_seq = past_seen_tokens
+            attn_metadata_cuda_graph.prepare()
+            attn_metadata_ref.prepare()
+            for i in range(num_layers):
+                q = torch.cat(gen_qs[i])
+                k = torch.cat(gen_ks[i])
+                v = torch.cat(gen_vs[i])
+                layer = layers[i]
+                results_ref.append(layer.forward(q, k, v, attn_metadata_ref))
 
             results_actual = []
             with torch.cuda.graph(graph):

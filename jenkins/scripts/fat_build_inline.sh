@@ -23,8 +23,8 @@
 #   fat_build_inline.sh <fat_sqsh_path> <base_sqsh_path> <llm_tar_artifact_path> <tar_name>
 #
 # The tarball is read on the host with fetch_build_artifact.sh (FAT_FETCH_HELPER_PATH), which
-# takes LLM_ARTIFACTS_PRIMARY, ARTIFACTORY_NETRC and ARTIFACTORY_CREDENTIAL_ID from the
-# environment. ARTIFACTORY_NETRC is deleted as soon as the download ends.
+# takes ARTIFACTORY_NETRC and ARTIFACTORY_CREDENTIAL_ID from the environment. ARTIFACTORY_NETRC
+# is deleted as soon as the download ends.
 #
 # Exits 0 on success (fat sqsh written atomically to <fat_sqsh_path>).
 # The caller uses || true so failures are non-fatal; the GPU test job will then
@@ -107,7 +107,6 @@ pip3 install --no-user --retries 10 -r TensorRT-LLM/src/requirements-dev.txt
 # Keep this list in sync with the non-fat-sqsh install paths (slurm_install.sh and
 # the !isFatSqsh branch in L0_Test.groovy); anything they install must be baked in
 # here too, or fat-sqsh jobs run against a smaller environment than everyone else.
-# The one exception is install_mamba.sh, which the Ray jobs run themselves.
 echo "[fat_build] Installing requirements-grpc-smg.txt..."
 pip3 install --no-user --retries 10 -r TensorRT-LLM/src/requirements-grpc-smg.txt
 echo "[fat_build] Installing trtllm wheel..."
@@ -129,9 +128,14 @@ echo "[fat_build] Creating writable container from base sqsh..."
 enroot create --name "$FAT_CONTAINER" "$BASE_SQSH_PATH"
 
 echo "[fat_build] Running install inside container..."
+enroot_env_args=()
+if [ -n "${PIP_INDEX_URL:-}" ]; then
+    enroot_env_args+=(--env PIP_INDEX_URL)
+fi
 enroot start \
     --rw \
     --mount "$WORK_DIR:/work" \
+    ${enroot_env_args[@]+"${enroot_env_args[@]}"} \
     "$FAT_CONTAINER" -- bash /work/install.sh "$LLM_TAR_ARTIFACT_PATH" "$TAR_NAME"
 
 echo "[fat_build] Exporting fat sqsh..."

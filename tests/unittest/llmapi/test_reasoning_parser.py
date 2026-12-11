@@ -17,14 +17,17 @@ import itertools
 import json
 import os
 import random
+import time
+from collections.abc import Iterable
 from pathlib import Path
 
 import pytest
 
 from tensorrt_llm.llmapi.reasoning_parser import (
-    MODEL_TYPE_TO_REASONING_PARSER, DeepSeekV41ReasoningParser,
-    MuseSparkReasoningParser, NemotronV3ReasoningParser, ReasoningParserFactory,
-    resolve_auto_reasoning_parser)
+    MODEL_TYPE_TO_REASONING_PARSER, AutoReasoningParserResult,
+    DeepSeekV41ReasoningParser, MuseSparkReasoningParser,
+    NemotronV3ReasoningParser, ReasoningParserFactory,
+    detect_auto_reasoning_parser, resolve_auto_reasoning_parser)
 
 pytestmark = pytest.mark.cpu_only
 
@@ -212,6 +215,65 @@ def test_kimi_k2_reasoning_parser(text: str, content: str,
     result = reasoning_parser.parse(text)
     assert result.content == content
     assert result.reasoning_content == reasoning_context
+
+
+@pytest.mark.parametrize("chat_template_kwargs", [None, {"thinking": True}])
+@pytest.mark.parametrize(
+    "text",
+    [
+        # The token limit stopped the output inside the reasoning block.
+        "The user wants the weather. I should call get_weather and",
+        f"{R1_START}reasoning that never closes",
+        # Complete outputs, as controls.
+        f"reasoning{R1_END}answer",
+        f"reasoning{TOOL_START}tool_call_data",
+    ])
+def test_kimi_k25_parse_matches_streaming(text: str,
+                                          chat_template_kwargs) -> None:
+    """Kimi-K2.5 in thinking mode: parse() splits the output as streaming does.
+
+    The template prefills `<think>`, so an output without an end marker is
+    reasoning cut off by the token limit and belongs in `reasoning_content`.
+    """
+    whole = ReasoningParserFactory.create_reasoning_parser(
+        "kimi_k25", chat_template_kwargs).parse(text)
+
+    streaming = ReasoningParserFactory.create_reasoning_parser(
+        "kimi_k25", chat_template_kwargs)
+    results = [
+        streaming.parse_delta(text[i:i + 3]) for i in range(0, len(text), 3)
+    ]
+    results.append(streaming.finish())
+
+    assert whole.content == "".join(r.content for r in results)
+    assert whole.reasoning_content == "".join(r.reasoning_content
+                                              for r in results)
+
+
+def test_kimi_k25_truncated_reasoning_is_reasoning() -> None:
+    """Reasoning cut off by the token limit is not returned as content."""
+    text = "The user wants the weather. I should call get_weather and"
+
+    result = ReasoningParserFactory.create_reasoning_parser(
+        "kimi_k25", {
+            "thinking": True
+        }).parse(text)
+
+    assert result.content == ""
+    assert result.reasoning_content == text
+
+
+def test_kimi_k25_instant_mode_output_is_content() -> None:
+    """With thinking=False the template closes the block, so all is content."""
+    text = "It is sunny in Paris."
+
+    result = ReasoningParserFactory.create_reasoning_parser(
+        "kimi_k25", {
+            "thinking": False
+        }).parse(text)
+
+    assert result.content == text
+    assert result.reasoning_content == ""
 
 
 @pytest.mark.parametrize(
@@ -555,8 +617,8 @@ def test_resolved_mode_overrides_whatever_the_caller_sent(
 
 
 @pytest.mark.parametrize("parser", [
-    "deepseek-r1", "deepseek_v4", "deepseek_v41", "qwen3", "qwen3_5",
-    "minimax_m2", "gemma4", "kimi_k2", "kimi_k25"
+    "deepseek-r1", "deepseek_v4", "deepseek_v41", "qwen3", "minimax_m2",
+    "gemma4", "kimi_k2", "kimi_k25"
 ])
 def test_resolve_prefilled_thinking_requires_opt_in(parser: str) -> None:
     """Parsers that have not opted in must never be resolved from the prompt.
@@ -918,6 +980,395 @@ def test_auto_detect_qwen3_no_tokenizer_config(tmp_path):
     assert result == "qwen3"
 
 
+def _write_qwen3_checkpoint(model_dir: str,
+                            model_type: str = "qwen3",
+                            *,
+                            jinja: str | None = None,
+                            tokenizer_config: dict | None = None,
+                            chat_template_json: dict | None = None):
+    """Write a Qwen3 checkpoint with its chat template in the given files."""
+    os.makedirs(model_dir)
+    _write_config(model_dir, model_type)
+    if jinja is not None:
+        with open(os.path.join(model_dir, "chat_template.jinja"), "w") as f:
+            f.write(jinja)
+    if tokenizer_config is not None:
+        with open(os.path.join(model_dir, "tokenizer_config.json"), "w") as f:
+            json.dump(tokenizer_config, f)
+    if chat_template_json is not None:
+        with open(os.path.join(model_dir, "chat_template.json"), "w") as f:
+            json.dump(chat_template_json, f)
+
+
+# A tokenizer_config.json as written by transformers 5.x, which stores the
+# chat template in chat_template.jinja instead.
+_TOKENIZER_CONFIG_WITHOUT_TEMPLATE = {"tokenizer_class": "Qwen2Tokenizer"}
+
+
+@pytest.mark.parametrize("model_type", ["qwen3", "qwen3_5"])
+@pytest.mark.parametrize(("template", "expected"), [
+    pytest.param(_HYBRID_TEMPLATE, "qwen3", id="hybrid"),
+    pytest.param(_FORCED_THINKING_TEMPLATE, "deepseek-r1",
+                 id="forced_thinking"),
+])
+def test_auto_detect_qwen3_template_in_jinja_file(tmp_path, model_type,
+                                                  template, expected):
+    """A chat template stored only in chat_template.jinja is read."""
+    model_dir = str(tmp_path / "Qwen3-jinja")
+    _write_qwen3_checkpoint(model_dir,
+                            model_type,
+                            jinja=template,
+                            tokenizer_config=_TOKENIZER_CONFIG_WITHOUT_TEMPLATE)
+
+    assert resolve_auto_reasoning_parser(model_dir) == expected
+
+
+def test_auto_detect_qwen3_jinja_file_takes_priority(tmp_path):
+    """chat_template.jinja wins over tokenizer_config.json, as in transformers."""
+    model_dir = str(tmp_path / "Qwen3-both")
+    _write_qwen3_checkpoint(
+        model_dir,
+        jinja=_HYBRID_TEMPLATE,
+        tokenizer_config={"chat_template": _FORCED_NON_THINKING_TEMPLATE})
+
+    assert resolve_auto_reasoning_parser(model_dir) == "qwen3"
+
+
+def test_auto_detect_qwen3_named_templates(tmp_path):
+    """The "default" entry of a list of named templates is the one read."""
+    model_dir = str(tmp_path / "Qwen3-named")
+    _write_qwen3_checkpoint(model_dir,
+                            tokenizer_config={
+                                "chat_template": [
+                                    {
+                                        "name": "tool_use",
+                                        "template": _HYBRID_TEMPLATE
+                                    },
+                                    {
+                                        "name": "default",
+                                        "template": _FORCED_THINKING_TEMPLATE
+                                    },
+                                ]
+                            })
+
+    assert resolve_auto_reasoning_parser(model_dir) == "deepseek-r1"
+
+
+def test_auto_detect_qwen3_template_in_chat_template_json(tmp_path):
+    """chat_template.json is read when no other file holds a template."""
+    model_dir = str(tmp_path / "Qwen3-processor")
+    _write_qwen3_checkpoint(
+        model_dir,
+        tokenizer_config=_TOKENIZER_CONFIG_WITHOUT_TEMPLATE,
+        chat_template_json={"chat_template": _FORCED_THINKING_TEMPLATE})
+
+    assert resolve_auto_reasoning_parser(model_dir) == "deepseek-r1"
+
+
+def test_detect_qwen3_tokenizer_config_precedes_chat_template_json(tmp_path):
+    """tokenizer_config.json wins over chat_template.json."""
+    model_dir = str(tmp_path / "Qwen3-precedence")
+    _write_qwen3_checkpoint(
+        model_dir,
+        "qwen3_moe",
+        tokenizer_config={"chat_template": _FORCED_NON_THINKING_TEMPLATE},
+        chat_template_json={"chat_template": _FORCED_THINKING_TEMPLATE})
+
+    assert detect_auto_reasoning_parser(model_dir) == AutoReasoningParserResult(
+        None, no_parser_needed=True)
+    assert resolve_auto_reasoning_parser(model_dir) is None
+
+
+def test_auto_detect_qwen3_no_chat_template_anywhere(tmp_path):
+    """No template in any file → 'qwen3' fallback, not forced-non-thinking."""
+    model_dir = str(tmp_path / "Qwen3-no-template")
+    _write_qwen3_checkpoint(model_dir,
+                            tokenizer_config=_TOKENIZER_CONFIG_WITHOUT_TEMPLATE)
+
+    assert resolve_auto_reasoning_parser(model_dir) == "qwen3"
+    assert detect_auto_reasoning_parser(model_dir) == AutoReasoningParserResult(
+        "qwen3")
+
+
+@pytest.mark.parametrize(("files", "expected"), [
+    pytest.param(
+        {"chat_template.jinja": b" \n\t\n"}, "qwen3", id="whitespace_jinja"),
+    pytest.param({"chat_template.jinja": b"\xff\xfe{{ not utf-8 }}"},
+                 "qwen3",
+                 id="non_utf8_jinja"),
+    pytest.param({"tokenizer_config.json": b'{"chat_template": '},
+                 "qwen3",
+                 id="malformed_tokenizer_config"),
+    pytest.param({"chat_template.json": b"not json"},
+                 "qwen3",
+                 id="malformed_chat_template_json"),
+    pytest.param(
+        {
+            "chat_template.jinja":
+            b"\xff\xfe{{ not utf-8 }}",
+            "chat_template.json":
+            json.dumps({
+                "chat_template": _FORCED_THINKING_TEMPLATE
+            }).encode(),
+        },
+        "deepseek-r1",
+        id="non_utf8_jinja_falls_through"),
+])
+def test_auto_detect_qwen3_unusable_template_files_are_skipped(
+        tmp_path, files, expected):
+    """Unreadable, malformed or blank template files do not abort detection."""
+    model_dir = str(tmp_path / "Qwen3-unusable")
+    _write_qwen3_checkpoint(model_dir)
+    if "tokenizer_config.json" not in files:
+        files = {
+            "tokenizer_config.json":
+            json.dumps(_TOKENIZER_CONFIG_WITHOUT_TEMPLATE).encode(),
+            **files
+        }
+    for file_name, content in files.items():
+        with open(os.path.join(model_dir, file_name), "wb") as f:
+            f.write(content)
+
+    assert resolve_auto_reasoning_parser(model_dir) == expected
+
+
+@pytest.mark.parametrize("files", ["jinja", "tokenizer_config"])
+def test_detect_qwen3_forced_non_thinking_needs_no_parser(tmp_path, files):
+    """A template that never opens a reasoning block is a positive answer."""
+    model_dir = str(tmp_path / "Qwen3-Instruct")
+    if files == "jinja":
+        _write_qwen3_checkpoint(
+            model_dir,
+            "qwen3_moe",
+            jinja=_FORCED_NON_THINKING_TEMPLATE,
+            tokenizer_config=_TOKENIZER_CONFIG_WITHOUT_TEMPLATE)
+    else:
+        _write_qwen3_checkpoint(
+            model_dir,
+            "qwen3_moe",
+            tokenizer_config={"chat_template": _FORCED_NON_THINKING_TEMPLATE})
+
+    detected = detect_auto_reasoning_parser(model_dir)
+    assert detected == AutoReasoningParserResult(None, no_parser_needed=True)
+    assert resolve_auto_reasoning_parser(model_dir) is None
+
+
+# Qwen3-Reranker layout: chat_template.jinja prefills an empty, closed
+# reasoning block, and tokenizer_config.json keeps the hybrid template.
+_EMPTY_THINK_PREFILL_TEMPLATE = "<|im_start|>assistant\n<think>\n\n</think>\n\n"
+
+
+@pytest.mark.parametrize(("jinja", "expected"), [
+    pytest.param(_EMPTY_THINK_PREFILL_TEMPLATE, None, id="newlines"),
+    pytest.param("{{- '<|im_start|>assistant\\n<think>\\n\\n</think>\\n\\n' }}",
+                 None,
+                 id="escaped_newlines"),
+    pytest.param(_EMPTY_THINK_PREFILL_TEMPLATE + _FORCED_THINKING_TEMPLATE,
+                 "deepseek-r1",
+                 id="with_open_block"),
+    pytest.param(_FORCED_THINKING_TEMPLATE + _EMPTY_THINK_PREFILL_TEMPLATE,
+                 "deepseek-r1",
+                 id="open_block_first"),
+])
+def test_detect_qwen3_empty_think_prefill(tmp_path, jinja, expected):
+    """An empty, closed <think></think> block does not open reasoning."""
+    model_dir = str(tmp_path / "Qwen3-Reranker")
+    _write_qwen3_checkpoint(
+        model_dir,
+        jinja=jinja,
+        tokenizer_config={"chat_template": _HYBRID_TEMPLATE})
+
+    assert detect_auto_reasoning_parser(model_dir) == AutoReasoningParserResult(
+        expected, no_parser_needed=expected is None)
+    assert resolve_auto_reasoning_parser(model_dir) == expected
+
+
+# Message loops without a generation prompt. The first re-renders the reasoning
+# of past assistant turns in a <think> block, as the chat_template.jinja of
+# nvidia/Qwen3-235B-A22B-Instruct-2507-NVFP4 does.
+_REASONING_HISTORY_TEMPLATE = (
+    "{%- for message in messages %}"
+    "{%- if message.role == 'assistant' and message.reasoning_content %}"
+    "{{- '<|im_start|>assistant\\n<think>\\n' + message.reasoning_content"
+    " + '\\n</think>\\n\\n' + message.content + '<|im_end|>\\n' }}"
+    "{%- else %}"
+    "{{- '<|im_start|>' + message.role + '\\n' + message.content"
+    " + '<|im_end|>\\n' }}"
+    "{%- endif %}{%- endfor %}")
+_PLAIN_HISTORY_TEMPLATE = (
+    "{%- for message in messages %}"
+    "{{- '<|im_start|>' + message.role + '\\n' + message.content"
+    " + '<|im_end|>\\n' }}"
+    "{%- endfor %}")
+# As in PrimeIntellect/Qwen3-1.7B: past turns without reasoning get an empty
+# block, which is not a prefill of the generation prompt.
+_REASONING_OR_EMPTY_HISTORY_TEMPLATE = (
+    "{%- for message in messages %}"
+    "{{- '<|im_start|>' + message.role + '\\n' }}"
+    "{%- if message.reasoning_content %}"
+    "{{- '<think>' + message.reasoning_content + '</think>' }}"
+    "{%- else %}{{- '<think></think>' }}{%- endif %}"
+    "{{- message.content + '<|im_end|>\\n' }}{%- endfor %}")
+
+
+@pytest.mark.parametrize(("jinja", "expected"), [
+    pytest.param(_REASONING_HISTORY_TEMPLATE + _FORCED_NON_THINKING_TEMPLATE,
+                 None,
+                 id="history_only"),
+    pytest.param(_REASONING_HISTORY_TEMPLATE + _FORCED_NON_THINKING_TEMPLATE +
+                 "{# add_generation_prompt: <think> #}",
+                 None,
+                 id="comment_after_prompt"),
+    pytest.param("{%- if add_generation_prompt is not defined %}"
+                 "{%- set add_generation_prompt = false %}{%- endif %}" +
+                 _REASONING_HISTORY_TEMPLATE + _FORCED_NON_THINKING_TEMPLATE,
+                 None,
+                 id="default_set_before_history"),
+    pytest.param(
+        _REASONING_OR_EMPTY_HISTORY_TEMPLATE + _FORCED_NON_THINKING_TEMPLATE,
+        None,
+        id="reasoning_or_empty_block_in_history"),
+    pytest.param(_REASONING_HISTORY_TEMPLATE + _FORCED_THINKING_TEMPLATE,
+                 "deepseek-r1",
+                 id="history_and_prompt"),
+    pytest.param(_PLAIN_HISTORY_TEMPLATE + _FORCED_THINKING_TEMPLATE,
+                 "deepseek-r1",
+                 id="prompt_only"),
+    pytest.param("<|im_start|>assistant\n<think>\n",
+                 "deepseek-r1",
+                 id="no_generation_prompt"),
+])
+def test_detect_qwen3_think_in_generation_prompt(tmp_path, jinja, expected):
+    """Only a <think> in the generation prompt marks a forced-thinking model.
+
+    A non-empty <think> written only outside the generation prompt cannot be
+    detected: thinking and instruct checkpoints ship such templates alike.
+    """
+    model_dir = str(tmp_path / "Qwen3-235B-A22B-Instruct-2507")
+    _write_qwen3_checkpoint(model_dir,
+                            "qwen3_moe",
+                            jinja=jinja,
+                            tokenizer_config=_TOKENIZER_CONFIG_WITHOUT_TEMPLATE)
+
+    assert detect_auto_reasoning_parser(model_dir) == AutoReasoningParserResult(
+        expected)
+    assert resolve_auto_reasoning_parser(model_dir) == expected
+
+
+@pytest.mark.parametrize("jinja", [
+    pytest.param("{%- for message in messages %}"
+                 "{{- '<|im_start|>' + message.role + '\\n<think>\\n\\n"
+                 "</think>\\n\\n' + message.content + '<|im_end|>\\n' }}"
+                 "{%- endfor %}" + _FORCED_NON_THINKING_TEMPLATE,
+                 id="empty_block_in_history"),
+    pytest.param(_REASONING_HISTORY_TEMPLATE + "{%- if add_generation_prompt %}"
+                 "{{- '<|im_start|>assistant\\n<think>\\n\\n</think>\\n\\n' }}"
+                 "{%- endif %}",
+                 id="empty_prefill_after_history"),
+    pytest.param("{#- <think> is never written -#}" + _PLAIN_HISTORY_TEMPLATE +
+                 _FORCED_NON_THINKING_TEMPLATE,
+                 id="think_in_comment"),
+])
+def test_detect_qwen3_no_reasoning_outside_generation_prompt(tmp_path, jinja):
+    """Empty blocks and comments outside the prompt still need no parser.
+
+    So does reasoning in past turns when the generation prompt itself closes
+    an empty <think></think> block, as in t-tech/T-pro-it-2.1.
+    """
+    model_dir = str(tmp_path / "Qwen3-235B-A22B-Instruct-2507")
+    _write_qwen3_checkpoint(model_dir,
+                            "qwen3_moe",
+                            jinja=jinja,
+                            tokenizer_config=_TOKENIZER_CONFIG_WITHOUT_TEMPLATE)
+
+    assert detect_auto_reasoning_parser(model_dir) == AutoReasoningParserResult(
+        None, no_parser_needed=True)
+
+
+# DeepSeek-R1-0528-Qwen3-8B layout: a Qwen3 base with a DeepSeek chat template
+# whose generation prompt never opens <think>.
+_DEEPSEEK_TOKEN_TEMPLATE = (
+    "{% if not add_generation_prompt is defined %}"
+    "{% set add_generation_prompt = false %}{% endif %}"
+    "{%- for message in messages %}{%- if message['role'] == 'user' %}"
+    "{{'<｜User｜>' + message['content'] + '<｜Assistant｜>'}}{%- endif %}"
+    "{%- if message['role'] == 'assistant' %}"
+    "{% set content = message['content'] %}"
+    "{% if '</think>' in content %}"
+    "{% set content = content.split('</think>')[-1] %}{% endif %}"
+    "{{content + '<｜end▁of▁sentence｜>'}}{%- endif %}{%- endfor %}"
+    "{% if add_generation_prompt %}{{'<｜Assistant｜>'}}{% endif %}")
+
+
+@pytest.mark.parametrize("files", ["jinja", "tokenizer_config"])
+def test_detect_qwen3_non_chatml_template_is_a_failure(tmp_path, files):
+    """A non-ChatML template that never opens <think> cannot be detected."""
+    model_dir = str(tmp_path / "DeepSeek-R1-0528-Qwen3-8B")
+    if files == "jinja":
+        _write_qwen3_checkpoint(
+            model_dir,
+            jinja=_DEEPSEEK_TOKEN_TEMPLATE,
+            tokenizer_config=_TOKENIZER_CONFIG_WITHOUT_TEMPLATE)
+    else:
+        _write_qwen3_checkpoint(
+            model_dir,
+            tokenizer_config={"chat_template": _DEEPSEEK_TOKEN_TEMPLATE})
+
+    assert detect_auto_reasoning_parser(model_dir) == AutoReasoningParserResult(
+        None)
+    assert resolve_auto_reasoning_parser(model_dir) is None
+
+
+def test_detect_qwen3_non_chatml_forced_thinking(tmp_path):
+    """Any chat format that opens <think> in the prompt is forced thinking."""
+    model_dir = str(tmp_path / "DeepSeek-R1-Qwen3-forced-thinking")
+    jinja = _DEEPSEEK_TOKEN_TEMPLATE.replace(
+        "{{'<｜Assistant｜>'}}{% endif %}",
+        "{{'<｜Assistant｜><think>\\n'}}{% endif %}")
+    _write_qwen3_checkpoint(model_dir,
+                            jinja=jinja,
+                            tokenizer_config=_TOKENIZER_CONFIG_WITHOUT_TEMPLATE)
+
+    assert detect_auto_reasoning_parser(model_dir) == AutoReasoningParserResult(
+        "deepseek-r1")
+
+
+def test_detect_qwen3_non_chatml_prompt_after_chatml_history(tmp_path):
+    """Only the generation prompt has to be in the Qwen ChatML format."""
+    model_dir = str(tmp_path / "Qwen3-chatml-history-deepseek-prompt")
+    jinja = _DEEPSEEK_TOKEN_TEMPLATE.replace(
+        "{{'<｜User｜>' + message['content'] + '<｜Assistant｜>'}}",
+        "{{'<|im_start|>user\\n' + message['content'] + '<|im_end|>\\n'}}")
+    _write_qwen3_checkpoint(model_dir,
+                            jinja=jinja,
+                            tokenizer_config=_TOKENIZER_CONFIG_WITHOUT_TEMPLATE)
+
+    assert detect_auto_reasoning_parser(model_dir) == AutoReasoningParserResult(
+        None)
+
+
+@pytest.mark.parametrize(("name", "model_type"), [
+    ("DeepSeek-V3.1", "deepseek_v3"),
+    ("SomeUnknownModel", "some_unknown_type"),
+])
+def test_detect_none_without_template_evidence_is_a_failure(
+        tmp_path, name, model_type):
+    """A None that is not backed by a chat template is not "no parser needed"."""
+    model_dir = str(tmp_path / name)
+    os.makedirs(model_dir)
+    _write_config(model_dir, model_type)
+    _write_tokenizer_config(model_dir, _FORCED_NON_THINKING_TEMPLATE)
+
+    detected = detect_auto_reasoning_parser(model_dir)
+    assert detected == AutoReasoningParserResult(None)
+
+
+def test_detect_without_config_is_a_failure(tmp_path):
+    """A directory without config.json cannot be detected."""
+    assert detect_auto_reasoning_parser(
+        str(tmp_path)) == AutoReasoningParserResult(None)
+
+
 @pytest.mark.parametrize(
     ("model_type", "expected"),
     [
@@ -1020,21 +1471,22 @@ def test_auto_detect_exaone_moe(tmp_path: Path) -> None:
     assert isinstance(reasoning_parser, NemotronV3ReasoningParser)
 
 
-@pytest.mark.parametrize("model_type",
-                         ["nemotron_h", "nemotron_h_puzzle", "nemotron_h_omni"])
+@pytest.mark.parametrize("model_type", ["nemotron_h", "nemotron_h_puzzle"])
 def test_auto_detect_nemotron_h(tmp_path, model_type):
-    """Nemotron-H models → 'nemotron-v3' parser (preferred over 'nano-v3').
-
-    `nemotron_h_omni` (Nemotron 3.5 Super VL) has a `model_type` that diverges
-    from its architecture string, and the lookup is exact-match, so without its
-    own row `--reasoning_parser auto` resolves to None.
-    """
     model_dir = str(tmp_path / model_type)
     os.makedirs(model_dir)
     _write_config(model_dir, model_type)
 
     result = resolve_auto_reasoning_parser(model_dir)
     assert result == "nemotron-v3"
+
+
+@pytest.mark.parametrize("model_type", ["nemotron4", "nemotron4_text"])
+def test_auto_detect_nemotron_shortcut(tmp_path, model_type):
+    """Both Shortcut checkpoint types select the same parser."""
+    _write_config(str(tmp_path), model_type)
+
+    assert resolve_auto_reasoning_parser(str(tmp_path)) == "nemotron-v3"
 
 
 @pytest.mark.parametrize("name", ["nemotron-v3", "nano-v3", "k-exaone"])
@@ -1138,6 +1590,319 @@ def test_gemma4_reasoning_parser_finish_unterminated_reasoning():
     result = parser.finish()
     assert result.content == ""
     assert result.reasoning_content == "<chan"
+
+
+# --- Inkling typed-content reasoning parser -----------------------------------
+INK_MM = "<|message_model|>"
+INK_CT = "<|content_text|>"
+INK_CH = "<|content_thinking|>"
+INK_EM = "<|end_message|>"
+INK_END = "<|content_model_end_sampling|>"
+INK_EOT = "<|endoftext|>"
+INK_IT = "<|content_invoke_tool_json|>"
+
+
+@pytest.mark.parametrize(
+    ("text", "content", "reasoning"),
+    [
+        # A thought, then the answer: only the text block is visible.
+        (f"{INK_MM}{INK_CH}3+4=7{INK_EM}{INK_MM}{INK_CT}The answer is 7{INK_EM}{INK_END}",
+         "The answer is 7", "3+4=7"),
+        # An answer without a thought.
+        (f"{INK_CT}42{INK_EM}", "42", ""),
+        # A thought without an answer is no answer, even when it stops at the token cap.
+        (f"{INK_CH}reasoning only, no answer{INK_EM}{INK_END}", "",
+         "reasoning only, no answer"),
+        (f"{INK_CH}looping 12 13 14", "", "looping 12 13 14"),
+        # Output without markers passes through as content.
+        ("plain text no markers", "plain text no markers", ""),
+        # Text blocks concatenate.
+        (f"{INK_CT}Step 1{INK_EM}{INK_MM}{INK_CT} Step 2{INK_EM}",
+         "Step 1 Step 2", ""),
+        # A tool error and a text tool invocation are content; their headers are framing.
+        (f"{INK_MM}<|content_tool_error|>timed out{INK_EM}", "timed out", ""),
+        (f"{INK_MM}python<|content_invoke_tool_text|>print(1+1){INK_EM}",
+         "print(1+1)", ""),
+        # An XML block is not text.
+        (f"{INK_MM}<|content_xml|><a/>{INK_EM}{INK_MM}{INK_CT}ok{INK_EM}", "ok",
+         ""),
+        # A JSON tool invocation goes to content whole, for the tool parser.
+        (f'{INK_MM}f{INK_IT}{{"s":"{INK_EOT}{INK_END}"}}{INK_EM}{INK_END}',
+         f'{INK_MM}f{INK_IT}{{"s":"{INK_EOT}{INK_END}"}}{INK_EM}', ""),
+        # Inside an open block, a control token's text is not structure: a space stands for it,
+        # and the block stays open until an end token.
+        (f"{INK_MM}{INK_CT}GPT-2 separates documents with {INK_EOT} and Qwen reuses it."
+         f"{INK_EM}", "GPT-2 separates documents with   and Qwen reuses it.", ""
+         ),
+        (f"{INK_CH}quote {INK_MM}{INK_CT}here{INK_EM}{INK_CT}answer{INK_EM}",
+         "answer", "quote   here"),
+        (f"{INK_CT}Answer<|content_image|>not text{INK_EM}{INK_END}tail",
+         "Answer not text", ""),
+        # The space keeps the text on either side of a quoted token from joining into another
+        # token, and a block's text from joining the start of one its channel ends with.
+        (f"{INK_CT}a<|message_model{INK_EOT}|>b{INK_EM}",
+         "a<|message_model |>b", ""),
+        (f"{INK_CT}a<|end_<|endof{INK_CT}text|>message|>b{INK_EM}",
+         "a<|end_<|endof text|>message|>b", ""),
+        (f"{INK_CT}a<|end{INK_EM}{INK_MM}{INK_CT}_message|>b{INK_EM}",
+         "a<|end _message|>b", ""),
+        # Inkling v1's audio and text-tool tokens are not Inkling 2 tokens: they are text.
+        (f'{INK_CT}INKLING_AUDIO_END = "<|audio_end|>"{INK_EM}',
+         'INKLING_AUDIO_END = "<|audio_end|>"', ""),
+        # An `<|end_message|>` in a string of a tool call's arguments stays in its payload.
+        (f'{INK_MM}f{INK_IT}{{"name":"f","args":{{"s":"x{INK_EM}y"}}}}{INK_EM}{INK_END}',
+         f'{INK_MM}f{INK_IT}{{"name":"f","args":{{"s":"x{INK_EM}y"}}}}{INK_EM}',
+         ""),
+        # A call that is not complete JSON, or that the output cuts off, is dropped, not replayed.
+        (f'{INK_MM}f{INK_IT}{{"name":"f","args":{{{INK_EM}{INK_MM}{INK_CT}hi{INK_EM}{INK_END}',
+         "hi", ""),
+        (f'{INK_MM}f{INK_IT}{{"name":"f","args":{{"x":"ab', "", ""),
+    ],
+    ids=[
+        "thought_then_answer",
+        "answer_only",
+        "thought_only",
+        "truncated_thought",
+        "no_markers",
+        "two_text_blocks",
+        "tool_error",
+        "text_tool_invocation",
+        "xml_block",
+        "json_tool_invocation",
+        "token_text_in_an_answer",
+        "header_text_in_a_thought",
+        "image_marker_in_an_answer",
+        "token_split_by_a_quoted_token",
+        "tokens_nested_in_quoted_tokens",
+        "token_split_across_blocks",
+        "inkling_v1_token_is_text",
+        "end_token_in_a_tool_call_argument",
+        "dropped_tool_call",
+        "cut_off_tool_call",
+    ])
+def test_inkling_reasoning_parser(text: str, content: str, reasoning: str):
+    parser = ReasoningParserFactory.create_reasoning_parser("inkling")
+    result = parser.parse(text)
+    assert result.content == content
+    assert result.reasoning_content == reasoning
+
+
+def test_inkling_reasoning_parser_registered_needs_raw_special_tokens():
+    """The parser is registered and declares needs_raw_special_tokens.
+
+    That flag is what makes the OpenAI server keep the <|content_*|>
+    delimiters in the decoded text.
+    """
+    from tensorrt_llm.llmapi.reasoning.inkling import InklingReasoningParser
+    from tensorrt_llm.llmapi.reasoning_parser import \
+        InklingReasoningParser as reexported
+
+    assert reexported is InklingReasoningParser
+    parser = ReasoningParserFactory.create_reasoning_parser("inkling")
+    assert isinstance(parser, InklingReasoningParser)
+    assert ReasoningParserFactory.needs_raw_special_tokens("inkling")
+    # `--reasoning_parser auto` finds it from Inkling 2's model_type.
+    assert MODEL_TYPE_TO_REASONING_PARSER["inkling2"] == "inkling"
+
+
+def test_inkling_structured_output_constrains_the_answer_block():
+    """A response format applies to the text block that follows the thought."""
+    from tensorrt_llm.serve.openai_protocol import (
+        ResponseFormat, _response_format_to_guided_decoding_params)
+
+    params = _response_format_to_guided_decoding_params(
+        ResponseFormat(type="json_object"), reasoning_parser="inkling")
+    assert params is not None
+    reasoning, answer = json.loads(params.structural_tag)["format"]["elements"]
+    assert (reasoning["begin"],
+            reasoning["end"]) == (f"{INK_MM}{INK_CH}",
+                                  f"{INK_EM}{INK_MM}{INK_CT}")
+    assert answer["json_schema"] == {"type": "object"}
+    # What the grammar lets the model write parses into the constrained answer.
+    result = ReasoningParserFactory.create_reasoning_parser("inkling").parse(
+        reasoning["begin"] + "t" + reasoning["end"] + '{"a":1}')
+    assert (result.content, result.reasoning_content) == ('{"a":1}', "t")
+
+
+def test_inkling_thinking_budget_is_rejected():
+    """The budget counts one span, and a tool call may follow the thought instead of an answer."""
+    from tensorrt_llm.llmapi.thinking_budget import \
+        add_thinking_budget_logits_processor
+    from tensorrt_llm.sampling_params import SamplingParams
+
+    params = SamplingParams(thinking_token_budget=64)
+    with pytest.raises(ValueError, match="inkling reasoning parser"):
+        add_thinking_budget_logits_processor(params,
+                                             reasoning_parser="inkling",
+                                             tokenizer=object())
+    assert params.logits_processor is None
+
+
+@pytest.mark.parametrize(("deltas", "content", "reasoning"), [
+    ([f"{INK_CH}think a", " <|content_te"], "", "think a <|content_te"),
+    ([f"{INK_CT}answer", " <|content_te"], "answer <|content_te", ""),
+],
+                         ids=["in_thinking", "in_content"])
+def test_inkling_reasoning_parser_finish_releases_a_held_partial_marker(
+        deltas, content, reasoning):
+    """A stream that ends on a partial marker gets it back from finish(), in its channel.
+
+    The next stream on the same parser starts fresh: its plain text is visible content,
+    not routed by the channel the previous stream ended in.
+    """
+    parser = ReasoningParserFactory.create_reasoning_parser("inkling")
+    results = [parser.parse_delta(d) for d in deltas]
+    # parse_delta holds the partial marker back; only finish() can tell it is text.
+    assert results[-1].content + results[-1].reasoning_content == " "
+    results.append(parser.finish())
+    assert "".join(r.content for r in results) == content
+    assert "".join(r.reasoning_content for r in results) == reasoning
+
+    second = [parser.parse_delta("next stream"), parser.finish()]
+    assert "".join(r.content for r in second) == "next stream"
+    assert "".join(r.reasoning_content for r in second) == ""
+
+
+# --- streaming == batch under any chunk boundary -----------------------------
+# The streamed result (deltas + finish) must equal the full parse for every chunk
+# boundary, including one that splits a control token mid-token.
+_INK_STREAM_CASES = [
+    f"{INK_MM}{INK_CH}3+4=7{INK_EM}{INK_MM}{INK_CT}The answer is 7{INK_EM}{INK_END}",
+    (f"{INK_CH}try A{INK_EM}{INK_MM}{INK_CT}Step 1{INK_EM}"
+     f"{INK_CH}reconsider{INK_EM}{INK_MM}{INK_CT} Step 2{INK_EM}{INK_END}"),
+    f'{INK_CH}need a tool{INK_EM}{INK_MM}f{INK_IT}{{"name":"f","s":"{INK_END}"}}{INK_EM}{INK_END}',
+    f"{INK_CH}reason{INK_EM}" +
+    f"{INK_MM}{INK_CT}Answer: A{INK_EM}{INK_END}" * 6,
+    f"{INK_MM}python<|content_invoke_tool_text|>print(1){INK_EM}{INK_MM}<|content_xml|>x{INK_EM}",
+    f"{INK_CT}GPT-2 uses {INK_EOT} and {INK_MM}, then <|end_<|endof{INK_CT}text|>message|>.{INK_EM}",
+    f"{INK_CT}a<|message_model{INK_EOT}|>b<|end{INK_EOT}_message|>c{INK_EM}",
+    f"{INK_CT}Quote: <|content_invoke_tool{INK_EM}{INK_CT}_json|>x<|end{INK_EM}{INK_CT}_message|> end.{INK_EM}",
+    f'{INK_MM}f{INK_IT}{{"args":{{"s":"a{INK_EM}{INK_MM}{INK_CT}b{INK_EM}"}}}}{INK_EM}{INK_MM}{INK_CT}ok{INK_EM}',
+    f'{INK_MM}f{INK_IT}{{"args":{{"x":"abc}}}}{INK_EM}{INK_MM}{INK_CT}The answer{INK_EM}{INK_END}',
+    "plain answer without any markers",
+]
+
+
+def _ink_stream(text: str, splits: Iterable[int]) -> tuple[str, str]:
+    parser = ReasoningParserFactory.create_reasoning_parser("inkling")
+    edges = [0] + list(splits) + [len(text)]
+    content = reasoning = ""
+    for a, b in zip(edges, edges[1:]):
+        r = parser.parse_delta(text[a:b])
+        content += r.content
+        reasoning += r.reasoning_content
+    r = parser.finish()
+    return content + r.content, reasoning + r.reasoning_content
+
+
+@pytest.mark.parametrize("text", _INK_STREAM_CASES)
+def test_inkling_reasoning_parser_stream_equals_batch_any_split(text: str):
+    """Streamed result equals the full parse for every possible split.
+
+    Covers char-by-char streaming and a split at every single index, each of
+    which may land mid-control-token.
+    """
+    parser = ReasoningParserFactory.create_reasoning_parser("inkling")
+    batch = parser.parse(text)
+    c, r = _ink_stream(text, range(1, len(text)))
+    assert (c, r) == (batch.content, batch.reasoning_content)
+    for k in range(1, len(text)):
+        c, r = _ink_stream(text, [k])
+        assert c == batch.content, f"content mismatch at split {k}"
+        assert r == batch.reasoning_content, f"reasoning mismatch at split {k}"
+
+
+_INK_FUZZ_PIECES = [
+    INK_MM, INK_CT, INK_CH, INK_EM, INK_END, INK_EOT, INK_IT, "<|content_xml|>",
+    "<|content_invoke_tool_text|>", "<|end_", "message|>", "<|endof", "text|>",
+    "<|message_model", "|>", "<|", "<", "a", " b", "\n", '{"x":1}'
+]
+
+
+@pytest.mark.parametrize("seed", range(300))
+def test_inkling_reasoning_parser_stream_equals_batch_on_random_framing(seed):
+    """Any output, split anywhere, streams to what the full parse returns."""
+    rng = random.Random(seed)
+    text = "".join(
+        rng.choice(_INK_FUZZ_PIECES) for _ in range(rng.randint(1, 24)))
+    batch = ReasoningParserFactory.create_reasoning_parser("inkling").parse(
+        text)
+    expected = (batch.content, batch.reasoning_content)
+    assert _ink_stream(text, range(1, len(text))) == expected
+    for _ in range(4):
+        cuts = rng.sample(range(1, len(text)),
+                          min(len(text) - 1, rng.randint(1, 6)))
+        assert _ink_stream(text, sorted(cuts)) == expected
+
+
+def test_inkling_reasoning_parser_drops_many_tokens_in_linear_time():
+    """An answer full of control-token text costs no more than its length."""
+    text = f"{INK_CT}" + "x" * 100 + f"{INK_EOT}" * 100_000 + f"{INK_EM}"
+    parser = ReasoningParserFactory.create_reasoning_parser("inkling")
+    began = time.perf_counter()
+    result = parser.parse(text)
+    assert time.perf_counter() - began < 2.0
+    assert result.content == "x" * 100 + " " * 100_000
+
+
+def test_inkling_reasoning_parser_reparses_malformed_calls_in_linear_time():
+    """A call that quotes many invocations makes the text after it be read again only once."""
+    text = (f'{INK_MM}f{INK_IT}{{"a":"x{INK_EM}' + f"{INK_IT}{INK_EM}" * 64000 +
+            f'"{INK_EM}')
+    parser = ReasoningParserFactory.create_reasoning_parser("inkling")
+    began = time.perf_counter()
+    result = parser.parse(text)
+    assert time.perf_counter() - began < 3.0
+    assert result.content == ""
+
+
+@pytest.mark.parametrize("copies", [182, 4000])
+def test_inkling_reasoning_parser_keeps_the_answer_after_calls_quoting_end_tokens(
+        copies: int):
+    """Each such call is dropped at the control token after its closing quote."""
+    call = f'{INK_MM}g{INK_IT}{{"name":"g","args":{{"v":1}}}}{INK_EM}'
+    text = (f'{INK_MM}f{INK_IT}"{INK_EM}"' * copies + call +
+            f"{INK_MM}{INK_CT}The answer{INK_EM}{INK_END}")
+    parser = ReasoningParserFactory.create_reasoning_parser("inkling")
+    assert parser.parse(text).content == call + "The answer"
+
+
+def test_inkling_reasoning_parser_streams_a_long_header_in_linear_time():
+    """A header that no control token ends is held in pieces, not copied at every delta."""
+    text = INK_MM + "x" * 1_600_000
+    parser = ReasoningParserFactory.create_reasoning_parser("inkling")
+    began = time.perf_counter()
+    for start in range(0, len(text), 4):
+        parser.parse_delta(text[start:start + 4])
+    result = parser.finish()
+    assert time.perf_counter() - began < 3.0
+    assert (result.content, result.reasoning_content) == ("", "")
+
+
+def test_inkling_reasoning_parser_tool_and_repetition_segmentation():
+    """A JSON tool invocation reaches content with its framing, for the tool parser.
+
+    trtllm-serve runs this parser first and hands its content to the tool parser,
+    which matches on the header, the marker and the end token. A text invocation
+    is content without its framing. A separator-interleaved repetition splits into
+    one reasoning block plus the repeated visible answers, with no control tokens
+    leaking into either channel.
+    """
+    parser = ReasoningParserFactory.create_reasoning_parser("inkling")
+    r = parser.parse(
+        f'{INK_CH}need tool{INK_EM}{INK_MM}get_n{INK_IT}{{"n":1}}{INK_EM}{INK_END}'
+    )
+    assert r.content == f'{INK_MM}get_n{INK_IT}{{"n":1}}{INK_EM}'
+    assert r.reasoning_content == "need tool"
+    r = parser.parse(
+        f'{INK_CH}need tool{INK_EM}{INK_MM}<|content_invoke_tool_text|>lookup{INK_EM}{INK_END}'
+    )
+    assert r.content == "lookup"
+    assert r.reasoning_content == "need tool"
+    rep = f"{INK_CH}reason{INK_EM}" + f"{INK_MM}{INK_CT}Answer: A{INK_EM}{INK_END}" * 6
+    r = parser.parse(rep)
+    assert r.reasoning_content == "reason"
+    assert r.content == "Answer: A" * 6
 
 
 # ---------------------------------------------------------------------------
@@ -1327,6 +2092,21 @@ def test_auto_detect_kimi_k3(tmp_path):
 
     result = resolve_auto_reasoning_parser(model_dir)
     assert result == "kimi_k3"
+
+
+@pytest.mark.parametrize("channel, thinking", [("think", True),
+                                               ("response", False)])
+def test_kimi_k31_reads_the_thinking_mode_off_the_prompt(
+        channel: str, thinking: bool):
+    """Kimi K3.1 reads the thinking mode off the rendered prompt.
+
+    Its template ends the generation prompt inside the think channel with
+    thinking on and inside the response channel with it off.
+    """
+    prompt = ("<|open|>user<|sep|>Hi.<|close|>user<|sep|>"
+              f"<|open|>assistant<|sep|><|open|>{channel}<|sep|>")
+    assert ReasoningParserFactory.resolve_prefilled_thinking(
+        "kimi_k31", prompt) is thinking
 
 
 _ARGS = "<arg_value>grep -c \"</think><tool_call>\" log</arg_value></tool_call>"

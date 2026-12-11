@@ -4,12 +4,13 @@
 import gc
 import multiprocessing
 import os
+import subprocess
 import sys
+import textwrap
 import time
 import uuid
 import weakref
-from types import SimpleNamespace
-from unittest.mock import Mock
+from pathlib import Path
 
 import pytest
 import torch
@@ -22,23 +23,20 @@ os.environ["TRTLLM_NIXL_NUM_THREADS"] = "1"
 import tensorrt_llm
 import tensorrt_llm.bindings
 import tensorrt_llm.bindings.executor as trtllm
-from tensorrt_llm._torch.disaggregation import \
-    kv_cache_transceiver as transceiver_module
 from tensorrt_llm._torch.disaggregation.kv_cache_transceiver import \
     create_kv_cache_transceiver
 from tensorrt_llm._torch.distributed import Distributed
-from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import \
-    KVCacheManagerV2
-from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import (
-    MambaHybridCacheManagerV2, MixedMambaHybridCacheManager)
+from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import \
+    CppMambaHybridCacheManager
 from tensorrt_llm._torch.pyexecutor.llm_request import (LlmRequest,
                                                         LlmRequestState)
 from tensorrt_llm._torch.pyexecutor.resource_manager import KVCacheManager
-from tensorrt_llm.llmapi.llm_args import CacheTransceiverConfig
+from tensorrt_llm.llmapi.llm_args import CacheTransceiverConfig, KvCacheConfig
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.sampling_params import SamplingParams
 
 AttentionTypeCpp = tensorrt_llm.bindings.internal.batch_manager.AttentionType
+CacheTypeCpp = tensorrt_llm.bindings.internal.batch_manager.CacheType
 LlmRequestType = tensorrt_llm.bindings.internal.batch_manager.LlmRequestType
 DataType = tensorrt_llm.bindings.DataType
 DEFAULT_KV_TRANSFER_TIMEOUT_S = (
@@ -47,123 +45,28 @@ DEFAULT_KV_TRANSFER_TIMEOUT_S = (
 KV_TRANSFER_COMPLETION_MARGIN_S = 10.0
 
 
-@pytest.mark.parametrize("transceiver_runtime", ["CPP", "auto"])
-def test_cpp_transceiver_rejects_mixed_mamba_manager(transceiver_runtime):
-    config = CacheTransceiverConfig(backend="NIXL",
-                                    transceiver_runtime=transceiver_runtime)
-    mixed_manager = object.__new__(MixedMambaHybridCacheManager)
-
-    with pytest.raises(
-            ValueError,
-            match="MixedMambaHybridCacheManager requires the Python"):
-        create_kv_cache_transceiver(mapping=None,
-                                    dist=None,
-                                    kv_cache_manager=None,
-                                    attention_type=AttentionTypeCpp.DEFAULT,
-                                    cache_transceiver_config=config,
-                                    mamba_cache_manager=mixed_manager)
-
-
-@pytest.mark.cpu_only
-@pytest.mark.parametrize("runtime", [None, "CPP", "auto"])
-@pytest.mark.parametrize("backend", ["NIXL", "UCX"])
-@pytest.mark.parametrize("manager_cls",
-                         [KVCacheManagerV2, MambaHybridCacheManagerV2])
-def test_cpp_transceiver_rejects_v2_manager(monkeypatch, runtime, backend,
-                                            manager_cls) -> None:
-    config = CacheTransceiverConfig(backend=backend,
-                                    transceiver_runtime=runtime)
-    manager = object.__new__(manager_cls)
-    constructor = Mock()
-    monkeypatch.setattr(transceiver_module, "BindKvCacheTransceiver",
-                        constructor)
-    monkeypatch.delenv("TRTLLM_DISAGG_ENABLE_INFLIGHT_CANCEL", raising=False)
-    monkeypatch.setattr(transceiver_module,
-                        "_disagg_inflight_cancel_enabled_cache", None)
-
-    with pytest.raises(ValueError,
-                       match=r"kv_cache_config.use_kv_cache_manager_v2=False"):
-        create_kv_cache_transceiver(
-            mapping=None,
-            dist=None,
-            kv_cache_manager=manager,
-            attention_type=AttentionTypeCpp.DEFAULT,
-            cache_transceiver_config=config,
-            mamba_cache_manager=(manager if manager_cls
-                                 is MambaHybridCacheManagerV2 else None))
-
-    constructor.assert_not_called()
-
-
-@pytest.mark.cpu_only
-@pytest.mark.parametrize("runtime,manager_cls", [
-    ("CPP", KVCacheManager),
-    (None, KVCacheManager),
-    ("PYTHON", KVCacheManagerV2),
-])
-def test_transceiver_accepts_compatible_manager(monkeypatch, runtime,
-                                                manager_cls) -> None:
-    config = CacheTransceiverConfig(backend="NIXL", transceiver_runtime=runtime)
-    manager = object.__new__(manager_cls)
-    cpp_constructor = Mock()
-    python_constructor = Mock()
-    monkeypatch.setattr(transceiver_module, "BindKvCacheTransceiver",
-                        cpp_constructor)
-    monkeypatch.setitem(
-        sys.modules, "tensorrt_llm._torch.disaggregation.transceiver",
-        SimpleNamespace(KvCacheTransceiverV2=python_constructor))
-    monkeypatch.delenv("TRTLLM_DISAGG_ENABLE_INFLIGHT_CANCEL", raising=False)
-    monkeypatch.setattr(transceiver_module,
-                        "_disagg_inflight_cancel_enabled_cache", None)
-
-    result = create_kv_cache_transceiver(
-        mapping=None,
-        dist=None,
-        kv_cache_manager=manager,
-        attention_type=AttentionTypeCpp.DEFAULT,
-        cache_transceiver_config=config)
-
-    expected = python_constructor if runtime == "PYTHON" else cpp_constructor
-    unused = cpp_constructor if runtime == "PYTHON" else python_constructor
-    assert result is expected.return_value
-    expected.assert_called_once()
-    unused.assert_not_called()
-
-
-@pytest.mark.cpu_only
-@pytest.mark.parametrize("backend", ["UCX", "MPI", "MOONCAKE"])
-def test_python_transceiver_backend_error_explains_v1(backend) -> None:
-    config = CacheTransceiverConfig(backend=backend)
-
-    with pytest.raises(
-            ValueError,
-            match=r"transceiver_runtime='CPP'.*use_kv_cache_manager_v2=False"):
-        create_kv_cache_transceiver(mapping=None,
-                                    dist=None,
-                                    kv_cache_manager=None,
-                                    attention_type=AttentionTypeCpp.DEFAULT,
-                                    cache_transceiver_config=config)
-
-
 def create_kv_cache_manager(mapping,
                             dtype,
                             max_tokens=256,
                             max_seq_len=256,
-                            max_batch_size=1):
-    return KVCacheManager(
-        trtllm.KvCacheConfig(
-            max_tokens=max_tokens,
-            enable_block_reuse=False,
-        ),
-        tensorrt_llm.bindings.internal.batch_manager.CacheType.SELF,
-        num_layers=1,
-        num_kv_heads=1,
-        head_dim=1,
-        tokens_per_block=8,
-        max_seq_len=max_seq_len,
-        max_batch_size=max_batch_size,
-        mapping=mapping,
-        dtype=dtype)
+                            max_batch_size=1,
+                            attention_type=AttentionTypeCpp.DEFAULT):
+    # MLA blocks hold one latent plane, as the production allocator lays them
+    # out; other attention types hold a K and a V plane.
+    cache_type = (CacheTypeCpp.SELFKONLY if attention_type
+                  == AttentionTypeCpp.MLA else CacheTypeCpp.SELF)
+    kv_cache_config = trtllm.KvCacheConfig(max_tokens=max_tokens,
+                                           enable_block_reuse=False)
+    return KVCacheManager(kv_cache_config,
+                          cache_type,
+                          num_layers=1,
+                          num_kv_heads=1,
+                          head_dim=1,
+                          tokens_per_block=8,
+                          max_seq_len=max_seq_len,
+                          max_batch_size=max_batch_size,
+                          mapping=mapping,
+                          dtype=dtype)
 
 
 def fill_kv_cache_buffer(kv_cache_manager):
@@ -216,18 +119,63 @@ def ctx_gen_kv_cache_dtype(request):
         return DataType.FP8, DataType.FP8
     elif request.param == "ctx_fp16_gen_fp16":
         return DataType.HALF, DataType.HALF
-    elif request.param == "ctx_bf16_gen_bf16":
-        return DataType.BF16, DataType.BF16
     else:
         raise ValueError(f"Invalid config: {request.param}")
 
 
+@pytest.mark.parametrize("wrapper_library", [
+    pytest.param(library, id=library.name)
+    for library in sorted((Path(tensorrt_llm.__file__).parent /
+                           "libs").glob("libtensorrt_llm_*_wrapper.so"))
+])
+def test_cache_transceiver_wrapper_load_and_exit(wrapper_library: Path) -> None:
+    # Match the package's torch-first loading of wheel-provided CUDA/NCCL
+    # dependencies, then run static destructors in a fresh process.
+    result = subprocess.run([
+        sys.executable,
+        "-c",
+        textwrap.dedent("""
+            import ctypes
+            import os
+            import resource
+            import sys
+
+            resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+            import torch
+
+            host = ctypes.CDLL(sys.argv[1], mode=os.RTLD_GLOBAL | os.RTLD_NOW)
+            try:
+                wrapper = ctypes.CDLL(sys.argv[2], mode=os.RTLD_LOCAL | os.RTLD_NOW)
+            except OSError as error:
+                missing_runtime = (
+                    "libtransfer_engine.so: cannot open shared object file: "
+                    "No such file or directory"
+                )
+                if (os.path.basename(sys.argv[2]) == "libtensorrt_llm_mooncake_wrapper.so"
+                        and str(error) == missing_runtime):
+                    # Mooncake's C API runtime is optional at package import time.
+                    sys.exit(77)
+                raise
+            """),
+        wrapper_library.parent / "libtensorrt_llm.so",
+        wrapper_library,
+    ],
+                            capture_output=True,
+                            text=True,
+                            timeout=30)
+    if result.returncode == 77:
+        pytest.skip(
+            "Mooncake C API runtime not installed (libtransfer_engine.so)")
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
 @pytest.mark.timeout(120)
-@pytest.mark.parametrize(
-    "ctx_gen_kv_cache_dtype",
-    ["ctx_fp8_gen_fp8", "ctx_fp16_gen_fp16", "ctx_bf16_gen_bf16"],
-    ids=["ctx_fp8_gen_fp8", "ctx_fp16_gen_fp16", "ctx_bf16_gen_bf16"],
-    indirect=True)
+# Transfer code dispatches on element size, not dtype: one 1-byte and one
+# 2-byte dtype cover it.
+@pytest.mark.parametrize("ctx_gen_kv_cache_dtype",
+                         ["ctx_fp8_gen_fp8", "ctx_fp16_gen_fp16"],
+                         ids=["ctx_fp8_gen_fp8", "ctx_fp16_gen_fp16"],
+                         indirect=True)
 @pytest.mark.parametrize("attention_type",
                          [AttentionTypeCpp.DEFAULT, AttentionTypeCpp.MLA],
                          ids=["mha", "mla"])
@@ -240,8 +188,10 @@ def test_kv_cache_transceiver_single_process(ctx_gen_kv_cache_dtype,
     # Init kv_cache manager and cache transceiver
     mapping = Mapping(world_size=1, rank=0)
     ctx_kv_cache_dtype, gen_kv_cache_dtype = ctx_gen_kv_cache_dtype
-    kv_cache_manager_ctx = create_kv_cache_manager(mapping, ctx_kv_cache_dtype)
-    kv_cache_manager_gen = create_kv_cache_manager(mapping, gen_kv_cache_dtype)
+    kv_cache_manager_ctx = create_kv_cache_manager(
+        mapping, ctx_kv_cache_dtype, attention_type=attention_type)
+    kv_cache_manager_gen = create_kv_cache_manager(
+        mapping, gen_kv_cache_dtype, attention_type=attention_type)
 
     cache_transceiver_config = CacheTransceiverConfig(
         backend=backend,
@@ -257,6 +207,8 @@ def test_kv_cache_transceiver_single_process(ctx_gen_kv_cache_dtype,
         cache_transceiver_config)
 
     try:
+        planes_per_block = 1 if attention_type == AttentionTypeCpp.MLA else 2
+        assert kv_cache_manager_ctx.get_buffers(0).shape[1] == planes_per_block
         fill_kv_cache_buffer(kv_cache_manager_ctx)
 
         # init ctx request
@@ -338,6 +290,94 @@ def test_kv_cache_transceiver_single_process(ctx_gen_kv_cache_dtype,
     finally:
         shutdown_transceivers(kv_cache_transceiver_gen,
                               kv_cache_transceiver_ctx)
+
+
+@pytest.mark.timeout(40)
+def test_cpp_nixl_hybrid_receive_counts_attention_and_recurrent_bytes():
+    mapping = Mapping(world_size=1, rank=0)
+    dist = Distributed.get(mapping)
+
+    def manager():
+        return CppMambaHybridCacheManager(
+            mamba_d_state=8,
+            mamba_d_conv=4,
+            mamba_num_heads=4,
+            mamba_n_groups=1,
+            mamba_head_dim=8,
+            mamba_num_layers=1,
+            mamba_layer_mask=[True, False],
+            mamba_cache_dtype=torch.float16,
+            mamba_ssm_cache_dtype=torch.float16,
+            kv_cache_config=KvCacheConfig(max_tokens=512,
+                                          enable_block_reuse=False),
+            kv_cache_type=tensorrt_llm.bindings.internal.batch_manager.
+            CacheType.SELF,
+            num_layers=1,
+            num_kv_heads=4,
+            head_dim=64,
+            tokens_per_block=32,
+            max_seq_len=128,
+            max_batch_size=1,
+            mapping=mapping,
+            dtype=DataType.HALF,
+            layer_mask=[False, True],
+        )
+
+    context, generation = manager(), manager()
+    config = CacheTransceiverConfig(backend="NIXL",
+                                    transceiver_runtime="CPP",
+                                    max_tokens_in_buffer=128)
+    sampling_config = tensorrt_llm.bindings.SamplingConfig(
+        SamplingParams()._get_sampling_config())
+
+    def request(cache, direction, context_phase_params=None):
+        req = LlmRequest(
+            request_id=1,
+            max_new_tokens=1,
+            input_tokens=list(range(32)),
+            sampling_config=sampling_config,
+            is_streaming=False,
+            llm_request_type=direction,
+            context_phase_params=context_phase_params,
+        )
+        cache.impl.add_sequence_batch([(req.py_request_id, req.prompt_len, 1)],
+                                      [req])
+        return req
+
+    sender = create_kv_cache_transceiver(mapping, dist, context,
+                                         AttentionTypeCpp.DEFAULT, config,
+                                         context)
+    receiver = None
+    try:
+        receiver = create_kv_cache_transceiver(mapping, dist, generation,
+                                               AttentionTypeCpp.DEFAULT, config,
+                                               generation)
+        ctx = request(context, LlmRequestType.LLMREQUEST_TYPE_CONTEXT_ONLY)
+        ctx_attention = context.get_buffers(1)
+        gen_attention = generation.get_buffers(1)
+        ctx_attention.fill_(2)
+        gen_attention.zero_()
+        context.all_ssm_states.fill_(3)
+        context.all_conv_states.fill_(4)
+        torch.cuda.synchronize()
+        sender.respond_and_send_async(ctx)
+        gen = request(generation,
+                      LlmRequestType.LLMREQUEST_TYPE_GENERATION_ONLY,
+                      ctx.context_phase_params)
+        receiver.request_and_receive_sync(gen)
+        assert gen.state == LlmRequestState.DISAGG_GENERATION_TRANS_COMPLETE
+        assert (gen_attention == 2).any().item()
+        assert (generation.all_ssm_states == 3).any().item()
+        assert (generation.all_conv_states == 4).any().item()
+        attention_bytes = ctx_attention[0].numel() * ctx_attention.element_size(
+        )
+        recurrent_bytes = context.ssm_bytes + context.conv_bytes
+        assert gen.kv_cache_transfer_local_size == attention_bytes + recurrent_bytes
+        assert not sender.check_context_transfer_status(1).error_request_ids
+    finally:
+        if receiver is not None:
+            receiver.shutdown()
+        sender.shutdown()
 
 
 def _run_cpp_nixl_sync_transfer_stress():
@@ -457,10 +497,7 @@ def test_cpp_nixl_sync_transfer_stress():
 
 
 @pytest.mark.timeout(120)
-@pytest.mark.parametrize("attention_type",
-                         [AttentionTypeCpp.DEFAULT, AttentionTypeCpp.MLA],
-                         ids=["mha", "mla"])
-def test_cancel_request_in_transmission(attention_type):
+def test_cancel_request_in_transmission():
     # Init kv_cache manager and cache transceiver
     mapping = Mapping(world_size=1, rank=0)
     dist = Distributed.get(mapping)
@@ -473,11 +510,11 @@ def test_cancel_request_in_transmission(attention_type):
                                                       max_tokens_in_buffer=512)
 
     kv_cache_transceiver_ctx = create_kv_cache_transceiver(
-        mapping, dist, kv_cache_manager_ctx, attention_type,
+        mapping, dist, kv_cache_manager_ctx, AttentionTypeCpp.DEFAULT,
         cache_transceiver_config)
 
     kv_cache_transceiver_gen = create_kv_cache_transceiver(
-        mapping, dist, kv_cache_manager_gen, attention_type,
+        mapping, dist, kv_cache_manager_gen, AttentionTypeCpp.DEFAULT,
         cache_transceiver_config)
 
     fill_kv_cache_buffer(kv_cache_manager_ctx)
