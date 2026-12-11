@@ -1399,3 +1399,73 @@ def test_the_serve_driver_names_the_tree_its_server_imported(tmp_path, monkeypat
 
     pin = CheckTree("1" * 40, tree)
     assert pin.observe(out) and pin.imported() == ("1" * 40,)
+
+
+def test_unit_test_registration_honors_ignores_and_no_ci_stage_exemptions(tmp_path):
+    from agent_flow.workflows.trtllm_modeling_v2.checks import delivery
+
+    repo = tmp_path / "repo"
+    unit_dir = repo / "tests/unittest/_torch/modeling_v2/models/hyv4_flash/tgt"
+    unit_dir.mkdir(parents=True)
+    for name in ("test_a.py", "test_host_offload.py", "test_rubin_only.py"):
+        (unit_dir / name).write_text("def test_ok(): pass\n", encoding="utf-8")
+
+    ci_sel = repo / delivery.CI_SELECTION_TEST
+    ci_sel.parent.mkdir(parents=True, exist_ok=True)
+    ci_sel.write_text(
+        '_NO_CI_STAGE = {"unittest/_torch/modeling_v2/models/hyv4_flash/tgt/test_rubin_only.py": "sm_107"}\n',
+        encoding="utf-8",
+    )
+
+    db = repo / delivery.TEST_DB_DIR
+    db.mkdir(parents=True)
+    yml = db / "l0_gb300.yml"
+    yml.write_text(
+        yaml.safe_dump(
+            {
+                "version": "0.0.1",
+                "l0_gb300": [
+                    {
+                        "condition": {"terms": {"stage": "pre_merge"}},
+                        "tests": [
+                            "unittest/_torch/modeling_v2/models/hyv4_flash/tgt "
+                            "--ignore=unittest/_torch/modeling_v2/models/hyv4_flash/tgt/test_host_offload.py "
+                            "--ignore=unittest/_torch/modeling_v2/models/hyv4_flash/tgt/test_rubin_only.py "
+                            "TIMEOUT (15)"
+                        ],
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # `test_host_offload.py` is ignored by the directory entry and listed nowhere else -> fails.
+    res = delivery.check_unit_test_registration(repo, "hyv4_flash")
+    assert len(res) == 1 and not res[0].passed
+    assert "test_host_offload.py" in res[0].detail
+    assert "test_rubin_only.py" not in res[0].detail
+
+    # Adding the multi-GPU entry for `test_host_offload.py` covers all 3 modules cleanly.
+    yml.write_text(
+        yaml.safe_dump(
+            {
+                "version": "0.0.1",
+                "l0_gb300": [
+                    {
+                        "condition": {"terms": {"stage": "pre_merge"}},
+                        "tests": [
+                            "unittest/_torch/modeling_v2/models/hyv4_flash/tgt "
+                            "--ignore=unittest/_torch/modeling_v2/models/hyv4_flash/tgt/test_host_offload.py "
+                            "--ignore=unittest/_torch/modeling_v2/models/hyv4_flash/tgt/test_rubin_only.py "
+                            "TIMEOUT (15)",
+                            "unittest/_torch/modeling_v2/models/hyv4_flash/tgt/test_host_offload.py TIMEOUT (10)",
+                        ],
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    res_ok = delivery.check_unit_test_registration(repo, "hyv4_flash")
+    assert len(res_ok) == 1 and res_ok[0].passed

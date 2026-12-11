@@ -158,7 +158,9 @@ def delivery_failures(workflow) -> list[str]:
 
 #: The delivery checks that set the target up for CI: its accuracy test, the test list that
 #: runs it and its anchor's row. A run whose every unit is ``smoke`` or ``bringup`` owes none.
-CI_DELIVERY_CHECKS = frozenset({"accuracy:reference", "tests:accuracy-file", "tests:test-db"})
+CI_DELIVERY_CHECKS = frozenset(
+    {"accuracy:reference", "tests:accuracy-file", "tests:test-db", "tests:unit-test-db"}
+)
 _NO_CI_PROFILES = (PROFILE_SMOKE, PROFILE_BRINGUP)
 #: The most test modules of its own a target delivers that a reviewer accepts (10-15,
 #: consolidated by domain, is the aim): delivery warns past it and never fails on it.
