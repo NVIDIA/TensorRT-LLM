@@ -19,8 +19,8 @@ Storage is HF ``[out, in]`` row-major. Five families need a transform, each a la
   stores UE8M0 bytes ``[N, K / 32]``; the GEMMs read the 128x4-swizzled order
   (``trtllm::block_scale_interleave``). A fused projection concatenates its shards' scales first and swizzles
   once.
-* **The five-way sparse-layer projection** ``[Q | K | V | index-Q | index-K]`` and the three-way dense one
-  ``[Q | K | V]``: the per-rank shards concatenated along N.
+* **The five-way sparse-layer projection** ``[Q | K | V | index-Q | index-K]``: the per-rank shards concatenated
+  along N.
 * **Gated MLPs** (dense and shared expert): ``[gate ; up]`` rows.
 * **NVFP4 routed experts** (layers 3..59): ``[up (w3) ; gate (w1)]`` rows, then the trtllm-gen row shuffle of
   the weight and of its E4M3 scales (gated-activation reorder + 128-row epilogue tile shuffle,
@@ -106,9 +106,8 @@ class W:
 def fused_projection(sparse_config) -> bool:
     """Whether the sparse layers run the five-way packed QKV + index projection.
 
-    On by default: this target requires the MSA implementation and an FP8 indexer, which the packed projection needs.
-    An explicit ``fuse_qkv_index_projection`` in the deployment's sparse attention config wins: False runs the QKV
-    projection plus a separate MXFP8 index projection.
+    On by default. An explicit ``fuse_qkv_index_projection`` in the deployment's sparse attention config wins; this
+    target refuses False (``modeling._validate_runtime``).
     """
     if sparse_config is None:
         return False
@@ -190,31 +189,6 @@ def _qkv_sparse_s(t: tuple[torch.Tensor, ...], d: SimpleNamespace) -> torch.Tens
             [_col(q, d), _heads(k, d, hd), _heads(v, d, hd), _heads(iq, d, xd), _dev(ik, d)], dim=0
         )
     )
-
-
-def _qkv_dense_w(t: tuple[torch.Tensor, ...], d: SimpleNamespace) -> torch.Tensor:
-    q, k, v = t
-    hd = d.head_dim
-    return torch.cat([_col(q, d), _heads(k, d, hd), _heads(v, d, hd)], dim=0).contiguous()
-
-
-def _qkv_dense_s(t: tuple[torch.Tensor, ...], d: SimpleNamespace) -> torch.Tensor:
-    q, k, v = t
-    hd = d.head_dim
-    return _swizzle(torch.cat([_col(q, d), _heads(k, d, hd), _heads(v, d, hd)], dim=0))
-
-
-def _index_qk_w(t: tuple[torch.Tensor, ...], d: SimpleNamespace) -> torch.Tensor:
-    """``[index-Q | index-K]`` as the checkpoint's MXFP8 (E4M3) values: this rank's index-Q head (rank r holds head
-    r // 2, as the five-way projection's ``_heads`` split) and the replicated index-K, the same rows it packs."""
-    iq, ik = t
-    return torch.cat([_heads(iq, d, d.index_dim), _dev(ik, d)], dim=0).contiguous()
-
-
-def _index_qk_s(t: tuple[torch.Tensor, ...], d: SimpleNamespace) -> torch.Tensor:
-    """The UE8M0 block scales of ``_index_qk_w``, 128x4-swizzled as every MXFP8 projection's."""
-    iq, ik = t
-    return _swizzle(torch.cat([_heads(iq, d, d.index_dim), _dev(ik, d)], dim=0))
 
 
 def _gate_up_w(t: tuple[torch.Tensor, ...], d: SimpleNamespace) -> torch.Tensor:
@@ -332,20 +306,6 @@ def _sparse_attn_layers(d):
     return d.sparse_attn
 
 
-def _three_way_qkv_layers(d):
-    """Layers whose QKV is the three-way [Q | K | V]: the dense-attention layers, and every layer without the
-    five-way packed projection (``fuse_qkv_index_projection=False``)."""
-    return d.dense_attn if d.fused else range(d.num_layers)
-
-
-def _five_way_qkv_layers(d):
-    return d.sparse_attn if d.fused else range(0)
-
-
-def _unfused_sparse_layers(d):
-    return range(0) if d.fused else d.sparse_attn
-
-
 _ATTN = "model.layers.{i}.self_attn"
 _MOE = "model.layers.{i}.block_sparse_moe"
 
@@ -379,27 +339,11 @@ class MiniMaxM3Tp8Weights:
         W("k_norm", shape=lambda d: (d.head_dim,), src=_one(_ATTN + ".k_norm.weight")),
         W(
             "qkv_w",
-            shape=lambda d: (d.qkv_dense_rows, d.hidden),
-            dtype=torch.float8_e4m3fn,
-            src=_many(*(f"{_ATTN}.{p}_proj.weight" for p in "qkv")),
-            transform=_qkv_dense_w,
-            layers=_three_way_qkv_layers,
-        ),
-        W(
-            "qkv_s",
-            shape=lambda d: (d.qkv_dense_rows * (d.hidden // MX_BLOCK),),
-            dtype=torch.uint8,
-            src=_many(*(f"{_ATTN}.{p}_proj.weight_scale_inv" for p in "qkv")),
-            transform=_qkv_dense_s,
-            layers=_three_way_qkv_layers,
-        ),
-        W(
-            "qkv_w",
             shape=lambda d: (d.qkv_sparse_rows, d.hidden),
             dtype=torch.float8_e4m3fn,
             src=_many(*(f"{_ATTN}.{p}_proj.weight" for p in ("q", "k", "v", "index_q", "index_k"))),
             transform=_qkv_sparse_w,
-            layers=_five_way_qkv_layers,
+            layers=_sparse_attn_layers,
         ),
         W(
             "qkv_s",
@@ -412,27 +356,7 @@ class MiniMaxM3Tp8Weights:
                 )
             ),
             transform=_qkv_sparse_s,
-            layers=_five_way_qkv_layers,
-        ),
-        # The separate index projection [index-Q | index-K] of the unfused sparse layers: the checkpoint's MXFP8
-        # values with their block scales (the rows of the five-way projection's index part), run as an MXFP8 GEMM.
-        W(
-            "idx_w",
-            shape=lambda d: (d.index_heads * d.index_dim + d.index_dim, d.hidden),
-            dtype=torch.float8_e4m3fn,
-            src=_many(_ATTN + ".index_q_proj.weight", _ATTN + ".index_k_proj.weight"),
-            transform=_index_qk_w,
-            layers=_unfused_sparse_layers,
-        ),
-        W(
-            "idx_s",
-            shape=lambda d: ((d.index_heads * d.index_dim + d.index_dim) * (d.hidden // MX_BLOCK),),
-            dtype=torch.uint8,
-            src=_many(
-                _ATTN + ".index_q_proj.weight_scale_inv", _ATTN + ".index_k_proj.weight_scale_inv"
-            ),
-            transform=_index_qk_s,
-            layers=_unfused_sparse_layers,
+            layers=_sparse_attn_layers,
         ),
         W(
             "idx_q_norm",
@@ -637,10 +561,8 @@ class MiniMaxM3Tp8Weights:
         index_heads = max(int(sparse["sparse_num_index_heads"]) // tp, 1)
         index_dim = int(sparse["sparse_index_dim"])
         return SimpleNamespace(
-            fused=fused_projection(core.model_config.sparse_attention_config),
             num_layers=cfg.num_hidden_layers,
             sparse_attn=[i for i, f in enumerate(freq) if f],
-            dense_attn=[i for i, f in enumerate(freq) if not f],
             moe=[i for i, f in enumerate(moe_freq) if f],
             dense_mlp=[i for i, f in enumerate(moe_freq) if not f],
             hidden=cfg.hidden_size,
@@ -650,7 +572,6 @@ class MiniMaxM3Tp8Weights:
             index_heads=index_heads,
             index_dim=index_dim,
             q_width=heads * head_dim,
-            qkv_dense_rows=(heads + 2 * kv_heads) * head_dim,
             qkv_sparse_rows=(heads + 2 * kv_heads) * head_dim + index_heads * index_dim + index_dim,
             dense_inter=int(cfg.dense_intermediate_size) // tp,
             shared_inter=int(cfg.shared_intermediate_size) * int(cfg.n_shared_experts) // tp,

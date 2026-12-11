@@ -11,9 +11,6 @@ import torch
 import tensorrt_llm._torch.custom_ops  # noqa: F401 — registers torch.ops.trtllm.*
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 
-#: The MSA pool's page: one sparse block is one 128-token KV page.
-TOKENS_PER_BLOCK = 128
-
 
 class MsaKvUpdate(OpWrapper):
     """Re-derive the MSA decode state after the overlap scheduler moved ``kv_lens``.

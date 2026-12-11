@@ -120,7 +120,6 @@ DRAFT_FAST = True
 # DRAFT_OD_PUSH: the GEMV also pushes its rows into the drafter all-reduce (prepushed), which then skips its own load
 # and push.
 DRAFT_OD_SEQ = True
-DRAFT_OD_SEQ_MX = False
 DRAFT_OD_PUSH = True
 DRAFT_OD_PUSH_RELEASE = 1
 _DRAFT_FAST_TAKEN: set = set()
@@ -237,9 +236,8 @@ def _qk_norm_rope_append_logged(*args):
     return out
 
 
-# The DSpark worker's drafter hooks that prebuild arms (engine side, the DFlash / DSpark worker's ``enable_*``). On
-# an engine without them prebuild sets up nothing: every drafter path it owns stays off and the in-tree DSpark
-# worker paths run.
+# The DSpark worker's drafter hooks that prebuild arms (engine side, the DFlash / DSpark worker's ``enable_*``). The
+# target is routed only where the worker has every one of them; prebuild refuses a worker without them.
 _WORKER_HOOKS = (
     "enable_attention_pdl",
     "enable_block_attention",
@@ -258,33 +256,39 @@ _WORKER_HOOKS = (
     "enable_fused_qkv_norm_rope_append",
     "enable_lean_glue",
 )
+# The DSpark worker's steps this target's worker overrides (the sharded ancestral draw and the drafter prep overlap's
+# projected rows); an engine whose worker does not call them would silently skip the overrides.
+_WORKER_OVERRIDES = (
+    "_sample_block_ancestrally",
+    "_samples_block_ancestrally",
+    "_project_target_rows",
+)
 
 
 def _enable_tail_pdl(rank) -> None:
     """The drafter tail's process-wide launch settings (before any capture and before the gathers compile), logged
-    once: PDL on the drafter step kernels and the multicast gathers, the gathers' peer loads issued together, and PDL
-    on the sharded draw's main-stream launches. The engine's own hooks (``silu_and_mul`` PDL, the drafter residual
-    clone as a PDL copy kernel) are armed where this engine has them."""
+    once: PDL on the drafter step kernels, ``silu_and_mul`` and the multicast gathers, the gathers' peer loads issued
+    together, PDL on the sharded draw's main-stream launches, the drafter residual clone as a PDL copy kernel, and the
+    drafter's windowed later-key merge as one PDL launch (`dflash_later_key_merge`: each shape routes only after its
+    bitwise check against the compiled merge, else the compiled merge runs)."""
     from tensorrt_llm._torch.models import modeling_dflash
     from tensorrt_llm._torch.modules import swiglu
+    from tensorrt_llm._torch.speculative import dflash_later_key_merge
 
     from . import dspark_sharded_draw
     from .ops.dspark import enable_launch_pdl
 
     enable_launch_pdl(True)
+    swiglu.enable_silu_and_mul_pdl(True)
     _allgather_cast.LAUNCH_PDL = True
     _allgather_cast.PEER_ILP = True
     dspark_sharded_draw.LAUNCH_PDL[0] = True
-    silu_pdl = getattr(swiglu, "enable_silu_and_mul_pdl", None)
-    if silu_pdl is not None:
-        silu_pdl(True)
-    arm_clone = getattr(modeling_dflash, "arm_residual_clone", None)
-    if arm_clone is not None:
-        arm_clone(_step_nodes.pdl_clone)
+    modeling_dflash.arm_residual_clone(_step_nodes.pdl_clone)
+    merge = dflash_later_key_merge.arm_fused_merge(group_multiple=2, pdl=True)
     logger.info(
-        f"M3.1 drafter tail PDL on rank {rank}: drafter step kernels and multicast gathers (peer loads issued "
-        f"together), sharded draw main-stream launches; silu_and_mul PDL {'on' if silu_pdl else 'not on this engine'}, "
-        f"drafter residual clone {'as a PDL copy kernel' if arm_clone else 'the engine default'}"
+        f"M3.1 drafter tail PDL on rank {rank}: drafter step kernels, silu_and_mul and multicast gathers (peer loads "
+        "issued together), sharded draw main-stream launches, drafter residual clone as a PDL copy kernel; fused "
+        f"later-key merge {'armed' if merge else 'off'}"
     )
 
 
@@ -607,25 +611,12 @@ def _prep_log_once(key: str, what: str) -> None:
         logger.info(f"[M3 dispatch] DRAFT_PREP_FOLD taken: {what}")
 
 
-N3A_DISABLED = False
-N3A_KV_DISABLED = False
-N3A_KV_CHECK = False
-N3P_DISABLED = False
-A1_DISABLED = False
 A1_MAX_ROWS = 64
 MCAG = True
-A1_K7_DISABLED = False
 # Sampled-mode Markov draw on the vocab shard (dspark_sharded_draw): default on (bitwise the in-tree draw, checked at
 # load);
 SHARDED_DRAW = True
-# Check mode: every sharded draw also runs the in-tree draw (NCCL all-gather + sample_markov_block) into scratch and
-# counts token / proposal mismatches on the device; logged every SHARDED_DRAW_CHECK_EVERY generation steps and at exit.
-# A greedy step (temperature 0, as the accuracy eval sends) never takes the sampled draw, so check mode also draws its
-# real draft logits both ways at T = 1 into scratch (shadow: its own seeds, offsets, slots and q buffers; the step's
-# tokens and buffers are untouched). Both run inside the step, so graph-replayed steps are counted. Only real rows
-# count: a CUDA-graph padding row (slot == dummy_slot_row; every row of the graph warmup's dummy batch) has no request
-# behind it (unset RNG state, every padding row's q written to the one scratch slot), so its mismatches are counted
-# apart and logged as excluded. SHARDED_DRAW_QPUSH (on top of SHARDED_DRAW): each position's proposal q is pushed to
+# SHARDED_DRAW_QPUSH (on top of SHARDED_DRAW): each position's proposal q is pushed to
 # every rank as soon as its statistics are final (beside the next position's draw) instead of an end-of-chain
 # all-gather; one request, K <= 8.
 SHARDED_DRAW_QPUSH = True
@@ -643,12 +634,9 @@ SHARDED_DRAW_CLUSTER = True
 # completes and poll its tagged entries without the grid wait; each releases the next position once its token is known
 # and waits for its predecessor before it exits (dspark_draw_cluster). Launch timing only, the same bits.
 SHARDED_DRAW_EARLY_POLL = True
-SHARDED_DRAW_CHECK = False
-SHARDED_DRAW_CHECK_EVERY = 2000
 # FC_SHARD: the drafter fc as 768-column shards (the full fc's cuBLASLt algo, bitwise) + an all-gather (multicast
 # allgather_cast, exact bf16 round trip;
 FC_SHARD = True
-FC_SHARD_MC = True
 # DRAFT_PREP_FUSE: fewer launches between the target head and the first drafter layer, same values: the FC_SHARD
 # multicast gather as one-trip tagged bf16 words (allgather_ll: no fp32 round trip, no cast launch), and the context
 # advance + read view as one multi-program launch instead of one program copying the whole read-view row.
@@ -661,7 +649,6 @@ DRAFT_PREP_FUSE = True
 TAIL_PDL = True
 TAIL_PDL_KERNELS = True
 TAIL_PDL_GATHER = True
-DRAFT_MERGE_FOLD = True
 # HYBRID_VOCAB16: on the 16-rank decode worker, the BF16 lm_head (the verify rows and the drafter's block rows) as two
 # world-16 halves of the TP8 shard, one per rank of a replica pair, exchanged over the pair
 # (ops/gemm/m31_vocab16_head.py): half the head bytes per rank, bitwise (checked at load on every rank).
@@ -746,12 +733,11 @@ class M3DSparkWorker(S4WorkerMixin, DSparkWorker):
         no fused verify, no coded target head, no fused draft loop."""
         rank = getattr(getattr(self, "mapping", None), "tp_rank", None)
         missing = [name for name in _WORKER_HOOKS if not hasattr(self, name)]
+        missing += [name for name in _WORKER_OVERRIDES if not hasattr(DSparkWorker, name)]
         if missing:
-            logger.info(
-                f"M3.1 DSpark: prebuild skipped on rank {rank}: the DSpark worker has no {missing[0]} hook "
-                f"({len(missing)} of {len(_WORKER_HOOKS)} missing); the in-tree DSpark worker paths run"
+            raise RuntimeError(
+                f"this MiniMax-M3 target needs the DSpark worker's drafter hooks; the worker has no {missing}"
             )
-            return None
         _enable_tail_pdl(rank)
         if lm_head is not None:
             _step_nodes.warm_up(lm_head.weight.device, int(lm_head.weight.shape[-1]), 1)
@@ -1758,14 +1744,6 @@ class M3DSparkWorker(S4WorkerMixin, DSparkWorker):
                 )
             )
         return tokens, draw.vocab
-
-    _sdraw_chk = None
-    _sdraw_chk_steps = 0
-    _sdraw_chk_num_contexts = None
-
-    def _refine_block_logits(self, draft_model, gen_logits, inputs, spec_metadata):
-        """Check mode on a greedy step (no sampled draw): the shadow check of this step's draft logits first."""
-        return super()._refine_block_logits(draft_model, gen_logits, inputs, spec_metadata)
 
     def _n3a_eligible(
         self, logits, draft_tokens, num_contexts: int, batch_size: int, spec_metadata

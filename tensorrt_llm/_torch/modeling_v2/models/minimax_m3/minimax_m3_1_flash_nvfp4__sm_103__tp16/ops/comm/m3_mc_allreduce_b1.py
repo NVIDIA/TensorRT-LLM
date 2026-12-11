@@ -11,24 +11,20 @@ untouched: the router GEMV still reads the bf16 rows.
 The kernel is ``cpp/tensorrt_llm/kernels/minimaxM3/mcAllreduceNorm.cu``'s, verbatim, plus a B1 template flag (the
 epilogue and an entry load of the layer's global scale), compiled at run time with
 ``torch.utils.cpp_extension.load_inline`` (outside CUDA-graph capture) and registered as
-``torch.ops.trtllm.minimax_m3_mc_allreduce_norm_b1``. Its exchange protocol, workspace and outputs are the built-in
-op's, bit for bit, so either kernel can serve any call.
+``torch.ops.trtllm.minimax_m3_mc_allreduce_norm_ordered`` (one build per process, which also serves the b1 entry). Its
+exchange protocol, workspace and outputs are the built-in op's, bit for bit, so either kernel can serve any call.
 
-AR2_ORDER_FIX: the same source is built with ``M3_AR_ORDER_FIX`` as
-``torch.ops.trtllm.minimax_m3_mc_allreduce_norm_ordered`` (one build per process; the b1 entry then runs on it too),
-whose CTAs rotate their call parity only after the whole CTA's poll, and which also takes the MXFP8 copy, so
+The ordered build's CTAs rotate their call parity only after the whole CTA's poll, and it also takes the MXFP8 copy, so
 ``m3_mc_allreduce_norm_ordered`` serves every boundary call of the TP8 decode with its PDL launch. m3_moe's tail trigger
 releases the MoE boundary all-reduce before its epilogue warps read the call parity (AR_PRE) and push; with the parity
 rotated as soon as thread 0's own columns had arrived, a lagging engine CTA could read the next call's parity and push
 one 32-channel block into the half no rank polls (a TP8 decode hang).
 
-AR_LEAN_POLL: the build (ordered or b1, whichever this process builds) is compiled with ``M3_AR_LEAN_POLL``, whose poll
-tests every pending slot of a round at once (one arrival bit per rank, OR-ed as a tree) instead of rank after rank
-through the pending mask (a chain of dependent selects). Same loads, same exit condition, same words summed in rank
-order: bit-identical outputs. It serves every call of the build: the attention boundary (AR1_EMIT_B1), the MoE boundary
-and, under DRAFT_FAST with AR2_ORDER_FIX, the drafter's all-reduce. The world 9..16 kernels (8-token bucket, set A only;
-the 16-rank expert-split MoE boundary) take the lean poll in every build: the rank-after-rank chain is twice as long at
-16 ranks.
+The build's poll (the lean poll) tests every pending slot of a round at once (one arrival bit per rank, OR-ed as a
+tree) instead of rank after rank through the pending mask (a chain of dependent selects). Same loads, same exit
+condition, same words summed in rank order: bit-identical outputs. It serves every call of the build: the attention
+boundary (AR1_EMIT_B1), the MoE boundary, the 16-rank expert-split MoE boundary (the world 9..16 kernels: 8-token
+bucket, set A only) and the drafter's all-reduce.
 
 Image layout (int32 words, ``image_words(m)``): the S1 = H / 1024 stage tiles of N1 = 16 (m <= 4) or 32 columns of 128
 bytes (column n = (k-tile % 4) * N1 / 4 + row, 16-byte chunk c at c ^ (n % 8)), then the [m][H / 16] E4M3 scale bytes.
@@ -46,21 +42,11 @@ from tensorrt_llm.logger import logger
 
 from .. import m3_mc_allreduce
 
-_OP_NAME = "minimax_m3_mc_allreduce_norm_b1"
 _ORDERED_OP_NAME = "minimax_m3_mc_allreduce_norm_ordered"
-ORDER_FIX = True
-LEAN_POLL = True
-# AR_STRAIGHT_EPILOGUE: the build is compiled with M3_AR_STRAIGHT (its own extension name), so world-8 and world-4 calls
-# without set B run the straight-line instance of that world (see the define). Outputs unchanged.
-STRAIGHT = True
-# AR_STRAIGHT_W16 (the ordered build): a world-16 call of m3_mc_allreduce_norm_ordered (8-token bucket, set A only) runs
-# the straight-line instance of the world 9..16 kernel (option bit 16): the world size is a compile-time 16, so the
-# poll, the rank-order sums and the slot re-arm are straight-line code over 16 ranks; each thread re-arms a slot right
-# after it has read it, inside the rank sum (as the generic kernel; not after the output stores, as the world-8 /
-# world-4 instances), so the 16 re-arm stores stay off the completion path the next kernel waits on. Same loads, the
-# same sums in the same order, the same stores: outputs unchanged. Read at each call (a captured graph keeps the
-# instance it was captured with).
-STRAIGHT_W16 = True
+# A world-16 call of m3_mc_allreduce_norm_ordered (8-token bucket, set A only) runs the straight-line instance of the
+# world 9..16 kernel (option bit 16): the world size is a compile-time 16, so the poll, the rank-order sums and the slot
+# re-arm are straight-line code over 16 ranks; each thread re-arms a slot right after it has read it, inside the rank
+# sum, so the 16 re-arm stores stay off the completion path the next kernel waits on. Outputs unchanged.
 _OPT_STRAIGHT_W16 = 16
 _STRAIGHT_W16_LOGGED = []
 # AR1_MAX_CARVEOUT: the b1 entry (the attention boundary, whose PDL dependent is the MoE engine) launches with option
@@ -70,7 +56,6 @@ _STRAIGHT_W16_LOGGED = []
 AR1_MAX_CARVEOUT = True
 _AR1_CARVEOUT_LOGGED = []
 HIDDEN = 6144
-_KT_BYTES = 128
 
 _CUDA_SRC = r"""
 // MiniMax-M3 TP8 multicast all-reduce + residual + RMSNorm of the decode boundary, with an optional NVFP4 image of
@@ -103,31 +88,18 @@ _CUDA_SRC = r"""
 #define MINIMAX_M3_KERNELS_ENABLED 0
 #endif
 
-// M3_AR_ORDER_FIX (the ordered build, op minimax_m3_mc_allreduce_norm_ordered): with option
-// 4 a CTA rotates its call parity only once every thread of the CTA has finished its poll (after the barrier before
-// the cluster RMS exchange) instead of once thread 0's own poll is done, and the op also takes the MXFP8 copy
-// (quant). The poll of slot (t, slice) ends only after every local producer warp that pushes into it has pushed,
-// and each read the parity before its push (the push address depends on it); a producer that releases this grid
-// before all of its pushes (m3_moe's tail trigger) can then never read the next call's parity. Without the define
-// the source is the one before (the AR1_EMIT_B1 build).
-#ifndef M3_AR_ORDER_FIX
-#define M3_AR_ORDER_FIX 0
-#endif
-
-// M3_AR_LEAN_POLL (the lean-poll build): the poll tests every pending slot of a round at once
-// (lean_poll) instead of rank after rank through the pending mask. Without the define the source is the one before.
-#ifndef M3_AR_LEAN_POLL
-#define M3_AR_LEAN_POLL 0
-#endif
-
-// M3_AR_STRAIGHT (the straight-epilogue build): a call with world 8 (or 4) and no set B
-// (prepushed != 3) runs the kernel's instance of that world (WC 8 / 4): the world size is a compile-time constant (the
-// rank-order sums are straight-line code with no per-rank bound or set-B branches, the poll holds WC registers) and each
-// thread re-arms its WC exchange slots after its last output store instead of ahead of its rank sums. Same loads, the same sums in the same order, the same stores: outputs unchanged. Without
-// the define the source is the one before.
-#ifndef M3_AR_STRAIGHT
-#define M3_AR_STRAIGHT 0
-#endif
+// The ordered build (op minimax_m3_mc_allreduce_norm_ordered): with option 4 a CTA rotates its call parity only once
+// every thread of the CTA has finished its poll (after the barrier before the cluster RMS exchange), and the op also
+// takes the MXFP8 copy (quant). The poll of slot (t, slice) ends only after every local producer warp that pushes into
+// it has pushed, and each read the parity before its push (the push address depends on it); a producer that releases
+// this grid before all of its pushes (m3_moe's tail trigger) can then never read the next call's parity.
+//
+// The poll tests every pending slot of a round at once (lean_poll) instead of rank after rank through the pending mask.
+//
+// A call with world 8 (or 4) and no set B (prepushed != 3) runs the kernel's instance of that world (WC 8 / 4): the
+// world size is a compile-time constant (the rank-order sums are straight-line code with no per-rank bound or set-B
+// branches, the poll holds WC registers) and each thread re-arms its WC exchange slots after its last output store
+// instead of ahead of its rank sums. Same loads, the same sums in the same order, the same stores: outputs unchanged.
 
 namespace
 {
@@ -216,7 +188,7 @@ __device__ __forceinline__ uint32_t e2m1x2(float hi, float lo)
 // tests all of them at once (one bit per rank, OR-ed as a tree) and clears them from the pending mask in one step.
 // The poll below tests rank after rank, a chain of dependent selects through the mask (twice as long per round at 16
 // registers). Same loads, same exit condition, same words left in v[] / v2[] for the rank-order sum; it leaves nothing
-// pending. SETB: also poll set B. Taken by the M3_AR_LEAN_POLL build at every world and always by the world 9..16
+// pending. SETB: also poll set B. Taken at every world, by the world 9..16
 // kernels.
 template <int KMAXW, bool SETB>
 __device__ __forceinline__ void lean_poll(int4 (&v)[KMAXW], int4 (&v2)[KMAXW], int const* p0, int const* p1, int H,
@@ -284,11 +256,11 @@ struct FinalizeArgs
 // st.async + mbarrier complete_tx instead of cluster.sync; 4 call parity rotated right after the poll; 8 max-smem
 // carveout so the next kernel's CTAs co-reside early.
 // KMAXW: the most ranks the poll holds in registers (8: up to TP8; 16: world 9..16, one NVLink domain). LEAN:
-// lean_poll (the M3_AR_LEAN_POLL build, and always at KMAXW 16, whose kernels poll set A only). WC: the world size
-// as a compile-time constant (M3_AR_STRAIGHT's 8 or 4, or AR_STRAIGHT_W16's 16 at KMAXW 16: launched only with that
+// lean_poll (at every world; at KMAXW 16 the kernels poll set A only). WC: the world size
+// as a compile-time constant (8 or 4 for the straight-line epilogue, or AR_STRAIGHT_W16's 16 at KMAXW 16: launched only with that
 // world and without set B), 0: the launch's world.
 template <int CLUSTER, int THREADS, int MAXT, int OPTS, bool B1, int WC = 0, int KMAXW = 8,
-    bool LEAN = (KMAXW > 8) || (M3_AR_LEAN_POLL != 0)>
+    bool LEAN = true>
 __global__ void __launch_bounds__(THREADS) mc_allreduce_norm_b1_kernel(__nv_bfloat16 const* __restrict__ x,
     __nv_bfloat16 const* __restrict__ x2, FinalizeArgs fin, int M, int H, __nv_bfloat16 const* __restrict__ residual,
     __nv_bfloat16 const* __restrict__ norm_w, float eps, int* __restrict__ ws_uc, int* __restrict__ ws_mc,
@@ -555,21 +527,12 @@ __global__ void __launch_bounds__(THREADS) mc_allreduce_norm_b1_kernel(__nv_bflo
         *reinterpret_cast<uint4*>(out_residual + static_cast<int64_t>(t) * H + c0)
             = make_uint4(upd[0], upd[1], upd[2], upd[3]);
     }
-#if !M3_AR_ORDER_FIX
-    if constexpr ((OPTS & 4) != 0)
-    {
-        // every CTA (active or not) rotates its call parity once its own poll is done (read only by later grids)
-        if (threadIdx.x == 0)
-            flags[blockIdx.x] = parity ^ 1;
-    }
-#endif
 #pragma unroll
     for (int off = 16; off > 0; off >>= 1)
         sq += __shfl_xor_sync(0xffffffffu, sq, off);
     if ((threadIdx.x & 31) == 0)
         warp_sq[threadIdx.x / 32] = sq;
     __syncthreads();
-#if M3_AR_ORDER_FIX
     if constexpr ((OPTS & 4) != 0)
     {
         // every CTA (active or not) rotates its call parity once all of its threads' polls are done (read only by
@@ -577,7 +540,6 @@ __global__ void __launch_bounds__(THREADS) mc_allreduce_norm_b1_kernel(__nv_bflo
         if (threadIdx.x == 0)
             flags[blockIdx.x] = parity ^ 1;
     }
-#endif
     if constexpr ((OPTS & 2) != 0)
         asm volatile("barrier.cluster.wait.aligned;" ::: "memory"); // peers' xbar initialized (long since)
     if (threadIdx.x == 0)
@@ -757,10 +719,8 @@ struct ArB1Params
     uint32_t* outB1{nullptr};
     float const* b1Scale{nullptr};
     int32_t b1Qs{0};
-#if M3_AR_ORDER_FIX
     uint8_t* outQ{nullptr};
     uint8_t* outSf{nullptr};
-#endif
 };
 
 template <int CLUSTER, int THREADS, int MAXT, int OPTS, bool B1, int KMAXW = 8>
@@ -784,7 +744,6 @@ void launch(ArB1Params const& p, bool pdl, cudaStream_t stream, bool straight16 
             cudaGetLastError();
         return ok;
     };
-#if M3_AR_STRAIGHT
     // the straight-line instances (WC 8 and 4): the 8-rank build only, calls without set B
     constexpr int kW8 = KMAXW <= 8 ? 8 : 0;
     constexpr int kW4 = KMAXW <= 8 ? 4 : 0;
@@ -795,10 +754,6 @@ void launch(ArB1Params const& p, bool pdl, cudaStream_t stream, bool straight16 
     static bool const configured = configure(mc_allreduce_norm_b1_kernel<CLUSTER, THREADS, MAXT, OPTS, B1, 0, KMAXW>)
         && configure(mc_allreduce_norm_b1_kernel<CLUSTER, THREADS, MAXT, OPTS, B1, kW8, KMAXW>)
         && configure(mc_allreduce_norm_b1_kernel<CLUSTER, THREADS, MAXT, OPTS, B1, kW4, KMAXW>);
-#else
-    auto kernel = mc_allreduce_norm_b1_kernel<CLUSTER, THREADS, MAXT, OPTS, B1, 0, KMAXW>;
-    static bool const configured = configure(kernel);
-#endif
     if constexpr (KMAXW > 8)
     {
         // option bit 16 (AR_STRAIGHT_W16): the straight-line instance at a compile-time world of KMAXW (16)
@@ -826,15 +781,9 @@ void launch(ArB1Params const& p, bool pdl, cudaStream_t stream, bool straight16 
     attr[1].val.clusterDim.z = 1;
     cfg.attrs = attr;
     cfg.numAttrs = 2;
-#if M3_AR_ORDER_FIX
     cudaError_t const err = cudaLaunchKernelEx(&cfg, kernel, p.x, p.x2, fin, M, H, p.residual, p.normWeight, p.eps,
         p.wsUc, p.wsMc, p.flags, p.rank, p.world, p.outNormed, p.outResidual, p.outQ, p.outSf, (H / 32 + 3) / 4,
         p.prepushed, p.outB1, p.b1Scale, p.b1Qs);
-#else
-    cudaError_t const err = cudaLaunchKernelEx(&cfg, kernel, p.x, p.x2, fin, M, H, p.residual, p.normWeight, p.eps,
-        p.wsUc, p.wsMc, p.flags, p.rank, p.world, p.outNormed, p.outResidual, static_cast<uint8_t*>(nullptr),
-        static_cast<uint8_t*>(nullptr), (H / 32 + 3) / 4, p.prepushed, p.outB1, p.b1Scale, p.b1Qs);
-#endif
     if (err != cudaSuccess)
     {
         cudaGetLastError();
@@ -851,7 +800,6 @@ constexpr int kThreads = 128;
 //! normed rows m3_moe copies into its resident B tiles: int32 words, the S1 = H / 1024 stage tiles of N1 = 4 b1_qs
 //! columns (swizzled as m3_moe's _b1_addr), then the [M_MAX][H / 16] E4M3 scale bytes; b1_scale: the layer's
 //! fc31_input_scale (f32 [1]). Returns [normed, updated residual].
-#if M3_AR_ORDER_FIX
 //! The ordered build: as below, plus `quant` (also return the MXFP8 copy of the normed rows, E4M3 [M, H] and the
 //! swizzled UE8M0 scales, as the built-in op's quant: [normed, updated residual, E4M3 rows, scale bytes]).
 std::vector<torch::Tensor> minimax_m3_mc_allreduce_norm_ordered(torch::Tensor const& x,
@@ -859,13 +807,6 @@ std::vector<torch::Tensor> minimax_m3_mc_allreduce_norm_ordered(torch::Tensor co
     torch::Tensor& wsUc, int64_t wsMcPtr, torch::Tensor& flags, int64_t rank, int64_t world, int64_t cluster,
     bool pdl, int64_t maxt, int64_t prepushed, int64_t opts, std::optional<torch::Tensor> const& b1,
     std::optional<torch::Tensor> const& b1Scale, int64_t b1Qs, bool quant)
-#else
-std::vector<torch::Tensor> minimax_m3_mc_allreduce_norm_b1(torch::Tensor const& x,
-    std::optional<torch::Tensor> const& x2, torch::Tensor const& residual, torch::Tensor const& normWeight, double eps,
-    torch::Tensor& wsUc, int64_t wsMcPtr, torch::Tensor& flags, int64_t rank, int64_t world, int64_t cluster,
-    bool pdl, int64_t maxt, int64_t prepushed, int64_t opts, std::optional<torch::Tensor> const& b1,
-    std::optional<torch::Tensor> const& b1Scale, int64_t b1Qs)
-#endif
 {
     TORCH_CHECK(cluster == kCluster, "minimax_m3_mc_allreduce_norm_b1: only cluster 8 is built, got ", cluster);
     TORCH_CHECK(world >= 1 && world <= 16 && rank >= 0 && rank < world, "invalid rank ", rank, " / world ", world);
@@ -903,14 +844,12 @@ std::vector<torch::Tensor> minimax_m3_mc_allreduce_norm_b1(torch::Tensor const& 
     c10::cuda::CUDAGuard const deviceGuard{residual.device()};
     auto outNormed = torch::empty_like(residual);
     auto outResidual = torch::empty_like(residual);
-#if M3_AR_ORDER_FIX
     TORCH_CHECK(!quant || h % 128 == 0, "MXFP8 output needs H % 128 == 0");
     auto outQ = quant ? torch::empty({m, h}, residual.options().dtype(at::kFloat8_e4m3fn)) : torch::Tensor();
     auto outSf = quant ? torch::empty({(m + 127) / 128 * 128 * (h / 32)}, residual.options().dtype(at::kByte))
                        : torch::Tensor();
     p.outQ = quant ? reinterpret_cast<uint8_t*>(outQ.data_ptr()) : nullptr;
     p.outSf = quant ? outSf.data_ptr<uint8_t>() : nullptr;
-#endif
     p.x = reinterpret_cast<__nv_bfloat16 const*>(x.data_ptr());
     p.numTokens = static_cast<int32_t>(m);
     p.hidden = static_cast<int32_t>(h);
@@ -956,14 +895,11 @@ std::vector<torch::Tensor> minimax_m3_mc_allreduce_norm_b1(torch::Tensor const& 
              : launch<kCluster, kThreads, 48, 15, false>(p, pdl, stream);
     else
         TORCH_CHECK(false, "minimax_m3_mc_allreduce_norm_b1: unsupported (bucket ", maxt, ", opts ", opts, ")");
-#if M3_AR_ORDER_FIX
     if (quant)
         return {outNormed, outResidual, outQ, outSf};
-#endif
     return {outNormed, outResidual};
 }
 
-#if M3_AR_ORDER_FIX
 TORCH_LIBRARY_FRAGMENT(trtllm, m)
 {
     m.def(
@@ -976,20 +912,6 @@ TORCH_LIBRARY_IMPL(trtllm, CUDA, m)
 {
     m.impl("minimax_m3_mc_allreduce_norm_ordered", &minimax_m3_mc_allreduce_norm_ordered);
 }
-#else
-TORCH_LIBRARY_FRAGMENT(trtllm, m)
-{
-    m.def(
-        "minimax_m3_mc_allreduce_norm_b1(Tensor x, Tensor? x2, Tensor residual, Tensor norm_w, float eps, "
-        "Tensor(a!) ws_uc, int ws_mc_ptr, Tensor(b!) flags, int rank, int world, int cluster, bool pdl, int maxt, "
-        "int prepushed, int opts, Tensor(c!)? b1, Tensor? b1_scale, int b1_qs) -> Tensor[]");
-}
-
-TORCH_LIBRARY_IMPL(trtllm, CUDA, m)
-{
-    m.impl("minimax_m3_mc_allreduce_norm_b1", &minimax_m3_mc_allreduce_norm_b1);
-}
-#endif
 """  # noqa: E501
 
 _LOCK = threading.Lock()
@@ -998,17 +920,16 @@ _STATE: Dict[str, Any] = {}
 
 def load(strict: bool = False) -> bool:
     """Compile (once per process; a matching build is reused) and register the op; whether it is available
-    (``strict``: raise the build error instead). Must run outside CUDA-graph capture. With AR2_ORDER_FIX the ordered
-    build (``M3_AR_ORDER_FIX``) is the one built, and it serves the b1 entry as well. With AR_LEAN_POLL that build is
-    compiled with ``M3_AR_LEAN_POLL`` (its own extension name)."""
+    (``strict``: raise the build error instead). Must run outside CUDA-graph capture. The ordered build serves the b1
+    entry as well."""
     with _LOCK:
         if "ok" in _STATE:
             return bool(_STATE["ok"])
         op_name = _ORDERED_OP_NAME
-        what = "AR2_ORDER_FIX boundary all-reduce"
-        what += " (AR_LEAN_POLL: lean poll)"
-        what += " (AR_STRAIGHT_EPILOGUE: world-8 calls without set B run the straight-line build)"
-        what += " (AR_STRAIGHT_W16: world-16 calls run the straight-line world-16 instance)"
+        what = (
+            "ordered boundary all-reduce (lean poll; world-8 calls without set B and world-16 calls run their "
+            "straight-line instances)"
+        )
         if hasattr(torch.ops.trtllm, op_name):
             _STATE["ok"] = True
             return True
@@ -1017,7 +938,7 @@ def load(strict: bool = False) -> bool:
             from torch.utils.cpp_extension import load_inline
 
             load_inline(
-                name=("m31_tp8_mc_allreduce_norm_ordered") + ("_lean") + ("_straight"),
+                name="m31_tp8_mc_allreduce_norm_ordered_lean_straight",
                 cpp_sources="",
                 cuda_sources=_CUDA_SRC,
                 extra_cuda_cflags=[
@@ -1025,17 +946,12 @@ def load(strict: bool = False) -> bool:
                     "-std=c++20",
                     "-gencode=arch=compute_103a,code=sm_103a",
                     "-gencode=arch=compute_100a,code=sm_100a",
-                ]
-                + (["-DM3_AR_ORDER_FIX=1"])
-                + (["-DM3_AR_LEAN_POLL=1"])
-                + (["-DM3_AR_STRAIGHT=1"]),
+                ],
                 is_python_module=False,
                 verbose=False,
             )
             ok = hasattr(torch.ops.trtllm, op_name)
-        except (
-            Exception
-        ) as exc:  # compile or load failure: the caller keeps the built-in boundary + in-engine B1
+        except Exception as exc:  # noqa: BLE001 - compile or load failure: the caller keeps the built-in boundary
             if strict:
                 raise
             logger.warning(f"[M3 dispatch] {what}: JIT build failed: {exc}")

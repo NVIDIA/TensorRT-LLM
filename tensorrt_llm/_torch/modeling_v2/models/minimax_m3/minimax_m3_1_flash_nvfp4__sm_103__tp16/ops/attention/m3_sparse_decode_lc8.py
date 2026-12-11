@@ -17,21 +17,12 @@ _LC8_STATE = {}
 
 def _lc8_launcher():
     """The sparse decode op the entry launches, decided once per process: the run-time compiled M3.1 copy
-    (``m3_lc8_jit``: the SYNC3 softmax with the per-owner mbarrier merge, the shuffle merge and the lean dequant), else
-    the library's ``minimax_m3_tp8_sparse_decode_lc8`` (same arguments)."""
+    (``m3_lc8_jit``: the SYNC3 softmax with the per-owner mbarrier merge, the shuffle merge and the lean dequant). The
+    target builds it before warmup (``m3_lc8_jit.prebuild``) and refuses to run without it."""
     if "op" not in _LC8_STATE:
-        from tensorrt_llm.logger import logger
-
-        if m3_lc8_jit.ready():
-            op = m3_lc8_jit.op
-            logger.info("[M3 dispatch] LC8 sparse decode runs the run-time compiled M3.1 copy")
-        else:
-            op = torch.ops.trtllm.minimax_m3_tp8_sparse_decode_lc8
-            logger.warning(
-                "[M3 dispatch] the run-time compiled LC8 copy is not built: LC8 sparse decode runs "
-                "minimax_m3_tp8_sparse_decode_lc8"
-            )
-        _LC8_STATE["op"] = op
+        if not m3_lc8_jit.ready():
+            raise RuntimeError("the run-time compiled LC8 sparse decode (m3_lc8_jit) is not built")
+        _LC8_STATE["op"] = m3_lc8_jit.op
     return _LC8_STATE["op"]
 
 

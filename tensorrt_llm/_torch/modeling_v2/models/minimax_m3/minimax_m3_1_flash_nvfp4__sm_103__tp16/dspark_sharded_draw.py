@@ -43,9 +43,6 @@ ENTRY_WORDS = 4  # key, index, max, sum
 BIAS_ROWS = 128  # bias tile rows per CTA (the tl.dot shape checked bitwise against cuBLAS)
 EMB_ROWS = 16  # the dot's N (rows of emb, zero-padded)
 SPIN_LIMIT = int(str(1 << 27))
-# One request: one launch per chain position (bias tiles + the chunk draw by each chunk's last tile); more requests keep
-# two launches (the last tile would draw every row serially).
-FUSED_STEP = True
 FUSED_STEP_MAX_ROWS = 1
 # q push (``qpush=True`` at create): each position's q is computed once its chunk statistics are final (on a side
 # stream, beside the next position's step) and stored straight into every rank's staging rows with release flags;
@@ -56,7 +53,6 @@ COLLECT_BLOCK = 2048
 # Peers per push CTA: positions 0..K-2 (beside the next step: few CTAs) and the last position (on the tail: wide).
 PPC_EARLY = 4
 PPC_LAST = 1
-QPUSH_EARLY = True
 # TAIL_NODE_PDL (set by the worker's prebuild before this draw compiles): the main-stream launches (_halo_kernel, each
 # position's _step_kernel, _last_pick_kernel) carry the programmatic stream serialization attribute; each kernel runs
 # griddepcontrol.wait before its first global access, then releases its own dependents at once (they still wait for it

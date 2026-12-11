@@ -1,18 +1,15 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """ST-01 TOPP_DET: the spec sampler's top-p renorm as one persistent C++ launch, exact vs FlashInfer's deterministic
-``top_p_renorm_probs`` (the family library's ``minimax_m31_topp_renorm_det``).
-
-TOPP_DET v3 (the family library's ``minimax_m31_topp_renorm_det_v3``) is the same renorm, bitwise v1.2's output, with
-the redundant per-CTA selection and a programmatic dependent launch, and its candidate-list radix passes. It is taken
-when the library carries it; v1.2 otherwise.
+``top_p_renorm_probs`` (the family library's ``minimax_m31_topp_renorm_det_v3``, with a programmatic dependent launch
+and its candidate-list radix passes).
 
 The target installs ``top_p_renorm_det`` as the sampler's top-p renorm override
 (``sampler/ops/flashinfer.set_top_p_renorm_override``); it returns None, and the sampler keeps the stock FlashInfer
 call, whenever the op is not built or the input is outside the kernel's contract.
 
 Workspace: one zero-initialized byte buffer per device, ``MAX_ROWS`` rows of
-``minimax_m31_topp_renorm_det_ws_bytes()``, kept for the life of the process (CUDA graphs captured with it keep its
+``minimax_m31_topp_renorm_det_v3_ws_bytes()``, kept for the life of the process (CUDA graphs captured with it keep its
 address). The kernel leaves it ready for the next launch, so it is zeroed once. ``prebuild`` allocates it outside any
 CUDA-graph capture (the target calls it from ``cache_derived_state``, before the executor's warmup and captures); a
 call that finds no workspace allocates one when the stream is not capturing, and inside a capture returns None
@@ -50,33 +47,14 @@ def _load_op(name: str):
 
 
 def topp_det_op():
-    """The renorm op this process uses, decided once: ``trtllm::minimax_m31_topp_renorm_det_v3`` when it is built
-    and TOPPDET_V3 is not disabled, else ``trtllm::minimax_m31_topp_renorm_det`` when built, else None."""
+    """``trtllm::minimax_m31_topp_renorm_det_v3`` when the family library carries it, else None; decided once."""
     if "op" not in _STATE:
-        op, ws, v3 = None, 0, False
         op = _load_op("minimax_m31_topp_renorm_det_v3")
+        ws = int(family_ops().minimax_m31_topp_renorm_det_v3_ws_bytes()) if op is not None else 0
+        _STATE["op"], _STATE["ws_bytes"] = op, ws
         if op is not None:
-            v3 = True
-            ws = int(family_ops().minimax_m31_topp_renorm_det_v3_ws_bytes())
-            logger.info("[M3.1] TOPP_DET v3 op engaged")
-        if op is None:
-            op = _load_op("minimax_m31_topp_renorm_det")
-            ws = int(family_ops().minimax_m31_topp_renorm_det_ws_bytes()) if op is not None else 0
-        _STATE["op"], _STATE["ws_bytes"], _STATE["v3"] = op, ws, v3
-        # v3's candidate-list radix passes (bitwise the same output).
-        _STATE["cand_list"] = bool(v3)
-        if v3:
-            logger.info(
-                "[M3.1] TOPP_DET v3 T3 candidate-list fused passes: "
-                f"{'on' if _STATE['cand_list'] else 'off'} (cap 4096)"
-            )
+            logger.info("[M3.1] TOPP_DET v3 op engaged, candidate-list fused passes (cap 4096)")
     return _STATE["op"]
-
-
-def is_v3() -> bool:
-    """Whether the engaged op is TOPP_DET v3."""
-    topp_det_op()
-    return _STATE["v3"]
 
 
 def ws_bytes_per_row() -> int:
@@ -183,10 +161,7 @@ class M31ToppDet(OpWrapper):
         ):
             return None
         out = torch.empty_like(probs)
-        if is_v3():
-            op(probs, top_p, workspace, out, int(ctas_per_row), True, _STATE["cand_list"])
-        else:
-            op(probs, top_p, workspace, out, int(ctas_per_row))
+        op(probs, top_p, workspace, out, int(ctas_per_row), True, True)
         return out
 
     def reference(self, probs, top_p, workspace=None, ctas_per_row=None) -> torch.Tensor:

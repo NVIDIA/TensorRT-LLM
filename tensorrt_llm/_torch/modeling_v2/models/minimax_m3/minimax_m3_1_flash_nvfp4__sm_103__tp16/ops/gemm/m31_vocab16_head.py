@@ -45,8 +45,6 @@ HEAD_CFG = (66, 10, 3, 2, 0, 1, 35, 0, 3)
 CFG_BY_ROWS = {rows: HEAD_CFG for rows in range(1, 9)}
 MAX_ROWS = 8  # capacity: fixed: the K7 verify rows at batch 1 (the hybrid serves c1)
 PAIR = 2
-CHECK = False
-CHECK_EVERY = 2000
 
 
 def pair_mapping(moe_mapping):
@@ -100,8 +98,6 @@ class PairHalfHead:
         self._ag16_rows = ()
         self._logged = False
         self._logged16 = False
-        self._chk = None
-        self._chk_steps = 0
 
     @classmethod
     def build(cls, lm_head: torch.nn.Module, facts, agree) -> Optional["PairHalfHead"]:
@@ -286,21 +282,6 @@ class PairHalfHead:
             )
         out = self._run(x)
         return out
-
-    def host_step(self) -> None:
-        """Check mode's per-iteration host hook (outside any graph)."""
-        if self._chk is not None:
-            self._chk_steps += 1
-            if self._chk_steps % CHECK_EVERY == 0:
-                self.log_check()
-
-    def log_check(self) -> None:
-        if self._chk is not None:
-            calls, bad = (int(v) for v in self._chk.tolist())
-            logger.info(
-                f"M3.1 HYBRID_VOCAB16 check: {calls} head calls, {bad} with a logit differing from the stock head on "
-                f"rank {2 * int(self.mapping.pp_rank) + self.half}"
-            )
 
 
 __all__ = ["CFG_BY_ROWS", "MAX_ROWS", "PairHalfHead", "pair_mapping", "probes"]

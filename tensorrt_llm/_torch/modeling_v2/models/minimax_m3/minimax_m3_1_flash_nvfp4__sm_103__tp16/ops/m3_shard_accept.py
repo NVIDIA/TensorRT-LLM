@@ -41,4 +41,3 @@ class AcceptWorkspace:
 
 
 _WS: Optional[AcceptWorkspace] = None
-_NUM_SMS: Optional[int] = None

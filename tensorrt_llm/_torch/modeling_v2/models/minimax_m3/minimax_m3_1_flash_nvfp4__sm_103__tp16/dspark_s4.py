@@ -19,10 +19,8 @@ from .ops.dspark import dspark_markov_chain as chain
 
 MARKOV_RANK = 256
 MAX_FAST_BATCH = 8
-S4_COUNT_LOG_EVERY = 1000
 MARKOV_LL = True
 TAILBK_SPEC = True
-_DISABLED = False
 
 
 def disabled() -> bool:
@@ -53,9 +51,6 @@ class _S4State:
 
     def buffer(self, batch: int) -> torch.Tensor:
         return self.bufs[batch, self.block]
-
-
-S4_LOGITS_BATCHED = True
 
 
 def _biased_shard_logits(
@@ -174,8 +169,6 @@ class S4WorkerMixin:
         )
         for batch in range(1, MAX_FAST_BATCH + 1):
             state.bufs[batch, block] = chain.pad_logits_buffer(batch, block, rows, w1.device)
-        s4b8 = chain.enable_batch1_variant(True)
-        markov_ll = chain.enable_ll_exchange(True)
         tailbk_c = chain.enable_cached_inputs(True)
         self._s4_fp32 = chain.enable_fp32_sum(True)
         self._s4_logits_on = True
@@ -197,10 +190,7 @@ class S4WorkerMixin:
                 f"{block}"
                 ", batches 1.."
                 f"{MAX_FAST_BATCH}"
-                "; S4B8 batch-1 kernel "
-                f"{('on' if s4b8 else 'off')}"
-                "; MARKOV_LL "
-                f"{('on' if markov_ll and s4b8 else 'off')}"
+                "; batch-1 calls on the LL exchange kernel"
                 "; TAILBK_SPEC cached inputs "
                 f"{('on' if tailbk_c else 'off')}"
                 "; S4-logits "

@@ -16,10 +16,9 @@ maximum) and pads ``w2_shard`` once at load (``pad_w2_shard``, zero rows).
 Compiled on the first call per shape, which must run outside CUDA-graph capture (``precompile``). The exchange
 workspace is collective on its first use: every rank of the TP group calls ``workspace_args`` at the same point.
 
-Variants: batch-1 calls can take ``dspark_markov_chain_kernel_b1`` (``enable_batch1_variant``) and, on top of it, its
-LL flag-in-payload exchange ``dspark_markov_chain_kernel_b1_ll`` (``enable_ll_exchange``); both are bitwise the same
-tokens. Every rank must run the same variant
-for a call (the switches are process-wide; set them the same way on every rank).
+Variants: batch-1 calls run ``dspark_markov_chain_kernel_b1_ll`` (the base loads issued before the W1 wait and the LL
+flag-in-payload exchange), bitwise the same tokens as ``dspark_markov_chain_kernel``, which serves wider calls and the
+geometry helpers.
 """
 
 from __future__ import annotations
@@ -51,26 +50,16 @@ _dummy: Dict[torch.device, torch.Tensor] = {}
 _const_inputs: Dict[tuple, Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
 
 
-_batch1_variant = [
-    False
-]  # S4B8: the batch-1 calls take dspark_markov_chain_kernel_b1 (see enable_batch1_variant)
-
-
-_ll_exchange = [
-    False
-]  # MARKOV_LL: the batch-1 calls take dspark_markov_chain_kernel_b1_ll (see enable_ll_exchange)
-
-
 _cached_inputs = [
     False
 ]  # TAILBK_SPEC: the kernel's read-only accepted inputs come from a per-shape cache (see enable_cached_inputs)
 _cached_taken = [False]  # a call took its accepted inputs from the cache (see cached_inputs_taken)
 
 
-def _kernel_module(batch1: bool = False, ll: bool = False):
-    """The CuTe DSL kernel beside this file (or, for ``batch1``, its batch-1 variant; with ``ll`` too, the batch-1
-    variant with the LL exchange), imported on first use (it pulls in cutlass)."""
-    name = ("kernel_b1_ll" if ll else "kernel_b1") if batch1 else "kernel"
+def _kernel_module(batch1: bool = False):
+    """The CuTe DSL kernel beside this file (or, for ``batch1``, its batch-1 variant with the LL exchange), imported on
+    first use (it pulls in cutlass)."""
+    name = "kernel_b1_ll" if batch1 else "kernel"
     mod = _modules.get(name)
     if mod is None:
         mod = _modules[name] = importlib.import_module(f".dspark_markov_chain_{name}", __package__)
@@ -88,23 +77,6 @@ def enable_fp32_sum(enabled: bool = True) -> bool:
     bf16 first (a bf16-logits reference). On by default; set before the first call of a shape."""
     _fp32_sum[0] = bool(enabled)
     return _fp32_sum[0]
-
-
-def enable_batch1_variant(enabled: bool = True) -> bool:
-    """Run batch-1 calls on dspark_markov_chain_kernel_b1: the same chain with the position loop's base loads issued
-    before the W1 wait and the exchange polled in one first pass (bitwise the same tokens; faster at one request,
-    slower at more, so only batch 1 takes it). Off by default; set before the first call of a shape."""
-    _batch1_variant[0] = bool(enabled)
-    return _batch1_variant[0]
-
-
-def enable_ll_exchange(enabled: bool = True) -> bool:
-    """Run the batch-1 variant's calls on dspark_markov_chain_kernel_b1_ll: the same chain with the per-position
-    exchange as one 16-byte {value, tag, index, tag} multicast store per CTA (no fence, no flag word) polled and
-    reduced by one warp (no CTA barrier after the poll); bitwise the same tokens. Only batch-1 calls with the batch-1
-    variant on take it. Off by default; set it the same way on every rank, before the first call of a shape."""
-    _ll_exchange[0] = bool(enabled)
-    return _ll_exchange[0]
 
 
 def enable_cached_inputs(enabled: bool = True) -> bool:
@@ -143,8 +115,8 @@ def _accepted_inputs(
 
 
 def ll_exchange_engaged(batch: int) -> bool:
-    """Whether a call of ``batch`` requests runs the LL exchange kernel under the current switches."""
-    return _batch1_variant[0] and _ll_exchange[0] and int(batch) == 1
+    """Whether a call of ``batch`` requests runs the LL exchange kernel (batch-1 calls)."""
+    return int(batch) == 1
 
 
 def _sm_count(device) -> int:
@@ -242,7 +214,7 @@ def workspace_args(mapping, group=None) -> dict:
     )
 
     kern = _kernel_module()
-    ll = _kernel_module(batch1=True, ll=True)
+    ll = _kernel_module(batch1=True)
     world = mapping.tp_size
     buf_words = kern.buffer_words(MAX_BLOCK, kern.MAX_BATCH, world, MAX_GRID)
     comm = group if group is not None else _get_mnnvl_workspace_comm(mapping)
@@ -338,13 +310,12 @@ def _launch(
     if first_prev.dtype != torch.int64 or first_prev.numel() != base.shape[0]:
         raise ValueError("dspark_markov_chain: first_prev must be int64 [B]")
     batch, block, rows = base.shape
-    batch1 = _batch1_variant[0] and batch == 1
-    ll = batch1 and _ll_exchange[0]
+    batch1 = batch == 1
     grid = pick_grid(rows, block, batch, base.device)
     if kern.buffer_words(block, batch, slots, grid) > buf_words:
         raise ValueError("dspark_markov_chain: the exchange does not fit the workspace buffers")
-    if ll:
-        ll_kern = _kernel_module(batch1=True, ll=True)
+    if batch1:
+        ll_kern = _kernel_module(batch1=True)
         if (
             ll_kern.ll_region_words(block, slots, grid) > buf_words
             or ws_uc.numel() < ll_kern.ll_workspace_words(buf_words)
@@ -396,7 +367,7 @@ def _launch(
     use_pdl = get_env_enable_pdl()
     stream = cuda_driver.CUstream(torch.cuda.current_stream(device).cuda_stream)
     consts = (grid, rows // grid, rows, block, batch, slots, 1, buf_words, True, _fp32_sum[0])
-    key = consts + (use_pdl, batch1, ll)
+    key = consts + (use_pdl, batch1)
     fn = _compiled.get(key)
     if fn is None:
         if torch.cuda.is_current_stream_capturing():
@@ -407,7 +378,7 @@ def _launch(
             fn = _compiled.get(key)
             if fn is None:
                 fn = _compiled[key] = cute.compile(
-                    _kernel_module(batch1, ll).k3_markov,
+                    _kernel_module(batch1).k3_markov,
                     *args,
                     *scalars,
                     *consts,

@@ -11,7 +11,7 @@ so here it is copied verbatim (the row workspace, the load helpers and ``chainSp
 and workspace layout (``RowWorkspace``; v2 and v3 leave the same barrier state), so either op can serve any call on
 one workspace.
 
-``m31_chain_spec_mc`` routes its calls here once ``load()`` succeeded, and keeps the library op otherwise. Compiled
+``m31_chain_spec_mc`` routes its calls here once ``load()`` succeeded; the target refuses to build without it. Compiled
 like the built-in kernel: no --use_fast_math (only adds, max and compares on the probabilities).
 """
 
@@ -828,12 +828,10 @@ def load(strict: bool = False) -> bool:
                     verbose=False,
                 )
                 ok = hasattr(torch.ops.trtllm, OP_NAME)
-            except Exception as exc:  # compile or load failure: the caller keeps the built-in op
+            except Exception as exc:  # noqa: BLE001 - any compile or load failure is reported to the caller
                 if strict:
                     raise
-                logger.warning(
-                    f"[M3 dispatch] REJ v3: JIT build failed, built-in kernel kept: {exc}"
-                )
+                logger.warning(f"[M3 dispatch] REJ v3: JIT build failed: {exc}")
                 ok = False
         if ok:
             from ... import fake_ops as m31_fake_ops

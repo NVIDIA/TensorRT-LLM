@@ -23,7 +23,6 @@ TOP_K = 4
 U1 = 2 * INTER // 32
 MIN_CTAS = 64
 _UNIT_BYTES = 32 * (HIDDEN // 2 + HIDDEN // 16)
-_ROW2_BYTES = INTER // 2 + INTER // 16
 _S1 = 6
 _ITEM_BYTES = _UNIT_BYTES // _S1
 _modules: Dict[tuple, object] = {}
@@ -38,14 +37,6 @@ B1WIDE_TOKENS = frozenset({8})
 LG_REPL = 32
 LG_REPL_MAX_TOKENS = 4
 LG_REPL_BY_M: Dict[int, int] = {8: 16}
-# MOE_XCHG_FAST: the FC1 -> FC2 exchange records are written to XCHG_FAST_REPL_BY_M[tokens] copies (kernel config
-# "hb_repl") and each CTA polls copy bx % copies, so the routed CTAs' polls spread over more L2 lines and the last
-# producer's records reach every consumer sooner. The bytes staged are the same: outputs unchanged. Tuned for 8 tokens
-# only.
-MOE_XCHG_FAST = False
-XCHG_FAST_REPL_BY_M: Dict[int, int] = {8: 2}
-_XCHG_FAST_LOGGED = []
-FINE_PLAN = True
 PLAN_FC2_W = 2.0
 M3_MOE_LAG = 2
 _ENGINE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "m3_moe_kernel.py")
@@ -72,40 +63,14 @@ _WIDE_PHASE_LOGGED = []
 MOE_EPI_STRAIGHT = True
 EPI_STRAIGHT_TOKENS = frozenset({8})
 _EPI_STRAIGHT_LOGGED = []
-# MOE_L2_WARM: each call prefetches into L2, during its router head, the top MOE_L2_WARM_EXPERTS experts of the same
-# layer's previous routed set (kernel config "l2warm"), the regions in the MOE_L2_WARM_PARTS mask (bit 0 FC1 weights, 1
-# FC1 scales, 2 FC2 weights, 3 FC2 scales). Default 4 experts, all regions: 16 MB. Warms beyond about 20 MB spill past
-# the router head and slow the routed stream. A cache hint only: outputs are unchanged.
-MOE_L2_WARM = False
-MOE_L2_WARM_EXPERTS = 4
-MOE_L2_WARM_PARTS = 15
-_L2_WARM_LOGGED = []
-# AR1_EMIT_B1: at the b1wide token counts the state also builds the ``b1img`` kernel, which copies its NVFP4 activation
-# (B1 and scales) from an image the attention boundary all-reduce wrote (``run(..., b1=state.b1_image)``) instead of
-# quantizing the hidden rows on every routed CTA. A call without ``b1`` runs the unchanged kernel. Bit-identical.
-MOE_B1_IMAGE = True
-
-# MOE_AR2_FUSE (8 tokens, shared expert): the engine launches at cluster 2 (kernel config "cluster2") and, for a call
-# given a boundary descriptor (``ar_push_desc(..., boundary=BOUNDARY_NORM[ |
-# BOUNDARY_QUANT])``,:meth:`M3MoeState.run_ar2`), its first 16 shared-expert CTAs run the MoE boundary all-reduce of its
-# own push once the shared expert is done ("ar2_fuse"): the all-reduce, residual add, next RMSNorm and MXFP8 copy that
-# m3_mc_allreduce_norm(prepushed 2, quant) computes, bit for bit, in the same launch. Same exchange words, call parities
-# and rotation rule as the ordered all-reduce, so ranks may differ in whether they take it. Declined (logged) when 76
-# clusters of 2 cannot all be resident.
-MOE_AR2_FUSE = False
-AR2_FUSE_TOKENS = frozenset({8})
-# MOE_CLUSTER2 (8 tokens, shared expert): the engine alone launches as clusters of 2 CTAs (kernel config "cluster2"); no
+# MOE_CLUSTER2 (8 tokens, shared expert): the engine launches as clusters of 2 CTAs (kernel config "cluster2"); no
 # CTA's work changes, so outputs are unchanged. Declined (logged) when 76 clusters of 2 cannot all be resident.
-# MOE_AR2_FUSE implies it.
 MOE_CLUSTER2 = True
+CLUSTER2_TOKENS = frozenset({8})
 _CLUSTER2_LOGGED = []
-# arp word 6 bits: 1 the engine also runs the boundary all-reduce of its push (an ar2_fuse state); 2 and its MXFP8 copy.
-BOUNDARY_NORM = 1
-BOUNDARY_QUANT = 2
-# Element count of the fused-boundary tensor arguments: the kernel reads only their base addresses, so every call
-# passes views of this size (one compiled signature).
+# Element count of the kernel's fused-boundary tensor arguments, which this engine never enables: every call passes
+# views of this size (one compiled signature).
 _AR2_ARG_ELEMS = 16
-_AR2_FUSE_LOGGED = []
 _CLUSTER2_FITS: Dict[str, Tuple[bool, str]] = {}
 
 
@@ -177,9 +142,8 @@ def cluster2_fits(device: torch.device, ctas: int, threads: int) -> Tuple[bool, 
 
 
 def b1_image_mode(config: dict) -> int:
-    """The kernel's ``b1img`` mode for a state's config: 2 (x still staged for the router GEMV) when the MoE L2
-    warm runs, whose prefetches would otherwise race the GEMV's reads of x; else 1 (x not staged)."""
-    return 2 if config.get("l2warm") else 1
+    """The kernel's ``b1img`` mode for a state's config: 1 (x not staged for the router GEMV)."""
+    return 1
 
 
 _B1_IMAGE_LOGGED = []
@@ -267,8 +231,7 @@ def ar_push_desc(
     """The ``arp`` descriptor that makes a call also push its bf16 output into a multicast all-reduce exchange (set A
     of m3_mc_allreduce's workspace at ``mc_ptr``, slot half = the all-reduce CTA's call parity in ``flags_ptr``).
     With it the kernel releases its PDL dependents only after every push; the default (enable 0) keeps the old
-    behaviour. ``boundary`` (BOUNDARY_* bits; an ar2_fuse state, :meth:`M3MoeState.run_ar2`): the engine also runs
-    that all-reduce itself."""
+    behaviour. ``boundary``: 0 (the boundary all-reduce runs as its own kernel)."""
     return torch.tensor(
         [1, mc_ptr, flags_ptr, rank, world, max_tokens, boundary, 0],
         dtype=torch.int64,
@@ -592,16 +555,12 @@ class M3MoeState:
         shared: bool = False,
         inter: int = INTER,
         b1_image: Optional[bool] = None,
-        ar2_fuse: Optional[bool] = None,
-        ar2_eps: Optional[float] = None,
         expert_split: int = 0,
     ):
         """``inter``: the routed intermediate per rank, INTER (384, TP8) or WIDE_INTER (768, a TP4 rank's slice; the
         shared expert's slice scales with it). The switches below were tuned at INTER. ``b1_image``
         (default: the AR1_EMIT_B1 switch): also build the kernel that takes its NVFP4 activation from
-        ``self.b1_image`` (b1wide token counts only; None there otherwise). ``ar2_fuse`` (default: the MOE_AR2_FUSE
-        switch) with ``ar2_eps`` (the next RMSNorm's epsilon): build the engine that can run its MoE boundary
-        all-reduce itself (:meth:`run_ar2`; 8 tokens with the shared expert only). ``expert_split`` (8 tokens; 0 off):
+        ``self.b1_image`` (b1wide token counts only; None there otherwise). ``expert_split`` (8 tokens; 0 off):
         this rank's replica group, 1 or 2, of an expert-split layout: the call computes only the group's share of the
         distinct routed experts (kernel config ``esr``) and returns the group's partial sum, which the boundary
         all-reduce over both groups completes; give the shared expert to one group only (``shared``), group 1 (the
@@ -813,47 +772,12 @@ class M3MoeState:
                 _rel_log.info(
                     f"MiniMax-M3.1 MoE engine dependent release: {key} (tokens={num_tokens}, epoch stored early)"
                 )
-        self.ar2_fuse = False
-        self.ar2_eps = None
-        if (False if ar2_fuse is None else ar2_fuse) and type(self) is M3MoeState:
-            from tensorrt_llm.logger import logger as _a2_log
-
-            why = ""
-            if not shared or num_tokens not in AR2_FUSE_TOKENS:
-                why = f"needs the shared-expert engine at {sorted(AR2_FUSE_TOKENS)} tokens"
-            elif ar2_eps is None:
-                why = "no RMSNorm epsilon given"
-            elif self.num_ctas % 2 or SHARED_CTAS % 2:
-                why = f"odd CTA counts ({self.num_ctas} + {SHARED_CTAS})"
-            else:
-                fits, detail = cluster2_fits(self.device, self.num_ctas + SHARED_CTAS, 384)
-                why = "" if fits else detail
-            if why:
-                _a2_log.warning(
-                    f"MiniMax-M3.1 MoE engine MOE_AR2_FUSE declined (tokens={num_tokens}): {why}"
-                )
-            else:
-                import struct
-
-                bits = struct.unpack("<I", struct.pack("<f", float(ar2_eps)))[0]
-                self.config["cluster2"] = 1
-                self.config["ar2_fuse"] = 1
-                self.config["ar2_eps_bits"] = bits
-                self.ar2_fuse = True
-                self.ar2_eps = struct.unpack("<f", struct.pack("<I", bits))[0]
-                if not _AR2_FUSE_LOGGED:
-                    _AR2_FUSE_LOGGED.append(True)
-                    _a2_log.info(
-                        "MiniMax-M3.1 MoE engine MOE_AR2_FUSE: the MoE boundary all-reduce runs on 16 shared-expert "
-                        f"CTAs of the engine, launched at cluster 2 (tokens={num_tokens}, "
-                        f"{self.num_ctas + SHARED_CTAS} CTAs)"
-                    )
-        if not self.ar2_fuse and type(self) is M3MoeState:
+        if type(self) is M3MoeState:
             from tensorrt_llm.logger import logger as _c2_log
 
             if (
                 shared
-                and num_tokens in AR2_FUSE_TOKENS
+                and num_tokens in CLUSTER2_TOKENS
                 and not (self.num_ctas % 2 or SHARED_CTAS % 2)
             ):
                 fits, detail = cluster2_fits(self.device, self.num_ctas + SHARED_CTAS, 384)
@@ -1004,52 +928,9 @@ class M3MoeState:
                 )
         return layer
 
-    def run_ar2(self, layer, hidden, residual, norm_weight, workspace, desc, quant: bool, b1=None):
-        """``run`` with the MoE boundary all-reduce in the same launch (an ``ar2_fuse`` state): the engine pushes its
-        bf16 output into set A of ``workspace`` (the m3_mc_allreduce bucket of 8 tokens) and returns what
-        ``m3_mc_allreduce_norm(out, residual, norm_weight, eps, workspace, quant=quant, prepushed=2)`` returns, bit for
-        bit: (normed, updated residual, MXFP8 rows, swizzled UE8M0 scales), the last two None without ``quant``.
-        ``desc``: ``ar_push_desc(..., boundary=BOUNDARY_NORM | (BOUNDARY_QUANT if quant else 0))`` of that bucket and
-        its 8-CTA call counters. None (nothing ran) for operands it does not take."""
-        m = self.m
-        if (
-            not self.ar2_fuse
-            or residual.dtype != torch.bfloat16
-            or tuple(residual.shape) != (m, HIDDEN)
-            or not residual.is_contiguous()
-            or norm_weight.dtype != torch.bfloat16
-            or norm_weight.numel() != HIDDEN
-            or not norm_weight.is_contiguous()
-            or workspace.max_tokens != m
-            or workspace.world_size > 8
-            or workspace.uc.dtype != torch.int32
-            or any(t.data_ptr() % 16 for t in (residual, norm_weight, workspace.uc))
-        ):
-            return None
-        normed = torch.empty_like(residual)
-        res_out = torch.empty_like(residual)
-        q = sf = None
-        if quant:
-            q = torch.empty(m, HIDDEN, dtype=torch.float8_e4m3fn, device=self.device)
-            sf = torch.empty(
-                (m + 127) // 128 * 128 * (HIDDEN // 32), dtype=torch.uint8, device=self.device
-            )
-        n = _AR2_ARG_ELEMS
-        fused = (
-            workspace.uc.view(-1)[:n],
-            residual.view(-1).view(torch.int32)[:n],
-            norm_weight.view(-1).view(torch.int32)[:n],
-            normed.view(-1).view(torch.int32)[:n],
-            res_out.view(-1).view(torch.int32)[:n],
-            q.view(torch.uint8).view(-1).view(torch.int32)[:n] if quant else self._fz_ar2,
-            sf.view(torch.int32)[:n] if quant else self._fz_ar2,
-        )
-        self.run(layer, hidden, None, arp=desc, b1=b1, fused=fused)
-        return normed, res_out, q, sf
-
-    def run(self, layer, hidden, out=None, arp=None, b1=None, fused=None) -> torch.Tensor:
+    def run(self, layer, hidden, out=None, arp=None, b1=None) -> torch.Tensor:
         """``b1``: ``self.b1_image`` after the attention boundary wrote this call's NVFP4 activation into it (the
-        b1img build runs), or None (the kernel quantizes ``hidden`` itself). ``fused``: :meth:`run_ar2`'s operands."""
+        b1img build runs), or None (the kernel quantizes ``hidden`` itself)."""
         m = self.m
         if b1 is not None and (self._mod_img is None or b1 is not self.b1_image):
             raise ValueError("m3_moe: b1 must be this state's b1_image (built with b1_image)")
@@ -1103,11 +984,9 @@ class M3MoeState:
             self.img32,
             self.cnt,
         )
-        if self.config.get("l2warm"):
-            args += (layer.w3_w1_weight.view(-1), layer.w2_weight.view(-1), layer.l2w)
-        else:
-            args += (self._dummy.view(torch.uint8), self._dummy.view(torch.uint8), self._dummy)
-        args += fused if fused is not None else (self._fz_ar2,) * 7
+        # The kernel's L2-warm and fused-boundary operands, unused by this engine's configs.
+        args += (self._dummy.view(torch.uint8), self._dummy.view(torch.uint8), self._dummy)
+        args += (self._fz_ar2,) * 7
         if (self._fn if b1 is None else self._fn_img) is None:
             if torch.cuda.is_current_stream_capturing():
                 raise RuntimeError("m3_moe compiles on its first call: call it once before capture")
@@ -1233,12 +1112,6 @@ class M3MoeLayer:
             )
         self.router_weight = router_weight
         self.fc31_input_scale = fc31_input_scale
-        # MOE_L2_WARM: this layer's previous routed expert ids (32 words, -1 = none), written by the kernel.
-        self.l2w = (
-            torch.full((32,), -1, dtype=torch.int32, device=self.bias.device)
-            if state.config.get("l2warm")
-            else None
-        )
 
     def __call__(
         self,

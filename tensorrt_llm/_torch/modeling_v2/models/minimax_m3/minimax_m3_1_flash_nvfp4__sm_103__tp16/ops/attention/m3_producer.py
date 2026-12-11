@@ -17,9 +17,6 @@ ROTARY_DIM = 64
 PAGE = 128
 #: Query heads per rank at TP8 (MiniMax-M3: 64 query heads; 1 KV head and 1 index head per rank).
 HEADS_Q = 8
-#: NVFP4 block: 16 values share one E4M3 scale.
-FP4_BLOCK = 16
-E2M1_VALUES = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
 
 
 def _norm_rope(

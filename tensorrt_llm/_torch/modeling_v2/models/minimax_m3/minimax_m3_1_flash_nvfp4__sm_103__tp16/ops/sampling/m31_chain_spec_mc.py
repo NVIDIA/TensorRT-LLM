@@ -1,14 +1,14 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """ST-01-REJ REJ_MC: the spec sampler's chain speculative sampling (rejection) on many CTAs per request, exact vs
-``torch.ops.trtllm.chain_speculative_sampling`` (the family library's ``minimax_m31_chain_speculative_sampling_mc``).
+``torch.ops.trtllm.chain_speculative_sampling`` (the v3 kernel compiled at run time, ``m31_chain_spec_mc_v3``).
 
 The target installs ``chain_spec_mc`` as the rejection sampler's override
 (``speculative/interface.set_chain_speculative_sampling_override``); it returns None, and the sampler keeps the stock
 op, whenever the op is not built or the input is outside the kernel's contract.
 
 Workspace: one zero-initialized byte buffer per device, ``MAX_BATCH`` requests of
-``minimax_m31_chain_speculative_sampling_mc_ws_bytes()``, kept for the life of the process (CUDA graphs captured with
+``minimax_m31_chain_speculative_sampling_mc_v3_ws_bytes()``, kept for the life of the process (CUDA graphs captured with
 it keep its address). The kernel leaves it ready for the next launch, so it is zeroed once. ``prebuild`` allocates it
 outside any CUDA-graph capture (the target calls it from ``cache_derived_state``, before the executor's warmup and
 captures); a call that finds no workspace allocates one when the stream is not capturing, and inside a capture returns
@@ -24,7 +24,6 @@ import torch
 
 import tensorrt_llm._torch.custom_ops  # noqa: F401 — registers torch.ops.trtllm.*
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
-from tensorrt_llm._torch.modeling_v2.models.minimax_m3.native import family_ops
 
 from . import m31_chain_spec_mc_v3 as _rej_v3
 
@@ -50,25 +49,17 @@ _SMS: dict = {}
 
 
 def chain_spec_mc_op():
-    """The family library's ``minimax_m31_chain_speculative_sampling_mc`` if this installation carries it, else
-    None."""
+    """The v3 chain speculative sampling op compiled at run time (``m31_chain_spec_mc_v3``), or None when its build
+    failed; decided once per process. It serves both the plain and the slot-indexed call."""
     if "op" not in _STATE:
-        ops = family_ops()
-        op = getattr(ops, "minimax_m31_chain_speculative_sampling_mc", None)
-        _STATE["op"] = op
-        _STATE["ws_bytes"] = (
-            int(ops.minimax_m31_chain_speculative_sampling_mc_ws_bytes()) if op is not None else 0
+        v3 = _rej_v3.ops() if _rej_v3.load() else None
+        _STATE["op"], _STATE["slots_op"], _STATE["ws_bytes"] = (
+            v3 if v3 is not None else (None, None, 0)
         )
-        _STATE["slots_op"] = getattr(ops, "minimax_m31_chain_speculative_sampling_mc_slots", None)
-        if op is not None:
-            # REJ v3: the v3 kernel compiled at run time serves both ops; the same results bit for bit and the same
-            # workspace layout. A failed build keeps the built-in op.
-            v3 = _rej_v3.ops() if _rej_v3.load() else None
-            if v3 is not None and v3[2] == _STATE["ws_bytes"]:
-                _STATE["op"], _STATE["slots_op"] = v3[0], v3[1]
-                from tensorrt_llm.logger import logger
+        if v3 is not None:
+            from tensorrt_llm.logger import logger
 
-                logger.info("[M3 dispatch] REJ kernel v3 (run-time compiled)")
+            logger.info("[M3 dispatch] REJ kernel v3 (run-time compiled)")
     return _STATE["op"]
 
 
@@ -268,7 +259,8 @@ def chain_spec_mc(
 
 
 def chain_spec_mc_slots_op():
-    """``trtllm::minimax_m31_chain_speculative_sampling_mc_slots`` (REJ_SLOTS) if this build carries it, else None."""
+    """``trtllm::minimax_m31_chain_speculative_sampling_mc_v3_slots`` (REJ_SLOTS) once the v3 build loaded, else
+    None."""
     if chain_spec_mc_op() is None:
         return None
     return _STATE["slots_op"]

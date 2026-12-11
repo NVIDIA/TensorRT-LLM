@@ -55,12 +55,48 @@ def _smem_bytes(ring: int, tiles: int, split: int, mma_n: int) -> int:
 _lock = threading.Lock()
 _compiled: Dict[tuple, object] = {}
 
-# The index-Q poll (MSA_INDEXER_QPOLL): the producer kernels prefer the maximum shared-memory carveout. A producer CTA
+# For the decode indexer's index-Q poll, the producer kernels prefer the maximum shared-memory carveout. A producer CTA
 # landing on an idle SM otherwise configures it for its own ~118 KB, and the polling Q8KV4 score kernel's CTAs (~79 KB,
 # launched under PDL while the producer runs) then wait on those SMs until the producer CTA exits, so the slowest
 # score CTA starts its pages after the producer completes whether or not it polls.
 _CARVEOUT_LOGGED: list = []
-_PRODUCER_MAX_CARVEOUT: list = []
+
+
+def _max_carveout(fn) -> None:
+    """The maximum shared-memory carveout preference on every kernel of a compiled CuTe DSL function (a launch
+    attribute: the kernel's code and results are unchanged)."""
+    try:
+        from cuda.bindings import driver as cu
+        from cuda.bindings import runtime as rt
+
+        lib = fn.library
+        err, count = rt.cudaLibraryGetKernelCount(lib)
+        if int(err) != 0:
+            raise RuntimeError(f"cudaLibraryGetKernelCount: {err}")
+        err, kernels = rt.cudaLibraryEnumerateKernels(count, lib)
+        if int(err) != 0:
+            raise RuntimeError(f"cudaLibraryEnumerateKernels: {err}")
+        device = torch.cuda.current_device()
+        for kernel in kernels:
+            (err,) = cu.cuKernelSetAttribute(
+                cu.CUfunction_attribute.CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT,
+                100,
+                cu.CUkernel(int(kernel)),
+                device,
+            )
+            if int(err) != 0:
+                raise RuntimeError(f"cuKernelSetAttribute: {err}")
+    except (ImportError, AttributeError, RuntimeError) as err:
+        logger.warning(
+            f"[M31 mx_gemv] producer max shared-memory carveout not set ({err}); the default carveout runs"
+        )
+        return
+    if not _CARVEOUT_LOGGED:
+        _CARVEOUT_LOGGED.append(True)
+        logger.info(
+            "[M31 mx_gemv] producer GEMV prefers the maximum shared-memory carveout "
+            f"({len(kernels)} kernel(s), device {device})"
+        )
 
 
 # (N, K) -> (split, ring[, contig, nacc, a_tmem, st_async]) of the TP8 per-rank projections, tuned for the time
@@ -374,6 +410,8 @@ def _compile(
                 prod,
                 epi,
             )
+            if prod:
+                _max_carveout(fn)
             if (
                 ar_mode & AR_PUSH_EARLY_PARITY
                 and AR_PUSH_EARLY_PARITY not in _AR_PUSH_OPTIONS_LOGGED

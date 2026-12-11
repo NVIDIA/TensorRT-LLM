@@ -10,7 +10,6 @@ import os
 import threading
 import time
 from dataclasses import dataclass
-from types import MappingProxyType
 from typing import (
     Any,
     Callable,
@@ -33,6 +32,10 @@ from tensorrt_llm._torch.attention.backends import AttentionMetadata
 from tensorrt_llm._torch.attention.backends.fmha.msa_prefill import _aligned_nvfp4_dequant_scales
 from tensorrt_llm._torch.attention.backends.interface import RopeParams
 from tensorrt_llm._torch.attention.backends.sparse.minimax_m3 import MiniMaxM3MsaSparseAttention
+from tensorrt_llm._torch.attention.backends.sparse.minimax_m3.kernels import (
+    m31_msa_indexer_v2,
+    msa_v1_indexer,
+)
 from tensorrt_llm._torch.attention.backends.sparse.minimax_m3.kernels.msa_utils import (
     MSA_REQUIRED_TOPK,
     msa_paged_kv,
@@ -47,13 +50,13 @@ from tensorrt_llm._torch.modeling_v2._router_index import (
     step_contract_enabled,
 )
 from tensorrt_llm._torch.modeling_v2.catalog._op import OpWrapper
-from tensorrt_llm._torch.modeling_v2.catalog.attention.fused_qk_norm_rope import fused_qk_norm_rope
 from tensorrt_llm._torch.modeling_v2.catalog.moe.fp4_block_scale_moe_runner import (
     fp4_block_scale_moe_runner,
 )
 from tensorrt_llm._torch.modeling_v2.catalog.norm.flashinfer_rmsnorm import flashinfer_rmsnorm
 from tensorrt_llm._torch.modeling_v2.catalog.quantization.fp4_quantize import fp4_quantize
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.native import family_ops
+from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops import row_ops as _row_ops
 from tensorrt_llm._torch.models.modeling_speculative import _slice_spec_position_ids
 from tensorrt_llm._torch.models.modeling_utils import DecoderModel, DecoderModelForCausalLM
 from tensorrt_llm._torch.modules.linear import (
@@ -66,6 +69,7 @@ from tensorrt_llm._torch.moe.fused_moe.routing import RoutingMethodType
 from tensorrt_llm._torch.pyexecutor import step_inputs as _pack_step_inputs
 from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph import is_in_breakable_cuda_graph
 from tensorrt_llm._torch.pyexecutor.sampler.ops import flashinfer as _sampler_flashinfer
+from tensorrt_llm._torch.pyexecutor.sampler.ops import m31_fused_probs as _m31_fused_probs
 from tensorrt_llm._torch.speculative import SpecMetadata
 from tensorrt_llm._torch.speculative import interface as _spec_interface
 from tensorrt_llm._torch.utils import ActType_TrtllmGen
@@ -76,49 +80,24 @@ from tensorrt_llm.quantization.mode import QuantAlgo
 
 from .. import runtime_hooks_compat
 from ..msa import engine as _msa_engine
-from ..msa.kernels import nvfp4_index_k as _nvfp4_index_k
 from ..msa.kernels.index_k_producer import index_k_producer_cache, pack_nvfp4_index_k
 from . import dspark as _dspark
 from . import hybrid as _hybrid
 from . import weights as _weights
 from .ops import gqamix_sparse_decode as _gqamix_kernel
 from .ops import m3_bp_tail, m3_mc_allreduce, m3_prequant, m3_spec_tail, m3_step_nodes
-from .ops import m3_fused_score_select as _fused_score_select_kernel
-from .ops import m3_index_score as _index_score_kernel
-from .ops import m3_index_split_select as _index_split_kernel
-from .ops import m3_select_long_dsl as _select_long_dsl_kernel
 from .ops import m3_shard_accept as m3_shard_accept_kernel
 from .ops import msa_kv_update as _msa_kv_update_kernel
 from .ops.activation.m3_silu_and_mul import m3_silu_and_mul
-from .ops.activation.m3_swq import m3_swq
 from .ops.attention import m3_lc8_jit
-from .ops.attention.m3_dense_decode import m3_dense_decode
-from .ops.attention.m3_fp8_indexer_qk_norm_rope import m3_fp8_indexer_qk_norm_rope
-from .ops.attention.m3_fused_score_select import (
-    MAX_DECODE_QUERY_LEN as FUSED_SCORE_SELECT_MAX_QUERY_LEN,
-)
-from .ops.attention.m3_fused_score_select import (
-    MAX_REQUESTS as FUSED_SCORE_SELECT_KERNEL_MAX_REQUESTS,
-)
-from .ops.attention.m3_fused_score_select import m3_fused_score_select
-from .ops.attention.m3_index_score import SPLIT_K as INDEX_SCORE_SPLIT_K
-from .ops.attention.m3_index_score import SPLIT_K_WIDE as INDEX_SCORE_SPLIT_K_WIDE
-from .ops.attention.m3_index_score import m3_index_score
 from .ops.attention.m3_msa_attention import m3_msa_attention
-from .ops.attention.m3_nvfp4_index_decode import Nvfp4IndexDecodeScorer
 from .ops.attention.m3_producer import m3_producer
-from .ops.attention.m3_qk_norm_rope_fp8 import m3_qk_norm_rope_fp8
 from .ops.attention.m3_qkv_insert import m3_qkv_insert
-from .ops.attention.m3_select_blocks import m3_select_blocks
-from .ops.attention.m3_select_long import MAX_BLOCKS as SELECT_LONG_MAX_BLOCKS
-from .ops.attention.m3_select_long import m3_select_long
-from .ops.attention.m3_select_long_dsl import m3_select_long_dsl
 from .ops.attention.m3_sparse_decode import m3_sparse_decode
 from .ops.attention.m3_sparse_decode_lc8 import m3_sparse_decode_lc8
 from .ops.comm import m3_mc_allreduce_b1
 from .ops.comm.m3_allreduce import m3_allreduce
 from .ops.comm.m3_mc_allreduce_norm import m3_mc_allreduce_norm
-from .ops.comm.m3_mc_finalize_allreduce_norm import m3_mc_finalize_allreduce_norm
 from .ops.embedding.m3_embedding import m3_embedding
 from .ops.gemm.m3_draft_lowm import TACTICS as DRAFT_LOWM_TACTICS
 from .ops.gemm.m3_draft_lowm import m3_draft_lowm
@@ -127,7 +106,6 @@ from .ops.gemm.m3_mx_gemv import DENSE_DOWN, DENSE_GATE_UP, O_PROJ, QKV, QKV_SPA
 from .ops.gemm.m3_mx_gemv_bf16 import m3_mx_gemv_bf16
 from .ops.gemm.m3_mxfp8_gemm import m3_mxfp8_gemm
 from .ops.gemm.m3_mxfp8_linear import m3_mxfp8_linear
-from .ops.long_select import long_select_blocks
 from .ops.m3_router_gemv import m3_router_gemv as _router_gemv
 from .ops.m3_router_gemv import m3_router_gemv_fp4 as _router_gemv_fp4
 from .ops.m3_router_gemv import m3_router_tc as _router_tc
@@ -145,35 +123,20 @@ from .ops.spec.m3_draft_step import MAX_TOKENS as DRAFT_STEP_KERNEL_MAX_TOKENS
 from .ops.spec.m3_draft_step import m3_draft_step
 from .ops.spec.m3_shard_accept import m3_shard_accept
 
-# The sampler and rejection-sampler override registries and the speculative padding-row fill the target installs its
-# sampling kernels through; None on a runtime without them, where the stock sampling ops run.
-_SET_TOP_P_RENORM_OVERRIDE = getattr(_sampler_flashinfer, "set_top_p_renorm_override", None)
-_SET_SOFTMAX_OVERRIDE = getattr(_sampler_flashinfer, "set_softmax_override", None)
-_SET_CHAIN_SPEC_OVERRIDE = getattr(_spec_interface, "set_chain_speculative_sampling_override", None)
-_SET_CHAIN_SPEC_SLOT_OVERRIDE = getattr(
-    _spec_interface, "set_chain_speculative_sampling_slot_override", None
-)
-_ARM_PADDING_ROWFILL = getattr(_spec_interface, "arm_m31_padding_rowfill", None)
-
 _SM = (10, 3)
-MSA_PROXY_PREBUILD = True
 CTXNORMQ = True
 CTXNORMQ_MIN_ROWS = 1024
-FUSED_CAPTURE = True
 AR64AUTO = True
 TSEL = True
 TSEL_MIN_ROWS = 256
 TSEL_MAX_BLOCKS = 5856
-TSEL_CHECK = False
 GQAMIX = True
 # NVFP4 index-K (indexer_kv_dtype='nvfp4', 72 bytes per token): a pure decode step of a sparse layer scores its
-# generation rows with the Q8KV4 decode reader and selects with the FP8 path's selector. Context rows keep the MSA
-# backend (its NVFP4 proxy over an E4M3 copy). The fused score + select stands down (it reads E4M3 index-K).
-M31_NVFP4_IDXK = True
-# Under it, a decode step's NVFP4 index-K is written by the QKV GEMV producer fold (mx_gemv.m3_mx_gemv_producer's NVFP4
-# index-K epilogue), so the step keeps the FP8 chain's PDL overlap: the GEMV streams its weights before the grid wait
-# and releases the score kernel early. Other steps write E4M3 index-K into the cache manager's FP8 sink and pack it.
-NVFP4_IDXK_FOLD = True
+# generation rows with the Q8KV4 decode indexer (the low-latency score kernel, then the one-kernel token-major select).
+# Context rows keep the MSA backend (its NVFP4 proxy over an E4M3 copy). A decode step's NVFP4 index-K is written by
+# the QKV GEMV producer fold (mx_gemv.m3_mx_gemv_producer's NVFP4 index-K epilogue), so the GEMV streams its weights
+# before the grid wait and releases the score kernel early; other steps write E4M3 index-K into the cache manager's FP8
+# sink and pack it.
 DSFOLD = True
 BOUNDARY_PACK = True
 BOUNDARY_PACK_MAX_ROWS = 1
@@ -191,9 +154,6 @@ AR1_EMIT_B1 = True
 _AR1_EMIT_B1_LOGGED: list = []
 # Fused-layer dispatch scope; keep the larger prebuild/workspace capacity above.
 FUSED_DECODE_MAX_TOKENS = 8
-SWQ_SHARED_DOWN = (6144, 384)
-SWQ_ROWS: Dict[Tuple[int, int], FrozenSet[int]] = {SWQ_SHARED_DOWN: frozenset(range(9, 49))}
-_SWQ_LOGGED: set = set()
 # DENSE_ACT_FOLD: in a decode graph, the dense MLP's SwiGLU-OAI runs inside the down projection GEMV's MXFP8 quantize
 # prologue (mx_gemv.m3_mx_gemv_swiglu) on the rows the bf16-activation GEMV serves, instead of in the separate
 # silu_and_mul kernel: one launch and one dependency edge fewer per dense layer. Bit for bit: the prologue repeats
@@ -238,129 +198,75 @@ def _dense_act_fold_ok(core) -> bool:
     return core.swiglu_limit == 7.0 and core.swiglu_alpha == 1.702 and core.swiglu_beta == 1.0
 
 
-_TOPP_DET_STATE: dict = {}
+_SAMPLING_STATE: dict = {}
 
 
-def _install_topp_det() -> None:
-    """Once per process: install ``_topp_det.top_p_renorm_det`` as the sampler's top-p renorm override when the op is
-    built and the runtime has the override, and log the engagement (or why it is not taken) once per rank."""
-    if _TOPP_DET_STATE:
+def _fill_padding_rows(
+    rows: torch.Tensor, is_padding: torch.Tensor, value: float, col0_value: Optional[float]
+) -> Optional[torch.Tensor]:
+    """The speculative sampler's padding-row fill: the family op fills the rows in place."""
+    return rows if _row_ops.fill_padding_rows(rows, is_padding, value, col0_value) else None
+
+
+def _install_sampling_overrides() -> None:
+    """Once per process: install this target's sampling kernels through the sampler's override registries (the
+    deterministic top-p renorm, the multi-CTA softmax, the multi-CTA chain speculative sampling with its slot-indexed
+    draft rows) and arm the speculative sampler's padding-row fill. Each kernel's override declines the calls outside
+    its contract, where the stock op runs. A kernel that is not built fails the build."""
+    if _SAMPLING_STATE:
         return
-    if _topp_det.topp_det_op() is None:
-        state = "not taken: the op is not built; stock FlashInfer top_p_renorm_probs"
-    elif _SET_TOP_P_RENORM_OVERRIDE is None:
-        state = (
-            "not taken: the sampler's top-p renorm override is not available on this runtime; "
-            "stock FlashInfer top_p_renorm_probs"
+    missing = [
+        name
+        for name, op in (
+            ("minimax_m31_topp_renorm_det_v3", _topp_det.topp_det_op()),
+            ("minimax_m31_softmax_mc", _softmax_mc.softmax_mc_op()),
+            ("minimax_m31_chain_speculative_sampling_mc_v3", _chain_spec_mc.chain_spec_mc_op()),
+            (
+                "minimax_m31_chain_speculative_sampling_mc_v3_slots",
+                _chain_spec_mc.chain_spec_mc_slots_op(),
+            ),
         )
-    else:
-        _SET_TOP_P_RENORM_OVERRIDE(_topp_det.top_p_renorm_det)
-        ctas = _topp_det.ctas_per_row(_topp_det.MAX_ROWS, _topp_det.sm_count(torch.device("cuda")))
-        state = f"engaged (ctas_per_row={ctas}, rows <= {_topp_det.MAX_ROWS})"
-    _TOPP_DET_STATE["installed"] = state.startswith("engaged")
-    logger.info(f"[M3 dispatch] ST-01 TOPP_DET det top-p renorm: {state}")
-
-
-def _prebuild_topp_det() -> None:
-    """The override's persistent workspace on this rank's device, allocated before warmup and any graph capture."""
-    if _TOPP_DET_STATE.get("installed"):
-        _topp_det.prebuild()
-
-
-_SOFTMAX_MC_STATE: dict = {}
-
-
-def _install_softmax_mc() -> None:
-    """Once per process: install ``_softmax_mc.softmax_mc`` as the sampler's softmax override when the op is built and
-    the runtime has the override, and log the engagement (or why it is not taken) once per rank."""
-    if _SOFTMAX_MC_STATE:
-        return
-    if _softmax_mc.softmax_mc_op() is None:
-        state = "not taken: the op is not built; stock FlashInfer softmax"
-    elif _SET_SOFTMAX_OVERRIDE is None:
-        state = "not taken: the sampler's softmax override is not available on this runtime; stock FlashInfer softmax"
-    else:
-        _SET_SOFTMAX_OVERRIDE(_softmax_mc.softmax_mc)
-        state = f"engaged (write_ctas={_softmax_mc.WRITE_CTAS}, rows <= {_softmax_mc.MAX_ROWS})"
-    _SOFTMAX_MC_STATE["installed"] = state.startswith("engaged")
-    logger.info(f"[M3 dispatch] ST-01-SM softmax multi-CTA write: {state}")
-
-
-def _prebuild_softmax_mc() -> None:
-    """The override's persistent partials workspace on this rank's device, allocated before warmup and any graph
-    capture."""
-    if _SOFTMAX_MC_STATE.get("installed"):
-        _softmax_mc.prebuild()
-
-
-_REJ_MC_STATE: dict = {}
-_PADDING_ROWFILL_STATE: dict = {}
-
-
-def _install_rej_mc() -> None:
-    """Once per process: install ``_chain_spec_mc.chain_spec_mc`` as the rejection sampler's override when the op is
-    built and the runtime has the override, and log the engagement (or why it is not taken) once per rank. With the
-    slot override as well, the sampler reads the slot-indexed draft probabilities in place (no gathered copy of
-    draft_probs[slot_ids]; bitwise, the same floats)."""
-    if _REJ_MC_STATE:
-        return
-    if _chain_spec_mc.chain_spec_mc_op() is None:
-        state = "not taken: the op is not built; stock trtllm::chain_speculative_sampling"
-    elif _SET_CHAIN_SPEC_OVERRIDE is None:
-        state = (
-            "not taken: the rejection sampler's override is not available on this runtime; "
-            "stock trtllm::chain_speculative_sampling"
+        if op is None
+    ]
+    if missing:
+        raise RuntimeError(
+            f"this MiniMax-M3 target needs the sampling ops {missing}, which are not built"
         )
-    else:
-        _SET_CHAIN_SPEC_OVERRIDE(_chain_spec_mc.chain_spec_mc)
-        ctas = _chain_spec_mc.ctas_per_row(
-            _chain_spec_mc.MAX_BATCH, _chain_spec_mc.sm_count(torch.device("cuda"))
+    _sampler_flashinfer.set_top_p_renorm_override(_topp_det.top_p_renorm_det)
+    _sampler_flashinfer.set_softmax_override(_softmax_mc.softmax_mc)
+    _spec_interface.set_chain_speculative_sampling_override(_chain_spec_mc.chain_spec_mc)
+    _spec_interface.set_chain_speculative_sampling_slot_override(_chain_spec_mc.chain_spec_mc_slots)
+    if _row_ops.fill_padding_rows_op() is None:
+        raise RuntimeError(
+            "this MiniMax-M3 target needs the family padding-row fill op, which is not built"
         )
-        state = f"engaged (ctas_per_row={ctas}, batch <= {_chain_spec_mc.MAX_BATCH})"
-        slots = (
-            _SET_CHAIN_SPEC_SLOT_OVERRIDE is not None
-            and _chain_spec_mc.chain_spec_mc_slots_op() is not None
-        )
-        if slots:
-            _SET_CHAIN_SPEC_SLOT_OVERRIDE(_chain_spec_mc.chain_spec_mc_slots)
-        state += f"; REJ_SLOTS slot-indexed draft rows {'on' if slots else 'off'}"
-    _REJ_MC_STATE["installed"] = state.startswith("engaged")
-    logger.info(f"[M3 dispatch] ST-01-REJ chain speculative sampling multi-CTA: {state}")
-
-
-def _arm_padding_rowfill() -> None:
-    """Once per process: the speculative sampler's SM103 padding-row fill (bitwise the masked fills it replaces) where
-    the runtime has it; logs the setting once per rank."""
-    if _PADDING_ROWFILL_STATE:
-        return
-    _PADDING_ROWFILL_STATE["on"] = bool(_ARM_PADDING_ROWFILL is not None and _ARM_PADDING_ROWFILL())
-    state = (
-        "on"
-        if _PADDING_ROWFILL_STATE["on"]
-        else "not available on this runtime; stock masked fills"
+    _spec_interface.set_padding_rows_fill_override(_fill_padding_rows)
+    _SAMPLING_STATE["installed"] = True
+    device = torch.device("cuda")
+    logger.info(
+        "[M3 dispatch] sampling overrides installed: TOPP_DET det top-p renorm "
+        f"(ctas_per_row={_topp_det.ctas_per_row(_topp_det.MAX_ROWS, _topp_det.sm_count(device))}, rows <= "
+        f"{_topp_det.MAX_ROWS}), softmax multi-CTA write (write_ctas={_softmax_mc.WRITE_CTAS}, rows <= "
+        f"{_softmax_mc.MAX_ROWS}), chain speculative sampling multi-CTA "
+        f"(ctas_per_row={_chain_spec_mc.ctas_per_row(_chain_spec_mc.MAX_BATCH, _chain_spec_mc.sm_count(device))}, "
+        f"batch <= {_chain_spec_mc.MAX_BATCH}) with slot-indexed draft rows, padding-row fill"
     )
-    logger.info(f"[M3 dispatch] spec padding-row fill: {state}")
 
 
-def _prebuild_rej_mc() -> None:
-    """The override's persistent workspace on this rank's device, allocated before warmup and any graph capture."""
-    if _REJ_MC_STATE.get("installed"):
-        _chain_spec_mc.prebuild()
+def _prebuild_sampling() -> None:
+    """Before warmup and any graph capture: the sampling overrides' persistent workspaces on this rank's device, and
+    the verify's one-launch softmax + top-p op (``m31_fused_probs``: built and checked bit for bit against the
+    two-step path it replaces, which stands in for it on a rank where the check fails)."""
+    _topp_det.prebuild()
+    _softmax_mc.prebuild()
+    _chain_spec_mc.prebuild()
+    fused = _m31_fused_probs.prebuild()
+    logger.info(
+        f"[M3 dispatch] verify fused softmax + top-p op: {'taken' if fused else 'not taken; the two-step path runs'}"
+    )
 
 
-_HOSTTAIL_OFF = False
-HOSTTAIL_D2H_SIDE = True
-HOSTTAIL_SMALL_H2D = True
-HOSTTAIL_BATCH_CHANGED_ONLY = True
-HOSTTAIL_SKIP_ACCEPTED_UPLOAD = True
-HOSTTAIL_PHILOX_PACK = True
-HOSTTAIL_KV_LENS_ONCE = True
-SLOT_IDS_CHANGED = True
-PACK_PSCATTER = True
-PACK_IN_GRAPH = True
 PACK_EARLY_COPY = True
-H2D_CHANGED_SPAN = True
-BLOCKOFF_GUARD = True
 # STEP_TAIL_FOLD, both bitwise: * the pool-less NVFP4 target's unified drafter-pool block-offset copy, which otherwise
 # runs outside the graphs between every two decode steps, is skipped when its rows' page indices are unchanged
 # (MsaRuntimePolicy);
@@ -409,14 +315,7 @@ class DecodePlan:
     qkv_prequant: bool
 
 
-DECODE_PLANS = (
-    DecodePlan("tiny", 8, attn_mc_ar=True, moe_mc_ar=True, qkv_prequant=True),
-    DecodePlan("small", 16, attn_mc_ar=True, moe_mc_ar=True, qkv_prequant=True),
-    DecodePlan("verify", DECODE_MAX_TOKENS, attn_mc_ar=True, moe_mc_ar=True, qkv_prequant=True),
-)
-DENSE_DECODE_MAX_SEQ_LEN_BY_BATCH: Mapping[int, int] = MappingProxyType({1: 16384})
-DRAFT_DECODE_MAX_SEQ_LEN_BY_BATCH: Mapping[int, int] = MappingProxyType({1: 16384})
-PRODUCER_EARLY_TRIGGER = True
+DECODE_PLANS = (DecodePlan("tiny", 8, attn_mc_ar=True, moe_mc_ar=True, qkv_prequant=True),)
 PRODUCER_SHORTFIX = True
 _PRODUCER_SHORTFIX_LOGGED: list = []
 
@@ -459,150 +358,19 @@ AR2_ORDER_FIX = True
 # built-in (unordered) kernel never launches with PDL while AR2_ORDER_FIX is on (a rank without the ordered build).
 AR_NOPDL = False
 _AR2_ORDER_FIX_LOGGED: set = set()
-# MOE_AR2_FUSE: at the MoE engine's 8-row boundary (engine push armed), the engine runs the boundary all-reduce +
-# residual + next RMSNorm (+ its MXFP8 copy) on its idle shared-expert CTAs in the same launch (ops/m3_moe/op.py
-# MOE_AR2_FUSE) instead of a separate all-reduce kernel; bit-identical outputs. Any rank may decline alone (the same
-# exchange and parity rule as the ordered all-reduce), in which case it runs the separate all-reduce.
-MOE_AR2_FUSE = False
-_MOE_AR2_FUSE_LOGGED: list = []
 MOE_ENGINE_MAX_TOKENS = 8
 MOE_PUSH_MAX_TOKENS = MOE_ENGINE_MAX_TOKENS
-MC_FINALIZE_MIN_TOKENS = MOE_ENGINE_MAX_TOKENS + 1
 ROUTER_GEMV_MAX_TOKENS = 1
 ROUTER_TC_MAX_TOKENS = 48
 SHARD_ACCEPT_DRAFT_LEN = 3
 SHARD_ACCEPT_MAX_REQUESTS = min(DECODE_MAX_TOKENS, m3_shard_accept_kernel.SHARD_ROWS) // (
     SHARD_ACCEPT_DRAFT_LEN + 1
 )
-FC_EARLY_MAX_ROWS = 0
 DRAFT_STEP_DRAFT_LEN = SHARD_ACCEPT_DRAFT_LEN
 DRAFT_STEP_MAX_REQUESTS = DRAFT_STEP_KERNEL_MAX_TOKENS
 SPARSE_DECODE_MQ_MIN_TOKENS = 17
-FUSED_SCORE_SELECT_MAX_REQUESTS = FUSED_SCORE_SELECT_KERNEL_MAX_REQUESTS
-LONG_SELECT_MIN_BLOCKS = 129
-LONG_SELECT_MAX_BLOCKS = SELECT_LONG_MAX_BLOCKS
-LONG_SELECT_KEY_WIDTHS = (2, 4, 9)
 SELECT_EARLY_MAX_ROWS = 8
-SELECT_LONG_DSL = True
-LONG_SELECT_DSL_KEY_WIDTHS = (4, 11, 24)
-_SELECT_DSL_LOGGED: set = set()
 LC8_PREWAIT_MAX_ROWS = 8
-INDEX_SCORE_EARLY_MAX_REQUESTS = 1
-_INDEX_EARLY_LOGGED: set = set()
-# IDXSPLIT: at one request and a context of at least IDXSPLIT_MIN_TOKENS, the index-K scan is split by context over the
-# 8 ranks (each scores every 8th block for all 4 index heads) and the per-rank top-16 candidates are exchanged and
-# merged (ops/m3_index_split_select: the same table, bit for bit). Such steps form their own decode-graph family;
-# shorter ones keep the scorer + selector.
-IDXSPLIT = True
-IDXSPLIT_MIN_TOKENS = 409600
-_IDXSPLIT_LOGGED: set = set()
-
-
-def _host_kv_max(md) -> int:
-    """The longest attended KV length of the step on the host (0 when the metadata staged none)."""
-    lens = getattr(md, "_msa_kv_lens_cpu", None)
-    return int(lens.max()) if lens is not None and lens.numel() else 0
-
-
-# INDEX_SCORE_WIDE: the one-request (early-issue) index scorer runs 1024 CTAs per request instead of 512 and
-# L2-prefetches every older index-K block of each CTA before its grid wait (not only the first). Each block's score is
-# still computed by one CTA in the same order, so the scores and the table are bit-identical; it shortens the scorer's
-# serial block chain at long context. It runs only from INDEX_SCORE_WIDE_MIN_TOKENS of attended context; shorter steps
-# keep the 512-CTA scorer. Those steps form the
-# long-context decode-graph family (as IDXSPLIT's do). Under IDXSPLIT that family is IDXSPLIT's and takes the split, so
-# WIDE only stands in for it where the split declines, and only when its threshold is at or below IDXSPLIT_MIN_TOKENS.
-INDEX_SCORE_WIDE = False
-INDEX_SCORE_WIDE_MIN_TOKENS = 524288
-_INDEX_WIDE_LOGGED: set = set()
-
-
-def _index_score_wide_from(wide: bool, wide_min: int, split: bool, split_min: int) -> Optional[int]:
-    """The attended context from which the early scorer runs wide, or None (never): ``wide_min`` alone, or under the
-    index split (whose threshold bounds the long-context graph family) ``split_min`` when ``wide_min`` <= it."""
-    if not wide:
-        return None
-    if split:
-        return split_min if wide_min <= split_min else None
-    return wide_min
-
-
-def _long_context_graph_tokens(
-    wide: bool, wide_min: int, split: bool, split_min: int
-) -> Optional[int]:
-    """The long-context decode-graph family's threshold: IDXSPLIT's, else INDEX_SCORE_WIDE's, else None (no family)."""
-    if split:
-        return split_min
-    return wide_min if wide else None
-
-
-INDEX_SCORE_WIDE_FROM = _index_score_wide_from(
-    False, INDEX_SCORE_WIDE_MIN_TOKENS, True, IDXSPLIT_MIN_TOKENS
-)
-LONG_CONTEXT_GRAPH_TOKENS = _long_context_graph_tokens(
-    False, INDEX_SCORE_WIDE_MIN_TOKENS, True, IDXSPLIT_MIN_TOKENS
-)
-
-
-def _engine_has_long_context_graphs() -> bool:
-    """Whether this engine captures a long-context decode-graph family (``MsaRuntimePolicy.long_context_graph_tokens``).
-    Without it a captured decode graph would replay the path it baked at every context length."""
-    return "long_context_graph_tokens" in {
-        f.name for f in dataclasses.fields(runtime_hooks_compat.MsaRuntimePolicy)
-    }
-
-
-def _idxsplit_applies(index_k_nvfp4: bool) -> bool:
-    """Whether IDXSPLIT runs on a model whose index-K cache is NVFP4 (``index_k_nvfp4``) or FP8. The split scans FP8
-    index-K only, and its steps form their own long-context decode-graph family, so it stands down entirely under
-    NVFP4 index-K or on an engine without that family: no split kernel build, no long-context decode-graph family and
-    no per-step host context length; the scorer + selector select every step (the same table, bit for bit)."""
-    return not index_k_nvfp4 and _engine_has_long_context_graphs()
-
-
-def _long_context_graph_tokens_for(index_k_nvfp4: bool) -> Optional[int]:
-    """LONG_CONTEXT_GRAPH_TOKENS for a model whose index-K cache is NVFP4 (``index_k_nvfp4``) or FP8."""
-    return _long_context_graph_tokens(
-        False,
-        INDEX_SCORE_WIDE_MIN_TOKENS,
-        _idxsplit_applies(index_k_nvfp4),
-        IDXSPLIT_MIN_TOKENS,
-    )
-
-
-def _index_score_splits(early: bool) -> tuple:
-    """Every scorer split a key of schedule ``early`` can launch with (the prebuild compiles each)."""
-    if early and INDEX_SCORE_WIDE_FROM is not None:
-        return (INDEX_SCORE_SPLIT_K, INDEX_SCORE_SPLIT_K_WIDE)
-    return (INDEX_SCORE_SPLIT_K,)
-
-
-def _index_score_split(early: bool, kv_max: int, rank: int = -1) -> int:
-    """The scorer's CTAs per request for a step of schedule ``early`` whose longest attended context is ``kv_max``:
-    ``INDEX_SCORE_SPLIT_K_WIDE`` for the early schedule from INDEX_SCORE_WIDE_FROM tokens, else
-    ``INDEX_SCORE_SPLIT_K``. A decode-step caller (``rank`` >= 0) logs the WIDE engagement line once per rank (host
-    side: the graph capture runs this Python too, so a captured family keeps the split its capture step chose)."""
-    if not early or INDEX_SCORE_WIDE_FROM is None or kv_max < INDEX_SCORE_WIDE_FROM:
-        return INDEX_SCORE_SPLIT_K
-    if rank >= 0 and rank not in _INDEX_WIDE_LOGGED:
-        _INDEX_WIDE_LOGGED.add(rank)
-        logger.info(
-            f"[M3 dispatch] INDEX_SCORE_WIDE one-request index scorer at {INDEX_SCORE_SPLIT_K_WIDE} CTAs, every older "
-            f"index-K block prefetched before the grid wait, from {INDEX_SCORE_WIDE_FROM} tokens: engaged on rank "
-            f"{rank}"
-        )
-    return INDEX_SCORE_SPLIT_K_WIDE
-
-
-def _index_score_early(rows: int, rank: int) -> bool:
-    """Whether a decode step of ``rows`` requests runs the index scorer's early-issue schedule. The first time it does,
-    logs the EARLY-ISSUE engagement line once per rank (host side: the graph capture runs this Python too)."""
-    early = rows <= INDEX_SCORE_EARLY_MAX_REQUESTS
-    if early and rank not in _INDEX_EARLY_LOGGED:
-        _INDEX_EARLY_LOGGED.add(rank)
-        logger.info(
-            f"[M3 dispatch] INDEX_EARLY index-scorer early-issue: engaged (rows={rows}) on rank {rank}"
-        )
-    return early
 
 
 _ALL_ROWS = frozenset(range(1, min(DECODE_MAX_TOKENS, mx_gemv.MAX_TOKENS) + 1))
@@ -673,24 +441,6 @@ def _sparse_decode_producer(spec: Mapping[str, Any]) -> Iterable[Key]:
     return ("multi_query" if rows >= SPARSE_DECODE_MQ_MIN_TOKENS else "per_row",)
 
 
-def _long_select_widths(spec: Mapping[str, Any]) -> Iterable[Key]:
-    """The key widths a cell's rows reach: every width up to its blocks' when rows of mixed lengths are drawn."""
-    blocks = spec["num_blocks"]
-    widest = 2 if blocks <= 2048 else 4 if blocks <= 4096 else 9
-    if spec["valid"] == "mixed":
-        return tuple((w for w in LONG_SELECT_KEY_WIDTHS if w <= widest))
-    return (widest,)
-
-
-def _long_select_dsl_widths(spec: Mapping[str, Any]) -> Iterable[Key]:
-    """The 384-thread select's key widths a cell's rows reach (every width up to its blocks' for mixed rows)."""
-    blocks = spec["num_blocks"]
-    widest = 4 if blocks <= 4 * 384 else 11 if blocks <= 11 * 384 else 24
-    if spec["valid"] == "mixed":
-        return tuple((w for w in LONG_SELECT_DSL_KEY_WIDTHS if w <= widest))
-    return (widest,)
-
-
 EMBED_FIRSTNORM = RowRange(
     "embed_firstnorm",
     _rows(1, EMBED_FIRSTNORM_MAX_TOKENS),
@@ -710,27 +460,6 @@ SPARSE_DECODE_LC8 = RowRange(
     lambda spec: ("prewait" if spec["prewait"] else "plain",),
 )
 PRODUCER = RowRange("m3_producer", frozenset({"nvfp4_tp8"}), m3_producer, _const("nvfp4_tp8"))
-FUSED_SCORE_SELECT = RowRange(
-    "m3_fused_score_select",
-    _rows(1, FUSED_SCORE_SELECT_MAX_REQUESTS),
-    m3_fused_score_select,
-    _spec_rows("batch"),
-)
-INDEX_SCORE = RowRange(
-    "m3_index_score",
-    frozenset({"prefetch", "early"}) if INDEX_SCORE_EARLY_MAX_REQUESTS else frozenset({"prefetch"}),
-    m3_index_score,
-    lambda spec: ("early",) if spec["early"] else ("prefetch",),
-)
-LONG_SELECT = RowRange(
-    "long_select", frozenset(LONG_SELECT_KEY_WIDTHS), m3_select_long, _long_select_widths
-)
-LONG_SELECT_DSL = RowRange(
-    "long_select_dsl",
-    frozenset(LONG_SELECT_DSL_KEY_WIDTHS),
-    m3_select_long_dsl,
-    _long_select_dsl_widths,
-)
 MC_ALLREDUCE = RowRange(
     "mc_allreduce_norm",
     _rows(1, min(DECODE_MAX_TOKENS, m3_mc_allreduce.max_rows())),
@@ -748,12 +477,6 @@ MOE_PUSH = RowRange(
     _rows(1, MOE_PUSH_MAX_TOKENS),
     m3_mc_allreduce_norm,
     _spec_rows("m", prepushed=AR_PUSH_MODE),
-)
-MC_FINALIZE = RowRange(
-    "mc_finalize_allreduce_norm",
-    _rows(MC_FINALIZE_MIN_TOKENS, min(DECODE_MAX_TOKENS, m3_mc_allreduce.max_rows())),
-    m3_mc_finalize_allreduce_norm,
-    _spec_rows("m"),
 )
 MOE_ENGINE = RowRange(
     "m3_moe_engine", _rows(1, MOE_ENGINE_MAX_TOKENS), m3_moe_engine, _spec_rows("tokens")
@@ -794,12 +517,6 @@ SHARD_ACCEPT = RowRange(
     m3_shard_accept,
     lambda spec: ((spec["draft_len"], spec["nreq"]),),
 )
-DENSE_DECODE_SPLIT = RowRange(
-    "m3_dense_decode",
-    frozenset(DENSE_DECODE_MAX_SEQ_LEN_BY_BATCH),
-    m3_dense_decode,
-    lambda spec: (len(spec["kv_lens"]),) if spec["capped"] else (),
-)
 DRAFT_STEP = RowRange(
     "m3_draft_step",
     frozenset(((DRAFT_STEP_DRAFT_LEN, n) for n in range(1, DRAFT_STEP_MAX_REQUESTS + 1))),
@@ -820,18 +537,12 @@ DRAFT_INPUT = RowRange(
 )
 FAST_PATHS: Tuple[RowRange, ...] = (
     EMBED_FIRSTNORM,
-    DENSE_DECODE_SPLIT,
     SPARSE_DECODE_PRODUCER,
     SPARSE_DECODE_LC8,
     PRODUCER,
-    FUSED_SCORE_SELECT,
-    INDEX_SCORE,
-    LONG_SELECT,
-    LONG_SELECT_DSL,
     MC_ALLREDUCE,
     ATTN_PUSH,
     MOE_PUSH,
-    MC_FINALIZE,
     MOE_ENGINE,
     ROUTER_GEMV,
     ROUTER_GEMV_FP4,
@@ -858,11 +569,9 @@ def is_decode_step(num_tokens: int) -> bool:
 
 
 def moe_path(num_tokens: int) -> Optional[str]:
-    """The MoE kernel of a decode step: the engine, the unfinalized MoE + finalize all-reduce, or None (generic)."""
+    """The MoE kernel of a decode step: the engine, or None (generic)."""
     if MOE_ENGINE.covers(num_tokens):
         return MOE_ENGINE.path
-    if MC_FINALIZE.covers(num_tokens):
-        return MC_FINALIZE.path
     return None
 
 
@@ -943,28 +652,6 @@ def uncovered(path: str, reason: str) -> None:
     _log_once(logger.info, path, reason, f"[M3 dispatch] {path} not taken: {reason} (logged once)")
 
 
-def long_select_dsl_keys() -> Tuple[Tuple[bool, bool, int], ...]:
-    """The (PDL launch, early trigger, trigger phase) keys of the 384-thread select a decode step can launch, compiled
-    before warmup (trigger phase 0: released at its exit when not early, as the 1024-thread kernel); none when
-    ``LONG_SELECT_DSL`` covers nothing."""
-    if not LONG_SELECT_DSL.keys:
-        return ()
-    from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
-
-    pdl = get_env_enable_pdl()
-    keys = [(pdl, False, 0)]
-    if SELECT_EARLY_MAX_ROWS:
-        keys.append((pdl, True, 0))
-    return tuple(keys)
-
-
-def _note_select_dsl(rank: int) -> None:
-    """The SELECT_DSL engagement line, once per process and rank (host side: also during graph capture)."""
-    if rank not in _SELECT_DSL_LOGGED:
-        _SELECT_DSL_LOGGED.add(rank)
-        logger.info(f"[M3 dispatch] SELECT_DSL 384-thread long select: engaged on rank {rank}")
-
-
 MC_AR_MAX_TOKENS = 8
 MOE_FOLD_MIN_TOKENS = 1
 MOE_ENGINE_RESERVED_SMS = 24
@@ -1023,7 +710,7 @@ def _validate_runtime(model_config: ModelConfig) -> None:
     sees only its KV cache algorithm; this check at construction refuses every other runtime.
 
     The MiniMax-M3 MSA backend (it owns the step metadata and the index-K cache), the fused five-way QKV/index
-    projection or the separate QKV and index projections, an FP8 indexer and an FP8 or NVFP4 main KV cache.
+    projection, an NVFP4 indexer (index-K) cache, an NVFP4 main KV cache and sparse attention on every layer.
     """
     sparse = model_config.sparse_attention_config
     if (
@@ -1034,25 +721,22 @@ def _validate_runtime(model_config: ModelConfig) -> None:
         raise ValueError(
             "this MiniMax-M3 target requires sparse_attention_config.algorithm='minimax_m3' with implementation='msa'"
         )
-    indexer_kv_dtype = getattr(sparse, "indexer_kv_dtype", None)
-    if indexer_kv_dtype != "fp8" and not (indexer_kv_dtype == "nvfp4"):
+    if getattr(sparse, "indexer_kv_dtype", None) != "nvfp4":
         raise ValueError(
-            "this MiniMax-M3 target requires sparse_attention_config.indexer_kv_dtype='fp8' or 'nvfp4'"
+            "this MiniMax-M3 target requires sparse_attention_config.indexer_kv_dtype='nvfp4'"
         )
+    if not _weights.fused_projection(sparse):
+        raise ValueError("this MiniMax-M3 target requires the fused five-way QKV/index projection")
     mode = model_config.quant_config.quant_mode
-    if mode is None or not (mode.has_fp8_kv_cache() or mode.has_fp4_kv_cache()):
-        raise ValueError("this MiniMax-M3 target requires an FP8 or NVFP4 KV cache")
-    if indexer_kv_dtype == "nvfp4" and not (
-        mode.has_fp4_kv_cache() and _weights.fused_projection(sparse)
-    ):
-        raise ValueError(
-            "this MiniMax-M3 target serves indexer_kv_dtype='nvfp4' only with an NVFP4 main KV cache and the fused "
-            "five-way projection: the NVFP4 QKV insert is its only index-K writer"
-        )
+    if mode is None or not mode.has_fp4_kv_cache():
+        raise ValueError("this MiniMax-M3 target requires an NVFP4 KV cache")
+    cfg = model_config.pretrained_config
+    if len(_sparse_layer_ids(cfg)) != int(cfg.num_hidden_layers):
+        raise ValueError("this MiniMax-M3 target requires sparse attention on every layer")
 
 
 _NVFP4_IDXK_FOLD_LOGGED: list = []
-_NVFP4_INDEXK_DECODE_LOGGED: Set[int] = set()
+_NVFP4_SELECT_LOGGED: Set[int] = set()
 
 
 def _sparse_layer_ids(cfg: PretrainedConfig) -> List[int]:
@@ -1591,9 +1275,9 @@ def _nvfp4_layer(manager, i: int) -> bool:
 
 
 def _producer_covered(core) -> bool:
-    """Whether ``PRODUCER`` covers this target's sparse layers: an NVFP4 KV cache at the TP8 heads (8 query, one KV
-    and one index head). A covered layer that cannot take ``m3_producer`` is a miss."""
-    return core.main_kv_is_nvfp4 and (core.heads, core.kv_heads, core.index_heads) == (8, 1, 1)
+    """Whether ``PRODUCER`` covers this target's sparse layers: the TP8 heads (8 query, one KV and one index head) over
+    the NVFP4 KV cache. A covered layer that cannot take ``m3_producer`` is a miss."""
+    return (core.heads, core.kv_heads, core.index_heads) == (8, 1, 1)
 
 
 def _producer_layout(kv_data, kv_scale) -> bool:
@@ -1721,11 +1405,7 @@ def _sparse_qkv_producer(
         )
     # E4M3 index-K [pages, 1, 128, 128], or (NVFP4 main KV only) the raw NVFP4 index-K page [pages, 1, 128, 72] uint8
     # the GEMV producer fold quantizes into.
-    index_nvfp4 = (
-        bool(getattr(core, "index_k_nvfp4", False))
-        and index_k_cache.dtype == torch.uint8
-        and layer_uses_nvfp4
-    )
+    index_nvfp4 = index_k_cache.dtype == torch.uint8 and layer_uses_nvfp4
     index_row_bytes = 72 if index_nvfp4 else 128
     supported_index = (
         index_k_cache.is_cuda
@@ -1959,95 +1639,82 @@ def _qkv_producer_fold(
     return (q.flatten(1), index_q.flatten(1))
 
 
+_INDEX_Q_POLL_RESTORE_LOGGED: set = set()
+
+
+def _index_q_poll_state(step, deferred: Optional[_DeferredGemv]):
+    """The device's polling index-Q buffer when this layer's producer fold should write the index Q into it: a pure
+    decode span that runs the Q8KV4 select (not the identity table) with the fold and the buffer in place. The
+    producer fold then writes the index Q into the buffer, and the Q8KV4 score kernel starts on the historical pages
+    once that index Q is in memory, before the fold completes. A layer that then runs without the polling score kernel
+    restores the buffer (``DecodeTarget._attention``)."""
+    if deferred is None:
+        return None
+    span = step.get("msa_decode_span")
+    if span is None or span.row_first != 0:
+        return None
+    if bool(step.get("msa_short_ok")) and step.get("msa_short_table") is not None:
+        return None
+    state = m31_msa_indexer_v2.qpoll_state(deferred.act.device)
+    if state is None or int(deferred.act.shape[0]) > state.rows:
+        return None
+    if state.pending:
+        # A layer left the buffer written but unconsumed (an exception between the fold and the score): its NaN
+        # bytes come back in stream order before this producer writes the index Q.
+        if "stale" not in _INDEX_Q_POLL_RESTORE_LOGGED:
+            _INDEX_Q_POLL_RESTORE_LOGGED.add("stale")
+            logger.warning(
+                "[M3 dispatch] polling index-Q buffer found still pending at a layer's start; buffer restored in "
+                "stream order"
+            )
+        state.restore()
+    return state
+
+
+def _log_index_q_poll_restore(i: int) -> None:
+    if i not in _INDEX_Q_POLL_RESTORE_LOGGED:
+        _INDEX_Q_POLL_RESTORE_LOGGED.add(i)
+        logger.info(
+            f"[M3 dispatch] layer {i}: index Q written to the polling buffer but scored without the poll; buffer "
+            "restored in stream order"
+        )
+
+
 # The QKV producer fold of a single-request decode step also asks L2 to prefetch the request's NVFP4 index-K pages
-# before its grid wait, so the decode index reader that follows reads them from L2 (mx_gemv.m3_mx_gemv_producer's
+# before its grid wait, so the Q8KV4 decode indexer that follows reads them from L2 (mx_gemv.m3_mx_gemv_producer's
 # ``idxk_prefetch``). Hints only: outputs are unchanged.
 _IDXK_PREFETCH_SKIPPED: set = set()
 
 
-def _idxk_prefetch_rows(core, step, deferred: Optional[_DeferredGemv]):
-    """(page-table row, length) of the one request a pure decode step's index reader scores: the metadata's persistent
-    block table row and length buffer (bound by address, so a captured graph sees each step's values), or None."""
-    if deferred is None or not getattr(core, "index_k_nvfp4", False):
+def _idxk_prefetch_rows(step, deferred: Optional[_DeferredGemv]):
+    """(page-table row, length) of the one request a pure decode step's Q8KV4 plan scores, the buffers the indexer
+    reads (bound by address, so a captured graph sees each step's values), or None."""
+    if deferred is None:
         return None
     reason = None
     span = step.get("msa_decode_span")
+    md = step.get("metadata")
+    plan = getattr(md, "msa_q8kv4_plan", None) if md is not None else None
+    proxy = getattr(getattr(plan, "wrapper", None), "_proxy_score", None)
     if span is None or span.row_first != 0:
         reason = "not a pure decode step"
     elif bool(step.get("msa_short_ok")) and step.get("msa_short_table") is not None:
         reason = "the short-context table (no index scoring)"
-    elif int(step["num_seqs"]) != 1:
-        reason = f"{int(step['num_seqs'])} requests (single-request decode only)"
+    elif plan is None or proxy is None:
+        reason = "no Q8KV4 indexer plan"
+    elif int(plan.batch) != 1:
+        reason = f"{int(plan.batch)} requests (single-request decode only)"
     else:
-        return (step["msa_block_table"][0], step["msa_seq_lens_cuda"][:1])
+        table = getattr(proxy, "_page_table", None)
+        lens = getattr(proxy, "_seq_lens", None)
+        if table is None or lens is None or table.dim() != 2 or not table.is_contiguous():
+            reason = "the indexer's page table is not in place"
+        else:
+            return (table[0], lens[:1])
     if reason not in _IDXK_PREFETCH_SKIPPED:
         _IDXK_PREFETCH_SKIPPED.add(reason)
         logger.info(f"[M31 mx_gemv] index-K prefetch: none for this step kind: {reason}")
     return None
-
-
-def _qk_norm_rope(core, i: int, qkv: torch.Tensor, position_ids, out_fp8: bool) -> torch.Tensor:
-    """The per-head Gemma RMSNorm of Q and K and the partial NeoX RoPE of a dense layer's packed [Q | K | V], in one
-    kernel: in place, or an FP8 copy (Q / K normed and roped, V cast) when ``out_fp8``."""
-    qkv = qkv.contiguous()
-    pos = position_ids.reshape(-1).contiguous().to(torch.int32)
-    args = (
-        qkv,
-        core.heads,
-        core.kv_heads,
-        core.kv_heads,
-        core.head_dim,
-        core.rotary_dim,
-        core.rms_eps,
-        core.w[f"l{i}_q_norm"],
-        core.w[f"l{i}_k_norm"],
-        core.rope_theta,
-        True,
-        pos,
-        1.0,
-        0.0,
-        0.0,
-        1.0,
-        True,
-        True,
-        False,
-        0,
-        0,
-    )
-    if out_fp8:
-        return m3_qk_norm_rope_fp8(*args)
-    return fused_qk_norm_rope(*args)
-
-
-def _fp8_index_qk_norm_rope(
-    core, i: int, idx_qk: torch.Tensor, position_ids, msa_idx_k_cache, msa_out_cache_loc
-) -> torch.Tensor:
-    """The index branch of an unfused sparse layer: index-Q in FP8 out, index-K into the FP8 index-K cache, normed and
-    roped in one kernel (the built-in ``_fused_fp8_index_qk_norm_rope``). ``msa_idx_k_cache`` / ``msa_out_cache_loc``
-    are the calling target's ``step_args`` entries."""
-    if position_ids is None or idx_qk.dtype != torch.bfloat16:
-        raise NotImplementedError(
-            "MiniMax-M3 fused FP8 indexer requires BF16 activations and position_ids."
-        )
-    index_k_cache = msa_idx_k_cache(i)
-    if index_k_cache.dtype != torch.float8_e4m3fn:
-        raise ValueError(
-            f"MiniMax-M3 fused FP8 indexer requires an E4M3 index-K cache, got {index_k_cache.dtype}."
-        )
-    rows = int(idx_qk.shape[0])
-    return m3_fp8_indexer_qk_norm_rope(
-        idx_qk.contiguous(),
-        index_k_cache,
-        msa_out_cache_loc[:rows],
-        core.index_heads,
-        core.index_dim,
-        core.rotary_dim,
-        core.rms_eps,
-        core.w[f"l{i}_idx_q_norm"],
-        core.w[f"l{i}_idx_k_norm"],
-        core.rope_theta,
-        position_ids.reshape(-1).contiguous().to(torch.int32),
-    ).flatten(1)
 
 
 def _plain_capture(spec_metadata, layer_id: int, hidden_states, residual) -> None:
@@ -2062,7 +1729,6 @@ def _next_norm(core, i: int) -> torch.Tensor:
 
 _ENGINE_STATES: Dict[tuple, object] = {}
 _ENGINE_STATES16: Dict[tuple, object] = {}
-AR_AUTOTUNE_ENABLED = False
 
 
 def _pin_allreduce_heuristic(rank: int) -> bool:
@@ -2108,26 +1774,10 @@ class MiniMaxM3Tp8ModelingV2(DecoderModel):
         self.moe_max_num_tokens = model_config.moe_max_num_tokens
         self.sparse_layers = frozenset(_sparse_layer_ids(cfg))
         self.moe_layers = frozenset(_moe_layer_ids(cfg))
-        mode = model_config.quant_config.quant_mode
-        self.main_kv_is_fp8 = bool(mode is not None and mode.has_fp8_kv_cache())
-        self.main_kv_is_nvfp4 = bool(mode is not None and mode.has_fp4_kv_cache())
-        self.fused_projection = _weights.fused_projection(model_config.sparse_attention_config)
-        # NVFP4 index-K (validated above).
-        self.index_k_nvfp4 = (
-            getattr(model_config.sparse_attention_config, "indexer_kv_dtype", None) == "nvfp4"
+        logger.info(
+            "[M31 idxk] NVFP4 index-K: decode writes it in the QKV GEMV producer fold, other steps through the "
+            "cache manager's FP8 sink and a pack, and pure decode scores it with the Q8KV4 decode indexer"
         )
-        if self.index_k_nvfp4:
-            logger.info(
-                "[M31 idxk] NVFP4 index-K: decode writes it in the QKV GEMV producer fold, other steps through the "
-                "cache manager's FP8 sink and a pack, and pure decode scores it with the Q8KV4 decode reader"
-            )
-        self.idxsplit = _idxsplit_applies(self.index_k_nvfp4)
-        self.long_context_graph_tokens = _long_context_graph_tokens_for(self.index_k_nvfp4)
-        if not self.idxsplit:
-            logger.info(
-                "[M3 dispatch] IDXSPLIT stands down (NVFP4 index-K, or no long-context decode-graph family on this "
-                "engine): the scorer + selector select every decode step"
-            )
         self.w = _weights.MODEL_WEIGHTS.declare(d)
         self.mxfp8 = _Mxfp8GemmState()
         self._use_flashinfer_mxfp8_decode_graph_default = True
@@ -2164,12 +1814,6 @@ class MiniMaxM3Tp8ModelingV2(DecoderModel):
         self.moe_chunk_events = {
             i: (torch.cuda.Event(), torch.cuda.Event()) for i in self.moe_layers
         }
-        self.aux_stream_attn = None if self.fused_projection else torch.cuda.Stream()
-        self.attn_events = (
-            {}
-            if self.fused_projection
-            else {i: (torch.cuda.Event(), torch.cuda.Event()) for i in self.sparse_layers}
-        )
         rope = RopeParams.from_config(cfg)
         self.rope_theta = rope.theta
         self.rotary_dim = int(rope.dim)
@@ -2198,8 +1842,6 @@ class MiniMaxM3Tp8ModelingV2(DecoderModel):
                 raise ValueError(
                     f"layer {i}: expected the MiniMax-M3 MSA backend, got {type(backend).__name__}"
                 )
-            if i not in self.sparse_layers:
-                backend.dense_decode_max_seq_len_by_batch = DENSE_DECODE_MAX_SEQ_LEN_BY_BATCH
             self.attn.append(backend)
         self.kv_scales: Dict[int, torch.Tensor] = {}
         self.inv_kv_scales: Dict[int, torch.Tensor] = {}
@@ -2359,10 +2001,10 @@ class MiniMaxM3Tp8ModelingV2(DecoderModel):
     def prebuild_kernels(self) -> Dict[str, object]:
         """Compile (and load) every kernel a decode forward dispatches to that would otherwise compile on its first
         call: each projection's decode GEMVs (every row count, activation and boundary push), the MoE engines of
-        ``MOE_ENGINE``'s token counts, and the index scorer at the decode query lengths. Runs on the
+        ``MOE_ENGINE``'s token counts, and the MSA indexer proxy's variants. Runs on the
         current (main) stream before the executor's warmup, in the same order on every rank, then synchronizes; after
         it, GEMV compiles are frozen and the forward only looks kernels up (a missing one is a miss). Returns the
-        seconds each part took and the scorer keys."""
+        seconds each part took."""
         times: Dict[str, object] = {}
         if not self.mxfp8.quant_method.use_cutlass:
             raise ValueError("the MiniMax-M3 decode dispatch needs the CUTLASS MXFP8 GEMM")
@@ -2386,8 +2028,8 @@ class MiniMaxM3Tp8ModelingV2(DecoderModel):
                         weight, scale, rows, True, use_pdl=use_pdl, ar=ar, x_swiglu=True
                     )
                 if n == mx_gemv.PROD_N and (not x_bf16) and (ar is None) and (rows <= 8):
-                    # NVFP4 index-K: the fold's NVFP4 index-K epilogue instead.
-                    prod = mx_gemv.PROD_NVFP4_INDEX_K if self.index_k_nvfp4 else True
+                    # The fold's NVFP4 index-K epilogue.
+                    prod = mx_gemv.PROD_NVFP4_INDEX_K
                     mx_gemv.precompile(weight, scale, rows, False, use_pdl=use_pdl, prod=prod)
                     mx_gemv.precompile(
                         weight,
@@ -2398,13 +2040,6 @@ class MiniMaxM3Tp8ModelingV2(DecoderModel):
                         prod=prod,
                         trigger_early=False,
                     )
-        swq_shapes = {tuple(self.w[wk].shape) for wk, _, _ in self.projections()} & set(SWQ_ROWS)
-        for n, k in sorted(swq_shapes):
-            gu = torch.zeros(
-                max(SWQ_ROWS[n, k]), 2 * k, dtype=torch.bfloat16, device=self.w["embed"].device
-            )
-            m3_swq(gu, self.swiglu_limit, self.swiglu_alpha, self.swiglu_beta)
-            logger.info(f"[M3 prebuild] SWQ: compiled for intermediate {k}")
         torch.cuda.synchronize()
         times["gemv_s"] = time.perf_counter() - start
         start = time.perf_counter()
@@ -2413,63 +2048,25 @@ class MiniMaxM3Tp8ModelingV2(DecoderModel):
         torch.cuda.synchronize()
         times["moe_s"] = time.perf_counter() - start
         start = time.perf_counter()
-        times["scorer_keys"] = self._prebuild_index_scorer(
-            self.decode_query_lens(), self.w["embed"].device
-        )
-        if self.index_k_nvfp4:
-            # NVFP4 index-K: the Q8KV4 decode reader at every decode query length (the decode target scores through
-            # it).
-            reader = Nvfp4IndexDecodeScorer(self.index_heads)
-            if not reader.available():
-                raise RuntimeError(
-                    "indexer_kv_dtype='nvfp4' needs the fmha_sm100_q8kv8 package with run_scores_hpr"
-                )
-            times["nvfp4_reader_qlens"] = reader.prebuild(
-                self.w["embed"].device, self.decode_query_lens()
-            )
-            logger.info(
-                f"[M3 prebuild] NVFP4 index-K decode reader compiled: qlen {times['nvfp4_reader_qlens']}"
-            )
-        torch.cuda.synchronize()
-        times["scorer_s"] = time.perf_counter() - start
-        start = time.perf_counter()
-        times["select_keys"] = []
-        if long_select_dsl_keys():
-            times["select_keys"] = _select_long_dsl_kernel.prebuild(
-                long_select_dsl_keys(), self.w["embed"].device
-            )
-            torch.cuda.synchronize()
-        times["select_s"] = time.perf_counter() - start
-        start = time.perf_counter()
-        if self.idxsplit:
-            start_split = time.perf_counter()
-            ok = _index_split_kernel.load()
-            logger.info(
-                f"[M3 prebuild] IDXSPLIT index split kernel {'ready' if ok else 'UNAVAILABLE'} "
-                f"in {time.perf_counter() - start_split:.1f} s"
-            )
         times["proxy_variants"] = self._prebuild_msa_proxy()
         times["proxy_s"] = time.perf_counter() - start
         start = time.perf_counter()
-        ok = m3_lc8_jit.prebuild()
+        if not m3_lc8_jit.prebuild():
+            raise RuntimeError(
+                "the run-time compiled LC8 sparse decode (m3_lc8_jit) failed to build"
+            )
         torch.cuda.synchronize()
         times["lc8_jit_s"] = time.perf_counter() - start
         logger.info(
-            f"[M3 prebuild] {m3_lc8_jit.ITEM}: LC8 copy {'ready' if ok else 'UNAVAILABLE (the library op runs)'} "
-            f"in {times['lc8_jit_s']:.1f} s"
+            f"[M3 prebuild] {m3_lc8_jit.ITEM}: LC8 copy ready in {times['lc8_jit_s']:.1f} s"
         )
         mx_gemv.freeze(True)
         logger.info(
-            (
-                "[M3 prebuild] decode kernels built before warmup: GEMVs %.1f s, "
-                "MoE engines %.1f s, index scorer %.1f s (%d variants), MSA index"
-                "er proxy %.1f s (%d variants)"
-            )
+            "[M3 prebuild] decode kernels built before warmup: GEMVs %.1f s, MoE engines %.1f s, MSA indexer proxy "
+            "%.1f s (%d variants)"
             % (
                 times["gemv_s"],
                 times["moe_s"],
-                times["scorer_s"],
-                len(times["scorer_keys"]),
                 times["proxy_s"],
                 len(times["proxy_variants"]),
             )
@@ -2600,7 +2197,7 @@ class MiniMaxM3Tp8ModelingV2(DecoderModel):
             if split:
                 # The TP8 engine on the group's share of the experts; its boundary spans the 16 ranks, so it keeps the
                 # separate all-reduce.
-                state_cls, state_kw = M3MoeState, {"ar2_fuse": False, "expert_split": split}
+                state_cls, state_kw = M3MoeState, {"expert_split": split}
             else:
                 state_cls, state_kw = (
                     M3MoeState,
@@ -2645,42 +2242,6 @@ class MiniMaxM3Tp8ModelingV2(DecoderModel):
                 state.b1_image = None
         return engine
 
-    def _scorer_variants(self, query_lens) -> list:
-        """The scorer keys a decode step can take: every sparse layer's (index dtype, index heads per rank, index dim)
-        at each decode query length, with the early-issue schedule (up to ``INDEX_SCORE_EARLY_MAX_REQUESTS`` requests,
-        none here) and without it, where the kernel serves it."""
-        runner = _index_score_kernel.IndexScoreRunner
-        keys = []
-        for i in sorted(self.sparse_layers):
-            backend = self.attn[i]
-            config = backend.m3_config
-            if backend.indexer_kv_dtype == "nvfp4":
-                # M31: decode selection is the Q8KV4 indexer's; this scorer never runs.
-                continue
-            dtype = torch.float8_e4m3fn if backend.indexer_kv_dtype == "fp8" else torch.bfloat16
-            for qlen in sorted(set(query_lens)):
-                if not runner.is_supported(
-                    q_dtype=dtype,
-                    num_heads=config.num_index_heads,
-                    head_dim=config.sparse_index_dim,
-                    page_size=runner.SUPPORTED_PAGE_SIZE,
-                    max_decode_query_len=qlen,
-                ):
-                    continue
-                for early in (True, False) if INDEX_SCORE_EARLY_MAX_REQUESTS else (False,):
-                    for split_k in _index_score_splits(early):
-                        key = (
-                            dtype,
-                            int(config.num_index_heads),
-                            int(qlen),
-                            int(config.sparse_index_dim),
-                            int(split_k),
-                            bool(early),
-                        )
-                        if key not in keys:
-                            keys.append(key)
-        return keys
-
     def _prebuild_msa_proxy(self) -> list:
         """Compile and load every fmha_sm100 variant the MSA indexer's proxy pass can pick (OnlyScore over the paged
         index-K: one KV head, page 128, no split-KV), so no context chunk compiles one after the server is ready (a
@@ -2721,33 +2282,6 @@ class MiniMaxM3Tp8ModelingV2(DecoderModel):
                     fmha_jit.get_fmha_variant(*key)
                     names.append(name)
         return names
-
-    def _prebuild_index_scorer(self, query_lens, device) -> list:
-        """Compile every scorer key and launch each once on real-shaped dummy operands (loading its module), on the
-        current stream. The kernel's batch, token, page and block counts are symbolic: its compile needs no step
-        metadata. Returns the keys."""
-        runner = _index_score_kernel.IndexScoreRunner
-        keys = self._scorer_variants(query_lens)
-        page = runner.SUPPORTED_PAGE_SIZE
-        for key in keys:
-            dtype, heads, qlen, dim, split_k, early = key
-            runner._compile(dtype, heads, qlen, dim, split_k, early)
-            rows = 1 if early else INDEX_SCORE_EARLY_MAX_REQUESTS + 1
-            blocks = 2
-            tokens = rows * qlen
-            idx_q = torch.zeros(tokens, heads, dim, dtype=torch.bfloat16, device=device).to(dtype)
-            idx_k = torch.zeros(
-                rows * blocks, 1, page, dim, dtype=torch.bfloat16, device=device
-            ).to(dtype)
-            block_table = torch.arange(rows * blocks, dtype=torch.int32, device=device).view(
-                rows, blocks
-            )
-            seq_lens = torch.full((rows,), blocks * page, dtype=torch.int32, device=device)
-            score = torch.empty(heads, blocks, tokens, dtype=torch.float32, device=device)
-            runner.kernel_cache[key](
-                idx_q, idx_k.squeeze(1), block_table, score.transpose(1, 2), seq_lens
-            )
-        return keys
 
     def _select_target(self, attn_metadata: AttentionMetadata):
         """Which target runs this step: one host-side integer, fixed per CUDA-graph capture. A step with context rows
@@ -2976,21 +2510,7 @@ class PrefillTarget:
         """Attention of layer ``i`` up to its o_proj (no reduction). Returns (o_proj output, pushed): a prefill step
         arms no boundary push, so pushed is always False."""
         core = self.core
-        if i not in core.sparse_layers:
-            qkv, _ = _linear(core, hidden, f"l{i}_qkv_w", f"l{i}_qkv_s")
-            fused = _qk_norm_rope(core, i, qkv, position_ids, core.main_kv_is_fp8)
-            q, k, v = fused.split([core.q_size, core.kv_size, core.kv_size], dim=-1)
-            o = self._attention_core(i, q, k, v, None, step)
-            return _linear(core, o, f"l{i}_o_w", f"l{i}_o_s")
-        if not core.fused_projection:
-            return self._unfused_sparse_attention(i, position_ids, hidden, step)
-        packed, _ = _linear(
-            core,
-            hidden,
-            f"l{i}_qkv_w",
-            f"l{i}_qkv_s",
-            defer=(True),
-        )
+        packed, _ = _linear(core, hidden, f"l{i}_qkv_w", f"l{i}_qkv_s", defer=True)
         deferred = None
         if isinstance(packed, _DeferredGemv):
             deferred, packed = (packed, packed.placeholder)
@@ -3007,80 +2527,35 @@ class PrefillTarget:
         )
         if horizontal is None:
             raise RuntimeError(
-                (
-                    "MiniMax-M3 sparse layer "
-                    f"{i}"
-                    ": no horizontal producer takes this step's caches (an FP8 or NVF"
-                    "P4 HND pool with an FP8 index-K cache)"
-                )
+                f"MiniMax-M3 sparse layer {i}: no horizontal producer takes this step's caches (an NVFP4 HND pool "
+                "with an NVFP4 index-K cache)"
             )
         q, idx_q = horizontal
-        o = self._attention_core(i, q, None, None, idx_q, step)
+        o = self._attention_core(i, q, idx_q, step)
         return _linear(core, o, f"l{i}_o_w", f"l{i}_o_s")
 
-    def _unfused_sparse_attention(self, i: int, position_ids, hidden, step):
-        """A sparse layer without the five-way projection (``fuse_qkv_index_projection=False``): the QKV projection
-        and its fused norm + RoPE (FP8 q/k/v into an FP8 cache) on the current stream; the MXFP8 index projection
-        (the checkpoint's block scales applied) and the FP8 indexer kernel on the attention aux stream; then the MSA
-        backend (it writes the main KV cache) and the o_proj. The NVFP4 producer does not apply: it packs the
-        five-way projection's output."""
-        core = self.core
-        if _producer_covered(core):
-            uncovered(
-                PRODUCER.path,
-                "fuse_qkv_index_projection is disabled: QKV + separate MXFP8 index projection",
-            )
-
-        def _main():
-            qkv, _ = _linear(core, hidden, f"l{i}_qkv_w", f"l{i}_qkv_s")
-            fused = _qk_norm_rope(core, i, qkv, position_ids, core.main_kv_is_fp8)
-            return fused.split([core.q_size, core.kv_size, core.kv_size], dim=-1)
-
-        def _index():
-            idx_qk, _ = _linear(core, hidden, f"l{i}_idx_w", f"l{i}_idx_s", True)
-            return _fp8_index_qk_norm_rope(
-                core, i, idx_qk, position_ids, step["msa_idx_k_cache"], step["msa_out_cache_loc"]
-            )
-
-        (q, k, v), idx_q = maybe_execute_in_parallel(
-            _main,
-            _index,
-            core.attn_events[i][0],
-            core.attn_events[i][1],
-            core.aux_stream_attn,
-            disable_on_compile=True,
-        )
-        o = self._attention_core(i, q, k, v, idx_q, step)
-        return _linear(core, o, f"l{i}_o_w", f"l{i}_o_s")
-
-    def _attention_core(self, i: int, q, k, v, idx_q, step) -> torch.Tensor:
+    def _attention_core(self, i: int, q, idx_q, step) -> torch.Tensor:
         """The attention core over the step's live tokens (a padded step's pad rows are left as allocated): the MSA
-        backend (``m3_msa_attention``: the KV write unless a producer wrote the caches, the sparse layers' top-k block
-        selection, the FMHA over the context rows and any generation rows beside them)."""
+        backend (``m3_msa_attention``: the layers' top-k block selection, the FMHA over the context rows and any
+        generation rows beside them)."""
         core = self.core
         output = q.new_empty((q.shape[0], core.heads * core.head_dim), dtype=torch.bfloat16)
         live = int(step["num_tokens"])
         q_live, out_live = (q[:live], output[:live])
-        k_live = k[:live] if k is not None else None
-        v_live = v[:live] if v is not None else None
         idx_q_live = idx_q[:live] if idx_q is not None else None
-        sparse = i in core.sparse_layers
-        nvfp4 = core.main_kv_is_nvfp4
-        if sparse:
-            _tsel_register(core.attn[i])
-        if sparse:
-            _gqamix_register(core.attn[i])
+        _tsel_register(core.attn[i])
+        _gqamix_register(core.attn[i])
         m3_msa_attention(
             core.attn[i],
             q_live,
-            k_live,
-            v_live,
+            None,
+            None,
             idx_q_live,
             step["metadata"],
             out_live,
-            sparse,
-            core.inv_kv_scales[i] if nvfp4 else None,
-            core.kv_scales[i] if nvfp4 else None,
+            True,
+            core.inv_kv_scales[i],
+            core.kv_scales[i],
         )
         return output
 
@@ -3101,7 +2576,6 @@ class DecodeTarget:
     def __init__(self, core: MiniMaxM3Tp8ModelingV2) -> None:
         self.core = core
         self._moe_push_descs: Dict[tuple, Any] = {}
-        self._moe_ar2_descs: Dict[tuple, Any] = {}
         self._contract_pending = step_contract_enabled()
 
     def _check_step_contract(self, md) -> None:
@@ -3123,10 +2597,10 @@ class DecodeTarget:
 
         Graph classes: counts, the generation span, the identity-selection flag and the worst-case score extent are
         host values fixed per capture (prepare() stages them before the forward); the block table, lengths, cache
-        slots, identity table and valid-block counts are the metadata's persistent buffers, held by reference and
-        refreshed in place every step; ``msa_idx_k_cache`` / ``msa_proxy_max_score_view`` are the metadata's getters
-        of the per-layer index-K cache and of the score scratch view. ``metadata`` is the prepared object itself: the
-        MSA backend's step (``m3_msa_attention``) takes it as its argument.
+        slots and identity table are the metadata's persistent buffers, held by reference and refreshed in place every
+        step; ``msa_idx_k_cache`` is the metadata's getter of the per-layer index-K cache. ``metadata`` is the prepared
+        object itself: the Q8KV4 indexer's plan and NVFP4 index-K buffers are read from it, and the MSA backend's step
+        (``m3_msa_attention``) takes it as its argument.
         """
         return dict(
             num_contexts=0,
@@ -3141,12 +2615,6 @@ class DecodeTarget:
             msa_seq_lens_cuda=md.msa_seq_lens_cuda,
             msa_short_ok=md._msa_short_ok,
             msa_short_table=md.msa_short_table,
-            msa_proxy_max_score_view=md.msa_proxy_max_score_view,
-            msa_worst_case_max_k_tiles=md.msa_worst_case_max_k_tiles,
-            msa_n_valid_blocks=md.msa_n_valid_blocks,
-            msa_kv_max_cpu=_host_kv_max(md)
-            if self.core.long_context_graph_tokens is not None
-            else 0,
             metadata=md,
         )
 
@@ -3421,11 +2889,6 @@ class DecodeTarget:
             return self._dense_mlp_half(i, plan, hidden, residual, norm_w, decode_graph)
         quant = plan.qkv_prequant and i + 1 < core.num_layers
         path = moe_path(num_tokens)
-        if path is None:
-            uncovered(
-                MC_FINALIZE.path,
-                f"more than {m3_mc_allreduce.max_rows()} rows: the finalized MoE and the boundary all-reduce run",
-            )
         moe_push = None
         engine16 = None
         if path == MOE_ENGINE.path and core.tp16 is not None and core.tp16.takes(num_tokens):
@@ -3462,30 +2925,6 @@ class DecodeTarget:
             engine = core.engine(i, num_tokens, shared=True)
             if engine is not None and plan.moe_mc_ar and decode_graph:
                 moe_push = self._moe_push_targets(num_tokens)
-        if path == MC_FINALIZE.path and plan.moe_mc_ar:
-            if self._bucket_flags(num_tokens) is None:
-                self._no_bucket(MC_FINALIZE.path, num_tokens)
-            else:
-                (shared, fc2, scales, perm), _, _, _ = self._moe(
-                    i, hidden, return_parts=False, do_finalize=False
-                )
-                fused = m3_mc_allreduce.m3_mc_finalize_allreduce_norm(
-                    fc2,
-                    perm.view(num_tokens, -1).to(torch.int32),
-                    scales.reshape(num_tokens, -1),
-                    shared,
-                    residual,
-                    norm_w,
-                    core.rms_eps,
-                    m3_mc_allreduce.get_workspace(core.mapping, core.hidden),
-                    use_pdl=get_env_enable_pdl(),
-                    quant=quant,
-                )
-                if fused is None:
-                    raise RuntimeError(
-                        "the MC finalize all-reduce rejected the unfinalized MoE outputs"
-                    )
-                return fused
         shared, routed, engine_pushed, shared_pushed = self._moe(
             i, hidden, return_parts=True, push=moe_push, b1=b1
         )
@@ -3545,13 +2984,6 @@ class DecodeTarget:
         gu, _ = _linear(core, h, f"{prefix}_gu_w", f"{prefix}_gu_s")
         n, k = core.w[f"{prefix}_dn_w"].shape
         rows = gu.shape[0]
-        if rows in SWQ_ROWS.get((n, k), ()) and _mx_mode(core.mxfp8).decode_graph:
-            act, act_scale = m3_swq(gu, core.swiglu_limit, core.swiglu_alpha, core.swiglu_beta)
-            m3_prequant.SLOT.publish(gu, act, act_scale)
-            if rows not in _SWQ_LOGGED:
-                _SWQ_LOGGED.add(rows)
-                logger.info(f"[M3 dispatch] SWQ: SwiGLU + MXFP8 producer rows={rows} [{n}, {k}]")
-            return _linear(core, gu, f"{prefix}_dn_w", f"{prefix}_dn_s", push)
         if (
             (n, k) == DENSE_DOWN
             and rows <= DENSE_ACT_FOLD_MAX_ROWS
@@ -3615,17 +3047,15 @@ class DecodeTarget:
             ev_overlap.wait()
         return torch.cat(outs)
 
-    def _routed(self, i: int, h: torch.Tensor, do_finalize: bool):
+    def _routed(self, i: int, h: torch.Tensor):
         """Router + routed experts: the fused router with the NVFP4 activation up to 48 rows, else the router logits and
         the experts quantizing their bf16 input."""
         core = self.core
         fused = _router_fp4(core, i, h)
         if fused is not None:
             router_logits, x_fp4, x_sf = fused
-            return _routed_experts(core, i, x_fp4, x_sf, router_logits, do_finalize)
+            return _routed_experts(core, i, x_fp4, x_sf, router_logits, True)
         router_logits = _router_logits(core, i, h)
-        if not do_finalize:
-            return _routed_experts(core, i, h, None, router_logits, False)
         return self._routed_chunks(i, h, router_logits)
 
     def _moe(
@@ -3634,7 +3064,6 @@ class DecodeTarget:
         h: torch.Tensor,
         *,
         return_parts: bool,
-        do_finalize: bool = True,
         push=None,
         b1=None,
         engine=None,
@@ -3644,15 +3073,13 @@ class DecodeTarget:
         ``push`` = (the engine's ``arp`` descriptor, the shared down projection's ``ar`` tuple) the decode layer armed
         for the MoE boundary's exchange sets, or None. Returns ``(out, routed, engine_pushed, shared_pushed)``: with
         ``return_parts`` the shared and routed parts (routed None when the engine folded the shared expert in), else
-        their sum in ``out``; with ``do_finalize=False`` ``out`` is ``[shared, fc2 out, expert scales, permuted
-        index]``.
+        their sum in ``out``.
         """
         core = self.core
         engine_arp, shared_ar = push if push is not None else (None, None)
         rows = h.shape[0] if h.dim() == 2 else 0
         if (
-            do_finalize
-            and h.dim() == 2
+            h.dim() == 2
             and (h.dtype == torch.bfloat16)
             and (1 <= rows <= MOE_ENGINE_MAX_TOKENS)
             and (rows >= MOE_FOLD_MIN_TOKENS)
@@ -3665,15 +3092,13 @@ class DecodeTarget:
                 folded = m3_moe_engine(h.contiguous(), engine, None, engine_arp, b1)
                 return (folded, None, engine_arp is not None, False)
         routed_out, (shared_out, shared_pushed) = maybe_execute_in_parallel(
-            lambda: self._routed(i, h, do_finalize),
+            lambda: self._routed(i, h),
             lambda: self._swiglu_mlp(h, f"l{i}_sh", shared_ar),
             core.moe_events[i][0],
             core.moe_events[i][1],
             None if flashinfer_mxfp8_autotune_active() else core.aux_stream_moe,
             disable_on_compile=True,
         )
-        if not do_finalize:
-            return ([shared_out, *routed_out], None, False, shared_pushed)
         if return_parts:
             return (shared_out, routed_out, False, shared_pushed)
         return (shared_out.add_(routed_out), None, False, shared_pushed)
@@ -3725,25 +3150,11 @@ class DecodeTarget:
         """Attention of layer ``i`` up to its o_proj (no reduction). ``push`` is the attention boundary's exchange the
         o_proj may write into. Returns (o_proj output, pushed)."""
         core = self.core
-        if i not in core.sparse_layers:
-            qkv, _ = _linear(core, hidden, f"l{i}_qkv_w", f"l{i}_qkv_s")
-            out_fp8 = core.main_kv_is_fp8 or core.main_kv_is_nvfp4
-            fused = _qk_norm_rope(core, i, qkv, position_ids, out_fp8)
-            q, k, v = fused.split([core.q_size, core.kv_size, core.kv_size], dim=-1)
-            o = self._attention_core(i, q, k, v, None, step)
-            return _linear(core, o, f"l{i}_o_w", f"l{i}_o_s", push)
-        if not core.fused_projection:
-            return self._unfused_sparse_attention(i, position_ids, hidden, step, push)
-        packed, _ = _linear(
-            core,
-            hidden,
-            f"l{i}_qkv_w",
-            f"l{i}_qkv_s",
-            defer=(True),
-        )
+        packed, _ = _linear(core, hidden, f"l{i}_qkv_w", f"l{i}_qkv_s", defer=True)
         deferred = None
         if isinstance(packed, _DeferredGemv):
             deferred, packed = (packed, packed.placeholder)
+        q_poll = _index_q_poll_state(step, deferred)
         horizontal = _sparse_qkv_producer(
             core,
             i,
@@ -3754,109 +3165,61 @@ class DecodeTarget:
             step["msa_out_cache_loc"],
             deferred,
             early_trigger=_producer_early_trigger(step),
-            index_q_out=None,
-            idxk_prefetch=_idxk_prefetch_rows(core, step, deferred),
+            index_q_out=None if q_poll is None else q_poll.index_q[: int(deferred.act.shape[0])],
+            idxk_prefetch=_idxk_prefetch_rows(step, deferred),
         )
         if horizontal is None:
             raise RuntimeError(
-                (
-                    "MiniMax-M3 sparse layer "
-                    f"{i}"
-                    ": no horizontal producer takes this step's caches (an FP8 or NVF"
-                    "P4 HND pool with an FP8 index-K cache)"
-                )
+                f"MiniMax-M3 sparse layer {i}: no horizontal producer takes this step's caches (an NVFP4 HND pool "
+                "with an NVFP4 index-K cache)"
             )
         q, idx_q = horizontal
-        o = self._attention_core(i, q, None, None, idx_q, step)
+        if q_poll is not None:
+            q_poll.pending = q_poll.owns(idx_q)
+        o = self._attention_core(i, q, idx_q, step)
+        if q_poll is not None and q_poll.pending:
+            # The layer ran without the polling score kernel: its index-Q buffer gets its NaN bytes back here.
+            _log_index_q_poll_restore(i)
+            q_poll.restore()
         return _linear(core, o, f"l{i}_o_w", f"l{i}_o_s", push)
 
-    def _unfused_sparse_attention(self, i: int, position_ids, hidden, step, push):
-        """A sparse layer without the five-way projection (``fuse_qkv_index_projection=False``): the QKV projection
-        and its fused norm + RoPE (FP8 q/k/v into an FP8 cache) on the current stream; the MXFP8 index projection
-        (the checkpoint's block scales applied) and the FP8 indexer kernel on the attention aux stream; then the MSA
-        backend (it writes the main KV cache) and the o_proj. The NVFP4 producer does not apply: it packs the
-        five-way projection's output. ``push`` is the attention
-        boundary exchange the o_proj GEMV writes its rows into, as in the five-way path."""
-        core = self.core
-        if _producer_covered(core):
-            uncovered(
-                PRODUCER.path,
-                "fuse_qkv_index_projection is disabled: QKV + separate MXFP8 index projection",
-            )
-
-        def _main():
-            qkv, _ = _linear(core, hidden, f"l{i}_qkv_w", f"l{i}_qkv_s")
-            fused = _qk_norm_rope(core, i, qkv, position_ids, core.main_kv_is_fp8)
-            return fused.split([core.q_size, core.kv_size, core.kv_size], dim=-1)
-
-        def _index():
-            idx_qk, _ = _linear(core, hidden, f"l{i}_idx_w", f"l{i}_idx_s", True)
-            return _fp8_index_qk_norm_rope(
-                core, i, idx_qk, position_ids, step["msa_idx_k_cache"], step["msa_out_cache_loc"]
-            )
-
-        (q, k, v), idx_q = maybe_execute_in_parallel(
-            _main,
-            _index,
-            core.attn_events[i][0],
-            core.attn_events[i][1],
-            core.aux_stream_attn,
-            disable_on_compile=True,
-        )
-        o = self._attention_core(i, q, k, v, idx_q, step)
-        return _linear(core, o, f"l{i}_o_w", f"l{i}_o_s", push)
-
-    def _attention_core(self, i: int, q, k, v, idx_q, step) -> torch.Tensor:
-        """The attention core over the step's live tokens (a padded step's pad rows are left as allocated): a sparse
-        layer whose caches the producer wrote runs this target's selection and sparse decode when the generation span
-        starts at row 0; everything else the MSA backend (``m3_msa_attention``: the KV write unless a producer wrote the
-        caches, the sparse layers' top-k block selection, the FMHA)."""
+    def _attention_core(self, i: int, q, idx_q, step) -> torch.Tensor:
+        """The attention core over the step's live tokens (a padded step's pad rows are left as allocated): a layer
+        whose caches the producer wrote runs this target's selection and sparse decode when the generation span starts
+        at row 0; everything else the MSA backend (``m3_msa_attention``: the layers' top-k block selection, the
+        FMHA)."""
         core = self.core
         output = q.new_empty((q.shape[0], core.heads * core.head_dim), dtype=torch.bfloat16)
         live = int(step["num_tokens"])
         q_live, out_live = (q[:live], output[:live])
-        k_live = k[:live] if k is not None else None
-        v_live = v[:live] if v is not None else None
         idx_q_live = idx_q[:live] if idx_q is not None else None
         span = step["msa_decode_span"]
-        sparse = i in core.sparse_layers
-        if sparse and k_live is None and (span is not None) and (span.row_first == 0):
+        if span is not None and span.row_first == 0:
             self._decode_sparse_core(i, q_live, idx_q_live, step, out_live)
             return output
-        nvfp4 = core.main_kv_is_nvfp4
         m3_msa_attention(
             core.attn[i],
             q_live,
-            k_live,
-            v_live,
+            None,
+            None,
             idx_q_live,
             step["metadata"],
             out_live,
-            sparse,
-            core.inv_kv_scales[i] if nvfp4 else None,
-            core.kv_scales[i] if nvfp4 else None,
+            True,
+            core.inv_kv_scales[i],
+            core.kv_scales[i],
         )
         return output
 
-    @property
-    def _nvfp4_index_scorer(self) -> Nvfp4IndexDecodeScorer:
-        scorer = getattr(self, "_nvfp4_index_scorer_obj", None)
-        if scorer is None:
-            scorer = self._nvfp4_index_scorer_obj = Nvfp4IndexDecodeScorer(self.core.index_heads)
-        return scorer
-
     def _decode_sparse_core(self, i: int, q, idx_q, step, output) -> None:
-        """Top-16 block selection and the block-sparse decode of one pure generation step of a sparse layer whose caches
-        the producer already wrote.
+        """Top-16 block selection and the block-sparse decode of one pure generation step of a layer whose caches the
+        producer already wrote.
 
-        The selection is the identity when the metadata staged it (every request within 16 blocks). Otherwise a span of
-        at most ``FUSED_SCORE_SELECT_MAX_REQUESTS`` requests scores and selects in one launch; a wider span runs the
-        CuTe DSL scorer (the per-index-head block maxima, reduced to the KV head) and the long-row selector (the
-        built-in selector beyond its shapes).
+        The selection is the identity when the metadata staged it (every request within 16 blocks); otherwise the
+        Q8KV4 decode indexer scores the NVFP4 index-K and selects (``_nvfp4_select``).
         """
         core = self.core
         backend = core.attn[i]
-        config = backend.m3_config
         num_tokens = int(q.shape[0])
         rows = int(step["num_seqs"])
         qlen = int(step["msa_decode_span"].query_len)
@@ -3864,144 +3227,16 @@ class DecodeTarget:
         seq_lens = step["msa_seq_lens_cuda"][:rows]
         num_kv_heads = int(backend.indexer.config.num_kv_heads)
         identity = step["msa_short_ok"] and step["msa_short_table"] is not None
-        split = (
-            None if identity else self._index_split_select(i, idx_q, step, rows, qlen, num_tokens)
-        )
-        fused = (
-            None
-            if identity or split is not None or core.index_k_nvfp4
-            else self._fused_score_select(i, idx_q, step, rows, qlen, num_tokens)
-        )
-        if split is not None:
-            topk = split.permute(1, 0, 2)
-        elif identity:
+        if identity:
             topk = step["msa_short_table"][: num_kv_heads * num_tokens * MSA_REQUIRED_TOPK].view(
                 num_kv_heads, num_tokens, MSA_REQUIRED_TOPK
             )
-        elif fused is not None:
-            topk = fused.permute(1, 0, 2)
         else:
-            for _rep in range(1):
-                idx_q_view = idx_q.view(num_tokens, config.num_index_heads, config.sparse_index_dim)
-                idx_k_cache = step["msa_idx_k_cache"](i)
-                max_score = step["msa_proxy_max_score_view"](
-                    config.num_index_heads, step["msa_worst_case_max_k_tiles"], num_tokens
-                )
-                group = config.num_index_heads // config.num_kv_heads
-                if _nvfp4_index_k.is_nvfp4_index_cache(idx_k_cache):
-                    # NVFP4 index-K: the Q8KV4 decode reader scores the NVFP4 pages straight into the select layout,
-                    # at the FP8 path's tile width (the same selector geometry). Its history scheduler depends on the
-                    # step only, so the first sparse layer of the step builds it and the others reuse it.
-                    tiles = int(max_score.shape[1])
-                    workspace_key = ("nvfp4_index_workspace", tiles)
-                    workspace = step.get(workspace_key)
-                    if workspace is None:
-                        workspace = step[workspace_key] = Nvfp4IndexDecodeScorer.history_workspace(
-                            seq_lens, tiles
-                        )
-                    max_score = self._nvfp4_index_scorer.score(
-                        idx_q_view, idx_k_cache, block_table[:, :tiles], seq_lens, qlen, workspace
-                    )
-                    if rows not in _NVFP4_INDEXK_DECODE_LOGGED:
-                        _NVFP4_INDEXK_DECODE_LOGGED.add(rows)
-                        logger.info(
-                            f"[M3 dispatch] NVFP4 index-K decode reader: {rows} requests x {qlen} rows"
-                        )
-                else:
-                    early = _index_score_early(rows, int(core.mapping.tp_rank))
-                    split_k = _index_score_split(
-                        early, int(step.get("msa_kv_max_cpu", 0)), int(core.mapping.tp_rank)
-                    )
-                    key = (
-                        idx_q_view.dtype,
-                        int(config.num_index_heads),
-                        int(qlen),
-                        int(idx_q_view.shape[-1]),
-                        int(split_k),
-                        bool(early),
-                    )
-                    if key not in _index_score_kernel.IndexScoreRunner.kernel_cache:
-                        missed(
-                            INDEX_SCORE.path,
-                            num_tokens,
-                            f"the index scorer {key} was not compiled before warmup",
-                        )
-                    score_view = max_score.transpose(1, 2)
-                    m3_index_score(
-                        idx_q_view,
-                        idx_k_cache.squeeze(1),
-                        block_table,
-                        seq_lens,
-                        score_view,
-                        qlen,
-                        split_k,
-                        early,
-                    )
-                n_valid_blocks = step["msa_n_valid_blocks"][:num_tokens]
-                max_score_kv = (
-                    max_score.view(
-                        config.num_kv_heads, group, max_score.shape[1], max_score.shape[2]
-                    ).amax(dim=1)
-                    if group > 1
-                    else max_score
-                )
-                early_trigger = num_tokens <= SELECT_EARLY_MAX_ROWS
-                dsl = False
-                if LONG_SELECT_DSL.keys:
-                    dsl_key = _select_long_dsl_kernel.kernel_key(
-                        get_env_enable_pdl(), early_trigger, 0
-                    )
-                    dsl = dsl_key in _select_long_dsl_kernel.kernel_cache
-                    if dsl:
-                        _note_select_dsl(int(core.mapping.tp_rank))
-                    else:
-                        missed(
-                            LONG_SELECT_DSL.path,
-                            num_tokens,
-                            f"the 384-thread select {dsl_key} was not compiled before warmup",
-                        )
-                table = long_select_blocks(
-                    max_score_kv,
-                    n_valid_blocks=n_valid_blocks,
-                    init_blocks=config.init_blocks,
-                    local_blocks=config.local_blocks,
-                    use_pdl=get_env_enable_pdl(),
-                    early_trigger=early_trigger,
-                    dsl=dsl,
-                )
-                if table is None:
-                    uncovered(
-                        LONG_SELECT.path,
-                        (
-                            f"{max_score_kv.shape[1]}"
-                            " KV blocks, outside "
-                            f"{LONG_SELECT_MIN_BLOCKS}"
-                            ".."
-                            f"{LONG_SELECT_MAX_BLOCKS}"
-                            ": the built-in selector"
-                        ),
-                    )
-                    table = m3_select_blocks(
-                        max_score_kv,
-                        MSA_REQUIRED_TOPK,
-                        n_valid_blocks,
-                        config.init_blocks,
-                        config.local_blocks,
-                        True,
-                    )
-                topk = table.permute(1, 0, 2)
+            topk = self._nvfp4_select(i, idx_q, step, num_tokens)
         manager = step["kv_cache_manager"]
         k_paged, v_paged = msa_paged_kv(manager, i)
-        nvfp4 = {}
-        if manager.is_nvfp4_layer(i):
-            k_scale, v_scale = _aligned_nvfp4_dequant_scales(backend, core.kv_scales[i])
-            scales = manager.get_block_scale_buffers(i, "HND")
-            nvfp4 = dict(
-                k_block_scale=scales[:, 0],
-                v_block_scale=scales[:, 1],
-                k_global_scale=k_scale,
-                v_global_scale=v_scale,
-            )
+        k_scale, v_scale = _aligned_nvfp4_dequant_scales(backend, core.kv_scales[i])
+        scales = manager.get_block_scale_buffers(i, "HND")
         m3_sparse_decode(
             q.view(num_tokens, core.heads, core.head_dim),
             k_paged,
@@ -4013,134 +3248,44 @@ class DecodeTarget:
             output=output.view(num_tokens, core.heads, core.head_dim),
             decode_query_len=qlen,
             identity_blocks=identity,
-            **nvfp4,
+            k_block_scale=scales[:, 0],
+            v_block_scale=scales[:, 1],
+            k_global_scale=k_scale,
+            v_global_scale=v_scale,
         )
 
-    def _index_split_select(self, i: int, idx_q, step, rows: int, qlen: int, num_tokens: int):
-        """The top-16 table [total_q, 1, 16] of a long one-request decode span from the context-split index scan
-        (IDXSPLIT), or None (the scorer + selector). Decided on the host per step (per decode-graph family)."""
-        core = self.core
-        # Under NVFP4 index-K the split stands down (_idxsplit_applies); the Q8KV4 indexer selects (_nvfp4_select).
-        if not core.idxsplit or int(step.get("msa_kv_max_cpu", 0)) < IDXSPLIT_MIN_TOKENS:
-            return None
-        config = core.attn[i].m3_config
-        idx_q_view = idx_q.view(num_tokens, config.num_index_heads, config.sparse_index_dim)
-        idx_k_pages = step["msa_idx_k_cache"](i).squeeze(1)
-        # The worst-case tile bound is padded above the block table's width; no sequence reaches past the table.
-        max_tiles = _index_split_kernel.table_tiles(
-            step["msa_worst_case_max_k_tiles"], step["msa_block_table"]
+    def _nvfp4_select(self, i: int, idx_q, step, num_tokens: int) -> torch.Tensor:
+        """The top-16 table of a pure decode step over NVFP4 index-K, [kv heads, tokens, 16] (a head-major view): the
+        Q8KV4 decode indexer under the plan the MSA metadata staged for these rows (the low-latency score kernel,
+        polling the index Q when the producer wrote it into the poll buffer, then the one-kernel token-major
+        select)."""
+        md = step["metadata"]
+        plan = md.msa_q8kv4_plan
+        buffers = md.msa_idx_k_nvfp4(i)
+        if plan is None or buffers is None:
+            raise RuntimeError(
+                f"MiniMax-M3 layer {i}: NVFP4 index-K but the metadata staged no Q8KV4 indexer plan or buffers"
+            )
+        data, scale = buffers
+        config = self.core.attn[i].m3_config
+        # The one-kernel select releases its dependent (m3_sparse_decode, which waits on the grid dependency before it
+        # reads the table) early up to SELECT_EARLY_MAX_ROWS rows; wider steps keep its completion trigger.
+        table = msa_v1_indexer.run_q8kv4(
+            plan,
+            idx_q.view(num_tokens, config.num_index_heads, config.sparse_index_dim),
+            data,
+            scale,
+            layer_idx=i,
+            trigger_dependents=num_tokens <= SELECT_EARLY_MAX_ROWS,
+            q_poll=m31_msa_indexer_v2.qpoll_state(idx_q.device),
         )
-        n_valid = step["msa_n_valid_blocks"]
-        reason = _index_split_kernel.supported(
-            idx_q_view,
-            idx_k_pages,
-            step["msa_block_table"],
-            rows,
-            qlen,
-            int(config.num_index_heads),
-            int(config.num_kv_heads),
-            max_tiles,
-            int(core.mapping.tp_size),
-            attention_dp=bool(getattr(core.mapping, "enable_attention_dp", False)),
-        )
-        if reason is None and (
-            num_tokens != qlen or n_valid is None or n_valid.dtype != torch.int32
-        ):
-            reason = "the step's query rows or valid-block counts are not one decode span"
-        if reason is not None:
-            if rows == 1 and torch.cuda.is_current_stream_capturing():
-                # A one-request long-context graph captured here replays the scorer + selector for every long step.
-                _log_once(
-                    logger.warning,
-                    "index_split_select capture",
-                    reason,
-                    f"[M3 dispatch] IDXSPLIT is on but the long-context decode graph is captured without the split: "
-                    f"{reason} (logged once)",
-                )
-            uncovered("index_split_select", reason)
-            return None
-        ws = _index_split_kernel.get_workspace(core.mapping, idx_q.device, max_tiles)
-        if ws is None:
-            if _index_split_kernel.workspace_attempted(core.mapping, idx_q.device, max_tiles):
-                uncovered(
-                    "index_split_select", "the index split kernel is unavailable on some rank"
-                )
-            else:
-                capture_missed("index_split_select", rows, "the index split workspace")
-            return None
-        rank = int(core.mapping.tp_rank)
-        if rank not in _IDXSPLIT_LOGGED:
-            _IDXSPLIT_LOGGED.add(rank)
+        if num_tokens not in _NVFP4_SELECT_LOGGED:
+            _NVFP4_SELECT_LOGGED.add(num_tokens)
             logger.info(
-                f"[M3 dispatch] IDXSPLIT index-K context split: engaged (world {ws.world}, head {ws.my_head}, "
-                f"from {IDXSPLIT_MIN_TOKENS} tokens) on rank {rank}"
+                f"[M3 dispatch] pure decode select: Q8KV4 indexer over NVFP4 index-K, {num_tokens} rows, "
+                f"rank {int(self.core.mapping.tp_rank)}"
             )
-        return _index_split_kernel.index_split_select(
-            idx_q_view,
-            idx_k_pages,
-            step["msa_block_table"][:rows],
-            step["msa_seq_lens_cuda"][:rows],
-            n_valid[:num_tokens].contiguous(),
-            ws,
-            decode_query_len=qlen,
-            init_blocks=config.init_blocks,
-            local_blocks=config.local_blocks,
-            max_tiles=max_tiles,
-            split_min_blocks=max(IDXSPLIT_MIN_TOKENS // 128 - 1, 1),
-        )
-
-    def _fused_score_select(self, i: int, idx_q, step, rows: int, qlen: int, num_tokens: int):
-        """The top-16 table [total_q, num_kv_heads, 16] of a covered decode span from the fused score + select, or None
-        (after a miss when the span is covered) for the scorer + selector."""
-        core = self.core
-        path = FUSED_SCORE_SELECT.path
-        if not FUSED_SCORE_SELECT.covers(rows):
-            uncovered(
-                path, f"more than {FUSED_SCORE_SELECT_MAX_REQUESTS} requests: scorer + selector"
-            )
-            return None
-        if qlen > FUSED_SCORE_SELECT_MAX_QUERY_LEN:
-            uncovered(
-                path,
-                f"{qlen} query rows per request (more than {FUSED_SCORE_SELECT_MAX_QUERY_LEN}): scorer + selector",
-            )
-            return None
-        config = core.attn[i].m3_config
-        idx_q_view = idx_q.view(num_tokens, config.num_index_heads, config.sparse_index_dim)
-        idx_k_pages = step["msa_idx_k_cache"](i).squeeze(1)
-        max_tiles = int(step["msa_worst_case_max_k_tiles"])
-        n_valid = step["msa_n_valid_blocks"]
-        reason = _fused_score_select_kernel.supported(
-            idx_q_view, idx_k_pages, qlen, config.num_kv_heads, max_tiles
-        )
-        if reason is None and (
-            num_tokens != rows * qlen
-            or n_valid is None
-            or n_valid.dtype != torch.int32
-            or (int(n_valid.shape[0]) < num_tokens)
-        ):
-            reason = "the step's query rows or valid-block counts are not one decode span"
-        if reason is not None:
-            missed(path, rows, reason)
-            return None
-        bufs = _fused_score_select_kernel.buffers(idx_q.device, max_tiles)
-        if bufs is None:
-            capture_missed(path, rows, "the fused score + select scratch")
-            return None
-        return _fused_score_select_kernel.fused_score_select(
-            idx_q_view,
-            idx_k_pages,
-            step["msa_block_table"][:rows],
-            step["msa_seq_lens_cuda"][:rows],
-            n_valid[:num_tokens].contiguous(),
-            decode_query_len=qlen,
-            num_kv_heads=config.num_kv_heads,
-            init_blocks=config.init_blocks,
-            local_blocks=config.local_blocks,
-            max_tiles=max_tiles,
-            scratch=bufs[0],
-            counters=bufs[1],
-        )
+        return table.permute(1, 0, 2)
 
 
 class M3SpecStepFold:
@@ -4516,9 +3661,6 @@ def _static_tokens_per_step(spec_config) -> Optional[int]:
     return int(spec_config.get_runtime_tokens_per_gen_step(get_static_draft_len(spec_config)))
 
 
-_DRAFT_LOWM_BUILT: set = set()
-
-
 def _build_speculation(shell, model_config: ModelConfig):
     """The drafter config, the drafter and the worker of one-model standalone DSpark (``dspark.build_dspark``: the
     in-tree drafter and worker)."""
@@ -4526,10 +3668,7 @@ def _build_speculation(shell, model_config: ModelConfig):
     return _dspark.build_dspark(shell, model_config)
 
 
-def _runtime_hooks(
-    spec_fold: Optional[M3SpecStepFold],
-    long_context_graph_tokens: Optional[int] = LONG_CONTEXT_GRAPH_TOKENS,
-) -> runtime_hooks_compat.RuntimeHooks:
+def _runtime_hooks(spec_fold: Optional[M3SpecStepFold]) -> runtime_hooks_compat.RuntimeHooks:
     """The step-loop hooks this target opts into, built for this engine: a requested hook the engine does not have is
     classified and dropped (``runtime_hooks_compat``), and reaches the engine unchanged once it has it.
 
@@ -4572,8 +3711,6 @@ def _runtime_hooks(
         skip_unchanged_draft_pool_offsets=True,
         incremental_block_table=True,
     )
-    if long_context_graph_tokens is not None:
-        msa["long_context_graph_tokens"] = long_context_graph_tokens
     return runtime_hooks_compat.build(
         dict(
             pack_step_inputs=True,
@@ -4625,6 +3762,10 @@ class ModelingV2MiniMaxM31FlashNvfp4Sm103Tp16(
             f"{''.join(map(str, torch.cuda.get_device_capability()))}"
         )
         set_require(resolved_mode(type(self)) is ModelingV2Mode.REQUIRE)
+        # Before any kernel is built: the MSA metadata stages a Q8KV4 decode plan for every generation step, and its
+        # score kernel polls the index Q the QKV producer fold writes (reading it early, with double-buffered maxima).
+        msa_v1_indexer.arm_decode_plans()
+        m31_msa_indexer_v2.arm_qpoll_default(early_q=True, maxima_dbuf=True)
         model_config = _text_model_config(model_config)
         # Everything below runs on the attention group's TP8 mapping; the routed experts of the decode layer and their
         # boundary span the 16 ranks (hybrid.py).
@@ -4676,12 +3817,9 @@ class ModelingV2MiniMaxM31FlashNvfp4Sm103Tp16(
         ):
             self.boundary_pack_fold.tail_fold = True
             self.spec_worker.arm_step_tail_fold(self.boundary_pack_fold)
-        self.runtime_hooks = _runtime_hooks(spec_fold, self.model.long_context_graph_tokens)
+        self.runtime_hooks = _runtime_hooks(spec_fold)
         _log_tailbk(self.spec_worker)
-        _install_topp_det()
-        _install_softmax_mc()
-        _install_rej_mc()
-        _arm_padding_rowfill()
+        _install_sampling_overrides()
 
     def load_weights(self, weights: Dict, *args, **kwargs) -> None:
         _weights.MODEL_WEIGHTS.load(self, weights)
@@ -4702,9 +3840,7 @@ class ModelingV2MiniMaxM31FlashNvfp4Sm103Tp16(
         speculation also the fused draft loop's head copy and the drafter linears' low-M kernels."""
         super().cache_derived_state()
         self.model.post_load_weights()
-        _prebuild_topp_det()
-        _prebuild_softmax_mc()
-        _prebuild_rej_mc()
+        _prebuild_sampling()
         if self.spec_worker is not None:
             if hasattr(self.spec_worker, "hybrid_facts"):
                 # The worker's verify head spans the 16 ranks (dspark.py, vocabulary head over world 16).
