@@ -595,6 +595,16 @@ def collectSlurmTimeoutEvidence(def pipeline, Map remote, String remoteLogPath, 
     }
 }
 
+// A successful SLURM verdict stands only on the results its final copy brought back: a
+// results.xml left by a progress snapshot may be partial.
+def requireFinalSlurmResults(String stageName, String finalXmlMarker) {
+    if (!fileExists(finalXmlMarker) || !fileExists("${stageName}/results.xml") ||
+            !readFile("${stageName}/results.xml").trim()) {
+        throw new InfraFailure("The final test results of ${stageName} were not copied back; refusing to report success.",
+            null, InfraFailure.TRANSIENT, InfraFailure.SLURM, "<typed:slurm-final-results-missing>")
+    }
+}
+
 def uploadPhaseTimeline(String llmSrc, String timelineFile, String stageName, String executionMode, String postTag = "", List extraEnv = []) {
     if (!llmSrc || !timelineFile) {
         return
@@ -3335,6 +3345,8 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                 def srunAccountArg = slurmAccountMatch.find() ? "-A ${slurmAccountMatch.group(1)} " : ""
                 def sshStatCmd = Utils.sshUserCmd(remote, "\"srun --overlap ${srunAccountArg}--quiet --jobid='${slurmJobId}' --ntasks=1 stat -c %Y '${remoteWorkspaceTrk}/results.xml' || echo 0\"")
                 def scpXmlCmd = scpFromRemoteCmd(remote, "${remoteWorkspaceTrk}/*results*.xml", "${stageName}/")
+                // Written only when the final copy of the result XMLs succeeds.
+                def finalXmlMarker = "${stageName}/.final-xml-copied"
                 def scpUnfinishedCmd = scpFromRemoteCmd(remote, "${remoteWorkspaceTrk}/unfinished_test.txt", "${stageName}/")
                 // run_tests.py's merged rerun report; results*.xml above does not match it.
                 def scpRerunReportCmd = scpFromRemoteCmd(remote, "${remoteWorkspaceTrk}/rerun_results.xml", "${stageName}/")
@@ -3410,8 +3422,9 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                             ${scpRerunReportCmd} || echo "[PROGRESS-UPLOAD] ${stageName}: no rerun report to fetch"
                             ${scpPhaseTimelineCmd} || echo "[PROGRESS-UPLOAD] ${stageName}: no phase_timeline.jsonl to fetch"
                             ${sshRefreshCacheCmd}
+                            rm -f '${finalXmlMarker}'
                             for _attempt in 1 2 3; do
-                                ${scpXmlCmd} && break
+                                ${scpXmlCmd} && { touch '${finalXmlMarker}'; break; }
                                 [ \$_attempt -lt 3 ] && echo "[PROGRESS-UPLOAD] ${stageName}: scp xml failed, retry \$_attempt/3" && sleep 10
                             done || true
                             _unfinished_ok=0
@@ -3460,6 +3473,7 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                     // ... and re-confirm success, so a transient read blip on a job
                     // that actually passed doesn't fail the stage.
                     if (jobState == null && slurmState == "COMPLETED") {
+                        requireFinalSlurmResults(stageName, finalXmlMarker)
                         echo "[INFRA-RETRY] ${stageName}: verdict unreadable but sacct reports COMPLETED for ${slurmJobId}; treating as success."
                         return
                     }
@@ -3546,6 +3560,7 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                     echo "[INFRA-RETRY] ${stageName}: SLURM job ${slurmJobId} state=${slurmState ?: 'unknown'}, exit=${jobExit ?: 'unknown'}; deferring to classifier."
                     throw jobFailure
                 }
+                requireFinalSlurmResults(stageName, finalXmlMarker)
             }
             echo "Finished test stage execution."
             }  // end CloudManager.withSlurmFrontendFailover
@@ -3831,7 +3846,7 @@ def trimForStageList(stageNameList)
     if (stageNameList == null) {
         return null
     }
-    trimedList = []
+    def trimedList = []
     stageNameList.each { stageName ->
         trimedList.add(stageName.trim().replaceAll('\\\\', ''))
     }
@@ -4039,14 +4054,12 @@ def BOLT_PROFILE_REF = "bolt_profile_ref"
 def BOLT_PUBLISH_VARIANT = "bolt_publish_variant"
 @Field
 def BOLT_PROFILE_BRANCH = "bolt_profile_branch"
-// Hoisted out of globalVars into BINDING variables in launchTestJobs. globalVars
-// is not a parameter of runLLMTestlistWithSbatch or runLLMTestlistOnPlatformImpl,
-// so reading it inside them throws MissingPropertyException; Build.groovy handles
-// BOLT_CONSUME_ENABLED the same way.
+// BOLT settings resolved from globalVars before dispatching test branches.
 BOLT_PINNED_REF = ""
 BOLT_TEST_BOLTED_TARBALL = false
 // Release scripts repository as [url: ..., commit: ...], resolved by L0_MergeRequest.
 TRTLLM_RELEASE_REPO = null
+@Field
 def globalVars = [
     (GITHUB_PR_API_URL): null,
     (CACHED_CHANGED_FILE_LIST): null,
@@ -4214,7 +4227,9 @@ def classifyRunTestsFailure(def pipeline, Throwable error, String stageName, Str
     return FailureClassifier.classify(error, scope, evidence)
 }
 
-def preservePrimaryFailure(Throwable primaryError, Closure actions)
+// agentLossWins: terminal verdicts may replace primaryError, so propagate a secondary
+// agent loss unless primaryError is itself an interruption.
+def preservePrimaryFailure(Throwable primaryError, boolean agentLossWins=false, Closure actions)
 {
     try {
         actions()
@@ -4222,6 +4237,7 @@ def preservePrimaryFailure(Throwable primaryError, Closure actions)
         // Post-processing failures must not replace the failure that triggered them.
         // K8s node removal is secondary; control and unknown interruptions still win.
         if (primaryError == null || FailureClassifier.classify(e, InfraFailure.K8S) instanceof PipelineInterruption) throw e
+        if (agentLossWins && !FailureClassifier.hasInterruption(primaryError) && FailureClassifier.hasInterruption(e)) throw e
         // Keep agent loss on the primary so outer handlers do not retry on a dead dispatcher.
         FailureClassifier.attachAgentLoss(primaryError, e)
         echo "[INFRA-RETRY] Secondary failure while handling ${primaryError}:\n${Utils.getStackTrace(e)}"
@@ -6166,6 +6182,7 @@ def runLLMTestlistOnPlatformImpl(pipeline, platform, testList, config=VANILLA_CO
     {
         def runTestsExitCode = 0
         def runTestsError = null
+        boolean agentLossWins = true
         def infraDryRun = isInfraDryRun()
         if (infraDryRun) {
             testList = INFRA_DRY_RUN_TEST_CONTEXT
@@ -6323,18 +6340,23 @@ def runLLMTestlistOnPlatformImpl(pipeline, platform, testList, config=VANILLA_CO
                         """
                     }
                 } catch (InterruptedException e) {
+                    runTestsError = e
                     throw e
                 } catch (Exception e) {
+                    runTestsError = e
                     runTestsExitCode = shStepExitCode(e)
+                    agentLossWins = !(runTestsExitCode in [
+                        RUN_TESTS_EXIT_TESTS_FAILED, RUN_TESTS_EXIT_TESTS_NOT_RERUN])
                     if (runTestsExitCode == null) {
                         throw e
                     }
-                    runTestsError = e
                     // Timeout records of every pytest session run_tests.py ran, for the
                     // timeout XML generated below.
                     collectOriginatingStepTimeoutEvidence(pipeline, e, stageName)
                 } finally {
-                    removeCheckpointNetrc(pipeline, watcher.netrcDir)
+                    preservePrimaryFailure(runTestsError, agentLossWins) {
+                        removeCheckpointNetrc(pipeline, watcher.netrcDir)
+                    }
                 }
                 if (runTestsExitCode != 0) {
                     // Turn "[${stageName}] Run Pytest" red now; the terminal error is
@@ -6363,13 +6385,15 @@ def runLLMTestlistOnPlatformImpl(pipeline, platform, testList, config=VANILLA_CO
         }
 
         // Upload the rerun report that run_tests.py generated
-        if (fileExists("${WORKSPACE}/${stageName}/rerun_results.html")) {
-            trtllm_utils.uploadArtifacts(
-                "${WORKSPACE}/${stageName}/rerun_results.html",
-                "${testResultsDirTarget('rerun_reports')}${stageName}_rerun_results.html",
-                "aws"
-            )
-            echo "Test rerun report: ${trtllm_utils.llmArtifactsBrowseUrl('aws', "${UPLOAD_PATH}/rerun_reports/${stageName}_rerun_results.html")}"
+        preservePrimaryFailure(runTestsError, agentLossWins) {
+            if (fileExists("${WORKSPACE}/${stageName}/rerun_results.html")) {
+                trtllm_utils.uploadArtifacts(
+                    "${WORKSPACE}/${stageName}/rerun_results.html",
+                    "${testResultsDirTarget('rerun_reports')}${stageName}_rerun_results.html",
+                    "aws"
+                )
+                echo "Test rerun report: ${trtllm_utils.llmArtifactsBrowseUrl('aws', "${UPLOAD_PATH}/rerun_reports/${stageName}_rerun_results.html")}"
+            }
         }
 
         // Unguarded error() on purpose -- catchError here would swallow the
@@ -6391,7 +6415,10 @@ def runLLMTestlistOnPlatformImpl(pipeline, platform, testList, config=VANILLA_CO
             throw runTestsInfraFailure
         }
 
-        def unfinishedTests = generateTimeoutTestResultXml(pipeline, stageName)
+        def unfinishedTests = false
+        preservePrimaryFailure(runTestsError, agentLossWins) {
+            unfinishedTests = generateTimeoutTestResultXml(pipeline, stageName)
+        }
         if (runTestsExitCode in [RUN_TESTS_EXIT_TESTS_FAILED, RUN_TESTS_EXIT_TESTS_NOT_RERUN] &&
                 refreshFailedTestWaives(llmSrc, stageName, [testDbList: testDBList], prefetchedReads)) {
             return
@@ -6401,7 +6428,7 @@ def runLLMTestlistOnPlatformImpl(pipeline, platform, testList, config=VANILLA_CO
             error "Some tests still failed after rerun attempts, please check the test report."
         }
 
-        if (unfinishedTests) {
+        if (unfinishedTests || fileExists("${stageName}/results-timeout.xml")) {
             error "Some tests terminated unexpectedly, please check the test report."
         }
 
@@ -6409,9 +6436,10 @@ def runLLMTestlistOnPlatformImpl(pipeline, platform, testList, config=VANILLA_CO
             error "Some tests failed and were not eligible for rerun under this stage's rerun policy (the rerun list log says why), please check the test report."
         }
 
-        // Render/collection and internal errors stay retryable.
+        // Classify only the deciding failure evidence, not the step's echoed signature list.
         if (runTestsExitCode != 0) {
-            error "run_tests.py failed before the tests completed (exit code ${runTestsExitCode}), please check the stage log."
+            throw classifyRunTestsFailure(
+                pipeline, runTestsError, stageName, retryContext?.scope ?: InfraFailure.K8S)
         }
     }
 
@@ -6911,7 +6939,7 @@ def checkStageNameSet(stageNames, jobKeys, paramName) {
 }
 
 def checkStageName(stageNames) {
-    invalidStageName = stageNames.findAll { !(it ==~ /[-\+\w\[\]]+/) }
+    def invalidStageName = stageNames.findAll { !(it ==~ /[-\+\w\[\]]+/) }
     if (invalidStageName) {
         throw new Exception("Invalid stage name: [${invalidStageName}], we only support chars '-+_[]0-9a-zA-Z' .")
     }
@@ -7744,7 +7772,7 @@ def launchTestJobs(pipeline, testFilter, globalVars)
     docBuildConfigs = [
         "CPU-Build_Docs": [docBuildSpec, {
             sh "rm -rf **/*.xml *.tar.gz"
-            runLLMDocBuild(pipeline, config=VANILLA_CONFIG, versionOverride)
+            runLLMDocBuild(pipeline, VANILLA_CONFIG, versionOverride)
         }],
     ]
 

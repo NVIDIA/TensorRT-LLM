@@ -415,8 +415,10 @@ def _refuse_speculation_next_to_connector(
 
     Rejected draft tokens free page slots that the next allocating request
     takes, but the connector only learns of appended pages, so it would keep
-    addressing a slot another request owns. The speculative-prefill-only mode
-    and a capacity-only connector, which registers no KV pages, are exempt.
+    addressing a slot another request owns. The speculative-prefill-only mode,
+    a capacity-only connector, which registers no KV pages, and DSpark on a
+    context-only server, which never rejects a draft and recomputes its drafter
+    window on a prefix hit, are exempt.
 
     Args:
         spec_config: The resolved speculative config, or None.
@@ -428,15 +430,19 @@ def _refuse_speculation_next_to_connector(
         NotImplementedError: If speculation would run next to a KV-moving
             connector outside the speculative-prefill-only mode.
     """
+    context_only_dspark = (connector.context_only is True
+                           and spec_config is not None
+                           and spec_config.spec_dec_mode.is_dspark())
     if (spec_config is None or (spec_config.max_draft_len or 0) <= 0
             or use_kv_cache_manager_v2 is not True or speculative_prefill_only
-            or connector.capacity_only):
+            or context_only_dspark or connector.capacity_only):
         return
     raise NotImplementedError(
         "KV connector is not supported with speculative decoding. "
         "One-model MTP or EAGLE3 is supported on a disaggregated "
         "context server when the connector scheduler and worker "
-        "both declare supports_speculative_prefill=True. Otherwise "
+        "both declare supports_speculative_prefill=True, and DSpark on a "
+        "server with kv_connector_config.context_only=True. Otherwise "
         "disable speculative decoding to run a connector.")
 
 
@@ -1677,6 +1683,7 @@ def _create_py_executor(
                 connector_worker,
                 connector_scheduler,
                 enable_attention_dp=mapping.enable_attention_dp,
+                context_only=kv_connector_config.context_only,
                 speculative_prefill_only=speculative_prefill_only)
         except Exception as e:
             logger.error(f"Error instantiating connector: {e}")
