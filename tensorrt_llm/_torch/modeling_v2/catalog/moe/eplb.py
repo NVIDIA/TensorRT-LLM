@@ -533,6 +533,8 @@ class EplbLayer:
         # own stream, which joins the forward's only when the layer is closed, so they
         # must outlive the caller's references until then.
         self._counted_ids: list[torch.Tensor] = []
+        # Alltoall: the gathered histogram, which the balancer sums on its own stream.
+        self._gathered_statistic: Optional[torch.Tensor] = None
 
     @classmethod
     def register(
@@ -721,11 +723,13 @@ class EplbLayer:
     def gathered(self, statistic: torch.Tensor) -> None:
         """Alltoall: hand the balancer every rank's histogram, `[ep_size, num_experts]`, as
         the dispatch that carried `local_statistic` returns it. The balancer places by
-        their sum."""
+        their sum. The layer keeps `statistic` until it is closed, as the balancer may sum it
+        on its own stream after the caller drops it."""
         assert self.alltoall and self._count_closed and not self._gathered, (
             "gathered() takes the histogram local_statistic() handed the dispatch, once"
         )
         self.balancer_layer.update_statistic_with_gathered_statistic(statistic)
+        self._gathered_statistic = statistic
         self._gathered = True
 
     def release(self) -> None:
