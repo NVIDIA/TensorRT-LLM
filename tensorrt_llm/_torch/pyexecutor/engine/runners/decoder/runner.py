@@ -794,11 +794,12 @@ class DecoderRunner(ScheduledModelRunner):
         )
         assert kv_cache_manager is not None, "the legacy runner requires a KV cache manager"
         semantic_requests = scheduled_requests
+        without_logits = bool(getattr(self._config, "without_logits", False))
         output_plan = (
             ContextLogitsPlan.for_batch(
                 self._context_logits_heads,
                 semantic_requests,
-                is_spec_decode=self._config.is_spec_decode or enable_spec_decode,
+                is_spec_decode=without_logits or enable_spec_decode,
                 returns_full_context_logits=getattr(
                     self._model, "returns_full_context_logits", False
                 ),
@@ -1127,7 +1128,7 @@ class DecoderRunner(ScheduledModelRunner):
                 # Earlier pipeline stages hold placeholder logits; the last
                 # stage's context logits reach them as a result diff.
                 and self._mapping.is_last_pp_rank()
-                and not (self._config.is_spec_decode or enable_spec_decode)
+                and not without_logits
                 and isinstance(outputs, dict)
                 and _holds_token_rows(outputs.get("logits"))
                 and not outputs.get("context_logits_handled", False)
@@ -1284,7 +1285,22 @@ class DecoderRunner(ScheduledModelRunner):
 
         # If we have special gather_ids, gather the logits
         if gather_ids is not None:
-            outputs["logits"] = logits[gather_ids]
+            mapping = getattr(self, "_mapping", None)
+            if (
+                gather_context_logits
+                and not is_dummy
+                and (mapping is None or mapping.is_last_pp_rank())
+                and _holds_token_rows(logits)
+                and not outputs.get("context_logits_handled", False)
+            ):
+                outputs = {
+                    **outputs,
+                    "logits": logits[gather_ids],
+                    FULL_CONTEXT_LOGITS_KEY: logits,
+                    "context_logits_handled": True,
+                }
+            else:
+                outputs["logits"] = logits[gather_ids]
 
         # Sample at the tail of the forward pass, so that under CUDA graph
         # capture the sampling kernels are recorded as part of this graph. The
@@ -1455,13 +1471,12 @@ class DecoderRunner(ScheduledModelRunner):
                     )
                 else:
                     # Generation rows are laid out at the static admission
-                    # width, so that is the stride between requests, while
-                    # only the leading beam_width rows hold live beams under
-                    # a variable beam width array. Advancing the offset by the
-                    # narrower width would make every request after the first
-                    # rewrite another request's logits rows in place.
+                    # width times the verification step count (1 + draft_len),
+                    # while only the leading beam_width rows per step hold live
+                    # beams under a variable beam width array.
                     beam_width = request.get_beam_width_by_iter(for_next_iteration=False)
-                    row_stride = request.py_beam_width
+                    draft_tokens = getattr(request, "py_draft_tokens", None) or ()
+                    row_stride = (1 + len(draft_tokens)) * request.py_beam_width
 
                 logits_processors = getattr(request, "py_logits_post_processors", None)
                 if logits_processors:

@@ -74,8 +74,15 @@ class HandleLogits:
                     llm_req.py_result.append_generation_logits(
                         logits_view.unsqueeze(1))
 
-        total_context_logits = num_context_logits_prefix_sum[-1]
-        for batch_index, llm_req in enumerate(generation_requests):
+        logits_offset = num_context_logits_prefix_sum[-1]
+        for llm_req in generation_requests:
+            draft_tokens = getattr(llm_req, "py_draft_tokens", None) or ()
+            num_steps = 1 + len(draft_tokens)
+            req_beam_width = getattr(llm_req, "py_beam_width", beam_width)
+            row_stride = num_steps * req_beam_width
+            logits_begin = logits_offset
+            logits_offset += row_stride
+
             if llm_req.state == LlmRequestState.GENERATION_COMPLETE:
                 # With the overlap scheduler, a request that stopped on its
                 # previous token (end id, stop words) is still in this batch,
@@ -85,10 +92,8 @@ class HandleLogits:
                     llm_req.set_exclude_last_generation_logits(False)
                 continue
 
-            logits_begin = total_context_logits + batch_index * beam_width
-            logits_end = logits_begin + beam_width
-
             if llm_req.py_return_generation_logits:
+                logits_end = logits_begin + beam_width
                 logits_view = logits[logits_begin:logits_end].reshape(
                     1, beam_width, -1)
                 llm_req.py_result.append_generation_logits(logits_view)
