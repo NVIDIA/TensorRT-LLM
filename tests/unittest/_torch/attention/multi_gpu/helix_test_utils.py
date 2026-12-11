@@ -48,6 +48,20 @@ _REUSABLE_WORLD_SIZES = frozenset((2, 4))
 # Pytest and CBTS update these for every case. They do not configure Helix, and
 # including them in the signature would force a worker restart before every case.
 _CASE_SCOPED_ENVIRONMENT_KEYS = frozenset(("CBTS_TEST_ID", "PYTEST_CURRENT_TEST"))
+_JIT_SHARE_INSTALLATION_ENVIRONMENT_KEYS = frozenset(
+    (
+        "DG_JIT_CACHE_DIR",
+        "DG_JIT_NVCC_COMPILER",
+        "TLLM_JIT_SHARE_DEFAULT",
+        "TLLM_JIT_SHARE_DIR",
+        "TLLM_JIT_SHARE_NVCC",
+        "TLLM_JIT_SHARE_PROCESS",
+        "TLLM_JIT_SHARE_SALT",
+    )
+)
+_FLASHINFER_WORKSPACE_ENVIRONMENT_KEYS = frozenset(
+    ("FLASHINFER_WORKSPACE_BASE", "TRTLLM_FLASHINFER_WORKSPACE_MANAGED")
+)
 _ResultT = TypeVar("_ResultT")
 
 
@@ -102,6 +116,16 @@ def _pool_process_signature(state: _PoolProcessState) -> _PoolProcessSignature:
     )
 
 
+def _capture_worker_local_environment() -> dict[str, str]:
+    """Keep environment handles backed by resources owned by this worker."""
+    keys: set[str] = set()
+    if "TLLM_JIT_SHARE_PROCESS" in os.environ:
+        keys.update(_JIT_SHARE_INSTALLATION_ENVIRONMENT_KEYS)
+    if os.environ.get("TRTLLM_FLASHINFER_WORKSPACE_MANAGED") == "1":
+        keys.update(_FLASHINFER_WORKSPACE_ENVIRONMENT_KEYS)
+    return {key: os.environ[key] for key in keys if key in os.environ}
+
+
 def _initialize_mpi_worker(
     python_path: tuple[str, ...],
     environment: tuple[tuple[str, str], ...],
@@ -109,9 +133,11 @@ def _initialize_mpi_worker(
     temporary_directory: str | None,
 ) -> None:
     """Replace MPI-launch state with the parent state captured for this pool."""
+    worker_local_environment = _capture_worker_local_environment()
     sys.path[:] = python_path
     os.environ.clear()
     os.environ.update(environment)
+    os.environ.update(worker_local_environment)
     os.chdir(working_directory)
     tempfile.tempdir = temporary_directory
 
