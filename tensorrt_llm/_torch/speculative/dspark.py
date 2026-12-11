@@ -1595,6 +1595,8 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
             force_base = min(int_part + 1, K + 1)
             if frac_part > 0.0 and force_base < K + 1:
                 self._ensure_force_accept_rng_state(device)
+                # Advance before acceptance so CUDA Graph replay also advances the RNG when the
+                # Markov chain supplies the next inputs directly.
                 self._force_accept_rng_counter += 1
                 force_frac = frac_part
         force = dict(
