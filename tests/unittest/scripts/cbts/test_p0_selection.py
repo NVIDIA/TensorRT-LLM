@@ -692,7 +692,7 @@ def test_visualgen_single_file_edit_respects_ignore_and_keeps_one_cpu_split():
     from cbts.blocks import _kept_entries_for_stage, compute_stage_split_counts, load_durations
 
     index = YAMLIndex.load(REPO_ROOT / "tests/integration/test_lists/test-db")
-    stages = parse_stages_from_groovy(REPO_ROOT / "jenkins/L0_Test.groovy")
+    stages = parse_stages(REPO_ROOT / "jenkins/scripts/test_stage_configs.json")
     durations = load_durations(REPO_ROOT / "tests/integration/defs/.test_durations")
     block_by_key = {(b.yaml_stem, b.block_index): b for b in index.blocks}
 
