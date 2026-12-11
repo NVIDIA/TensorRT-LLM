@@ -463,16 +463,10 @@ def _build_tool_strict_guided_decoding_params(tools, tool_parser_name):
     ``structure_info()`` and the tool's ``parameters`` schema, then returns
     a ``GuidedDecodingParams`` with the structural tag format.
 
-    Returns None if no tool has strict=True or the parser doesn't support
-    structural tags.
+    Custom parsers may supply a server-side strict default. Otherwise returns
+    None if no tool has strict=True or the parser doesn't support structural tags.
     """
     if not tools or not tool_parser_name:
-        return None
-
-    # Check if any tool has strict=True
-    has_strict = any(tool.function.strict for tool in tools
-                     if tool.function.strict)
-    if not has_strict:
         return None
 
     tool_parser_cls = ToolParserFactory.parsers.get(tool_parser_name.lower())
@@ -491,6 +485,10 @@ def _build_tool_strict_guided_decoding_params(tools, tool_parser_name):
                                      format=custom_format)
         return GuidedDecodingParams(structural_tag=resp_format.model_dump_json(
             by_alias=True, exclude_none=True))
+    # Custom formats can apply a server-side default when strict is omitted;
+    # generic parsers still require an explicit client opt-in.
+    if not any(tool.function.strict for tool in tools):
+        return None
     if not parser.supports_structural_tag():
         logger.warning(
             "Tool parser '%s' does not support structural tags, "
@@ -2835,10 +2833,9 @@ class OpenAIServer(_VideoRoutesMixin):
                 tool_parser_name=self.tool_parser,
                 has_tools=bool(request.tools) or bool(dynamic_tools))
             if self.tool_parser and all_tools:
-                # When strict=True on any tool, apply constrained decoding
-                # via structural tags (only if response_format doesn't already
-                # set guided decoding). Dynamic tools must be in the grammar
-                # too, or their calls would be masked out.
+                # Apply tool constraints via structural tags when requested by
+                # the client or parser default (unless response_format already
+                # sets guided decoding). Include dynamic tools too.
                 if sampling_params.guided_decoding is None and not required_tool_grammar:
                     if (forced_tool_name is not None
                             and _parser_extracts_forced_tool_calls(
@@ -2869,9 +2866,8 @@ class OpenAIServer(_VideoRoutesMixin):
                                 status_code=HTTPStatus.BAD_REQUEST)
                         sampling_params.guided_decoding = forced_guided
                     else:
-                        # Strict-tools path: structural tags with the existing
-                        # ``triggered_tags`` semantics. Engages only when at
-                        # least one tool has ``strict=True``.
+                        # Strict-tools path: structural tags with triggered_tags
+                        # semantics; the parser may supply a default for omitted strict.
                         strict_guided = _build_tool_strict_guided_decoding_params(
                             all_tools, self.tool_parser)
                         if strict_guided is not None:

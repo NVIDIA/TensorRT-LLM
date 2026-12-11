@@ -3249,6 +3249,8 @@ def _serve_coordinator_and_fleet(disagg_cfg, config_file,
             request_timeout_secs=request_timeout)
         logger.info(f"Coordinator serving on {public_host}:{coord_port} "
                     f"(uds={coord_uds}) (fleet on public port {public_port})")
+        if os.getenv("TRTLLM_DISAGG_SERVER_DISABLE_GC", "1") == "1":
+            gc.disable()
         set_lifecycle_phase("serving")
 
         async def _serve_and_monitor():

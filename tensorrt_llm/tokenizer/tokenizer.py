@@ -560,8 +560,16 @@ class TransformersTokenizer(TokenizerBase):
             last_new_tokens + pending_tokens,
             skip_special_tokens=skip_special_tokens,
             spaces_between_special_tokens=spaces_between_special_tokens)
-        if not flush and (len(curr_new_text.rstrip()) <= len(
-                last_new_text.rstrip()) or curr_new_text.endswith("�")):
+        # Kimi's byte decoder preserves trailing whitespace, so emit it
+        # immediately rather than buffering pending whitespace tokens.
+        byte_level_kimi = (type(self.tokenizer).__name__ == "TikTokenTokenizer"
+                           and hasattr(self.tokenizer, "byte_decoder"))
+        compare_curr = curr_new_text if byte_level_kimi else curr_new_text.rstrip(
+        )
+        compare_last = last_new_text if byte_level_kimi else last_new_text.rstrip(
+        )
+        if not flush and (len(compare_curr) <= len(compare_last)
+                          or curr_new_text.endswith("�")):
             return prev_text, {
                 'last_new_tokens': last_new_tokens,
                 'pending_tokens': pending_tokens
