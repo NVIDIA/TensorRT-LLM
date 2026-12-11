@@ -3826,6 +3826,11 @@ def test_public_error_policy_categories_disagg_dynamo_and_logging(
             PublicErrorCategory.OVERLOAD,
         ),
         (
+            pb.common_pb2.ERROR_CODE_LORA_CONFLICT,
+            HTTPStatus.BAD_REQUEST,
+            PublicErrorCategory.CLIENT_FAULT,
+        ),
+        (
             pb.common_pb2.ERROR_CODE_LORA_LOAD_FAILED,
             HTTPStatus.BAD_REQUEST,
             PublicErrorCategory.CLIENT_FAULT,

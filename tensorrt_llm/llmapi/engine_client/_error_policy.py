@@ -25,7 +25,6 @@ __all__ = [
     "PublicErrorCategory",
     "format_engine_disconnected_message",
     "format_startup_rpc_error_message",
-    "is_logical_field_name",
     "sanitize_logical_field_name",
     "sanitize_public_client_message",
 ]
@@ -55,11 +54,6 @@ class PublicErrorCategory(enum.Enum):
     OVERLOAD = "overload"
     TRANSPORT = "transport"
     INTERNAL = "internal"
-
-
-def is_logical_field_name(field: str | None) -> bool:
-    """Return True when ``field`` is a valid dotted logical protobuf field path."""
-    return isinstance(field, str) and bool(_LOGICAL_FIELD_RE.fullmatch(field))
 
 
 def sanitize_logical_field_name(field: str | None) -> str | None:

@@ -57,149 +57,185 @@ __all__ = [
 
 logger = logging.getLogger(__name__)
 
-# Mapping from trtllm.engine.v1 ErrorCode to native-compatible HTTPStatus.
-_ERROR_CODE_HTTP_STATUS: dict[int, HTTPStatus] = {
-    pb.common_pb2.ERROR_CODE_UNSPECIFIED: HTTPStatus.INTERNAL_SERVER_ERROR,
-    pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT: HTTPStatus.BAD_REQUEST,
-    pb.common_pb2.ERROR_CODE_UNSUPPORTED: HTTPStatus.BAD_REQUEST,
-    pb.common_pb2.ERROR_CODE_CONTEXT_TOO_LONG: HTTPStatus.BAD_REQUEST,
-    pb.common_pb2.ERROR_CODE_DUPLICATE_HANDLE: HTTPStatus.INTERNAL_SERVER_ERROR,
-    pb.common_pb2.ERROR_CODE_OVERLOADED: HTTPStatus.SERVICE_UNAVAILABLE,
-    pb.common_pb2.ERROR_CODE_DRAINING: HTTPStatus.SERVICE_UNAVAILABLE,
-    pb.common_pb2.ERROR_CODE_LORA_NOT_LOADED: HTTPStatus.BAD_REQUEST,
-    pb.common_pb2.ERROR_CODE_LORA_CONFLICT: HTTPStatus.BAD_REQUEST,
-    pb.common_pb2.ERROR_CODE_LORA_LOAD_FAILED: HTTPStatus.BAD_REQUEST,
-    pb.common_pb2.ERROR_CODE_ENGINE_DEAD: HTTPStatus.SERVICE_UNAVAILABLE,
-    pb.common_pb2.ERROR_CODE_SLOW_CONSUMER: HTTPStatus.SERVICE_UNAVAILABLE,
-    pb.common_pb2.ERROR_CODE_BLOB_UNAVAILABLE: HTTPStatus.BAD_REQUEST,
-    pb.common_pb2.ERROR_CODE_INTERNAL: HTTPStatus.INTERNAL_SERVER_ERROR,
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class _ErrorCodePolicy:
+    """Single-source policy entry for a ``trtllm.engine.v1.ErrorCode`` value.
+
+    Path/signature-sensitive 4xx codes (``LORA_CONFLICT``, ``LORA_LOAD_FAILED``,
+    ``BLOB_UNAVAILABLE``, ``HANDOFF_INVALID``) and all non-client-fault codes keep
+    ``echo_message=False`` so external callers receive stable, endpoint/path-free text
+    while complete raw diagnostics stay in server-side logs.
+    """
+
+    http_status: HTTPStatus
+    category: PublicErrorCategory
+    public_message: str
+    echo_message: bool = False
+    allow_field: bool = False
+
+
+_DEFAULT_ERROR_POLICY = _ErrorCodePolicy(
+    HTTPStatus.INTERNAL_SERVER_ERROR,
+    PublicErrorCategory.INTERNAL,
+    PUBLIC_INTERNAL_ERROR_MESSAGE,
+)
+
+# Unified policy table covering every trtllm.engine.v1.ErrorCode.
+_ERROR_CODE_POLICY: dict[int, _ErrorCodePolicy] = {
+    pb.common_pb2.ERROR_CODE_UNSPECIFIED: _DEFAULT_ERROR_POLICY,
+    pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT: _ErrorCodePolicy(
+        HTTPStatus.BAD_REQUEST,
+        PublicErrorCategory.CLIENT_FAULT,
+        "Invalid request argument.",
+        echo_message=True,
+        allow_field=True,
+    ),
+    pb.common_pb2.ERROR_CODE_UNSUPPORTED: _ErrorCodePolicy(
+        HTTPStatus.BAD_REQUEST,
+        PublicErrorCategory.CLIENT_FAULT,
+        "Request feature or parameter is not supported by this engine.",
+        echo_message=True,
+        allow_field=True,
+    ),
+    pb.common_pb2.ERROR_CODE_CONTEXT_TOO_LONG: _ErrorCodePolicy(
+        HTTPStatus.BAD_REQUEST,
+        PublicErrorCategory.CLIENT_FAULT,
+        "Prompt exceeds the model's maximum context length.",
+        echo_message=True,
+        allow_field=True,
+    ),
+    pb.common_pb2.ERROR_CODE_DUPLICATE_HANDLE: _DEFAULT_ERROR_POLICY,
+    pb.common_pb2.ERROR_CODE_OVERLOADED: _ErrorCodePolicy(
+        HTTPStatus.SERVICE_UNAVAILABLE,
+        PublicErrorCategory.OVERLOAD,
+        "Engine is overloaded; please retry.",
+        allow_field=True,
+    ),
+    pb.common_pb2.ERROR_CODE_DRAINING: _ErrorCodePolicy(
+        HTTPStatus.SERVICE_UNAVAILABLE,
+        PublicErrorCategory.OVERLOAD,
+        "Engine is draining and not accepting new requests.",
+    ),
+    pb.common_pb2.ERROR_CODE_LORA_NOT_LOADED: _ErrorCodePolicy(
+        HTTPStatus.BAD_REQUEST,
+        PublicErrorCategory.CLIENT_FAULT,
+        "Requested LoRA adapter is not loaded.",
+        echo_message=True,
+        allow_field=True,
+    ),
+    pb.common_pb2.ERROR_CODE_LORA_CONFLICT: _ErrorCodePolicy(
+        HTTPStatus.BAD_REQUEST,
+        PublicErrorCategory.CLIENT_FAULT,
+        "Conflicting LoRA adapter configuration.",
+        allow_field=True,
+    ),
+    pb.common_pb2.ERROR_CODE_LORA_LOAD_FAILED: _ErrorCodePolicy(
+        HTTPStatus.BAD_REQUEST,
+        PublicErrorCategory.CLIENT_FAULT,
+        "Failed to load requested LoRA adapter.",
+        allow_field=True,
+    ),
+    pb.common_pb2.ERROR_CODE_ENGINE_DEAD: _ErrorCodePolicy(
+        HTTPStatus.SERVICE_UNAVAILABLE,
+        PublicErrorCategory.TRANSPORT,
+        PUBLIC_ENGINE_UNAVAILABLE_MESSAGE,
+    ),
+    pb.common_pb2.ERROR_CODE_SLOW_CONSUMER: _ErrorCodePolicy(
+        HTTPStatus.SERVICE_UNAVAILABLE,
+        PublicErrorCategory.OVERLOAD,
+        "Request aborted due to slow response consumption.",
+    ),
+    pb.common_pb2.ERROR_CODE_BLOB_UNAVAILABLE: _ErrorCodePolicy(
+        HTTPStatus.BAD_REQUEST,
+        PublicErrorCategory.CLIENT_FAULT,
+        "Referenced input blob is unavailable.",
+        allow_field=True,
+    ),
+    pb.common_pb2.ERROR_CODE_INTERNAL: _DEFAULT_ERROR_POLICY,
     # Disagg error codes (100..149)
-    pb.common_pb2.ERROR_CODE_DISAGG_UNAVAILABLE: HTTPStatus.SERVICE_UNAVAILABLE,
-    pb.common_pb2.ERROR_CODE_PHASE_NOT_SUPPORTED: HTTPStatus.BAD_REQUEST,
-    pb.common_pb2.ERROR_CODE_HANDOFF_INVALID: HTTPStatus.BAD_REQUEST,
-    pb.common_pb2.ERROR_CODE_UNSUPPORTED_IN_DISAGG: HTTPStatus.BAD_REQUEST,
-    pb.common_pb2.ERROR_CODE_ALREADY_EXISTS: HTTPStatus.CONFLICT,
-    pb.common_pb2.ERROR_CODE_PEER_INCOMPATIBLE: HTTPStatus.INTERNAL_SERVER_ERROR,
-    pb.common_pb2.ERROR_CODE_HANDOFF_NOT_FOUND: HTTPStatus.SERVICE_UNAVAILABLE,
-    pb.common_pb2.ERROR_CODE_PEER_UNREACHABLE: HTTPStatus.SERVICE_UNAVAILABLE,
-    pb.common_pb2.ERROR_CODE_KV_TRANSFER_FAILED: HTTPStatus.SERVICE_UNAVAILABLE,
-    pb.common_pb2.ERROR_CODE_KV_TRANSFER_TIMEOUT: HTTPStatus.GATEWAY_TIMEOUT,
+    pb.common_pb2.ERROR_CODE_DISAGG_UNAVAILABLE: _ErrorCodePolicy(
+        HTTPStatus.SERVICE_UNAVAILABLE,
+        PublicErrorCategory.OVERLOAD,
+        "Disaggregated serving is unavailable on this engine.",
+    ),
+    pb.common_pb2.ERROR_CODE_PHASE_NOT_SUPPORTED: _ErrorCodePolicy(
+        HTTPStatus.BAD_REQUEST,
+        PublicErrorCategory.CLIENT_FAULT,
+        "Requested disaggregated phase is not supported by this engine.",
+        echo_message=True,
+        allow_field=True,
+    ),
+    pb.common_pb2.ERROR_CODE_HANDOFF_INVALID: _ErrorCodePolicy(
+        HTTPStatus.BAD_REQUEST,
+        PublicErrorCategory.CLIENT_FAULT,
+        "Disaggregated handoff payload is invalid.",
+        allow_field=True,
+    ),
+    pb.common_pb2.ERROR_CODE_UNSUPPORTED_IN_DISAGG: _ErrorCodePolicy(
+        HTTPStatus.BAD_REQUEST,
+        PublicErrorCategory.CLIENT_FAULT,
+        "Requested feature is not supported in disaggregated mode.",
+        echo_message=True,
+        allow_field=True,
+    ),
+    pb.common_pb2.ERROR_CODE_ALREADY_EXISTS: _ErrorCodePolicy(
+        HTTPStatus.CONFLICT,
+        PublicErrorCategory.CLIENT_FAULT,
+        "Disaggregated request id already exists.",
+        echo_message=True,
+        allow_field=True,
+    ),
+    pb.common_pb2.ERROR_CODE_PEER_INCOMPATIBLE: _ErrorCodePolicy(
+        HTTPStatus.INTERNAL_SERVER_ERROR,
+        PublicErrorCategory.INTERNAL,
+        "Disaggregated peer configuration is incompatible.",
+    ),
+    pb.common_pb2.ERROR_CODE_HANDOFF_NOT_FOUND: _ErrorCodePolicy(
+        HTTPStatus.SERVICE_UNAVAILABLE,
+        PublicErrorCategory.OVERLOAD,
+        "Disaggregated handoff was not found or expired.",
+    ),
+    pb.common_pb2.ERROR_CODE_PEER_UNREACHABLE: _ErrorCodePolicy(
+        HTTPStatus.SERVICE_UNAVAILABLE,
+        PublicErrorCategory.OVERLOAD,
+        "Disaggregated peer is unreachable.",
+    ),
+    pb.common_pb2.ERROR_CODE_KV_TRANSFER_FAILED: _ErrorCodePolicy(
+        HTTPStatus.SERVICE_UNAVAILABLE,
+        PublicErrorCategory.OVERLOAD,
+        "KV cache transfer failed.",
+    ),
+    pb.common_pb2.ERROR_CODE_KV_TRANSFER_TIMEOUT: _ErrorCodePolicy(
+        HTTPStatus.GATEWAY_TIMEOUT,
+        PublicErrorCategory.OVERLOAD,
+        "KV cache transfer timed out.",
+    ),
 }
 
-# Codes that map to HTTP 400 (client/request fault).
-_CLIENT_FAULT_CODES: frozenset[int] = frozenset(
-    {
-        pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT,
-        pb.common_pb2.ERROR_CODE_UNSUPPORTED,
-        pb.common_pb2.ERROR_CODE_CONTEXT_TOO_LONG,
-        pb.common_pb2.ERROR_CODE_LORA_NOT_LOADED,
-        pb.common_pb2.ERROR_CODE_LORA_CONFLICT,
-        pb.common_pb2.ERROR_CODE_LORA_LOAD_FAILED,
-        pb.common_pb2.ERROR_CODE_BLOB_UNAVAILABLE,
-        pb.common_pb2.ERROR_CODE_PHASE_NOT_SUPPORTED,
-        pb.common_pb2.ERROR_CODE_HANDOFF_INVALID,
-        pb.common_pb2.ERROR_CODE_UNSUPPORTED_IN_DISAGG,
-    }
-)
 
-# Client-fault codes whose engine-provided text is actionable for callers.
-# Path/signature-sensitive 4xx codes (LORA_LOAD_FAILED, BLOB_UNAVAILABLE, HANDOFF_INVALID)
-# intentionally use static endpoint/path-free public messages instead of echoing raw text.
-_ECHO_CLIENT_MESSAGE_CODES: frozenset[int] = frozenset(
-    {
-        pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT,
-        pb.common_pb2.ERROR_CODE_UNSUPPORTED,
-        pb.common_pb2.ERROR_CODE_CONTEXT_TOO_LONG,
-        pb.common_pb2.ERROR_CODE_LORA_NOT_LOADED,
-        pb.common_pb2.ERROR_CODE_LORA_CONFLICT,
-        pb.common_pb2.ERROR_CODE_PHASE_NOT_SUPPORTED,
-        pb.common_pb2.ERROR_CODE_UNSUPPORTED_IN_DISAGG,
-        pb.common_pb2.ERROR_CODE_ALREADY_EXISTS,
-    }
-)
-
-_ERROR_CODE_CATEGORY: dict[int, PublicErrorCategory] = {
-    pb.common_pb2.ERROR_CODE_UNSPECIFIED: PublicErrorCategory.INTERNAL,
-    pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT: PublicErrorCategory.CLIENT_FAULT,
-    pb.common_pb2.ERROR_CODE_UNSUPPORTED: PublicErrorCategory.CLIENT_FAULT,
-    pb.common_pb2.ERROR_CODE_CONTEXT_TOO_LONG: PublicErrorCategory.CLIENT_FAULT,
-    pb.common_pb2.ERROR_CODE_DUPLICATE_HANDLE: PublicErrorCategory.INTERNAL,
-    pb.common_pb2.ERROR_CODE_OVERLOADED: PublicErrorCategory.OVERLOAD,
-    pb.common_pb2.ERROR_CODE_DRAINING: PublicErrorCategory.OVERLOAD,
-    pb.common_pb2.ERROR_CODE_LORA_NOT_LOADED: PublicErrorCategory.CLIENT_FAULT,
-    pb.common_pb2.ERROR_CODE_LORA_CONFLICT: PublicErrorCategory.CLIENT_FAULT,
-    pb.common_pb2.ERROR_CODE_LORA_LOAD_FAILED: PublicErrorCategory.CLIENT_FAULT,
-    pb.common_pb2.ERROR_CODE_ENGINE_DEAD: PublicErrorCategory.TRANSPORT,
-    pb.common_pb2.ERROR_CODE_SLOW_CONSUMER: PublicErrorCategory.OVERLOAD,
-    pb.common_pb2.ERROR_CODE_BLOB_UNAVAILABLE: PublicErrorCategory.CLIENT_FAULT,
-    pb.common_pb2.ERROR_CODE_INTERNAL: PublicErrorCategory.INTERNAL,
-    pb.common_pb2.ERROR_CODE_DISAGG_UNAVAILABLE: PublicErrorCategory.OVERLOAD,
-    pb.common_pb2.ERROR_CODE_PHASE_NOT_SUPPORTED: PublicErrorCategory.CLIENT_FAULT,
-    pb.common_pb2.ERROR_CODE_HANDOFF_INVALID: PublicErrorCategory.CLIENT_FAULT,
-    pb.common_pb2.ERROR_CODE_UNSUPPORTED_IN_DISAGG: PublicErrorCategory.CLIENT_FAULT,
-    pb.common_pb2.ERROR_CODE_ALREADY_EXISTS: PublicErrorCategory.CLIENT_FAULT,
-    pb.common_pb2.ERROR_CODE_PEER_INCOMPATIBLE: PublicErrorCategory.INTERNAL,
-    pb.common_pb2.ERROR_CODE_HANDOFF_NOT_FOUND: PublicErrorCategory.OVERLOAD,
-    pb.common_pb2.ERROR_CODE_PEER_UNREACHABLE: PublicErrorCategory.OVERLOAD,
-    pb.common_pb2.ERROR_CODE_KV_TRANSFER_FAILED: PublicErrorCategory.OVERLOAD,
-    pb.common_pb2.ERROR_CODE_KV_TRANSFER_TIMEOUT: PublicErrorCategory.OVERLOAD,
-}
-
-# Stable, endpoint-free default public messages keyed by ErrorCode.
-_ERROR_CODE_PUBLIC_MESSAGE: dict[int, str] = {
-    pb.common_pb2.ERROR_CODE_UNSPECIFIED: PUBLIC_INTERNAL_ERROR_MESSAGE,
-    pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT: "Invalid request argument.",
-    pb.common_pb2.ERROR_CODE_UNSUPPORTED: "Request feature or parameter is not supported by this engine.",
-    pb.common_pb2.ERROR_CODE_CONTEXT_TOO_LONG: "Prompt exceeds the model's maximum context length.",
-    pb.common_pb2.ERROR_CODE_DUPLICATE_HANDLE: PUBLIC_INTERNAL_ERROR_MESSAGE,
-    pb.common_pb2.ERROR_CODE_OVERLOADED: "Engine is overloaded; please retry.",
-    pb.common_pb2.ERROR_CODE_DRAINING: "Engine is draining and not accepting new requests.",
-    pb.common_pb2.ERROR_CODE_LORA_NOT_LOADED: "Requested LoRA adapter is not loaded.",
-    pb.common_pb2.ERROR_CODE_LORA_CONFLICT: "Conflicting LoRA adapter configuration.",
-    pb.common_pb2.ERROR_CODE_LORA_LOAD_FAILED: "Failed to load requested LoRA adapter.",
-    pb.common_pb2.ERROR_CODE_ENGINE_DEAD: PUBLIC_ENGINE_UNAVAILABLE_MESSAGE,
-    pb.common_pb2.ERROR_CODE_SLOW_CONSUMER: "Request aborted due to slow response consumption.",
-    pb.common_pb2.ERROR_CODE_BLOB_UNAVAILABLE: "Referenced input blob is unavailable.",
-    pb.common_pb2.ERROR_CODE_INTERNAL: PUBLIC_INTERNAL_ERROR_MESSAGE,
-    pb.common_pb2.ERROR_CODE_DISAGG_UNAVAILABLE: "Disaggregated serving is unavailable on this engine.",
-    pb.common_pb2.ERROR_CODE_PHASE_NOT_SUPPORTED: "Requested disaggregated phase is not supported by this engine.",
-    pb.common_pb2.ERROR_CODE_HANDOFF_INVALID: "Disaggregated handoff payload is invalid.",
-    pb.common_pb2.ERROR_CODE_UNSUPPORTED_IN_DISAGG: "Requested feature is not supported in disaggregated mode.",
-    pb.common_pb2.ERROR_CODE_ALREADY_EXISTS: "Disaggregated request id already exists.",
-    pb.common_pb2.ERROR_CODE_PEER_INCOMPATIBLE: "Disaggregated peer configuration is incompatible.",
-    pb.common_pb2.ERROR_CODE_HANDOFF_NOT_FOUND: "Disaggregated handoff was not found or expired.",
-    pb.common_pb2.ERROR_CODE_PEER_UNREACHABLE: "Disaggregated peer is unreachable.",
-    pb.common_pb2.ERROR_CODE_KV_TRANSFER_FAILED: "KV cache transfer failed.",
-    pb.common_pb2.ERROR_CODE_KV_TRANSFER_TIMEOUT: "KV cache transfer timed out.",
-}
-
-# Codes that allow an allowlisted logical ``field`` name on the public error.
-_PUBLIC_FIELD_CODES: frozenset[int] = _CLIENT_FAULT_CODES | frozenset(
-    {
-        pb.common_pb2.ERROR_CODE_ALREADY_EXISTS,
-        pb.common_pb2.ERROR_CODE_OVERLOADED,
-    }
-)
+def _error_code_policy(code: int) -> _ErrorCodePolicy:
+    return _ERROR_CODE_POLICY.get(int(code), _DEFAULT_ERROR_POLICY)
 
 
 def error_code_to_http_status(code: int) -> HTTPStatus:
     """Map trtllm.engine.v1.ErrorCode integer to HTTPStatus."""
-    return _ERROR_CODE_HTTP_STATUS.get(int(code), HTTPStatus.INTERNAL_SERVER_ERROR)
+    return _error_code_policy(code).http_status
 
 
 def error_code_to_category(code: int) -> PublicErrorCategory:
     """Map trtllm.engine.v1.ErrorCode integer to PublicErrorCategory."""
-    return _ERROR_CODE_CATEGORY.get(int(code), PublicErrorCategory.INTERNAL)
+    return _error_code_policy(code).category
 
 
 def error_code_to_public_message(code: int) -> str:
     """Return the stable, endpoint-free public message for ``code``."""
-    return _ERROR_CODE_PUBLIC_MESSAGE.get(int(code), PUBLIC_INTERNAL_ERROR_MESSAGE)
+    return _error_code_policy(code).public_message
 
 
 def is_client_fault_error_code(code: int) -> bool:
     """Return True if ErrorCode represents a 400 Bad Request client error."""
-    return int(code) in _CLIENT_FAULT_CODES
+    return _error_code_policy(code).http_status == HTTPStatus.BAD_REQUEST
 
 
 try:
@@ -355,17 +391,17 @@ def error_info_to_exception(
         else None
     )
 
-    if raw_field_name is not None and code in _PUBLIC_FIELD_CODES:
+    policy = _error_code_policy(code)
+    if raw_field_name is not None and policy.allow_field:
         field_name = sanitize_logical_field_name(raw_field_name)
     else:
         field_name = None
 
-    fallback_msg = error_code_to_public_message(code)
-    echo_message = code in _ECHO_CLIENT_MESSAGE_CODES and not engine_fatal
+    echo_message = policy.echo_message and not engine_fatal
     if echo_message:
-        public_msg = sanitize_public_client_message(raw_msg, fallback=fallback_msg)
+        public_msg = sanitize_public_client_message(raw_msg, fallback=policy.public_message)
     else:
-        public_msg = fallback_msg
+        public_msg = policy.public_message
 
     # Preserve complete raw diagnostics in server-side logs whenever the engine message
     # or field is withheld, or when the error is non-client-fault / fatal.
@@ -377,7 +413,7 @@ def error_info_to_exception(
             code_name = str(code)
         log_fn = (
             logger.error
-            if engine_fatal or error_code_to_category(code) == PublicErrorCategory.INTERNAL
+            if engine_fatal or policy.category == PublicErrorCategory.INTERNAL
             else logger.warning
         )
         log_fn(
