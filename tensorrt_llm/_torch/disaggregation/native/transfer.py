@@ -411,6 +411,7 @@ class MessageType:
     REGISTER_RANK_INFO = b"REGISTER_RANK_INFO"
     REGISTER_RANK_INFO_ACK = b"REGISTER_RANK_INFO_ACK"
     REGISTER_RANK_INFO_ERROR = b"REGISTER_RANK_INFO_ERROR"
+    REGISTER_RANK_INFO_RETRYABLE_ERROR = b"REGISTER_RANK_INFO_RETRYABLE_ERROR"
     AUX_AGENT_RESULT = b"AUX_AGENT_RESULT"
     CANCEL_SESSION = b"CANCEL_SESSION"
     SESSION_QUIESCED = b"SESSION_QUIESCED"
@@ -2981,88 +2982,116 @@ class Sender(SenderBase):
             return
         messenger = getattr(self, "_messenger", None)
         if messenger is not None:
-            messenger.send([send_id, *reply])
+            try:
+                messenger.send([send_id, *reply])
+            except Exception as e:
+                logger.warning(f"Sender: failed to send REGISTER_RANK_INFO reply: {e}")
 
     def _register_peer_rank(self, send_id: bytes, message: list[bytes]):
         if self._shutdown_requested:
-            return
-        torch.cuda.set_device(self._device_id)
-        CUASSERT(cudart.cudaSetDevice(self._device_id))
-        try:
-            ri: RankInfo = RankInfo.from_bytes(message[1])
-        except ValueError as e:
             self._send_register_rank_reply(
-                send_id, [MessageType.REGISTER_RANK_INFO_ERROR, str(e).encode("utf-8")]
+                send_id,
+                [MessageType.REGISTER_RANK_INFO_RETRYABLE_ERROR, b"sender is shutting down"],
             )
-            raise
-        agent_name = ri.instance_name + str(ri.instance_rank)
-        self._note_peer_heard(agent_name)
-        logger.debug(f"Loading remote transfer agent descriptor for peer '{agent_name}'")
-        # NIXL serializes descriptor load against submit internally. This lock
-        # closes the load-vs-shutdown window. Native direct senders also use
-        # peer leases to drain writes before replacing connection metadata.
-        with self._loaded_remote_agents_lock:
-            if self._shutdown_requested:
-                return
+            return
+        replied = False
+        try:
+            torch.cuda.set_device(self._device_id)
+            CUASSERT(cudart.cudaSetDevice(self._device_id))
             try:
-                self._registrar.register(ri.instance_name, ri.instance_rank, ri)
+                ri: RankInfo = RankInfo.from_bytes(message[1])
             except ValueError as e:
                 self._send_register_rank_reply(
                     send_id, [MessageType.REGISTER_RANK_INFO_ERROR, str(e).encode("utf-8")]
                 )
+                replied = True
                 raise
-            self.__dict__.setdefault("_peer_instance_names", {})[agent_name] = ri.instance_name
-            refresh_enabled = (
-                getattr(self, "_peer_refresh_enabled", False)
-                or getattr(self, "_recover_agent", None) is not None
-            )
-            peer_supports_bounce = getattr(self._agent, "peer_supports_bounce", None)
-            bounce_peer = (
-                getattr(self._agent, "bounce_enabled", False) is True
-                and agent_name in self._loaded_remote_agents
-                and (peer_supports_bounce is None or peer_supports_bounce(agent_name) is True)
-            )
-            if (
-                bounce_peer
-                and self._remote_agent_descriptors.get(agent_name) == ri.transfer_engine_info
-            ):
-                self._send_register_rank_reply(send_id, [MessageType.REGISTER_RANK_INFO_ACK])
-                return
-            if not refresh_enabled or bounce_peer:
-                self._agent.load_remote_agent(agent_name, ri.transfer_engine_info)
-                self._loaded_remote_agents.add(agent_name)
-                if refresh_enabled:
-                    self._remote_agent_descriptors[agent_name] = ri.transfer_engine_info
-            else:
-                descriptor = ri.transfer_engine_info
-                pending = self._deferred_remote_agents.get(agent_name)
+            agent_name = ri.instance_name + str(ri.instance_rank)
+            self._note_peer_heard(agent_name)
+            logger.debug(f"Loading remote transfer agent descriptor for peer '{agent_name}'")
+            # NIXL serializes descriptor load against submit internally. This lock
+            # closes the load-vs-shutdown window. Native direct senders also use
+            # peer leases to drain writes before replacing connection metadata.
+            with self._loaded_remote_agents_lock:
+                if self._shutdown_requested:
+                    self._send_register_rank_reply(
+                        send_id,
+                        [
+                            MessageType.REGISTER_RANK_INFO_RETRYABLE_ERROR,
+                            b"sender is shutting down",
+                        ],
+                    )
+                    replied = True
+                    return
+                try:
+                    self._registrar.register(ri.instance_name, ri.instance_rank, ri)
+                except ValueError as e:
+                    self._send_register_rank_reply(
+                        send_id, [MessageType.REGISTER_RANK_INFO_ERROR, str(e).encode("utf-8")]
+                    )
+                    replied = True
+                    raise
+                self.__dict__.setdefault("_peer_instance_names", {})[agent_name] = ri.instance_name
+                refresh_enabled = (
+                    getattr(self, "_peer_refresh_enabled", False)
+                    or getattr(self, "_recover_agent", None) is not None
+                )
+                peer_supports_bounce = getattr(self._agent, "peer_supports_bounce", None)
+                bounce_peer = (
+                    getattr(self._agent, "bounce_enabled", False) is True
+                    and agent_name in self._loaded_remote_agents
+                    and (peer_supports_bounce is None or peer_supports_bounce(agent_name) is True)
+                )
                 if (
-                    pending is not None
-                    or self._remote_agent_descriptors.get(agent_name) != descriptor
+                    bounce_peer
+                    and self._remote_agent_descriptors.get(agent_name) == ri.transfer_engine_info
                 ):
-                    if pending is None or pending[0] != descriptor:
-                        self._deferred_remote_agents[agent_name] = (descriptor, 0.0)
-                        # Earlier failures describe a descriptor the peer replaced.
-                        getattr(self, "_peer_load_failures", {}).pop(agent_name, None)
-                        disconnects = getattr(self, "_peer_disconnect_failures", None)
-                        if disconnects is not None:
-                            disconnects.pop(agent_name, None)
-                        getattr(self, "_peer_disconnect_heard_seq", {}).pop(agent_name, None)
-                        if not any(
-                            self._peer_instance_key(peer) == ri.instance_name
-                            for peer in (disconnects or ())
-                        ):
-                            getattr(self, "_instance_disconnect_failures", {}).pop(
-                                ri.instance_name, None
-                            )
-                            getattr(self, "_instance_probe_hold_until", {}).pop(
-                                ri.instance_name, None
-                            )
-                    self._load_deferred_peer_locked(agent_name)
-        self._send_register_rank_reply(send_id, [MessageType.REGISTER_RANK_INFO_ACK])
-        logger.debug(
-            f"Completed handling REGISTER_RANK_INFO for instance='{ri.instance_name}', rank={ri.instance_rank}"
-        )
+                    self._send_register_rank_reply(send_id, [MessageType.REGISTER_RANK_INFO_ACK])
+                    replied = True
+                    return
+                if not refresh_enabled or bounce_peer:
+                    self._agent.load_remote_agent(agent_name, ri.transfer_engine_info)
+                    self._loaded_remote_agents.add(agent_name)
+                    if refresh_enabled:
+                        self._remote_agent_descriptors[agent_name] = ri.transfer_engine_info
+                else:
+                    descriptor = ri.transfer_engine_info
+                    pending = self._deferred_remote_agents.get(agent_name)
+                    if (
+                        pending is not None
+                        or self._remote_agent_descriptors.get(agent_name) != descriptor
+                    ):
+                        if pending is None or pending[0] != descriptor:
+                            self._deferred_remote_agents[agent_name] = (descriptor, 0.0)
+                            # Earlier failures describe a descriptor the peer replaced.
+                            getattr(self, "_peer_load_failures", {}).pop(agent_name, None)
+                            disconnects = getattr(self, "_peer_disconnect_failures", None)
+                            if disconnects is not None:
+                                disconnects.pop(agent_name, None)
+                            getattr(self, "_peer_disconnect_heard_seq", {}).pop(agent_name, None)
+                            if not any(
+                                self._peer_instance_key(peer) == ri.instance_name
+                                for peer in (disconnects or ())
+                            ):
+                                getattr(self, "_instance_disconnect_failures", {}).pop(
+                                    ri.instance_name, None
+                                )
+                                getattr(self, "_instance_probe_hold_until", {}).pop(
+                                    ri.instance_name, None
+                                )
+                        self._load_deferred_peer_locked(agent_name)
+            self._send_register_rank_reply(send_id, [MessageType.REGISTER_RANK_INFO_ACK])
+            replied = True
+            logger.debug(
+                f"Completed handling REGISTER_RANK_INFO for instance='{ri.instance_name}', rank={ri.instance_rank}"
+            )
+        except Exception as e:
+            if not replied:
+                self._send_register_rank_reply(
+                    send_id,
+                    [MessageType.REGISTER_RANK_INFO_RETRYABLE_ERROR, str(e).encode("utf-8")],
+                )
+            raise
 
     def _handle_cancel_session(self, message: list[bytes]):
         unique_rid = int(message[1])
@@ -4907,19 +4936,6 @@ class Receiver(ReceiverBase):
             self._dealers[endpoint] = ZMQMessenger(mode="DEALER", endpoint=endpoint)
         return self._dealers[endpoint]
 
-    def _close_dealers(self, endpoints: Iterable[str]) -> None:
-        dealers = getattr(self, "_dealers", None)
-        if not dealers:
-            return
-        for endpoint in endpoints:
-            dealer = dealers.pop(endpoint, None)
-            if dealer is None:
-                continue
-            try:
-                dealer.stop()
-            except Exception as e:
-                logger.warning(f"Failed to stop dealer for endpoint '{endpoint}': {e}")
-
     def _get_sender_info(self, params: DisaggregatedParams) -> RankInfo:
         info_endpoint = self._extract_info_endpoint(params)
         if info_endpoint in self._incompatible_peers:
@@ -5029,7 +5045,7 @@ class Receiver(ReceiverBase):
                 pending_dealers: list[tuple[str, ZMQMessenger]] = []
                 try:
                     for endpoint in sender_info.sender_endpoints:
-                        dealer = self._get_or_connect_dealer(endpoint)
+                        dealer = ZMQMessenger(mode="DEALER", endpoint=endpoint)
                         pending_dealers.append((endpoint, dealer))
                         dealer.send([MessageType.REGISTER_RANK_INFO, registration])
                     for endpoint, dealer in pending_dealers:
@@ -5047,15 +5063,30 @@ class Receiver(ReceiverBase):
                         if len(reply) >= 2 and reply[0] == MessageType.REGISTER_RANK_INFO_ERROR:
                             detail = reply[1].decode("utf-8", errors="replace")
                             raise _record_incompatible(detail)
+                        if (
+                            len(reply) >= 2
+                            and reply[0] == MessageType.REGISTER_RANK_INFO_RETRYABLE_ERROR
+                        ):
+                            detail = reply[1].decode("utf-8", errors="replace")
+                            raise RankInfoAuthenticationError(
+                                f"Peer registration failed transiently on sender endpoint '{endpoint}': "
+                                f"{detail}; retry the request and verify peer availability"
+                            )
                         raise RankInfoAuthenticationError(
                             f"Unexpected REGISTER_RANK_INFO reply from sender endpoint '{endpoint}'"
                         )
-                except Exception:
-                    # Drop the dealers opened for this failed handshake so a
-                    # rejected peer leaves no dangling connections and a retry
-                    # cannot read a stale reply from an earlier attempt.
-                    self._close_dealers(endpoint for endpoint, _ in pending_dealers)
-                    raise
+                finally:
+                    # Handshake dealers are ephemeral: closing them on every exit
+                    # keeps the long-lived request/cancel dealers in self._dealers
+                    # untouched on agent-recovery re-registration and prevents any
+                    # late reply from a failed attempt from poisoning retries.
+                    for endpoint, dealer in pending_dealers:
+                        try:
+                            dealer.stop()
+                        except Exception as e:
+                            logger.warning(
+                                f"Failed to stop registration dealer for endpoint '{endpoint}': {e}"
+                            )
                 with self._sessions_lock:
                     if self._local_agent_generation() == generation:
                         self._sender_ep_instance_map[info_endpoint] = sender_info

@@ -970,6 +970,164 @@ def test_receiver_rejects_incompatible_nonzero_ctx_pp_stage(
         ctx1_sender.shutdown()
 
 
+@pytest.mark.parametrize("enforce_physical_ownership", [False, True])
+def test_receiver_transient_sender_load_failure_fails_promptly_and_is_retryable(
+    monkeypatch: pytest.MonkeyPatch,
+    enforce_physical_ownership: bool,
+) -> None:
+    import time
+
+    import tensorrt_llm._torch.disaggregation.native.transfer as transfer_module
+    from tensorrt_llm._torch.disaggregation.base import TokenRange
+    from tensorrt_llm._torch.disaggregation.native.extent import Chunk
+    from tensorrt_llm._torch.disaggregation.native.transfer import (
+        KVRecvTask,
+        PeerIncompatibleError,
+        RankInfoAuthenticationError,
+        RankInfoServer,
+        Receiver,
+        Sender,
+        TaskStatus,
+    )
+
+    monkeypatch.setattr(transfer_module.torch.cuda, "set_device", lambda _device_id: None)
+    monkeypatch.setattr(transfer_module.cudart, "cudaSetDevice", lambda _device_id: (0,))
+    monkeypatch.setattr(transfer_module, "CUASSERT", lambda _res: None)
+
+    gen_ri = make_rankinfo(
+        instance_name="gen",
+        tp_size=1,
+        pp_size=1,
+        pp_rank=0,
+        tokens_per_block=2,
+        dims_per_head=2,
+        layer_num_per_pp=[2],
+        page_table=_make_mamba_stage_page_table(
+            attn_global_ids=[0, 1], mamba_global_ids=[100, 101], include_conv=True
+        ),
+    )
+    flaky_ri = make_rankinfo(
+        instance_name="ctx-flaky",
+        instance_rank=0,
+        tp_size=1,
+        pp_size=1,
+        pp_rank=0,
+        tokens_per_block=2,
+        dims_per_head=2,
+        layer_num_per_pp=[2],
+        page_table=_make_mamba_stage_page_table(
+            attn_global_ids=[0, 1], mamba_global_ids=[100, 101], include_conv=True
+        ),
+    )
+    healthy_ri = make_rankinfo(
+        instance_name="ctx-healthy",
+        instance_rank=0,
+        tp_size=1,
+        pp_size=1,
+        pp_rank=0,
+        tokens_per_block=2,
+        dims_per_head=2,
+        layer_num_per_pp=[2],
+        page_table=_make_mamba_stage_page_table(
+            attn_global_ids=[0, 1], mamba_global_ids=[100, 101], include_conv=True
+        ),
+    )
+
+    flaky_agent = Mock(bounce_enabled=False, supports_handle_retirement=False)
+    flaky_agent.load_remote_agent.side_effect = [
+        RuntimeError("transient NIXL handshake failure"),
+        None,
+    ]
+    healthy_agent = Mock(bounce_enabled=False, supports_handle_retirement=False)
+
+    flaky_sender = Sender(
+        _make_peer_registrar(flaky_ri),
+        flaky_agent,
+        enforce_physical_ownership=enforce_physical_ownership,
+    )
+    healthy_sender = Sender(
+        _make_peer_registrar(healthy_ri),
+        healthy_agent,
+        enforce_physical_ownership=enforce_physical_ownership,
+    )
+    flaky_ri.self_endpoint = flaky_sender.endpoint
+    flaky_ri.sender_endpoints = [flaky_sender.endpoint]
+    healthy_ri.self_endpoint = healthy_sender.endpoint
+    healthy_ri.sender_endpoints = [healthy_sender.endpoint]
+
+    flaky_info = RankInfoServer(flaky_ri)
+    healthy_info = RankInfoServer(healthy_ri)
+    receiver = Receiver(
+        _make_peer_registrar(gen_ri),
+        Mock(),
+        enforce_physical_ownership=enforce_physical_ownership,
+        rank_info_timeout_s=30.0,
+    )
+    gen_ri.self_endpoint = receiver.endpoint
+    receiver._build_recv_req_info = Mock(return_value=b"req")
+    receiver._request_sender_data = Mock()
+
+    chunk = Chunk(
+        block_ids_per_layer_groups=[np.array([], dtype=np.int64)],
+        kind_per_layer_group=[CacheKind.PAGED],
+        token_range=TokenRange(start=0, end=0),
+        is_last=True,
+    )
+    try:
+        # 1. Transient backend load failure on flaky peer fails promptly (nowhere near 30s timeout)
+        #    and does not poison _incompatible_peers.
+        t0 = time.monotonic()
+        flaky_params = SimpleNamespace(ctx_info_endpoint=flaky_info.endpoint, ctx_dp_rank=0)
+        task1 = KVRecvTask(1, chunk, slice_id=0, params=flaky_params, aux_slot=None)
+        task1._enforce_physical_ownership = enforce_physical_ownership
+        if enforce_physical_ownership:
+            task1.begin_publication()
+        receiver.dispatch_task(task1)
+        elapsed_fail = time.monotonic() - t0
+
+        assert elapsed_fail < 5.0
+        assert task1.status == TaskStatus.ERROR
+        assert task1.is_done
+        assert isinstance(task1._exception, RankInfoAuthenticationError)
+        assert not isinstance(task1._exception, PeerIncompatibleError)
+        assert "transient NIXL handshake failure" in str(task1._exception)
+        if enforce_physical_ownership:
+            assert task1.resources_drained
+        assert flaky_info.endpoint not in receiver._incompatible_peers
+        assert flaky_info.endpoint not in receiver._sender_ep_instance_map
+        assert receiver._dealers == {}
+        receiver._request_sender_data.assert_not_called()
+
+        # 2. The next serial admission for a healthy peer succeeds immediately.
+        t1 = time.monotonic()
+        healthy_params = SimpleNamespace(ctx_info_endpoint=healthy_info.endpoint, ctx_dp_rank=0)
+        resolved_healthy = receiver._get_sender_info(healthy_params)
+        assert time.monotonic() - t1 < 5.0
+        assert resolved_healthy.instance_name == healthy_ri.instance_name
+        assert healthy_info.endpoint in receiver._sender_ep_instance_map
+
+        # 3. Retrying the previously failing peer succeeds once load_remote_agent recovers.
+        resolved_flaky = receiver._get_sender_info(flaky_params)
+        assert resolved_flaky.instance_name == flaky_ri.instance_name
+        assert flaky_info.endpoint in receiver._sender_ep_instance_map
+        assert flaky_agent.load_remote_agent.call_count == 2
+
+        # 4. Re-registration after agent recovery clears _sender_ep_instance_map
+        #    while keeping long-lived request/cancel dealers in _dealers untouched.
+        existing_dealer = receiver._get_or_connect_dealer(healthy_sender.endpoint)
+        receiver._sender_ep_instance_map.clear()
+        healthy_agent.load_remote_agent.side_effect = RuntimeError("transient reload failure")
+        with pytest.raises(RankInfoAuthenticationError, match="transient reload failure"):
+            receiver._get_sender_info(healthy_params)
+        assert receiver._dealers.get(healthy_sender.endpoint) is existing_dealer
+    finally:
+        receiver.shutdown()
+        flaky_info.shutdown()
+        healthy_info.shutdown()
+        flaky_sender.shutdown()
+        healthy_sender.shutdown()
+
+
 def test_receiver_registration_timeout_is_retryable(monkeypatch: pytest.MonkeyPatch) -> None:
     import tensorrt_llm._torch.disaggregation.native.transfer as transfer_module
     from tensorrt_llm._torch.disaggregation.native.transfer import (
