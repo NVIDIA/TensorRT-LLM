@@ -631,6 +631,15 @@ class KvCacheTransceiver(ABC):
         """
         self.shutdown()
 
+    def set_execution_stream(self, stream: Any) -> bool:
+        """Register the stream the model forwards run on (after warmup).
+
+        Implementations that copy received KV on the GPU order those copies
+        on this stream, so a copy never runs concurrently with a forward.
+        Returns whether the stream is in use; no-op (False) by default.
+        """
+        return False
+
     def shutdown(self) -> None:
         """Idempotently stop the transceiver and release registered resources.
 
