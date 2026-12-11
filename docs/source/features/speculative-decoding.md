@@ -581,7 +581,8 @@ an occasional draft token can differ.
 
 The one-model speculative sampler and `PyExecutor._accumulate_spec_dec_stats`
 include optional C++20 nanobind host loops (`tensorrt_llm.bindings.internal.spec_host`)
-preserving bitwise identical behavior. All paths default to **OFF**. Switches accept
+preserving bitwise identical behavior for standard integer or unset `py_end_id`. All
+paths default to **OFF**. Switches accept
 `1`/`true`/`yes`/`on` to enable and `0`/`false`/`no`/`off` to disable; empty values
 are treated as unset (inheriting `TLLM_SPEC_HOST_ACCEL`), and unrecognized values log
 a one-time warning and are ignored:
