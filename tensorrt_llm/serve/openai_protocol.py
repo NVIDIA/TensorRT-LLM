@@ -62,6 +62,7 @@ from tensorrt_llm.llmapi import DisaggregatedParams as LlmDisaggregatedParams
 from tensorrt_llm.llmapi import DisaggScheduleStyle, GuidedDecodingParams
 from tensorrt_llm.llmapi.reasoning_parser import (IdentityReasoningParser,
                                                   ReasoningParserFactory)
+from tensorrt_llm.logger import logger
 from tensorrt_llm.sampling_params import (EmbeddingBias, SamplingParams,
                                           check_logprobs_limit,
                                           validate_thinking_token_budget)
@@ -821,7 +822,7 @@ class CompletionRequest(OpenAIBaseModel):
     # Ordered by official OpenAI API documentation
     # https://platform.openai.com/docs/api-reference/completions/create
     model: str
-    prompt: Union[List[int], List[List[int]], str, List[str]]
+    prompt: Optional[Union[List[int], List[List[int]], str, List[str]]] = None
     best_of: Optional[int] = None
     echo: Optional[bool] = False
     frequency_penalty: Optional[float] = 0.0
@@ -904,15 +905,26 @@ class CompletionRequest(OpenAIBaseModel):
         default=None,
         description=("Parameters for multi-turn conversation routing"),
     )
+    prompt_embeds: Optional[Union[str, List[str]]] = Field(
+        default=None,
+        repr=False,
+        description=(
+            "Prompts given as precomputed input embeddings: each entry is a "
+            "base64 torch.save of a [num_tokens, hidden_size] float16, "
+            "bfloat16 or float32 tensor, one row per prompt position, equal to "
+            "the output of the model's input embedding module. Served before "
+            "any `prompt` entries. Requires the server flag "
+            "--enable_prompt_embeds."),
+    )
 
     # doc: end-completion-extra-params
 
-    def to_sampling_params(
-            self,
-            vocab_size: Optional[int] = None,
-            gather_generation_logits: bool = False,
-            backend: Optional[str] = None,
-            materialize_logit_bias: bool = True) -> SamplingParams:
+    def to_sampling_params(self,
+                           vocab_size: Optional[int] = None,
+                           gather_generation_logits: bool = False,
+                           backend: Optional[str] = None,
+                           materialize_logit_bias: bool = True,
+                           external_engine: bool = False) -> SamplingParams:
         sampling_logprobs = None
         if self.logprobs:
             if backend == "pytorch" or gather_generation_logits:
@@ -922,10 +934,40 @@ class CompletionRequest(OpenAIBaseModel):
                     "`logprobs` must be 1 or `gather_generation_logits` must be `True` to use `logprobs` > 1"
                 )
 
+        # As in the OpenAI API, an echoed prompt reports its logprobs too, on
+        # PyTorch, where context logits are available on demand.
+        echo_prompt_logprobs = (self.echo and backend == "pytorch"
+                                and sampling_logprobs is not None)
+        # Not on disaggregated workers: a generation-only worker runs no
+        # prefill, and a context-only worker's logprobs are dropped when its
+        # response is handed to the generation worker, so computing them would
+        # only cost it its KV cache reuse.
+        is_disagg_worker = (self.disaggregated_params is not None
+                            and self.disaggregated_params.request_type
+                            in ("context_only", "generation_only"))
+        if echo_prompt_logprobs and is_disagg_worker:
+            logger.warning_once(
+                "Echoed /v1/completions prompts get no prompt logprobs in "
+                "disaggregated serving; only the generated tokens' logprobs "
+                "are returned.",
+                key="completion_echo_prompt_logprobs_disaggregated")
+            echo_prompt_logprobs = False
+        # Nor from an external engine (trtllm.engine.v1): whether it returns
+        # prompt logprobs, and for the whole prompt, depends on the
+        # capabilities it declares, and a request beyond them fails.
+        if echo_prompt_logprobs and external_engine:
+            logger.warning_once(
+                "Echoed /v1/completions prompts get no prompt logprobs from an "
+                "external engine; only the generated tokens' logprobs are "
+                "returned.",
+                key="completion_echo_prompt_logprobs_external_engine")
+            echo_prompt_logprobs = False
         sampling_params = SamplingParams(
             best_of=self.best_of,
             frequency_penalty=self.frequency_penalty,
             logprobs=sampling_logprobs,
+            prompt_logprobs=(sampling_logprobs
+                             if echo_prompt_logprobs else None),
             max_tokens=self.max_tokens,
             n=self.n,
             presence_penalty=self.presence_penalty,
@@ -993,6 +1035,22 @@ class CompletionRequest(OpenAIBaseModel):
         if data.get("suffix"):
             raise ValueError("suffix is not supported")
         return data
+
+    @model_validator(mode="after")
+    def check_prompt_embeds(self) -> "CompletionRequest":
+        """Require a prompt and reject options that need prompt text."""
+        if self.prompt is None and self.prompt_embeds is None:
+            raise ValueError("Either 'prompt' or 'prompt_embeds' is required.")
+        if self.prompt_embeds is None:
+            return self
+        if isinstance(self.prompt_embeds, list) and not self.prompt_embeds:
+            raise ValueError("'prompt_embeds' must not be empty.")
+        if self.echo:
+            raise ValueError("echo is not supported with prompt_embeds.")
+        if self.truncate_prompt_tokens is not None:
+            raise ValueError(
+                "truncate_prompt_tokens is not supported with prompt_embeds.")
+        return self
 
 
 class FunctionCall(OpenAIBaseModel):
@@ -2017,6 +2075,15 @@ class ResponsesRequest(OpenAIBaseModel):
         )
         _record_sampling_params_request_fields(self, sampling_params)
         return sampling_params
+
+    @model_validator(mode="before")
+    @classmethod
+    def _refuse_prompt_embeds(cls, data: Any) -> Any:
+        """Refuse ``prompt_embeds``, which the unknown-field allowance would drop."""
+        if isinstance(data, dict) and "prompt_embeds" in data:
+            raise ValueError("/v1/responses does not accept prompt_embeds; "
+                             "send them to /v1/completions.")
+        return data
 
     @model_validator(mode="before")
     @classmethod

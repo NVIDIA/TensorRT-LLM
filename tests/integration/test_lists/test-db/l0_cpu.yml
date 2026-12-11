@@ -14,7 +14,7 @@ l0_cpu:
       backend: generic
       orchestrator: mpi
   tests:
-  - unittest/_torch/sampler/test_beam_search.py
+  - unittest/_torch/sampler
   - unittest/_torch/modeling_v2/models/minimax_m3/test_collective_launcher_cleanup.py
   # MiniMax-M3.1-Flash Rubin tp2ctx target: its device-free (cpu_only) tests.
   - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_1_flash_nvfp4__sm_107__tp2ctx
@@ -88,7 +88,6 @@ l0_cpu:
   - unittest/_torch/modeling_v2/models/qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default
   - unittest/_torch/pyexecutor
   - unittest/_torch/executor/test_handle_responses_fast_path.py
-  - unittest/_torch/sampler/test_stop_criteria.py
   - unittest/test_startup.py
   - unittest/test_unified_cache.py
   - unittest/_torch/executor/test_profile_window_filenames.py
@@ -174,6 +173,8 @@ l0_cpu:
   - unittest/_torch/visual_gen/test_executor_lifecycle.py
   - unittest/_torch/visual_gen/test_executor_memory_monitor.py
   - unittest/_torch/visual_gen/test_fastwan_dmd_math.py
+  - unittest/_torch/visual_gen/test_session_executor.py
+  - unittest/_torch/visual_gen/test_session_state.py
   - unittest/_torch/visual_gen/test_flux2_load_weights.py
   - unittest/_torch/visual_gen/test_flux3_bfl_keys.py
   - unittest/_torch/visual_gen/test_flux3_load_weights.py
@@ -265,6 +266,7 @@ l0_cpu:
   - unittest/executor/test_layering.py
   - unittest/executor/test_generation_request_array_prompt.py
   - unittest/executor/test_postproc_worker_request_end.py
+  - unittest/executor/test_cancelled_decoder_prefix.py
   - unittest/executor/test_llm_result_unpickle.py
   - unittest/executor/test_undelivered_exports.py
   - unittest/grpc/openengine/test_coordinator.py
@@ -314,6 +316,7 @@ l0_cpu:
   - unittest/llmapi/apps/test_musespark_serve_extensions.py
   - unittest/llmapi/apps/test_qwen4_serve_extensions.py
   - unittest/llmapi/apps/test_musespark_tool_parser.py
+  - unittest/llmapi/apps/test_qwen3_8_serve_extensions.py
   - unittest/llmapi/apps/test_openai_chat_disagg_multimodal.py
   - unittest/llmapi/apps/test_openai_chat_multimodal_prompt.py
   - unittest/llmapi/apps/test_openai_input_metrics.py
@@ -495,6 +498,8 @@ l0_cpu:
   # directory deselects them).
   - unittest/_torch/modeling_v2/models/glm5_next/glm_5_3_flash_nvfp4__sm_10x__tp4/test_modeling_v2_glm5_next_validate_request.py
   - unittest/_torch/modeling_v2/models/glm5_next/glm_5_3_flash_nvfp4__sm_10x__tp4/test_modeling_v2_glm5_next_step_metadata.py
+  # Run routing and checkpoint-layout contracts before reserving GPUs.
+  - unittest/_torch/modeling_v2/models/nemotron_shortcut
   # The qwen4_exp default target's cpu_only tests (its routing among them); this stage runs
   # -m cpu_only, so the directory's GPU tests are left to l0_b300's modeling_v2 entry.
   - unittest/_torch/modeling_v2/models/qwen4_exp/qwen3_8_flash_next_nvfp4__sm_10x__default
@@ -541,6 +546,7 @@ l0_cpu:
   - unittest/_torch/modeling_v2/models/beam/test_loading_contracts.py
   - unittest/_torch/modeling_v2/models/beam/full_model_nvfp4__sm_103__tp4/test_serving.py
   - unittest/_torch/modeling_v2/test_modeling_v2_ci_selection.py
+  - unittest/_torch/modeling_v2/test_modeling_v2_e2e_runner.py
   - unittest/_torch/modeling_v2/test_modeling_v2_contracts.py
   - unittest/_torch/modeling_v2/test_modeling_v2_rank_agreement.py
   - unittest/_torch/modeling_v2/test_modeling_v2_env_scope.py
