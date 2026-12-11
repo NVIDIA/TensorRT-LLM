@@ -7076,7 +7076,7 @@ class KVCacheManagerV2(BaseResourceManager):
     def _cache_levels_past_page_table(self, req: LlmRequest, capacity: int) -> bool:
         """Guard of a manager with cache-levels (False for any other): whether ``capacity`` tokens are more blocks
         than the page table of one request holds."""
-        if self._level_plan is None or self._cache_levels_choice.feature != "mixed_dtype":
+        if self._level_plan is None or not getattr(self._cache_levels_choice, "gpu_lo", False):
             return False
         num_blocks = ceil_div(capacity, self._ledger_tokens_per_block)
         if num_blocks <= self.max_blocks_per_seq:
