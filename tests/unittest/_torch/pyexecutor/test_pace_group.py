@@ -49,14 +49,24 @@ def _close_doorbells(*doorbells: TransferProgress) -> None:
 
 
 def _node_ranks():
-    """A leader and a same-node follower: the pace word, and the leader's eventfd handed over."""
+    """A leader and a same-node follower: the pace word, and the leader's eventfd handed over. A
+    setup that fails closes what it opened, the word's segment too."""
     if not node_wake_supported():
         pytest.skip("needs the node wake tier")
-    lead, follow = _doorbell(), _doorbell()
-    word = NodeWakeGroup.create()
-    peer = NodeWakeGroup.attach(word.name, word.nonce)
-    leader = PaceGroup(lead, leader=True, word=word)
-    follower = PaceGroup(follow, leader=False, word=peer, leader_fd=os.dup(lead.fileno()))
+    with contextlib.ExitStack() as opened:
+        lead = _doorbell()
+        opened.callback(_close_doorbells, lead)
+        follow = _doorbell()
+        opened.callback(_close_doorbells, follow)
+        word = NodeWakeGroup.create()
+        opened.callback(word.close)
+        peer = NodeWakeGroup.attach(word.name, word.nonce)
+        opened.callback(peer.close)
+        leader_fd = os.dup(lead.fileno())
+        opened.callback(os.close, leader_fd)
+        leader = PaceGroup(lead, leader=True, word=word)
+        follower = PaceGroup(follow, leader=False, word=peer, leader_fd=leader_fd)
+        opened.pop_all()  # the groups and the fixture close them from here on
     return lead, follow, leader, follower
 
 
@@ -105,6 +115,17 @@ def _wake_pair():
     return writer, reader
 
 
+def _wake_pairs(count: int, opened: contextlib.ExitStack) -> list:
+    """``count`` wake pairs (_wake_pair), each one's close registered on ``opened`` as it opens."""
+    pairs = []
+    for _ in range(count):
+        writer, reader = _wake_pair()
+        opened.callback(reader.close)
+        opened.callback(writer.close)
+        pairs.append((writer, reader))
+    return pairs
+
+
 def _group_library():
     """NIQL's wake group, from the helper that opens the channels."""
     _needs_niql()
@@ -113,33 +134,45 @@ def _group_library():
 
 def _remote_ranks():
     """A leader and a remote follower: a go pair and a relay pair, each with its own key. The
-    leader's go goes through its wake group, as setup builds it."""
+    leader's go goes through its wake group, as setup builds it. A setup that fails closes what it
+    opened."""
     library = _group_library()
-    lead, follow = _doorbell(), _doorbell()
-    go_writer, go_reader = _wake_pair()
-    relay_writer, relay_reader = _wake_pair()
-    go_key, relay_key = remote_wake.new_key(), remote_wake.new_key()
-    go = [(1, go_writer, go_key)]
-    leader = PaceGroup(
-        lead,
-        leader=True,
-        go=go,
-        relays=[(1, relay_reader, relay_key)],
-        fanout=remote_wake.NoticeFanout(library, go, None),
-    )
-    follower = PaceGroup(
-        follow, leader=False, go=[(1, go_reader, go_key)], relays=[(1, relay_writer, relay_key)]
-    )
+    with contextlib.ExitStack() as opened:
+        lead = _doorbell()
+        opened.callback(_close_doorbells, lead)
+        follow = _doorbell()
+        opened.callback(_close_doorbells, follow)
+        (go_writer, go_reader), (relay_writer, relay_reader) = _wake_pairs(2, opened)
+        go_key, relay_key = remote_wake.new_key(), remote_wake.new_key()
+        go = [(1, go_writer, go_key)]
+        fanout = remote_wake.NoticeFanout(library, go, None)
+        opened.callback(fanout.close)
+        leader = PaceGroup(
+            lead, leader=True, go=go, relays=[(1, relay_reader, relay_key)], fanout=fanout
+        )
+        follower = PaceGroup(
+            follow,
+            leader=False,
+            go=[(1, go_reader, go_key)],
+            relays=[(1, relay_writer, relay_key)],
+        )
+        opened.pop_all()  # the groups and the fixture close them from here on
     return lead, follow, leader, follower
 
 
-def _pacing(group: PaceGroup, progress: TransferProgress, epoch: int, timeout=None):
+_pacers: list = []
+"""The threads that _pacing started, which the ranks fixture joins before it closes a follower."""
+
+
+def _pacing(group: PaceGroup, progress: TransferProgress, epoch: int, timeout=None, since=None):
     """Run ``group.pace`` in a thread; returns (thread, list that gets its end time).
 
     The pass's snapshot of the ring count is taken here, before the thread starts, so a ring the
-    test makes after this call is always after the snapshot."""
+    test makes after this call is always after the snapshot; ``since`` gives an earlier one. The
+    end time is recorded only when the pace returns."""
     ended = []
-    since = progress.rings()
+    if since is None:
+        since = progress.rings()
 
     def run():
         group.pace(epoch, since, timeout)
@@ -147,16 +180,29 @@ def _pacing(group: PaceGroup, progress: TransferProgress, epoch: int, timeout=No
 
     thread = threading.Thread(target=run, daemon=True)
     thread.start()
+    _pacers.append(thread)
     return thread, ended
 
 
 @pytest.fixture(params=["node", "tcp"])
 def ranks(request):
     lead, follow, leader, follower = _node_ranks() if request.param == "node" else _remote_ranks()
+    _pacers.clear()
     yield lead, follow, leader, follower
-    follower.close()
+    # The leader closes first: its word's or go end's close wakes a follower still pacing. The
+    # follower's word or endpoint closes only once no pace of it runs; one still running keeps
+    # them for the process's exit, and fails the test.
     leader.close()
-    _close_doorbells(lead, follow)
+    pacing = list(_pacers)
+    _pacers.clear()
+    for thread in pacing:
+        thread.join(5)
+    stuck = any(thread.is_alive() for thread in pacing)
+    if not stuck:
+        follower.close()
+        _close_doorbells(follow)
+    _close_doorbells(lead)
+    assert not stuck, "a follower's pace outlived the leader's close"
 
 
 def test_go_ends_the_followers_pace(ranks):
@@ -171,17 +217,19 @@ def test_go_ends_the_followers_pace(ranks):
 
 
 def test_a_followers_ring_ends_the_groups_pace(ranks):
-    """The follower's progress (its transfer finishing) is relayed, and the leader's go ends both paces."""
+    """The follower's progress (its transfer finishing) is relayed, and the leader's go ends both
+    paces. The ring comes once the follower waits for go, so it is relayed from the ring itself,
+    not by the pace's start for a ring since its snapshot. Fail-before (a timer): a follower that
+    started late took the snapshot path, and the test passed with no relay from a ring."""
     lead, follow, leader, follower = ranks
+    waiting = _wait_for_go(follower, 1)
     thread, ended = _pacing(follower, follow, 1)
-    time.sleep(0.02)
-    ringer = threading.Timer(0.05, follow.ring)
-    ringer.start()
+    assert waiting.wait(5), "the follower did not wait for go"
+    follow.ring()
     start = time.monotonic()
     leader.pace(1, lead.rings(), 5.0)
     took = time.monotonic() - start
     thread.join(5)
-    ringer.join()
     assert took < 0.5, f"the leader waited {took:.3f} s"
     assert ended
 
@@ -191,13 +239,12 @@ def test_a_ring_since_the_snapshot_is_relayed_at_once(ranks):
     lead, follow, leader, follower = ranks
     since = follow.rings()
     follow.ring()
-    thread = threading.Thread(target=follower.pace, args=(1, since, None), daemon=True)
-    thread.start()
+    thread, ended = _pacing(follower, follow, 1, since=since)
     start = time.monotonic()
     leader.pace(1, lead.rings(), 5.0)
     assert time.monotonic() - start < 0.5
     thread.join(5)
-    assert not thread.is_alive()
+    assert ended
 
 
 def test_the_leaders_own_ring_ends_its_wait_and_the_followers(ranks):
@@ -278,16 +325,16 @@ def test_a_late_relay_ends_only_the_next_pace(ranks):
     assert second >= 0.25, f"pace 3 ended early ({second:.3f} s)"
 
 
-def _second_wait_for_go(follower: PaceGroup) -> threading.Event:
-    """Set when ``follower`` starts its second wait for go: after its deadline's relay, it waits
-    for the leader's go again rather than returning."""
+def _wait_for_go(follower: PaceGroup, nth: int) -> threading.Event:
+    """Set when ``follower`` starts its ``nth`` wait for go: its first, or the one after its
+    deadline's relay, when it waits for the leader's go again rather than returning."""
     waiting = threading.Event()
     calls = []
     await_go = follower._await_go
 
     def counted(epoch, until):
         calls.append(epoch)
-        if len(calls) == 2:
+        if len(calls) == nth:
             waiting.set()
         return await_go(epoch, until)
 
@@ -299,7 +346,7 @@ def test_a_followers_own_deadline_relays_and_waits_for_go(ranks):
     """A follower's deadline wakes the group through the leader, not the follower alone: it
     relays, then waits for go, which the leader holds here until the follower waits."""
     lead, follow, leader, follower = ranks
-    waiting = _second_wait_for_go(follower)
+    waiting = _wait_for_go(follower, 2)
     thread, ended = _pacing(follower, follow, 1, timeout=0.05)
     assert waiting.wait(5), "the follower did not wait for go after its relay"
     assert thread.is_alive() and not ended
@@ -346,7 +393,7 @@ def test_a_relay_under_backpressure_does_not_keep_the_follower_from_go():
     follower = PaceGroup(
         follow, leader=False, go=[(1, go_reader, key)], relays=[(1, relay, remote_wake.new_key())]
     )
-    waiting = _second_wait_for_go(follower)
+    waiting = _wait_for_go(follower, 2)
     thread = None
     try:
         thread, ended = _pacing(follower, follow, 1, timeout=0.05)
@@ -363,7 +410,8 @@ def test_a_relay_under_backpressure_does_not_keep_the_follower_from_go():
             thread.join(5)
         if thread is None or not thread.is_alive():
             follower.close()
-        _close_doorbells(lead, follow)
+            _close_doorbells(follow)
+        _close_doorbells(lead)
 
 
 def test_a_deadline_the_leader_registered_ends_the_groups_pace_by_then(ranks):
@@ -392,7 +440,7 @@ def test_a_deadline_a_follower_registered_ends_the_groups_pace_by_then(ranks):
     deadline and waits for go, which the leader holds here until the follower waits; the
     leader's pace then ends on the relay, not at its bound, and go ends the follower's."""
     lead, follow, leader, follower = ranks
-    waiting = _second_wait_for_go(follower)
+    waiting = _wait_for_go(follower, 2)
     start = time.monotonic()
     follow.wake_by(start + 0.2, follower._owner, "drain")
     thread, ended = _pacing(follower, follow, 1)
@@ -431,13 +479,13 @@ def test_a_follower_leaves_within_its_bound_when_the_leader_is_killed_on_the_nod
         progress = _doorbell()
         follower = PaceGroup(progress, leader=False, word=NodeWakeGroup.attach(name, nonce))
         start = time.monotonic()
-        thread = threading.Thread(target=follower.pace, args=(1, 0, None), daemon=True)
-        thread.start()
+        thread, ended = _pacing(follower, progress, 1)
         time.sleep(0.1)
         os.kill(holder.pid, signal.SIGKILL)
         thread.join(5)
-        took = time.monotonic() - start
         assert not thread.is_alive()
+        assert ended, "the follower's pace did not return normally"
+        took = ended[0] - start
         assert pace_group.FOLLOWER_BOUND_S - 0.05 <= took < pace_group.FOLLOWER_BOUND_S + 1.0
         follower.close()
     finally:
@@ -524,6 +572,7 @@ def test_a_follower_leaves_at_once_when_the_leaders_tcp_end_closes():
     rank, channel, key = follower._go[0]
     signal_ = _ReceiveSignal(channel)
     follower._go[0] = (rank, signal_, key)
+    thread = None
     try:
         thread, ended = _pacing(follower, follow, 1)
         assert signal_.waiting.wait(5), "the follower never waited on its go channel"
@@ -533,8 +582,13 @@ def test_a_follower_leaves_at_once_when_the_leaders_tcp_end_closes():
         assert ended and ended[0] - start < pace_group.FOLLOWER_BOUND_S / 4
     finally:
         leader.close()
-        follower.close()
-        _close_doorbells(lead, follow)
+        if thread is not None:
+            thread.join(5)
+        # The follower's endpoint closes only once its pace has left it.
+        if thread is None or not thread.is_alive():
+            follower.close()
+            _close_doorbells(follow)
+        _close_doorbells(lead)
 
 
 def test_a_relay_from_a_closed_follower_does_not_raise():
@@ -735,13 +789,21 @@ def test_go_reaches_every_remote_follower_and_the_node_in_one_call():
     library = _group_library()
     if not node_wake_supported():
         pytest.skip("needs the node wake tier")
-    lead = _doorbell()
-    word = NodeWakeGroup.create()
-    peer = NodeWakeGroup.attach(word.name, word.nonce)
-    pairs = [_wake_pair() for _ in range(2)]
-    go = [(rank, writer, remote_wake.new_key()) for rank, (writer, _) in enumerate(pairs, start=1)]
-    fanout = remote_wake.NoticeFanout(library, go, word.wake_word())
-    leader = PaceGroup(lead, leader=True, word=word, go=go, fanout=fanout)
+    with contextlib.ExitStack() as opened:
+        lead = _doorbell()
+        opened.callback(os.close, lead.fileno())
+        word = NodeWakeGroup.create()
+        opened.callback(word.close)
+        peer = NodeWakeGroup.attach(word.name, word.nonce)
+        opened.callback(peer.close)
+        pairs = _wake_pairs(2, opened)
+        go = [
+            (rank, writer, remote_wake.new_key()) for rank, (writer, _) in enumerate(pairs, start=1)
+        ]
+        fanout = remote_wake.NoticeFanout(library, go, word.wake_word())
+        opened.callback(fanout.close)
+        leader = PaceGroup(lead, leader=True, word=word, go=go, fanout=fanout)
+        opened.pop_all()  # the test closes them from here on
     waiter = None
     try:
         seen = []
@@ -769,10 +831,17 @@ def test_a_gone_tcp_follower_does_not_hold_up_another_ones_go():
     """NIQL for real: one follower's end is closed, as a killed process's is. Every pace still ends
     at once, never raises, and the other follower gets each go."""
     library = _group_library()
-    lead = _doorbell()
-    pairs = [_wake_pair() for _ in range(2)]
-    go = [(rank, writer, remote_wake.new_key()) for rank, (writer, _) in enumerate(pairs, start=1)]
-    leader = PaceGroup(lead, leader=True, go=go, fanout=remote_wake.NoticeFanout(library, go, None))
+    with contextlib.ExitStack() as opened:
+        lead = _doorbell()
+        opened.callback(os.close, lead.fileno())
+        pairs = _wake_pairs(2, opened)
+        go = [
+            (rank, writer, remote_wake.new_key()) for rank, (writer, _) in enumerate(pairs, start=1)
+        ]
+        fanout = remote_wake.NoticeFanout(library, go, None)
+        opened.callback(fanout.close)
+        leader = PaceGroup(lead, leader=True, go=go, fanout=fanout)
+        opened.pop_all()  # the test closes them from here on
     try:
         pairs[0][1].close()
         for epoch in (1, 2, 3):
@@ -1062,28 +1131,36 @@ class _QueuedRelay:
 def test_a_wake_without_a_ring_or_relay_costs_the_leader_a_wake_not_a_pace():
     """The leader's pace ends on a ring, a relay or its bound. A record that is not a relay (a
     stale go here) waiting when it arms, or its relay end turning readable with no record, only
-    wakes it: it arms and waits on to its bound. A relay then ends the next pace at once."""
+    wakes it: it arms and waits on to its bound. The end turns readable once the wait polls, so
+    that pace reads it once, finds nothing and polls again. A relay then ends the next pace at
+    once. Fail-before (a timer): an end that turned readable before the arm only cost the arm's
+    read, and the test passed without the wake it claims."""
     progress = TransferProgress()
     assert progress.start()
     key = remote_wake.new_key()
     relay = _QueuedRelay()
     leader = PaceGroup(progress, leader=True, relays=[(2, relay, key)])
+    event = None
     try:
         relay.records.append(remote_wake.seal(key, remote_wake.pace_record(True, 1)))
         start = time.monotonic()
         leader.pace(2, progress.rings(), 0.2)
         assert time.monotonic() - start >= 0.19
-        event = threading.Timer(0.05, relay.event)
-        event.start()
+        polling, reads = _poll_signal(leader), relay.reads
+        event = _once_polling(polling, relay.event)
         start = time.monotonic()
         leader.pace(3, progress.rings(), 0.2)
         assert time.monotonic() - start >= 0.19
-        event.join()
+        event.join(5)
+        assert relay.reads == reads + 1, "the pace did not read the end that woke it"
+        assert leader._poller.polls >= 2, "the pace did not wait again after the empty wake"
         relay.records.append(remote_wake.seal(key, remote_wake.pace_record(False, 3)))
         start = time.monotonic()
         leader.pace(4, progress.rings(), 5.0)
         assert time.monotonic() - start < 1.0
     finally:
+        if event is not None:
+            event.join(5)
         leader.close()
         os.close(progress.fileno())
 
@@ -1093,13 +1170,16 @@ def _relay_record(key: bytes, epoch: int) -> bytes:
 
 
 class _PollSignal:
-    """A leader's poll set that sets ``polling`` each time the leader's wait polls it."""
+    """A leader's poll set that sets ``polling`` each time the leader's wait polls it, and counts
+    the polls."""
 
     def __init__(self, poller) -> None:
         self._poller = poller
         self.polling = threading.Event()
+        self.polls = 0
 
     def poll(self, *args):
+        self.polls += 1
         self.polling.set()
         return self._poller.poll(*args)
 
@@ -1205,13 +1285,16 @@ def test_a_tcp_relay_landing_while_the_leader_reads_another_end_ends_the_next_pa
     """NIQL for real: a relay lands on the second TCP end while the leader reads the first, after
     the wait's poll. That pace does not read the second end; its next arm reads the socket and
     reports the relay, which ends the next pace at once."""
-    lead = _doorbell()
-    pairs = [_wake_pair() for _ in range(2)]
-    keys = [remote_wake.new_key() for _ in pairs]
-    ends = [
-        (rank, reader, key) for rank, ((_, reader), key) in enumerate(zip(pairs, keys), start=1)
-    ]
-    leader = PaceGroup(lead, leader=True, relays=ends)
+    with contextlib.ExitStack() as opened:
+        lead = _doorbell()
+        opened.callback(os.close, lead.fileno())
+        pairs = _wake_pairs(2, opened)
+        keys = [remote_wake.new_key() for _ in pairs]
+        ends = [
+            (rank, reader, key) for rank, ((_, reader), key) in enumerate(zip(pairs, keys), start=1)
+        ]
+        leader = PaceGroup(lead, leader=True, relays=ends)
+        opened.pop_all()  # the test closes them from here on
     first = pairs[0][1]
     read_first, landed = first.receive_nowait, []
 
@@ -1862,9 +1945,10 @@ def _request_queue_statements():
         "self._pace_group_eligible",
         "self.executor_request_queue",
     )
+    # Top-level statements only: an assignment under a guard would be dropped here, and fails.
     body = [
         n
-        for n in ast.walk(init)
+        for n in init.body
         if isinstance(n, ast.Assign) and any(ast.unparse(t) in wanted for t in n.targets)
     ]
     body.sort(key=lambda n: n.lineno)
