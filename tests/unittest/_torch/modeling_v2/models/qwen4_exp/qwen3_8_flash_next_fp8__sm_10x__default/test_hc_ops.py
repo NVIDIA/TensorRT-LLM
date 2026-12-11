@@ -1,8 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""GPU tests for the FP8 target's hyper-connection entries and their sites' paths."""
+"""GPU tests for the FP8 ModelCore's hyper-connection sites: the paths no certified cell reaches."""
 
-import zlib
 from types import SimpleNamespace
 
 import pytest
@@ -16,15 +15,6 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.hc.qwen4_exp_hc_inject
 )
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.qwen3_8_flash_next_fp8__sm_10x__default import (  # noqa: E501
     modeling as M,
-)
-from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.qwen3_8_flash_next_fp8__sm_10x__default.ops.hc.qwen4_exp_hc_decode_rows_tc__decode import (  # noqa: E501
-    qwen4_exp_hc_decode_rows_first as first_op,
-)
-from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.qwen3_8_flash_next_fp8__sm_10x__default.ops.hc.qwen4_exp_hc_decode_rows_tc__decode import (  # noqa: E501
-    qwen4_exp_hc_decode_rows_mix as mix_op,
-)
-from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.qwen3_8_flash_next_fp8__sm_10x__default.ops.hc.qwen4_exp_hc_decode_tc_first__decode import (  # noqa: E501
-    qwen4_exp_hc_decode_tc_first as op,
 )
 
 __extra_import_path__ = ["../../.."]
@@ -43,17 +33,6 @@ EPS = 1e-6
 CORE = SimpleNamespace(hc_count=HC, hc_lowrank=RANK, hc_first_cols=352, eps=EPS)
 
 
-def _cell_seed(cell) -> int:
-    return zlib.crc32(cell.why.encode()) % (2**31)
-
-
-def _ratio(out, ref) -> float:
-    """Worst error in bands of one ulp plus `eps / 16` of the max (SiLU cancels near zero)."""
-    eps = torch.finfo(ref.dtype).eps
-    r = ref.double()
-    return ((out.double() - r).abs() / (eps * r.abs() + eps / 16 * r.abs().max())).max().item()
-
-
 def _site(rows, inject, seed):
     """One site's normed rows and weights at the checkpoint's statistics."""
     g = torch.Generator(device=DEV).manual_seed(seed)
@@ -68,20 +47,6 @@ def _site(rows, inject, seed):
     x = x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + 1e-6)
     normed = (x.flatten(-2) * (1.0 + gamma)).to(torch.bfloat16)
     return normed, first.to(torch.bfloat16).t(), up.to(torch.bfloat16).t()
-
-
-def _check_tc_first(cell):
-    rows, inject = cell.spec["rows"], cell.spec.get("inject", True)
-    normed, first, _ = _site(rows, inject, _cell_seed(cell))
-    args = (normed, first, RANK, HC, inject)
-    low, inj = op(*args)
-    assert low.shape == (rows, RANK)
-    for got, want in zip((low, inj), op.reference(*args)):
-        assert (got is None) == (want is None)
-        if got is None:
-            continue
-        assert got.dtype == want.dtype and got.shape == want.shape and got.is_contiguous()
-        assert _ratio(got, want) <= 1.0, f"{_ratio(got, want):.4g}x the band"
 
 
 def _mixer(monkeypatch, cap, normed, first, up, inject):
@@ -143,54 +108,6 @@ def _site_inputs(o, kind):
     blk, inj = (None, None) if kind == "norm" else (o["block"], o["inject"])
     sh, gate = (o["shared"], o["gate"]) if kind == "combine" else (None, None)
     return blk, inj, sh, gate
-
-
-def _first_args(
-    o, site, cols
-) -> tuple[
-    torch.Tensor,
-    torch.Tensor | None,
-    torch.Tensor | None,
-    torch.Tensor,
-    torch.Tensor,
-    int,
-    int,
-    float,
-    torch.Tensor | None,
-    torch.Tensor | None,
-]:
-    blk, inj, sh, gate = _site_inputs(o, site)
-    return (o["hc"], blk, inj, o["norm"], o["first"], HC, cols, EPS, sh, gate)
-
-
-def _check_rows_first(cell):
-    rows, site, cols = cell.spec["rows"], cell.spec["site"], cell.spec["cols"]
-    args = _first_args(_operands(rows, _cell_seed(cell)), site, cols)
-    hc_out, low, inj, rstd = first_op(*args)
-    ref = first_op.reference(*args)
-    assert low.shape == (rows, RANK) and rstd.shape == (rows, HC) and rstd.dtype == torch.float32
-    assert (inj is None) == (cols == RANK)
-    if site == "norm":
-        assert hc_out is args[0], "without a pending block the stream is the input"
-    assert _ratio(hc_out, ref[0]) <= 1.0, "hc_out"
-    assert _ratio(low, ref[1]) <= 1.0, f"low {_ratio(low, ref[1]):.3g}x the band"
-    if inj is not None:
-        assert _ratio(inj, ref[2]) <= 1.0, f"inject {_ratio(inj, ref[2]):.3g}x the band"
-    assert ((rstd - ref[3]).abs() / ref[3]).max() <= 1e-6, "rstd in fp32"
-    # The residual every later site reads: bitwise what `qwen4_exp_hc_inject_norm` writes.
-    want, _ = qwen4_exp_hc_inject_norm(*args[:4], EPS, HC, *args[8:])
-    assert torch.equal(hc_out, want)
-
-
-def _check_rows_mix(cell):
-    rows = cell.spec["rows"]
-    o = _operands(rows, _cell_seed(cell))
-    with validating(first_op):
-        hc_out, low, _, rstd = first_op(*_first_args(o, "combine", RANK + HC))
-    args = (low, rstd, o["up"], hc_out, o["norm"], HC)
-    mixed = mix_op(*args)
-    assert mixed.shape == (rows, HIDDEN) and mixed.is_contiguous()
-    assert _ratio(mixed, mix_op.reference(*args)) <= 1.0
 
 
 def _site_run(monkeypatch, lo, o, kind):
@@ -325,18 +242,6 @@ def _inject_norm_launch(rows, kind):
     hc_e, normed_e = M._hc_inject_norm_launch(src * 1.5, *args[1:], 8)
     torch.cuda.synchronize()
     assert torch.equal(hc_g, hc_e) and torch.equal(normed_g, normed_e)
-
-
-_CELL_CHECKS = ((op, _check_tc_first), (first_op, _check_rows_first), (mix_op, _check_rows_mix))
-CASES = [(entry, check, cell) for entry, check in _CELL_CHECKS for cell in entry.CELLS]
-
-
-@pytest.mark.parametrize(
-    "entry, check, cell", CASES, ids=[f"{type(e).__name__}-{c.why[:40]}" for e, _, c in CASES]
-)
-def test_certified_cells(entry, check, cell, certifying) -> None:  # noqa: F811 — fixture by name
-    certifying(entry)
-    check(cell)
 
 
 _KINDS = ("combine", "inject", "norm")

@@ -690,7 +690,7 @@ def test_the_target_opens_its_own_ipc_buffers_at_auto_or_mnnvl_only(
 ) -> None:
     """`_own_ipc` gates the split index gather's Lamport buffers and the two-rank copy-engine
     exchange; under another strategy neither is built and both gather over NCCL."""
-    from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.qwen3_8_flash_next_fp8__sm_10x__default.ops.comm.ce_exchange__sp_pair import (  # noqa: E501
+    from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.comm.ce_exchange__sp_pair import (  # noqa: E501
         CopyEngineExchange,
     )
 
@@ -1326,7 +1326,7 @@ def _sp_moe_own_rows(monkeypatch, rows, step, padded):
 def _sp_ce_scatter(monkeypatch, rank):
     """A copy-engine two-rank scatter sends the peer's rows and adds its partial (the same bits in
     either order) without NCCL; `CopyEngineExchange.create` builds only a one-node pair."""
-    from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.qwen3_8_flash_next_fp8__sm_10x__default.ops.comm.ce_exchange__sp_pair import (  # noqa: E501
+    from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.comm.ce_exchange__sp_pair import (  # noqa: E501
         CopyEngineExchange,
     )
 

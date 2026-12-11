@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""The FP8 target's vision path: the tower's two entries over their certified cells, the
-tower against HuggingFace on the checkpoint's weights, request admission and the multimodal splice.
+"""The FP8 target's vision path: its rotary op over its certified cells, the tower against
+HuggingFace on the checkpoint's weights, request admission and the multimodal splice.
 """
 
 from __future__ import annotations
@@ -17,7 +17,6 @@ import numpy as np
 import pytest
 import safetensors
 import torch
-import torch.nn.functional as F
 from utils.llm_data import llm_models_root
 
 from tensorrt_llm._torch.configs import Qwen4ExpVisionConfig
@@ -34,9 +33,6 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.qwen3_8_flash_next_fp8__sm
     HEAD_DIM,
     NUM_HEADS,
     vision_rope_2d_packed_qk,
-)
-from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.qwen3_8_flash_next_fp8__sm_10x__default.ops.vision.triton_pos_embed_interpolate import (  # noqa: E501
-    triton_pos_embed_interpolate,
 )
 from tensorrt_llm.inputs.multimodal import (
     MULTIMODAL_ENCODER_ITEM_METADATA_KEY,
@@ -93,35 +89,6 @@ def _tower_over_the_weight_table() -> V.VisionTower:
 
 
 MERGE = 2
-THETA = 10000.0
-
-
-def _num_tokens(grid) -> int:
-    return sum(t * h * w for t, h, w in grid)
-
-
-def _spatial_merge_positions(grid: Sequence[Sequence[int]], merge: int) -> List[Tuple[int, int]]:
-    """Per-token `(row, col)` in spatial-merge order, by plain nested loops."""
-    positions: List[Tuple[int, int]] = []
-    for frames, height, width in grid:
-        frame = [
-            (block_row * merge + r, block_col * merge + c)
-            for block_row in range(height // merge)
-            for block_col in range(width // merge)
-            for r in range(merge)
-            for c in range(merge)
-        ]
-        positions.extend(frame * frames)
-    return positions
-
-
-def _angle_table(grid_thw: torch.Tensor, merge: int, theta: float, head_dim: int, device="cuda"):
-    """fp32 `cos` / `sin` `[T, head_dim // 2]`, height then width, rounded once from fp64."""
-    rope_dim = head_dim // 2
-    inv_freq = 1.0 / (theta ** (torch.arange(0, rope_dim, 2, dtype=torch.float64) / rope_dim))
-    pos = torch.tensor(_spatial_merge_positions(grid_thw.tolist(), merge), dtype=torch.float64)
-    angles = (pos[:, :, None] * inv_freq).flatten(1).to(device=device, dtype=torch.float32)
-    return angles.cos().contiguous(), angles.sin().contiguous()
 
 
 HIDDEN = 3
@@ -238,6 +205,43 @@ def _request(image=None, video=None, order=None, **overrides):
     return SimpleNamespace(**fields)
 
 
+def _mismatch(got: torch.Tensor, want: torch.Tensor) -> Tuple[int, float]:
+    """(elements differing in their bits, largest absolute difference)."""
+    differing = (got.reshape(-1).view(torch.int16) != want.reshape(-1).view(torch.int16)).sum()
+    return int(differing.item()), (got.float() - want.float()).abs().max().item()
+
+
+THETA = 10000.0
+
+
+def _num_tokens(grid) -> int:
+    return sum(t * h * w for t, h, w in grid)
+
+
+def _spatial_merge_positions(grid: Sequence[Sequence[int]], merge: int) -> List[Tuple[int, int]]:
+    """Per-token `(row, col)` in spatial-merge order, by plain nested loops."""
+    positions: List[Tuple[int, int]] = []
+    for frames, height, width in grid:
+        frame = [
+            (block_row * merge + r, block_col * merge + c)
+            for block_row in range(height // merge)
+            for block_col in range(width // merge)
+            for r in range(merge)
+            for c in range(merge)
+        ]
+        positions.extend(frame * frames)
+    return positions
+
+
+def _angle_table(grid_thw: torch.Tensor, merge: int, theta: float, head_dim: int, device="cuda"):
+    """fp32 `cos` / `sin` `[T, head_dim // 2]`, height then width, rounded once from fp64."""
+    rope_dim = head_dim // 2
+    inv_freq = 1.0 / (theta ** (torch.arange(0, rope_dim, 2, dtype=torch.float64) / rope_dim))
+    pos = torch.tensor(_spatial_merge_positions(grid_thw.tolist(), merge), dtype=torch.float64)
+    angles = (pos[:, :, None] * inv_freq).flatten(1).to(device=device, dtype=torch.float32)
+    return angles.cos().contiguous(), angles.sin().contiguous()
+
+
 def _whole_op_reference(q, k, grid_thw, spatial_merge_size, theta=THETA):
     """`VisionRope2d.reference` verbatim: the whole op from the grid, as fresh `(q_out, k_out)`."""
     rope_dim = q.shape[-1] // 2
@@ -267,12 +271,6 @@ def _qk(qkv: torch.Tensor) -> torch.Tensor:
     qk = qkv[:, : 2 * NUM_HEADS]
     assert qk.stride() == (3 * NUM_HEADS * HEAD_DIM, HEAD_DIM, 1) and not qk.is_contiguous()
     return qk
-
-
-def _mismatch(got: torch.Tensor, want: torch.Tensor) -> Tuple[int, float]:
-    """(elements differing in their bits, largest absolute difference)."""
-    differing = (got.reshape(-1).view(torch.int16) != want.reshape(-1).view(torch.int16)).sum()
-    return int(differing.item()), (got.float() - want.float()).abs().max().item()
 
 
 def _check_rope(cell) -> None:
@@ -307,6 +305,14 @@ def _check_rope(cell) -> None:
         assert differing == 0, (
             f"{name}: {differing} elements differ from the whole op (max {max_dev:.3e})"
         )
+
+
+@_needs_gpu
+@pytest.mark.parametrize("cell", vision_rope_2d_packed_qk.CELLS, ids=lambda cell: cell.why)
+def test_certified_cells(cell, certifying) -> None:  # noqa: F811 — fixture by name
+    """Every certified cell of the tower's rotary entry against its reference."""
+    certifying(vision_rope_2d_packed_qk)
+    _check_rope(cell)
 
 
 #: (height, width) in pixels of the two test images: grids 1x28x42 and 1x14x20.
@@ -630,94 +636,6 @@ _HF_CASES = {
 def test_the_tower_is_huggingfaces_vision_model(models, media, references, case, monkeypatch):
     """Each case lands within the bf16 HF forward's own error of the fp32 HF reference."""
     _HF_CASES[case](models[0], media, references, monkeypatch)
-
-
-NUM_GRID = 48
-VISION_HIDDEN = 1152
-
-
-def _pos_embed_compare(out: torch.Tensor, ref: torch.Tensor) -> None:
-    """4 bf16 ulp per element, 1 ulp relative RMS: the op rounds its corner weights to bf16 and
-    multiply-adds in bf16, against the exact value (measured worst 3.5 / 0.75)."""
-    assert out.dtype == torch.bfloat16, out.dtype
-    assert_within_ulp(out.float(), ref, element_ulp=4.0, rms_ulp=1.0, ulp=ULP[torch.bfloat16])
-
-
-def _pos_table(seed: int, num_grid: int = NUM_GRID, hidden: int = VISION_HIDDEN) -> torch.Tensor:
-    """A smooth `[num_grid**2, hidden]` bf16 table, as a learned 2-D position table is."""
-    g = torch.Generator(device="cuda").manual_seed(seed)
-    coarse = torch.randn(1, hidden, 12, 12, generator=g, device="cuda")
-    up = F.interpolate(coarse, size=(num_grid, num_grid), mode="bicubic", align_corners=True)
-    up = up[0].permute(1, 2, 0) + 0.1 * torch.randn(
-        num_grid, num_grid, hidden, generator=g, device="cuda"
-    )
-    return up.reshape(num_grid * num_grid, hidden).to(torch.bfloat16).contiguous()
-
-
-def _resize64(table, t, h, w, m_size, *, align=True, raster=False, swap=False):
-    """torch's bilinear resize in fp64, in merge order unless `raster`."""
-    num_grid = int(round(table.shape[0] ** 0.5))
-    grid = table.double().view(num_grid, num_grid, -1)
-    if swap:
-        grid = grid.transpose(0, 1)
-    src = grid.permute(2, 0, 1).unsqueeze(0).contiguous()
-    out = F.interpolate(src, size=(h, w), mode="bilinear", align_corners=align)[0].permute(1, 2, 0)
-    if raster:
-        rows = out.reshape(h * w, -1)
-    else:
-        rows = (
-            out.reshape(h // m_size, m_size, w // m_size, m_size, -1)
-            .permute(0, 2, 1, 3, 4)
-            .reshape(h * w, -1)
-        )
-    return rows.repeat(t, 1) if t > 1 else rows
-
-
-def _pos_embed_args(spec, table):
-    return (table, *(spec[k] for k in ("t", "h", "w", "num_grid_per_side", "m_size", "dtype")))
-
-
-def _check_pos_embed(cell) -> None:
-    spec = cell.spec
-    t, h, w, m_size = spec["t"], spec["h"], spec["w"], spec["m_size"]
-    table = _pos_table(
-        zlib.crc32(cell.why.encode()) % 2**31, spec["num_grid_per_side"], spec["hidden"]
-    )
-    before = table.clone()
-
-    out = triton_pos_embed_interpolate(*_pos_embed_args(spec, table))
-    assert out.shape == (t * h * w, spec["hidden"]) and out.dtype == spec["dtype"]
-    assert torch.equal(table, before) and out.data_ptr() != table.data_ptr()
-
-    ref = triton_pos_embed_interpolate.reference(*_pos_embed_args(spec, table))
-    _pos_embed_compare(out, ref)
-
-    # An independent fp64 implementation confirms the reference.
-    torch.testing.assert_close(ref, _resize64(table, t, h, w, m_size).float())
-
-    # The band refuses each wrong variant of the function.
-    for wrong in (dict(align=False), dict(raster=True), dict(swap=True)):
-        with pytest.raises(AssertionError):
-            _pos_embed_compare(out, _resize64(table, t, h, w, m_size, **wrong).float())
-
-
-_ENTRIES = (
-    (vision_rope_2d_packed_qk, _check_rope),
-    (triton_pos_embed_interpolate, _check_pos_embed),
-)
-CASES = [(op, check, cell) for op, check in _ENTRIES for cell in op.CELLS]
-
-
-@_needs_gpu
-@pytest.mark.parametrize(
-    "entry,check,cell",
-    CASES,
-    ids=[f"{type(op).__name__}-{i}" for op, _ in _ENTRIES for i in range(len(op.CELLS))],
-)
-def test_certified_cells(entry, check, cell, certifying) -> None:  # noqa: F811 — fixture by name
-    """Every certified cell of the tower's two entries against the entry's own reference."""
-    certifying(entry)
-    check(cell)
 
 
 def _text(data):

@@ -24,10 +24,12 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.norm.layer_norm import
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.vision.patch_embed_conv3d import (
     patch_embed_conv3d,
 )
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.vision.triton_pos_embed_interpolate import (
+    triton_pos_embed_interpolate,
+)
 from tensorrt_llm.inputs.multimodal import get_multimodal_item_metadata
 
 from .ops.attention.vision_rope_2d_packed_qk import vision_rope_2d_packed_qk
-from .ops.vision.triton_pos_embed_interpolate import triton_pos_embed_interpolate
 
 #: Tower rope base (`vision_config` has no rope field); unrelated to the text 1e7.
 VISION_ROPE_THETA = 10000.0

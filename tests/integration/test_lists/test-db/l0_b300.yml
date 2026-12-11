@@ -136,7 +136,8 @@ l0_b300:
   # Keep Shortcut QSA coverage on its family-owned implementations.
   - unittest/_torch/modeling_v2/models/nemotron_shortcut/ops/attention/test_modeling_v2_qsa_paged_kv_store_nvfp4.py TIMEOUT (30)
   - unittest/_torch/modeling_v2/models/nemotron_shortcut/ops/attention/test_modeling_v2_qsa_paged_sparse_gqa_nvfp4.py TIMEOUT (30)
-  - unittest/_torch/modeling_v2/models/qwen4_exp/ops TIMEOUT (30)
+  # The qwen4_exp family's op tests, the FP8 and BF16 ModelCores' shared entries among them.
+  - unittest/_torch/modeling_v2/models/qwen4_exp/ops TIMEOUT (60)
   - unittest/_torch/modeling_v2/models/qwen4_exp/qwen3_8_flash_next_nvfp4__sm_10x__default TIMEOUT (30)
   - unittest/_torch/modeling_v2/models/qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default TIMEOUT (30)
   # qwen4_exp FP8 target at tp1, pre-merge: gsm8k without speculation.
@@ -284,6 +285,12 @@ l0_b300:
   - accuracy/modeling_v2/qwen4_exp/qwen3_8_flash_next_nvfp4__sm_10x__default/test_accuracy.py::TestModelingV2Qwen38FlashNextNvfp4Sm10xDefault::test_tp1_gsm8k
   - accuracy/modeling_v2/qwen4_exp/qwen3_8_flash_next_nvfp4__sm_10x__default/test_accuracy.py::TestModelingV2Qwen38FlashNextNvfp4Sm10xDefault::test_tp1_mtp1_gsm8k_mmmu_and_video
   - accuracy/modeling_v2/qwen4_exp/qwen3_8_flash_next_nvfp4__sm_10x__default/test_accuracy.py::TestModelingV2Qwen38FlashNextNvfp4Sm10xDefault::test_tp1_mtp3_gsm8k_and_long_context
+  # qwen4_exp Qwen4-35B-A3B ModelCores at tp1, pre-merge: the curated FP8 and BF16 engines with
+  # three MTP drafts. FP8: gsm8k with its acceptance length, mmmu and 3k-30k-token pass keys (chunked
+  # prefill, block reuse); BF16: gsm8k with its acceptance length and mmmu. The other Qwen4 cases run
+  # post-merge (below, l0_gb300_multi_gpus) and in QA (llm_function_core).
+  - accuracy/modeling_v2/qwen4_exp/qwen4_35b_a3b_fp8__sm_103__default/test_accuracy.py::TestModelingV2Qwen435bA3bFp8Sm103Default::test_tp1_mtp3_gsm8k_mmmu_long_context TIMEOUT (60)
+  - accuracy/modeling_v2/qwen4_exp/qwen4_35b_a3b_bf16__sm_103__default/test_accuracy.py::TestModelingV2Qwen435bA3bBf16Sm103Default::test_tp1_mtp3_gsm8k_mmmu TIMEOUT (60)
 - condition:
     ranges:
       system_gpu_count:
@@ -367,6 +374,10 @@ l0_b300:
   - accuracy/modeling_v2/qwen4_exp/qwen3_8_flash_next_nvfp4__sm_10x__default/test_accuracy.py::TestModelingV2Qwen38FlashNextNvfp4Sm10xDefault::test_tp1_mtp7_long_context_passkey
   - accuracy/modeling_v2/qwen4_exp/qwen3_8_flash_next_nvfp4__sm_10x__default/test_accuracy.py::TestModelingV2Qwen38FlashNextNvfp4Sm10xDefault::test_tp1_breakable_prefill_matches_eager
   - accuracy/test_llm_api_pytorch.py::TestLagunaXS_2_1::test_nvfp4_dflash
+  # qwen4_exp Qwen4-35B-A3B FP8 ModelCore at tp1, post-merge: the curated high-throughput engine
+  # (NVFP4 KV, per-conversation reuse, breakable prefill graph, IndexShare, an 8 GiB host KV tier):
+  # gsm8k with its acceptance length and a long prompt resent in one conversation.
+  - accuracy/modeling_v2/qwen4_exp/qwen4_35b_a3b_fp8__sm_103__default/test_accuracy.py::TestModelingV2Qwen435bA3bFp8Sm103Default::test_tp1_high_throughput_gsm8k TIMEOUT (60)
   # Chunked prefill with fp8 KV and block reuse, fp8 block-scale MoE on DeepGEMM (nvbug 6084445).
   # Pre-merge runs it on H100 (l0_h100).
   - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_chunked_prefill[quant_dtype=fp8-kv_cache_reuse=True-fp8kv=True-overlap_scheduler=True]

@@ -2,12 +2,16 @@
 # SPDX-License-Identifier: Apache-2.0
 """GPU test: `verify_step_setup` against the composed ops of the decode target's step setup
 (`pos3` copy, `cu_seqlens_from_seq_lens`, `SpeculativeRollback.begin`'s slot arithmetic and
-`qsa_rollback_gather`), bitwise, eagerly and replayed from a CUDA graph."""
+`qsa_rollback_gather`), bitwise, eagerly and replayed from a CUDA graph; and every certified
+cell against the entry's own reference, bitwise (all six outputs are copies or integer math)."""
+
+import zlib
 
 import pytest
 import torch
 
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_rollback_planes import (  # noqa: E501
+    ROW,
     plane_table,
     qsa_rollback_gather,
 )
@@ -17,6 +21,9 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.verify_step_
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.ssm.cu_seqlens_from_seq_lens import (  # noqa: E501
     cu_seqlens_from_seq_lens,
 )
+
+__extra_import_path__ = ["../../../.."]
+from _validating import certifying  # noqa: E402,F401 — path above; fixture by name
 
 assert torch.cuda.is_available(), "the verify step setup test requires a CUDA device"
 
@@ -111,29 +118,27 @@ def test_setup_cuda_graph_follows_inputs():
 
 
 @pytest.mark.parametrize(
-    "cell", verify_step_setup.CELLS, ids=[c.why for c in verify_step_setup.CELLS]
+    "cell", verify_step_setup.CELLS, ids=[c.why[:56] for c in verify_step_setup.CELLS]
 )
-def test_setup_cells(cell) -> None:
-    """Each cell against the docstring's outputs written out in torch indexing."""
-    batch, p, num_planes = cell.spec["batch"], cell.spec["p"], cell.spec["planes"]
-    position_ids, seq_lens, slots, req, logical, block_table, planes = _case(batch, p, 21 * batch)
-    planes = planes[:num_planes]
-    ptrs, strides = plane_table(planes)
-    args = (position_ids, seq_lens, slots, req, logical, block_table, TPB, ptrs, strides,
-            num_planes)  # fmt: skip
-    verify_step_setup.is_valid(*args)
-    pos3, qsl, slots_long, pages, within, index = verify_step_setup(*args)
-    rows = batch * p
-    assert torch.equal(pos3, position_ids.reshape(3, rows).to(torch.int32))
-    want_qsl = torch.zeros(batch + 1, dtype=torch.int64, device=DEV)
-    want_qsl[1:] = torch.cumsum(seq_lens.to(torch.int64), 0)
-    assert torch.equal(qsl, want_qsl)
-    assert torch.equal(slots_long, slots.to(torch.int64))
-    want_pages = block_table[req.long(), torch.div(logical, TPB, rounding_mode="floor")].long()
-    want_within = torch.remainder(logical, TPB)
-    assert torch.equal(pages, want_pages)
-    assert torch.equal(within, want_within)
-    want_index = torch.stack(
-        [plane[want_pages, want_within].reshape(rows, 128) for plane in planes]
+def test_certified_cells(cell, certifying):  # noqa: F811
+    """Each cell against the entry's reference: the class docstring's outputs in torch indexing."""
+    certifying(verify_step_setup)
+    spec = cell.spec
+    position_ids, seq_lens, slots, req, logical, block_table, planes = _case(
+        spec["batch"], spec["p"], zlib.crc32(cell.why.encode()) % 2**31
     )
-    assert torch.equal(_bits(index), _bits(want_index))
+    num_planes = spec["planes"]
+    planes = planes[:num_planes]
+    args = (position_ids, seq_lens, slots, req, logical, block_table, TPB)
+    ptrs, strides = plane_table(planes)
+
+    got = verify_step_setup(*args, ptrs, strides, num_planes)
+    want = verify_step_setup.reference(*args, planes, num_planes)
+
+    batch, rows = spec["batch"], spec["batch"] * spec["p"]
+    shapes = [(3, rows), (batch + 1,), (batch,), (rows,), (rows,), (num_planes, rows, ROW)]
+    dtypes = [torch.int32, torch.int64, torch.int64, torch.int64, torch.int64, torch.bfloat16]
+    for a, b, shape, dtype in zip(got, want, shapes, dtypes):
+        assert a.dtype == b.dtype == dtype and tuple(a.shape) == tuple(b.shape) == shape
+        assert a.is_contiguous()
+        assert torch.equal(_bits(a), _bits(b))

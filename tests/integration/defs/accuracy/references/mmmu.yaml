@@ -114,3 +114,13 @@ deepseek-ai/DeepSeek-V4.1-Flash:
   - quant_algo: MIXED_PRECISION
     kv_cache_quant_algo: FP8
     accuracy: 64.83
+Qwen/Qwen4-35B-A3B:
+  # BF16 release checkpoint as stored, measured on the built-in implementation (modeling_v2 off):
+  # TP1 on GB300, thinking off, the curated config (MTP draft length 3, max_batch_size 16).
+  - spec_dec_algo: MTP
+    accuracy: 59.00
+  # The FP8 checkpoint with MTP at draft depth 3, measured on the Modeling V2 ModelCore
+  # qwen4_35b_a3b_fp8__sm_103__default at TP1 on GB300, thinking off, the general curated config.
+  - quant_algo: FP8_BLOCK_SCALES
+    spec_dec_algo: MTP
+    accuracy: 60.44

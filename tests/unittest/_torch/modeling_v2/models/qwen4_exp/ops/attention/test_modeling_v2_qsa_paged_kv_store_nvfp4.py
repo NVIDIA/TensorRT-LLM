@@ -16,11 +16,13 @@ import pytest
 import torch
 
 from tensorrt_llm._torch.attention.backends.fmha.fallback import FallbackFmha
+from tensorrt_llm._torch.modeling_v2.catalog._op import Cell
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_paged_kv_store_nvfp4 import (  # noqa: E501
     qsa_paged_kv_store_nvfp4 as op,
 )
 
 __extra_import_path__ = ["../../../.."]
+from _cells import certified_cells  # noqa: E402 — needs the path declared above
 from _validating import certifying, validating  # noqa: E402,F401
 
 assert torch.cuda.is_available(), "qsa_paged_kv_store_nvfp4 requires a CUDA device"
@@ -295,14 +297,67 @@ def _assert_straddles(spec, args) -> None:
         assert (spec["pages"] - 1) * args[name].stride(0) >= 2**31, (name, args[name].stride())
 
 
+def _qwen4_spec(segments, pages) -> dict:
+    """Qwen4's tp1 rank under NVFP4 KV: K and V heads 16 and 17 of the packed `[q 16 | k 2 | v 2]`
+    rows, max_batch_size 160 and an 8196-page table (max_seq_len 262144), the call's planes the
+    two role pages of a slot."""
+    return dict(
+        hkv=2,
+        head_dim=256,
+        heads_q=16,
+        tokens_per_block=32,
+        slots=160,
+        width=8196,
+        row_dtype=torch.bfloat16,
+        request_dtype=torch.int32,
+        position_dtype=torch.int64,
+        global_k=1.0,
+        global_v=1.0,
+        values="randn",
+        hole=None,
+        thop_append=False,
+        slot_pages=2,
+        layer=0,
+        segments=segments,
+        pages=pages,
+    )
+
+
+#: The shapes both Qwen4 ModelCores call this entry with under NVFP4 KV (dep2 / dep4 ranks have
+#: tp1's heads).
+_QWEN4_CELLS = (
+    Cell(
+        why="Qwen4 tp1/dep2/dep4 NVFP4-KV decode: 1 row at position 262143 (max_seq_len - 1), "
+        "2 KV heads, [160, 8196] table",
+        spec=_qwen4_spec(((262143, 1),), pages=8200),
+    ),
+    Cell(
+        why="Qwen4 tp1/dep2/dep4 NVFP4-KV MTP3 verify: 640 rows, 160 requests x 4 at positions "
+        "to 31673 across page edges",
+        spec=_qwen4_spec(tuple((29 + 199 * r, 4) for r in range(160)), pages=79360),
+    ),
+    Cell(
+        why="Qwen4 tp1/dep2/dep4 NVFP4-KV prefill chunk: 8192 rows of one prompt at 24576..32767",
+        spec=_qwen4_spec(((24576, 8192),), pages=1100),
+    ),
+)
+
+#: The shapes each Qwen4 ModelCore calls this entry with beyond its own cells, by ModelCore
+#: directory.
+TARGET_CELLS: dict[str, tuple[Cell, ...]] = {
+    "qwen4_exp/qwen4_35b_a3b_fp8__sm_103__default": _QWEN4_CELLS,
+    "qwen4_exp/qwen4_35b_a3b_bf16__sm_103__default": _QWEN4_CELLS,
+}
+
+CELLS = certified_cells(op, TARGET_CELLS)
+
 # A pool sized to a member's measured page count takes 47 GB of device memory.
 _CELL_PARAMS = [
-    pytest.param(c, marks=pytest.mark.high_cuda_memory) if c.spec.get("large") else c
-    for c in op.CELLS
+    pytest.param(c, marks=pytest.mark.high_cuda_memory) if c.spec.get("large") else c for c in CELLS
 ]
 
 
-@pytest.mark.parametrize("cell", _CELL_PARAMS, ids=[c.why[:44] for c in op.CELLS])
+@pytest.mark.parametrize("cell", _CELL_PARAMS, ids=[c.why[:44] for c in CELLS])
 def test_certified_cells(cell, certifying):  # noqa: F811
     certifying(op)
     seed = zlib.crc32(cell.why.encode())

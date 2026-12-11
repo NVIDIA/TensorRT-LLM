@@ -11,11 +11,13 @@ import zlib
 import pytest
 import torch
 
+from tensorrt_llm._torch.modeling_v2.catalog._op import Cell
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_expand_block_indices import (  # noqa: E501
     qsa_expand_block_indices as op,
 )
 
 __extra_import_path__ = ["../../../.."]
+from _cells import certified_cells  # noqa: E402 — needs the path declared above
 from _validating import certifying, validating  # noqa: E402,F401
 
 assert torch.cuda.is_available(), "qsa_expand_block_indices requires a CUDA device"
@@ -117,7 +119,59 @@ def _build(spec, seed: int):
     return (blocks, query_positions, sequence_lengths), dict(compress_ratio=cr, token_topk=topk)
 
 
-@pytest.mark.parametrize("cell", op.CELLS, ids=[c.why[:44] for c in op.CELLS])
+def _qwen4_spec(batch) -> dict:
+    """Qwen4's call: `token_topk` 2048 over 4-token groups, int64 positions, int32 lengths."""
+    return dict(
+        batch=batch,
+        position_dtype=torch.int64,
+        length_dtype=torch.int32,
+        compress_ratio=CR,
+        token_topk=TOPK,
+    )
+
+
+#: 16 MTP3 verify blocks: one from position 0, two straddling the budget, one ending at
+#: position 262143, 12 spread between.
+_QWEN4_VERIFY_STARTS = (0, 2041, 2044, ENVELOPE_MAX_SEQ_LEN - 4) + tuple(
+    4096 + 21000 * i for i in range(12)
+)
+
+#: The shapes both Qwen4 ModelCores call this entry with: one selection per query row, no head
+#: or rank axis, so every layout differs only in its row count.
+_QWEN4_CELLS = (
+    Cell(
+        why="Qwen4 decode, every layout: 1 row at position 262143",
+        spec=_qwen4_spec(("verify", (ENVELOPE_MAX_SEQ_LEN - 1,), 1)),
+    ),
+    Cell(
+        why="Qwen4 decode, every layout: 16 requests spread below position 262143",
+        spec=_qwen4_spec(("decode", 16, ENVELOPE_MAX_SEQ_LEN - 1)),
+    ),
+    Cell(
+        why="Qwen4 MTP3 verify, every layout: 16 requests x 4 = 64 rows",
+        spec=_qwen4_spec(("verify", _QWEN4_VERIFY_STARTS, 4)),
+    ),
+    Cell(
+        why="Qwen4 tp1/dep2/dep4 decode with NVFP4 KV: 160 requests, whole-row programs",
+        spec=_qwen4_spec(("decode", 160, ENVELOPE_MAX_SEQ_LEN)),
+    ),
+    Cell(
+        why="Qwen4 tp1 prefill step: 10944 rows of one prompt from position 0",
+        spec=_qwen4_spec(("chunk", 0, 10944)),
+    ),
+)
+
+#: The shapes each Qwen4 ModelCore calls this entry with beyond its own cells, by ModelCore
+#: directory.
+TARGET_CELLS: dict[str, tuple[Cell, ...]] = {
+    "qwen4_exp/qwen4_35b_a3b_fp8__sm_103__default": _QWEN4_CELLS,
+    "qwen4_exp/qwen4_35b_a3b_bf16__sm_103__default": _QWEN4_CELLS,
+}
+
+CELLS = certified_cells(op, TARGET_CELLS)
+
+
+@pytest.mark.parametrize("cell", CELLS, ids=[c.why[:44] for c in CELLS])
 def test_certified_cells(cell, certifying):  # noqa: F811
     certifying(op)
     args, geometry = _build(cell.spec, seed=zlib.crc32(cell.why.encode()))

@@ -105,6 +105,10 @@ l0_gb300_multi_gpus:
   - accuracy/modeling_v2/deepseek_v41/flash_nvfp4__sm_103__dep2/test_accuracy.py::TestModelingV2DeepseekV41FlashNvfp4Sm103Dep2::test_mmmu TIMEOUT (120)
   - accuracy/modeling_v2/deepseek_v41/flash_nvfp4__sm_103__default/test_accuracy.py::TestModelingV2DeepseekV41FlashNvfp4Sm103Default::test_gsm8k[dep4] TIMEOUT (120)
   - accuracy/modeling_v2/deepseek_v41/flash_nvfp4__sm_103__default/test_accuracy.py::TestModelingV2DeepseekV41FlashNvfp4Sm103Default::test_gsm8k[tp4_ep4] TIMEOUT (120)
+  # qwen4_exp Qwen4-35B-A3B FP8 ModelCore at tp4, post-merge: the curated low-latency engine (the
+  # block-major decode MoE, three MTP drafts, chunked prefill, block reuse), gsm8k and 3k-30k-token
+  # pass keys, each with its acceptance length.
+  - accuracy/modeling_v2/qwen4_exp/qwen4_35b_a3b_fp8__sm_103__default/test_accuracy.py::TestModelingV2Qwen435bA3bFp8Sm103Default::test_tp4_low_latency_gsm8k_long_context TIMEOUT (60)
   # Covers the GPU cases of tests/unittest/_torch/attention/ on GB300, kernels/ and
   # multi_gpu/ included; its cpu_only cases run on CPU (l0_cpu). The GPU cases of
   # kernels/parallel_hw_agnostic/ run here too, although l0_b200 and l0_b300 ignore that

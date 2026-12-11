@@ -24,14 +24,14 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.ple.ple_gate_conv_inje
     CKPT_HIDDEN,
     ple_gate_conv_inject_norm,
 )
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.ssm import (  # noqa: E501
+    flashinfer_chunk_gated_delta_rule__inplace as fi,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.ssm.gdn_inforward_tail import (  # noqa: E501
+    gdn_inforward_tail_reference,
+)
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.qwen3_8_flash_next_fp8__sm_10x__default import (  # noqa: E501
     modeling as _m,
-)
-from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.qwen3_8_flash_next_fp8__sm_10x__default.ops.ssm import (  # noqa: E501
-    flashinfer_chunk_gated_delta_rule as fi,
-)
-from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.qwen3_8_flash_next_fp8__sm_10x__default.ops.ssm.gdn_inforward_tail import (  # noqa: E501
-    gdn_inforward_tail_reference,
 )
 from tensorrt_llm._torch.modules.fla.gdn_metadata import GDNMambaMetadata
 from tensorrt_llm._torch.modules.fla.inforward_snapshot import InforwardSnapshotEntry

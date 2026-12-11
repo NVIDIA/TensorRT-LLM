@@ -737,7 +737,30 @@ mistralai/Mistral-Large-4-1T-A52B-gsm8k-24shot:
     kv_cache_quant_algo: FP8
     accuracy: 91.96
 Qwen/Qwen4-35B-A3B:
-  # Shared FP8/MTP reference for the release checkpoint.
+  # Release checkpoints, measured on the built-in implementation (modeling_v2 off): TP1 on GB300,
+  # trtllm-eval's default few-shot protocol, 1319 questions. BF16 as stored:
+  - accuracy: 85.63
+  # One-model MTP at draft depth 3.
+  - spec_dec_algo: MTP
+    accuracy: 86.88
+  # The FP8 checkpoint: block-wise FP8 routed experts and PLE table, the rest BF16.
   - quant_algo: FP8_BLOCK_SCALES
+    accuracy: 86.43
+  # The FP8 checkpoint with one-model MTP at draft depth 3, measured on the Modeling V2 ModelCore
+  # qwen4_35b_a3b_fp8__sm_103__default at TP1 on GB300 (the general curated config),
+  # trtllm-eval's default few-shot protocol.
+  - quant_algo: FP8_BLOCK_SCALES
+    spec_dec_algo: MTP
+    accuracy: 85.82
+  # The FP8 checkpoint over an NVFP4 KV cache with MTP at draft depth 3, measured on the same
+  # ModelCore at TP1 on GB300 (the high-throughput curated config), the same protocol.
+  - quant_algo: FP8_BLOCK_SCALES
+    kv_cache_quant_algo: NVFP4
+    spec_dec_algo: MTP
+    accuracy: 84.38
+  # BF16 as stored over an FP8 KV cache with MTP at draft depth 3, measured on the Modeling V2
+  # ModelCore qwen4_35b_a3b_bf16__sm_103__default at TP1 on GB300 (fp32 recurrent state), the
+  # same protocol.
+  - kv_cache_quant_algo: FP8
     spec_dec_algo: MTP
     accuracy: 85.82
