@@ -57,7 +57,10 @@ and native C++ wrappers keep their own case selectors and launch requirements.
 - **Preserve execution boundaries.** Keep intentional partial selectors,
   multi-rank launchers, and required `ISOLATION` boundaries. `ISOLATION`
   separates only the outer test-list entry; it does not isolate inner unit tests
-  or disable inner pytest workers.
+  or disable inner pytest workers. In pre-merge single-GPU stages, short entries
+  that each name one test file can share an inner pytest process (see the
+  [unit test bridge](../../README.md#3-add-a-unit-test)); a test must not depend on state that
+  another test file leaves behind.
 - **When consolidating, renaming, or re-batching entries** (not needed for
   routine single-entry additions): verify real pytest collection (node IDs,
   multiplicity, skip/xfail), check worker lookup in `agg_unit_mem_df.csv`

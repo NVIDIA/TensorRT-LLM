@@ -2025,6 +2025,13 @@ def getPytestBaseCommandLine(
     if (stageName.contains("-Ray-")) {
         testCmdLine += ["--run-ray"]
     }
+    // Pre-merge single-GPU stages run short unittest entries that each name one test file several
+    // to a nested pytest process (tests/integration/defs/test_unittests.py). CBTS attributes the
+    // coverage of a nested process to one outer test, so coverage runs keep one entry per process.
+    if (!(testFilter[(IS_POST_MERGE)] ?: false) && !cbtsMode &&
+            !(stageName =~ /Post-Merge|\d+_GPUs|_Nodes|-Ray-|PackageSanityCheck|-Sanity-Test/)) {
+        testCmdLine += ["--unittest-batch-max-seconds=900"]
+    }
     // PackageSanityCheck and the NGC image sanity tests validate an alternative environment against
     // basic cases, so the normal cpu_only / not-cpu_only split does not apply.
     def unittestMarkExpr = (stageName.startsWith("CPU-")) ? "cpu_only" :

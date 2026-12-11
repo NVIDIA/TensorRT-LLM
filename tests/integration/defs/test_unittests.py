@@ -12,10 +12,14 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import collections
+import dataclasses
 import hashlib
+import json
 import os
 import re
 import shlex
+import time
 import uuid
 import warnings
 from subprocess import CalledProcessError
@@ -279,6 +283,550 @@ def _read_no_xdist_tests(path: str) -> Optional[list[str]]:
     return nodeids
 
 
+@dataclasses.dataclass
+class _S3Logs:
+    """Where the test logs of an inner run wait for upload."""
+    module: object
+    secret_key: Optional[str]
+    output_dir: str
+
+
+def _inner_test_prefix(config) -> str:
+    """The --test-prefix of the inner pytest; it prefixes the inner node IDs."""
+    my_test_prefix = config.getoption("--test-prefix")
+    if my_test_prefix:
+        return f"{my_test_prefix}/unittest"
+    return "unittest"
+
+
+def _inner_pytest_options(request, test_root: str, output_dir: str, name: str,
+                          dry_run: bool):
+    """The inner pytest options shared by the run of one entry and of a batch.
+
+    ``name`` keys the run's S3 log directories. Returns the options and the
+    ``_S3Logs`` to drain after the run, or None when logs are not uploaded.
+    """
+    waives_file = request.config.getoption("--waives-file")
+    run_ray = request.config.getoption("--run-ray")
+
+    command = [
+        '-m',
+        'pytest',
+        f"--ignore={test_root}/integration",
+        "-vv",
+        "--tb=short",
+        "-rF",
+        "--timeout=2400",
+        "--timeout-method=thread",
+        "--periodic-junit",
+        "--periodic-batch-size=1",
+        "--periodic-save-unfinished-test",
+        "--periodic-hang-traceback",
+        f"--test-prefix={_inner_test_prefix(request.config)}",
+    ]
+
+    if dry_run:
+        command += ['--collect-only']
+
+    if waives_file:
+        waives_file = os.path.abspath(waives_file)
+        command += [f"--waives-file={waives_file}"]
+
+    if run_ray:
+        command += ["--run-ray"]
+
+    s3_logs = None
+    s3_upload_path = request.config.getoption("--s3-upload-path", default=None)
+    if s3_upload_path:
+        from test_common import s3_output as s3_output_module
+
+        inner_output_dir = os.path.join(output_dir, "inner-s3", name)
+        inner_upload_path = os.path.join(s3_upload_path, "inner", name)
+        command += [
+            "--capture=fd",
+            f"--output-dir={inner_output_dir}",
+            f"--s3-upload-path={inner_upload_path}",
+            "--s3-upload-mode=deferred",
+        ]
+        inline_output_max_bytes = request.config.getoption(
+            "--s3-inline-output-max-bytes", default=256)
+        command += [f"--s3-inline-output-max-bytes={inline_output_max_bytes}"]
+        for option in ("--s3-endpoint", "--s3-username", "--s3-bucket"):
+            value = request.config.getoption(option, default=None)
+            if value:
+                command += [f"{option}={value}"]
+        if request.config.getoption("--s3-skip-upload", default=False):
+            command += ["--s3-skip-upload"]
+        s3_logs = _S3Logs(
+            s3_output_module,
+            request.config.getoption("--s3-secret-key", default=None),
+            inner_output_dir)
+    return command, s3_logs
+
+
+def _inner_pythonpath(llm_root: str, output_dir: str, name: str) -> str:
+    pythonpath = os.environ.get("PYTHONPATH", "")
+    pythonpath_entries = [f"{llm_root}/tests/unittest"]
+
+    # MPI worker processes start from the tests directory and otherwise
+    # may resolve an older site-packages triton_kernels package.
+    triton_kernels_src = os.path.join(llm_root, "triton_kernels")
+    if os.path.isdir(triton_kernels_src):
+        # The name can embed a pytest node id, which contains "::". This
+        # directory goes into PYTHONPATH, and os.pathsep is ":" on Linux,
+        # so leaving it in splits this single entry into three: the
+        # directory truncated at ".py", an empty entry, and a bare relative
+        # path named after the test function. The override below would then
+        # never be found, and the relative fragment would resolve against
+        # whatever the working directory happens to be.
+        pythonpath_overrides_dir = os.path.join(
+            output_dir, f"pythonpath-overrides-{name}".replace(":", "-"))
+        os.makedirs(pythonpath_overrides_dir, exist_ok=True)
+        triton_kernels_link = os.path.join(pythonpath_overrides_dir,
+                                           "triton_kernels")
+        if os.path.lexists(triton_kernels_link):
+            is_expected_link = False
+            if os.path.islink(triton_kernels_link):
+                is_expected_link = (
+                    os.readlink(triton_kernels_link) == triton_kernels_src)
+            if not is_expected_link:
+                raise RuntimeError(
+                    f"Unexpected triton_kernels path: {triton_kernels_link}")
+        else:
+            os.symlink(triton_kernels_src, triton_kernels_link)
+        pythonpath_entries.insert(0, pythonpath_overrides_dir)
+
+    if pythonpath:
+        pythonpath_entries.append(pythonpath)
+    return os.pathsep.join(pythonpath_entries)
+
+
+def _run_inner_pytest(llm_root: str,
+                      llm_venv,
+                      test_root: str,
+                      output_dir: str,
+                      cmd: list,
+                      *,
+                      entry: str,
+                      report_id: str,
+                      name: str,
+                      s3_logs: Optional[_S3Logs],
+                      num_workers: int = 1) -> int:
+    """Run one inner pytest and return its exit code."""
+    try:
+        env = {'PYTHONPATH': _inner_pythonpath(llm_root, output_dir, name)}
+        env['TRTLLM_UNITTEST_ENTRY'] = entry
+        env['TRTLLM_UNITTEST_REPORT_ID'] = report_id
+        # The inner pytest runs without -p cbts_plugin, so name the role for the CBTS
+        # coverage bootstrap instead of leaving it to guess. Ignored when coverage is not
+        # enabled; the bootstrap consumes the variable, so the pools the inner pytest
+        # spawns do not inherit it.
+        env['CBTS_PROCESS_ROLE'] = 'inner_pytest'
+        if s3_logs is not None and s3_logs.secret_key:
+            env["S3_SECRET_KEY"] = s3_logs.secret_key
+        if num_workers > 1:
+            env['TORCHINDUCTOR_COMPILE_THREADS'] = '1'
+        llm_venv.run_cmd(
+            cmd,
+            cwd=test_root,
+            env=env,
+        )
+        return 0
+    except CalledProcessError as e:
+        print(f"\n{'='*60}")
+        print(f"UNITTEST FAILED with exit code: {e.returncode}")
+        print(f"Command: {' '.join(cmd)}")
+        if hasattr(e, 'stdout') and e.stdout:
+            print(
+                f"STDOUT:\n{e.stdout.decode() if isinstance(e.stdout, bytes) else e.stdout}"
+            )
+        if hasattr(e, 'stderr') and e.stderr:
+            print(
+                f"STDERR:\n{e.stderr.decode() if isinstance(e.stderr, bytes) else e.stderr}"
+            )
+        print(f"{'='*60}\n")
+        return e.returncode
+    finally:
+        if s3_logs is not None:
+            try:
+                drained = s3_logs.module.drain_pending_uploads(
+                    s3_logs.output_dir,
+                    secret_key=s3_logs.secret_key,
+                )
+            except Exception as e:
+                print(f"Failed to drain pending S3 test logs: {e}")
+            else:
+                if not drained:
+                    print("Some pending S3 test logs could not be drained")
+
+
+# With --unittest-batch-max-seconds set, short entries that each name one test
+# file share one inner pytest process: for such an entry, starting a process
+# (the interpreter, the plugins, the unittest conftest that imports torch and
+# tensorrt_llm) and shutting it down take longer than its tests. The first one
+# to run takes the ones the session runs after it into a batch. An entry that
+# does not pass cleanly in its batch runs again in a process of its own, as
+# every entry does without the option.
+#
+# Entries recorded in the durations file as longer than this run on their own.
+_BATCH_MAX_ENTRY_SECONDS = 120.0
+_BATCH_MAX_ENTRIES = 40
+# A batch starts no further tests after this long, and a test in a batch is
+# stopped after _BATCH_TEST_TIMEOUT_SECONDS. With the run of the first entry on
+# its own after a stopped batch, that stays within the outer test timeout.
+_BATCH_MAX_SESSION_SECONDS = 1800
+_BATCH_TEST_TIMEOUT_SECONDS = 900
+_UNITTEST_DURATION_KEY = "test_unittests.py::test_unittests_v2[{}]"
+_BATCH_RESULTS_ATTR = "_unittest_batch_results"
+
+
+@dataclasses.dataclass
+class _BatchResult:
+    """How one entry fared in its batch."""
+    batch: str
+    report_id: str
+    # "passed", "skipped" (every test skipped) or "rerun" (run the entry again
+    # on its own).
+    verdict: str = "rerun"
+    report: Optional[str] = None
+    reason: str = ""
+    # The entry's share of the batch time: its tests, plus an equal share of
+    # the time the batch spent outside tests.
+    seconds: float = 0.0
+
+
+def _batchable_case(case: str) -> bool:
+    """Whether a unittest entry is one test file and nothing else."""
+    try:
+        args = shlex.split(case)
+    except ValueError:
+        return False
+    if len(args) != 1:
+        return False
+    path = args[0]
+    return (path.startswith("unittest/") and path.endswith(".py")
+            and "::" not in path
+            and not path.startswith("unittest/_torch/moe/"))
+
+
+def _recorded_case_seconds(config) -> dict:
+    """Recorded durations of the unittest entries, from pytest-split's file."""
+    cached = getattr(config, "_unittest_recorded_case_seconds", None)
+    if cached is not None:
+        return cached
+    durations = {}
+    for path in (config.getoption("durations_path", default=None),
+                 os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                              ".test_durations")):
+        if path and os.path.isfile(path):
+            try:
+                with open(path, encoding="utf-8") as f:
+                    durations = json.load(f)
+            except (OSError, ValueError):
+                durations = {}
+            break
+    prefix, suffix = _UNITTEST_DURATION_KEY.split("{}")
+    seconds = {}
+    for key, value in durations.items():
+        if key.startswith(prefix) and key.endswith(suffix):
+            try:
+                seconds[key[len(prefix):len(key) - len(suffix)]] = float(value)
+            except (TypeError, ValueError):
+                continue
+    config._unittest_recorded_case_seconds = seconds
+    return seconds
+
+
+def _conftest_dirs(test_root: str, case: str) -> tuple:
+    """The directories with a conftest.py that a pytest run of ``case`` loads."""
+    parts = os.path.dirname(case).split("/")
+    dirs = ("/".join(parts[:i]) for i in range(1, len(parts) + 1))
+    return tuple(d for d in dirs
+                 if os.path.isfile(os.path.join(test_root, d, "conftest.py")))
+
+
+def _short_batchable_item(item, case: str, gpu_name, parallel_dict,
+                          recorded: dict) -> bool:
+    """Whether an outer item may run in a batch.
+
+    It must be a short single-file entry run without workers, with no timeout,
+    skip or xfail of its own.
+    """
+    seconds = recorded.get(case)
+    return (seconds is not None and seconds <= _BATCH_MAX_ENTRY_SECONDS
+            and _batchable_case(case) and parallel_dict.get(
+                (gpu_name, _parallel_config_key(case)), 1) <= 1 and not any(
+                    item.get_closest_marker(name)
+                    for name in ("timeout", "skip", "skipif", "xfail")))
+
+
+def _plan_batch(request, case: str, budget: float, gpu_name, parallel_dict,
+                test_root: str, taken: dict) -> list:
+    """The entries to run with ``case`` in one process, ``case`` first.
+
+    They are the short entries the session runs after ``case``, in order, while
+    their recorded durations add up to at most ``budget`` seconds. Every one
+    loads the same conftest.py files as ``case``, so each sees the conftest
+    hooks and side effects it sees on its own.
+    """
+    recorded = _recorded_case_seconds(request.config)
+    conftests = _conftest_dirs(test_root, case)
+    members = [case]
+    total = recorded[case]
+    items = request.session.items
+    try:
+        start = items.index(request.node) + 1
+    except ValueError:
+        return members
+    for item in items[start:]:
+        if len(members) >= _BATCH_MAX_ENTRIES:
+            break
+        callspec = getattr(item, "callspec", None)
+        if (getattr(item, "originalname", None) != "test_unittests_v2"
+                or callspec is None):
+            continue
+        other = callspec.params.get("case")
+        if (not isinstance(other, str) or other in taken
+                or other in members or not _short_batchable_item(
+                    item, other, gpu_name, parallel_dict, recorded)
+                or total + recorded[other] > budget
+                or _conftest_dirs(test_root, other) != conftests):
+            continue
+        members.append(other)
+        total += recorded[other]
+    return members
+
+
+def _write_entry_report(suite, testcases: list, path: str, case: str,
+                        report_id: str, batch: str) -> None:
+    """Write the tests of one entry from a batch report as its own report."""
+    import xml.etree.ElementTree as ElementTree
+    entry_suite = ElementTree.Element(
+        "testsuite", {
+            "name": suite.get("name", "pytest"),
+            "errors": "0",
+            "failures": "0",
+            "skipped": str(
+                sum(tc.find("skipped") is not None for tc in testcases)),
+            "tests": str(len(testcases)),
+            "time":
+            f"{sum(float(tc.get('time') or 0) for tc in testcases):.3f}",
+            "timestamp": suite.get("timestamp", ""),
+            "hostname": suite.get("hostname", ""),
+        })
+    properties = ElementTree.SubElement(entry_suite, "properties")
+    entry_properties = {
+        "unittest_entry": case,
+        "unittest_report_id": report_id,
+        "pytest_session_complete": "true",
+        "unittest_batch": batch,
+    }
+    for name, value in entry_properties.items():
+        ElementTree.SubElement(properties, "property", name=name, value=value)
+    entry_suite.extend(testcases)
+    testsuites = ElementTree.Element("testsuites")
+    testsuites.append(entry_suite)
+    temp_file = f"{path}.tmp"
+    ElementTree.ElementTree(testsuites).write(temp_file,
+                                              encoding="UTF-8",
+                                              xml_declaration=True)
+    os.replace(temp_file, path)
+
+
+def _split_batch_report(batch_xml: str, unfinished_path: str, members: list,
+                        test_prefix: str, report_ids: dict, output_dir: str,
+                        batch: str, wall_seconds: float,
+                        exit_code: int) -> dict:
+    """Write the report of each entry that passed in a batch; say how each fared.
+
+    An entry passes, or has every test skipped, when all its tests ran and
+    none failed or errored. Every other entry runs again on its own, and so
+    does every entry of a batch whose process ended with an exit code pytest
+    does not give for a finished session, or whose report has a test of no
+    entry.
+    """
+    import xml.etree.ElementTree as ElementTree
+
+    results = {case: _BatchResult(batch, report_ids[case]) for case in members}
+
+    def rerun_all(reason):
+        for result in results.values():
+            result.reason = reason
+        return results
+
+    if exit_code not in (0, 1):
+        return rerun_all(f"the batch exited with code {exit_code}")
+    try:
+        root = ElementTree.parse(batch_xml).getroot()
+    except (OSError, ElementTree.ParseError):
+        return rerun_all("the batch wrote no report")
+    suite = root if root.tag == "testsuite" else root.find("testsuite")
+    if suite is None:
+        return rerun_all("the batch report has no testsuite")
+
+    # An inner node ID starts with the test prefix and the file path under
+    # tests/unittest; the JUnit classname is that path, dotted and without
+    # ".py", followed by any class names.
+    paths = {
+        case: f"{test_prefix}/{case[len('unittest/'):]}"
+        for case in members
+    }
+    modules = sorted(((path[:-len(".py")].replace("/", "."), case)
+                      for case, path in paths.items()),
+                     key=lambda module: -len(module[0]))
+    index = {case: i for i, case in enumerate(members)}
+    testcases = collections.defaultdict(list)
+    report_order = []
+    for tc in suite.iter("testcase"):
+        if not tc.get("name"):
+            continue
+        classname = tc.get("classname", "")
+        case = next(
+            (case for module, case in modules
+             if classname == module or classname.startswith(module + ".")),
+            None)
+        if case is None:
+            return rerun_all("the batch report has a test of no entry: "
+                             f"{classname}::{tc.get('name')}")
+        testcases[case].append(tc)
+        report_order.append(index[case])
+
+    finished = len(members)
+    complete = suite.find(
+        "properties/property[@name='pytest_session_complete']")
+    if complete is None or complete.get("value") != "true":
+        # pytest runs the files in the order given: once a test of one entry
+        # has started, every entry before it has finished.
+        if report_order != sorted(report_order):
+            return rerun_all("the batch stopped, and ran its entries out of "
+                             "order")
+        started = set(report_order)
+        try:
+            with open(unfinished_path, encoding="utf-8") as f:
+                started.update(index[case] for line in f
+                               for case, path in paths.items()
+                               if line.strip().split("::", 1)[0] == path)
+        except (OSError, UnicodeDecodeError):
+            pass
+        finished = max(started, default=0)
+
+    tests_seconds = sum(
+        float(tc.get("time") or 0) for tcs in testcases.values() for tc in tcs)
+    other_seconds = max(0.0, wall_seconds - tests_seconds) / len(members)
+    for i, case in enumerate(members):
+        result = results[case]
+        entry_cases = testcases.get(case, [])
+        failed = [
+            tc.get("name") for tc in entry_cases
+            if tc.find("failure") is not None or tc.find("error") is not None
+        ]
+        if i >= finished:
+            result.reason = "the batch stopped before the entry finished"
+        elif not entry_cases:
+            result.reason = "the batch report has no test of the entry"
+        elif failed:
+            result.reason = "failed in the batch: " + ", ".join(failed[:5])
+        else:
+            report = os.path.join(
+                output_dir,
+                f"results-sub-unittests-{_unittest_case_filename(case)}.xml")
+            _write_entry_report(suite, entry_cases, report, case,
+                                report_ids[case], batch)
+            result.report = report
+            result.verdict = ("skipped"
+                              if _junit_all_tests_skipped(report) else "passed")
+            result.seconds = other_seconds + sum(
+                float(tc.get("time") or 0) for tc in entry_cases)
+    return results
+
+
+def _run_batch(request, members: list, budget: float, llm_root: str, llm_venv,
+               test_root: str, output_dir: str,
+               unittest_markexpr: Optional[str]) -> dict:
+    """Run ``members`` in one inner pytest and return how each fared."""
+    batch = f"batch-{uuid.uuid4().hex[:12]}"
+    # These names keep the batch's files out of the reports CI reads
+    # (results*.xml) and out of the stage's unfinished_test.txt: an entry
+    # that does not pass in the batch runs again on its own, and that run
+    # records its outcome there.
+    batch_xml = os.path.join(output_dir,
+                             f"{batch}-sub-results-unittests.xml.intermediate")
+    unfinished_path = os.path.join(output_dir, f"{batch}-unfinished-tests.txt")
+    report_ids = {case: str(uuid.uuid4()) for case in members}
+    command, s3_logs = _inner_pytest_options(request,
+                                             test_root,
+                                             output_dir,
+                                             batch,
+                                             dry_run=False)
+    session_seconds = min(2 * budget, _BATCH_MAX_SESSION_SECONDS)
+    command += [
+        f"--timeout={_BATCH_TEST_TIMEOUT_SECONDS}",
+        f"--session-timeout={session_seconds:.0f}",
+        f"--periodic-unfinished-test-path={unfinished_path}",
+        # A file that fails to import does not stop the other entries; it
+        # has no tests in the report, so it runs again on its own.
+        "--continue-on-collection-errors",
+        "-p",
+        "no:xdist",
+        f"--periodic-junit-xmlpath={batch_xml}",
+    ]
+    command += members
+    if unittest_markexpr:
+        command += ["-m", unittest_markexpr]
+    print(f"Running {len(members)} unittest entries in one process ({batch}):")
+    for case in members:
+        print(f"  {case}")
+    print(f"Running unit test batch:\"python {' '.join(command)}\"")
+    start = time.monotonic()
+    exit_code = _run_inner_pytest(llm_root,
+                                  llm_venv,
+                                  test_root,
+                                  output_dir,
+                                  command,
+                                  entry=batch,
+                                  report_id=batch,
+                                  name=batch,
+                                  s3_logs=s3_logs)
+    wall_seconds = time.monotonic() - start
+    results = _split_batch_report(batch_xml, unfinished_path, members,
+                                  _inner_test_prefix(request.config),
+                                  report_ids, output_dir, batch, wall_seconds,
+                                  exit_code)
+    reruns = [case for case in members if results[case].verdict == "rerun"]
+    print(f"Batch {batch}: {len(members) - len(reruns)} of {len(members)} "
+          f"entries done in {wall_seconds:.1f} s; {len(reruns)} run again on "
+          "their own")
+    for case in reruns:
+        print(f"  {case}: {results[case].reason}")
+    return results
+
+
+def _batch_result(request, case: str, budget: float, gpu_name, parallel_dict,
+                  llm_root: str, llm_venv, test_root: str, output_dir: str,
+                  unittest_markexpr: Optional[str]) -> Optional[_BatchResult]:
+    """How ``case`` fared in its batch, running the batch first if it leads one.
+
+    None means ``case`` is not in a batch.
+    """
+    results = getattr(request.session, _BATCH_RESULTS_ATTR, None)
+    if results is None:
+        results = {}
+        setattr(request.session, _BATCH_RESULTS_ATTR, results)
+    if case in results:
+        return results.pop(case)
+    if not _short_batchable_item(request.node, case, gpu_name, parallel_dict,
+                                 _recorded_case_seconds(request.config)):
+        return None
+    members = _plan_batch(request, case, budget, gpu_name, parallel_dict,
+                          test_root, results)
+    if len(members) < 2:
+        return None
+    results.update(
+        _run_batch(request, members, budget, llm_root, llm_venv, test_root,
+                   output_dir, unittest_markexpr))
+    return results.pop(case)
+
+
 def test_unittests_v2(llm_root, llm_venv, case: str, output_dir, request):
     import pandas as pd
     import pynvml
@@ -292,16 +840,9 @@ def test_unittests_v2(llm_root, llm_venv, case: str, output_dir, request):
     test_root = tests_path()
     dry_run = False
 
-    my_test_prefix = request.config.getoption("--test-prefix")
-    if my_test_prefix:
-        test_prefix = f"{my_test_prefix}/unittest"
-    else:
-        test_prefix = "unittest"
-
-    waives_file = request.config.getoption("--waives-file")
-    run_ray = request.config.getoption("--run-ray")
     unittest_markexpr = _stage_unittest_markexpr(
-        request.config.getoption("--unittest-markexpr"), my_test_prefix)
+        request.config.getoption("--unittest-markexpr"),
+        request.config.getoption("--test-prefix"))
 
     num_workers = 1
 
@@ -339,12 +880,36 @@ def test_unittests_v2(llm_root, llm_venv, case: str, output_dir, request):
 
     num_workers = max(1, num_workers)
 
-    if parallel_override := os.environ.get("LLM_TEST_PARALLEL_OVERRIDE", None):
+    parallel_override = os.environ.get("LLM_TEST_PARALLEL_OVERRIDE", None)
+    if parallel_override:
         num_workers = int(parallel_override)
 
     print('Parallel workers: ', num_workers)
 
-    ignore_opt = f"--ignore={test_root}/integration"
+    batch_budget = request.config.getoption("--unittest-batch-max-seconds",
+                                            default=0) or 0
+    if (batch_budget > 0 and num_workers == 1 and not parallel_override
+            and not dry_run):
+        batch_result = _batch_result(request, case, batch_budget, gpu_name,
+                                     parallel_dict, llm_root, llm_venv,
+                                     test_root, output_dir, unittest_markexpr)
+        if batch_result is not None and batch_result.verdict != "rerun":
+            request.node.user_properties.extend([
+                ("unittest_report", os.path.basename(batch_result.report)),
+                ("unittest_report_id", batch_result.report_id),
+                ("unittest_batch", batch_result.batch),
+                # conftest.py reports this as the duration of the test, so the
+                # recorded durations stay per entry.
+                ("unittest_batch_seconds", f"{batch_result.seconds:.3f}"),
+                ("unittest_exit_code", "0"),
+            ])
+            print(f"{case}: {batch_result.verdict} in {batch_result.batch}")
+            if batch_result.verdict == "skipped":
+                import pytest
+                pytest.skip(f"{case}: all unittests skipped")
+            return
+        if batch_result is not None:
+            print(f"Running {case} on its own: {batch_result.reason}")
 
     import shlex
     arg_list = shlex.split(case)
@@ -382,149 +947,26 @@ def test_unittests_v2(llm_root, llm_venv, case: str, output_dir, request):
         ("unittest_report_id", report_id),
     ])
 
-    command = [
-        '-m',
-        'pytest',
-        ignore_opt,
-        "-vv",
-        "--tb=short",
-        "-rF",
-        "--timeout=2400",
-        "--timeout-method=thread",
-        "--periodic-junit",
-        "--periodic-batch-size=1",
-        "--periodic-save-unfinished-test",
-        "--periodic-hang-traceback",
-    ]
+    command, s3_logs = _inner_pytest_options(request, test_root, output_dir,
+                                             case_fn, dry_run)
     if unfinished_test_path:
         command += [f"--periodic-unfinished-test-path={unfinished_test_path}"]
-
-    if test_prefix:
-        command += [f"--test-prefix={test_prefix}"]
-
-    if dry_run:
-        command += ['--collect-only']
-
-    if waives_file:
-        waives_file = os.path.abspath(waives_file)
-        command += [f"--waives-file={waives_file}"]
-
-    if run_ray:
-        command += ["--run-ray"]
-
-    s3_secret_key = None
-    s3_output_module = None
-    s3_upload_path = request.config.getoption("--s3-upload-path", default=None)
-    if s3_upload_path:
-        from test_common import s3_output as s3_output_module
-
-        inner_output_dir = os.path.join(output_dir, "inner-s3", case_fn)
-        inner_upload_path = os.path.join(s3_upload_path, "inner", case_fn)
-        command += [
-            "--capture=fd",
-            f"--output-dir={inner_output_dir}",
-            f"--s3-upload-path={inner_upload_path}",
-            "--s3-upload-mode=deferred",
-        ]
-        inline_output_max_bytes = request.config.getoption(
-            "--s3-inline-output-max-bytes", default=256)
-        command += [f"--s3-inline-output-max-bytes={inline_output_max_bytes}"]
-        for option in ("--s3-endpoint", "--s3-username", "--s3-bucket"):
-            value = request.config.getoption(option, default=None)
-            if value:
-                command += [f"{option}={value}"]
-        if request.config.getoption("--s3-skip-upload", default=False):
-            command += ["--s3-skip-upload"]
-        s3_secret_key = request.config.getoption("--s3-secret-key",
-                                                 default=None)
 
     command += arg_list
 
     print(f"Running unit test:\"python {' '.join(command)}\"")
 
-    def build_pythonpath():
-        pythonpath = os.environ.get("PYTHONPATH", "")
-        pythonpath_entries = [f"{llm_root}/tests/unittest"]
-
-        # MPI worker processes start from the tests directory and otherwise
-        # may resolve an older site-packages triton_kernels package.
-        triton_kernels_src = os.path.join(llm_root, "triton_kernels")
-        if os.path.isdir(triton_kernels_src):
-            # case_fn embeds a pytest node id, which contains "::". This
-            # directory goes into PYTHONPATH, and os.pathsep is ":" on Linux,
-            # so leaving it in splits this single entry into three: the
-            # directory truncated at ".py", an empty entry, and a bare relative
-            # path named after the test function. The override below would then
-            # never be found, and the relative fragment would resolve against
-            # whatever the working directory happens to be.
-            pythonpath_overrides_dir = os.path.join(
-                output_dir, f"pythonpath-overrides-{case_fn}".replace(":", "-"))
-            os.makedirs(pythonpath_overrides_dir, exist_ok=True)
-            triton_kernels_link = os.path.join(pythonpath_overrides_dir,
-                                               "triton_kernels")
-            if os.path.lexists(triton_kernels_link):
-                is_expected_link = False
-                if os.path.islink(triton_kernels_link):
-                    is_expected_link = (
-                        os.readlink(triton_kernels_link) == triton_kernels_src)
-                if not is_expected_link:
-                    raise RuntimeError(
-                        f"Unexpected triton_kernels path: {triton_kernels_link}"
-                    )
-            else:
-                os.symlink(triton_kernels_src, triton_kernels_link)
-            pythonpath_entries.insert(0, pythonpath_overrides_dir)
-
-        if pythonpath:
-            pythonpath_entries.append(pythonpath)
-        return os.pathsep.join(pythonpath_entries)
-
     def run_command(cmd, num_workers=1):
-        try:
-            env = {'PYTHONPATH': build_pythonpath()}
-            env['TRTLLM_UNITTEST_ENTRY'] = case
-            env['TRTLLM_UNITTEST_REPORT_ID'] = report_id
-            # This batch runs without -p cbts_plugin, so name the role for the CBTS coverage
-            # bootstrap instead of leaving it to guess. Ignored when coverage is not enabled;
-            # the bootstrap consumes the variable, so the pools this batch spawns do not
-            # inherit it.
-            env['CBTS_PROCESS_ROLE'] = 'inner_pytest'
-            if s3_secret_key:
-                env["S3_SECRET_KEY"] = s3_secret_key
-            if num_workers > 1:
-                env['TORCHINDUCTOR_COMPILE_THREADS'] = '1'
-            llm_venv.run_cmd(
-                cmd,
-                cwd=test_root,
-                env=env,
-            )
-            return 0
-        except CalledProcessError as e:
-            print(f"\n{'='*60}")
-            print(f"UNITTEST FAILED with exit code: {e.returncode}")
-            print(f"Command: {' '.join(cmd)}")
-            if hasattr(e, 'stdout') and e.stdout:
-                print(
-                    f"STDOUT:\n{e.stdout.decode() if isinstance(e.stdout, bytes) else e.stdout}"
-                )
-            if hasattr(e, 'stderr') and e.stderr:
-                print(
-                    f"STDERR:\n{e.stderr.decode() if isinstance(e.stderr, bytes) else e.stderr}"
-                )
-            print(f"{'='*60}\n")
-            return e.returncode
-        finally:
-            if s3_output_module is not None:
-                try:
-                    drained = s3_output_module.drain_pending_uploads(
-                        inner_output_dir,
-                        secret_key=s3_secret_key,
-                    )
-                except Exception as e:
-                    print(f"Failed to drain pending S3 test logs: {e}")
-                else:
-                    if not drained:
-                        print("Some pending S3 test logs could not be drained")
+        return _run_inner_pytest(llm_root,
+                                 llm_venv,
+                                 test_root,
+                                 output_dir,
+                                 cmd,
+                                 entry=case,
+                                 report_id=report_id,
+                                 name=case_fn,
+                                 s3_logs=s3_logs,
+                                 num_workers=num_workers)
 
     # CI reruns a failed test in the same directory: a report left by the
     # earlier run of this case must not stand for this one.
