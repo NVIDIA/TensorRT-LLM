@@ -1668,7 +1668,7 @@ def _make_gen_ranks(world_size: int, fail_fetch: bool = False):
         transceiver._assert_disagg_history_declared = lambda _req: None
         transceiver._open_peer_source = lambda _req: _RecvFetch(fail_fetch)
         transceiver._create_cache_extent = lambda _req: SimpleNamespace(local=None)
-        transceiver._page_table = None
+        transceiver._kv_layout = None
         transceiver._kv_size_rank_factor = 1
         ranks.append(transceiver)
     return collective, ranks
@@ -1862,7 +1862,7 @@ def test_sync_receive_timeout_keeps_destination_until_silent_writer_reports(
     transceiver._recv_sessions = {}
     transceiver._recv_reqs = {}
     transceiver._pending_rank_info_admissions = None
-    transceiver._page_table = None
+    transceiver._kv_layout = None
     transceiver._validate_bridge_req = lambda req, synchronous=False: True
     transceiver._create_cache_extent = lambda req: SimpleNamespace(local=None)
     transceiver._open_peer_source = lambda req: SimpleNamespace(

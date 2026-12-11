@@ -5,8 +5,6 @@ import pytest
 import torch
 
 from tensorrt_llm._torch.configs.nemotron_shortcut import NemotronShortcutTextConfig
-from tensorrt_llm._torch.disaggregation.resource.kv_extractor import build_page_table_from_manager
-from tensorrt_llm._torch.disaggregation.resource.page import MapperKind
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.modules.nemotron_shortcut.cache_manager import NemotronShortcutCacheManager
 from tensorrt_llm._torch.pyexecutor._util import _create_kv_cache_manager, get_kv_cache_manager_cls
@@ -166,12 +164,7 @@ def test_nvfp4_data_and_scale_views_share_slot_indices_with_bf16_index():
             0,
             0,
         )
-        roles = {
-            role
-            for group in build_page_table_from_manager(manager).layer_groups
-            for view in group.pool_views
-            for role in view.pool_role
-        }
+        roles = {buf.name for pool in manager.kv_layout().pools for buf in pool.buffers}
         assert {"key", "value", "key_block_scale", "value_block_scale", "index_key"} <= roles
     finally:
         manager.shutdown()
@@ -209,20 +202,22 @@ def test_gdp_and_index_page_views(mtp):
         assert manager.get_index_k_buffer(3, head_dim=config.index_head_dim) is None
         assert manager.get_cache_bytes_per_token() == (2 * 64 + 32) * torch.bfloat16.itemsize
 
-        page_table = build_page_table_from_manager(manager)
-        views = {
-            role: view
-            for group in page_table.layer_groups
-            for view in group.pool_views
-            for role in view.pool_role
+        kinds = {
+            name: mapping.declared_kind
+            for (_lid, name), mapping in manager._buffer_mappings.items()
         }
-        assert views["key"].mapper_kind == views["value"].mapper_kind == MapperKind.INDEXED
-        assert views["index_key"].mapper_kind == MapperKind.REPLICATED
+        role_map = {name: mapping for (_lid, name), mapping in manager._buffer_mappings.items()}
+        assert kinds["key"] == kinds["value"] == "indexed"
+        assert kinds["index_key"] == "replicated"
+        views = {buf.name: buf for pool in manager.kv_layout().pools for buf in pool.buffers}
         assert (
-            views["index_key"].bytes_per_layer == 32 * config.index_head_dim * index.element_size()
+            sum(span.count * span.elem_bytes for span in views["index_key"].spans)
+            == 32 * config.index_head_dim * index.element_size()
         )
-        assert views["conv_state"].section_bytes == [512] * 5 + [1024] * 6
-        assert views["ssm_state"].bytes_per_head == 16 * 32 * state.temporal.element_size()
+        assert role_map["conv_state"].declared_section_bytes == [512] * 5 + [1024] * 6
+        assert (
+            role_map["ssm_state"].declared_bytes_per_head == 16 * 32 * state.temporal.element_size()
+        )
     finally:
         manager.shutdown()
 

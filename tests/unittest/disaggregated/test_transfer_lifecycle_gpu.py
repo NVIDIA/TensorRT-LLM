@@ -466,19 +466,23 @@ def _regions(transceiver: KvCacheTransceiverV2, request: LlmRequest) -> list[tor
     from tensorrt_llm._utils import TensorWrapper, convert_to_torch_tensor
 
     chunk = transceiver._create_chunk(request)
-    extractor = transceiver._transfer_worker._peer_registrar.self_extractor
+    kv_layout = transceiver._transfer_worker.kv_layout
+    assert kv_layout is not None
     result = []
     seen = set()
     roles = set()
     for group, blocks in enumerate(chunk.block_ids_per_layer_groups):
-        for pool in range(len(extractor.page_table.layer_groups[group].pool_views)):
-            memory = extractor.extract(blocks, group, pool).memory
-            view = extractor.page_table.layer_groups[group].pool_views[pool]
-            assert len(memory.ptrs) > 0 and len(view.buffer_entries) > 0
-            roles.update(view.pool_role)
-            for pointer in memory.ptrs:
-                for entry in view.buffer_entries:
-                    key = (int(pointer) + int(entry["offset"]), int(entry["size"]))
+        valid = blocks[blocks >= 0]
+        for pool in kv_layout.pools_of(group):
+            shared = [buf for buf in pool.buffers if buf.shared]
+            assert len(valid) > 0 and len(shared) > 0
+            roles.update(buf.name for buf in shared)
+            for block_id in valid:
+                base = int(pool.base_address) + int(block_id) * int(pool.slot_stride_bytes)
+                for buf in shared:
+                    buf_start = min(span.byte_offset for span in buf.spans)
+                    buf_size = sum(span.count * span.elem_bytes for span in buf.spans)
+                    key = (base + buf_start, buf_size)
                     assert key[0] > 0 and key[1] > 0, "allocated role extent must be nonempty"
                     if key not in seen:
                         seen.add(key)

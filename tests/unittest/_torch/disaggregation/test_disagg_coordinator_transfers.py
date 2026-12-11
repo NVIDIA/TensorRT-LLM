@@ -780,7 +780,7 @@ def test_receive_admission_fence_only_fails_the_unpublished_request(
         _recv_reqs={},
         _send_sessions={},
         _dist=h.dist,
-        _page_table=None,
+        _kv_layout=None,
         kv_transfer_timeout_ms=None,
         _create_cache_extent=Mock(return_value=SimpleNamespace(local=None)),
         _request_kv_bytes=Mock(return_value=0),

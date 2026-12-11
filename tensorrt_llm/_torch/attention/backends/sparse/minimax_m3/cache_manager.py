@@ -39,14 +39,19 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Tuple, Un
 import torch
 
 from tensorrt_llm._device_copy import DeviceCopyBuffer
-from tensorrt_llm._torch.disaggregation.resource.page import MapperKind
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
     KVCacheLayerOwner,
     KVCacheManagerV2,
     Role,
     _BasePageTableMaterializer,
 )
-from tensorrt_llm._torch.pyexecutor.kv_cache.page_table import ByHead, PageTableSpec, Replicated
+from tensorrt_llm._torch.pyexecutor.kv_cache.kv_layout import (
+    HND,
+    NHD,
+    BufferMapping,
+    by_head,
+    replicated,
+)
 from tensorrt_llm._torch.pyexecutor.kv_cache.sparse_offload_memory import sparse_cache_config
 from tensorrt_llm._utils import (
     TensorWrapper,
@@ -824,13 +829,13 @@ class MiniMaxM3KVCacheManagerV2(MiniMaxM3SparseOffloadMixin, KVCacheManagerV2):
             layers.append(layer)
         return super()._build_cache_config(replace(config, layers=layers))
 
-    def get_disagg_pool_view_partition(self, layer_id: LayerId, role: DataRole) -> tuple:
+    def pool_view_partition(self, layer_id: LayerId, role: DataRole) -> tuple:
         """Match resident and offloaded transfer views without splitting resident pools."""
         sparse_main = (
             int(self.pp_layers[int(layer_id)]) in self.sparse_layer_ids
             and role in _M3_SPARSE_MAIN_ROLES
         )
-        return super().get_disagg_pool_view_partition(layer_id, role), sparse_main
+        return super().pool_view_partition(layer_id, role), sparse_main
 
     def get_layer_bytes_per_token(self, local_layer_idx: int, data_role: Role) -> int:
         """Report the hybrid sparse-NVFP4 / dense-FP8 storage footprint."""
@@ -1242,31 +1247,17 @@ class MiniMaxM3KVCacheManagerV2(MiniMaxM3SparseOffloadMixin, KVCacheManagerV2):
         """
         size_per_block = self._index_k_bytes_per_token() * tokens_per_block
         return {
-            self.layer_offsets[layer_id]: [BufferConfig(role=Role.INDEX_KEY, size=size_per_block)]
+            self.layer_offsets[layer_id]: [
+                BufferConfig(role=Role.INDEX_KEY, size=size_per_block, mapping=replicated())
+            ]
             for layer_id in self.sparse_layer_ids
             if layer_id in self.layer_offsets
         }
 
-    def page_table_spec(self) -> PageTableSpec:
-        """K/V and their block scales split by head as the backend writes them: token-major for
-        the Triton backend over an FP8 or NVFP4 cache, else head-major (``_main_kv_storage_layout``);
-        index-K alike on every rank."""
-        return replace(
-            super().page_table_spec(),
-            role_layouts={Role.INDEX_KEY: Replicated()},
-            default_layout=ByHead(token_major=self._main_kv_storage_layout == "NHD"),
-        )
-
-    @property
-    def _main_kv_mapper_kind(self) -> MapperKind:
-        return MapperKind.HND if self._main_kv_storage_layout == "HND" else MapperKind.NHD
-
-    def get_disagg_role_mapper_kinds(self) -> dict[DataRole, MapperKind]:
-        """Declare the backend's main K/V layout and replicated index-K."""
-        return {
-            Role.ALL: self._main_kv_mapper_kind,
-            Role.INDEX_KEY: MapperKind.REPLICATED,
-        }
+    def _default_kv_mapping(self, role: DataRole) -> BufferMapping:
+        """The mapping the stock K/V roles declare: split by head in the
+        backend's own storage order (``_main_kv_storage_layout``)."""
+        return by_head(order=NHD if self._main_kv_storage_layout == "NHD" else HND)
 
     def _main_kv_layout_name(self) -> str:
         """Return the layout name of the main K/V storage, ``"HND"`` or ``"NHD"``."""

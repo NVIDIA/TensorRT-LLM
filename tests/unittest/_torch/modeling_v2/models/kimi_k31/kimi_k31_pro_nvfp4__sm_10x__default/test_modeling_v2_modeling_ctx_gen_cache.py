@@ -359,15 +359,31 @@ def _layers(server: _Server, kind: str) -> dict:
 
 def _moved(server: _Server, layer) -> list:
     """The buffers of a layer the transceiver moves, as (role, bytes per page or slot), in layer order."""
-    ignored = server.manager.get_disagg_ignored_roles()
+    held_back = {
+        buf.name
+        for pool in server.manager.kv_layout().pools
+        for buf in pool.buffers
+        if not buf.shared
+    }
     return [
-        (str(buffer.role), buffer.size) for buffer in layer.buffers if buffer.role not in ignored
+        (str(buffer.role), buffer.size)
+        for buffer in layer.buffers
+        if str(buffer.role) not in held_back
     ]
 
 
+def _role_mapping(manager, role):
+    for (_layer_id, name), mapping in manager._buffer_mappings.items():
+        if name == str(role):
+            return mapping
+    raise KeyError(role)
+
+
 def _mapper_kind(server: _Server, role):
-    kinds = server.manager.get_disagg_role_mapper_kinds()
-    return kinds.get(role, kinds[Role.ALL])
+    try:
+        return _role_mapping(server.manager, role).declared_kind
+    except KeyError:
+        return "indexed"
 
 
 def _attention_tp(server: _Server) -> int:
@@ -449,14 +465,17 @@ def test_kda_state_matches_head_by_head(servers, ctx, gen):
     )
     assert c_mgr.ssm_state_dtype == torch.float32
     assert c_mgr._state_layout.conv_state_layout == g_mgr._state_layout.conv_state_layout == "q_k_v"
-    c_roles, g_roles = c_mgr.get_disagg_role_layouts(), g_mgr.get_disagg_role_layouts()
-    head_bytes = c_roles[MambaRole.SSM_STATE].bytes_per_head
-    assert head_bytes == g_roles[MambaRole.SSM_STATE].bytes_per_head == _KDA_HEAD_BYTES
+    head_bytes = _role_mapping(c_mgr, MambaRole.SSM_STATE).declared_bytes_per_head
+    assert (
+        head_bytes
+        == _role_mapping(g_mgr, MambaRole.SSM_STATE).declared_bytes_per_head
+        == _KDA_HEAD_BYTES
+    )
     assert tuple(c_mgr.ssm_state_shape[1:]) == tuple(g_mgr.ssm_state_shape[1:]) == (128, 128)
     c_heads, g_heads = c_mgr.ssm_state_shape[0], g_mgr.ssm_state_shape[0]
     assert c_heads * _attention_tp(c) == g_heads * _attention_tp(g) == _KDA_HEADS
-    c_sections = c_roles[MambaRole.CONV_STATE].section_bytes
-    g_sections = g_roles[MambaRole.CONV_STATE].section_bytes
+    c_sections = _role_mapping(c_mgr, MambaRole.CONV_STATE).declared_section_bytes
+    g_sections = _role_mapping(g_mgr, MambaRole.CONV_STATE).declared_section_bytes
     # Each of q, k and v holds a rank's heads x head_dim rows of the convolution window.
     row_bytes = 128 * (_KDA_CONV_KERNEL - 1) * c_mgr.conv_state_dtype.itemsize
     assert list(c_sections) == [c_heads * row_bytes] * 3

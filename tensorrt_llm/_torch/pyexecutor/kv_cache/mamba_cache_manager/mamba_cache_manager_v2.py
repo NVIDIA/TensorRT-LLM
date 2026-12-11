@@ -40,7 +40,6 @@ if sys.version_info[:2] >= (3, 12):
 else:
     from typing_extensions import override
 
-from tensorrt_llm._torch.disaggregation.resource.page import MapperKind, RoleLayout
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
     _RESERVED_REQUEST_IDS,
     BlockReusePolicy,
@@ -48,7 +47,12 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
     PagePriorityCallback,
     Role,
 )
-from tensorrt_llm._torch.pyexecutor.kv_cache.page_table import ByHead, PageTableSpec, Sectioned
+from tensorrt_llm._torch.pyexecutor.kv_cache.kv_layout import (
+    BufferMapping,
+    by_head,
+    sectioned,
+    state_split,
+)
 from tensorrt_llm._torch.pyexecutor.kv_cache_stats import KVCacheV2IterationStatsReport
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
 from tensorrt_llm._torch.pyexecutor.resource_manager import (
@@ -668,128 +672,32 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
         """
         return 0
 
-    @override
-    def page_table_spec(self) -> PageTableSpec:
-        """Lay out the recurrent roles as well.
-
-        Convolution state is sectioned: its flat per-layer buffer is a
-        concatenation of sections (Mamba2 ``[x | B | C]``, GDN ``[Q | K | V]``)
-        each split by byte over the ranks recurrent state splits over. SSM
-        state is split by head. Both name their element types, which their
-        dtypes configure apart from the KV cache's. An attention layout policy adds its own roles and layer names.
-        """
-        spec = super().page_table_spec()
-        if self.local_num_mamba_layers > 0:
-            d_conv_m1 = int(self.conv_state_shape[1])
-            _, head_dim, d_state = self.ssm_state_shape
-            spec = replace(
-                spec,
-                role_layouts={
-                    **spec.role_layouts,
-                    MambaRole.CONV_STATE: Sectioned(
-                        tuple(
-                            int(dim) * d_conv_m1 * self.conv_state_dtype.itemsize
-                            for dim in self.conv_section_dims
-                        ),
-                        dtype=self.conv_state_dtype,
-                    ),
-                    MambaRole.SSM_STATE: ByHead(
-                        head_bytes=int(head_dim) * int(d_state) * self.ssm_state_dtype.itemsize,
-                        dtype=self.ssm_state_dtype,
-                    ),
-                },
-            )
+    @property
+    def kv_retention_margins(self) -> bool:
+        """Whether the windows may carry retention margins: an attention layout
+        policy's answer, where one is set."""
         layout_policy = self._attention_cache_layout_policy
         if layout_policy is not None:
-            spec = layout_policy.extend_page_table_spec(
-                self, spec, recurrent=self._is_local_mamba_layer
-            )
-        return spec
+            return bool(getattr(layout_policy, "kv_retention_margins", False))
+        return False
 
     @override
-    def get_disagg_role_mapper_kinds(self) -> dict[DataRole, MapperKind]:
-        """Convolution sections shard independently; SSM state shards by head.
-
-        With an attention cache layout policy, the attention roles take the
-        policy's explicit kinds. They are declared per role rather than
-        through the ``Role.ALL`` fallback, which SSM state still needs for
-        INDEXED.
-        """
-        kinds = {
-            **super().get_disagg_role_mapper_kinds(),
-            MambaRole.CONV_STATE: MapperKind.SECTIONED,
-        }
+    def _default_kv_mapping(self, role: DataRole) -> BufferMapping:
+        """The mapping the stock K/V roles declare: an attention layout policy's
+        where one is set."""
         layout_policy = self._attention_cache_layout_policy
         if layout_policy is not None:
-            kinds.update(layout_policy.DISAGG_ROLE_MAPPER_KINDS)
-        return kinds
-
-    def get_disagg_global_layer_ids(self, layer_group_id: int) -> List[int]:
-        """Transfer IDs of a layer group's layers.
-
-        Without an attention cache layout policy every layer uses its global
-        model layer. With one, the attention layers use the policy's IDs,
-        which give model layer ``L`` the IDs ``2 * L`` and ``2 * L + 1``, and
-        recurrent layers use ``2 * L`` so that the IDs stay collision-free
-        across all of the manager's layers and identical under any pipeline
-        split.
-        """
-        layout_policy = self._attention_cache_layout_policy
-        result = []
-        # A recurrent layer split by buffer reuse policies is listed once per group.
-        layer_ids = dict.fromkeys(
-            int(buffer.layer_id) for buffer in self.impl.buffer_grouping[layer_group_id]
-        )
-        for internal_layer in layer_ids:
-            if layout_policy is None:
-                global_layer_id = int(self.pp_layers[internal_layer])
-            elif self._is_local_mamba_layer(internal_layer):
-                global_layer_id = 2 * int(self.pp_layers[internal_layer])
-            else:
-                global_layer_id = layout_policy.disagg_global_layer_id(self, internal_layer)
-                if global_layer_id is None:
-                    raise ValueError(f"Unknown hybrid attention layout layer {internal_layer}.")
-            result.append(global_layer_id)
-        return result
+            return layout_policy.extend_default_kv_mapping(self, role)
+        return super()._default_kv_mapping(role)
 
     @override
-    def get_disagg_ignored_roles(self) -> frozenset[DataRole]:
-        """Exclude buffers rebuilt by the receiving worker."""
-        roles = super().get_disagg_ignored_roles()
+    def kv_layer_names(self) -> Dict[int, Tuple[int, int]]:
+        """Internal layer id -> (global layer id, model layer): an attention layout
+        policy's names over the base manager's, where one is set."""
         layout_policy = self._attention_cache_layout_policy
         if layout_policy is not None:
-            roles |= frozenset(layout_policy.DISAGG_IGNORED_ROLES)
-        return roles
-
-    @override
-    def get_disagg_role_layouts(self) -> dict[DataRole, RoleLayout]:
-        """Describe per-layer recurrent geometry for resharding across TP.
-
-        With an attention cache layout policy, the policy's role geometry
-        joins them.
-        """
-        layouts = super().get_disagg_role_layouts()
-        layout_policy = self._attention_cache_layout_policy
-        if layout_policy is not None:
-            layouts.update(layout_policy.disagg_role_layouts(self))
-        if self.local_num_mamba_layers == 0:
-            return layouts
-        d_conv_m1 = int(self.conv_state_shape[1])
-        _, head_dim, d_state = self.ssm_state_shape
-        layouts.update(
-            {
-                MambaRole.CONV_STATE: RoleLayout(
-                    section_bytes=tuple(
-                        int(dim) * d_conv_m1 * self.conv_state_dtype.itemsize
-                        for dim in self.conv_section_dims
-                    )
-                ),
-                MambaRole.SSM_STATE: RoleLayout(
-                    bytes_per_head=int(head_dim) * int(d_state) * self.ssm_state_dtype.itemsize
-                ),
-            }
-        )
-        return layouts
+            return layout_policy.extend_kv_layer_names(self, recurrent=self._is_local_mamba_layer)
+        return super().kv_layer_names()
 
     def _extra_scratch_bytes_per_slot(self) -> int:
         return 0
@@ -822,8 +730,29 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
     def _get_recurrent_buffer_configs(self, global_layer_id: int) -> list[BufferConfig]:
         """Declare all buffers sharing one recurrent layer's slot lifecycle."""
         return [
-            BufferConfig(role=MambaRole.SSM_STATE, size=self.ssm_bytes),
-            BufferConfig(role=MambaRole.CONV_STATE, size=self.conv_bytes),
+            BufferConfig(
+                role=MambaRole.SSM_STATE,
+                size=self.ssm_bytes,
+                mapping=by_head(
+                    head_bytes=int(self.ssm_state_shape[1])
+                    * int(self.ssm_state_shape[2])
+                    * self.ssm_state_dtype.itemsize,
+                    dtype=self.ssm_state_dtype,
+                    split_dims=state_split(self),
+                ),
+            ),
+            BufferConfig(
+                role=MambaRole.CONV_STATE,
+                size=self.conv_bytes,
+                mapping=sectioned(
+                    tuple(
+                        int(dim) * int(self.conv_state_shape[1]) * self.conv_state_dtype.itemsize
+                        for dim in self.conv_section_dims
+                    ),
+                    dtype=self.conv_state_dtype,
+                    split_dims=state_split(self),
+                ),
+            ),
         ]
 
     def _is_local_mamba_layer(self, local_layer_idx: int) -> bool:

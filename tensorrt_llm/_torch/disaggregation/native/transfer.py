@@ -77,11 +77,6 @@ from tensorrt_llm._torch.disaggregation.native.context_first_profile import (
 )
 from tensorrt_llm._torch.disaggregation.native.extent import Chunk
 from tensorrt_llm._torch.disaggregation.native.messenger import ZMQMessenger, decode_message
-from tensorrt_llm._torch.disaggregation.native.mixers.attention.peer import (
-    AttentionPolicy,
-    RingMapper,
-)
-from tensorrt_llm._torch.disaggregation.native.mixers.ssm.peer import MambaPolicy
 from tensorrt_llm._torch.disaggregation.native.ownership import (
     PhysicalOperationState as _PhysicalOperationState,  # noqa: F401 -- native diagnostic alias
 )
@@ -95,14 +90,9 @@ from tensorrt_llm._torch.disaggregation.native.ownership import (
 from tensorrt_llm._torch.disaggregation.native.peer import PeerRegistrar
 from tensorrt_llm._torch.disaggregation.native.perf_logger import PerfTimer, perf_log_manager
 from tensorrt_llm._torch.disaggregation.native.rank_info import RankInfo, validate_protocol_version
+from tensorrt_llm._torch.disaggregation.native.universal_mapper import validate_unified_peer
 from tensorrt_llm._torch.disaggregation.native.utils import get_local_ip
 from tensorrt_llm._torch.disaggregation.nixl.agent import NixlTransferAgent
-from tensorrt_llm._torch.disaggregation.resource.kv_extractor import KVRegionExtractorV1
-from tensorrt_llm._torch.disaggregation.resource.page import CacheKind
-from tensorrt_llm._torch.disaggregation.resource.utils import (
-    get_physical_pool,
-    get_unique_pool_memory_descs,
-)
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
 from tensorrt_llm._utils import CUASSERT, nvtx_range
@@ -2826,35 +2816,38 @@ class Sender(SenderBase):
         # For 48k+ items this avoids many small allocations in the hot loop.
         size_specs: dict[tuple[str, str], list[tuple[int, int]]] = defaultdict(list)
         dst_device_id = peer_ri.device_id
-        extractor = self._registrar.self_extractor
-        peer_extractor = self._registrar.peer_extractor(
-            peer_ri.instance_name, peer_ri.instance_rank
-        )
-        pool_mapping = self._registrar.get_pool_mapping(peer_ri)
+        self_layout = self._registrar.self_rank_info.kv_layout
         dst_block_ids_per_groups = req_info.block_ids_per_layer_groups
         src_block_ids_per_groups = task._chunk.block_ids_per_layer_groups
 
-        # Aggregate fragments from all matching pools using numpy concatenation.
-        # Send ownership is per pool: replicated pools elect one fan-in
-        # owner, sharded pools keep head-duplication routing.
-        for (self_lg, self_pi), (peer_lg, peer_pi) in pool_mapping.items():
-            if (self_lg, self_pi) in task._chunk.excluded_pool_views:
-                continue
-            if not self._registrar.should_send_pool(targets, peer_ri, self_lg, self_pi):
+        # Aggregate fragments from all matching pool pairs using numpy
+        # concatenation. Sender ownership is per buffer: the universal
+        # mapper's segments already elect one source rank per fan-in group,
+        # so every pair listed sends.
+        for src_pool, dst_pool, mapper in self._registrar.get_unified_pool_mappers(peer_ri):
+            self_lg = src_pool.layer_group_id
+            peer_lg = dst_pool.layer_group_id
+            if (self_lg, src_pool.pool_idx) in task._chunk.excluded_pool_views:
                 continue
 
-            lg_info = extractor.page_table.layer_groups[self_lg]
             src_block_ids = src_block_ids_per_groups[self_lg]
             dst_block_ids = dst_block_ids_per_groups[peer_lg]
 
-            # Extract regions: STATE = per-layer ptrs, PAGED = per-block ptrs
-            if lg_info.kind == CacheKind.STATE:
+            if src_pool.is_state:
+                # One slot a request: the copy segments carry every layer's
+                # offset within it, so a single slot pointer a side maps the
+                # whole view (PP partial overlap included).
                 if src_block_ids.size == 0 or dst_block_ids.size == 0:
                     continue
-                if not MambaPolicy.is_paired(self._registrar.self_rank_info, peer_ri):
-                    continue
-                src_region = extractor.extract_slot(int(src_block_ids[0]), self_lg, self_pi)
-                dst_region = peer_extractor.extract_slot(int(dst_block_ids[0]), peer_lg, peer_pi)
+                src_ptrs = np.array(
+                    [src_pool.base_address + int(src_block_ids[0]) * src_pool.slot_stride_bytes],
+                    dtype=np.int64,
+                )
+                dst_ptrs = np.array(
+                    [dst_pool.base_address + int(dst_block_ids[0]) * dst_pool.slot_stride_bytes],
+                    dtype=np.int64,
+                )
+                region_pairs = mapper.map_slots(src_ptrs, dst_ptrs)
             else:
                 src_block_ids = np.asarray(src_block_ids, dtype=np.int64)
                 dst_block_ids = np.asarray(dst_block_ids, dtype=np.int64)
@@ -2865,7 +2858,7 @@ class Sender(SenderBase):
                     # table is the strided subset of ours; block reuse is
                     # rejected under helix.
                     src_block_ids = src_block_ids[peer_ri.cp_rank :: peer_ri.cp_size]
-                tpb = extractor.page_table.tokens_per_block
+                tpb = self_layout.tokens_per_block
                 dst_start_block = (
                     req_info.dst_start_token // tpb if req_info.dst_start_token is not None else 0
                 )
@@ -2879,38 +2872,27 @@ class Sender(SenderBase):
                 src_block_ids, dst_block_ids = src_block_ids[paired], dst_block_ids[paired]
                 if src_block_ids.size == 0:
                     continue
-                src_region = extractor.extract(src_block_ids, self_lg, self_pi)
-                dst_region = peer_extractor.extract(dst_block_ids, peer_lg, peer_pi)
-
-            # Map and collect fragments (same for all layer types)
-            mapper = self._registrar.get_kv_map(peer_ri, (self_lg, self_pi), (peer_lg, peer_pi))
-            if isinstance(mapper, RingMapper):
-                # A ring holds positions, not a region: move the positions both
-                # rings retain at the end of this piece into each side's slots.
-                global_ordinals = (
-                    paired * peer_ri.cp_size + peer_ri.cp_rank if helix_stride else paired
-                )
-                region_pair = mapper.map_positions(
-                    src_region.memory.ptrs,
-                    dst_region.memory.ptrs,
-                    Sender._ring_position_ranges(
-                        global_ordinals,
-                        tpb,
-                        int(token_range.end),
-                        mapper.retained_positions,
-                    ),
-                )
-            else:
-                region_pair = mapper.map(src_region, dst_region)
-            region_pairs = region_pair if isinstance(region_pair, list) else [region_pair]
-            src_view = lg_info.pool_views[self_pi]
-            dst_view = peer_extractor.page_table.layer_groups[peer_lg].pool_views[peer_pi]
-            memory_types = (
-                get_physical_pool(extractor.page_table, self_lg, src_view.pool_idx).memory_type,
-                get_physical_pool(
-                    peer_extractor.page_table, peer_lg, dst_view.pool_idx
-                ).memory_type,
-            )
+                src_ptrs = src_pool.base_address + src_block_ids * src_pool.slot_stride_bytes
+                dst_ptrs = dst_pool.base_address + dst_block_ids * dst_pool.slot_stride_bytes
+                if mapper.is_ring:
+                    # A ring holds positions, not a region: move the positions both
+                    # rings retain at the end of this piece into each side's slots.
+                    global_ordinals = (
+                        paired * peer_ri.cp_size + peer_ri.cp_rank if helix_stride else paired
+                    )
+                    region_pairs = mapper.map_positions(
+                        src_ptrs,
+                        dst_ptrs,
+                        Sender._ring_position_ranges(
+                            global_ordinals,
+                            tpb,
+                            int(token_range.end),
+                            mapper.retained_positions,
+                        ),
+                    )
+                else:
+                    region_pairs = mapper.map_slots(src_ptrs, dst_ptrs)
+            memory_types = (src_pool.memory_type, dst_pool.memory_type)
             for rp in region_pairs:
                 if rp.src.memory.ptrs.size == 0:
                     continue
@@ -5130,18 +5112,11 @@ class Receiver(ReceiverBase):
                 sender_info = RankInfo.from_bytes(message[0])
                 validate_protocol_version(sender_info)
                 self._registrar.validate_bounded_replay_compatible(sender_info)
-                MambaPolicy.validate_peer_compatible(
-                    self._registrar.self_rank_info,
-                    sender_info,
-                    self._registrar.self_extractor.page_table,
-                    sender_info.page_table,
+                validate_unified_peer(
+                    self._registrar.self_rank_info.kv_layout, sender_info.kv_layout
                 )
-                AttentionPolicy.validate_peer_compatible(
-                    self._registrar.self_extractor.page_table,
-                    sender_info.page_table,
-                )
+                self._registrar.validate_attention_topology(sender_info)
                 self._registrar.validate_draft_layers_compatible(sender_info)
-                self._registrar.validate_view_head_geometry(sender_info)
             except ValueError as e:
                 msg = (
                     f"context peer at '{info_endpoint}' is incompatible: {e} "
@@ -6803,10 +6778,8 @@ class TransferWorker:
             if kvm.mapping.rank == 0
             else None
         )
-        self._kv_extractor = KVRegionExtractorV1(kvm)
         self._peer_registrar = PeerRegistrar(
             self._rank_info,
-            self._kv_extractor,
             requires_embedded_dspark_kv_match=getattr(
                 type(kvm), "requires_embedded_dspark_kv_match", False
             ),
@@ -7122,10 +7095,10 @@ class TransferWorker:
                 return True
 
     def _register_kv_cache(self):
-        assert self._rank_info.page_table is not None
+        assert self._rank_info.kv_layout is not None
         for memory_type in ("VRAM", "DRAM"):
-            memory_descs = get_unique_pool_memory_descs(
-                self._rank_info.page_table, self._rank_info.device_id, memory_type
+            memory_descs = self._rank_info.kv_layout.unique_pool_memory_descs(
+                self._rank_info.device_id, memory_type
             )
             if memory_descs:
                 reg_memory_desc = RegMemoryDescs(memory_type, memory_descs)
@@ -7158,9 +7131,9 @@ class TransferWorker:
         return self._sender.endpoint
 
     @property
-    def page_table(self):
+    def kv_layout(self):
         assert self._rank_info is not None
-        return self._rank_info.page_table
+        return self._rank_info.kv_layout
 
     def set_scatter_order_stream(self, stream_handle: int) -> bool:
         """Order the transfer-agent bounce receive scatters on ``stream_handle`` (a cudaStream_t).

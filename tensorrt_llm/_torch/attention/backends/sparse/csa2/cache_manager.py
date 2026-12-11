@@ -17,7 +17,6 @@ import numpy as np
 import torch
 from cuda.bindings import runtime as cudart
 
-from tensorrt_llm._torch.disaggregation.resource.page import MapperKind
 from tensorrt_llm._torch.host_staging import copy_host_to_device
 from tensorrt_llm._torch.modules.multi_stream_utils import private_stream
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
@@ -32,10 +31,11 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
     _get_generation_kv_capacity,
     get_scratch_entry,
 )
-from tensorrt_llm._torch.pyexecutor.kv_cache.page_table import (
-    PageTableSpec,
-    Replicated,
-    virtual_layers,
+from tensorrt_llm._torch.pyexecutor.kv_cache.kv_layout import (
+    AttentionLayerConfig,
+    BufferConfig,
+    local_only,
+    replicated,
 )
 from tensorrt_llm._utils import (
     CUASSERT,
@@ -51,8 +51,6 @@ from tensorrt_llm.bindings.internal.batch_manager import CacheType
 from tensorrt_llm.logger import logger
 from tensorrt_llm.runtime.kv_cache_manager_v2 import (
     BAD_PAGE_INDEX,
-    AttentionLayerConfig,
-    BufferConfig,
     DataRole,
     GpuCacheTierConfig,
     LayerId,
@@ -833,16 +831,6 @@ class CSA2CacheManager(KVCacheManagerV2):
     def draft_layer_ids(self) -> tuple[int, ...]:
         return tuple(spec.global_layer_id for spec in self._draft_layer_specs)
 
-    def get_disagg_global_layer_ids(self, layer_group_id: int) -> list[int]:
-        """Stable virtual IDs for target cache roles and appended draft layers."""
-        names, kinds = virtual_layers(self._layer_attn_to_layer_id)
-        return [
-            model_layer * kinds + kind
-            for model_layer, kind in (
-                names[int(layer)] for layer in self.impl.layer_grouping[layer_group_id]
-            )
-        ]
-
     def _get_runtime_cache_size_layer_components(self):
         sizes, windows, _ = self._runtime_cache_size_layer_components()
         return sizes, windows
@@ -965,11 +953,22 @@ class CSA2CacheManager(KVCacheManagerV2):
                 private_config["reuse_policy"] = (
                     ReusePolicy.PRIVATE if decoder_swa else self._encoder_reuse_policy
                 )
+            ignored = self._disagg_ignored_roles()
+            replay = getattr(self, "bounded_replay_on_generation", False)
             layers.append(
                 AttentionLayerConfig(
                     layer_id=layer_id,
                     buffers=[
-                        BufferConfig(role=role.role, size=size * self.tokens_per_block)
+                        BufferConfig(
+                            role=role.role,
+                            size=size * self.tokens_per_block,
+                            mapping=local_only()
+                            if role.role in ignored
+                            else replicated(
+                                packed_rep="csa2_packed",
+                                request_rebuilt=(replay and role.role == CSA2CacheRole.SWA.role),
+                            ),
+                        )
                         for role, size in zip(roles, sizes)
                     ],
                     sliding_window_size=window,
@@ -2117,54 +2116,38 @@ class CSA2CacheManager(KVCacheManagerV2):
             for size, window in zip(sizes, windows)
         )
 
-    def page_table_spec(self) -> PageTableSpec:
-        """Every CSA2 cache holds the same bytes on every rank. Under bounded replay on generation
-        the generation worker rebuilds the sliding-window caches past a request's split, which a
-        context-only worker keeps none of (``remote_tail_excluded_pool_views``). The persistent
-        caches hold fixed packed FP8/FP4 records whatever the staging type
-        (``kv_cache_config.dtype``) is, so the spec quantizes them as ``"csa2_packed"``. The
-        sliding windows it keeps hold draft tokens, reuse backoff and replay captures beyond the
-        window attention reads (``retention_margins``)."""
-        spec = super().page_table_spec()
-        replay = getattr(self, "bounded_replay_on_generation", False)
-        rebuilt = {CSA2CacheRole.SWA.role} if replay else set()
-        return replace(
-            spec,
-            role_layouts={},
-            default_layout=Replicated(),
-            untransferred_roles=spec.untransferred_roles | self.get_disagg_ignored_roles(),
-            request_rebuilt_roles=spec.request_rebuilt_roles | rebuilt,
-            quant_mode="csa2_packed",
-            retention_margins=True,
-        )
+    # The sliding windows hold draft tokens, reuse backoff and replay captures
+    # beyond the window attention reads; every CSA2 cache holds the same bytes
+    # on every rank (``replicated``), the persistent caches in fixed packed
+    # FP8/FP4 records (``packed_rep="csa2_packed"``).
+    kv_retention_margins = True
 
-    def get_disagg_role_mapper_kinds(self):
-        return {
-            Role.ALL: MapperKind.REPLICATED,
-            **{role.role: MapperKind.REPLICATED for role in CSA2CacheRole},
-        }
-
-    def get_disagg_ignored_roles(self) -> frozenset[DataRole]:
-        """Exclude draft KV that remote-tail generation rebuilds locally."""
+    def _disagg_ignored_roles(self) -> frozenset[DataRole]:
+        """Draft KV that remote-tail generation rebuilds locally, and so never moves."""
         return frozenset((Role.KEY,)) if self.bounded_replay_on_generation else frozenset()
 
-    def get_disagg_pool_view_partition(self, layer_id: LayerId, role: DataRole):
+    def pool_view_partition(self, layer_id: LayerId, role: DataRole):
         """Keep remote-tail SWA independently selectable in the transfer layout."""
-        if not self.bounded_replay_on_generation or role != CSA2CacheRole.SWA.role:
+        if not self.bounded_replay_on_generation or str(role) != str(CSA2CacheRole.SWA.role):
             return None
         return int(layer_id)
 
-    def remote_tail_excluded_pool_views(self, page_table, split_layer: int):
-        """Return decoder/draft SWA views that generation rebuilds locally."""
+    def remote_tail_excluded_pool_views(self, kv_layout, split_layer: int):
+        """Return decoder/draft SWA pools that generation rebuilds locally."""
         excluded = set()
-        for group_idx, group in enumerate(page_table.layer_groups):
-            for pool_idx, view in enumerate(group.pool_views):
+        for group in kv_layout.layer_groups:
+            local_for_global = {
+                int(global_id): int(local_id)
+                for global_id, local_id in zip(group.global_layer_ids, group.local_layer_ids)
+            }
+            for pool_idx in group.pool_indices:
+                pool = kv_layout.pools[pool_idx]
                 identities = {
                     identity
-                    for entry in view.buffer_entries
+                    for buf in pool.buffers
+                    if buf.shared
                     for (layer_id, role), identity in self._physical_roles.items()
-                    if layer_id == LayerId(int(entry["local_layer_id"]))
-                    and str(role) in view.pool_role
+                    if int(layer_id) == local_for_global.get(buf.layer) and str(role) == buf.name
                 }
                 if not identities:
                     continue
@@ -2174,10 +2157,11 @@ class CSA2CacheManager(KVCacheManagerV2):
                 }
                 if len(transfer) != 1:
                     raise ValueError(
-                        f"CSA2 pool view ({group_idx}, {pool_idx}) mixes encoder and decoder state"
+                        f"CSA2 pool ({group.layer_group_id}, {pool_idx}) mixes encoder and "
+                        "decoder state"
                     )
                 if not transfer.pop():
-                    excluded.add((group_idx, pool_idx))
+                    excluded.add((group.layer_group_id, pool_idx))
         return excluded
 
     def _fill_fresh_kv_pages(self, request_id: int) -> None:

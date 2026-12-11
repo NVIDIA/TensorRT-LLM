@@ -15,7 +15,13 @@ import torch
 import tensorrt_llm
 import tensorrt_llm.bindings
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2, Role
-from tensorrt_llm._torch.pyexecutor.kv_cache.page_table import PageTableSpec
+from tensorrt_llm._torch.pyexecutor.kv_cache.kv_layout import (
+    AttentionLayerConfig,
+    BufferConfig,
+    BufferMapping,
+    by_head,
+    replicated,
+)
 from tensorrt_llm._torch.pyexecutor.kv_cache.sparse_offload_memory import sparse_cache_config
 from tensorrt_llm._torch.pyexecutor.resource_manager import KVCacheManager
 from tensorrt_llm._utils import (
@@ -30,12 +36,7 @@ from tensorrt_llm.bindings.executor import KvCacheConfig
 from tensorrt_llm.bindings.internal.batch_manager import CacheType as CacheTypeCpp
 from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
-from tensorrt_llm.runtime.kv_cache_manager_v2 import (
-    AttentionLayerConfig,
-    BufferConfig,
-    DataRole,
-    PageIndexMode,
-)
+from tensorrt_llm.runtime.kv_cache_manager_v2 import DataRole, PageIndexMode
 from tensorrt_llm.runtime.kv_cache_manager_v2 import KVCacheManagerConfig as KVCacheManagerConfigPy
 
 from ..offload import (
@@ -742,10 +743,12 @@ class DSACacheManagerV2(SparseOffloadCacheMixin, KVCacheManagerV2):
             return None
         return super()._get_block_scale_role(role_a, layer_id)
 
-    def page_table_spec(self) -> PageTableSpec:
-        """Pages carrying their own scales are quantized as ``"fp8_ds_mla"``."""
-        spec = super().page_table_spec()
-        return replace(spec, quant_mode="fp8_ds_mla" if self.use_fp8_ds_mla else spec.quant_mode)
+    def _default_kv_mapping(self, role: DataRole) -> BufferMapping:
+        """The mapping the stock K/V roles declare; pages carrying their own
+        scales are packed ``"fp8_ds_mla"``."""
+        if role != Role.INDEX_KEY and self.use_fp8_ds_mla:
+            return by_head(total_heads=1, packed_rep="fp8_ds_mla")
+        return super()._default_kv_mapping(role)
 
     def _extra_buffers_per_layer(self, *, tokens_per_block: int) -> dict[int, List[BufferConfig]]:
         return {
@@ -754,6 +757,7 @@ class DSACacheManagerV2(SparseOffloadCacheMixin, KVCacheManagerV2):
                     role=Role.INDEX_KEY,
                     size=self.get_layer_bytes_per_token(local_layer_idx, Role.INDEX_KEY)
                     * tokens_per_block,
+                    mapping=replicated(),
                 )
             ]
             for local_layer_idx, has_indexer in enumerate(self.indexer_k_cache_local_layer_mask)

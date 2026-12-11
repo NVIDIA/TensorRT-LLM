@@ -218,19 +218,17 @@ def test_from_manager_folds_in_the_managers_element_type():
 def test_the_encoding_names_the_physical_kv_row_order():
     """Engines sharing checkpoint, dtype, codec and page sizes but differing in HND vs NHD must
     get distinct encodings (e.g. MiniMax-M3 MSA vs Triton FP8)."""
-    from tensorrt_llm._torch.pyexecutor.kv_cache.page_table import ByHead, PageTableSpec
-
     hnd_manager = SimpleNamespace(
         cold_page_encoding_fingerprint="quantization_for_cold_page-abc",
         impl=FakeCache({0: 256}),
         dtype=SimpleNamespace(name="FP8"),
-        page_table_spec=lambda: PageTableSpec(default_layout=ByHead(token_major=False)),
+        paged_kv_arrangement=lambda _role: "HND",
     )
     nhd_manager = SimpleNamespace(
         cold_page_encoding_fingerprint="quantization_for_cold_page-abc",
         impl=FakeCache({0: 256}),
         dtype=SimpleNamespace(name="FP8"),
-        page_table_spec=lambda: PageTableSpec(default_layout=ByHead(token_major=True)),
+        paged_kv_arrangement=lambda _role: "NHD",
     )
     hnd = KvCachePageCodec.from_manager(hnd_manager, {0: 512})
     nhd = KvCachePageCodec.from_manager(nhd_manager, {0: 512})

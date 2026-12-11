@@ -276,13 +276,10 @@ def allocate(manager, request_id, tokens, capacity):
 def test_embedded_draft_layers_preserve_target_mapping_and_native_transfer(monkeypatch):
     from transformers import PretrainedConfig
 
-    from tensorrt_llm._torch.disaggregation.resource.kv_extractor import (
-        build_page_table_from_manager,
-    )
     from tensorrt_llm._torch.model_config import ModelConfig
     from tensorrt_llm._torch.pyexecutor._util import _create_kv_cache_manager
     from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import Role
-    from tensorrt_llm._torch.pyexecutor.kv_cache.page_table import layer_ids_of
+    from tensorrt_llm._torch.pyexecutor.kv_cache.kv_layout import layer_ids_of
     from tensorrt_llm.llmapi.llm_args import CSA2SparseAttentionConfig
     from tensorrt_llm.runtime.kv_cache_manager_v2 import ReusePolicy
 
@@ -379,7 +376,7 @@ def test_embedded_draft_layers_preserve_target_mapping_and_native_transfer(monke
         for layer in manager.draft_layer_ids:
             assert names[manager.layer_offsets[layer]][1] == layer
         for group, layers in enumerate(manager.impl.layer_grouping):
-            assert manager.get_disagg_global_layer_ids(group) == [
+            assert manager.kv_layout().layer_groups[group].global_layer_ids == [
                 names[int(layer)][0] for layer in layers
             ]
         requests = manager.add_dummy_requests(
@@ -395,20 +392,24 @@ def test_embedded_draft_layers_preserve_target_mapping_and_native_transfer(monke
             assert tuple(buffer.shape[1:]) == (1, 1, 128, 512)
             assert len(manager.get_batch_cache_indices([42], layer)[0]) == cache.num_blocks
 
+        def shared_role_names():
+            return {
+                buf.name for pool in manager.kv_layout().pools for buf in pool.buffers if buf.shared
+            }
+
         def advertised_draft_buffers():
-            table = build_page_table_from_manager(manager)
             return sum(
-                len(view.buffer_entries)
-                for group in table.layer_groups
-                for view in group.pool_views
-                if Role.KEY in view.pool_role
+                1
+                for pool in manager.kv_layout().pools
+                for buf in pool.buffers
+                if buf.shared and buf.name == str(Role.KEY)
             )
 
         assert advertised_draft_buffers() == len(manager.draft_layer_ids)
-        assert str(Role.KEY) not in manager.page_table_spec().untransferred_roles
+        assert str(Role.KEY) in shared_role_names()
         manager.bounded_replay_on_generation = True
         assert advertised_draft_buffers() == 0
-        assert str(Role.KEY) in manager.page_table_spec().untransferred_roles
+        assert str(Role.KEY) not in shared_role_names()
     finally:
         for request_id in list(manager.kv_cache_map):
             manager.free_resources(SimpleNamespace(py_request_id=request_id))

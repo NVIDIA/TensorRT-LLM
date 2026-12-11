@@ -684,7 +684,6 @@ def test_disaggregated_context_server_builds_no_replay_provider(manager_cls, sta
     manager.mamba_pp_layers = [0, 1]
     assert manager._region_providers() == ()
     assert manager._replay_region is None
-    assert manager.get_disagg_ignored_roles() == frozenset()
 
 
 def test_family_managers_name_their_family_mamba_metadata():
@@ -917,31 +916,6 @@ def test_kda_region_declares_storage_without_a_hybrid_manager():
         manager = object.__new__(manager_cls)
         manager._speculative_state = state
         assert not hasattr(manager, "_managed_replay_state")
-
-
-@pytest.mark.cpu_only
-@pytest.mark.parametrize(
-    "manager_cls, draft_records",
-    [
-        (KimiK3HybridCacheManager, False),
-        (KimiK3HybridCacheManager, True),
-        (Glm5NextCacheManager, False),
-    ],
-)
-def test_kda_manager_excludes_replay_from_transfer(manager_cls, draft_records):
-    """KDA's transfer hook excludes every replay role in either storage layout."""
-    state = KDAReplayState(2, draft_records=draft_records)
-    provider = KDAReplayRegion(state, _layout(), {0: 0, 1: 1}, 5, 0.8)
-    manager = object.__new__(manager_cls)
-    manager._kda_replay_region = provider
-
-    ignored = manager.get_disagg_ignored_roles()
-
-    assert ignored == provider.roles
-    assert DataRole("prev_num_accepted_tokens") in ignored
-    assert DataRole("kda_conv_q") in ignored
-    assert (DataRole("kda_state_tok") in ignored) == draft_records
-    assert ignored.isdisjoint({MambaRole.SSM_STATE, MambaRole.CONV_STATE})
 
 
 _REPLAY_PROVIDERS = pytest.mark.parametrize(
