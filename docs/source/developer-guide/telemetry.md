@@ -68,7 +68,7 @@ unset or when the safety sanitizer rejects the runtime value.
 | `cache_transceiver_config.kv_transfer_timeout_ms` | `int\|none` | `value` |  |
 | `cache_transceiver_config.max_tokens_in_buffer` | `int\|none` | `value` |  |
 | `cache_transceiver_config.transceiver_runtime` | `literal\|none` | `categorical` | `CPP`, `PYTHON`, `auto` |
-| `checkpoint_io_policy` | `enum[CheckpointIOPolicy]` | `categorical` | `auto`, `native`, `rank_striped_read_ahead` |
+| `checkpoint_io_policy` | `enum[CheckpointIOPolicy]` | `categorical` | `auto`, `native`, `rank_striped_read_ahead`, `model_streamer` |
 | `context_parallel_size` | `int` | `value` |  |
 | `cp_config.cp_type` | `enum[CpType]` | `categorical` | `ULYSSES`, `RING`, `HELIX` |
 | `cp_config.fifo_version` | `int\|none` | `value` |  |

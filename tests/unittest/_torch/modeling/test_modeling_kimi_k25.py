@@ -432,6 +432,7 @@ class TestKimiK25Structure(unittest.TestCase):
         # Media placeholder token ID
         self.assertEqual(model._media_placeholder_token_id, 163605)
 
+    @pytest.mark.cpu_only
     def test_language_weights_preserve_checkpoint_dir(self):
         """The text backbone retains metadata needed for shard streaming."""
         weights = ConsumableWeightsDict({"language_model.foo": object()})
@@ -439,7 +440,10 @@ class TestKimiK25Structure(unittest.TestCase):
         mm_encoder = torch.nn.Module()
         mm_encoder.load_weights = mock.Mock()
         model = SimpleNamespace(
-            _LANG_PREFIX="language_model.", mm_encoder=mm_encoder, llm=mock.Mock()
+            _LANG_PREFIX="language_model.",
+            mm_encoder=mm_encoder,
+            llm=mock.Mock(),
+            _ensure_mm_encoder=lambda: None,
         )
 
         KimiK25ForConditionalGeneration.load_weights(model, weights)

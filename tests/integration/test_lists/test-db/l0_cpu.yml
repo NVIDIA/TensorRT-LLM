@@ -126,6 +126,7 @@ l0_cpu:
   - unittest/_torch/misc/test_guided_decoder_bitmask.py
   - unittest/_torch/misc/test_tekken_guided_decoding.py
   - unittest/_torch/models/checkpoints
+  - unittest/_torch/models/test_kimi_k3_model_streamer.py
   - unittest/_torch/modules
   - unittest/_torch/moe
   - unittest/_torch/multimodal
