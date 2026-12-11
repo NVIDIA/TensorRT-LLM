@@ -161,6 +161,15 @@ torch::Tensor dit_ada_modulate(
     TORCH_CHECK(rows_per_batch > 0 && rows % rows_per_batch == 0, "rows_per_batch (", rows_per_batch,
         ") must evenly divide the rows (", rows, ")");
     int64_t const batch = rows / rows_per_batch;
+    if (rows == 0)
+    {
+        // No rows to modulate: the batch count is unknown, so check each tensor's type and layout only.
+        TORCH_CHECK(scale.numel() % hidden == 0 && shift.numel() % hidden == 0,
+            "dit_ada_modulate: scale and shift must hold whole rows of ", hidden, " elements");
+        fp32Rows(scale, scale.numel() / hidden, hidden, "scale", x.device());
+        fp32Rows(shift, shift.numel() / hidden, hidden, "shift", x.device());
+        return torch::empty_like(x);
+    }
 
     c10::cuda::CUDAGuard const deviceGuard(x.device());
     tk::AdaModulateParams p;
