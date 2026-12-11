@@ -1053,6 +1053,12 @@ class DisaggCoordinatorService(DisaggCoordinator):
             if self.switch_transactions:
                 role = worker_info.role.name.lower()
                 owner = self.switch_transactions.members.get(worker_addr)
+                if not owner and worker_info.instance_id is not None:
+                    logger.warning(
+                        f"Ignoring managed worker {worker_info.worker_id} at {worker_addr}: "
+                        "the advertised address is missing from the switch topology"
+                    )
+                    return
                 if owner:
                     group, name = owner
                     registrations = self._switch_registrations.setdefault(worker_addr, {})

@@ -49,7 +49,7 @@ The numeric values below illustrate the schema. Replace the UUID and addresses w
 }
 ```
 
-Each template's `address` identifies its inference endpoint. Worker controls default to HTTP at that address. To use an OpenEngine worker, set `"control_transport": "grpc"` and launch it with `--grpc --grpc-protocol openengine --enable_sleep_mode`. The coordinator and supervisor discover the versioned private service and sign each call with the deployment key. Both use `control_address` when supplied (format `host:port`). With the native HTTP router, `address` must still expose the HTTP data and registration APIs for that same instance, and the gRPC management listener needs a distinct `control_address`. A deployment routing inference directly to gRPC workers supplies its own route publication adapter.
+Each template's `address` identifies its inference endpoint. Set `--host` to a hostname or IP address bound to the worker's network interface and reachable from the coordinator. The registered `host:port` must exactly match the template's `address`. Worker controls default to HTTP at that address. To use an OpenEngine worker, set `"control_transport": "grpc"` and launch it with `--grpc --grpc-protocol openengine --enable_sleep_mode`. The coordinator and supervisor discover the versioned private service and sign each call with the deployment key. Both use `control_address` when supplied (format `host:port`). With the native HTTP router, `address` must still expose the HTTP data and registration APIs for that same instance, and the gRPC management listener needs a distinct `control_address`. A deployment routing inference directly to gRPC workers supplies its own route publication adapter.
 
 For templates with `probe: true`, export `TRTLLM_STANDBY_PROBE` as JSON with `prompt_token_ids` and `expected_token_ids`. Pin the prompt and at least two expected output tokens against the deployed checkpoint and tokenizer.
 
@@ -97,13 +97,13 @@ export TZ=UTC TLLM_METRICS_ALL_RANKS=1
 export TRTLLM_SWITCH_TOPOLOGY="$PWD/topology.json"
 python -m tensorrt_llm.commands.standby_launch --coordinator "$ADMIN" --group decode \
   --member large --report allocation.json -- \
-  trtllm-serve "$MODEL" --host 0.0.0.0 --port 8102 --enable_sleep_mode --server_role GENERATION --config large.yaml
+  trtllm-serve "$MODEL" --host node-a --port 8102 --enable_sleep_mode --server_role GENERATION --config large.yaml
 ```
 
 ```bash
 python -m tensorrt_llm.commands.standby_launch --coordinator "$ADMIN" --group decode \
   --member fast --report allocation.json -- \
-  trtllm-serve "$MODEL" --host 0.0.0.0 --port 8101 --enable_sleep_mode --server_role GENERATION --config fast.yaml
+  trtllm-serve "$MODEL" --host node-a --port 8101 --enable_sleep_mode --server_role GENERATION --config fast.yaml
 ```
 
 For an MPI or Slurm step, pass the full launcher command after `--` with the literal `'{rank_exec}'` immediately before the rank executable. The wrapper sets each node's CUDA visibility and launch token. When a failed step needs explicit exit confirmation, use a step created by wrapping `srun`, supply its `exit_step` in the report, and run `--member NAME --confirm-exit OPERATION_ID --report allocation.json`. The supervisor checks Slurm accounting before releasing the recorded instance.

@@ -63,7 +63,7 @@ class Deployment:
             templates={
                 name: Template(
                     address=f"{name}:8000",
-                    role="generation",
+                    role="generation" if name == "A" else "context",
                     parked_tags=("model",),
                     cold_bytes=costs,
                     wake_bytes=costs,
@@ -387,14 +387,29 @@ def test_soft_drain_and_stale_instance_heartbeat():
         gen = service._gen_router = ConversationRouter(
             ServerRole.GENERATION, [], new_conversation_min_match_blocks=0
         )
-        service._ctx_router = ConversationRouter(ServerRole.CONTEXT, [])
+        ctx = service._ctx_router = ConversationRouter(ServerRole.CONTEXT, [])
         reads = []
 
         async def info(server, timeout):
             reads.append(server)
             return {"generation": len(reads)}
 
-        gen._fetch_server_info = info
+        ctx._fetch_server_info = gen._fetch_server_info = info
+        parked_id = dep.instances["B0"][0].instance_id
+        alias = WorkerInfo("B0-alias", "base", 8000, ServerRole.CONTEXT, parked_id)
+        base = WorkerInfo("base", "base", 8000, ServerRole.CONTEXT)
+        await service._on_worker_event(alias, WatchEventType.SET)
+        assert ctx.servers == []
+        await service._on_worker_event(base, WatchEventType.SET)
+        await service._on_worker_event(alias, WatchEventType.DELETE)
+        assert ctx.servers == ["base:8000"]
+        for name in dep.standbys:
+            identity = dep.instances[name][0].instance_id
+            await service._on_worker_event(
+                WorkerInfo(name, name, 8000, ServerRole.CONTEXT, identity), WatchEventType.SET
+            )
+        assert ctx.servers == ["base:8000"]
+        reads.clear()
         gen.placement_guard = service._refresh_switch_placement
         known = WorkerInfo(
             "A-1", "A", 8000, ServerRole.GENERATION, dep.instances["A"][0].instance_id
@@ -415,6 +430,17 @@ def test_soft_drain_and_stale_instance_heartbeat():
         assert gen.servers == [] and "A:8000" not in gen.server_infos()
         await service._on_worker_event(old, WatchEventType.DELETE)
         assert gen.servers == ["A:8000"] and reads == ["A:8000", "A:8000"]
+        dep.tx._publish = service._publish_switch_routes
+        for sources, targets in [(("A",), dep.standbys), (dep.standbys, ("A",))]:
+            plan = await dep.plan(sources, targets)
+            state = await dep.tx.switch(plan)
+            assert ctx.servers == ["base:8000"] and not gen.servers
+            await dep.tx.capacity("G", plan.operation_id, state["revision"], dep.free)
+            if targets == dep.standbys:
+                assert set(ctx.servers) == {"base:8000", *(f"{n}:8000" for n in targets)}
+                assert not gen.servers
+            else:
+                assert ctx.servers == ["base:8000"] and gen.servers == ["A:8000"]
         state, version = await dep.tx._read("G")
         state["routes"] = {}
         await dep.tx._save("G", state, version)
