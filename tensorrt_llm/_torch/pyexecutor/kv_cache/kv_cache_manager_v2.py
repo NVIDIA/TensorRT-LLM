@@ -12535,7 +12535,7 @@ class KVCacheManagerV2(BaseResourceManager):
             staging = torch.empty(
                 (pools, rows, 2, width), dtype=torch.int32, pin_memory=prefer_pinned()
             )
-            entry = [staging, staging.numpy(), torch.cuda.Event(), False]
+            entry = [staging, staging.numpy(), host_completion_event("fence"), False]
             ring[self.block_offset_patches % self.BLOCK_OFFSET_PATCH_SLOTS] = entry
         elif entry[3]:
             entry[2].synchronize()
