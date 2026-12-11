@@ -415,6 +415,19 @@ BENCHMARK_DISAGG_FILL_STALL_ENV_VAR_NAME = "TRTLLM_BENCHMARK_DISAGG_FILL_STALL_S
 _BENCHMARK_DISAGG_FILL_STALL_DEFAULT_SEC = 600.0
 
 
+def _picks_locality_domains(executor) -> bool:
+    """Whether a KVCacheManagerV2 executor needs per-request locality domain placement.
+
+    Reading a prompt for the pick copies it into a Python list; with one locality
+    domain ``pick_locality_domain`` always returns None, so skip the loop.
+    """
+    if not getattr(executor, "_is_kv_manager_v2", False):
+        return False
+    kv_cache_manager = getattr(executor, "kv_cache_manager", None)
+    domains = getattr(kv_cache_manager, "num_locality_domains", None)
+    return not (isinstance(domains, int) and domains <= 1)
+
+
 def _fill_stall_timeout_sec() -> float:
     """Resolve the fill-gate stall bound; malformed values fall back."""
     raw = os.environ.get(BENCHMARK_DISAGG_FILL_STALL_ENV_VAR_NAME)
@@ -11867,7 +11880,7 @@ class PyExecutor:
 
             new_requests = new_requests_cur_rank
 
-        if getattr(self, "_is_kv_manager_v2", False):
+        if _picks_locality_domains(self):
             for req_item in new_requests:
                 if req_item.is_normal_request:
                     request = req_item.request
