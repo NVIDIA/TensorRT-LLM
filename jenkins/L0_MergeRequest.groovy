@@ -1584,13 +1584,6 @@ def getCbtsResult(pipeline, testFilter, globalVars)
     }
 }
 
-// pyyaml is needed by jenkins/scripts/cbts/blocks.py (used by both CBTS's
-// main.py and scripts/test_to_stage_mapping.py) to parse test-db YAMLs.
-def _ensurePython3Yaml(pipeline)
-{
-    sh "apt-get update -qq && apt-get install -y -qq python3-yaml"
-}
-
 // Computes dynamic split counts for L0_Test.groovy's sharded stage families by
 // shelling out to scripts/test_to_stage_mapping.py --emit-splits, which sizes
 // every stage family from its actual (mako-filtered) test set using
@@ -1601,7 +1594,10 @@ def _ensurePython3Yaml(pipeline)
 def computeDynamicSplitCounts(pipeline)
 {
     try {
-        _ensurePython3Yaml(pipeline)
+        // pyyaml is needed by jenkins/scripts/cbts/blocks.py (used by test_to_stage_mapping.py)
+        // to parse test-db YAMLs. Retry so that a transient apt failure does not drop the
+        // dynamic split sizing.
+        trtllm_utils.llmExecStepWithRetry(pipeline, script: "apt-get update -qq && apt-get install -y -qq python3-yaml")
         def output = sh(
             label: "Compute dynamic split counts",
             script: "cd ${LLM_ROOT} && python3 -B scripts/test_to_stage_mapping.py --emit-splits",
