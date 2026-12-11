@@ -166,6 +166,13 @@ def test_video_frame_limit(processor: ShortcutInputProcessor) -> None:
         processor.get_num_tokens_per_video(video=frames, video_metadata={"fps": 2})
 
 
+def test_pruning_rate_changes_the_cache_fingerprint(processor: ShortcutInputProcessor) -> None:
+    # EVS changes the retained video patches, so it is part of every item digest.
+    without_evs = processor.get_cache_fingerprint()
+    processor.video_pruning_rate = 0.5
+    assert processor.get_cache_fingerprint() != without_evs
+
+
 def test_chat_placeholder_and_disabled_encoder(
     processor: ShortcutInputProcessor, monkeypatch: pytest.MonkeyPatch
 ) -> None:
