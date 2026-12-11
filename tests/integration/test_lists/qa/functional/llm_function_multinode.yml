@@ -11,7 +11,6 @@ tests:
   - case: stress_test/disaggregated/test_multinode.py::test_minimax_m31_flash_1p1d_dep4
     launch:
       mode: per_node
-      nodes: 2
       tasks_per_node: 1
       gpus_per_node: 4
   - case: stress_test/disaggregated/test_multinode.py::test_muse_spark_open_1p1d_tp4_ep4
