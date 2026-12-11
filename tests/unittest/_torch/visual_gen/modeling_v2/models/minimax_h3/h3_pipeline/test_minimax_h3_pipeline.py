@@ -65,7 +65,7 @@ from tensorrt_llm.visual_gen.args import (
     TorchCompileConfig,
     VisualGenArgs,
 )
-from tensorrt_llm.visual_gen.sparse_attention import SolAttentionConfig
+from tensorrt_llm.visual_gen.sparse_attention import SkipSoftmaxAttentionConfig, SolAttentionConfig
 
 from .._pipeline_fixtures import SyntheticH3Pipeline as _SyntheticMiniMaxH3Pipeline
 from .._pipeline_fixtures import _FakeMiniMaxH3Transformer
@@ -583,6 +583,30 @@ def test_trtllm_attention_rejects_unvalidated_gpu(
         attention=SimpleNamespace(backend="TRTLLM"),
     )
     with pytest.raises(NotImplementedError, match="SM90, SM100 or SM103"):
+        MiniMaxH3Pipeline(config)
+
+
+@pytest.mark.parametrize(
+    ("sparse", "message"),
+    [
+        (SkipSoftmaxAttentionConfig(), "dense and SageAttention calls only"),
+        (SolAttentionConfig(), "SM100 or SM103"),
+    ],
+)
+def test_trtllm_attention_rejects_sparse_attention_on_sm90(
+    monkeypatch: pytest.MonkeyPatch, sparse: object, message: str
+) -> None:
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev=None: (9, 0))
+    config = SimpleNamespace(
+        device="cuda",
+        extra_attrs={},
+        mapping=SimpleNamespace(world_size=1, tp_size=1),
+        visual_gen_mapping=None,
+        parallel=ParallelConfig(),
+        attention=SimpleNamespace(backend="TRTLLM", sparse_attention_config=sparse),
+    )
+    with pytest.raises(NotImplementedError, match=message):
         MiniMaxH3Pipeline(config)
 
 
