@@ -29,7 +29,8 @@ from tensorrt_llm._torch.attention.backends.interface import AttentionMetadata, 
 from tensorrt_llm._torch.distributed.ops import allgather
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.modeling_v2._router_index import disable_v2_by_default
-from tensorrt_llm._torch.models.modeling_utils import DecoderModel, DecoderModelForCausalLM
+from tensorrt_llm._torch.models.modeling_speculative import SpecDecOneEngineForCausalLM
+from tensorrt_llm._torch.models.modeling_utils import DecoderModel
 from tensorrt_llm._torch.modules.logits_processor import LogitsProcessor
 from tensorrt_llm._torch.pyexecutor.config_utils import SSMStatePoolGeometry
 from tensorrt_llm._torch.pyexecutor.runtime_hooks import RuntimeHooks
@@ -53,8 +54,17 @@ from .ops.norm.gemma_add_rmsnorm import gemma_add_rmsnorm
 from .ops.norm.rms_norm_gated import rms_norm_gated
 from .ops.ssm.causal_conv1d_fwd import causal_conv1d_fwd
 from .ops.ssm.causal_conv1d_update import causal_conv1d_update
+from .ops.ssm.causal_conv1d_verify import causal_conv1d_verify
+from .ops.ssm.cached_replay import cached_replay
 from .ops.ssm.gdn_decode import gdn_decode
 from .ops.ssm.gdn_prefill import gdn_prefill
+from .mtp import (
+    MtpEmbedTokens,
+    MtpHostServices,
+    Qwen3527BMtpLayer,
+    build_attention_step,
+    install_reduced_draft_head,
+)
 from .options import Sm120Tp4Options, options_of
 from .runtime_options import Sm120Tp4Runtime, build_runtime
 
@@ -142,6 +152,9 @@ class _Step:
         "all_initial",
         "qsl_p",
         "qsl_long_p",
+        "verify",
+        "replay_meta",
+        "replay_idx",
     )
 
 
@@ -207,6 +220,21 @@ class Qwen3527BTp4ModelingV2(DecoderModel):
         self._binds = 0
         self._step: _Step | None = None
         self._spec_params = None
+        spec = self.spec_config
+        self.draft_len = 0
+        if spec is not None:
+            assert spec.spec_dec_mode.is_mtp_eagle_one_model(), spec.spec_dec_mode
+            self.draft_len = int(spec.max_draft_len)
+            assert 1 <= self.draft_len <= 7, self.draft_len
+        # The drafter (`MTPForCausalLM`) reads these from its target.
+        self.aux_stream_dict: dict = {}
+        self.embed_tokens = MtpEmbedTokens(lambda: self.w.get("embed_tokens.weight"))
+        self._layer_caches: dict | None = None
+        self._arange: torch.Tensor | None = None
+
+    @property
+    def mtp_layer_cls(self):
+        return Qwen3527BMtpLayer
 
     # ------------------------------------------------------------- loading ---
 
@@ -222,6 +250,28 @@ class Qwen3527BTp4ModelingV2(DecoderModel):
             device,
             include_mtp=include_mtp,
         )
+
+    def attach_drafter(self, draft_model, spec_worker) -> None:
+        """Hand the drafter layer its services (once, after `post_load_weights`)."""
+        services = MtpHostServices(
+            weights=self.w,
+            eps=self.eps,
+            tp_size=self.mapping.tp_size,
+            tp_rank=self.mapping.tp_rank,
+            heads_q=self.heads_q,
+            heads_kv=self.heads_kv,
+            head_dim=self.head_dim,
+            rotary_dim=self.rotary_dim,
+            mrope_section=self.mrope_section,
+            cos_sin=self._cos_sin,
+            fp8=self._fp8,
+            allreduce=self._allreduce,
+            attention_step=lambda md: build_attention_step(md, self._spec_params),
+            pool_row=lambda md: md.kv_cache_manager.layer_offsets[self.num_layers],
+        )
+        for layer in draft_model.mtp_layers:
+            layer.attach(services)
+        install_reduced_draft_head(spec_worker, self.runtime.draft_head)
 
     def post_load_weights(self, *, broadcast=None, barrier=None, all_gather=None) -> None:
         """Collective, once, after the weights are loaded and before CUDA-graph capture."""
@@ -280,6 +330,15 @@ class Qwen3527BTp4ModelingV2(DecoderModel):
         ), (conv[g0].dtype, tuple(conv[g0].shape))
         assert md.effective_beam_width == 1 and md.cache_indirection is None
         self._bound = (cm, pool_idx, conv, ssm)
+        if self.draft_len:
+            assert cm.is_speculative(), "the KV cache manager holds no speculative-decoding state"
+            self._layer_caches = {i: cm.mamba_layer_cache(i) for i in self.gdn_layers}
+            lc = self._layer_caches[g0]
+            assert lc.intermediate_conv_window is not None and lc.old_x is not None, (
+                "the cache manager built no replay history for the Gated-DeltaNet layers"
+            )
+            self._spec_params = make_spec_decode_params(md.max_num_requests, self.draft_len)
+            self._arange = torch.arange(md.max_num_requests, dtype=torch.int32, device=conv[g0].device)
 
     # ------------------------------------------------------------- prepare ---
 
@@ -319,6 +378,22 @@ class Qwen3527BTp4ModelingV2(DecoderModel):
             tokens_per_block=md.tokens_per_block,
             spec=self._spec_params,
         )
+        st.verify = st.num_gen_seqs > 0 and st.gen_rows_per_seq > 1
+        st.replay_meta = None
+        st.replay_idx = None
+        if st.verify:
+            assert self.draft_len and st.gen_rows_per_seq == self.draft_len + 1, (
+                st.gen_rows_per_seq,
+                self.draft_len,
+            )
+            st.replay_meta = self._bound[0].get_replay_state_update_metadata()
+            assert st.replay_meta is not None, "the cache manager keeps no replay history"
+            assert st.replay_meta.replay_step_width == st.gen_rows_per_seq
+            assert not self._bound[0].gdn_replay_partitioned(st.num_gen_seqs), (
+                "large-batch partitioned replay is not implemented by this target"
+            )
+            ridx = getattr(mm, "replay_state_indices", mm.state_indices)
+            st.replay_idx = ridx[P : P + st.num_gen_seqs]
         self._step = st
 
     # ---------------------------------------------------------- projections ---
@@ -439,22 +514,26 @@ class Qwen3527BTp4ModelingV2(DecoderModel):
             out[:P] = o[0]
         if st.num_gen_seqs > 0:
             n, t = st.num_gen_seqs, st.gen_rows_per_seq
-            assert t == 1, "multi-token verify rows are not implemented yet"
             mq = mixed[P:]
-            causal_conv1d_update(mq, conv, conv_w, None, True, None, st.si_d, _PAD_SLOT_ID)
-            q, k, v = self._split_qkv(mq, n, 1)
-            o = gdn_decode(
-                A_log,
-                a[P:].reshape(n, 1, -1),
-                dt_bias,
-                q,
-                k,
-                v,
-                b[P:].reshape(n, 1, -1),
-                ssm,
-                st.si_d,
+            if t == 1:
+                causal_conv1d_update(mq, conv, conv_w, None, True, None, st.si_d, _PAD_SLOT_ID)
+                q, k, v = self._split_qkv(mq, n, 1)
+                o = gdn_decode(
+                    A_log,
+                    a[P:].reshape(n, 1, -1),
+                    dt_bias,
+                    q,
+                    k,
+                    v,
+                    b[P:].reshape(n, 1, -1),
+                    ssm,
+                    st.si_d,
+                )
+            else:
+                o = self._gdn_verify(i, mq, a[P:], b[P:], conv, ssm, conv_w, A_log, dt_bias, st)
+            out[P:] = o.reshape(n, t, self.num_v_heads, self.head_v_dim).reshape(
+                n * t, self.num_v_heads, self.head_v_dim
             )
-            out[P:] = o.reshape(n, self.num_v_heads, self.head_v_dim)
         y = rms_norm_gated(
             out.reshape(-1, self.head_v_dim),
             z,
@@ -462,6 +541,41 @@ class Qwen3527BTp4ModelingV2(DecoderModel):
             self.eps,
         )
         return self._fp8(y.reshape(rows, self.value_dim), f"{p}.out_proj")
+
+    def _gdn_verify(self, i: int, mq, a, b, conv, ssm, conv_w, A_log, dt_bias, st: _Step):
+        """MTP verify rows (`t = draft_len + 1` per request): the conv over all rows with the per-row
+        windows saved, then the replay of the cached accepted history plus this step's rows.
+
+        The cache manager's `update_mamba_states` runs after acceptance: it restores the conv window of the
+        last accepted row and advances the replay bookkeeping.
+        """
+        n, t = st.num_gen_seqs, st.gen_rows_per_seq
+        lc = self._layer_caches[i]
+        x = mq.reshape(n, t, self.conv_dim).transpose(1, 2)
+        y = causal_conv1d_verify(x, conv, conv_w, st.si_d, lc.intermediate_conv_window, self._arange[:n])
+        packed = y.transpose(1, 2).reshape(n * t, self.conv_dim)
+        q, k, v = self._split_qkv(packed, n, t)
+        return cached_replay(
+            q,
+            k,
+            v,
+            a.reshape(n, t, self.num_v_heads),
+            b.reshape(n, t, self.num_v_heads),
+            ssm,
+            st.si_d,
+            lc.old_x,
+            lc.old_B,
+            lc.old_dt,
+            lc.cache_buf_idx,
+            lc.prev_num_accepted_tokens,
+            st.replay_meta.replay_history_size,
+            replay_value_tile=self.options.replay_value_tile,
+            A_log=A_log,
+            dt_bias=dt_bias,
+            use_qk_l2norm_in_kernel=True,
+            packed_qkv=packed,
+            replay_indices=st.replay_idx,
+        )
 
     def _split_qkv(self, mixed, n: int, t: int):
         """q, k `[n, t, H, K]` and v `[n, t, HV, V]` from `[n*t, conv_dim]` conv output."""
@@ -540,7 +654,7 @@ class _LMHead(nn.Module):
 
 @disable_v2_by_default
 class ModelingV2Qwen3527BFp8Sm120Tp4(
-    DecoderModelForCausalLM[Qwen3527BTp4ModelingV2, PretrainedConfig]
+    SpecDecOneEngineForCausalLM[Qwen3527BTp4ModelingV2, PretrainedConfig]
 ):
     """Built only when `modeling_v2` is set explicitly."""
 
@@ -572,9 +686,12 @@ class ModelingV2Qwen3527BFp8Sm120Tp4(
         model_config.pretrained_config = text
         if raw is not None:
             text.sm120_tp4_options = raw
+        if model_config.spec_config is not None:
+            # One MTP layer, run `max_draft_len` times by the MTP-Eagle worker.
+            text.num_nextn_predict_layers = 1
         super().__init__(
             Qwen3527BTp4ModelingV2(model_config),
-            config=model_config,
+            model_config,
             hidden_size=text.hidden_size,
             vocab_size=text.vocab_size,
         )
@@ -599,21 +716,20 @@ class ModelingV2Qwen3527BFp8Sm120Tp4(
         **kwargs,
     ):
         assert lora_params is None, "LoRA is not implemented by this target"
-        assert spec_metadata is None, "speculative decoding is not implemented yet"
         if any(
             _carries_media(getattr(p, "multimodal_data", None))
             for p in kwargs.get("multimodal_params") or ()
         ):
             raise ValueError(_TEXT_ONLY)
         self.model.prepare(attn_metadata)
-        hidden = self.model(
+        return super().forward(
             attn_metadata=attn_metadata,
             input_ids=input_ids,
             position_ids=position_ids,
             inputs_embeds=inputs_embeds,
-        )
-        return self.logits_processor.forward(
-            hidden, self.lm_head, attn_metadata, return_context_logits
+            return_context_logits=return_context_logits,
+            spec_metadata=spec_metadata,
+            **kwargs,
         )
 
     def load_weights(self, weights, *args, **kwargs):
@@ -622,3 +738,5 @@ class ModelingV2Qwen3527BFp8Sm120Tp4(
     def post_load_weights(self):
         super().post_load_weights()
         self.model.post_load_weights()
+        if self.spec_worker is not None:
+            self.model.attach_drafter(self.draft_model, self.spec_worker)
