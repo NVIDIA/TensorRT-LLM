@@ -187,11 +187,13 @@ The same fields carry references over `trtllm-serve`; see [`examples/visual_gen/
 - FLUX 3 encodes the prompt as given, so write full scene captions. To expand short requests,
   set `pipeline_config.prompt_upsampler_path` to BFL's prompt upsampler (a local copy or
   `black-forest-labs/flux-3-image-klein-pup`) and set `extra_params.enhance_prompt` to `true`
-  per request. Every GPU then holds the 9B upsampler in BF16 and runs it before generation. Edits
-  pass their reference images to it, the negative prompt is used as given, and the caption is
-  logged. For higher throughput, serve the upsampler with `trtllm-serve` instead, prompt it as
-  its model card describes (the `t2i` or, for edits, `i2i` system prompt from its
-  `system_prompts.json`, with greedy decoding), and send the finished captions without
+  per request. Every GPU then holds the 9B upsampler in BF16; rank 0 runs it before generation
+  and sends the caption to the other ranks. Requests whose upsampler prompt (system prompt,
+  references and request) exceeds 8192 tokens are rejected. Edits pass their reference images to
+  it, the negative prompt is used as given, and the caption is logged. For higher throughput,
+  serve the upsampler with `trtllm-serve` instead, prompt it as its model card describes (the
+  `t2i` or, for edits, `i2i` system prompt from its `system_prompts.json`, with greedy decoding),
+  and send the finished captions without
   `enhance_prompt`. With CUDA graphs, add the captions' padded prompt lengths to
   `pipeline_config.warmup_text_windows`.
 - `pipeline_config.variant: nvfp4` or `fp8r` loads BFL's pre-quantized transformer weights.

@@ -5,8 +5,10 @@
 
 import io
 import json
+import os
 import pickle
 import shutil
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -105,15 +107,18 @@ def recording_upsampler(caption: str = f"  {CAPTION}\n") -> Flux3PromptUpsampler
 
 
 class FakeUpsampler(torch.nn.Module):
-    """Records each prompt and its references, and returns CAPTION."""
+    """Records each prompt and its references, and returns ``caption`` or raises ``error``."""
 
-    def __init__(self):
+    def __init__(self, caption=CAPTION, error=None):
         super().__init__()
+        self.caption, self.error = caption, error
         self.calls = []
 
     def upsample(self, prompt, images=()):
         self.calls.append((prompt, list(images)))
-        return CAPTION
+        if self.error is not None:
+            raise self.error
+        return self.caption
 
 
 # =============================================================================
@@ -539,6 +544,76 @@ def test_reference_over_200_to_1_is_a_client_error_before_generation():
         pipeline.prepare_request(req)
     assert upsampler.model.calls == []
     assert pipeline.classify_request_failure(error.value) == "client"
+
+
+@pytest.mark.cpu_only
+def test_prompt_over_the_token_limit_is_a_client_error_before_generation(monkeypatch):
+    # The fake chat template has 4 tokens.
+    monkeypatch.setattr(prompt_upsampler, "MAX_PROMPT_TOKENS", 3)
+    pipeline = bare_pipeline()
+    pipeline.prompt_upsampler = upsampler = recording_upsampler()
+    req = make_request(extra_params={"enhance_prompt": True})
+    with pytest.raises(ValueError, match="at most 3 prompt tokens") as error:
+        pipeline.prepare_request(req)
+    assert upsampler.model.calls == []
+    assert pipeline.classify_request_failure(error.value) == "client"
+
+
+def _prepare_on_two_ranks(rank: int, init_file: str, results_dir: str, fail: bool) -> None:
+    """Spawn target: prepare one enhanced request on each of two gloo ranks."""
+    # Containers often have hostnames that don't resolve to a usable interface; pin gloo to
+    # loopback or its rendezvous hangs.
+    os.environ.setdefault("GLOO_SOCKET_IFNAME", "lo")
+    os.environ.setdefault("TLLM_DISABLE_MPI", "1")
+    torch.distributed.init_process_group(
+        "gloo", init_method=f"file://{init_file}", rank=rank, world_size=2
+    )
+    try:
+        pipeline = bare_pipeline()
+        error = ValueError("no caption") if fail else None
+        pipeline.prompt_upsampler = upsampler = FakeUpsampler(f"caption of rank {rank}", error)
+        req = make_request(extra_params={"enhance_prompt": True})
+        try:
+            pipeline.prepare_request(req)
+            outcome = {"prompt": req.prompt}
+        except ValueError as exc:
+            outcome = {"error": str(exc)}
+        outcome["calls"] = len(upsampler.calls)
+    finally:
+        torch.distributed.destroy_process_group()
+    Path(results_dir, f"rank{rank}.json").write_text(json.dumps(outcome))
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("fail", [False, True], ids=["captions_differ", "rank0_fails"])
+def test_rank_0_upsamples_for_every_rank(tmp_path, fail):
+    import torch.multiprocessing as mp
+
+    context = mp.spawn(
+        _prepare_on_two_ranks,
+        args=(str(tmp_path / "gloo_init"), str(tmp_path), fail),
+        nprocs=2,
+        join=False,
+    )
+    # ``ProcessContext.join`` returns False while any child still runs, so it is polled.
+    deadline = time.monotonic() + 240
+    converged = False
+    while time.monotonic() < deadline:
+        if context.join(timeout=deadline - time.monotonic()):
+            converged = True
+            break
+    if not converged:
+        for process in context.processes:
+            if process.is_alive():
+                process.terminate()
+    assert converged, "the ranks did not converge (hang)"
+    rank0, rank1 = (json.loads((tmp_path / f"rank{r}.json").read_text()) for r in (0, 1))
+    if fail:
+        assert rank0 == {"error": "no caption", "calls": 1}
+        assert rank1 == {"error": "[rank 0] no caption", "calls": 0}
+    else:
+        assert rank0 == {"prompt": ["caption of rank 0"], "calls": 1}
+        assert rank1 == {"prompt": ["caption of rank 0"], "calls": 0}
 
 
 # =============================================================================

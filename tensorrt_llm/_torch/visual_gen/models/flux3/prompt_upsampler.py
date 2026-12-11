@@ -38,6 +38,8 @@ from tensorrt_llm.llmapi.utils import download_hf_model
 from tensorrt_llm.logger import logger
 
 MAX_NEW_TOKENS = 3584
+# Longest upsampler prompt (system prompt, references and request), in tokens.
+MAX_PROMPT_TOKENS = 8192
 # BFL's presence penalty per mode, on generated tokens only.
 PRESENCE_PENALTY = {"t2i": 1.5, "i2i": 0.0}
 # The user turn of an edit: the reference images, then this text.
@@ -205,8 +207,14 @@ class Flux3PromptUpsampler(nn.Module):
             return_dict=True,
             return_tensors="pt",
             enable_thinking=False,
-        ).to(self.model.device)
+        )
         prompt_length = inputs["input_ids"].shape[1]
+        if prompt_length > MAX_PROMPT_TOKENS:
+            raise ValueError(
+                f"FLUX 3 enhance_prompt takes at most {MAX_PROMPT_TOKENS} prompt tokens "
+                f"(system prompt, references and request), got {prompt_length}."
+            )
+        inputs = inputs.to(self.model.device)
         logits_processor = None
         if PRESENCE_PENALTY[mode]:
             penalty = _PresencePenalty(PRESENCE_PENALTY[mode], prompt_length)

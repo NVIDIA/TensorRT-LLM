@@ -11,6 +11,7 @@ import functools
 import math
 import os
 import time
+import traceback
 from contextlib import contextmanager
 from io import BytesIO
 from typing import Any, Dict, Iterator, List, Optional, Sequence, Set, Tuple, Union
@@ -39,7 +40,11 @@ from tensorrt_llm._torch.visual_gen.pipeline import (
     RoleSpec,
 )
 from tensorrt_llm._torch.visual_gen.pipeline_registry import PipelineComponent, register_pipeline
-from tensorrt_llm._torch.visual_gen.utils import classify_worker_error, make_noise_generator
+from tensorrt_llm._torch.visual_gen.utils import (
+    classify_worker_error,
+    make_noise_generator,
+    synchronize_media_prepare_status,
+)
 from tensorrt_llm.logger import logger
 from tensorrt_llm.visual_gen.args import VCQuantAttentionConfig
 
@@ -708,11 +713,26 @@ class Flux3Pipeline(BasePipeline):
             self.validate_resolution(params.height or DEFAULT_SIZE, params.width or DEFAULT_SIZE, 1)
             if params.image_reference:
                 self._check_token_counts({"reference": references.num_tokens})
-            start = time.time()
+            prompt = self._request_prompt(req.prompt)
             images = [ref.content for ref in params.image_reference or []]
-            caption = self.prompt_upsampler.upsample(self._request_prompt(req.prompt), images)
+            # Rank 0 writes the caption for every rank, since ranks must encode the same text.
+            caption, error = None, None
             if self.rank == 0:
-                logger.info(f"FLUX 3 upsampled the prompt in {time.time() - start:.2f}s: {caption}")
+                start = time.time()
+                try:
+                    caption = self.prompt_upsampler.upsample(prompt, images)
+                except Exception as exc:  # Re-raised on every rank below.
+                    traceback.clear_frames(exc.__traceback__)
+                    error = exc
+                else:
+                    logger.info(
+                        f"FLUX 3 upsampled the prompt in {time.time() - start:.2f}s: {caption}"
+                    )
+            synchronize_media_prepare_status(error)
+            if self.world_size > 1:
+                payload = [caption]
+                dist.broadcast_object_list(payload, src=0)
+                caption = payload[0]
             req.prompt = [caption]
 
     def infer(self, req: Any) -> PipelineOutput:
