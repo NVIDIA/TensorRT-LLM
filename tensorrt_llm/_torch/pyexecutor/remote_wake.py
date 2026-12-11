@@ -327,20 +327,27 @@ def refused_egress(
     It leaves from ``local`` when the socket binds that address (inside its
     VRF), else from the source address the kernel picks for a TCP connection
     to ``peer`` (:func:`egress_address`, by ``port`` and through ``oif`` when
-    given, policy routing included), through the device that route names. The
-    device that holds the source address is judged as in :func:`refused_path`,
-    and so is the device an unbound connection's route leaves through where it
-    is another one (:func:`netdev_rules`): a refusal of either refuses, naming
-    its device. A peer this host has no path to is refused as ``no path to
-    <peer> (<errno text>)``.
+    given, policy routing included), through the device that route names. A
+    socket bound to ``local`` inside the VRF device ``oif`` routes by that
+    VRF's table, which can leave through any device of the VRF: its route is
+    the kernel's TCP route through ``oif``. The device that holds the source
+    address is judged as in :func:`refused_path`, and so is the device the
+    route leaves through where it is another one (:func:`netdev_rules`): a
+    refusal of either refuses, naming its device. A peer this host has no path
+    to is refused as ``no path to <peer> (<errno text>)``.
 
     Args:
+        oif: The device the socket binds: a pin's, or with ``local``, the VRF
+            device that holds it. Without one, a bound ``local`` is judged by
+            its own device alone.
         egress: Stands in for :func:`egress_address` (tests).
     """
     device = ""
     try:
         if local is not None:
             source = local
+            if oif:
+                _, device = (egress or egress_address)(peer, port=port, oif=oif)
         else:
             source, device = (egress or egress_address)(peer, port=port, oif=oif)
     except OSError as error:
@@ -1578,9 +1585,9 @@ class Channel:
             no device to bind.
         pinned: Whether NIQL's verdict pins the pair (its ``tcp_pin`` is 1),
             which both ends pass (``NIQL_REMOTE_EP_PIN``). An end in a VRF has
-            no device to bind, since its VRF pins its sockets; it still takes
-            part in the pin: it offers its listener as the pinned one, and it
-            dials the peer's pinned listener first.
+            no device to bind, since its sockets bind the VRF, whose table
+            routes them; it still takes part in the pin: it offers its listener
+            as the pinned one, and it dials the peer's pinned listener first.
         strict: For a dialing end of a pinned pair, that its connect fails
             rather than fall back to the plain path when the pinned connection
             fails (``NIQL_REMOTE_EP_PIN_STRICT``): for a pair whose plain path
