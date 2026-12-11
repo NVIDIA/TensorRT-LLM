@@ -63,6 +63,9 @@ class BaseDiffusionModel(nn.Module):
         tp = TokenShardedTP.from_model_config(self.model_config)
         self.sharder = TokenShardedSequenceSharder(tp)
         convert_to_token_sharded_tp(self, tp)
+        if tp.gather_mode == "copy_engine" or tp.reduce_scatter_mode == "copy_engine":
+            # Module hooks run outside forward's CUDA graph wrapper, including cache hits.
+            self.register_forward_pre_hook(tp.before_forward)
 
     def forward(self, *args, timestep: torch.Tensor | None = None, **kwargs):
         """Run the diffusion transformer.

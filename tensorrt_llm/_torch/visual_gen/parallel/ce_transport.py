@@ -268,15 +268,18 @@ class CeTransport:
             self.wait_ready(src, channel)
 
     @torch.inference_mode(False)
-    def recover(self) -> bool:
+    def recover(self, *, control_group: dist.ProcessGroup | None = None) -> bool:
         """Recover collectively after all ranks interrupt the same eager boundary on the host.
 
         Call only when every rank stopped before entering the completion fence and every
         enqueued data wait has a matching signal. If one rank enters the fence while another
         aborts, a pending device wait can also block this recovery collective. Mixed completion,
         an unmatched wait, or a lost peer requires restarting the group at its deadline.
+
+        An optional CPU control group lets state agreement refuse mixed completion without
+        waiting behind the interrupted CUDA work. Its members must match the pool's ranks.
         """
-        if not self._enabled:
+        if not self._enabled and control_group is None:
             return False
         if self._expected is not None or torch.cuda.is_current_stream_capturing():
             raise RuntimeError("Recover eagerly, outside the active CE boundary.")
@@ -287,9 +290,15 @@ class CeTransport:
             self._can_drain and not self._launch_pending,
             self._sent,
             self._received,
+            self._enabled,
         )
-        dist.all_gather_object(states, state, group=self.pool.group)
-        if not any(interrupted for _, interrupted, _, _, _ in states):
+        dist.all_gather_object(
+            states, state, group=self.pool.group if control_group is None else control_group
+        )
+        if not all(s[5] for s in states):
+            self._enabled = False
+            return False
+        if not any(s[1] for s in states):
             return True
         if len({s[0] for s in states}) != 1 or not all(s[1] and s[2] for s in states):
             self._enabled = False
@@ -312,9 +321,9 @@ class CeTransport:
         self._unfinished = False
         return True
 
-    def ready(self) -> bool:
+    def ready(self, *, control_group: dist.ProcessGroup | None = None) -> bool:
         """Compatibility alias for collective recover(). Every rank must participate."""
-        return self.recover()
+        return self.recover(control_group=control_group)
 
     def close(self) -> None:
         """Collectively release the pool after all captured graphs using it have been retired."""
