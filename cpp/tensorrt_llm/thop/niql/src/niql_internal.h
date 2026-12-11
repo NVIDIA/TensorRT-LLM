@@ -235,6 +235,67 @@ NIQL_API void
 niql_test_set_poll_eintr(int times);
 NIQL_API void
 niql_test_set_memlock_floor_kib(uint32_t kib);
+/* rc8.27: the team's T, socket_ring_from and covered size for teams planned from now on (0: the
+ * measured default), so the suite's messages fit the fake provider's 64 KiB sends. */
+NIQL_API void
+niql_test_team_defaults(uint64_t threshold, uint64_t socket_ring_from, uint64_t max_covered);
+/* rc8.27: nonzero makes the team's segment allocation fail with this errno (a full /dev/shm). */
+NIQL_API void
+niql_test_team_fallocate_errno(int err);
+/* rc8.27: T's probe calls fn on the writer for each measured message (arm 0 the team, 1 the stock
+ * path; round from 0), which may replace its latency and CPU; NULL: none. */
+typedef void (*niql_test_team_probe_fn)(void *arg,
+                                        uint64_t bytes,
+                                        int arm,
+                                        uint32_t round,
+                                        uint64_t *lat_ns,
+                                        uint64_t *cpu_ns);
+NIQL_API void
+niql_test_team_probe_sample(niql_test_team_probe_fn fn, void *arg);
+/* rc8.27: member's team-side call in T's probe at that step fails with err (the writer's publish;
+ * a reader's step after its acquire and release); err 0: none. */
+NIQL_API void
+niql_test_team_probe_fault(uint32_t member, uint64_t step, int32_t err);
+/* rc8.28: the team's TCP links set both buffers of each socket to bytes (0: the kernel's
+ * autotuning), so a test's messages overrun them. */
+NIQL_API void
+niql_test_team_tcp_bufs(int bytes);
+/* rc8.28: a TCP team's floor under T (0: the measured default, 128 KiB). */
+NIQL_API void
+niql_test_team_tcp_from(uint64_t bytes);
+/* rc8.28: the next data frame of a team's TCP link says len in its head (and sends at most that
+ * much of its message): past a slot, a broken stream; under the message, a short one. Once; 0:
+ * none. */
+NIQL_API void
+niql_test_team_tcp_head_len(uint32_t len);
+/* rc8.28: in a publish, after link `after` took the message, link `link` dies (TCP; -1: none). */
+NIQL_API void
+niql_test_team_kill_link_after(int32_t after, int32_t link);
+/* rc8.28: each new TCP hub's link queues count from seq0 (0: zero), so frames cross 2^32. */
+NIQL_API void
+niql_test_team_tcp_seq0(uint64_t seq0);
+/* rc8.28: a remote reader's next `times` frame sends (credits, HELLO answers) fail with -EPIPE. */
+NIQL_API void
+niql_test_team_tcp_frame_fail(int times);
+/* rc8.28: a TCP link's end, once acked, reads as still on its way in the close's linger (on 1;
+ * loopback acks it inside shutdown), so a test holds each healthy link's end past the second. */
+NIQL_API void
+niql_test_team_tcp_fin_held(int on);
+/* rc8.28: until until_ns (0: none), a TCP accept (the remote tier's, and a team link reader's)
+ * takes a new connection on every call, a stream that never drains: after its first real_first
+ * accepts from the listener's queue, each a socket with no peer (a team reader's, from its
+ * listener's own address). */
+NIQL_API void
+niql_test_tcp_accept_stream(uint64_t until_ns, uint32_t real_first);
+struct niql_remote_team;
+/* rc8.28: a remote reader's TCP listener during setup (network order), for a test's stray
+ * connections: 0, or -ENOENT (none). */
+NIQL_API int
+niql_test_team_tcp_listener(const struct niql_remote_team *t, uint32_t *ip, uint16_t *port);
+/* rc8.28: a TCP writer's progress thread's id (for sched_getscheduler and sched_getaffinity), or
+ * -ENOENT. */
+NIQL_API int
+niql_test_team_tcp_thread(const struct niql_remote_team *t);
 /* The TCP tier's binds (attempt 0 plain, 1 inside a VRF; a negative return fails that bind)
  * and its SO_BINDTODEVICE (the return replaces setsockopt's: 0 or -errno). */
 NIQL_API void

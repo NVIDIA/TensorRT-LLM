@@ -151,6 +151,9 @@ struct niql_remote {
     int32_t tcp_pin, tcp_pin_why;
     char tcp_dev[32];
     int pin_strict; /* NIQL_REMOTE_EP_PIN_STRICT: never dial the plain listener (rc8.26.3) */
+    /* Liveness (rc8.30): when the schedule last restarted at its idle gap (a received message, or
+     * niql_remote_set_liveness); a marker posted before it keeps that schedule when acknowledged */
+    uint64_t live_restart;
 };
 
 /* An end that may send data: the SEND role here, and a peer that posts receives. A SEND-only peer
@@ -237,16 +240,49 @@ niqlr_sys_topology(const char *root,
 /* niql_remote_path_rules' work for an IPv4 address (network order): the netdev that holds
  * it (the first by name), else the main table's route for it; its never rules in out->flags.
  * Under NIQL_REMOTE_RULE_STORAGE, the storage checks too (niql_remote_path_check). 0,
- * -ENODEV, -ENOSPC (a netdev name longer than out->netdev), -ENOMEM, or -ENOTSUP off Linux. */
+ * -ENODEV, -ENOSPC (a netdev name longer than out->netdev), -ENOMEM, the address list's -errno,
+ * or -ENOTSUP off Linux. */
 NIQL_HIDDEN int
 niqlr_sys_path_check(const char *root, uint32_t ip, uint32_t rule, niql_remote_path *out);
-/* niql_remote_egress_tcp's lookup: the kernel's route for a TCP connection to dst (network order),
- * with port (host order; 0: none) and out of oif (an interface index; 0: any): its source address
- * in *src (network order). 0; 1 when the kernel cannot take the TCP route attributes (before
- * Linux 4.17, and off Linux); -errno: the kernel's answer (-ENETUNREACH: no route), -EADDRNOTAVAIL
- * (a route without a source address), -EPROTO, or the socket's. */
+/* niql_remote_netdev_rules' work: the netdev named name, judged by the code niqlr_sys_path_check
+ * judges the device it finds with, into out (netdev, flags, why, reason). A netdev is one the host
+ * has: it holds an address (the same list), a main-table route leaves through it, or
+ * <root>/sys/class/net holds a directory by its name (not a file beside them, as bonding_masters).
+ * 0, -ENODEV (none such, or a name no netdev can have), -ENOMEM, the address list's -errno, or
+ * -ENOTSUP off Linux. */
 NIQL_HIDDEN int
-niqlr_sys_route_tcp(uint32_t dst, uint16_t port, int oif, uint32_t *src);
+niqlr_sys_netdev_check(const char *root, const char *name, uint32_t rule, niql_remote_path *out);
+/* niql_remote_egress_tcp's and _route's lookup (and the team's route screen): the kernel's route
+ * for a TCP connection to dst (network order), with port (host order; 0: none), out of oif (an
+ * interface index; 0: any) and, for a socket bound to one, from its source from (network order; 0:
+ * none, so its source rules (ip rule from) apply): its source address in *src (network order; from
+ * itself when the kernel names no other) and, when out_oif, the interface it leaves on in *out_oif
+ * (0 unnamed). 0; 1 when the kernel cannot take the TCP route attributes (before Linux 4.17, and
+ * off Linux); -errno: the kernel's answer (-ENETUNREACH: no route; -EINVAL: from is not this
+ * host's), -EADDRNOTAVAIL (a route without a source address), -EPROTO, or the socket's. */
+NIQL_HIDDEN int
+niqlr_sys_route_tcp(uint32_t dst,
+                    uint16_t port,
+                    int oif,
+                    uint32_t from,
+                    uint32_t *src,
+                    int *out_oif);
+/* niql_remote_egress_route's lookup where the kernel cannot take the TCP route attributes: its
+ * route to dst (network order) for any protocol, an RTM_GETROUTE with the destination and, for a
+ * pinned end, oif (an interface index; 0: any), as a socket bound to that device is routed (with no
+ * oif, the route a connected UDP socket's source follows): the source in *src and the interface it
+ * leaves on in *out_oif (0 unnamed). 0; 1 off Linux (no route lookup); -errno as
+ * niqlr_sys_route_tcp. */
+NIQL_HIDDEN int
+niqlr_sys_route_any(uint32_t dst, int oif, uint32_t *src, int *out_oif);
+/* A netdev's interface index (/sys/class/net/<netdev>/ifindex under root), -1 unreadable (and off
+ * Linux). */
+NIQL_HIDDEN long
+niqlr_sys_netdev_index(const char *root, const char *netdev);
+/* The netdev under root whose ifindex is ifx, into name (cap bytes): 0, -ENOENT, -ENOSPC, -EINVAL,
+ * or -ENOTSUP off Linux. */
+NIQL_HIDDEN int
+niqlr_sys_netdev_by_index(const char *root, long ifx, char *name, size_t cap);
 /* The first IPv4 address (text; cap >= INET_ADDRSTRLEN) that netdev holds, read as the
  * storage rule reads interfaces (with a sys_root, <root>/niql-ifaddrs when it exists), and the
  * netdev's L3 master (its VRF; "" none). 0, -ENOENT when netdev holds no IPv4 address, -EINVAL,
@@ -258,6 +294,14 @@ niqlr_sys_netdev_ipv4(const char *root,
                       size_t cap,
                       char *master,
                       size_t mcap);
+/* Whether netdev, one of a card function's netdevs, is the socket device of the card's port: 1 when
+ * its port (dev_port, or dev_id where dev_port is 0 or unreadable) is port - 1 or unknown, it is no
+ * child (an IPoIB pkey interface: its iflink is not its ifindex) and no switchdev representor (its
+ * phys_port_name names a VF or SF); else 0 (0 off Linux). upper (cap bytes) gets the bond it is
+ * enslaved to (a master with bonding/), "" none: another master (a bridge, a VRF) is not followed,
+ * the netdev keeps its own address. */
+NIQL_HIDDEN int
+niqlr_sys_port_netdev(const char *root, const char *netdev, int port, char *upper, size_t cap);
 /* NIQL_REMOTE_RULE_DEFAULT resolved: NIQL_REMOTE_RULE_EVIDENCE; any other rule as given. */
 NIQL_HIDDEN uint32_t
 niqlr_rule(uint32_t rule);
@@ -279,6 +323,193 @@ NIQL_HIDDEN uint32_t
 niqlr_sys_memlock_kib(void);
 NIQL_HIDDEN int
 niqlr_random(void *buf, size_t n);
+
+/* The CPU team's remote links (below): one end's facts for the other, carried in the team's
+ * setup blobs, so defined in every build. */
+typedef struct niqlr_rl_addr {
+    uint32_t qpn, psn;
+    uint16_t lid;
+    uint8_t link_layer, mtu, port, gid_valid, pad[2];
+    uint8_t gid[16];
+} niqlr_rl_addr;
+
+_Static_assert(sizeof(niqlr_rl_addr) == 32, "niqlr_rl_addr travels in setup blobs");
+/* A message without bytes from the writer (the immediate names it). Each takes one of the
+ * reader's receives, as a message does. */
+#define NIQLR_RL_IMM_HELLO 0xfffffff0u /* setup: the link carries */
+#define NIQLR_RL_IMM_BYE 0xfffffff1u /* the writer retired or closed: nothing follows */
+#define NIQLR_RL_IMM_PING 0xfffffff2u /* T's probe: answer with a PONG */
+
+/* A reader's frame to the writer. CREDIT, HELLO and PONG follow a receive the reader posted
+ * again, so each returns one credit; DONE returns none. */
+typedef struct niqlr_rl_frame {
+    uint32_t kind; /* NIQLR_RL_* */
+    uint32_t side; /* DONE: NIQL_TEAM_PROBE_SIDE_* of err */
+    uint64_t seq; /* CREDIT: the message released; DONE: the probe's step; PONG: the ping's */
+    uint64_t t_ns; /* DONE: when it had read; PONG: when it answered (the reader's clock) */
+    uint64_t cpu_ns; /* DONE: its thread's CPU over the step */
+    int32_t err; /* DONE: a positive errno, 0 none */
+    uint32_t pad;
+} niqlr_rl_frame;
+
+_Static_assert(sizeof(niqlr_rl_frame) == 40, "niqlr_rl_frame is sent inline");
+#define NIQLR_RL_CREDIT 1u
+#define NIQLR_RL_DONE 2u
+#define NIQLR_RL_HELLO 3u
+#define NIQLR_RL_PONG 4u
+
+/* The CPU team's TCP links (niql_team_tcp.c; rc8.27 draft): the RDMA links' protocol over one
+ * stream socket per remote reader, for a team whose remote readers can't all run RDMA. A message's
+ * frame is a 16-byte head (its length and immediate) and the writer's slot bytes; a control message
+ * has length 0. A reader's frames (niqlr_rl_frame) go back on the same socket. The writer never
+ * blocks on a socket: it queues each frame per link and kicks a progress thread, which writes what
+ * each socket takes and parks on POLLOUT where one is full. A reader accepts the one connection
+ * from the writer's address that presents its token and the team's id; the k-th message (control
+ * ones too) lands in slot k mod slots. Linux only: -ENOTSUP elsewhere. */
+typedef struct niqlr_tl_addr {
+    uint32_t ip; /* IPv4, network order; 0 none */
+    uint16_t port; /* a reader's listener, network order; 0 the writer's */
+    uint16_t pad;
+    uint8_t token[16]; /* a reader's: what its writer presents */
+    uint64_t pad2;
+} niqlr_tl_addr;
+
+_Static_assert(sizeof(niqlr_tl_addr) == 32, "niqlr_tl_addr travels in setup blobs");
+typedef struct niqlr_tcp_thub niqlr_tcp_thub; /* the writer's links and its progress thread */
+typedef struct niqlr_tcp_tlink niqlr_tcp_tlink; /* a reader's link */
+/* The IPv4 address of tcp_if, the engine's choice (network order), read as niqlr_sys_netdev_ipv4
+ * reads it. 0, or -errno: -ENODEV (no tcp_if), -ENOENT (no IPv4 address), -ENOTSUP off Linux. */
+NIQL_HIDDEN int
+niqlr_tcp_team_addr(const char *sys_root, const char *tcp_if, uint32_t *ip);
+/* The pair rule's card for a member pinned to cpu (-1 unknown): niql_endpoint_describe's card (the
+ * card rule for that CPU's NUMA node, the tie-break by its vectors, the card's socket address and
+ * that address's screen), for a caller that knows its CPU rather than its thread's affinity (the
+ * remote team). 0, or -EINVAL, -ENOMEM; out->why says why there is no card, and *addr_err (NULL:
+ * not asked) why it has no address: 0 it has one, -ENOENT none, -ENOTUNIQ several netdevs of its
+ * port hold one. */
+NIQL_HIDDEN int
+niqlr_pair_card(const char *sys_root, int32_t cpu, niql_pair_card *out, int *addr_err);
+/* The pair's address screen: the NIQL_REMOTE_CF_* never and storage rules ipv4's path meets under
+ * rule (UNCHECKED when it cannot be classified), 0 clean; netdev (cap bytes, NULL none) gets the
+ * path's netdev ("" when there is none). */
+NIQL_HIDDEN uint32_t
+niqlr_pair_screen(const char *sys_root, uint32_t rule, const char *ipv4, char *netdev, size_t cap);
+/* The writer: links sockets from ip (0: any source), a queue of depth frames per link, src the
+ * writer's slots (a message's bytes are sent from them), and its progress thread, started here. 0
+ * or -errno. */
+NIQL_HIDDEN int
+niqlr_tcp_thub_open(uint32_t ip,
+                    const void *src,
+                    size_t src_len,
+                    uint32_t links,
+                    uint32_t depth,
+                    uint64_t team_id,
+                    niqlr_tcp_thub **out);
+NIQL_HIDDEN void
+niqlr_tcp_thub_addr(const niqlr_tcp_thub *h, niqlr_tl_addr *out);
+/* Connect link to its reader's listener by deadline_ns and present its token and the team's id. 0
+ * or -errno. */
+NIQL_HIDDEN int
+niqlr_tcp_thub_connect(niqlr_tcp_thub *h,
+                       uint32_t link,
+                       const niqlr_tl_addr *peer,
+                       uint64_t deadline_ns);
+/* Queue one frame on link: len bytes from src + off with immediate imm, or none (a control
+ * message); the progress thread writes it after the next kick. Never waits. 0; -ECONNRESET (for
+ * data: any link has failed, so no publish goes out once one has; for a control message: this link
+ * has); -EAGAIN (the queue is full); -EINVAL. */
+NIQL_HIDDEN int
+niqlr_tcp_thub_send(niqlr_tcp_thub *h, uint32_t link, size_t off, uint32_t len, uint32_t imm);
+/* One eventfd write: the progress thread takes what was queued. 0 or -errno. */
+NIQL_HIDDEN int
+niqlr_tcp_thub_kick(niqlr_tcp_thub *h);
+/* The next frame from any link, parked in poll until one arrives or deadline_ns (deadline_ns 0:
+ * -EAGAIN when none). A failed link, on either side, ends the wait. 0 with *link and *f;
+ * -ETIMEDOUT; -ECONNRESET (niqlr_tcp_thub_failed names the link). */
+NIQL_HIDDEN int
+niqlr_tcp_thub_frame(niqlr_tcp_thub *h, uint64_t deadline_ns, uint32_t *link, niqlr_rl_frame *f);
+/* Until the progress thread has written every queued frame (a dead link's are dropped), or
+ * deadline_ns: 0; -ECONNRESET (all written, and a link failed); -ETIMEDOUT. */
+NIQL_HIDDEN int
+niqlr_tcp_thub_drain(niqlr_tcp_thub *h, uint64_t deadline_ns);
+/* The first link whose socket failed, -1 none. */
+NIQL_HIDDEN int32_t
+niqlr_tcp_thub_failed(const niqlr_tcp_thub *h);
+/* The progress thread's wakes for a message, the frames a full socket held, and how long they
+ * waited. */
+NIQL_HIDDEN void
+niqlr_tcp_thub_stats(const niqlr_tcp_thub *h,
+                     uint64_t *handoffs,
+                     uint64_t *stalls,
+                     uint64_t *stall_ns);
+/* The process's totals of those three, over every hub. */
+NIQL_HIDDEN void
+niqlr_tcp_totals(uint64_t *handoffs, uint64_t *stalls, uint64_t *stall_ns);
+#if NIQL_TEST_HOOKS
+/* A test's dead link: marked failed and its socket shut, as one that failed. */
+NIQL_HIDDEN void
+niqlr_tcp_thub_test_kill(niqlr_tcp_thub *h, uint32_t link);
+/* The accept stream (niql_test_tcp_accept_stream): a new nonblocking socket with no peer for the
+ * next accept to take, or -1 for a real accept (no stream, or one of its real-first accepts). */
+NIQL_HIDDEN int
+niqlr_test_accept_stream_fd(void);
+#endif
+/* A fork child's close of a hub: its descriptors and memory only, no shutdown or join. */
+NIQL_HIDDEN void
+niqlr_tcp_thub_forget(niqlr_tcp_thub *h);
+/* The hub's progress thread runs on the writer's only allowed CPU (it waits for the writer). */
+NIQL_HIDDEN int
+niqlr_tcp_thub_shares_cpu(const niqlr_tcp_thub *h);
+/* The hub's progress thread's id (its tid), once it runs: 0 before, without one, or off Linux. */
+NIQL_HIDDEN int
+niqlr_tcp_thub_tid(const niqlr_tcp_thub *h);
+/* The process's count of links whose close ran out its bound with bytes unacked. */
+NIQL_HIDDEN uint64_t
+niqlr_tcp_close_overruns(void);
+/* Closing, after BYE and drain: the thread stopped and joined, each socket shut for writing, and
+ * until deadline_ns for each reader to shut its end too, or for all its socket was sent, the end
+ * included, to be acked (what each sends meanwhile read and dropped), so the close resets no
+ * reader that is still reading. The links still unacked at deadline_ns: counted in the process's
+ * stats, and returned. */
+NIQL_HIDDEN uint32_t
+niqlr_tcp_thub_linger(niqlr_tcp_thub *h, uint64_t deadline_ns);
+/* The thread stopped and joined, each socket shut down for writing, what it holds dropped, and
+ * closed. */
+NIQL_HIDDEN void
+niqlr_tcp_thub_close(niqlr_tcp_thub *h);
+/* A reader: a listener on ip (port 0) and its random token. 0 or -errno. */
+NIQL_HIDDEN int
+niqlr_tcp_tlink_open(uint32_t ip, uint64_t team_id, niqlr_tcp_tlink **out);
+NIQL_HIDDEN void
+niqlr_tcp_tlink_addr(const niqlr_tcp_tlink *l, niqlr_tl_addr *out);
+/* The reader's n slots of stride bytes: the k-th message lands in slot k mod n. 0 or -EINVAL. */
+NIQL_HIDDEN int
+niqlr_tcp_tlink_slots(niqlr_tcp_tlink *l, void *slots, size_t stride, uint32_t n);
+/* Accept, by deadline_ns, the one connection from writer's address that presents this reader's
+ * token and the team's id (others are closed, and the wait goes on); the listener closes. 0,
+ * -ETIMEDOUT or -errno. */
+NIQL_HIDDEN int
+niqlr_tcp_tlink_connect(niqlr_tcp_tlink *l, const niqlr_tl_addr *writer, uint64_t deadline_ns);
+/* The next message, parked until it has landed whole or deadline_ns (a message in part stays in
+ * part for the next call): 0 with its slot, length and immediate; -ETIMEDOUT; -ECONNRESET (the
+ * writer closed or the socket failed: the link is dead); -EPROTO (a frame longer than a slot: dead
+ * too). */
+NIQL_HIDDEN int
+niqlr_tcp_tlink_wait(niqlr_tcp_tlink *l,
+                     uint64_t deadline_ns,
+                     uint32_t *slot,
+                     uint32_t *len,
+                     uint32_t *imm);
+/* Send one frame to the writer (room within 1 s). 0; -ECONNRESET (the link is dead, this reader
+ * shut its end, or the writer shut its own: it is closing, and a frame after its close would reset
+ * the connection, dropping what this reader hasn't read). */
+NIQL_HIDDEN int
+niqlr_tcp_tlink_frame(niqlr_tcp_tlink *l, const niqlr_rl_frame *f);
+/* The writer said BYE or went: this reader's end shut (once), so the writer's close sees it. */
+NIQL_HIDDEN void
+niqlr_tcp_tlink_shutdown(niqlr_tcp_tlink *l);
+NIQL_HIDDEN void
+niqlr_tcp_tlink_close(niqlr_tcp_tlink *l);
 
 /* ---------------------------------------------------------- backends
  * Return conventions: 0 or a positive value on success, -errno on failure.
@@ -343,6 +574,124 @@ NIQL_HIDDEN int
 niqlr_verbs_nonblocking(const niql_remote *ep);
 NIQL_HIDDEN void
 niqlr_verbs_info(const niql_remote *ep, niql_remote_info *out);
+
+/* The CPU team's LB (niql_team.c): two RC queue pairs of this process on the domain's card,
+ * connected to each other (the card's loopback). The sends' CQ is polled; the receives' CQ is armed
+ * on the domain's completion vector (the one whose interrupt goes to the domain's CPU when the card
+ * has one). src and dst are registered LOCAL_WRITE on the domain's PD; SEND/RECV only, no remote
+ * access. One copy at a time: the caller posts, then waits, parked, for its receive. */
+typedef struct niqlr_verbs_loop niqlr_verbs_loop;
+/* max_copy: the largest copy the caller will make. 0 (with a hello through the loopback done), or
+ * -errno: -ENODEV (no VERBS on the domain), -EMSGSIZE (the port's largest message is smaller than
+ * max_copy), -ENOMEM (memlock or a registration), -EIO and others from the device. */
+NIQL_HIDDEN int
+niqlr_verbs_loop_open(niql_remote_domain *d,
+                      void *src,
+                      size_t src_len,
+                      void *dst,
+                      size_t dst_len,
+                      size_t max_copy,
+                      uint64_t deadline_ns,
+                      niqlr_verbs_loop **out);
+/* Copy len bytes from src + src_off to dst + dst_off through the card: post the receive, then the
+ * SEND, then park until the receive completes (check; arm; re-check; park on the channel; drain).
+ * 0; -ETIMEDOUT (the copy may still land: close the loop before reusing dst); -ECONNRESET (an error
+ * completion; the loop is dead); -EIO; -EINVAL. */
+NIQL_HIDDEN int
+niqlr_verbs_loop_copy(niqlr_verbs_loop *lp,
+                      size_t src_off,
+                      size_t dst_off,
+                      uint32_t len,
+                      uint64_t deadline_ns);
+NIQL_HIDDEN void
+niqlr_verbs_loop_close(niqlr_verbs_loop *lp);
+
+/* The CPU team's remote links (niql_team.c): RC queue pairs between the writer's card and each
+ * remote reader's card, SEND/RECV only, every registration LOCAL_WRITE. Data goes from the writer
+ * to a reader: one SEND with immediate per message, from the writer's slot (its header and
+ * payload, one SGE) into the reader's own slot, where the reader keeps one receive posted per
+ * slot. A message without bytes is a control message, named by its immediate
+ * (NIQLR_RL_IMM_*). Frames (niqlr_rl_frame) go from a reader to the writer, inline, into the
+ * receives the writer keeps posted per link. The writer's links share one send CQ and one frame
+ * CQ, both on one completion channel and armed only while the writer waits; a reader's receive
+ * CQ is on its channel, armed only while it waits, and its send CQ is polled. */
+typedef struct niqlr_verbs_rhub niqlr_verbs_rhub; /* the writer's links */
+typedef struct niqlr_verbs_rlink niqlr_verbs_rlink; /* a reader's link */
+/* The writer: links queue pairs on d's card, sharing its CQs; src (the writer's slots) and the
+ * frame receives registered on d's PD, depth frame receives per link (posted at connect).
+ * max_send: the largest message (a slot's header and payload). 0 or -errno: -ENODEV (no VERBS
+ * on d), -EMSGSIZE (the port's largest message is smaller than max_send), -ENOMEM (memlock or a
+ * registration), -EIO and others from the device. */
+NIQL_HIDDEN int
+niqlr_verbs_rhub_open(niql_remote_domain *d,
+                      void *src,
+                      size_t src_len,
+                      uint32_t links,
+                      uint32_t depth,
+                      size_t max_send,
+                      niqlr_verbs_rhub **out);
+NIQL_HIDDEN void
+niqlr_verbs_rhub_addr(const niqlr_verbs_rhub *h, uint32_t link, niqlr_rl_addr *out);
+/* Connect link to its reader's address and post its frame receives. 0 or -errno. */
+NIQL_HIDDEN int
+niqlr_verbs_rhub_connect(niqlr_verbs_rhub *h, uint32_t link, const niqlr_rl_addr *peer);
+/* Post one SEND with immediate imm on link: len bytes from src + off, or none (a control
+ * message). Signaled; send completions are reaped first, without waiting. 0; -ECONNRESET (an
+ * error completion: for data, on any link, so no publish goes out once a link has failed; for a
+ * control message, on this link, so a retiring writer's BYE still reaches the live ones;
+ * niqlr_verbs_rhub_failed names the first); -EINVAL; or -errno from the post. */
+NIQL_HIDDEN int
+niqlr_verbs_rhub_send(niqlr_verbs_rhub *h, uint32_t link, size_t off, uint32_t len, uint32_t imm);
+/* The next frame from any link, parked until one arrives or deadline_ns (NIQL's wait rule:
+ * check; arm; re-check; park; drain). Only the frames' CQ is armed: the writer's own send
+ * completions never wake it, and a failed send ends the wait all the same, since its link's error
+ * state flushes the frame receives. 0 with *link and *f; -ETIMEDOUT; -ECONNRESET
+ * (niqlr_verbs_rhub_failed names the link); -EPROTO (a frame of another size). With deadline_ns 0
+ * it does not wait: -EAGAIN when there is none. */
+NIQL_HIDDEN int
+niqlr_verbs_rhub_frame(niqlr_verbs_rhub *h,
+                       uint64_t deadline_ns,
+                       uint32_t *link,
+                       niqlr_rl_frame *f);
+/* Until every posted send completed, a failed link's included (its error state completes them),
+ * parked, or deadline_ns: 0; -ECONNRESET (all completed, and a link failed); -ETIMEDOUT. */
+NIQL_HIDDEN int
+niqlr_verbs_rhub_drain(niqlr_verbs_rhub *h, uint64_t deadline_ns);
+/* The link of the first error completion, -1 none. */
+NIQL_HIDDEN int32_t
+niqlr_verbs_rhub_failed(const niqlr_verbs_rhub *h);
+NIQL_HIDDEN void
+niqlr_verbs_rhub_close(niqlr_verbs_rhub *h);
+/* A reader: its queue pair on d's card, with room for up to max_slots receives (the slots come
+ * later, with the writer's plan). 0 or -errno: -ENODEV (no VERBS on d), -EMSGSIZE (frames cannot
+ * go inline), -EIO and others from the device. */
+NIQL_HIDDEN int
+niqlr_verbs_rlink_open(niql_remote_domain *d, uint32_t max_slots, niqlr_verbs_rlink **out);
+NIQL_HIDDEN void
+niqlr_verbs_rlink_addr(const niqlr_verbs_rlink *l, niqlr_rl_addr *out);
+/* Register n slots of stride bytes at slots (LOCAL_WRITE) and post one receive per slot, in
+ * order. 0 or -errno: -EMSGSIZE (the port's largest message is smaller than a slot), -ENOMEM
+ * (memlock or the registration). */
+NIQL_HIDDEN int
+niqlr_verbs_rlink_slots(niqlr_verbs_rlink *l, void *slots, size_t stride, uint32_t n);
+NIQL_HIDDEN int
+niqlr_verbs_rlink_connect(niqlr_verbs_rlink *l, const niqlr_rl_addr *peer);
+/* The next message, parked until it lands or deadline_ns: 0 with its slot, byte count and
+ * immediate; -ETIMEDOUT; -ECONNRESET (an error completion: the link is dead). */
+NIQL_HIDDEN int
+niqlr_verbs_rlink_wait(niqlr_verbs_rlink *l,
+                       uint64_t deadline_ns,
+                       uint32_t *slot,
+                       uint32_t *len,
+                       uint32_t *imm);
+/* Post slot's receive again. 0 or -errno. */
+NIQL_HIDDEN int
+niqlr_verbs_rlink_repost(niqlr_verbs_rlink *l, uint32_t slot);
+/* Send one frame to the writer, inline. 0; -ECONNRESET (an earlier frame failed); -errno. */
+NIQL_HIDDEN int
+niqlr_verbs_rlink_frame(niqlr_verbs_rlink *l, const niqlr_rl_frame *f);
+NIQL_HIDDEN void
+niqlr_verbs_rlink_close(niqlr_verbs_rlink *l);
 #endif
 
 NIQL_HIDDEN void

@@ -115,7 +115,8 @@ extern "C" {
  * opts.gpu_pci and the receiver's NUMA node: a fabric card (one that some GPU on the host has as
  * its nearest RDMA function behind a shared PCIe switch), the caller's GPU's card first, then
  * another fabric card on the caller's NUMA node. No fabric card leaves VERBS unoffered
- * (NIQL_REMOTE_R_NOT_FABRIC). opts.devices replaces the rule with an ordered list of names. */
+ * (NIQL_REMOTE_R_NOT_FABRIC). opts.devices replaces the rule with an ordered list of names (or of
+ * name:port, for one port). */
 #define NIQL_REMOTE_F_FABRIC 8u
 #define NIQL_REMOTE_DEFAULT_FLAGS (NIQL_REMOTE_F_AFFINE_ONLY | NIQL_REMOTE_F_NUMA_ONLY)
 
@@ -175,7 +176,11 @@ typedef struct niql_remote_domain_opts {
     const char *gpu_pci; /* the caller's GPU as a PCI address ("0000:1b:00.0"; NVML's 8-digit
                             domain is accepted), for NIQL_REMOTE_F_FABRIC; NULL: unknown */
     /* NULL, or comma-separated RDMA device names: with NIQL_REMOTE_F_FABRIC the only candidates, in
-     * this order (an operator's override of the rule). */
+     * this order (an operator's override of the rule). An entry is a name, for every port of the
+     * device, or name:port for one port (NCCL's form, "mlx5_0:2"; port 1 to 255). An entry with
+     * any other port names nothing. Entries are taken as written, with no spaces trimmed. A card
+     * ranks by the first entry that names it, so "mlx5_0:2,mlx5_0:1" prefers port 2; a bare name
+     * keeps the ports' order. */
     const char *devices;
     /* The card rule NIQL_REMOTE_F_FABRIC applies, NIQL_REMOTE_RULE_*
      * (0: the library's default). */
@@ -453,18 +458,20 @@ NIQL_API int32_t
 niql_remote_recv(niql_remote *ep, void *buf, uint32_t cap, uint32_t *len, uint64_t deadline_ns);
 /* Wait until every message this endpoint sent before the
  * call has reached the peer (VERBS) or the kernel (TCP), or the deadline;
- * then closing loses none of them. For a sender's teardown: a completed
- * exchange flushes, then closes (destroying a VERBS queue pair drops sends
- * the NIC has not finished).
+ * then closing loses none of them on VERBS, and on TCP only as below. For a
+ * sender's teardown: a completed exchange flushes, then closes (destroying a
+ * VERBS queue pair drops sends the NIC has not finished).
  *   - VERBS: done when the newest send's completion arrives (RC completes
  *     in order). If that send was unsignaled, a signaled zero-length marker
  *     (SEND with immediate data) is posted behind it; the receiver discards
  *     markers and never returns them. Sleeps in steps (20 us doubling to
  *     1 ms) while it waits; nothing outstanding returns at once.
  *   - TCP: 0 once the kernel holds every byte (a torn frame is finished
- *     first); it does not wait for the peer. A plain close hands queued bytes
- *     to the kernel, which delivers them after the close (niql_remote never
- *     sets SO_LINGER 0).
+ *     first); nothing waits for the peer. A close keeps them only while this
+ *     end holds no unread incoming bytes (Linux resets the connection on close
+ *     and drops the rest, RFC 2525 section 2.17); a one-way SEND end never
+ *     holds any, so its close keeps them. A caller that needs delivery before
+ *     teardown waits for the peer's acknowledgement.
  * 0, -ETIMEDOUT (nothing failed; the endpoint stays usable), -ECONNRESET
  * (an error completion: the peer is gone), -ENOTCONN. */
 NIQL_API int32_t
@@ -508,7 +515,8 @@ niql_remote_reason_name(int32_t reason);
  * default route, reaches a mounted network file system's server (the main table's route to each
  * Lustre NID and each NFS or CIFS addr=), or is one LNet's networks name: those are front-end,
  * management and storage paths, whatever any list says. A scan that can't hold every server (more
- * than 256 of them, or a mount table past 8 MiB) leaves each card it didn't mark unchecked
+ * than 256 of them, or a mount table past 8 MiB or unreadable), or that cannot read the whole main
+ * route table (past 1 MiB, or unreadable), leaves each card it didn't mark unchecked
  * (NIQL_REMOTE_CF_UNCHECKED, NIQL_REMOTE_X_STORAGE_UNCHECKED), never clean. A card is a fabric card
  * when it also has fabric evidence: InfiniBand; a netdev enslaved to an L3 master (a VRF: a rail's
  * plane); the job's own list names it (NCCL_IB_HCA, NCCL's syntax with ^ and =; else
@@ -747,15 +755,20 @@ niql_remote_why_name(int32_t why);
  * routing table's longest matching route takes it through. That branch reads /proc/net/route
  * only, so it ignores policy rules (ip rule) and VRF tables: to judge where a connection to a peer
  * leaves, classify the source address the kernel picks for it (niql_remote_egress_addr), which
- * the holder branch then finds; a socket bound inside a VRF classifies its bound address. IPv4
+ * the holder branch then finds, and the netdev the kernel's route leaves through, which need not
+ * hold that address (niql_remote_egress_route names it, niql_remote_netdev_rules judges it); a
+ * socket bound inside a VRF classifies its bound address. IPv4
  * only: callers treat an IPv6 address as unscreened, so refused. With a sys_root (tests: a fake
  * tree), the addresses this host holds come from <sys_root>/niql-ifaddrs ("name a.b.c.d" lines)
  * when that file exists, and otherwise from its interfaces. netdev (cap >= 16 bytes) gets the
- * device's name, *flags the rules it meets (0: none; NIQL_REMOTE_CF_UNCHECKED when the storage
- * scan could not hold every server and the path isn't among those it found). sys_root as
- * niql_remote_topo_opts (NULL:
- * ""). 0; -ENODEV when no device holds or routes the address; -EAFNOSUPPORT (IPv6); -EINVAL;
- * -ENOSPC when cap is too small; -ENOTSUP off Linux. It applies the library's default
+ * device's name, *flags the rules it meets (0: none; NIQL_REMOTE_CF_UNCHECKED when a scan could
+ * not run whole and the path isn't among those it found: the mounts name more file-system servers
+ * than the scan holds, the mount table is unreadable or longer than 8 MiB, or the main table is
+ * unreadable or longer than 1 MiB, so a server's route or a default route may be in the part not
+ * read). sys_root as niql_remote_topo_opts (NULL: ""). 0; -ENODEV when no device holds or routes
+ * the address; -EAFNOSUPPORT (IPv6); -EINVAL; -ENOSPC when cap is too small; -ENOMEM; the address
+ * list's -errno (getifaddrs, when no <sys_root>/niql-ifaddrs is read); -ENOTSUP off Linux. It
+ * applies the library's default
  * rule (NIQL_REMOTE_RULE_DEFAULT): with the storage rule, *flags also holds the storage checks of
  * niql_remote_path_check. */
 NIQL_API int32_t
@@ -764,6 +777,20 @@ niql_remote_path_rules(const char *sys_root,
                        char *netdev,
                        size_t cap,
                        uint32_t *flags);
+/* The never rules a netdev meets, judged by name as niql_remote_path_rules judges the device it
+ * finds for an address: NIQL_REMOTE_CF_* bits in *flags (a default route on it, the main table
+ * reaching a mounted network file system's server through it, LNet's networks naming it, and
+ * NIQL_REMOTE_CF_UNCHECKED when a storage check that concerns it could not run, for the reasons
+ * niql_remote_path_rules lists). sys_root as niql_remote_path_rules (tests). 0; -ENODEV (no such
+ * netdev, under sys_root when one is given); -EINVAL (NULL netdev or flags, or an empty name);
+ * -ENOMEM; the address list's -errno, as niql_remote_path_rules; -ENOTSUP off Linux. A netdev is
+ * one this host has: it holds an address (read as niql_remote_path_rules reads them), a route of
+ * the main table leaves through it, or <sys_root>/sys/class/net holds a directory by its name (a
+ * file there, as bonding_masters, names none); so a route's output device that holds no address is
+ * judged too (niql_remote_egress_route names it). Both calls judge a device with the same code, so
+ * they agree on it. */
+NIQL_API int32_t
+niql_remote_netdev_rules(const char *sys_root, const char *netdev, uint32_t *flags);
 
 /* niql_remote_path_rules with a rule and its reason in words. With
  * NIQL_REMOTE_RULE_STORAGE the path's netdev also takes every storage check of the cards it belongs
@@ -814,6 +841,35 @@ niql_remote_egress_tcp(const char *peer_ipv4,
                        const char *oif,
                        char *src,
                        size_t cap);
+
+/* The route a TCP connection to peer_ipv4 would take, as niql_remote_egress_tcp asks for it: its
+ * source address and the netdev it leaves through. */
+typedef struct niql_remote_egress {
+    uint32_t size; /* set by the caller: sizeof(niql_remote_egress) */
+    char src[16]; /* the IPv4 source address the kernel picks, as text */
+    char dev[16]; /* the netdev the route leaves through (IFNAMSIZ), by name */
+} niql_remote_egress;
+
+/* niql_remote_egress_tcp's lookup (protocol TCP, port, oif), with the route's output device too. 0:
+ * the TCP lookup answered; 1: the kernel cannot take the TCP route attributes, so src and dev
+ * answer for any protocol: a plain RTM_GETROUTE for the destination and, when oif is given, the
+ * output device (RTA_OIF, which route lookups have long honored), as the pinned socket is routed;
+ * with no oif, the route niql_remote_egress_addr's source follows. So with an oif, the 1's src can
+ * differ from niql_remote_egress_tcp's 1, which is niql_remote_egress_addr's answer and does not
+ * follow oif. dev is the route answer's output interface (RTA_OIF), by name; it need not hold src
+ * (a rule or a route's preferred source can name another netdev's address), so a caller judges
+ * where packets leave by dev (niql_remote_netdev_rules) as well as by src. -EAFNOSUPPORT (IPv6);
+ * -EINVAL (no out, or size too small, and then out is not written; or no peer_ipv4); -ENODEV (oif
+ * is not a netdev); -ENETUNREACH or another -errno of the kernel's or the socket's when no route
+ * reaches peer_ipv4; -EADDRNOTAVAIL (a route without a source address); -EPROTO (no answer, or one
+ * that names no output device); -ENXIO or if_indextoname's -errno (the device left after the
+ * kernel answered). On any error but the first -EINVAL, src and dev are "". The Darwin test
+ * backend has no route lookup: it answers 1, src niql_remote_egress_addr's and dev "". */
+NIQL_API int32_t
+niql_remote_egress_route(const char *peer_ipv4,
+                         uint16_t port,
+                         const char *oif,
+                         niql_remote_egress *out);
 
 /* ------------------------------------------------- out-of-band helpers
  * For callers whose trusted channel is a connected stream socket: send our
@@ -1271,7 +1327,8 @@ typedef struct niql_endpoint_desc {
     uint64_t pid;
     uint64_t start_time; /* clock ticks since boot (the process's start time in /proc), 0 unknown */
     uint64_t allowed_cpus[NIQL_PAIR_CPU_WORDS]; /* the thread's affinity, inside its cpuset */
-    uint64_t packages; /* the packages the allowed CPUs span (bit per id below 64) */
+    uint64_t packages; /* the packages the allowed CPUs span (bit per id below 64); 0 unknown: an
+                          allowed CPU's package is unreadable or 64 and above */
     uint64_t numa; /* the NUMA nodes they span */
     int32_t core; /* the physical core every allowed CPU lies in, -1 several or unknown */
     int32_t cpu_now; /* where the describing thread ran, -1 unknown */
@@ -1406,8 +1463,10 @@ niql_pair_select(const niql_endpoint_desc *src,
                  niql_pair_choice *out);
 /* Fold a measure's verdict into a choice that asked for one (choice->measure 1): the endpoint
  * (VERBS) is RDMA, the second leg (the caller's socket, or a TCP endpoint) TCP; the loser becomes
- * the fallback. A measure without a verdict keeps the static order (settled -1). 0; -EINVAL when
- * the choice asked for no measure or the endpoint was not VERBS. */
+ * the fallback. A measure without a verdict keeps the static order (settled -1). A choice takes one
+ * verdict: select again to measure again; one settled without a verdict may be settled again. 0;
+ * -EINVAL when the choice asked for no measure, the endpoint was not VERBS, or the choice already
+ * took a verdict (settled 1; it is left as it is). */
 NIQL_API int32_t
 niql_pair_settle(niql_pair_choice *choice, const niql_remote_measure *measured);
 /* The pair's one log line: hosts, tier and rack, the transport and its card, address, VRF and park
@@ -1431,6 +1490,456 @@ niql_mem_node(const void *addr);
  * mirror it: allocate at least this. 0 for a name it does not know. */
 NIQL_API size_t
 niql_struct_size(const char *name);
+
+/* ===================================================================== team (ABI 2.3; 2.4: TCP)
+ * niql_remote_team: one writer, n - 1 CPU readers; one payload per publish, by one rule (below the
+ * threshold the engine's stock path; from it one ring per node, a far-socket copy from
+ * socket_ring_from, made by the far socket's card (LB) while the gap since the last far copy is at
+ * most G and by STNP stores (L2S) otherwise). Each remote reader gets each message from the
+ * writer's slot (its header and payload) into its own slot, over one kind of link per team: RDMA
+ * (one RC SEND) when the writer and every remote reader have a card, else TCP (ABI 2.4; Linux: one
+ * frame on a socket per remote reader, written by the writer's progress thread) when each has a
+ * TCP address, else the team declines (NIQL_TEAM_R_REMOTE; info names the member and errno) and
+ * runs stock. A member's card is the remote tier's for a pair (niql_endpoint_describe's, for its
+ * CPU: one the card rule passes, on its NUMA node), one card for both kinds: its RDMA link opens on
+ * it, and its address (IPoIB's, or the RoCE v2 GID's) is the TCP address unless opts.tcp_if names
+ * one. Either address must pass the path screen (niql_remote_path_check), and each TCP end's
+ * route to its peer must leave by its own address's netdev (the source the kernel picks for that
+ * connection), or the team declines (ENETUNREACH). A TCP team carries from
+ * max(T, tcp_from): the measured cost of the thread's wake after a gap; a team whose slots are
+ * smaller than tcp_from offers no TCP link (the writer's errno ERANGE). A remote reader keeps one
+ * receive per slot and gives each back with a credit once it released the message; the writer
+ * fills a slot only when every link has a free receive, parked for a credit up to its deadline. A
+ * team with remote readers sets up in four rounds: the last carries each link's HELLO (over TCP,
+ * each reader accepts the writer's connection in that round, so members' steps may run apart).
+ *
+ * Same-node readers share one ring (niql_ring, layout ABI 1). Each slot holds a near copy (the
+ * writer's socket) and, from socket_ring_from, a far copy (the far readers' socket); the slot's
+ * header says which holds the message, and each reader reads its socket's copy in place. One
+ * publish, one wake per reader. LB is writer-published: the writer owns both ends of the far card's
+ * loopback and waits, parked, on the completion vector of its own CPU when the card has one; no
+ * thread sleeps between messages on the far path but the readers.
+ *
+ * Every member holds the writer's values, bound at setup. The writer picks the route per message; a
+ * message the team does not carry is the engine's to send by its stock path (publish returns
+ * NIQL_TEAM_STOCK), and the engine's own header tells its readers which path a message took. Waits
+ * park, never poll. One owning thread per member. */
+typedef struct niql_remote_team niql_remote_team;
+
+#define NIQL_TEAM_WRITER 1u
+#define NIQL_TEAM_READER 2u
+#define NIQL_TEAM_MAX 64u /* members, the writer included */
+#define NIQL_TEAM_STOCK \
+    1 /* niql_remote_team_publish: this message is the engine's, by its stock path */
+#define NIQL_TEAM_BLOB_MAX 1024u /* the largest setup blob, any round */
+/* opts.flags: the engine runs T's startup probe (niql_remote_team_probe) on every member after
+ * setup. Then a team outside the measured shapes binds and carries nothing until its probe admits
+ * it; without the flag such a team declines at setup (NIQL_TEAM_R_SHAPE). Equal on every member. */
+#define NIQL_TEAM_PROBE 0x1u
+
+typedef struct niql_remote_team_opts {
+    uint32_t size; /* sizeof; ABI 2.3's opts (64 bytes, no tcp_if) are taken as tcp_if NULL */
+    uint32_t role; /* NIQL_TEAM_WRITER (index 0) or NIQL_TEAM_READER */
+    uint32_t index; /* 0..n-1 in the engine's rank order; the writer is 0 */
+    uint32_t n; /* members, the writer included: 2..NIQL_TEAM_MAX */
+    uint64_t team_id; /* equal on every member */
+    uint64_t max_bytes; /* the largest message the engine may publish; 0: the covered size (4 MiB).
+                           More goes stock */
+    uint32_t slots; /* ring depth; 0: 4 */
+    int32_t cpu; /* this member's CPU; -1: the one it runs on at open */
+    const char *sys_root; /* NULL: "" (tests: a fake /sys and /proc tree) */
+    const char *verbs_lib; /* NULL: libibverbs.so.1 (tests: the fake) */
+    uint32_t flags; /* NIQL_TEAM_PROBE, or 0 */
+    uint32_t reserved; /* 0 */
+    /* ABI 2.4: this member's TCP address for a TCP team, the first IPv4 address of this netdev.
+     * NULL: its card's address (the remote tier's card for its CPU: IPoIB's, or the RoCE v2
+     * GID's); a member with neither offers no TCP. Screened either way (see above) */
+    const char *tcp_if;
+} niql_remote_team_opts;
+
+NIQL_API int32_t
+niql_remote_team_open(const niql_remote_team_opts *o, niql_remote_team **out);
+
+/* Setup, in rounds the engine runs as one loop over an all-gather (niql_gpu_team_setup's shape):
+ *     n = 0;  (the first call has no input)
+ *     do {
+ *         niql_remote_team_setup(t, in, in_lens, n, out, NIQL_TEAM_BLOB_MAX, &out_len, &done,
+ * deadline); if (done) break; all-gather out over the team into in, in_lens (index i: member i); n
+ * = members } while (1); Every member finishes in the same round, bound with the writer's values or
+ * declined with one reason (0 either way; niql_remote_team_info_get tells which). -ETIMEDOUT at the
+ * deadline, -EPROTO on a blob of another layout (declined), -EINVAL on bad arguments. */
+NIQL_API int32_t
+niql_remote_team_setup(niql_remote_team *t,
+                       const void *const *in,
+                       const size_t *in_lens,
+                       uint32_t n,
+                       void *out,
+                       size_t cap,
+                       size_t *out_len,
+                       uint32_t *done,
+                       uint64_t deadline_ns);
+
+/* Writer: one message. 0: published on the team. NIQL_TEAM_STOCK: the engine sends it by its stock
+ * path (below the threshold, above the covered size, or a declined or retired team). < 0: the
+ * publish failed and the team retired (later calls return NIQL_TEAM_STOCK): -ETIMEDOUT (no slot by
+ * the deadline: a reader slow to release), -EPIPE (a reader left), -ECONNRESET (a remote link had
+ * failed: no reader has this message from the team), others. Whether it fails is decided before
+ * any remote link has the message, so no reader has one from both the team and the stock path: a
+ * link that fails while it goes out loses only its own copy (its reader can miss what was in
+ * flight on it, as after an RDMA error completion), and the publish after it fails. The copy into
+ * the slot follows the store rule (STNP where it was measured to help). */
+NIQL_API int32_t
+niql_remote_team_publish(niql_remote_team *t, const void *src, uint64_t len, uint64_t deadline_ns);
+
+/* Reader: the next message the team carries, in publish order, parked until it is published; *data
+ * points into the slot (this reader's socket's copy; a remote reader's own slot) and stays valid
+ * until release. A signal does not end the wait: it parks again, to the same deadline. 0;
+ * -ETIMEDOUT; -EPIPE (the writer closed or retired, or a remote reader's link died: committed
+ * messages are drained first; over TCP, those its socket took before the writer closed); -EBUSY (a
+ * message is held); -ENOTCONN (not bound); -EPROTO (a slot
+ * whose length is past the slot's room). Release gives the slot back (a remote reader's receive,
+ * and a credit to the writer; with the writer gone it still returns 0). A remote reader whose
+ * writer is gone without a BYE (its process or node died) learns it only from its own sends: once
+ * the credit of its next release has used up the card's retries (about half a second), its link
+ * fails and its acquire ends with -EPIPE; parked without a release, only at its deadline. */
+NIQL_API int32_t
+niql_remote_team_acquire(niql_remote_team *t,
+                         const void **data,
+                         uint64_t *len,
+                         uint64_t *seq,
+                         uint64_t deadline_ns);
+NIQL_API int32_t
+niql_remote_team_release(niql_remote_team *t, uint64_t seq);
+
+/* Why the team declined (info.reason), or why LB is off (info.lb_reason). */
+enum {
+    NIQL_TEAM_R_OK = 0,
+    NIQL_TEAM_R_SHAPE = 1, /* outside the covered shapes, and no probe admitted it */
+    /* remote readers: no link. Neither kind could carry (RDMA: no card, or a slot past the port's
+     * largest message; TCP: no address), or the chosen kind's link failed at setup */
+    NIQL_TEAM_R_REMOTE = 2,
+    NIQL_TEAM_R_SEGMENT = 3, /* shared memory: create, map or bind failed */
+    NIQL_TEAM_R_PEER = 4, /* a member declined, or sent an inconsistent blob */
+    NIQL_TEAM_R_NO_CARD = 5, /* LB: no active InfiniBand card on the far socket */
+    /* LB: the card's domain or loopback failed (open, register, connect or hello), or its port's
+     * largest message is smaller than a slot (lb_errno EMSGSIZE) */
+    NIQL_TEAM_R_LOOPBACK = 6,
+    NIQL_TEAM_R_NOT_BUILT = 7, /* LB: this build has no VERBS */
+    NIQL_TEAM_R_ONE_SOCKET =
+        8, /* LB and far copies: no reader on the far socket, or its memory could not be bound */
+    NIQL_TEAM_R_RETIRED = 9, /* a publish failed; the team runs stock from then on */
+    /* T's startup probe found the team worse than the stock path at T's largest cell, on a measured
+     * shape: it carries nothing */
+    NIQL_TEAM_R_PROBE = 10,
+    /* T's startup probe failed (NIQL_TEAM_PROBE_FAILED): a member may be out of step with the ring,
+     * so the team retired on every member */
+    NIQL_TEAM_R_PROBE_FAILED = 11,
+};
+
+NIQL_API const char *
+niql_remote_team_reason_name(int32_t reason);
+
+/* Where a value came from: its measured default, a profile, a startup probe, or the idle-state
+ * table */
+enum {
+    NIQL_TEAM_SRC_DEFAULT = 0,
+    NIQL_TEAM_SRC_PROFILE = 1,
+    NIQL_TEAM_SRC_STARTUP = 2,
+    NIQL_TEAM_SRC_IDLE = 3
+};
+
+typedef struct niql_remote_team_info {
+    uint32_t size; /* in: sizeof (0: all); out: the bytes filled */
+    /* 1: the team carries messages; 0: declined, retired, or waiting for its probe */
+    uint32_t bound;
+    int32_t reason; /* NIQL_TEAM_R_*: why declined (NIQL_TEAM_R_OK when bound) */
+    int32_t lb_reason; /* NIQL_TEAM_R_*: why LB is off (NIQL_TEAM_R_OK when on) */
+    int32_t lb_errno; /* the failure behind NIQL_TEAM_R_LOOPBACK or NIQL_TEAM_R_SEGMENT, positive; 0
+                         none */
+    uint32_t n, near_readers, far_readers, remote_readers, remote_nodes;
+    uint32_t slots, rounds;
+    int32_t writer_cpu, lb_irq_cpu; /* the CPU LB's completion interrupt goes to; -1: no LB */
+    int32_t near_node, far_node; /* NUMA nodes the copies were bound to; -1: none */
+    uint64_t slot_bytes; /* payload room per slot */
+    uint64_t threshold, socket_ring_from, stnp_nic_slot_from, stnp_far_copy_from, max_covered;
+    uint64_t lb_gap_max_ns; /* G; UINT64_MAX: LB at every gap */
+    uint32_t src_threshold, src_socket_ring_from, src_lb_gap_max, src_stnp; /* NIQL_TEAM_SRC_* */
+    uint64_t setup_ns;
+    /* 1: the writer's affinity is its one CPU, so LB's interrupt on that CPU is the writer's own.
+     * Otherwise that CPU idles while the writer runs elsewhere, and G applies to it. */
+    uint32_t writer_pinned;
+    /* NIQL_TEAM_SRC_*: max_covered's source (NIQL_TEAM_SRC_STARTUP: T's probe admitted the shape up
+     * to it) */
+    uint32_t src_covered;
+    /* T's startup probe, the same on every member */
+    uint32_t probe_outcome; /* NIQL_TEAM_PROBE_*; NIQL_TEAM_PROBE_NONE: no probe ran */
+    uint32_t probe_rounds; /* measured rounds */
+    uint64_t probe_ns; /* the writer's probe, wall time */
+    int32_t probe_err; /* positive errno behind NIQL_TEAM_PROBE_FAILED; 0 none */
+    /* NIQL_TEAM_PROBE_SIDE_* of a failed probe (STOCK: the engine's broadcasts may be out of step),
+     * and the member where it failed */
+    uint32_t probe_side, probe_member;
+    uint32_t reserved;
+    /* the remote half: why it declined (with NIQL_TEAM_R_REMOTE), a positive errno, and the member
+     * where (0 the writer); 0 and 0 none. When neither kind could carry: the first member TCP
+     * failed at, unless that member offered no TCP (ENODEV: no tcp_if, and no card or none with an
+     * address; ENOTSUP: no TCP links on this platform; ERANGE: slots smaller than tcp_from), then
+     * the first member RDMA failed at (ENODEV: no card). TCP's own: ENOENT (tcp_if has no IPv4
+     * address), ENOTUNIQ (several netdevs of the card's port hold addresses), ENETUNREACH (an
+     * address or route the path screen refused). The describe line names the other kind's failure
+     * too */
+    int32_t remote_errno;
+    uint32_t remote_member;
+    /* ABI 2.4. The remote half's links, the same on every member (NIQL_TEAM_LINK_*: NONE without
+     * remote readers, or when neither kind could carry) */
+    uint32_t remote_link;
+    uint32_t src_tcp_from; /* NIQL_TEAM_SRC_* */
+    /* A TCP team carries from max(T, tcp_from); threshold above already holds that. T's startup
+     * probe may raise it, never lower it under tcp_from: its steps come back to back, so it can't
+     * see the progress thread's wake after a gap */
+    uint64_t tcp_from;
+} niql_remote_team_info;
+
+/* The remote half's links (info.remote_link) */
+enum { NIQL_TEAM_LINK_NONE = 0, NIQL_TEAM_LINK_RDMA = 1, NIQL_TEAM_LINK_TCP = 2 };
+
+NIQL_API int32_t
+niql_remote_team_info_get(const niql_remote_team *t, niql_remote_team_info *out);
+
+/* The routes (stats' index): the engine's stock path, one near copy read across, a far copy by
+ * STNP, by the card */
+enum {
+    NIQL_TEAM_ROUTE_STOCK = 0,
+    NIQL_TEAM_ROUTE_NODE = 1,
+    NIQL_TEAM_ROUTE_L2S = 2,
+    NIQL_TEAM_ROUTE_LB = 3,
+};
+
+#define NIQL_TEAM_ROUTES 8u
+#define NIQL_TEAM_HIST_BUCKETS 40u /* log-2 buckets of nanoseconds */
+
+typedef struct niql_remote_team_stats {
+    uint32_t size; /* in: sizeof (0: all); out: the bytes filled */
+    uint32_t teams_open; /* process-wide */
+    uint64_t publishes[NIQL_TEAM_ROUTES]; /* the writer's, by route */
+    uint64_t bytes[NIQL_TEAM_ROUTES];
+    uint64_t lb_past_gap; /* messages past G: their far copy went by L2S */
+    uint64_t lb_failures; /* a loopback copy that failed (LB then stays off) */
+    uint64_t stnp_bytes, plain_bytes; /* the writer's copies, by store */
+    uint64_t slot_waits; /* publishes that had to wait for a slot (a reader slow to release) */
+    uint64_t acquires; /* readers */
+    uint64_t retired; /* teams retired after a failed publish (NIQL_TEAM_R_RETIRED) */
+    uint64_t publish_ns[NIQL_TEAM_HIST_BUCKETS]; /* the writer's publish call, routed ones */
+    /* teams retired after a failed startup probe (NIQL_TEAM_R_PROBE_FAILED), counted by every
+     * member */
+    uint64_t probe_failed;
+    /* the remote half (the writer): one message per remote reader and publish (a SEND, or a TCP
+     * frame), and its bytes */
+    uint64_t remote_sends, remote_bytes;
+    /* publishes that waited for a remote reader's credit (a receive it posted again), and the
+     * time they waited, ns */
+    uint64_t credit_waits, credits_waited_ns;
+    /* links found failed (an error completion, a refused post, a failed socket), each once; the
+     * team then retires, at the latest by its next publish */
+    uint64_t link_failures;
+    /* ABI 2.4, a TCP team's writer: its progress thread's wakes for messages (kicks that came
+     * together share one), the frames it found a socket full for, and how long they waited, ns */
+    uint64_t tcp_handoffs, tcp_stalls, tcp_stall_ns;
+    /* ABI 2.4, the process's stats only (NULL team): links whose close ran out its second with
+     * bytes unacked, which a reader's later credit can reset away */
+    uint64_t tcp_close_overruns;
+} niql_remote_team_stats;
+
+/* t NULL: this process's totals over every team. */
+NIQL_API int32_t
+niql_remote_team_stats_get(const niql_remote_team *t, niql_remote_team_stats *out);
+/* One line for the engine's log: members by class, the values and their sources, the routes on
+ * offer and why one is off. Writes at most cap bytes, NUL included; returns the full length, like
+ * snprintf. */
+NIQL_API int32_t
+niql_remote_team_describe(const niql_remote_team *t, char *buf, size_t cap);
+/* This process's part only, never a round (a dead peer must not hang it): the writer cancels the
+ * ring (readers drain, then see -EPIPE), says BYE on its links and waits up to 1 s for them, and
+ * closes LB's card; a reader detaches (the writer's next publish then sees -EPIPE). Over RDMA what
+ * was sent has landed in the remote readers' slots by then. Over TCP the writer then shuts its
+ * sockets' ends and, within the same second, waits for each reader to see the end and shut its own,
+ * so it resets nobody: what the sockets took is delivered after the writer is gone. A link whose
+ * reader has not shut its end is done once all it was sent, the end included, is acked. A link
+ * still holding unacked bytes when the second runs out (a reader that read too little of it) can
+ * lose them; the process's stats count it (tcp_close_overruns).
+ *   In a fork child (a process other than the one that opened the team), close releases only the
+ * child's copies: nothing of the parent's team is touched (its ring, links, LB and names), and RDMA
+ * objects are left for the child's exit. */
+NIQL_API int32_t
+niql_remote_team_close(niql_remote_team *t);
+
+/* The rule as a call (T's startup probe and the offline script): one cell per size, the team
+ * against the engine's stock path. A cell passes when the team's last reader is no worse at p50
+ * within the cell's A/A band at p50, and at p99 within its band at p99 (fractions, each floored at
+ * 0.01), and the team uses less total CPU than the stock path (equal CPU fails). Each statistic has
+ * its own band, so one outlier's spread at p99 cannot excuse a loss at p50. A statistic whose band
+ * is over NIQL_TEAM_BAND_MAX is inconclusive, and the cell fails: noise never admits the team; so
+ * does a cell with fewer samples than NIQL_TEAM_PROBE_MIN_ROUNDS (its p99 would rest on a few). */
+#define NIQL_TEAM_BAND_MAX 0.25
+
+typedef struct niql_remote_team_cell {
+    uint64_t bytes;
+    uint64_t stock_p50_ns, stock_p99_ns, stock_cpu_ns;
+    uint64_t team_p50_ns, team_p99_ns, team_cpu_ns;
+    double band; /* the A/A band at p50 */
+    double band99; /* the A/A band at p99 */
+    /* samples per arm (the smaller arm's); fewer than NIQL_TEAM_PROBE_MIN_ROUNDS fails the cell as
+     * inconclusive. 0: not given (an offline cell), not checked */
+    uint32_t samples;
+    uint32_t reserved;
+} niql_remote_team_cell;
+
+/* What failed in a cell (niql_remote_team_verdict.why) */
+#define NIQL_TEAM_FAIL_P50 0x1u
+#define NIQL_TEAM_FAIL_P99 0x2u
+#define NIQL_TEAM_FAIL_CPU 0x4u
+#define NIQL_TEAM_FAIL_NO_STOCK 0x8u /* the cell has no stock reading */
+/* with NIQL_TEAM_FAIL_P50 or _P99: that statistic's band is over NIQL_TEAM_BAND_MAX; the verdict's
+ * ratio is the band */
+#define NIQL_TEAM_FAIL_INCONCLUSIVE 0x10u
+
+typedef struct niql_remote_team_verdict {
+    uint32_t size; /* in: sizeof */
+    /* in: cells[0..place) are T's own cells (the default and its neighbours); the rest are the
+     * admission's top cells, larger. 0: every cell is T's own. */
+    uint32_t place;
+    uint64_t
+        t; /* T: where the passing run that reaches T's largest cell starts; UINT64_MAX: none */
+    /* the admitted top: from T's largest cell up through every top cell while each passes; 0: none
+     */
+    uint64_t top;
+    /* the first failing cell above the admitted top (the cap), or T's largest cell when no T; n if
+     * none failed */
+    uint32_t failed;
+    uint32_t why; /* NIQL_TEAM_FAIL_* of that cell */
+    /* that cell's team/stock ratio for the first measure that failed: p99, then p50, then CPU;
+     * for an inconclusive statistic, its band */
+    double ratio;
+} niql_remote_team_verdict;
+
+/* The verdict for cells in ascending bytes. 0; -EINVAL for no cells, a verdict size or place out of
+ * range, or cells out of order. */
+NIQL_API int32_t
+niql_remote_team_choose(const niql_remote_team_cell *cells,
+                        uint32_t n,
+                        niql_remote_team_verdict *verdict);
+
+/* T's startup probe: the team against the engine's stock path, on the team's own shape and
+ * hardware. Every member calls it once, together, after setup and before the engine serves.
+ *
+ * The cells: T's own (T/2, T and 2T: the default and its neighbours) and, for a shape outside the
+ * measured ones (NIQL_TEAM_PROBE), the top cells too (1 and 4 MiB); a cell past a slot's room is
+ * left out. On a measured shape whose verdict has no T, the probe goes on doubling past 2T up to
+ * the covered size, within the budget, so one failing neighbour cannot turn the larger sizes off.
+ *
+ * The writer runs a fixed, interleaved schedule, one message at a time: each round sends every cell
+ * still taking rounds by both arms, their order alternating by round; each cell's first round is
+ * dropped. The next message starts once every reader has its payload. A cell stops early once it
+ * has NIQL_TEAM_PROBE_MIN_ROUNDS samples per arm (100 in each interleaved half: p99 and its band
+ * rest on them), its two arms' middle halves are apart in latency and in CPU, and each statistic's
+ * A/A band is at most NIQL_TEAM_BAND_MAX; it is looked at from the minimum on, and again after each
+ * quarter more samples. Otherwise it takes rounds up to NIQL_TEAM_PROBE_MAX_ROUNDS, or until the
+ * next round would pass the budget, and is judged on what it has: a statistic whose band is still
+ * over NIQL_TEAM_BAND_MAX fails it (niql_remote_team_choose's NIQL_TEAM_FAIL_INCONCLUSIVE), and so
+ * do fewer than the minimum samples.
+ *
+ * The writer then sends the result to every member, and every member applies it (the verdict is
+ * niql_remote_team_choose's on every cell probed):
+ *   - a measured shape: T moves to the verdict's T (source STARTUP); with no T up to the covered
+ *     size, the team carries nothing (NIQL_TEAM_R_PROBE);
+ *   - an unmeasured shape: admitted from the verdict's T up to its top, larger messages stock; with
+ *     no T, declined (NIQL_TEAM_R_SHAPE);
+ *   - over the budget before T's own cells have the minimum samples (PARTIAL): T keeps its value,
+ *     and an unmeasured shape stays declined;
+ *   - a failure (FAILED): the team retires on every member and every message goes stock; T's value
+ *     is not used for that team. Every member counts it (stats.probe_failed), and its line gives
+ *     the reason (NIQL_TEAM_R_PROBE_FAILED, the side, the member, the errno); the writer, and a
+ *     reader whose own call failed, log it as a warning. The result says which side failed
+ *     (NIQL_TEAM_PROBE_SIDE_*):
+ *       TEAM:  a publish or an acquire. Every member still made the same stock calls (the header
+ *              goes either way, and readers follow to the end), so the engine's stock path is in
+ *              step: the engine goes on stock.
+ *       STOCK: a stock call failed, or a member did not answer within the budget and 1 s. Members
+ *              may have made different stock calls, so the engine's own broadcasts may be out of
+ *              step, which only the engine can handle: it should stop, not go on.
+ *
+ * A cell's measures, per arm:
+ *   - latency: from the message's start on the writer to its payload read on the last reader (one
+ *     node, one clock). A team message includes the engine's header, which the stock callback
+ *     sends after the publish, as the engine does for every message the team carries;
+ *   - CPU: every member's calling thread (CLOCK_THREAD_CPUTIME_ID) over the message, summed: the
+ *     broadcast's own CPU, without the engine's other threads, whose CPU would grow with each
+ *     arm's wall time. Work the stock path hands to a helper thread (an MPI or UCX progress
+ *     thread, where one runs) is not counted either; an intra-node MPI_Bcast progresses in its
+ *     caller;
+ *   - each reader reads its payload once (a load per cache line), in both arms;
+ *   - p50 and p99 by nearest rank, CPU the median, and each statistic's A/A band the larger of the
+ *     two arms' differences between interleaved halves.
+ *
+ * The engine's stock path for one message, from the writer to every reader:
+ *   writer: send len bytes from buf (len 0: the engine's header alone, what it sends after a
+ *           message the team carries); *got = len;
+ *   reader: receive the writer's next message into buf, which has room for len bytes; *got = its
+ *           length (0: a header alone). A message longer than the room is still received whole
+ *           and dropped, so the stock path stays in step; the probe then fails on the team side.
+ * The probe calls it on every member, in the writer's order. It must not call the team. 0, or a
+ * negative errno, which ends the probe on that member (a STOCK failure). */
+typedef int32_t (*niql_remote_team_stock_fn)(void *ctx, void *buf, uint64_t len, uint64_t *got);
+
+enum {
+    NIQL_TEAM_PROBE_NONE = 0, /* no probe ran */
+    NIQL_TEAM_PROBE_PLACED = 1, /* a measured shape: T placed */
+    NIQL_TEAM_PROBE_ADMITTED = 2, /* an unmeasured shape: admitted from T up to the verdict's top */
+    NIQL_TEAM_PROBE_DECLINED = 3, /* no T: the team carries nothing (the verdict's failed cell) */
+    NIQL_TEAM_PROBE_PARTIAL = 4, /* the budget ended before the minimum rounds */
+    NIQL_TEAM_PROBE_FAILED = 5, /* see the result's side */
+    NIQL_TEAM_PROBE_SKIPPED = 6, /* nothing to probe: declined at setup, or no cell fits a slot */
+};
+
+/* Which side of a FAILED probe failed */
+enum {
+    NIQL_TEAM_PROBE_SIDE_NONE = 0,
+    NIQL_TEAM_PROBE_SIDE_TEAM = 1, /* the engine's stock path is in step: go on stock */
+    NIQL_TEAM_PROBE_SIDE_STOCK = 2, /* the engine's own broadcasts may be out of step */
+};
+
+#define NIQL_TEAM_PROBE_CELLS 8u /* the most cells one probe measures */
+/* samples per arm before a cell's p99 counts: 100 in each interleaved half. Fewer, and a half's p99
+ * is its largest sample or near it, so one outlier sets it */
+#define NIQL_TEAM_PROBE_MIN_ROUNDS 200u
+#define NIQL_TEAM_PROBE_MAX_ROUNDS 400u /* samples per arm per cell: a storage bound */
+#define NIQL_TEAM_PROBE_BUDGET_NS 5000000000ull /* T's own cap, for budget_ns 0 */
+
+typedef struct niql_remote_team_probe_result {
+    uint32_t size; /* in: sizeof (0: all); out: the bytes filled */
+    uint32_t outcome; /* NIQL_TEAM_PROBE_* */
+    uint32_t ncells; /* the cells measured, ascending; cells[0..verdict.place) are T's own */
+    uint32_t rounds; /* measured rounds (each cell's dropped first one not counted) */
+    int32_t err; /* positive errno behind NIQL_TEAM_PROBE_FAILED; 0 */
+    uint32_t side; /* NIQL_TEAM_PROBE_SIDE_* of a FAILED probe */
+    uint32_t member; /* the member where it failed (0: the writer) */
+    uint32_t reserved;
+    uint64_t probe_ns; /* the writer's probe, wall time */
+    uint64_t budget_ns; /* the budget it ran under */
+    niql_remote_team_verdict verdict; /* on the cells; t UINT64_MAX when there was none */
+    niql_remote_team_cell cells[NIQL_TEAM_PROBE_CELLS];
+} niql_remote_team_probe_result;
+
+/* budget_ns 0: NIQL_TEAM_PROBE_BUDGET_NS. 0 with the result in *result (NULL: not reported),
+ * whatever the outcome: the same on every member that took part; a member whose own stock call
+ * failed reports FAILED with its own error. -EINVAL (a bad argument, or no stock callback),
+ * -EALREADY (a team is probed once). */
+NIQL_API int32_t
+niql_remote_team_probe(niql_remote_team *t,
+                       niql_remote_team_stock_fn stock_fn,
+                       void *ctx,
+                       uint64_t budget_ns,
+                       niql_remote_team_probe_result *result);
 
 #ifdef __cplusplus
 }

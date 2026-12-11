@@ -242,6 +242,7 @@ niql_struct_size(const char *name) {
         S(niql_remote_topo),
         S(niql_remote_path_opts),
         S(niql_remote_path),
+        S(niql_remote_egress),
         S(niql_remote_measure_opts),
         S(niql_remote_measure),
         S(niql_remote_measure_answer_opts),
@@ -254,6 +255,12 @@ niql_struct_size(const char *name) {
         S(niql_pair_choice),
         S(niql_pair_pin),
         S(niql_remote_ep_opts),
+        S(niql_remote_team_opts),
+        S(niql_remote_team_info),
+        S(niql_remote_team_stats),
+        S(niql_remote_team_cell),
+        S(niql_remote_team_verdict),
+        S(niql_remote_team_probe_result),
     };
 
 #undef S
@@ -354,7 +361,7 @@ read_int(const char *root, const char *path, long *v) {
 /* Packages, NUMA nodes, the single core, and the idle table over the allowed CPUs. */
 static void
 describe_cpus(const char *root, niql_endpoint_desc *d) {
-    int pkg_one = -2, core_one = -2;
+    int pkg_one = -2, core_one = -2, pkg_unknown = 0;
     for (int cpu = 0; cpu < CPUS; ++cpu) {
         if (!bm_test(d->allowed_cpus, cpu)) {
             continue;
@@ -368,6 +375,8 @@ describe_cpus(const char *root, niql_endpoint_desc *d) {
         (void)read_int(root, path, &core);
         if (pkg >= 0 && pkg < 64) {
             d->packages |= (uint64_t)1 << pkg;
+        } else {
+            pkg_unknown = 1;
         }
         int node = niqlr_sys_cpu_numa(root, cpu);
         if (node >= 0 && node < 64) {
@@ -379,6 +388,11 @@ describe_cpus(const char *root, niql_endpoint_desc *d) {
         } else if (pkg_one != pkg || core_one != core) {
             core_one = -1;
         }
+    }
+    /* rc8.30: an allowed CPU whose package is unknown (unreadable, or past the mask) may lie in any
+     * package, so the span is unknown (0), as the core's is: never one package it cannot show. */
+    if (pkg_unknown) {
+        d->packages = 0;
     }
     d->core = pkg_one >= 0 && core_one >= 0 ? core_one : -1;
     /* niql_idle_deepest: the deepest state every allowed CPU has enabled; unknown (0, 0) if one
@@ -423,10 +437,15 @@ card_vectors(const char *root, const char *dev, uint64_t *bm) {
     return n < 0 ? n : found;
 }
 
-/* The card's address for a socket: its GID's IPv4 (RoCE v2), else the first IPv4 of its netdevs
- * (IPoIB); with its netdev and VRF. */
+/* The card's address for a socket, with its netdev and VRF: its GID's IPv4 (RoCE v2), else the
+ * IPv4 address of its port's netdev (IPoIB: niqlr_sys_port_netdev's, that port's and no child or
+ * representor, or the bond it is in). Two such netdevs holding addresses are ambiguous: none is
+ * taken (logged). *err (NULL: not asked): 0, -ENOENT no address, -ENOTUNIQ ambiguous. */
 static void
-card_address(const char *root, const niql_remote_card *c, niql_pair_card *out) {
+card_address(const char *root, const niql_remote_card *c, niql_pair_card *out, int *err) {
+    if (err) {
+        *err = -ENOENT;
+    }
     for (int k = 0; k < c->ngids && k < NIQL_REMOTE_TOPO_GIDS; ++k) {
         const niql_remote_gid *g = &c->gids[k];
         static const uint8_t mapped[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff};
@@ -442,6 +461,9 @@ card_address(const char *root, const niql_remote_card *c, niql_pair_card *out) {
                  g->gid[15]);
         copy_str(out->netdev, sizeof out->netdev, g->netdev);
         copy_str(out->vrf, sizeof out->vrf, g->master);
+        if (err) {
+            *err = 0;
+        }
         return;
     }
     char list[sizeof c->netdevs];
@@ -451,13 +473,37 @@ card_address(const char *root, const niql_remote_card *c, niql_pair_card *out) {
         while (*nd == ' ') {
             ++nd;
         }
-        char ip[16], vrf[32];
-        if (*nd && niqlr_sys_netdev_ipv4(root, nd, ip, sizeof ip, vrf, sizeof vrf) == 0) {
+        char ip[16], vrf[32], up[32];
+        if (!*nd || !niqlr_sys_port_netdev(root, nd, c->port, up, sizeof up)) {
+            continue;
+        }
+        const char *use = nd; /* its own address, else its bond's */
+        if (niqlr_sys_netdev_ipv4(root, use, ip, sizeof ip, vrf, sizeof vrf) != 0) {
+            if (!up[0] || niqlr_sys_netdev_ipv4(root, up, ip, sizeof ip, vrf, sizeof vrf) != 0) {
+                continue;
+            }
+            use = up;
+        }
+        if (!out->ipv4[0]) {
             copy_str(out->ipv4, sizeof out->ipv4, ip);
-            copy_str(out->netdev, sizeof out->netdev, nd);
+            copy_str(out->netdev, sizeof out->netdev, use);
             copy_str(out->vrf, sizeof out->vrf, vrf);
+        } else if (strcmp(out->netdev, use)) { /* another device (two slaves of one bond are one) */
+            niql__log(NIQL_LOG_INFO,
+                      "niql_pair: %s port %d: %s and %s both hold addresses: neither taken",
+                      c->device,
+                      c->port,
+                      out->netdev,
+                      use);
+            out->ipv4[0] = out->netdev[0] = out->vrf[0] = 0;
+            if (err) {
+                *err = -ENOTUNIQ;
+            }
             return;
         }
+    }
+    if (err && out->ipv4[0]) {
+        *err = 0;
     }
 }
 
@@ -469,17 +515,32 @@ card_address(const char *root, const niql_remote_card *c, niql_pair_card *out) {
      NIQL_REMOTE_CF_NOT_RULED_OUT)
 
 static uint32_t
-screen(const char *root, uint32_t rule, const char *ipv4) {
+screen_at(const char *root, uint32_t rule, const char *ipv4, char *netdev, size_t cap) {
     niql_remote_path_opts o = {.size = sizeof o, .rule = rule, .ipv4 = ipv4, .sys_root = root};
     niql_remote_path p = {.size = sizeof p};
+    if (netdev && cap) {
+        netdev[0] = 0;
+    }
     if (niql_remote_path_check(&o, &p) < 0) {
         return NIQL_REMOTE_CF_UNCHECKED;
+    }
+    if (netdev && cap) {
+        copy_str(netdev, cap, p.netdev);
     }
     return p.flags & SCREEN_FLAGS;
 }
 
+static uint32_t
+screen(const char *root, uint32_t rule, const char *ipv4) {
+    return screen_at(root, rule, ipv4, NULL, 0);
+}
+
+/* d's card (card_address's *addr_err too; NULL: not asked). */
 static void
-describe_card(const niql_remote_topo_opts *opts, const char *root, niql_endpoint_desc *d) {
+describe_card(const niql_remote_topo_opts *opts,
+              const char *root,
+              niql_endpoint_desc *d,
+              int *addr_err) {
     niql_pair_card *card = &d->card;
     card->nvectors = -ENOENT;
     card->affine = -1;
@@ -573,7 +634,7 @@ describe_card(const niql_remote_topo_opts *opts, const char *root, niql_endpoint
         free(virq);
         free(vcpu);
     }
-    card_address(root, c, card);
+    card_address(root, c, card, addr_err);
     if (card->ipv4[0]) {
         card->screen = screen(root, t->rule, card->ipv4);
     }
@@ -677,11 +738,48 @@ niql_endpoint_describe(const niql_remote_topo_opts *opts,
     if (rack_id) {
         memcpy(out->rack_id, rack_id, sizeof out->rack_id);
     }
-    describe_card(opts, root, out);
+    describe_card(opts, root, out, NULL);
     describe_pin(opts, root, out);
     niql__copy_out(out_, out, sizeof *out);
     free(out);
     return 0;
+}
+
+/* ----------------------------------------------------------------- one member's card */
+int
+niqlr_pair_card(const char *sys_root, int32_t cpu, niql_pair_card *out, int *addr_err) {
+    if (addr_err) {
+        *addr_err = -ENOENT;
+    }
+    if (!out) {
+        return -EINVAL;
+    }
+    memset(out, 0, sizeof *out);
+    niql_endpoint_desc *d = calloc(1, sizeof *d);
+    if (!d) {
+        out->why = NIQL_REMOTE_X_NO_CARD;
+        return -ENOMEM;
+    }
+    const char *root = sys_root ? sys_root : "";
+    d->size = sizeof *d;
+    d->pid = (uint64_t)getpid();
+    if (cpu >= 0 && cpu < CPUS) { /* its allowed CPUs and their node: that one CPU's */
+        bm_set(d->allowed_cpus, cpu);
+        const int node = niqlr_sys_cpu_numa(root, cpu);
+        if (node >= 0 && node < 64) {
+            d->numa = 1ull << node;
+        }
+    }
+    niql_remote_topo_opts o = {.size = sizeof o, .cpu = -1, .numa = -1, .sys_root = sys_root};
+    describe_card(&o, root, d, addr_err);
+    *out = d->card;
+    free(d);
+    return 0;
+}
+
+uint32_t
+niqlr_pair_screen(const char *sys_root, uint32_t rule, const char *ipv4, char *netdev, size_t cap) {
+    return screen_at(sys_root ? sys_root : "", rule, ipv4, netdev, cap);
 }
 
 /* ----------------------------------------------------------------- select */
@@ -1128,6 +1226,11 @@ niql_pair_settle(niql_pair_choice *choice, const niql_remote_measure *measured) 
         return -EINVAL;
     }
     if (measured->status == 0 && measured->transport != NIQL_REMOTE_VERBS) {
+        return -EINVAL;
+    }
+    /* rc8.30: a choice takes one verdict (select again to measure again); one settled without a
+     * verdict (-1) changed no transport, so it may be settled again. */
+    if (choice->settled == 1) {
         return -EINVAL;
     }
     choice->measured = *measured;

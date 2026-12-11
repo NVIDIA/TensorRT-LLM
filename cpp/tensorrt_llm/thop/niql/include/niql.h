@@ -63,8 +63,12 @@ extern "C" {
 /* The ABI version. Within a major the header is append-only: a minor adds calls, and fields at the
  * end of size-versioned structs, and never removes; removing anything takes a new major. */
 #define NIQL_ABI_MAJOR 2
-#define NIQL_ABI_MINOR 2
-#define NIQL_VERSION "1.0.0-rc8.26.3"
+/* rc8.30: niql_gpu's per-transfer choice (niql_gpu_use, niql_gpu_plan, niql_gpu_row_stats_get); the
+ * TCP egress query's output device (niql_remote_egress_route), a netdev's never rules by name
+ * (niql_remote_netdev_rules) and the #21362 review's fixes; rc8.29: niql_load; rc8.28: the team's
+ * TCP links; rc8.27: niql_remote_team */
+#define NIQL_ABI_MINOR 6
+#define NIQL_VERSION "1.0.0-rc8.30"
 
 #define NIQL_NO_WAIT ((uint64_t)0)
 #define NIQL_FOREVER UINT64_MAX
