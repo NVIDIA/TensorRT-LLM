@@ -173,6 +173,32 @@ class Deployment:
         )
 
 
+def test_grouped_profiles_are_atomic_before_unpublishing():
+    async def run():
+        dep = Deployment()
+        profiles = {"one": ("A",), "four": dep.standbys}
+        dep.group = ResourceGroup(**{**dep.group.model_dump(), "profiles": profiles})
+        dep.connect()
+        await dep.setup()
+        before = await dep.tx.status("G")
+        for sources, targets in [
+            (("A",), dep.standbys[:2]),
+            (("A",), ("A", *dep.standbys)),
+            (dep.standbys[:2], ("A",)),
+        ]:
+            with pytest.raises(SwitchConflict, match="complete named profile"):
+                await dep.tx.switch(await dep.plan(sources, targets))
+            assert await dep.tx.status("G") == before
+        plan = await dep.plan(("A",), dep.standbys)
+        state = await dep.tx.switch(plan)
+        assert state["phase"] == "CHECK_CAPACITY"
+        assert (await dep.tx.capacity("G", plan.operation_id, state["revision"], dep.free))[
+            "active"
+        ] == list(dep.standbys)
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("old_source_exited", [False, True])
 def test_bootstrap_switch_reverse_and_recover_lost_wake(old_source_exited):
     async def run():
@@ -616,6 +642,10 @@ def test_signed_http_two_coordinators_and_etcd_takeover(tmp_path):
                 path, content=body, headers={**headers, "Content-Type": "application/json"}
             )
 
+        async def get(client, path):
+            headers = build_runtime_control_auth_headers(secret, "GET", path, b"")
+            return await client.get(path, headers=headers)
+
         async with owner() as first:
             for _ in range(200):
                 try:
@@ -627,6 +657,8 @@ def test_signed_http_two_coordinators_and_etcd_takeover(tmp_path):
                     await asyncio.sleep(0.025)
             assert (await post(first, observe, sample)).status_code == 404
             path = "/switch/topology"
+            assert (await first.get(path)).status_code == 401
+            assert (await get(first, path)).status_code == 404
             assert (await first.post(path, json=topology)).status_code == 401
             assert (await post(first, path, {"groups": {}})).status_code == 422
             other = json.loads(json.dumps(topology))
@@ -637,6 +669,11 @@ def test_signed_http_two_coordinators_and_etcd_takeover(tmp_path):
                 )
                 assert sorted(r.status_code for r in declarations) == [200, 409]
                 accepted = topology if declarations[0].status_code == 200 else other
+                stored = (await get(first, path)).json()
+                assert (
+                    stored["groups"]["G"]["reserve_bytes"]
+                    == accepted["groups"]["G"]["reserve_bytes"]
+                )
                 # Explicit defaults and omitted defaults identify the same declaration.
                 accepted["groups"]["G"].pop("timeout_seconds")
                 assert (await post(first, path, accepted)).json() == {"groups": ["G"]}

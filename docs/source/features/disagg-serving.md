@@ -438,7 +438,7 @@ A fleet worker fails fast if its coordinator is unreachable: on startup it probe
 
 ### Switching warm worker topologies
 
-The proposed grouped fleet interface lets an operator switch a group between prewarmed profiles. One fleet supervisor manages the workers, and the coordinator publishes the requested profile once all target replicas are ready. See the [warm worker switching guide](warm-worker-switching.md).
+The grouped fleet interface lets an operator switch a group between prewarmed profiles. One fleet supervisor manages the workers, and the coordinator publishes the requested profile once all target replicas are ready. See the [warm worker switching guide](warm-worker-switching.md).
 
 ### DeepSeek-V4.1 DSpark context KV
 

@@ -17,6 +17,7 @@
 import argparse
 import asyncio
 import base64
+import builtins
 import fcntl
 import json
 import math
@@ -29,6 +30,7 @@ import sys
 import tempfile
 import time
 import uuid
+from collections.abc import Awaitable, Callable
 from contextlib import AsyncExitStack
 from pathlib import Path
 from typing import Self
@@ -149,14 +151,15 @@ class SupervisorTopology(SwitchTopology):
                         if hosts_by_gpu.setdefault(gpu, _host_key(host)) != _host_key(host):
                             raise ValueError(f"GPU {gpu!r} is assigned to two hosts")
                         gpus.append(gpu)
-                if (
-                    len(gpus) != len(set(gpus))
-                    or set(gpus) != group.templates[name].cold_bytes.keys()
-                ):
+                if len(gpus) != len(set(gpus)) or set(gpus) != group.templates[name].devices:
                     raise ValueError(
                         f"Allocated GPUs for {group_name}/{name} must match its template"
                     )
-                if name not in group.primary and member.max_parked_growth_bytes.keys() != set(gpus):
+                if (
+                    name not in group.primary
+                    and (not group.templates[name].gpu_uuids or member.max_parked_growth_bytes)
+                    and member.max_parked_growth_bytes.keys() != set(gpus)
+                ):
                     raise ValueError(f"Missing parked GPU growth bounds for {group_name}/{name}")
                 if not member.command[0] or any("\x00" in arg for arg in member.command):
                     raise ValueError(f"Invalid command for {group_name}/{name}")
@@ -169,7 +172,6 @@ class SupervisorTopology(SwitchTopology):
 # It has no CUDA or TensorRT-LLM imports and works on remote nodes with Python and nvidia-smi.
 _NODE_PROBE = """
 import json, shutil, subprocess, sys
-from contextlib import AsyncExitStack
 from pathlib import Path
 q = json.load(sys.stdin)
 smi = subprocess.check_output(["nvidia-smi", "--query-gpu=uuid,memory.free",
@@ -184,7 +186,7 @@ print(json.dumps(dict(free=free, host=host, disk={p:shutil.disk_usage(p).free fo
 """
 
 
-async def _capture(argv: list[str], data: bytes = b"") -> bytes:
+async def _capture(argv: list[str], data: bytes = b"", *, timeout: float = 20) -> bytes:
     child = await asyncio.create_subprocess_exec(
         *argv,
         stdin=asyncio.subprocess.PIPE,
@@ -192,7 +194,7 @@ async def _capture(argv: list[str], data: bytes = b"") -> bytes:
         stderr=asyncio.subprocess.PIPE,
     )
     try:
-        out, err = await asyncio.wait_for(child.communicate(data), timeout=20)
+        out, err = await asyncio.wait_for(child.communicate(data), timeout=timeout)
     except (TimeoutError, asyncio.CancelledError):
         if child.returncode is None:
             child.kill()
@@ -205,25 +207,47 @@ async def _capture(argv: list[str], data: bytes = b"") -> bytes:
     return out
 
 
-async def _observe_node(host: str, node: Node, startup: bool) -> dict[str, int]:
+def _node_command(host: str, python_args: list[str]) -> list[str]:
     if not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]*", host):
         raise ValueError(f"Invalid node name {host!r}")
     if _host_key(host) == "localhost":
-        argv = [sys.executable, "-c", _NODE_PROBE]
-    else:
-        argv = [
-            "ssh",
-            "-o",
-            "BatchMode=yes",
-            "-o",
-            "ConnectTimeout=5",
-            host,
-            shlex.join(["python3", "-c", _NODE_PROBE]),
+        return [sys.executable, *python_args]
+    if os.environ.get("SLURM_JOB_ID"):
+        return [
+            "srun",
+            "--overlap",
+            "--mpi=none",
+            "--gpu-bind=none",
+            "--nodes=1",
+            "--ntasks=1",
+            "--ntasks-per-node=1",
+            f"--nodelist={host}",
+            "python3",
+            *python_args,
         ]
+    return [
+        "ssh",
+        "-T",
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "ConnectTimeout=5",
+        "--",
+        host,
+        shlex.join(["python3", *python_args]),
+    ]
+
+
+async def _observe_node(host: str, node: Node, startup: bool) -> dict[str, int]:
+    argv = _node_command(host, ["-c", _NODE_PROBE])
     if len(set(node.gpu_uuids)) != len(node.gpu_uuids):
         raise ValueError(f"Repeated physical GPU UUID on {host}")
     quotas = node.disk_free_bytes if startup else {}
-    observation = json.loads(await _capture(argv, json.dumps(list(quotas)).encode()))
+    observation = json.loads(
+        await _capture(
+            argv, json.dumps(list(quotas)).encode(), timeout=300 if argv[0] == "srun" else 20
+        )
+    )
     if startup and observation["host"] < node.min_host_free_bytes:
         raise RuntimeError(
             f"{host} has {observation['host']} available host bytes; requires {node.min_host_free_bytes}"
@@ -275,23 +299,48 @@ async def _observe(report: LaunchReport, *, startup: bool = False) -> dict[str, 
     return free
 
 
+async def _slurm_rows(job_or_step: str) -> list[list[str]]:
+    output = await _capture(
+        ["sacct", "-nP", "-j", job_or_step, "-o", "JobIDRaw,State,NTasks,JobName%128"]
+    )
+    return [line.split("|") for line in output.decode().splitlines()]
+
+
+def _finished_step(row: list[str], ntasks: int, launch_id: str) -> bool:
+    return (
+        len(row) >= 4
+        and row[1].partition(" ")[0] in {"COMPLETED", "FAILED", "TIMEOUT", "CANCELLED"}
+        and row[2] == str(ntasks)
+        and row[3] == f"trtllm-{launch_id}"
+    )
+
+
 async def _verify_exit(step: StepExit, launch_id: str) -> None:
-    rows = (
-        await _capture(
-            ["sacct", "-nP", "-j", step.step_id, "-o", "JobIDRaw,State,NTasks,JobName%128"]
-        )
-    ).decode()
-    matches = [row.split("|") for row in rows.splitlines() if row.split("|")[0] == step.step_id]
-    if (
-        len(matches) != 1
-        or len(matches[0]) < 4
-        or matches[0][1] not in {"COMPLETED", "FAILED", "TIMEOUT", "CANCELLED"}
-        or matches[0][2] != str(step.ntasks)
-        or matches[0][3] != f"trtllm-{launch_id}"
-    ):
+    matches = [row for row in await _slurm_rows(step.step_id) if row[0] == step.step_id]
+    if len(matches) != 1 or not _finished_step(matches[0], step.ntasks, launch_id):
         raise RuntimeError(
             f"Slurm has not confirmed exit of {step.ntasks} tasks in step {step.step_id}"
         )
+
+
+async def _slurm_launch_exited(job: str, ntasks: int, launch_id: str) -> bool:
+    if not job.isdecimal():
+        return False
+    step = re.compile(rf"{job}\.[0-9]+")
+    # Accounting may publish a completed step a few seconds after srun exits.
+    for attempt in range(6):
+        rows = [
+            row
+            for row in await _slurm_rows(job)
+            if len(row) >= 4 and step.fullmatch(row[0]) and row[3] == f"trtllm-{launch_id}"
+        ]
+        if len(rows) > 1:
+            return False
+        if rows and _finished_step(rows[0], ntasks, launch_id):
+            return True
+        if attempt < 5:
+            await asyncio.sleep(2)
+    return False
 
 
 class ControlError(RuntimeError):
@@ -348,19 +397,49 @@ class Control:
         )
 
 
-async def _prepare_instance(
-    key: str, permit: dict, child: asyncio.subprocess.Process, timeout: float
-) -> str:
-    address = permit["address"]
-    worker = InstanceClient(
-        key,
-        {
-            address: (
-                permit.get("control_transport", "http"),
-                permit.get("control_address", address),
+class _BootstrapHBM:
+    """Observe cold and private warmup peaks while a single launch owns the physical GPUs."""
+
+    def __init__(self, measure: Callable[[], Awaitable[dict[str, int]]], before: dict[str, int]):
+        self.measure = measure
+        self.before = before
+        self.measurements: dict[str, dict[str, int]] = {}
+
+    async def parked(self) -> None:
+        free = await self.measure()
+        self.measurements["parked_growth_bytes"] = {
+            gpu: max(
+                0,
+                self.before[gpu] - free[gpu],
+                self.measurements.get("parked_growth_bytes", {}).get(gpu, 0),
             )
-        },
-    )
+            for gpu in self.before
+        }
+
+    async def peak(self, key: str, before: dict[str, int], operation: Awaitable[dict]) -> dict:
+        minimum = before.copy()
+        task = asyncio.ensure_future(operation)
+        try:
+            while True:
+                done, _ = await asyncio.wait({task}, timeout=0.05)
+                sample = await self.measure()
+                for gpu in minimum:
+                    minimum[gpu] = min(minimum[gpu], sample[gpu])
+                if done:
+                    result = task.result()
+                    self.measurements[key] = {
+                        gpu: max(before[gpu] - free, self.measurements.get(key, {}).get(gpu, 0))
+                        for gpu, free in minimum.items()
+                    }
+                    return result
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+
+async def _wait_runtime_ready(
+    worker: InstanceClient, permit: dict, child: asyncio.subprocess.Process, timeout: float
+) -> dict:
     deadline = time.monotonic() + timeout
     while child.returncode is None and time.monotonic() < deadline:
         try:
@@ -385,41 +464,79 @@ async def _prepare_instance(
             raise RuntimeError(
                 "Worker is not the new, closed, runtime-ready instance for this permit"
             )
-        break
-    else:
-        raise RuntimeError(
-            f"Worker failed to become ready before timeout (launcher rc={child.returncode})"
-        )
+        return status
+    raise RuntimeError(
+        f"Worker failed to become ready before timeout (launcher rc={child.returncode})"
+    )
 
+
+async def _prepare_instance(
+    key: str,
+    permit: dict,
+    child: asyncio.subprocess.Process,
+    timeout: float,
+    calibration: "_BootstrapHBM | None" = None,
+) -> str:
+    address = permit["address"]
+    worker = InstanceClient(
+        key,
+        {
+            address: (
+                permit.get("control_transport", "http"),
+                permit.get("control_address", address),
+            )
+        },
+    )
+    waiting = _wait_runtime_ready(worker, permit, child, timeout)
+    status = (
+        await calibration.peak("cold_bytes", calibration.before, waiting)
+        if calibration is not None
+        else await waiting
+    )
     identity = status["instance_id"]
     actions = ["bind"]
+    if calibration is not None:
+        actions.extend(("drain", "sleep", "wake"))
+    if (permit["primary"] or calibration is not None) and (
+        status["probe_required"] or permit["probe"]
+    ):
+        actions.append("probe")
     if permit["primary"]:
-        if status["probe_required"] or permit["probe"]:
-            actions.append("probe")
         actions.append("activate")
     else:
         actions.extend(("drain", "sleep"))
     actions.append("finish")
     phases = {
         "bind": "RUNTIME_READY",
+        "wake": "RUNTIME_READY",
         "probe": "RUNTIME_READY",
         "activate": "SERVING",
         "drain": "DRAINED",
         "sleep": "PARKED",
         "finish": "SERVING" if permit["primary"] else "PARKED",
     }
-    for action in actions:
+    wake_baseline = None
+    for index, action in enumerate(actions):
         data = dict(
             expected_instance_id=identity,
             group_revision=permit["revision"],
             operation_id=permit["operation_id"],
-            command_id=f"launch-{action}",
+            command_id=(
+                f"launch-{index}-{action}" if calibration is not None else f"launch-{action}"
+            ),
         )
-        if action in {"drain", "sleep", "probe"}:
+        if action in {"drain", "sleep", "probe", "wake"}:
             data["timeout_seconds"] = permit["timeout_seconds"]
         if action == "sleep":
             data["tags"] = permit["parked_tags"]
-        reply = await worker(permit["address"], action, data, timeout=permit["timeout_seconds"] + 5)
+        if calibration is not None and action == "wake":
+            wake_baseline = await calibration.measure()
+        command = worker(permit["address"], action, data, timeout=permit["timeout_seconds"] + 5)
+        reply = (
+            await calibration.peak("wake_bytes", wake_baseline, command)
+            if calibration is not None and wake_baseline is not None and action in {"wake", "probe"}
+            else await command
+        )
         if (
             reply["instance_id"] != identity
             or reply["group_revision"] != permit["revision"]
@@ -437,6 +554,8 @@ async def _prepare_instance(
             raise RuntimeError("Startup probe failed")
         if action == "sleep" and not set(permit["parked_tags"]) <= set(reply["parked_tags"]):
             raise RuntimeError("Backup did not park all required tags")
+        if action == "sleep" and calibration is not None:
+            await calibration.parked()
     return identity
 
 
@@ -449,8 +568,9 @@ def _placement(report: Allocation, argv: list[str], op: str) -> tuple[list[str],
             raise ValueError("Place {rank_exec} immediately before the rank command")
         # argv, unlike a launcher-specific env export flag, reaches every remote rank.
         wrapper = [
-            sys.executable,
-            str(Path(__file__).with_name("standby_rank_exec.py")),
+            "python3",
+            "-c",
+            Path(__file__).with_name("standby_rank_exec.py").read_text(encoding="utf-8"),
             base64.urlsafe_b64encode(json.dumps(layout).encode()).decode(),
             op,
         ]
@@ -477,8 +597,11 @@ async def _complete(
     free: dict[str, int],
     limits: dict[str, int],
     child: asyncio.subprocess.Process,
+    measured_hbm: dict[str, dict[str, int]] | None = None,
 ) -> None:
     payload = {**receipt, "instance_id": identity, "free": free, "max_parked_growth_bytes": limits}
+    if measured_hbm is not None:
+        payload["measured_hbm"] = measured_hbm
     path = "/switch/status/" + quote(receipt["group"], safe="")
     while child.returncode is None:
         try:
@@ -598,12 +721,24 @@ async def launch(
     )
     proof = tempfile.TemporaryFile() if local else None
     child = None
+    sampling = AsyncExitStack()
+    calibration = None
     try:
         try:
             if set(permit["gpu_uuids"]) != free.keys():
                 raise ValueError("Allocated physical GPU UUIDs differ from the permit")
             limits = {} if permit["primary"] else report.max_parked_growth_bytes
-            if not permit["primary"] and limits.keys() != free.keys():
+            if permit.get("measure_hbm"):
+                from .standby_capacity import allocation_reader
+
+                layout = {host: node.gpu_uuids for host, node in report.nodes.items()}
+                reader = await sampling.enter_async_context(allocation_reader(layout))
+                calibration = _BootstrapHBM(reader, free)
+            if (
+                not permit["primary"]
+                and (calibration is None or limits)
+                and limits.keys() != free.keys()
+            ):
                 raise ValueError("Missing calibrated parked growth limit for each standby GPU")
             argv, env = _placement(report, argv, op)
             pass_fds = ()
@@ -629,14 +764,31 @@ async def launch(
             await coordinator.call("/switch/launch_exited", {**receipt, "all_ranks_exited": True})
             raise
         try:
-            identity = await _prepare_instance(coordinator.key, permit, child, ready_timeout)
-            observed = await _observe(report)
+            identity = await _prepare_instance(
+                coordinator.key, permit, child, ready_timeout, calibration
+            )
+            observed = (
+                await calibration.measure() if calibration is not None else await _observe(report)
+            )
+            if calibration is not None and not permit["primary"]:
+                growth = calibration.measurements["parked_growth_bytes"]
+                for gpu in free:
+                    growth[gpu] = max(growth[gpu], free[gpu] - observed[gpu])
             for gpu, budget in limits.items():
                 if free[gpu] - observed[gpu] > budget:
                     raise RuntimeError(
                         f"Parked HBM growth exceeds the calibrated {budget} bytes on {gpu}"
                     )
-            await _complete(coordinator, receipt, identity, observed, limits, child)
+            await _complete(
+                coordinator,
+                receipt,
+                identity,
+                observed,
+                limits,
+                child,
+                calibration.measurements if calibration is not None else None,
+            )
+            await sampling.aclose()
         except Exception as error:
             try:
                 await coordinator.call(
@@ -661,9 +813,19 @@ async def launch(
                 proof.seek(0)
                 if proof.read() == b"exited":
                     local_exits[member] = op
+            elif local_exits is not None and child is not None and Path(argv[0]).name == "srun":
+                try:
+                    ntasks = sum(len(node.gpu_uuids) for node in report.nodes.values())
+                    if await _slurm_launch_exited(os.environ.get("SLURM_JOB_ID", ""), ntasks, op):
+                        local_exits[member] = op
+                except (OSError, RuntimeError, TimeoutError) as exc:
+                    print(
+                        f"Could not verify Slurm exit for {group}/{member}: {exc}", file=sys.stderr
+                    )
         finally:
             if proof is not None:
                 proof.close()
+            await sampling.aclose()
 
 
 async def _group_exit_proof(
@@ -721,7 +883,11 @@ async def _confirm_group_exit(coordinator: Control, receipt: dict) -> dict:
 
 
 async def supervise(
-    coordinator: Control, topology: SupervisorTopology, ready_timeout: float
+    coordinator: Control,
+    topology: SupervisorTopology,
+    ready_timeout: float,
+    *,
+    on_group_ready: dict[str, Callable[[], Awaitable[None]]] | None = None,
 ) -> None:
     """Start standby members before primaries and supervise every foreground process."""
     if topology.launch is None:
@@ -759,6 +925,24 @@ async def supervise(
 
     resource_locks: dict[tuple[str, str], asyncio.Lock] = {}
 
+    steady_groups: set[str] = set()
+    failed_groups: list[str] = []
+
+    async def reconcile_exit(group: str) -> None:
+        proofs = local_exits[group]
+        if proofs:
+            try:
+                state = await coordinator.call(f"/switch/status/{quote(group, safe='')}")
+                receipt = await _group_exit_proof(group, state, topology.launch[group], proofs)
+                if receipt is not None:
+                    await _confirm_group_exit(coordinator, receipt)
+            except (aiohttp.ClientError, TimeoutError, RuntimeError) as exc:
+                print(
+                    f"Group {group!r} retains its deployment fence: {exc}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+
     async def start_group(group: str, members: dict[str, MemberLaunch], revision: int) -> None:
         primary = topology.groups[group].primary
         order = [n for n in members if n not in primary] + list(primary)
@@ -779,6 +963,21 @@ async def supervise(
                         await locks.enter_async_context(resource_locks[key])
                     tasks.create_task(supervise_member(group, name, member, report, ready))
                     await ready.wait()
+            steady_groups.add(group)
+            if on_group_ready and group in on_group_ready:
+                tasks.create_task(on_group_ready[group]())
+
+    async def run_group(group: str, members: dict[str, MemberLaunch], revision: int) -> None:
+        try:
+            await start_group(group, members, revision)
+        except builtins.ExceptionGroup as failures:
+            if not topology.groups[group].profiles or group not in steady_groups:
+                raise
+            failed_groups.append(group)
+            for failure in failures.exceptions:
+                print(f"Group {group!r} stopped: {failure}", file=sys.stderr, flush=True)
+        finally:
+            await reconcile_exit(group)
 
     # Signal the one fleet owner. TaskGroup cancellation reaches each local launcher process group.
     owner = asyncio.current_task()
@@ -788,23 +987,26 @@ async def supervise(
     try:
         async with asyncio.TaskGroup() as tasks:
             for group, state in zip(groups, states, strict=True):
-                tasks.create_task(start_group(group, topology.launch[group], state["revision"]))
+                tasks.create_task(run_group(group, topology.launch[group], state["revision"]))
+        if failed_groups:
+            raise RuntimeError(f"All supervised groups have stopped: {', '.join(failed_groups)}")
     finally:
         loop.remove_signal_handler(signal.SIGTERM)
-        for group, proofs in local_exits.items():
-            if proofs:
-                try:
-                    state = await coordinator.call(f"/switch/status/{quote(group, safe='')}")
-                    receipt = await _group_exit_proof(group, state, topology.launch[group], proofs)
-                    if receipt is not None:
-                        await _confirm_group_exit(coordinator, receipt)
-                except (aiohttp.ClientError, TimeoutError, RuntimeError) as exc:
-                    print(f"Group {group!r} retains its deployment fence: {exc}", file=sys.stderr)
 
 
 async def confirm_capacity(
     coordinator: Control, group: str, state: dict, report: LaunchReport
 ) -> dict:
+    return await confirm_sampled_capacity(coordinator, group, state, lambda: _observe(report))
+
+
+async def confirm_sampled_capacity(
+    coordinator: Control,
+    group: str,
+    state: dict,
+    measure_free: Callable[[], Awaitable[dict[str, int]]],
+) -> dict:
+    """Confirm this parked operation with measurements obtained after its durable sleep ACKs."""
     if state["phase"] != "CHECK_CAPACITY":
         raise ValueError("Group is not waiting for capacity")
     plan = state["plan"]
@@ -816,7 +1018,7 @@ async def confirm_capacity(
         group=group,
         revision=revision,
         operation_id=plan["operation_id"],
-        free=await _observe(report),
+        free=await measure_free(),
     )
     for attempt in range(2):
         try:
@@ -837,7 +1039,7 @@ async def confirm_capacity(
             ):
                 raise
             if current["phase"] == "CHECK_CAPACITY":
-                payload["free"] = await _observe(report)
+                payload["free"] = await measure_free()
             else:
                 # Replaying the original plan fences recovery against a newer owner.
                 path, payload = "/switch", plan

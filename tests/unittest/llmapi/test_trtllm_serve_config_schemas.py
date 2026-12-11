@@ -80,6 +80,7 @@ _COLD_PAGE_FORMAT_CASES = [
     ("filename", "config", "valid"),
     [
         (generator.SERVE_SCHEMA, {}, True),
+        (generator.SUPERVISOR_SCHEMA, {"instances": []}, False),
         (
             generator.SERVE_SCHEMA,
             {"sleep_config": {"restore_modes": {"model": "DISK"}, "disk_backup_dir": "/raid/vmm"}},
@@ -3086,6 +3087,8 @@ def test_nested_validation_alias(schemas: dict[str, dict]) -> None:
 @pytest.mark.parametrize(
     ("filename", "directory", "pattern"),
     [
+        (generator.SUPERVISOR_SCHEMA, "examples/disaggregated/standby", "fleet.yaml"),
+        (generator.SERVE_SCHEMA, "examples/disaggregated/standby", "*-tep*.yaml"),
         (generator.SERVE_SCHEMA, "examples/configs/curated", "*.yaml"),
         (generator.SERVE_SCHEMA, "examples/configs/database", "**/*.yaml"),
         (generator.DISAGG_SCHEMA, "examples/disaggregated", "**/disagg_config.yaml"),
@@ -3148,6 +3151,7 @@ def test_docs_publishes_only_after_successful_html_build(
                 generator.SERVE_SCHEMA,
                 generator.DISAGG_SCHEMA,
                 generator.VISUAL_GEN_SCHEMA,
+                generator.SUPERVISOR_SCHEMA,
             )
         }
         assert {path.name: path.read_bytes() for path in output_dir.iterdir()} == expected
@@ -3177,7 +3181,12 @@ def test_checked_in_schemas_are_current() -> None:
 def test_check_detects_stale_files_without_writing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str
 ) -> None:
-    for name in ("generate_serve_schema", "generate_disagg_schema", "generate_visual_gen_schema"):
+    for name in (
+        "generate_serve_schema",
+        "generate_disagg_schema",
+        "generate_visual_gen_schema",
+        "generate_supervisor_schema",
+    ):
         monkeypatch.setitem(generator.write_schemas.__globals__, name, lambda: {"type": "object"})
     paths = generator.write_schemas(tmp_path)
     generator.write_schemas(tmp_path, check=True)

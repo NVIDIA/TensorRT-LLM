@@ -1270,6 +1270,7 @@ setup(
         'console_scripts': [
             'trtllm-bench=tensorrt_llm.commands.bench:main',
             'trtllm-serve=tensorrt_llm.commands.serve:main',
+            'trtllm-supervisor=tensorrt_llm.commands.supervisor:main',
             'trtllm-remote-donor=tensorrt_llm.commands.remote_donor:main',
             'trtllm-eval=tensorrt_llm.commands.eval:main',
         ],

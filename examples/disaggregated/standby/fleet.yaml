@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-# Proposed fleet configuration for one eight-GPU switching group.
+# One eight-GPU group switches between one prefill worker and two decode workers.
 instances:
   - name: elastic
     node_num: 2

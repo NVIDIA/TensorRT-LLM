@@ -25,6 +25,8 @@ import sys
 def main() -> None:
     layout = json.loads(base64.urlsafe_b64decode(sys.argv[1]))
     hosts = {socket.gethostname(), socket.getfqdn()}
+    if "SLURMD_NODENAME" in os.environ:
+        hosts.add(os.environ["SLURMD_NODENAME"])
     hosts.update(host.split(".", 1)[0] for host in tuple(hosts))
     if len(layout) == 1:
         hosts.add("localhost")

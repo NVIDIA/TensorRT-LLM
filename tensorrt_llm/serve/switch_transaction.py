@@ -24,7 +24,7 @@ from typing import Literal, Protocol, Self
 
 import aiohttp
 from fastapi import Depends, FastAPI, HTTPException, Request
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictInt, model_validator
 
 from .runtime_control_auth import (
     RuntimeControlReplayCache,
@@ -52,13 +52,29 @@ class Template(_Model):
     address: str = Field(min_length=1, pattern=r"^[^/\s]+:[0-9]+$")
     role: Literal["context", "generation"]
     # Per physical UUID, calibrated peak HBM required at cold start and at wake, respectively.
-    cold_bytes: dict[str, int]
-    wake_bytes: dict[str, int]
+    cold_bytes: dict[str, int] = Field(default_factory=dict)
+    wake_bytes: dict[str, int] = Field(default_factory=dict)
+    gpu_uuids: tuple[str, ...] = ()
     parked_tags: tuple[str, ...] = Field(min_length=1)
     probe: bool = False
 
+    @property
+    def devices(self) -> set[str]:
+        return set(self.gpu_uuids or self.cold_bytes)
+
     @model_validator(mode="after")
     def _check_devices(self) -> Self:
+        if self.gpu_uuids:
+            if (
+                self.cold_bytes
+                or self.wake_bytes
+                or len(self.devices) != len(self.gpu_uuids)
+                or not all(self.gpu_uuids)
+            ):
+                raise ValueError(
+                    "gpu_uuids must be unique and supplied instead of calibrated byte counts"
+                )
+            return self
         if not self.cold_bytes or self.cold_bytes.keys() != self.wake_bytes.keys():
             raise ValueError("cold_bytes and wake_bytes must cover the same physical GPU UUIDs")
         if any(
@@ -73,6 +89,8 @@ class Template(_Model):
 class ResourceGroup(_Model):
     templates: dict[str, Template] = Field(min_length=1)
     reserve_bytes: int = Field(ge=0)
+    profiles: dict[str, tuple[str, ...]] = Field(default_factory=dict)
+    supervisor_address: str | None = Field(default=None, pattern=r"^[^/\s]+:[0-9]+$")
     # Optional adoption of an existing deployment with supervisor-verified instance identities.
     initial_revision: int = Field(default=0, ge=0)
     initial_instances: dict[str, str] = Field(default_factory=dict)
@@ -86,7 +104,7 @@ class ResourceGroup(_Model):
         for name in names:
             if name not in self.templates:
                 raise SwitchConflict(f"Unknown template {name}")
-            assigned = self.templates[name].cold_bytes.keys()
+            assigned = self.templates[name].devices
             if devices.intersection(assigned):
                 raise SwitchConflict("Templates on the same side overlap physical GPUs")
             devices.update(assigned)
@@ -98,11 +116,26 @@ class ResourceGroup(_Model):
             self.initial_instances.keys() - self.templates.keys()
             or set(self.initial_active) - self.initial_instances.keys()
             or any(not value for value in self.initial_instances.values())
+            or any(self.templates[n].gpu_uuids for n in self.initial_instances)
         ):
             raise ValueError("Initial placement must identify each adopted instance")
         try:
             self.devices(self.initial_active)
-            self.devices(self.primary)
+            devices = self.devices(self.primary)
+            if self.profiles:
+                members = [name for profile in self.profiles.values() for name in profile]
+                if (
+                    not all(self.profiles)
+                    or len(members) != len(set(members))
+                    or set(members) != self.templates.keys()
+                    or not any(
+                        set(profile) == set(self.primary) for profile in self.profiles.values()
+                    )
+                    or any(self.devices(profile) != devices for profile in self.profiles.values())
+                ):
+                    raise ValueError(
+                        "Named profiles must partition templates, cover identical GPUs and include the primary profile"
+                    )
         except SwitchConflict as exc:
             raise ValueError(str(exc)) from exc
         return self
@@ -130,7 +163,7 @@ class SwitchTopology(_Model):
         for name, group in self.groups.items():
             if not name or "/" in name:
                 raise ValueError("Resource group names must be nonempty path components")
-            assigned = {gpu for template in group.templates.values() for gpu in template.cold_bytes}
+            assigned = {gpu for template in group.templates.values() for gpu in template.devices}
             if devices & assigned:
                 raise ValueError("A physical GPU belongs to multiple resource groups")
             devices.update(assigned)
@@ -148,6 +181,8 @@ class SwitchTopology(_Model):
             if name not in self.groups:
                 raise ValueError(f"Unknown topology policy group {name}")
             group = self.groups[name]
+            if group.profiles:
+                raise ValueError("Named profile groups support operator-initiated switches only")
             try:
                 if group.devices(cfg.latency_templates) != group.devices(cfg.throughput_templates):
                     raise ValueError(f"Topology policy profiles in {name} must cover the same GPUs")
@@ -160,6 +195,8 @@ class SwitchTopology(_Model):
         def normalized(deployment: SwitchTopology) -> dict:
             obj = deployment.model_dump(mode="json")
             for group in obj["groups"].values():
+                for profile in group["profiles"].values():
+                    profile.sort()
                 for key in ("initial_active", "primary"):
                     group[key].sort()
                 for template in group["templates"].values():
@@ -199,12 +236,18 @@ class InstanceClient:
         timeout = timeout if timeout is not None else params.get("timeout_seconds", 60) + 5
         if transport == "grpc":
             return await self._grpc(address, action, params, timeout)
-        if transport != "http":
+        if transport == "supervisor":
+            path = "/fleet/command"
+            method = "POST"
+            body = json.dumps({"worker": server, "action": action, "params": params}).encode()
+            # Allow the supervisor to return the worker's own timeout response.
+            timeout += 5
+        elif transport == "http":
+            path = f"/standby/{action}"
+            method = "GET" if action == "status" else "POST"
+            body = b"" if method == "GET" else json.dumps(params).encode()
+        else:
             raise ValueError(f"Unknown standby control transport {transport}")
-        path = f"/standby/{action}"
-        status = action == "status"
-        method = "GET" if status else "POST"
-        body = b"" if status else json.dumps(params).encode()
         headers = build_runtime_control_auth_headers(self._key, method, path, body)
         headers["Content-Type"] = "application/json"
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=timeout)) as session:
@@ -334,8 +377,12 @@ class SwitchTransactionCoordinator:
             self._command.set_endpoints(
                 {
                     template.address: (
-                        template.control_transport,
-                        template.control_address or template.address,
+                        ("supervisor", group.supervisor_address)
+                        if group.supervisor_address
+                        else (
+                            template.control_transport,
+                            template.control_address or template.address,
+                        )
                     )
                     for group in self.groups.values()
                     for template in group.templates.values()
@@ -346,8 +393,14 @@ class SwitchTransactionCoordinator:
     @staticmethod
     def _fingerprint(group: ResourceGroup) -> tuple[str, ...]:
         topology = group.model_dump()
+        if not group.profiles:
+            topology.pop("profiles")
+        if group.supervisor_address is None:
+            topology.pop("supervisor_address")
         # Retain the durable fingerprint of existing HTTP-only deployments.
         for endpoint in topology["templates"].values():
+            if not endpoint["gpu_uuids"]:
+                endpoint.pop("gpu_uuids")
             if endpoint["control_transport"] == "http":
                 endpoint.pop("control_transport")
             if endpoint["control_address"] is None:
@@ -511,6 +564,12 @@ class SwitchTransactionCoordinator:
                 ):
                     raise SwitchConflict("Resource group is busy or its revision has changed")
                 cfg = self.groups[plan.group]
+                if cfg.profiles:
+                    profiles = [set(members) for members in cfg.profiles.values()]
+                    if set(plan.sources) not in profiles or set(plan.targets) not in profiles:
+                        raise SwitchConflict(
+                            "Switches must replace one complete named profile with another"
+                        )
                 source_devices = cfg.devices(plan.sources)
                 target_devices = cfg.devices(plan.targets)
                 if (
@@ -543,7 +602,7 @@ class SwitchTransactionCoordinator:
             wanted = cfg.devices(plan.targets)
             for name, identity in state["instances"].items():
                 template = cfg.templates[name]
-                if name not in plan.targets and wanted & template.cold_bytes.keys():
+                if name not in plan.targets and wanted & template.devices:
                     self._require_parked(
                         name,
                         template,
@@ -559,6 +618,7 @@ class SwitchTransactionCoordinator:
             if status["bound"] or status["group_revision"] >= state["revision"]:
                 raise SwitchConflict(f"Unexpected lifecycle owner on {name}")
             if name in plan.targets:
+                self._wake_requirement(state, name, cfg.templates[name])
                 self._require_parked(name, cfg.templates[name], status)
             elif status["phase"] != "SERVING" or not status["admission_open"]:
                 raise SwitchConflict(f"Source {name} is unavailable")
@@ -832,10 +892,25 @@ class SwitchTransactionCoordinator:
                 status = await self.instance_status(group, name, state["instances"][name])
                 self._require_parked(name, self.groups[group].templates[name], status)
             for target in state["plan"]["targets"]:
-                self._check_capacity(group, self.groups[group].templates[target].wake_bytes, free)
+                template = self.groups[group].templates[target]
+                self._check_capacity(group, self._wake_requirement(state, target, template), free)
             state.update(phase="WAKE", free_after_sleep=free)
             await self._save(group, state, version)
             return await self._advance(group)
+
+    @staticmethod
+    def _wake_requirement(state: dict, member: str, template: Template) -> dict[str, int]:
+        if not template.gpu_uuids:
+            return template.wake_bytes
+        measurement = state.get("hbm_measurements", {}).get(member, {})
+        need = measurement.get("wake_bytes", {})
+        if (
+            measurement.get("instance_id") != state["instances"][member]
+            or set(need) != template.devices
+            or any(type(n) is not int or n <= 0 for n in need.values())
+        ):
+            raise SwitchConflict("Missing measured wake requirement for the current instance")
+        return need
 
     def _check_capacity(self, group: str, need: dict[str, int], free: dict[str, int]) -> None:
         if any(
@@ -1017,11 +1092,11 @@ class SwitchTransactionCoordinator:
                 or state["revision"] != expected_revision
             ):
                 raise SwitchConflict("Cold start conflicts with a resource-group owner")
-            reserved = template.cold_bytes.keys()
+            reserved = template.devices
             if member in state["routes"]:
                 raise SwitchConflict("Must withdraw the existing instance before rebuilding it")
             for name, peer in config.templates.items():
-                if not reserved & peer.cold_bytes.keys():
+                if not reserved & peer.devices:
                     continue
                 old = state["instances"].get(name)
                 if name in exited and old == exited[name] and name not in state["routes"]:
@@ -1033,7 +1108,15 @@ class SwitchTransactionCoordinator:
                     raise SwitchConflict(f"Overlapping {name} has not parked or exited")
                 status = await self.instance_status(group, name, old)
                 self._require_parked(name, peer, status)
-            self._check_capacity(group, template.cold_bytes, free)
+            if template.gpu_uuids and (
+                set(free) != reserved
+                or any(type(n) is not int or n <= config.reserve_bytes for n in free.values())
+            ):
+                raise SwitchConflict(
+                    "Cold start requires fresh available HBM on every assigned GPU"
+                )
+            previous = state.get("hbm_measurements", {}).get(member, {})
+            self._check_capacity(group, template.cold_bytes or previous.get("cold_bytes", {}), free)
             open_primary = member in config.primary
             if open_primary:
                 # When a member of a multi-job primary is rebuilt during maintenance, its
@@ -1056,6 +1139,7 @@ class SwitchTransactionCoordinator:
                 operation_id=operation_id,
                 member=member,
                 gpu_uuids=sorted(reserved),
+                measure_hbm=bool(template.gpu_uuids),
                 address=template.address,
                 control_address=template.control_address or template.address,
                 control_transport=template.control_transport,
@@ -1064,6 +1148,37 @@ class SwitchTransactionCoordinator:
                 probe=template.probe,
                 timeout_seconds=config.timeout_seconds,
             )
+
+    @staticmethod
+    def _record_hbm(
+        state: dict,
+        member: str,
+        identity: str,
+        template: Template,
+        measured: dict[str, dict[str, int]] | None,
+        reserve: int,
+    ) -> None:
+        keys = ("cold_bytes", "wake_bytes", "parked_growth_bytes")
+        if (
+            measured is None
+            or set(measured) != set(keys)
+            or any(set(values) != template.devices for values in measured.values())
+        ):
+            raise SwitchConflict("Missing bootstrap HBM measurements for every physical GPU")
+        if any(
+            type(n) is not int or n < 0 for values in measured.values() for n in values.values()
+        ):
+            raise SwitchConflict("Invalid bootstrap HBM byte counts")
+        cold, wake, parked = (measured[key] for key in keys)
+        before = state["launch"]["free_before"]
+        if any(
+            cold[gpu] <= 0
+            or wake[gpu] <= 0
+            or max(cold[gpu], wake[gpu] + parked[gpu]) + reserve > before[gpu]
+            for gpu in template.devices
+        ):
+            raise SwitchConflict("Invalid bootstrap HBM measurements or insufficient reserve")
+        state.setdefault("hbm_measurements", {})[member] = {"instance_id": identity, **measured}
 
     async def complete_launch(
         self,
@@ -1074,6 +1189,7 @@ class SwitchTransactionCoordinator:
         instance_id: str,
         free: dict[str, int],
         max_parked_growth_bytes: dict[str, int] | None = None,
+        measured_hbm: dict[str, dict[str, int]] | None = None,
     ) -> dict:
         async with self._locks[group]:
             state, version = await self._read(group)
@@ -1101,6 +1217,10 @@ class SwitchTransactionCoordinator:
                 or status["group_revision"] != revision
             ):
                 raise SwitchConflict("Instance did not finish the lifecycle for this launch permit")
+            if member_cfg.gpu_uuids:
+                self._record_hbm(
+                    state, member, instance_id, member_cfg, measured_hbm, cfg.reserve_bytes
+                )
             if permit["primary"]:
                 if (
                     status["phase"] != "SERVING"
@@ -1111,14 +1231,18 @@ class SwitchTransactionCoordinator:
                     raise SwitchConflict("Primary has not completed warmup")
             else:
                 self._require_parked(member, member_cfg, status)
+                if member_cfg.gpu_uuids and not max_parked_growth_bytes:
+                    max_parked_growth_bytes = state["hbm_measurements"][member][
+                        "parked_growth_bytes"
+                    ]
                 if (
                     max_parked_growth_bytes is None
-                    or member_cfg.cold_bytes.keys() - max_parked_growth_bytes.keys()
+                    or member_cfg.devices - max_parked_growth_bytes.keys()
                 ):
                     raise SwitchConflict("Missing per-GPU parked growth budget")
                 growth = {
                     gpu: permit["free_before"][gpu] - free.get(gpu, -1)
-                    for gpu in member_cfg.cold_bytes
+                    for gpu in member_cfg.devices
                 }
                 if any(
                     max_parked_growth_bytes.get(gpu, -1) < max(0, delta)
@@ -1126,7 +1250,7 @@ class SwitchTransactionCoordinator:
                 ):
                     raise SwitchConflict("Parked HBM exceeds the per-GPU calibrated allowance")
                 state.setdefault("parked_growth_bytes", {})[member] = growth
-            if any(free.get(gpu, -1) < cfg.reserve_bytes for gpu in member_cfg.cold_bytes):
+            if any(free.get(gpu, -1) < cfg.reserve_bytes for gpu in member_cfg.devices):
                 raise SwitchConflict("Insufficient observed HBM reserve after startup")
             state["instances"][member] = instance_id
             state.setdefault("instance_launch_ids", {})[member] = operation_id
@@ -1238,6 +1362,8 @@ class SwitchTransactionCoordinator:
                 topology=state["topology"],
                 last_fleet_exit=receipt,
             )
+            if state.get("hbm_measurements"):
+                empty["hbm_measurements"] = state["hbm_measurements"]
             await self._save(group, empty, version)
             await self._publish(group, empty, True)
             return empty
@@ -1260,6 +1386,7 @@ class _Launch(_Capacity):
 
 class _Launched(_Capacity):
     max_parked_growth_bytes: dict[str, int] | None = None
+    measured_hbm: dict[str, dict[str, StrictInt]] | None = None
     member: str
     instance_id: str = Field(min_length=1)
 
@@ -1333,6 +1460,14 @@ def mount_switch_routes(
             return await execute(transactions.register_topology(topology))
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
+
+    @app.get("/switch/topology", dependencies=deps)
+    async def topology() -> dict:
+        if not transactions.groups:
+            raise HTTPException(404, "No registered fleet")
+        return SwitchTopology(
+            groups=transactions.groups, policy=transactions.policy_config
+        ).model_dump(mode="json")
 
     @app.post("/switch", dependencies=deps)
     async def switch(plan: SwitchPlan) -> dict:

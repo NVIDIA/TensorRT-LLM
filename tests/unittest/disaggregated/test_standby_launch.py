@@ -92,8 +92,12 @@ async def worker_endpoint(path, gpu, trace):
         queue.begin_sleep_transition(tags)
         queue.complete_sleep_transition()
 
+    def wake(tags):
+        queue.begin_wakeup_transition(tags)
+        queue.complete_wakeup_transition()
+
     runtime = SimpleNamespace(
-        sleep=sleep, engine=SimpleNamespace(wait_standby_drain=lambda *_: None)
+        sleep=sleep, wakeup=wake, engine=SimpleNamespace(wait_standby_drain=lambda *_: None)
     )
 
     async def command(request):
@@ -252,6 +256,81 @@ async def exercise_launch(tmp_path, gpu, mpi):
 def test_park_before_primary_and_veto_rebuild(tmp_path, monkeypatch):
     monkeypatch.setattr(launcher, "_observe", AsyncMock(return_value={"GPU-id": 4096}))
     asyncio.run(exercise_launch(tmp_path, "GPU-id", []))
+
+
+@pytest.mark.asyncio
+async def test_measured_bootstrap_requires_a_complete_private_wake(tmp_path):
+    gpu = "GPU-A"
+    path = tmp_path / "worker"
+    trace = []
+    async with worker_endpoint(path, gpu, trace) as address:
+        template = Template(
+            address=address, role="generation", gpu_uuids=(gpu,), parked_tags=("model",)
+        )
+        group = ResourceGroup(templates={"active": template}, primary=("active",), reserve_bytes=5)
+        store = Store()
+        tx = SwitchTransactionCoordinator(
+            {"G": group}, store, "test", InstanceClient(_KEY), AsyncMock()
+        )
+        async with coordinator_endpoint(tx) as control:
+            free = {gpu: 100}
+            receipt = dict(group="G", member="active", operation_id="boot")
+            permit = await control.call(
+                "/switch/launch",
+                {**receipt, "revision": 0, "free": free, "exited": {"active": None}},
+            )
+            path.with_suffix(".0").write_text(json.dumps(["standby", "boot", gpu]))
+
+            async def sample():
+                return {gpu: 90 if trace and trace[-1] == "sleep" else 30}
+
+            calibration = launcher._BootstrapHBM(sample, free)
+            identity = await launcher._prepare_instance(
+                _KEY, permit, SimpleNamespace(returncode=None), 5, calibration
+            )
+            assert trace == ["bind", "drain", "sleep", "wake", "activate", "finish"]
+            assert calibration.measurements == {
+                "cold_bytes": {gpu: 70},
+                "wake_bytes": {gpu: 60},
+                "parked_growth_bytes": {gpu: 10},
+            }
+            payload = {**receipt, "revision": 1, "instance_id": identity, "free": {gpu: 30}}
+            with pytest.raises(launcher.ControlError, match="Missing bootstrap HBM"):
+                await control.call("/switch/launched", payload)
+            assert (await tx.status("G"))["routes"] == {}
+            state = await control.call(
+                "/switch/launched", {**payload, "measured_hbm": calibration.measurements}
+            )
+            assert state["routes"] == {"active": "open"}
+            assert state["hbm_measurements"]["active"] == {
+                **calibration.measurements,
+                "instance_id": identity,
+            }
+            for revision, sources, targets in ((1, ["active"], []), (2, [], ["active"])):
+                op = f"switch-{revision}"
+                plan = dict(
+                    group="G",
+                    expected_revision=revision,
+                    operation_id=op,
+                    sources=sources,
+                    targets=targets,
+                )
+                state = await control.call("/switch", plan)
+                if targets:
+                    assert state["phase"] == "CHECK_CAPACITY"
+                    confirmation = dict(group="G", revision=state["revision"], operation_id=op)
+                    with pytest.raises(
+                        launcher.ControlError, match="below the per-GPU requirement"
+                    ):
+                        await control.call("/switch/capacity", {**confirmation, "free": {gpu: 64}})
+                    assert trace.count("wake") == 1
+                    state = await control.call(
+                        "/switch/capacity", {**confirmation, "free": {gpu: 65}}
+                    )
+                assert state["phase"] == "COMMITTED" and state["active"] == targets
+            state["instances"]["active"] = "replacement"
+            with pytest.raises(RuntimeError, match="current instance"):
+                SwitchTransactionCoordinator._wake_requirement(state, "active", template)
 
 
 def test_completion_lost_after_publication():

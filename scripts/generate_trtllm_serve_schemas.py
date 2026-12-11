@@ -34,10 +34,12 @@ _DYNAMIC_EPLB_PREFILL_SCHEMA = "DynamicEplbPrefill"
 SERVE_SCHEMA = "trtllm-serve-config.schema.json"
 DISAGG_SCHEMA = "trtllm-serve-disagg-config.schema.json"
 VISUAL_GEN_SCHEMA = "trtllm-serve-visual-gen-config.schema.json"
+SUPERVISOR_SCHEMA = "trtllm-supervisor-config.schema.json"
 _SCHEMA_COMMANDS = {
     SERVE_SCHEMA: "trtllm-serve --config",
     DISAGG_SCHEMA: "trtllm-serve disaggregated --config",
     VISUAL_GEN_SCHEMA: "trtllm-serve --visual_gen_args",
+    SUPERVISOR_SCHEMA: "trtllm-supervisor --config",
 }
 
 
@@ -965,6 +967,13 @@ def generate_visual_gen_schema() -> dict:
     return schema
 
 
+def generate_supervisor_schema() -> dict:
+    """Describe the fleet YAML consumed by the worker supervisor."""
+    from tensorrt_llm.commands.supervisor_config import FleetConfig
+
+    return _schema_for(FleetConfig)
+
+
 def _source_version() -> str:
     version_file = Path(__file__).resolve().parents[1] / "tensorrt_llm/version.py"
     version = runpy.run_path(str(version_file)).get("__version__")
@@ -1010,6 +1019,7 @@ def write_schemas(output_dir: Path, *, check: bool = False) -> list[Path]:
         SERVE_SCHEMA: generate_serve_schema(),
         DISAGG_SCHEMA: generate_disagg_schema(),
         VISUAL_GEN_SCHEMA: generate_visual_gen_schema(),
+        SUPERVISOR_SCHEMA: generate_supervisor_schema(),
     }
     if not check:
         output_dir.mkdir(parents=True, exist_ok=True)

@@ -3,8 +3,6 @@
 
 # Switch a worker group between prefill and decode
 
-The grouped fleet interface described here is proposed.
-
 One long-lived supervisor manages the whole fleet. Each group has its own allocation and can switch between the profiles listed under `group`. In this example, the `elastic` group switches eight GPUs between one TEP8 prefill worker and two TEP4 decode workers.
 
 ## Define the fleet
@@ -40,13 +38,17 @@ List any other groups in the same `instances` list. A group that always serves o
 
 ## Start the supervisor
 
-With the disaggregated coordinator running, start one supervisor inside the scheduler allocation. Set `MODEL` to the checkpoint path or model ID.
+Enable `enable_warm_switching: true` in the disaggregated frontend configuration. Configure the same etcd URI and cluster name in the frontend and the worker YAMLs. Set `TRTLLM_RUNTIME_CONTROL_API_KEY` to the same secret for the coordinator, supervisor, and operator commands. For the sample workers, replace the etcd hostname and set `disk_backup_dir` to a writable node-local directory with enough space for the parked workers.
+
+With the coordinator’s TCP management listener running, start one supervisor in the allocation. Set `MODEL` to the checkpoint path or model ID. On a single host the supervisor uses the visible GPUs. For a multi-node fleet, run it inside a Slurm allocation where `srun` can launch job steps and every node can read the worker YAMLs and model.
 
 ```bash
 trtllm-supervisor "$MODEL" --config fleet.yaml
 ```
 
-The supervisor selects the physical hosts and GPUs, retains the rank assignments, and reports the placement to the coordinator. It warms and parks both decode jobs before starting the primary prefill job. All three processes retain their own MPI worlds across switches.
+The supervisor selects the physical hosts and GPUs, retains the rank assignments, and reports the placement to the coordinator. It warms and parks both decode jobs before starting the primary prefill job. The three jobs keep their processes and MPI worlds across switches. The supervisor measures GPU memory during initial preparation and checks free memory again after parking the source of each switch.
+
+The commands here use the default coordinator address, `http://127.0.0.1:7999`. If the listener is elsewhere, pass `--coordinator http://HOST:PORT` to both the launch and switch commands. A disaggregated frontend with `num_workers: 2` and public port 8000 starts its coordinator on port 7999 by default.
 
 ## Request a switch
 
