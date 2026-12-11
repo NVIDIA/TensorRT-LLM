@@ -792,11 +792,11 @@ def _draft_config(mla=True):
 _HELIX = SimpleNamespace(has_cp_helix=lambda: True, helix_repurposed_cp_size=1)
 
 
-def _declare(*, draft, disagg=True, mapping=None, mla=True, kv_cache_config=None):
+def _declare(*, draft, disagg=True, mapping=None, mla=True, kv_cache_config=None, spec=None):
     return UnifiedDraftCacheMixin.unified_draft_cache_kwargs(
         model_engine=SimpleNamespace(model=SimpleNamespace(draft_model=draft)),
         draft_config=_draft_config(mla),
-        spec_config=_spec(),
+        spec_config=spec or _spec(),
         mapping=mapping or Mapping(),
         kv_cache_config=kv_cache_config,
         is_disagg=disagg,
@@ -826,6 +826,51 @@ def test_an_fp8_drafter_stores_fp8_context_kv():
     # test_a_context_only_drafter_hands_its_context_over_in_the_draft_layers.
     draft = _mla_drafter(context_kv_only=False)
     assert _declare(draft=draft)["draft_dtype"] == DataType.FP8
+
+
+# --- A standalone DSpark drafter: one [K | V] row per token and layer, declared as a single latent ---
+
+# The K3.1 GQA DSpark drafter: five layers of one row of 16 KV heads' 64-wide K and V per token.
+DSPARK_LAYERS = 5
+DSPARK_ROW = 2 * 16 * 64
+
+
+def _dspark_spec():
+    return SimpleNamespace(
+        spec_dec_mode=SimpleNamespace(
+            is_dflash=lambda: False, is_dspark=lambda: True, use_one_engine=lambda: True
+        ),
+        _use_shared_kv_cache=False,
+        max_draft_len=7,
+        attention_backend="VANILLA",
+    )
+
+
+def _dspark_drafter():
+    return SimpleNamespace(
+        _helix_mapping=None,
+        _kv_factor=1,
+        _num_attn_layers=DSPARK_LAYERS,
+        _head_dim=DSPARK_ROW,
+        fc=SimpleNamespace(weight=torch.empty(0, dtype=torch.bfloat16)),
+    )
+
+
+def test_an_aggregated_dspark_drafter_keeps_its_context_private():
+    assert _declare(draft=_dspark_drafter(), spec=_dspark_spec(), disagg=False) == {}
+
+
+@pytest.mark.parametrize(
+    "deployment",
+    [dict(disagg=False, mapping=_HELIX), dict(disagg=True)],
+    ids=["aggregated-helix", "disagg"],
+)
+def test_a_distributed_dspark_drafter_gets_draft_layers(deployment):
+    """Under helix and across disaggregated serving the drafter's rows are in the draft layers, as BF16
+    single latents of the row's width."""
+    kwargs = _declare(draft=_dspark_drafter(), spec=_dspark_spec(), **deployment)
+    assert (kwargs["draft_num_layers"], kwargs["draft_kv_factor"]) == (DSPARK_LAYERS, 1)
+    assert (kwargs["draft_head_dim"], kwargs["draft_dtype"]) == (DSPARK_ROW, DataType.BF16)
 
 
 # --- An MLA drafter that keeps its context in the unified draft cache when aggregated ---------
