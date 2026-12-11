@@ -125,6 +125,7 @@ l0_cpu:
   - unittest/_torch/misc/test_grammar_matcher.py
   - unittest/_torch/misc/test_guided_decoder_bitmask.py
   - unittest/_torch/misc/test_tekken_guided_decoding.py
+  - unittest/_torch/misc/test_fast_custom_op_grad_mode.py
   - unittest/_torch/models/checkpoints
   - unittest/_torch/modules
   - unittest/_torch/moe
