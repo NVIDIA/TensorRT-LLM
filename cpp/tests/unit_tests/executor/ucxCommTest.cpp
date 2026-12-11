@@ -62,6 +62,7 @@
 #endif // defined(__linux__)
 #include <cstring>
 #include <optional>
+#include <string_view>
 #include <thread>
 #include <ucp/api/ucp.h>
 #include <zmq.hpp>
@@ -123,6 +124,169 @@ void verifyHostTransfer(texec::kv_cache::ConnectionManager& senderMgr, texec::kv
     peerConn->recv(DataContext{0x74}, recvBuf.data(), recvBuf.size());
     EXPECT_EQ(recvBuf, sendBuf);
 }
+
+std::string serializeControlFrame(int32_t messageType, std::optional<std::string_view> workerAddress)
+{
+    std::string frame(sizeof(int32_t) + sizeof(uint8_t), '\0');
+    std::memcpy(frame.data(), &messageType, sizeof(messageType));
+    if (workerAddress.has_value())
+    {
+        frame[sizeof(int32_t)] = 1;
+        size_t const addrSize = workerAddress->size();
+        size_t const lenOffset = frame.size();
+        frame.resize(lenOffset + sizeof(size_t));
+        std::memcpy(frame.data() + lenOffset, &addrSize, sizeof(addrSize));
+        frame.append(workerAddress->data(), workerAddress->size());
+    }
+    return frame;
+}
+
+struct RawUcpPeer
+{
+    ucp_context_h context{nullptr};
+    ucp_worker_h worker{nullptr};
+    ucp_address_t* address{nullptr};
+    size_t addressLen{0};
+
+    RawUcpPeer()
+    {
+        ucp_config_t* config = nullptr;
+        TLLM_CHECK_WITH_INFO(ucp_config_read(nullptr, nullptr, &config) == UCS_OK, "ucp_config_read failed");
+        ucp_params_t params{};
+        params.field_mask = UCP_PARAM_FIELD_FEATURES;
+        params.features = UCP_FEATURE_TAG;
+        ucs_status_t status = ucp_init(&params, config, &context);
+        ucp_config_release(config);
+        TLLM_CHECK_WITH_INFO(status == UCS_OK, "ucp_init failed");
+
+        ucp_worker_params_t workerParams{};
+        workerParams.field_mask = UCP_WORKER_PARAM_FIELD_THREAD_MODE;
+        workerParams.thread_mode = UCS_THREAD_MODE_SINGLE;
+        status = ucp_worker_create(context, &workerParams, &worker);
+        if (status != UCS_OK)
+        {
+            ucp_cleanup(context);
+            context = nullptr;
+            TLLM_THROW("ucp_worker_create failed");
+        }
+
+        status = ucp_worker_get_address(worker, &address, &addressLen);
+        if (status != UCS_OK)
+        {
+            ucp_worker_destroy(worker);
+            worker = nullptr;
+            ucp_cleanup(context);
+            context = nullptr;
+            TLLM_THROW("ucp_worker_get_address failed");
+        }
+    }
+
+    ~RawUcpPeer()
+    {
+        if (address != nullptr && worker != nullptr)
+        {
+            ucp_worker_release_address(worker, address);
+        }
+        if (worker != nullptr)
+        {
+            ucp_worker_destroy(worker);
+        }
+        if (context != nullptr)
+        {
+            ucp_cleanup(context);
+        }
+    }
+
+    std::string addressString() const
+    {
+        return std::string(reinterpret_cast<char const*>(address), addressLen);
+    }
+
+    ucs_status_t closeEndpoint(ucp_ep_h& ep) const
+    {
+        if (ep == nullptr)
+        {
+            return UCS_OK;
+        }
+        ucp_request_param_t closeParam{};
+        closeParam.op_attr_mask = UCP_OP_ATTR_FIELD_FLAGS;
+        closeParam.flags = UCP_EP_CLOSE_FLAG_FORCE;
+        ucs_status_ptr_t closeReq = ucp_ep_close_nbx(ep, &closeParam);
+        ep = nullptr;
+        if (!UCS_PTR_IS_PTR(closeReq))
+        {
+            return UCS_PTR_STATUS(closeReq);
+        }
+        while (ucp_request_check_status(closeReq) == UCS_INPROGRESS)
+        {
+            ucp_worker_progress(worker);
+        }
+        ucs_status_t const status = ucp_request_check_status(closeReq);
+        ucp_request_free(closeReq);
+        return status;
+    }
+
+    ucs_status_t waitRequest(ucs_status_ptr_t req, std::chrono::seconds timeout, ucp_ep_h* epOnTimeout = nullptr) const
+    {
+        if (!UCS_PTR_IS_PTR(req))
+        {
+            return UCS_PTR_STATUS(req);
+        }
+        auto const deadline = std::chrono::steady_clock::now() + timeout;
+        ucs_status_t status = ucp_request_check_status(req);
+        while (status == UCS_INPROGRESS && std::chrono::steady_clock::now() < deadline)
+        {
+            ucp_worker_progress(worker);
+            status = ucp_request_check_status(req);
+        }
+        if (status == UCS_INPROGRESS)
+        {
+            ucp_request_cancel(worker, req);
+            if (epOnTimeout != nullptr && *epOnTimeout != nullptr)
+            {
+                (void) closeEndpoint(*epOnTimeout);
+            }
+            while (ucp_request_check_status(req) == UCS_INPROGRESS)
+            {
+                ucp_worker_progress(worker);
+            }
+            ucp_request_free(req);
+            return UCS_ERR_TIMED_OUT;
+        }
+        ucp_request_free(req);
+        return status;
+    }
+};
+
+#if defined(__linux__)
+struct ScopedEnvVar
+{
+    char const* name;
+    std::optional<std::string> previous;
+
+    ScopedEnvVar(char const* envName, char const* value)
+        : name(envName)
+    {
+        if (char const* oldVal = std::getenv(name); oldVal != nullptr)
+        {
+            previous = oldVal;
+        }
+        setenv(name, value, 1);
+    }
+
+    ~ScopedEnvVar()
+    {
+        if (previous.has_value())
+        {
+            setenv(name, previous->c_str(), 1);
+        }
+        else
+        {
+            unsetenv(name);
+        }
+    }
+};
+#endif // defined(__linux__)
 
 #endif // defined(TEST_UCX_ZMQ_AVAILABLE)
 
@@ -258,7 +422,9 @@ TEST_F(UcxCommTest, InvalidControlMessagesKeepListenerRunning)
         reqSocket.set(zmq::sockopt::sndtimeo, 5000);
         reqSocket.connect(endpoint);
 
-        auto sendAndExpectEmptyReply = [&](std::vector<std::string> const& frames)
+        std::string const expectedRejectReply = serializeControlFrame(2, std::nullopt);
+
+        auto sendAndExpectRejectReply = [&](std::vector<std::string> const& frames)
         {
             for (size_t idx = 0; idx < frames.size(); ++idx)
             {
@@ -267,13 +433,34 @@ TEST_F(UcxCommTest, InvalidControlMessagesKeepListenerRunning)
             }
             zmq::message_t reply;
             ASSERT_TRUE(reqSocket.recv(reply).has_value());
-            EXPECT_EQ(reply.size(), 0U);
+            EXPECT_FALSE(reply.more());
+            EXPECT_EQ(std::string_view(static_cast<char const*>(reply.data()), reply.size()), expectedRejectReply);
             EXPECT_TRUE(connectionManager->isRunning());
         };
 
-        sendAndExpectEmptyReply({""});
-        sendAndExpectEmptyReply({"invalid"});
-        sendAndExpectEmptyReply({"part1", "part2"});
+        sendAndExpectRejectReply({""});
+        sendAndExpectRejectReply({"invalid"});
+        RawUcpPeer dummyPeer;
+        std::string const validRequestFrame = serializeControlFrame(1, dummyPeer.addressString());
+        sendAndExpectRejectReply({"part1", validRequestFrame});
+
+        // Paired control: the same valid frame sent alone gets a single-frame SERVER_WORKER_ADDRESS reply with an
+        // address.
+        ASSERT_TRUE(reqSocket.send(zmq::buffer(validRequestFrame), zmq::send_flags::none).has_value());
+        zmq::message_t validReply;
+        ASSERT_TRUE(reqSocket.recv(validReply).has_value());
+        EXPECT_FALSE(validReply.more());
+        constexpr size_t kAddrLenOffset = sizeof(int32_t) + sizeof(uint8_t);
+        ASSERT_GE(validReply.size(), kAddrLenOffset + sizeof(size_t));
+        int32_t replyType = 0;
+        std::memcpy(&replyType, validReply.data(), sizeof(replyType));
+        EXPECT_EQ(replyType, 2);
+        EXPECT_EQ(static_cast<uint8_t>(static_cast<char const*>(validReply.data())[sizeof(int32_t)]), 1U);
+        size_t replyAddrLen = 0;
+        std::memcpy(&replyAddrLen, static_cast<char const*>(validReply.data()) + kAddrLenOffset, sizeof(replyAddrLen));
+        EXPECT_GT(replyAddrLen, 0U);
+        EXPECT_EQ(validReply.size(), kAddrLenOffset + sizeof(size_t) + replyAddrLen);
+        EXPECT_TRUE(connectionManager->isRunning());
 
         auto peerConnectionManager = makeOneUcxConnectionManager();
         ASSERT_NE(peerConnectionManager, nullptr);
@@ -308,10 +495,14 @@ TEST_F(UcxCommTest, RequesterRecoversFromInvalidReply)
         std::memcpy(truncatedBodyReply.data() + sizeof(int32_t) + sizeof(uint8_t), &declaredLen, sizeof(declaredLen));
         truncatedBodyReply.append("test");
 
+        RawUcpPeer dummyPeer;
+        std::string const validServerReply = serializeControlFrame(serverReplyType, dummyPeer.addressString());
+        std::string const rejectReply = serializeControlFrame(serverReplyType, std::nullopt);
         std::vector<std::vector<std::string>> replies = {
             {""},
+            {rejectReply},
             {truncatedBodyReply},
-            {"part1", "part2"},
+            {validServerReply, "extra"},
         };
 
         zmq::context_t mockCtx;
@@ -386,7 +577,22 @@ TEST_F(UcxCommTest, RequesterRecoversFromInvalidReply)
         texec::kv_cache::CommState badPeerState({texec::kv_cache::SocketState{mockPort, "127.0.0.1"}}, 0);
         for (size_t idx = 0; idx < replies.size(); ++idx)
         {
-            EXPECT_THROW((void) requester->getConnections(badPeerState), std::exception);
+            if (replies[idx].size() > 1)
+            {
+                try
+                {
+                    (void) requester->getConnections(badPeerState);
+                    ADD_FAILURE() << "Expected multipart reply rejection";
+                }
+                catch (std::exception const& err)
+                {
+                    EXPECT_NE(std::string(err.what()).find("multipart"), std::string::npos) << err.what();
+                }
+            }
+            else
+            {
+                EXPECT_THROW((void) requester->getConnections(badPeerState), std::exception);
+            }
         }
         mockServer.join();
         EXPECT_FALSE(mockFailed.load(std::memory_order_acquire)) << mockError;
@@ -431,9 +637,7 @@ TEST_F(UcxCommTest, ShutdownCancelsUnfinishedHandshake)
         ASSERT_NE(colonPos, std::string::npos);
         uint16_t const capturePort = static_cast<uint16_t>(std::stoi(captureEndpoint.substr(colonPos + 1)));
 
-        std::string nonServerReply(sizeof(int32_t) + sizeof(uint8_t), '\0');
-        int32_t const getWorkerAddrType = 1;
-        std::memcpy(nonServerReply.data(), &getWorkerAddrType, sizeof(getWorkerAddrType));
+        std::string const nonServerReply = serializeControlFrame(1, std::nullopt);
 
         std::string capturedRequest;
         std::thread captureThread(
@@ -532,99 +736,9 @@ TEST_F(UcxCommTest, ShutdownReleasesDeferredSendResources)
 #else
     try
     {
-        struct ScopedEnvVar
-        {
-            char const* name;
-            std::optional<std::string> previous;
-
-            ScopedEnvVar(char const* envName, char const* value)
-                : name(envName)
-            {
-                if (char const* oldVal = std::getenv(name); oldVal != nullptr)
-                {
-                    previous = oldVal;
-                }
-                setenv(name, value, 1);
-            }
-
-            ~ScopedEnvVar()
-            {
-                if (previous.has_value())
-                {
-                    setenv(name, previous->c_str(), 1);
-                }
-                else
-                {
-                    unsetenv(name);
-                }
-            }
-        };
-
         constexpr int kMeasuredIterations = 3;
         int liveUcxDelta = 0;
         int fdsAfterWarmup = -1;
-
-        struct RawUcpPeer
-        {
-            ucp_context_h context{nullptr};
-            ucp_worker_h worker{nullptr};
-            ucp_address_t* address{nullptr};
-            size_t addressLen{0};
-
-            RawUcpPeer()
-            {
-                ucp_config_t* config = nullptr;
-                TLLM_CHECK_WITH_INFO(ucp_config_read(nullptr, nullptr, &config) == UCS_OK, "ucp_config_read failed");
-                ucp_params_t params{};
-                params.field_mask = UCP_PARAM_FIELD_FEATURES;
-                params.features = UCP_FEATURE_TAG;
-                ucs_status_t status = ucp_init(&params, config, &context);
-                ucp_config_release(config);
-                TLLM_CHECK_WITH_INFO(status == UCS_OK, "ucp_init failed");
-
-                ucp_worker_params_t workerParams{};
-                workerParams.field_mask = UCP_WORKER_PARAM_FIELD_THREAD_MODE;
-                workerParams.thread_mode = UCS_THREAD_MODE_SINGLE;
-                status = ucp_worker_create(context, &workerParams, &worker);
-                if (status != UCS_OK)
-                {
-                    ucp_cleanup(context);
-                    context = nullptr;
-                    TLLM_THROW("ucp_worker_create failed");
-                }
-
-                status = ucp_worker_get_address(worker, &address, &addressLen);
-                if (status != UCS_OK)
-                {
-                    ucp_worker_destroy(worker);
-                    worker = nullptr;
-                    ucp_cleanup(context);
-                    context = nullptr;
-                    TLLM_THROW("ucp_worker_get_address failed");
-                }
-            }
-
-            ~RawUcpPeer()
-            {
-                if (address != nullptr && worker != nullptr)
-                {
-                    ucp_worker_release_address(worker, address);
-                }
-                if (worker != nullptr)
-                {
-                    ucp_worker_destroy(worker);
-                }
-                if (context != nullptr)
-                {
-                    ucp_cleanup(context);
-                }
-            }
-
-            std::string addressString() const
-            {
-                return std::string(reinterpret_cast<char const*>(address), addressLen);
-            }
-        };
 
         for (int iter = 0; iter <= kMeasuredIterations; ++iter)
         {
@@ -643,16 +757,7 @@ TEST_F(UcxCommTest, ShutdownReleasesDeferredSendResources)
                 liveUcxDelta = countOpenFds() - fdsBeforePeer;
                 ASSERT_GT(liveUcxDelta, 0);
             }
-            auto const peerAddrStr = peer->addressString();
-
-            std::string requestFrame(sizeof(int32_t) + sizeof(uint8_t) + sizeof(size_t), '\0');
-            int32_t const getWorkerAddrType = 1;
-            uint8_t const hasAddress = 1;
-            size_t const addrSize = peerAddrStr.size();
-            std::memcpy(requestFrame.data(), &getWorkerAddrType, sizeof(getWorkerAddrType));
-            requestFrame[sizeof(int32_t)] = static_cast<char>(hasAddress);
-            std::memcpy(requestFrame.data() + sizeof(int32_t) + sizeof(uint8_t), &addrSize, sizeof(addrSize));
-            requestFrame.append(peerAddrStr);
+            std::string const requestFrame = serializeControlFrame(1, peer->addressString());
 
             auto const& responderState = responder->getCommState();
             ASSERT_TRUE(responderState.isSocketState());
@@ -703,6 +808,143 @@ TEST_F(UcxCommTest, ShutdownReleasesDeferredSendResources)
         EXPECT_LT(fdsAfterMeasured - fdsAfterWarmup, liveUcxDelta)
             << "liveUcxDelta=" << liveUcxDelta << " fdsAfterWarmup=" << fdsAfterWarmup
             << " fdsAfterMeasured=" << fdsAfterMeasured;
+    }
+    catch (std::exception const& e)
+    {
+        std::string error = e.what();
+        if (error.find("UCX wrapper library is not open correctly") != std::string::npos
+            || error.find("Unable to load UCX wrapper library symbol") != std::string::npos)
+        {
+            GTEST_SKIP() << "UCX wrapper library is not open correctly. Skip this test case.";
+        }
+
+        throw;
+    }
+#endif // !defined(__linux__)
+}
+
+TEST_F(UcxCommTest, RecvConnectPendingFutureAllowsAdmissionAndCancellation)
+{
+#if !defined(__linux__)
+    GTEST_SKIP() << "Rendezvous env setup requires POSIX setenv on Linux.";
+#else
+    try
+    {
+        auto responder = makeOneUcxConnectionManager();
+        ASSERT_NE(responder, nullptr);
+
+        std::unique_ptr<RawUcpPeer> stalledPeer;
+        {
+            ScopedEnvVar rndvGuard("UCX_RNDV_THRESH", "0");
+            stalledPeer = std::make_unique<RawUcpPeer>();
+        }
+        std::string const requestFrame = serializeControlFrame(1, stalledPeer->addressString());
+
+        auto const& responderState = responder->getCommState();
+        ASSERT_TRUE(responderState.isSocketState());
+        auto const& socketState = responderState.getSocketState().at(responderState.getSelfIdx());
+        auto const host
+            = socketState.mIp.find(':') == std::string::npos ? socketState.mIp : "[" + socketState.mIp + "]";
+        auto const responderEndpoint = "tcp://" + host + ":" + std::to_string(socketState.mPort);
+
+        zmq::context_t clientCtx;
+        zmq::socket_t reqSocket(clientCtx, zmq::socket_type::req);
+        reqSocket.set(zmq::sockopt::ipv6, 1);
+        reqSocket.set(zmq::sockopt::linger, 0);
+        reqSocket.set(zmq::sockopt::rcvtimeo, 5000);
+        reqSocket.set(zmq::sockopt::sndtimeo, 5000);
+        reqSocket.connect(responderEndpoint);
+
+        ASSERT_TRUE(reqSocket.send(zmq::buffer(requestFrame), zmq::send_flags::none).has_value());
+        zmq::message_t reply;
+        ASSERT_TRUE(reqSocket.recv(reply).has_value());
+        reqSocket.close();
+        clientCtx.close();
+
+        constexpr size_t kAddrLenOffset = sizeof(int32_t) + sizeof(uint8_t);
+        ASSERT_GE(reply.size(), kAddrLenOffset + sizeof(size_t));
+        size_t responderAddrLen = 0;
+        std::memcpy(
+            &responderAddrLen, static_cast<char const*>(reply.data()) + kAddrLenOffset, sizeof(responderAddrLen));
+        ASSERT_GT(responderAddrLen, 0U);
+        ASSERT_EQ(reply.size(), kAddrLenOffset + sizeof(size_t) + responderAddrLen);
+        std::string const responderAddr(
+            static_cast<char const*>(reply.data()) + kAddrLenOffset + sizeof(size_t), responderAddrLen);
+
+        // Receive responder's handshake connectionId on ResponserTag (0xF1) without sending back RequesterTag,
+        // keeping responder's connection future unfinished.
+        constexpr ucp_tag_t kResponderHandshakeTag = 0xF1;
+        uint64_t responderConnId = 0;
+        ucp_request_param_t recvParam{};
+        ucs_status_ptr_t recvStatus = ucp_tag_recv_nbx(stalledPeer->worker, &responderConnId, sizeof(responderConnId),
+            kResponderHandshakeTag, ~ucp_tag_t{0}, &recvParam);
+        ASSERT_EQ(stalledPeer->waitRequest(recvStatus, std::chrono::seconds(10)), UCS_OK);
+        ASSERT_NE(responderConnId, 0U);
+
+        ucp_ep_params_t epParams{};
+        epParams.field_mask
+            = UCP_EP_PARAM_FIELD_REMOTE_ADDRESS | UCP_EP_PARAM_FIELD_ERR_HANDLING_MODE | UCP_EP_PARAM_FIELD_ERR_HANDLER;
+        epParams.address = reinterpret_cast<ucp_address_t const*>(responderAddr.data());
+        epParams.err_mode = UCP_ERR_HANDLING_MODE_PEER;
+        epParams.err_handler.cb = [](void*, ucp_ep_h, ucs_status_t) {};
+        epParams.err_handler.arg = nullptr;
+        ucp_ep_h peerEp = nullptr;
+        ASSERT_EQ(ucp_ep_create(stalledPeer->worker, &epParams, &peerEp), UCS_OK);
+
+        struct EpGuard
+        {
+            RawUcpPeer const& peer;
+            ucp_ep_h& ep;
+
+            ~EpGuard()
+            {
+                (void) peer.closeEndpoint(ep);
+            }
+        } peerEpGuard{*stalledPeer, peerEp};
+
+        constexpr uint64_t kPendingTestTag = 0x75;
+        TransceiverTag::Id const sendId = TransceiverTag::Id::REQUEST_SEND;
+        std::atomic<bool> transferTerminate{false};
+        TransceiverTag::Id recvId = TransceiverTag::Id::TERMINATION;
+        auto recvConnectFuture = std::async(std::launch::async,
+            [&]() {
+                return responder->recvConnect(DataContext{kPendingTestTag, transferTerminate}, &recvId, sizeof(recvId));
+            });
+
+        struct TerminateGuard
+        {
+            std::atomic<bool>& flag;
+
+            ~TerminateGuard()
+            {
+                flag.store(true, std::memory_order_relaxed);
+            }
+        } terminateGuard{transferTerminate};
+
+        // Send a sendConnectionId payload under UCX_RNDV_THRESH=0 so responder's tagRecv receives
+        // responderConnId; recvId == sendId after cancellation confirms termination occurred in the
+        // pending-future wait rather than the initial tagRecv wait.
+        std::vector<char> sendConnPayload(sizeof(sendId) + sizeof(responderConnId), '\0');
+        std::memcpy(sendConnPayload.data(), &sendId, sizeof(sendId));
+        std::memcpy(sendConnPayload.data() + sizeof(sendId), &responderConnId, sizeof(responderConnId));
+
+        ucp_request_param_t sendParam{};
+        ucs_status_ptr_t sendStatus
+            = ucp_tag_send_nbx(peerEp, sendConnPayload.data(), sendConnPayload.size(), kPendingTestTag, &sendParam);
+        ASSERT_EQ(stalledPeer->waitRequest(sendStatus, std::chrono::seconds(10), &peerEp), UCS_OK);
+
+        // Unrelated connection admission and transfer must succeed while responderConnId stays unfinished.
+        auto healthyPeer = makeOneUcxConnectionManager();
+        ASSERT_NE(healthyPeer, nullptr);
+        verifyHostTransfer(*healthyPeer, *responder);
+
+        // Transfer termination must release the consumer waiting on the unfinished connection future.
+        EXPECT_EQ(recvConnectFuture.wait_for(std::chrono::milliseconds(100)), std::future_status::timeout);
+        transferTerminate.store(true, std::memory_order_relaxed);
+        ASSERT_EQ(recvConnectFuture.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+        EXPECT_EQ(recvConnectFuture.get(), nullptr);
+        EXPECT_EQ(recvId, sendId);
+        EXPECT_EQ(stalledPeer->closeEndpoint(peerEp), UCS_OK);
     }
     catch (std::exception const& e)
     {

@@ -48,7 +48,7 @@ private:
     std::vector<std::shared_ptr<ucxx::Worker>> mWorkersPool;
     std::string mWorkerAddress;
     std::map<UcxConnection::ConnectionIdType, std::shared_ptr<UcxConnection>> mConnections;
-    std::map<UcxConnection::ConnectionIdType, std::future<void>> mConnectionFutures;
+    std::map<UcxConnection::ConnectionIdType, std::shared_future<void>> mConnectionFutures;
     std::mutex mConnectionsMutex;
     std::mutex mConnectionFuturesMutex;
     std::unordered_map<std::string, uint64_t> mAddressToConnectionId;

@@ -392,6 +392,8 @@ UcxConnectionManager::UcxConnectionManager()
         TLLM_CHECK_WITH_INFO(!mWorkerAddress.empty(), "UCX worker address is empty");
         std::string serverReplyPayload = UcxCmMessage::serializeToString(
             UcxCmMessage(UcxCmMessage::MessageType::SERVER_WORKER_ADDRESS, mWorkerAddress));
+        std::string rejectReplyPayload = UcxCmMessage::serializeToString(
+            UcxCmMessage(UcxCmMessage::MessageType::SERVER_WORKER_ADDRESS, std::nullopt));
 
         mZmqRepSocket = zmq::socket_t(mZmqContext, zmq::socket_type::rep);
         mZmqRepSocket.set(zmq::sockopt::sndhwm, 1000);
@@ -485,7 +487,8 @@ UcxConnectionManager::UcxConnectionManager()
         TLLM_LOG_DEBUG(mRank, " ***** UCX    mCommState: %s", mCommState.toString().c_str());
 
         mZmqRepThread = std::thread(
-            [this, serverReplyPayload = std::move(serverReplyPayload)]()
+            [this, serverReplyPayload = std::move(serverReplyPayload),
+                rejectReplyPayload = std::move(rejectReplyPayload)]()
             {
                 struct RunningGuard
                 {
@@ -606,8 +609,7 @@ UcxConnectionManager::UcxConnectionManager()
                             break;
                         }
 
-                        static std::string const kEmptyReply;
-                        std::string const* replyPayload = &kEmptyReply;
+                        std::string const* replyPayload = &rejectReplyPayload;
                         struct StartGateGuard
                         {
                             std::optional<std::promise<bool>> gate;
@@ -719,7 +721,7 @@ UcxConnectionManager::~UcxConnectionManager()
         }
     }
 
-    std::map<UcxConnection::ConnectionIdType, std::future<void>> pendingFutures;
+    std::map<UcxConnection::ConnectionIdType, std::shared_future<void>> pendingFutures;
     {
         std::scoped_lock lock(mConnectionFuturesMutex);
         pendingFutures.swap(mConnectionFutures);
@@ -738,6 +740,7 @@ UcxConnectionManager::~UcxConnectionManager()
             }
         }
     }
+    pendingFutures.clear();
 
     for (auto& [connId, endpoint] : pendingEndpoints)
     {
@@ -768,7 +771,7 @@ void UcxConnectionManager::scheduleResponderConnection(
     std::scoped_lock lock(mConnectionFuturesMutex, mResponderHandshakeMutex);
     TLLM_CHECK_WITH_INFO(!mResponderShuttingDown, "UCX connection manager is shutting down");
 
-    auto [futureIt, futureInserted] = mConnectionFutures.emplace(connectionId, std::future<void>{});
+    auto [futureIt, futureInserted] = mConnectionFutures.emplace(connectionId, std::shared_future<void>{});
     TLLM_CHECK(futureInserted);
     try
     {
@@ -776,6 +779,7 @@ void UcxConnectionManager::scheduleResponderConnection(
         futureIt->second = std::async(std::launch::async,
             [this, connectionId, ep = std::move(newEp), signal = std::move(startSignal)]() mutable
             {
+                auto localEp = std::move(ep);
                 struct PendingCleanup
                 {
                     UcxConnectionManager* manager;
@@ -793,10 +797,10 @@ void UcxConnectionManager::scheduleResponderConnection(
                     return;
                 }
                 std::shared_ptr<UcxConnection> connection
-                    = std::make_shared<UcxConnection>(connectionId, ep, this, false);
+                    = std::make_shared<UcxConnection>(connectionId, std::move(localEp), this, false);
                 std::scoped_lock connLock(mConnectionsMutex);
                 mConnections.emplace(connectionId, std::move(connection));
-            });
+            }).share();
     }
     catch (...)
     {
@@ -933,16 +937,33 @@ Connection const* UcxConnectionManager::recvConnect(DataContext const& ctx, void
     memcpy(data, state->mBuffer.data(), size);
     UcxConnection::ConnectionIdType connectionId
         = *reinterpret_cast<UcxConnection::ConnectionIdType*>(state->mBuffer.data() + size);
+    std::shared_future<void> connectionFuture;
     {
         std::scoped_lock lock(mConnectionFuturesMutex);
         auto it = mConnectionFutures.find(connectionId);
         TLLM_CHECK_WITH_INFO(it != mConnectionFutures.end(),
             "connectionFuture not found In recvConnect connectionId : %lu , worldRank: %d", connectionId, mRank);
-        if (it->second.valid())
+        connectionFuture = it->second;
+    }
+    if (connectionFuture.valid())
+    {
+        auto const& terminate = ctx.getTransferTerminate();
+        while (connectionFuture.wait_for(std::chrono::milliseconds(100)) != std::future_status::ready)
         {
-            // wait for the connection to be created
-            it->second.get();
+            if (terminate.load())
+            {
+                return nullptr;
+            }
         }
+        {
+            std::scoped_lock lock(mConnectionFuturesMutex);
+            auto it = mConnectionFutures.find(connectionId);
+            if (it != mConnectionFutures.end())
+            {
+                it->second = std::shared_future<void>{};
+            }
+        }
+        connectionFuture.get();
     }
     std::scoped_lock lock(mConnectionsMutex);
     TLLM_CHECK_WITH_INFO(mConnections.find(connectionId) != mConnections.end(),
