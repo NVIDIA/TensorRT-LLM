@@ -20,14 +20,13 @@ import functools
 @functools.cache
 def _cluster_limits(device_index: int) -> tuple[int, int]:
     """Return single-CTA occupancy and the largest launchable CTA cluster."""
-    import torch
     import cutlass.utils as utils
+    import torch
     from cuda.bindings import driver as cuda_drv
 
-    with torch.cuda.device(device_index):
-        # HardwareInfo must first see a live primary context. Do this only on
-        # cache misses; new plan shapes reuse the device's occupancy result.
-        torch.empty(0, device="cuda")
+    from tensorrt_llm._torch.cute_dsl_utils import ensure_cuda_context
+
+    with ensure_cuda_context(device_index), torch.cuda.device(device_index):
         stream = cuda_drv.CUstream(torch.cuda.current_stream().cuda_stream)
         info = utils.HardwareInfo(device_index)
         single_cta = info.get_max_active_clusters(1, stream)
@@ -43,16 +42,18 @@ def _cluster_limits(device_index: int) -> tuple[int, int]:
 
 @functools.cache
 def _query_max_active_clusters(device_index: int, cluster_size: int) -> int:
-    import torch
     import cutlass.utils as utils
+    import torch
     from cuda.bindings import driver as cuda_drv
+
+    from tensorrt_llm._torch.cute_dsl_utils import ensure_cuda_context
 
     single_cta, max_cluster_size = _cluster_limits(device_index)
     if cluster_size == 1:
         return single_cta
     if cluster_size > max_cluster_size:
         return 0
-    with torch.cuda.device(device_index):
+    with ensure_cuda_context(device_index), torch.cuda.device(device_index):
         stream = cuda_drv.CUstream(torch.cuda.current_stream().cuda_stream)
         return int(
             utils.HardwareInfo(device_index).get_max_active_clusters(

@@ -67,14 +67,48 @@ def test_cluster_limit_is_cached_per_device(monkeypatch: pytest.MonkeyPatch) -> 
 
 @skip_pre_blackwell
 def test_cluster_limit_query_without_prior_cuda_context() -> None:
-    """Cluster-limit discovery via ``HardwareInfo._get_device_function`` must succeed in a
-    fresh process before any CUDA tensor initializes a thread-local CUDA context."""
+    """Cluster-limit discovery via ``HardwareInfo._get_device_function`` and PrimTS
+    ``_cluster_limits`` must succeed without a prior thread-local CUDA context and restore
+    the caller's null context."""
     pytest.importorskip("cutlass")
     script = """
+import threading
+import traceback
+import torch
+from cuda.bindings import driver
+from tensorrt_llm._torch.attention.backends.prims_ts import _hardware
 from tensorrt_llm._torch.kernels.blackwell.top_k import single_pass_multi_cta_radix_topk_cluster
 
 limit = single_pass_multi_cta_radix_topk_cluster._query_max_cluster_size()
 assert limit > 0, limit
+
+# Populate PyTorch CUDA on main thread so a fresh worker starts without a bound context.
+buf = torch.empty(1, device="cuda:0")
+del buf
+
+results = []
+errors = []
+
+def worker():
+    try:
+        err, ctx_before = driver.cuCtxGetCurrent()
+        assert err == driver.CUresult.CUDA_SUCCESS and (ctx_before is None or int(ctx_before) == 0)
+        single_cta, max_cluster = _hardware._cluster_limits(0)
+        assert single_cta > 0 and max_cluster > 0, (single_cta, max_cluster)
+        clusters_2 = _hardware._query_max_active_clusters(0, 2)
+        assert clusters_2 > 0, clusters_2
+        err_after, ctx_after = driver.cuCtxGetCurrent()
+        assert err_after == driver.CUresult.CUDA_SUCCESS and (ctx_after is None or int(ctx_after) == 0)
+        results.append((single_cta, max_cluster, clusters_2))
+    except Exception:
+        errors.append(traceback.format_exc())
+
+thread = threading.Thread(target=worker, daemon=True)
+thread.start()
+thread.join(timeout=30)
+assert not thread.is_alive()
+assert not errors, errors
+assert len(results) == 1
 """
     proc = subprocess.run(
         [sys.executable, "-c", script],

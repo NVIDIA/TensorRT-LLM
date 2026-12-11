@@ -39,6 +39,50 @@ index 99fc67c45b5b3065a645c03c964d65ffe4bbbd78..e1f23f418e3c8e1dfd203ae8f35d6c20
          _compile_in_process,
          build_and_load_cute_dsl_kernel,
      )
+diff --git a/_hardware.py b/_hardware.py
+index aec4100ca07b08613035aa210ea4391a8a8d0cd0..e8647c8e909b321822b91810210d340e2ace825e 100644
+--- a/_hardware.py
++++ b/_hardware.py
+@@ -20,14 +20,13 @@ import functools
+ @functools.cache
+ def _cluster_limits(device_index: int) -> tuple[int, int]:
+     """Return single-CTA occupancy and the largest launchable CTA cluster."""
+-    import torch
+     import cutlass.utils as utils
++    import torch
+     from cuda.bindings import driver as cuda_drv
+ 
+-    with torch.cuda.device(device_index):
+-        # HardwareInfo must first see a live primary context. Do this only on
+-        # cache misses; new plan shapes reuse the device's occupancy result.
+-        torch.empty(0, device="cuda")
++    from tensorrt_llm._torch.cute_dsl_utils import ensure_cuda_context
++
++    with ensure_cuda_context(device_index), torch.cuda.device(device_index):
+         stream = cuda_drv.CUstream(torch.cuda.current_stream().cuda_stream)
+         info = utils.HardwareInfo(device_index)
+         single_cta = info.get_max_active_clusters(1, stream)
+@@ -43,16 +42,18 @@ def _cluster_limits(device_index: int) -> tuple[int, int]:
+ 
+ @functools.cache
+ def _query_max_active_clusters(device_index: int, cluster_size: int) -> int:
+-    import torch
+     import cutlass.utils as utils
++    import torch
+     from cuda.bindings import driver as cuda_drv
+ 
++    from tensorrt_llm._torch.cute_dsl_utils import ensure_cuda_context
++
+     single_cta, max_cluster_size = _cluster_limits(device_index)
+     if cluster_size == 1:
+         return single_cta
+     if cluster_size > max_cluster_size:
+         return 0
+-    with torch.cuda.device(device_index):
++    with ensure_cuda_context(device_index), torch.cuda.device(device_index):
+         stream = cuda_drv.CUstream(torch.cuda.current_stream().cuda_stream)
+         return int(
+             utils.HardwareInfo(device_index).get_max_active_clusters(
 diff --git a/block_sparse.py b/block_sparse.py
 index 4769d6b6a8c6009b22abf1850fb7f2df68216f8e..5ac63fcca05d8668e4367d0843c4c6d53e46175d 100644
 --- a/block_sparse.py
@@ -210,7 +254,7 @@ index a6a4261ca8ad3aecf065f8a4c36fca327f307dbc..7b553b20c6d9c924a08db08235b0dbc5
  from .gather import _address, gather4, select_gather_map
  from ...fmha_decode.fmha_decode_resources.tmem_transformed_kv import (
 diff --git a/mla_decode.py b/mla_decode.py
-index 01ea4370cdc6ed2e6b218227dac4546b7071c268..f23422bdec0870a68f9736878c77db2b5015b367 100644
+index 751636bc709ec11fdd40825e8a96497dafce1673..e53558dd9b8552ff330fc54357984c844bc25a99 100644
 --- a/mla_decode.py
 +++ b/mla_decode.py
 @@ -1,3 +1,4 @@
