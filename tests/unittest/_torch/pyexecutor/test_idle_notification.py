@@ -44,6 +44,17 @@ def _socket_paths_allowed(monkeypatch):
     monkeypatch.setattr(_remote_wake, "refused_egress", lambda *args, **kwargs: None)
 
 
+@pytest.fixture(autouse=True)
+def _own_retained_lists(monkeypatch):
+    """Each test gets its own retained communicators and unmet meetings, and leaves the process's
+    lists as they were: every runtime keeps its communicator, and a teardown meeting that timed
+    out its barrier, for the process's life."""
+    from tensorrt_llm._torch.pyexecutor import idle_notification_runtime as runtime
+
+    monkeypatch.setattr(runtime, "_RETAINED_COMMS", [])
+    monkeypatch.setattr(runtime, "_UNMET_MEETINGS", [])
+
+
 def test_ready_requests_keep_one_count_and_do_not_notify() -> None:
     send, receive, fetch = Mock(), Mock(), Mock()
     broadcast = Mock(return_value=1)
@@ -265,6 +276,39 @@ def test_request_broadcaster_defers_fetch_and_preserves_payload_path() -> None:
     assert [call.args[0] for call in broadcaster._broadcast_request_count.call_args_list] == [-1]
     broadcaster._broadcast_requests.assert_called_once_with(requests)
     send.assert_called_once_with((0, True, 1))
+
+
+@pytest.mark.parametrize("case", ["no_notification", "gpu_probe", "known_nonempty"])
+def test_a_deferred_fetch_is_refused_off_the_idle_notification_path(case) -> None:
+    """Only the idle notification's count runs a deferred fetch: without a notification, with the
+    probe off the CPU transport, or with the count skipped (``known_nonempty``), the broadcaster
+    refuses it before the fetch, a notice or any collective, as each of these would otherwise
+    broadcast without ever running the fetch."""
+    dist = SimpleNamespace(
+        rank=0,
+        world_size=2,
+        has_pp=False,
+        supports_single_round_broadcast=False,
+        broadcast_int64=Mock(return_value=[0]),
+        broadcast=Mock(return_value=[]),
+    )
+    broadcaster = RequestBroadcaster(dist, SimpleNamespace(pause=nullcontext))
+    send = Mock()
+    if case != "no_notification":
+        broadcaster.idle_notification = IdleRequestNotification(send, Mock(), 10)
+    fetch = Mock(return_value=[object()])
+
+    with pytest.raises(ValueError, match="Deferred queue fetch requires the idle notification"):
+        broadcaster.broadcast(
+            [],
+            known_nonempty=case == "known_nonempty",
+            prefer_cpu=case != "gpu_probe",
+            idle_fetch=fetch,
+        )
+    fetch.assert_not_called()
+    send.assert_not_called()
+    dist.broadcast_int64.assert_not_called()
+    dist.broadcast.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -1086,9 +1130,10 @@ def test_real_fetch_has_one_original_batch_deadline_and_parks_only_if_idle(
         _handle_special_queue_items=lambda items: items,
     )
     _validate_progress_modes(executor)
+    # The batch wait's remaining-time read comes 40 ms after its deadline was set.
     with patch(
         "tensorrt_llm._torch.pyexecutor.executor_request_queue.time.monotonic",
-        side_effect=[100.0, 100.0],
+        side_effect=[100.0, 100.04],
     ) as clock:
         PyExecutor._fetch_and_enqueue_requests(
             executor, waiting, total_num_live_requests=live_requests
@@ -1121,7 +1166,8 @@ def test_real_fetch_has_one_original_batch_deadline_and_parks_only_if_idle(
     ]
     assert len(timed_gets) == (1 if batch_wait_ms else 0)
     if batch_wait_ms:
-        assert timed_gets[0][1] == pytest.approx(0.1)
+        # What is left of the one 100 ms deadline.
+        assert timed_gets[0][1] == pytest.approx(0.06)
     # The blocking get of an empty idle queue, then the batch wait's timed get.
     blocking_gets = 1 if live_requests == 0 and not already_queued else 0
     assert underlying.get.call_count == blocking_gets + (1 if batch_wait_ms else 0)
@@ -1859,10 +1905,10 @@ def test_queue_limits_pass_the_largest_frames_and_refuse_one_byte_more() -> None
 
 class _HeldNoticeQueue:
     """A leader's ZeroMqQueue to one remote follower: the setup's hello reaches it at once, and a
-    later notice waits, as with a follower that reads only after the leader's loop ends. close()
-    sends what waits only within a linger above zero, as ZeroMqQueue's does."""
+    later notice waits (``pending``) until the follower takes it. close() records itself in
+    ``trace`` and sends what still waits only within a linger above zero, as ZeroMqQueue's does."""
 
-    def __init__(self, delivered, address, is_server, name, socket_options):
+    def __init__(self, delivered, trace, address, is_server, name, socket_options):
         import zmq
 
         from tensorrt_llm._torch.pyexecutor.idle_notification_runtime import _ZMQ_HELLO
@@ -1885,6 +1931,7 @@ class _HeldNoticeQueue:
         self.socket = Socket()
         self._hello = _ZMQ_HELLO
         self._delivered = delivered
+        self._trace = trace
         self.pending = []
 
     def put(self, notice) -> None:
@@ -1893,6 +1940,7 @@ class _HeldNoticeQueue:
     def close(self) -> None:
         from tensorrt_llm.executor import ipc
 
+        self._trace.append("close")
         # ZeroMqQueue.close(): an unset linger becomes CLOSE_LINGER_MS, and
         # the context sends what is queued before that linger expires.
         if self.socket.linger < 0:
@@ -1903,22 +1951,35 @@ class _HeldNoticeQueue:
 
 
 def _held_notice_group(monkeypatch, met: bool):
-    """The leader of a ZeroMqQueue group with one remote follower, whose setup passed and whose
-    teardown meeting completes if ``met``."""
+    """The leader of a ZeroMqQueue group with one remote follower, whose setup passed.
+
+    If ``met``, the follower takes the notices still waiting on the leader's queues, then arrives
+    at the teardown meeting, which completes ("met" in the trace); otherwise it never arrives.
+    Returns ``(delivered, trace, queues, comm, executor)``: what reached the follower, the
+    meeting's and the queues' closes in order, the leader's queues, its communicator and executor.
+    """
     from tensorrt_llm.executor import ipc
 
-    delivered = []
-    monkeypatch.setattr(
-        ipc,
-        "ZeroMqQueue",
-        lambda address, is_server, name, socket_options: _HeldNoticeQueue(
-            delivered, address, is_server, name, socket_options
-        ),
-    )
+    delivered, trace, queues = [], [], []
+
+    def open_queue(address, is_server, name, socket_options):
+        queues.append(_HeldNoticeQueue(delivered, trace, address, is_server, name, socket_options))
+        return queues[-1]
+
+    def arrived() -> bool:
+        if not met:
+            return False
+        for held in queues:
+            delivered.extend(held.pending)
+            held.pending.clear()
+        trace.append("met")
+        return True
+
+    monkeypatch.setattr(ipc, "ZeroMqQueue", open_queue)
     comm = SimpleNamespace(
         allgather=Mock(return_value=[None, None]),
         gather=Mock(return_value=[None, ("tcp://192.0.2.2:1234", b"key")]),
-        Ibarrier=Mock(return_value=SimpleNamespace(Test=Mock(return_value=met))),
+        Ibarrier=Mock(return_value=SimpleNamespace(Test=Mock(side_effect=arrived))),
         Free=Mock(),
     )
     executor = SimpleNamespace(
@@ -1926,19 +1987,22 @@ def _held_notice_group(monkeypatch, met: bool):
         request_broadcaster=SimpleNamespace(idle_notification=None),
         _event_loop_completed=False,
     )
-    return delivered, comm, executor
+    return delivered, trace, queues, comm, executor
 
 
 @pytest.mark.parametrize("completed", [True, False])
 def test_last_notice_reaches_a_socket_follower_before_close(monkeypatch, completed) -> None:
     """The setup's hello reaches the follower before the group commits; the last notice, which can
-    carry the shutdown request, still waits when the leader tears down. A completed loop sends it
-    within the queue's linger, after every rank met; a failed loop drops it and does not meet.
-    Fail-before: the test's queue held the hello until close too, which a real follower would have
-    refused before the group committed."""
+    carry the shutdown request, still waits when the leader tears down. A completed loop's ranks
+    meet before the queue closes with its linger, and the follower arrives only once it has the
+    notice, as a real one does; a failed loop does not meet, and its queue closes at once,
+    dropping the notice. One trace holds the meeting and the close, so a teardown that closed the
+    queues before the meeting fails. Fail-before: the test's queue held the hello until close too,
+    which a real follower would have refused before the group committed."""
     from tensorrt_llm._torch.pyexecutor.idle_notification_runtime import _ZMQ_HELLO
+    from tensorrt_llm.executor import ipc
 
-    delivered, comm, executor = _held_notice_group(monkeypatch, met=True)
+    delivered, trace, queues, comm, executor = _held_notice_group(monkeypatch, met=True)
     with IdleNotificationRuntime(comm, None).worker(executor):
         assert delivered == [_ZMQ_HELLO]
         notification = executor.request_broadcaster.idle_notification
@@ -1946,6 +2010,8 @@ def test_last_notice_reaches_a_socket_follower_before_close(monkeypatch, complet
         executor._event_loop_completed = completed
 
     assert delivered == ([_ZMQ_HELLO, (0, True, 1)] if completed else [_ZMQ_HELLO])
+    assert trace == (["met", "close"] if completed else ["close"])
+    assert [held.socket.linger for held in queues] == [ipc.CLOSE_LINGER_MS if completed else 0]
     assert comm.Ibarrier.call_count == int(completed)
     comm.Free.assert_not_called()
 
@@ -1961,8 +2027,7 @@ def test_a_zeromq_follower_that_misses_teardown_ends_the_world(monkeypatch, met)
     from tensorrt_llm._torch.pyexecutor import idle_notification_runtime as runtime
 
     monkeypatch.setattr(runtime, "_REMOTE_MEET_S", 0.05)
-    monkeypatch.setattr(runtime, "_UNMET_MEETINGS", [])
-    _, comm, executor = _held_notice_group(monkeypatch, met=met)
+    _, _, _, comm, executor = _held_notice_group(monkeypatch, met=met)
     worker = IdleNotificationRuntime(comm, None).worker(executor)
     if met:
         with worker:
@@ -1986,10 +2051,7 @@ def test_teardown_never_frees_the_group_communicator(monkeypatch, completed, met
     from tensorrt_llm._torch.pyexecutor import idle_notification_runtime as runtime
 
     monkeypatch.setattr(runtime, "_REMOTE_MEET_S", 0.05)
-    monkeypatch.setattr(runtime, "_UNMET_MEETINGS", [])
-    # raising=False: on code without the list, the test still reaches its Free check.
-    monkeypatch.setattr(runtime, "_RETAINED_COMMS", [], raising=False)
-    _, comm, executor = _held_notice_group(monkeypatch, met=met)
+    _, _, _, comm, executor = _held_notice_group(monkeypatch, met=met)
     worker = IdleNotificationRuntime(comm, None).worker(executor)
     if completed and not met:
         with pytest.raises(runtime.IdleNotificationUndelivered):
@@ -2029,6 +2091,12 @@ def test_partial_worker_setup_closes_queues_without_collective_cleanup(monkeypat
 
 @pytest.mark.parametrize("completed", [False, True])
 def test_worker_context_exception_uses_actual_loop_completion(monkeypatch, completed) -> None:
+    """An exception out of the executor's body tears down as the loop actually ended: a loop
+    that completed meets the other ranks and keeps its queue's bounded linger; one that did not
+    skips the meeting and drops what its queue holds. Each case checks its own cleanup, so a
+    teardown that took the exception for a failed loop, or the reverse, fails."""
+    import zmq
+
     from tensorrt_llm._torch.pyexecutor.idle_notification_runtime import _ZMQ_HELLO
     from tensorrt_llm.executor import ipc
 
@@ -2059,6 +2127,11 @@ def test_worker_context_exception_uses_actual_loop_completion(monkeypatch, compl
         raise RuntimeError("context teardown")
 
     receiver.close.assert_called_once()
+    assert comm.Ibarrier.call_count == int(completed)
+    if completed:
+        receiver.socket.setsockopt.assert_not_called()
+    else:
+        receiver.socket.setsockopt.assert_called_once_with(zmq.LINGER, 0)
     assert executor.request_broadcaster.idle_notification is None
     comm.Free.assert_not_called()
 
@@ -2635,7 +2708,6 @@ def test_a_node_split_refused_on_some_ranks_only_raises_after_the_bound(monkeypa
     comm.Ibarrier = Mock(return_value=unmet)
     monkeypatch.setattr(runtime.remote_wake, "gpu_pci_address", Mock(return_value=None))
     monkeypatch.setattr(runtime, "_SPLIT_MEET_S", 0.05)
-    monkeypatch.setattr(runtime, "_UNMET_MEETINGS", [])
     error = Mock()
     monkeypatch.setattr(logger, "error", error)
 
@@ -4704,7 +4776,6 @@ def test_ranks_stop_waiting_for_a_rank_whose_loop_failed(monkeypatch) -> None:
     fabric = _FakeNiql()
     _use_fake_niql(monkeypatch, fabric)
     monkeypatch.setattr(runtime, "_REMOTE_MEET_S", 0.2)
-    monkeypatch.setattr(runtime, "_UNMET_MEETINGS", [])
     warning = Mock()
     monkeypatch.setattr(logger, "warning", warning)
     world = _ThreadWorld(3)
@@ -4756,7 +4827,6 @@ def test_a_leader_that_cannot_confirm_its_last_notices_fails_only_if_a_rank_is_m
     fabric = _FakeNiql(hold=True)
     _use_fake_niql(monkeypatch, fabric)
     monkeypatch.setattr(runtime, "_REMOTE_MEET_S", 0.05)
-    monkeypatch.setattr(runtime, "_UNMET_MEETINGS", [])
     warning = Mock()
     monkeypatch.setattr(logger, "warning", warning)
     follower = fabric.channel(fabric.domain(None, receiver=True), receive=True)
@@ -4809,7 +4879,6 @@ def test_a_last_notice_that_lands_during_the_meeting_does_not_fail_the_leader(mo
     fabric = _FakeNiql(hold=True)
     _use_fake_niql(monkeypatch, fabric)
     monkeypatch.setattr(runtime, "_REMOTE_MEET_S", 0.05)
-    monkeypatch.setattr(runtime, "_UNMET_MEETINGS", [])
     warning = Mock()
     monkeypatch.setattr(logger, "warning", warning)
     follower = fabric.channel(fabric.domain(None, receiver=True), receive=True)
