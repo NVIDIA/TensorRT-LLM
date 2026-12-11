@@ -311,7 +311,7 @@ when no pin:
    Python writes the build/commit pin locally
    Jenkins uploads that file                      → stable for this PR head
 compare <sha>...<PR base>                        → record topology and absolute distance
-fetch PR head locally; fetch base and selected DB from the normal CI Git mirror
+fetch PR head locally; fetch base and selected DB from public upstream
 create a squashed PR commit with `commit-tree`, parented at the PR base
 cherry-pick it onto the DB revision
    no unmerged residual path                       → continue
@@ -382,11 +382,11 @@ to, or newer than the PR base. A residual conflict or an unmeasurable check decl
 large DB artifacts are downloaded. If it passes, Tier 2 uses the original forge PR payload.
 
 The temporary check repository retains the locally fetched PR head as a ref so that the
-base/DB fetch can negotiate against it. In CI, `CBTS_COVERAGE_GIT_REPO` names the checkout's
-Git mirror, with the checkout's Git credential bound for the fetch. Outside CI it defaults
-to the public upstream repository. Both revisions are requested by exact SHA. Each fetch
-reports its stage, source host, revisions, and elapsed time; failures include a bounded stderr
-tail with URL credentials and query strings removed. A failed or timed-out fetch remains
+base/DB fetch can negotiate against it. The source defaults to public upstream.
+Standalone callers can override it with `CBTS_COVERAGE_GIT_REPO`. The Jenkins CBTS artifact
+command runs from the PR checkout without a GitLab credential. Both revisions are requested
+by exact SHA. Each fetch reports its stage, source host, revisions, and elapsed time. Failures
+include a bounded stderr tail with URL credentials and query strings removed. A failed or timed-out fetch remains
 `unknown` and declines Tier 2.
 
 

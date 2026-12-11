@@ -1662,14 +1662,14 @@ def _cbtsCoverageAudit(pipeline, globalVars, String residualPath)
             pipeline.echo("CBTS audit: reusing pinned coverage DB build ${pinPlan.build}")
         }
 
-        withCredentials([
-            gitUsernamePassword(credentialsId: 'svc_tensorrt_gitlab_api_token', gitToolName: 'Default'),
-            usernamePassword(
-                credentialsId: 'github-cred-trtllm-ci',
-                usernameVariable: 'NOT_USED_YET',
-                passwordVariable: 'GITHUB_API_TOKEN'),
+        // The artifact CLI runs from the PR checkout. Keep the GitLab credential
+        // out of its environment.
+        withCredentials([usernamePassword(
+            credentialsId: 'github-cred-trtllm-ci',
+            usernameVariable: 'NOT_USED_YET',
+            passwordVariable: 'GITHUB_API_TOKEN'),
         ]) {
-            withEnv(artifactEnv + ["CBTS_COVERAGE_GIT_REPO=${LLM_REPO}"]) {
+            withEnv(artifactEnv) {
                 readyJson = sh(
                     script: "cd ${LLM_ROOT} && PYTHONPATH=jenkins/scripts/cbts " +
                             "python3 -m cbts.command coverage selection artifact " +
