@@ -44,6 +44,8 @@ cloudpickle.register_pickle_by_value(sys.modules[__name__])
 cloudpickle.register_pickle_by_value(helix_utils)
 MPI.pickle.__init__(cloudpickle.dumps, cloudpickle.loads, pickle.HIGHEST_PROTOCOL)
 
+pytestmark = pytest.mark.no_xdist
+
 WORLD_SIZE = 2
 NUM_HEADS = 6
 VALUE_DIM = 512
