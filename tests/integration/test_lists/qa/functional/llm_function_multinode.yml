@@ -135,6 +135,66 @@ tests:
     launch:
       mode: mpi
       world_size: 8
+  # ModelingV2 Nemotron-3 Ultra BF16 dep16: 16 GB200, GB300 or VR200 GPUs over four trays, attention DP.
+  - case: accuracy/modeling_v2/nemotron_h/nemotron3_ultra_bf16__sm_10x__dep16/test_accuracy.py::TestModelingV2Nemotron3UltraBf16Sm10xDep16::test_gsm8k
+    launch:
+      mode: mpi
+      nodes: 4
+  - case: accuracy/modeling_v2/nemotron_h/nemotron3_ultra_bf16__sm_10x__dep16/test_accuracy.py::TestModelingV2Nemotron3UltraBf16Sm10xDep16::test_gsm8k_megamoe_cutedsl
+    launch:
+      mode: mpi
+      nodes: 4
+  - case: accuracy/modeling_v2/nemotron_h/nemotron3_ultra_bf16__sm_10x__dep16/test_accuracy.py::TestModelingV2Nemotron3UltraBf16Sm10xDep16::test_gsm8k_megamoe_cutedsl_bcg
+    launch:
+      mode: mpi
+      nodes: 4
+  - case: accuracy/modeling_v2/nemotron_h/nemotron3_ultra_bf16__sm_10x__dep16/test_accuracy.py::TestModelingV2Nemotron3UltraBf16Sm10xDep16::test_gsm8k_trtllm_moe
+    launch:
+      mode: mpi
+      nodes: 4
+  # ModelingV2 Nemotron-3 Ultra BF16 DEP32: 32 GB200, GB300 or VR200 GPUs in one NVLink domain
+  # (eight four-GPU trays), attention DP. The BF16 MegaMoE cases run on Blackwell.
+  - case: accuracy/modeling_v2/nemotron_h/nemotron3_ultra_bf16__sm_10x__dep32/test_accuracy.py::TestModelingV2Nemotron3UltraBf16Sm10xDep32::test_gsm8k
+    launch:
+      mode: mpi
+      world_size: 32
+      nodes: 8
+  - case: accuracy/modeling_v2/nemotron_h/nemotron3_ultra_bf16__sm_10x__dep32/test_accuracy.py::TestModelingV2Nemotron3UltraBf16Sm10xDep32::test_gsm8k_megamoe_cutedsl
+    launch:
+      mode: mpi
+      world_size: 32
+      nodes: 8
+  - case: accuracy/modeling_v2/nemotron_h/nemotron3_ultra_bf16__sm_10x__dep32/test_accuracy.py::TestModelingV2Nemotron3UltraBf16Sm10xDep32::test_gsm8k_megamoe_cutedsl_bcg
+    launch:
+      mode: mpi
+      world_size: 32
+      nodes: 8
+  - case: accuracy/modeling_v2/nemotron_h/nemotron3_ultra_bf16__sm_10x__dep32/test_accuracy.py::TestModelingV2Nemotron3UltraBf16Sm10xDep32::test_gsm8k_trtllm_moe
+    launch:
+      mode: mpi
+      world_size: 32
+      nodes: 8
+  # ModelingV2 Nemotron-3 Ultra BF16 tep8 and tp8ep2: 8 GB200, GB300 or VR200 GPUs over two trays.
+  - case: accuracy/modeling_v2/nemotron_h/nemotron3_ultra_bf16__sm_10x__tep8/test_accuracy.py::TestModelingV2Nemotron3UltraBf16Sm10xTep8::test_gsm8k
+    launch:
+      mode: mpi
+      world_size: 8
+  - case: accuracy/modeling_v2/nemotron_h/nemotron3_ultra_bf16__sm_10x__tep8/test_accuracy.py::TestModelingV2Nemotron3UltraBf16Sm10xTep8::test_gsm8k_megamoe_cutedsl
+    launch:
+      mode: mpi
+      world_size: 8
+  - case: accuracy/modeling_v2/nemotron_h/nemotron3_ultra_bf16__sm_10x__tep8/test_accuracy.py::TestModelingV2Nemotron3UltraBf16Sm10xTep8::test_gsm8k_trtllm_moe
+    launch:
+      mode: mpi
+      world_size: 8
+  - case: accuracy/modeling_v2/nemotron_h/nemotron3_ultra_bf16__sm_10x__tp8ep2/test_accuracy.py::TestModelingV2Nemotron3UltraBf16Sm10xTp8ep2::test_gsm8k
+    launch:
+      mode: mpi
+      world_size: 8
+  - case: accuracy/modeling_v2/nemotron_h/nemotron3_ultra_bf16__sm_10x__tp8ep2/test_accuracy.py::TestModelingV2Nemotron3UltraBf16Sm10xTp8ep2::test_gsm8k_fp8_kv
+    launch:
+      mode: mpi
+      world_size: 8
   - case: accuracy/test_disaggregated_multinode.py::TestDeepSeekV4ProDSparkMultinode::test_gsm8k_1p1d_dep4
     launch:
       mode: per_node

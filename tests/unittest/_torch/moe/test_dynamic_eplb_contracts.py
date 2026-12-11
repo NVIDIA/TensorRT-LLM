@@ -14,9 +14,10 @@ import re
 import sys
 import threading
 from contextlib import contextmanager, nullcontext
+from enum import IntEnum
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
-from typing import Any, List, Optional, Tuple
+from typing import Any, Dict, List, NamedTuple, Optional, Tuple
 
 import pytest
 
@@ -1880,7 +1881,7 @@ def test_route_wait_occurs_after_independent_staging(plan):
 
     impl = _extract_class(
         source,
-        "TrtllmCutedslMegaMoeNvfp4Impl",
+        "MegaMoECuteDslBase",
         {"_stage_inputs"},
         {
             "torch": SimpleNamespace(
@@ -1994,7 +1995,7 @@ def test_megamoe_launch_buffers_are_built_once_per_bucket_and_mode():
     fake_torch = SimpleNamespace(is_inference_mode_enabled=lambda: inference.enabled)
     impl = _extract_class(
         _TORCH_ROOT / "moe/fused_moe/mega_moe/mega_moe_cute_dsl.py",
-        "TrtllmCutedslMegaMoeNvfp4Impl",
+        "MegaMoECuteDslBase",
         {"_acquire_buffers"},
         {"torch": fake_torch},
     )
@@ -2115,6 +2116,7 @@ def _autotune_helpers(torch):
         "_default_megamoe_tactic_for_key",
         "_shape_tuned_megamoe_tactic",
         "_megamoe_problem_key",
+        "_megamoe_problem_key_quant_kind",
         "_megamoe_weight_evict_first",
         "_sm107_dsv4_pro_problem_key",
         "_sm107_default_combine_dedup",
@@ -2128,7 +2130,15 @@ def _autotune_helpers(torch):
         "_sm107_genphase_sf_plain_transport",
         "megamoe_activation_sf_bytes_per_row",
         "default_megamoe_tactic",
+        # The quant-kind rules validation and enumeration apply.
+        "_megamoe_operand_format",
+        "megamoe_quant_kind_is_block_scaled",
+        "_check_megamoe_quant_kind",
+        "_megamoe_tactic_with_mma_tile_k",
+        "_resolve_megamoe_expert_activation",
+        "_megamoe_expert_activation_is_gated",
     }
+    classes = {"_MegaMoEOperandFormat", "_MegaMoEExpertActivation"}
     constants = {
         "MEGAMOE_TUNING_OP_PREFIX",
         "_NVFP4_BLOCK_SIZE",
@@ -2174,11 +2184,16 @@ def _autotune_helpers(torch):
         "_SM107_GENPHASE_SF_PLAIN_MAX_ROW_BYTES",
         "_WEIGHT_EVICT_FIRST_MAX_ROWS_PER_EXPERT",
         "_WEIGHT_EVICT_FIRST_MAX_ROWS_PER_RANK",
+        "_MEGAMOE_OPERAND_FORMATS",
+        "_MEGAMOE_EXPERT_ACTIVATIONS",
+        "_BF16_MMA_TILE_K",
     }
     tree = ast.parse(source.read_text())
     nodes = [ast.ImportFrom(module="__future__", names=[ast.alias(name="annotations")], level=0)]
     for node in tree.body:
         if isinstance(node, ast.FunctionDef) and node.name in functions:
+            nodes.append(node)
+        elif isinstance(node, ast.ClassDef) and node.name in classes:
             nodes.append(node)
         elif isinstance(node, (ast.Assign, ast.AnnAssign)):
             targets = node.targets if isinstance(node, ast.Assign) else [node.target]
@@ -2186,12 +2201,17 @@ def _autotune_helpers(torch):
                 nodes.append(node)
     namespace = {
         "torch": torch if torch is not None else SimpleNamespace(bfloat16="torch.bfloat16"),
+        "ActivationType": _extract_class(
+            _TORCH_ROOT / "utils.py", "ActivationType", None, {"IntEnum": IntEnum}
+        ),
         "math": math,
         "functools": functools,
         "Tuple": Tuple,
         "List": List,
         "Optional": Optional,
         "Any": Any,
+        "Dict": Dict,
+        "NamedTuple": NamedTuple,
         "logger": SimpleNamespace(debug=lambda *args: None),
         "ceil_div": lambda a, b: (a + b - 1) // b,
         "pad_up": lambda a, b: (a + b - 1) // b * b,
