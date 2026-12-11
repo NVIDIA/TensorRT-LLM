@@ -1103,7 +1103,7 @@ async def test_a_single_result_from_a_postprocessing_worker_is_streamed(monkeypa
     worker = _processor(request)
     result = _step("Hello", "Hello", done=True)
     frames = worker.process_single_output(result) + [worker.get_final_response_non_store(result)]
-    first = SimpleNamespace(outputs=[SimpleNamespace(_postprocess_result=frames)])
+    first = SimpleNamespace(outputs=[SimpleNamespace(postprocess_result=frames)])
 
     async def generation():
         # Only the frames the worker made: the server must not post-process the result itself.
