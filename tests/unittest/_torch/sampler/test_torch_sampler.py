@@ -26,6 +26,7 @@ from utils.util import UutProvider, assert_no_cuda_sync, force_ampere, run_test_
 
 import tensorrt_llm._torch.pyexecutor.sampler.sampler as sampler_module
 import tensorrt_llm.bindings.executor as tllme
+from tensorrt_llm._torch.pyexecutor._util import create_torch_sampler_args
 from tensorrt_llm._torch.pyexecutor.executor_request_queue import RequestQueueItem
 from tensorrt_llm._torch.pyexecutor.llm_request import (
     LlmRequest,
@@ -67,6 +68,7 @@ from tensorrt_llm._torch.pyexecutor.sampler.sampling_resolution import (
 from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
 from tensorrt_llm.bindings import SamplingConfig
 from tensorrt_llm.bindings.executor import FinishReason
+from tensorrt_llm.llmapi.llm_args import NGramDecodingConfig, SaveHiddenStatesDecodingConfig
 from tensorrt_llm.sampling_params import EmbeddingBias, LogprobMode, SamplingParams
 
 
@@ -3385,7 +3387,10 @@ class TestTopPDecay:
     """
 
     @staticmethod
-    def _make_sampler(*, max_draft_len=0):
+    def _make_sampler(*, max_draft_len=0, has_speculative_draft_tokens=None):
+        extra = {}
+        if has_speculative_draft_tokens is not None:
+            extra["has_speculative_draft_tokens"] = has_speculative_draft_tokens
         return TorchSampler(
             TorchSampler.Args(
                 max_seq_len=128,
@@ -3394,6 +3399,7 @@ class TestTopPDecay:
                 max_beam_width=1,
                 max_total_draft_tokens=max_draft_len,
                 disable_overlap_scheduler=True,
+                **extra,
             )
         )
 
@@ -3550,6 +3556,88 @@ class TestTopPDecay:
             )
         # Same request without decay is accepted.
         sampler.validate_request(self._mock_request(SamplingParams(top_p=0.9), draft_tokens=[1, 2]))
+
+    @pytest.mark.parametrize("draft_tokens", [None, []], ids=["none", "empty"])
+    def test_reject_top_p_decay_when_sampler_enables_draft_tokens(self, draft_tokens):
+        # Drafter-based modes (NGram, user-provided) attach draft tokens during
+        # decode rather than at admission; validate_request must still reject
+        # active top_p_decay whenever the sampler is configured for draft tokens.
+        args = create_torch_sampler_args(
+            max_seq_len=128,
+            speculative_config=NGramDecodingConfig(max_draft_len=4, max_matching_ngram_size=2),
+            max_beam_width=1,
+            disable_overlap_scheduler=True,
+            enable_async_worker=False,
+            enable_speculative_beam_history_d2h=False,
+            max_num_sequences=8,
+        )
+        sampler = TorchSampler(args)
+        with pytest.raises(ValueError, match="speculative"):
+            sampler.validate_request(
+                self._mock_request(
+                    SamplingParams(top_p=0.9, top_p_decay=0.5),
+                    draft_tokens=draft_tokens,
+                )
+            )
+        # Direct construction with has_speculative_draft_tokens omitted falls
+        # back to max_total_draft_tokens > 0 and rejects active top_p_decay too.
+        default_flag_sampler = self._make_sampler(max_draft_len=4)
+        with pytest.raises(ValueError, match="speculative"):
+            default_flag_sampler.validate_request(
+                self._mock_request(
+                    SamplingParams(top_p=0.9, top_p_decay=0.5),
+                    draft_tokens=draft_tokens,
+                )
+            )
+        # Neutral decay controls remain accepted on a draft-enabled sampler.
+        sampler.validate_request(
+            self._mock_request(
+                SamplingParams(top_p=0.9, top_p_decay=1.0), draft_tokens=draft_tokens
+            )
+        )
+        sampler.validate_request(
+            self._mock_request(SamplingParams(top_p=0.9, top_p_min=0.1), draft_tokens=draft_tokens)
+        )
+        sampler.validate_request(
+            self._mock_request(
+                SamplingParams(top_p=0.9, top_p_reset_ids=5), draft_tokens=draft_tokens
+            )
+        )
+
+    def test_reject_top_p_decay_when_explicit_draft_flag_set_with_zero_capacity(self):
+        # An explicit has_speculative_draft_tokens=True must be honored even when
+        # max_total_draft_tokens == 0 (cannot be satisfied by the fallback alone).
+        sampler = self._make_sampler(max_draft_len=0, has_speculative_draft_tokens=True)
+        with pytest.raises(ValueError, match="speculative"):
+            sampler.validate_request(
+                self._mock_request(SamplingParams(top_p=0.9, top_p_decay=0.5), draft_tokens=[])
+            )
+
+    def test_top_p_decay_admitted_when_sampler_disables_draft_tokens(self):
+        # Non-drafter modes (e.g. SaveHiddenStates) explicitly pass
+        # has_speculative_draft_tokens=False and continue to accept top_p_decay.
+        args = create_torch_sampler_args(
+            max_seq_len=128,
+            speculative_config=SaveHiddenStatesDecodingConfig(output_directory="/tmp"),
+            max_beam_width=1,
+            disable_overlap_scheduler=True,
+            enable_async_worker=False,
+            enable_speculative_beam_history_d2h=False,
+            max_num_sequences=8,
+        )
+        non_drafter = TorchSampler(args)
+        non_drafter.validate_request(
+            self._mock_request(SamplingParams(top_p=0.9, top_p_decay=0.5), draft_tokens=[])
+        )
+        # With the sampler-level flag False, pre-attached draft tokens on the
+        # request must still be rejected while non-decay requests stay admitted.
+        with pytest.raises(ValueError, match="speculative"):
+            non_drafter.validate_request(
+                self._mock_request(SamplingParams(top_p=0.9, top_p_decay=0.5), draft_tokens=[1, 2])
+            )
+        non_drafter.validate_request(
+            self._mock_request(SamplingParams(top_p=0.9), draft_tokens=[1, 2])
+        )
 
     @pytest.mark.parametrize(
         "beam_width_array, expected_max_width",

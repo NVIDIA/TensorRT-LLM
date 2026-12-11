@@ -1907,7 +1907,8 @@ class BaseLLM:
                                 None)
         # use_one_engine() is exactly the set of modes get_spec_decoder hands to
         # SpecSampler; the drafter-based modes keep TorchSampler, which
-        # implements all of these.
+        # implements all of these except top_p_decay (checked below in
+        # _check_arguments).
         if spec_dec_mode is None or not spec_dec_mode.use_one_engine():
             return
         # The module rather than the symbol: the fully-qualified import runs to
@@ -1944,6 +1945,19 @@ class BaseLLM:
                     f"The prompt length ({prompt_len/self.args.parallel_config.cp_size}) should not exceed "
                     f"max_num_tokens ({max_num_tokens})")
         self._check_one_model_speculative_sampling(sampling_params)
+        spec_config = self.args.speculative_config
+        spec_dec_mode = getattr(spec_config, "spec_dec_mode", None)
+        if (spec_dec_mode is not None and spec_dec_mode.has_spec_drafter() and
+            (getattr(spec_config, "max_total_draft_tokens", None) or 0) > 0
+                and sampling_params is not None
+                and SamplingParams.params_imply_top_p_decay_active(
+                    sampling_params.top_p_decay)):
+            # Import the module rather than the symbol to keep isort and ruff
+            # aligned with _check_one_model_speculative_sampling above.
+            from .._torch.pyexecutor.sampler import top_p_decay
+
+            raise ValueError(
+                top_p_decay.UNSUPPORTED_SPECULATIVE_DRAFT_TOKENS_MSG)
 
         if sampling_params.return_routed_experts and not (
                 self.args.backend == "pytorch"

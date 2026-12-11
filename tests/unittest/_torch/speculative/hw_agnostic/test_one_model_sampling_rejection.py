@@ -24,6 +24,7 @@ import pytest
 import torch
 
 from tensorrt_llm import SamplingParams
+from tensorrt_llm._torch.pyexecutor._util import create_torch_sampler_args
 from tensorrt_llm._torch.speculative import logit_edits
 from tensorrt_llm._torch.speculative.spec_sampler_base import (
     LOGIT_EDITS_DISABLED_MSG,
@@ -58,6 +59,8 @@ from tensorrt_llm.llmapi.llm_args import (
     MTPDecodingConfig,
     NGramDecodingConfig,
     SADecodingConfig,
+    SaveHiddenStatesDecodingConfig,
+    UserProvidedDecodingConfig,
 )
 from tensorrt_llm.sampling_params import GuidedDecodingParams
 
@@ -178,12 +181,80 @@ def test_check_arguments_admits_when_speculation_is_off():
 @pytest.mark.cpu_only
 def test_check_arguments_admits_drafter_modes():
     """NGram drafts with a separate pass and keeps TorchSampler, which
-    implements every feature above. Rejecting there would be a regression, not
-    a fix -- the guard has to be scoped to the modes get_spec_decoder routes to
-    SpecSampler."""
+    implements the one-model-rejected features other than top_p_decay."""
     spec_config = NGramDecodingConfig(max_draft_len=4, max_matching_ngram_size=2)
     assert not spec_config.spec_dec_mode.use_one_engine()
     _check_arguments(spec_config, SamplingParams(min_tokens=16))
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "spec_config",
+    [
+        pytest.param(
+            NGramDecodingConfig(max_draft_len=4, max_matching_ngram_size=2),
+            id="ngram",
+        ),
+        pytest.param(
+            UserProvidedDecodingConfig(max_draft_len=4, drafter=object()),
+            id="user_provided",
+        ),
+    ],
+)
+def test_check_arguments_rejects_top_p_decay_under_drafter_modes(spec_config):
+    with pytest.raises(ValueError, match="top_p_decay") as excinfo:
+        _check_arguments(spec_config, SamplingParams(top_p_decay=0.5))
+    from tensorrt_llm._torch.pyexecutor.sampler.top_p_decay import (
+        UNSUPPORTED_SPECULATIVE_DRAFT_TOKENS_MSG,
+    )
+
+    assert str(excinfo.value) == UNSUPPORTED_SPECULATIVE_DRAFT_TOKENS_MSG
+    # Neutral decay controls and plain sampling stay admitted.
+    _check_arguments(spec_config, SamplingParams(top_p_decay=1.0))
+    _check_arguments(spec_config, SamplingParams(top_p_min=0.1))
+    _check_arguments(spec_config, SamplingParams(top_p_reset_ids=5))
+    _check_arguments(spec_config, SamplingParams(top_p=0.9))
+
+
+@pytest.mark.cpu_only
+def test_check_arguments_admits_top_p_decay_for_save_hidden_states():
+    spec_config = SaveHiddenStatesDecodingConfig(output_directory="/tmp")
+    _check_arguments(spec_config, SamplingParams(top_p_decay=0.5))
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "spec_config,expected",
+    [
+        pytest.param(None, False, id="none"),
+        pytest.param(
+            NGramDecodingConfig(max_draft_len=4, max_matching_ngram_size=2),
+            True,
+            id="ngram",
+        ),
+        pytest.param(
+            UserProvidedDecodingConfig(max_draft_len=4, drafter=object()),
+            True,
+            id="user_provided",
+        ),
+        pytest.param(
+            SaveHiddenStatesDecodingConfig(output_directory="/tmp"),
+            False,
+            id="save_hidden_states",
+        ),
+    ],
+)
+def test_create_torch_sampler_args_sets_has_speculative_draft_tokens(spec_config, expected):
+    args = create_torch_sampler_args(
+        max_seq_len=128,
+        speculative_config=spec_config,
+        max_beam_width=1,
+        disable_overlap_scheduler=True,
+        enable_async_worker=False,
+        enable_speculative_beam_history_d2h=False,
+        max_num_sequences=8,
+    )
+    assert args.has_speculative_draft_tokens is expected
 
 
 # The executor-side helper decides these from py_ fields alone, so a stub
