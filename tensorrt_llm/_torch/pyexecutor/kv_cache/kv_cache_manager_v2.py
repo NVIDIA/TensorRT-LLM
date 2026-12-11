@@ -2579,10 +2579,19 @@ class KVCacheManagerV2(BaseResourceManager):
     _spec_recompute_tail: int = 0
     # Set by the executor; see `set_first_token_close_out`.
     _first_token_closes_out: bool = False
+    #: Whether the executor can schedule a pass before the previous one's
+    #: results are processed: under the overlap scheduler or pipeline
+    #: parallelism. Set in `__init__`; True is the conservative default.
+    _schedules_before_results: bool = True
     #: Decode steps the executor can schedule for a request after the one that
-    #: produced its last token: 1 under the overlap scheduler or pipeline
-    #: parallelism, which schedule a pass before the previous one's results
-    #: are processed, else 0. Set in `__init__`; 1 is the conservative default.
+    #: produced its last token. Under the overlap scheduler alone the executor
+    #: marks a request that its pending decode completes
+    #: (`_update_generation_requests_that_will_complete_next_iteration`), so a
+    #: request that stops at its output limit takes no further step. That check
+    #: assumes one token per step, so with speculation a step that accepts
+    #: drafts can finish a request the next pass already holds. Pipeline
+    #: parallelism stays conservative. Set in `__init__`; 1 is the conservative
+    #: default.
     _steps_past_final_token: int = 1
     # Staging rows per batch for recurrent-state snapshots taken inside the
     # forward (the GDN cache manager's in-forward snapshots); 0 = none.
@@ -2889,8 +2898,10 @@ class KVCacheManagerV2(BaseResourceManager):
         self.is_disagg = is_disagg
         # Read by _windowed_draft_pool_ratio, which runs before max_admissible_sequences is set.
         self._disable_overlap_scheduler = disable_overlap_scheduler
-        # Pipeline parallelism is kept conservative, like the overlap scheduler.
-        self._steps_past_final_token = int(not disable_overlap_scheduler or mapping.pp_size > 1)
+        self._schedules_before_results = not disable_overlap_scheduler or mapping.pp_size > 1
+        self._steps_past_final_token = int(
+            mapping.pp_size > 1 or (not disable_overlap_scheduler and spec_config is not None)
+        )
         self.kv_connector_manager = kv_connector_manager
         codec_config = getattr(cold_page_codec_provider, "config", None)
         self._has_lossy_cold_page_codec = (
@@ -8635,8 +8646,9 @@ class KVCacheManagerV2(BaseResourceManager):
         """Tokens a decode request reaches: capped at `max_seq_len`, but never below its prompt.
 
         Its last sampled token is never written to the cache, unless the
-        executor can schedule a step past it (`_steps_past_final_token`): a
-        31-token prompt with two outputs then holds 32 tokens. A `max_seq_len`
+        executor can schedule a step past it (`_steps_past_final_token`), so a
+        31-token prompt with two outputs holds 32 tokens, and 33 where such a
+        step follows. A `max_seq_len`
         lowered below the prompt still leaves the prompt to allocate, so a
         bound short of it would admit a request whose generation-init resize
         can never fit.
@@ -8674,11 +8686,12 @@ class KVCacheManagerV2(BaseResourceManager):
         context-only request submitted through `GenerationExecutor` can keep
         (`LLM.generate_async` sets one), can also take one decode step, and
         only where the executor schedules a pass before the previous one's
-        results are processed (`_steps_past_final_token`). That step grows the
-        cache by one token plus its draft slots, as a first decode does.
+        results are processed (`_schedules_before_results`): the final prefill
+        leaves it in generation until its handoff. That step grows the cache by
+        one token plus its draft slots, as a first decode does.
         """
         end = prompt_len + self._kv_alloc_extra_tokens
-        if req.max_new_tokens > 1 and self._steps_past_final_token:
+        if req.max_new_tokens > 1 and self._schedules_before_results:
             end += BASE_GENERATION_TOKEN_COUNT + self._completion_draft_tokens(req)
         return end
 
@@ -8924,6 +8937,7 @@ class KVCacheManagerV2(BaseResourceManager):
             f"free GPU KV pool ({cap_blocks} blocks)."
         )
         self.max_seq_len = int(max_end)
+
     def prepare_disagg_gen_init(self, req: LlmRequest) -> bool:
         """Prepare KV cache for a disagg generation init request.
 

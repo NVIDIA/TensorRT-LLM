@@ -565,26 +565,28 @@ def test_context_only_request_reserves_no_generation_lead(
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize(
-    "steps_past_final_token, admitted",
-    [(0, True), (1, False)],
-    ids=["no_overlap", "overlap"],
+    "prompt_len, steps_past_final_token, admitted",
+    [(31, 0, True), (31, 1, False), (32, 0, False)],
+    ids=["last_token_unwritten", "speculative_or_pp_step_past", "first_decode_needs_slot_33"],
 )
 def test_last_sampled_token_is_charged_only_where_a_step_can_follow_it(
-    steps_past_final_token: int, admitted: bool
+    prompt_len: int, steps_past_final_token: int, admitted: bool
 ) -> None:
     """A 31-token prompt with two outputs holds 32 tokens: prefill supplies the first output.
 
-    Its last sampled token is never written to the cache, so without the overlap
-    scheduler it fits the one 32-slot block left after padding. Where a pass can be
-    scheduled before the previous one's results are processed, that pass writes it,
-    so the request needs a second block and is rejected.
+    Its last sampled token is never written to the cache, so it fits the one 32-slot
+    block left after padding, with or without the overlap scheduler: the executor marks a
+    request whose pending decode reaches its output limit, so no pass follows that decode.
+    Speculation, whose steps can accept drafts past that check, and pipeline parallelism
+    can schedule a pass that writes it, so the request needs a second block and is
+    rejected. A 32-token prompt's sole decode needs slot 33 either way.
     """
     manager = _context_reservation_manager(available=1)
     manager._ledger_tokens_per_block = 32
     manager._disagg_completion_capacity = 1
     manager._completion_dummy_ids = set()
     manager._steps_past_final_token = steps_past_final_token
-    request = _first_chunk(prompt_len=31, max_new_tokens=2, is_context_only_request=False)
+    request = _first_chunk(prompt_len=prompt_len, max_new_tokens=2, is_context_only_request=False)
 
     assert manager._completion_blocks_required(request) == (1 if admitted else 2)
     if admitted:
@@ -598,12 +600,12 @@ def test_last_sampled_token_is_charged_only_where_a_step_can_follow_it(
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize(
-    "is_context_only_request, steps_past_final_token, required",
-    [(True, 0, 1), (True, 1, 2), (False, 0, 3)],
+    "is_context_only_request, schedules_before_results, required",
+    [(True, False, 1), (True, True, 2), (False, False, 3)],
     ids=["context_only_no_overlap", "context_only_overlap", "decodes"],
 )
 def test_context_only_request_is_charged_only_the_work_before_its_handoff(
-    is_context_only_request: bool, steps_past_final_token: int, required: int
+    is_context_only_request: bool, schedules_before_results: bool, required: int
 ) -> None:
     """A context-only request with a 64-token limit is not charged its output horizon.
 
@@ -618,7 +620,8 @@ def test_context_only_request_is_charged_only_the_work_before_its_handoff(
     manager._ledger_tokens_per_block = 32
     manager._disagg_completion_capacity = 2
     manager._completion_dummy_ids = set()
-    manager._steps_past_final_token = steps_past_final_token
+    manager._schedules_before_results = schedules_before_results
+    manager._steps_past_final_token = 0
     request = _first_chunk(
         prompt_len=32, max_new_tokens=64, is_context_only_request=is_context_only_request
     )
@@ -1208,6 +1211,24 @@ def test_disagg_generation_progress_under_real_gpu_page_pressure(
                     break
             else:
                 pytest.fail("The unguarded control did not exhaust its GPU KV pool")
+    finally:
+        manager.shutdown()
+
+
+@pytest.mark.parametrize("disable_overlap_scheduler", [False, True], ids=["overlap", "sequential"])
+def test_step_past_the_final_token_follows_the_scheduler_mode(
+    disable_overlap_scheduler: bool,
+) -> None:
+    """Without speculation or pipeline parallelism no step follows a request's last token.
+
+    The overlap scheduler still leaves a context-only request one pass before its handoff.
+    """
+    if not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    manager = _real_manager(disable_overlap_scheduler=disable_overlap_scheduler)
+    try:
+        assert manager._steps_past_final_token == 0
+        assert manager._schedules_before_results is not disable_overlap_scheduler
     finally:
         manager.shutdown()
 

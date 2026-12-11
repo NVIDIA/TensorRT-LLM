@@ -384,7 +384,9 @@ kv_cache_config:
 ```
 
 - **Decode.** Disaggregated generation admission reserves pages through each request's output
-  limit, including speculative padding, and never less than its first decode step needs. A
+  limit, including speculative padding, and never less than its first decode step needs. The
+  last sampled token is never written to the cache, so it is not charged, except where
+  speculation under the overlap scheduler, or pipeline parallelism, can schedule a step past it. A
   beam-one request limited to one new token is the exception where the server closes it out on
   the transferred first token (a cache transceiver and no connector that moves KV): it reserves
   only its prompt and speculative padding. Incoming transfers may overlap decoding, but cannot
