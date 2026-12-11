@@ -438,7 +438,7 @@ def test_capacity_reply_lost_during_wake_replays_fenced_plan(monkeypatch):
 
 @pytest.mark.parametrize("lose_sleep_ack", [False, True])
 def test_manual_switch_cli_samples_after_park_and_reuses_plan(
-    monkeypatch, tmp_path, capsys, lose_sleep_ack
+    monkeypatch, tmp_path, capfd, lose_sleep_ack
 ):
     plan = dict(group="G", expected_revision=2, operation_id="op", sources=["old"], targets=["new"])
     initial = dict(revision=2, plan=None, phase="IDLE", timeout_seconds=120)
@@ -496,7 +496,7 @@ def test_manual_switch_cli_samples_after_park_and_reuses_plan(
     with pytest.raises(SystemExit) as exit_code:
         launcher.main()
     assert exit_code.value.code == 0
-    assert json.loads(capsys.readouterr().out) == complete
+    assert json.loads(capfd.readouterr().out) == complete
     assert order == ["/switch/status/G", "/switch"] + (
         ["/switch/status/G"] if lose_sleep_ack else []
     ) + ["observe", "/switch/capacity"]
