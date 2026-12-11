@@ -10955,7 +10955,12 @@ class PyExecutor:
                 # counts a held cancellation, transfers, retirement and a
                 # shutdown as busy: a fatal error sets is_shutdown on its own
                 # rank only (_handle_errors), so it must not decide entry.
-                idle = can_park_idle_requests(self)
+                # A fatal error that cleared this rank's live or waiting
+                # requests leaves its peers holding them on the busy path, so
+                # this rank skips the vote and joins them there; the count
+                # broadcast then carries its shutdown request.
+                idle = (not getattr(self, "_fatal_cleared_work", False)
+                        and can_park_idle_requests(self))
             else:
                 idle = (not self.is_shutdown and not pending_cancel_holds_vote
                         and not self._has_pending_connector_transfers()
@@ -14691,6 +14696,14 @@ class PyExecutor:
             logger.error(
                 f"Fatal error detected, initiating shutdown: {error_msg}")
             requests = None
+            # Without attention DP every rank holds the same live and waiting
+            # requests, and this path clears them on this rank only. Its peers
+            # still hold them and take the fetch's busy path, so this rank
+            # must take it too: the idle-notification vote
+            # (_fetch_and_enqueue_requests) reads this.
+            if (not multi_rank_adp
+                    and (self.active_requests or len(self.waiting_queue) > 0)):
+                self._fatal_cleared_work = True
             # Publish parked failures with everything else. Group-owned GEN
             # receives still pass through physical retirement below.
             self._held_transfer_failures().clear()
