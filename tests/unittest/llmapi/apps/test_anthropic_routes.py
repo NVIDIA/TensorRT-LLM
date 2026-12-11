@@ -520,7 +520,9 @@ def _streaming_chat_server(monkeypatch, generation):
 async def _chat_stream(monkeypatch, generation, route="openai_chat"):
     """The body of a streamed chat or completion response from ``route``, and the server."""
     server = _streaming_chat_server(monkeypatch, generation)
-    raw_request = SimpleNamespace(state=SimpleNamespace(), headers={})
+    raw_request = SimpleNamespace(
+        state=SimpleNamespace(), headers={}, json=AsyncMock(return_value={})
+    )
     if route == "openai_completion":
         from tensorrt_llm.serve.openai_protocol import CompletionRequest
 

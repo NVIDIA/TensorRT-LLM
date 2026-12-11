@@ -1724,5 +1724,6 @@ def test_recompute_chunked_and_second_recompute_replay_exact_tokens(backend):
     request.move_to_next_context_chunk()
     request.add_new_token(ord("c"), 0)
     request.reset_for_recompute(_UNBOUNDED_PAUSE_MAX_INPUT_LEN)
+    request.py_seq_slot = 0
     assert _build_context_chunk(decoder, request) == []
     assert _allowed(decoder.bitmask_host[0]) == _tokens("0123456789")
