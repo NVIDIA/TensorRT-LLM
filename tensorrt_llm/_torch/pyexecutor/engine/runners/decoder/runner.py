@@ -397,10 +397,7 @@ class DecoderRunner(ScheduledModelRunner):
         self._inputs.attach_cuda_graph_runners(
             self._graphs.cuda_graph_runner, self._graphs.breakable_cuda_graph_runner
         )
-        self._metadata.keep_steady_growth_blocks = (
-            self._inputs.steady_decode_prepare_enabled
-            and not self.runtime_hooks.multistep_decode_graph
-        )
+        self._metadata.keep_steady_growth_blocks = self._inputs.steady_decode_prepare_enabled
         self._initialize_moe_workspace_reclaimer()
         # Read through the model's extra attrs by the MegaMoE route staging, which drops padding rows.
         self._live_row_word = engine_word(model, mapping)
@@ -1652,20 +1649,22 @@ class DecoderRunner(ScheduledModelRunner):
         )
 
         graphs = self.cuda_graph_runner
-        steady = self._inputs._steady_mtp
-        record = steady.record if steady is not None else None
         key = graphs.last_multistep_replay_key if graphs is not None else None
-        if (
-            key is None
-            or record is None
-            or record.request_ids != [request.py_request_id]
-            or record.num_padding
-            or key.draft_len != record.runtime_draft_len
-            or graphs.graph_metadata[key]["attn_metadata"] is not record.attn_metadata
-            or outputs.get("verify_lens") is not None
-        ):
+        if key is None or outputs.get("verify_lens") is not None:
+            logger.info_once(
+                "DSpark multi-step graph requires a full decode replay",
+                key="dspark_multistep_requires_full_replay",
+            )
             return None
-        width = record.tokens_per_step
+        if tuple(graphs.graph_metadata[key]["attn_metadata"].request_ids) != (
+            request.py_request_id,
+        ):
+            logger.info_once(
+                "DSpark multi-step graph requires metadata for the current request",
+                key="dspark_multistep_requires_current_request",
+            )
+            return None
+        width = key.draft_len + 1
         result = DecodeGraphOutputs(
             tokens=outputs["new_tokens"].view(-1),
             next_tokens=outputs["next_new_tokens"].view(-1),
@@ -1678,6 +1677,10 @@ class DecoderRunner(ScheduledModelRunner):
             or result.draft_tokens.numel() != width - 1
             or result.accepted.numel() != 1
         ):
+            logger.info_once(
+                "DSpark multi-step graph requires fixed-width sampler outputs",
+                key="dspark_multistep_requires_uniform_outputs",
+            )
             return None
         bindings = DecodeGraphInputs(
             input_ids=graphs.shared_static_tensors["input_ids"][:width],
