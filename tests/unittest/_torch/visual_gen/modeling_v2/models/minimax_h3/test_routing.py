@@ -53,6 +53,7 @@ def test_router_warns_when_removed_v1_env_var_is_set(
     config = DiffusionPipelineConfig.from_pretrained(checkpoint)
     config.device = "cpu"
     warnings: list[tuple[str, object]] = []
+    monkeypatch.delenv("USE_CUTE_DSL_FP8_PER_TENSOR_MM", raising=False)
     monkeypatch.setenv("TLLM_VISUALGEN_MODELING2_H3", "0")
     monkeypatch.setattr(
         logger,
@@ -63,6 +64,29 @@ def test_router_warns_when_removed_v1_env_var_is_set(
     assert len(warnings) == 1
     assert "TLLM_VISUALGEN_MODELING2_H3" in warnings[0][0]
     assert warnings[0][1] == "TLLM_VISUALGEN_MODELING2_H3_removed"
+
+
+def test_router_warns_when_rubin_fp8_env_var_is_set(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tensorrt_llm.logger import logger
+
+    _checkpoint(tmp_path / "base")
+    checkpoint = str(tmp_path / "base")
+    config = DiffusionPipelineConfig.from_pretrained(checkpoint)
+    config.device = "cpu"
+    warnings: list[tuple[str, object]] = []
+    monkeypatch.delenv("TLLM_VISUALGEN_MODELING2_H3", raising=False)
+    monkeypatch.setenv("USE_CUTE_DSL_FP8_PER_TENSOR_MM", "1")
+    monkeypatch.setattr(
+        logger,
+        "warning_once",
+        lambda msg, *, key=None: warnings.append((msg, key)),
+    )
+    assert AutoPipeline.resolve_class(config, checkpoint) is MiniMaxH3Pipeline
+    assert len(warnings) == 1
+    assert "USE_CUTE_DSL_FP8_PER_TENSOR_MM" in warnings[0][0]
+    assert warnings[0][1] == "USE_CUTE_DSL_FP8_PER_TENSOR_MM_ignored_h3"
 
 
 def test_router_selects_target_per_checkpoint(tmp_path: Path) -> None:
