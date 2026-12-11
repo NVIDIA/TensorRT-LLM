@@ -398,12 +398,24 @@ class GenerationResultBase:
                      or getattr(self, "_streaming", False))):
             decoder_output_prefix = \
                 self.sampling_params._decoder_output_token_prefix
-        if self.sampling_params.use_beam_search:
+        if self._logprobs_reported_cumulatively:
             # Beam search enforces returning all generated tokens
+            previous_token_ids = output.token_ids
             output.token_ids = [
                 *decoder_output_prefix,
                 *output_token_ids[src_idx],
             ]
+            if previous_token_ids:
+                common_len = 0
+                for prev_id, cur_id in zip(previous_token_ids,
+                                           output.token_ids):
+                    if prev_id != cur_id:
+                        break
+                    common_len += 1
+                output._last_token_ids_len = min(output._last_token_ids_len,
+                                                 common_len)
+                output._last_logprobs_len = min(output._last_logprobs_len,
+                                                common_len)
         else:
             if decoder_output_prefix and not output.token_ids:
                 output.token_ids.extend(decoder_output_prefix)
@@ -423,7 +435,7 @@ class GenerationResultBase:
         if has_sampler_outputs and (log_probs :=
                                     response_tensors.log_probs) is not None:
             # handle logprobs directly from response tensors given by sampler
-            if decoder_output_prefix and self.sampling_params.use_beam_search:
+            if decoder_output_prefix and self._logprobs_reported_cumulatively:
                 output.logprobs = [
                     *self._get_decoder_output_prefix_logprobs(),
                     *log_probs[src_idx],
@@ -1147,8 +1159,8 @@ class DetokenizedGenerationResultBase(GenerationResultBase):
 
             can_decode_incrementally = (
                 hasattr(self.tokenizer, 'decode_incrementally')
-                and self._streaming
-                and not self.sampling_params.use_beam_search)
+                and self._streaming and not self.sampling_params.use_beam_search
+                and not self._logprobs_reported_cumulatively)
             for seq_idx, beam_output in enumerate(self._outputs):
                 output_key = id(beam_output)
                 if (not self.sampling_params.use_beam_search
