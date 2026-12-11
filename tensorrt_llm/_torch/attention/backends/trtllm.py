@@ -149,6 +149,26 @@ def _resolve_uses_spcompress(sparse_params: Optional[SparseParams],
     return False
 
 
+@dataclass(frozen=True, slots=True)
+class _CachedContextMaxLens:
+    """Cached context (max_q_len, max_kv_len) paired with its validation key."""
+
+    prompt_lens: torch.Tensor
+    kv_lens: torch.Tensor
+    num_contexts: int
+    result: Tuple[int, int]
+
+
+@dataclass(frozen=True, slots=True)
+class _CachedGenMaxKvLen:
+    """Cached generation max_past_kv_len paired with its validation key."""
+
+    kv_lens: torch.Tensor
+    seq_offset: int
+    num_seqs: int
+    result: int
+
+
 @functools.cache
 def generate_spec_decoding_position_offsets(max_num_requests: int,
                                             draft_len: int) -> torch.Tensor:
@@ -278,16 +298,14 @@ class TrtllmAttentionMetadata(AttentionMetadata):
                                               repr=False)
     # Per-step host-side max lengths shared across the layers of one forward;
     # invalidated whenever lengths or runtime views can change.
-    _cached_ctx_max_lens: Optional[Tuple[torch.Tensor, torch.Tensor, int, int,
-                                         int]] = field(init=False,
-                                                       default=None,
-                                                       repr=False,
-                                                       compare=False)
-    _cached_gen_max_kv_len: Optional[Tuple[torch.Tensor, int, int,
-                                           int]] = field(init=False,
-                                                         default=None,
-                                                         repr=False,
-                                                         compare=False)
+    _cached_ctx_max_lens: Optional[_CachedContextMaxLens] = field(init=False,
+                                                                  default=None,
+                                                                  repr=False,
+                                                                  compare=False)
+    _cached_gen_max_kv_len: Optional[_CachedGenMaxKvLen] = field(init=False,
+                                                                 default=None,
+                                                                 repr=False,
+                                                                 compare=False)
 
     @property
     def effective_beam_width(self) -> int:
@@ -990,14 +1008,17 @@ class TrtllmAttentionMetadata(AttentionMetadata):
         kv_lens = self.kv_lens_runtime
         num_contexts = self.num_contexts
         cached = self._cached_ctx_max_lens
-        if (cached is not None and cached[0] is prompt_lens
-                and cached[1] is kv_lens and cached[2] == num_contexts):
-            return cached[3], cached[4]
-        max_q_len = _host_max(prompt_lens, 0, num_contexts)
-        max_kv_len = _host_max(kv_lens, 0, num_contexts)
-        self._cached_ctx_max_lens = (prompt_lens, kv_lens, num_contexts,
-                                     max_q_len, max_kv_len)
-        return max_q_len, max_kv_len
+        if (cached is not None and cached.prompt_lens is prompt_lens
+                and cached.kv_lens is kv_lens
+                and cached.num_contexts == num_contexts):
+            return cached.result
+        result = (
+            _host_max(prompt_lens, 0, num_contexts),
+            _host_max(kv_lens, 0, num_contexts),
+        )
+        self._cached_ctx_max_lens = _CachedContextMaxLens(
+            prompt_lens, kv_lens, num_contexts, result)
+        return result
 
     def generation_max_kv_len(self) -> int:
         """Maximum KV length of the step's generation requests, cached per forward."""
@@ -1005,13 +1026,14 @@ class TrtllmAttentionMetadata(AttentionMetadata):
         seq_offset = self.num_contexts
         num_seqs = self.num_generations
         cached = self._cached_gen_max_kv_len
-        if (cached is not None and cached[0] is kv_lens
-                and cached[1] == seq_offset and cached[2] == num_seqs):
-            return cached[3]
-        max_kv_len = _host_max(kv_lens, seq_offset, seq_offset + num_seqs)
-        self._cached_gen_max_kv_len = (kv_lens, seq_offset, num_seqs,
-                                       max_kv_len)
-        return max_kv_len
+        if (cached is not None and cached.kv_lens is kv_lens
+                and cached.seq_offset == seq_offset
+                and cached.num_seqs == num_seqs):
+            return cached.result
+        result = _host_max(kv_lens, seq_offset, seq_offset + num_seqs)
+        self._cached_gen_max_kv_len = _CachedGenMaxKvLen(
+            kv_lens, seq_offset, num_seqs, result)
+        return result
 
     def on_update_kv_lens(self):
         # KV lengths can change between speculative decoding sub-steps.
