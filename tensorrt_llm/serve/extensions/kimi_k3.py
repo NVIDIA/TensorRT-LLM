@@ -153,7 +153,7 @@ def validate_kimi_dynamic_tools(request: ChatCompletionRequest) -> None:
 class KimiK3ServingExtension(ServingExtension):
     """Kimi/Moonshot API semantics for kimi_k3 chat requests."""
 
-    render_version = 3
+    render_version = 4
 
     # The reference renderer keeps unparsable tool-call argument strings verbatim and renders a
     # system message's tools as an in-conversation tool declaration.
