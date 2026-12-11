@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import math
 import os
+from dataclasses import dataclass
 from typing import Optional
 
 import torch
@@ -254,6 +255,24 @@ class Ep2CtxP2pChannel:
         )
 
 
+@dataclass(frozen=True, slots=True)
+class Ep2EngramDirectHandle:
+    """Immutable handle for a staged EP=2 direct-P2P Engram lookup.
+
+    Derives the 2-slot ring index from ``epoch & 1`` so staging, wait, release,
+    and abort retirement share a single valid-handle representation.
+    """
+
+    channel: Ep2CtxP2pChannel
+    my_tokens: int
+    row_bytes: int
+    epoch: int
+
+    @property
+    def slot(self) -> int:
+        return self.epoch & 1
+
+
 def get_ep2_ctx_channel(
     mapping: Optional[Mapping],
     name: str,
@@ -366,10 +385,10 @@ def ep2_engram_direct_lookup_launch(
     channel: Optional[Ep2CtxP2pChannel] = None,
     channel_store: Optional[dict[tuple, Optional[Ep2CtxP2pChannel]]] = None,
     capability_verified: Optional[bool] = None,
-) -> Optional[tuple[Ep2CtxP2pChannel, int, int, int, int]]:
+) -> Optional[Ep2EngramDirectHandle]:
     """Launch fused Engram packed lookup + direct EP=2 NVLink-5 peer write on the current stream.
 
-    Returns ``(channel, slot, my_tokens, row_bytes, expected_epoch)`` on success, or ``None`` to
+    Returns an immutable :class:`Ep2EngramDirectHandle` on success, or ``None`` to
     fall back cleanly to the standard packed lookup + NCCL ``alltoallv_tokens`` path.
     """
     if channel is None:
@@ -400,7 +419,6 @@ def ep2_engram_direct_lookup_launch(
     ctas = _DEFAULT_DIRECT_CTAS if max_ctas is None else min(_DEFAULT_DIRECT_CTAS, int(max_ctas))
 
     next_epoch = (channel.host_epoch + 1) & 0xFFFFFFFF
-    slot = next_epoch & 1
     torch.ops.trtllm.ep2_engram_lookup_direct_p2p(
         weight.view(torch.uint8),
         scale.view(torch.uint8),
@@ -420,14 +438,18 @@ def ep2_engram_direct_lookup_launch(
         ctas,
         channel.spin_ns,
         bool(getattr(table, "mxfp4", False)),
-        True,
     )
     channel.host_epoch = next_epoch
-    return (channel, slot, my_tokens, row_bytes, next_epoch)
+    return Ep2EngramDirectHandle(
+        channel=channel,
+        my_tokens=my_tokens,
+        row_bytes=row_bytes,
+        epoch=next_epoch,
+    )
 
 
 def ep2_engram_direct_wait(
-    info: tuple[Ep2CtxP2pChannel, int, int, int, int],
+    info: Ep2EngramDirectHandle,
     device: torch.device,
     *,
     auto_ack: bool = False,
@@ -438,7 +460,11 @@ def ep2_engram_direct_wait(
     does not match the next expected consumer wait epoch (e.g., an earlier staged lookup was
     dropped before consumption), preventing stale-slot reads.
     """
-    channel, slot, my_tokens, row_bytes, expected_epoch = info
+    channel = info.channel
+    slot = info.slot
+    my_tokens = info.my_tokens
+    row_bytes = info.row_bytes
+    expected_epoch = info.epoch
     if channel.poisoned:
         raise RuntimeError(
             f"EP=2 direct P2P channel '{channel.name}' (rank={channel.rank}) is unusable after a "
@@ -474,11 +500,12 @@ def ep2_engram_direct_wait(
 
 
 def ep2_engram_direct_release(
-    info: tuple[Ep2CtxP2pChannel, int, int, int, int],
+    info: Ep2EngramDirectHandle,
     device: torch.device,
 ) -> None:
     """Release a consumed direct-P2P slot on the current stream after ``kv_proj`` reads it."""
-    channel, _, _, _, expected_epoch = info
+    channel = info.channel
+    expected_epoch = info.epoch
     if channel.poisoned:
         raise RuntimeError(
             f"EP=2 direct P2P channel '{channel.name}' (rank={channel.rank}) is unusable after a "
@@ -508,12 +535,13 @@ def ep2_engram_direct_release(
 
 
 def ep2_engram_direct_retire(
-    info: tuple[Ep2CtxP2pChannel, int, int, int, int],
+    info: Ep2EngramDirectHandle,
     device: torch.device,
 ) -> None:
     """Retire an unconsumed or partially consumed direct-P2P handle on an aborted forward so host
     and device epoch/credit counters remain synchronized for subsequent forwards."""
-    channel, _, _, _, expected_epoch = info
+    channel = info.channel
+    expected_epoch = info.epoch
     if channel.poisoned:
         return
     if expected_epoch == ((channel.wait_host_epoch + 1) & 0xFFFFFFFF):
@@ -664,6 +692,7 @@ def reset_ep2_p2p_state() -> None:
 
 __all__ = [
     "Ep2CtxP2pChannel",
+    "Ep2EngramDirectHandle",
     "ep2_allgather_dim0_p2p",
     "ep2_engram_direct_lookup_launch",
     "ep2_engram_direct_release",

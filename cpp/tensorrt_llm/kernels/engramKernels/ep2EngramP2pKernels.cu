@@ -125,7 +125,7 @@ __launch_bounds__(1024, 1) __global__ void ep2EngramLookupDirectP2pKernel(uint8_
     uint8_t const* __restrict__ scale, int64_t const* __restrict__ ids, int64_t const* __restrict__ offsets,
     uint8_t* __restrict__ localBase, uint8_t* __restrict__ peerBase, int64_t slotBytes, uint32_t* __restrict__ state,
     int32_t totalTokens, int32_t r0Tokens, int32_t myRank, int32_t numHeads, int32_t headStart, int32_t localHeads,
-    int32_t packedRowBytes, int32_t spinNs, int32_t checkAck)
+    int32_t packedRowBytes, int32_t spinNs)
 {
 #if defined(PLACEHOLDER_KERNELS) || !defined(__CUDA_ARCH__) || __CUDA_ARCH__ != 1030
     __trap();
@@ -160,7 +160,7 @@ __launch_bounds__(1024, 1) __global__ void ep2EngramLookupDirectP2pKernel(uint8_
     // rel_epoch (with bounded timeout) and broadcasts epoch via kOffCreditCleared so
     // remaining CTAs poll local L2 instead of issuing concurrent NVLink traffic.
     auto* const creditArmedPtr = reinterpret_cast<uint32_t*>(ctrlBase + kOffCreditArmed);
-    if (checkAck != 0 && detail::ldRlxGpuU32(creditArmedPtr) != 0U)
+    if (detail::ldRlxGpuU32(creditArmedPtr) != 0U)
     {
         uint32_t const need = epoch - 2U;
         auto* const creditClearedPtr = reinterpret_cast<uint32_t*>(ctrlBase + kOffCreditCleared);
@@ -568,21 +568,20 @@ void runEp2EngramLookupDirectP2p(Ep2EngramLookupDirectP2pParams const& params, c
     // Cap CTAs at kEp2MaxCtas so consumer wait/release always has SM headroom.
     int32_t const effMaxCtas = (params.maxCtas > 0) ? std::min<int32_t>(params.maxCtas, kEp2MaxCtas) : kEp2MaxCtas;
     grid = std::min<int32_t>(grid, effMaxCtas);
-    int32_t const ackFlag = params.checkAck ? 1 : 0;
 
     if (params.mxfp4)
     {
         ep2EngramLookupDirectP2pKernel<true><<<grid, 1024, 0, stream>>>(params.weight, params.scale, params.ids,
             params.offsets, params.localBase, params.peerBase, params.slotBytes, params.state, params.totalTokens,
             params.r0Tokens, params.myRank, params.numHeads, params.headStart, params.localHeads, params.packedRowBytes,
-            params.spinNs, ackFlag);
+            params.spinNs);
     }
     else
     {
         ep2EngramLookupDirectP2pKernel<false><<<grid, 1024, 0, stream>>>(params.weight, params.scale, params.ids,
             params.offsets, params.localBase, params.peerBase, params.slotBytes, params.state, params.totalTokens,
             params.r0Tokens, params.myRank, params.numHeads, params.headStart, params.localHeads, params.packedRowBytes,
-            params.spinNs, ackFlag);
+            params.spinNs);
     }
     TLLM_CUDA_CHECK(cudaGetLastError());
 }

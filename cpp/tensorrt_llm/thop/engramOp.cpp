@@ -370,7 +370,7 @@ void engramGateSm103(at::Tensor const& hidden, at::Tensor const& kv, at::Tensor 
 void ep2EngramLookupDirectP2p(at::Tensor const& weight, at::Tensor const& scale, at::Tensor const& ids,
     at::Tensor const& offsets, int64_t localBasePtr, int64_t peerBasePtr, int64_t slotBytes, at::Tensor& state,
     int64_t totalTokens, int64_t r0Tokens, int64_t myRank, int64_t numHeads, int64_t headStart, int64_t localHeads,
-    int64_t packedRowBytes, int64_t maxCtas, int64_t spinNs, bool mxfp4, bool checkAck)
+    int64_t packedRowBytes, int64_t maxCtas, int64_t spinNs, bool mxfp4)
 {
     TORCH_CHECK(weight.is_cuda() && scale.is_cuda() && ids.is_cuda() && offsets.is_cuda() && state.is_cuda(),
         "ep2_engram_lookup_direct_p2p: all tensor arguments must be on CUDA");
@@ -419,7 +419,6 @@ void ep2EngramLookupDirectP2p(at::Tensor const& weight, at::Tensor const& scale,
     params.maxCtas = static_cast<int32_t>(maxCtas);
     params.spinNs = static_cast<int32_t>(spinNs);
     params.mxfp4 = mxfp4;
-    params.checkAck = checkAck;
 
     ek::runEp2EngramLookupDirectP2p(params, at::cuda::getCurrentCUDAStream(ids.get_device()));
     C10_CUDA_KERNEL_LAUNCH_CHECK();
@@ -537,7 +536,7 @@ TORCH_LIBRARY_FRAGMENT(trtllm, m)
         "int local_base_ptr, int peer_base_ptr, int slot_bytes, Tensor(a!) state, "
         "int total_tokens, int r0_tokens, int my_rank, int num_heads, "
         "int head_start, int local_heads, int packed_row_bytes, "
-        "int max_ctas=48, int spin_ns=16, bool mxfp4=True, bool check_ack=True) -> ()");
+        "int max_ctas=48, int spin_ns=16, bool mxfp4=True) -> ()");
     m.def(
         "ep2_p2p_wait("
         "int local_base_ptr, int peer_base_ptr, int slot_bytes, "
