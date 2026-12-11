@@ -3851,7 +3851,12 @@ def stageMatchesAnyPattern(String key, List patterns) {
 }
 
 def isExtraStage(String stageName, Map filters) {
-    return stageMatchesAnyPattern(stageName, filters[(EXTRA_STAGE_LIST)] ?: [])
+    def originalName = stageName.endsWith(CBTS_STAGE_SUFFIX)
+        ? stageName.substring(0, stageName.length() - CBTS_STAGE_SUFFIX.length())
+        : stageName
+    return (filters[(EXTRA_STAGE_LIST)] ?: []).any { pattern ->
+        stageMatchesPattern(originalName, pattern)
+    }
 }
 
 // Return the OpenSearch regexp for sibling shards and their CBTS variants.
@@ -8167,9 +8172,9 @@ def launchTestJobs(pipeline, testFilter, globalVars)
         echo "WARNING: Invalid post-merge build number '${postMergeBuildNumber}'; ignoring stage cadence."
         postMergeBuildNumber = null
     }
-    def explicitStages = (testFilter[TEST_STAGE_LIST] ?: []) + (testFilter[EXTRA_STAGE_LIST] ?: [])
+    def requestedStages = testFilter[TEST_STAGE_LIST] ?: []
     parallelJobsFiltered = parallelJobsFiltered.findAll { key, _ ->
-        if (stageMatchesAnyPattern(key, explicitStages)) {
+        if (isExtraStage(key, testFilter) || stageMatchesAnyPattern(key, requestedStages)) {
             return true
         }
         if (testFilter[SKIP_POST_MERGE_PERF_SANITY] && key.contains("PerfSanity") && key.contains("Post-Merge")) {
