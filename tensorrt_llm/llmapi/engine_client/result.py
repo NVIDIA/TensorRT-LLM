@@ -2,7 +2,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import asyncio
-import copy
 import dataclasses
 import json
 import math
@@ -1442,8 +1441,9 @@ class GenerationResult(GenerationResultBase):
 
         params = getattr(generation_request, "multimodal_params", None)
         mm_input = params.multimodal_input if params is not None else None
-        self._multimodal_hashes = copy.deepcopy(
-            mm_input.multimodal_hashes) if mm_input else None
+        self._multimodal_hashes = [
+            list(digest) for digest in mm_input.multimodal_hashes
+        ] if mm_input else None
         if mm_input is not None and disaggregated_params is not None:
             layout = disaggregated_params.multimodal_input_layout
             if disaggregated_params.request_type == "context_only":
@@ -1453,13 +1453,19 @@ class GenerationResult(GenerationResultBase):
                 lengths = list(mm_input.multimodal_lengths)
                 assert params is not None and params.multimodal_data is not None
                 specials = params.multimodal_data.get("special_token_offsets")
-                embedding_lengths = lengths
-                if specials is not None and len(specials):
+                metadata = params.item_metadata
+                embedding_lengths = (metadata.output_embedding_lengths
+                                     if metadata is not None else None)
+                if embedding_lengths is not None:
+                    embedding_lengths = list(embedding_lengths)
+                elif specials is not None and len(specials):
                     # The offsets mark a set of positions; count them in order.
                     ends = np.cumsum(lengths)
                     embedding_lengths = np.diff(
                         ends - np.searchsorted(np.unique(specials), ends),
                         prepend=0).tolist()
+                else:
+                    embedding_lengths = lengths
                 layout = MultimodalInputLayout(
                     prompt_token_ids=list(generation_request.prompt_token_ids),
                     multimodal_lengths=lengths,
