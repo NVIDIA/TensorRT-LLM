@@ -2,12 +2,21 @@
 # SPDX-License-Identifier: Apache-2.0
 """Kimi K3.1 runtime hooks, forward execution and count-first attention-DP admission."""
 
+import pickle
 import sys
 from types import SimpleNamespace
+from unittest.mock import MagicMock, Mock
 
+import numpy as np
 import pytest
 import torch
+from _torch.pyexecutor.test_adp_router import (
+    TestConversationAwareADPRouter,
+    _make_conv_request_item,
+    _mock_dist,
+)
 
+import tensorrt_llm.bindings.executor as trtllm
 from tensorrt_llm._torch.attention.backends.sparse.deepseek_v4.cache_manager import (
     DeepseekV4CacheManager,
 )
@@ -30,12 +39,15 @@ from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.ssm.rubin_kda_dsa_cache
 )
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.runtime import (
     K31_RUNTIME_HOOKS,
+    K31ConversationPrefixADPRouter,
     K31CountFirstAdmission,
+    K31DeltaRequestBroadcaster,
 )
 from tensorrt_llm._torch.modules.kimi_kda.cache_manager import KimiK3HybridCacheManager
 from tensorrt_llm._torch.pyexecutor._util import get_kv_cache_manager_cls
+from tensorrt_llm._torch.pyexecutor.executor_request_queue import RequestQueueItem
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
-from tensorrt_llm.llmapi.llm_args import KvCacheConfig
+from tensorrt_llm.llmapi.llm_args import AttentionDpConfig, KvCacheConfig
 from tensorrt_llm.mapping import Mapping
 
 pytestmark = pytest.mark.cpu_only
@@ -179,3 +191,170 @@ def test_partial_window_respects_group_priority_before_skip_promotion():
         max_new_requests=1,
         candidate_groups=[0, 1],
     ) == [(0, 0)]
+
+
+@pytest.mark.parametrize("single_round", [False, True])
+def test_request_broadcaster_prompt_delta_cache_exact_and_shrinks_wire_payload(
+    single_round: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Lockstep prefix-delta broadcast reconstructs exact Requests while shrinking wire bytes."""
+    monkeypatch.setenv("TRTLLM_BROADCAST_PROMPT_DELTA_CACHE", "1")
+    wire: dict[str, bytes] = {}
+    sent_sizes: list[int] = []
+
+    class _DeltaWireDist:
+        world_size = 2
+        has_pp = False
+        supports_single_round_broadcast = single_round
+
+        def __init__(self, rank: int) -> None:
+            self.rank = rank
+
+        def broadcast(self, value: object, root: int = 0) -> object:
+            if self.rank == root:
+                raw = pickle.dumps(value, protocol=pickle.HIGHEST_PROTOCOL)
+                wire["payload"] = raw
+                sent_sizes.append(len(raw))
+                return value
+            return pickle.loads(wire["payload"])
+
+        def broadcast_or_none(self, value: object, root: int = 0) -> object:
+            return self.broadcast(value, root=root)
+
+        def broadcast_int64(self, value: list[int], root: int = 0, prefer_cpu: bool = False):
+            if self.rank == root:
+                wire["header"] = pickle.dumps(value)
+                return value
+            return pickle.loads(wire["header"])
+
+    root = K31DeltaRequestBroadcaster(_DeltaWireDist(0), MagicMock())
+    peer = K31DeltaRequestBroadcaster(_DeltaWireDist(1), MagicMock())
+    assert root._prompt_delta_cache is not None
+    assert peer._prompt_delta_cache is not None
+
+    base = np.arange(50_000, dtype=np.int32)
+    turn2 = np.concatenate([base[:-8], np.arange(70_000, 70_256, dtype=np.int32)])
+    branch = np.concatenate([base[:20_000], np.arange(90_000, 90_128, dtype=np.int32)])
+    short = np.arange(16, dtype=np.int32)
+
+    for req_id, prompt in ((10, base), (11, turn2), (12, branch), (13, short)):
+        req = trtllm.Request(input_token_ids=prompt, max_tokens=4)
+        items = [RequestQueueItem(req_id, req)]
+        root_out = root.broadcast(items)
+        peer_out = peer.broadcast([])
+        assert root_out is items
+        assert len(peer_out) == 1
+        assert peer_out[0].id == req_id
+        assert peer_out[0].num_input_tokens is None
+        np.testing.assert_array_equal(peer_out[0].request.get_input_token_ids_array(), prompt)
+
+    # Turn 1 sends full 200 KB; turn 2 and branch send only small delta tails!
+    assert sent_sizes[0] >= 200_000
+    assert sent_sizes[1] < 4_000
+    assert sent_sizes[2] < 4_000
+
+
+def test_k31_runtime_hooks_registers_delta_broadcaster() -> None:
+    assert K31_RUNTIME_HOOKS.request_broadcaster_cls is K31DeltaRequestBroadcaster
+
+
+def test_k31_runtime_hooks_registers_conversation_adp_router() -> None:
+    assert K31_RUNTIME_HOOKS.conversation_adp_router_cls is K31ConversationPrefixADPRouter
+
+
+def test_k31_runtime_hooks_registers_executor_events() -> None:
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.runtime import K31ExecutorEvents
+
+    events = K31_RUNTIME_HOOKS.executor_events
+    assert isinstance(events, K31ExecutorEvents)
+    assert callable(events.after_warmup)
+    assert callable(events.before_overlap_loop)
+    assert callable(events.at_shutdown)
+    # Exercise after_warmup() import & gating path (no-op on CPU, prewarms StepInputGather on SM100/103).
+    events.after_warmup()
+
+
+def _conversation_probe_exchange(dist, manager, request_ids, depths):
+    """Run the same decisions locally or with actual rank-local probes under mpirun -n 4."""
+    from mpi4py import MPI
+
+    comm = MPI.COMM_WORLD
+    if comm.size == len(depths):
+        dist.tp_rank = comm.rank
+        manager.probe_prefix_match_length.return_value = depths[comm.rank]
+        dist.tp_allgather.side_effect = comm.allgather
+    else:
+        dist.tp_allgather.return_value = [
+            [v for rid in request_ids for v in (rid, depth)] for depth in depths
+        ]
+
+
+@pytest.mark.parametrize(
+    "enabled,reuse,helix",
+    [(True, True, False), (False, True, False), (True, False, False), (True, True, True)],
+)
+def test_conversation_prefix_probe_and_sticky_returns(enabled, reuse, helix):
+    dist = _mock_dist(tp_size=4, has_cp_helix=helix)
+    mgr = Mock(enable_block_reuse=reuse)
+    config = AttentionDpConfig(
+        kv_cache_routing_conversation_affinity=True,
+        enable_kv_cache_aware_routing=enabled,
+        kv_cache_routing_new_conv_placement="least_prefill",
+    )
+    router = K31ConversationPrefixADPRouter.from_config(
+        dist=dist, has_seq_slot_headroom=False, kv_cache_manager=mgr, attention_dp_config=config
+    )
+    hybrid = enabled and reuse and not helix
+    assert router.needs_prefix_matches is hybrid
+    assert router.reads_prompt_tokens is hybrid
+    router._record_target_rank("return", 3)
+    states = TestConversationAwareADPRouter._states(4)
+    known = _make_conv_request_item(1, "return", num_tokens=4096)
+    first = _make_conv_request_item(2, "subagent", num_tokens=4096)
+    first.request.lora_config = SimpleNamespace(task_id=17)
+    first.request.cache_salt = "tenant"
+    _conversation_probe_exchange(dist, mgr, [2], (0, 0, 2048, 0))
+    router.gather_prefix_matches([known, first])
+    pos = TestConversationAwareADPRouter._route(router, states, [known, first])
+    expected = 2 if hybrid else 0
+    assert pos == {1: 3, 2: expected}
+    if hybrid:
+        mgr.probe_prefix_match_length.assert_called_once_with(
+            first.request.input_token_ids[:-1], 17, cache_salt="tenant"
+        )
+        dist.tp_allgather.assert_called_once()
+        assert first.request.py_uncached_prefill_tokens == 2048
+    else:
+        mgr.probe_prefix_match_length.assert_not_called()
+        dist.tp_allgather.assert_not_called()
+    mgr.reset_mock()
+    dist.tp_allgather.reset_mock()
+    returning = _make_conv_request_item(3, "subagent", num_tokens=4200)
+    router.gather_prefix_matches([returning])
+    assert TestConversationAwareADPRouter._route(router, states, [returning]) == {3: expected}
+    mgr.probe_prefix_match_length.assert_not_called()
+    dist.tp_allgather.assert_not_called()
+
+
+def test_conversation_prefix_score_respects_load_capacity_and_home_wait():
+    dist = _mock_dist(tp_size=4)
+    router = K31ConversationPrefixADPRouter(
+        dist,
+        kv_cache_manager=Mock(),
+        prefix_aware_new_conv=True,
+        load_balance_weight=4,
+        new_conv_placement="least_tokens",
+    )
+    items = [_make_conv_request_item(i, str(i), num_tokens=8192) for i in range(4)]
+    # Rank 3 is full. Request 2 cannot take rank 0, reserved for an earlier admission group.
+    _conversation_probe_exchange(
+        dist, router.kv_cache_manager, [i.id for i in items], (6144, 0, 0, 8191)
+    )
+    router.gather_prefix_matches(items)
+    router._route_avoid = {2: {0}}
+    states = TestConversationAwareADPRouter._states(4, [0, 0, 0, 3])
+    pos = TestConversationAwareADPRouter._route(router, states, items, cap=3)
+    assert pos[0] == 0
+    assert pos[1] in (1, 2)
+    assert pos[2] in (1, 2)
+    assert 3 not in pos.values()

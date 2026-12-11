@@ -170,14 +170,35 @@ def _validate_encoder_attention_backend_enabled(
                 f"The {encoder} encoder is not enabled in the model config")
 
 
-def _validate_and_adjust_mamba_snapshot_config(config: ModelConfig,
-                                               llm_args: TorchLlmArgs) -> None:
+def _validate_and_adjust_mamba_snapshot_config(
+        config: ModelConfig,
+        llm_args: TorchLlmArgs,
+        model_cls: Optional[type] = None) -> None:
     """Validate snapshot reuse after the model and V2 setting are resolved."""
     if not is_hybrid_linear(config.pretrained_config):
         return
 
     kv_cache_config = llm_args.kv_cache_config
     state_config = kv_cache_config.mamba_state_config
+    target = (model_cls if model_cls is not None else getattr(
+        config, "modeling_v2_target", None))
+    # Models that opt into `supports_periodic_conversation_snapshots = True` can
+    # capture interior periodic checkpoints in-forward without forcing extra
+    # chunk boundaries; all other models keep explicit stable-boundary-only
+    # conversation reuse.
+    if (kv_cache_config.block_reuse_config.policy == "per_conversation"
+            and state_config.periodic_snapshot_interval != 0
+            and getattr(target, "supports_periodic_conversation_snapshots",
+                        False) is not True):
+        interval = state_config.periodic_snapshot_interval
+        logger.warning(
+            f"'kv_cache_config.mamba_state_config.periodic_snapshot_interval={interval}' "
+            "is ignored because "
+            "'kv_cache_config.block_reuse_config.policy=per_conversation' disables "
+            "periodic Mamba snapshots; setting it to 0.")
+        state_config = state_config.model_copy(
+            update={"periodic_snapshot_interval": 0})
+        kv_cache_config.mamba_state_config = state_config
     has_additional_snapshots = bool(
         state_config.additional_snapshot_offsets_from_start
         or state_config.additional_snapshot_offsets_from_end)
@@ -1484,7 +1505,8 @@ class ModelLoader:
                     llm_args.kv_cache_config.use_kv_cache_manager_v2 = True
         _resolve_kv_cache_manager_v2_auto(llm_args, preference_cls,
                                           config.pretrained_config)
-        _validate_and_adjust_mamba_snapshot_config(config, llm_args)
+        _validate_and_adjust_mamba_snapshot_config(config, llm_args,
+                                                   preference_cls)
         if original_kv_cache_manager_setting == "auto":
             logger.info(
                 "Resolved use_kv_cache_manager_v2='auto' to %s for %s",

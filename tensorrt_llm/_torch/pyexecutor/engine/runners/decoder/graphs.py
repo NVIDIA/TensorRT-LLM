@@ -839,7 +839,11 @@ class DecoderCudaGraphs:
         into the per-sequence cache before graph lookup. An MRoPE request with
         real MM payload remains eager until its delta is available.
         """
-        final_prompt_token = request.get_tokens(0)[request.context_current_position]
+        final_prompt_token = (
+            request.get_token(0, request.context_current_position)
+            if isinstance(request, LlmRequest)
+            else request.get_tokens(0)[request.context_current_position]
+        )
         _, mm_token_indices = prepare_multimodal_indices([final_prompt_token], model=self.model)
         if mm_token_indices.numel() != 0:
             return False

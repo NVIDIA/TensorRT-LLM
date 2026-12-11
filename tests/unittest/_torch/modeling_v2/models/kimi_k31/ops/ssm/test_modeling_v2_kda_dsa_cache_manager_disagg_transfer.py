@@ -32,44 +32,44 @@ import torch
 
 import tensorrt_llm
 from tensorrt_llm import DisaggregatedParams, SamplingParams
+from tensorrt_llm._torch.disaggregation.native.rank_info import RankInfo
 from tensorrt_llm._torch.disaggregation.native.transfer import Sender
 from tensorrt_llm._torch.disaggregation.resource.kv_extractor import KVRegionExtractorV1
 from tensorrt_llm._torch.disaggregation.resource.utils import get_pool_bytes
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.ssm.kda_dsa_cache_manager import (  # noqa: E501
     KimiK3DSAHybridCacheManager,
 )
+from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest, LlmRequestType
 from tensorrt_llm._torch.pyexecutor.resource_manager import CacheTypeCpp, DataType
 from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
 from tensorrt_llm._utils import TensorWrapper, convert_to_torch_tensor
+from tensorrt_llm.conversation_params import ConversationParams
 from tensorrt_llm.llmapi.llm_args import (
     CacheTransceiverConfig,
     DeepSeekSparseAttentionConfig,
     KvCacheConfig,
+    MambaStateConfig,
 )
 from tensorrt_llm.mapping import Mapping
+from tensorrt_llm.runtime.kv_cache_manager_v2 import GPU_LEVEL
 
 __extra_import_path__ = ["~/tests/unittest/disaggregated"]
 
 _TOKENS_PER_BLOCK = 32
 # Layers 0 and 2 are KDA, layers 1 and 3 MLA with a DSA indexer (1-indexed 2 and 4).
-_KDA_MASK = [True, False, True, False]
-_MLA_MASK = [False, True, False, True]
-#: MLA latent width (kv_lora_rank + qk_rope_head_dim).
-_LATENT_DIM = 64
 #: KDA heads, head width (= state width) and convolution width.
 _KDA_HEADS, _KDA_HEAD_DIM, _KDA_CONV = 4, 8, 4
 #: Prompt lengths: part of a block, exactly two blocks, part of a third, part of one.
 _PROMPT_LENGTHS = [33, 64, 95, 17]
-_DRAFT_LAYERS = 2
 _DRAFT_WINDOW = 32
 _SENTINEL = 0xA5
 _LATENT_DTYPES = {"fp8": DataType.FP8, "auto": DataType.BF16}
 
 
-def _sparse_config() -> DeepSeekSparseAttentionConfig:
+def _sparse_config(indexer_k_dtype="fp8") -> DeepSeekSparseAttentionConfig:
     return DeepSeekSparseAttentionConfig(
-        index_n_heads=4, index_head_dim=128, index_topk=64, indexer_k_dtype="fp8"
+        index_n_heads=4, index_head_dim=128, index_topk=64, indexer_k_dtype=indexer_k_dtype
     )
 
 
@@ -94,24 +94,47 @@ def _text_config() -> SimpleNamespace:
     )
 
 
-def _manager(tp: int, rank: int, attention_dp: bool, kv_dtype: str) -> KimiK3DSAHybridCacheManager:
+def _manager(
+    tp: int,
+    rank: int,
+    attention_dp: bool,
+    kv_dtype: str,
+    *,
+    dspark: bool = False,
+    kv_cache_config=None,
+    max_seq_len=256,
+    max_num_tokens=8192,
+    max_batch_size=4,
+    text_config=None,
+    tokens_per_block=_TOKENS_PER_BLOCK,
+    kda_midchunk_snapshots=False,
+    pp=1,
+    reservation_only=False,
+    indexer_k_dtype=None,
+) -> KimiK3DSAHybridCacheManager:
     from tensorrt_llm._torch.pyexecutor.config_utils import MambaKVCacheParams
 
+    text = text_config or _text_config()
+    kda = text.linear_attn_config
+    kda_layers = set(kda["kda_layers"])
+    mask = [layer in kda_layers for layer in range(1, text.num_hidden_layers + 1)]
     return KimiK3DSAHybridCacheManager(
+        kda_midchunk_snapshots=kda_midchunk_snapshots,
         mamba_params=MambaKVCacheParams(
-            state_size=_KDA_HEAD_DIM,
-            conv_kernel=_KDA_CONV,
-            num_heads=_KDA_HEADS,
-            n_groups=_KDA_HEADS,
-            head_dim=_KDA_HEAD_DIM,
-            mamba_layer_mask=_KDA_MASK,
-            target_full_attention_layer_mask=_MLA_MASK,
-            num_mamba_layers=2,
+            state_size=kda["head_dim"],
+            conv_kernel=kda["short_conv_kernel_size"],
+            num_heads=kda["num_heads"],
+            n_groups=kda["num_heads"],
+            head_dim=kda["head_dim"],
+            mamba_layer_mask=mask,
+            target_full_attention_layer_mask=[not recurrent for recurrent in mask],
+            num_mamba_layers=sum(mask),
             num_draft_layers=0,
             dtype=torch.bfloat16,
             mamba_ssm_cache_dtype=torch.float32,
         ),
-        kv_cache_config=KvCacheConfig(
+        kv_cache_config=kv_cache_config
+        or KvCacheConfig(
             max_tokens=512,
             enable_block_reuse=False,
             event_buffer_max_size=0,
@@ -119,23 +142,29 @@ def _manager(tp: int, rank: int, attention_dp: bool, kv_dtype: str) -> KimiK3DSA
             dtype=kv_dtype,
         ),
         kv_cache_type=CacheTypeCpp.SELFKONLY,
+        enable_stats=kv_cache_config is not None and kv_cache_config.enable_block_reuse,
         num_kv_heads=1,
-        head_dim=_LATENT_DIM,
-        tokens_per_block=_TOKENS_PER_BLOCK,
-        max_seq_len=256,
-        max_batch_size=4,
+        head_dim=text.kv_lora_rank + text.qk_rope_head_dim,
+        tokens_per_block=tokens_per_block,
+        max_seq_len=max_seq_len,
+        max_batch_size=max_batch_size,
+        max_num_tokens=max_num_tokens,
         mapping=Mapping(
-            world_size=tp, rank=rank, tp_size=tp, pp_size=1, enable_attention_dp=attention_dp
+            world_size=tp * pp, rank=rank, tp_size=tp, pp_size=pp, enable_attention_dp=attention_dp
         ),
         dtype=_LATENT_DTYPES[kv_dtype],
-        layer_mask=_MLA_MASK,
-        sparse_attention_config=_sparse_config(),
-        pretrained_config=_text_config(),
-        draft_num_layers=_DRAFT_LAYERS,
-        draft_window_size=_DRAFT_WINDOW,
-        draft_num_kv_heads=1,
-        draft_total_num_kv_heads=1,
-        draft_kv_factor=1,
+        layer_mask=[not recurrent for recurrent in mask],
+        sparse_attention_config=_sparse_config(indexer_k_dtype or ("fp4" if dspark else "fp8")),
+        pretrained_config=text,
+        draft_num_layers=5 if dspark else 2,
+        draft_window_size=2048 if dspark else _DRAFT_WINDOW,
+        pp_draft_reservations_only=reservation_only,
+        draft_num_kv_heads=(8 if reservation_only else 16 if attention_dp else 16 // tp)
+        if dspark
+        else 1,
+        draft_total_num_kv_heads=(8 if reservation_only else 16) if dspark else 1,
+        draft_kv_factor=2 if dspark else 1,
+        draft_scratch_tokens=8 if dspark else 0,
         draft_head_dim=64,
         is_disagg=True,
     )
@@ -219,7 +248,7 @@ def _regions(manager, request_id: int, idx: int, num_blocks: int) -> list[_Regio
             page = pages[slot * manager.indexer_k_cache_page_scale]
             regions.append(_Region(page, (idx, "index_k", layer, block)))
     draft_slots = manager.get_draft_block_indices([request_id])[0]
-    for layer in range(_DRAFT_LAYERS):
+    for layer in range(0 if manager._pp_draft_reservations_only else len(manager.draft_layer_ids)):
         pages = manager.get_draft_buffers(layer)
         for block, slot in enumerate(draft_slots[:num_blocks]):
             if slot >= 0:
@@ -261,7 +290,7 @@ def _ground_truth(requests, manager) -> dict:
                 truth[key] = torch.randint(
                     0, 256, (latent_bytes,), generator=gen, dtype=torch.uint8
                 )
-            for layer in range(_DRAFT_LAYERS):
+            for layer in range(len(manager.draft_layer_ids)):
                 key = (request.idx, "draft", layer, block)
                 size = manager.get_draft_buffers(layer)[0].nbytes
                 truth[key] = torch.randint(1, 256, (size,), generator=gen, dtype=torch.uint8)
@@ -286,6 +315,10 @@ def _fill_context(manager, request: _Request, tp: int, rank: int, truth: dict) -
             region.view.copy_(_shard_conv(truth[region.key], tp, rank))
         elif kind == "ssm":
             region.view.copy_(_shard_ssm(truth[region.key], tp, rank))
+        elif kind == "draft" and region.view.shape[0] == 2:
+            # Full BF16 HND page from the DEP receiver, sharded across TEP senders.
+            full = truth[region.key].view(torch.bfloat16).view(2, -1, *region.view.shape[-2:])
+            region.view.copy_(full.chunk(tp, dim=1)[rank])
         else:
             _bytes(region.view).copy_(truth[region.key])
 
@@ -318,11 +351,11 @@ def transfer_harness(monkeypatch):
     return kv_transfer_harness
 
 
-def _llm_request(request_id: int, length: int, request_type) -> LlmRequest:
+def _llm_request(request_id: int, length: int, request_type, *, first_token=0) -> LlmRequest:
     return LlmRequest(
         request_id=request_id,
         max_new_tokens=1,
-        input_tokens=list(range(length)),
+        input_tokens=list(range(first_token, first_token + length)),
         sampling_config=tensorrt_llm.bindings.SamplingConfig(
             SamplingParams()._get_sampling_config()
         ),
@@ -372,26 +405,258 @@ def _allocate(managers, batches: list[list[LlmRequest]], generation: bool) -> No
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+def test_dspark_window_survives_host_offload_and_prefix_reuse():
+    window, prompt, chunk = 2048, 4096, 1024
+    config = KvCacheConfig(
+        use_kv_cache_manager_v2=True,
+        dtype="fp8",
+        enable_block_reuse=True,
+        avg_seq_len=150000,
+        host_cache_size=512 << 20,
+        max_gpu_total_bytes=160 << 20,
+        mamba_state_config=MambaStateConfig(additional_snapshot_offsets_from_end=[0, 1024]),
+    )
+    manager = _manager(
+        1,
+        0,
+        False,
+        "fp8",
+        dspark=True,
+        kv_cache_config=config,
+        max_seq_len=150000,
+        max_batch_size=1,
+        max_num_tokens=chunk,
+    )
+    context = LlmRequestType.LLMREQUEST_TYPE_CONTEXT_ONLY
+    block = manager.tokens_per_block
+    draft_group = manager.impl.get_layer_group_id(manager.layer_offsets[manager.draft_layer_ids[0]])
+    pool = manager.impl.get_life_cycle_pool_group_indices(GPU_LEVEL)[draft_group]
+    try:
+        # Distinct prompts compete for the same GPU slots. The host tier retains the first turn.
+        gpu_slots = manager.impl.get_storage_statistics(GPU_LEVEL)[pool].total
+        turns = 2 + math.ceil(gpu_slots / (window // block))
+        for turn in range(turns):
+            request = _llm_request(100 + turn, prompt, context, first_token=turn * prompt)
+            manager.prepare_expect_snapshot_points([request])
+            for start in range(0, prompt, chunk):
+                assert manager.prepare_context(request)
+                assert manager.resize_context(request, chunk)
+                batch = _batch([request])
+                manager.prepare_resources(batch)
+                indices = manager.get_draft_block_indices([request.py_request_id])[0]
+                slots = indices[start // block : (start + chunk) // block]
+                for layer in range(len(manager.draft_layer_ids)):
+                    pages = manager.get_draft_buffers(layer)
+                    for ordinal, slot in enumerate(slots, start // block):
+                        assert slot >= 0
+                        pages[slot].fill_(ordinal + layer + 100 * turn)
+                request.context_current_position = start + chunk
+                manager.set_draft_history(
+                    request.py_request_id, min(window, start + chunk), start + chunk
+                )
+                manager.update_context_resources(batch)
+            manager.free_resources(request)
+        assert manager.impl.get_storage_statistics(GPU_LEVEL)[pool].evicted_blocks > 0
+
+        next_turn = _llm_request(200, prompt + 1, context)
+        manager.prepare_expect_snapshot_points([next_turn])
+        assert manager.prepare_context(next_turn)
+        assert next_turn.prepopulated_prompt_len == prompt
+        history = manager.get_draft_history(next_turn.py_request_id)
+        assert (history.valid_length, history.position) == (window, prompt)
+        assert manager.impl.get_storage_statistics(GPU_LEVEL)[pool].restored_blocks > 0
+        start = (prompt - window) // block
+        slots = manager.get_draft_block_indices([next_turn.py_request_id])[0][
+            start : prompt // block
+        ]
+        for layer in range(len(manager.draft_layer_ids)):
+            pages = manager.get_draft_buffers(layer)[slots]
+            expected = torch.arange(start, prompt // block, device=pages.device) + layer
+            assert torch.equal(
+                pages, expected.to(pages.dtype).view(-1, 1, 1, 1, 1).expand_as(pages)
+            )
+    finally:
+        manager.shutdown()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+def test_dspark_extended_turn_keeps_its_earlier_window(monkeypatch):
+    monkeypatch.setenv("TRTLLM_DISAGG_ROLE", "context")
+    config = KvCacheConfig(
+        use_kv_cache_manager_v2=True,
+        dtype="fp8",
+        enable_block_reuse=True,
+        avg_seq_len=4096,
+        host_cache_size=512 << 20,
+        max_gpu_total_bytes=256 << 20,
+        block_reuse_config={"policy": "per_conversation", "drop_extended_turns": True},
+        mamba_state_config=MambaStateConfig(additional_snapshot_offsets_from_end=[0, 1024]),
+    )
+    manager = _manager(
+        1, 0, False, "fp8", dspark=True, kv_cache_config=config, max_seq_len=8192, max_batch_size=1
+    )
+    try:
+        # The new end's window overlaps the old end. Its end-minus-1024
+        # checkpoint also needs pages below that overlap when the prompt returns.
+        for rid, length, expected in [(1, 4096, 0), (2, 5696, 4096), (3, 5696, 4672)]:
+            req = _llm_request(rid, length, LlmRequestType.LLMREQUEST_TYPE_CONTEXT_ONLY)
+            req.py_conversation_params = ConversationParams(conversation_id="return")
+            manager.prepare_expect_snapshot_points([req])
+            assert manager.prepare_context(req)
+            assert req.prepopulated_prompt_len == expected
+            if expected:
+                history = manager.get_draft_history(rid)
+                assert (history.valid_length, history.position) == (2048, expected)
+            for end in req.expect_snapshot_points:
+                if end <= req.context_current_position:
+                    continue
+                req.context_chunk_size = end - req.context_current_position
+                assert manager.resize_context(req, req.context_chunk_size)
+                batch = _batch([req])
+                manager.prepare_resources(batch)
+                req.move_to_next_context_chunk()
+                manager.update_context_resources(batch)
+            manager.free_resources(req)
+    finally:
+        manager.shutdown()
+
+
+@pytest.mark.high_cuda_memory
+def test_dspark_dep_rank_gpu_budget(monkeypatch):
+    """Compare a GB300 rank's native pool allocation to the separate manager's one-mirror floor."""
+    gib = 1 << 30
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 3):
+        pytest.skip("GB300 DEP context pool sizes")
+    if torch.cuda.mem_get_info()[0] < 56 * gib:
+        pytest.skip("needs a 50 GiB GPU cache")
+    monkeypatch.setenv("TRTLLM_DISAGG_ROLE", "context")
+    config = KvCacheConfig(
+        dtype="fp8",
+        use_kv_cache_manager_v2=True,
+        max_gpu_total_bytes=50 * gib,
+        host_cache_size=2 * gib,
+        enable_block_reuse=True,
+        avg_seq_len=150000,
+        mamba_state_config=MambaStateConfig(additional_snapshot_offsets_from_end=[0, 1024]),
+    )
+    text = _text_config()
+    text.num_hidden_layers = 93
+    text.kv_lora_rank, text.qk_rope_head_dim = 512, 64
+    mla = [*range(4, 93, 4), 93]
+    text.dsa_config["dsa_layers"] = mla
+    text.linear_attn_config.update(
+        num_heads=96,
+        head_dim=128,
+        full_attn_layers=mla,
+        kda_layers=[i for i in range(1, 94) if i not in mla],
+    )
+    seq_len = 1 << 20
+    manager = _manager(
+        1,
+        0,
+        True,
+        "fp8",
+        dspark=True,
+        text_config=text,
+        kv_cache_config=config,
+        max_seq_len=seq_len,
+        max_batch_size=8,
+        tokens_per_block=64,
+    )
+    try:
+        draft_layers = set(manager.draft_layer_ids)
+        draft_bytes = target_bytes = 0
+        for group in manager.impl.pool_group_descs:
+            layers = {
+                int(buf.layer_id)
+                for v in group.slot_desc.variants
+                for buf in manager.impl.buffer_grouping[int(v.layer_group_id)]
+            }
+            size = group.num_slots * sum(p.slot_bytes for p in group.pools)
+            if layers & draft_layers:
+                assert layers == draft_layers
+                draft_bytes += size
+            else:
+                target_bytes += size
+        assert 0 < draft_bytes < 1.5 * gib
+
+        draft = SimpleNamespace(
+            is_encoder_decoder=False,
+            quant_config=None,
+            pretrained_config=SimpleNamespace(
+                num_hidden_layers=5,
+                hidden_size=7168,
+                num_attention_heads=96,
+                num_key_value_heads=16,
+                head_dim=64,
+            ),
+        )
+        separate_floor = KVCacheManagerV2.get_cache_quota_per_request(
+            draft,
+            manager.mapping,
+            num_layers=5,
+            tokens_per_block=64,
+            max_seq_len=seq_len,
+            kv_cache_config=config.model_copy(update={"dtype": "auto"}),
+            is_draft=True,
+        )
+        assert target_bytes - (config.max_gpu_total_bytes - separate_floor) >= 19 * gib
+    finally:
+        manager.shutdown()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
 @pytest.mark.timeout(240)
 @pytest.mark.parametrize(
-    "ctx_tp,gen_tp,kv_dtype",
-    [(2, 4, "fp8")],
-    ids=["tep2_to_dep4-fp8_latent"],
+    "ctx_tp,ctx_pp,gen_tp,kv_dtype,dspark",
+    [(2, 1, 4, "fp8", False), (2, 1, 2, "fp8", True), (1, 2, 2, "fp8", True)],
+    ids=["tep2_to_dep4-fp8_latent", "tep2_to_dep2-dspark_gqa", "pp2_to_dep2-dspark_owner"],
 )
-def test_tep_to_dep_transfer(transfer_harness, monkeypatch, ctx_tp, gen_tp, kv_dtype):
+def test_tep_to_dep_transfer(
+    transfer_harness, monkeypatch, ctx_tp, ctx_pp, gen_tp, kv_dtype, dspark
+):
     harness = transfer_harness
-    ctx_managers = [_manager(ctx_tp, rank, False, kv_dtype) for rank in range(ctx_tp)]
-    gen_managers = [_manager(gen_tp, rank, True, kv_dtype) for rank in range(gen_tp)]
+    ctx_world = ctx_tp * ctx_pp
+    indexer = "fp8" if ctx_pp > 1 else None
+    ctx_managers = [
+        _manager(
+            ctx_tp,
+            rank,
+            ctx_pp > 1,
+            kv_dtype,
+            dspark=dspark,
+            pp=ctx_pp,
+            indexer_k_dtype=indexer,
+            reservation_only=ctx_pp > 1 and rank // ctx_tp != ctx_pp - 1,
+        )
+        for rank in range(ctx_world)
+    ]
+    gen_managers = [
+        _manager(gen_tp, rank, True, kv_dtype, dspark=dspark, indexer_k_dtype=indexer)
+        for rank in range(gen_tp)
+    ]
     ctx_tcs, gen_tcs = [], []
     try:
+        for manager in ctx_managers + gen_managers:
+            assert manager.get_draft_kv_cache_view() is manager
+            if manager._pp_draft_reservations_only:
+                with pytest.raises(RuntimeError, match="last PP context stage"):
+                    manager.get_draft_buffers(0)
+            info = RankInfo.from_kv_cache_manager("worker", manager, device_id=0)
+            assert (info.num_draft_layers, info.draft_kv_dtype) == (
+                5 if dspark else 2,
+                DataType.BF16.name,
+            )
         config = CacheTransceiverConfig(
             backend="NIXL", transceiver_runtime="PYTHON", max_tokens_in_buffer=512
         )
-        ctx_tcs = harness.create_instance_transceivers(ctx_tp, 1, False, ctx_managers, config)
+        ctx_tcs = harness.create_instance_transceivers(
+            ctx_tp, ctx_pp, ctx_pp > 1, ctx_managers, config
+        )
         gen_tcs = harness.create_instance_transceivers(gen_tp, 1, True, gen_managers, config)
         requests = _requests(harness.get_ctx_info_endpoint(ctx_tcs[0]), gen_tp)
         # Every context rank holds every request (attention TP); a generation rank holds the ones it owns.
-        ctx_batches = [[r.ctx for r in requests]] * ctx_tp
+        ctx_batches = [[r.ctx for r in requests]] * ctx_world
         gen_batches = [[r.gen for r in requests if r.owner == rank] for rank in range(gen_tp)]
         _allocate(ctx_managers, ctx_batches, generation=False)
         _allocate(gen_managers, gen_batches, generation=True)
@@ -407,16 +672,19 @@ def test_tep_to_dep_transfer(transfer_harness, monkeypatch, ctx_tp, gen_tp, kv_d
         truth = _ground_truth(requests, gen_managers[0])
         for rank, manager in enumerate(ctx_managers):
             for request in requests:
-                _fill_context(manager, request, ctx_tp, rank, truth)
+                _fill_context(manager, request, ctx_tp, rank % ctx_tp, truth)
         gen_regions = {
             r.idx: _regions(gen_managers[r.owner], r.gen.py_request_id, r.idx, r.num_blocks)
             for r in requests
         }
         for r in requests:
-            first_tail_block = max(0, r.ctx.prompt_len - _DRAFT_WINDOW) // _TOKENS_PER_BLOCK
+            manager = gen_managers[r.owner]
+            first_tail_block = (
+                max(0, r.ctx.prompt_len - manager.draft_window_size) // _TOKENS_PER_BLOCK
+            )
             expected = {
                 (r.idx, "draft", layer, block)
-                for layer in range(_DRAFT_LAYERS)
+                for layer in range(len(manager.draft_layer_ids))
                 for block in range(first_tail_block, r.num_blocks)
             }
             assert expected <= {region.key for region in gen_regions[r.idx]}
@@ -460,7 +728,7 @@ def test_tep_to_dep_transfer(transfer_harness, monkeypatch, ctx_tp, gen_tp, kv_d
         for request in requests:
             mine = [w for w in writes if w.unique_rid == request.unique_rid]
             assert {w.receiver for w in mine} == {request.owner}
-            assert {w.sender for w in mine} <= set(range(ctx_tp))
+            assert {w.sender for w in mine} <= set(range(ctx_world))
             intervals = sorted(
                 (dst, dst + size, w.sender)
                 for w in mine
@@ -485,9 +753,18 @@ def test_tep_to_dep_transfer(transfer_harness, monkeypatch, ctx_tp, gen_tp, kv_d
             state_senders = {
                 sender
                 for start, end, sender in intervals
-                if any(lo <= start and end <= hi for lo, hi in state_spans)
+                if any(start < hi and lo < end for lo, hi in state_spans)
             }
-            assert state_senders == set(range(ctx_tp)), (
+            if ctx_pp > 1:
+                draft_spans = [
+                    _span(r.view) for r in gen_regions[request.idx] if r.key[1] == "draft"
+                ]
+                assert {
+                    sender
+                    for start, end, sender in intervals
+                    if any(start < hi and lo < end for lo, hi in draft_spans)
+                } == {ctx_world - 1}
+            assert state_senders == set(range(ctx_world)), (
                 "every context rank sends its KDA head shard"
             )
 
@@ -516,3 +793,117 @@ def test_tep_to_dep_transfer(transfer_harness, monkeypatch, ctx_tp, gen_tp, kv_d
             tc.shutdown()
         for manager in ctx_managers + gen_managers:
             manager.shutdown()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="native GPU cache pools")
+def test_dep_midchunk_ssm_and_unified_draft_windows(monkeypatch):
+    from tensorrt_llm._torch.pyexecutor.scheduler.scheduler_v2 import KVCacheV2Scheduler
+    from tensorrt_llm.llmapi.llm_args import CapacitySchedulerPolicy, ContextChunkingPolicy
+
+    monkeypatch.setenv("TRTLLM_DISAGG_ROLE", "context")
+    length, interior = 6144, [2048, 5120]
+    config = KvCacheConfig(
+        use_kv_cache_manager_v2=True,
+        dtype="fp8",
+        enable_block_reuse=True,
+        avg_seq_len=150000,
+        host_cache_size=512 << 20,
+        max_gpu_total_bytes=384 << 20,
+        mamba_state_config=MambaStateConfig(
+            additional_snapshot_offsets_from_start=[2048],
+            additional_snapshot_offsets_from_end=[0, 1024],
+        ),
+    )
+    # Real KDA head width keeps the SSM tier small enough to evict snapshots
+    # while the host still holds their attention windows.
+    text = _text_config()
+    text.linear_attn_config["head_dim"] = 128
+    manager = _manager(
+        1,
+        0,
+        True,
+        "fp8",
+        dspark=True,
+        kv_cache_config=config,
+        max_seq_len=150000,
+        tokens_per_block=64,
+        max_batch_size=1,
+        max_num_tokens=length,
+        text_config=text,
+        kda_midchunk_snapshots=True,
+    )
+    scheduler = KVCacheV2Scheduler(
+        1,
+        length,
+        manager,
+        CapacitySchedulerPolicy.MAX_UTILIZATION,
+        ctx_chunk_config=(ContextChunkingPolicy.FORCE_CHUNK, 64),
+    )
+    context = LlmRequestType.LLMREQUEST_TYPE_CONTEXT_ONLY
+    try:
+        parent = _llm_request(10, length, context)
+        manager.prepare_expect_snapshot_points([parent])
+        assert scheduler.schedule_request([parent], set()).context_requests == [parent]
+        assert parent.context_chunk_size == length
+        batch = _batch([parent])
+        manager.prepare_resources(batch)
+        checkpoints = manager.get_kda_midchunk_snapshots([10])
+        assert [offset for _, _, offset in checkpoints] == interior
+        live = manager.kv_cache_map[10].get_ssm_block_base_index(manager.ssm_layer_group_id)
+        pools = [*manager.all_ssm_states, *manager.all_conv_states]
+        for _, slot, point in [*checkpoints, (0, live, length)]:
+            for layer, pool in enumerate(pools):
+                pool[slot].fill_(point // 64 + layer)
+        blocks = length // 64
+        pages = torch.tensor(manager.get_draft_block_indices([10])[0][:blocks], device="cuda")
+        words = torch.arange(blocks, device="cuda")
+        for layer in range(len(manager.draft_layer_ids)):
+            buf = manager.get_draft_buffers(layer)
+            buf[pages] = (words + layer).to(buf.dtype).view(-1, 1, 1, 1, 1)
+        parent.move_to_next_context_chunk()
+        manager.update_context_resources(batch)
+        manager.free_resources(parent)
+        # Short completed prompts displace the historical SSM pages without
+        # holding active slots or exhausting the host tier's draft windows.
+        ssm_group = manager.impl.get_life_cycle_pool_group_indices(GPU_LEVEL)[
+            manager.ssm_layer_group_id
+        ]
+
+        def ssm_stats():
+            return manager.impl.get_storage_statistics(GPU_LEVEL)[ssm_group]
+
+        for turn in range(ssm_stats().total + 1):
+            if ssm_stats().evicted_blocks >= len(interior):
+                break
+            other = _llm_request(100 + turn, 64, context, first_token=length + turn * 64)
+            manager.prepare_expect_snapshot_points([other])
+            assert manager.prepare_context(other)
+            assert manager.resize_context(other, 64)
+            other_batch = _batch([other])
+            manager.prepare_resources(other_batch)
+            other.context_current_position = 64
+            manager.update_context_resources(other_batch)
+            manager.free_resources(other)
+        assert ssm_stats().evicted_blocks >= len(interior)
+        for rid, depth in enumerate(interior, 11):
+            # Raw attention matches another 256 tokens. Only this exact state is reusable.
+            child = _llm_request(rid, depth + 257, context)
+            assert manager.probe_prefix_match_length(list(range(depth + 256))) == depth
+            manager.prepare_expect_snapshot_points([child])
+            assert manager.prepare_context(child)
+            assert child.prepopulated_prompt_len == depth
+            assert ssm_stats().restored_blocks >= rid - 10
+            history = manager.get_draft_history(rid)
+            assert (history.position, history.valid_length) == (depth, 2048)
+            slot = manager.kv_cache_map[rid].get_ssm_block_base_index(manager.ssm_layer_group_id)
+            for layer, pool in enumerate(pools):
+                assert torch.all(pool[slot] == depth // 64 + layer)
+            lo, hi = (depth - 2048) // 64, depth // 64
+            window = manager.get_draft_block_indices([rid])[0][lo:hi]
+            for layer in range(len(manager.draft_layer_ids)):
+                actual = manager.get_draft_buffers(layer)[window]
+                expected = (words[lo:hi] + layer).to(actual.dtype).view(-1, 1, 1, 1, 1)
+                assert torch.equal(actual, expected.expand_as(actual))
+            manager.free_resources(child)
+    finally:
+        manager.shutdown()

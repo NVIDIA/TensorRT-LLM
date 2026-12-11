@@ -23,13 +23,15 @@ The experts are :func:`k31_routed_experts`: one rank's pre-routed MXFP4 x MXFP8 
 on the CuTe DSL grouped GEMMs (:data:`.w4a8_moe_cute.k31_w4a8_moe_cute`: its own sort, FC1 + SiTU + MXFP8 requant +
 FC2 and the finalize, bitwise to the TRTLLM-Gen runner, with ``pick_tiling``'s kernel); larger calls (prefill chunks),
 calls under CUDA-graph capture before the first eager call allocated the workspace, and padded intermediate shards
-take the runner (:func:`.w4a8_moe_runner.k31_runner_moe`: the pinned tactic of the table, else the autotuned engine
+whose unpadded width is not a multiple of 64 (or above the 1-CTA row limit) take the runner
+(:func:`.w4a8_moe_runner.k31_runner_moe`: the pinned tactic of the table, else the autotuned engine
 op). A target may replace the routing and expert entries (:meth:`K31RoutedExperts.route`, ``_experts``). The MoE-TP
 all-reduce handle (attention TP over more than one rank) is built here; the caller runs the reduction.
 """
 
 from __future__ import annotations
 
+import os
 from typing import Callable, Dict, List, NamedTuple, Optional, Tuple
 
 import torch
@@ -39,6 +41,7 @@ from tensorrt_llm._torch.route_capture import get_active_route_capture
 from tensorrt_llm._torch.utils import AuxStreamType
 from tensorrt_llm.logger import logger
 
+from ...kernels.moe.w4a8_moe_gemm import w4a8_packed_tma_enabled
 from ..comm.allreduce_module import tp_allreduce
 from .ep_dispatch_combine import K31EpAllToAll, create_ep_all_to_all
 from .moe_prologue import quantize_input, route_quant, separated_routing
@@ -56,6 +59,19 @@ from .w4a8_moe_runner import k31_runner_moe
 
 #: Experts per token (K3.1).
 TOP_K = 16
+#: Opt-out env gate for dense [E, hidden, 96] FC2 decode copy on TP16 valid_inter=192.
+ENV_W4A8_DENSE_W2 = "TRTLLM_K31_W4A8_DENSE_W2"
+
+
+def w4a8_dense_w2_enabled() -> bool:
+    return os.environ.get(ENV_W4A8_DENSE_W2, "1").strip().lower() not in (
+        "0",
+        "",
+        "false",
+        "no",
+        "off",
+    )
+
 
 Routed = Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]
 
@@ -64,9 +80,13 @@ Routed = Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor], Optional[torc
 #: rank over 16 ranks); prefill chunks keep the runner, whose FC2 is faster at their size.
 MAX_ROWS = 4096
 
-#: Largest row count of the 1-CTA kernel (``pick_tiling`` with TP-split experts); its zeroed workspace is sized for
-#: it (the CTA-pair kernel takes none).
-_ONE_CTA_MAX_ROWS = 511
+#: Largest row count of the 1-CTA kernel for padded lean intermediate widths (``valid_inter < inter``):
+#: above this the pinned TRTLLM-Gen runner is faster than the 1-CTA CuTe DSL kernel.
+_ONE_CTA_MAX_ROWS = 128
+
+#: Largest row count of the 1-CTA kernel on unpadded TP-split experts (``pick_tiling`` switches to the
+#: CTA-pair kernel at 512 rows, which takes no workspace); the zeroed workspace stays sized for it.
+_WORKSPACE_ONE_CTA_MAX_ROWS = 511
 
 _WORKSPACES: Dict[Tuple[Optional[int], int, int, int], torch.Tensor] = {}
 
@@ -80,7 +100,7 @@ def _workspace(device: torch.device, inter: int, local: int, slot: int) -> Optio
     if ws is None and not torch.cuda.is_current_stream_capturing():
         size = max(
             moe_workspace_bytes(max_tiles_for(m, local, pick_n_tile(m)), inter, pick_n_tile(m))
-            for m in (47, _ONE_CTA_MAX_ROWS)
+            for m in (47, _WORKSPACE_ONE_CTA_MAX_ROWS)
         )
         ws = _WORKSPACES[key] = torch.zeros(size, dtype=torch.uint8, device=device)
     return ws
@@ -92,9 +112,11 @@ def _cute_serves(
     return (
         x.dtype == torch.float8_e4m3fn
         and x.dim() == 2
-        and 1 <= x.shape[0] <= MAX_ROWS
+        and 1 <= x.shape[0] <= (MAX_ROWS if valid_inter == inter else _ONE_CTA_MAX_ROWS)
         and x.shape[1] == HIDDEN
-        and valid_inter == inter
+        and 0 < valid_inter <= inter
+        and (2 * valid_inter) % 128 == 0
+        and valid_inter % 64 == 0
         and w3_w1_weight.shape[0] == local
         and w3_w1_weight.shape[1] == 2 * inter
         and inter % 128 == 0
@@ -122,6 +144,7 @@ def k31_routed_experts(
     use_dp: bool,
     output: Optional[torch.Tensor] = None,
     workspace_slot: int = 0,
+    w2_weight_dense: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """One rank's routed experts of a pre-routed call: ``[rows, 3584]`` BF16 ``sum_k topk_weights[r, k] *
     expert_k(x_r)`` over this rank's experts (``local_expert_offset`` .. ``+ local_num_experts``).
@@ -156,7 +179,7 @@ def k31_routed_experts(
             use_dp,
             output,
         )
-    n_tile, pair = pick_tiling(x.shape[0], intermediate_size)
+    n_tile, pair = pick_tiling(x.shape[0], intermediate_size, valid_intermediate_size)
     logger.info_once(
         f"Kimi K3.1 routed experts on the CuTe DSL W4A8 GEMMs ({local_num_experts} local experts)",
         key="k31_routed_experts_cute",
@@ -168,7 +191,7 @@ def k31_routed_experts(
         topk_weights,
         w3_w1_weight,
         w3_w1_weight_scale,
-        w2_weight,
+        w2_weight_dense if (w2_weight_dense is not None and x.shape[0] > 1) else w2_weight,
         w2_weight_scale,
         local_expert_offset,
         local_num_experts,
@@ -178,6 +201,7 @@ def k31_routed_experts(
         linear_cap=float(linear_cap),
         output=output,
         pair=pair,
+        valid_inter=valid_intermediate_size,
     )
 
 
@@ -327,6 +351,8 @@ class K31RoutedExperts(nn.Module):
         )
         # Per-local-expert SiTU caps the runner reads (FP32), filled once the weights are on their device.
         self.act_alpha = self.act_beta = None
+        # Dense 96B/row FC2 copy for Tier-1B packed UINT8 TMA on TP16 valid_inter=192 (inter=256).
+        self.w2_weight_dense: Optional[torch.Tensor] = None
 
     def cache_derived_state(self) -> None:
         """Fill the SiTU caps on the weights' device (they are configuration, not checkpoint tensors)."""
@@ -334,6 +360,20 @@ class K31RoutedExperts(nn.Module):
         local = self.expert_size_per_partition
         self.act_alpha = torch.full((local,), self.caps[0], dtype=torch.float32, device=device)
         self.act_beta = torch.full((local,), self.caps[1], dtype=torch.float32, device=device)
+        if (
+            self.intermediate_size_lean == 192
+            and self.w2_weight.shape[-1] == 128
+            and self.w2_weight.is_cuda
+            and w4a8_dense_w2_enabled()
+            and w4a8_packed_tma_enabled()
+        ):
+            self.w2_weight_dense = self.w2_weight[:, :, :96].contiguous()
+            logger.info_once(
+                "Kimi K3.1 routed MoE: dense Tier-1B 96B/row w2 armed for packed UINT8 TMA FC2",
+                key="k31_w4a8_dense_w2",
+            )
+        else:
+            self.w2_weight_dense = None
 
     def post_load_weights(self) -> None:
         self.cache_derived_state()
@@ -379,6 +419,7 @@ class K31RoutedExperts(nn.Module):
             self.use_dp,
             output,
             workspace_slot,
+            w2_weight_dense=self.w2_weight_dense,
         )
 
     # -- the call --------------------------------------------------------------------------------------------------

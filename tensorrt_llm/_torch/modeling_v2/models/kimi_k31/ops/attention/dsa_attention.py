@@ -12,13 +12,15 @@ separate Q, the latent cache appended in the op, no FlashMLA, no sinks, no paged
 
 from __future__ import annotations
 
-from typing import Optional
+from collections.abc import Callable
+from typing import Any, List, Optional
 
 import torch
 
 from tensorrt_llm._torch.attention.backends.fmha.phased import get_spec_decoding_position_offsets
 from tensorrt_llm._torch.attention.backends.interface import (
     AttentionInputType,
+    GraphVariant,
     MLAParams,
     PositionalEmbeddingParams,
 )
@@ -30,6 +32,9 @@ from tensorrt_llm._torch.modeling_v2.catalog.attention.thop_attention import tho
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.dsa_indexer import (
     K31Indexer,
     transform_local_topk_and_prepare_pool_view,
+)
+from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.dsa_key_shard import (
+    resolve_key_shard_graph_variant,
 )
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.dsa_metadata import (
     K31DSAtrtllmAttentionMetadata,
@@ -71,9 +76,40 @@ class K31DSABackend(DSATrtllmAttention):
 
 
 class K31PerfDSABackend(K31DSABackend):
-    """The SM 10.3 perf targets' declared DSA backend class: their metadata class."""
+    """The SM 10.3 perf targets' declared DSA backend class: their metadata class and decode graph variants."""
 
     Metadata = K31PerfDSAtrtllmAttentionMetadata
+
+    @classmethod
+    def decode_graph_variants(
+        cls,
+        *,
+        kv_cache_manager: Any,
+        model: torch.nn.Module,
+        mapping,
+        sm_count_fn: Callable[[], int],
+    ) -> List[GraphVariant]:
+        variants = list(
+            super().decode_graph_variants(
+                kv_cache_manager=kv_cache_manager,
+                model=model,
+                mapping=mapping,
+                sm_count_fn=sm_count_fn,
+            )
+        )
+        key_shard_variant = resolve_key_shard_graph_variant(
+            kv_cache_manager=kv_cache_manager,
+            mapping=mapping,
+            sm_count_fn=sm_count_fn,
+            allow_capture_passes=not variants,
+            separate_full_index_band=isinstance(model, torch.nn.Module)
+            and any(
+                getattr(layer, "_route_history", None) is not None for layer in model.modules()
+            ),
+        )
+        if key_shard_variant is not None:
+            variants.append(key_shard_variant)
+        return variants
 
 
 def attention_backend_for(backend_name: str, sparse_params, perf: bool = False) -> Optional[type]:
@@ -128,6 +164,10 @@ class K31MLAAttention:
     _k31_predicted_topk: Optional[torch.Tensor] = None
 
     is_mla_enable = True
+    is_nope = True
+
+    indexer_cls = K31Indexer
+    paged_generation_topk = False
 
     def __init__(
         self,
@@ -160,7 +200,8 @@ class K31MLAAttention:
             raise ValueError(
                 "the Kimi K3.1 MLA latent KV cache is the paged FP8 one, not fp8_ds_mla"
             )
-        self._k31_perf = perf
+        self._k31_perf = self._k31_perf or perf
+        self.paged_generation_topk = self.paged_generation_topk or perf
         self.layer_idx = layer_idx
         self.local_layer_idx: Optional[int] = None
         self.num_heads = num_heads
@@ -197,7 +238,7 @@ class K31MLAAttention:
         self.is_full_indexer_layer = getattr(self.sparse_params, "is_full_indexer_layer", True)
         self.indexer = None
         if self.is_full_indexer_layer:
-            self.indexer = K31Indexer(
+            self.indexer = self.indexer_cls(
                 MLAParams(
                     q_lora_rank=q_lora_rank,
                     kv_lora_rank=kv_lora_rank,
@@ -231,6 +272,15 @@ class K31MLAAttention:
             return self.layer_idx
         self.local_layer_idx = metadata.kv_cache_manager.layer_offsets[self.layer_idx]
         return self.local_layer_idx
+
+    def _k31_pool_pointers(
+        self, metadata: K31DSAtrtllmAttentionMetadata, default: Optional[torch.Tensor]
+    ) -> Optional[torch.Tensor]:
+        """Select this layer’s native pointer table when the MLA pages are contiguous."""
+        manager = metadata.kv_cache_manager
+        if getattr(manager, "_k31_layer_latents", False):
+            return manager.k31_latent_pointer_table(self.get_local_layer_idx(metadata))
+        return default
 
     def ensure_rope_table_size(self, required_max_positions: int) -> None:
         """Grow the identity rope table to ``required_max_positions`` (the rope kernels index it up to the longest
@@ -266,7 +316,7 @@ class K31MLAAttention:
             self.qk_rope_head_dim,
             self.kv_lora_rank,
             metadata.kv_cache_block_offsets,
-            kv_cache_manager.kv_cache_pool_pointers,
+            self._k31_pool_pointers(metadata, kv_cache_manager.kv_cache_pool_pointers),
             kv_cache_manager.kv_cache_pool_mapping,
             None,
             kv_cache_manager.mla_kv_cache_residual_dim,
@@ -297,7 +347,7 @@ class K31MLAAttention:
         else:
             indexer._gen_rows_paged = False
             indexer._gen_pool_remap = None
-            if self._k31_perf and is_generation and shared_topk_indices is None:
+            if self.paged_generation_topk and is_generation and shared_topk_indices is None:
                 metadata._ensure_pool_view_cached()
                 scale, layer_offset = metadata.kv_cache_manager.get_primary_pool_page_index_params(
                     self.get_local_layer_idx(metadata)
@@ -327,7 +377,14 @@ class K31MLAAttention:
                 # The decode Top-K already wrote ordered pool rows.
                 return topk_indices
         topk_indices_global, _ = transform_local_topk_and_prepare_pool_view(
-            topk_indices, metadata, self.get_local_layer_idx(metadata), is_generation
+            topk_indices,
+            metadata,
+            self.get_local_layer_idx(metadata),
+            is_generation,
+            sort_prefill=getattr(indexer, "_sort_fp8_prefill_topk", False)
+            or getattr(indexer, "_dep_fp4_prefill", False),
+            sort_partial_prefill=getattr(indexer, "sort_partial_prefill", False),
+            sort_partial_prefill_12k=getattr(indexer, "sort_partial_prefill_12k", False),
         )
         return topk_indices_global
 
@@ -347,6 +404,7 @@ class K31MLAAttention:
         mla_bmm1_scale: Optional[torch.Tensor] = None,
         mla_bmm2_scale: Optional[torch.Tensor] = None,
         quant_q_buffer: Optional[torch.Tensor] = None,
+        sparse_attn_indices: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """The latent attention output ``[rows, num_heads * kv_lora_rank]`` of ``q`` (``[rows, num_heads *
         (kv_lora_rank + qk_rope_head_dim)]``, the absorbed query) for one phase's rows.
@@ -369,9 +427,10 @@ class K31MLAAttention:
         if cu_kv_seqlens is None:
             cu_kv_seqlens = metadata.cu_kv_seqlens
 
-        sparse_attn_indices = self.sparse_attn_predict(
-            q, metadata, is_generation, sparse_backend_args
-        )
+        if sparse_attn_indices is None:
+            sparse_attn_indices = self.sparse_attn_predict(
+                q, metadata, is_generation, sparse_backend_args
+            )
 
         local_layer_idx = self.get_local_layer_idx(metadata)
         if local_layer_idx == 0 and (
@@ -412,7 +471,9 @@ class K31MLAAttention:
             host_request_types=metadata.host_request_types_runtime,
             max_context_q_len_override=None,
             kv_cache_block_offsets=metadata.kv_cache_block_offsets,
-            host_kv_cache_pool_pointers=metadata.host_kv_cache_pool_pointers,
+            host_kv_cache_pool_pointers=self._k31_pool_pointers(
+                metadata, metadata.host_kv_cache_pool_pointers
+            ),
             host_kv_cache_pool_mapping=metadata.host_kv_cache_pool_mapping,
             cache_indirection=metadata.cache_indirection,
             kv_scale_orig_quant=self.kv_scale_orig_quant,

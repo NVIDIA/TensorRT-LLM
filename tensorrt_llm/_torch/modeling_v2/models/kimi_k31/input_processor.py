@@ -21,9 +21,15 @@ reproduce exactly takes Hugging Face's path.
 
 from __future__ import annotations
 
+import array
 import functools
+import json
 import math
+import os
 import re
+import threading
+from collections import OrderedDict
+from dataclasses import dataclass
 from typing import Any, ClassVar, Dict, List, NamedTuple, Optional, Tuple, Union
 
 import numpy as np
@@ -555,12 +561,796 @@ def build_added_token_pattern(tokenizer: Any, added: Dict[str, int]) -> Optional
     )
 
 
+_PREFIX_CACHE_ENV = "TRTLLM_K31_PREFIX_TOKEN_CACHE"
+_PREFIX_CACHE_HEAD_CHARS = 256
+_PREFIX_CACHE_MIN_CHARS = 1024
+_PREFIX_CACHE_MAX_BUCKETS = 64
+_PREFIX_CACHE_PER_BUCKET = 4
+_PREFIX_CACHE_MAX_TOTAL_CHARS = 128 * 1024 * 1024
+_SEGMENT_CACHE_MAX_ENTRIES = 16384
+_SEGMENT_CACHE_MAX_TOTAL_CHARS = 128 * 1024 * 1024
+_SEGMENT_CACHE_ATTR = "_k31_segment_cache_installed"
+_SEGMENT_CACHE_STATE_ATTR = "_k31_segment_cache_state"
+_CONV_CACHE_MAX_ENTRIES = 32
+_CONV_CACHE_MAX_TOTAL_TOKENS = 32 * 1024 * 1024
+_CONV_CACHE_HEADER_MAX_ENTRIES = 32
+_CONV_CACHE_FOOTER_MAX_ENTRIES = 64
+_CONV_CACHE_STATE_ATTR = "_k31_conv_prefix_cache"
+_CONV_CACHE_ALLOWED_KWARGS = frozenset(
+    {"thinking_effort", "tool_choice", "response_format", "response_schema"}
+)
+_CONV_CACHE_EOM_TOKEN = "<|end_of_msg|>"  # nosec B105
+_I32_ARRAY_TYPECODE: Optional[str] = "i" if array.array("i").itemsize == 4 else None
+
+
+@functools.lru_cache(maxsize=16)
+def _long_run_pattern(max_consecutive_slice_len: int) -> re.Pattern:
+    limit = max_consecutive_slice_len + 1
+    return re.compile(rf"\S{{{limit}}}|\s{{{limit}}}")
+
+
+def _to_i32_array(token_ids: Union[List[int], np.ndarray]) -> np.ndarray:
+    """Convert a 1-D integer token sequence to a contiguous int32 ndarray."""
+    if isinstance(token_ids, np.ndarray):
+        if token_ids.dtype == np.int32 and token_ids.flags["C_CONTIGUOUS"]:
+            return token_ids
+        return np.ascontiguousarray(token_ids, dtype=np.int32)
+    if _I32_ARRAY_TYPECODE is not None and type(token_ids) is list:
+        try:
+            return np.frombuffer(array.array(_I32_ARRAY_TYPECODE, token_ids), dtype=np.int32).copy()
+        except (OverflowError, TypeError):
+            pass
+    return np.asarray(token_ids, dtype=np.int32)
+
+
+class _UnsnapshottableValue(Exception):
+    """Raised when a message contains a mutable or non-primitive object unsafe to cache."""
+
+
+def _snapshot_value(value: Any) -> Any:
+    """Copy dict/list containers while sharing immutable scalar leaves by reference."""
+    t = type(value)
+    if t is str or t is int or t is float or t is bool or value is None:
+        return value
+    if t is dict:
+        return {k: _snapshot_value(v) for k, v in value.items()}
+    if t is list:
+        return [_snapshot_value(v) for v in value]
+    if t is tuple:
+        return tuple(_snapshot_value(v) for v in value)
+    raise _UnsnapshottableValue()
+
+
+def _values_strictly_equal(a: Any, b: Any) -> bool:
+    """Compare two snapshotted message values preserving exact scalar types (bool != int)
+    and dict key insertion order (which can change rendered JSON text)."""
+    if type(a) is not type(b):
+        return False
+    t = type(a)
+    if t is dict:
+        if len(a) != len(b):
+            return False
+        for (ka, va), (kb, vb) in zip(a.items(), b.items()):
+            if not _values_strictly_equal(ka, kb) or not _values_strictly_equal(va, vb):
+                return False
+        return True
+    if t is list or t is tuple:
+        if len(a) != len(b):
+            return False
+        return all(_values_strictly_equal(va, vb) for va, vb in zip(a, b))
+    if t is float:
+        return a == b and math.copysign(1.0, a) == math.copysign(1.0, b)
+    return a == b
+
+
+def _canonical_json_key(value: Any) -> Optional[str]:
+    """Return a stable canonical JSON string key, or None if not cleanly serializable."""
+    if value is None:
+        return ""
+    try:
+        return json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    except (TypeError, ValueError):
+        return None
+
+
+def _safe_prefix_cut(messages: List[Dict[str, Any]], common_len: int) -> int:
+    """Return the largest cut <= common_len whose tail is independent of messages[:cut].
+
+    Tool messages depend on the contiguous tool-result run they belong to and on the
+    most recent preceding assistant message's ``tool_calls``. If any tool message
+    appears in ``messages[cut:]`` before an assistant message resets ``tool_calls``,
+    the cut backs up to include that preceding assistant message (or 0 if none exists).
+    """
+    if common_len <= 0:
+        return 0
+    n = len(messages)
+    if common_len >= n:
+        return n
+    cut = common_len
+    needs_earlier_assistant = False
+    for idx in range(cut, n):
+        msg = messages[idx]
+        if not isinstance(msg, dict):
+            return 0
+        role = msg.get("role")
+        if role == "assistant":
+            break
+        if role == "tool":
+            needs_earlier_assistant = True
+            break
+    if needs_earlier_assistant:
+        while cut > 0 and (
+            not isinstance(messages[cut - 1], dict) or messages[cut - 1].get("role") != "assistant"
+        ):
+            cut -= 1
+        if cut > 0:
+            cut -= 1
+    return cut
+
+
+@dataclass(slots=True)
+class _ConvCacheEntry:
+    header_key: Tuple[Any, ...]
+    messages: List[Dict[str, Any]]
+    body_ids: np.ndarray
+    # msg_end_offsets[i] is the token index after messages[:i] (msg_end_offsets[0] == header_len).
+    # None when per-message EOM boundaries could not be aligned 1-to-1; only full-body match applies.
+    msg_end_offsets: Optional[List[int]]
+
+
+class _KimiConversationPrefixCache:
+    """Incremental per-conversation prefix cache for Kimi's native ``apply_chat_template``.
+
+    Caches the rendered body tokens (header + messages, without trailing footer/generation prompt)
+    as a contiguous ``np.int32`` array with per-message token boundaries. A multi-turn request
+    extending or branching from a cached conversation renders and encodes only the new suffix
+    messages plus the memoized footer.
+    """
+
+    def __init__(self, tokenizer: Any, orig_apply_chat_template: Any) -> None:
+        self._orig = orig_apply_chat_template
+        self._lock = threading.Lock()
+        self._entries: OrderedDict[int, _ConvCacheEntry] = OrderedDict()
+        self._header_cache: OrderedDict[Tuple[Any, ...], np.ndarray] = OrderedDict()
+        self._footer_cache: OrderedDict[Tuple[Any, ...], np.ndarray] = OrderedDict()
+        self._total_tokens = 0
+        self._next_id = 1
+        self._added_len = -1
+        self._eom_id = self._resolve_eom_id(tokenizer)
+        self.disabled = self._eom_id is None or not self._verify_invariants(tokenizer)
+
+    @staticmethod
+    def _resolve_eom_id(tokenizer: Any) -> Optional[int]:
+        special = getattr(tokenizer, "special_tokens", None)
+        if isinstance(special, dict) and _CONV_CACHE_EOM_TOKEN in special:
+            return int(special[_CONV_CACHE_EOM_TOKEN])
+        added = tokenizer.get_added_vocab() if hasattr(tokenizer, "get_added_vocab") else None
+        if isinstance(added, dict) and _CONV_CACHE_EOM_TOKEN in added:
+            return int(added[_CONV_CACHE_EOM_TOKEN])
+        return None
+
+    def _verify_invariants(self, tokenizer: Any) -> bool:
+        """Probe once at setup that header + incremental message body + footer is bit-exact."""
+        probe_tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "probe_tool",
+                    "description": "Probe tool",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"x": {"type": "string"}},
+                    },
+                },
+            }
+        ]
+        turn1 = [
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": "hi"},
+            {
+                "role": "assistant",
+                "reasoning_content": "plan",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": "c1",
+                        "type": "function",
+                        "function": {"name": "probe_tool", "arguments": '{"x": "a"}'},
+                    },
+                    {
+                        "id": "c2",
+                        "type": "function",
+                        "function": {"name": "probe_tool", "arguments": '{"x": "b"}'},
+                    },
+                ],
+            },
+            {"role": "tool", "tool_call_id": "c2", "name": "probe_tool", "content": "rb"},
+            {"role": "tool", "tool_call_id": "c1", "name": "probe_tool", "content": "ra"},
+        ]
+        turn2 = turn1 + [
+            {"role": "assistant", "reasoning_content": "done", "content": "ok"},
+            {"role": "user", "content": "next"},
+        ]
+        try:
+            ref1 = self._orig(
+                tokenizer,
+                turn1,
+                tools=probe_tools,
+                tokenize=True,
+                add_generation_prompt=True,
+                thinking=True,
+                thinking_effort="max",
+            )
+            ref2 = self._orig(
+                tokenizer,
+                turn2,
+                tools=probe_tools,
+                tokenize=True,
+                add_generation_prompt=True,
+                thinking=True,
+                thinking_effort="max",
+                tool_choice="required",
+            )
+            ref_no_think = self._orig(
+                tokenizer,
+                turn2,
+                tools=None,
+                tokenize=True,
+                add_generation_prompt=False,
+                thinking=False,
+            )
+            hdr = self._orig(
+                tokenizer,
+                [],
+                tools=probe_tools,
+                tokenize=True,
+                add_generation_prompt=False,
+                thinking=True,
+                thinking_effort="max",
+            )
+            body1 = self._orig(
+                tokenizer,
+                turn1,
+                tools=None,
+                tokenize=True,
+                add_generation_prompt=False,
+                thinking=True,
+                thinking_effort=None,
+            )
+            tail2 = self._orig(
+                tokenizer,
+                turn2[len(turn1) :],
+                tools=None,
+                tokenize=True,
+                add_generation_prompt=False,
+                thinking=True,
+                thinking_effort=None,
+            )
+            ftr1 = self._orig(
+                tokenizer,
+                [],
+                tools=None,
+                tokenize=True,
+                add_generation_prompt=True,
+                thinking=True,
+                thinking_effort=None,
+            )
+            ftr2 = self._orig(
+                tokenizer,
+                [],
+                tools=None,
+                tokenize=True,
+                add_generation_prompt=True,
+                thinking=True,
+                thinking_effort=None,
+                tool_choice="required",
+            )
+            body_nt = self._orig(
+                tokenizer,
+                turn2,
+                tools=None,
+                tokenize=True,
+                add_generation_prompt=False,
+                thinking=False,
+                thinking_effort=None,
+            )
+            if not (isinstance(ref1, list) and isinstance(hdr, list) and isinstance(body1, list)):
+                return False
+            if hdr + body1 + ftr1 != ref1:
+                return False
+            if hdr + body1 + tail2 + ftr2 != ref2:
+                return False
+            if body_nt != ref_no_think:
+                return False
+            eom_positions = np.flatnonzero(_to_i32_array(body1) == self._eom_id)
+            if len(eom_positions) != len(turn1):
+                return False
+            return True
+        except Exception:
+            return False
+
+    def _clear_locked(self, added_len: int) -> None:
+        self._entries.clear()
+        self._header_cache.clear()
+        self._footer_cache.clear()
+        self._total_tokens = 0
+        self._added_len = added_len
+
+    def _get_header(
+        self,
+        tokenizer: Any,
+        header_key: Tuple[Any, ...],
+        tools: Any,
+        thinking: bool,
+        thinking_effort: Any,
+    ) -> np.ndarray:
+        with self._lock:
+            cached = self._header_cache.get(header_key)
+            if cached is not None:
+                self._header_cache.move_to_end(header_key)
+                return cached
+        raw = self._orig(
+            tokenizer,
+            [],
+            tools=tools,
+            tokenize=True,
+            add_generation_prompt=False,
+            thinking=thinking,
+            thinking_effort=thinking_effort,
+        )
+        arr = _to_i32_array(raw)
+        with self._lock:
+            self._header_cache[header_key] = arr
+            self._header_cache.move_to_end(header_key)
+            while len(self._header_cache) > _CONV_CACHE_HEADER_MAX_ENTRIES:
+                self._header_cache.popitem(last=False)
+        return arr
+
+    def _get_footer(
+        self,
+        tokenizer: Any,
+        footer_key: Tuple[Any, ...],
+        add_generation_prompt: bool,
+        thinking: bool,
+        footer_kwargs: Dict[str, Any],
+    ) -> np.ndarray:
+        with self._lock:
+            cached = self._footer_cache.get(footer_key)
+            if cached is not None:
+                self._footer_cache.move_to_end(footer_key)
+                return cached
+        raw = self._orig(
+            tokenizer,
+            [],
+            tools=None,
+            tokenize=True,
+            add_generation_prompt=add_generation_prompt,
+            thinking=thinking,
+            thinking_effort=None,
+            **footer_kwargs,
+        )
+        arr = _to_i32_array(raw)
+        with self._lock:
+            self._footer_cache[footer_key] = arr
+            self._footer_cache.move_to_end(footer_key)
+            while len(self._footer_cache) > _CONV_CACHE_FOOTER_MAX_ENTRIES:
+                self._footer_cache.popitem(last=False)
+        return arr
+
+    def _match_prefix(
+        self,
+        header_key: Tuple[Any, ...],
+        messages: List[Dict[str, Any]],
+    ) -> Tuple[Optional[int], Optional[_ConvCacheEntry], int]:
+        """Find the cached entry sharing the deepest safe message prefix with ``messages``."""
+        with self._lock:
+            candidates = [
+                (eid, entry)
+                for eid, entry in reversed(self._entries.items())
+                if entry.header_key == header_key
+            ]
+        best_eid: Optional[int] = None
+        best_entry: Optional[_ConvCacheEntry] = None
+        best_cut = 0
+        for eid, entry in candidates:
+            entry_msgs = entry.messages
+            limit = min(len(messages), len(entry_msgs))
+            if limit <= best_cut:
+                continue
+            # Quick check on the boundary message before comparing from 0: in multi-turn
+            # conversations the latest message distinguishes branches sharing a system prompt.
+            common = 0
+            for idx in range(limit):
+                if not _values_strictly_equal(messages[idx], entry_msgs[idx]):
+                    break
+                common += 1
+            if common <= best_cut:
+                continue
+            # Cut must be independent of the tail in BOTH the incoming conversation AND
+            # the cached conversation (e.g. a cached run whose tool results were reordered
+            # cannot be sliced mid-run for a shorter incoming prefix).
+            cut = min(_safe_prefix_cut(messages, common), _safe_prefix_cut(entry_msgs, common))
+            if entry.msg_end_offsets is None and cut < len(entry_msgs):
+                continue
+            if cut > best_cut:
+                best_cut = cut
+                best_eid = eid
+                best_entry = entry
+                if best_cut == len(messages):
+                    break
+        return best_eid, best_entry, best_cut
+
+    def _store_entry(
+        self,
+        matched_eid: Optional[int],
+        matched_entry: Optional[_ConvCacheEntry],
+        cut: int,
+        new_entry: _ConvCacheEntry,
+    ) -> None:
+        new_tokens = int(new_entry.body_ids.size)
+        if new_tokens > _CONV_CACHE_MAX_TOTAL_TOKENS:
+            return
+        with self._lock:
+            # Linear continuation replaces the conversation's entry in place; a branch keeps both.
+            if (
+                matched_eid is not None
+                and matched_entry is not None
+                and matched_eid in self._entries
+                and cut == len(matched_entry.messages)
+            ):
+                old = self._entries[matched_eid]
+                self._total_tokens -= int(old.body_ids.size)
+                self._entries[matched_eid] = new_entry
+                self._total_tokens += new_tokens
+                self._entries.move_to_end(matched_eid)
+            else:
+                if matched_eid is not None and matched_eid in self._entries:
+                    self._entries.move_to_end(matched_eid)
+                eid = self._next_id
+                self._next_id += 1
+                self._entries[eid] = new_entry
+                self._total_tokens += new_tokens
+            while (
+                len(self._entries) > _CONV_CACHE_MAX_ENTRIES
+                or self._total_tokens > _CONV_CACHE_MAX_TOTAL_TOKENS
+            ) and len(self._entries) > 1:
+                _, evicted = self._entries.popitem(last=False)
+                self._total_tokens -= int(evicted.body_ids.size)
+
+    def encode_i32(
+        self,
+        tokenizer: Any,
+        conversation: Any,
+        *,
+        tools: Optional[List[Dict[str, Any]]] = None,
+        add_generation_prompt: bool = True,
+        thinking: bool = True,
+        kwargs: Dict[str, Any],
+    ) -> Optional[np.ndarray]:
+        """Return exact int32 token ids for ``conversation``, or None to fall back."""
+        if self.disabled:
+            return None
+        if not isinstance(conversation, list) or not conversation:
+            return None
+        if not isinstance(conversation[0], dict):
+            return None
+        if not set(kwargs).issubset(_CONV_CACHE_ALLOWED_KWARGS):
+            return None
+        added_len = len(tokenizer.get_added_vocab()) if hasattr(tokenizer, "get_added_vocab") else 0
+        with self._lock:
+            if self._added_len != added_len:
+                self._clear_locked(added_len)
+
+        tools_key = _canonical_json_key(tools)
+        if tools_key is None:
+            return None
+        thinking_effort = kwargs.get("thinking_effort", "max")
+        header_key = (added_len, tools_key, bool(thinking), thinking_effort)
+
+        footer_kwargs: Dict[str, Any] = {}
+        for key in ("tool_choice", "response_format", "response_schema"):
+            if key in kwargs and kwargs[key] is not None:
+                footer_kwargs[key] = kwargs[key]
+        footer_kwargs_key = _canonical_json_key(footer_kwargs) if footer_kwargs else ""
+        if footer_kwargs_key is None:
+            return None
+        footer_key = (added_len, bool(add_generation_prompt), bool(thinking), footer_kwargs_key)
+
+        matched_eid, matched_entry, cut = self._match_prefix(header_key, conversation)
+
+        if matched_entry is not None and cut > 0:
+            prefix_end = (
+                int(matched_entry.body_ids.size)
+                if matched_entry.msg_end_offsets is None
+                else matched_entry.msg_end_offsets[cut]
+            )
+            prefix_ids = matched_entry.body_ids[:prefix_end]
+            prefix_offsets = (
+                matched_entry.msg_end_offsets[: cut + 1]
+                if matched_entry.msg_end_offsets is not None
+                else None
+            )
+        else:
+            prefix_ids = self._get_header(tokenizer, header_key, tools, thinking, thinking_effort)
+            prefix_offsets = [int(prefix_ids.size)]
+            cut = 0
+
+        tail_msgs = conversation[cut:]
+        if tail_msgs:
+            tail_raw = self._orig(
+                tokenizer,
+                tail_msgs,
+                tools=None,
+                tokenize=True,
+                add_generation_prompt=False,
+                thinking=thinking,
+                thinking_effort=None,
+            )
+            tail_ids = _to_i32_array(tail_raw)
+            if prefix_offsets is not None:
+                eom_pos = np.flatnonzero(tail_ids == self._eom_id)
+                if len(eom_pos) == len(tail_msgs):
+                    base = int(prefix_ids.size)
+                    new_offsets: Optional[List[int]] = (
+                        prefix_offsets + (eom_pos + (base + 1)).tolist()
+                    )
+                else:
+                    new_offsets = None
+            else:
+                new_offsets = None
+            body_ids = np.concatenate((prefix_ids, tail_ids)) if prefix_ids.size else tail_ids
+        else:
+            body_ids = prefix_ids
+            new_offsets = prefix_offsets
+
+        footer_ids = self._get_footer(
+            tokenizer, footer_key, add_generation_prompt, thinking, footer_kwargs
+        )
+        if footer_ids.size and body_ids.size:
+            full_ids = np.concatenate((body_ids, footer_ids))
+        elif footer_ids.size:
+            full_ids = footer_ids.copy()
+        else:
+            full_ids = body_ids.copy()
+
+        try:
+            if matched_entry is not None and cut > 0:
+                snapped_msgs = matched_entry.messages[:cut] + [
+                    _snapshot_value(m) for m in tail_msgs
+                ]
+            else:
+                snapped_msgs = [_snapshot_value(m) for m in conversation]
+        except _UnsnapshottableValue:
+            return full_ids
+
+        self._store_entry(
+            matched_eid,
+            matched_entry,
+            cut,
+            _ConvCacheEntry(
+                header_key=header_key,
+                messages=snapped_msgs,
+                body_ids=body_ids,
+                msg_end_offsets=new_offsets,
+            ),
+        )
+        return full_ids
+
+
+def _install_kimi_chat_segment_cache(tokenizer: Any) -> None:
+    """Install fast splitting, segment memoization, and incremental conversation caching on Kimi's tokenizer.
+
+    ``serve/render/chat.py`` calls ``tokenizer.apply_chat_template(..., tokenize=True)`` on Kimi's
+    Python renderer. Memoizing both per-conversation message prefixes and per-segment encodings
+    eliminates redundant multi-turn XTML construction and BPE encoding while remaining bit-exact.
+    """
+    if not is_kimi_tiktoken_tokenizer(tokenizer):
+        return
+    cls = type(tokenizer)
+    orig = getattr(cls, "_encode_chat_segments", None)
+    if orig is None or not callable(orig) or getattr(cls, _SEGMENT_CACHE_ATTR, False):
+        return
+
+    orig_split = getattr(cls, "_split_whitespaces_or_nonwhitespaces", None)
+    if callable(orig_split):
+
+        @staticmethod
+        def _fast_split_whitespaces_or_nonwhitespaces(s: str, max_consecutive_slice_len: int):
+            if max_consecutive_slice_len > 0:
+                if len(s) <= max_consecutive_slice_len:
+                    yield s
+                    return
+                if _long_run_pattern(max_consecutive_slice_len).search(s) is None:
+                    yield s
+                    return
+            yield from orig_split(s, max_consecutive_slice_len)
+
+        setattr(
+            cls,
+            "_split_whitespaces_or_nonwhitespaces",
+            _fast_split_whitespaces_or_nonwhitespaces,
+        )
+
+    def _cached_encode_chat_segments(self, segments) -> List[int]:
+        if not KimiPromptEncoder._prefix_cache_enabled() or not hasattr(self, "_encode_text_piece"):
+            return orig(self, segments)
+        state = getattr(self, _SEGMENT_CACHE_STATE_ATTR, None)
+        if state is None:
+            state = [threading.Lock(), OrderedDict(), 0, -1]
+            setattr(self, _SEGMENT_CACHE_STATE_ATTR, state)
+        lock, cache, _, _ = state
+        added_len = len(self.get_added_vocab()) if hasattr(self, "get_added_vocab") else 0
+        seg_list = segments if isinstance(segments, list) else list(segments)
+        max_single = _SEGMENT_CACHE_MAX_TOTAL_CHARS // 2
+
+        # Batch lookup under one lock acquisition rather than per-segment locking.
+        results: List[Optional[Tuple[int, ...]]] = [None] * len(seg_list)
+        misses: List[Tuple[int, bool, str, int]] = []
+        with lock:
+            if state[3] != added_len:
+                cache.clear()
+                state[2] = 0
+                state[3] = added_len
+            for idx, segment in enumerate(seg_list):
+                text = segment.text
+                allow_special = bool(segment.allow_special)
+                tlen = len(text)
+                if tlen > max_single:
+                    misses.append((idx, allow_special, text, -1))
+                    continue
+                key = (allow_special, text)
+                cached = cache.get(key)
+                if cached is not None:
+                    cache.move_to_end(key)
+                    results[idx] = cached
+                else:
+                    misses.append((idx, allow_special, text, tlen))
+
+        if misses:
+            newly_encoded: List[Tuple[Tuple[bool, str], Tuple[int, ...], int]] = []
+            local_seen: Dict[Tuple[bool, str], Tuple[int, ...]] = {}
+            for idx, allow_special, text, tlen in misses:
+                if tlen < 0:
+                    results[idx] = tuple(
+                        self._encode_text_piece(text, allow_special_tokens=allow_special)
+                    )
+                    continue
+                key = (allow_special, text)
+                encoded = local_seen.get(key)
+                if encoded is None:
+                    encoded = tuple(
+                        self._encode_text_piece(text, allow_special_tokens=allow_special)
+                    )
+                    local_seen[key] = encoded
+                    newly_encoded.append((key, encoded, tlen))
+                results[idx] = encoded
+            if newly_encoded:
+                with lock:
+                    if state[3] == added_len:
+                        for key, encoded, tlen in newly_encoded:
+                            if key not in cache:
+                                cache[key] = encoded
+                                state[2] += tlen
+                            else:
+                                cache.move_to_end(key)
+                        while (
+                            len(cache) > _SEGMENT_CACHE_MAX_ENTRIES
+                            or state[2] > _SEGMENT_CACHE_MAX_TOTAL_CHARS
+                        ) and len(cache) > 1:
+                            (_, evicted_text), _ = cache.popitem(last=False)
+                            state[2] -= len(evicted_text)
+
+        token_ids: List[int] = []
+        for piece in results:
+            if piece:
+                token_ids.extend(piece)
+        return token_ids
+
+    setattr(cls, "_encode_chat_segments", _cached_encode_chat_segments)
+
+    orig_apply_chat_template = getattr(cls, "apply_chat_template", None)
+    if callable(orig_apply_chat_template):
+
+        def _get_conv_cache(self) -> _KimiConversationPrefixCache:
+            conv_cache = getattr(self, _CONV_CACHE_STATE_ATTR, None)
+            if conv_cache is None:
+                conv_cache = _KimiConversationPrefixCache(self, orig_apply_chat_template)
+                setattr(self, _CONV_CACHE_STATE_ATTR, conv_cache)
+            return conv_cache
+
+        def _apply_chat_template_i32(
+            self,
+            conversation,
+            tools: Optional[List[Dict[str, Any]]] = None,
+            tokenize: bool = False,
+            add_generation_prompt: bool = True,
+            thinking: bool = True,
+            padding=False,
+            truncation: bool = False,
+            max_length: Optional[int] = None,
+            return_tensors=None,
+            return_dict: bool = False,
+            **kwargs,
+        ) -> Optional[np.ndarray]:
+            if (
+                not tokenize
+                or not KimiPromptEncoder._prefix_cache_enabled()
+                or padding
+                or truncation
+                or max_length is not None
+                or return_tensors is not None
+                or return_dict
+                or kwargs.get("image_prompts") is not None
+            ):
+                return None
+            return _get_conv_cache(self).encode_i32(
+                self,
+                conversation,
+                tools=tools,
+                add_generation_prompt=add_generation_prompt,
+                thinking=thinking,
+                kwargs=kwargs,
+            )
+
+        def _cached_apply_chat_template(
+            self,
+            conversation,
+            tools: Optional[List[Dict[str, Any]]] = None,
+            tokenize: bool = False,
+            add_generation_prompt: bool = True,
+            thinking: bool = True,
+            padding=False,
+            truncation: bool = False,
+            max_length: Optional[int] = None,
+            return_tensors=None,
+            return_dict: bool = False,
+            **kwargs,
+        ):
+            arr = _apply_chat_template_i32(
+                self,
+                conversation,
+                tools=tools,
+                tokenize=tokenize,
+                add_generation_prompt=add_generation_prompt,
+                thinking=thinking,
+                padding=padding,
+                truncation=truncation,
+                max_length=max_length,
+                return_tensors=return_tensors,
+                return_dict=return_dict,
+                **kwargs,
+            )
+            if arr is not None:
+                return arr.tolist()
+            return orig_apply_chat_template(
+                self,
+                conversation,
+                tools=tools,
+                tokenize=tokenize,
+                add_generation_prompt=add_generation_prompt,
+                thinking=thinking,
+                padding=padding,
+                truncation=truncation,
+                max_length=max_length,
+                return_tensors=return_tensors,
+                return_dict=return_dict,
+                **kwargs,
+            )
+
+        setattr(cls, "_apply_chat_template_i32", _apply_chat_template_i32)
+        setattr(cls, "apply_chat_template", _cached_apply_chat_template)
+
+    setattr(cls, _SEGMENT_CACHE_ATTR, True)
+
+
 class KimiPromptEncoder:
     """The token ids of a formatted prompt: those of ``tokenizer(text, return_tensors="pt").input_ids[0]``.
 
     For a Kimi tiktoken tokenizer the text between added tokens is encoded with the tokenizer's native ``encode`` and
     the ids then go through ``prepare_for_model(add_special_tokens=True)``, the step Hugging Face's call ends with, so
-    special tokens are added as that call adds them. Any other tokenizer takes Hugging Face's call.
+    special tokens are added as that call adds them. Multi-turn prompts sharing an added-token-terminated prefix reuse
+    the memoized prefix token ids (exact because no added token is a substring of another). Any other tokenizer takes
+    Hugging Face's call.
 
     Args:
         tokenizer: The input processor's tokenizer, a :class:`TransformersTokenizer` or a Hugging Face tokenizer.
@@ -573,6 +1363,70 @@ class KimiPromptEncoder:
         )
         # The added vocabulary and its split pattern from the last _added_token_pattern call (None until then).
         self._pattern_cache: Optional[Tuple[Dict[str, int], Optional[re.Pattern]]] = None
+        self._prefix_lock = threading.Lock()
+        self._prefix_cache: OrderedDict[str, List[Tuple[str, List[int]]]] = OrderedDict()
+        self._prefix_total_chars = 0
+        _install_kimi_chat_segment_cache(self._hf_tokenizer)
+
+    @staticmethod
+    def _prefix_cache_enabled() -> bool:
+        return os.environ.get(_PREFIX_CACHE_ENV, "1").strip().lower() not in (
+            "0",
+            "false",
+            "no",
+            "off",
+        )
+
+    def _lookup_prefix(self, text: str) -> Tuple[int, List[int]]:
+        if len(text) < _PREFIX_CACHE_MIN_CHARS:
+            return 0, []
+        head = text[:_PREFIX_CACHE_HEAD_CHARS]
+        with self._prefix_lock:
+            entries = self._prefix_cache.get(head)
+            if not entries:
+                return 0, []
+            best_len = 0
+            best_ids: Optional[List[int]] = None
+            for prefix_text, prefix_ids in entries:
+                plen = len(prefix_text)
+                if plen > best_len and plen <= len(text) and text.startswith(prefix_text):
+                    best_len = plen
+                    best_ids = prefix_ids
+            if best_ids is None:
+                return 0, []
+            self._prefix_cache.move_to_end(head)
+            return best_len, list(best_ids)
+
+    def _store_prefix(self, prefix_text: str, prefix_ids: List[int]) -> None:
+        plen = len(prefix_text)
+        if plen < _PREFIX_CACHE_MIN_CHARS or plen > _PREFIX_CACHE_MAX_TOTAL_CHARS // 2:
+            return
+        head = prefix_text[:_PREFIX_CACHE_HEAD_CHARS]
+        with self._prefix_lock:
+            entries = self._prefix_cache.get(head)
+            if entries is None:
+                entries = []
+                self._prefix_cache[head] = entries
+            else:
+                for existing_text, _ in entries:
+                    if existing_text == prefix_text:
+                        self._prefix_cache.move_to_end(head)
+                        return
+            entries.append((prefix_text, prefix_ids))
+            self._prefix_total_chars += plen
+            if len(entries) > _PREFIX_CACHE_PER_BUCKET:
+                # Keep the longest snapshot plus the most recent branch points.
+                entries.sort(key=lambda item: len(item[0]))
+                evicted_text, _ = entries.pop(0)
+                self._prefix_total_chars -= len(evicted_text)
+            self._prefix_cache.move_to_end(head)
+            while (
+                len(self._prefix_cache) > _PREFIX_CACHE_MAX_BUCKETS
+                or self._prefix_total_chars > _PREFIX_CACHE_MAX_TOTAL_CHARS
+            ) and len(self._prefix_cache) > 1:
+                _, evicted_entries = self._prefix_cache.popitem(last=False)
+                for evicted_text, _ in evicted_entries:
+                    self._prefix_total_chars -= len(evicted_text)
 
     def __call__(self, text: str) -> List[int]:
         """Return the token ids of ``text``."""
@@ -581,14 +1435,26 @@ class KimiPromptEncoder:
         if split is None:
             return self._tokenizer(text, return_tensors="pt").input_ids[0].tolist()
         pattern, added = split
+        use_cache = self._prefix_cache_enabled()
+        matched_len, ids = self._lookup_prefix(text) if use_cache else (0, [])
+        suffix = text[matched_len:] if matched_len else text
         # Keep Hugging Face's added-token boundaries: a native encode of the entire string can give a marker string
-        # other ids.
-        ids: List[int] = []
-        for piece in pattern.split(text):
+        # other ids. Track the end of the last matched added token for exact prefix memoization.
+        cursor = matched_len
+        last_added_end = matched_len
+        last_added_id_len = len(ids)
+        for piece in pattern.split(suffix):
+            if not piece:
+                continue
+            cursor += len(piece)
             if piece in added:
                 ids.append(added[piece])
-            elif piece:
+                last_added_end = cursor
+                last_added_id_len = len(ids)
+            else:
                 ids.extend(tok.encode(piece))
+        if use_cache and last_added_end > matched_len and last_added_end >= _PREFIX_CACHE_MIN_CHARS:
+            self._store_prefix(text[:last_added_end], list(ids[:last_added_id_len]))
         return tok.prepare_for_model(ids, add_special_tokens=True)["input_ids"]
 
     def _fast_split(self, text: Any) -> Optional[Tuple[re.Pattern, Dict[str, int]]]:
@@ -614,4 +1480,7 @@ class KimiPromptEncoder:
             # Copy: Hugging Face returns its live added-token dict, which add_tokens mutates in place.
             cached = (dict(added), build_added_token_pattern(self._hf_tokenizer, added))
             self._pattern_cache = cached
+            with self._prefix_lock:
+                self._prefix_cache.clear()
+                self._prefix_total_chars = 0
         return cached[1]

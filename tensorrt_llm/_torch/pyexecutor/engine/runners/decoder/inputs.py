@@ -2170,7 +2170,11 @@ class DecoderInputPreparer:
                 # no need to copy the token ids.
                 if not (request.is_attention_dp_dummy or request.is_cuda_graph_dummy):
                     if is_promoted_context:
-                        input_ids.append(request.get_tokens(0)[request.context_current_position])
+                        input_ids.append(
+                            request.get_token(0, request.context_current_position)
+                            if isinstance(request, LlmRequest)
+                            else request.get_tokens(0)[request.context_current_position]
+                        )
                     else:
                         input_ids.append(request.get_last_tokens(0))
                     submitted_draft_tokens = (
@@ -2485,7 +2489,11 @@ class DecoderInputPreparer:
                 request_ids.append(request.py_request_id)
                 is_promoted_context = request.py_request_id in promoted_context_request_ids
                 if is_promoted_context:
-                    input_ids.append(request.get_tokens(0)[request.context_current_position])
+                    input_ids.append(
+                        request.get_token(0, request.context_current_position)
+                        if isinstance(request, LlmRequest)
+                        else request.get_tokens(0)[request.context_current_position]
+                    )
                     past_seen_token_num = request.context_current_position
                     request_has_previous_tensor = False
                 # The request has no previous tensor:

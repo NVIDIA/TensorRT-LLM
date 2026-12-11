@@ -628,17 +628,17 @@ def _prefill_bucket(n_env: int) -> int:
     return min(1 << max(int(n_env) - 1, 1).bit_length(), 32768)
 
 
-def _prefill_cache_key(tier: int, k: int, n_bucket: int):
+def _prefill_cache_key(tier: int, k: int, n_bucket: int, prefetch_next_tile: bool = False):
     # tiers 1/2 fix U, so the bucket does not change their engine — collapse it
     # to one key so warmup covers them with a single launch.
-    return (tier, k, n_bucket if tier == 0 else 0)
+    return (tier, k, n_bucket if tier == 0 else 0, prefetch_next_tile)
 
 
-def _prefill_launcher(tier: int, k: int, n_bucket: int) -> tuple:
+def _prefill_launcher(tier: int, k: int, n_bucket: int, prefetch_next_tile: bool = False) -> tuple:
     """Prefill plan + compiled launcher: ``_varlen_launcher``'s main branch with
     r_const=1, split=False and the prefill compile flag. SCAP_/CMP_ are envelope
     upper bounds; npad is filled per call in ``run_prefill``."""
-    key = _prefill_cache_key(tier, k, n_bucket)
+    key = _prefill_cache_key(tier, k, n_bucket, prefetch_next_tile)
     hit = _PREFILL_CACHE.get(key)
     if hit is not None:
         return hit
@@ -652,7 +652,13 @@ def _prefill_launcher(tier: int, k: int, n_bucket: int) -> tuple:
         raise RuntimeError(f"prefill requires R==1 (got {rt['R']})")
     tpl = tuple(plan["tpl"])
     dev = _device()
-    fn = dev.get_compiled(tpl[:6] + (False,) + (1, 0, 1), hint_free=True, prefill=True, fused_k=k)
+    main_tpl = tpl[:6] + (False, 1, 0, 1)
+    if prefetch_next_tile:
+        fn = dev._get_compiled_main(
+            main_tpl, hint_free=True, prefill=True, fused_k=k, rescue=True, prefetch_next_tile=True
+        )
+    else:
+        fn = dev.get_compiled(main_tpl, hint_free=True, prefill=True, fused_k=k)
     big = tier == 0
     # r_const==1 branch of the _varlen_launcher tuning scalars
     aim_base = (
@@ -737,6 +743,9 @@ def _varlen_launcher(
     num_sms: int = 148,
     sm_version: int = 100,
     remap: bool = False,
+    split_long_rows: bool = False,
+    wide_main: bool = False,
+    balance_page_samples: bool = False,
 ) -> tuple:
     """Capture-time varlen plan + compiled launcher.  The gvr_main port is
     the universally correct fallback; specialist family tiers below.  Every
@@ -745,7 +754,13 @@ def _varlen_launcher(
     ``remap``: the main family is compiled with the paged-pool remap epilogue (run_varlen ``remap``);
     the other families are not, and run_varlen then reports that it left the indices local."""
     profile = _pack_device_profile(num_sms, sm_version)
-    key = (num_rows, npad, k, n_env, next_n, cr, profile) + (("remap",) if remap else ())
+    key = (num_rows, npad, k, n_env, next_n, cr, profile, split_long_rows) + (
+        ("remap",) if remap else ()
+    )
+    if wide_main:
+        key += ("wide_main",)
+    if balance_page_samples:
+        key += ("balance_page_samples",)
     hit = _VARLEN_CACHE.get(key)
     if hit is not None:
         return hit
@@ -770,6 +785,16 @@ def _varlen_launcher(
             next_n=next_n,
             cr_shift=cr_shift,
             hint_free=True,
+            # Keep the narrow register tile for short rows in the TP16 verify envelope.
+            adaptive_local=(
+                sm_version == 103
+                and num_rows == 8
+                and next_n == 8
+                and cr == 1
+                and k == 2048
+                and n_kernel == 131072
+                and tuple(plan_free["tpl"]) == (1024, 4, 8, 2048)
+            ),
         )
         lc = ("reg_clus", fn, n_kernel)
         _VARLEN_CACHE[key] = lc
@@ -844,6 +869,18 @@ def _varlen_launcher(
         if 2048 < n4 <= 3072 or (num_rows <= 6 * num_sms and 1536 < n4 <= 2048):
             tpl = (256, 4, 4, tpl[3], 2, False, False)
     rt = plan["rt"]
+    if wide_main:
+        assert remap and not split_long_rows and not tpl[5] and rt["R"] == 1 and k == 2048
+        # Above one wave, two 512-thread CTAs can share an SM and finish the tail rows.
+        if (
+            balance_page_samples
+            and num_rows > num_sms
+            and sm_version == 103
+            and n_kernel <= (1 << 21)
+        ):
+            tpl = (512, 4, 2, SNB, 4, False, False)
+        else:
+            tpl = (1024, 4, 1, SNB, 2, False, False)
     r_const = rt["R"]
     # TSHG (tpl[6]) is dead under varlen (the ctor compiles the TSH
     # machinery in whenever SPLIT); normalize it out of the compile key so
@@ -854,13 +891,30 @@ def _varlen_launcher(
     if sm_version == 100 and tpl[5] and k == 2048:
         bitmap_log_width = 2 if n_kernel <= 4 * 32 * tpl[0] else 3
         wide_bitmap_rows = n_kernel > 8 * 32 * tpl[0]
+    launch_shape = tpl[:6] + (False,) + (next_n, cr_shift, r_const)
+    ctas = num_sms if num_rows <= 148 else 2 * num_sms
+    row_split = (
+        split_long_rows
+        and sm_version == 103
+        and 50 <= num_rows <= min(ctas, 32 * dev.PS_RMAX)
+        and r_const == 1
+        and not tpl[5]
+        and tpl[0] in (512, 1024)
+    )
+    # Short KV rows fit one CTA. Longer rows distribute their first pass across spare SMs.
+    tile = 4 * tpl[0] * tpl[1]
+    guard_tokens = 12 * 16384 if tpl[0] == 512 else 10 * 32768
+    guard_tiles = (guard_tokens + tile - 1) // tile
     fn = dev.get_compiled(
-        tpl[:6] + (False,) + (next_n, cr_shift, r_const),
+        launch_shape,
         hint_free=True,
         fused_k=k,
         remap=remap,
         bitmap_log_width=bitmap_log_width,
         wide_bitmap_rows=wide_bitmap_rows,
+        psplit=row_split,
+        ps_guard=guard_tiles if row_split else 1,
+        probe_sample_max=wide_main and balance_page_samples and tpl[0] == 512,
     )
     big = num_rows * r_const <= 148
     aim_base = (
@@ -873,6 +927,19 @@ def _varlen_launcher(
         if r_const > 1
         else (64 if k >= 1024 else 32)
     )
+    if balance_page_samples and r_const == 1 and n_kernel <= (1 << 21):
+        # An odd stride in eight-score pairs visits every group in a 64-token page.
+        # Center aim/sfac between integers so rounding the sample count preserves the stride.
+        # Cap at 2M tokens so effective aim stays constant and sfac * n stays inside int32.
+        if tpl[0] == 1024:
+            sfac = 256
+            aim_base = 13 * sfac + sfac // 2
+        elif wide_main and tpl[0] == 512:
+            sfac = 128
+            aim_base = 27 * sfac + sfac // 2
+        elif not wide_main and tpl[0] in (256, 512):
+            sfac = 64
+            aim_base = 55 * sfac + sfac // 2
     amin = 3 * k if r_const == 2 else (7 * k) // 2
     sd_en = 1 if (k > 1024 and not big) else 0
     # TSH-floor staging: gate on SPLIT and K only. Gating additionally on
@@ -881,8 +948,11 @@ def _varlen_launcher(
     # gates TSH per row at runtime anyway.
     tsh_en = 1 if (tpl[5] and k <= 1024) else 0
     tail = (aim_base, sfac, amin, sd_en, tsh_en)
-    pre = (0, npad, k, rt["SCAP_"], rt["CMP_"], r_const, 0, 0, 0, 0, 0)
-    lc = ("main", fn, pre, tail)
+    pre = (0, npad, k, ctas if row_split else rt["SCAP_"], rt["CMP_"], r_const, 0, 0, 0, 0, 0)
+    if row_split:
+        lc = ("main_row_split", fn, pre, tail, dev.ps_workspace_bytes(launch_shape, k, ctas))
+    else:
+        lc = ("main", fn, pre, tail)
     _VARLEN_CACHE[key] = lc
     return lc
 
@@ -1016,8 +1086,13 @@ def run_varlen(
     next_n: int = 1,
     compress_ratio: int = 1,
     remap: tuple | None = None,
+    split_long_rows: bool = False,
+    wide_main: bool = False,
+    balance_page_samples: bool = False,
 ) -> bool:
     """Run hint-free self-sampling Top-K with per-request device KV lengths.
+
+    With split_long_rows, the SM103 main kernel can divide a long row across spare CTAs.
 
     ``remap = (block_table, block_size, stride_factor, layer_offset)`` (``compress_ratio`` 1): where the main family
     serves the launch, its writer CTAs also map every selected index to its paged-pool index in place, the integers
@@ -1142,7 +1217,13 @@ def run_varlen(
                 "remap block_table must be a row-major int32 [batch, blocks] CUDA tensor"
             )
     profile = _device_profile_key(d)
-    key = (num_rows, npad, k, n_env, nn, cr, profile) + (("remap",) if remap is not None else ())
+    key = (num_rows, npad, k, n_env, nn, cr, profile, split_long_rows) + (
+        ("remap",) if remap is not None else ()
+    )
+    if wide_main:
+        key += ("wide_main",)
+    if balance_page_samples:
+        key += ("balance_page_samples",)
     lc = _VARLEN_CACHE.get(key)
     if lc is None:
         if _is_capturing():
@@ -1160,6 +1241,9 @@ def run_varlen(
             num_sms,
             sm_version,
             remap=remap is not None,
+            split_long_rows=split_long_rows,
+            wide_main=wide_main,
+            balance_page_samples=balance_page_samples,
         )
     idx = indices
     if idx.shape[1] != k:
@@ -1177,7 +1261,14 @@ def run_varlen(
         #                SCAP, CMP, dead DYN x5)
         lc[1](lg, pre_arg, kv_lens, idx, *lc[2])
     else:
-        _, fn, pre, tail = lc
+        if lc[0] == "main_row_split":
+            _, fn, pre, tail, nbytes = lc
+            # Arrival counters belong to this invocation. Graph capture can reuse the temporary
+            # allocation on this stream without sharing counters with concurrent graphs.
+            ws = torch.empty((nbytes + 3) // 4, dtype=torch.int32, device=lg.device)
+            ws[: _device().PS_CNT_BYTES // 4].zero_()
+        else:
+            _, fn, pre, tail = lc
         if remap is not None:
             # REMAP: block table in the (hint-free, unread) pre_idx slot; stride factor / layer offset x block size /
             # blocks per request / block size in the dead varlen SMP / TGT / Q / TGT2 slots.
@@ -1196,6 +1287,14 @@ def run_varlen(
     return False
 
 
+def prewarm_long_prefill() -> None:
+    """Compile the SM103 long-window, high-row-count Top-2048 variant before capture."""
+    _prefill_launcher(2, 2048, _prefill_bucket(131072), prefetch_next_tile=True)
+
+
+prewarm_long_fp8_prefill = prewarm_long_prefill
+
+
 def run_prefill(
     logits: torch.Tensor,
     row_starts: torch.Tensor,
@@ -1203,6 +1302,9 @@ def run_prefill(
     indices: torch.Tensor,
     max_row_len: int,
     tier_rows: int | None = None,
+    prefetch_long_rows: bool = False,
+    use_sfac128: bool = False,
+    balance_page_samples: bool = False,
 ) -> None:
     """Hint-free self-sampling Top-K for prefill: row ``r`` selects the Top-K of
     ``logits[r, ks:ke]`` (compressed columns) into the local frame (column - ks)
@@ -1274,18 +1376,39 @@ def run_prefill(
         ws = default_workspace(logits)
     n_env = min(max(_index(max_row_len), 1), npad)
     n_bucket = _prefill_bucket(n_env)
+    long_fp8 = (
+        prefetch_long_rows
+        and k == 2048
+        and 128 * 1024 <= n_env <= 512 * 1024 + 12_288
+        and torch.cuda.get_device_capability(d) == (10, 3)
+    )
     for r0 in range(0, num_rows, _PREFILL_ROW_SLAB):
         r1 = min(r0 + _PREFILL_ROW_SLAB, num_rows)
         tier = _prefill_tier(tier_rows if tier_rows is not None else r1 - r0, n_env, k)
-        lc = _PREFILL_CACHE.get(_prefill_cache_key(tier, k, n_bucket))
+        prefetch = long_fp8 and tier == 2
+        lc = _PREFILL_CACHE.get(_prefill_cache_key(tier, k, n_bucket, prefetch))
         if lc is None:
             if _is_capturing():
                 raise RuntimeError(
                     "prefill launcher not compiled for this shape — warm up "
                     "before CUDA graph capture"
                 )
-            lc = _prefill_launcher(tier, k, n_bucket)
+            lc = _prefill_launcher(tier, k, n_bucket, prefetch)
         _, fn, (scap, cmp_), tail = lc
+        if (
+            (balance_page_samples or use_sfac128)
+            and k == 2048
+            and tier == 2
+            and 65_536 <= n_env <= 262_144
+        ):
+            sfac = 128
+            aim, _, amin, sd_en, tsh_en = tail
+            if balance_page_samples:
+                # Each sample reads eight adjacent scores. A stride of 21 groups visits
+                # all eight offsets in a 64-token page. Center the ratio between 21 and
+                # 22 so integer rounding of the sample count preserves the stride.
+                aim = 21 * sfac + sfac // 2
+            tail = (aim, sfac, amin, sd_en, tsh_en)
         # varlen main ABI: pre_idx slot = row_ends, kv_lens slot = row_starts;
         # only npad / k / SCAP_ / CMP_ matter (R=1), the other scalars are dead.
         pre = (0, npad, k, scap, cmp_, 1, 0, 0, 0, 0, 0)

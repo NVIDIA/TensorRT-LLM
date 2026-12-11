@@ -5,12 +5,18 @@ the gated RMSNorm epilogue, via the family's ``kda_mtp_decode_v2.k31_kda_mtp_ver
 
 from __future__ import annotations
 
+import functools
 from typing import Optional
 
 import torch
 
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kernels.ssm import kda_mtp_decode_v2
+
+
+@functools.lru_cache(maxsize=16)
+def _is_sm103_device(device_index: Optional[int]) -> bool:
+    return torch.cuda.is_available() and torch.cuda.get_device_capability(device_index) == (10, 3)
 
 
 def _silu(x: torch.Tensor) -> torch.Tensor:
@@ -83,6 +89,28 @@ class KdaMtpVerify(OpWrapper):
             spec=dict(N=16, H=96, num_spec=4, pool=20, state_evict_last=True),
         ),
         Cell(
+            why="DEP24 wide k5 (aligned B20 streaming two-warpgroup batch): 20 requests, 96 heads, 5 drafts",
+            spec=dict(
+                N=20,
+                H=96,
+                num_spec=5,
+                pool=22,
+                state_evict_last=True,
+                wide_k5=True,
+                stream_wide_state=True,
+            ),
+        ),
+        Cell(
+            why="DEP24 wide k5 (first two-warpgroup batch): 21 requests of 96 heads, 5 drafts",
+            spec=dict(N=21, H=96, num_spec=5, pool=23, state_evict_last=True, wide_k5=True),
+        ),
+        Cell(
+            why="DEP24 wide k5 (full two-warpgroup batch): 32 requests of 96 heads, 5 drafts, PDL",
+            spec=dict(
+                N=32, H=96, num_spec=5, pool=34, use_pdl=True, state_evict_last=True, wide_k5=True
+            ),
+        ),
+        Cell(
             why="TP8 batch 64: 768 tiles, 4 drafts, slots spread over a larger pool",
             spec=dict(N=64, H=12, num_spec=4, pool=96),
         ),
@@ -152,6 +180,8 @@ class KdaMtpVerify(OpWrapper):
         onorm_eps: float,
         use_pdl: bool = False,
         state_evict_last: bool = False,
+        wide_k5: bool = False,
+        stream_wide_state: bool = False,
     ) -> torch.Tensor:
         return kda_mtp_decode_v2.k31_kda_mtp_verify(
             x_q,
@@ -182,6 +212,24 @@ class KdaMtpVerify(OpWrapper):
             onorm_eps,
             use_pdl,
             state_evict_last,
+            stream_wide_state=stream_wide_state,
+            two_warpgroups=(
+                wide_k5
+                and num_spec == 5
+                and x_q.shape[2:] == (96, 128)
+                and (
+                    20 < ssm_state_indices.numel() <= 32
+                    or (
+                        ssm_state_indices.numel() == 20
+                        and stream_wide_state
+                        and state_evict_last
+                        and beta.dtype == torch.bfloat16
+                        and kda_mtp_decode_v2._vec4_rows(beta)
+                        and kda_mtp_decode_v2.state_sector_aligned(recurrent_state)
+                        and _is_sm103_device(x_q.device.index)
+                    )
+                )
+            ),
         )
 
     def reference(
@@ -214,12 +262,15 @@ class KdaMtpVerify(OpWrapper):
         onorm_eps: float,
         use_pdl: bool = False,
         state_evict_last: bool = False,
+        wide_k5: bool = False,
+        stream_wide_state: bool = False,
     ) -> torch.Tensor:
         """Sequential fp32 recurrence, one token step at a time, batched over requests and heads.
 
         Applies the op's in-place updates to its own arguments (pass clones). Elementwise
         products and sums only, so no TF32 matmul is involved.
         """
+        del use_pdl, state_evict_last, wide_k5, stream_wide_state
         f32 = torch.float32
         N = ssm_state_indices.shape[0]
         H = A_log.shape[0]
@@ -353,7 +404,10 @@ class KdaMtpVerify(OpWrapper):
         onorm_eps: float,
         use_pdl: bool = False,
         state_evict_last: bool = False,
+        wide_k5: bool = False,
+        stream_wide_state: bool = False,
     ) -> None:
+        del use_pdl, state_evict_last, wide_k5, stream_wide_state
         # Device-side values the kernel trusts: a slot outside the pool or a repeated slot is read
         # and committed without a check, and an accepted count above num_spec replays rows past the
         # replay caches' last pending draft.

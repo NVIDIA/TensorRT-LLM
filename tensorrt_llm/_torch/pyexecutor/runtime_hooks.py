@@ -561,6 +561,12 @@ class RuntimeHooks:
     # sparse attention parameters); the engine uses this subclass instead, and with it the subclass's metadata class
     # (resolve_attention_backend rejects a class that is not a subclass). None keeps the resolved class.
     attention_backend_cls: Optional[type] = None
+    # A subclass of RequestBroadcaster built instead of the stock broadcaster
+    # (PyExecutor rejects a class that is not a subclass). None keeps the stock class.
+    request_broadcaster_cls: Optional[type] = None
+    # A subclass of ConversationAwareADPRouter built when conversation affinity is enabled
+    # (PyExecutor rejects a class that is not a subclass). None keeps the stock class.
+    conversation_adp_router_cls: Optional[type] = None
     dflash_policy: DFlashRuntimePolicy = DFlashRuntimePolicy()
 
     @property

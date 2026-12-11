@@ -474,7 +474,8 @@ class ZeroMqQueue:
             self.context.term()
             self.context = None
 
-    def _verify_hmac(self, data: bytes, actual_hmac: bytes) -> bool:
+    def _verify_hmac(self, data: bytes | memoryview,
+                     actual_hmac: bytes | memoryview) -> bool:
         """Verify the HMAC of received pickle data."""
         expected_hmac = hmac.new(self.hmac_key, data, hashlib.sha256).digest()
         return hmac.compare_digest(expected_hmac, actual_hmac)
@@ -513,9 +514,10 @@ class ZeroMqQueue:
             if raw is not None:
                 return raw
         if self.use_hmac_encryption:
-            # Split data and HMAC
-            message_data = data[:-32]
-            actual_hmac = data[-32:]
+            # Slice via memoryview to avoid copying multi-MB payloads before HMAC and unpickle.
+            mv = memoryview(data)
+            message_data = mv[:-32]
+            actual_hmac = mv[-32:]
 
             # Verify HMAC
             if not self._verify_hmac(message_data, actual_hmac):

@@ -12,13 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""A DSpark drafter saved in the vLLM speculators format (CPU-only, no weights).
-
-The reference is the config that a hand conversion
-(make_redhat_dspark_adapter.py) wrote for RedHatAI/Kimi-K3-speculator.dspark,
-which every Kimi K3 DSpark measurement so far used. The checkpoint as downloaded
-must give exactly the drafter that the converted one gave.
-"""
+"""The speculators DSpark checkpoint and its equivalent flat Qwen3 config."""
 
 import copy
 import json
@@ -100,8 +94,7 @@ SPECULATORS_CONFIG = {
     "transformers_version": "5.14.1",
 }
 
-# What the hand conversion wrote for it: the backbone flattened, the capture
-# layers as 0-indexed layer outputs, the sliding window off.
+# The flattened backbone retains its explicitly causal window and uses 0-indexed capture outputs.
 CONVERTED_CONFIG = {
     "hidden_size": 7168,
     "intermediate_size": 14336,
@@ -125,10 +118,11 @@ CONVERTED_CONFIG = {
     "rope_theta": 10000.0,
     "tie_word_embeddings": False,
     "torch_dtype": "bfloat16",
-    "use_sliding_window": False,
-    "sliding_window": None,
-    "max_window_layers": 5,
-    "layer_types": ["full_attention"] * 5,
+    "use_sliding_window": True,
+    "sliding_window": 2048,
+    "sliding_window_non_causal": False,
+    "max_window_layers": 28,
+    "layer_types": ["sliding_attention"] * 5,
     "dflash_config": {"mask_token_id": 163837, "target_layer_ids": [23, 47, 71, 87, 91]},
     "markov_rank": 256,
     "markov_head_type": "vanilla",
@@ -170,6 +164,15 @@ def _comparable(config):
 def test_translation_is_the_converted_config():
     # Every config.json reader of the drafter goes through this translation.
     assert translate_speculators_dspark_config(SPECULATORS_CONFIG) == CONVERTED_CONFIG
+
+
+def test_translation_without_a_causal_window_keeps_full_attention():
+    config = translate_speculators_dspark_config(
+        dict(SPECULATORS_CONFIG, sliding_window_non_causal=True)
+    )
+    assert config["sliding_window"] is None
+    assert config["use_sliding_window"] is False
+    assert config["layer_types"] == ["full_attention"] * 5
 
 
 @pytest.mark.parametrize(

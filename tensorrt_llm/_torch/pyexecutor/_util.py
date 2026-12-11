@@ -2942,11 +2942,13 @@ class KvCacheCreator:
         if self._speculative_config is None:
             # No drafter at all, so there is nothing to give a manager to.
             return False
+        spec_dec_mode = self._speculative_config.spec_dec_mode
+        if spec_dec_mode.is_dspark() and self._unified_draft_cache_kwargs:
+            return False
         if self._should_unify_dflash_kv_cache():
             return False
         # Narrower than is_external_drafter(): PARD and DRAFT_TARGET_ONE_MODEL
         # never reach the arena this carve-out exists for.
-        spec_dec_mode = self._speculative_config.spec_dec_mode
         is_standalone_drafter = (spec_dec_mode.is_dflash()
                                  or spec_dec_mode.is_dspark())
         if self._mapping.enable_attention_dp and not is_standalone_drafter:
@@ -3108,7 +3110,9 @@ class KvCacheCreator:
         if (not self._is_disagg
                 or os.environ.get("TRTLLM_DISAGG_SHARED_DRAFT_KV") != "1"
                 or self._speculative_config is None
-                or self._unified_drafter_attention_backend() is None):
+                or self._unified_drafter_attention_backend() is None
+                or (self._speculative_config.spec_dec_mode.is_dspark()
+                    and self._unified_draft_cache_kwargs)):
             return
         blocker = self._dflash_unify_blocker()
         if blocker is not None:

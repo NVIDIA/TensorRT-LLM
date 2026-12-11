@@ -19,6 +19,9 @@ if IS_CUTLASS_DSL_AVAILABLE:
     from ...kernels.norm.rubin_attn_res_persistent_x import (
         attn_res_add_rmsnorm_persistent_x as _launch,
     )
+    from ...kernels.norm.rubin_attn_res_persistent_x import (
+        flag_set_supported as _flag_set_supported,
+    )
     from ...kernels.norm.rubin_attn_res_persistent_x import supported as _kernel_supported
 
 _HIDDEN = 7168
@@ -43,8 +46,8 @@ def persistent_x_available() -> bool:
 
 
 def _cells() -> tuple[Cell, ...]:
-    """The targets' generation steps above the PDL kernel's rows: DEP16's 96 and helix8's 144 rows,
-    N = 2..9, each with the flag sets its target calls (helix8 has no FP32 router-input copy)."""
+    """The targets' generation steps above the PDL kernel's rows: DEP16's 96 and helix8's 144 rows
+    on SM107, and DEP24's 160 / 192 rows on SM103, N = 2..9, each with the flag sets its target calls."""
     cells = []
     for step, rows, pdl_rows, f32 in (
         ("DEP16 GEN b12 k7", 96, 64, True),
@@ -68,6 +71,21 @@ def _cells() -> tuple[Cell, ...]:
                         spec=dict(tokens=rows, candidates=n, hidden=_HIDDEN, eps=_EPS, **kw),
                     )
                 )
+    for step, rows in (("DEP24 GEN b27 k5", 160), ("DEP24 GEN b32 k5", 192)):
+        for n in range(2, 10):
+            cells.append(
+                Cell(
+                    why=f"{step} ({rows} rows, SM103 DEP24), N={n}, MoE residual fold",
+                    spec=dict(
+                        tokens=rows,
+                        candidates=n,
+                        hidden=_HIDDEN,
+                        eps=_EPS,
+                        addend=True,
+                        addend2=True,
+                    ),
+                )
+            )
     return tuple(cells)
 
 
@@ -78,14 +96,14 @@ class RubinAttnResAddRmsnormPersistentX(OpWrapper):
     - ``addend``: ``updated = bf16(prefix + addend)``; with ``addend2`` too, ``updated = bf16(prefix +
       bf16(addend + addend2))``, the MoE residual update ``residual + bf16(routed + shared)``;
     - ``f32``: ``output_f32 = output.float()``;
-    - ``mx`` (with ``addend`` and ``addend2``): ``(codes, scales)`` = ``mxfp8_quantize(output, True, 32)``;
+    - ``mx``: ``(codes, scales)`` = ``mxfp8_quantize(output, True, 32)`` (0, 1, or 2 addends, without ``f32``);
     - ``grid_cap``: min(SMs, rows) CTAs.
 
     Returns :class:`AttnResX`. Flag sets the kernel is built for: none, addend, addend + addend2, f32 with or
-    without addend, addend + addend2 + mx.
+    without addend, and mx with 0, 1, or 2 addends.
     """
 
-    ARCHS: frozenset[Arch] = frozenset({Arch.SM_107})
+    ARCHS: frozenset[Arch] = frozenset({Arch.SM_103, Arch.SM_107})
     CELLS: tuple[Cell, ...] = _cells()
     note = """
     kernels/norm/rubin_attn_res_persistent_x.py: the CuTe DSL form of the engine's former
@@ -196,10 +214,11 @@ class RubinAttnResAddRmsnormPersistentX(OpWrapper):
         assert prefix.dim() == 2 and prefix.shape[1] == _HIDDEN and prefix.dtype == torch.bfloat16
         assert block.dim() == 3 and block.shape[1:] == prefix.shape and 2 <= block.shape[0] + 1 <= 9
         assert addend2 is None or addend is not None, "a second addend needs the first"
-        assert not mx or (addend is not None and addend2 is not None and not f32), (
-            "the MXFP8 form is built with the MoE residual fold only"
+        assert not (f32 and (addend2 is not None or mx)), (
+            "the FP32 copy excludes MXFP8 and the second addend"
         )
-        assert not (f32 and addend2 is not None), "the FP32 copy is built without the second addend"
+        if IS_CUTLASS_DSL_AVAILABLE:
+            assert _flag_set_supported(addend is not None, addend2 is not None, f32, mx)
 
 
 rubin_attn_res_add_rmsnorm_persistent_x = RubinAttnResAddRmsnormPersistentX()

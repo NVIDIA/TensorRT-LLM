@@ -8,8 +8,8 @@ BF16 in and out, FP32 accumulation, one launch. Which kernel runs is a *plan* en
 
 * ``("direct", block_size, outputs_per_block)`` -- ``dense_bf16_gemm_direct``: SIMT, each CTA prefetches its
   weight rows' whole K into registers; the row tile is the runtime M (M <= 32);
-* ``("splitk", mma_m, mma_n, split_k, ab_stages)`` -- ``dense_bf16_gemm_sm100_splitk``: tcgen05 swap-AB with
-  the split-K partials reduced over a cluster through distributed shared memory (no second launch; M <= 32);
+* ``("splitk", mma_m, mma_n, split_k, ab_stages)`` -- ``kernels/gemm/splitk_chunked``: tcgen05 swap-AB with
+  equal split-K partitions reduced over a cluster through distributed shared memory (no second launch; M <= 32);
 * ``("splitkc", mma_m, mma_n, split_k, ab_stages)`` -- ``kernels/gemm/splitk_chunked``: the same cluster split-K
   over front-heavy K chunks (the first ``K tiles % split_k`` ranks take one K tile more; even chunks where ``split_k``
   divides the K tiles), which is cuBLAS's split-K partition, so where cuBLAS splits K that way it gives cuBLAS's bits;

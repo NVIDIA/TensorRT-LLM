@@ -61,12 +61,12 @@ class K31LowMLinear(OpWrapper):
 
     CELLS: tuple[Cell, ...] = (
         _cell(
-            "TEP32 KDA [q|k|v|g] at a DFlash2 width-8 verify (8 rows): split-K",
+            "TEP32 KDA [q|k|v|g] at a DFlash2 width-8 verify (8 rows): chunked split-K",
             8,
             1536,
             7168,
             "tep32",
-            "splitk",
+            "splitkc",
         ),
         _cell(
             "TEP32 packed DSA hidden projection with the gate at 8 rows: split-K",
@@ -88,7 +88,14 @@ class K31LowMLinear(OpWrapper):
             "tep16",
             "splitkc",
         ),
-        _cell("TEP16 MLA q_b at 6 rows (one width-6 verify): TGV", 6, 1152, 1536, "tep16", "tgv"),
+        _cell(
+            "TEP16 MLA q_b at 6 rows (one width-6 verify): chunked split-K",
+            6,
+            1152,
+            1536,
+            "tep16",
+            "splitkc",
+        ),
         _cell(
             "TEP16 KDA [q|k|v|g] at 24 rows: chunked split-K (the general target's bits)",
             24,

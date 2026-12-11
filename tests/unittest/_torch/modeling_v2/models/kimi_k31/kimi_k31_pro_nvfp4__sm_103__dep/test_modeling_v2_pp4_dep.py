@@ -1,0 +1,967 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""Pipeline AttnRes packets, local DSA cache sizing, PP4 overlap hooks, and independent MegaMoE EP groups."""
+
+import json
+import os
+from contextlib import ExitStack
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+import torch
+import torch.distributed as dist
+from torch import nn
+
+from tensorrt_llm.mapping import Mapping
+
+
+@pytest.mark.cpu_only
+def test_waiter_snapshot_survives_inflight_pp_schedule_pass(monkeypatch):
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kimi_k31_pro_nvfp4__sm_103__dep.ops.common import (
+        pp_runtime,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.ssm.kda_midchunk import (
+        KdaMidchunkCacheMixin,
+    )
+    from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.mamba_cache_manager_v2 import (
+        MambaHybridCacheManagerV2,
+    )
+    from tensorrt_llm._torch.pyexecutor.scheduler.scheduler import (
+        ScheduledRequests,
+        SerializableSchedulerOutput,
+    )
+
+    monkeypatch.setenv("TRTLLM_DISAGG_ROLE", "context")
+    monkeypatch.delenv("TRTLLM_K31_PP_AGREE_REUSE", raising=False)
+    pp_runtime.install_pp_disagg_pipeline_overlap_hooks()
+    owner = SimpleNamespace(
+        request_id=13,
+        py_request_id=13,
+        context_current_position=40960,
+        context_chunk_size=4096,
+        prompt_len=60000,
+        expect_snapshot_points=[49152, 60000],
+        is_first_context_chunk=False,
+        is_dummy_request=False,
+        py_served_prefix_end=0,
+        context_remaining_length=8800,
+        multimodal_hashes=None,
+        get_tokens_view=lambda beam: range(60000),
+    )
+
+    class Manager(KdaMidchunkCacheMixin, MambaHybridCacheManagerV2):
+        _midchunk_enabled = True
+
+    class Cache:
+        capacity = 45056
+        num_committed_tokens = 40960
+
+        def commit(self, tokens):
+            assert tokens[0] == self.num_committed_tokens
+            self.num_committed_tokens += len(tokens)
+
+    cache = Cache()
+    manager = object.__new__(Manager)
+    manager.tokens_per_block = 64
+    manager.vocab_size = None
+    manager.kv_cache_map = {13: cache}
+    manager.num_extra_kv_tokens = 0
+    manager._waiter_snapshot_points = None
+    manager._inflight_prefix_points_requested_total = 0
+    manager.enable_block_reuse = True
+    manager.is_draft = False
+    manager.local_num_mamba_layers = 18
+    manager._branch_snapshot_points = {}
+    manager.kv_cache_config = SimpleNamespace(
+        mamba_state_config=SimpleNamespace(
+            periodic_snapshot_interval=16384,
+            additional_snapshot_offsets_from_start=[],
+            additional_snapshot_offsets_from_end=[0, 1024],
+        ),
+        block_reuse_config=SimpleNamespace(enable_branch_snapshot=False),
+    )
+    manager.prepare_expect_snapshot_points([owner])
+    configured = list(owner.expect_snapshot_points)
+    # A waiter may request a future point while an earlier chunk of its owner is in flight.
+    assert manager.request_prefix_snapshot(owner, 51200)
+    cache.capacity = 51200
+    assert not manager.request_prefix_snapshot(owner, 51200)
+    owner.context_current_position = 49152
+    owner.context_chunk_size = 2048
+    owner.py_kda_internal_points = [51200]
+    owner.expect_snapshot_points = configured
+    scheduled = ScheduledRequests()
+    scheduled.context_requests_chunking = [owner]
+    wire = SerializableSchedulerOutput.from_scheduler_result(scheduled, [], 1)
+    # Default TRTLLM_K31_PP_AGREE_REUSE=0 must NOT tag _k31_reused_ctx (zero blocking gather).
+    assert getattr(wire, "_k31_reused_ctx", ()) == ()
+    # Only Stage 0's manager has the waiter's point to merge into its next placement.
+    # A follower schedules the next microbatch before retiring this one's endpoint.
+    follower = SimpleNamespace(**vars(owner))
+    from_wire, _, _ = wire.to_scheduler_result([follower])
+    manager.prepare_expect_snapshot_points([owner])
+    assert 51200 in owner.expect_snapshot_points
+    manager._waiter_snapshot_points = None
+    follower.context_current_position = 51200
+    manager.prepare_expect_snapshot_points([follower])
+    assert 51200 not in follower.expect_snapshot_points
+    for req, batch in ((owner, scheduled), (follower, from_wire)):
+        req.context_current_position = 51200
+        cache.num_committed_tokens = 49152
+        manager.try_commit_blocks(req, cache)
+        assert cache.num_committed_tokens == (51200 if req is owner else 49152)
+        pp_runtime._restore_pp_batch_snapshot_points(batch)
+        manager.try_commit_blocks(req, cache)
+        assert cache.num_committed_tokens == 51200
+        assert req.context_current_position in req.expect_snapshot_points
+        assert req.expect_snapshot_points == sorted([*configured, 51200])
+        assert req.py_kda_internal_points is None
+
+
+@pytest.mark.cpu_only
+def test_missing_pp_first_chunk_is_retried_on_every_stage(monkeypatch):
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kimi_k31_pro_nvfp4__sm_103__dep.ops.common import (
+        pp_runtime,
+    )
+    from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
+    from tensorrt_llm._torch.pyexecutor.scheduler.scheduler import (
+        ScheduledRequests,
+        SerializableSchedulerOutput,
+    )
+
+    monkeypatch.setenv("TRTLLM_DISAGG_ROLE", "context")
+    monkeypatch.delenv("TRTLLM_K31_PP_AGREE_REUSE", raising=False)
+    pp_runtime.install_pp_disagg_pipeline_overlap_hooks()
+    rid = 29676903630899465
+
+    # Default off: fresh reused first chunk does not trigger pp_allgather.
+    first_chunk_req = SimpleNamespace(
+        request_id=rid,
+        context_current_position=51200,
+        context_chunk_size=2816,
+        expect_snapshot_points=[51200],
+        py_kda_internal_points={51200: 1},
+        is_first_context_chunk=True,
+        py_served_prefix_end=0,
+        is_dummy_request=False,
+    )
+    default_batch = ScheduledRequests()
+    default_batch.context_requests_last_chunk = [first_chunk_req]
+    wire_off = SerializableSchedulerOutput.from_scheduler_result(default_batch, [], 1)
+    assert getattr(wire_off, "_k31_reused_ctx", ()) == ()
+    assert wire_off._k31_ctx_chunks[rid][2] == (51200,)
+    gather_called = []
+    pp_runtime._agree_pp_context_reuse(
+        SimpleNamespace(release_context_admission=lambda _r: None),
+        default_batch,
+        SimpleNamespace(pp_allgather=lambda x: gather_called.append(x) or [x]),
+    )
+    assert gather_called == []
+
+    # Opt-in on: Stage 0 tags _k31_reused_ctx and _agree_pp_context_reuse retries all stages.
+    monkeypatch.setenv("TRTLLM_K31_PP_AGREE_REUSE", "1")
+    pp_runtime.install_pp_disagg_pipeline_overlap_hooks()
+    wire_on = SerializableSchedulerOutput.from_scheduler_result(default_batch, [], 1)
+    assert wire_on._k31_reused_ctx == (rid,)
+
+    for stage, pos in enumerate((51200, 49152, 49152, 49152)):
+        req = SimpleNamespace(request_id=rid, context_current_position=pos)
+        other = SimpleNamespace(
+            request_id=2, context_current_position=0, is_last_context_chunk=True
+        )
+        batch = ScheduledRequests()
+        batch.context_requests_last_chunk = [req, other]
+        batch._k31_reused_ctx = (rid,)
+        batch._k31_ctx_chunks = {rid: (51200, 2816, ()), 2: (0, 8, ())}
+        votes = [[], [rid], [rid], [rid]]
+
+        def gather(local):
+            assert local == votes[stage]
+            return votes
+
+        released = []
+        pp_runtime._agree_pp_context_reuse(
+            SimpleNamespace(release_context_admission=released.append),
+            batch,
+            SimpleNamespace(pp_allgather=gather),
+        )
+        assert released == [req]
+        assert batch.context_requests == [other]
+        assert (
+            KVCacheManagerV2.context_reuse_claim_limit(SimpleNamespace(_spec_recompute_tail=0), req)
+            == 0
+        )
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("exact", [False, True])
+def test_pool_alignment_uses_a_common_physical_capacity(exact):
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kimi_k31_pro_nvfp4__sm_103__dep.ops.common.pp_runtime import (
+        _align_pp_pool_level,
+    )
+
+    class Cache:
+        quota = 256 << 20
+
+        def get_quota(self, level):
+            return self.quota
+
+        def resize(self, level, quota):
+            self.quota = quota
+            return True
+
+        def counts(self, level):
+            return {"kv": 2 * (self.quota // (4 << 20)), "ssm": 8}
+
+    def gather(value):
+        if isinstance(value, dict):
+            peer = {"kv": 118 if exact else 119, "ssm": 8}
+        elif isinstance(value, tuple):
+            peer = ((118 if exact else 119, 8),)
+        else:
+            peer = True
+        return [value, peer]
+
+    cache = Cache()
+    if exact:
+        _align_pp_pool_level(cache, 0, SimpleNamespace(rank=0, pp_allgather=gather), cache.counts)
+        assert cache.counts(0) == {"kv": 118, "ssm": 8}
+    else:
+        with pytest.raises(RuntimeError, match="common cap-safe"):
+            _align_pp_pool_level(
+                cache, 0, SimpleNamespace(rank=0, pp_allgather=gather), cache.counts
+            )
+
+
+@pytest.mark.cpu_only
+def test_pp_pending_admissions_leave_continuations_runnable():
+    import numpy as np
+
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kimi_k31_pro_nvfp4__sm_103__dep.ops.common import (
+        pp_runtime,
+    )
+    from tensorrt_llm._torch.pyexecutor.scheduler.scheduler import ScheduledRequests
+
+    class Vote:
+        ready = False
+
+        def Test(self):
+            return self.ready
+
+        def Wait(self):
+            pytest.fail("pipeline polling blocked")
+
+    vote = Vote()
+
+    def reduce(_, buffer, op):
+        from mpi4py import MPI
+
+        assert op == MPI.MIN
+        assert buffer.dtype == np.int64
+        assert np.array_equal(buffer, [156487, 0, 1, 1])
+        buffer[1] = np.iinfo(np.int64).max
+        buffer[3] = 0
+        return vote
+
+    rows = [
+        SimpleNamespace(
+            request_id=i,
+            context_current_position=p,
+            is_last_context_chunk=False,
+            is_context_init_state=True,
+        )
+        for i, p in ((1, 156487), (2, 0), (3, 16384))
+    ]
+    released = []
+    sched = SimpleNamespace(release_context_admission=released.append)
+    batch = ScheduledRequests()
+    batch.context_requests_chunking = rows
+    batch._k31_ctx_chunks = {r.request_id: (r.context_current_position, 1024, ()) for r in rows}
+    batch._k31_reused_ctx = (1, 2)
+    pp_runtime._queue_pp_admissions(
+        sched, batch, SimpleNamespace(pp_comm=SimpleNamespace(Iallreduce=reduce))
+    )
+    assert batch.context_requests == [rows[2]]
+    pp_runtime._finish_pp_admissions(sched)
+    assert rows[0]._k31_pp_pending and not released
+    vote.ready = True
+    pp_runtime._finish_pp_admissions(sched)
+    assert rows[0]._k31_pp_reserved_chunk == (156487, 1024, ())
+    assert not rows[0]._k31_pp_pending and released == [rows[1]]
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "common, refused, cap, recompute, category",
+    [
+        (156487, False, None, False, "ok"),
+        (147456, False, 147456, False, "cap"),
+        (147456, True, 147456, False, "cap"),
+        (0, False, None, True, "recomp"),
+        (-1, True, 150000, False, "refuse"),
+    ],
+)
+def test_pp_collective_claim_depth(monkeypatch, common, refused, cap, recompute, category):
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kimi_k31_pro_nvfp4__sm_103__dep.ops.common import (
+        pp_runtime,
+    )
+    from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
+
+    monkeypatch.setenv("TRTLLM_DISAGG_ROLE", "context")
+    pp_runtime.install_pp_disagg_pipeline_overlap_hooks()
+    req = SimpleNamespace(
+        request_id=9,
+        context_current_position=156487,
+        _k31_pp_reuse_cap=150000,
+        _k31_pp_recompute_prefix=True,
+    )
+    released = []
+    scheduler = SimpleNamespace(release_context_admission=released.append)
+    plan = (156487, 5214, ())
+    accepted = not refused and common == plan[0]
+    assert pp_runtime._settle_pp_claim(scheduler, req, plan, common, refused=refused) == accepted
+    assert released == ([] if accepted else [req])
+    assert req._k31_pp_reuse_cap == cap and req._k31_pp_recompute_prefix == recompute
+    assert scheduler._k31_pp_admit_counts == {category: 1}
+    manager = SimpleNamespace(_spec_recompute_tail=0, _k31_pp_reuse_caps={9: 149000})
+    assert KVCacheManagerV2.context_reuse_claim_limit(manager, req) == (
+        0 if recompute else min(cap, 149000) if cap is not None else 149000
+    )
+    int64_max = int(np.iinfo(np.int64).max)
+    assert list(pp_runtime._pp_claim_positions([(req, (140000, 1, ()))], ())) == [int64_max, 0]
+    # A refusal on one stage must not erase a shallower feasible prefix reported by another stage.
+    stage_votes = [
+        pp_runtime._pp_claim_positions(
+            [(SimpleNamespace(request_id=9, context_current_position=pos), (16384, 1, ()))],
+            {9} if pos < 0 else (),
+        )
+        for pos in (16384, 8192, -1, 16384)
+    ]
+    reduced = np.minimum.reduce(stage_votes)
+    assert reduced.tolist() == [8192, 0]
+
+
+@pytest.mark.cpu_only
+def test_pool_alignment_never_exceeds_ssm_int32_cap():
+    """Even when every cap-safe row falls below the 97% KV floor, _align_pp_pool_level must select
+    the best cap-safe capacity (never falling back to uncapped initial quota), and raise if no
+    cap-safe capacity can be realized."""
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kimi_k31_pro_nvfp4__sm_103__dep.ops.common.pp_runtime import (
+        _align_pp_pool_level,
+    )
+
+    class SteepCache:
+        quota = 1200 << 20
+
+        def get_quota(self, level):
+            return self.quota
+
+        def resize(self, level, quota):
+            self.quota = quota
+            return True
+
+        def counts(self, level):
+            # Below 1078 MiB, kv drops sharply below 0.97 * 1200 = 1164; above it, ssm > 1078.
+            mb = self.quota >> 20
+            return {"kv": 1200 if mb > 1078 else mb, "ssm": mb}
+
+    cache = SteepCache()
+    _align_pp_pool_level(
+        cache,
+        0,
+        SimpleNamespace(rank=0, pp_allgather=lambda v: [v, v]),
+        cache.counts,
+        role_caps={"ssm": 1078},
+    )
+    assert cache.counts(0)["ssm"] <= 1078
+
+    class UncappableCache:
+        quota = 1200 << 20
+
+        def get_quota(self, level):
+            return self.quota
+
+        def resize(self, level, quota):
+            return False
+
+        def counts(self, level):
+            return {"kv": 1200, "ssm": 1200}
+
+    bad = UncappableCache()
+    with pytest.raises(RuntimeError, match="cap-safe"):
+        _align_pp_pool_level(
+            bad,
+            0,
+            SimpleNamespace(rank=0, pp_allgather=lambda v: [v, v]),
+            bad.counts,
+            role_caps={"ssm": 1078},
+        )
+
+    # An unrealizable cold capacity must also fail collectively before serving.
+    class DriftingColdCache:
+        quota = 1200 << 20
+        calls = 0
+
+        def get_quota(self, level):
+            return self.quota
+
+        def resize(self, level, quota):
+            self.calls += 1
+            self.quota = quota
+            return True
+
+        def counts(self, level):
+            # Initial returns 1200; any later resize returns 1198 so rollback drifts from initial.
+            return {"kv": 1200 if self.calls == 0 else 1198, "ssm": 8}
+
+    cold = DriftingColdCache()
+    with pytest.raises(RuntimeError, match="common cap-safe"):
+        _align_pp_pool_level(
+            cold,
+            2,
+            SimpleNamespace(
+                rank=0,
+                pp_allgather=lambda v: [v, {"kv": 1100, "ssm": 8}]
+                if isinstance(v, dict)
+                else ([v, ((1100, 8),)] if isinstance(v, tuple) else [v, False]),
+            ),
+            cold.counts,
+        )
+    assert cold.counts(2)["kv"] == 1198
+
+
+@pytest.mark.cpu_only
+def test_pp4_local_indexer_layers():
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.dsa_cache import (
+        _count_local_indexer_layers,
+    )
+
+    text = SimpleNamespace(
+        num_hidden_layers=93,
+        linear_attn_config={"full_attn_layers": [*range(4, 93, 4), 93]},
+    )
+    config = SimpleNamespace(pretrained_config=SimpleNamespace(text_config=text))
+    counts = []
+    for rank in range(0, 36, 9):
+        mapping = Mapping(
+            world_size=36,
+            rank=rank,
+            tp_size=9,
+            pp_size=4,
+            pp_partition=[24, 24, 23, 22],
+            moe_ep_size=9,
+            enable_attention_dp=True,
+        )
+        counts.append(_count_local_indexer_layers(config, mapping))
+    assert tuple(counts) == (6, 6, 5, 7)
+
+
+@pytest.mark.cpu_only
+def test_pp_disagg_pipeline_overlap_hooks(monkeypatch):
+    """Verify modeling_v2 PP4 overlap hooks: ctx gen-poll skip, pp_size-token ring, async header,
+    K31ConversationPrefixADPRouter prefix-match sync, and sync-free one-hot draft_probs write."""
+    from tensorrt_llm._torch.disaggregation.orchestration.pp_termination import (
+        DisaggPPTerminationHandler,
+    )
+    from tensorrt_llm._torch.disaggregation.transceiver import KvCacheTransceiverV2
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kimi_k31_pro_nvfp4__sm_103__dep.modeling import (
+        K31Nvfp4DepDSparkWorker,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kimi_k31_pro_nvfp4__sm_103__dep.ops.common.pp_runtime import (
+        install_pp_disagg_pipeline_overlap_hooks,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.runtime import (
+        K31ConversationPrefixADPRouter,
+    )
+    from tensorrt_llm._torch.pyexecutor.request_utils import RequestBroadcaster
+
+    install_pp_disagg_pipeline_overlap_hooks()
+    assert getattr(KvCacheTransceiverV2, "_k31_pp_async_reap_patched", False)
+    assert getattr(KvCacheTransceiverV2, "_k31_pp_ctx_gen_poll_skip_patched", False)
+    assert getattr(DisaggPPTerminationHandler, "_k31_pp_pipelined_ring_patched", False)
+    assert getattr(RequestBroadcaster, "_k31_pp_async_header_patched", False)
+    assert getattr(K31ConversationPrefixADPRouter, "_k31_pp_prefix_sync_patched", False)
+
+    # 1. Verify check_gen_transfer_status short-circuits on a PP context server with no recv work.
+    monkeypatch.setenv("TRTLLM_DISAGG_ROLE", "context")
+    fake_tx = SimpleNamespace(
+        _mapping=SimpleNamespace(pp_size=4, enable_attention_dp=True),
+        _ever_had_recv_session=False,
+        _recv_sessions={},
+        _gen_deferred_receives=0,
+        _pending_rank_info_admissions=None,
+        _rank_info_start_failures=None,
+    )
+    status = KvCacheTransceiverV2.check_gen_transfer_status(fake_tx, 0)
+    assert status.completed_request_ids == []
+    assert status.error_request_ids == []
+
+    # 2. Simulate 4 PP stages running the pp_size-token pipelined DisaggPPTerminationHandler ring
+    #    and pipelined RequestBroadcaster._broadcast_header.
+    pp_size = 4
+    mailboxes: dict[tuple[int, int], list] = {}
+    terminated: list[list[int]] = [[] for _ in range(pp_size)]
+
+    class _Handle:
+        def __init__(self, key, msg):
+            self._key = key
+            self._msg = msg
+            mailboxes.setdefault(key, []).append(msg)
+
+        def wait(self):
+            return None
+
+    class _FakeDist:
+        def __init__(self, pp_rank: int):
+            self.pp_rank = pp_rank
+            self.pp_size = pp_size
+            self.world_size = pp_size
+            self.has_pp = True
+            self.is_first_pp_rank = pp_rank == 0
+            self.is_last_pp_rank = pp_rank == pp_size - 1
+            self.prev_pp_rank = (pp_rank - 1) % pp_size
+            self.next_pp_rank = (pp_rank + 1) % pp_size
+
+        def tp_cp_broadcast_int64(self, vals, root=0):
+            return list(vals)
+
+        def isend_object(self, obj, dest, tag):
+            return _Handle((dest, tag), obj)
+
+        def recv_object(self, src, tag):
+            q = mailboxes[(self.pp_rank, tag)]
+            assert q, f"PP rank {self.pp_rank} starved waiting on {src}"
+            return q.pop(0)
+
+    handlers = [
+        DisaggPPTerminationHandler(
+            _FakeDist(r), lambda req, r=r: terminated[r].append(req.py_request_id)
+        )
+        for r in range(pp_size)
+    ]
+    # Stage 0 marks req 42 ready at iter 0; stages 1..3 mark it ready at iter 1.
+    handlers[0].terminate(SimpleNamespace(py_request_id=42))
+    for r in range(pp_size):
+        handlers[r].terminate_pending_requests()
+    assert all(not t for t in terminated)
+
+    for r in range(1, pp_size):
+        handlers[r].terminate(SimpleNamespace(py_request_id=42))
+    # Run 9 pipelined ring iterations (ring_depth=8 + 1); req 42 must terminate once on every PP stage.
+    for _ in range(9):
+        for r in range(pp_size):
+            handlers[r].terminate_pending_requests()
+    assert terminated == [[42], [42], [42], [42]]
+
+    broadcasters = [SimpleNamespace(dist=_FakeDist(r)) for r in range(pp_size)]
+    for step in range(6):
+        got = [
+            RequestBroadcaster._broadcast_header(b, [step] if r == 0 else [0])
+            for r, b in enumerate(broadcasters)
+        ]
+        assert got == [[step]] * pp_size
+
+    # 3. Verify sync-free write_context_onehot_draft_probs matches fancy-index assignment.
+    ref = torch.randn((8, 5, 16), dtype=torch.float32)
+    got_buf = ref.clone()
+    slots = torch.tensor([1, 4, 6], dtype=torch.int32)
+    ref[slots, :5, :16] = 0.0
+    ref[slots, :5, 0] = 1.0
+    spec_md = SimpleNamespace(
+        use_rejection_sampling=True,
+        draft_probs=got_buf,
+        batch_slot_ids=slots,
+        draft_probs_vocab_size=16,
+        draft_probs_last_dim=0,
+    )
+    K31Nvfp4DepDSparkWorker.write_context_onehot_draft_probs(
+        SimpleNamespace(), spec_md, num_contexts=3, num_gens=0, draft_len=5, gen_vocab=None
+    )
+    assert torch.equal(got_buf, ref)
+    assert spec_md.draft_probs_last_dim == 16
+
+    # 4. Verify Stage-0 V2 KV schedule follower & reuse-cap hooks propagate chunk positions
+    #    and cap downstream reuse depth.
+    import pickle
+
+    from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
+    from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
+    from tensorrt_llm._torch.pyexecutor.scheduler.scheduler import (
+        ScheduledRequests,
+        SerializableSchedulerOutput,
+    )
+
+    assert getattr(PyExecutor, "_k31_pp_v2_schedule_sync_patched", False)
+    assert getattr(KVCacheManagerV2, "_k31_pp_pool_align_patched", False)
+    fake_req = SimpleNamespace(
+        request_id=77,
+        py_request_id=77,
+        context_current_position=128,
+        context_chunk_size=64,
+        expect_snapshot_points=[256],
+    )
+    sb = ScheduledRequests()
+    sb.context_requests_chunking = [fake_req]
+    serialized = SerializableSchedulerOutput.from_scheduler_result(sb, [], 1, False)
+    serialized_rt = pickle.loads(pickle.dumps(serialized))
+    sb_rt, _, _ = serialized_rt.to_scheduler_result([fake_req])
+    assert getattr(sb_rt, "_k31_ctx_chunks", None) == {77: (128, 64, (256,))}
+
+    fake_kvcm = SimpleNamespace(_spec_recompute_tail=0, _k31_pp_reuse_caps={77: 128})
+    assert KVCacheManagerV2.context_reuse_claim_limit(fake_kvcm, fake_req) == 128
+    fake_kvcm._k31_pp_reuse_caps = {}
+    assert KVCacheManagerV2.context_reuse_claim_limit(fake_kvcm, fake_req) is None
+
+    # 5. Verify Stage-0 ADP RankState load pipelining across PP stages.
+    from tensorrt_llm._torch.pyexecutor.scheduler.adp_router import ADPRouter
+
+    assert getattr(ADPRouter, "_k31_pp_rank_state_sync_patched", False)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("num_addends", [0, 1, 2])
+def test_pp_attn_res_persistent_x_mx_opwrapper_and_misaligned_fallback(num_addends):
+    """Verify RubinAttnResAddRmsnormPersistentX OpWrapper with mx=True for 0, 1, and 2 addends
+    matches rubin_attn_res_add_rmsnorm_persistent + mxfp8_quantize bit-for-bit on SM103, and
+    verify pp_prefill falls back cleanly on non-16B-aligned BF16 views."""
+    if torch.cuda.get_device_capability() != (10, 3):
+        pytest.skip("requires SM103")
+    from tensorrt_llm._torch.modeling_v2.catalog.quantization.mxfp8_quantize import mxfp8_quantize
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kimi_k31_pro_nvfp4__sm_103__dep.ops.common import (
+        pp_prefill,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.norm.rubin_attn_res_add_rmsnorm_persistent import (
+        rubin_attn_res_add_rmsnorm_persistent as today,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.norm.rubin_attn_res_add_rmsnorm_persistent_x import (
+        rubin_attn_res_add_rmsnorm_persistent_x as op,
+    )
+
+    dev = torch.device("cuda")
+    m, k, h = 130, 3, 7168
+    gen = torch.Generator(device=dev).manual_seed(900 + num_addends)
+    prefix = (torch.randn((m, h), device=dev, generator=gen) * 0.05).to(torch.bfloat16)
+    add1 = (
+        (torch.randn((m, h), device=dev, generator=gen) * 0.05).to(torch.bfloat16)
+        if num_addends >= 1
+        else None
+    )
+    add2 = (
+        (torch.randn((m, h), device=dev, generator=gen) * 0.05).to(torch.bfloat16)
+        if num_addends >= 2
+        else None
+    )
+    block = (torch.randn((k, m, h), device=dev, generator=gen) * 0.05).to(torch.bfloat16)
+    weights = [
+        (torch.randn((h,), device=dev, generator=gen) * 0.02).to(torch.bfloat16),
+        (1.0 + torch.randn((h,), device=dev, generator=gen) * 0.02).to(torch.bfloat16),
+        (1.0 + torch.randn((h,), device=dev, generator=gen) * 0.02).to(torch.bfloat16),
+    ]
+    op.is_valid(prefix, add1, add2, block, *weights, 1e-6, 1e-6, mx=True)
+    got = op(prefix, add1, add2, block, *weights, 1e-6, 1e-6, mx=True)
+
+    if add2 is not None:
+        moe = (add1.float() + add2.float()).to(torch.bfloat16)
+        ref_updated = (prefix.float() + moe.float()).to(torch.bfloat16)
+        _, ref_out = today(
+            ref_updated.view(m, 1, h), None, block.view(k, m, 1, h), *weights, 1e-6, 1e-6
+        )
+    else:
+        ref_updated, ref_out = today(
+            prefix.view(m, 1, h),
+            None if add1 is None else add1.view(m, 1, h),
+            block.view(k, m, 1, h),
+            *weights,
+            1e-6,
+            1e-6,
+        )
+        ref_updated = ref_updated.view(m, h)
+    ref_out = ref_out.view(m, h)
+    ref_codes, ref_scales = mxfp8_quantize(ref_out, True, 32)
+    assert torch.equal(got.updated.view(torch.int16), ref_updated.view(torch.int16))
+    assert torch.equal(got.output.view(torch.int16), ref_out.view(torch.int16))
+    assert torch.equal(got.codes.view(torch.uint8), ref_codes.view(torch.uint8))
+    assert torch.equal(got.scales, ref_scales)
+
+    # Misaligned CUDA view (2-byte offset) must return None from pp_prefill helper.
+    wide = torch.randn((m, h + 1), dtype=torch.bfloat16, device=dev, generator=gen)
+    misaligned = wide[:, 1:]
+    assert (
+        pp_prefill.try_pp_post_attn_shared_mx(misaligned, None, block, (*weights, 1e-6, 1e-6))
+        is None
+    )
+
+
+@pytest.fixture(scope="module")
+def pp_mapping():
+    from mpi4py import MPI
+
+    from tensorrt_llm._torch.distributed.initialization import ensure_cutedsl_torch_distributed
+
+    world = MPI.COMM_WORLD
+    if world.size != 4 or torch.cuda.device_count() < 4:
+        pytest.skip("requires four MPI ranks on one four-GPU GB300 node")
+    torch.cuda.set_device(world.rank)
+    if torch.cuda.get_device_capability() != (10, 3):
+        pytest.skip("requires SM103")
+    ensure_cutedsl_torch_distributed(4)
+    return Mapping(
+        world_size=4,
+        rank=world.rank,
+        gpus_per_node=4,
+        tp_size=2,
+        pp_size=2,
+        moe_ep_size=2,
+        moe_tp_size=1,
+        enable_attention_dp=True,
+    )
+
+
+class _Attention(nn.Module):
+    def forward(self, x, attn_metadata):
+        return x.roll(1, dims=-1) * 0.25
+
+
+class _MoE(nn.Module):
+    def forward(self, x, counts, *, return_parts):
+        assert return_parts
+        return x * 0.75, x.roll(-1, dims=-1) * 0.125
+
+
+@pytest.mark.gpu4
+@pytest.mark.parametrize("spill", [False, True])
+@torch.inference_mode()
+def test_pp2_attn_res_matches_single_stage(pp_mapping, monkeypatch, spill):
+    from tensorrt_llm._torch.distributed import communicator
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kimi_k31_pro_nvfp4__sm_103__dep import (
+        modeling,
+    )
+    from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph import enable_breakable_cuda_graph
+
+    # Exercise the production decoder residual, output destination, text-model forward
+    # and NCCL send. Only the attention and expert computations are synthetic.
+    def init_layer(layer, model_config, cfg, layer_idx, aux_stream_dict, *, owns_moe=True):
+        nn.Module.__init__(layer)
+        layer.layer_idx = layer_idx
+        layer.attn_res_block_size = cfg.attn_res_block_size
+        layer.is_kda = False
+        layer.is_moe = True
+        layer.self_attn = _Attention()
+        layer.block_sparse_moe = _MoE() if owns_moe else None
+        for name in (
+            "input_layernorm",
+            "post_attention_layernorm",
+            "self_attention_res_norm",
+            "mlp_res_norm",
+        ):
+            setattr(layer, name, modeling.K31RMSNorm(cfg.hidden_size, 1e-6, torch.bfloat16))
+        for name in ("self_attention_res_proj", "mlp_res_proj"):
+            proj = nn.Linear(cfg.hidden_size, 1, bias=False, dtype=torch.bfloat16)
+            proj.weight.fill_((layer_idx + 1) / 128)
+            setattr(layer, name, proj)
+
+    monkeypatch.setattr(modeling.K31Nvfp4DecoderLayer, "__init__", init_layer)
+    monkeypatch.setattr(modeling, "K31Nvfp4MoE", lambda *args: _MoE())
+    monkeypatch.setenv("TRTLLM_DISAGG_ROLE", "context")
+    monkeypatch.setenv("TRTLLM_K31_PP_MOE_SPILL", "2" if spill else "0")
+    model_cfg = SimpleNamespace(
+        torch_dtype=torch.bfloat16,
+        hidden_size=128,
+        num_hidden_layers=6,
+        attn_res_block_size=12 if spill else 2,
+        num_experts=16,
+        first_k_dense_replace=1,
+        rms_norm_eps=1e-6,
+        vocab_size=4,
+    )
+    single = Mapping(
+        world_size=2, rank=pp_mapping.tp_rank, tp_size=2, moe_ep_size=2, enable_attention_dp=True
+    )
+    with torch.device("cuda"):
+        reference, local = [
+            modeling.K31Nvfp4TextModel(SimpleNamespace(mapping=m, pretrained_config=model_cfg))
+            for m in (single, pp_mapping)
+        ]
+    reference.output_attn_res_proj.weight.fill_(0.125)
+    if pp_mapping.is_last_pp_rank():
+        local.output_attn_res_proj.weight.fill_(0.125)
+    communicator.init_pp_comm(pp_mapping)
+    generator = torch.Generator(device="cuda").manual_seed(911 + pp_mapping.tp_rank)
+    held = None
+    sent = []
+    send = local._pp_send
+
+    def observe_send(packet, buf):
+        assert packet.is_contiguous() and packet.shape[0] == 3
+        assert packet.data_ptr() == buf.data.data_ptr()
+        sent.append(packet.data_ptr())
+        send(packet, buf)
+
+    monkeypatch.setattr(local, "_pp_send", observe_send)
+    correct = []
+    for rows in (19, 7, 23, 7, 19):
+        x = torch.randn((rows, 128), device="cuda", dtype=torch.bfloat16, generator=generator)
+        expected = reference(None, inputs_embeds=x)
+        got = local(None, inputs_embeds=x)
+        if pp_mapping.is_last_pp_rank():
+            correct.append(torch.eq(got.view(torch.int16), expected.view(torch.int16)).all())
+        else:
+            assert got.data_ptr() == sent[-1]
+            if held is None:
+                held = got[1:]
+                saved = held.clone()
+        del got
+    if sent:
+        assert sent[0] != sent[-1] and sent[-3:] == [sent[-1]] * 3
+    if held is not None:
+        correct.append(torch.eq(held.view(torch.int16), saved.view(torch.int16)).all())
+    # Each capture retains its own packet. Change the data and interleave an eager
+    # forward between replays to exercise both send streams on the same communicator.
+    monkeypatch.setattr(local, "_pp_send", send)
+    graph_inputs = x.clone()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = local(None, inputs_embeds=graph_inputs)
+    for _ in range(2):
+        graph_inputs.normal_(generator=generator)
+        expected = reference(None, inputs_embeds=graph_inputs)
+        graph.replay()
+        if pp_mapping.is_last_pp_rank():
+            correct.append(torch.eq(captured.view(torch.int16), expected.view(torch.int16)).all())
+        local(None, inputs_embeds=x)
+    with enable_breakable_cuda_graph():
+        at_break = local(None, inputs_embeds=graph_inputs)
+    if pp_mapping.is_last_pp_rank():
+        correct.append(torch.eq(at_break.view(torch.int16), expected.view(torch.int16)).all())
+    flag = torch.stack(correct).all().int()
+    dist.all_reduce(flag, op=dist.ReduceOp.MIN)
+    assert flag.item() == 1
+
+
+@pytest.mark.gpu4
+@torch.no_grad()
+def test_pp2_megamoe_online_subgroups(pp_mapping, monkeypatch):
+    from mpi4py import MPI
+    from safetensors import safe_open
+
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kimi_k31_pro_nvfp4__sm_103__dep.kernels.moe import (
+        dep_nvfp4_megamoe as kernel,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kimi_k31_pro_nvfp4__sm_103__dep.kernels.moe import (
+        dep_nvfp4_stage,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kimi_k31_pro_nvfp4__sm_103__dep.ops.moe import (
+        dep_nvfp4_megamoe as ops,
+    )
+    from tensorrt_llm._torch.modules.multi_stream_utils import with_multi_stream
+    from tensorrt_llm._torch.moe.fused_moe.moe_load_balancer import (
+        MoeLoadBalancer,
+        MoeLoadBalancerIterContext,
+    )
+    from tensorrt_llm.llmapi.llm_args import MoeLoadBalancerConfig
+
+    checkpoint = Path(os.environ.get("LLM_MODELS_ROOT", "")) / "Kimi-K3.1-Pro-NVFP4"
+    if not (checkpoint / "model.safetensors.index.json").is_file():
+        pytest.skip("set LLM_MODELS_ROOT to the directory containing the official NVFP4 export")
+    index = json.loads((checkpoint / "model.safetensors.index.json").read_text())["weight_map"]
+    cfg = json.loads((checkpoint / "config.json").read_text())["text_config"]
+    p = pp_mapping
+    device = torch.device("cuda", p.rank)
+    config = MoeLoadBalancerConfig(num_slots=900, layer_updates_per_iter=1)
+    config.setup(p.moe_ep_rank, 2)
+    rows = 16
+    bias = torch.empty(896, device=device)
+    base = "language_model.model.layers.1.block_sparse_moe.experts"
+    name = MPI.COMM_WORLD.bcast(os.getpid() if p.rank == 0 else None)
+    manager = MoeLoadBalancer(p.moe_ep_rank, 2, 1, shared_memory_base_name=f"k31_pp_{name}")
+    with ExitStack() as stack:
+        stack.callback(manager.shutdown)
+        stack.enter_context(with_multi_stream(True))
+        mc = SimpleNamespace(extra_attrs={}, max_num_tokens=rows, moe_load_balancer=config)
+        with manager, torch.device(device):
+            experts = ops.K31DepNvfp4MegaMoeExperts(
+                mc,
+                p,
+                num_experts=896,
+                top_k=16,
+                hidden_size=3584,
+                intermediate_size=3072,
+                gate_cap=cfg["activation_situ_beta"],
+                linear_cap=cfg["activation_situ_linear_beta"],
+                layer_idx=1,
+                e_score_correction_bias=lambda: bias,
+                routed_scaling_factor=cfg["routed_scaling_factor"],
+            )
+        with safe_open(
+            str(checkpoint / index[f"{base}.0.w1.weight"]), framework="pt", device="cpu"
+        ) as shard:
+            for slot, expert in enumerate(experts.initial_local_expert_ids):
+                ops.load_mega_nvfp4_expert(experts, base, expert, expert, slot, shard.get_tensor)
+            bias.copy_(shard.get_tensor(base.rsplit(".", 1)[0] + ".gate.e_score_correction_bias"))
+            experts.share_expert_weights()
+        manager.register_weight_slots_after_to_cuda()
+        manager.finalize_model()
+        experts.cache_derived_state()
+        ws = experts._workspace
+        assert ws.num_local_experts == 450 and experts._wsf_e4
+        assert dist.get_process_group_ranks(ws.group) == p.moe_ep_group
+        assert len(ws.buckets[0].symm_handle.buffer_ptrs) == 2
+
+        # Each single-stage EP2 reference owns 448 distinct experts. The online
+        # initial map adds two replicas after this prefix on each rank.
+        assert experts.initial_local_expert_ids[:448] == list(
+            range(448 * p.moe_ep_rank, 448 * (p.moe_ep_rank + 1))
+        )
+        ref_group = None
+        for ranks in ([0, 1], [2, 3]):
+            group = dist.new_group(ranks=ranks, backend="nccl")
+            if p.rank in ranks:
+                ref_group = group
+        stack.callback(dist.destroy_process_group, ref_group)
+        ref = kernel.build_nvfp4_megamoe_workspace(
+            ref_group,
+            p.moe_ep_rank,
+            2,
+            448,
+            3584,
+            3072,
+            16,
+            rows,
+            device,
+        )
+        weights = tuple(param[:448] for param in experts.parameters(recurse=False))
+        g = torch.Generator(device=device).manual_seed(3701 + p.rank)
+        x = torch.randn((rows, 3584), dtype=torch.bfloat16, device=device, generator=g)
+        logits = torch.full((rows, 896), -64.0, device=device)
+        hot = 32 + p.pp_rank * 48
+        logits[:, hot : hot + 16] = 64
+        bucket = ref.buckets[0]
+        dep_nvfp4_stage.stage_route_and_nvfp4(
+            logits, bias, experts.routed_scaling_factor, x, bucket
+        )
+        expected = kernel.run_bucket(ref, bucket, *weights, {}, rows).clone()
+        assert torch.isfinite(expected).all() and expected.abs().any()
+
+        # Turn an accidental WORLD fence into a local assertion before ranks with
+        # different layer counts could deadlock. The real NCCL barrier still runs.
+        barrier = dist.barrier
+        fenced = []
+
+        def stage_barrier(*, group):
+            assert group is ws.group
+            fenced.append(group)
+            return barrier(group=group)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(dist, "barrier", stage_barrier)
+            with MoeLoadBalancerIterContext(manager, True, False):
+                got = experts(x, logits, [rows, rows])
+        assert fenced and torch.equal(got.view(torch.int16), expected.view(torch.int16))
+        before = ws.buckets[0].topk_idx.clone()
+        for update in (True, True, True, False):
+            with MoeLoadBalancerIterContext(manager, True, update):
+                got = experts(x, logits, [rows, rows])
+            assert torch.equal(got.view(torch.int16), expected.view(torch.int16))
+        assert not torch.equal(ws.buckets[0].topk_idx, before)

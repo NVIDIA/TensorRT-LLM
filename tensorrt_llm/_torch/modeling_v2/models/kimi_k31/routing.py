@@ -27,40 +27,41 @@ else raises ``NoTarget`` with the reason, below in the order checked.
 
 On sm_103 with an FP8 latent KV cache the perf targets take the layouts they are written for, under the general
 target's rules.
-The suffix names the parallelism: ``tep`` is attention TP with MoE EP > 1 (optionally x MoE TP), ``dep``
+The suffix names the parallelism: ``tep`` is attention TP with MoE EP >= 1 (optionally x MoE TP), ``dep``
 is attention DP with MoE EP. ``kimi_k31_pro_mxfp4__sm_103__tep`` takes the attention TP layouts in
-``_SM103_TEP_LAYOUTS`` (TEP8 with EP8, MoE TP2 x EP4 or MoE TP4 x EP2, TEP16 with MoE TP4 x EP4, TEP32
-with MoE TP4 x EP8) and ``kimi_k31_pro_mxfp4__sm_103__dep`` the attention DP layout in
-``_SM103_DEP_LAYOUTS`` (DEP16), where
-it also admits a static expert placement from the engine's EP load balancer configuration
-(``moe_config.load_balancer`` with one slot per expert, ``layer_updates_per_iter`` 0 and a
-permutation of the experts for every routed-MoE layer, as
-``examples/wide_ep/ep_load_balancer/generate_eplb_config.py`` writes it; a placement other than the
-identity takes ``max_num_tokens`` up to 256). Every other admitted
-deployment, every sm_107 one, every one with BF16 latents and every one with DSpark runs the general
-target, which takes no static expert placement.
+``_SM103_TEP_LAYOUTS`` (TEP8 with EP1/EP8/MoE TP2 x EP4/MoE TP4 x EP2, TEP16 with EP1/TP8 x EP2/TP4 x EP4,
+TEP32 with TP4 x EP8) and ``kimi_k31_pro_mxfp4__sm_103__dep`` the attention DP layouts in
+``_SM103_DEP_LAYOUTS`` (DEP16, DEP20, DEP24, DEP28, DEP32; DEP20/24/28 require W4A8 MegaMoE), where
+it also admits online EPLB or static expert placement from ``moe_config.load_balancer``. Both support
+DFlash2 and standalone GQA DSpark speculative decoding. Every other admitted MXFP4 deployment, every sm_107
+MXFP4 one and every one with BF16 latents runs the general target (which also supports DSpark via
+``K31DSparkDraftModel``).
 
 The ModelOpt NVFP4 export (routed experts NVFP4, shared experts and KDA projections MXFP8, the rest
-BF16; ``config.modelopt_nvfp4_mismatch``) runs on sm_103 and sm_107; the general target and the sm_103
-perf targets never take it. On sm_107 three specialized targets come first,
-``kimi_k31_pro_nvfp4__sm_107__{dep16,helix8,tep8}``. Each is one layout of one recipe: an FP8
-latent KV cache, FP8 index keys, an FP32 KDA state and DFlash2 with an FP8 drafter history. They
-take the layouts, server roles, MoE backends and draft lengths of ``_SPECIALIZED`` and nothing
-else; a context server keeps just the drafter history (``context_kv_only``). Their drafter
-history lives in the unified draft cache of KV cache manager V2. The server role is the
-one the runtime publishes for the server's ranks (:func:`server_role`); the targets read the same
-role at construction. ``dep16`` also takes a static expert placement (``moe_config.load_balancer``)
-on either role, and on a generation server adaptive EPLB (mode ``adaptive``; a context server
-refuses it: adaptive EPLB applies to generation servers only); ``tep8`` and ``helix8`` take none.
-Adaptive EPLB, and for the export the MEGAMOE_CUTEDSL routed experts, are the sm_107 dep16 target's alone: a
-deployment on another GPU that asks for either is refused saying so (:func:`_rubin_dep16_only_mismatch`).
+BF16; ``config.modelopt_nvfp4_mismatch``) runs on sm_103 and sm_107:
 
-``kimi_k31_pro_nvfp4__sm_10x__default`` takes the export on sm_103, and on sm_107 the deployments
+* On sm_103, ``kimi_k31_pro_nvfp4__sm_103__tep`` (attention-TP layouts in ``_SM103_TEP_LAYOUTS``) and
+  ``kimi_k31_pro_nvfp4__sm_103__dep`` (attention-DP layouts in ``_SM103_DEP_LAYOUTS``, NVFP4 MegaMoE
+  with BF16 combine and optional online EPLB) take non-CUTEDSL backends (including ``AUTO`` / ``TRTLLM`` /
+  ``MEGAMOE_CUTEDSL``) with FP8 latent KV cache, FP8 index keys, FP32 KDA state, and DFlash2 / DSpark
+  speculative decoding. Explicit ``moe_config.backend="CUTEDSL"`` continues to route to
+  ``kimi_k31_pro_nvfp4__sm_10x__default``.
+* On sm_107 three specialized targets come first,
+  ``kimi_k31_pro_nvfp4__sm_107__{dep16,helix8,tep8}``. Each is one layout of one recipe: an FP8
+  latent KV cache, FP8 index keys, an FP32 KDA state and DFlash2 with an FP8 drafter history. They
+  take the layouts, server roles, MoE backends and draft lengths of ``_SPECIALIZED`` and nothing
+  else; a context server keeps just the drafter history (``context_kv_only``). Their drafter
+  history lives in the unified draft cache of KV cache manager V2. The server role is the
+  one the runtime publishes for the server's ranks (:func:`server_role`); the targets read the same
+  role at construction.
+
+``kimi_k31_pro_nvfp4__sm_10x__default`` takes the ModelOpt export on sm_103 when ``moe_config.backend="CUTEDSL"``
+(or on layouts outside the sm_103 perf targets), and on sm_107 the deployments
 the specialized targets refuse, on its validated cells only (``_NVFP4_DEFAULT_CELLS``): TP8 with MoE
 EP8 (``tep8``) or attention DP16 with MoE EP16 (``dep16``) as aggregated servers on both GPUs, and on
 sm_103 also as disaggregated servers (TP8 context servers without the vision tower; TP8 or DP16
 generation servers, and Helix generation servers over CP 8, ``helix8``, without block reuse); the
-CUTEDSL MoE backend (``AUTO`` when the arguments leave it unset), an FP8 latent KV cache, FP8 index
+CUTEDSL MoE backend, an FP8 latent KV cache, FP8 index
 keys, an FP32 KDA state and DFlash2 speculative decoding, whose drafter history stays in the
 drafter's BF16. Everything else is refused as not validated, DSpark included: the NVFP4 targets
 draft with DFlash2.
@@ -114,8 +115,8 @@ _RUBIN = (10, 7)
 # Attention TP sizes (no attention DP): divisors of the 96 MLA / KDA / drafter heads that also
 # divide the drafter MLP.
 _ATTENTION_TP_SIZES = (1, 2, 4, 8, 16, 32)
-# Attention DP sizes (EP-only MoE; 896 % size == 0 and a power of two).
-_ATTENTION_DP_SIZES = (2, 4, 8, 16, 32)
+# Attention DP sizes, including SM103 MegaMoE tray layouts.
+_ATTENTION_DP_SIZES = (2, 4, 8, 16, 20, 24, 28, 32)
 _NUM_HEADS = 96
 _NUM_EXPERTS = 896
 # Page sizes of the paged indexer logits (DeepGEMM block_kv).
@@ -127,11 +128,31 @@ _SM103_TEP_LAYOUTS = frozenset(
         (False, 8, 1, 8),  # TEP8, EP8 (the default split)
         (False, 8, 2, 4),  # TEP8, MoE TP2 x EP4 (less routed-expert skew across ranks)
         (False, 8, 4, 2),  # TEP8, MoE TP4 x EP2
+        (False, 8, 8, 1),  # TEP8, MoE TP8 x EP1 (zero expert-load skew, inter=384)
         (False, 16, 4, 4),  # TEP16, MoE TP4 x EP4
+        (False, 16, 8, 2),  # TEP16, MoE TP8 x EP2 (inter=384)
+        (False, 16, 16, 1),  # TEP16, MoE TP16 x EP1 (zero expert-load skew, inter=192->256)
         (False, 32, 4, 8),  # TEP32, MoE TP4 x EP8
+        (False, 32, 8, 4),  # TEP32, MoE TP8 x EP4 (inter=384)
     }
 )
-_SM103_DEP_LAYOUTS = frozenset({(True, 16, 1, 16)})  # DEP16, EP16
+_SM103_MEGAMOE_DEP_LAYOUTS = frozenset((True, ep, 1, ep) for ep in (20, 24, 28))
+_SM103_DEP_LAYOUTS = _SM103_MEGAMOE_DEP_LAYOUTS | {(True, 16, 1, 16)}
+_SM103_NVFP4_EPLB_LAYOUTS = frozenset({(True, 9, 1, 9)})
+_SM103_NVFP4_TRAY_LAYOUTS = _SM103_MEGAMOE_DEP_LAYOUTS
+_SM103_NVFP4_DEP_LAYOUTS = frozenset(
+    {
+        (True, 2, 1, 2),  # DEP2, EP2 (PP functional verification)
+        (True, 4, 1, 4),  # DEP4, EP4 (PP functional verification)
+        (True, 8, 1, 8),
+        (True, 16, 1, 16),
+        (True, 32, 1, 32),
+        *_SM103_NVFP4_EPLB_LAYOUTS,
+        *_SM103_NVFP4_TRAY_LAYOUTS,
+    }
+)
+# Validated PP sizes for SM103 NVFP4 DEP (PP1 or PP2/PP4 for prefill/functional verification).
+_SM103_NVFP4_DEP_PP_SIZES = (1, 2, 4)
 # Rows (EP ranks x the step's largest per-rank token count) the DEP perf target's fused routed MoE
 # dispatches in one call (``MAX_ROWS`` of its ``ops/moe/w4a8_ep_moe_fused``): a placed expert runs
 # on that path only.
@@ -399,18 +420,23 @@ def _draft_checkpoint_config(spec_config) -> Optional[dict]:
         return json.load(f)
 
 
-def _dflash2_mla_mismatch(spec_config) -> Optional[str]:
-    """Why ``spec_config`` is not one-engine DFlash with a DFlash2 MLA drafter run as the targets run
-    it (:func:`_dflash2_settings_mismatch`), or None.
+def _dflash2_mla_mismatch(spec_config, *, allow_dspark: bool = True) -> Optional[str]:
+    """Why ``spec_config`` is not one-engine DFlash (DFlash2 MLA) or (when ``allow_dspark=True``,
+    on the SM 10.3 targets) standalone DSpark run as the targets run it
+    (:func:`_dflash2_settings_mismatch`), or None.
 
     Two-engine modes are refused: the engine treats their draft tokens by the attention backend's class
     (``extend_ctx`` / ``attention_need_spec_dec_mode``), and the K3.1 backend declaration is not the engine's
     TRT-LLM backend."""
     mode = spec_config.spec_dec_mode
+    if allow_dspark and mode.is_dspark() and mode.use_one_engine():
+        if getattr(spec_config, "draft_is_embedded_in_target", False):
+            return "Kimi K3.1 DSpark requires a standalone drafter checkpoint"
+        return None
     if not (mode.is_dflash() and mode.use_one_engine()):
         return (
-            "the Kimi K3.1 target runs DFlash2 speculative decoding (one-engine DFlash with the "
-            f"DFlash2 MLA drafter) or none, got {mode.name}"
+            "the Kimi K3.1 target runs DFlash2 or standalone DSpark speculative decoding or none, "
+            f"got {mode.name}"
         )
     variant = getattr(spec_config, "spec_dec_variant", None)
     if variant != 2:
@@ -733,19 +759,31 @@ def _moe_split(mapping) -> Tuple[int, int]:
     return 1, mapping.tp_size * mapping.cp_size
 
 
-def _mapping_mismatch(mapping) -> Optional[str]:
+def _mapping_mismatch(
+    mapping,
+    *,
+    allow_nvfp4_pp: bool = False,
+    nvfp4_tray: bool = False,
+    online_slots: int | None = None,
+) -> Optional[str]:
     """Why the target has no layout for ``mapping``, or None."""
     if mapping.pp_size != 1:
-        return (
-            f"the Kimi K3.1 target has no pipeline parallelism "
-            f"(pp={mapping.pp_size}, cp={mapping.cp_size})"
-        )
+        if not (
+            allow_nvfp4_pp
+            and mapping.pp_size in _SM103_NVFP4_DEP_PP_SIZES
+            and mapping.enable_attention_dp
+            and mapping.cp_size == 1
+        ):
+            return (
+                f"the Kimi K3.1 target has no pipeline parallelism "
+                f"(pp={mapping.pp_size}, cp={mapping.cp_size})"
+            )
     if mapping.cp_size > 1 and (not mapping.has_cp_helix() or mapping.enable_attention_dp):
         return "Kimi K3.1 context parallelism is Helix (cp_type HELIX) without attention DP"
     tp = mapping.tp_size * mapping.cp_size
     moe_tp, moe_ep = _moe_split(mapping)
     if mapping.enable_attention_dp:
-        if tp not in _ATTENTION_DP_SIZES:
+        if tp not in _ATTENTION_DP_SIZES and not nvfp4_tray and not (allow_nvfp4_pp and tp == 9):
             return f"attention DP over {tp} ranks: the target runs {_ATTENTION_DP_SIZES}"
         if moe_tp != 1:
             return f"attention DP runs the experts EP-only, got moe_tp={moe_tp}"
@@ -760,19 +798,34 @@ def _mapping_mismatch(mapping) -> Optional[str]:
             f"attention TP {tp} without attention DP: the target runs {_ATTENTION_TP_SIZES} "
             f"(divisors of the {_NUM_HEADS} heads with an even drafter MLP)"
         )
-    # Defensive: every Mapping the LLM arguments build, at every admitted size, passes the next three.
     if moe_tp * moe_ep != tp:
         return f"moe_tp {moe_tp} x moe_ep {moe_ep} must equal tp_size {tp}"
     if _NUM_HEADS % moe_tp:
         return f"moe_tp {moe_tp} must divide {_NUM_HEADS} (MXFP4 intermediate shard)"
-    if _NUM_EXPERTS % moe_ep:
+    if online_slots is None and not nvfp4_tray and _NUM_EXPERTS % moe_ep:
         return f"moe_ep {moe_ep} must divide the {_NUM_EXPERTS} experts"
+    if online_slots is not None and (online_slots < _NUM_EXPERTS or online_slots % moe_ep):
+        return (
+            f"online EPLB num_slots={online_slots} must cover {_NUM_EXPERTS} experts "
+            f"and divide evenly over {moe_ep} EP ranks"
+        )
     return None
 
 
 def _layout(mapping) -> Tuple[bool, int, int, int]:
     """(attention DP, tp_size, moe_tp, moe_ep) of ``mapping``, as the target builds it."""
     return (bool(mapping.enable_attention_dp), mapping.tp_size, *_moe_split(mapping))
+
+
+def _nvfp4_online_eplb_ok(config, *, allow_zero_updates: bool = False) -> bool:
+    """True when ``config`` configures standard online EPLB without static initial assignments."""
+    min_updates = 0 if allow_zero_updates else 1
+    return (
+        config is not None
+        and getattr(config, "mode", None) == "standard"
+        and getattr(config, "layer_updates_per_iter", -1) >= min_updates
+        and getattr(config, "initial_global_assignments", None) is None
+    )
 
 
 def static_placement_mismatch(config, num_experts: int) -> Optional[str]:
@@ -896,7 +949,13 @@ def _moe_mismatch(text, mapping) -> Optional[str]:
 
 def _bf16_projection_mismatch(llm_args: TorchLlmArgs) -> Optional[str]:
     """Why the engine's GEMM settings rule out the targets' BF16 projections (cuBLAS), or None."""
-    if getattr(llm_args, "use_cute_dsl_bf16_gemm", False):
+    # TorchLlmArgs.validate_cute_dsl_bf16 unconditionally forces use_cute_dsl_bf16_gemm=True
+    # when pipeline_parallel_size > 1 on SM100/SM103/SM107 (which also persists across MPI
+    # serialization in model_fields_set). K3.1 modeling_v2 uses its own cuBLAS/MXFP8 projections.
+    if (
+        getattr(llm_args, "use_cute_dsl_bf16_gemm", False)
+        and getattr(llm_args, "pipeline_parallel_size", 1) == 1
+    ):
         return "the target's BF16 projections run cuBLAS GEMMs: no use_cute_dsl_bf16_gemm"
     low_m = os.environ.get("TRTLLM_LOW_M_GEMM_BACKEND", "off")
     if low_m.strip().lower().replace("_", "-") not in (
@@ -914,17 +973,28 @@ def _bf16_projection_mismatch(llm_args: TorchLlmArgs) -> Optional[str]:
     return None
 
 
-def _engine_mismatch(llm_args: TorchLlmArgs, dep_perf_layout: bool) -> Optional[str]:
+def _engine_mismatch(
+    llm_args: TorchLlmArgs, dep_perf_layout: bool, nvfp4_dep_online_eplb: bool = False
+) -> Optional[str]:
     """Why the engine settings rule the target out, or None. ``dep_perf_layout``: the deployment has the
     layout, GPU and FP8 latent KV cache of the attention-DP perf target."""
     moe = llm_args.moe_config
     backend = str(moe.backend).upper()
     # An unset backend is AUTO until the target's model defaults name TRTLLM; an AUTO the arguments
     # set stays AUTO, which the engine resolves to another backend for Kimi K3.1.
-    if backend != "TRTLLM" and not (backend == "AUTO" and "backend" not in moe.model_fields_set):
+    megamoe_allowed = (
+        dep_perf_layout
+        and backend == "MEGAMOE_CUTEDSL"
+        and (moe.load_balancer is None or nvfp4_dep_online_eplb)
+    )
+    if (
+        not megamoe_allowed
+        and backend != "TRTLLM"
+        and not (backend == "AUTO" and "backend" not in moe.model_fields_set)
+    ):
         return (
             f"the target's routed experts run on the TRTLLM MoE backend, got {moe.backend}; leave "
-            "moe_config.backend unset (the target's default) or set it to TRTLLM"
+            "moe_config.backend unset (the target's default), set it to TRTLLM, or use MEGAMOE_CUTEDSL on SM103 DEP"
         )
     if moe.load_balancer is not None:
         if not dep_perf_layout:
@@ -933,8 +1003,15 @@ def _engine_mismatch(llm_args: TorchLlmArgs, dep_perf_layout: bool) -> Optional[
                 "expert placement (moe_config.load_balancer) runs on the sm_103 DEP16 perf target only (FP8 KV "
                 "cache); drop moe_config.load_balancer or serve DEP16 on sm_103 with kv_cache_config.dtype='fp8'"
             )
-        if (mismatch := static_placement_mismatch(moe.load_balancer, _NUM_EXPERTS)) is not None:
-            return mismatch
+        if nvfp4_dep_online_eplb:
+            if backend == "TRTLLM":
+                return (
+                    "online EPLB on SM 10.3 DEP requires MEGAMOE_CUTEDSL (or unset backend); "
+                    "got explicit moe_config.backend='TRTLLM'"
+                )
+        else:
+            if (mismatch := static_placement_mismatch(moe.load_balancer, _NUM_EXPERTS)) is not None:
+                return mismatch
     if (mismatch := _bf16_projection_mismatch(llm_args)) is not None:
         return mismatch
     kv = llm_args.kv_cache_config
@@ -1418,9 +1495,9 @@ def _nvfp4_default_mismatch(
     if spec_config.spec_dec_mode.is_dspark():
         return (
             f"DSpark speculative decoding: {_NOT_VALIDATED_ON_DEFAULT} (the MXFP4 checkpoint's general target "
-            f"runs it); {_NVFP4_DEFAULT_RECIPE}"
+            f"and SM 10.3 perf targets run it); {_NVFP4_DEFAULT_RECIPE}"
         )
-    if (mismatch := _dflash2_mla_mismatch(spec_config)) is not None:
+    if (mismatch := _dflash2_mla_mismatch(spec_config, allow_dspark=False)) is not None:
         return mismatch
     if (draft_len := spec_config.max_draft_len) not in _NVFP4_DEFAULT_DRAFT_LENS:
         why = f"; {_LONGER_DRAFT}" if draft_len > max(_NVFP4_DEFAULT_DRAFT_LENS) else ""
@@ -1524,7 +1601,7 @@ def route(
         raise NoTarget("the Kimi K3.1 target needs the text config's dsa_config")
     if (mismatch := _dsa_indexer_mismatch(text)) is not None:
         raise NoTarget(mismatch)
-    from .config import mxfp4_experts, routes_to_nvfp4_targets
+    from .config import modelopt_nvfp4_mismatch, mxfp4_experts, routes_to_nvfp4_targets
 
     if llm_args.enable_return_routed_experts:
         raise NoTarget("Kimi K3.1 does not support enable_return_routed_experts")
@@ -1548,11 +1625,20 @@ def route(
     ) is not None:
         raise NoTarget(mismatch)
     mxfp4 = mxfp4_experts(pretrained_config)
+    modelopt_nvfp4_sm103 = False
     nvfp4 = None
     if routes_to_nvfp4_targets(
         pretrained_config, getattr(model_config.quant_config, "quant_algo", None)
     ):
-        nvfp4 = _modelopt_target(model_config, llm_args, compute_capability, text)
+        if (
+            compute_capability == _PERF_COMPUTE_CAPABILITY
+            and modelopt_nvfp4_mismatch(model_config) is None
+            and not model_config.mapping.has_cp_helix()
+            and str(llm_args.moe_config.backend).upper() != "CUTEDSL"
+        ):
+            modelopt_nvfp4_sm103 = True
+        else:
+            nvfp4 = _modelopt_target(model_config, llm_args, compute_capability, text)
     # One line per import, each returned here, on purpose: the claims suite reads the routed
     # targets off this function's returns of `from .<target>.modeling import <Class>` names.
     # fmt: off
@@ -1571,14 +1657,18 @@ def route(
         return ModelingV2KimiK31ProNvfp4Sm10xDefault
     # isort: on
     # fmt: on
+    sm103_nvfp4 = modelopt_nvfp4_sm103
     if (mismatch := _layer_layout_mismatch(text)) is not None:
         raise NoTarget(mismatch)
-    if not mxfp4:
+    if not mxfp4 and not sm103_nvfp4:
         raise NoTarget(
             "the Kimi K3.1 target needs the MXFP4 checkpoint (mxfp4-pack-quantized) or the ModelOpt "
             "NVFP4 export"
         )
-    if (mismatch := _quantized_attention(model_config, text)) is not None:
+    if (
+        not modelopt_nvfp4_sm103
+        and (mismatch := _quantized_attention(model_config, text)) is not None
+    ):
         raise NoTarget(mismatch)
     if (mismatch := _unquantized_routed_experts(model_config, text)) is not None:
         raise NoTarget(mismatch)
@@ -1598,10 +1688,10 @@ def route(
             f"algorithm 'dsa' (got {getattr(sparse, 'algorithm', None)!r})"
         )
     # The arguments' index-key dtype wins: the loader has not applied it to the config yet.
-    if (index_k := _indexer_k_dtype(model_config, llm_args)) != "fp8":
+    if (index_k := _indexer_k_dtype(model_config, llm_args)) not in ("fp8", "fp4"):
         raise NoTarget(
-            f"indexer_k_dtype {index_k!r}: the Kimi K3.1 targets run FP8 index keys only; "
-            "set sparse_attention_config.indexer_k_dtype='fp8'"
+            f"indexer_k_dtype {index_k!r}: the Kimi K3.1 targets run FP8 or FP4 index keys only; "
+            "set sparse_attention_config.indexer_k_dtype='fp8' or 'fp4'"
         )
     if getattr(sparse, "use_cute_dsl_topk", False):
         raise NoTarget(
@@ -1673,48 +1763,154 @@ def route(
                 "the drafter's block logits are read over the full vocabulary: no "
                 "enable_lm_head_tp_in_adp with speculative decoding"
             )
-    if (mismatch := _mapping_mismatch(model_config.mapping)) is not None:
+    layout = _layout(model_config.mapping)
+    placement = llm_args.moe_config.load_balancer
+    dep_online_eplb = _nvfp4_online_eplb_ok(placement, allow_zero_updates=sm103_nvfp4)
+    online_slots = None
+    nvfp4_tray = sm103_nvfp4 and layout in _SM103_NVFP4_TRAY_LAYOUTS
+    if sm103_nvfp4 and layout in _SM103_NVFP4_DEP_LAYOUTS:
+        if placement is not None:
+            if not dep_online_eplb or placement.num_slots is None:
+                raise NoTarget(
+                    "SM103 NVFP4 DEP requires standard online EPLB with num_slots, non-negative "
+                    "layer_updates_per_iter and no initial_global_assignments for this layout"
+                )
+            if (
+                model_config.mapping.moe_ep_size
+                != model_config.mapping.tp_size * model_config.mapping.cp_size
+            ):
+                raise NoTarget(
+                    "SM103 NVFP4 online EPLB requires moe_expert_parallel_size equal to "
+                    f"{'tp_size * cp_size' if model_config.mapping.has_pp() else 'world_size'} "
+                    "so the model loader creates the balancer"
+                )
+            online_slots = placement.num_slots
+        if (nvfp4_tray or layout in _SM103_NVFP4_EPLB_LAYOUTS) and index_k != "fp8":
+            raise NoTarget("SM103 NVFP4 DEP9/DEP20/DEP24/DEP28 require indexer_k_dtype='fp8'")
+    elif not sm103_nvfp4:
+        reclaim = any(
+            os.environ.get(flag) == "1"
+            for flag in ("TRTLLM_K31_TRAY_TP4_FREE", "TRTLLM_K31_EMBED_HOST")
+        )
+        if (
+            reclaim
+            and compute_capability == _PERF_COMPUTE_CAPABILITY
+            and (layout in _SM103_DEP_LAYOUTS or layout == (True, 32, 1, 32))
+        ):
+            from .ops.attention.dsa_prefill_share import disagg_role
+
+            if disagg_role() == "generation":
+                if kv_algo != QuantAlgo.FP8 or index_k not in ("fp4", "fp8"):
+                    raise NoTarget(
+                        "MXFP4 DEP weight reclamation requires FP8 KV and FP8 or FP4 index keys"
+                    )
+                if placement is not None and not dep_online_eplb:
+                    raise NoTarget("MXFP4 DEP weight reclamation refuses static expert placement")
+        if layout in _SM103_MEGAMOE_DEP_LAYOUTS:
+            ep = layout[-1]
+            megamoe_mode = (
+                str(overrides.get("TRTLLM_K31_MEGAMOE", os.environ.get("TRTLLM_K31_MEGAMOE", "")))
+                .strip()
+                .lower()
+            )
+            if not (
+                compute_capability == _PERF_COMPUTE_CAPABILITY
+                and kv_algo == QuantAlgo.FP8
+                and index_k in ("fp4", "fp8")
+                and model_config.mapping.moe_ep_size == model_config.mapping.world_size
+                and str(llm_args.moe_config.backend).upper() == "MEGAMOE_CUTEDSL"
+                and megamoe_mode not in ("0", "off", "false", "no", "mxfp4", "w4a4")
+            ):
+                raise NoTarget(
+                    f"DEP{ep} requires SM103 pure-EP MEGAMOE_CUTEDSL W4A8, FP8 KV and FP8 or FP4 index keys"
+                )
+            if placement is None:
+                online_slots = _NUM_EXPERTS + (-_NUM_EXPERTS % ep)
+            elif ep == 28 or not dep_online_eplb or placement.num_slots is None:
+                raise NoTarget(
+                    f"DEP{ep} MEGAMOE_CUTEDSL requires no load_balancer, or on DEP20/DEP24 standard "
+                    "online EPLB with num_slots, positive updates and no initial_global_assignments"
+                )
+            else:
+                online_slots = placement.num_slots
+    if (
+        mismatch := _mapping_mismatch(
+            model_config.mapping,
+            allow_nvfp4_pp=sm103_nvfp4,
+            nvfp4_tray=nvfp4_tray,
+            online_slots=online_slots,
+        )
+    ) is not None:
         raise NoTarget(mismatch)
     if (mismatch := _kda_heads_mismatch(text, model_config.mapping)) is not None:
         raise NoTarget(mismatch)
-    if spec_config is not None:
-        heads_mismatch = _dspark_mismatch if dspark else _draft_heads_mismatch
-        if (mismatch := heads_mismatch(spec_config, model_config.mapping)) is not None:
-            raise NoTarget(mismatch)
-        if (
-            dspark
-            and (mismatch := _dspark_ring_mismatch(llm_args, spec_config, model_config.mapping))
-            is not None
-        ):
-            raise NoTarget(mismatch)
-        if (mismatch := _draft_cache_mismatch(llm_args, model_config.mapping)) is not None:
-            raise NoTarget(mismatch)
-        if (
-            dspark
-            and getattr(spec_config, "use_rejection_sampling", False)
-            and (_disaggregated(llm_args) or server_role() == "context")
-        ):
-            raise NoTarget(
-                "DSpark rejection sampling (use_rejection_sampling) on a disaggregated server: a generation "
-                "request arrives with a block this server did not draft, and the worker holds no proposals to "
-                "verify it against; turn use_rejection_sampling off (sampled requests verify by exact match)"
-            )
     if model_config.mapping.has_cp_helix():
         kv = llm_args.kv_cache_config
         if "enable_block_reuse" in kv.model_fields_set and kv.enable_block_reuse:
             raise NoTarget("Kimi K3.1 Helix requires block reuse disabled")
     if (mismatch := _moe_mismatch(text, model_config.mapping)) is not None:
         raise NoTarget(mismatch)
-    dep_perf_layout = (
-        compute_capability == _PERF_COMPUTE_CAPABILITY
-        and _layout(model_config.mapping) in _SM103_DEP_LAYOUTS
-        and not bf16_latents
-        and not dspark
+    kv_auto_unset = bf16_latents and "dtype" not in llm_args.kv_cache_config.model_fields_set
+    sm103_nvfp4_kv_ok = (not bf16_latents) or kv_auto_unset
+    dep32_perf = (
+        layout == (True, 32, 1, 32)
+        and model_config.mapping.pp_size == 1
+        and model_config.mapping.cp_size == 1
+        and (
+            llm_args.moe_config.load_balancer is None
+            or (str(llm_args.moe_config.backend).upper() == "MEGAMOE_CUTEDSL" and dep_online_eplb)
+        )
     )
-    if (mismatch := _engine_mismatch(llm_args, dep_perf_layout)) is not None:
+    nvfp4_dep_perf = (
+        sm103_nvfp4
+        and layout in _SM103_NVFP4_DEP_LAYOUTS
+        and model_config.mapping.pp_size in _SM103_NVFP4_DEP_PP_SIZES
+        and model_config.mapping.cp_size == 1
+        and (llm_args.moe_config.load_balancer is None or dep_online_eplb)
+        and sm103_nvfp4_kv_ok
+    )
+    dep_perf_layout = (
+        nvfp4_dep_perf
+        if sm103_nvfp4
+        else (
+            compute_capability == _PERF_COMPUTE_CAPABILITY
+            and (layout in _SM103_DEP_LAYOUTS or dep32_perf)
+            and not bf16_latents
+        )
+    )
+    sm103_perf_route = sm103_nvfp4 or (
+        compute_capability == _PERF_COMPUTE_CAPABILITY
+        and not bf16_latents
+        and (layout in _SM103_TEP_LAYOUTS or dep_perf_layout)
+    )
+    if spec_config is not None:
+        if dspark:
+            if not sm103_perf_route:
+                if (mismatch := _dspark_mismatch(spec_config, model_config.mapping)) is not None:
+                    raise NoTarget(mismatch)
+                if (
+                    mismatch := _dspark_ring_mismatch(llm_args, spec_config, model_config.mapping)
+                ) is not None:
+                    raise NoTarget(mismatch)
+                if getattr(spec_config, "use_rejection_sampling", False) and (
+                    _disaggregated(llm_args) or server_role() == "context"
+                ):
+                    raise NoTarget(
+                        "DSpark rejection sampling (use_rejection_sampling) on a disaggregated server: a generation "
+                        "request arrives with a block this server did not draft, and the worker holds no proposals to "
+                        "verify it against; turn use_rejection_sampling off (sampled requests verify by exact match)"
+                    )
+        elif (mismatch := _draft_heads_mismatch(spec_config, model_config.mapping)) is not None:
+            raise NoTarget(mismatch)
+        if (mismatch := _draft_cache_mismatch(llm_args, model_config.mapping)) is not None:
+            raise NoTarget(mismatch)
+    if (
+        mismatch := _engine_mismatch(llm_args, dep_perf_layout, dep_perf_layout and dep_online_eplb)
+    ) is not None:
         raise NoTarget(mismatch)
     if (
         dep_perf_layout
+        and not modelopt_nvfp4_sm103
         and (mismatch := _dep_perf_mismatch(llm_args, text, model_config.mapping)) is not None
     ):
         raise NoTarget(mismatch)
@@ -1722,12 +1918,22 @@ def route(
     # `from .<target>.modeling import <Class>` lines.
     # fmt: off
     # isort: off
-    if compute_capability == _PERF_COMPUTE_CAPABILITY and not bf16_latents and not dspark:
-        layout = _layout(model_config.mapping)
+    if sm103_nvfp4:
+        if sm103_nvfp4_kv_ok and layout in _SM103_TEP_LAYOUTS:
+            from .kimi_k31_pro_nvfp4__sm_103__tep.modeling import ModelingV2KimiK31ProNvfp4Sm103Tep
+            return ModelingV2KimiK31ProNvfp4Sm103Tep
+        if nvfp4_dep_perf:
+            from .kimi_k31_pro_nvfp4__sm_103__dep.modeling import ModelingV2KimiK31ProNvfp4Sm103Dep
+            return ModelingV2KimiK31ProNvfp4Sm103Dep
+        raise NoTarget(
+            f"NVFP4 on sm_103 requires FP8 KV cache and one of the SM103 DEP8/DEP16/DEP20/DEP24/DEP28/DEP32 "
+            f"or TEP8/TEP16/TEP32 layouts (got layout={layout}, bf16_latents={bf16_latents})"
+        )
+    if compute_capability == _PERF_COMPUTE_CAPABILITY and not bf16_latents:
         if layout in _SM103_TEP_LAYOUTS:
             from .kimi_k31_pro_mxfp4__sm_103__tep.modeling import ModelingV2KimiK31ProMxfp4Sm103Tep
             return ModelingV2KimiK31ProMxfp4Sm103Tep
-        if layout in _SM103_DEP_LAYOUTS:
+        if dep_perf_layout:
             from .kimi_k31_pro_mxfp4__sm_103__dep.modeling import ModelingV2KimiK31ProMxfp4Sm103Dep
             return ModelingV2KimiK31ProMxfp4Sm103Dep
     from .kimi_k31_pro_mxfp4__sm_10x__default.modeling import ModelingV2KimiK31ProMxfp4Sm10xDefault

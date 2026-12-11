@@ -1665,6 +1665,15 @@ def _vec4_rows(tensor: torch.Tensor, dim: int = -1) -> bool:
     )
 
 
+def state_sector_aligned(state: torch.Tensor) -> bool:
+    """Rows can commit eight consecutive FP32 values to aligned 32-byte sectors."""
+    return (
+        state.data_ptr() % 32 == 0
+        and state.stride(-1) == 1
+        and all(stride % 8 == 0 for stride in state.stride()[:-1])
+    )
+
+
 def _verify_operands_ok(*, w_q, w_k, w_v, state, projections, rows, conv_caches, g_cache) -> bool:
     """Operands of the runtime verify contract that ``kda_decode_mtp_v2_kernel`` and
     ``kda_decode_mtp_2cta_kernel`` take.
@@ -1746,8 +1755,15 @@ def k31_kda_mtp_verify_impl(
     kernel: Optional[str] = None,
     use_pdl: bool = False,
     state_evict_last: bool = False,
+    mx_out: Optional[tuple] = None,
+    stream_wide_state: bool = False,
 ) -> torch.Tensor:
     """Launch the verify on the current stream; see ``k31_kda_mtp_verify``.
+
+    ``mx_out``: ``(codes, scales, sf_blocks)``: the two-CTA kernel also stores the MXFP8 activation
+    the o_proj mid-M GEMM makes of the output (``float8_e4m3fn [T_total, HV * V]`` codes, its
+    ``[HV * V / 128][sf_blocks][512 B]`` scales; ``mxfp8_lowm_gemm.Mxfp8MidQuantKernel``'s bits).
+    Only with the two-CTA kernel (raises otherwise).
 
     ``kernel``: ``"v2"`` (``kda_decode_mtp_v2_kernel``, one CTA or a cluster pair per tile, in
     waves) or ``"two_cta"`` (``kda_decode_mtp_2cta_kernel``, two tiles per SM); by default the
@@ -1853,15 +1869,40 @@ def k31_kda_mtp_verify_impl(
     beta_cache_assumed_align = _beta_cache_assumed_align(beta_cache)
     if kernel is None:
         kernel = "two_cta" if HV * N > _num_sms(x_q.device) else "v2"
-    if kernel == "two_cta":
+    if kernel in ("two_cta", "two_warpgroups"):
         from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kernels.ssm.kda_mtp_decode_2cta import (
             run_kda_decode_mtp_2cta as runner,
         )
 
         variant = {"PDL": bool(use_pdl)}
+        if kernel == "two_warpgroups":
+            assert mx_out is None and num_spec == 5 and HV == 96 and 20 <= N <= 32
+            variant["CTA_THREADS"] = 256
         if state_evict_last:
             variant["S0_EVICT_LAST"] = True
+            if (
+                HV == 96
+                and 4 <= num_spec <= 7
+                and 4 <= N <= 32
+                and torch.cuda.get_device_capability(x_q.device) == (10, 3)
+            ):
+                variant["ACCEPTED_REPLAY_ONLY"] = True
+                if kernel == "two_warpgroups" and beta.dtype == torch.bfloat16 and _vec4_rows(beta):
+                    variant["ASYNC_BETA_PAIRS"] = True
+                    if stream_wide_state:
+                        variant["S0_EVICT_LAST"] = False
+                        variant["S0_EVICT_FIRST"] = True
+                        if state_sector_aligned(h0_arg):
+                            variant["PIPELINED_STATE_STORE"] = True
+        if mx_out is not None:
+            from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kernels.ssm.kda_mtp_decode_2cta import (
+                run_kda_decode_mtp_2cta_mx as runner,
+            )
+
+            variant["MX_SF_BLOCKS"] = int(mx_out[2])
     elif kernel == "v2":
+        if mx_out is not None:
+            raise ValueError("mx_out needs the two-CTA verify kernel")
         runner = _run_kda_decode_mtp_v2
         # Two CTAs per (head, request) while they fit in one wave (see SPLIT_MAX_TILES).
         variant = {"SPLIT_V": 2 if HV * N <= SPLIT_MAX_TILES else 1}
@@ -1909,6 +1950,33 @@ def k31_kda_mtp_verify_impl(
         tuple(_layout_key(t, dynamic_layout=True, assumed_align=a) for t, a in args),
         tuple(sorted(constexprs.items())),
     )
+    if mx_out is not None:
+        codes, scales, _ = mx_out
+        if (
+            codes.dtype != torch.float8_e4m3fn
+            or tuple(codes.shape) != (T_total, HV * V_dim)
+            or not codes.is_contiguous()
+            or scales.dtype != torch.uint8
+            or scales.numel() != (HV * V_dim // 128) * int(mx_out[2]) * 512
+        ):
+            raise ValueError(
+                "mx_out: codes [T_total, HV * V] float8_e4m3fn and the mid-M scale bytes"
+            )
+        mx_args = (cutlass.Int64(codes.data_ptr()), cutlass.Int64(scales.data_ptr()))
+        key = key + ("mx",)
+        if key not in _compiled_cache:
+            _compiled_cache[key] = cute.compile(
+                runner,
+                *[_dlpack_arg(t, assumed_align=a) for t, a in args],
+                N,
+                *mx_args,
+                **constexprs,
+                stream=stream,
+            )
+        _compiled_cache[key](
+            *[_dlpack_arg(t, assumed_align=a) for t, a in args], N, *mx_args, stream
+        )
+        return out
     if key not in _compiled_cache:
         _compiled_cache[key] = cute.compile(
             runner,
@@ -1950,6 +2018,8 @@ def k31_kda_mtp_verify(
     onorm_eps: float,
     use_pdl: bool = False,
     state_evict_last: bool = False,
+    two_warpgroups: bool = False,
+    stream_wide_state: bool = False,
 ) -> torch.Tensor:
     """Fused KDA multi-token verify with in-place state commit and the gated RMSNorm epilogue.
 
@@ -1960,7 +2030,8 @@ def k31_kda_mtp_verify(
     golden row and caches the new drafts. Returns the normed core, bf16 ``[1, T_total, H, V]``.
     Grids with more (head, request) tiles than SMs run the two-CTA kernel, which ``use_pdl``
     launches as a programmatic dependent and ``state_evict_last`` makes load the state with an L2
-    evict-last cache policy (same bits).
+    evict-last cache policy. The streaming DEP24 plan loads the state evict-first and commits aligned FP32 state halves
+    directly when their producing MMAs complete.
     """
     return k31_kda_mtp_verify_impl(
         x_q=x_q,
@@ -1990,5 +2061,7 @@ def k31_kda_mtp_verify(
         onorm_weight=onorm_weight,
         onorm_eps=onorm_eps,
         use_pdl=use_pdl,
+        kernel="two_warpgroups" if two_warpgroups else None,
         state_evict_last=state_evict_last,
+        stream_wide_state=stream_wide_state,
     )

@@ -54,8 +54,12 @@ def test_certified_cells(cell, certifying) -> None:  # noqa: F811 — pytest res
     has_init = torch.tensor([not f for f in spec["fresh"]], dtype=torch.bool, device="cuda")
     ref_state = clone_strided(state)
     ref_conv = clone_strided(conv) if conv is not None else None
-    reset_recurrent_state_rows(state, indices, has_init, conv)
     reset_recurrent_state_rows.reference(ref_state, indices, has_init, ref_conv)
+    if conv is None and torch.cuda.get_device_capability() == (10, 3):
+        wide = clone_strided(state)
+        reset_recurrent_state_rows(wide, indices, has_init, large_context=True)
+        assert torch.equal(bits(wide), bits(ref_state))
+    reset_recurrent_state_rows(state, indices, has_init, conv)
     assert torch.equal(bits(state), bits(ref_state)), "recurrent pool differs"
     if conv is not None:
         assert torch.equal(bits(conv), bits(ref_conv)), "convolution pool differs"

@@ -421,6 +421,8 @@ class DFlash2DraftPagesWorkerMixin:
     :meth:`_queue_draft_page_seed` from it.
     """
 
+    _seed_ring_from_pages = staticmethod(dflash2_seed_ring_from_pages)
+
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
         # Generation requests given a ring slot this step, seeded before the forward.
@@ -555,7 +557,7 @@ class DFlash2DraftPagesWorkerMixin:
                 key="k31_dflash2_no_ring_to_seed",
             )
             return False
-        dflash2_seed_ring_from_pages(
+        self._seed_ring_from_pages(
             manager,
             self._draft_page_pools(draft_model, manager),
             self._ctx_kv_buf,

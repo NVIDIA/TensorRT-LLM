@@ -104,10 +104,15 @@ class K31ZeroPaddingRows(OpWrapper):
         rows_per_request: int,
     ) -> None:
         assert logits.dtype == torch.float32 and logits.dim() == 2, "FP32 [rows, vocab] logits"
+        assert logits.is_cuda, "CUDA logits tensor"
         assert logits.is_contiguous() and logits.data_ptr() % 16 == 0, (
             "contiguous, 16-byte aligned rows"
         )
         assert logits.shape[1] % 4 == 0, "rows of whole 16-byte vectors"
+        assert dummy_slot_row > 0, "positive dummy_slot_row"
+        assert slot_ids.dim() == 1 and slot_ids.device == logits.device, (
+            "1-D slot_ids on the same CUDA device as logits"
+        )
         assert logits.shape[0] == slot_ids.shape[0] * rows_per_request, (
             "rows_per_request rows a request"
         )
@@ -116,6 +121,25 @@ class K31ZeroPaddingRows(OpWrapper):
         )
 
 
+class K31CopyZeroPaddingRows(K31ZeroPaddingRows):
+    """Preserve the caller's logits and zero the graph-padding rows of a private copy."""
+
+    CELLS = (
+        Cell(why="DEP24 uniform k5, all live", spec=_spec(20, 6, "none", ids=torch.int32)),
+        Cell(why="DEP24 uniform k5, padding slots", spec=_spec(32, 6, "some", special=True)),
+    )
+    note = "Copy the contiguous FP32 matrix once. Only padding requests need a second write."
+
+    def __call__(self, logits, slot_ids, dummy_slot_row, rows_per_request):
+        return zero_padding_rows_(logits.clone(), slot_ids, dummy_slot_row, rows_per_request)
+
+
+k31_copy_zero_padding_rows = K31CopyZeroPaddingRows()
 k31_zero_padding_rows = K31ZeroPaddingRows()
 
-__all__ = ["K31ZeroPaddingRows", "k31_zero_padding_rows"]
+__all__ = [
+    "K31ZeroPaddingRows",
+    "k31_zero_padding_rows",
+    "K31CopyZeroPaddingRows",
+    "k31_copy_zero_padding_rows",
+]

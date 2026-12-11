@@ -1,12 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""The KV cache creator keeps the Kimi K3.1 DFlash2 drafter out of the engine's shared target + draft layout.
-
-The engine can place a DFlash drafter's KV layers in the target's KV cache manager, after the target's layers. The
-K3.1 DFlash2 drafter keeps its context latents in its own unified draft cache instead
-(ops/spec/dflash2_draft_pages), and the K3.1 cache manager accepts no appended draft layers
-(``accepts_appended_draft_layers``), so the creator refuses the shared layout, aggregated or disaggregated. The
-refusal is decided before the DFlash attention backend is read: the drafter runs the TRTLLM backend here."""
+"""K3.1 manager selection for DFlash2 latents and standalone GQA DSpark pages."""
 
 import importlib
 from types import SimpleNamespace
@@ -17,23 +11,34 @@ import torch
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.ssm.kda_dsa_cache_manager import (
     KimiK3DSAHybridCacheManager,
 )
+from tensorrt_llm._torch.models.modeling_dspark import GQADSparkForCausalLM
 from tensorrt_llm._torch.pyexecutor._util import KvCacheCreator
-from tensorrt_llm.llmapi.llm_args import DFlashDecodingConfig, KvCacheConfig
+from tensorrt_llm.bindings import DataType
+from tensorrt_llm.llmapi.llm_args import (
+    DFlashDecodingConfig,
+    DSparkDecodingConfig,
+    KvCacheConfig,
+    translate_speculators_dspark_config,
+)
+from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.quantization.mode import QuantMode
 
 pytestmark = pytest.mark.cpu_only
 
 PACKAGE = "tensorrt_llm._torch.modeling_v2.models.kimi_k31"
-TARGETS = {
-    "kimi_k31_pro_mxfp4__sm_10x__default": "ModelingV2KimiK31ProMxfp4Sm10xDefault",
-}
 
 
 def _creator(target: str, is_disagg: bool) -> KvCacheCreator:
     """A KV cache creator for a K3.1 target serving DFlash2 as the K3.1 configs do, with the manager class the target
     declares (``runtime_hooks``); every other input allows the shared layout."""
     module = importlib.import_module(f"{PACKAGE}.{target}.modeling")
-    target_cls = getattr(module, TARGETS[target])
+    target_cls = getattr(module, "KimiK31ForConditionalGeneration", None)
+    if target_cls is None:
+        target_cls = next(
+            v
+            for k, v in vars(module).items()
+            if k.startswith("ModelingV2KimiK31") and hasattr(v, "runtime_hooks")
+        )
     spec_config = DFlashDecodingConfig(
         max_draft_len=4,
         speculative_model="Kimi-K3.1-Dflash2-Preview",
@@ -84,11 +89,10 @@ def _creator(target: str, is_disagg: bool) -> KvCacheCreator:
 
 
 @pytest.mark.parametrize("is_disagg", [False, True], ids=["agg", "disagg"])
-@pytest.mark.parametrize("target", list(TARGETS))
-def test_the_dflash2_drafter_never_shares_the_target_manager(monkeypatch, target, is_disagg):
+def test_the_dflash2_drafter_never_shares_the_target_manager(monkeypatch, is_disagg):
     # A launcher that asks for the shared layout under disaggregated serving.
     monkeypatch.setenv("TRTLLM_DISAGG_SHARED_DRAFT_KV", "1")
-    creator = _creator(target, is_disagg)
+    creator = _creator("kimi_k31_pro_mxfp4__sm_10x__default", is_disagg)
 
     assert issubclass(creator._kv_cache_manager_cls, KimiK3DSAHybridCacheManager)
     assert not creator._kv_cache_manager_cls.accepts_appended_draft_layers()
@@ -100,3 +104,84 @@ def test_the_dflash2_drafter_never_shares_the_target_manager(monkeypatch, target
             creator._check_shared_draft_kv_request()
     else:
         creator._check_shared_draft_kv_request()
+
+
+def _dspark_creator(tp, attention_dp, *, is_disagg=True):
+    package = "dep" if attention_dp else "tep"
+    creator = _creator(f"kimi_k31_pro_mxfp4__sm_103__{package}", is_disagg)
+    creator._speculative_config = DSparkDecodingConfig(
+        max_draft_len=7, speculative_model="standalone-dspark", attention_backend="TRTLLM"
+    )
+    creator._sparse_attention_config = (
+        creator._model_engine.model.model_config.sparse_attention_config
+    )
+    creator._mapping = Mapping(world_size=tp, tp_size=tp, enable_attention_dp=attention_dp)
+    config = translate_speculators_dspark_config(
+        {
+            "speculators_model_type": "dspark",
+            "aux_hidden_state_layer_ids": [76, 80, 84, 88, 92],
+            "sliding_window_non_causal": False,
+            "transformer_layer_config": {
+                "model_type": "qwen3",
+                "num_hidden_layers": 5,
+                "num_attention_heads": 96,
+                "num_key_value_heads": 16,
+                "head_dim": 64,
+                "use_sliding_window": True,
+                "sliding_window": 2048,
+                "layer_types": ["sliding_attention"] * 5,
+            },
+        }
+    )
+    draft = object.__new__(GQADSparkForCausalLM)
+    torch.nn.Module.__init__(draft)
+    draft.config = SimpleNamespace(**config)
+    draft.dflash_attention_backend = "TRTLLM"
+    draft._layer_windows = []
+    draft._is_dflash2 = draft._uses_lilicorr = draft._sliding_layers_causal = False
+    creator._draft_config = SimpleNamespace(
+        pretrained_config=draft.config, mapping=creator._mapping
+    )
+    creator._model_engine.model.draft_model = draft
+    return creator
+
+
+@pytest.mark.parametrize(
+    "tp,attention_dp,heads", [(16, True, 16), (32, True, 16), (8, False, 2), (16, False, 1)]
+)
+def test_disaggregated_dspark_uses_only_the_family_draft_pool(monkeypatch, tp, attention_dp, heads):
+    monkeypatch.delenv("TRTLLM_DISAGG_SHARED_DRAFT_KV", raising=False)
+    creator = _dspark_creator(tp, attention_dp)
+    assert creator._unified_draft_cache_kwargs == dict(
+        draft_num_layers=5,
+        draft_kv_factor=2,
+        draft_cp_size=1,
+        draft_num_kv_heads=heads,
+        draft_total_num_kv_heads=16,
+        draft_head_dim=64,
+        draft_dtype=DataType.BF16,
+        draft_window_size=2048,
+        draft_scratch_tokens=8,
+    )
+    assert not creator._should_unify_dflash_kv_cache()
+    assert not creator._should_create_separate_draft_kv_cache()
+    assert not creator._needs_gpu_kv_cache_budget_split(1_048_576)
+    monkeypatch.setenv("TRTLLM_DISAGG_SHARED_DRAFT_KV", "1")
+    creator._check_shared_draft_kv_request()
+
+
+@pytest.mark.parametrize(
+    "case", ["aggregated", "disabled", "mixed_attention", "private_backend", "embedded"]
+)
+def test_dspark_requires_a_transferable_windowed_context(monkeypatch, case):
+    monkeypatch.setenv("TRTLLM_DISAGG_SHARED_DRAFT_KV", "0" if case == "disabled" else "auto")
+    creator = _dspark_creator(16, False, is_disagg=case != "aggregated")
+    draft = creator._model_engine.model.draft_model
+    if case == "mixed_attention":
+        draft.config.layer_types[-1] = "full_attention"
+    if case == "private_backend":
+        draft.dflash_attention_backend = "VANILLA"
+    if case == "embedded":
+        creator._speculative_config.__dict__["draft_is_embedded_in_target"] = True
+    assert creator._unified_draft_cache_kwargs == {}
+    assert creator._should_create_separate_draft_kv_cache() is (case != "embedded")

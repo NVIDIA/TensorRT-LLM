@@ -49,6 +49,38 @@ __extra_import_path__ = ["~/tests/unittest"]
 from utils.util import skip_pre_hopper
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_pp4_fp8_full_kv_slot_mapping() -> None:
+    # The pool slots cross the 32-bit byte-address boundary. The last row
+    # exercises the same final-column clamp as the generic GPU mapping.
+    table = torch.tensor(
+        [[800000, 13, 29, 0], [17, 23, 31, 0], [41, 43, 47, 0]],
+        device="cuda",
+        dtype=torch.int32,
+    )[:, :3]
+    params = SimpleNamespace(
+        num_contexts=3,
+        cached_kv_tokens=torch.tensor([63, 0, 128]),
+        kv_lens=torch.tensor([65, 0, 197]),
+        head_dim=128,
+        quant_block_size=128,
+        tokens_per_block=64,
+        use_fp4=False,
+    )
+    md = SimpleNamespace(
+        enable_context_mla_with_cached_kv=True,
+        skip_indexer_for_ctx_reqs=False,
+        indexer_k_cache_block_offsets=table,
+        use_fp8_fullkv_mapping=False,
+    )
+    K31Indexer.recompute_context_kv_gather_mappings(md, params)
+    keys, scales = md.slot_mapping_fp8_fullkv, md.slot_mapping_scale_fullkv
+    md.use_fp8_fullkv_mapping = True
+    K31Indexer.recompute_context_kv_gather_mappings(md, params)
+    assert torch.equal(md.slot_mapping_fp8_fullkv, keys)
+    assert torch.equal(md.slot_mapping_scale_fullkv, scales)
+
+
 def has_deep_gemm():
     """Return True if the DeepGEMM library is available."""
     try:
@@ -574,3 +606,40 @@ def test_indexer_chunked_prefill(
     assert avg_similarity >= 0.9, (
         f"Chunked and non-chunked results differ significantly: avg similarity {avg_similarity:.4f} < 0.9"
     )
+
+
+@pytest.mark.parametrize(
+    "rows,keys,wave,expected_tile",
+    [
+        (12_288, 360_448 + 12_288, 608, None),
+        (12_288, 774_144 + 12_288, 608, None),
+        (12_288, 868_352 + 12_288, 608, None),
+        (12_288, 786_432 + 12_288, 0, None),
+        (768, 786_432 + 12_288, 608, None),
+        (12_288, 786_432 + 12_288, 608, 1_216),
+        (12_288, 802_816 + 12_288, 608, 1_216),
+    ],
+)
+def test_local_prefill_wave_preserves_gvr_tiers(rows, keys, wave, expected_tile):
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kernels.attention.gvr_topk_decode_host import (  # noqa: E501
+        _prefill_tier,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.dsa_indexer_plan import (
+        local_prefill_query_tiles,
+    )
+
+    budget_rows = min(rows, (1 << 30) // keys)
+    base = [(lo, min(lo + budget_rows, rows), None) for lo in range(0, rows, budget_rows)]
+    tiles = list(local_prefill_query_tiles(rows, keys, budget_rows, 2048, wave))
+    if expected_tile is None:
+        assert tiles == base
+        return
+    assert tiles[0][1] == expected_tile
+    assert [row for lo, hi, _ in tiles for row in range(lo, hi)] == list(range(rows))
+    expected_tiers = [
+        _prefill_tier(hi - lo, keys, 2048) for lo, hi, _ in base for _ in range(lo, hi)
+    ]
+    for lo, hi, owner in tiles:
+        assert owner is not None
+        assert 0 < hi - lo <= expected_tile
+        assert expected_tiers[lo:hi] == [_prefill_tier(owner, keys, 2048)] * (hi - lo)

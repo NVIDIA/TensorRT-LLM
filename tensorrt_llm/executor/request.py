@@ -13,6 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import array
 import os
 import warnings
 from collections.abc import Mapping
@@ -179,6 +180,11 @@ class GenerationRequest:
             )
         if isinstance(prompt_token_ids, list):
             self.prompt_token_ids = prompt_token_ids
+        elif isinstance(prompt_token_ids, array.array):
+            self._prompt_token_ids = None
+            self._prompt_token_ids_i32 = np.array(prompt_token_ids,
+                                                  dtype=np.int32,
+                                                  order="C")
         elif isinstance(prompt_token_ids, (torch.Tensor, np.ndarray)):
             if prompt_token_ids.ndim == 1:
                 # A flat array goes straight into the int32 wire buffer that
@@ -276,6 +282,8 @@ class GenerationRequest:
     # AttributeError raise. A property has identical lazy-materialize behavior with
     # zero blast radius on any other attribute.
     _I32 = "\x00i32be"
+    _I32_ARRAY_TYPECODE: Optional[str] = ("i" if array.array("i").itemsize == 4
+                                          else None)
 
     # Prompt-tail transport (llmapi/engine_client/prompt_tail.py): a frontend sets
     # ``_prompt_tail_tokens`` on an eligible request so that ``__getstate__``
@@ -338,6 +346,13 @@ class GenerationRequest:
         # flat list[int] -> (_I32, int32 bytes); leave None / list[list[int]] /
         # ndarray untouched.
         if type(v) is list and (len(v) == 0 or type(v[0]) is int):
+            typecode = GenerationRequest._I32_ARRAY_TYPECODE
+            if typecode is not None:
+                try:
+                    return (GenerationRequest._I32, array.array(typecode,
+                                                                v).tobytes())
+                except (OverflowError, TypeError):
+                    pass
             return (GenerationRequest._I32,
                     np.asarray(v, dtype=np.int32).tobytes())
         return v

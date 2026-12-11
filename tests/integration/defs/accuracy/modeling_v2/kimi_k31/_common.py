@@ -159,6 +159,8 @@ class _K31Target(LlmapiAccuracyTestHarness):
     MODEL_PATH = f"{llm_models_root()}/Kimi-K3.1-Pro"
     # The DFlash2 drafter the perf targets' speculation is written for.
     DRAFTER_PATH = f"{llm_models_root()}/Kimi-K3.1-Dflash2-Preview"
+    # Standalone GQA DSpark drafter (Inferact/Kimi-K3.1-Pro-DSpark).
+    DSPARK_PATH = f"{llm_models_root()}/Kimi-K3.1-Pro-DSpark"
     # Test name -> the deployments it runs at.
     DEPLOYMENTS = {}
 

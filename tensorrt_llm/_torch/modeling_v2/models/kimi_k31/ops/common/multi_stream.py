@@ -47,10 +47,14 @@ def maybe_execute_in_parallel(
     event1: torch.cuda.Event,
     aux_stream: Optional[torch.cuda.Stream] = None,
     disable_on_compile: bool = False,
+    *,
+    allow_eager: bool = False,
+    fork_recorded_by_fn0: bool = False,
 ) -> tuple[Any, Any]:
     """``(fn0(), fn1())``: ``fn0`` on the current stream and ``fn1`` on ``aux_stream``, forked at ``event0`` and joined
-    at ``event1``, when ``do_multi_stream()`` is on and ``aux_stream`` is given (and, with ``disable_on_compile``,
-    torch.compile is not tracing); otherwise one after the other on the current stream.
+    at ``event1``, when ``do_multi_stream()`` or ``allow_eager`` is on and ``aux_stream`` is given. With
+    ``disable_on_compile``, both functions run on the calling stream during torch.compile tracing.
+    When ``fork_recorded_by_fn0`` is set, ``fn0`` records ``event0`` after preparing its inputs.
 
     ``fn1``'s outputs are allocated in ``aux_stream`` order and read on the calling stream. Outside CUDA-graph capture
     and torch.compile tracing, the CUDA tensors ``fn1`` returns (directly or nested in tuples, lists and dict values)
@@ -59,18 +63,23 @@ def maybe_execute_in_parallel(
     ``event0.wait()`` does.
     """
     multi_stream = (
-        do_multi_stream()
+        (do_multi_stream() or allow_eager)
         and aux_stream is not None
         and not (disable_on_compile and torch.compiler.is_compiling())
     )
     if multi_stream:
-        event0.record()
+        if not fork_recorded_by_fn0:
+            event0.record()
         result0 = fn0()
-        with torch.cuda.stream(aux_stream):
-            event0.wait()
-            result1 = fn1()
-            event1.record()
-        event1.wait()
+        try:
+            with torch.cuda.stream(aux_stream):
+                event0.wait()
+                try:
+                    result1 = fn1()
+                finally:
+                    event1.record()
+        finally:
+            event1.wait()
         # Without the record, freeing fn1's outputs hands their memory to later aux_stream work while the calling
         # stream's reads may still be queued. Dynamo traces neither the capture query nor record_stream.
         if not (torch.compiler.is_compiling() or torch.cuda.is_current_stream_capturing()):

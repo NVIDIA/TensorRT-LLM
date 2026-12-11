@@ -23,10 +23,16 @@ With a unified draft cache the drafter's context lives in the KV cache manager's
 
 from __future__ import annotations
 
+import os
 from typing import Optional
 
+import numpy as np
 import torch
 
+from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.spec.decode_draft_block_table import (
+    alloc_decode_draft_block_extents,
+    decode_draft_block_table,
+)
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.spec.helix_draft_shard import (
     HelixDraftShard,
 )
@@ -48,6 +54,18 @@ from tensorrt_llm._torch.speculative.spec_tail_kernels import DraftBlockPlacemen
 from tensorrt_llm._utils import maybe_pin_memory, prefer_pinned
 from tensorrt_llm.logger import logger
 
+#: Opt-in (default on) toggle for window-only DSpark context projection on context-only prefill steps.
+ENV_CTX_WINDOW_TAP = "TRTLLM_K31_DSPARK_CTX_WINDOW_TAP"
+
+
+def _ctx_window_tap_enabled() -> bool:
+    return os.environ.get(ENV_CTX_WINDOW_TAP, "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
 
 def _has_standalone_draft_cache(manager) -> bool:
     return bool(getattr(manager, "has_standalone_draft_cache", False))
@@ -60,6 +78,9 @@ class UnifiedDraftCacheWorkerMixin:
     # the unified draft cache built them there (_refresh_ctx_block_tables), else None.
     _ctx_kv_manager = None
     _ctx_block_counts_host: Optional[list[int]] = None
+    _ctx_block_extents: Optional[torch.Tensor] = None
+
+    _ctx_window_tap: bool = True
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
@@ -68,13 +89,18 @@ class UnifiedDraftCacheWorkerMixin:
         self._saved_ctx_position_offset: Optional[torch.Tensor] = None
         # The KV cache each request's slot was bound to, and the step's requests and their slots for the snapshot.
         self._managed_cache_bindings = {}
+        self._managed_context_ids = ()
         self._managed_request_ids = ()
         self._managed_snapshot_slots: Optional[torch.Tensor] = None
         self._ctx_block_counts_host: Optional[list[int]] = None
+        self._ctx_block_extents: Optional[torch.Tensor] = None
         # Per-forward context histories, cleared at prepare and consumed at snapshot.
         self._context_histories: dict[int, StandaloneDraftHistory] = {}
         # The position offsets a context store records, uploaded once after it.
         self._context_position_offsets: dict[int, int] = {}
+        # Load-time switch (CODE_RULES ModelCore): default on; set TRTLLM_K31_DSPARK_CTX_WINDOW_TAP=0
+        # to store full context chunks instead of only the trailing draft window.
+        self._ctx_window_tap = _ctx_window_tap_enabled()
 
     def set_draft_model(self, draft_model) -> None:
         super().set_draft_model(draft_model)
@@ -154,23 +180,20 @@ class UnifiedDraftCacheWorkerMixin:
             else None
         )
         self._managed_cache_bindings = {}
+        self._managed_context_ids = ()
         self._managed_request_ids = ()
         self._ctx_block_counts_host = None
         if unified:
             self._ctx_reuse_addressable = False
 
     def _report_prefix_reuse(self, target_cache_manager, joint_fallback: bool) -> None:
-        """With a unified draft cache, report once that KV-cache prefix hits keep the drafter's context: its layers
-        share each request's reuse match with the target's, and the manager restores the request's draft history.
-        The engine's report otherwise."""
+        """Report which manager provides the drafter's reusable context."""
         if not _has_standalone_draft_cache(target_cache_manager):
             super()._report_prefix_reuse(target_cache_manager, joint_fallback)
             return
         if getattr(target_cache_manager, "enable_block_reuse", False):
             logger.info_once(
-                f"{type(self).__name__}: KV-cache block reuse is on; the drafter's context lives in the target's KV "
-                "cache manager, so a prefix-cache hit keeps it (reused draft-layer pages and the request's draft "
-                "history).",
+                f"{type(self).__name__} uses the target's KV cache manager to restore draft history.",
                 key="dflash_prefix_reuse_report",
             )
 
@@ -180,10 +203,18 @@ class UnifiedDraftCacheWorkerMixin:
         """A unified draft cache's block table, sized by the manager's draft blocks per sequence (each step's block
         indices come from the manager: ``_refresh_ctx_block_tables``); the engine's sizing otherwise."""
         if not _has_standalone_draft_cache(draft_kv_cache_manager):
-            return super()._init_ctx_block_tables(
+            ok = super()._init_ctx_block_tables(
                 draft_kv_cache_manager, pool, num_slots, L, nkv, hd, page_size
             )
+            if ok and self._ctx_block_tables is not None:
+                self._ctx_block_extents = alloc_decode_draft_block_extents(
+                    self._ctx_block_tables.shape[1], self._ctx_block_tables.device
+                )
+            else:
+                self._ctx_block_extents = None
+            return ok
         self._alloc_ctx_block_tables(num_slots, draft_kv_cache_manager.draft_max_blocks_per_seq)
+        self._ctx_block_extents = None
         return True
 
     def _assign_slot(
@@ -222,15 +253,210 @@ class UnifiedDraftCacheWorkerMixin:
         if self._has_unified_draft_cache() and self._saved_ctx_position_offset is not None:
             self._ctx_position_offset.copy_(self._saved_ctx_position_offset)
 
+    def _store_prefill_context_windowed(
+        self, draft_model, spec_metadata, attn_metadata, position_ids, total_target_tokens
+    ) -> bool:
+        """Window-only DSpark context store: project & store only the trailing ``draft_window_size``
+        tokens of each chunk (when chunk length exceeds the window), avoiding wasted ``fc`` +
+        ``hidden_norm`` + ``precompute_context_kv`` work on tokens immediately behind the sliding
+        window. Returns ``True`` if handled, ``False`` to fall back to the full-chunk engine path."""
+        if (
+            not self._ctx_window_tap
+            or not self._has_unified_draft_cache()
+            or not self._ctx_paged
+            or self._ctx_block_tables is None
+            or self._helix_shard() is not None
+            or not callable(getattr(draft_model, "project_target_hidden", None))
+            or not callable(getattr(draft_model, "precompute_context_kv", None))
+        ):
+            return False
+        window = getattr(self._ctx_kv_manager, "draft_window_size", None)
+        if window is None or window <= 0:
+            return False
+        # When mid-chunk reuse snapshots are enabled (periodic_snapshot_interval > 0 or
+        # additional_snapshot_offsets_from_start), a future turn can resume inside the chunk and
+        # expect draft KV for the window ending at that snapshot; only trim chunks when snapshots
+        # happen at chunk/prompt ends (branch snapshots commit at chunk end, where the trailing
+        # `window` of the chunk is still retained) or when reuse is off.
+        kv_cfg = getattr(self._ctx_kv_manager, "kv_cache_config", None)
+        if kv_cfg is not None and getattr(kv_cfg, "enable_block_reuse", False):
+            mamba_cfg = getattr(kv_cfg, "mamba_state_config", None)
+            if getattr(mamba_cfg, "periodic_snapshot_interval", 0) or getattr(
+                mamba_cfg, "additional_snapshot_offsets_from_start", None
+            ):
+                return False
+            # Also skip trimming for any request that has an interior KDA mid-chunk checkpoint
+            # pending inside this chunk (KdaMidchunkCacheMixin), so draft KV covers that point too.
+            kda_ckpts = getattr(self._ctx_kv_manager, "_kda_checkpoints", None)
+            if kda_ckpts and any(
+                rid in kda_ckpts
+                for rid in spec_metadata.request_ids[
+                    : int(getattr(attn_metadata, "num_contexts", 0))
+                ]
+            ):
+                return False
+        num_contexts = int(getattr(attn_metadata, "num_contexts", 0))
+        num_ctx_tokens = int(getattr(attn_metadata, "num_ctx_tokens", 0))
+        if num_contexts <= 0 or num_ctx_tokens <= 0:
+            return False
+
+        # Compute per-request kept tail length: retain only the trailing `window` tokens of each
+        # chunk (rounded down to block boundary so partial trailing pages stay fully populated),
+        # plus any tokens when chunk <= keep_budget. Fall back cleanly if nothing is trimmed.
+        page_size = int(self._ctx_page_size)
+        keep_budget = window + page_size
+        seq_lens = [int(attn_metadata._seq_lens[i]) for i in range(num_contexts)]
+        if sum(seq_lens) != num_ctx_tokens or all(s <= keep_budget for s in seq_lens):
+            return False
+
+        captured_hs = spec_metadata.get_hidden_states(total_target_tokens)
+        if captured_hs is None:
+            return False
+        ctx_hs = captured_hs[:num_ctx_tokens]
+
+        host_pos = spec_metadata.host_position_ids
+        ctx_alloc = (
+            (self._ctx_block_counts[:num_contexts] * page_size).tolist()
+            if self._ctx_block_tables is not None
+            else None
+        )
+        ctx_len_updates: dict[int, int] = {}
+        ctx_base_updates: dict[int, int] = {}
+        kept_slices: list[tuple[int, int]] = []
+        req_plans: list[tuple[int, int, int, int, int, int, int]] = []
+        offset = 0
+        compact_off = 0
+        for i in range(num_contexts):
+            req_id = spec_metadata.request_ids[i]
+            slen = seq_lens[i]
+            if slen == 0:
+                first_pos = 0
+            elif host_pos is not None:
+                first_pos = int(host_pos[offset])
+            else:
+                first_pos = int(position_ids[offset].item())
+
+            reset = self._req_ctx_pos.get(req_id) != first_pos
+            if (
+                self._assign_slot(
+                    req_id, reset=reset, updates=ctx_len_updates, bases=ctx_base_updates
+                )
+                is None
+            ):
+                logger.warning("DFlash: no free slots, skipping context store")
+                self._req_ctx_pos.pop(req_id, None)
+                offset += slen
+                continue
+
+            slot = self._req_to_slot[req_id]
+            cur = ctx_len_updates.get(slot, self._ctx_len_host[slot])
+            cap = self._max_ctx if ctx_alloc is None else min(self._max_ctx, ctx_alloc[i])
+            start = self._ctx_store_start(cur, first_pos)
+            if start is None:
+                logger.warning(
+                    f"DFlash: {type(self).__name__} numbers drafter slots from 0 and cannot store "
+                    f"the context chunk at position {first_pos} of request {req_id} on a "
+                    "sliding-window draft KV pool; skipping its context store."
+                )
+                self._req_to_slot.pop(req_id, None)
+                self._req_ctx_pos.pop(req_id, None)
+                ctx_len_updates[slot] = 0
+                self._free_slots.append(slot)
+                offset += slen
+                continue
+            base = self._ctx_base_for_store(cur, start)
+            if base is not None:
+                ctx_base_updates[slot] = base
+            cur = start
+            if cur + slen > cap:
+                if self._drop_overflowing_chunk(req_id, slot, first_pos + slen, ctx_len_updates):
+                    offset += slen
+                    continue
+                logger.warning(
+                    f"DFlash: ctx overflow on slot {slot} "
+                    f"({cur} + {slen} > {cap}); skipping its context store."
+                )
+                self._req_to_slot.pop(req_id, None)
+                self._req_ctx_pos.pop(req_id, None)
+                ctx_len_updates[slot] = 0
+                self._free_slots.append(slot)
+                offset += slen
+                continue
+            end = cur + slen
+            self._req_ctx_pos[req_id] = first_pos + slen
+            # Only project & write the trailing [write_start, end) covering the retention window
+            # (aligned down to a page boundary so no retained page has an unwritten prefix).
+            write_start = max(cur, ((end - window) // page_size) * page_size) if slen > 0 else end
+            kept = end - write_start
+            if kept > 0:
+                src_lo = offset + (write_start - cur)
+                kept_slices.append((src_lo, src_lo + kept))
+                ctx_len_updates[slot] = end
+                req_plans.append((i, req_id, slot, write_start, end, compact_off, kept))
+                compact_off += kept
+            self._after_context_chunk(req_id, slot, end)
+            offset += slen
+
+        if kept_slices:
+            if len(kept_slices) == 1:
+                s0, s1 = kept_slices[0]
+                compact_hs = ctx_hs[s0:s1]
+            else:
+                idx_np = np.concatenate(
+                    [np.arange(lo, hi, dtype=np.int64) for lo, hi in kept_slices]
+                )
+                idx_dev = torch.from_numpy(idx_np).to(device=ctx_hs.device, non_blocking=True)
+                compact_hs = ctx_hs.index_select(0, idx_dev)
+            ctx_proj = draft_model.project_target_hidden(compact_hs)
+            cache_dtype = self._ctx_kv_buf[0].dtype
+            if cache_dtype == torch.float8_e4m3fn:
+                cache_dtype = ctx_proj.dtype
+            ctx_proj = ctx_proj.to(cache_dtype)
+
+            # Single batched precompute_context_kv + paged write across all kept context tails.
+            if len(req_plans) == 1:
+                row_i, _, _, w_start, end, c_off, kept = req_plans[0]
+                local_pos = torch.arange(w_start, end, dtype=torch.long, device=ctx_proj.device)
+                rows_t = torch.full((kept,), row_i, dtype=torch.long, device=ctx_proj.device)
+            else:
+                pos_np = np.concatenate(
+                    [np.arange(ws, e, dtype=np.int64) for _, _, _, ws, e, _, _ in req_plans]
+                )
+                row_np = np.concatenate(
+                    [np.full(k, ri, dtype=np.int64) for ri, _, _, _, _, _, k in req_plans]
+                )
+                local_pos = maybe_pin_memory(torch.from_numpy(pos_np)).to(
+                    ctx_proj.device, non_blocking=True
+                )
+                rows_t = maybe_pin_memory(torch.from_numpy(row_np)).to(
+                    ctx_proj.device, non_blocking=True
+                )
+            chunk_k, chunk_v = draft_model.precompute_context_kv(ctx_proj, local_pos)
+            self._store_context_kv_paged(chunk_k, chunk_v, rows_t, local_pos)
+
+        self._write_ctx_len(ctx_len_updates, ctx_base_updates)
+        return True
+
     def _store_prefill_context(
         self, draft_model, spec_metadata, attn_metadata, position_ids, total_target_tokens
     ):
         """The engine's context store, then one upload of the position offsets it recorded
         (``_drop_overflowing_chunk``, ``_after_context_chunk``)."""
         self._context_position_offsets = {}
-        super()._store_prefill_context(
-            draft_model, spec_metadata, attn_metadata, position_ids, total_target_tokens
-        )
+        counts = self._ctx_block_counts
+        try:
+            # The eager prefill store reads allocation bounds on the host. Reuse the counts
+            # from table preparation so it can overlap the preceding forward.
+            if self._ctx_block_counts_host is not None:
+                self._ctx_block_counts = torch.as_tensor(self._ctx_block_counts_host, device="cpu")
+            if not self._store_prefill_context_windowed(
+                draft_model, spec_metadata, attn_metadata, position_ids, total_target_tokens
+            ):
+                super()._store_prefill_context(
+                    draft_model, spec_metadata, attn_metadata, position_ids, total_target_tokens
+                )
+        finally:
+            self._ctx_block_counts = counts
         self._write_slot_values(self._ctx_position_offset, self._context_position_offsets)
 
     def _drop_overflowing_chunk(
@@ -388,7 +614,7 @@ class UnifiedDraftCacheWorkerMixin:
             return history.valid_length
         return min(history.position, self._max_ctx)
 
-    def _prepare_managed_history(self, request_ids: list[int]) -> list[int]:
+    def _prepare_managed_history(self, request_ids: list[int], num_contexts: int = 0) -> list[int]:
         """Restore newly resident histories without rewinding overlapping iterations."""
         updates = {self._dummy_slot: 0}
         offsets = {self._dummy_slot: 0}
@@ -400,13 +626,16 @@ class UnifiedDraftCacheWorkerMixin:
             and request_id < self._graph_dummy_id_floor
             and request_id not in self._ctx_kv_manager._draft_dummy_request_ids
         }
+        # DFlash metadata can recycle a slot before managed preparation. Release the
+        # native cache handle even when its request has already left the slot map.
+        for request_id in self._managed_cache_bindings.keys() - real_request_ids:
+            del self._managed_cache_bindings[request_id]
         for request_id in list(self._req_to_slot):
             if request_id not in real_request_ids:
                 slot = self._req_to_slot.pop(request_id)
                 updates[slot] = 0
                 offsets[slot] = 0
                 self._req_ctx_pos.pop(request_id, None)
-                self._managed_cache_bindings.pop(request_id, None)
                 self._free_slots.append(slot)
         for row, request_id in enumerate(request_ids):
             if request_id in real_request_ids:
@@ -418,16 +647,31 @@ class UnifiedDraftCacheWorkerMixin:
                     continue
                 history = self._ctx_kv_manager.get_draft_history(request_id)
                 updates[slot] = self._restored_ctx_len(history)
+                if (
+                    row < num_contexts
+                    and history is not None
+                    and self._ctx_kv_manager._optional_draft_group is not None
+                ):
+                    # Context stores index the absolute page table and apply RoPE at that
+                    # position, even when the first readable token is inside this chunk.
+                    updates[slot] = min(history.position, self._max_ctx)
                 self._req_ctx_pos[request_id] = history.position if history is not None else 0
                 offsets[slot] = self._req_ctx_pos[request_id] - updates[slot]
                 self._managed_cache_bindings[request_id] = cache
                 restore_rows.append(row)
-        self._write_ctx_len(updates)
+        # Metadata may have seeded a generation slot for a separate pool. Restored histories
+        # address the transferred pages at their absolute positions, starting at table column 0.
+        self._write_ctx_len(updates, dict.fromkeys(updates, 0))
         self._write_slot_values(self._ctx_position_offset, offsets)
         self._rebuild_batch_to_slot(request_ids)
-        self._managed_request_ids = tuple(
-            request_id for request_id in request_ids if request_id in real_request_ids
+        self._managed_context_ids = tuple(
+            rid for rid in request_ids[:num_contexts] if rid in real_request_ids
         )
+        self._managed_request_ids = tuple(
+            rid for rid in request_ids[num_contexts:] if rid in real_request_ids
+        )
+        if not self._managed_request_ids:
+            return restore_rows
         # Each upload owns fresh host storage. PyTorch's pinned allocator defers
         # recycling it until the asynchronous copy completes.
         self._managed_snapshot_slots[: len(self._managed_request_ids)].copy_(
@@ -471,7 +715,9 @@ class UnifiedDraftCacheWorkerMixin:
             return
         self._lazy_init_ctx_buffers(draft_model, spec_metadata, attn_metadata, manager)
         self._context_histories.clear()
-        restore_rows = self._prepare_managed_history(spec_metadata.request_ids)
+        # GQA prefill writes one entry per prompt token and knows each chunk's end on the host.
+        num_contexts = attn_metadata.num_contexts if self._ctx_kv_factor == 2 else 0
+        restore_rows = self._prepare_managed_history(spec_metadata.request_ids, num_contexts)
         self._refresh_ctx_block_tables(
             attn_metadata, attn_metadata.num_seqs, spec_metadata.request_ids
         )
@@ -479,7 +725,24 @@ class UnifiedDraftCacheWorkerMixin:
 
     def snapshot_managed_draft_history(self) -> None:
         """Publish context histories and queue this forward's device readback on the manager."""
-        if not self._has_unified_draft_cache() or not self._managed_request_ids:
+        if not self._has_unified_draft_cache():
+            return
+        window = self._ctx_kv_manager.draft_window_size
+        # Overlap can release an expired window and schedule the next chunk before sampling
+        # publishes a device snapshot. Prefill's position and valid length are already known.
+        for rid in self._managed_context_ids:
+            slot = self._req_to_slot[rid]
+            if slot in self._context_position_offsets:
+                length = self._ctx_len_host[slot]
+                position = length + self._context_position_offsets[slot]
+                if self._ctx_kv_manager._optional_draft_group is not None:
+                    previous = self._ctx_kv_manager.get_draft_history(rid)
+                    if previous is not None:
+                        length = min(length, previous.valid_length + position - previous.position)
+                self._ctx_kv_manager.set_draft_history(
+                    rid, min(length, window) if window is not None else length, position
+                )
+        if not self._managed_request_ids:
             return
         # The executor can release pages before the queued readback is published.
         # The next prepare must validate the remaining pages against the new context history.
@@ -496,7 +759,6 @@ class UnifiedDraftCacheWorkerMixin:
         slots = self._managed_snapshot_slots[: len(self._managed_request_ids)]
         lengths = self._ctx_len[slots]
         positions = lengths + self._ctx_position_offset[slots]
-        window = self._ctx_kv_manager.draft_window_size
         if window is not None:
             # A windowed draft pool keeps only the last `window` positions before
             # `position`; the decode reads no further back.
@@ -540,17 +802,41 @@ class UnifiedDraftCacheWorkerMixin:
         self, attn_metadata, num_seqs: int, request_ids: list[int] | None = None
     ) -> bool:
         """Upload this iteration's draft block table and block counts from the unified draft cache into the
-        persistent buffers (the host counts kept in ``_ctx_block_counts_host``); the engine's decode of the
-        draft block offsets otherwise.
+        persistent buffers (the host counts kept in ``_ctx_block_counts_host``); decode the metadata's
+        draft block offsets through ``decode_draft_block_table`` otherwise.
 
         In place and fixed-shape so a captured graph keeps reading the same tensor. Returns False when there is
         no table to fill.
         """
-        self._ctx_block_counts_host = None
         if self._ctx_block_tables is None or num_seqs <= 0:
             return False
         if not self._has_unified_draft_cache():
-            return super()._refresh_ctx_block_tables(attn_metadata, num_seqs)
+            self._ctx_block_counts_host = None
+            offsets_name = (
+                "kv_cache_block_offsets"
+                if self._ctx_unified_cache
+                else "draft_kv_cache_block_offsets"
+            )
+            src = getattr(attn_metadata, offsets_name, None)
+            if src is None:
+                raise RuntimeError(
+                    "DFlash: bound to the draft KV pool but "
+                    f"{type(attn_metadata).__name__} carries no "
+                    f"{offsets_name} this iteration."
+                )
+            decode_draft_block_table(
+                src[self._ctx_pool_idx, :num_seqs, 0],
+                self._ctx_block_divisor,
+                self._ctx_block_tables,
+                self._ctx_block_counts,
+                block_offset=self._ctx_block_offset,
+                extents=self._ctx_block_extents,
+            )
+            return True
+        if request_ids is None:
+            # The runner refreshed these buffers in prepare_managed_draft_cache before
+            # entering the model. The same addresses are inputs to every graph replay.
+            return True
         table = self._ctx_kv_manager.get_draft_block_table(request_ids[:num_seqs])
         # Pinned: a pageable upload would wait for the step in flight.
         table = maybe_pin_memory(table)

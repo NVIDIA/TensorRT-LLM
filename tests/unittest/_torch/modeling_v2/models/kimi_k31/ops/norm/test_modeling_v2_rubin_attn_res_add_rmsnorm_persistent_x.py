@@ -31,9 +31,9 @@ from _k31_utils import sample_cells  # noqa: E402 — needs the path declared ab
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available()
-    or torch.cuda.get_device_capability() != (10, 7)
+    or torch.cuda.get_device_capability() not in ((10, 3), (10, 7))
     or not persistent_x_available(),
-    reason="certified on sm_107 (VR200), where the CuTe DSL kernel runs",
+    reason="certified on sm_103 (GB300) and sm_107 (VR200), where the CuTe DSL kernel runs",
 )
 
 H = 7168
@@ -127,3 +127,36 @@ def test_certified_cells(cell) -> None:
         )
     else:
         assert got.codes is None and got.scales is None
+
+
+@pytest.mark.parametrize(("rows", "candidates"), [(160, 7), (192, 2), (192, 9)])
+def test_sm103_dep24_three_operand_moe_residual_fold_bitwise(rows: int, candidates: int) -> None:
+    """Verify SM103 DEP24 persistent-X MoE residual fold matches k31_moe_residual_add +
+    attn_res_add_rmsnorm_persistent_fwd bit for bit on both updated prefix and normed output."""
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.moe.moe_residual_add import (
+        k31_moe_residual_add,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.norm.attn_res_add_rmsnorm_persistent_fwd import (
+        attn_res_add_rmsnorm_persistent_fwd,
+    )
+
+    spec = dict(tokens=rows, candidates=candidates, addend=True, addend2=True)
+    prefix, routed, shared, block, res_w, rms_w, out_w = _inputs(
+        spec, 2400 + rows * 16 + candidates
+    )
+    eps = 1e-5
+    got = op(prefix, routed, shared, block, res_w, rms_w, out_w, eps, eps)
+    ref_updated = k31_moe_residual_add(prefix, routed, shared)
+    _, ref_out = attn_res_add_rmsnorm_persistent_fwd(
+        ref_updated.view(rows, 1, H),
+        None,
+        block.view(candidates - 1, rows, 1, H),
+        res_w,
+        rms_w,
+        out_w,
+        eps,
+        eps,
+    )
+    _same(got.updated, ref_updated, f"updated at rows={rows} N={candidates}")
+    _same(got.output, ref_out.view(rows, H), f"output at rows={rows} N={candidates}")
+    assert got.output_f32 is None and got.codes is None and got.scales is None

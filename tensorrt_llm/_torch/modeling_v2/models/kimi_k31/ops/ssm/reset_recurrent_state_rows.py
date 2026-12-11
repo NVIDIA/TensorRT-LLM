@@ -70,8 +70,9 @@ class ResetRecurrentStateRows(OpWrapper):
         ),
     )
     note = """
-    One Triton launch, grid (requests, ceil(row elements / 256)); stores zeros
-    with the pool's dtype into each selected row, nothing else is read or
+    One Triton launch over requests and contiguous row tiles. Each tile has
+    8192 elements for large DEP contexts and 256 otherwise. Stores zeros with
+    the pool's dtype into each selected row; nothing else is read or
     written. Rows must be contiguous within a slot (V-first [H, V, K] state,
     [3D, W - 1] convolution window); the slot stride may be padded, as the V2
     hybrid manager lays out its per-slot coalesced pools. Bitwise: the result
@@ -89,9 +90,15 @@ class ResetRecurrentStateRows(OpWrapper):
         state_indices: torch.Tensor,
         has_initial_states: torch.Tensor,
         conv_states: Optional[torch.Tensor] = None,
+        *,
+        large_context: bool = False,
     ) -> None:
         _reset_recurrent_state_rows(
-            recurrent_states, state_indices, has_initial_states, conv_states
+            recurrent_states,
+            state_indices,
+            has_initial_states,
+            conv_states,
+            large_context=large_context,
         )
 
     def reference(
@@ -100,6 +107,8 @@ class ResetRecurrentStateRows(OpWrapper):
         state_indices: torch.Tensor,
         has_initial_states: torch.Tensor,
         conv_states: Optional[torch.Tensor] = None,
+        *,
+        large_context: bool = False,
     ) -> None:
         for slot, has_init in zip(state_indices.tolist(), has_initial_states.tolist()):
             if has_init or not 0 <= slot < recurrent_states.shape[0]:

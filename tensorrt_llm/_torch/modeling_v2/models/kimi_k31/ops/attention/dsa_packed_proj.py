@@ -124,6 +124,11 @@ def _indexer_from_projections(
     )
     q_fp8, q_scale = q_out
     k_fp8, k_scale = k_out
+    if indexer.use_fp4:
+        q_fp8 = q_fp8.view(-1, indexer.n_heads, indexer.head_dim // 2)
+        q_scale = q_scale.view(-1, indexer.n_heads, 1)
+        weights = weights.float() * indexer.weight_scale_factor
+        return q_fp8, k_fp8, k_scale, weights, q_scale
     q_fp8 = q_fp8.view(-1, indexer.n_heads, indexer.head_dim)
     q_scale = q_scale.view(-1, indexer.n_heads, 1)
     weights = indexer._weight_scale(weights, q_scale)
@@ -139,13 +144,16 @@ def forward_dsa_proj_packed(
     pdl: bool,
     defer_index_quant: bool = False,
     defer_q_b: bool = False,
+    *,
+    projected_prefix: Optional[torch.Tensor] = None,
 ) -> List[torch.Tensor]:
     """``forward_dsa_proj`` on the packed hidden weight (``pack_dsa_hidden_projection`` ran on ``self``).
 
-    Same outputs: ``[q, compressed_kv, k_pe, latent_cache, q_fp8, k_fp8, k_scale, weights]``. The
-    GEMMs go through ``k31_low_m_linear`` with ``plan`` (``None``: cuBLAS); the gate block, when packed, is
-    left in ``self._k31_packed_gate_out`` for ``packed_output_gate``. Like ``forward_dsa_proj`` it neither
-    slices by the token count nor reads batch metadata (CUDA-graph safe).
+    Same outputs: ``[q, compressed_kv, k_pe, latent_cache, q_fp8, k_fp8, k_scale, weights]``.
+    DEP24 FP8-query batches of 120 or 144 rows use a grouped hidden projection (shape-only,
+    CUDA-graph safe). Other hidden projections use ``k31_low_m_linear`` with ``plan``. The gate
+    block, when packed, is retained for ``packed_output_gate``. Like ``forward_dsa_proj`` it
+    neither slices by the token count nor reads host batch metadata.
 
     With ``defer_index_quant`` the indexer's FP8 quantization, weight scaling and the latent concat are
     left to the fused prologue in Op 2 (``dsa_fp8_decode_prologue``, which also writes the index keys into
@@ -153,17 +161,45 @@ def forward_dsa_proj_packed(
     ``kpe_tail`` the packed output's columns from ``k_pe`` on (``[k_pe | wk | weights_proj (| g_proj)]``:
     one view carries both ``k_pe`` and the BF16 index weights, as custom-op outputs may not alias each
     other), ``latent_cache`` uninitialized, ``index_q`` the BF16 ``wq_b`` output ``[T, heads, 128]`` and
-    ``index_k`` the BF16 normed index key ``[T, 128]`` (its LayerNorm runs beside the kv_a norm).
+    ``index_k`` a separate ``[T, 128]`` placeholder. Op 2 reads the raw key from ``kpe_tail`` and
+    applies its LayerNorm in the quantization prologue.
 
     With ``defer_q_b`` the ``q`` output is the normed ``q_a`` ``[T, q_lora_rank]`` instead of its ``q_b``
     projection: the module runs that GEMM in Op 2 (``DeferredQB.project``, the same call), where it can overlap
     the indexer.
     """
-    del position_ids, attn_metadata  # the K3.1 MLA and indexer are position-free here
+    del (
+        position_ids,
+        attn_metadata,
+    )  # the K3.1 MLA and indexer are position-free and batch-independent here
     assert isinstance(hidden_states, torch.Tensor), "the packed path takes the BF16 layer input"
     indexer = self.mqa.indexer
     gate_rows = getattr(self, PACKED_GATE_ROWS)
-    projected = k31_low_m_linear(hidden_states, getattr(self, PACKED_HIDDEN_WEIGHT), plan, pdl)
+    if projected_prefix is None:
+        weight = getattr(self, PACKED_HIDDEN_WEIGHT)
+        if (
+            getattr(self, "_dep24_fp8_query", False)
+            and hidden_states.is_cuda
+            and hidden_states.dtype == torch.bfloat16
+            and hidden_states.is_contiguous()
+            and hidden_states.shape in ((120, 7168), (144, 7168))
+            and weight.is_cuda
+            and weight.dtype == torch.bfloat16
+            and weight.shape == (14560, 7168)
+            and weight.is_contiguous()
+            and not torch.is_grad_enabled()
+        ):
+            from ..gemm.grouped_bf16_linear import k31_grouped_bf16_linear
+
+            projected = k31_grouped_bf16_linear(
+                hidden_states, weight, groups=2 if hidden_states.shape[0] == 120 else 7
+            )
+        else:
+            projected = k31_low_m_linear(hidden_states, weight, plan, pdl)
+    else:
+        # The gate is computed on a separate stream. Op 2 only consumes the prefix columns.
+        projected = projected_prefix
+        gate_rows = 0
     sizes = [
         self.q_lora_rank,
         self.kv_lora_rank,
@@ -192,13 +228,16 @@ def forward_dsa_proj_packed(
 
     release_norm = plan is not None and pdl and _release_norm_can_use(q, self.q_a_layernorm.weight)
     if defer_index_quant:
-        (q, index_q), (compressed_kv, index_k) = maybe_execute_in_parallel(
+        (q, index_q), compressed_kv = maybe_execute_in_parallel(
             q_side,
-            lambda: (self._kv_a_layernorm(compressed_kv), indexer_k_norm(indexer, indexer_k)),
+            lambda: self._kv_a_layernorm(compressed_kv),
             self.ln_events[0],
             self.ln_events[1],
             self.aux_stream,
         )
+        # Op 2's fused FP4/FP8 prologue reads raw wk from kpe_tail and fuses K LayerNorm; this keeps
+        # the custom op's output count, shape and non-aliasing storage contract.
+        index_k = compressed_kv.new_empty((compressed_kv.shape[0], indexer.head_dim))
         # The fused prologue in Op 2 writes the latent rows; this keeps the output list's shapes.
         latent_cache = compressed_kv.new_empty(
             (compressed_kv.shape[0], compressed_kv.shape[1] + k_pe.shape[1])
@@ -214,10 +253,8 @@ def forward_dsa_proj_packed(
         self.aux_stream,
     )
     latent_cache = torch.concat([compressed_kv, k_pe], dim=-1)
-    q_fp8, k_fp8, k_scale, weights = _indexer_from_projections(
-        indexer, index_q, indexer_k, index_weights
-    )
-    return [q, compressed_kv, k_pe, latent_cache, q_fp8, k_fp8, k_scale, weights]
+    idx_outs = _indexer_from_projections(indexer, index_q, indexer_k, index_weights)
+    return [q, compressed_kv, k_pe, latent_cache, *idx_outs]
 
 
 def packed_output_gate(self, hidden_states: torch.Tensor) -> Optional[torch.Tensor]:

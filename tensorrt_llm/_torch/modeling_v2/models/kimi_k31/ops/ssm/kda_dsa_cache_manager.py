@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import os
 import sys
 from typing import TYPE_CHECKING, Optional
 
@@ -39,16 +40,39 @@ from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.ssm.kda_cache_manager i
     K31HybridCacheManager,
 )
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import Role
+from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.common import (
+    _is_disagg_context_server,
+)
 from tensorrt_llm._utils import TensorWrapper, convert_to_torch_tensor
 from tensorrt_llm.llmapi.llm_args import KvCacheConfig
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.runtime.kv_cache_manager_v2 import BufferConfig, DataRole, PageIndexMode
 
+from .kda_midchunk import KdaMidchunkCacheMixin
+
 if TYPE_CHECKING:
     from tensorrt_llm.llmapi.llm_args import SparseAttentionConfig
 
 
-class KimiK3DSAHybridCacheManager(K31HybridCacheManager):
+def _apply_k31_periodic_snapshot_env(kv_cache_config) -> None:
+    """Apply `TRTLLM_K31_PERIODIC_SNAPSHOT_INTERVAL` to `mamba_state_config` when explicitly set."""
+    if kv_cache_config is None or not getattr(kv_cache_config, "enable_block_reuse", False):
+        return
+    raw = os.environ.get("TRTLLM_K31_PERIODIC_SNAPSHOT_INTERVAL", "").strip()
+    if not raw:
+        return
+    try:
+        interval = int(raw)
+    except ValueError:
+        return
+    if interval <= 0:
+        return
+    state_cfg = getattr(kv_cache_config, "mamba_state_config", None)
+    if state_cfg is not None and int(getattr(state_cfg, "periodic_snapshot_interval", 0) or 0) == 0:
+        state_cfg.periodic_snapshot_interval = interval
+
+
+class KimiK3DSAHybridCacheManager(KdaMidchunkCacheMixin, K31HybridCacheManager):
     """Kimi K3 KDA/MLA cache plus a DSA indexer K-cache (Kimi K3.1).
 
     Kimi K3.1 adds a DeepSeek sparse-attention indexer to its MLA layers. The
@@ -70,6 +94,7 @@ class KimiK3DSAHybridCacheManager(K31HybridCacheManager):
         sparse_attention_config: Optional["SparseAttentionConfig"] = None,
         pretrained_config=None,
         model_config=None,
+        kda_midchunk_snapshots: Optional[bool] = None,
         **pool_args,
     ) -> None:
         """Build the hybrid manager with an indexer buffer per DSA layer.
@@ -80,15 +105,22 @@ class KimiK3DSAHybridCacheManager(K31HybridCacheManager):
             pretrained_config: Text config; resolves indexer sharing per layer.
                 Resolved from ``model_config`` when ``None``.
             model_config: Engine model config from ``_create_kv_cache_manager``.
+            kda_midchunk_snapshots: Whether mid-chunk KDA snapshots are enabled for this target.
             **pool_args: ``K31HybridCacheManager`` arguments; ``layer_mask``
                 marks the MLA layers.
         """
+        self._kda_checkpoints = {}
+        self._kda_fetched = set()
         if model_config is not None:
             if sparse_attention_config is None:
                 sparse_attention_config = model_config.sparse_attention_config
             if pretrained_config is None:
                 raw_config = model_config.pretrained_config
                 pretrained_config = getattr(raw_config, "text_config", None) or raw_config
+            target = getattr(model_config, "modeling_v2_target", None)
+            if kda_midchunk_snapshots is None:
+                kda_midchunk_snapshots = bool(getattr(target, "kda_midchunk_snapshots", False))
+        self._kda_midchunk_snapshots = bool(kda_midchunk_snapshots)
         if sparse_attention_config is None:
             raise ValueError("sparse_attention_config is required for the Kimi DSA cache")
         sparse_params = k31_dsa_params(
@@ -97,9 +129,9 @@ class KimiK3DSAHybridCacheManager(K31HybridCacheManager):
         )
         if not isinstance(sparse_params, K31DSAParams):
             raise ValueError("The Kimi DSA cache requires DSA sparse parameters")
-        if sparse_params.indexer_k_dtype != "fp8":
+        if sparse_params.indexer_k_dtype not in ("fp8", "fp4"):
             raise ValueError(
-                "The Kimi K3.1 DSA cache stores FP8 indexer keys; got "
+                "The Kimi K3.1 DSA cache stores FP8 or FP4 indexer keys; got "
                 f"indexer_k_dtype={sparse_params.indexer_k_dtype!r}"
             )
         layer_mask = pool_args.get("layer_mask")
@@ -110,6 +142,7 @@ class KimiK3DSAHybridCacheManager(K31HybridCacheManager):
         self.quant_block_size = 128
         self.index_head_dim = sparse_params.index_head_dim
         self.indexer_k_dtype = sparse_params.indexer_k_dtype
+        self.use_fp4 = sparse_params.indexer_k_dtype == "fp4"
         self.mla_kv_cache_residual_dim = 0
         full_indexer_mask = derive_indexer_k_cache_layer_mask(
             sparse_attention_config, pretrained_config, len(layer_mask)
@@ -122,6 +155,7 @@ class KimiK3DSAHybridCacheManager(K31HybridCacheManager):
             if is_attention and has_indexer
         )
         self._unique_primary_pool: Optional[torch.Tensor] = None
+        _apply_k31_periodic_snapshot_env(pool_args.get("kv_cache_config"))
 
         super().__init__(model_config=model_config, **pool_args)
 
@@ -163,6 +197,19 @@ class KimiK3DSAHybridCacheManager(K31HybridCacheManager):
             for converter in indexer_converters[1:]
         ):
             raise ValueError("DSA requires a uniform shared INDEX_KEY page mapping across layers")
+        self._midchunk_enabled = (
+            kda_midchunk_snapshots
+            and self.enable_block_reuse
+            and not self.is_draft
+            and _is_disagg_context_server(self.is_disagg)
+            and not self._has_cp_helix
+            and (not self.draft_layer_ids or self._draft_kv_factor == 2)
+            and self.local_num_mamba_layers > 0
+        )
+        if self._midchunk_enabled and self.mapping.pp_size > 1:
+            self._priority_stride = int(os.getenv("TRTLLM_K31_PP_SSM_PRIORITY_STRIDE", "0"))
+            if self._priority_stride < 0:
+                raise ValueError("TRTLLM_K31_PP_SSM_PRIORITY_STRIDE must be non-negative")
         self._attention_pool_id = self.layer_to_pool_mapping_dict[self._attention_local_layers[0]]
         self._num_attention_slots = self._count_attention_slots()
         self.indexer_k_cache_pool_per_layer = {
@@ -220,6 +267,7 @@ class KimiK3DSAHybridCacheManager(K31HybridCacheManager):
         max_seq_len: Optional[int] = None,
         **kwargs,
     ) -> tuple[int, int]:
+        _apply_k31_periodic_snapshot_env(kv_cache_config)
         slope, fixed_cost = super().get_cache_size_per_token(
             model_config,
             mapping,
@@ -249,6 +297,26 @@ class KimiK3DSAHybridCacheManager(K31HybridCacheManager):
                 max_batch_size * mapping.pp_size * tokens_per_block * index_bytes_per_token
             )
         return slope + index_bytes_per_token, fixed_cost
+
+    @override
+    def _num_ssm_states_per_typical_request(
+        self,
+        capacity: int,
+        kv_cache_config: KvCacheConfig,
+    ) -> int:
+        default_states = super()._num_ssm_states_per_typical_request(capacity, kv_cache_config)
+        if not kv_cache_config.enable_block_reuse:
+            return default_states
+        raw = os.environ.get("TRTLLM_K31_GPU_SSM_STATES_PER_REQUEST", "").strip()
+        if not raw:
+            return default_states
+        try:
+            override_states = int(raw)
+        except ValueError:
+            return default_states
+        if override_states <= 0:
+            return default_states
+        return min(default_states, override_states)
 
     def get_primary_pool_page_index_params(self, local_layer_idx: int) -> tuple[int, int]:
         """Return the V2 page scale and layer offset of an MLA layer's K page."""

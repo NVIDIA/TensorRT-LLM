@@ -14,7 +14,7 @@ from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper, true_fp32_matmul
 
 if IS_CUTLASS_DSL_AVAILABLE:
-    from ...kernels.moe import moe_front as _front
+    from ....kernels.moe import moe_front as _front
 else:  # pragma: no cover - the op is SM10x + CuTe DSL only
     _front = None
 

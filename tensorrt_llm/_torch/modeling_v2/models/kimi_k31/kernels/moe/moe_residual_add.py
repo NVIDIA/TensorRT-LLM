@@ -314,11 +314,28 @@ def _check(prefix: torch.Tensor, routed: torch.Tensor, shared: torch.Tensor) -> 
 
 
 def k31_moe_residual_add(
-    prefix: torch.Tensor, routed: torch.Tensor, shared: torch.Tensor
+    prefix: torch.Tensor,
+    routed: torch.Tensor,
+    shared: torch.Tensor,
+    *,
+    out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """``prefix + (routed + shared)`` (BF16 ``[M, N]``), bit-identical to the two PyTorch BF16 adds."""
     _check(prefix, routed, shared)
-    out = torch.empty_like(prefix)
+    if out is None:
+        out = torch.empty_like(prefix)
+    else:
+        if (
+            out.dtype is not torch.bfloat16
+            or out.dim() != 2
+            or not out.is_contiguous()
+            or not out.is_cuda
+            or out.shape != prefix.shape
+            or out.device != prefix.device
+        ):
+            raise ValueError(
+                "out must be a contiguous 2D BF16 CUDA tensor matching prefix shape/device"
+            )
     moe_residual_add_into(prefix, routed, shared, out)
     return out
 
