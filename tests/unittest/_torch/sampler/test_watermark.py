@@ -43,6 +43,7 @@ from tensorrt_llm.watermark.prf import (
     secondary_key,
 )
 from tensorrt_llm.watermark.sampling import (
+    condition_target_probs_,
     gumbel_sample_from_probs,
     gumbel_sample_reference,
     keyed_recovery,
@@ -244,6 +245,27 @@ class TestKernel:
         # float32 log may differ from float64 in the last place, which can flip a near tie.
         assert (actual == expected).float().mean() >= 0.97
         assert (probs.gather(1, actual.long().unsqueeze(1)) > 0).all()
+
+    def test_condition_block_targets_replays_updated_eligibility(self):
+        original = torch.tensor([0.2, 0.3, 0.5], device="cuda").expand(2, 2, 3).clone()
+        probs = original.clone()
+        seeds = torch.arange(4, device="cuda").view(2, 2)
+        active = torch.tensor([[True, True], [False, False]], device="cuda")
+        condition_target_probs_(probs, seeds, active)
+        probs.copy_(original)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            condition_target_probs_(probs, seeds, active)
+
+        # Simulate a new batch reusing the same graph buffers with an opted-out
+        # first request and a newly watermarked second request.
+        probs.copy_(original)
+        active.logical_not_()
+        seeds.add_(4)
+        graph.replay()
+        keyed = gumbel_sample_from_probs(original[1], seeds[1]).long()
+        torch.testing.assert_close(probs[0], original[0])
+        torch.testing.assert_close(probs[1], torch.nn.functional.one_hot(keyed, 3).float())
 
     @pytest.mark.parametrize("num_rows", [3, 40])
     def test_large_vocabulary_is_split_across_programs(self, num_rows):

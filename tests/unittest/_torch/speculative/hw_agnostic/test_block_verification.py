@@ -15,16 +15,24 @@
 """Block verification (Sun et al., 2024): vLLM parity, losslessness on prefix-dependent targets, degenerate rows."""
 
 import math
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
 
+from tensorrt_llm._torch.speculative import interface as interface_ops
 from tensorrt_llm._torch.speculative.block_verification import (
     block_acceptance_thresholds,
     block_verify,
     counter_uniforms,
     sample_from_weights,
 )
+from tensorrt_llm._torch.speculative.dspark import DSparkWorker
+from tensorrt_llm._torch.speculative.interface import SpecMetadata, SpeculativeDecodingMode
+from tensorrt_llm.llmapi.llm_args import AdvancedSamplingMode
+from tensorrt_llm.watermark import sampling as watermark_sampling
+from tensorrt_llm.watermark.config import WatermarkConfig
 
 # References and statistical helpers: toy prefix-conditioned models and a chi-square check.
 # A prefix table holds one next-token distribution per prefix of length 0..block, rows laid
@@ -352,6 +360,133 @@ def test_rejected_block_pads_with_minus_one_and_never_emits_a_filtered_token() -
     assert (num_accepted == 1).all()
     assert (tokens[:, 0] == 1).all()
     assert (tokens[:, 1:] == -1).all()
+
+
+@pytest.mark.cpu_only
+def test_keyed_block_target_marks_accepted_drafts_recovery_and_bonus(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The worker conditions p, preserves q, and commits the verifier's actual output."""
+    worker = DSparkWorker.__new__(DSparkWorker)
+    torch.nn.Module.__init__(worker)
+    worker._d2t = None
+    worker.force_num_accepted_tokens = 0.0
+    logits = torch.tensor([0.2, 0.3, 0.5]).log().expand(9, 3).clone()
+    target = logits.softmax(-1).view(3, 3, 3)
+    seeds = torch.arange(9, dtype=torch.int64).view(3, 3)
+    marked = torch.tensor([[True, True, True], [True, True, True], [False, False, False]])
+    keyed = watermark_sampling.gumbel_sample_reference(target.view(-1, 3), seeds.flatten())
+    keyed = keyed.view_as(seeds).long()
+    plan = SimpleNamespace(seeds=seeds, seeds_secondary=seeds + 101, active=marked)
+    handler = SimpleNamespace(plan=Mock(return_value=plan), commit=Mock())
+    metadata = SimpleNamespace(
+        watermark_ready=True,
+        watermark=SimpleNamespace(
+            config=WatermarkConfig(key=1), enabled=marked[:, 0], handler=handler
+        ),
+        spec_dec_mode=SpeculativeDecodingMode.DSPARK,
+        rejection_sample_method="block",
+        is_ragged_verify=False,
+        batch_slot_ids=torch.tensor([2, 0, 1]),
+        temperatures=torch.ones(9),
+        top_ks=torch.full((9,), torch.iinfo(torch.int32).max, dtype=torch.int32),
+        top_ps=torch.ones(9),
+        min_ps=torch.zeros(9),
+        advanced_sampling_mode=AdvancedSamplingMode.FULL,
+        request_seeds=torch.tensor([101, 203, 307]),
+        request_offsets=torch.zeros(3, dtype=torch.int64),
+        rng_accept_slot=5,
+    )
+
+    # Replace only the GPU probability/draw primitives; conditioning, worker
+    # routing, block verification, and commit dispatch execute product code.
+    def sample_reference(
+        probs: torch.Tensor, row_seeds: torch.Tensor, active: torch.Tensor
+    ) -> torch.Tensor:
+        return watermark_sampling.gumbel_sample_reference(probs, row_seeds).masked_fill(~active, -1)
+
+    def compute_probs(
+        logits: torch.Tensor,
+        temperatures: torch.Tensor,
+        top_ks: torch.Tensor,
+        top_ps: torch.Tensor,
+        min_ps: torch.Tensor,
+    ) -> torch.Tensor:
+        return (logits / temperatures[:, None]).softmax(-1)
+
+    def sample_logits(
+        logits: torch.Tensor,
+        temperatures: torch.Tensor,
+        top_ks: torch.Tensor,
+        top_ps: torch.Tensor,
+        min_ps: torch.Tensor,
+        *,
+        seed: torch.Tensor | None = None,
+        offset: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        probs = compute_probs(logits, temperatures, top_ks, top_ps, min_ps)
+        return sample_from_weights(probs, torch.full((probs.shape[0],), 0.01))
+
+    # Row 0 accepts both drafts. Row 1 accepts the first and recovers on
+    # the second. Row 2 opts out and keeps the same distribution as its draft.
+    drafts = keyed[:, :2].clone()
+    drafts[1, 1] = (drafts[1, 1] + 1) % 3
+    drafts[2] = torch.tensor([1, 2])
+    proposals = target[:, :2].clone()
+    original_proposals = proposals.clone()
+    assert (proposals > 0).all()
+    verify = worker._block_verify
+    verifier_outputs = []
+    verified_targets = []
+
+    def record_verify(
+        spec_metadata: SpecMetadata,
+        draft_tokens: torch.Tensor,
+        draft_probs: torch.Tensor,
+        target_probs: torch.Tensor,
+        seed: torch.Tensor,
+        offset: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        assert draft_probs is proposals
+        verified_targets.append(target_probs.clone())
+        result = verify(spec_metadata, draft_tokens, draft_probs, target_probs, seed, offset)
+        verifier_outputs.append(result)
+        return result
+
+    recovery = Mock(side_effect=AssertionError("Block rows must not run keyed recovery"))
+    monkeypatch.setattr(watermark_sampling, "gumbel_sample_from_probs", sample_reference)
+    monkeypatch.setattr(
+        interface_ops.fused_sampling, "fused_compute_probs_from_logits", compute_probs
+    )
+    monkeypatch.setattr(interface_ops.fused_sampling, "fused_sample_from_logits", sample_logits)
+    monkeypatch.setattr(interface_ops, "keyed_recovery", recovery)
+    monkeypatch.setattr(worker, "_block_verify", record_verify)
+
+    tokens, counts = worker._sample_and_accept_draft_tokens_rejection(
+        logits, drafts, proposals, 0, 3, metadata
+    )
+
+    torch.testing.assert_close(tokens[0].long(), keyed[0])
+    torch.testing.assert_close(tokens[1, :2].long(), keyed[1, :2])
+    assert counts.tolist() == [3, 2, 3]
+    assert tokens[1, 2] == -1
+    assert tokens[2].tolist() == [1, 2, 0]
+    torch.testing.assert_close(proposals, original_proposals, rtol=0, atol=0)
+    assert len(verifier_outputs) == len(verified_targets) == 1
+    torch.testing.assert_close(verified_targets[0][2], target[2])
+    handler.plan.assert_called_once()
+    planned_slots, planned_enabled, planned_drafts = handler.plan.call_args.args
+    torch.testing.assert_close(planned_slots, metadata.batch_slot_ids)
+    torch.testing.assert_close(planned_enabled, metadata.watermark.enabled)
+    assert planned_drafts is drafts
+    handler.commit.assert_called_once()
+    committed_plan, committed_tokens, committed_counts = handler.commit.call_args.args
+    assert committed_plan is plan
+    torch.testing.assert_close(committed_tokens, verifier_outputs[0][0])
+    torch.testing.assert_close(committed_counts, verifier_outputs[0][1])
+    torch.testing.assert_close(tokens, committed_tokens)
+    torch.testing.assert_close(counts, committed_counts)
+    recovery.assert_not_called()
 
 
 @pytest.mark.cpu_only

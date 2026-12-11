@@ -55,7 +55,8 @@ if IS_FLASHINFER_AVAILABLE:
 from tensorrt_llm.llmapi.llm_args import (AdvancedSamplingMode,
                                           RejectionSampleMethod)
 
-from ...watermark.sampling import gumbel_sample_from_probs, keyed_recovery
+from ...watermark.sampling import (condition_target_probs_,
+                                   gumbel_sample_from_probs, keyed_recovery)
 from ..pyexecutor.sampler import penalties as penalty_ops
 from ..pyexecutor.sampler.ops import custom as fused_sampling
 from ..pyexecutor.sampler.ops import flashinfer as flashinfer_sampling
@@ -3743,12 +3744,32 @@ class SpecWorkerBase(nn.Module, ABC):
                 batch_size,
                 slot=spec_metadata.rng_accept_slot)
 
-            if spec_metadata.rejection_sample_method == "block":
+            use_block = spec_metadata.rejection_sample_method == "block"
+            if use_block:
                 # Ragged layouts come only from DSpark confidence scheduling,
                 # which admits no request this path verifies, and the config
                 # rejects 'block' with it.
                 assert not is_ragged, (
                     "block verification of a ragged verify layout")
+                if _watermark_active(spec_metadata):
+                    config = spec_metadata.watermark.config
+                    if (not spec_metadata.spec_dec_mode.is_dspark()
+                            or config.algorithm != "gumbel"
+                            or config.allow_target_only_watermarking):
+                        raise ValueError(
+                            "Block verification requires full Gumbel watermarking with DSpark"
+                        )
+                    _, generation_plan = self._plan_watermark(
+                        spec_metadata,
+                        num_contexts,
+                        batch_size,
+                        draft_tokens,
+                        plan_contexts=False)
+                    # The verifier consumes the keyed target law with the
+                    # original proposal. Its emitted token already follows
+                    # the block residual or bonus distribution.
+                    condition_target_probs_(target_probs, generation_plan.seeds,
+                                            generation_plan.active)
                 gen_accepted, gen_num_accepted = self._block_verify(
                     spec_metadata, full_draft_tokens, full_draft_probs,
                     target_probs, seed, offset)
@@ -3761,7 +3782,7 @@ class SpecWorkerBase(nn.Module, ABC):
                     offset=offset,
                 )
 
-            if _watermark_active(spec_metadata):
+            if _watermark_active(spec_metadata) and not use_block:
                 # The kernel decides which drafts are accepted and draws the token that
                 # follows them. Redraw that token under the watermark's second key so the
                 # output distribution stays the target's (see keyed_recovery).

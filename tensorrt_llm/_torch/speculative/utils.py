@@ -21,7 +21,8 @@ from ..pyexecutor.config_utils import (is_glm5_next, is_nemotron_hybrid,
                                        match_nemotron_h_layer_types)
 from ..pyexecutor.sampler import TorchSampler
 from ..pyexecutor.sampler.watermark import WatermarkSpecState
-from ..speculative.interface import SpecMetadata
+from ..speculative.interface import (SpecMetadata,
+                                     get_force_num_accepted_tokens_float)
 from .dflash import DFlashSpecMetadata, DFlashWorker
 from .draft_target import (DraftTargetOneModelSpecMetadata,
                            DraftTargetOneModelWorker)
@@ -346,6 +347,13 @@ def get_spec_metadata(spec_config,
                       num_seq_slots=None,
                       temperature_only_graphs=False,
                       watermark_config=None):
+    if (watermark_config is not None and spec_config.spec_dec_mode.is_dspark()):
+        # Hub checkpoints are resolved after LLM-argument validation. Recheck
+        # the deployment capability before allocating watermark state.
+        reason = _dspark_block_watermark_unsupported_reason(
+            spec_config, watermark_config)
+        if reason is not None:
+            raise ValueError(reason)
     metadata = _build_spec_metadata(spec_config,
                                     model_config,
                                     max_num_requests,
@@ -667,6 +675,42 @@ def get_spec_resource_manager(model_engine):
     return None
 
 
+def _dspark_block_watermark_unsupported_reason(
+        spec_config, watermark_config) -> Optional[str]:
+    """Why a DSpark deployment cannot use the conditional keyed block target.
+
+    The embedded-drafter probe is the same capability used to select the
+    worker. It is re-evaluated after a hub checkpoint becomes a local path.
+    """
+    if (watermark_config.algorithm != "gumbel"
+            or watermark_config.allow_target_only_watermarking):
+        return ("DSpark block watermarking requires algorithm='gumbel' and "
+                "allow_target_only_watermarking=False.")
+    if (not spec_config.use_rejection_sampling
+            or spec_config.rejection_sample_method != "block"):
+        return ("Full DSpark watermarking requires use_rejection_sampling=True "
+                "and rejection_sample_method='block'.")
+    if (spec_config.speculative_model is None
+            or spec_config.draft_is_embedded_in_target):
+        return ("Full DSpark watermarking requires a standalone drafter "
+                "checkpoint; a drafter embedded in the target is unsupported.")
+    if (spec_config.max_draft_len is None or spec_config.max_draft_len <= 0
+            or spec_config.draft_len_schedule is not None
+            or spec_config.max_concurrency is not None
+            or spec_config.enable_confidence_scheduling):
+        return ("Full DSpark watermarking requires a fixed positive draft "
+                "length without draft_len_schedule, max_concurrency or "
+                "confidence scheduling.")
+    if (getattr(spec_config, "use_dynamic_tree", False) or getattr(
+            spec_config, "use_relaxed_acceptance_for_thinking", False)):
+        return ("Full DSpark watermarking does not support dynamic trees or "
+                "relaxed acceptance for thinking.")
+    if get_force_num_accepted_tokens_float() != 0.0:
+        return ("Full DSpark watermarking does not support forced speculative "
+                "acceptance. Unset TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS.")
+    return None
+
+
 def _watermark_unsupported_reason(spec_config,
                                   watermark_config=None) -> Optional[str]:
     """Why text watermarking cannot be served by this one-model configuration, or None.
@@ -676,8 +720,17 @@ def _watermark_unsupported_reason(spec_config,
     acceptance commits non-matching tokens, so neither is supported. Rejection sampling
     accepts drafts that the target did not sample: it needs either dual-key watermarking
     (the drafts are drawn under one key, the token after the accepted prefix under a second
-    one) or the explicit opt-in to leave accepted drafts unmarked.
+    one), the explicit opt-in to leave accepted drafts unmarked, or the
+    conditional keyed target used by standalone fixed-length DSpark blocks.
     """
+    if watermark_config is not None:
+        if spec_config.spec_dec_mode.is_dspark():
+            return _dspark_block_watermark_unsupported_reason(
+                spec_config, watermark_config)
+        if getattr(spec_config, "rejection_sample_method",
+                   "standard") == "block":
+            return ("Text watermarking with block verification is supported "
+                    "only for standalone fixed-length DSpark.")
     if _is_effective_dynamic_tree(spec_config):
         return (
             "Text watermarking is not supported with tree (dynamic tree) speculative "
