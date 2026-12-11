@@ -198,7 +198,7 @@ whether or not the record is sound.
 
 `L0_MergeRequest.groovy` decides pipeline-level eligibility and `isCbtsStage()` decides each stage:
 
-- enabled by the `ENABLE_CBTS_COVERAGE` switch
+- official post-merge pipeline only (`ENABLE_CBTS_COVERAGE && JOB_NAME ==~ /.*PostMerge.*/`)
 - not a perf stage, a Ray stage (`-Ray-` in the name), or a TensorRT / CPP stage
 - single-GPU and single-node multi-GPU stages, including pre-merge-labeled stages run there
 - multi-node stages excluded
