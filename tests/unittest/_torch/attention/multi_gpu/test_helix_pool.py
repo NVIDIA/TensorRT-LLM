@@ -218,6 +218,8 @@ def test_mpi_worker_initializer_replaces_process_state(tmp_path: Path) -> None:
     worker_path = ("worker-path",)
 
     with _isolated_worker_process_state(cuda_device=None):
+        os.environ.pop("TLLM_JIT_SHARE_PROCESS", None)
+        os.environ.pop("TRTLLM_FLASHINFER_WORKSPACE_MANAGED", None)
         os.environ["STALE_PARENT_VALUE"] = "stale"
         _initialize_mpi_worker(
             worker_path,
@@ -230,6 +232,43 @@ def test_mpi_worker_initializer_replaces_process_state(tmp_path: Path) -> None:
         assert dict(os.environ) == {"EXPECTED_PARENT_VALUE": "current"}
         assert os.getcwd() == str(worker_directory)
         assert tempfile.tempdir == worker_temp
+
+
+def test_mpi_worker_initializer_preserves_process_local_runtime_state(tmp_path: Path) -> None:
+    worker_directory = tmp_path / "worker"
+    worker_directory.mkdir()
+
+    with _isolated_worker_process_state(cuda_device=None):
+        os.environ.update(
+            {
+                "FLASHINFER_WORKSPACE_BASE": "/worker/flashinfer",
+                "STALE_PARENT_VALUE": "stale",
+                "TLLM_JIT_SHARE_DIR": "/worker/jit",
+                "TLLM_JIT_SHARE_PROCESS": "worker-process",
+                "TLLM_JIT_SHARE_WAIT_S": "stale-control",
+                "TRTLLM_FLASHINFER_WORKSPACE_MANAGED": "1",
+            }
+        )
+        _initialize_mpi_worker(
+            ("worker-path",),
+            (
+                ("EXPECTED_PARENT_VALUE", "current"),
+                ("FLASHINFER_WORKSPACE_BASE", "/parent/flashinfer"),
+                ("TLLM_JIT_SHARE_DIR", "/parent/jit"),
+                ("TLLM_JIT_SHARE_PROCESS", "parent-process"),
+                ("TLLM_JIT_SHARE_WAIT_S", "parent-control"),
+            ),
+            str(worker_directory),
+            None,
+        )
+
+        assert os.environ["EXPECTED_PARENT_VALUE"] == "current"
+        assert os.environ["FLASHINFER_WORKSPACE_BASE"] == "/worker/flashinfer"
+        assert os.environ["TRTLLM_FLASHINFER_WORKSPACE_MANAGED"] == "1"
+        assert os.environ["TLLM_JIT_SHARE_DIR"] == "/worker/jit"
+        assert os.environ["TLLM_JIT_SHARE_PROCESS"] == "worker-process"
+        assert os.environ["TLLM_JIT_SHARE_WAIT_S"] == "parent-control"
+        assert "STALE_PARENT_VALUE" not in os.environ
 
 
 def test_create_mpi_pool_waits_for_worker_process_exit(
