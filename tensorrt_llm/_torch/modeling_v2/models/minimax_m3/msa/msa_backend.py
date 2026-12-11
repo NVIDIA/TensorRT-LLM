@@ -67,6 +67,7 @@ from tensorrt_llm.bindings import DataType
 from tensorrt_llm.logger import logger
 from tensorrt_llm.models.modeling_utils import QuantConfig
 
+from .kernels import msa_v1_indexer
 from .kernels.msa_utils import (
     MSA_REQUIRED_HEAD_DIM,
     MSA_REQUIRED_TOPK,
@@ -295,6 +296,9 @@ class MiniMaxM31MsaSparseAttentionMetadata(_StockMsaMetadata):
     # DECODE_NVFP4_READER: (rows, tiles, workspace) of the Q8KV4 decode reader's history scheduler for this forward's
     # pure-decode rows (None: not built yet this forward); see msa_nvfp4_decode_workspace.
     _msa_nvfp4_decode_ws: Optional[Tuple[int, int, torch.Tensor]] = None
+    # The MSA-v1 Q8KV4 decode-indexer plan over this step's generation rows (NVFP4 index-K, after a target armed the
+    # plans with msa_v1_indexer.arm_decode_plans); see msa_q8kv4_plan.
+    _msa_q8kv4_plan: Optional["msa_v1_indexer.Q8KV4Plan"] = None
     # TAIL_FILL_IN_FORWARD: the first msa_out_cache_loc row past this step's live slots (None: prepare() filled it).
     _msa_tail_start: Optional[int] = None
     # Inputs for on_update_kv_lens: each query token's request row and offset
@@ -309,6 +313,9 @@ class MiniMaxM31MsaSparseAttentionMetadata(_StockMsaMetadata):
     # _msa_fields_ready marks that the current step's buffers are populated.
     _msa_buffers_ready: bool = False
     _msa_fields_ready: bool = False
+    # Whether this step's slot mapping skips building its page tables on the device; a model whose forwards read
+    # only the host block ids and the staged slots sets it.
+    _msa_lean_tables: bool = False
     # Sparse geometry the plans need.
     _msa_params: Optional[MiniMaxM3SparseMetadataParams] = None
     # This step's fmha_sm100 plans, plain tuples with no graph-stable buffers
@@ -1241,6 +1248,7 @@ class MiniMaxM31MsaSparseAttentionMetadata(_StockMsaMetadata):
         self._msa_prefill_n_valid_blocks = None
         self._msa_prefill_identity = None
         self._msa_short_ok = False
+        self._msa_q8kv4_plan = None
         if not self._msa_fields_ready:
             return
         # Geometry is captured in __post_init__; skip when it is unavailable.
@@ -1274,6 +1282,7 @@ class MiniMaxM31MsaSparseAttentionMetadata(_StockMsaMetadata):
             # Packed but never skipped: on_update_kv_lens rewrites this buffer on the device.
             step_inputs.copy_(self.msa_n_valid_blocks[:total_q], n_valid.to(torch.int32))
             self._stage_msa_short_table(n_valid, params)
+            self._stage_nvfp4_decode_plan(num_index_heads)
             return
 
         fmha_sm100 = require_msa_module()
@@ -1323,6 +1332,17 @@ class MiniMaxM31MsaSparseAttentionMetadata(_StockMsaMetadata):
         proxy_rows = None if short_prefill else self._msa_proxy_plan_rows()
         # Bound here, so the deferred build below reads this step's page table, policy and kwargs rule.
         step_kv_indices = self.msa_kv_indices
+        nvfp4_proxy = proxy_rows is not None and self._msa_index_k_is_nvfp4()
+        if nvfp4_proxy:
+            # NVFP4 index-K: the proxy reads the gathered E4M3 copy of the step's pages (run_indexer), whose page i
+            # holds msa_kv_indices[i]. Its page table is the identity over the proxy rows' pages, and a segmented plan
+            # derives its table from that identity, not from the pool page ids.
+            num_pages = int(
+                ((kv_lens_cpu[: proxy_rows[1]].long() + page_size - 1) // page_size).sum()
+            )
+            step_kv_indices = torch.arange(
+                num_pages, dtype=torch.int32, device=self.msa_kv_indices.device
+            )
         proxy_kwargs = self._msa_proxy_plan_kwargs
 
         def build_proxy_plans() -> tuple:
@@ -1338,7 +1358,7 @@ class MiniMaxM31MsaSparseAttentionMetadata(_StockMsaMetadata):
             if segmented:
                 plan, plan_kv_indices = segmented
             else:
-                plan_kv_indices = None
+                plan_kv_indices = step_kv_indices if nvfp4_proxy else None
                 plan = plan_for(
                     proxy_rows,
                     num_qo_heads=num_index_heads,
@@ -1394,6 +1414,63 @@ class MiniMaxM31MsaSparseAttentionMetadata(_StockMsaMetadata):
                 ar = torch.arange(topk, dtype=torch.int32, device=dev_buf.device)
                 table = torch.where(ar[None, :] < dev_buf[:total_q, None], ar[None, :], -1)
                 self._msa_prefill_identity = table
+        self._stage_nvfp4_decode_plan(num_index_heads)
+
+    def _msa_index_k_is_nvfp4(self) -> bool:
+        """Whether the cache manager stores NVFP4 index-K (indexer_kv_dtype='nvfp4')."""
+        return str(getattr(self.kv_cache_manager, "indexer_kv_dtype", "")) == "nvfp4"
+
+    def _stage_nvfp4_decode_plan(self, num_index_heads: int) -> None:
+        """Look up (or build, outside capture) the Q8KV4 plan for this step's generation rows: only with NVFP4
+        index-K, a generation span and the plans armed by a target (msa_v1_indexer.arm_decode_plans)."""
+        span = self._msa_decode_span
+        if (
+            span is None
+            or not msa_v1_indexer.decode_plans_armed()
+            or not self._msa_index_k_is_nvfp4()
+        ):
+            return
+        row_first, row_last = int(span.row_first), int(self.num_seqs)
+        block_table = self.msa_block_table[row_first:row_last]
+        seq_lens = self.msa_seq_lens_cuda[row_first:row_last]
+        params = self._msa_params
+        num_kv_heads = params.sharded_head_counts(self.mapping)[1] if params is not None else 0
+        if not msa_v1_indexer.q8kv4_supported(
+            num_heads=int(num_index_heads),
+            num_kv_heads=int(num_kv_heads),
+            query_len=int(span.query_len),
+            max_pages=int(block_table.shape[1]),
+            device=block_table.device,
+        ):
+            raise RuntimeError(
+                "MiniMax-M3 NVFP4 index-K scores generation rows with the MSA-v1 Q8KV4 indexer, which does not "
+                f"serve {num_index_heads} index head(s) over {num_kv_heads} KV head(s), {span.query_len} query "
+                f"tokens and {int(block_table.shape[1])} pages on this device."
+            )
+        self._msa_q8kv4_plan = msa_v1_indexer.get_or_plan(
+            self.fmha_plan_caches.setdefault(msa_v1_indexer.PLAN_CACHE_KEY, {}),
+            block_table=block_table,
+            seq_lens=seq_lens,
+            query_len=int(span.query_len),
+            num_heads=int(num_index_heads),
+        )
+
+    @property
+    def msa_q8kv4_plan(self) -> Optional["msa_v1_indexer.Q8KV4Plan"]:
+        """This step's Q8KV4 plan over its generation rows (None unless _stage_nvfp4_decode_plan staged one)."""
+        return self._msa_q8kv4_plan
+
+    def msa_idx_k_nvfp4(self, layer_idx: int) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
+        """NVFP4 index-K (E2M1 rows, E4M3 scales) of a sparse layer, or None unless its index-K cache is NVFP4."""
+        from .kernels import nvfp4_index_k
+
+        cache = self.msa_idx_k_cache(layer_idx)
+        if not nvfp4_index_k.is_nvfp4_index_cache(cache):
+            return None
+        if int(cache.shape[1]) != 1:
+            # The NHD view of the single index head: [pages, 128, 1, 72], the same bytes.
+            cache = cache.transpose(1, 2)
+        return msa_v1_indexer.split_nvfp4_index_k(cache)
 
     def _build_msa_fields(self) -> None:
         """Populate the MSA cache-write buffers for this step.
@@ -1435,7 +1512,7 @@ class MiniMaxM31MsaSparseAttentionMetadata(_StockMsaMetadata):
             qo_offset_cpu=qo_offset_cpu,
             device=cache_device,
             # Only out_cache_loc and the host block ids are read here; stage the slots straight from the host.
-            device_tables=not h2d_cache.enabled(),
+            device_tables=not (h2d_cache.enabled() or self._msa_lean_tables),
         )
         out_cache_loc = mapping.out_cache_loc
         # Only fmha_sm100 reads the flattened page table (the decode kernels
@@ -1943,7 +2020,9 @@ class MiniMaxM31MsaSparseAttention(_StockMsaAttention):
         # NVFP4 replaces both page tables with ones addressing its gathered copy; the stock path reads them as staged
         # (after the prefill scorer hook below: under MSA_LAZY_PROXY_PLAN that read builds the step's proxy plan).
         step_block_table = None
-        kv_indices = None
+        # NVFP4: the gathered copy's flattened page table (the prefill scorer hook's); the proxy plan keeps the table
+        # prepare() staged for that copy (msa_prefill_proxy_kv_indices).
+        gathered_kv_indices = None
         # DECODE_NVFP4_READER: a pure-decode step has no context rows to gather; the Q8KV4 decode reader scores its
         # generation rows straight from the NVFP4 pages below, under CUDA graph capture too.
         decode_reader = configured_for_nvfp4 and span is not None and span.row_first == 0
@@ -1976,7 +2055,7 @@ class MiniMaxM31MsaSparseAttention(_StockMsaAttention):
             key = (rows, bt.data_ptr())
             cached = None if _NVFP4_STEP_CACHE_OFF else getattr(metadata, "_nvfp4_step_pages", None)
             if cached is None or cached[0] is not kvl or cached[1] != key:
-                page_ids, kv_indices, step_block_table = nvfp4_index_k.compact_step_pages(
+                page_ids, compact_kv_indices, step_block_table = nvfp4_index_k.compact_step_pages(
                     bt, kvl, rows
                 )
                 gather_out = torch.empty(
@@ -1984,10 +2063,10 @@ class MiniMaxM31MsaSparseAttention(_StockMsaAttention):
                     dtype=torch.float8_e4m3fn,
                     device=bt.device,
                 )
-                cached = (kvl, key, page_ids, kv_indices, step_block_table, gather_out)
+                cached = (kvl, key, page_ids, compact_kv_indices, step_block_table, gather_out)
                 if not _NVFP4_STEP_CACHE_OFF:
                     metadata._nvfp4_step_pages = cached
-            _, _, page_ids, kv_indices, step_block_table, gather_out = cached
+            _, _, page_ids, gathered_kv_indices, step_block_table, gather_out = cached
             idx_k_cache = nvfp4_index_k.gather_fp8(idx_k_cache, page_ids, gather_out)
         else:
             mix_reader = False
@@ -2007,13 +2086,12 @@ class MiniMaxM31MsaSparseAttention(_StockMsaAttention):
                 metadata.msa_qo_lens_cpu,
                 metadata.msa_kv_lens_cpu,
                 metadata.msa_qo_offset_cpu,
-                kv_indices if kv_indices is not None else metadata.msa_kv_indices,
+                gathered_kv_indices if gathered_kv_indices is not None else metadata.msa_kv_indices,
                 None if n_valid_blocks is None else n_valid_blocks[:num_tokens],
             )
             if table is not None:
                 return table
-        if kv_indices is None:
-            kv_indices = metadata.msa_prefill_proxy_kv_indices
+        kv_indices = metadata.msa_prefill_proxy_kv_indices
         block_table = None
         seq_lens_cuda = None
         decode_query_len = None

@@ -277,6 +277,12 @@ class MiniMaxM3MsaSparseAttentionMetadata(TrtllmAttentionMetadata):
     # Set once per step by _set_decode_span(), ahead of every other preparation
     # step; see msa_decode_span.
     _msa_decode_span: Optional[MsaDecodeSpan] = None
+    # NVFP4 index-K (a cache manager with index_k_is_nvfp4): the MSA-v1 Q8KV4 decode-indexer plan over this step's
+    # generation rows (see msa_q8kv4_plan), and the pool pages the context proxy reads with the workspace their E4M3
+    # copy lives in (see msa_dequantize_proxy_index_k).
+    _msa_q8kv4_plan: Optional[object] = None
+    _msa_idx_k_dequant_src: Optional[torch.Tensor] = None
+    _msa_idx_k_dequant_ws: Optional[object] = None
     # See msa_max_kv_len.
     _msa_max_kv_len: int = 0
     # See msa_worst_case_max_k_tiles.
@@ -997,7 +1003,8 @@ class MiniMaxM3MsaSparseAttentionMetadata(TrtllmAttentionMetadata):
         casts Q to the cache dtype, so the cache decides what the scorer sees.
         """
         indexer_kv_dtype = str(getattr(self.kv_cache_manager, "indexer_kv_dtype", "bf16"))
-        return torch.float8_e4m3fn if indexer_kv_dtype == "fp8" else torch.bfloat16
+        # NVFP4 index-K is scored against E4M3 index Q (Q8KV4, and the proxy over its E4M3 copy).
+        return torch.float8_e4m3fn if indexer_kv_dtype in ("fp8", "nvfp4") else torch.bfloat16
 
     def _cutedsl_indexer_supported(
         self, *, num_index_heads: int, page_size: int, decode_query_len: int
@@ -1152,6 +1159,8 @@ class MiniMaxM3MsaSparseAttentionMetadata(TrtllmAttentionMetadata):
         self._msa_prefill_n_valid_blocks = None
         self._msa_prefill_identity = None
         self._msa_short_ok = False
+        self._msa_q8kv4_plan = None
+        self._msa_idx_k_dequant_src = None
         if not self._msa_fields_ready:
             return
         # Geometry is captured in __post_init__; skip when it is unavailable.
@@ -1185,6 +1194,8 @@ class MiniMaxM3MsaSparseAttentionMetadata(TrtllmAttentionMetadata):
             # Packed but never skipped: on_update_kv_lens rewrites this buffer on the device.
             step_inputs.copy_(self.msa_n_valid_blocks[:total_q], n_valid.to(torch.int32))
             self._stage_msa_short_table(n_valid, params)
+            if self._msa_index_k_is_nvfp4():
+                self._stage_nvfp4_decode_plan(num_index_heads)
             return
 
         fmha_sm100 = require_msa_module()
@@ -1230,13 +1241,21 @@ class MiniMaxM3MsaSparseAttentionMetadata(TrtllmAttentionMetadata):
         # A short pure-prefill step selects every valid block, so it needs none.
         # Otherwise its rows are a batch prefix, so their pages prefix msa_kv_indices.
         proxy_rows = None if short_prefill else self._msa_proxy_plan_rows()
+        nvfp4_index_k = self._msa_index_k_is_nvfp4()
+        # NVFP4 index-K: the proxy reads an E4M3 copy of just its rows' pages, whose page i holds pool page
+        # msa_kv_indices[i]; it addresses that copy through the identity table.
+        proxy_kv_indices = (
+            self._stage_nvfp4_proxy_pages(proxy_rows, kv_lens_cpu, page_size)
+            if nvfp4_index_k and proxy_rows is not None
+            else self.msa_kv_indices
+        )
         segmented = proxy_rows is not None and segmented_proxy_plan(
             fmha_sm100,
             qo_lens_cpu[: proxy_rows[1]],
             qo_offset_cpu[: proxy_rows[1]],
             num_index_heads=num_index_heads,
             page_size=page_size,
-            kv_indices=self.msa_kv_indices,
+            kv_indices=proxy_kv_indices,
         )
         if segmented:
             self._msa_prefill_proxy_plan, self._msa_prefill_proxy_kv_indices = segmented
@@ -1247,6 +1266,12 @@ class MiniMaxM3MsaSparseAttentionMetadata(TrtllmAttentionMetadata):
                 num_kv_heads=1,
                 output_maxscore=True,
             )
+            if proxy_kv_indices is not self.msa_kv_indices:
+                # The plain plan reads the compact copy: it must address it with the identity table, not through
+                # the pool page ids of msa_kv_indices.
+                self._msa_prefill_proxy_kv_indices = proxy_kv_indices
+        if nvfp4_index_k:
+            self._stage_nvfp4_decode_plan(num_index_heads)
         attn_rows = self._msa_attn_plan_rows()
         # Sparse layers: kv_block_num=topk limits attention to top-k blocks.
         # NVFP4 sparse layers run the MSA CSR kernel, which takes no plan.
@@ -1508,6 +1533,81 @@ class MiniMaxM3MsaSparseAttentionMetadata(TrtllmAttentionMetadata):
         # apart so the clamp stays fixed however often the hook runs.
         step_inputs.copy_(self.msa_kv_lens_staged[:batch_size], kv_lens_cpu)
         self._msa_fields_ready = True
+
+    def _msa_index_k_is_nvfp4(self) -> bool:
+        """Whether the cache manager stores NVFP4 index-K and serves its (data, scale) views."""
+        return bool(getattr(self.kv_cache_manager, "index_k_is_nvfp4", False))
+
+    def _stage_nvfp4_proxy_pages(
+        self, proxy_rows: Tuple[int, int], kv_lens_cpu: torch.Tensor, page_size: int
+    ) -> torch.Tensor:
+        """Stage the pool pages the proxy reads for rows [0, proxy_rows[1]) and return the page table that
+        addresses their E4M3 copy: an identity over the rows' pages, which msa_kv_indices lists first,
+        ceil(kv_len / page_size) per row."""
+        from .kernels import msa_v1_indexer
+
+        num_pages = int(((kv_lens_cpu[: proxy_rows[1]].long() + page_size - 1) // page_size).sum())
+        device = self.msa_kv_indices.device
+        if self._msa_idx_k_dequant_ws is None:
+            self._msa_idx_k_dequant_ws = msa_v1_indexer.DequantWorkspace()
+        self._msa_idx_k_dequant_ws.pages(num_pages, device)
+        self._msa_idx_k_dequant_src = self.msa_kv_indices[:num_pages]
+        return self._msa_idx_k_dequant_ws.identity(num_pages, device)[:num_pages]
+
+    def _stage_nvfp4_decode_plan(self, num_index_heads: int) -> None:
+        """Look up (or build, outside capture) the Q8KV4 plan for this step's generation rows."""
+        from .kernels import msa_v1_indexer
+
+        span = self._msa_decode_span
+        if span is None:
+            return
+        row_first, row_last = int(span.row_first), int(self.num_seqs)
+        block_table = self.msa_block_table[row_first:row_last]
+        seq_lens = self.msa_seq_lens_cuda[row_first:row_last]
+        params = self._msa_params
+        num_kv_heads = params.sharded_head_counts(self.mapping)[1] if params is not None else 0
+        if not msa_v1_indexer.q8kv4_supported(
+            num_heads=int(num_index_heads),
+            num_kv_heads=int(num_kv_heads),
+            query_len=int(span.query_len),
+            max_pages=int(block_table.shape[1]),
+            device=block_table.device,
+        ):
+            raise RuntimeError(
+                "MiniMax-M3 NVFP4 index-K scores generation rows with the MSA-v1 Q8KV4 indexer, which does not "
+                f"serve {num_index_heads} index head(s) over {num_kv_heads} KV head(s), {span.query_len} query "
+                f"tokens and {int(block_table.shape[1])} pages on this device."
+            )
+        self._msa_q8kv4_plan = msa_v1_indexer.get_or_plan(
+            self.fmha_plan_caches.setdefault(msa_v1_indexer.PLAN_CACHE_KEY, {}),
+            block_table=block_table,
+            seq_lens=seq_lens,
+            query_len=int(span.query_len),
+            num_heads=int(num_index_heads),
+        )
+
+    @property
+    def msa_q8kv4_plan(self) -> Optional[object]:
+        """This step's Q8KV4 plan (msa_v1_indexer.Q8KV4Plan) over its generation rows (NVFP4 index-K only)."""
+        return self._msa_q8kv4_plan
+
+    def msa_dequantize_proxy_index_k(self, data: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
+        """Dequantize the pages the context proxy reads (see _stage_nvfp4_proxy_pages) to E4M3."""
+        from .kernels import msa_v1_indexer
+
+        src = self._msa_idx_k_dequant_src
+        if src is None or self._msa_idx_k_dequant_ws is None:
+            raise RuntimeError(
+                "MiniMax-M3 NVFP4 index-K: prepare() staged no proxy pages for this step's context rows."
+            )
+        workspace = self._msa_idx_k_dequant_ws.pages(int(src.shape[0]), src.device)
+        return msa_v1_indexer.dequantize_index_k_pages(data, scale, src, workspace)
+
+    def msa_idx_k_nvfp4(self, layer_idx: int) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
+        """NVFP4 index-K (E2M1 rows, E4M3 scales) of a sparse layer, or None unless the cache stores NVFP4."""
+        if not self._msa_index_k_is_nvfp4():
+            return None
+        return self.kv_cache_manager.get_index_k_nvfp4_buffers(layer_idx)
 
     def msa_idx_k_cache(self, layer_idx: int) -> torch.Tensor:
         """Return the paged index-K cache in the HND layout MSA consumes."""
@@ -1777,8 +1877,17 @@ class MiniMaxM3MsaSparseAttention(TrtllmAttention):
         # scorer and cache writer below both honor their source strides.
         idx_q_view = idx_q.view(num_tokens, config.num_index_heads, config.sparse_index_dim)
         idx_k_cache = metadata.msa_idx_k_cache(self.layer_idx)
-        configured_for_fp8 = self.indexer_kv_dtype == "fp8"
-        expected_cache_dtype = torch.float8_e4m3fn if configured_for_fp8 else torch.bfloat16
+        configured_for_nvfp4 = self.indexer_kv_dtype == "nvfp4"
+        # NVFP4 index-K takes the FP8 indexer's contract (E4M3 index-Q, a cache the fused producer populated); its
+        # raw pages are uint8, scored by the MSA-v1 Q8KV4 indexer (_select_nvfp4).
+        configured_for_fp8 = self.indexer_kv_dtype == "fp8" or configured_for_nvfp4
+        expected_cache_dtype = (
+            torch.uint8
+            if configured_for_nvfp4
+            else torch.float8_e4m3fn
+            if configured_for_fp8
+            else torch.bfloat16
+        )
         if idx_k_cache.dtype != expected_cache_dtype:
             raise ValueError(
                 "MiniMax-M3 index-K cache dtype does not match indexer_kv_dtype="
@@ -1821,6 +1930,12 @@ class MiniMaxM3MsaSparseAttention(TrtllmAttention):
             # Short pure-prefill step: every token selects all its valid blocks (staged once per step).
             num_kv_heads = int(self.indexer.config.num_kv_heads)
             return identity.unsqueeze(1).expand(num_tokens, num_kv_heads, int(identity.shape[1]))
+        if configured_for_nvfp4:
+            if not metadata._msa_index_k_is_nvfp4():
+                raise RuntimeError(
+                    "MiniMax-M3 indexer_kv_dtype='nvfp4' needs a KV cache manager that stores NVFP4 index-K."
+                )
+            return self._select_nvfp4(idx_q_view, metadata, span, idx_sm_scale)
         block_table = None
         seq_lens_cuda = None
         decode_query_len = None
@@ -1887,6 +2002,72 @@ class MiniMaxM3MsaSparseAttention(TrtllmAttention):
             gen_token_first=gen_first,
             ctx_rows=ctx_rows,
         )
+
+    def _select_nvfp4(
+        self,
+        idx_q_view: torch.Tensor,
+        metadata,
+        span: Optional[MsaDecodeSpan],
+        idx_sm_scale: float,
+    ) -> torch.Tensor:
+        """Select blocks over NVFP4 index-K; same contract as MsaIndexer.select_blocks.
+
+        Generation rows are scored by the MSA-v1 Q8KV4 indexer straight from the NVFP4 pages, under the plan
+        prepare() staged. Context rows run the fmha_sm100 proxy pass over an E4M3 copy of only the pages they read,
+        dequantized here once per layer.
+        """
+        from .kernels import msa_v1_indexer
+
+        nvfp4 = metadata.msa_idx_k_nvfp4(self.layer_idx)
+        if nvfp4 is None:
+            raise RuntimeError(
+                f"MiniMax-M3 layer {self.layer_idx} has no NVFP4 index-K buffers although "
+                "indexer_kv_dtype='nvfp4'."
+            )
+        data, scale = nvfp4
+        num_tokens = int(idx_q_view.shape[0])
+        gen_first = num_tokens
+        gen_table = None
+        if span is not None:
+            plan = metadata.msa_q8kv4_plan
+            if plan is None:
+                raise RuntimeError(
+                    "MiniMax-M3 NVFP4 index-K: prepare() staged no Q8KV4 indexer plan for this step's "
+                    "generation rows."
+                )
+            gen_first = num_tokens - span.query_len * (int(metadata.num_seqs) - span.row_first)
+            gen_table = msa_v1_indexer.run_q8kv4(
+                plan, idx_q_view[gen_first:], data, scale, layer_idx=self.layer_idx
+            )
+            if gen_first == 0:
+                return gen_table
+        ctx_rows = span.row_first if span is not None else int(metadata.num_seqs)
+        idx_k_fp8 = metadata.msa_dequantize_proxy_index_k(data, scale)
+        n_valid_blocks = metadata.msa_prefill_n_valid_blocks
+        qo_lens_cpu = metadata.msa_qo_lens_cpu
+        kv_lens_cpu = metadata.msa_kv_lens_cpu
+        qo_offset_cpu = metadata.msa_qo_offset_cpu
+        ctx_table = self.indexer.select_blocks(
+            idx_q_view[:gen_first],
+            idx_k_fp8,
+            idx_sm_scale=idx_sm_scale,
+            kv_indices=metadata.msa_prefill_proxy_kv_indices,
+            qo_lens_cpu=None if qo_lens_cpu is None else qo_lens_cpu[:ctx_rows],
+            kv_lens_cpu=None if kv_lens_cpu is None else kv_lens_cpu[:ctx_rows],
+            qo_offset_cpu=None if qo_offset_cpu is None else qo_offset_cpu[:ctx_rows],
+            proxy_plan=metadata.msa_prefill_proxy_plan,
+            n_valid_blocks=None if n_valid_blocks is None else n_valid_blocks[:gen_first],
+        )
+        if gen_table is None:
+            return ctx_table
+        # Head-major like every other table (see MsaIndexer._select).
+        num_kv_heads, topk = int(gen_table.shape[1]), int(gen_table.shape[2])
+        combined = torch.empty(
+            (num_kv_heads, num_tokens, topk), dtype=torch.int32, device=gen_table.device
+        ).permute(1, 0, 2)
+        combined[:gen_first].copy_(ctx_table)
+        combined[gen_first:].copy_(gen_table)
+        return combined
 
     def sparse_attn_predict(
         self,

@@ -65,6 +65,55 @@ else:
 
 SeedOrTensor = Union[int, torch.Tensor]
 
+_TopPRenormOverride = Callable[[torch.Tensor, torch.Tensor], Optional[torch.Tensor]]
+_SoftmaxOverride = Callable[[torch.Tensor, Optional[torch.Tensor]], Optional[torch.Tensor]]
+
+# Optional replacements a model installs at load time. Each returns its result,
+# or None to keep the stock call for that input. None (the default) leaves every
+# op below unchanged.
+_TOP_P_RENORM_OVERRIDE: Optional[_TopPRenormOverride] = None
+_SOFTMAX_OVERRIDE: Optional[_SoftmaxOverride] = None
+
+# Whether the stock top-p renorm runs FlashInfer's deterministic mode. The default
+# mode aggregates with order-dependent float atomics, so ranks that sample on
+# their own can disagree on near-threshold tokens; a model that needs identical
+# probs on every rank turns this on.
+_TOP_P_RENORM_DETERMINISTIC = False
+
+
+def set_top_p_renorm_override(fn: Optional[_TopPRenormOverride]) -> None:
+    """Install (or, with None, remove) the replacement of
+    ``flashinfer.sampling.top_p_renorm_probs(probs, top_p)`` with per-row
+    ``top_p`` tensors, used by ``top_p_renorm_probs_op`` and
+    ``compute_probs_from_logits_op``."""
+    global _TOP_P_RENORM_OVERRIDE
+    _TOP_P_RENORM_OVERRIDE = fn
+
+
+def set_softmax_override(fn: Optional[_SoftmaxOverride]) -> None:
+    """Install (or, with None, remove) the replacement of
+    ``flashinfer.sampling.softmax(logits, temperature)``, used by ``softmax_op``
+    and ``compute_probs_from_logits_op``."""
+    global _SOFTMAX_OVERRIDE
+    _SOFTMAX_OVERRIDE = fn
+
+
+def set_top_p_renorm_deterministic(enabled: bool) -> None:
+    """Run the stock top-p renorm in FlashInfer's deterministic mode (or, with
+    False, its default mode) in this process."""
+    global _TOP_P_RENORM_DETERMINISTIC
+    _TOP_P_RENORM_DETERMINISTIC = bool(enabled)
+
+
+def installed_top_p_renorm_override() -> Optional[_TopPRenormOverride]:
+    """The installed top-p renorm override, or None."""
+    return _TOP_P_RENORM_OVERRIDE
+
+
+def installed_softmax_override() -> Optional[_SoftmaxOverride]:
+    """The installed softmax override, or None."""
+    return _SOFTMAX_OVERRIDE
+
 
 @_compiler_disable
 def radix_topk_op(
@@ -243,6 +292,10 @@ def softmax_op(
     logits: torch.Tensor,
     temperature: Optional[torch.Tensor],
 ) -> torch.Tensor:
+    if _SOFTMAX_OVERRIDE is not None:
+        overridden = _SOFTMAX_OVERRIDE(logits, temperature)
+        if overridden is not None:
+            return overridden
     probs: torch.Tensor = flashinfer.sampling.softmax(
         logits, temperature, enable_pdl=get_env_enable_pdl()
     )
@@ -267,13 +320,42 @@ def top_k_renorm_probs_op(
     return renormed
 
 
+def _top_p_renorm_probs(probs: torch.Tensor, top_p: torch.Tensor) -> torch.Tensor:
+    if _TOP_P_RENORM_OVERRIDE is not None:
+        overridden = _TOP_P_RENORM_OVERRIDE(probs, top_p)
+        if overridden is not None:
+            return overridden
+    renormed: torch.Tensor
+    if _TOP_P_RENORM_DETERMINISTIC:
+        renormed = flashinfer.sampling.top_p_renorm_probs(probs, top_p, is_deterministic=True)
+    else:
+        renormed = flashinfer.sampling.top_p_renorm_probs(probs, top_p)
+    return renormed
+
+
 @_compiler_disable
 def top_p_renorm_probs_op(
     probs: torch.Tensor,
     top_p: torch.Tensor,
 ) -> torch.Tensor:
-    renormed: torch.Tensor = flashinfer.sampling.top_p_renorm_probs(probs, top_p)
-    return renormed
+    return _top_p_renorm_probs(probs, top_p)
+
+
+def _fused_verify_probs(
+    logits: torch.Tensor, temperatures: torch.Tensor, top_p: torch.Tensor
+) -> Optional[torch.Tensor]:
+    """Softmax + top-p renorm in one launch, bit for bit the two installed
+    overrides in sequence, when a model armed it (``m31_fused_probs.prebuild``),
+    the softmax override is FlashInfer-exact and the top-p override takes this
+    call; None otherwise."""
+    from . import m31_fused_probs
+
+    if not m31_fused_probs.armed() or not getattr(_SOFTMAX_OVERRIDE, "m31_flashinfer_exact", False):
+        return None
+    takes = getattr(_TOP_P_RENORM_OVERRIDE, "m31_keep_all_takes", None)
+    if takes is None or not takes(int(logits.shape[0]), top_p, logits.device):
+        return None
+    return m31_fused_probs.compute_probs(logits, temperatures, top_p, bool(get_env_enable_pdl()))
 
 
 @_compiler_disable
@@ -289,13 +371,19 @@ def compute_probs_from_logits_op(
     temperature / top-k / top-p values.  Note: temperature is applied AFTER
     optional top-k masking (via fused flashinfer softmax+temp).
     """
+    if top_k is None and top_p is not None and _SOFTMAX_OVERRIDE is not None:
+        fused = _fused_verify_probs(logits, temperatures, top_p)
+        if fused is not None:
+            return fused
     if top_k is not None:
         logits = flashinfer.sampling.top_k_mask_logits(logits, top_k)
-    probs: torch.Tensor = flashinfer.sampling.softmax(
-        logits, temperatures, enable_pdl=get_env_enable_pdl()
+    probs: Optional[torch.Tensor] = (
+        _SOFTMAX_OVERRIDE(logits, temperatures) if _SOFTMAX_OVERRIDE is not None else None
     )
+    if probs is None:
+        probs = flashinfer.sampling.softmax(logits, temperatures, enable_pdl=get_env_enable_pdl())
     if top_p is not None:
-        probs = flashinfer.sampling.top_p_renorm_probs(probs, top_p)
+        probs = _top_p_renorm_probs(probs, top_p)
     return probs
 
 

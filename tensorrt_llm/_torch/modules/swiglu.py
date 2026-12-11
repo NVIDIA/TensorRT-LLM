@@ -26,11 +26,22 @@ def scale_and_clamp(x, scale, dtype):
 
 
 @triton.jit
-def silu_and_mul_kernel(o_ptr, o_stride, o_scale_ptr, x_ptr, x_stride, d,
-                        swiglu_limit: tl.constexpr, swiglu_alpha: tl.constexpr,
-                        swiglu_beta: tl.constexpr, BLOCK_SIZE: tl.constexpr,
+def silu_and_mul_kernel(o_ptr,
+                        o_stride,
+                        o_scale_ptr,
+                        x_ptr,
+                        x_stride,
+                        d,
+                        swiglu_limit: tl.constexpr,
+                        swiglu_alpha: tl.constexpr,
+                        swiglu_beta: tl.constexpr,
+                        BLOCK_SIZE: tl.constexpr,
                         HAS_O_SCALE: tl.constexpr,
-                        HAS_SWIGLU_LIMIT: tl.constexpr) -> None:
+                        HAS_SWIGLU_LIMIT: tl.constexpr,
+                        USE_PDL: tl.constexpr = False) -> None:
+    if USE_PDL:
+        tl.extra.cuda.gdc_wait()
+        tl.extra.cuda.gdc_launch_dependents()
     i = tl.program_id(axis=0).to(tl.int64)
     j = tl.program_id(axis=1)
 
@@ -94,6 +105,22 @@ def silu_and_mul_2in_kernel(o_ptr, o_scale_ptr, gate_ptr, up_ptr, n_elements,
         result = scale_and_clamp(result, o_scale, o_ptr.dtype.element_ty)
 
     tl.store(o_ptr + offsets, result, mask=mask)
+
+
+# Programmatic dependent launch of silu_and_mul_kernel: off by default. When on, the kernel waits for its predecessor
+# grid before its first load and then releases its dependents; the arithmetic is the same either way.
+_SILU_AND_MUL_PDL = [False]
+
+
+def enable_silu_and_mul_pdl(enabled: bool = True) -> bool:
+    """Launch trtllm::silu_and_mul's kernel with PDL in this process; call before graph capture."""
+    _SILU_AND_MUL_PDL[0] = bool(enabled)
+    return _SILU_AND_MUL_PDL[0]
+
+
+def silu_and_mul_pdl_kwargs() -> dict:
+    """The extra launch arguments of silu_and_mul_kernel: its PDL prologue and launch, or nothing."""
+    return {"USE_PDL": True, "launch_pdl": True} if _SILU_AND_MUL_PDL[0] else {}
 
 
 def swiglu(x,

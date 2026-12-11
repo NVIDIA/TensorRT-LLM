@@ -2489,6 +2489,9 @@ class DSparkWorker(DSparkConfidenceMixin, DFlashWorker):
             num_gens, block_size, num_draft_tokens, draft_model.shift_label, device="cuda"
         )
 
+    def _draft_reads_leading_slots(self, draft_model) -> bool:
+        return bool(draft_model.shift_label)
+
     def _vocab_parallel_draft_tokens(self, draft_model) -> Optional[VocabParallelDraftTokens]:
         """A drafter with a Markov head chains the greedy block through it."""
         draft_tokens = super()._vocab_parallel_draft_tokens(draft_model)
@@ -2530,20 +2533,9 @@ class DSparkWorker(DSparkConfidenceMixin, DFlashWorker):
         (greedy-chained :meth:`_refine_block_logits`, then the scorer and the
         block sampler) applies.
         """
-        has_candidate_scorer = getattr(draft_model, "lilicorr", None) is not None or getattr(
-            draft_model, "has_candidate_selector", False
-        )
-        # Deploy-time unfiltered drafts take the fused chain, which costs no more
-        # than the block sampler, so they are drawn ancestrally without the option.
-        fused_chain = (
-            gen_logits.is_cuda
-            and spec_metadata.advanced_sampling_mode is AdvancedSamplingMode.NO_TOPK_NO_TOPP
-        )
         if not (
-            (self.spec_config.use_ancestral_draft_sampling or fused_chain)
-            and getattr(draft_model, "has_markov_head", False)
-            and spec_metadata.wants_advanced_draft_sampling
-            and not has_candidate_scorer
+            self._samples_block_ancestrally(draft_model, spec_metadata)
+            and (self.spec_config.use_ancestral_draft_sampling or gen_logits.is_cuda)
         ):
             return super()._sample_block_draft_tokens(
                 draft_model,
@@ -2554,6 +2546,45 @@ class DSparkWorker(DSparkConfidenceMixin, DFlashWorker):
                 num_contexts,
                 batch_size,
             )
+        return self._sample_block_ancestrally(
+            draft_model, gen_logits, inputs, spec_metadata, num_contexts, batch_size
+        )
+
+    def _samples_block_ancestrally(self, draft_model, spec_metadata) -> bool:
+        """Whether sampled drafts are drawn ancestrally through the Markov head
+        (see :meth:`_sample_block_draft_tokens`). Host state only."""
+        has_candidate_scorer = getattr(draft_model, "lilicorr", None) is not None or getattr(
+            draft_model, "has_candidate_selector", False
+        )
+        # Deploy-time unfiltered drafts take the fused chain, which costs no more
+        # than the block sampler, so they are drawn ancestrally without the option.
+        return bool(
+            (
+                self.spec_config.use_ancestral_draft_sampling
+                or spec_metadata.advanced_sampling_mode is AdvancedSamplingMode.NO_TOPK_NO_TOPP
+            )
+            and getattr(draft_model, "has_markov_head", False)
+            and spec_metadata.wants_advanced_draft_sampling
+            and not has_candidate_scorer
+        )
+
+    def _sample_block_ancestrally(
+        self,
+        draft_model: torch.nn.Module,
+        gen_logits: torch.Tensor,
+        inputs: dict,
+        spec_metadata: SpecMetadata,
+        num_contexts: int,
+        batch_size: int,
+    ) -> tuple[torch.Tensor, int]:
+        """The ancestral draw of :meth:`_sample_block_draft_tokens` over the
+        raw (possibly vocab-sharded) ``[num_gens, K, vocab]`` block logits.
+        Returns the int32 draft tokens and the stored vocab width. A subclass
+        may draw them otherwise, with the same tokens and stored proposals."""
+        fused_chain = (
+            gen_logits.is_cuda
+            and spec_metadata.advanced_sampling_mode is AdvancedSamplingMode.NO_TOPK_NO_TOPP
+        )
         from ..models.modeling_speculative import markov_prev_embeddings
 
         num_gens, num_drafts, _ = gen_logits.shape

@@ -55,7 +55,8 @@ if IS_FLASHINFER_AVAILABLE:
     from flashinfer.fp4_quantization import nvfp4_quantize as _flashinfer_nvfp4_quantize
 
 from ..modules.multi_stream_utils import do_multi_stream
-from ..modules.swiglu import silu_and_mul_2in_kernel, silu_and_mul_kernel
+from ..modules.swiglu import (silu_and_mul_2in_kernel, silu_and_mul_kernel,
+                              silu_and_mul_pdl_kwargs)
 from ..utils import (ActivationType, deep_gemm_jit_warmup_buckets,
                      fp4_scale_infer_shape,
                      get_last_power_of_2_num_tokens_buckets,
@@ -2915,6 +2916,7 @@ def silu_and_mul(x: torch.Tensor,
         BLOCK_SIZE=1024,
         HAS_O_SCALE=scale is not None,
         HAS_SWIGLU_LIMIT=swiglu_limit is not None and swiglu_limit > 0.0,
+        **silu_and_mul_pdl_kwargs(),
     )
 
     return o
