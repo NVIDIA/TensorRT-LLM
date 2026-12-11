@@ -193,6 +193,7 @@ class RebalanceSlotSchedulerGroup:
         self._finished_generation = 0
         self._scheduled_generation = 0
         self._route_wait_generation = 0
+        self._ready_wait_generation = 0
         # Routes of the latest launch, held until MAIN waits for its route epoch.
         self._routes_in_flight: Optional[torch.Tensor] = None
         # The lent physical routes view and its row count: every layer of a
@@ -263,6 +264,7 @@ class RebalanceSlotSchedulerGroup:
         self._route_epoch = torch.zeros(1, dtype=torch.int64, device=f"cuda:{self.device}")
         self._route_epoch_ptr = int(self._route_epoch.data_ptr())
         self._route_target = 0
+        self._ready_flags_ptr = int(arena.terminal_flags_tensor().data_ptr())
 
         # Every peer address must be connected before the first fused launch;
         # the planner kernel performs an all-rank exchange on the COPY stream.
@@ -624,6 +626,44 @@ class RebalanceSlotSchedulerGroup:
         # MAIN work queued from here on runs after every planner read of the routes.
         self._routes_in_flight = None
 
+    def wait_for_helper_weights(self, generation: int) -> None:
+        """Order MAIN after every EP rank published READY for ``generation``.
+
+        A helper slot can be written by any rank of its team, so the wait
+        covers every EP rank: one stream memory wait (GEQ ``generation``) per
+        READY terminal, which holds no SM. Every rank's terminal is written
+        with a system-scope release after that rank's copy completed. The
+        first call of a generation queues the waits; later calls return.
+        """
+        if self.is_capturing_parent_graph:
+            raise RuntimeError(
+                "stream-ordered helper weight waits are not supported during parent MoE CUDA graph capture"
+            )
+        active = self._generation
+        if (
+            active <= 0
+            or generation <= 0
+            or (self.planner_name == "HALO-Q" and generation != active)
+        ):
+            raise RuntimeError(
+                f"READY wait for generation {generation}; the active generation is {active}"
+            )
+        self._check_owner()
+        if active == self._ready_wait_generation and not self._closed:
+            return
+        if self.planner_name != "HALO-Q" and self._route_wait_generation != active:
+            # HALO-R resets its READY row to 0 at launch and publishes 1 on completion.
+            self.wait_for_routes()
+        target = generation if self.planner_name == "HALO-Q" else 1
+        stream = self._execution_stream_handle
+        for source in range(self.ep_size):
+            (error,) = self._driver.cuStreamWaitValue64(
+                stream, self._ready_flags_ptr + 8 * source, target, self._wait_value_geq
+            )
+            if error != self._cuda_success:
+                raise RuntimeError(f"cuStreamWaitValue64(rebalance READY) failed: {error!r}")
+        self._ready_wait_generation = active
+
     def plan(
         self, logical_expert_ids: torch.Tensor, *, defer_wait: bool = False
     ) -> Tuple[torch.Tensor, int]:
@@ -709,7 +749,7 @@ def build_scheduler_group_from_manager(
     arena: RebalanceLiveArena,
     manager: PerLayerDynamicMoeLoadBalancer,
     mapping: Mapping,
-    ep_process_group: ProcessGroup,
+    ep_process_group: Optional[ProcessGroup],
     home_experts: int,
     helper_slots: int,
     topk: int,

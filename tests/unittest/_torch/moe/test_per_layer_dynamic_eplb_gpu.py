@@ -406,3 +406,172 @@ def test_per_layer_dynamic_eplb_megamoe_cutedsl(
     for rank, errors, shut_down in sorted(results):
         assert not errors, f"rank {rank}: " + "; ".join(errors)
         assert shut_down, f"rank {rank}: per-layer dynamic EPLB did not shut down"
+
+
+def _run_live_planes_rank(
+    world_size: int,
+    num_experts: int,
+    helper_slots: int,
+    top_k: int,
+    num_tokens: int,
+    helper_slot_mode: str,
+) -> tuple[int, list[str], bool]:
+    """Run HALO-Q with bind_live_weight_planes + wait_for_helper_weights on one rank."""
+    from tensorrt_llm._torch.moe.fused_moe.per_layer_dynamic_eplb.live_planes import (
+        bind_live_weight_planes,
+    )
+
+    rank = mpi_rank()
+    torch.cuda.set_device(rank)
+    experts_per_rank = num_experts // world_size
+    errors: list[str] = []
+
+    config = MoePerLayerDynamicLoadBalancerConfig(
+        num_slots=num_experts + world_size * helper_slots,
+        auxiliary_sms=4,
+        helper_slot_mode=helper_slot_mode,
+    )
+    mapping = Mapping(
+        world_size=world_size,
+        rank=rank,
+        tp_size=world_size,
+        moe_ep_size=world_size,
+        moe_tp_size=1,
+    )
+    model_config = ModelConfig(
+        pretrained_config=PretrainedConfig(architectures=["KimiK31ForConditionalGeneration"]),
+        mapping=mapping,
+        moe_load_balancer=config,
+    )
+
+    full_w = torch.empty((num_experts, 16, 32), dtype=torch.uint8)
+    full_s = torch.empty((num_experts, 4, 16), dtype=torch.uint8)
+    full_a = torch.arange(1, num_experts + 1, dtype=torch.float32) * 0.25
+    for e in range(num_experts):
+        full_w[e].fill_(e % 251)
+        full_s[e].fill_((e * 7 + 3) % 251)
+
+    lo = rank * experts_per_rank
+    hi = lo + experts_per_rank
+
+    class _StandInMoE(torch.nn.Module):
+        def __init__(self, layer_load_balancer):
+            super().__init__()
+            self.layer_load_balancer = layer_load_balancer
+            self.expert_size_per_partition = experts_per_rank
+            self.max_tokens_per_rank_capacity = num_tokens
+            self.ep_process_group = None
+            self.mapping = mapping
+            self.layer_idx = 0
+            self.w_plane = torch.nn.Parameter(
+                full_w[lo:hi].cuda().contiguous(), requires_grad=False
+            )
+            self.s_plane = torch.nn.Parameter(
+                full_s[lo:hi].cuda().contiguous(), requires_grad=False
+            )
+            self.register_buffer("a_plane", full_a[lo:hi].cuda().contiguous())
+
+    main = torch.cuda.Stream()
+    with maybe_create_moe_load_balancer(model_config, mapping) as balancer:
+        assert balancer is not None
+        layer = balancer.add_layer(
+            expert_count=num_experts,
+            top_k=top_k,
+            slot_count_per_rank=experts_per_rank + helper_slots,
+        )
+        module = _StandInMoE(layer)
+        bind_live_weight_planes(
+            module,
+            ("w_plane", "s_plane", "a_plane"),
+            hidden=512,
+            intermediate=256,
+        )
+        layer.bind_backend(module)
+        for step, hot_rank in enumerate((0, 1)):
+            n_tok = 0 if (step == 1 and rank == world_size - 1) else num_tokens
+            hot_lo = hot_rank * experts_per_rank
+            sel = torch.empty((n_tok, top_k), dtype=torch.int32, device="cuda")
+            if n_tok > 0:
+                base = torch.arange(n_tok, dtype=torch.int32, device="cuda").unsqueeze(1)
+                cols = torch.arange(top_k, dtype=torch.int32, device="cuda").unsqueeze(0)
+                sel = hot_lo + ((base + cols) % min(experts_per_rank, max(top_k, 4)))
+            main.wait_stream(torch.cuda.default_stream())
+            with MoeLoadBalancerIterContext(balancer), torch.cuda.stream(main):
+                remapped = layer.route(sel)
+                plan = layer.require_replica_plan()
+                plan.wait_for_routes()
+                remapped = remapped.clone()
+                plan.wait_for_helper_weights()
+                w_snap = module.w_plane.clone()
+                s_snap = module.s_plane.clone()
+                a_snap = module.a_plane.clone()
+                layer.finish_replica_plan(plan)
+            main.synchronize()
+            dist.barrier()
+            slot_stride = experts_per_rank + helper_slots
+            if n_tok > 0:
+                flat_orig = sel.cpu().reshape(-1).tolist()
+                flat_slot = remapped.cpu().reshape(-1).tolist()
+                helper_used = False
+                for orig_e, phys in zip(flat_orig, flat_slot, strict=True):
+                    dst_rank = phys // slot_stride
+                    local_slot = phys % slot_stride
+                    if local_slot >= experts_per_rank:
+                        helper_used = True
+                    if dst_rank == rank:
+                        if not torch.equal(w_snap[local_slot].cpu(), full_w[orig_e]):
+                            errors.append(
+                                f"step {step}: w_plane mismatch for expert {orig_e} at slot {local_slot}"
+                            )
+                            break
+                        if not torch.equal(s_snap[local_slot].cpu(), full_s[orig_e]):
+                            errors.append(
+                                f"step {step}: s_plane mismatch for expert {orig_e} at slot {local_slot}"
+                            )
+                            break
+                        if float(a_snap[local_slot].cpu()) != float(full_a[orig_e]):
+                            errors.append(
+                                f"step {step}: a_plane mismatch for expert {orig_e} at slot {local_slot}"
+                            )
+                            break
+                if not helper_used:
+                    errors.append(f"step {step}: expected at least one helper-routed assignment")
+        shut_down = balancer.shutdown()
+    return rank, errors, shut_down
+
+
+@pytest.mark.threadleak(enabled=False)
+@pytest.mark.parametrize(
+    ("num_experts", "helper_slots", "top_k", "num_tokens", "helper_slot_mode"),
+    [
+        pytest.param(64, 2, 4, 256, "per_layer_resident", id="e64-s2"),
+        pytest.param(896, 8, 16, 2048, "shared_banks", id="e896-s8-shared-banks"),
+    ],
+)
+def test_per_layer_dynamic_eplb_live_planes(
+    num_experts: int,
+    helper_slots: int,
+    top_k: int,
+    num_tokens: int,
+    helper_slot_mode: str,
+) -> None:
+    reason = _skip_reason()
+    if reason:
+        pytest.skip(reason)
+    with MPIPoolExecutor(
+        initializer=_init_worker, initargs=(sys.path,), max_workers=EP_SIZE
+    ) as executor:
+        results = list(
+            executor.map(
+                _run_live_planes_rank,
+                [EP_SIZE] * EP_SIZE,
+                [num_experts] * EP_SIZE,
+                [helper_slots] * EP_SIZE,
+                [top_k] * EP_SIZE,
+                [num_tokens] * EP_SIZE,
+                [helper_slot_mode] * EP_SIZE,
+            )
+        )
+    for rank, errors, shut_down in sorted(results):
+        assert not errors, f"rank {rank}: " + "; ".join(errors)
+        assert shut_down, f"rank {rank}: per-layer dynamic EPLB did not shut down"

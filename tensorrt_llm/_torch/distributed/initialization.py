@@ -19,6 +19,7 @@ __all__ = [
     "init_torch_distributed",
     "ensure_cutedsl_torch_distributed",
     "ensure_deepgemm_torch_distributed",
+    "moe_ep_process_group",
 ]
 
 
@@ -59,6 +60,47 @@ def init_torch_distributed(
         device_id=device_id,
         **rendezvous,
     )
+
+
+def _ipv4_of_interface(ifname: str) -> str | None:
+    """Return the first IPv4 address bound to ``ifname``, or None."""
+    try:
+        import fcntl
+        import struct
+
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            packed = fcntl.ioctl(sock.fileno(), 0x8915, struct.pack("256s", ifname.encode()[:15]))
+        return socket.inet_ntoa(packed[20:24])
+    except OSError:
+        return None
+
+
+def _is_routable_ipv4(addr: str) -> bool:
+    ip = ipaddress.ip_address(addr)
+    return not (ip.is_loopback or ip.is_link_local or ip.is_unspecified)
+
+
+def _pick_rendezvous_host() -> str:
+    """Pick a routable IPv4 host for the rank-0 TCPStore without mutating env vars."""
+    for env_key in ("GLOO_SOCKET_IFNAME", "NCCL_SOCKET_IFNAME"):
+        raw = os.environ.get(env_key, "").strip()
+        # A leading '^' in NCCL/GLOO_SOCKET_IFNAME is an exclusion list (e.g. '^lo,docker0').
+        if not raw or raw.startswith("^"):
+            continue
+        for token in raw.split(","):
+            ifname = token.strip()
+            if not ifname or ifname.startswith("^"):
+                continue
+            ifname = ifname.lstrip("=")
+            if not ifname:
+                continue
+            addr = _ipv4_of_interface(ifname)
+            if addr is not None and _is_routable_ipv4(addr):
+                return addr
+    try:
+        return socket.gethostbyname(socket.gethostname())
+    except OSError:
+        return "127.0.0.1"
 
 
 def ensure_cutedsl_torch_distributed(ep_size: int) -> None:
@@ -113,12 +155,7 @@ def ensure_cutedsl_torch_distributed(ep_size: int) -> None:
     if rank == 0:
         loopback = False
         try:
-            try:
-                addr = socket.gethostbyname(socket.gethostname())
-            except OSError:
-                # Unresolvable hostname (minimal containers / broken
-                # DNS).
-                addr = "127.0.0.1"
+            addr = _pick_rendezvous_host()
             # A resolvable hostname can also be loopback: Debian and
             # Ubuntu map it to 127.0.1.1 in /etc/hosts. Loopback reaches
             # rank 0 only from its own host; that is checked below on
@@ -277,4 +314,37 @@ def ensure_deepgemm_torch_distributed() -> None:
         f"[MegaMoE] Initialized torch.distributed from mpi4py "
         f"(rank={rank}, local_rank={local_rank}, "
         f"world_size={world_size}, master={host}:{port}, backend=nccl)"
+    )
+
+
+def moe_ep_process_group(mapping) -> dist.ProcessGroup:
+    """Return ``mapping``'s MoE expert-parallel ProcessGroup.
+
+    Returns an already-configured subgroup directly when torch.distributed is
+    initialized; otherwise bootstraps pure-EP MPI WORLD via
+    :func:`ensure_cutedsl_torch_distributed` (which rejects non-EP subsets before
+    entering any collective).
+    """
+    if not dist.is_available():
+        raise RuntimeError(
+            f"the MoE expert-parallel group needs torch.distributed for {mapping.moe_ep_size} ranks"
+        )
+    if not dist.is_initialized():
+        ensure_cutedsl_torch_distributed(mapping.moe_ep_size)
+    if not dist.is_initialized():
+        raise RuntimeError(
+            "the MoE expert-parallel group needs torch.distributed (mpirun or Ray) for "
+            f"{mapping.moe_ep_size} ranks"
+        )
+    try:
+        pg = mapping.moe_ep_group_pg
+    except (NotImplementedError, AttributeError):
+        pg = None
+    if pg is not None:
+        return pg
+    if mapping.moe_ep_size == dist.get_world_size():
+        return dist.group.WORLD
+    raise RuntimeError(
+        f"no process group for the MoE expert-parallel group: the mapping has none and EP "
+        f"({mapping.moe_ep_size}) is a strict subset of the world ({dist.get_world_size()})"
     )

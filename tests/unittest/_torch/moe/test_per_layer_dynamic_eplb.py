@@ -24,9 +24,28 @@ from tensorrt_llm._torch.moe.fused_moe.per_layer_dynamic_eplb.planner import (
 from tensorrt_llm._torch.moe.fused_moe.per_layer_dynamic_eplb.registry import (
     PER_LAYER_DYNAMIC_PLANNERS,
 )
+from tensorrt_llm._torch.moe.kernels.megamoe_scheduler import CudaSchedulerConfig
 from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph.context import enable_parent_moe_graph
 
 pytestmark = pytest.mark.cpu_only
+
+
+def test_k31_eplb_scheduler_expert_bound():
+    args = dict(ep_size=16, extra_slots_per_rank=8, max_tokens_per_rank=8192, topk=16)
+    config = CudaSchedulerConfig(logical_expert_count=1024, **args)
+    assert config.home_experts_per_rank == 64
+    assert config.local_physical_slot_count == 72
+    with pytest.raises(ValueError, match="logical_expert_count"):
+        CudaSchedulerConfig(logical_expert_count=1040, **args)
+    # Plan and route-prefix broadcast fields stay bounded at 384 (not 1024).
+    with pytest.raises(ValueError, match="384"):
+        CudaSchedulerConfig(
+            logical_expert_count=1024,
+            ep_size=16,
+            extra_slots_per_rank=25,
+            max_tokens_per_rank=8192,
+            topk=16,
+        )
 
 
 class _Config:
@@ -86,6 +105,7 @@ class _Group:
 
     def __init__(self):
         self.wait_calls = 0
+        self.helper_wait_calls = []
         self.finish_calls = []
         self.events = []
         self.forget_calls = 0
@@ -109,6 +129,9 @@ class _Group:
 
     def wait_for_routes(self):
         self.wait_calls += 1
+
+    def wait_for_helper_weights(self, generation):
+        self.helper_wait_calls.append(generation)
 
     def finish(self, completion_event=None):
         self.finish_calls.append(completion_event)
@@ -170,6 +193,8 @@ def test_layer_produces_and_finishes_replica_plan():
     assert plan.reserved_sms == 8
     plan.wait_for_routes()
     assert group.wait_calls == 1
+    plan.wait_for_helper_weights()
+    assert group.helper_wait_calls == [7]
 
     layer.finish_replica_plan(plan)
     assert group.finish_calls == [None]
@@ -561,16 +586,21 @@ def test_per_layer_dynamic_manager_shares_the_base_lifecycle_only():
     assert layer.produces_replica_plan
 
 
-def test_factory_selects_per_layer_dynamic_manager():
+@pytest.mark.parametrize(
+    "architecture",
+    ["DeepseekV4ForCausalLM", "KimiK3ForConditionalGeneration", "KimiK31ForConditionalGeneration"],
+)
+def test_factory_selects_per_layer_dynamic_manager(architecture):
     mapping = SimpleNamespace(
         moe_ep_rank=0,
         moe_ep_size=4,
+        moe_tp_size=1,
         moe_cluster_size=1,
     )
     config = _Config()
     model_config = SimpleNamespace(
         mapping=mapping,
-        pretrained_config=SimpleNamespace(architectures=["DeepseekV4ForCausalLM"]),
+        pretrained_config=SimpleNamespace(architectures=[architecture]),
         moe_load_balancer=config,
     )
 
@@ -581,19 +611,21 @@ def test_factory_selects_per_layer_dynamic_manager():
 
 
 @pytest.mark.parametrize(
-    "architecture, ep_size, cluster_size, message",
+    "architecture, ep_size, cluster_size, moe_tp_size, message",
     [
-        ("UnsupportedForCausalLM", 4, 1, "does not support model architecture"),
-        ("DeepseekV4ForCausalLM", 1, 1, "requires expert parallelism"),
-        ("DeepseekV4ForCausalLM", 4, 2, "incompatible with smart routing"),
+        ("UnsupportedForCausalLM", 4, 1, 1, "does not support model architecture"),
+        ("DeepseekV4ForCausalLM", 1, 1, 1, "requires expert parallelism"),
+        ("DeepseekV4ForCausalLM", 4, 2, 1, "incompatible with smart routing"),
+        ("KimiK31ForConditionalGeneration", 4, 1, 2, "requires moe_tp_size 1"),
     ],
 )
 def test_per_layer_dynamic_factory_fails_fast_for_unsupported_topology(
-    architecture, ep_size, cluster_size, message
+    architecture, ep_size, cluster_size, moe_tp_size, message
 ):
     mapping = SimpleNamespace(
         moe_ep_rank=0,
         moe_ep_size=ep_size,
+        moe_tp_size=moe_tp_size,
         moe_cluster_size=cluster_size,
     )
     model_config = SimpleNamespace(
@@ -628,3 +660,225 @@ def test_standard_factory_keeps_unsupported_topology_disabled(architecture, ep_s
 
     with maybe_create_moe_load_balancer(model_config, mapping) as manager:
         assert manager is None
+
+
+def test_k31_eligibility_scoped_to_per_layer_dynamic_and_moe_tp_unified():
+    from tensorrt_llm._torch.moe.fused_moe.moe_load_balancer import moe_load_balancer_mode
+
+    mapping_ep4 = SimpleNamespace(
+        world_size=4, moe_ep_rank=0, moe_ep_size=4, moe_tp_size=1, moe_cluster_size=1
+    )
+    mapping_tp2 = SimpleNamespace(
+        world_size=8, moe_ep_rank=0, moe_ep_size=4, moe_tp_size=2, moe_cluster_size=1
+    )
+
+    # Standard static/online stay disabled for KimiK31; warmup_placement raises ValueError.
+    for updates in (0, 1):
+        std_cfg = SimpleNamespace(
+            mode="standard", layer_updates_per_iter=updates, warmup_placement=None
+        )
+        mc = SimpleNamespace(
+            mapping=mapping_ep4,
+            pretrained_config=SimpleNamespace(architectures=["KimiK31ForConditionalGeneration"]),
+            moe_load_balancer=std_cfg,
+        )
+        assert moe_load_balancer_mode(mc, mapping_ep4) is None
+        with maybe_create_moe_load_balancer(mc, mapping_ep4) as mgr:
+            assert mgr is None
+
+    warmup_cfg = SimpleNamespace(
+        mode="standard", layer_updates_per_iter=0, warmup_placement=object()
+    )
+    mc_warmup = SimpleNamespace(
+        mapping=mapping_ep4,
+        pretrained_config=SimpleNamespace(architectures=["KimiK31ForConditionalGeneration"]),
+        moe_load_balancer=warmup_cfg,
+    )
+    with pytest.raises(ValueError, match="warmup placement does not support model architecture"):
+        maybe_create_moe_load_balancer(mc_warmup, mapping_ep4)
+
+    # Resolver and factory agree on rejecting moe_tp_size != 1 under per_layer_dynamic.
+    mc_tp2 = SimpleNamespace(
+        mapping=mapping_tp2,
+        pretrained_config=SimpleNamespace(architectures=["KimiK31ForConditionalGeneration"]),
+        moe_load_balancer=_Config(),
+    )
+    assert moe_load_balancer_mode(mc_tp2, mapping_tp2) is None
+    with pytest.raises(ValueError, match="requires moe_tp_size 1"):
+        maybe_create_moe_load_balancer(mc_tp2, mapping_tp2)
+
+
+def test_wait_for_helper_weights_uses_generation_for_halo_q_and_one_for_halo_r():
+    from tensorrt_llm._torch.moe.fused_moe.per_layer_dynamic_eplb.planner import (
+        RebalanceSlotSchedulerGroup,
+    )
+
+    for planner_name, expected_target in (("HALO-Q", 2), ("HALO-R", 1)):
+        waits = []
+        group = object.__new__(RebalanceSlotSchedulerGroup)
+        group.is_capturing_parent_graph = False
+        group._generation = 2
+        group.planner_name = planner_name
+        group._ready_wait_generation = 0
+        group._closed = False
+        group._route_wait_generation = 2
+        group._execution_stream_handle = 12
+        group._ready_flags_ptr = 1000
+        group.ep_size = 2
+        group._wait_value_geq = 0
+        group._cuda_success = 0
+        group._check_owner = lambda: None
+        group._driver = SimpleNamespace(
+            cuStreamWaitValue64=lambda s, ptr, val, mode: waits.append((s, ptr, val)) or (0,)
+        )
+        group.wait_for_helper_weights(2)
+        assert waits == [(12, 1000, expected_target), (12, 1008, expected_target)]
+        group.wait_for_helper_weights(2)
+        assert len(waits) == 2
+
+
+def test_live_weight_bundle_alignment_and_scalar_validation():
+    from tensorrt_llm._torch.moe.fused_moe.per_layer_dynamic_eplb.live_planes import (
+        bind_live_weight_planes,
+        live_weight_bundle,
+    )
+
+    # 272-byte row: plane base is 256B-aligned while per-slot stride is 16B-aligned.
+    w_272 = torch.zeros((4, 17, 16), dtype=torch.uint8)
+    alpha_f32 = torch.zeros((4,), dtype=torch.float32)
+    bundle = live_weight_bundle([("w", w_272), ("a", alpha_f32)], hidden=32, intermediate=16)
+    assert bundle.planes[0].alignment == 256
+    assert bundle.planes[0].storage.pointer_alignment == 16
+    assert bundle.planes[0].nbytes == 272
+    assert bundle.planes[1].alignment == 4
+    assert bundle.planes[1].storage.pointer_alignment == 4
+
+    # 1-byte and 2-byte scalar planes fail native TMA alignment and must be rejected.
+    for bad_dtype in (torch.uint8, torch.float16):
+        with pytest.raises(ValueError, match="multiple of 4 bytes"):
+            live_weight_bundle(
+                [("s", torch.zeros((4,), dtype=bad_dtype))], hidden=32, intermediate=16
+            )
+
+    with pytest.raises(ValueError, match="expected 4"):
+        live_weight_bundle(
+            [("w1", w_272), ("w2", torch.zeros((2, 16, 16), dtype=torch.uint8))],
+            hidden=32,
+            intermediate=16,
+        )
+
+    bad_mod = SimpleNamespace(
+        layer_load_balancer=SimpleNamespace(resident_experts_per_rank=4),
+        expert_size_per_partition=4,
+        w=w_272,
+    )
+    with pytest.raises(TypeError, match="CUDA tensor"):
+        bind_live_weight_planes(bad_mod, ["w"], hidden=32, intermediate=16)
+
+
+def test_moe_ep_process_group_in_initialization(monkeypatch):
+    from tensorrt_llm._torch.distributed import initialization as init_mod
+
+    bootstrapped = []
+    state = {"initialized": True}
+    fake_dist = SimpleNamespace(
+        is_available=lambda: True,
+        is_initialized=lambda: state["initialized"],
+        get_world_size=lambda: 8,
+        group=SimpleNamespace(WORLD="WORLD_PG"),
+    )
+    monkeypatch.setattr(init_mod, "dist", fake_dist)
+    monkeypatch.setattr(
+        init_mod,
+        "ensure_cutedsl_torch_distributed",
+        lambda ep_size: (bootstrapped.append(ep_size), state.__setitem__("initialized", True)),
+    )
+
+    # Already-initialized subgroup resolves directly without bootstrapping.
+    sub = SimpleNamespace(world_size=8, moe_ep_size=4, moe_ep_group_pg="SUB_EP")
+    assert init_mod.moe_ep_process_group(sub) == "SUB_EP"
+    assert bootstrapped == []
+
+    # Pure EP with moe_ep_group_pg=None falls back to WORLD.
+    full_none = SimpleNamespace(world_size=8, moe_ep_size=8, moe_ep_group_pg=None)
+    assert init_mod.moe_ep_process_group(full_none) == "WORLD_PG"
+
+    # Strict EP subset without a subgroup raises clearly.
+    bad_sub = SimpleNamespace(world_size=8, moe_ep_size=4, moe_ep_group_pg=None)
+    with pytest.raises(RuntimeError, match="strict subset of the world"):
+        init_mod.moe_ep_process_group(bad_sub)
+
+    # Uninitialized MPI worker bootstraps via ensure_cutedsl_torch_distributed(moe_ep_size).
+    state["initialized"] = False
+    assert init_mod.moe_ep_process_group(full_none) == "WORLD_PG"
+    assert bootstrapped == [8]
+
+
+def test_pick_rendezvous_host_ignores_caret_exclusion_and_link_local(monkeypatch):
+    from tensorrt_llm._torch.distributed import initialization as init_mod
+
+    ifaddrs = {
+        "lo": "127.0.0.1",
+        "docker0": "172.17.0.1",
+        "eth0": "10.0.0.42",
+        "ll0": "169.254.1.2",
+    }
+    monkeypatch.setattr(init_mod, "_ipv4_of_interface", ifaddrs.get)
+    monkeypatch.setattr(init_mod.socket, "gethostbyname", lambda _h: "10.0.0.99")
+    monkeypatch.delenv("GLOO_SOCKET_IFNAME", raising=False)
+
+    # '^lo,docker0' is an exclusion list and must never select docker0.
+    monkeypatch.setenv("NCCL_SOCKET_IFNAME", "^lo,docker0")
+    assert init_mod._pick_rendezvous_host() == "10.0.0.99"
+
+    # Link-local interfaces are skipped; explicit '=eth0' include is selected.
+    monkeypatch.setenv("NCCL_SOCKET_IFNAME", "ll0,=eth0")
+    assert init_mod._pick_rendezvous_host() == "10.0.0.42"
+
+
+def test_communication_factory_disallows_deepep_under_per_layer_dynamic(monkeypatch):
+    from tensorrt_llm._torch.moe.fused_moe.communication import communication_factory as cf
+    from tensorrt_llm.mapping import Mapping
+
+    mapping = Mapping(
+        world_size=4,
+        rank=0,
+        tp_size=4,
+        moe_ep_size=4,
+        moe_tp_size=1,
+        enable_attention_dp=True,
+    )
+    mc = SimpleNamespace(
+        mapping=mapping,
+        moe_load_balancer=_Config(),
+        moe_config=SimpleNamespace(backend="CUTEDSL"),
+        torch_dtype=torch.bfloat16,
+        quant_config=None,
+        max_num_tokens=1024,
+        moe_max_num_tokens=1024,
+        use_cuda_graph=False,
+        use_low_precision_moe_combine=False,
+        pretrained_config=SimpleNamespace(hidden_size=512),
+    )
+
+    for forced in ("DEEPEP", "DEEPEPLOWLATENCY"):
+        monkeypatch.setenv("TRTLLM_FORCE_COMM_METHOD", forced)
+        with pytest.raises(ValueError, match="does not support per-layer dynamic EPLB"):
+            cf.CommunicationFactory.create_strategy(
+                mc, num_experts=16, num_slots=24, top_k=2, expert_size_per_partition=4
+            )
+
+    # Auto selection skips DeepEP even when DeepEP reports platform support.
+    monkeypatch.delenv("TRTLLM_FORCE_COMM_METHOD", raising=False)
+    monkeypatch.setenv("TRTLLM_CAN_USE_DEEP_EP", "1")
+    monkeypatch.setattr(cf.NVLinkOneSided, "is_platform_supported", classmethod(lambda cls: False))
+    monkeypatch.setattr(cf.NVLinkTwoSided, "is_platform_supported", classmethod(lambda cls: False))
+    monkeypatch.setattr(cf, "is_nccl_ep_installed", lambda: False)
+    monkeypatch.setattr(cf.NcclEP, "is_platform_supported", classmethod(lambda cls: False))
+    monkeypatch.setattr(cf.DeepEP, "is_platform_supported", classmethod(lambda cls: True))
+    monkeypatch.setattr(cf.DeepEPLowLatency, "is_platform_supported", classmethod(lambda cls: True))
+    monkeypatch.setattr(cf.AllGatherReduceScatter, "__init__", lambda self, *a, **kw: None)
+    strategy = cf.CommunicationFactory.create_strategy(
+        mc, num_experts=16, num_slots=24, top_k=2, expert_size_per_partition=4
+    )
+    assert isinstance(strategy, cf.AllGatherReduceScatter)
