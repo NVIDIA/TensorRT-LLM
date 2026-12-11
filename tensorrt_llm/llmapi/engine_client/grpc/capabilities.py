@@ -11,6 +11,7 @@ import math
 import os
 from collections.abc import Mapping, Sized
 from pathlib import Path
+from typing import cast
 
 from google.protobuf.message import Message as ProtoMessage
 
@@ -20,6 +21,7 @@ from .errors import EngineStartupError
 
 __all__ = [
     "CapabilityCache",
+    "EngineParallelism",
     "FINGERPRINT_FILES",
     "FingerprintMismatch",
     "LocalTokenizerFingerprint",
@@ -312,20 +314,69 @@ _GUIDED_ONEOF_TO_CAP_KIND: dict[str, int] = {
 }
 
 
+@dataclasses.dataclass(frozen=True)
+class EngineParallelism:
+    tp: int | None
+    pp: int | None
+    cp: int | None
+    attention_dp_size: int | None
+    dp_targeting: bool
+
+    @classmethod
+    def from_capabilities(cls, caps: pb.capabilities_pb2.Capabilities) -> EngineParallelism:
+        dp_targeting = bool(caps.HasField("sched") and caps.sched.dp_targeting)
+        if not caps.HasField("parallel"):
+            return cls(None, None, None, None, dp_targeting)
+        parallel = caps.parallel
+        dp_size = (parallel.attention_dp_size or None) if parallel.attention_dp_enabled else 1
+        return cls(
+            parallel.tp or None, parallel.pp or None, parallel.cp or None, dp_size, dp_targeting
+        )
+
+    @property
+    def supports_dp_targeting(self) -> bool:
+        return self.dp_targeting and self.attention_dp_size is not None
+
+    @property
+    def omit_dp_hints(self) -> bool:
+        return not self.dp_targeting and self.attention_dp_size == 1
+
+
 class CapabilityCache:
     """Caches engine Capabilities snapshot and validates aggregated Requests pre-submit."""
 
     def __init__(self, capabilities: ProtoMessage | None = None) -> None:
-        self._caps: ProtoMessage = (
-            capabilities if capabilities is not None else pb.capabilities_pb2.Capabilities()
+        self._caps = (
+            cast("pb.capabilities_pb2.Capabilities", capabilities)
+            if capabilities is not None
+            else pb.capabilities_pb2.Capabilities()
         )
 
     @property
-    def capabilities(self) -> ProtoMessage:
+    def capabilities(self) -> pb.capabilities_pb2.Capabilities:
         return self._caps
 
     @property
-    def model(self) -> ProtoMessage:
+    def parallelism(self) -> EngineParallelism:
+        return EngineParallelism.from_capabilities(self._caps)
+
+    @property
+    def supports_cache_salt(self) -> bool:
+        caps = self._caps
+        return bool(caps.HasField("kv") and caps.kv.cache_salt)
+
+    @property
+    def supports_conversation_id(self) -> bool:
+        caps = self._caps
+        return bool(caps.HasField("sched") and caps.sched.conversation_id)
+
+    @property
+    def guided_modes(self) -> frozenset[str]:
+        kinds = set(self._caps.guided.kinds)
+        return frozenset(name for name, kind in _GUIDED_ONEOF_TO_CAP_KIND.items() if kind in kinds)
+
+    @property
+    def model(self) -> pb.capabilities_pb2.ModelCapabilities:
         return self._caps.model
 
     @property
@@ -334,7 +385,7 @@ class CapabilityCache:
 
     def update(self, capabilities: ProtoMessage) -> None:
         """Replace cached Capabilities snapshot (on handshake, GetInfo, or CAPABILITIES_CHANGED)."""
-        self._caps = capabilities
+        self._caps = cast("pb.capabilities_pb2.Capabilities", capabilities)
 
     def check_tokenizer_fingerprint(
         self,
@@ -665,6 +716,12 @@ class CapabilityCache:
         if sched.HasField("attention_dp_rank"):
             if sc is None or not sc.dp_targeting:
                 raise ValueError("sched.attention_dp_rank is not supported by this engine")
+            dp_size = EngineParallelism.from_capabilities(caps).attention_dp_size
+            if dp_size is not None and sched.attention_dp_rank >= dp_size:
+                raise ValueError(
+                    f"sched.attention_dp_rank must be in [0, {dp_size}), "
+                    f"got {sched.attention_dp_rank}"
+                )
         if sched.HasField("attention_dp_relax"):
             if sc is None or not sc.dp_targeting:
                 raise ValueError("sched.attention_dp_relax is not supported by this engine")

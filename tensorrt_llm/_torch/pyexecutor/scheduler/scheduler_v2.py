@@ -3802,6 +3802,12 @@ class KVCacheV2Scheduler(RequestScheduler):
         """
         if req.request_id in inflight_request_ids:
             return False
+        # A context-only request in GENERATION_TO_COMPLETE has finished prefill
+        # and is waiting for the previous-batch KV send to describe its active
+        # cache; suspending it here would drop its active GPU state slot before
+        # the transfer runs.
+        if req.is_context_only_request and req.state_value == self._gen_to_complete_state_value:
+            return False
         if not self._is_started_request(req):
             return False
         if self._has_pending_connector_load(req):

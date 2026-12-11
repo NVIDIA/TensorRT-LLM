@@ -156,6 +156,8 @@ class BaseWorker(GenerationExecutor):
         # mapping: client_id -> GenerationResult
         # (None for a prefill-only request that needs no result, see submit)
         self._results: Dict[int, Optional[GenerationResult]] = {}
+        # True for proto requests (generated tokens only), False for native prompt echo.
+        self._wire_request_origins: dict[int, bool] = {}
         # mapping: client_id from Proxy -> request_id returned from runtime backend
         self._client_id_to_request_id: Dict[int, int] = {}
         self._results_lock = RLock()
@@ -251,6 +253,15 @@ class BaseWorker(GenerationExecutor):
 
     def fetch_stats(self) -> list:
         return self.engine.get_latest_iteration_stats()
+
+    def _fetch_stats_with_raw_entries(self) -> tuple[list, list, bool]:
+        drain_raw = getattr(self.engine,
+                            "_drain_iteration_stats_with_raw_entries", None)
+        if callable(drain_raw):
+            rows, raw_entries = drain_raw()
+            return rows, raw_entries, True
+        rows = self.fetch_stats()
+        return rows, rows, False
 
     def fetch_kv_cache_capacity(self) -> dict:
         if self.engine is None:
@@ -580,22 +591,6 @@ class BaseWorker(GenerationExecutor):
             # NOTE: Setting to None here to avoid sending multimodal_input again through the Python input payload
             request.multimodal_params.multimodal_input = None
 
-        context_phase_params = None
-        request_type = tllm.RequestType.REQUEST_TYPE_CONTEXT_AND_GENERATION
-        disagg_request_id = 0
-
-        if request.disaggregated_params is not None:
-            assert (
-                self.engine.kv_cache_transceiver is not None
-                or request.disaggregated_params.request_type
-                == "context_and_generation"
-            ), "kv_cache_transceiver is disabled, please set 'cache_transceiver_config: backend:<backend_type>` in config file for disaggregated serving"
-            request_type = request.disaggregated_params.get_request_type()
-            disagg_request_id = request.disaggregated_params.disagg_request_id
-            if request_type == tllm.RequestType.REQUEST_TYPE_GENERATION_ONLY:
-                context_phase_params = request.disaggregated_params.get_context_phase_params(
-                )
-
         assert request.id is not None
 
         def _deduce_max_tokens(request: GenerationRequest) -> int:
@@ -662,6 +657,24 @@ class BaseWorker(GenerationExecutor):
                 return max_tokens
 
         try:
+            context_phase_params = None
+            request_type = tllm.RequestType.REQUEST_TYPE_CONTEXT_AND_GENERATION
+            disagg_request_id = 0
+
+            if request.disaggregated_params is not None:
+                request_type = request.disaggregated_params.get_request_type()
+                if (getattr(self.engine, "kv_cache_transceiver", None) is None
+                        and request_type !=
+                        tllm.RequestType.REQUEST_TYPE_CONTEXT_AND_GENERATION):
+                    raise ValueError(
+                        "kv_cache_transceiver is disabled, please set "
+                        "'cache_transceiver_config: backend:<backend_type>` in "
+                        "config file for disaggregated serving")
+                disagg_request_id = request.disaggregated_params.disagg_request_id
+                if request_type == tllm.RequestType.REQUEST_TYPE_GENERATION_ONLY:
+                    context_phase_params = request.disaggregated_params.get_context_phase_params(
+                    )
+
             # Dense embedding bias uses C++ path, sparse bias uses Python path
             embedding_bias = request.sampling_params.embedding_bias
             sparse_embedding_bias = None
@@ -677,10 +690,17 @@ class BaseWorker(GenerationExecutor):
                 else:
                     raise ValueError("Unsupported embedding bias type")
 
+            deduced_max_tokens = _deduce_max_tokens(request)
+            request._wire_effective_max_tokens = deduced_max_tokens
+            if request._decoded_from_proto_wire:
+                from .zmq_wire.worker_bridge import \
+                    record_request_effective_max_tokens
+                record_request_effective_max_tokens(self, request.id,
+                                                    deduced_max_tokens)
             executor_request = tllm.Request(
                 client_id=request.id,
                 input_token_ids=prompt_token_ids,
-                max_tokens=_deduce_max_tokens(request),
+                max_tokens=deduced_max_tokens,
                 streaming=request.streaming,
                 sampling_config=request.sampling_params._get_sampling_config(),
                 end_id=-1 if request.sampling_params.ignore_eos else
@@ -868,6 +888,12 @@ class BaseWorker(GenerationExecutor):
                 logprob_params=logprob_params)
 
         self._results[client_id] = result
+        origins = getattr(self, "_wire_request_origins", None)
+        if origins is not None:
+            if getattr(request, "_decoded_from_proto_wire", False):
+                origins[client_id] = True
+            elif not request.sampling_params.exclude_input_from_output:
+                origins[client_id] = False
 
         enqueued = False
         try:
@@ -876,6 +902,8 @@ class BaseWorker(GenerationExecutor):
         finally:
             if not enqueued:
                 self._results.pop(client_id, None)
+                if origins is not None:
+                    origins.pop(client_id, None)
         # request_id returned from backend is necessary for the abort_request method.
         self._client_id_to_request_id[client_id] = request_id
 
@@ -1698,6 +1726,8 @@ class BaseWorker(GenerationExecutor):
         with self._results_lock:
             result = self._results.pop(client_id, None)
             self._client_id_to_request_id.pop(client_id, None)
+            if origins := getattr(self, "_wire_request_origins", None):
+                origins.pop(client_id, None)
         if getattr(self, "_serve_engine_wire_state_key", None) is not None:
             from .zmq_wire.worker_bridge import clear_client_wire_state
 
