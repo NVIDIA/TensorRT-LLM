@@ -221,13 +221,15 @@ def test_qwen3_vl_attached_embeddings_are_keyed_by_content() -> None:
                                                      second + 1))[1]
     assert changed["multimodal_input"].multimodal_hashes[0] == hashes[0]
     assert changed["multimodal_input"].multimodal_hashes[1] != hashes[1]
-    # Settings that cannot be hashed leave the request without an identity,
-    # so it runs in a private cache scope instead of failing.
+    # Settings that cannot be hashed leave the request without digests, so
+    # it runs in a private cache scope instead of failing. Its items stay
+    # placed.
     unkeyed_inputs = {**inputs, "mm_processor_kwargs": {"opaque": object()}}
     unkeyed_ids, unkeyed = _attach(processor, unkeyed_inputs,
                                    _qwen_items(config, first, second))
     assert unkeyed_ids == prompt_ids
-    assert unkeyed["multimodal_input"] is None
+    assert unkeyed["multimodal_input"].multimodal_hashes == []
+    assert unkeyed["multimodal_input"].multimodal_run_positions == [2, 7]
 
 
 def test_qwen3_vl_attached_embedding_uuid_is_hashed_with_content() -> None:
