@@ -27,6 +27,7 @@ from tensorrt_llm._utils import (ENABLE_MULTI_DEVICE, get_sm_version,
                                  str_dtype_to_torch)
 from tensorrt_llm.checkpoint_format import CheckpointFormat
 from tensorrt_llm.llmapi.llm_args import (DecodingBaseConfig,
+                                          DSparkDecodingConfig,
                                           ExecutorMemoryType,
                                           ModelExpressConfig, MultimodalConfig,
                                           PrefillCudaGraphBackend,
@@ -67,6 +68,7 @@ from .config_utils import (is_hybrid_linear, is_minimax_m3, is_mla,
                            normalize_kda_state_cache_dtype,
                            resolve_auto_ssm_cache_dtype,
                            supports_fp4_mla_attention, uses_fp4_mla_attention)
+from .runtime_hooks import RuntimeHooks
 
 _KV_CACHE_MAP = {
     "fp8": QuantAlgo.FP8.value,
@@ -382,6 +384,23 @@ def validate_fp4_mla_config(model_config: ModelConfig,
             # HP/V-scale side pools are not switched by draft_kv_cache_context.
             # Set this before models and workers consult the shared predicate.
             spec_config._allow_separate_draft_kv_cache = False
+
+
+def disable_unused_separate_draft_kv_cache(model_config: ModelConfig) -> None:
+    """Build no separate draft KV cache manager for a standalone DSpark drafter
+    whose resolved target keeps the drafter's context itself."""
+    spec_config = model_config.spec_config
+    if (not isinstance(spec_config, DSparkDecodingConfig)
+            or spec_config.draft_is_embedded_in_target):
+        return
+    # The routed target is a class here. Hooks a target declares as a property
+    # of its instances read as the property object, so only a RuntimeHooks the
+    # class itself holds counts.
+    hooks = getattr(model_config.modeling_v2_target, "runtime_hooks", None)
+    if (isinstance(hooks, RuntimeHooks)
+            and hooks.dflash_policy.standalone_dspark_owns_context):
+        # Set before the model and the KV cache creator consult the shared predicate.
+        spec_config._allow_separate_draft_kv_cache = False
 
 
 def validate_encoder_decoder_kv_cache_config(model_config: ModelConfig,
@@ -2024,6 +2043,7 @@ class ModelLoader:
         config = resolved_config
 
         self.llm_args._validate_dflash_target(config)
+        disable_unused_separate_draft_kv_cache(config)
 
         if uses_mtp_head_checkpoint(self.spec_config):
             # `load_config_and_apply_defaults` already ran this, but against a

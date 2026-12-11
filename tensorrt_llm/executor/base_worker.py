@@ -2163,7 +2163,9 @@ def _compute_pytorch_prompt_logprobs(
             raise IncompleteContextLogitsError(
                 f"prompt logprobs need context logits for all "
                 f"{len(prompt_token_ids)} prompt tokens, got {rows.shape[0] + 1} "
-                "(a reused KV cache prefix is not rescored)")
+                "(a reused KV cache prefix is not rescored; if using the legacy "
+                "V1 KV cache manager, set kv_cache_config.enable_block_reuse=False "
+                "or kv_cache_config.use_kv_cache_manager_v2=True)")
         tail = response.result.context_prompt_last_logprobs
         assert tail is not None, "Completed prompt must retain its last prediction row"
         # The executor already normalized the last row on the logits' device,

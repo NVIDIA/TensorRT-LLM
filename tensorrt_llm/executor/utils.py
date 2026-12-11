@@ -244,7 +244,9 @@ class ProcessPoolExecutorSession(MpiSession):
 
 class ErrorResponse(NamedTuple):
     client_id: int
-    error_msg: str
+    # A RequestError subclass carries structured error fields (for example an
+    # engine error code) to the caller; GenerationResult re-raises it as is.
+    error_msg: str | RequestError
     request_id: int
 
 
