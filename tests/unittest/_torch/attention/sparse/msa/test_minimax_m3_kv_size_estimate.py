@@ -89,6 +89,8 @@ def test_estimate_gate(monkeypatch):
         layer_specs=None,
         shared_draft_block_width=None,
         gen_preemption_headroom=0,
+        draft_kv_reserve_guard=False,
+        draft_pool_fixes=False,
         **kwargs,
     ):
         calls.append(dict(kwargs, is_draft=is_draft))
