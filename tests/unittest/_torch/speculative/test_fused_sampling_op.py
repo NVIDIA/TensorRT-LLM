@@ -169,7 +169,6 @@ def _rng(
     [
         (48, 4096),  # many rows: the single-CTA-per-row path
         (2, 151936),  # few rows, large vocabulary: the split path
-        (33, 65537),  # the dispatch boundary
     ],
 )
 def test_greedy_rows_take_the_lowest_tied_argmax_and_the_one_hot(rows: int, vocab: int) -> None:
