@@ -97,9 +97,10 @@ file is reported to the planner for ownership; it is not silently omitted.
   (10-15 modules, 20 at most). Import a helper the catalog's tests or the
   target's already have (`_validating.py`, `_cells.py`, a `_`-prefixed module
   beside the target's tests) instead of pasting another copy of it.
-- A normal cell fits **10 s / 40 GiB**. Boundary-sized probes use
-  `spec.large=True` and `pytest.mark.large`; pre-merge excludes them. Report a
-  missing marker registration rather than editing `tests/unittest/pytest.ini`.
+- A normal cell fits **10 s / 40 GiB**. For a boundary cell deferred to
+  post-merge, set `spec.large=True` and mark its pytest parameter with
+  `pytest.mark.post_merge`. Keep `high_cuda_memory` where applicable. Verify
+  that a post-merge test-list entry on a supported GPU collects the parameter.
 - For index arguments, compute 2^31-element, 2^31/row-width and fp32 2^24+1
   boundaries. Probe those the runtime envelope reaches; record all limits,
   guarding measured silent failures. Size from the engine arguments the units run.

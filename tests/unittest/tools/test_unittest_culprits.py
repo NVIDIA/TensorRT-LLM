@@ -69,7 +69,6 @@ _junit_culprits = _TEST_UNITTESTS._junit_culprits
 _fail_unittests = _TEST_UNITTESTS._fail_unittests
 _parallel_config_key = _TEST_UNITTESTS._parallel_config_key
 _read_no_xdist_tests = _TEST_UNITTESTS._read_no_xdist_tests
-_stage_unittest_markexpr = _TEST_UNITTESTS._stage_unittest_markexpr
 _unittest_case_filename = _TEST_UNITTESTS._unittest_case_filename
 
 
@@ -345,25 +344,6 @@ def test_parallel_config_key_strips_only_ignore_arguments(case: str, expected: s
     assert _parallel_config_key(case) == expected
 
 
-@pytest.mark.parametrize(
-    ("markexpr", "stage_name", "expected"),
-    [
-        ("not cpu_only", "DGX_B200-PyTorch-1", "(not cpu_only) and not post_merge"),
-        ("not cpu_only", "DGX_B200-PyTorch-1-cbts", "(not cpu_only) and not post_merge"),
-        ("cpu_only", "CPU-PyTorch-1", "(cpu_only) and not post_merge"),
-        ("", "DGX_H100-PyTorch-Sanity-Test-1", "not post_merge"),
-        ("not cpu_only", "DGX_B200-PyTorch-Post-Merge-1", "not cpu_only"),
-        ("not cpu_only", "GB300-4_GPUs-PyTorch-Post-Merge-2", "not cpu_only"),
-        ("not cpu_only", None, "not cpu_only"),
-        (None, "", None),
-    ],
-)
-def test_stage_unittest_markexpr_keeps_post_merge_tests_out_of_pre_merge_stages(
-    markexpr: str | None, stage_name: str | None, expected: str | None
-) -> None:
-    assert _stage_unittest_markexpr(markexpr, stage_name) == expected
-
-
 def test_read_no_xdist_tests_consumes_the_list(tmp_path: Path) -> None:
     listed = tmp_path / "no-xdist-tests.txt"
     listed.write_text("CPU/unittest/a.py::test_alone\n\nCPU/unittest/b.py::TestB::test_x\n")
@@ -470,12 +450,19 @@ _FAKE_CASE_FN = _unittest_case_filename(_FAKE_CASE)
 
 
 def _run_wrapper(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, venv: _ScriptedVenv, workers: int = 2
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    venv: _ScriptedVenv,
+    workers: int = 2,
+    *,
+    case: str = _FAKE_CASE,
+    test_prefix: str | None = None,
+    markexpr: str | None = None,
 ) -> Path:
-    """Run the wrapper on a fake case with ``workers`` workers and return its final report."""
+    """Run the wrapper on a fake case and return its final report."""
     monkeypatch.setenv("LLM_TEST_PARALLEL_OVERRIDE", str(workers))
     monkeypatch.setitem(sys.modules, "pynvml", _no_nvml())
-    options = {"--run-ray": False}
+    options = {"--run-ray": False, "--test-prefix": test_prefix, "--unittest-markexpr": markexpr}
     request = SimpleNamespace(
         config=SimpleNamespace(getoption=lambda name, default=None: options.get(name, default)),
         node=SimpleNamespace(user_properties=[]),
@@ -487,8 +474,37 @@ def _run_wrapper(
         warnings.filterwarnings(
             "ignore", message="Cannot find parallel config entry", category=UserWarning
         )
-        _TEST_UNITTESTS.test_unittests_v2(str(tmp_path), venv, _FAKE_CASE, str(output_dir), request)
-    return output_dir / f"results-sub-unittests-{_FAKE_CASE_FN}.xml"
+        _TEST_UNITTESTS.test_unittests_v2(str(tmp_path), venv, case, str(output_dir), request)
+    return output_dir / f"results-sub-unittests-{_unittest_case_filename(case)}.xml"
+
+
+@pytest.mark.parametrize(
+    ("case", "markexpr", "expected"),
+    [
+        (_FAKE_CASE, None, None),
+        (_FAKE_CASE, "(not cpu_only) and not post_merge", "(not cpu_only) and not post_merge"),
+        (f"{_FAKE_CASE} -m post_merge", None, "post_merge"),
+        (f"{_FAKE_CASE} -m post_merge", "not cpu_only", "(post_merge) and (not cpu_only)"),
+    ],
+)
+def test_wrapper_uses_explicit_marker_filters_with_a_reporting_prefix(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    case: str,
+    markexpr: str | None,
+    expected: str | None,
+) -> None:
+    venv = _ScriptedVenv([{"tests": {"test_example": "passed"}}])
+    _run_wrapper(
+        tmp_path, monkeypatch, venv, workers=1, case=case, test_prefix="debug", markexpr=markexpr
+    )
+
+    command = venv.commands[0]
+    args = command[command.index("pytest") + 1 :]
+    assert "--test-prefix=debug/unittest" in args
+    assert [args[i + 1] for i, arg in enumerate(args) if arg == "-m"] == (
+        [] if expected is None else [expected]
+    )
 
 
 def test_worker_run_without_no_xdist_tests_is_one_phase(

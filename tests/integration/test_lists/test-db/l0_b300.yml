@@ -356,8 +356,8 @@ l0_b300:
   - unittest/_torch/modeling_v2/models/mistral_large4/ops/activation -m post_merge TIMEOUT (30)
   - unittest/_torch/modeling_v2/models/mistral_large4/ops/attention -m post_merge TIMEOUT (30)
   - unittest/_torch/modeling_v2/models/mistral_large4/ops/gemm -m post_merge TIMEOUT (30)
-  - unittest/_torch/modeling_v2/models/qwen4_exp/ops/attention -m post_merge TIMEOUT (30)
-  - unittest/_torch/modeling_v2/models/qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default/test_attention_ops.py -m post_merge TIMEOUT (30)
+  - unittest/_torch/modeling_v2/models/qwen4_exp/ops -m post_merge TIMEOUT (30)
+  - unittest/_torch/modeling_v2/models/qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default -m post_merge TIMEOUT (30)
   - unittest/_torch/modeling_v2/models/nemotron_shortcut/ops/attention/test_modeling_v2_qsa_paged_kv_store_nvfp4.py -m post_merge TIMEOUT (30)
   # qwen4_exp target at tp1, post-merge: three drafts over CuteDSL experts, fp8 KV and a bf16
   # recurrent state (gsm8k and the pass keys); seven drafts over 3k-12k-token pass keys on
