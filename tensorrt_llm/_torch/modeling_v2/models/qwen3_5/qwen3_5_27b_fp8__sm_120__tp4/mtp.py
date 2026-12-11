@@ -163,7 +163,7 @@ class MtpEmbedTokens(nn.Module):
         self._table = table
 
     @property
-    def weight(self) -> torch.Tensor:
+    def weight(self) -> Optional[torch.Tensor]:
         return self._table()
 
     def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
