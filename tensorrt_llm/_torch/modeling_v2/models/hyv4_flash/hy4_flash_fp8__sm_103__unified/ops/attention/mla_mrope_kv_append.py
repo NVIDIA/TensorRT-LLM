@@ -239,7 +239,9 @@ def _mla_mrope_kv_append_kernel(
                         v = tl.load(q_row + offs, mask=mask, other=0.0).to(tl.float32)
                         if HAS_Q_SCALE:
                             v = v * q_scale
-                        tl.store(qo_row + offs, tl.clamp(v, -448.0, 448.0).to(tl.float8e4nv), mask=mask)
+                        tl.store(
+                            qo_row + offs, tl.clamp(v, -448.0, 448.0).to(tl.float8e4nv), mask=mask
+                        )
                     q_raw = tl.load(q_row + Q_NOPE_DIM + rope_offs).to(tl.float32)
                     q0, q1 = tl.split(q_raw.reshape(32, 2))
                     qy0 = q0 * cos - q1 * sin
@@ -247,16 +249,16 @@ def _mla_mrope_kv_append_kernel(
                     q_rot = tl.interleave(qy0, qy1)
                     if HAS_Q_SCALE:
                         q_rot = q_rot * q_scale
-                    tl.store(qo_row + Q_NOPE_DIM + rope_offs, tl.clamp(q_rot, -448.0, 448.0).to(tl.float8e4nv))
+                    tl.store(
+                        qo_row + Q_NOPE_DIM + rope_offs,
+                        tl.clamp(q_rot, -448.0, 448.0).to(tl.float8e4nv),
+                    )
             else:
                 for h_off in tl.static_range(H_PER_PROG):
                     h = h_base + h_off
                     if h < num_q_heads:
                         q_pe_ptr = (
-                            q_ptr
-                            + t64 * q_stride_t
-                            + h.to(tl.int64) * q_stride_h
-                            + Q_NOPE_DIM
+                            q_ptr + t64 * q_stride_t + h.to(tl.int64) * q_stride_h + Q_NOPE_DIM
                         )
                         q_raw = tl.load(q_pe_ptr + rope_offs).to(tl.float32)
                         q0, q1 = tl.split(q_raw.reshape(32, 2))
@@ -320,7 +322,10 @@ class MlaMropeKvAppend(OpWrapper):
             ),
         ),
         Cell(
-            why="decode max batch 64 tokens, tp4/tep4 SWA (H=16), circular SWA ring=512, theta=1e4, BF16 KV, CUDA graph",
+            why=(
+                "decode max batch 64 tokens, tp4/tep4 SWA (H=16), circular SWA ring=512, "
+                "theta=1e4, BF16 KV, CUDA graph"
+            ),
             spec=dict(
                 tokens=64,
                 heads=16,
@@ -335,7 +340,10 @@ class MlaMropeKvAppend(OpWrapper):
             ),
         ),
         Cell(
-            why="dflash verify max batch 384 tokens (64 req x 6), dep4 sparse (H=32), 1D RoPE theta=1e7, BF16 KV, CUDA graph",
+            why=(
+                "dflash verify max batch 384 tokens (64 req x 6), dep4 sparse (H=32), "
+                "1D RoPE theta=1e7, BF16 KV, CUDA graph"
+            ),
             spec=dict(
                 tokens=384,
                 heads=32,
@@ -350,7 +358,10 @@ class MlaMropeKvAppend(OpWrapper):
             ),
         ),
         Cell(
-            why="chunked prefill 512 tokens, dep4 SWA (H=64), 3D MRoPE [12,10,10] theta=1e4, BF16 KV, non-identity kv_positions",
+            why=(
+                "chunked prefill 512 tokens, dep4 SWA (H=64), 3D MRoPE [12,10,10] theta=1e4, "
+                "BF16 KV, non-identity kv_positions"
+            ),
             spec=dict(
                 tokens=512,
                 heads=64,
@@ -382,7 +393,10 @@ class MlaMropeKvAppend(OpWrapper):
             ),
         ),
         Cell(
-            why="kv_fp8 decode 64 tokens, tp4/tep4 sparse (H=8), FP8 E4M3 KV + FP8 q_out with non-unit scales, CUDA graph",
+            why=(
+                "kv_fp8 decode 64 tokens, tp4/tep4 sparse (H=8), FP8 E4M3 KV + FP8 q_out "
+                "with non-unit scales, CUDA graph"
+            ),
             spec=dict(
                 tokens=64,
                 heads=8,
@@ -399,7 +413,10 @@ class MlaMropeKvAppend(OpWrapper):
             ),
         ),
         Cell(
-            why="kv_fp8 dflash verify 384 tokens, tp4/tep4 SWA (H=16), circular SWA ring=576, FP8 KV + FP8 q_out unit scale, CUDA graph",
+            why=(
+                "kv_fp8 dflash verify 384 tokens, tp4/tep4 SWA (H=16), circular SWA ring=576, "
+                "FP8 KV + FP8 q_out unit scale, CUDA graph"
+            ),
             spec=dict(
                 tokens=384,
                 heads=16,
@@ -416,7 +433,10 @@ class MlaMropeKvAppend(OpWrapper):
             ),
         ),
         Cell(
-            why="kv_fp8 max_num_tokens prefill 8192 tokens, dep4 SWA (H=64), 3D MRoPE theta=1e4, circular SWA ring=512 with seq_lens skip, FP8 KV + FP8 q_out",
+            why=(
+                "kv_fp8 max_num_tokens prefill 8192 tokens, dep4 SWA (H=64), 3D MRoPE theta=1e4, "
+                "circular SWA ring=512 with seq_lens skip, FP8 KV + FP8 q_out"
+            ),
             spec=dict(
                 tokens=8192,
                 heads=64,
@@ -662,8 +682,8 @@ class MlaMropeKvAppend(OpWrapper):
                     if q_nope_dim > 0
                     else q_pe_rot
                 )
-                q_res = (q_fp32 * q_scale).clamp(-FP8_E4M3_MAX, FP8_E4M3_MAX).to(
-                    torch.float8_e4m3fn
+                q_res = (
+                    (q_fp32 * q_scale).clamp(-FP8_E4M3_MAX, FP8_E4M3_MAX).to(torch.float8_e4m3fn)
                 )
             else:
                 q_res = q.clone()
@@ -741,7 +761,8 @@ class MlaMropeKvAppend(OpWrapper):
             f"kv_cache must be bfloat16 or float8_e4m3fn, got {kv_3d.dtype}"
         )
         assert kv_3d.shape[2] == MLA_LATENT_DIM and kv_3d.stride(2) == 1, (
-            f"kv_cache trailing dim must be contiguous {MLA_LATENT_DIM}, got shape {tuple(kv_3d.shape)} stride {kv_3d.stride()}"
+            f"kv_cache trailing dim must be contiguous {MLA_LATENT_DIM}, "
+            f"got shape {tuple(kv_3d.shape)} stride {kv_3d.stride()}"
         )
         assert kv_3d.shape[1] > 0, f"tokens_per_block must be positive, got {kv_3d.shape[1]}"
 
@@ -758,7 +779,8 @@ class MlaMropeKvAppend(OpWrapper):
                 f"q_out must be float8_e4m3fn, got {q_out.dtype}"
             )
             assert q_out.shape == q.shape and q_out.stride(2) == 1, (
-                f"q_out must match q.shape {tuple(q.shape)} with unit last stride, got {tuple(q_out.shape)} stride {q_out.stride()}"
+                f"q_out must match q.shape {tuple(q.shape)} with unit last stride, "
+                f"got {tuple(q_out.shape)} stride {q_out.stride()}"
             )
 
         if kv_scale_orig_quant is not None:
@@ -809,7 +831,11 @@ class MlaMropeKvAppend(OpWrapper):
                 f"position_ids exceeds cos_sin_cache length {cos_sin_cache.shape[0]}"
             )
 
-        assert block_table.ndim == 2 and block_table.dtype == torch.int32 and block_table.stride(1) == 1, (
+        assert (
+            block_table.ndim == 2
+            and block_table.dtype == torch.int32
+            and block_table.stride(1) == 1
+        ), (
             f"block_table must be int32 [num_seqs, max_blocks] with unit last stride, "
             f"got {block_table.dtype} {tuple(block_table.shape)} stride {block_table.stride()}"
         )
@@ -825,9 +851,12 @@ class MlaMropeKvAppend(OpWrapper):
             and kv_positions.dtype == torch.int32
             and kv_positions.stride(0) == 1
         ), (
-            f"kv_positions must be contiguous int32 [{num_tokens}], got {kv_positions.dtype} {tuple(kv_positions.shape)}"
+            f"kv_positions must be contiguous int32 [{num_tokens}], "
+            f"got {kv_positions.dtype} {tuple(kv_positions.shape)}"
         )
-        assert cyclic_kv_cache_len >= 0, f"cyclic_kv_cache_len must be >= 0, got {cyclic_kv_cache_len}"
+        assert cyclic_kv_cache_len >= 0, (
+            f"cyclic_kv_cache_len must be >= 0, got {cyclic_kv_cache_len}"
+        )
         if cyclic_kv_cache_len > 0:
             needed_blocks = math.ceil(cyclic_kv_cache_len / kv_3d.shape[1])
             assert block_table.shape[1] >= needed_blocks, (

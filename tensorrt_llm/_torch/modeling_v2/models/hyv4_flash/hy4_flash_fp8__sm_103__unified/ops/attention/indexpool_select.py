@@ -223,9 +223,9 @@ def _indexpool_select_kernel(
             valid = c64 < out_len
             page = c64 // tpb_i64
             off = c64 - page * tpb_i64
-            slot = tl.load(
-                kv_bt_row_ptr + tl.where(valid, page, 0), mask=valid, other=-1
-            ).to(tl.int64)
+            slot = tl.load(kv_bt_row_ptr + tl.where(valid, page, 0), mask=valid, other=-1).to(
+                tl.int64
+            )
             phys = base_row_i64 + slot * rows_per_slot_i64 + off
             val = tl.where(valid & (slot >= 0), phys, -1).to(tl.int32)
             tl.store(out_row_ptr + c64, val, mask=c < CANDIDATE_TOPK)
@@ -235,36 +235,78 @@ def _indexpool_select_kernel(
     # Load Q[r, 0:16, 0:128] (BF16) and scaled head weights W[r, 0:16] (FP32) once.
     h = tl.arange(0, N_HEADS).to(tl.int64)
     d = tl.arange(0, HEAD_DIM).to(tl.int64)
-    q_bf16 = tl.load(
-        Q_PTR + r * q_row_stride + h[:, None] * q_head_stride + d[None, :]
-    ).to(tl.bfloat16)
-    w_scaled = (
-        tl.load(W_PTR + r * w_row_stride + h * w_head_stride).to(tl.float32) * weight_scale
+    q_bf16 = tl.load(Q_PTR + r * q_row_stride + h[:, None] * q_head_stride + d[None, :]).to(
+        tl.bfloat16
     )
+    w_scaled = tl.load(W_PTR + r * w_row_stride + h * w_head_stride).to(tl.float32) * weight_scale
 
     idx_bt_row_ptr = IDX_BT_PTR + req * idx_bt_stride
     num_cand = own_group
 
     # Chunk 0 (groups 0..511, 4 tiles of BG=128): all 512 groups are valid since num_cand >= 512.
     t0 = _score_tile(
-        q_bf16, w_scaled, idx_bt_row_ptr, GRP_K_PTR, GRP_S_PTR,
-        grpk_page_stride, grpk_grp_stride, grps_page_stride, grps_grp_stride,
-        gpp_i64, num_cand, 0, HEAD_DIM, BG,
+        q_bf16,
+        w_scaled,
+        idx_bt_row_ptr,
+        GRP_K_PTR,
+        GRP_S_PTR,
+        grpk_page_stride,
+        grpk_grp_stride,
+        grps_page_stride,
+        grps_grp_stride,
+        gpp_i64,
+        num_cand,
+        0,
+        HEAD_DIM,
+        BG,
     )
     t1 = _score_tile(
-        q_bf16, w_scaled, idx_bt_row_ptr, GRP_K_PTR, GRP_S_PTR,
-        grpk_page_stride, grpk_grp_stride, grps_page_stride, grps_grp_stride,
-        gpp_i64, num_cand, BG, HEAD_DIM, BG,
+        q_bf16,
+        w_scaled,
+        idx_bt_row_ptr,
+        GRP_K_PTR,
+        GRP_S_PTR,
+        grpk_page_stride,
+        grpk_grp_stride,
+        grps_page_stride,
+        grps_grp_stride,
+        gpp_i64,
+        num_cand,
+        BG,
+        HEAD_DIM,
+        BG,
     )
     t2 = _score_tile(
-        q_bf16, w_scaled, idx_bt_row_ptr, GRP_K_PTR, GRP_S_PTR,
-        grpk_page_stride, grpk_grp_stride, grps_page_stride, grps_grp_stride,
-        gpp_i64, num_cand, 2 * BG, HEAD_DIM, BG,
+        q_bf16,
+        w_scaled,
+        idx_bt_row_ptr,
+        GRP_K_PTR,
+        GRP_S_PTR,
+        grpk_page_stride,
+        grpk_grp_stride,
+        grps_page_stride,
+        grps_grp_stride,
+        gpp_i64,
+        num_cand,
+        2 * BG,
+        HEAD_DIM,
+        BG,
     )
     t3 = _score_tile(
-        q_bf16, w_scaled, idx_bt_row_ptr, GRP_K_PTR, GRP_S_PTR,
-        grpk_page_stride, grpk_grp_stride, grps_page_stride, grps_grp_stride,
-        gpp_i64, num_cand, 3 * BG, HEAD_DIM, BG,
+        q_bf16,
+        w_scaled,
+        idx_bt_row_ptr,
+        GRP_K_PTR,
+        GRP_S_PTR,
+        grpk_page_stride,
+        grpk_grp_stride,
+        grps_page_stride,
+        grps_grp_stride,
+        gpp_i64,
+        num_cand,
+        3 * BG,
+        HEAD_DIM,
+        BG,
     )
     top_512 = tl.reshape(
         tl.join(
@@ -281,24 +323,68 @@ def _indexpool_select_kernel(
         # Stream remaining chunks of GROUP_TOPK=512 groups, merging 512 + 512 -> top 512.
         for chunk_start in range(GROUP_TOPK, num_cand, GROUP_TOPK):
             c0 = _score_tile(
-                q_bf16, w_scaled, idx_bt_row_ptr, GRP_K_PTR, GRP_S_PTR,
-                grpk_page_stride, grpk_grp_stride, grps_page_stride, grps_grp_stride,
-                gpp_i64, num_cand, chunk_start, HEAD_DIM, BG,
+                q_bf16,
+                w_scaled,
+                idx_bt_row_ptr,
+                GRP_K_PTR,
+                GRP_S_PTR,
+                grpk_page_stride,
+                grpk_grp_stride,
+                grps_page_stride,
+                grps_grp_stride,
+                gpp_i64,
+                num_cand,
+                chunk_start,
+                HEAD_DIM,
+                BG,
             )
             c1 = _score_tile(
-                q_bf16, w_scaled, idx_bt_row_ptr, GRP_K_PTR, GRP_S_PTR,
-                grpk_page_stride, grpk_grp_stride, grps_page_stride, grps_grp_stride,
-                gpp_i64, num_cand, chunk_start + BG, HEAD_DIM, BG,
+                q_bf16,
+                w_scaled,
+                idx_bt_row_ptr,
+                GRP_K_PTR,
+                GRP_S_PTR,
+                grpk_page_stride,
+                grpk_grp_stride,
+                grps_page_stride,
+                grps_grp_stride,
+                gpp_i64,
+                num_cand,
+                chunk_start + BG,
+                HEAD_DIM,
+                BG,
             )
             c2 = _score_tile(
-                q_bf16, w_scaled, idx_bt_row_ptr, GRP_K_PTR, GRP_S_PTR,
-                grpk_page_stride, grpk_grp_stride, grps_page_stride, grps_grp_stride,
-                gpp_i64, num_cand, chunk_start + 2 * BG, HEAD_DIM, BG,
+                q_bf16,
+                w_scaled,
+                idx_bt_row_ptr,
+                GRP_K_PTR,
+                GRP_S_PTR,
+                grpk_page_stride,
+                grpk_grp_stride,
+                grps_page_stride,
+                grps_grp_stride,
+                gpp_i64,
+                num_cand,
+                chunk_start + 2 * BG,
+                HEAD_DIM,
+                BG,
             )
             c3 = _score_tile(
-                q_bf16, w_scaled, idx_bt_row_ptr, GRP_K_PTR, GRP_S_PTR,
-                grpk_page_stride, grpk_grp_stride, grps_page_stride, grps_grp_stride,
-                gpp_i64, num_cand, chunk_start + 3 * BG, HEAD_DIM, BG,
+                q_bf16,
+                w_scaled,
+                idx_bt_row_ptr,
+                GRP_K_PTR,
+                GRP_S_PTR,
+                grpk_page_stride,
+                grpk_grp_stride,
+                grps_page_stride,
+                grps_grp_stride,
+                gpp_i64,
+                num_cand,
+                chunk_start + 3 * BG,
+                HEAD_DIM,
+                BG,
             )
             chunk_512 = tl.reshape(
                 tl.join(
@@ -327,7 +413,9 @@ def _indexpool_select_kernel(
     m = tl.arange(0, COMPRESS_RATIO).to(tl.int64)
     pos_2d = sel_g64[:, None] * COMPRESS_RATIO + m[None, :]
     valid_2d = (pos_2d <= kv_pos) & (grp_kv_slot[:, None] >= 0)
-    phys_2d = base_row_i64 + grp_kv_slot[:, None] * rows_per_slot_i64 + grp_off[:, None] + m[None, :]
+    phys_2d = (
+        base_row_i64 + grp_kv_slot[:, None] * rows_per_slot_i64 + grp_off[:, None] + m[None, :]
+    )
     out_2d = tl.where(valid_2d, phys_2d, -1).to(tl.int32)
 
     col_2d = slot_idx[:, None].to(tl.int64) * COMPRESS_RATIO + m[None, :]
@@ -668,7 +756,9 @@ class IndexpoolSelect(OpWrapper):
 
         # Fast-path rows: own_group <= prior_budget (kv_pos < candidate_topk).
         own_groups_all = kv_pos_all // INDEX_COMPRESS_RATIO
-        fast_rows = torch.nonzero(active_mask & (own_groups_all <= prior_budget), as_tuple=False).flatten()
+        fast_rows = torch.nonzero(
+            active_mask & (own_groups_all <= prior_budget), as_tuple=False
+        ).flatten()
         if fast_rows.numel() > 0:
             for chunk in fast_rows.split(256):
                 pos_c = kv_pos_all[chunk]
@@ -686,7 +776,9 @@ class IndexpoolSelect(OpWrapper):
                 indices[chunk] = vals
 
         # Sparse-path rows: own_group > prior_budget (need scoring & top-511 selection).
-        sparse_rows = torch.nonzero(active_mask & (own_groups_all > prior_budget), as_tuple=False).flatten()
+        sparse_rows = torch.nonzero(
+            active_mask & (own_groups_all > prior_budget), as_tuple=False
+        ).flatten()
         if sparse_rows.numel() > 0:
             # Group by request so each request's group keys are gathered once per request!
             unique_reqs = req_all[sparse_rows].unique()
@@ -712,7 +804,9 @@ class IndexpoolSelect(OpWrapper):
                     scores = scores + 0.0
                     scores = scores.masked_fill(g_all[None, :] >= own_c[:, None], float("-inf"))
                     # Stable descending sort breaks ties toward lower group_id.
-                    top_g = scores.sort(dim=-1, descending=True, stable=True).indices[:, :prior_budget]
+                    top_g = scores.sort(dim=-1, descending=True, stable=True).indices[
+                        :, :prior_budget
+                    ]
                     top_g = top_g.sort(dim=-1).values  # ascending prior group ids [C, 511]
                     sel_g = torch.cat((top_g, own_c[:, None]), dim=-1)  # [C, 512]
 
@@ -728,7 +822,11 @@ class IndexpoolSelect(OpWrapper):
                         + sel_offs[:, :, None]
                         + m_offsets[None, None, :]
                     )
-                    out_c = torch.where(valid_3d, phys_3d, -1).reshape(-1, candidate_topk).to(torch.int32)
+                    out_c = (
+                        torch.where(valid_3d, phys_3d, -1)
+                        .reshape(-1, candidate_topk)
+                        .to(torch.int32)
+                    )
                     indices[r_chunk] = out_c
                     lengths[r_chunk] = (
                         prior_budget * INDEX_COMPRESS_RATIO + (pos_c % INDEX_COMPRESS_RATIO) + 1
@@ -770,7 +868,10 @@ class IndexpoolSelect(OpWrapper):
             and head_weights.device == q.device
             and head_weights.shape == (num_tokens, INDEX_N_HEADS)
             and head_weights.dtype in (torch.bfloat16, torch.float32)
-        ), f"head_weights must be BF16/FP32 [{num_tokens}, {INDEX_N_HEADS}], got {head_weights.dtype} {tuple(head_weights.shape)}"
+        ), (
+            f"head_weights must be BF16/FP32 [{num_tokens}, {INDEX_N_HEADS}], "
+            f"got {head_weights.dtype} {tuple(head_weights.shape)}"
+        )
         assert (
             kv_positions.is_cuda
             and kv_positions.device == q.device
@@ -789,7 +890,10 @@ class IndexpoolSelect(OpWrapper):
             and block_tables.ndim == 2
             and block_tables.dtype in (torch.int32, torch.int64)
             and block_tables.stride(1) == 1
-        ), f"block_tables must be 2D int32/int64 with stride(1)==1, got {block_tables.dtype} {tuple(block_tables.shape)} stride={block_tables.stride()}"
+        ), (
+            "block_tables must be 2D int32/int64 with stride(1)==1, "
+            f"got {block_tables.dtype} {tuple(block_tables.shape)} stride={block_tables.stride()}"
+        )
 
         kv_bt = block_tables if kv_block_tables is None else kv_block_tables
         if kv_block_tables is not None:
@@ -821,7 +925,8 @@ class IndexpoolSelect(OpWrapper):
 
         tpb = gpp * INDEX_COMPRESS_RATIO if tokens_per_block is None else tokens_per_block
         assert tpb == gpp * INDEX_COMPRESS_RATIO, (
-            f"tokens_per_block ({tpb}) must equal group_key_cache.shape[1] * {INDEX_COMPRESS_RATIO} ({gpp * INDEX_COMPRESS_RATIO})"
+            f"tokens_per_block ({tpb}) must equal group_key_cache.shape[1] * "
+            f"{INDEX_COMPRESS_RATIO} ({gpp * INDEX_COMPRESS_RATIO})"
         )
         assert group_topk == INDEX_GROUP_TOPK, (
             f"group_topk must be {INDEX_GROUP_TOPK}, got {group_topk}"

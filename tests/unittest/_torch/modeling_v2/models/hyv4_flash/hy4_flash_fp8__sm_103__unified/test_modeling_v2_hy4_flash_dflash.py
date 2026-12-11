@@ -49,15 +49,14 @@ from tensorrt_llm._torch.modeling_v2.models.hyv4_flash.hy4_flash_fp8__sm_103__un
     ModelingV2Hy4FlashFp8Sm103Unified,
     _Fp32OutLMHead,
 )
-from tensorrt_llm._torch.modeling_v2.models.hyv4_flash.hy4_flash_fp8__sm_103__unified.ops.attention.flashinfer_sparse_mla import (
-    DEFAULT_SOFTMAX_SCALE,
+from tensorrt_llm._torch.modeling_v2.models.hyv4_flash.hy4_flash_fp8__sm_103__unified.ops.attention import (
+    flashinfer_sparse_mla as _fsmla,
 )
-from tensorrt_llm._torch.modeling_v2.models.hyv4_flash.hy4_flash_fp8__sm_103__unified.ops.attention.mla_mrope_kv_append import (
-    MLA_LATENT_DIM,
-    SPARSE_ROPE_THETA,
+from tensorrt_llm._torch.modeling_v2.models.hyv4_flash.hy4_flash_fp8__sm_103__unified.ops.attention import (
+    mla_mrope_kv_append as _mmka,
 )
-from tensorrt_llm._torch.modeling_v2.models.hyv4_flash.hy4_flash_fp8__sm_103__unified.ops.engram.engram_hash_lookback import (
-    LOOKUP_TABLE_SIZE,
+from tensorrt_llm._torch.modeling_v2.models.hyv4_flash.hy4_flash_fp8__sm_103__unified.ops.engram import (
+    engram_hash_lookback as _ehlb,
 )
 from tensorrt_llm._torch.modeling_v2.models.hyv4_flash.hy4_flash_fp8__sm_103__unified.pool import (
     Hy4FlashKVCacheManager,
@@ -86,9 +85,14 @@ from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.quantization.mode import QuantAlgo
 
-REAL_CKPT = (
-    "/scratch/fsw/portfolios/coreai/projects/coreai_dlalgo_ci/artifacts/model/"
-    "tencent_hy4-flash-fp8/hf/hf-003107f_orig"
+DEFAULT_SOFTMAX_SCALE = _fsmla.DEFAULT_SOFTMAX_SCALE
+MLA_LATENT_DIM = _mmka.MLA_LATENT_DIM
+SPARSE_ROPE_THETA = _mmka.SPARSE_ROPE_THETA
+LOOKUP_TABLE_SIZE = _ehlb.LOOKUP_TABLE_SIZE
+
+REAL_CKPT = os.path.join(
+    os.environ.get("LLM_MODELS_ROOT", ""),
+    "tencent_hy4-flash-fp8/hf/hf-003107f_orig",
 )
 
 
@@ -184,9 +188,13 @@ def _ref_rmsnorm(x: torch.Tensor, w: torch.Tensor, eps: float = 1e-5) -> torch.T
     return (w.float() * y.to(x.dtype).float()).to(x.dtype)
 
 
-def _ref_rope_1d(x: torch.Tensor, pos: torch.Tensor, theta: float = SPARSE_ROPE_THETA) -> torch.Tensor:
+def _ref_rope_1d(
+    x: torch.Tensor, pos: torch.Tensor, theta: float = SPARSE_ROPE_THETA
+) -> torch.Tensor:
     dim = x.shape[-1]
-    inv_freq = 1.0 / (theta ** (torch.arange(0, dim, 2, dtype=torch.float32, device=x.device) / dim))
+    inv_freq = 1.0 / (
+        theta ** (torch.arange(0, dim, 2, dtype=torch.float32, device=x.device) / dim)
+    )
     freqs = pos.float()[:, None] * inv_freq[None, :]
     cos = freqs.cos().repeat_interleave(2, dim=-1)
     sin = freqs.sin().repeat_interleave(2, dim=-1)
@@ -477,7 +485,9 @@ def test_embedded_dflash_config_and_llm_args_guards(tmp_path):
         dict(world_size=2, tp_size=2, moe_tp_size=1, moe_ep_size=2, rank=0),
         dict(world_size=4, tp_size=4, moe_tp_size=4, moe_ep_size=1, rank=0),
         dict(world_size=4, tp_size=4, moe_tp_size=1, moe_ep_size=4, rank=0),
-        dict(world_size=4, tp_size=4, moe_tp_size=1, moe_ep_size=4, enable_attention_dp=True, rank=0),
+        dict(
+            world_size=4, tp_size=4, moe_tp_size=1, moe_ep_size=4, enable_attention_dp=True, rank=0
+        ),
         dict(world_size=8, tp_size=8, moe_tp_size=1, moe_ep_size=8, gpus_per_node=4, rank=0),
     ],
 )
@@ -578,7 +588,9 @@ def test_routing_declines_invalid_dflash_configs():
     # Non-DFlash speculative config
     with pytest.raises(NoTarget, match="only embedded DFlashDecodingConfig"):
         route(
-            _make_model_config(cfg, tep4, spec_config=MTPDecodingConfig(num_nextn_predict_layers=1)),
+            _make_model_config(
+                cfg, tep4, spec_config=MTPDecodingConfig(num_nextn_predict_layers=1)
+            ),
             llm_args,
             (10, 3),
         )
@@ -710,7 +722,9 @@ def _ref_dfly_propose(
     # Slot-0 MTP fusion
     e_n = _ref_rmsnorm(embeds[:, 0], weights[f"{p}.mtp_fusion.enorm.weight"].to(dev))
     h_n = _ref_rmsnorm(target_hidden, weights[f"{p}.mtp_fusion.hnorm.weight"].to(dev))
-    fused = F.linear(torch.cat([e_n, h_n], dim=-1), weights[f"{p}.mtp_fusion.eh_proj.weight"].to(dev))
+    fused = F.linear(
+        torch.cat([e_n, h_n], dim=-1), weights[f"{p}.mtp_fusion.eh_proj.weight"].to(dev)
+    )
     embeds[:, 0] = embeds[:, 0] + weights[f"{p}.mtp_fusion.gate"].to(dev) * fused
     hidden = embeds.reshape(bs * w_blk, 3072)
 
@@ -774,9 +788,10 @@ def _ref_dfly_propose(
             out_latent[b] = out_b
 
         attn_v = torch.einsum("rhc,hvc->rhv", out_latent.reshape(bs * w_blk, 32, 512).float(), w_uv)
-        gated = (attn_v.to(torch.bfloat16).reshape(bs * w_blk, -1).float() * torch.sigmoid(gate_states.float())).to(
-            torch.bfloat16
-        )
+        gated = (
+            attn_v.to(torch.bfloat16).reshape(bs * w_blk, -1).float()
+            * torch.sigmoid(gate_states.float())
+        ).to(torch.bfloat16)
         attn_out = F.linear(gated.float(), op_w).to(torch.bfloat16)
         attn_out = _ref_rmsnorm(attn_out, weights[f"{lp}.self_attn.post_proj_norm.weight"].to(dev))
         hidden = hidden + attn_out
@@ -794,11 +809,15 @@ def _ref_dfly_propose(
             weights[f"{lp}.mlp.down_proj.weight"],
             weights[f"{lp}.mlp.down_proj.weight_scale_inv"],
         ).to(dev)
-        act = (F.silu(F.linear(mlp_in.float(), gp_w)) * F.linear(mlp_in.float(), up_w)).to(torch.bfloat16)
+        act = (F.silu(F.linear(mlp_in.float(), gp_w)) * F.linear(mlp_in.float(), up_w)).to(
+            torch.bfloat16
+        )
         mlp_out = F.linear(act.float(), dp_w).to(torch.bfloat16)
         hidden = hidden + mlp_out
 
-    hidden_final = _ref_rmsnorm(hidden, weights[f"{p}.final_norm.weight"].to(dev)).view(bs, w_blk, 3072)
+    hidden_final = _ref_rmsnorm(hidden, weights[f"{p}.final_norm.weight"].to(dev)).view(
+        bs, w_blk, 3072
+    )
 
     prev = anchor_tokens.long()
     drafts = []
@@ -900,7 +919,12 @@ def test_dfly_propose_numerical_parity_vs_reference(kv_dtype):
         for l_idx in (0, 1):
             kv_4d = mgr.get_kv_cache_4d(l_idx)
             flat_kv = kv_4d.view(-1, MLA_LATENT_DIM)
-            raw_hist = torch.randn((bs, h_len, MLA_LATENT_DIM), generator=g, device=dev, dtype=torch.bfloat16) * 0.2
+            raw_hist = (
+                torch.randn(
+                    (bs, h_len, MLA_LATENT_DIM), generator=g, device=dev, dtype=torch.bfloat16
+                )
+                * 0.2
+            )
             idx_l = torch.full((bs, 2048), -1, dtype=torch.int32, device=dev)
             deq_hist = torch.empty((bs, h_len, MLA_LATENT_DIM), dtype=torch.float32, device=dev)
             for b in range(bs):
@@ -941,7 +965,9 @@ def test_dfly_propose_numerical_parity_vs_reference(kv_dtype):
             for b in range(bs):
                 for s in range(5):
                     tok_target = 1000 + b * 100 + s
-                    lm_head.weight.data[tok_target] = ref_hidden_final[b, s + 1].to(torch.bfloat16) * 0.5
+                    lm_head.weight.data[tok_target] = (
+                        ref_hidden_final[b, s + 1].to(torch.bfloat16) * 0.5
+                    )
             weights["lm_head.weight"] = lm_head.weight.data.cpu().clone()
 
         _, ref_drafts = _ref_dfly_propose(
@@ -1090,7 +1116,10 @@ def test_exact_greedy_parity_engram_rollback_all5_positions_and_cudagraph():
         # --- Reference: non-speculative 1-token greedy decode ---
         mgr_core.add_dummy_requests([1], [prompt_len + total_gen + 8])
         bt_core = torch.full(
-            (mgr_core.num_pools, 8, 2, mgr_core.max_blocks_per_seq), -1, dtype=torch.int32, device=dev
+            (mgr_core.num_pools, 8, 2, mgr_core.max_blocks_per_seq),
+            -1,
+            dtype=torch.int32,
+            device=dev,
         )
         mgr_core.copy_batch_block_offsets(bt_core, [1], 1, 1, 1)
         core_model.model.engram_slots.req_slot[0] = 0
@@ -1132,7 +1161,10 @@ def test_exact_greedy_parity_engram_rollback_all5_positions_and_cudagraph():
         # --- Speculative DFly2: prefill + verify steps exercising accept_len = 1, 3, 6 (all 5 drafts) ---
         mgr_spec.add_dummy_requests([1], [prompt_len + total_gen + 16])
         bt_spec = torch.full(
-            (mgr_spec.num_pools, 8, 2, mgr_spec.max_blocks_per_seq), -1, dtype=torch.int32, device=dev
+            (mgr_spec.num_pools, 8, 2, mgr_spec.max_blocks_per_seq),
+            -1,
+            dtype=torch.int32,
+            device=dev,
         )
         mgr_spec.copy_batch_block_offsets(bt_spec, [1], 1, 1, 1)
         spec_model.model.engram_slots.req_slot[0] = 0
@@ -1185,7 +1217,9 @@ def test_exact_greedy_parity_engram_rollback_all5_positions_and_cudagraph():
                         crafted.append(ref_tokens[idx_ref])
                     else:
                         # Force guaranteed mismatch at position k >= m
-                        wrong = (ref_tokens[idx_ref] + 7) % 120000 if idx_ref < len(ref_tokens) else 123
+                        wrong = (
+                            (ref_tokens[idx_ref] + 7) % 120000 if idx_ref < len(ref_tokens) else 123
+                        )
                         crafted.append(wrong)
                 draft_vec = torch.tensor(crafted, dtype=torch.int32, device=dev)
             else:
@@ -1229,7 +1263,9 @@ def test_exact_greedy_parity_engram_rollback_all5_positions_and_cudagraph():
             iter_idx += 1
 
         # Bit-exact greedy token sequence vs non-speculative core!
-        assert spec_tokens == ref_tokens, f"Greedy mismatch:\n  spec={spec_tokens}\n  ref ={ref_tokens}"
+        assert spec_tokens == ref_tokens, (
+            f"Greedy mismatch:\n  spec={spec_tokens}\n  ref ={ref_tokens}"
+        )
         # Engram history ring matches non-speculative core bit-for-bit after rollbacks!
         assert torch.equal(
             spec_model.model.engram_slots.hist[0], core_model.model.engram_slots.hist[0]
@@ -1242,7 +1278,10 @@ def test_exact_greedy_parity_engram_rollback_all5_positions_and_cudagraph():
         b_pad = 4
         mgr_spec.add_dummy_requests([10, 11, 12, 13], [40, 40, 40, 40])
         bt_cg = torch.full(
-            (mgr_spec.num_pools, 8, 2, mgr_spec.max_blocks_per_seq), -1, dtype=torch.int32, device=dev
+            (mgr_spec.num_pools, 8, 2, mgr_spec.max_blocks_per_seq),
+            -1,
+            dtype=torch.int32,
+            device=dev,
         )
         mgr_spec.copy_batch_block_offsets(bt_cg, [10, 11, 12, 13], 1, 1, b_pad)
         spec_model.model.engram_slots.req_slot[:b_pad] = torch.tensor(
@@ -1301,7 +1340,9 @@ def test_exact_greedy_parity_engram_rollback_all5_positions_and_cudagraph():
         g_cap.replay()
         torch.cuda.synchronize()
         for key in ("new_tokens", "new_tokens_lens", "next_draft_tokens", "next_new_tokens"):
-            assert torch.equal(cg_out[key], eager_out[key]), f"CUDA graph replay 1 mismatch on {key}"
+            assert torch.equal(cg_out[key], eager_out[key]), (
+                f"CUDA graph replay 1 mismatch on {key}"
+            )
 
         # Replay 2: mutate inputs in-place and compare against fresh eager run
         static_ids.copy_(torch.randint(10, 5000, (b_pad * 6,), dtype=torch.int32, device=dev))

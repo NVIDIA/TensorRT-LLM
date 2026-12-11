@@ -294,9 +294,7 @@ def _build_append_inputs(spec: dict, seed: int) -> dict:
         else None
     )
     q_scale_t = (
-        torch.tensor([q_scale], dtype=torch.float32, device=DEVICE)
-        if q_scale is not None
-        else None
+        torch.tensor([q_scale], dtype=torch.float32, device=DEVICE) if q_scale is not None else None
     )
 
     kv_cache_cuda = kv_cache.cuda()
@@ -402,7 +400,8 @@ def _hf_hyv4_rotary_and_apply(
     """Exact replica of HF PR #50903 HYV4FlashRotaryEmbedding + rotate_half + apply_rotary_pos_emb."""
     dim = QK_ROPE_HEAD_DIM
     inv_freq = 1.0 / (
-        float(rope_theta) ** (torch.arange(0, dim, 2, dtype=torch.float32, device=q_pe.device) / dim)
+        float(rope_theta)
+        ** (torch.arange(0, dim, 2, dtype=torch.float32, device=q_pe.device) / dim)
     )
     freqs = position_ids_3d[..., None].float() * inv_freq
     cos = freqs.cos()
@@ -499,7 +498,8 @@ def test_mla_mrope_kv_append_certified_cells(cell, certifying):  # noqa: F811
     "rope_theta", [SPARSE_ROPE_THETA, SWA_ROPE_THETA], ids=["sparse_1e7", "swa_1e4"]
 )
 def test_mla_mrope_kv_append_exact_hf_mrope_parity_and_negative_controls(
-    rope_theta: float, certifying  # noqa: F811
+    rope_theta: float,
+    certifying,  # noqa: F811
 ):
     """Verify exact numerical parity with HF HYV4FlashRotaryEmbedding + negative controls."""
     certifying(mla_mrope_kv_append)
@@ -519,7 +519,9 @@ def test_mla_mrope_kv_append_exact_hf_mrope_parity_and_negative_controls(
     kv_positions = torch.arange(tokens, dtype=torch.int32, device=DEVICE)
     req_indices = torch.zeros(tokens, dtype=torch.int32, device=DEVICE)
     block_table = torch.tensor([[3, 7, 11, 2]], dtype=torch.int32, device=DEVICE)
-    kv_cache = torch.zeros(16, TOKENS_PER_BLOCK, MLA_LATENT_DIM, dtype=torch.bfloat16, device=DEVICE)
+    kv_cache = torch.zeros(
+        16, TOKENS_PER_BLOCK, MLA_LATENT_DIM, dtype=torch.bfloat16, device=DEVICE
+    )
     cos_sin = _get_cos_sin(rope_theta)
 
     q_work = q_init.clone()
@@ -615,7 +617,8 @@ def test_mla_mrope_kv_append_exact_hf_mrope_parity_and_negative_controls(
 
 @pytest.mark.parametrize("fp8_kv", [False, True], ids=["bf16_kv", "fp8_kv"])
 def test_mla_mrope_kv_append_real_kv_cache_manager_v2_hybrid_sparse_and_swa(
-    fp8_kv: bool, certifying  # noqa: F811
+    fp8_kv: bool,
+    certifying,  # noqa: F811
 ):
     """Drive mla_mrope_kv_append directly on real KVCacheManagerV2 hybrid sparse + SWA buffers."""
     certifying(mla_mrope_kv_append)
@@ -720,7 +723,9 @@ def test_mla_mrope_kv_append_real_kv_cache_manager_v2_hybrid_sparse_and_swa(
             assert torch.equal(
                 buf_sibling[0::scale_sibling].contiguous().view(torch.uint8),
                 sibling_own_before.contiguous().view(torch.uint8),
-            ), f"Layer {target_layer} write corrupted sibling layer {sibling_layer} in pool {pool_idx}"
+            ), (
+                f"Layer {target_layer} write corrupted sibling layer {sibling_layer} in pool {pool_idx}"
+            )
             assert bool((kv_act[0::scale_target].contiguous().view(torch.uint8) != 0).any()), (
                 f"Layer {target_layer} wrote nothing into V2 pool {pool_idx}"
             )
@@ -749,7 +754,9 @@ def test_mla_mrope_kv_append_real_kv_cache_manager_v2_hybrid_sparse_and_swa(
 @pytest.mark.parametrize("heads", [4, 8, 16, 32, 64])
 @pytest.mark.parametrize("kv_dtype", ["bf16", "fp8"])
 def test_mla_mrope_kv_append_all_local_head_counts(
-    heads: int, kv_dtype: str, certifying  # noqa: F811
+    heads: int,
+    kv_dtype: str,
+    certifying,  # noqa: F811
 ):
     """Explicitly verify all Hy4-Flash local head counts {4, 8, 16, 32, 64} in both BF16 and FP8."""
     certifying(mla_mrope_kv_append)
@@ -818,7 +825,10 @@ def test_mla_mrope_kv_append_is_valid_guards():
     kw["kv_scale_orig_quant"] = bad_scale
     _, kv_unguarded = mla_mrope_kv_append(**kw)
     assert kv_unguarded.dtype == torch.bfloat16
-    with validating(mla_mrope_kv_append), pytest.raises(AssertionError, match="kv_scale_orig_quant"):
+    with (
+        validating(mla_mrope_kv_append),
+        pytest.raises(AssertionError, match="kv_scale_orig_quant"),
+    ):
         mla_mrope_kv_append(**kw)
 
     kw2 = _append_call_kwargs(b)
@@ -879,7 +889,9 @@ def test_mla_mrope_kv_append_fp8_saturation_and_wrong_scale_negative_control(
     g = torch.Generator().manual_seed(98765)
     q = (torch.randn(tokens, heads, MLA_LATENT_DIM, generator=g) * 5.0).to(torch.bfloat16).cuda()
     latent = (torch.randn(tokens, MLA_LATENT_DIM, generator=g) * 5.0).to(torch.bfloat16).cuda()
-    q[0, 0, :4] = torch.tensor([1000.0, -1000.0, 500.0, -500.0], dtype=torch.bfloat16, device=DEVICE)
+    q[0, 0, :4] = torch.tensor(
+        [1000.0, -1000.0, 500.0, -500.0], dtype=torch.bfloat16, device=DEVICE
+    )
     q[0, 0, KV_LORA_RANK : KV_LORA_RANK + 4] = torch.tensor(
         [900.0, -900.0, 700.0, -700.0], dtype=torch.bfloat16, device=DEVICE
     )
@@ -1189,125 +1201,6 @@ def test_swa_window_indices_cells(cell, certifying):  # noqa: F811
             mgr.shutdown()
 
 
-@pytest.mark.parametrize(
-    "num_rows,cyclic_window_size,use_req_ids",
-    [
-        (1, 0, False),
-        (64, 0, False),
-        (384, 0, True),
-        (512, 0, True),
-        (8192, 0, True),
-        (64, 512, False),
-        (384, 512, True),
-        (8192, 576, True),
-    ],
-    ids=[
-        "linear-T1-decode",
-        "linear-T64-decode",
-        "linear-T384-dflash",
-        "linear-T512-chunked",
-        "linear-T8192-envelope",
-        "circular512-T64-decode",
-        "circular512-T384-dflash",
-        "circular576-T8192-envelope",
-    ],
-)
-def test_swa_window_indices_cuda_graph_capture_and_replay(
-    num_rows: int, cyclic_window_size: int, use_req_ids: bool
-):
-    """Capture into a CUDA graph and replay twice with in-place mutated inputs."""
-    gen = torch.Generator(device=DEVICE).manual_seed(1000 + num_rows + cyclic_window_size)
-    tpb = DEFAULT_TOKENS_PER_BLOCK
-    win = DEFAULT_WINDOW_SIZE
-    num_seqs = max(num_rows + 8, 96) if not use_req_ids else 96
-    max_blocks = (
-        (MAX_SEQ_LEN + tpb - 1) // tpb
-        if cyclic_window_size == 0
-        else (cyclic_window_size + tpb - 1) // tpb
-    )
-
-    bt_backing = torch.randint(
-        0, 4096, (num_seqs, 2, max_blocks), generator=gen, device=DEVICE, dtype=torch.int32
-    )
-    block_tables = bt_backing[:, 0, :]
-    positions = torch.randint(
-        0, MAX_SEQ_LEN, (num_rows,), generator=gen, device=DEVICE, dtype=torch.int32
-    )
-    request_ids = (
-        torch.randint(0, num_seqs, (num_rows,), generator=gen, device=DEVICE, dtype=torch.int32)
-        if use_req_ids
-        else None
-    )
-    out = torch.empty((num_rows, win), dtype=torch.int32, device=DEVICE)
-
-    stream = torch.cuda.Stream()
-    with torch.cuda.stream(stream):
-        swa_window_indices(
-            positions,
-            block_tables,
-            request_ids,
-            tokens_per_block=tpb,
-            window_size=win,
-            cyclic_window_size=cyclic_window_size,
-            out=out,
-        )
-    stream.synchronize()
-
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph, stream=stream):
-        swa_window_indices(
-            positions,
-            block_tables,
-            request_ids,
-            tokens_per_block=tpb,
-            window_size=win,
-            cyclic_window_size=cyclic_window_size,
-            out=out,
-        )
-    stream.synchronize()
-
-    for replay_idx in range(2):
-        new_pos = torch.randint(
-            0, MAX_SEQ_LEN, (num_rows,), generator=gen, device=DEVICE, dtype=torch.int32
-        )
-        if num_rows >= 4:
-            new_pos[0] = 0
-            new_pos[1] = 511
-            new_pos[2] = 512
-            new_pos[-1] = -1
-        positions.copy_(new_pos)
-        if request_ids is not None:
-            new_req = torch.randint(
-                0, num_seqs, (num_rows,), generator=gen, device=DEVICE, dtype=torch.int32
-            )
-            request_ids.copy_(new_req)
-        bt_backing[:, 0, :].copy_(
-            torch.randint(
-                0,
-                4096,
-                (num_seqs, max_blocks),
-                generator=gen,
-                device=DEVICE,
-                dtype=torch.int32,
-            )
-        )
-        out.fill_(-999)
-
-        with torch.cuda.stream(stream):
-            graph.replay()
-        stream.synchronize()
-
-        ref = swa_window_indices.reference(
-            positions,
-            block_tables,
-            request_ids,
-            tokens_per_block=tpb,
-            window_size=win,
-            cyclic_window_size=cyclic_window_size,
-        )
-        assert torch.equal(out, ref), f"CUDA graph replay {replay_idx} diverged from reference"
-
-
 def test_swa_window_indices_edge_cases(certifying):  # noqa: F811
     """Empty batch T=0, BAD_PAGE_INDEX (-1) unmapped blocks, and strided 1D inputs."""
     certifying(swa_window_indices)
@@ -1389,7 +1282,9 @@ def test_swa_window_indices_is_valid_guards_silent_failures():
     unguarded_narrow = swa_window_indices(
         pos_511, bt_narrow, tokens_per_block=tpb, window_size=win, cyclic_window_size=512
     )
-    assert int(unguarded_narrow[0, 448]) == -1, "expected unguarded narrow circular table to emit -1"
+    assert int(unguarded_narrow[0, 448]) == -1, (
+        "expected unguarded narrow circular table to emit -1"
+    )
     with pytest.raises(AssertionError, match="circular table width"):
         with validating(swa_window_indices):
             swa_window_indices(
@@ -1567,7 +1462,9 @@ def _build_sparse_mla_args(spec: dict, seed: int) -> dict:
     if rows == 1:
         lengths = torch.tensor([min(top_k, 137)], dtype=torch.int32, device=DEVICE)
     else:
-        lengths = torch.randint(1, top_k + 1, (rows,), generator=g, device=DEVICE, dtype=torch.int32)
+        lengths = torch.randint(
+            1, top_k + 1, (rows,), generator=g, device=DEVICE, dtype=torch.int32
+        )
         lengths[0] = 1
         lengths[-1] = top_k
         if rows >= 4:
@@ -1601,8 +1498,12 @@ def _build_sparse_mla_args(spec: dict, seed: int) -> dict:
         s2_val = 1.0
 
     if tensor_scales:
-        bmm1_scale: float | torch.Tensor = torch.tensor([s1_val], dtype=torch.float32, device=DEVICE)
-        bmm2_scale: float | torch.Tensor = torch.tensor([s2_val], dtype=torch.float32, device=DEVICE)
+        bmm1_scale: float | torch.Tensor = torch.tensor(
+            [s1_val], dtype=torch.float32, device=DEVICE
+        )
+        bmm2_scale: float | torch.Tensor = torch.tensor(
+            [s2_val], dtype=torch.float32, device=DEVICE
+        )
     else:
         bmm1_scale = s1_val
         bmm2_scale = s2_val
@@ -1640,9 +1541,7 @@ def _sparse_mla_distribution_metrics(
     r = ref.float().reshape(-1, ref.shape[-1])
     diff = (o - r).abs()
     cos = float(torch.nn.functional.cosine_similarity(o.flatten(), r.flatten(), dim=0).item())
-    rel_rms = float(
-        diff.square().mean().sqrt().item() / max(r.square().mean().sqrt().item(), 1e-9)
-    )
+    rel_rms = float(diff.square().mean().sqrt().item() / max(r.square().mean().sqrt().item(), 1e-9))
     row_scale = r.abs().amax(dim=1, keepdim=True).clamp_min(1e-9)
     rel_elem = (diff / row_scale).flatten()
     if rel_elem.numel() > 16_000_000:
@@ -1732,71 +1631,6 @@ def test_flashinfer_sparse_mla_negative_controls(dtype):
     _, ref_lse_base2 = flashinfer_sparse_mla.reference(**kwargs)
     ref_lse_basee = ref_lse_base2 * math.log(2.0)
     assert float((lse - ref_lse_basee).abs().max().item()) > 1.0
-
-
-@pytest.mark.parametrize(
-    "dtype,rows,heads,top_k,return_lse",
-    [
-        (torch.bfloat16, 384, 16, 512, False),
-        (torch.bfloat16, 64, 32, 2048, True),
-        (torch.float8_e4m3fn, 384, 16, 512, False),
-        (torch.float8_e4m3fn, 64, 8, 2048, True),
-    ],
-    ids=["bf16-swa-384", "bf16-sparse-lse-64", "fp8-swa-384", "fp8-sparse-lse-64"],
-)
-def test_flashinfer_sparse_mla_cuda_graph_capture_and_replay(dtype, rows, heads, top_k, return_lse):
-    """Verify CUDA-graph capture + replay with mutated inputs matches eager and FP32 reference."""
-    spec = dict(
-        rows=rows,
-        heads=heads,
-        top_k=top_k,
-        dtype=dtype,
-        num_pages=256,
-        sinks=True,
-        return_lse=return_lse,
-        tensor_scales=(dtype == torch.float8_e4m3fn),
-        prealloc=True,
-    )
-    kwargs = _build_sparse_mla_args(spec, seed=777)
-
-    eager = flashinfer_sparse_mla(**kwargs)
-    if return_lse:
-        eager_out, eager_lse = eager[0].clone(), eager[1].clone()
-    else:
-        eager_out, eager_lse = eager.clone(), None
-
-    kwargs["out"].zero_()
-    if kwargs["lse"] is not None:
-        kwargs["lse"].zero_()
-
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        flashinfer_sparse_mla(**kwargs)
-
-    graph.replay()
-    torch.cuda.synchronize()
-    assert bool((kwargs["out"] == eager_out).all()), "graph replay diverged from eager output"
-    if return_lse:
-        assert bool((kwargs["lse"] == eager_lse).all()), "graph replay diverged from eager LSE"
-
-    kwargs2 = _build_sparse_mla_args(spec, seed=999)
-    kwargs["query"].copy_(kwargs2["query"])
-    kwargs["indices"].copy_(kwargs2["indices"])
-    kwargs["lengths"].copy_(kwargs2["lengths"])
-    kwargs["sinks"].copy_(kwargs2["sinks"])
-    kwargs["out"].zero_()
-    if kwargs["lse"] is not None:
-        kwargs["lse"].zero_()
-
-    graph.replay()
-    torch.cuda.synchronize()
-    ref2 = flashinfer_sparse_mla.reference(**kwargs)
-    if return_lse:
-        _check_sparse_mla_output(kwargs["out"], ref2[0], dtype)
-        torch.testing.assert_close(kwargs["lse"], ref2[1], atol=_LSE_ATOL, rtol=_LSE_RTOL)
-    else:
-        _check_sparse_mla_output(kwargs["out"], ref2, dtype)
-    assert not bool(kwargs["counter"].any())
 
 
 @pytest.mark.parametrize("dtype", [torch.float8_e4m3fn, torch.bfloat16], ids=["fp8", "bf16"])

@@ -100,9 +100,7 @@ class Allreduce(OpWrapper):
     )
     # Hy4-Flash plain-sum (op=NONE) calls after o_proj, dense/MoE FFN, DFly2
     # projections (hidden=3072) and head-sharded Engram fused KV (hidden=15360).
-    _HY4_FLASH_HIDDEN = dict(
-        hidden=3072, dtype=torch.bfloat16, eps=1e-5, op=NONE, strategy=AUTO
-    )
+    _HY4_FLASH_HIDDEN = dict(hidden=3072, dtype=torch.bfloat16, eps=1e-5, op=NONE, strategy=AUTO)
     _HY4_FLASH_ENGRAM_KV = dict(
         hidden=15360, dtype=torch.bfloat16, eps=1e-5, op=NONE, strategy=AUTO
     )

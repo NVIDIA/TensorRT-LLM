@@ -122,7 +122,9 @@ def test_mla_fused_query_strided_views_and_overwrite(batch, m, certifying) -> No
     g = torch.Generator(device="cuda").manual_seed(42 + batch * 1000 + m)
     q_buf = torch.randn(m, batch, 256, generator=g, device="cuda").to(torch.bfloat16)
     a = q_buf[:, :, :192].transpose(0, 1)
-    w_t = torch.randn(batch, 512, 192, generator=g, device="cuda").to(torch.bfloat16).transpose(1, 2)
+    w_t = (
+        torch.randn(batch, 512, 192, generator=g, device="cuda").to(torch.bfloat16).transpose(1, 2)
+    )
     w_c = w_t.contiguous()
     fq = torch.full((m, batch, 576), 3.25, dtype=torch.bfloat16, device="cuda")
     rope_orig = fq[:, :, 512:].clone()

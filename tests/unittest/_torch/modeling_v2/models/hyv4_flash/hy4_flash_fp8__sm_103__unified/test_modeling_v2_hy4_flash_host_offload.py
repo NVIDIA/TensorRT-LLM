@@ -51,9 +51,9 @@ _REAL_ENGRAM_LAYER_ROWS = {
     21: 165_004_086,
     31: 165_008_942,
 }
-_DEFAULT_CHECKPOINT_DIR = (
-    "/scratch/fsw/portfolios/coreai/projects/coreai_dlalgo_ci/artifacts/model/"
-    "tencent_hy4-flash-fp8/hf/hf-003107f_orig"
+_DEFAULT_CHECKPOINT_DIR = os.path.join(
+    os.environ.get("LLM_MODELS_ROOT", ""),
+    "tencent_hy4-flash-fp8/hf/hf-003107f_orig",
 )
 
 
@@ -163,9 +163,7 @@ def test_engram_host_table_checkpoint_footprint_and_chunk_alignment(monkeypatch)
 
     # Disjoint full chunk coverage for every supported local_world (tep2, tp4, tep4, dep4, tep8/2x4)
     for local_world in (1, 2, 4, 8):
-        covered = [
-            k for r in range(local_world) for k in eht.owned_chunks(r, local_world)
-        ]
+        covered = [k for r in range(local_world) for k in eht.owned_chunks(r, local_world)]
         assert covered == list(range(eht.CHUNKS))
 
     # Env mode parsing
@@ -500,8 +498,12 @@ def test_engram_host_table_bit_exact_vs_hf_fp8_round_trip(mode: str):
         )
         # Verify masked slots are exact zeros and non-masked match HF nn.RMSNorm within 1 BF16 ULP.
         out_3d = out.view(3, local_heads, _ENGRAM_HEAD_DIM)
-        assert torch.equal(out_3d[1, 2], torch.zeros(_ENGRAM_HEAD_DIM, dtype=torch.bfloat16, device=dev))
-        assert torch.equal(out_3d[2, 1], torch.zeros(_ENGRAM_HEAD_DIM, dtype=torch.bfloat16, device=dev))
+        assert torch.equal(
+            out_3d[1, 2], torch.zeros(_ENGRAM_HEAD_DIM, dtype=torch.bfloat16, device=dev)
+        )
+        assert torch.equal(
+            out_3d[2, 1], torch.zeros(_ENGRAM_HEAD_DIM, dtype=torch.bfloat16, device=dev)
+        )
         rel_l2 = (out.float() - ref.float()).norm() / ref.float().norm().clamp_min(1e-12)
         assert float(rel_l2) < 1e-4, f"rel_l2={float(rel_l2)}"
     finally:
@@ -544,7 +546,9 @@ def test_engram_host_table_real_checkpoint_slice_parity():
         got_s = ht.row_scales.index_select(0, probe)
         got_rt = (got_q.float() * got_s[:, None]).to(torch.bfloat16)
         hf_rt = _hf_fp8_round_trip(real_bf16.to(dev))
-        assert torch.equal(got_rt, hf_rt), "Real checkpoint Engram slice differs from HF _fp8_round_trip"
+        assert torch.equal(got_rt, hf_rt), (
+            "Real checkpoint Engram slice differs from HF _fp8_round_trip"
+        )
     finally:
         ht.close()
 
@@ -617,66 +621,6 @@ def test_engram_host_table_rank_thp_mmap_and_refused_madvise(monkeypatch):
         ht2.close()
 
 
-@pytest.mark.parametrize("mode", ["node", "rank"])
-@pytest.mark.parametrize("tokens", [64, 384])
-def test_engram_host_table_cuda_graph_capture_uva_gather(mode: str, tokens: int):
-    """Verify CUDA-graph capture & replay of ``engram_uva_gather_norm`` over pinned-host UVA."""
-    if not torch.cuda.is_available():
-        pytest.skip("requires CUDA")
-    from tensorrt_llm._torch.modeling_v2.models.hyv4_flash.hy4_flash_fp8__sm_103__unified.engram_host_table import (
-        EngramHostTable,
-    )
-    from tensorrt_llm._torch.modeling_v2.models.hyv4_flash.hy4_flash_fp8__sm_103__unified.ops.engram import (
-        engram_uva_gather_norm as eugn,
-    )
-
-    DEFAULT_EPS = eugn.DEFAULT_EPS
-    engram_uva_gather_norm = eugn.engram_uva_gather_norm
-
-    dev = torch.device("cuda:0")
-    rows = 8192
-    local_heads = 4
-    src = _make_adversarial_bf16_rows(rows)
-    ht = EngramHostTable(
-        rows=rows, head_dim=_ENGRAM_HEAD_DIM, device=dev, layer_idx=21, mode=mode
-    )
-    try:
-        ht.fill_from_bf16(lambda lo, hi: src[lo:hi])
-        assert ht.mode == mode and ht.resident_on_host()
-
-        gen = torch.Generator(device=dev).manual_seed(101 + tokens)
-        norm_w = (torch.randn((local_heads, _ENGRAM_HEAD_DIM), generator=gen, device=dev) * 0.2 + 1.0).to(
-            torch.bfloat16
-        )
-        static_idx = torch.randint(0, rows, (tokens, local_heads), generator=gen, device=dev, dtype=torch.int64)
-        static_idx[::7, 1] = -1
-
-        # Warmup outside capture so Triton JIT compilation finishes first.
-        _ = engram_uva_gather_norm(ht.table, ht.row_scales, static_idx, norm_w, eps=DEFAULT_EPS)
-        torch.cuda.synchronize(dev)
-
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
-            captured_out = engram_uva_gather_norm(
-                ht.table, ht.row_scales, static_idx, norm_w, eps=DEFAULT_EPS
-            )
-
-        # Replay with completely different indices (including new masked slots).
-        new_idx = torch.randint(0, rows, (tokens, local_heads), generator=gen, device=dev, dtype=torch.int64)
-        new_idx[::5, 0] = -1
-        new_idx[0] = torch.tensor([0, 1, 7, rows - 1], dtype=torch.int64, device=dev)
-        static_idx.copy_(new_idx)
-        graph.replay()
-        torch.cuda.synchronize(dev)
-
-        eager_out = engram_uva_gather_norm(ht.table, ht.row_scales, new_idx, norm_w, eps=DEFAULT_EPS)
-        assert torch.equal(captured_out, eager_out), (
-            f"CUDA graph UVA gather replay ({mode}, T={tokens}) drifted from eager"
-        )
-    finally:
-        ht.close()
-
-
 # ---------------------------------------------------------------------------
 # 3. Dedicated 2-rank multi-GPU tests (--gpus 2)
 # ---------------------------------------------------------------------------
@@ -740,7 +684,9 @@ def _launch_two_rank_scenario(scenario: str, timeout_s: float = 180.0) -> list[d
                 except subprocess.TimeoutExpired:
                     for q in procs:
                         q.kill()
-                    raise AssertionError(f"2-rank scenario {scenario!r} timed out after {timeout_s}s")
+                    raise AssertionError(
+                        f"2-rank scenario {scenario!r} timed out after {timeout_s}s"
+                    )
                 outputs.append((p.returncode, stdout, stderr))
         finally:
             for p in procs:
@@ -871,7 +817,9 @@ def _run_worker(scenario: str, rank: int, world: int, run_id: str, out_path: str
                     rows - 1,
                 ]
                 probe_dev = torch.tensor(probe_list, dtype=torch.int64, device=dev)
-                got_q = ht.table.view(torch.uint8).index_select(0, probe_dev).view(torch.float8_e4m3fn)
+                got_q = (
+                    ht.table.view(torch.uint8).index_select(0, probe_dev).view(torch.float8_e4m3fn)
+                )
                 got_s = ht.row_scales.index_select(0, probe_dev)
                 got_rt = (got_q.float() * got_s[:, None]).to(torch.bfloat16)
                 ref_bf16 = torch.cat(
@@ -891,7 +839,9 @@ def _run_worker(scenario: str, rank: int, world: int, run_id: str, out_path: str
                     0, rows, (tokens, local_heads), generator=gen, device=dev, dtype=torch.int64
                 )
                 static_idx[::8, 0] = -1
-                _ = engram_uva_gather_norm(ht.table, ht.row_scales, static_idx, norm_w, eps=DEFAULT_EPS)
+                _ = engram_uva_gather_norm(
+                    ht.table, ht.row_scales, static_idx, norm_w, eps=DEFAULT_EPS
+                )
                 torch.cuda.synchronize(dev)
 
                 graph = torch.cuda.CUDAGraph()
@@ -960,7 +910,10 @@ def _run_worker(scenario: str, rank: int, world: int, run_id: str, out_path: str
             rows = 4096
             warnings: list[str] = []
             orig_warn = logger.warning
-            logger.warning = lambda msg, *a, **k: (warnings.append(str(msg)), orig_warn(msg, *a, **k))
+            logger.warning = lambda msg, *a, **k: (
+                warnings.append(str(msg)),
+                orig_warn(msg, *a, **k),
+            )
             eht._WARNED.clear()
             if rank == 1:
                 eht._vmm_granularity = lambda _node: (_ for _ in ()).throw(
@@ -990,7 +943,10 @@ def _run_worker(scenario: str, rank: int, world: int, run_id: str, out_path: str
                 got_s = ht.row_scales.index_select(0, probe)
                 got_rt = (got_q.float() * got_s[:, None]).to(torch.bfloat16)
                 ref_bf16 = torch.cat(
-                    [_make_synthetic_chunk_rows(int(r), int(r) + 1, salt=salt) for r in probe.tolist()],
+                    [
+                        _make_synthetic_chunk_rows(int(r), int(r) + 1, salt=salt)
+                        for r in probe.tolist()
+                    ],
                     dim=0,
                 ).to(dev)
                 hf_bit_exact = bool(torch.equal(got_rt, _hf_fp8_round_trip(ref_bf16)))

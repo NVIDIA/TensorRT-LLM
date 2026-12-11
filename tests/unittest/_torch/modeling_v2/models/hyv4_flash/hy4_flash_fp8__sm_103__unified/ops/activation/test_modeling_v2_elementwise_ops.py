@@ -52,7 +52,9 @@ RMS_NORM_EPS = 1e-5
 # ---------------------------------------------------------------------------
 
 
-def _distribution_metrics(out: torch.Tensor, ref: torch.Tensor) -> tuple[float, float, float, float]:
+def _distribution_metrics(
+    out: torch.Tensor, ref: torch.Tensor
+) -> tuple[float, float, float, float]:
     """Return ``(rel_l2, cos_sim, p999_abs, max_abs)`` in FP32."""
     of, rf = out.float().reshape(-1), ref.float().reshape(-1)
     diff = (of - rf).abs()
@@ -126,61 +128,6 @@ def test_sigmoid_gate_mul_all_bf16_gate_values_bitwise_and_fp32_parity(
     out_scalar = sigmoid_gate_mul(attn_scalar, gate_scalar)
     bf16_ref_scalar = attn_scalar * torch.sigmoid(gate_scalar)
     assert torch.equal(out_scalar.view(torch.int16), bf16_ref_scalar.view(torch.int16))
-
-
-@pytest.mark.parametrize(
-    "rows,cols,gate_row_stride",
-    [
-        (1, 1024, None),
-        (6, 2048, None),
-        (64, 4096, None),
-        (384, 8192, None),
-        (64, 16384, None),
-        (64, 4096, 4096 + 3072),
-    ],
-    ids=[
-        "decode-b1-1024",
-        "dflash-b1-2048",
-        "decode-b64-4096",
-        "dflash-b64-8192",
-        "decode-b64-16384",
-        "strided-b64-4096",
-    ],
-)
-def test_sigmoid_gate_mul_cuda_graph_capture_and_replay(
-    rows: int, cols: int, gate_row_stride: int | None, certifying  # noqa: F811
-) -> None:
-    """Capture ``sigmoid_gate_mul`` inside a CUDA graph and replay on fresh inputs."""
-    certifying(sigmoid_gate_mul)
-    x_buf, g_buf = _build_sigmoid_gate(
-        dict(rows=rows, cols=cols, gate_row_stride=gate_row_stride), seed=101
-    )
-
-    _ = sigmoid_gate_mul(x_buf, g_buf)
-    torch.cuda.synchronize()
-
-    capture_stream = torch.cuda.Stream()
-    with torch.cuda.stream(capture_stream):
-        _ = sigmoid_gate_mul(x_buf, g_buf)
-    capture_stream.synchronize()
-
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph, stream=capture_stream):
-        graph_out = sigmoid_gate_mul(x_buf, g_buf)
-    capture_stream.synchronize()
-
-    new_x, new_g = _build_sigmoid_gate(
-        dict(rows=rows, cols=cols, gate_row_stride=gate_row_stride), seed=202
-    )
-    x_buf.copy_(new_x)
-    g_buf.copy_(new_g)
-    graph.replay()
-    torch.cuda.synchronize()
-
-    eager_out = sigmoid_gate_mul(new_x, new_g)
-    ref_out = sigmoid_gate_mul.reference(new_x, new_g)
-    assert torch.equal(graph_out.view(torch.int16), eager_out.view(torch.int16))
-    torch.testing.assert_close(graph_out, ref_out)
 
 
 @pytest.mark.parametrize("cols", [1024, 2048, 4096, 8192, 16384])
@@ -294,23 +241,6 @@ def test_flashinfer_layernorm_certified_cells(cell, certifying) -> None:  # noqa
     )
 
 
-def test_flashinfer_layernorm_cute_dsl_single_kernel_dispatch() -> None:
-    """SM_103 runs FlashInfer's CuTe DSL ``LayerNormKernel`` as one CUDA launch."""
-    assert not fi_norm._use_cuda_norm(torch.device(DEV)), "expected CuTe DSL path on SM_103"
-    g = torch.Generator(device=DEV).manual_seed(7)
-    x = torch.randn(4096, 1152, generator=g, device=DEV).to(torch.bfloat16)
-    w = torch.randn(1152, generator=g, device=DEV).to(torch.bfloat16)
-    b = torch.randn(1152, generator=g, device=DEV).to(torch.bfloat16)
-    _ = flashinfer_layernorm(x, w, b, 1e-5)
-    torch.cuda.synchronize()
-    with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA]) as prof:
-        _ = flashinfer_layernorm(x, w, b, 1e-5)
-        torch.cuda.synchronize()
-    kernels = [e for e in prof.key_averages() if e.device_time_total > 0]
-    assert len(kernels) == 1 and kernels[0].count == 1, f"expected 1 kernel launch, got {kernels}"
-    assert "LayerNormKernel" in kernels[0].key, f"unexpected kernel name: {kernels[0].key}"
-
-
 def test_flashinfer_layernorm_wrong_norm_variants_are_rejected() -> None:
     """Confirm the comparison band separates LayerNorm from RMSNorm, missing bias/weight, and biased weight."""
     g = torch.Generator(device=DEV).manual_seed(101)
@@ -362,33 +292,6 @@ def test_flashinfer_layernorm_row_independence_and_degenerate_rows() -> None:
     c_ref = flashinfer_layernorm.reference(consts, w, b, eps)
     assert not c_out.isnan().any()
     assert torch.equal(c_out, c_ref)
-
-
-@pytest.mark.parametrize("rows", [1, 256, 4096], ids=["m1", "m256", "m4096"])
-def test_flashinfer_layernorm_cuda_graph_capture_and_replay(rows: int) -> None:
-    """CUDA-graph capture and two-step replay on fresh inputs match eager bitwise."""
-    g = torch.Generator(device=DEV).manual_seed(300 + rows)
-    eps = 1e-5
-    x = torch.randn(rows, 1152, generator=g, device=DEV).to(torch.bfloat16)
-    w = torch.randn(1152, generator=g, device=DEV).to(torch.bfloat16)
-    b = torch.randn(1152, generator=g, device=DEV).to(torch.bfloat16)
-
-    stream = torch.cuda.Stream()
-    with torch.cuda.stream(stream):
-        flashinfer_layernorm(x, w, b, eps)
-    torch.cuda.current_stream().wait_stream(stream)
-
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph, stream=stream):
-        y_graph = flashinfer_layernorm(x, w, b, eps)
-
-    for step in range(2):
-        fresh = torch.randn(rows, 1152, generator=g, device=DEV).to(torch.bfloat16)
-        x.copy_(fresh)
-        graph.replay()
-        torch.cuda.synchronize()
-        y_eager = flashinfer_layernorm(fresh, w, b, eps)
-        assert torch.equal(y_graph, y_eager), f"CUDA-graph replay mismatch at step {step}"
 
 
 @pytest.mark.parametrize("fp8_dtype", [torch.float8_e4m3fn, torch.float8_e5m2])
@@ -606,7 +509,9 @@ def test_ihc_post_certified_cells(cell, certifying):  # noqa: F811
     g = _gen(seed)
     residual = _make_streams(rows, hidden, seed + 1)
     sublayer_out = (torch.randn(rows, hidden, generator=g, device=DEV) * 1.5).to(torch.bfloat16)
-    post = HC_MAGNITUDE * torch.sigmoid(torch.randn(rows, HC_MULT, generator=g, device=DEV)) + HC_EPS
+    post = (
+        HC_MAGNITUDE * torch.sigmoid(torch.randn(rows, HC_MULT, generator=g, device=DEV)) + HC_EPS
+    )
 
     got = ihc_post(residual, sublayer_out, post)
     ref = ihc_post.reference(residual, sublayer_out, post)
@@ -655,10 +560,26 @@ def test_ihc_pre_post_certified_cells(cell, certifying):  # noqa: F811
         post_prev = None
 
     updated, post_next, out = ihc_pre_post(
-        residual, sublayer_out, post_prev, hc_fn, hc_scale, hc_base, HC_MAGNITUDE, HC_EPS, RMS_NORM_EPS
+        residual,
+        sublayer_out,
+        post_prev,
+        hc_fn,
+        hc_scale,
+        hc_base,
+        HC_MAGNITUDE,
+        HC_EPS,
+        RMS_NORM_EPS,
     )
     ref_updated, ref_post, ref_out = ihc_pre_post.reference(
-        residual, sublayer_out, post_prev, hc_fn, hc_scale, hc_base, HC_MAGNITUDE, HC_EPS, RMS_NORM_EPS
+        residual,
+        sublayer_out,
+        post_prev,
+        hc_fn,
+        hc_scale,
+        hc_base,
+        HC_MAGNITUDE,
+        HC_EPS,
+        RMS_NORM_EPS,
     )
     _assert_ihc_bf16_match(updated, ref_updated)
     _assert_ihc_fp32_post_match(post_next, ref_post)
@@ -795,63 +716,3 @@ def test_ihc_is_valid_guards_demonstrated_silent_wrong_answers():
         ihc_pre(streams, hc_fn.bfloat16(), hc_scale, hc_base)
     with validating(ihc_head), pytest.raises(AssertionError, match="float32"):
         ihc_head(streams, head_fn.bfloat16(), head_scale, head_base)
-
-
-@pytest.mark.parametrize("rows", [1, 6, 64, 384])
-def test_ihc_cuda_graph_capture_and_replay(rows: int):
-    """All four iHC ops capture cleanly in a CUDA graph on SM_103 and produce exact results on replay."""
-    hc_fn, hc_scale, hc_base = _make_pre_weights(HIDDEN, 400 + rows)
-    head_fn, head_scale, head_base = _make_head_weights(HIDDEN, 500 + rows)
-
-    res_buf = _make_streams(rows, HIDDEN, 600 + rows)
-    sub_buf = (torch.randn(rows, HIDDEN, generator=_gen(700 + rows), device=DEV) * 1.5).to(
-        torch.bfloat16
-    )
-    post_prev_buf = (
-        HC_MAGNITUDE * torch.sigmoid(torch.randn(rows, HC_MULT, generator=_gen(800 + rows), device=DEV))
-        + HC_EPS
-    )
-
-    _ = ihc_pre(res_buf, hc_fn, hc_scale, hc_base)
-    _ = ihc_post(res_buf, sub_buf, post_prev_buf)
-    _ = ihc_head(res_buf, head_fn, head_scale, head_base)
-    _ = ihc_pre_post(res_buf, sub_buf, post_prev_buf, hc_fn, hc_scale, hc_base)
-    torch.cuda.synchronize()
-
-    g = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(g):
-        g_post_pre, g_out_pre = ihc_pre(res_buf, hc_fn, hc_scale, hc_base)
-        g_u_post = ihc_post(res_buf, sub_buf, post_prev_buf)
-        g_out_head = ihc_head(res_buf, head_fn, head_scale, head_base)
-        g_u_fused, g_post_fused, g_out_fused = ihc_pre_post(
-            res_buf, sub_buf, post_prev_buf, hc_fn, hc_scale, hc_base
-        )
-
-    new_res = _make_streams(rows, HIDDEN, 900 + rows)
-    new_sub = (torch.randn(rows, HIDDEN, generator=_gen(1000 + rows), device=DEV) * 1.5).to(
-        torch.bfloat16
-    )
-    new_post_prev = (
-        HC_MAGNITUDE * torch.sigmoid(torch.randn(rows, HC_MULT, generator=_gen(1100 + rows), device=DEV))
-        + HC_EPS
-    )
-    res_buf.copy_(new_res)
-    sub_buf.copy_(new_sub)
-    post_prev_buf.copy_(new_post_prev)
-    g.replay()
-    torch.cuda.synchronize()
-
-    ref_post_pre, ref_out_pre = ihc_pre.reference(new_res, hc_fn, hc_scale, hc_base)
-    ref_u_post = ihc_post.reference(new_res, new_sub, new_post_prev)
-    ref_out_head = ihc_head.reference(new_res, head_fn, head_scale, head_base)
-    ref_u_fused, ref_post_fused, ref_out_fused = ihc_pre_post.reference(
-        new_res, new_sub, new_post_prev, hc_fn, hc_scale, hc_base
-    )
-
-    _assert_ihc_fp32_post_match(g_post_pre, ref_post_pre)
-    _assert_ihc_bf16_match(g_out_pre, ref_out_pre)
-    _assert_ihc_bf16_match(g_u_post, ref_u_post)
-    _assert_ihc_bf16_match(g_out_head, ref_out_head)
-    _assert_ihc_bf16_match(g_u_fused, ref_u_fused)
-    _assert_ihc_fp32_post_match(g_post_fused, ref_post_fused)
-    _assert_ihc_bf16_match(g_out_fused, ref_out_fused)

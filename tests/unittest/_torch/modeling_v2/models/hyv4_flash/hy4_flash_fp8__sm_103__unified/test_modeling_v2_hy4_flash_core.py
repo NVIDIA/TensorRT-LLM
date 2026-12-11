@@ -22,7 +22,6 @@ import math
 import os
 from types import SimpleNamespace
 
-import numpy as np
 import pytest
 import torch
 import torch.nn.functional as F
@@ -54,17 +53,14 @@ from tensorrt_llm._torch.modeling_v2.models.hyv4_flash.hy4_flash_fp8__sm_103__un
     ModelingV2Hy4FlashFp8Sm103Unified,
     _Fp32OutLMHead,
 )
-from tensorrt_llm._torch.modeling_v2.models.hyv4_flash.hy4_flash_fp8__sm_103__unified.ops.engram.engram_hash_lookback import (
-    LOOKUP_TABLE_SIZE,
-    PAD_ID,
-    draw_hash_multipliers,
+from tensorrt_llm._torch.modeling_v2.models.hyv4_flash.hy4_flash_fp8__sm_103__unified.ops.engram import (
+    engram_hash_lookback as _ehlb,
 )
-from tensorrt_llm._torch.modeling_v2.models.hyv4_flash.hy4_flash_fp8__sm_103__unified.ops.engram.engram_uva_gather_norm import (
-    quantize_engram_rows_fp8,
+from tensorrt_llm._torch.modeling_v2.models.hyv4_flash.hy4_flash_fp8__sm_103__unified.ops.engram import (
+    engram_uva_gather_norm as _eugn,
 )
 from tensorrt_llm._torch.modeling_v2.models.hyv4_flash.hy4_flash_fp8__sm_103__unified.pool import (
     INDEX_BYTES_PER_TOKEN,
-    INDEX_PAGE_BYTES,
     MLA_LATENT_DIM,
     TOKENS_PER_BLOCK,
     Hy4FlashKVCacheManager,
@@ -99,9 +95,14 @@ from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.quantization.mode import QuantAlgo
 
-REAL_CKPT = (
-    "/scratch/fsw/portfolios/coreai/projects/coreai_dlalgo_ci/artifacts/model/"
-    "tencent_hy4-flash-fp8/hf/hf-003107f_orig"
+LOOKUP_TABLE_SIZE = _ehlb.LOOKUP_TABLE_SIZE
+PAD_ID = _ehlb.PAD_ID
+draw_hash_multipliers = _ehlb.draw_hash_multipliers
+quantize_engram_rows_fp8 = _eugn.quantize_engram_rows_fp8
+
+REAL_CKPT = os.path.join(
+    os.environ.get("LLM_MODELS_ROOT", ""),
+    "tencent_hy4-flash-fp8/hf/hf-003107f_orig",
 )
 
 
@@ -347,7 +348,9 @@ def test_engram_host_table_bit_exact_and_zero_hbm(mode):
         info = torch.finfo(torch.float8_e4m3fn)
         src_p = bf16_src[probe.cpu()].to(dev)
         hf_scale = src_p.abs().amax(dim=-1, keepdim=True).clamp(min=1e-12) / info.max
-        hf_rt = (src_p / hf_scale).clamp(-info.max, info.max).to(torch.float8_e4m3fn).to(torch.bfloat16) * hf_scale
+        hf_rt = (src_p / hf_scale).clamp(-info.max, info.max).to(torch.float8_e4m3fn).to(
+            torch.bfloat16
+        ) * hf_scale
         our_rt = (got_q.view(torch.float8_e4m3fn).float() * got_s[:, None]).to(torch.bfloat16)
         assert torch.equal(our_rt, hf_rt)
     finally:
@@ -398,11 +401,25 @@ def test_hy4_flash_kv_cache_manager_pools_and_indexpool(kv_dtype):
         # Zero-copy IndexPool views on all 12 sparse layers with direct scaled indexing (div == 1)
         for l_idx in mgr.sparse_layer_ids:
             raw_k, grp_k, grp_s, grp_pos, div = mgr.get_indexpool_views(l_idx)
-            assert div == 1, f"expected direct scaled indexing on sparse layer {l_idx}, got div={div}"
-            assert raw_k.dtype == torch.bfloat16 and raw_k.shape[1:] == (64, 128) and raw_k.stride(2) == 1
-            assert grp_k.dtype == torch.float8_e4m3fn and grp_k.shape[1:] == (16, 128) and grp_k.stride(2) == 1
+            assert div == 1, (
+                f"expected direct scaled indexing on sparse layer {l_idx}, got div={div}"
+            )
+            assert (
+                raw_k.dtype == torch.bfloat16
+                and raw_k.shape[1:] == (64, 128)
+                and raw_k.stride(2) == 1
+            )
+            assert (
+                grp_k.dtype == torch.float8_e4m3fn
+                and grp_k.shape[1:] == (16, 128)
+                and grp_k.stride(2) == 1
+            )
             assert grp_s.dtype == torch.float32 and grp_s.shape[1:] == (16,)
-            assert grp_pos.dtype == torch.int32 and grp_pos.shape[1:] == (16, 3) and grp_pos.stride(2) == 1
+            assert (
+                grp_pos.dtype == torch.int32
+                and grp_pos.shape[1:] == (16, 3)
+                and grp_pos.stride(2) == 1
+            )
 
         # Page table spec supports heterogeneous tep2 -> tep4 NIXL disagg out of the box
         spec = mgr.page_table_spec()
@@ -501,7 +518,9 @@ def _hf_rmsnorm(x: torch.Tensor, w: torch.Tensor, eps: float = 1e-5) -> torch.Te
 def _hf_apply_rope_1d(x: torch.Tensor, pos: torch.Tensor, theta: float) -> torch.Tensor:
     """HF GPT-J interleaved 1D RoPE in FP32 on last dim (64)."""
     dim = x.shape[-1]
-    inv_freq = 1.0 / (theta ** (torch.arange(0, dim, 2, dtype=torch.float32, device=x.device) / dim))
+    inv_freq = 1.0 / (
+        theta ** (torch.arange(0, dim, 2, dtype=torch.float32, device=x.device) / dim)
+    )
     freqs = pos.float()[:, None] * inv_freq[None, :]
     cos = freqs.cos().repeat_interleave(2, dim=-1)
     sin = freqs.sin().repeat_interleave(2, dim=-1)
@@ -569,14 +588,20 @@ def _hf_reference_3layer(
             # _fp8_round_trip
             info = torch.finfo(torch.float8_e4m3fn)
             sc = raw_emb.abs().amax(dim=-1, keepdim=True).clamp(min=1e-12) / info.max
-            rt = (raw_emb / sc).clamp(-info.max, info.max).to(torch.float8_e4m3fn).to(torch.bfloat16) * sc
+            rt = (raw_emb / sc).clamp(-info.max, info.max).to(torch.float8_e4m3fn).to(
+                torch.bfloat16
+            ) * sc
             rt = rt.masked_fill(~ple_mask[:, None, None], 0.0)
             normed_heads = []
             for h_i in range(16):
                 nw = weights[f"{ep}.lookup_per_head_norms.{h_i}.weight"].to(dev)
                 normed_heads.append(F.rms_norm(rt[:, h_i], (96,), nw, eps=None))
             emb_cat = torch.cat(normed_heads, dim=-1)  # [T, 1536]
-            val = F.linear(emb_cat, weights[f"{ep}.value_proj.weight"].to(dev), weights[f"{ep}.value_proj.bias"].to(dev))
+            val = F.linear(
+                emb_cat,
+                weights[f"{ep}.value_proj.weight"].to(dev),
+                weights[f"{ep}.value_proj.bias"].to(dev),
+            )
             u_gamma = weights[f"{ep}.unified_pre_gamma"].to(dev)
             main_sig = u_gamma * F.rms_norm(val, (3072,), None, eps=None)
             engram_out = []
@@ -586,9 +611,14 @@ def _hf_reference_3layer(
                     weights[f"{ep}.key_projs.{hc_i}.weight"].to(dev),
                     weights[f"{ep}.key_projs.{hc_i}.bias"].to(dev),
                 )
-                nk = F.rms_norm(k_i, (3072,), weights[f"{ep}.norm_key.{hc_i}.weight"].to(dev), eps=None)
+                nk = F.rms_norm(
+                    k_i, (3072,), weights[f"{ep}.norm_key.{hc_i}.weight"].to(dev), eps=None
+                )
                 nq = F.rms_norm(
-                    streams[:, hc_i], (3072,), weights[f"{ep}.norm_query.{hc_i}.weight"].to(dev), eps=None
+                    streams[:, hc_i],
+                    (3072,),
+                    weights[f"{ep}.norm_query.{hc_i}.weight"].to(dev),
+                    eps=None,
                 )
                 dot = (nk * nq).sum(dim=-1) * (3072**-0.5)
                 gate = torch.sigmoid(dot.abs().clamp_min(1e-6).sqrt() * dot.sign()).unsqueeze(-1)
@@ -616,7 +646,9 @@ def _hf_reference_3layer(
             1e-5,
         )
         kv_a = F.linear(h_n, weights[f"{p}.self_attn.kv_a_proj_with_mqa.weight"].to(dev))
-        c_kv = _hf_rmsnorm(kv_a[:, :512], weights[f"{p}.self_attn.kv_a_layernorm.weight"].to(dev), 1e-5)
+        c_kv = _hf_rmsnorm(
+            kv_a[:, :512], weights[f"{p}.self_attn.kv_a_layernorm.weight"].to(dev), 1e-5
+        )
         k_pe = _hf_apply_rope_1d(kv_a[:, 512:], pos, theta)
 
         if l_idx == 0:
@@ -640,7 +672,9 @@ def _hf_reference_3layer(
         q_b = F.linear(q_resid, w_qb).view(t, n_heads, 256)
         q_nope, q_pe = q_b[:, :, :192], _hf_apply_rope_1d(q_b[:, :, 192:], pos, theta)
         q_full = torch.cat([q_nope, q_pe], dim=-1)  # [T, H, 256]
-        kv_b = F.linear(c_kv, weights[f"{p}.self_attn.kv_b_proj.weight"].to(dev)).view(t, n_heads, 448)
+        kv_b = F.linear(c_kv, weights[f"{p}.self_attn.kv_b_proj.weight"].to(dev)).view(
+            t, n_heads, 448
+        )
         k_nope, v_states = kv_b[:, :, :192], kv_b[:, :, 192:]
         k_full = torch.cat([k_nope, k_pe[:, None, :].expand(t, n_heads, 64)], dim=-1)
 
@@ -655,8 +689,12 @@ def _hf_reference_3layer(
         gate_states = F.linear(h_n, w_lg).view(t, n_heads, 256)
         attn_gated = (attn_out_h * torch.sigmoid(gate_states)).reshape(t, n_heads * 256)
         attn_proj = F.linear(attn_gated, w_op)
-        attn_normed = _hf_rmsnorm(attn_proj, weights[f"{p}.self_attn.post_proj_norm.weight"].to(dev), 1e-5)
-        streams = (post_a.unsqueeze(-1) * attn_normed.float().unsqueeze(1) + streams.float()).to(torch.bfloat16)
+        attn_normed = _hf_rmsnorm(
+            attn_proj, weights[f"{p}.self_attn.post_proj_norm.weight"].to(dev), 1e-5
+        )
+        streams = (post_a.unsqueeze(-1) * attn_normed.float().unsqueeze(1) + streams.float()).to(
+            torch.bfloat16
+        )
 
         # MLP iHC pre
         post_m, h_m = _hf_ihc_pre(
@@ -699,22 +737,33 @@ def _hf_reference_3layer(
                     up_e = up_e.clamp(-10.0, 10.0)
                     y_e = F.linear(F.silu(gate_e) * up_e, w2_all[e])
                     r_out[ti] += topk_w[ti, slot] * y_e[0]
-            r_up = F.linear(r_out.to(torch.bfloat16), weights[f"{p}.mlp.routed_expert_up_proj.weight"].to(dev))
+            r_up = F.linear(
+                r_out.to(torch.bfloat16), weights[f"{p}.mlp.routed_expert_up_proj.weight"].to(dev)
+            )
             sh_g = F.linear(h_mn, weights[f"{p}.mlp.shared_experts.gate_proj.weight"].to(dev))
             sh_u = F.linear(h_mn, weights[f"{p}.mlp.shared_experts.up_proj.weight"].to(dev))
-            sh_o = F.linear(F.silu(sh_g) * sh_u, weights[f"{p}.mlp.shared_experts.down_proj.weight"].to(dev))
-            mlp_n = _hf_rmsnorm(r_up + sh_o, weights[f"{p}.mlp.combine_output_norm.weight"].to(dev), 1e-5)
+            sh_o = F.linear(
+                F.silu(sh_g) * sh_u, weights[f"{p}.mlp.shared_experts.down_proj.weight"].to(dev)
+            )
+            mlp_n = _hf_rmsnorm(
+                r_up + sh_o, weights[f"{p}.mlp.combine_output_norm.weight"].to(dev), 1e-5
+            )
 
-        streams = (post_m.unsqueeze(-1) * mlp_n.float().unsqueeze(1) + streams.float()).to(torch.bfloat16)
+        streams = (post_m.unsqueeze(-1) * mlp_n.float().unsqueeze(1) + streams.float()).to(
+            torch.bfloat16
+        )
 
     # hc_head + final_norm + fp32 lm_head
     flat = streams.flatten(1).float()
     rstd = torch.rsqrt(flat.square().mean(dim=-1, keepdim=True) + 1e-5)
     mixes = F.linear(flat, weights["model.hc_head.hc_head_fn"].to(dev).float()) * rstd
-    pre = torch.sigmoid(
-        mixes * weights["model.hc_head.hc_head_scale"].to(dev).float()
-        + weights["model.hc_head.hc_head_base"].to(dev).float()
-    ) + 1e-6
+    pre = (
+        torch.sigmoid(
+            mixes * weights["model.hc_head.hc_head_scale"].to(dev).float()
+            + weights["model.hc_head.hc_head_base"].to(dev).float()
+        )
+        + 1e-6
+    )
     collapsed = (pre.unsqueeze(-1) * streams.float()).sum(dim=1).to(torch.bfloat16)
     final_h = _hf_rmsnorm(collapsed, weights["model.norm.weight"].to(dev), 1e-5)
     logits = F.linear(final_h.float(), weights["lm_head.weight"].to(dev).float())
@@ -899,7 +948,9 @@ def test_3layer_numerical_parity_vs_hf_prefill_decode_and_cudagraph(kv_dtype):
 
         # 2. Prefill 16 tokens on our ModelCore
         mgr.add_dummy_requests([1], [17])
-        block_offsets = torch.full((mgr.num_pools, 8, 2, mgr.max_blocks_per_seq), -1, dtype=torch.int32, device=dev)
+        block_offsets = torch.full(
+            (mgr.num_pools, 8, 2, mgr.max_blocks_per_seq), -1, dtype=torch.int32, device=dev
+        )
         mgr.copy_batch_block_offsets(block_offsets, [1], 1, 1, 1)
         core.engram_slots.req_slot[0] = 0
 
@@ -949,9 +1000,7 @@ def test_3layer_numerical_parity_vs_hf_prefill_decode_and_cudagraph(kv_dtype):
         hist_snap = core.engram_slots.hist.clone()
         out_dec_eager = core(decode_md, input_ids=decode_ids, position_ids=decode_pos)
         dec_logits = lm_head(out_dec_eager[:1])
-        cos_dec = F.cosine_similarity(
-            out_dec_eager[0].float(), ref_h[16].float(), dim=0
-        ).item()
+        cos_dec = F.cosine_similarity(out_dec_eager[0].float(), ref_h[16].float(), dim=0).item()
         cos_dec_logits = F.cosine_similarity(
             dec_logits[0].float(), ref_logits[16].float(), dim=0
         ).item()

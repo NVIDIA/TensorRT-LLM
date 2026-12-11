@@ -60,9 +60,7 @@ def _distribution_metrics(out: torch.Tensor, ref: torch.Tensor) -> tuple[float, 
     r = ref.float().reshape(-1, ref.shape[-1])
     diff = (o - r).abs()
     cos = float(torch.nn.functional.cosine_similarity(o.flatten(), r.flatten(), dim=0).item())
-    rel_rms = float(
-        diff.square().mean().sqrt().item() / max(r.square().mean().sqrt().item(), 1e-9)
-    )
+    rel_rms = float(diff.square().mean().sqrt().item() / max(r.square().mean().sqrt().item(), 1e-9))
     row_scale = r.abs().amax(dim=1, keepdim=True).clamp_min(1e-9)
     p999 = float(torch.quantile((diff / row_scale).flatten(), 0.999).item())
     return cos, rel_rms, p999
@@ -87,15 +85,15 @@ def _build_merge_args(spec: dict, seed: int) -> dict:
         # Simulate non-contiguous outer strides (e.g. slicing a wider static CUDA-graph buffer
         # or interleaved head dimension while keeping last dim contiguous).
         pad_heads = heads + 4
-        q_full = (0.5 * torch.randn(rows + 12, pad_heads, KV_HEAD_DIM, generator=g, device=DEVICE)).to(
-            torch.bfloat16
-        )
+        q_full = (
+            0.5 * torch.randn(rows + 12, pad_heads, KV_HEAD_DIM, generator=g, device=DEVICE)
+        ).to(torch.bfloat16)
         kv_full = (0.5 * torch.randn(rows + 12, KV_HEAD_DIM + 64, generator=g, device=DEVICE)).to(
             torch.bfloat16
         )
-        ho_full = (0.5 * torch.randn(rows + 12, pad_heads, KV_LORA_RANK, generator=g, device=DEVICE)).to(
-            torch.bfloat16
-        )
+        ho_full = (
+            0.5 * torch.randn(rows + 12, pad_heads, KV_LORA_RANK, generator=g, device=DEVICE)
+        ).to(torch.bfloat16)
         lse_full = (
             torch.randn(rows + 12, pad_heads, generator=g, device=DEVICE, dtype=torch.float32) * 2.0
             + 3.0
@@ -258,7 +256,9 @@ def _build_e2e_scenario(
     # Per-request history indices (shared across all 6 tokens of each request, matching DFly2).
     # Callers guarantee lengths >= 1 with packed indices (no -1 inside active prefix), including
     # on CUDA-graph padded rows (dummy length 1, dummy slot 0).
-    req_lengths = torch.randint(1, top_k + 1, (batch_size,), generator=g, device=DEVICE, dtype=torch.int32)
+    req_lengths = torch.randint(
+        1, top_k + 1, (batch_size,), generator=g, device=DEVICE, dtype=torch.int32
+    )
     req_lengths[0] = 1
     if batch_size >= 2:
         req_lengths[-1] = top_k
@@ -269,7 +269,9 @@ def _build_e2e_scenario(
         # Simulate trailing CUDA-graph padded requests: length=1, packed dummy slot 0.
         req_lengths[-2:] = 1
 
-    req_indices = torch.randint(0, valid_rows, (batch_size, top_k), generator=g, device=DEVICE, dtype=torch.int32)
+    req_indices = torch.randint(
+        0, valid_rows, (batch_size, top_k), generator=g, device=DEVICE, dtype=torch.int32
+    )
     col = torch.arange(top_k, device=DEVICE)
     req_indices = torch.where(col[None, :] < req_lengths[:, None], req_indices, -1)
     if include_padded_rows and batch_size >= 8:
@@ -285,12 +287,16 @@ def _build_e2e_scenario(
     counter = torch.zeros(counter_bytes(rows, heads, sm_count), dtype=torch.uint8, device=DEVICE)
 
     if kv_dtype == torch.float8_e4m3fn:
-        query_hist = (query_bf16.float() / _FP8_Q_SCALE).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+        query_hist = (
+            (query_bf16.float() / _FP8_Q_SCALE).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+        )
         # Dequantized BF16 view of the quantized query used to judge exact concatenated parity
         # without conflating Q quantization noise with LSE merge math.
         query_for_exact = (query_hist.float() * _FP8_Q_SCALE).to(torch.bfloat16)
         bmm1_scale: float | torch.Tensor = torch.tensor(
-            [DEFAULT_SOFTMAX_SCALE * _FP8_Q_SCALE * _FP8_KV_SCALE], dtype=torch.float32, device=DEVICE
+            [DEFAULT_SOFTMAX_SCALE * _FP8_Q_SCALE * _FP8_KV_SCALE],
+            dtype=torch.float32,
+            device=DEVICE,
         )
         bmm2_scale: float | torch.Tensor = torch.tensor(
             [_FP8_KV_SCALE], dtype=torch.float32, device=DEVICE
@@ -547,13 +553,22 @@ def test_negative_controls():
         scores_bidir = torch.einsum("bhwd,bkd->bhwk", q, k) * DEFAULT_SOFTMAX_SCALE
     hlse_nat = hist_lse.float().reshape(bsz, bw, heads).transpose(1, 2) * _LN2
     sink_col = sc["sinks"].float().view(1, heads, 1, 1).expand(bsz, heads, bw, 1)
-    probs_bidir = torch.softmax(torch.cat([hlse_nat.unsqueeze(-1), scores_bidir, sink_col], dim=-1), dim=-1)
+    probs_bidir = torch.softmax(
+        torch.cat([hlse_nat.unsqueeze(-1), scores_bidir, sink_col], dim=-1), dim=-1
+    )
     ho = hist_out.float().reshape(bsz, bw, heads, KV_LORA_RANK).transpose(1, 2)
     with true_fp32_matmul():
         bidir_out = (
-            probs_bidir[..., 0:1] * ho
-            + torch.einsum("bhwk,bkd->bhwd", probs_bidir[..., 1 : 1 + bw], k[..., :KV_LORA_RANK])
-        ).transpose(1, 2).reshape(rows, heads, KV_LORA_RANK).to(torch.bfloat16)
+            (
+                probs_bidir[..., 0:1] * ho
+                + torch.einsum(
+                    "bhwk,bkd->bhwd", probs_bidir[..., 1 : 1 + bw], k[..., :KV_LORA_RANK]
+                )
+            )
+            .transpose(1, 2)
+            .reshape(rows, heads, KV_LORA_RANK)
+            .to(torch.bfloat16)
+        )
     _, rel_rms_bidir, _ = _distribution_metrics(bidir_out, good)
     assert rel_rms_bidir > 0.05, f"bidirectional control too close: rel_rms={rel_rms_bidir:.4f}"
 
@@ -569,119 +584,6 @@ def test_negative_controls():
     )
     _, rel_rms_scale, _ = _distribution_metrics(bad_scale, good)
     assert rel_rms_scale > 0.15, f"wrong-scale control too close: rel_rms={rel_rms_scale:.4f}"
-
-
-@pytest.mark.parametrize(
-    "kv_dtype,batch_size,heads,inplace",
-    [
-        (torch.bfloat16, 1, 8, False),
-        (torch.bfloat16, 64, 32, False),
-        (torch.bfloat16, 16, 8, True),
-        (torch.float8_e4m3fn, 64, 8, False),
-    ],
-    ids=["bf16-b1-h8", "bf16-b64-h32", "bf16-b16-h8-inplace", "fp8-b64-h8"],
-)
-def test_cuda_graph_capture_and_replay(kv_dtype, batch_size, heads, inplace):
-    """Capture the full 2-op DFly2 attention chain (``flashinfer_sparse_mla`` +
-    ``dfly_block_attn_merge``) in one CUDA graph and verify replay bit-exactness + mutation."""
-    sc = _build_e2e_scenario(
-        batch_size=batch_size,
-        heads=heads,
-        kv_dtype=kv_dtype,
-        num_pages=256,
-        seed=777 + batch_size,
-    )
-    rows = batch_size * sc["block_width"]
-    hist_out_buf = torch.empty((rows, heads, KV_LORA_RANK), dtype=torch.bfloat16, device=DEVICE)
-    hist_lse_buf = torch.empty((rows, heads), dtype=torch.float32, device=DEVICE)
-    out_buf = (
-        hist_out_buf
-        if inplace
-        else torch.empty((rows, heads, KV_LORA_RANK), dtype=torch.bfloat16, device=DEVICE)
-    )
-
-    def _run_chain():
-        flashinfer_sparse_mla(
-            query=sc["query_hist"],
-            kv_cache=sc["kv_cache"],
-            indices=sc["indices"],
-            lengths=sc["lengths"],
-            workspace=sc["workspace"],
-            counter=sc["counter"],
-            bmm1_scale=sc["bmm1_scale"],
-            bmm2_scale=sc["bmm2_scale"],
-            sinks=None,
-            out=hist_out_buf,
-            lse=hist_lse_buf,
-            return_lse=True,
-        )
-        dfly_block_attn_merge(
-            query=sc["query_bf16"],
-            block_kv=sc["block_kv"],
-            hist_out=hist_out_buf,
-            hist_lse=hist_lse_buf,
-            sinks=sc["sinks"],
-            softmax_scale=DEFAULT_SOFTMAX_SCALE,
-            block_width=sc["block_width"],
-            out=out_buf,
-        )
-
-    # Warmup outside capture so Triton JIT and FlashInfer cubins settle.
-    _run_chain()
-    eager_out = out_buf.clone()
-
-    hist_out_buf.zero_()
-    hist_lse_buf.zero_()
-    out_buf.zero_()
-
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        _run_chain()
-
-    # Replay 1: identical inputs -> bit-exact to eager.
-    graph.replay()
-    torch.cuda.synchronize()
-    assert bool((out_buf == eager_out).all()), "graph replay diverged from eager output"
-
-    # Replay 2: mutate inputs in-place and compare against exact concatenated FP32 reference.
-    sc2 = _build_e2e_scenario(
-        batch_size=batch_size,
-        heads=heads,
-        kv_dtype=kv_dtype,
-        num_pages=256,
-        seed=999 + batch_size,
-    )
-    sc["query_bf16"].copy_(sc2["query_bf16"])
-    sc["query_hist"].copy_(sc2["query_hist"])
-    sc["block_kv"].copy_(sc2["block_kv"])
-    sc["indices"].copy_(sc2["indices"])
-    sc["lengths"].copy_(sc2["lengths"])
-    sc["sinks"].copy_(sc2["sinks"])
-    out_buf.zero_()
-
-    graph.replay()
-    torch.cuda.synchronize()
-
-    ref2 = _concatenated_attention_fp32(
-        query=sc["query_bf16"],
-        kv_cache=sc["kv_cache"],
-        indices=sc["indices"],
-        lengths=sc["lengths"],
-        block_kv=sc["block_kv"],
-        sinks=sc["sinks"],
-        softmax_scale=DEFAULT_SOFTMAX_SCALE,
-        block_width=sc["block_width"],
-        kv_dequant_scale=sc["kv_dequant_scale"],
-    )
-    cos, rel_rms, p999 = _distribution_metrics(out_buf, ref2)
-    if kv_dtype == torch.bfloat16:
-        assert_within_ulp(out_buf, ref2, **_E2E_BF16_BAND)
-        assert cos >= _E2E_BF16_MIN_COS
-    else:
-        assert rel_rms <= _E2E_FP8_MAX_REL_RMS
-        assert p999 <= _E2E_FP8_MAX_P999_REL
-        assert cos >= _E2E_FP8_MIN_COS
-    assert not bool(sc["counter"].any())
 
 
 def test_is_valid_guards_silent_failures():

@@ -277,7 +277,9 @@ def _validate_ring_inputs(
     assert req_slot.ndim == 1, f"req_slot must be 1D, got {tuple(req_slot.shape)}"
     assert lookup_table.ndim == 1, f"lookup_table must be 1D, got {tuple(lookup_table.shape)}"
     assert hist.ndim == 2, f"hist must be 2D [slots+1, ring], got {tuple(hist.shape)}"
-    assert hist.shape[0] >= 2, f"hist needs at least 1 live slot + 1 dummy slot, got {hist.shape[0]}"
+    assert hist.shape[0] >= 2, (
+        f"hist needs at least 1 live slot + 1 dummy slot, got {hist.shape[0]}"
+    )
     assert hist.shape[1] >= min_ring, f"hist ring width {hist.shape[1]} < required {min_ring}"
     assert 0 <= pad_id < lookup_table.shape[0], (
         f"pad_id={pad_id} out of lookup_table range [0, {lookup_table.shape[0]})"
@@ -291,8 +293,7 @@ def _validate_ring_inputs(
     )
     assert hist.dtype == torch.int32, f"hist must be int32, got {hist.dtype}"
     assert all(
-        t.is_contiguous()
-        for t in (input_ids, positions, tok_req, req_slot, lookup_table, hist)
+        t.is_contiguous() for t in (input_ids, positions, tok_req, req_slot, lookup_table, hist)
     ), "all tensor arguments must be contiguous"
     if commit_end_pos is not None:
         assert commit_end_pos.shape == req_slot.shape, (
@@ -339,7 +340,10 @@ class EngramHashLookback(OpWrapper):
             spec=dict(reqs=1, per=6, start=300, pool_slots=512, ring=2, update_history=False),
         ),
         Cell(
-            why="dflash 6-row verify max CUDA-graph batch (64 x 6 = 384) with dummy slots, read-only ring, pool_slots=512",
+            why=(
+                "dflash 6-row verify max CUDA-graph batch (64 x 6 = 384) with dummy slots, "
+                "read-only ring, pool_slots=512"
+            ),
             spec=dict(
                 reqs=64,
                 per=6,
@@ -691,7 +695,9 @@ class EngramHistoryCommit(OpWrapper):
         ),
         Cell(
             why="dflash verify post-accept commit: 64 reqs x 6 rows (384), mixed accept_lens 0..6 + dummy rows",
-            spec=dict(reqs=64, per=6, start=900, pool_slots=512, ring=2, dummy=6, mixed_accept=True),
+            spec=dict(
+                reqs=64, per=6, start=900, pool_slots=512, ring=2, dummy=6, mixed_accept=True
+            ),
         ),
         Cell(
             why="prefill 8192-row full commit across 8 requests, scattered slots in 1024-slot pool, ring=2",

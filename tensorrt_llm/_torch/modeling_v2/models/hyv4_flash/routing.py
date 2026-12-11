@@ -11,11 +11,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any, Optional, Tuple
 
-from tensorrt_llm.llmapi.llm_args import (
-    DFlashDecodingConfig,
-    LoadFormat,
-    PrefillCudaGraphBackend,
-)
+from tensorrt_llm.llmapi.llm_args import DFlashDecodingConfig, LoadFormat, PrefillCudaGraphBackend
 from tensorrt_llm.quantization.mode import QuantAlgo
 
 from ..._router_index import NoTarget, engine_kv_cache_quant_algo, input_processor_for, routes
@@ -107,9 +103,7 @@ def hy4_flash_model_refused(
     if pin_num_layers:
         num_layers = _field(text, "num_hidden_layers")
         if num_layers != _REQUIRED_NUM_LAYERS:
-            refused.append(
-                f"num_hidden_layers={num_layers} (only {_REQUIRED_NUM_LAYERS})"
-            )
+            refused.append(f"num_hidden_layers={num_layers} (only {_REQUIRED_NUM_LAYERS})")
 
     for key, want in _REQUIRED_TEXT_FIELDS.items():
         got = _field(text, key)
@@ -135,9 +129,7 @@ def hy4_flash_model_refused(
             "(only pp=1, cp=1, moe_cluster=1)"
         )
     if mapping.tp_size != mapping.world_size:
-        refused.append(
-            f"tp_size={mapping.tp_size} != world_size={mapping.world_size}"
-        )
+        refused.append(f"tp_size={mapping.tp_size} != world_size={mapping.world_size}")
 
     layout = (
         mapping.world_size,
@@ -173,9 +165,7 @@ def hy4_flash_model_refused(
                 )
             mask_id = getattr(spec_config, "mask_token_id", None)
             if mask_id != _DFLY_MASK_TOKEN_ID:
-                refused.append(
-                    f"DFlash mask_token_id={mask_id!r} (only {_DFLY_MASK_TOKEN_ID})"
-                )
+                refused.append(f"DFlash mask_token_id={mask_id!r} (only {_DFLY_MASK_TOKEN_ID})")
             target_ids = getattr(spec_config, "target_layer_ids", None)
             if pin_num_layers:
                 if tuple(target_ids or ()) != _DFLY_TARGET_LAYER_IDS:
@@ -231,9 +221,7 @@ def hy4_flash_deployment_refused(
     if kv_cfg is not None:
         fields_set = getattr(kv_cfg, "model_fields_set", set())
         if "tokens_per_block" in fields_set and kv_cfg.tokens_per_block != _TOKENS_PER_BLOCK:
-            refused.append(
-                f"tokens_per_block={kv_cfg.tokens_per_block} (only {_TOKENS_PER_BLOCK})"
-            )
+            refused.append(f"tokens_per_block={kv_cfg.tokens_per_block} (only {_TOKENS_PER_BLOCK})")
         if getattr(kv_cfg, "enable_kv_pool_rebalance", False):
             refused.append("enable_kv_pool_rebalance=True")
 
@@ -275,9 +263,7 @@ def route(
     """Return ``ModelingV2Hy4FlashFp8Sm103Unified`` or raise ``NoTarget`` explaining why not."""
     refused = hy4_flash_deployment_refused(model_config, llm_args, compute_capability)
     if refused:
-        raise NoTarget(
-            f"hy4_flash_fp8__sm_103__unified declined deployment: {'; '.join(refused)}"
-        )
+        raise NoTarget(f"hy4_flash_fp8__sm_103__unified declined deployment: {'; '.join(refused)}")
 
     from .hy4_flash_fp8__sm_103__unified.modeling import ModelingV2Hy4FlashFp8Sm103Unified
 
@@ -291,10 +277,7 @@ def input_processor_class(config) -> type:
     The driver process resolves the input processor without building a ModelCore.
     """
     del config
-    from .input_processor import (
-        HYV4FlashInputProcessor,
-        register_hyv4_flash_placeholder_metadata,
-    )
+    from .input_processor import HYV4FlashInputProcessor, register_hyv4_flash_placeholder_metadata
 
     register_hyv4_flash_placeholder_metadata(__name__)
     return HYV4FlashInputProcessor

@@ -43,18 +43,14 @@ from tensorrt_llm.inputs.multimodal import get_multimodal_item_metadata
 
 from ..input_processor import num_frame_tokens
 from .ops.norm.flashinfer_layernorm import flashinfer_layernorm
-from .ops.vision.vit_patch_embed import (
-    HIDDEN_SIZE as VIT_HIDDEN_SIZE,
-    NUM_CHANNELS as VIT_NUM_CHANNELS,
-    PATCH_SIZE as VIT_PATCH_SIZE,
-    vit_patch_embed,
-)
-from .ops.vision.vit_patch_merger import (
-    CKPT_OUT_HIDDEN_SIZE as VIT_OUT_HIDDEN_SIZE,
-    CKPT_RMS_NORM_EPS as VIT_RMS_NORM_EPS,
-    CKPT_SPATIAL_MERGE_SIZE as VIT_SPATIAL_MERGE_SIZE,
-    vit_patch_merger,
-)
+from .ops.vision.vit_patch_embed import HIDDEN_SIZE as VIT_HIDDEN_SIZE
+from .ops.vision.vit_patch_embed import NUM_CHANNELS as VIT_NUM_CHANNELS
+from .ops.vision.vit_patch_embed import PATCH_SIZE as VIT_PATCH_SIZE
+from .ops.vision.vit_patch_embed import vit_patch_embed
+from .ops.vision.vit_patch_merger import CKPT_OUT_HIDDEN_SIZE as VIT_OUT_HIDDEN_SIZE
+from .ops.vision.vit_patch_merger import CKPT_RMS_NORM_EPS as VIT_RMS_NORM_EPS
+from .ops.vision.vit_patch_merger import CKPT_SPATIAL_MERGE_SIZE as VIT_SPATIAL_MERGE_SIZE
+from .ops.vision.vit_patch_merger import vit_patch_merger
 
 __all__ = [
     "DEVICE_PATHS",
@@ -552,11 +548,7 @@ class Hy4FlashVisionTower(nn.Module):
                     return weights[key].to(device=dev, dtype=dt)
             raise KeyError(
                 f"Missing vision weight '{prefix}{suffix}'"
-                + (
-                    f" (alternates: {[prefix + a for a in alt_suffixes]})"
-                    if alt_suffixes
-                    else ""
-                )
+                + (f" (alternates: {[prefix + a for a in alt_suffixes]})" if alt_suffixes else "")
             )
 
         self.patch_embedding_weight.copy_(_get("embeddings.patch_embedding.weight"))
@@ -593,20 +585,20 @@ class Hy4FlashVisionTower(nn.Module):
             block.fc2_bias.copy_(_get(f"{lp}mlp.dense_4h_to_h.bias", f"{lp}mlp.fc2.bias"))
 
         self.perceive_norm_weight.copy_(
-            _get("perceive.norm.weight", "perceive.before_rms.weight", "patch_merger.before_rms.weight")
+            _get(
+                "perceive.norm.weight",
+                "perceive.before_rms.weight",
+                "patch_merger.before_rms.weight",
+            )
         )
         self.perceive_proj0_weight.copy_(
             _get("perceive.proj.0.weight", "patch_merger.proj_conv.weight")
         )
-        self.perceive_proj0_bias.copy_(
-            _get("perceive.proj.0.bias", "patch_merger.proj_conv.bias")
-        )
+        self.perceive_proj0_bias.copy_(_get("perceive.proj.0.bias", "patch_merger.proj_conv.bias"))
         self.perceive_proj2_weight.copy_(
             _get("perceive.proj.2.weight", "patch_merger.proj_out.weight")
         )
-        self.perceive_proj2_bias.copy_(
-            _get("perceive.proj.2.bias", "patch_merger.proj_out.bias")
-        )
+        self.perceive_proj2_bias.copy_(_get("perceive.proj.2.bias", "patch_merger.proj_out.bias"))
         self.perceive_image_newline.copy_(
             _get("perceive.image_newline", "patch_merger.image_newline")
         )
@@ -783,9 +775,7 @@ class Hy4FlashVisionTower(nn.Module):
         """Encode and split visual embeddings per item in ``grid_thw`` (matches HF ``get_image_features``)."""
         grids = _normalize_grids(grid_thw, spatial_merge_size=self.spatial_merge_size)
         merged = self.forward(pixel_values, grids)
-        split_sizes = [
-            t * num_frame_tokens(h, w, self.spatial_merge_size) for t, h, w in grids
-        ]
+        split_sizes = [t * num_frame_tokens(h, w, self.spatial_merge_size) for t, h, w in grids]
         return tuple(torch.split(merged, split_sizes, dim=0))
 
 
@@ -1047,8 +1037,10 @@ def multimodal_embeds(
         mask = torch.zeros_like(flat_ids, dtype=torch.bool)
         for tid in mm_token_ids:
             mask |= flat_ids == int(tid)
-        packed_idx = torch.nonzero(mask, as_tuple=False).reshape(-1).to(
-            device=packed_rows.device, dtype=torch.long
+        packed_idx = (
+            torch.nonzero(mask, as_tuple=False)
+            .reshape(-1)
+            .to(device=packed_rows.device, dtype=torch.long)
         )
     else:
         packed_idx = torch.arange(packed_rows.shape[0], dtype=torch.long, device=packed_rows.device)

@@ -184,9 +184,7 @@ class Hy4FlashDims:
         raw_layer_types = getattr(text, "layer_types", None)
         if raw_layer_types is None:
             layer_types = tuple(
-                "deepseek_sparse_attention"
-                if i < 2 or (i - 1) % 4 == 0
-                else "sliding_attention"
+                "deepseek_sparse_attention" if i < 2 or (i - 1) % 4 == 0 else "sliding_attention"
                 for i in range(num_layers)
             )
         else:
@@ -434,9 +432,7 @@ class IndexerWeights(nn.Module):
 class EngramLayerWeights(nn.Module):
     """Per-layer GPU projection/norm weights + pinned-host UVA FP8 table for one Engram layer."""
 
-    def __init__(
-        self, dims: Hy4FlashDims, layer_idx: int, slot: int, device: torch.device
-    ) -> None:
+    def __init__(self, dims: Hy4FlashDims, layer_idx: int, slot: int, device: torch.device) -> None:
         super().__init__()
         self.layer_idx = layer_idx
         self.slot = slot
@@ -445,9 +441,7 @@ class EngramLayerWeights(nn.Module):
         self.local_in_dim = self.local_heads * self.head_dim
         self.hidden_size = dims.hidden_size
         self.hc_mult = dims.hc_mult
-        self.num_table_rows = sum(
-            p for order in dims.engram_primes[slot] for p in order
-        )
+        self.num_table_rows = sum(p for order in dims.engram_primes[slot] for p in order)
 
         self.lookup_per_head_norms = _param(
             (self.local_heads, self.head_dim), torch.bfloat16, device
@@ -512,7 +506,9 @@ class LayerWeights(nn.Module):
         # MLA projections
         self.q_a_proj = _param((dims.q_lora_rank, h), torch.bfloat16, device)
         self.q_a_layernorm = _param((dims.q_lora_rank,), torch.bfloat16, device)
-        self.kv_a_proj = _param((dims.kv_lora_rank + dims.qk_rope_head_dim, h), torch.bfloat16, device)
+        self.kv_a_proj = _param(
+            (dims.kv_lora_rank + dims.qk_rope_head_dim, h), torch.bfloat16, device
+        )
         self.kv_a_layernorm = _param((dims.kv_lora_rank,), torch.bfloat16, device)
         self.kv_b_proj = _param(
             (self.local_heads * (dims.qk_nope_head_dim + v_dim), dims.kv_lora_rank),
@@ -531,9 +527,7 @@ class LayerWeights(nn.Module):
                 (g_out // FP8_BLOCK, h // FP8_BLOCK), torch.float32, device
             )
             self.o_proj = _param((h, g_out), torch.float8_e4m3fn, device)
-            self.o_proj_scale = _param(
-                (h // FP8_BLOCK, g_out // FP8_BLOCK), torch.float32, device
-            )
+            self.o_proj_scale = _param((h // FP8_BLOCK, g_out // FP8_BLOCK), torch.float32, device)
         else:
             self.q_b_proj = _param((q_out, dims.q_lora_rank), torch.bfloat16, device)
             self.q_b_proj_scale = None
@@ -1078,7 +1072,9 @@ def _load_one_key(
             sl = get_slice()
             local_ds = sl[e0:e1]
             si0, si1 = i0 // FP8_BLOCK, i1 // FP8_BLOCK
-            _copy_param(lw.experts_gemm2_scale, local_ds[:, :, si0:si1].to(torch.float32).contiguous())
+            _copy_param(
+                lw.experts_gemm2_scale, local_ds[:, :, si0:si1].to(torch.float32).contiguous()
+            )
             loaded.add(key)
             return
 
@@ -1406,8 +1402,7 @@ def load_checkpoint_into_model(model, checkpoint_dir: str) -> None:
     _finalize_engram_hash_tables(core)
     if dims.rank == 0:
         modes = [
-            f"L{l0}:{core.layers[l0].engram.host_table.mode}"
-            for l0 in dims.engram_layer_ids_0based
+            f"L{l0}:{core.layers[l0].engram.host_table.mode}" for l0 in dims.engram_layer_ids_0based
         ]
         dfly_tag = f", dfly_layers={dfly.num_layers}" if dfly is not None else ""
         vit_tag = f", vit_tensors={vit_loaded}" if vision_tower is not None else ", vit=disabled"

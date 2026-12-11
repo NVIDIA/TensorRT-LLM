@@ -69,9 +69,7 @@ def sparse_layer_ids_from_config(pretrained_config, num_layers: int) -> tuple[in
     text = _text_cfg(pretrained_config)
     layer_types = getattr(text, "layer_types", None)
     if layer_types:
-        return tuple(
-            i for i in range(num_layers) if "sliding" not in str(layer_types[i]).lower()
-        )
+        return tuple(i for i in range(num_layers) if "sliding" not in str(layer_types[i]).lower())
     return tuple(i for i in range(num_layers) if i < 2 or (i - 1) % 4 == 0)
 
 
@@ -126,9 +124,7 @@ class Hy4FlashKVCacheManager(KVCacheManagerV2):
         # Ensure hybrid SWA (512) + sparse (max_seq_len) windows are set even on the
         # SELFKONLY MLA construction path where _create_kv_cache_manager skips SELF derivation.
         if kv_cache_config.max_attention_window is None:
-            windows = derive_hy4_flash_attention_windows(
-                pretrained_config, num_layers, max_seq_len
-            )
+            windows = derive_hy4_flash_attention_windows(pretrained_config, num_layers, max_seq_len)
             if windows is not None:
                 kv_cache_config = copy.copy(kv_cache_config)
                 kv_cache_config.max_attention_window = windows
@@ -151,11 +147,11 @@ class Hy4FlashKVCacheManager(KVCacheManagerV2):
     @override
     def _extra_buffers_per_layer(self, *, tokens_per_block: int) -> dict[int, List[BufferConfig]]:
         if tokens_per_block != TOKENS_PER_BLOCK:
-            raise ValueError(f"Expected tokens_per_block={TOKENS_PER_BLOCK}, got {tokens_per_block}")
+            raise ValueError(
+                f"Expected tokens_per_block={TOKENS_PER_BLOCK}, got {tokens_per_block}"
+            )
         return {
-            self.layer_offsets[layer_id]: [
-                BufferConfig(role=Role.INDEX_KEY, size=INDEX_PAGE_BYTES)
-            ]
+            self.layer_offsets[layer_id]: [BufferConfig(role=Role.INDEX_KEY, size=INDEX_PAGE_BYTES)]
             for layer_id in self.sparse_layer_ids
             if layer_id in self.layer_offsets
         }

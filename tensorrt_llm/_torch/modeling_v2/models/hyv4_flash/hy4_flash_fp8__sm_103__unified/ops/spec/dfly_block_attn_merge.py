@@ -93,7 +93,7 @@ def _dfly_block_attn_merge_kernel(
     hist_lse_b2 = tl.load(lse_ptr + row * stride_lse_r + head * stride_lse_h).to(tl.float32)
     is_empty_hist = hist_lse_b2 < -3.402823e38
     m = tl.where(is_empty_hist, -3.4028235e38, hist_lse_b2 * 0.6931471805599453)
-    l = tl.where(is_empty_hist, 0.0, 1.0)
+    denom = tl.where(is_empty_hist, 0.0, 1.0)
 
     # Load history attention output [512] into the FP32 online-softmax accumulator.
     ho_base = ho_ptr + row * stride_ho_r + head * stride_ho_h
@@ -111,10 +111,10 @@ def _dfly_block_attn_merge_kernel(
 
         score = (tl.sum(q_nope * k_nope, axis=0) + tl.sum(q_pe * k_pe, axis=0)) * softmax_scale
         m_new = tl.maximum(m, score)
-        alpha = tl.where(l > 0.0, libdevice.exp(m - m_new), 0.0)
+        alpha = tl.where(denom > 0.0, libdevice.exp(m - m_new), 0.0)
         beta = libdevice.exp(score - m_new)
         acc = acc * alpha + k_nope * beta
-        l = l * alpha + beta
+        denom = denom * alpha + beta
         m = m_new
 
     if HAS_SINKS:
@@ -123,9 +123,9 @@ def _dfly_block_attn_merge_kernel(
         alpha = libdevice.exp(m - m_new)
         beta_sink = libdevice.exp(sink_logit - m_new)
         acc = acc * alpha
-        l = l * alpha + beta_sink
+        denom = denom * alpha + beta_sink
 
-    out_val = (acc / l).to(tl.bfloat16)
+    out_val = (acc / denom).to(tl.bfloat16)
     out_base = out_ptr + row * stride_out_r + head * stride_out_h
     tl.store(out_base + offs_v, out_val)
 
@@ -265,7 +265,9 @@ class DflyBlockAttnMerge(OpWrapper):
     ) -> torch.Tensor:
         rows, heads, _ = query.shape
         if out is None:
-            out = torch.empty((rows, heads, KV_LORA_RANK), dtype=torch.bfloat16, device=query.device)
+            out = torch.empty(
+                (rows, heads, KV_LORA_RANK), dtype=torch.bfloat16, device=query.device
+            )
         if rows == 0:
             return out
         has_sinks = sinks is not None

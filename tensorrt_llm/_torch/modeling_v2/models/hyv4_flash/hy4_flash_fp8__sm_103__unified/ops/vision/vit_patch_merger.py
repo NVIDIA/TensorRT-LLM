@@ -26,12 +26,7 @@ from typing import Optional, Sequence, Tuple
 import torch
 import torch.nn.functional as F
 
-from tensorrt_llm._torch.modeling_v2.catalog._op import (
-    Arch,
-    Cell,
-    OpWrapper,
-    true_fp32_matmul,
-)
+from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper, true_fp32_matmul
 
 #: Hy4-Flash checkpoint vision projector geometry (`vit.perceive.*`).
 CKPT_IN_HIDDEN_SIZE = 1152
@@ -225,7 +220,12 @@ class VitPatchMerger(OpWrapper):
                 [x, newline_base.expand(t, out_channels, mh, 1)],
                 dim=-1,
             )
-            x = x.reshape(t, out_channels, -1).permute(0, 2, 1).contiguous().reshape(-1, out_channels)
+            x = (
+                x.reshape(t, out_channels, -1)
+                .permute(0, 2, 1)
+                .contiguous()
+                .reshape(-1, out_channels)
+            )
             outputs.append(x)
 
         if len(outputs) == 1:
@@ -313,8 +313,7 @@ class VitPatchMerger(OpWrapper):
                 f"with shape {tuple(hidden_states.shape)}"
             )
         if proj_conv_weight.ndim != 4 or (
-            proj_conv_weight.shape[2] != proj_conv_weight.shape[3]
-            or proj_conv_weight.shape[2] < 1
+            proj_conv_weight.shape[2] != proj_conv_weight.shape[3] or proj_conv_weight.shape[2] < 1
         ):
             raise ValueError(
                 f"proj_conv_weight must be 4D with square kernel s >= 1, got "

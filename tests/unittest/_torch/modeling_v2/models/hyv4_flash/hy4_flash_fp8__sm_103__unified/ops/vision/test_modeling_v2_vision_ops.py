@@ -109,9 +109,7 @@ class _HFHYV4VLVisionPatchEmbedMirror(nn.Module):
             align_corners=False,
         )
         return (
-            patch_pos_embed.permute(0, 2, 3, 1)
-            .reshape(1, -1, self.embed_dim)
-            .to(embeddings.dtype)
+            patch_pos_embed.permute(0, 2, 3, 1).reshape(1, -1, self.embed_dim).to(embeddings.dtype)
         )
 
     def forward(
@@ -162,9 +160,7 @@ def _build_embed_inputs(
 
     weight_std = (1.0 / patch_numel) ** 0.5
     patch_weight = (
-        torch.randn(
-            HIDDEN_SIZE, NUM_CHANNELS, PATCH_SIZE, PATCH_SIZE, generator=g, device="cuda"
-        )
+        torch.randn(HIDDEN_SIZE, NUM_CHANNELS, PATCH_SIZE, PATCH_SIZE, generator=g, device="cuda")
         * weight_std
     ).to(torch.bfloat16)
     patch_bias = (torch.randn(HIDDEN_SIZE, generator=g, device="cuda") * 0.05).to(torch.bfloat16)
@@ -480,28 +476,27 @@ def _build_merger_inputs(
     total_patches = sum(t * h * w for t, h, w in grids)
 
     hidden_states = torch.randn(total_patches, in_ch, generator=g, device="cuda").to(dtype)
-    proj_conv_weight = (
-        torch.randn(mid_ch, in_ch, s, s, generator=g, device="cuda") * 0.02
-    ).to(dtype)
+    proj_conv_weight = (torch.randn(mid_ch, in_ch, s, s, generator=g, device="cuda") * 0.02).to(
+        dtype
+    )
     proj_conv_bias = (
         (torch.randn(mid_ch, generator=g, device="cuda") * 0.02).to(dtype)
         if spec.get("with_bias", True)
         else None
     )
-    proj_out_weight = (
-        torch.randn(out_ch, mid_ch, 1, 1, generator=g, device="cuda") * 0.02
-    ).to(dtype)
+    proj_out_weight = (torch.randn(out_ch, mid_ch, 1, 1, generator=g, device="cuda") * 0.02).to(
+        dtype
+    )
     proj_out_bias = (
         (torch.randn(out_ch, generator=g, device="cuda") * 0.02).to(dtype)
         if spec.get("with_bias", True)
         else None
     )
-    image_newline = (
-        torch.randn(out_ch, generator=g, device="cuda") * (out_ch**-0.5)
-    ).to(dtype)
+    image_newline = (torch.randn(out_ch, generator=g, device="cuda") * (out_ch**-0.5)).to(dtype)
     norm_weight = (
-        (torch.ones(in_ch, device="cuda") + 0.05 * torch.randn(in_ch, generator=g, device="cuda"))
-        .to(dtype)
+        (
+            torch.ones(in_ch, device="cuda") + 0.05 * torch.randn(in_ch, generator=g, device="cuda")
+        ).to(dtype)
         if spec.get("use_norm", True)
         else None
     )

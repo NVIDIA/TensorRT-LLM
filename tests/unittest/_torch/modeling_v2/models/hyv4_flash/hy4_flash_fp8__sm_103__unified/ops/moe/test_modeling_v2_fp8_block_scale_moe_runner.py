@@ -70,9 +70,7 @@ def _metrics(out: torch.Tensor, ref: torch.Tensor) -> tuple[float, float, float,
     # Cosine similarity on non-zero rows (an empty-window row is bitwise zero on both sides).
     nonzero = r.abs().amax(dim=-1) > 0
     if nonzero.any():
-        cos = (
-            torch.nn.functional.cosine_similarity(o[nonzero], r[nonzero], dim=-1).min().item()
-        )
+        cos = torch.nn.functional.cosine_similarity(o[nonzero], r[nonzero], dim=-1).min().item()
     else:
         cos = 1.0
     return max_elt, rms, p99, cos
@@ -612,9 +610,7 @@ def test_wrong_variants_fail_the_comparison_band_with_wide_margin(stack) -> None
     ).contiguous()
 
     # 2. Biased combine weights (forgot to subtract bias after selecting top-k).
-    ids, _ = route_deepseek_v3(
-        args["routing_logits"], args["routing_bias"], HY4_TOP_K, HY4_SCALE
-    )
+    ids, _ = route_deepseek_v3(args["routing_logits"], args["routing_bias"], HY4_TOP_K, HY4_SCALE)
     choice = 0.5 * torch.tanh(0.5 * args["routing_logits"]) + 0.5 + args["routing_bias"]
     biased = choice.gather(1, ids)
     biased = biased * HY4_SCALE / biased.sum(dim=-1, keepdim=True)
@@ -716,7 +712,9 @@ def test_guard_refuses_logits_or_bias_alongside_topk_ids() -> None:
     ids_i32 = ids.to(torch.int32).contiguous()
     wts_bf16 = wts.to(torch.bfloat16).contiguous()
 
-    clean = op(**dict(a, routing_logits=None, routing_bias=None, topk_ids=ids_i32, topk_weights=wts_bf16))
+    clean = op(
+        **dict(a, routing_logits=None, routing_bias=None, topk_ids=ids_i32, topk_weights=wts_bf16)
+    )
     # Huge garbage logits/bias are silently ignored by the raw op.
     noisy = dict(
         a,

@@ -189,7 +189,9 @@ class EngramUvaGatherNorm(OpWrapper):
         ),
         Cell(
             why="int64 addressing >2^31 bytes: 24M-row (2.30 GB) pinned host UVA table, top-row indices",
-            spec=dict(tokens=64, local_heads=4, table_rows=24_000_000, mask_frac=0.1, high_rows=True),
+            spec=dict(
+                tokens=64, local_heads=4, table_rows=24_000_000, mask_frac=0.1, high_rows=True
+            ),
         ),
     )
 
@@ -315,9 +317,7 @@ class EngramUvaGatherNorm(OpWrapper):
         row_offset: int = 0,
     ) -> None:
         assert table.ndim == 2, f"table must be 2D [num_rows, head_dim], got {tuple(table.shape)}"
-        assert table.dtype == torch.float8_e4m3fn, (
-            f"table must be float8_e4m3fn, got {table.dtype}"
-        )
+        assert table.dtype == torch.float8_e4m3fn, f"table must be float8_e4m3fn, got {table.dtype}"
         assert table.stride(1) == 1, f"table must have unit last stride, got {table.stride()}"
         assert table.shape[1] >= 1, f"table head_dim must be >= 1, got {table.shape[1]}"
         assert table.is_cuda, "table must be a CUDA or UVA device-mapped view"

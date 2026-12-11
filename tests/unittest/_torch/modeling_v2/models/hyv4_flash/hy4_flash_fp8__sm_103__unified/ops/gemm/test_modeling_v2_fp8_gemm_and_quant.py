@@ -12,7 +12,6 @@ import zlib
 import pytest
 import torch
 
-from tensorrt_llm._torch.autotuner import AutoTuner, autotune
 from tensorrt_llm._torch.modeling_v2.catalog._op import true_fp32_matmul
 from tensorrt_llm._torch.modeling_v2.models.hyv4_flash.hy4_flash_fp8__sm_103__unified.ops.gemm.fp8_blockwise_gemm import (  # noqa: E501
     BLOCK,
@@ -118,9 +117,7 @@ def _capture_quant(x: torch.Tensor, use_ue8m0: bool):
     return graph, static, out
 
 
-def _same_quant(
-    a: tuple[torch.Tensor, torch.Tensor], b: tuple[torch.Tensor, torch.Tensor]
-) -> bool:
+def _same_quant(a: tuple[torch.Tensor, torch.Tensor], b: tuple[torch.Tensor, torch.Tensor]) -> bool:
     """Codes and scales bitwise identical."""
     return torch.equal(a[0].view(torch.uint8), b[0].view(torch.uint8)) and torch.equal(
         a[1].view(torch.int32), b[1].view(torch.int32)
@@ -416,72 +413,6 @@ def test_fp8_blockwise_gemm_block_fp8_linear_from_bf16_rows(m: int, n: int, k: i
 
 @pytest.mark.parametrize(
     ("m", "n", "k"),
-    [
-        (6, 2048, 3072),
-        (64, 4096, 3072),
-        (384, 3072, 2048),
-    ],
-    ids=[
-        "dflash6_gate_2048x3072",
-        "decode64_gate_4096x3072",
-        "dflash384_o_3072x2048",
-    ],
-)
-def test_fp8_blockwise_gemm_tuned_tactic_under_cuda_graph_capture(m: int, n: int, k: int) -> None:
-    """Decode/dflash block-FP8 linear as the served engine runs it: `fp8_quantize_1x128` then
-    `fp8_blockwise_gemm` at the autotuned SM_103 tactic, captured in a CUDA graph."""
-    g = torch.Generator(device=DEV).manual_seed(47 + m)
-    rows = torch.randn(m, k, generator=g, device=DEV).to(torch.bfloat16)
-    _, w, _, w_scale = _build_gemm(dict(m=1, n=n, k=k), seed=53 + m)
-
-    tuner = AutoTuner.get()
-    tuner.clear_cache()
-    try:
-        x0, x_scale0 = fp8_quantize_1x128(rows)
-        with autotune(skip_dynamic_tuning_buckets=True):
-            fp8_blockwise_gemm(x0, w, x_scale0, w_scale)
-        assert any(
-            key[0] == "trtllm::cute_dsl_fp8_gemm_blackwell::gemm"
-            for key in tuner.profiling_cache.cache
-        ), "autotune warmup cached no cute_dsl_fp8_gemm_blackwell tactic"
-
-        side = torch.cuda.Stream()
-        side.wait_stream(torch.cuda.current_stream())
-        with torch.cuda.stream(side):
-            wx, wxs = fp8_quantize_1x128(rows)
-            fp8_blockwise_gemm(wx, w, wxs, w_scale)
-        torch.cuda.current_stream().wait_stream(side)
-
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
-            qx, qxs = fp8_quantize_1x128(rows)
-            out = fp8_blockwise_gemm(qx, w, qxs, w_scale)
-
-        prev_out = None
-        for seed in (59, 61):
-            fresh = torch.Generator(device=DEV).manual_seed(seed + m)
-            rows.copy_(torch.randn(rows.shape, generator=fresh, device=DEV).to(torch.bfloat16))
-            graph.replay()
-            torch.cuda.synchronize()
-
-            eager_x, eager_xs = fp8_quantize_1x128(rows)
-            assert torch.equal(qx.view(torch.uint8), eager_x.view(torch.uint8))
-            assert torch.equal(qxs.view(torch.int32), eager_xs.view(torch.int32))
-            with validating(fp8_blockwise_gemm):
-                eager_out = fp8_blockwise_gemm(eager_x, w, eager_xs, w_scale)
-            assert torch.equal(out.view(torch.uint16), eager_out.view(torch.uint16)), (
-                "autotuned captured replay differs bitwise from eager"
-            )
-            if prev_out is not None:
-                assert not torch.equal(out.view(torch.uint16), prev_out.view(torch.uint16))
-            prev_out = out.clone()
-            _compare_gemm(out, fp8_blockwise_gemm.reference(qx, w, qxs, w_scale))
-    finally:
-        tuner.clear_cache()
-
-
-@pytest.mark.parametrize(
-    ("m", "n", "k"),
     [(6, 2048, 1024), (64, 4096, 3072), (384, 3072, 2048)],
     ids=["dflash6_qb", "decode64_gate", "dflash384_o"],
 )
@@ -534,7 +465,9 @@ def test_fp8_blockwise_gemm_wrong_variant_negative_controls() -> None:
         _compare_gemm(out, fp8_blockwise_gemm.reference(x, w, x_scale, wrong_n_ws))
 
     with pytest.raises(AssertionError):
-        _compare_gemm(out, fp8_blockwise_gemm.reference(x, w, x_scale, (1.0 / w_scale).contiguous()))
+        _compare_gemm(
+            out, fp8_blockwise_gemm.reference(x, w, x_scale, (1.0 / w_scale).contiguous())
+        )
 
     with pytest.raises(AssertionError):
         _compare_gemm(

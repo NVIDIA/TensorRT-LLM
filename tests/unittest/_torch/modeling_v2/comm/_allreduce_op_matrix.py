@@ -220,11 +220,15 @@ def check_inputs_are_untouched() -> None:
         torch.cuda.synchronize()
         assert isinstance(sum_out, torch.Tensor), type(sum_out)
         assert torch.equal(x, x0), f"op=NONE input was written at hidden={hidden}"
-        assert sum_out.data_ptr() != x.data_ptr(), f"op=NONE output aliases input at hidden={hidden}"
+        assert sum_out.data_ptr() != x.data_ptr(), (
+            f"op=NONE output aliases input at hidden={hidden}"
+        )
         dist.barrier()
 
 
-def _check_cuda_graph_replay(hidden: int, eps: float, op: int, batch_sizes: tuple[int, ...]) -> None:
+def _check_cuda_graph_replay(
+    hidden: int, eps: float, op: int, batch_sizes: tuple[int, ...]
+) -> None:
     """Capture one graph per batch size sharing a pool, then replay after
     refilling input buffers."""
     is_none = op == entry.NONE

@@ -23,7 +23,6 @@ KV block (prefix) reuse, and disaggregated serving:
 from __future__ import annotations
 
 import contextlib
-import math
 from dataclasses import dataclass
 from typing import Any, Mapping, Optional
 
@@ -41,12 +40,9 @@ from tensorrt_llm._torch.modeling_v2.catalog.activation.flashinfer_silu_and_mul 
     flashinfer_silu_and_mul,
 )
 from tensorrt_llm._torch.modeling_v2.catalog.comm.allgather import allgather
-from tensorrt_llm._torch.modeling_v2.catalog.comm.allreduce import (
-    AUTO as AR_AUTO,
-    NONE as AR_NONE,
-    allreduce,
-    allreduce_group_args,
-)
+from tensorrt_llm._torch.modeling_v2.catalog.comm.allreduce import AUTO as AR_AUTO
+from tensorrt_llm._torch.modeling_v2.catalog.comm.allreduce import NONE as AR_NONE
+from tensorrt_llm._torch.modeling_v2.catalog.comm.allreduce import allreduce, allreduce_group_args
 from tensorrt_llm._torch.modeling_v2.catalog.comm.reducescatter import reducescatter
 from tensorrt_llm._torch.modeling_v2.catalog.gemm.bmm_out import bmm_out
 from tensorrt_llm._torch.modeling_v2.catalog.gemm.cublas_mm import cublas_mm
@@ -64,7 +60,6 @@ from ..routing import hy4_flash_model_refused
 from . import vision as _vision
 from . import weights as _weights
 from .dfly import Hy4FlashDFlyDrafter
-from .vision import Hy4FlashVisionTower
 from .ops.activation.sigmoid_gate_mul import sigmoid_gate_mul
 from .ops.attention.flashinfer_sparse_mla import (
     DEFAULT_SOFTMAX_SCALE,
@@ -91,13 +86,11 @@ from .ops.engram.engram_hash_lookback import (
 from .ops.engram.engram_uva_gather_norm import DEFAULT_EPS as ENGRAM_NORM_EPS
 from .ops.engram.engram_uva_gather_norm import engram_uva_gather_norm
 from .ops.gemm.fp8_blockwise_gemm import fp8_blockwise_gemm
-from .ops.moe.fp8_block_scale_moe_runner import (
-    ROUTING_DEEPSEEK_V3,
-    fp8_block_scale_moe_runner,
-)
+from .ops.moe.fp8_block_scale_moe_runner import ROUTING_DEEPSEEK_V3, fp8_block_scale_moe_runner
 from .ops.quantization.fp8_quantize_1x128 import fp8_quantize_1x128
 from .ops.residual.ihc_pre_post import ihc_head, ihc_post, ihc_pre, ihc_pre_post
 from .pool import TOKENS_PER_BLOCK, Hy4FlashKVCacheManager
+from .vision import Hy4FlashVisionTower
 from .weights import Hy4FlashDims, LayerWeights
 
 #: Maximum RoPE positions precomputed in cos_sin_cache (covers 5120 text + multimodal grids).
@@ -117,16 +110,13 @@ class _Comm:
         self.attn_tp = 1 if self.attn_dp else self.tp_size
         self.group = list(mapping.tp_group)
         self.process_group = (
-            mapping.tp_group_pg.boxed()
-            if (self.world_size > 1 and mpi_disabled())
-            else None
+            mapping.tp_group_pg.boxed() if (self.world_size > 1 and mpi_disabled()) else None
         )
         self._ar_args: Optional[dict] = None
         if self.attn_tp > 1:
-            use_ipc = (
-                mapping.tp_size <= getattr(mapping, "gpus_per_node", mapping.tp_size)
-                and can_access_peer(mapping)
-            )
+            use_ipc = mapping.tp_size <= getattr(
+                mapping, "gpus_per_node", mapping.tp_size
+            ) and can_access_peer(mapping)
             strategy = AR_AUTO if use_ipc else int(AllReduceStrategy.NCCL)
             self._ar_args = allreduce_group_args(mapping, strategy)
 
@@ -165,9 +155,7 @@ class EngramHistorySlots:
         self._capacity = max(64, int(max_slots))
         self.dummy = self._capacity
         # Row ``dummy`` absorbs writes from padded CUDA-graph rows and non-final chunk rows.
-        self.hist = torch.zeros(
-            (self._capacity + 1, self.ring), dtype=torch.int32, device=device
-        )
+        self.hist = torch.zeros((self._capacity + 1, self.ring), dtype=torch.int32, device=device)
         self.req_slot = torch.full(
             (max(self._capacity, 512),), self.dummy, dtype=torch.int32, device=device
         )
@@ -194,7 +182,10 @@ class EngramHistorySlots:
         self._capacity = target
         self.dummy = target
         self.req_slot = torch.full(
-            (max(target, self.req_slot.shape[0]),), self.dummy, dtype=torch.int32, device=self.device
+            (max(target, self.req_slot.shape[0]),),
+            self.dummy,
+            dtype=torch.int32,
+            device=self.device,
         )
         self.commit_end_pos = torch.zeros_like(self.req_slot)
         self._free.extend(range(target - 1, old_cap - 1, -1))
@@ -237,10 +228,7 @@ class EngramHistorySlots:
             max_bs = int(getattr(kvm, "max_batch_size", 0) or 0)
             if max_bs > 0:
                 self.reserve(max_bs)
-        ids = [
-            (r.py_request_id, bool(getattr(r, "is_dummy", False)))
-            for r in reqs
-        ]
+        ids = [(r.py_request_id, bool(getattr(r, "is_dummy", False))) for r in reqs]
         if ids == self._prev_ids:
             return
         self._prev_ids = ids
@@ -379,9 +367,7 @@ class MRoPEBatchState:
                 mm_data = getattr(req, "py_multimodal_data", None)
                 mrope_cfg = mm_data.get("mrope_config") if isinstance(mm_data, dict) else None
                 raw_delta = (
-                    mrope_cfg.get("mrope_position_deltas")
-                    if isinstance(mrope_cfg, dict)
-                    else None
+                    mrope_cfg.get("mrope_position_deltas") if isinstance(mrope_cfg, dict) else None
                 )
                 if raw_delta is not None:
                     if isinstance(raw_delta, torch.Tensor):
@@ -570,7 +556,11 @@ class Hy4FlashFp8Sm103UnifiedCore(DecoderModel):
         super().__init__(model_config)
         self.pretrained_config = model_config.pretrained_config
         self.dims = Hy4FlashDims.from_config(model_config.pretrained_config, model_config.mapping)
-        device = torch.device("cuda", torch.cuda.current_device()) if torch.cuda.is_available() else torch.device("cpu")
+        device = (
+            torch.device("cuda", torch.cuda.current_device())
+            if torch.cuda.is_available()
+            else torch.device("cpu")
+        )
         self._device = device
         self.comm = _Comm(model_config.mapping)
 
@@ -788,9 +778,7 @@ class Hy4FlashFp8Sm103UnifiedCore(DecoderModel):
             else:
                 gen_kv_lens = attn_metadata.kv_lens_cuda[num_contexts:num_seqs].to(torch.int32)
                 gen_base = (
-                    gen_kv_lens.unsqueeze(1)
-                    - gen_width
-                    + self._arange_i32[:gen_width].unsqueeze(0)
+                    gen_kv_lens.unsqueeze(1) - gen_width + self._arange_i32[:gen_width].unsqueeze(0)
                 ).reshape(gen_tokens)
             gen_deltas = self.mrope_state.req_delta.index_select(0, gen_req)
             gen_pos = (gen_base + gen_deltas).clamp(min=0)
@@ -840,8 +828,10 @@ class Hy4FlashFp8Sm103UnifiedCore(DecoderModel):
                     .contiguous()
                 )
                 kv_positions = (
-                    kv_lens.unsqueeze(1) - gen_width + self._arange_i32[:gen_width].unsqueeze(0)
-                ).reshape(num_tokens).contiguous()
+                    (kv_lens.unsqueeze(1) - gen_width + self._arange_i32[:gen_width].unsqueeze(0))
+                    .reshape(num_tokens)
+                    .contiguous()
+                )
         else:
             num_seqs = int(attn_metadata.num_seqs)
             num_contexts = int(getattr(attn_metadata, "num_contexts", num_seqs))
@@ -856,7 +846,9 @@ class Hy4FlashFp8Sm103UnifiedCore(DecoderModel):
                 cursor = 0
                 for r_idx, (slen, c_len) in enumerate(zip(seq_lens, cached)):
                     req_host[cursor : cursor + slen] = r_idx
-                    pos_host[cursor : cursor + slen] = np.arange(c_len, c_len + slen, dtype=np.int32)
+                    pos_host[cursor : cursor + slen] = np.arange(
+                        c_len, c_len + slen, dtype=np.int32
+                    )
                     cursor += slen
                 assert cursor == num_tokens, f"sum(seq_lens)={cursor} != num_tokens={num_tokens}"
                 req_indices = torch.from_numpy(req_host).to(dev, non_blocking=True)
@@ -882,7 +874,9 @@ class Hy4FlashFp8Sm103UnifiedCore(DecoderModel):
                 if num_gens > 0:
                     needed_arange = max(num_seqs, gen_width)
                     if needed_arange > self._arange_i32.shape[0]:
-                        self._arange_i32 = torch.arange(needed_arange, dtype=torch.int32, device=dev)
+                        self._arange_i32 = torch.arange(
+                            needed_arange, dtype=torch.int32, device=dev
+                        )
                     gen_tokens = num_tokens - num_ctx_tokens
                     assert gen_tokens == num_gens * gen_width, (
                         f"gen_tokens={gen_tokens} != num_gens({num_gens}) * gen_width({gen_width})"
@@ -932,8 +926,10 @@ class Hy4FlashFp8Sm103UnifiedCore(DecoderModel):
                 rope_positions = (kv_positions + req_deltas).clamp(min=0)
             else:
                 rope_positions = (
-                    position_ids.reshape(-1)[:num_tokens].to(torch.int32) + req_deltas
-                ).clamp(min=0).contiguous()
+                    (position_ids.reshape(-1)[:num_tokens].to(torch.int32) + req_deltas)
+                    .clamp(min=0)
+                    .contiguous()
+                )
 
         if not is_decode and num_tokens > 0 and not torch.cuda.is_current_stream_capturing():
             max_p = int(rope_positions.max().item())
@@ -1003,12 +999,8 @@ class Hy4FlashFp8Sm103UnifiedCore(DecoderModel):
                 max_t = max(int(c) for c in all_counts)
                 dp_pad_rows = max(0, max_t - num_tokens)
 
-        captured_indices = (
-            [None] * len(capture_topk_map) if capture_topk_map is not None else None
-        )
-        captured_lengths = (
-            [None] * len(capture_topk_map) if capture_topk_map is not None else None
-        )
+        captured_indices = [None] * len(capture_topk_map) if capture_topk_map is not None else None
+        captured_lengths = [None] * len(capture_topk_map) if capture_topk_map is not None else None
 
         return _StepInputs(
             num_tokens=num_tokens,
@@ -1037,9 +1029,7 @@ class Hy4FlashFp8Sm103UnifiedCore(DecoderModel):
         d = self.dims
         ew = lw.engram
         assert ew is not None and step.engram_hash_ids is not None
-        local_ids = step.engram_hash_ids[
-            :, ew.slot, d.engram_head_start : d.engram_head_end
-        ]
+        local_ids = step.engram_hash_ids[:, ew.slot, d.engram_head_start : d.engram_head_end]
         engram_emb = engram_uva_gather_norm(
             ew.host_table.table,
             ew.host_table.row_scales,
@@ -1142,9 +1132,7 @@ class Hy4FlashFp8Sm103UnifiedCore(DecoderModel):
         if lw.is_sparse:
             iw = lw.indexer
             assert iw is not None and step.sparse_bt is not None
-            idx_q = cublas_mm(q_resid, iw.query_proj.t()).view(
-                t, d.index_n_heads, d.index_head_dim
-            )
+            idx_q = cublas_mm(q_resid, iw.query_proj.t()).view(t, d.index_n_heads, d.index_head_dim)
             tk_hw = cublas_mm(h_norm, iw.tk_hw_weight.t())
             token_keys = flashinfer_rmsnorm(
                 tk_hw[:, : d.index_head_dim].contiguous(), iw.token_key_norm, d.rms_norm_eps
@@ -1245,7 +1233,6 @@ class Hy4FlashFp8Sm103UnifiedCore(DecoderModel):
     ) -> torch.Tensor:
         d = self.dims
         t = step.num_tokens
-        dev = h_mlp_norm.device
 
         if not lw.is_moe:
             # Layer 0 BF16 dense FFN
@@ -1654,12 +1641,8 @@ class ModelingV2Hy4FlashFp8Sm103Unified(
             mm_rows, mm_token_indices = mm_result
             if inputs_embeds is None:
                 if input_ids is None:
-                    raise ValueError(
-                        "Multimodal forward requires input_ids or inputs_embeds"
-                    )
-                inputs_embeds = F.embedding(
-                    input_ids.reshape(-1), self.model.embed_tokens
-                )
+                    raise ValueError("Multimodal forward requires input_ids or inputs_embeds")
+                inputs_embeds = F.embedding(input_ids.reshape(-1), self.model.embed_tokens)
             else:
                 inputs_embeds = inputs_embeds.to(torch.bfloat16).clone()
             inputs_embeds.index_copy_(0, mm_token_indices, mm_rows.to(inputs_embeds.dtype))
@@ -1690,9 +1673,7 @@ class ModelingV2Hy4FlashFp8Sm103Unified(
         num_contexts = int(getattr(attn_metadata, "num_contexts", 0))
         raw_gather = getattr(spec_metadata, "gather_ids", None)
         gather_ids = (
-            raw_gather.to(torch.int64)
-            if (num_contexts > 0 and raw_gather is not None)
-            else None
+            raw_gather.to(torch.int64) if (num_contexts > 0 and raw_gather is not None) else None
         )
         hidden_states, step = self.model.forward_with_step(
             attn_metadata=attn_metadata,

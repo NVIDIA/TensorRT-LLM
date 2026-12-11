@@ -267,7 +267,9 @@ class HYV4FlashTextConfig(PretrainedConfig):
         self.sliding_window = sliding_window
         self.window_size = list(window_size) if window_size is not None else [sliding_window - 1, 0]
         resolved_layer_types = (
-            list(layer_types) if layer_types is not None else _default_layer_types(num_hidden_layers)
+            list(layer_types)
+            if layer_types is not None
+            else _default_layer_types(num_hidden_layers)
         )
         self.swa_pattern = (
             list(swa_pattern)
@@ -406,9 +408,13 @@ class HYV4FlashConfig(PretrainedConfig):
 
         text_quant = getattr(text_obj, "quantization_config", None)
         if top_quant is None and text_quant is not None:
-            self.quantization_config = dict(text_quant) if isinstance(text_quant, dict) else text_quant
+            self.quantization_config = (
+                dict(text_quant) if isinstance(text_quant, dict) else text_quant
+            )
         elif top_quant is not None and text_quant is None:
-            text_obj.quantization_config = dict(top_quant) if isinstance(top_quant, dict) else top_quant
+            text_obj.quantization_config = (
+                dict(top_quant) if isinstance(top_quant, dict) else top_quant
+            )
 
         if vision_config is None:
             vision_obj = HYV4VLVisionConfig()

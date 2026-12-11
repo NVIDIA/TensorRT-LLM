@@ -20,6 +20,9 @@ l0_gb300:
   tests:
   # Exercise the sparse index and quantized weights on the target GPU.
   - unittest/_torch/modeling_v2/models/nemotron_shortcut
+  # Hy4-Flash FP8 sm_103 unified target single-GPU op, routing, and target unit tests;
+  # the 2-GPU host_offload VMM node-sharing module runs in the 4-GPU block below.
+  - unittest/_torch/modeling_v2/models/hyv4_flash/hy4_flash_fp8__sm_103__unified --ignore=unittest/_torch/modeling_v2/models/hyv4_flash/hy4_flash_fp8__sm_103__unified/test_modeling_v2_hy4_flash_host_offload.py TIMEOUT (15)
   # MiniMax-M3 target unit tests.
   - unittest/_torch/modeling_v2/models/minimax_m3/test_m3_fixed_e8m0.py
   - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_103__tp4/activation
@@ -189,8 +192,10 @@ l0_gb300:
   # smallest whole-model gate of the deepseek_v41 targets (about 10-12 min on GB300). The 8-rank gates run
   # post-merge (l0_gb300_multi_nodes_node2_gpu8).
   - accuracy/modeling_v2/deepseek_v41/flash_nvfp4__sm_103__dep2/test_accuracy.py::TestModelingV2DeepseekV41FlashNvfp4Sm103Dep2::test_gsm8k TIMEOUT (60)
-  # Hy4-Flash FP8 modeling_v2 sm_103 unified target, pre-merge: flagship 4-GPU TEP4 and DFly2 e2e gates.
-  # The remaining 4-GPU and 8-GPU cases run post-merge (l0_gb300_multi_gpus, l0_gb300_multi_nodes_node2_gpu8).
+  # Hy4-Flash FP8 modeling_v2 sm_103 unified target, pre-merge: 2-rank VMM host-table unit test
+  # plus flagship 4-GPU TEP4 and DFly2 e2e gates. The remaining 4-GPU and 8-GPU cases run
+  # post-merge (l0_gb300_multi_gpus, l0_gb300_multi_nodes_node2_gpu8).
+  - unittest/_torch/modeling_v2/models/hyv4_flash/hy4_flash_fp8__sm_103__unified/test_modeling_v2_hy4_flash_host_offload.py TIMEOUT (10)
   - accuracy/modeling_v2/hyv4_flash/hy4_flash_fp8__sm_103__unified/test_e2e.py::TestModelingV2Hy4FlashFp8Sm103Unified::test_e2e[core-e2e-tep4] TIMEOUT (60)
   - accuracy/modeling_v2/hyv4_flash/hy4_flash_fp8__sm_103__unified/test_e2e.py::TestModelingV2Hy4FlashFp8Sm103Unified::test_e2e[dflash-e2e-tep4] TIMEOUT (60)
 

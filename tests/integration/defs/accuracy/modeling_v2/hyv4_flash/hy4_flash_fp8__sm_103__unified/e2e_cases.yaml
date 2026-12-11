@@ -1,6 +1,6 @@
-# Generated and maintained by the trtllm_modeling_v2 agent flow from its spec (`verification`) during a run.
-# Once delivered into the tree, maintain as ordinary test data. Read by test_e2e.py beside it
-# (tests/integration/defs/accuracy/modeling_v2/_e2e.py).
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+# Read by test_e2e.py beside it (tests/integration/defs/accuracy/modeling_v2/_e2e.py).
 version: 1
 model_name: tencent/Hy4-flash-FP8
 model_dir: ${LLM_MODELS_ROOT}/tencent_hy4-flash-fp8/hf/hf-003107f_orig
@@ -52,7 +52,6 @@ cases:
         reasoning_effort: no_think
       system_prompt: Solve each math problem concisely following the exact format of the examples, ending
         with '#### <number>'.
-      dataset_path: /scratch/fsw/portfolios/coreai/projects/coreai_comparch_trtllm/users/williamj/hy4f-mv2flow-20261210/datasets/gsm8k
 - id: core-e2e-tep8
   feature: core
   test: e2e
@@ -100,7 +99,6 @@ cases:
         reasoning_effort: no_think
       system_prompt: Solve each math problem concisely following the exact format of the examples, ending
         with '#### <number>'.
-      dataset_path: /scratch/fsw/portfolios/coreai/projects/coreai_comparch_trtllm/users/williamj/hy4f-mv2flow-20261210/datasets/gsm8k
 - id: core-e2e-dep4
   feature: core
   test: e2e
@@ -148,7 +146,6 @@ cases:
         reasoning_effort: no_think
       system_prompt: Solve each math problem concisely following the exact format of the examples, ending
         with '#### <number>'.
-      dataset_path: /scratch/fsw/portfolios/coreai/projects/coreai_comparch_trtllm/users/williamj/hy4f-mv2flow-20261210/datasets/gsm8k
 - id: core-e2e-tp4
   feature: core
   test: e2e
@@ -196,7 +193,6 @@ cases:
         reasoning_effort: no_think
       system_prompt: Solve each math problem concisely following the exact format of the examples, ending
         with '#### <number>'.
-      dataset_path: /scratch/fsw/portfolios/coreai/projects/coreai_comparch_trtllm/users/williamj/hy4f-mv2flow-20261210/datasets/gsm8k
 - id: host_offload-e2e-tep4
   feature: host_offload
   test: e2e
@@ -244,7 +240,6 @@ cases:
         reasoning_effort: no_think
       system_prompt: Solve each math problem concisely following the exact format of the examples, ending
         with '#### <number>'.
-      dataset_path: /scratch/fsw/portfolios/coreai/projects/coreai_comparch_trtllm/users/williamj/hy4f-mv2flow-20261210/datasets/gsm8k
 - id: multimodal-e2e-tep4
   feature: multimodal
   test: e2e
@@ -296,7 +291,6 @@ cases:
         reasoning_effort: no_think
       system_prompt: Solve each math problem concisely following the exact format of the examples, ending
         with '#### <number>'.
-      dataset_path: /scratch/fsw/portfolios/coreai/projects/coreai_comparch_trtllm/users/williamj/hy4f-mv2flow-20261210/datasets/gsm8k
 - id: dflash-e2e-tep4
   feature: dflash
   test: e2e
@@ -357,22 +351,21 @@ cases:
         reasoning_effort: no_think
       system_prompt: Solve each math problem concisely following the exact format of the examples, ending
         with '#### <number>'.
-      dataset_path: /scratch/fsw/portfolios/coreai/projects/coreai_comparch_trtllm/users/williamj/hy4f-mv2flow-20261210/datasets/gsm8k
   - name: acceptance
     kind: acceptance
     workload:
       max_tokens: 256
       apply_chat_template: false
       dataset:
-        source: /scratch/fsw/portfolios/coreai/projects/coreai_comparch_trtllm/users/williamj/hy4f-mv2flow-20261210/datasets/gsm8k
+        source: ${LLM_MODELS_ROOT}/datasets/openai/gsm8k
         num: 32
         text_field: question
         split: test
-        config: null
+        config: main
         template: '{text}'
     min_draft_iterations: 32
-    floor: null
-    floor_source: null
+    floor: 3.17
+    floor_source: 95% of 3.339 measured on GB300 tep4
 - id: kv_fp8-e2e-tep4
   feature: kv_fp8
   test: e2e
@@ -421,7 +414,6 @@ cases:
         reasoning_effort: no_think
       system_prompt: Solve each math problem concisely following the exact format of the examples, ending
         with '#### <number>'.
-      dataset_path: /scratch/fsw/portfolios/coreai/projects/coreai_comparch_trtllm/users/williamj/hy4f-mv2flow-20261210/datasets/gsm8k
 - id: chunked-e2e-tep4
   feature: chunked
   test: e2e
@@ -469,7 +461,6 @@ cases:
         reasoning_effort: no_think
       system_prompt: Solve each math problem concisely following the exact format of the examples, ending
         with '#### <number>'.
-      dataset_path: /scratch/fsw/portfolios/coreai/projects/coreai_comparch_trtllm/users/williamj/hy4f-mv2flow-20261210/datasets/gsm8k
 - id: reuse-e2e-tep4
   feature: reuse
   test: e2e
@@ -517,4 +508,3 @@ cases:
         reasoning_effort: no_think
       system_prompt: Solve each math problem concisely following the exact format of the examples, ending
         with '#### <number>'.
-      dataset_path: /scratch/fsw/portfolios/coreai/projects/coreai_comparch_trtllm/users/williamj/hy4f-mv2flow-20261210/datasets/gsm8k

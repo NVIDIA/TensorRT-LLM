@@ -57,10 +57,8 @@ from tensorrt_llm._torch.modeling_v2.models.hyv4_flash.hy4_flash_fp8__sm_103__un
     EngramHistorySlots,
     ModelingV2Hy4FlashFp8Sm103Unified,
 )
-from tensorrt_llm._torch.modeling_v2.models.hyv4_flash.hy4_flash_fp8__sm_103__unified.ops.engram.engram_hash_lookback import (
-    LOOKUP_TABLE_SIZE,
-    PAD_ID,
-    draw_hash_multipliers,
+from tensorrt_llm._torch.modeling_v2.models.hyv4_flash.hy4_flash_fp8__sm_103__unified.ops.engram import (
+    engram_hash_lookback as _ehlb,
 )
 from tensorrt_llm._torch.modeling_v2.models.hyv4_flash.hy4_flash_fp8__sm_103__unified.pool import (
     INDEX_PAGE_BYTES,
@@ -91,6 +89,9 @@ from tensorrt_llm.llmapi.llm_args import (
 )
 from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.quantization.mode import QuantAlgo
+
+LOOKUP_TABLE_SIZE = _ehlb.LOOKUP_TABLE_SIZE
+PAD_ID = _ehlb.PAD_ID
 
 # Single-process threaded NIXL harness settings (matching tests/unittest/disaggregated/kv_transfer_harness.py).
 os.environ.setdefault("TRTLLM_NIXL_NUM_THREADS", "1")
@@ -343,7 +344,9 @@ def _fill_hy4_ctx_pools(managers: Sequence[Hy4FlashKVCacheManager]) -> None:
             kv = manager.get_kv_cache_4d(layer_idx)  # [P, 1, 64, 576]
             p_dim = kv.shape[0]
             pages = torch.arange(p_dim, device=kv.device, dtype=torch.int32)[:, None, None]
-            toks = torch.arange(TOKENS_PER_BLOCK, device=kv.device, dtype=torch.int32)[None, :, None]
+            toks = torch.arange(TOKENS_PER_BLOCK, device=kv.device, dtype=torch.int32)[
+                None, :, None
+            ]
             dims = torch.arange(MLA_LATENT_DIM, device=kv.device, dtype=torch.int32)[None, None, :]
             vals = ((layer_idx * 31 + pages * 17 + toks * 7 + dims * 3) % 97) - 48
             kv[:, 0, :, :].copy_(vals.to(kv.dtype))
@@ -356,9 +359,25 @@ def _fill_hy4_ctx_pools(managers: Sequence[Hy4FlashKVCacheManager]) -> None:
                 t_rng = torch.arange(TOKENS_PER_BLOCK, device=raw_k.device, dtype=torch.int32)
                 g_rng = torch.arange(16, device=raw_k.device, dtype=torch.int32)
                 d_rng = torch.arange(128, device=raw_k.device, dtype=torch.int32)
-                raw_vals = ((layer_idx * 19 + ip[:, None, None] * 13 + t_rng[None, :, None] * 5 + d_rng[None, None, :]) % 89) - 44
+                raw_vals = (
+                    (
+                        layer_idx * 19
+                        + ip[:, None, None] * 13
+                        + t_rng[None, :, None] * 5
+                        + d_rng[None, None, :]
+                    )
+                    % 89
+                ) - 44
                 raw_k.copy_(raw_vals.to(torch.bfloat16))
-                grp_vals = ((layer_idx * 23 + ip[:, None, None] * 11 + g_rng[None, :, None] * 7 + d_rng[None, None, :]) % 61) - 30
+                grp_vals = (
+                    (
+                        layer_idx * 23
+                        + ip[:, None, None] * 11
+                        + g_rng[None, :, None] * 7
+                        + d_rng[None, None, :]
+                    )
+                    % 61
+                ) - 30
                 grp_k.copy_(grp_vals.to(torch.float8_e4m3fn))
                 grp_s.copy_(
                     (1.0 + ((layer_idx * 7 + ip[:, None] * 3 + g_rng[None, :]) % 37).float() * 0.01)
@@ -411,7 +430,9 @@ def test_disagg_routing_and_preferred_transceiver_runtime() -> None:
         ),
         cache_transceiver_config=CacheTransceiverConfig(backend="NIXL"),
     )
-    assert hy4_flash_deployment_refused(_make_model_config(cfg, ctx_mapping), ctx_args, (10, 3)) == []
+    assert (
+        hy4_flash_deployment_refused(_make_model_config(cfg, ctx_mapping), ctx_args, (10, 3)) == []
+    )
     assert (
         route(_make_model_config(cfg, ctx_mapping), ctx_args, (10, 3))
         is ModelingV2Hy4FlashFp8Sm103Unified
@@ -438,7 +459,9 @@ def test_disagg_routing_and_preferred_transceiver_runtime() -> None:
         ),
         cache_transceiver_config=CacheTransceiverConfig(backend="NIXL"),
     )
-    assert hy4_flash_deployment_refused(_make_model_config(cfg, gen_mapping), gen_args, (10, 3)) == []
+    assert (
+        hy4_flash_deployment_refused(_make_model_config(cfg, gen_mapping), gen_args, (10, 3)) == []
+    )
     assert (
         route(_make_model_config(cfg, gen_mapping), gen_args, (10, 3))
         is ModelingV2Hy4FlashFp8Sm103Unified
@@ -494,7 +517,9 @@ def test_hy4_flash_page_table_and_mapper_tep2_to_tep4(kv_dtype: DataType) -> Non
 
         # Sparse group exposes KEY (INDEXED, 1 head) + INDEX_KEY (REPLICATED, 18,688 B/page)
         assert len(sparse_lg.pool_views) == 2
-        sparse_kv_pv = next(pv for pv in sparse_lg.pool_views if pv.mapper_kind == MapperKind.INDEXED)
+        sparse_kv_pv = next(
+            pv for pv in sparse_lg.pool_views if pv.mapper_kind == MapperKind.INDEXED
+        )
         sparse_idx_pv = next(
             pv for pv in sparse_lg.pool_views if pv.mapper_kind == MapperKind.REPLICATED
         )
@@ -611,7 +636,9 @@ def test_hy4_flash_page_table_and_mapper_tep2_to_tep4(kv_dtype: DataType) -> Non
 
 
 @pytest.mark.parametrize("kv_dtype", [DataType.BF16, DataType.FP8], ids=["bf16", "fp8"])
-@pytest.mark.parametrize("update_before_transfer", [True, False], ids=["update_before", "update_after"])
+@pytest.mark.parametrize(
+    "update_before_transfer", [True, False], ids=["update_before", "update_after"]
+)
 def test_hy4_flash_nixl_kv_transfer_tep2_to_tep4(
     kv_dtype: DataType, update_before_transfer: bool
 ) -> None:
@@ -813,7 +840,11 @@ def _quantize_weight_128x128(w_f32: torch.Tensor) -> tuple[torch.Tensor, torch.T
     amax = blocks.abs().amax(dim=(-3, -1)).clamp(min=1e-12)
     scale_bf16 = (amax / 448.0).to(torch.bfloat16)
     scale_f32 = scale_bf16.float()
-    q = (blocks / scale_f32.unsqueeze(-2).unsqueeze(-1)).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+    q = (
+        (blocks / scale_f32.unsqueeze(-2).unsqueeze(-1))
+        .clamp(-448.0, 448.0)
+        .to(torch.float8_e4m3fn)
+    )
     return q.reshape(orig_shape), scale_bf16
 
 
@@ -1024,7 +1055,9 @@ def test_engram_history_slots_disagg_seeding_and_dummy_isolation() -> None:
     slots = EngramHistorySlots(device=dev, max_slots=64)
 
     class _FakeReq:
-        def __init__(self, rid: int, tokens: list[int], *, is_dummy: bool = False, is_ctx: bool = False):
+        def __init__(
+            self, rid: int, tokens: list[int], *, is_dummy: bool = False, is_ctx: bool = False
+        ):
             self.py_request_id = rid
             self._tokens = list(tokens)
             self.is_dummy = is_dummy
@@ -1062,8 +1095,12 @@ def test_engram_history_slots_disagg_seeding_and_dummy_isolation() -> None:
     )
     assigned_slot = int(slots.req_slot[0].item())
     assert assigned_slot != slots.dummy
-    assert int(slots.hist[assigned_slot, 598 % slots.ring].item()) == int(lookup[prompt[598]].item())
-    assert int(slots.hist[assigned_slot, 599 % slots.ring].item()) == int(lookup[prompt[599]].item())
+    assert int(slots.hist[assigned_slot, 598 % slots.ring].item()) == int(
+        lookup[prompt[598]].item()
+    )
+    assert int(slots.hist[assigned_slot, 599 % slots.ring].item()) == int(
+        lookup[prompt[599]].item()
+    )
 
     # Step 3: short 1-token prompt transferred -> p0=1 -> seeds position 0 cleanly
     short_req = _FakeReq(7, [42, 77], is_dummy=False, is_ctx=False)
@@ -1289,7 +1326,9 @@ def test_disagg_end_to_end_prefill_nixl_transfer_gen_cudagraph_parity(
         # 3. Real NIXL transfer CTX -> GEN
         gen_tcs[0].request_and_receive_async(gen_req)
         ctx_tcs[0].respond_and_send_async(ctx_req)
-        _run_concurrent(ctx_tcs, lambda tc: tc.check_context_transfer_status(None, mark_complete=True))
+        _run_concurrent(
+            ctx_tcs, lambda tc: tc.check_context_transfer_status(None, mark_complete=True)
+        )
         _run_concurrent(gen_tcs, lambda tc: tc.check_gen_transfer_status(None))
 
         # 4. Simulate generation-only server CUDA graph warmup + capture on a separate capture stream!
@@ -1298,10 +1337,14 @@ def test_disagg_end_to_end_prefill_nixl_transfer_gen_cudagraph_parity(
         cap_stream = torch.cuda.Stream()
         static_in = torch.zeros((1,), dtype=torch.int32, device=dev)
         static_kv_lens = torch.tensor([prompt_len + 1], dtype=torch.int32, device=dev)
-        static_bo = torch.full((gen_mgr.num_pools, 1, 1, max_blocks), -1, dtype=torch.int32, device=dev)
+        static_bo = torch.full(
+            (gen_mgr.num_pools, 1, 1, max_blocks), -1, dtype=torch.int32, device=dev
+        )
         for layer_idx in range(4):
             pool_idx = gen_mgr.pool_index_for_layer(layer_idx)
-            for blk_pos, page in enumerate(gen_mgr.get_batch_cache_indices([gen_req.py_request_id], layer_idx)[0]):
+            for blk_pos, page in enumerate(
+                gen_mgr.get_batch_cache_indices([gen_req.py_request_id], layer_idx)[0]
+            ):
                 if blk_pos < max_blocks:
                     static_bo[pool_idx, 0, 0, blk_pos] = int(page)
 
@@ -1318,7 +1361,9 @@ def test_disagg_end_to_end_prefill_nixl_transfer_gen_cudagraph_parity(
         # Warmup on main_stream (sets _fwd_stream = main_stream) using dummy slot (req_slot[0]==dummy)
         # Use a temporary dummy block_offsets pointing to page 0 so warmup doesn't overwrite real pages!
         warmup_bo = torch.zeros_like(static_bo)
-        warmup_meta = SimpleNamespace(**{**static_meta.__dict__, "kv_cache_block_offsets": warmup_bo})
+        warmup_meta = SimpleNamespace(
+            **{**static_meta.__dict__, "kv_cache_block_offsets": warmup_bo}
+        )
         # Save page 0 of every pool before warmup/capture and restore after!
         saved_p0_kv = [gen_mgr.get_kv_cache_4d(i)[0].clone() for i in range(4)]
         saved_p0_idx = [

@@ -225,11 +225,17 @@ def _ihc_post_kernel(
 
 
 def _check_streams(hidden_streams: torch.Tensor, name: str = "hidden_streams") -> tuple[int, int]:
-    assert hidden_streams.ndim == 3, f"{name} must be 3D [T, 4, D], got {tuple(hidden_streams.shape)}"
+    assert hidden_streams.ndim == 3, (
+        f"{name} must be 3D [T, 4, D], got {tuple(hidden_streams.shape)}"
+    )
     t, hc_mult, hidden = hidden_streams.shape
     assert hc_mult == _HC_MULT, f"{name} requires hc_mult={_HC_MULT}, got {hc_mult}"
-    assert 0 < hidden <= _MAX_HIDDEN, f"{name} hidden_size must be in (0, {_MAX_HIDDEN}], got {hidden}"
-    assert hidden_streams.stride(-1) == 1, f"{name} must have unit last-dim stride, got {hidden_streams.stride()}"
+    assert 0 < hidden <= _MAX_HIDDEN, (
+        f"{name} hidden_size must be in (0, {_MAX_HIDDEN}], got {hidden}"
+    )
+    assert hidden_streams.stride(-1) == 1, (
+        f"{name} must have unit last-dim stride, got {hidden_streams.stride()}"
+    )
     return t, hidden
 
 
@@ -245,7 +251,10 @@ class IhcPre(OpWrapper):
         Cell(why="decode T=1 at Hy4-Flash hidden=3072", spec=dict(rows=1, hidden=3072)),
         Cell(why="dflash verify T=6 (1 req x 6) at hidden=3072", spec=dict(rows=6, hidden=3072)),
         Cell(why="max captured decode batch T=64 at hidden=3072", spec=dict(rows=64, hidden=3072)),
-        Cell(why="max captured dflash verify T=384 (64 x 6) at hidden=3072", spec=dict(rows=384, hidden=3072)),
+        Cell(
+            why="max captured dflash verify T=384 (64 x 6) at hidden=3072",
+            spec=dict(rows=384, hidden=3072),
+        ),
         Cell(why="chunked prefill T=512 at hidden=3072", spec=dict(rows=512, hidden=3072)),
         Cell(why="max prefill envelope T=8192 at hidden=3072", spec=dict(rows=8192, hidden=3072)),
     )
@@ -326,7 +335,9 @@ class IhcPre(OpWrapper):
         pre_scale, post_scale = hc_scale.double().unbind(0)
         pre_logits, post_logits = mixes.split(_HC_MULT, dim=-1)
         pre = torch.sigmoid(pre_logits * pre_scale + pre_b) + float(hc_eps)
-        post = float(hc_magnitude) * torch.sigmoid(post_logits * post_scale + post_b) + float(hc_eps)
+        post = float(hc_magnitude) * torch.sigmoid(post_logits * post_scale + post_b) + float(
+            hc_eps
+        )
         out = torch.sum(pre.unsqueeze(-1) * x64, dim=1)
         return post.to(torch.float32), out.to(hidden_streams.dtype)
 
@@ -346,10 +357,14 @@ class IhcPre(OpWrapper):
         )
         assert hc_fn.stride(-1) == 1, f"hc_fn must have unit last-dim stride, got {hc_fn.stride()}"
         assert hc_fn.dtype == torch.float32, f"hc_fn must be float32, got {hc_fn.dtype}"
-        assert hc_scale.shape == (2,) and hc_scale.is_contiguous() and hc_scale.dtype == torch.float32, (
-            f"hc_scale must be contiguous float32 (2,), got {tuple(hc_scale.shape)} {hc_scale.dtype}"
-        )
-        assert hc_base.shape == (2 * _HC_MULT,) and hc_base.is_contiguous() and hc_base.dtype == torch.float32, (
+        assert (
+            hc_scale.shape == (2,) and hc_scale.is_contiguous() and hc_scale.dtype == torch.float32
+        ), f"hc_scale must be contiguous float32 (2,), got {tuple(hc_scale.shape)} {hc_scale.dtype}"
+        assert (
+            hc_base.shape == (2 * _HC_MULT,)
+            and hc_base.is_contiguous()
+            and hc_base.dtype == torch.float32
+        ), (
             f"hc_base must be contiguous float32 ({2 * _HC_MULT},), got {tuple(hc_base.shape)} {hc_base.dtype}"
         )
 
@@ -367,7 +382,9 @@ class IhcPost(OpWrapper):
         Cell(why="decode T=1 at Hy4-Flash hidden=3072", spec=dict(rows=1, hidden=3072)),
         Cell(why="dflash verify T=6 at hidden=3072", spec=dict(rows=6, hidden=3072)),
         Cell(why="max captured decode batch T=64 at hidden=3072", spec=dict(rows=64, hidden=3072)),
-        Cell(why="max captured dflash verify T=384 at hidden=3072", spec=dict(rows=384, hidden=3072)),
+        Cell(
+            why="max captured dflash verify T=384 at hidden=3072", spec=dict(rows=384, hidden=3072)
+        ),
         Cell(why="chunked prefill T=512 at hidden=3072", spec=dict(rows=512, hidden=3072)),
         Cell(why="max prefill envelope T=8192 at hidden=3072", spec=dict(rows=8192, hidden=3072)),
     )
@@ -432,7 +449,9 @@ class IhcPost(OpWrapper):
         assert sublayer_out.stride(-1) == 1, (
             f"sublayer_out must have unit last-dim stride, got {sublayer_out.stride()}"
         )
-        assert post.shape == (t, _HC_MULT), f"post must have shape {(t, _HC_MULT)}, got {tuple(post.shape)}"
+        assert post.shape == (t, _HC_MULT), (
+            f"post must have shape {(t, _HC_MULT)}, got {tuple(post.shape)}"
+        )
         assert post.stride(-1) == 1, f"post must have unit last-dim stride, got {post.stride()}"
         assert post.dtype == torch.float32, f"post must be float32, got {post.dtype}"
 
@@ -449,7 +468,9 @@ class IhcHead(OpWrapper):
         Cell(why="decode T=1 at Hy4-Flash hidden=3072", spec=dict(rows=1, hidden=3072)),
         Cell(why="dflash verify T=6 at hidden=3072", spec=dict(rows=6, hidden=3072)),
         Cell(why="max captured decode batch T=64 at hidden=3072", spec=dict(rows=64, hidden=3072)),
-        Cell(why="max captured dflash verify T=384 at hidden=3072", spec=dict(rows=384, hidden=3072)),
+        Cell(
+            why="max captured dflash verify T=384 at hidden=3072", spec=dict(rows=384, hidden=3072)
+        ),
         Cell(why="chunked prefill T=512 at hidden=3072", spec=dict(rows=512, hidden=3072)),
         Cell(why="max prefill envelope T=8192 at hidden=3072", spec=dict(rows=8192, hidden=3072)),
     )
@@ -540,17 +561,24 @@ class IhcHead(OpWrapper):
         assert hc_head_fn.stride(-1) == 1, (
             f"hc_head_fn must have unit last-dim stride, got {hc_head_fn.stride()}"
         )
-        assert hc_head_fn.dtype == torch.float32, f"hc_head_fn must be float32, got {hc_head_fn.dtype}"
+        assert hc_head_fn.dtype == torch.float32, (
+            f"hc_head_fn must be float32, got {hc_head_fn.dtype}"
+        )
         assert (
             hc_head_scale.shape == (1,)
             and hc_head_scale.is_contiguous()
             and hc_head_scale.dtype == torch.float32
-        ), f"hc_head_scale must be contiguous float32 (1,), got {tuple(hc_head_scale.shape)} {hc_head_scale.dtype}"
+        ), (
+            f"hc_head_scale must be contiguous float32 (1,), got {tuple(hc_head_scale.shape)} {hc_head_scale.dtype}"
+        )
         assert (
             hc_head_base.shape == (_HC_MULT,)
             and hc_head_base.is_contiguous()
             and hc_head_base.dtype == torch.float32
-        ), f"hc_head_base must be contiguous float32 ({_HC_MULT},), got {tuple(hc_head_base.shape)} {hc_head_base.dtype}"
+        ), (
+            f"hc_head_base must be contiguous float32 ({_HC_MULT},), "
+            f"got {tuple(hc_head_base.shape)} {hc_head_base.dtype}"
+        )
 
 
 class IhcPrePost(OpWrapper):
@@ -566,14 +594,37 @@ class IhcPrePost(OpWrapper):
 
     ARCHS = frozenset({Arch.SM_103})
     CELLS = (
-        Cell(why="decode T=1 fused post+pre at hidden=3072", spec=dict(rows=1, hidden=3072, has_post=True)),
-        Cell(why="decode T=1 pre-only at hidden=3072", spec=dict(rows=1, hidden=3072, has_post=False)),
-        Cell(why="dflash verify T=6 fused post+pre at hidden=3072", spec=dict(rows=6, hidden=3072, has_post=True)),
-        Cell(why="max captured decode T=64 fused post+pre at hidden=3072", spec=dict(rows=64, hidden=3072, has_post=True)),
-        Cell(why="max captured dflash verify T=384 fused post+pre at hidden=3072", spec=dict(rows=384, hidden=3072, has_post=True)),
-        Cell(why="chunked prefill T=512 fused post+pre at hidden=3072", spec=dict(rows=512, hidden=3072, has_post=True)),
-        Cell(why="max prefill envelope T=8192 fused post+pre at hidden=3072", spec=dict(rows=8192, hidden=3072, has_post=True)),
-        Cell(why="max prefill envelope T=8192 pre-only at hidden=3072", spec=dict(rows=8192, hidden=3072, has_post=False)),
+        Cell(
+            why="decode T=1 fused post+pre at hidden=3072",
+            spec=dict(rows=1, hidden=3072, has_post=True),
+        ),
+        Cell(
+            why="decode T=1 pre-only at hidden=3072", spec=dict(rows=1, hidden=3072, has_post=False)
+        ),
+        Cell(
+            why="dflash verify T=6 fused post+pre at hidden=3072",
+            spec=dict(rows=6, hidden=3072, has_post=True),
+        ),
+        Cell(
+            why="max captured decode T=64 fused post+pre at hidden=3072",
+            spec=dict(rows=64, hidden=3072, has_post=True),
+        ),
+        Cell(
+            why="max captured dflash verify T=384 fused post+pre at hidden=3072",
+            spec=dict(rows=384, hidden=3072, has_post=True),
+        ),
+        Cell(
+            why="chunked prefill T=512 fused post+pre at hidden=3072",
+            spec=dict(rows=512, hidden=3072, has_post=True),
+        ),
+        Cell(
+            why="max prefill envelope T=8192 fused post+pre at hidden=3072",
+            spec=dict(rows=8192, hidden=3072, has_post=True),
+        ),
+        Cell(
+            why="max prefill envelope T=8192 pre-only at hidden=3072",
+            spec=dict(rows=8192, hidden=3072, has_post=False),
+        ),
     )
     note = (
         "Tier 5 JIT-compiled Triton kernel (_ihc_boundary_kernel, HAS_POST in {False, True}, "
@@ -664,7 +715,9 @@ class IhcPrePost(OpWrapper):
         pre_scale, post_scale = hc_scale.double().unbind(0)
         pre_logits, post_logits = mixes.split(_HC_MULT, dim=-1)
         pre = torch.sigmoid(pre_logits * pre_scale + pre_b) + float(hc_eps)
-        post_next = float(hc_magnitude) * torch.sigmoid(post_logits * post_scale + post_b) + float(hc_eps)
+        post_next = float(hc_magnitude) * torch.sigmoid(post_logits * post_scale + post_b) + float(
+            hc_eps
+        )
         out = torch.sum(pre.unsqueeze(-1) * x64, dim=1)
         return updated, post_next.to(torch.float32), out.to(residual.dtype)
 
@@ -705,10 +758,14 @@ class IhcPrePost(OpWrapper):
         )
         assert hc_fn.stride(-1) == 1, f"hc_fn must have unit last-dim stride, got {hc_fn.stride()}"
         assert hc_fn.dtype == torch.float32, f"hc_fn must be float32, got {hc_fn.dtype}"
-        assert hc_scale.shape == (2,) and hc_scale.is_contiguous() and hc_scale.dtype == torch.float32, (
-            f"hc_scale must be contiguous float32 (2,), got {tuple(hc_scale.shape)} {hc_scale.dtype}"
-        )
-        assert hc_base.shape == (2 * _HC_MULT,) and hc_base.is_contiguous() and hc_base.dtype == torch.float32, (
+        assert (
+            hc_scale.shape == (2,) and hc_scale.is_contiguous() and hc_scale.dtype == torch.float32
+        ), f"hc_scale must be contiguous float32 (2,), got {tuple(hc_scale.shape)} {hc_scale.dtype}"
+        assert (
+            hc_base.shape == (2 * _HC_MULT,)
+            and hc_base.is_contiguous()
+            and hc_base.dtype == torch.float32
+        ), (
             f"hc_base must be contiguous float32 ({2 * _HC_MULT},), got {tuple(hc_base.shape)} {hc_base.dtype}"
         )
 

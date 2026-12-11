@@ -691,7 +691,10 @@ class IndexpoolUpdate(OpWrapper):
                 grp_pos_3d = group_pos_cache[comp_slot, comp_g].t().to(torch.int32)
             else:
                 grp_pos_3d = (
-                    (comp_kv - (INDEX_COMPRESS_RATIO - 1)).to(torch.int32).unsqueeze(0).expand(3, -1)
+                    (comp_kv - (INDEX_COMPRESS_RATIO - 1))
+                    .to(torch.int32)
+                    .unsqueeze(0)
+                    .expand(3, -1)
                 )
 
             with true_fp32_matmul():
@@ -744,11 +747,7 @@ class IndexpoolUpdate(OpWrapper):
             f"expected (H={INDEX_N_HEADS}, D={INDEX_HEAD_DIM}), got ({n_heads}, {head_dim})"
         )
         if q_out is not None:
-            assert (
-                q_out.shape == q.shape
-                and q_out.dtype == torch.bfloat16
-                and q_out.stride(2) == 1
-            )
+            assert q_out.shape == q.shape and q_out.dtype == torch.bfloat16 and q_out.stride(2) == 1
         assert (
             token_keys.shape == (num_tokens, INDEX_HEAD_DIM)
             and token_keys.dtype == torch.bfloat16
@@ -789,7 +788,9 @@ class IndexpoolUpdate(OpWrapper):
             and group_key_cache.dtype == torch.float8_e4m3fn
             and group_key_cache.stride(2) == 1
         )
-        assert group_scale_cache.shape == (num_pages, gpp) and group_scale_cache.dtype == torch.float32
+        assert (
+            group_scale_cache.shape == (num_pages, gpp) and group_scale_cache.dtype == torch.float32
+        )
         if group_pos_cache is not None:
             assert (
                 group_pos_cache.shape == (num_pages, gpp, 3)
@@ -823,7 +824,9 @@ class IndexpoolUpdate(OpWrapper):
             len(mrope_section) == 3
             and all(s >= 0 for s in mrope_section)
             and sum(mrope_section) == INDEX_ROPE_DIM // 2
-        ), f"mrope_section must be 3 non-negative ints summing to {INDEX_ROPE_DIM // 2}, got {mrope_section}"
+        ), (
+            f"mrope_section must be 3 non-negative ints summing to {INDEX_ROPE_DIM // 2}, got {mrope_section}"
+        )
         assert eps > 0.0
 
         if num_tokens == 0:

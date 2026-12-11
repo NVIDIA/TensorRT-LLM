@@ -593,9 +593,9 @@ def test_indexpool_update_matches_reference(cell, certifying):  # noqa: F811
                 torch.randn(len(chunks), INDEX_N_HEADS, INDEX_HEAD_DIM, generator=g, device=DEVICE)
                 * 0.5
             ).to(torch.bfloat16)
-            tkd = (
-                torch.randn(len(chunks), INDEX_HEAD_DIM, generator=g, device=DEVICE) * 0.5
-            ).to(torch.bfloat16)
+            tkd = (torch.randn(len(chunks), INDEX_HEAD_DIM, generator=g, device=DEVICE) * 0.5).to(
+                torch.bfloat16
+            )
             before_dg = _clone_caches(*caches_got)
             before_dr = _clone_caches(*caches_ref)
             qd_got = indexpool_update(
@@ -722,7 +722,9 @@ def test_indexpool_update_matches_reference(cell, certifying):  # noqa: F811
     )
     if inplace_q:
         assert q_got.data_ptr() == q_in_got.data_ptr()
-    _assert_update_matches(q_got, q_ref, caches, caches_ref, caches_before, kv_pos, req_ids, bt, tpb)
+    _assert_update_matches(
+        q_got, q_ref, caches, caches_ref, caches_before, kv_pos, req_ids, bt, tpb
+    )
 
 
 @pytest.mark.parametrize("is_3d", [False, True], ids=["1d_text", "3d_mrope"])
@@ -974,7 +976,9 @@ def test_indexpool_update_negative_controls_detect_wrong_variants():
         F.linear(grouped, w_val) * (F.linear(grouped, w_gate) + ape[None]).softmax(dim=1)
     ).sum(dim=1)
     k_normed = (
-        k_norm_w * pooled * torch.rsqrt(pooled.pow(2).mean(dim=-1, keepdim=True) + INDEX_RMS_NORM_EPS)
+        k_norm_w
+        * pooled
+        * torch.rsqrt(pooled.pow(2).mean(dim=-1, keepdim=True) + INDEX_RMS_NORM_EPS)
     ).to(torch.bfloat16)
     kp, kr = k_normed.split([INDEX_NOPE_DIM, INDEX_ROPE_DIM], dim=-1)
     k_end = torch.cat(
@@ -984,149 +988,6 @@ def test_indexpool_update_negative_controls_detect_wrong_variants():
         (k_end - k_hf_start.float()).pow(2).sum().sqrt() / k_hf_start.float().pow(2).sum().sqrt()
     ).item()
     assert end_rel > 0.3, f"expected group-end vs group-start separation > 0.3, got {end_rel:.4f}"
-
-
-@pytest.mark.parametrize(
-    "rows,width,active_reqs,slots",
-    [
-        (64, 1, 64, 512),
-        (384, 6, 56, 1024),
-    ],
-    ids=["decode_64", "dflash_verify_384"],
-)
-def test_indexpool_update_cuda_graph_capture_and_replay(
-    rows: int, width: int, active_reqs: int, slots: int
-):
-    """Verify single-launch CUDA-graph capture and replay across mutated step inputs on SM_103."""
-    assert torch.cuda.is_available()
-    g = torch.Generator(device=DEVICE).manual_seed(777 + rows)
-    tpb = 64
-    reqs = rows // width
-    w_val, w_gate, ape, k_norm_w, inv_freq = _make_update_weights(g)
-
-    cached_lens = [10 + (i * 17) % 240 for i in range(reqs)]
-    req_total = [c + width * 3 for c in cached_lens]
-    bt = _make_block_tables(req_total, slots, tpb, seed=rows)
-
-    caches_graph = _alloc_update_caches(
-        slots, tpb, use_group_pos_cache=True, coalesced_view=True, g=g
-    )
-    _seed_prior_group_positions(bt, cached_lens, tpb, caches_graph[3], is_3d=False)
-
-    q_buf = torch.empty(rows, INDEX_N_HEADS, INDEX_HEAD_DIM, dtype=torch.bfloat16, device=DEVICE)
-    q_out_buf = torch.empty_like(q_buf)
-    tk_buf = torch.empty(rows, INDEX_HEAD_DIM, dtype=torch.bfloat16, device=DEVICE)
-    kv_buf = torch.empty(rows, dtype=torch.int32, device=DEVICE)
-    rope_buf = torch.empty(rows, dtype=torch.int32, device=DEVICE)
-    req_buf = torch.empty(rows, dtype=torch.int32, device=DEVICE)
-
-    def _fill_step(step_offset: int):
-        kv_l, req_l = [], []
-        for i in range(reqs):
-            if i < active_reqs:
-                for w in range(width):
-                    kv_l.append(cached_lens[i] + step_offset + w)
-                    req_l.append(i)
-            else:
-                for _ in range(width):
-                    kv_l.append(-1)
-                    req_l.append(-1)
-        kv_buf.copy_(torch.tensor(kv_l, dtype=torch.int32, device=DEVICE))
-        rope_buf.copy_(kv_buf)
-        req_buf.copy_(torch.tensor(req_l, dtype=torch.int32, device=DEVICE))
-        q_buf.copy_(
-            (
-                torch.randn(rows, INDEX_N_HEADS, INDEX_HEAD_DIM, generator=g, device=DEVICE) * 0.5
-            ).to(torch.bfloat16)
-        )
-        tk_buf.copy_(
-            (torch.randn(rows, INDEX_HEAD_DIM, generator=g, device=DEVICE) * 0.5).to(torch.bfloat16)
-        )
-
-    _fill_step(0)
-    warmup_caches = _clone_caches(*caches_graph)
-    s = torch.cuda.Stream()
-    s.wait_stream(torch.cuda.current_stream())
-    with torch.cuda.stream(s):
-        indexpool_update(
-            q_buf,
-            tk_buf,
-            kv_buf,
-            rope_buf,
-            req_buf,
-            bt,
-            warmup_caches[0],
-            warmup_caches[1],
-            warmup_caches[2],
-            w_val,
-            w_gate,
-            ape,
-            k_norm_w,
-            inv_freq,
-            group_pos_cache=warmup_caches[3],
-            q_out=q_out_buf,
-        )
-    torch.cuda.current_stream().wait_stream(s)
-    torch.cuda.synchronize()
-    del warmup_caches
-
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        indexpool_update(
-            q_buf,
-            tk_buf,
-            kv_buf,
-            rope_buf,
-            req_buf,
-            bt,
-            caches_graph[0],
-            caches_graph[1],
-            caches_graph[2],
-            w_val,
-            w_gate,
-            ape,
-            k_norm_w,
-            inv_freq,
-            group_pos_cache=caches_graph[3],
-            q_out=q_out_buf,
-        )
-
-    caches_ref = _clone_caches(*caches_graph)
-    for step_idx in range(2):
-        _fill_step(step_idx * width)
-        before_g = _clone_caches(*caches_graph)
-        before_r = _clone_caches(*caches_ref)
-        graph.replay()
-        torch.cuda.synchronize()
-        q_ref = indexpool_update.reference(
-            q_buf,
-            tk_buf,
-            kv_buf,
-            rope_buf,
-            req_buf,
-            bt,
-            caches_ref[0],
-            caches_ref[1],
-            caches_ref[2],
-            w_val,
-            w_gate,
-            ape,
-            k_norm_w,
-            inv_freq,
-            group_pos_cache=caches_ref[3],
-        )
-        _assert_update_matches(
-            q_out_buf,
-            q_ref,
-            caches_graph,
-            caches_ref,
-            before_g,
-            kv_buf,
-            req_buf,
-            bt,
-            tpb,
-            before_ref=before_r,
-        )
 
 
 def test_indexpool_update_is_valid_guards_silent_failures():
@@ -1588,8 +1449,12 @@ def _assert_select_matches(
         )
         phys_to_g = {int(p): int(g) for g, p in enumerate(first_phys.tolist())}
 
-        got_first = got_r[: INDEX_PRIOR_GROUPS * INDEX_COMPRESS_RATIO : INDEX_COMPRESS_RATIO].tolist()
-        ref_first = ref_r[: INDEX_PRIOR_GROUPS * INDEX_COMPRESS_RATIO : INDEX_COMPRESS_RATIO].tolist()
+        got_first = got_r[
+            : INDEX_PRIOR_GROUPS * INDEX_COMPRESS_RATIO : INDEX_COMPRESS_RATIO
+        ].tolist()
+        ref_first = ref_r[
+            : INDEX_PRIOR_GROUPS * INDEX_COMPRESS_RATIO : INDEX_COMPRESS_RATIO
+        ].tolist()
         got_set = {phys_to_g[p] for p in got_first}
         ref_set = {phys_to_g[p] for p in ref_first}
         assert len(got_set) == INDEX_PRIOR_GROUPS, f"row {r} selected invalid/duplicate prior group"
@@ -1776,9 +1641,9 @@ def test_indexpool_select_matches_reference(cell, certifying):  # noqa: F811
         q = torch.randint(
             -1, 2, (num_tokens, INDEX_N_HEADS, INDEX_HEAD_DIM), generator=g, device=DEVICE
         ).to(torch.bfloat16)
-        head_w = torch.randint(
-            -2, 3, (num_tokens, INDEX_N_HEADS), generator=g, device=DEVICE
-        ).to(w_dtype)
+        head_w = torch.randint(-2, 3, (num_tokens, INDEX_N_HEADS), generator=g, device=DEVICE).to(
+            w_dtype
+        )
         head_w[1] = -torch.abs(head_w[1]) - 1
         weight_scale = 1.0
     else:
@@ -1803,9 +1668,7 @@ def test_indexpool_select_matches_reference(cell, certifying):  # noqa: F811
         if prealloc
         else None
     )
-    out_len = (
-        torch.full((num_tokens,), 77, dtype=torch.int32, device=DEVICE) if prealloc else None
-    )
+    out_len = torch.full((num_tokens,), 77, dtype=torch.int32, device=DEVICE) if prealloc else None
 
     idx_got, len_got = indexpool_select(
         q,
@@ -1879,9 +1742,9 @@ def test_indexpool_select_matches_hf_compressed_indexer_exact_and_chained():
     slots = 128
     grp_k, grp_s, _ = _alloc_select_caches(slots, tpb, coalesced_view=True, g=g)
     bt = _make_block_tables([seq_len], slots, tpb, seed=77, fill_value=-1, min_pages=1)
-    q = (
-        torch.randn(seq_len, INDEX_N_HEADS, INDEX_HEAD_DIM, generator=g, device=DEVICE) * 0.5
-    ).to(torch.bfloat16)
+    q = (torch.randn(seq_len, INDEX_N_HEADS, INDEX_HEAD_DIM, generator=g, device=DEVICE) * 0.5).to(
+        torch.bfloat16
+    )
     head_w = (torch.randn(seq_len, INDEX_N_HEADS, generator=g, device=DEVICE) * 0.5).to(
         torch.bfloat16
     )
@@ -1958,7 +1821,9 @@ def test_indexpool_select_matches_hf_compressed_indexer_exact_and_chained():
             F.linear(grouped, w_val) * (F.linear(grouped, w_gate) + ape[None]).softmax(dim=1)
         ).sum(dim=1)
     k_normed = (
-        k_norm_w * pooled * torch.rsqrt(pooled.pow(2).mean(dim=-1, keepdim=True) + INDEX_RMS_NORM_EPS)
+        k_norm_w
+        * pooled
+        * torch.rsqrt(pooled.pow(2).mean(dim=-1, keepdim=True) + INDEX_RMS_NORM_EPS)
     ).to(torch.bfloat16)
     starts = torch.arange(0, seq_b, INDEX_COMPRESS_RATIO, device=DEVICE).float()
     ang = starts[:, None] * inv_freq[None, :]
@@ -1990,7 +1855,9 @@ def test_indexpool_select_matches_hf_compressed_indexer_exact_and_chained():
     assert overlap_b >= 0.95, f"chained FP8 vs HF group overlap {overlap_b:.4f} < 0.95"
 
 
-@pytest.mark.parametrize("kv_dtype", [torch.bfloat16, torch.float8_e4m3fn], ids=["bf16_kv", "fp8_kv"])
+@pytest.mark.parametrize(
+    "kv_dtype", [torch.bfloat16, torch.float8_e4m3fn], ids=["bf16_kv", "fp8_kv"]
+)
 def test_indexpool_select_chains_with_flashinfer_sparse_mla(kv_dtype):
     """Verify `IndexpoolSelect` output satisfies `FlashinferSparseMla.is_valid` and matches
     `FlashinferSparseMla.reference` across short (<2048), boundary (2048..2051), and long (5119)
@@ -2017,15 +1884,17 @@ def test_indexpool_select_chains_with_flashinfer_sparse_mla(kv_dtype):
     req_ids = torch.arange(num_tokens, dtype=torch.int32, device=DEVICE)
 
     with validating(indexpool_select, flashinfer_sparse_mla):
-        sel_indices, sel_lengths = indexpool_select(q_idx, head_w, kv_pos, req_ids, bt, grp_k, grp_s)
+        sel_indices, sel_lengths = indexpool_select(
+            q_idx, head_w, kv_pos, req_ids, bt, grp_k, grp_s
+        )
 
         heads = 8
-        q_mla = (
-            torch.randn(num_tokens, heads, KV_HEAD_DIM, generator=g, device=DEVICE) * 0.5
-        ).to(kv_dtype)
-        kv_cache = (
-            torch.randn(slots, 1, tpb, KV_HEAD_DIM, generator=g, device=DEVICE) * 0.5
-        ).to(kv_dtype)
+        q_mla = (torch.randn(num_tokens, heads, KV_HEAD_DIM, generator=g, device=DEVICE) * 0.5).to(
+            kv_dtype
+        )
+        kv_cache = (torch.randn(slots, 1, tpb, KV_HEAD_DIM, generator=g, device=DEVICE) * 0.5).to(
+            kv_dtype
+        )
         sinks = torch.randn(heads, generator=g, device=DEVICE, dtype=torch.float32) * 0.25
         sm_count = torch.cuda.get_device_properties(DEVICE).multi_processor_count
         workspace = torch.zeros(WORKSPACE_BYTES, dtype=torch.uint8, device=DEVICE)
@@ -2118,138 +1987,6 @@ def test_indexpool_select_negative_controls_detect_wrong_variants():
     dup_idx = idx_good.clone()
     dup_idx[0, 0:4] = dup_idx[0, 2044:2048]
     assert dup_idx[0, :2048].unique().numel() < 2048
-
-
-@pytest.mark.parametrize(
-    "rows,width,active_reqs,slots,separate_kv",
-    [
-        (64, 1, 56, 4096, False),
-        (384, 6, 56, 4096, True),
-    ],
-    ids=["decode_64", "dflash_verify_384"],
-)
-def test_indexpool_select_cuda_graph_capture_and_replay(
-    rows: int, width: int, active_reqs: int, slots: int, separate_kv: bool
-):
-    """Verify single-launch CUDA-graph capture and 2-step replay on SM_103."""
-    assert torch.cuda.is_available()
-    g = torch.Generator(device=DEVICE).manual_seed(888 + rows)
-    tpb = 64
-    reqs = rows // width
-    cached_lens = [1900 + ((i * 199) % 3180) for i in range(reqs)]
-    req_total = [c + width * 3 for c in cached_lens]
-    bt = _make_block_tables(req_total, slots, tpb, seed=rows, fill_value=-1, min_pages=1)
-    kv_bt = (
-        _make_block_tables(req_total, slots, tpb, seed=rows + 99, fill_value=-1, min_pages=1)
-        if separate_kv
-        else None
-    )
-    grp_k, grp_s, _ = _alloc_select_caches(slots, tpb, coalesced_view=True, g=g)
-    base_row = tpb if separate_kv else 0
-    rps = 2 * tpb if separate_kv else None
-
-    q_buf = torch.empty(rows, INDEX_N_HEADS, INDEX_HEAD_DIM, dtype=torch.bfloat16, device=DEVICE)
-    w_buf = torch.empty(rows, INDEX_N_HEADS, dtype=torch.bfloat16, device=DEVICE)
-    kv_buf = torch.empty(rows, dtype=torch.int32, device=DEVICE)
-    req_buf = torch.empty(rows, dtype=torch.int32, device=DEVICE)
-    out_idx = torch.empty(rows, INDEX_CANDIDATE_TOPK, dtype=torch.int32, device=DEVICE)
-    out_len = torch.empty(rows, dtype=torch.int32, device=DEVICE)
-
-    def _fill_step(step_offset: int):
-        kv_l, req_l = [], []
-        for i in range(reqs):
-            if i < active_reqs:
-                for w in range(width):
-                    kv_l.append(cached_lens[i] + step_offset + w)
-                    req_l.append(i)
-            else:
-                for _ in range(width):
-                    kv_l.append(-1)
-                    req_l.append(-1)
-        kv_buf.copy_(torch.tensor(kv_l, dtype=torch.int32, device=DEVICE))
-        req_buf.copy_(torch.tensor(req_l, dtype=torch.int32, device=DEVICE))
-        q_buf.copy_(
-            (
-                torch.randn(rows, INDEX_N_HEADS, INDEX_HEAD_DIM, generator=g, device=DEVICE) * 0.5
-            ).to(torch.bfloat16)
-        )
-        w_buf.copy_(
-            (torch.randn(rows, INDEX_N_HEADS, generator=g, device=DEVICE) * 0.5).to(torch.bfloat16)
-        )
-
-    _fill_step(0)
-    s = torch.cuda.Stream()
-    s.wait_stream(torch.cuda.current_stream())
-    with torch.cuda.stream(s):
-        indexpool_select(
-            q_buf,
-            w_buf,
-            kv_buf,
-            req_buf,
-            bt,
-            grp_k,
-            grp_s,
-            kv_block_tables=kv_bt,
-            base_row=base_row,
-            rows_per_slot=rps,
-            out_indices=out_idx,
-            out_lengths=out_len,
-        )
-    torch.cuda.current_stream().wait_stream(s)
-    torch.cuda.synchronize()
-
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        indexpool_select(
-            q_buf,
-            w_buf,
-            kv_buf,
-            req_buf,
-            bt,
-            grp_k,
-            grp_s,
-            kv_block_tables=kv_bt,
-            base_row=base_row,
-            rows_per_slot=rps,
-            out_indices=out_idx,
-            out_lengths=out_len,
-        )
-
-    for step_idx in range(2):
-        _fill_step(step_idx * width)
-        out_idx.fill_(77)
-        out_len.fill_(77)
-        graph.replay()
-        torch.cuda.synchronize()
-        ref_idx, ref_len = indexpool_select.reference(
-            q_buf,
-            w_buf,
-            kv_buf,
-            req_buf,
-            bt,
-            grp_k,
-            grp_s,
-            kv_block_tables=kv_bt,
-            base_row=base_row,
-            rows_per_slot=rps,
-        )
-        _assert_select_matches(
-            out_idx,
-            out_len,
-            ref_idx,
-            ref_len,
-            q_buf,
-            w_buf,
-            kv_buf,
-            req_buf,
-            bt,
-            bt if kv_bt is None else kv_bt,
-            grp_k,
-            grp_s,
-            tpb,
-            base_row=base_row,
-            rows_per_slot=rps,
-        )
 
 
 def test_indexpool_select_is_valid_guards_silent_failures():

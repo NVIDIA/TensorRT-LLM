@@ -82,18 +82,13 @@ from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.quantization.mode import QuantAlgo
 from tensorrt_llm.sampling_params import SamplingParams
 
-_REPO_ROOT = os.path.abspath(
-    os.path.join(os.path.dirname(__file__), "../../../../../../..")
-)
+_REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../../../../../.."))
 _MERLION_IMG = os.path.join(_REPO_ROOT, "tests/integration/test_input_files/merlion.png")
 
 _DEFAULT_CKPT = os.environ.get(
     "HY4_FLASH_CHECKPOINT",
     os.path.join(
-        os.environ.get(
-            "LLM_MODELS_ROOT",
-            "/scratch/fsw/portfolios/coreai/projects/coreai_dlalgo_ci/artifacts/model",
-        ),
+        os.environ.get("LLM_MODELS_ROOT", ""),
         "tencent_hy4-flash-fp8/hf/hf-003107f_orig",
     ),
 )
@@ -256,18 +251,26 @@ class _HFVisionReference(nn.Module):
 
         # 1. HYV4VLVisionPatchEmbed
         num_patches = pixel_values.shape[0]
-        pv = pixel_values.reshape(num_patches, self.config.num_channels, self.patch_size, self.patch_size).to(
-            device=dev, dtype=dt
+        pv = pixel_values.reshape(
+            num_patches, self.config.num_channels, self.patch_size, self.patch_size
+        ).to(device=dev, dtype=dt)
+        embeddings = (
+            F.conv2d(
+                pv,
+                self.w["vit.embeddings.patch_embedding.weight"],
+                self.w["vit.embeddings.patch_embedding.bias"],
+                stride=self.patch_size,
+            )
+            .flatten(-2)
+            .squeeze(-1)
         )
-        embeddings = F.conv2d(
-            pv,
-            self.w["vit.embeddings.patch_embedding.weight"],
-            self.w["vit.embeddings.patch_embedding.bias"],
-            stride=self.patch_size,
-        ).flatten(-2).squeeze(-1)
 
         pos_table = self.w["vit.embeddings.position_embedding.weight"]
-        pos_slice = pos_table[1 : self.position_edge**2 + 1] if skip_cls else pos_table[: self.position_edge**2]
+        pos_slice = (
+            pos_table[1 : self.position_edge**2 + 1]
+            if skip_cls
+            else pos_table[: self.position_edge**2]
+        )
         pos_grid = (
             pos_slice.reshape(1, self.position_edge, self.position_edge, self.hidden_size)
             .permute(0, 3, 1, 2)
@@ -301,9 +304,15 @@ class _HFVisionReference(nn.Module):
                 self.w[f"{lp}input_layernorm.bias"],
                 self.eps,
             )
-            q = F.linear(x, self.w[f"{lp}self_attn.q_proj.weight"], self.w[f"{lp}self_attn.q_proj.bias"])
-            k = F.linear(x, self.w[f"{lp}self_attn.k_proj.weight"], self.w[f"{lp}self_attn.k_proj.bias"])
-            v = F.linear(x, self.w[f"{lp}self_attn.v_proj.weight"], self.w[f"{lp}self_attn.v_proj.bias"])
+            q = F.linear(
+                x, self.w[f"{lp}self_attn.q_proj.weight"], self.w[f"{lp}self_attn.q_proj.bias"]
+            )
+            k = F.linear(
+                x, self.w[f"{lp}self_attn.k_proj.weight"], self.w[f"{lp}self_attn.k_proj.bias"]
+            )
+            v = F.linear(
+                x, self.w[f"{lp}self_attn.v_proj.weight"], self.w[f"{lp}self_attn.v_proj.bias"]
+            )
 
             q = q.view(1, num_patches, self.num_heads, self.head_dim).transpose(1, 2)
             k = k.view(1, num_patches, self.num_heads, self.head_dim).transpose(1, 2)
@@ -313,8 +322,9 @@ class _HFVisionReference(nn.Module):
             k_splits = torch.split(k, seg_lens, dim=2)
             v_splits = torch.split(v, seg_lens, dim=2)
             attn_outs = [
-                F.scaled_dot_product_attention(qs, ks, vs, is_causal=False, scale=self.scaling)
-                .transpose(1, 2)
+                F.scaled_dot_product_attention(
+                    qs, ks, vs, is_causal=False, scale=self.scaling
+                ).transpose(1, 2)
                 for qs, ks, vs in zip(q_splits, k_splits, v_splits)
             ]
             attn_out = torch.cat(attn_outs, dim=1).reshape(1, num_patches, self.hidden_size)
@@ -333,9 +343,13 @@ class _HFVisionReference(nn.Module):
                 self.w[f"{lp}post_attention_layernorm.bias"],
                 self.eps,
             )
-            x = F.linear(x, self.w[f"{lp}mlp.dense_h_to_4h.weight"], self.w[f"{lp}mlp.dense_h_to_4h.bias"])
+            x = F.linear(
+                x, self.w[f"{lp}mlp.dense_h_to_4h.weight"], self.w[f"{lp}mlp.dense_h_to_4h.bias"]
+            )
             x = F.gelu(x, approximate="none")
-            x = F.linear(x, self.w[f"{lp}mlp.dense_4h_to_h.weight"], self.w[f"{lp}mlp.dense_4h_to_h.bias"])
+            x = F.linear(
+                x, self.w[f"{lp}mlp.dense_4h_to_h.weight"], self.w[f"{lp}mlp.dense_4h_to_h.bias"]
+            )
             hidden = residual + x
 
         # 3. HYV4VLVisionPatchMerger
@@ -613,9 +627,7 @@ def test_input_processor_with_real_checkpoint_tokenizer_and_dummy_builder() -> N
     exported = proc.export_decode_state(mm_data)
     assert exported is not None
     restored = proc.restore_decode_state(exported, prompt_length=len(ids), max_length=len(ids) + 64)
-    assert torch.equal(
-        restored["mrope_config"]["mrope_position_ids"], mrope["mrope_position_ids"]
-    )
+    assert torch.equal(restored["mrope_config"]["mrope_position_ids"], mrope["mrope_position_ids"])
     assert torch.equal(
         restored["mrope_config"]["mrope_position_deltas"], mrope["mrope_position_deltas"]
     )
@@ -701,7 +713,8 @@ def test_vision_tower_empty_guard_and_chunked_multimodal_embeds() -> None:
         mm_token_indices=torch.arange(0, 15, dtype=torch.long, device="cuda"),
     )
     rows1, idx1 = multimodal_embeds(
-        tower, {"multimodal_params": [SimpleNamespace(multimodal_data=mm_data, multimodal_runtime=rt1)]}
+        tower,
+        {"multimodal_params": [SimpleNamespace(multimodal_data=mm_data, multimodal_runtime=rt1)]},
     )
     assert rows1.shape == (15, 3072)
     assert idx1.tolist() == list(range(15))
@@ -714,7 +727,8 @@ def test_vision_tower_empty_guard_and_chunked_multimodal_embeds() -> None:
         mm_token_indices=torch.arange(15, 20, dtype=torch.long, device="cuda"),
     )
     rows2, idx2 = multimodal_embeds(
-        tower, {"multimodal_params": [SimpleNamespace(multimodal_data=mm_data, multimodal_runtime=rt2)]}
+        tower,
+        {"multimodal_params": [SimpleNamespace(multimodal_data=mm_data, multimodal_runtime=rt2)]},
     )
     assert rows2.shape == (5, 3072)
     assert idx2.tolist() == list(range(15, 20))
@@ -727,7 +741,8 @@ def test_vision_tower_empty_guard_and_chunked_multimodal_embeds() -> None:
         mm_token_indices=torch.arange(20, 40, dtype=torch.long, device="cuda"),
     )
     rows3, idx3 = multimodal_embeds(
-        tower, {"multimodal_params": [SimpleNamespace(multimodal_data=mm_data, multimodal_runtime=rt3)]}
+        tower,
+        {"multimodal_params": [SimpleNamespace(multimodal_data=mm_data, multimodal_runtime=rt3)]},
     )
     assert rows3.shape == (20, 3072)
     assert idx3.tolist() == list(range(20, 40))
@@ -814,9 +829,9 @@ def test_vision_tower_real_checkpoint_parity_against_hf_pr50903() -> None:
     vid_out = input_proc.processor.video_processor.preprocess(
         [VideoData(frames=vid_frames, metadata={})]
     )
-    packed_pv = torch.cat(
-        [img_out["pixel_values"], vid_out["pixel_values_videos"]], dim=0
-    ).to(device="cuda", dtype=torch.bfloat16)
+    packed_pv = torch.cat([img_out["pixel_values"], vid_out["pixel_values_videos"]], dim=0).to(
+        device="cuda", dtype=torch.bfloat16
+    )
     packed_grid = torch.cat([img_out["image_grid_thw"], vid_out["video_grid_thw"]], dim=0)
 
     with torch.inference_mode():
@@ -1041,4 +1056,3 @@ def test_multimodal_mixin_disable_encoder_and_kwargs_indices() -> None:
     )
     assert rows.shape == (3, 3072)
     assert idx.tolist() == [2, 3, 4]
-

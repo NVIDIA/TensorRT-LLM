@@ -47,7 +47,11 @@ from tensorrt_llm.logger import logger
 
 from .ops.engram.engram_uva_gather_norm import quantize_engram_rows_fp8
 
-#: Environment variable selecting host table sharing mode: ``node`` (default) or ``rank``.
+# Load-time switch selecting how co-located ranks hold the 63.5B Engram host tables:
+# defaults to ``node`` (one shared CUDA VMM host-NUMA allocation per node via abstract Unix
+# socket SCM_RIGHTS FD broker, ~66.1 GB host RAM/node). Set ``TRTLLM_HY4F_ENGRAM_HOST_TABLE=rank``
+# (independent anonymous THP mmap + cudaHostRegister per rank) when container sandbox or seccomp
+# policy blocks POSIX FD passing or host VMM handle export.
 ENGRAM_HOST_TABLE_ENV = "TRTLLM_HY4F_ENGRAM_HOST_TABLE"
 NODE = "node"
 RANK = "rank"
@@ -268,9 +272,7 @@ def _vmm_granularity(node: int) -> int:
     prop.type = D.CUmemAllocationType.CU_MEM_ALLOCATION_TYPE_PINNED
     prop.location.type = D.CUmemLocationType.CU_MEM_LOCATION_TYPE_HOST_NUMA
     prop.location.id = node
-    prop.requestedHandleTypes = (
-        D.CUmemAllocationHandleType.CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR
-    )
+    prop.requestedHandleTypes = D.CUmemAllocationHandleType.CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR
     return int(
         _cu(
             D.cuMemGetAllocationGranularity(
@@ -433,7 +435,9 @@ class _VmmChunks:
     def complete(self) -> bool:
         return len(self._handles) == self.count
 
-    def view(self, shape: tuple[int, ...], dtype: torch.dtype, device: torch.device) -> torch.Tensor:
+    def view(
+        self, shape: tuple[int, ...], dtype: torch.dtype, device: torch.device
+    ) -> torch.Tensor:
         index = device.index if device.index is not None else torch.cuda.current_device()
         nbytes = math.prod(shape) * torch.empty(0, dtype=dtype).element_size()
         flat = pack_strided_memory(self.va, nbytes, nbytes, 1, torch.uint8, index)
@@ -503,9 +507,7 @@ class _PrivatePinnedMmap:
 
     def device_view(self, shape: tuple[int, ...], dtype: torch.dtype) -> torch.Tensor:
         nbytes = math.prod(shape) * torch.empty(0, dtype=dtype).element_size()
-        flat = pack_strided_memory(
-            self.dev_ptr, nbytes, nbytes, 1, torch.uint8, self._device_index
-        )
+        flat = pack_strided_memory(self.dev_ptr, nbytes, nbytes, 1, torch.uint8, self._device_index)
         return flat.view(dtype).view(*shape)
 
     def host_view(self, shape: tuple[int, ...], dtype: torch.dtype) -> torch.Tensor:
@@ -702,7 +704,9 @@ class EngramHostTable:
                 per_chunk = aligned_chunk_rows(self.rows, self.head_dim, gran)
                 table_chunk_bytes = per_chunk * self.head_dim
                 scale_chunk_bytes = per_chunk * 4
-                ident = table_identity(read_bf16, self.rows, self.head_dim, self.layer_idx, per_chunk)
+                ident = table_identity(
+                    read_bf16, self.rows, self.head_dim, self.layer_idx, per_chunk
+                )
 
                 t_vmm = _VmmChunks(dev_idx, table_chunk_bytes, CHUNKS, numa_id, gran)
                 s_vmm = _VmmChunks(dev_idx, scale_chunk_bytes, CHUNKS, numa_id, gran)
@@ -718,7 +722,9 @@ class EngramHostTable:
                             t_vmm.create(k)
                             s_vmm.create(k)
 
-                table_view = t_vmm.view((self.rows, self.head_dim), torch.float8_e4m3fn, self.device)
+                table_view = t_vmm.view(
+                    (self.rows, self.head_dim), torch.float8_e4m3fn, self.device
+                )
                 scale_view = s_vmm.view((self.rows,), torch.float32, self.device)
                 weakref.finalize(table_view.untyped_storage(), t_vmm.close).atexit = False
                 weakref.finalize(scale_view.untyped_storage(), s_vmm.close).atexit = False
@@ -802,8 +808,7 @@ class EngramHostTable:
             bf16_ref = bf16_ref.to(self.device, non_blocking=False)
         want_q, want_s = quantize_engram_rows_fp8(bf16_ref)
         if not (
-            torch.equal(got_q, want_q.view(torch.uint8).cpu())
-            and torch.equal(got_s, want_s.cpu())
+            torch.equal(got_q, want_q.view(torch.uint8).cpu()) and torch.equal(got_s, want_s.cpu())
         ):
             raise RuntimeError(
                 f"hy4_flash engram layer {self.layer_idx} chunk {k} failed phase-1 verification"
@@ -825,7 +830,9 @@ class EngramHostTable:
     def resident_on_host(self) -> bool:
         """Return True iff both ``table`` and ``row_scales`` live in host memory (0 GB HBM)."""
         if self._node.table_vmm is not None and self._node.scale_vmm is not None:
-            return self._node.table_vmm.resident_on_host() and self._node.scale_vmm.resident_on_host()
+            return (
+                self._node.table_vmm.resident_on_host() and self._node.scale_vmm.resident_on_host()
+            )
         if self.table is None or self.row_scales is None:
             return True
         if not self.table.is_cuda:

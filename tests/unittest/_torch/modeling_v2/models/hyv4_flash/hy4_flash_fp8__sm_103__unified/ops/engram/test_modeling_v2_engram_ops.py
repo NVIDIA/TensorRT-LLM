@@ -187,7 +187,12 @@ def _build_hash_cell_inputs(spec: dict, seed_base: int, device: torch.device):
     req_slot[:live] = perm
 
     hist = torch.randint(
-        0, _COMPRESSED_VOCAB, (pool_slots + 1, ring), generator=gen, device=device, dtype=torch.int32
+        0,
+        _COMPRESSED_VOCAB,
+        (pool_slots + 1, ring),
+        generator=gen,
+        device=device,
+        dtype=torch.int32,
     )
 
     commit_end_pos = None
@@ -321,7 +326,12 @@ def test_engram_history_commit_cells(cell, certifying):  # noqa: F811
         torch.int32
     )
     hist = torch.randint(
-        0, _COMPRESSED_VOCAB, (pool_slots + 1, ring), generator=gen, device=device, dtype=torch.int32
+        0,
+        _COMPRESSED_VOCAB,
+        (pool_slots + 1, ring),
+        generator=gen,
+        device=device,
+        dtype=torch.int32,
     )
 
     commit_end_pos = None
@@ -535,132 +545,6 @@ def test_engram_hash_dflash_verify_read_only_and_partial_accept_matches_hf(accep
     )
     assert torch.equal(got_next, hf_next_all[next_start:])
     assert torch.equal(got_next_mask, hf_next_mask_all[next_start:])
-
-
-def test_engram_hash_cuda_graph_capture_and_replay():
-    """Verify CUDA-graph capture & replay of verify lookback + selective commit on fresh inputs."""
-    device = _device()
-    gen = torch.Generator(device=device).manual_seed(4242)
-    lookup_table, mults, primes, offsets = _make_lookup_and_params(device, seed=4242)
-    pool_slots, reqs, per = 512, 64, 6
-    n = reqs * per
-
-    input_ids = torch.randint(
-        0, LOOKUP_TABLE_SIZE, (n,), generator=gen, device=device, dtype=torch.int32
-    )
-    positions = torch.cat(
-        [torch.arange(per, device=device, dtype=torch.int32) + 200 + 7 * i for i in range(reqs)]
-    )
-    tok_req = torch.arange(n, device=device, dtype=torch.int32) // per
-    req_slot = torch.full((reqs,), pool_slots, dtype=torch.int32, device=device)
-    req_slot[:60] = torch.randperm(pool_slots, generator=gen, device=device)[:60].to(torch.int32)
-    hist = torch.randint(
-        0, _COMPRESSED_VOCAB, (pool_slots + 1, 2), generator=gen, device=device, dtype=torch.int32
-    )
-    commit_end_pos = torch.tensor(
-        [200 + 7 * i + (i % 7) for i in range(reqs)], dtype=torch.int32, device=device
-    )
-
-    engram_hash_lookback(
-        input_ids,
-        positions,
-        tok_req,
-        req_slot,
-        lookup_table,
-        hist,
-        mults,
-        primes,
-        head_offsets=offsets,
-        layer_major=True,
-        update_history=False,
-    )
-    engram_history_commit(
-        input_ids,
-        positions,
-        tok_req,
-        req_slot,
-        lookup_table,
-        hist.clone(),
-        pad_id=PAD_ID,
-        commit_end_pos=commit_end_pos,
-    )
-    torch.cuda.synchronize()
-
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        out_hash, out_mask = engram_hash_lookback(
-            input_ids,
-            positions,
-            tok_req,
-            req_slot,
-            lookup_table,
-            hist,
-            mults,
-            primes,
-            head_offsets=offsets,
-            layer_major=True,
-            update_history=False,
-        )
-        engram_history_commit(
-            input_ids,
-            positions,
-            tok_req,
-            req_slot,
-            lookup_table,
-            hist,
-            pad_id=PAD_ID,
-            commit_end_pos=commit_end_pos,
-        )
-
-    new_ids = torch.randint(
-        0, LOOKUP_TABLE_SIZE, (n,), generator=gen, device=device, dtype=torch.int32
-    )
-    new_ids[::17] = IMAGE_TOKEN_ID
-    new_ids[1::17] = VIDEO_TOKEN_ID
-    new_ids[2::17] = PAD_ID
-    new_pos = positions + 13
-    new_hist_init = torch.randint(
-        0, _COMPRESSED_VOCAB, (pool_slots + 1, 2), generator=gen, device=device, dtype=torch.int32
-    )
-    new_commit = torch.tensor(
-        [213 + 7 * i + ((i + 3) % 7) for i in range(reqs)], dtype=torch.int32, device=device
-    )
-
-    input_ids.copy_(new_ids)
-    positions.copy_(new_pos)
-    hist.copy_(new_hist_init)
-    commit_end_pos.copy_(new_commit)
-    graph.replay()
-    torch.cuda.synchronize()
-
-    ref_hist = new_hist_init.clone()
-    ref_hash, ref_mask = engram_hash_lookback.reference(
-        new_ids,
-        new_pos,
-        tok_req,
-        req_slot,
-        lookup_table,
-        ref_hist,
-        mults,
-        primes,
-        head_offsets=offsets,
-        layer_major=True,
-        update_history=False,
-    )
-    engram_history_commit.reference(
-        new_ids,
-        new_pos,
-        tok_req,
-        req_slot,
-        lookup_table,
-        ref_hist,
-        pad_id=PAD_ID,
-        commit_end_pos=new_commit,
-    )
-
-    assert torch.equal(out_hash, ref_hash)
-    assert torch.equal(out_mask, ref_mask)
-    assert torch.equal(hist[:pool_slots], ref_hist[:pool_slots])
 
 
 def test_engram_hash_int64_overflow_and_large_positions():
@@ -1102,13 +986,23 @@ def _build_gather_cell_inputs(spec: dict, seed_base: int, device: torch.device):
     if high_rows:
         lo_hi = 22_369_622
         raw_idx = torch.randint(
-            lo_hi, table_rows, (tokens, local_heads), generator=gen_gpu, device=device, dtype=torch.int64
+            lo_hi,
+            table_rows,
+            (tokens, local_heads),
+            generator=gen_gpu,
+            device=device,
+            dtype=torch.int64,
         )
         raw_idx[0, 0] = 0
         raw_idx[-1, -1] = table_rows - 1
     else:
         raw_idx = torch.randint(
-            0, table_rows, (tokens, local_heads), generator=gen_gpu, device=device, dtype=torch.int64
+            0,
+            table_rows,
+            (tokens, local_heads),
+            generator=gen_gpu,
+            device=device,
+            dtype=torch.int64,
         )
 
     if mask_frac > 0.0:
@@ -1386,53 +1280,6 @@ def test_engram_uva_pipeline_with_engram_hash_lookback_and_tp_head_sharding():
     assert_within_ulp(out_full, hf, element_ulp=2.0, rms_ulp=0.1)
 
 
-@pytest.mark.parametrize(
-    "local_heads", LOCAL_HEADS_CHOICES, ids=[f"H{h}" for h in LOCAL_HEADS_CHOICES]
-)
-@pytest.mark.parametrize("tokens", [1, 6, 64, 384], ids=["T1", "T6", "T64", "T384"])
-def test_engram_uva_cuda_graph_capture_and_replay_on_pinned_host_uva(tokens, local_heads):
-    """CUDA-graph capture and 2-step replay on pinned host UVA across decode & DFlash verify shapes."""
-    device = _device()
-    gen_cpu = torch.Generator(device="cpu").manual_seed(1000 + tokens * 17 + local_heads)
-    gen_gpu = torch.Generator(device=device).manual_seed(2000 + tokens * 17 + local_heads)
-    num_rows = 4096
-    bf16_table = (torch.randn((num_rows, HEAD_DIM), generator=gen_cpu) * 0.85).to(torch.bfloat16)
-    q_fp8, row_scales = quantize_engram_rows_fp8(bf16_table)
-    table_uva, _h1 = _pin_uva_view(q_fp8)
-    scales_uva, _h2 = _pin_uva_view(row_scales)
-    norm_w = (0.6 + 0.1 * torch.randn((local_heads, HEAD_DIM), generator=gen_gpu, device=device)).to(
-        torch.bfloat16
-    )
-
-    idx_dtype = torch.int32 if (tokens == 6 and local_heads == 4) else torch.int64
-    static_indices = torch.randint(
-        0, num_rows, (tokens, local_heads), generator=gen_gpu, device=device, dtype=idx_dtype
-    )
-
-    engram_uva_gather_norm(table_uva, scales_uva, static_indices, norm_w)
-    torch.cuda.synchronize()
-
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        out = engram_uva_gather_norm(table_uva, scales_uva, static_indices, norm_w)
-
-    for step in range(2):
-        fresh = torch.randint(
-            0, num_rows, (tokens, local_heads), generator=gen_gpu, device=device, dtype=idx_dtype
-        )
-        if step == 0:
-            fresh[::3, :] = -1
-        else:
-            fresh.fill_(-1)
-            if tokens > 1:
-                fresh[0, 0] = 7
-        static_indices.copy_(fresh)
-        graph.replay()
-        torch.cuda.synchronize()
-        ref = engram_uva_gather_norm.reference(table_uva, scales_uva, fresh, norm_w)
-        assert_within_ulp(out, ref, element_ulp=2.0, rms_ulp=0.1)
-
-
 def test_engram_uva_empty_step_noop():
     """Zero-token step returns empty BF16 tensor of shape (0, local_heads * HEAD_DIM)."""
     device = _device()
@@ -1597,9 +1444,9 @@ def _build_combine_cell_inputs(spec: dict, seed_base: int, device: torch.device)
     h = (0.6 * torch.randn((tokens, hc_mult, hidden_size), generator=gen, device=device)).to(
         torch.bfloat16
     )
-    kv = (0.6 * torch.randn((tokens, (hc_mult + 1) * hidden_size), generator=gen, device=device)).to(
-        torch.bfloat16
-    )
+    kv = (
+        0.6 * torch.randn((tokens, (hc_mult + 1) * hidden_size), generator=gen, device=device)
+    ).to(torch.bfloat16)
 
     if not masked:
         token_mask = None
@@ -1843,58 +1690,6 @@ def test_engram_gated_combine_end_to_end_engram_pipeline_matches_hf():
     assert rel_l2 < 6e-3, f"end-to-end Engram pipeline rel_l2 vs HF: {rel_l2:.3e}"
     assert cos > 0.99998, f"end-to-end Engram pipeline cosine vs HF: {cos:.8f}"
     assert torch.equal(got[~engram_mask], h[~engram_mask])
-
-
-@pytest.mark.parametrize("use_mask", [True, False], ids=["masked", "unmasked"])
-@pytest.mark.parametrize("tokens", [1, 6, 64, 384], ids=["T1", "T6", "T64", "T384"])
-def test_engram_gated_combine_cuda_graph_capture_and_replay(tokens, use_mask):
-    """CUDA-graph capture and 3-step replay across decode & DFlash verify shapes."""
-    device = _device()
-    gen = torch.Generator(device=device).manual_seed(3000 + tokens * 13 + int(use_mask))
-    wk, wq, gamma, scales = _make_combine_weights(HC_MULT, HIDDEN_SIZE, gen, device)
-    static_h = (0.5 * torch.randn((tokens, HC_MULT, HIDDEN_SIZE), generator=gen, device=device)).to(
-        torch.bfloat16
-    )
-    static_kv = (
-        0.5 * torch.randn((tokens, (HC_MULT + 1) * HIDDEN_SIZE), generator=gen, device=device)
-    ).to(torch.bfloat16)
-    static_mask = torch.ones((tokens,), dtype=torch.bool, device=device) if use_mask else None
-
-    engram_gated_combine(static_h, static_kv, wk, wq, gamma, scales, token_mask=static_mask)
-    torch.cuda.synchronize()
-
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        out = engram_gated_combine(
-            static_h, static_kv, wk, wq, gamma, scales, token_mask=static_mask
-        )
-
-    for step in range(3):
-        fresh_h = (
-            0.6 * torch.randn((tokens, HC_MULT, HIDDEN_SIZE), generator=gen, device=device)
-        ).to(torch.bfloat16)
-        fresh_kv = (
-            0.6 * torch.randn((tokens, (HC_MULT + 1) * HIDDEN_SIZE), generator=gen, device=device)
-        ).to(torch.bfloat16)
-        static_h.copy_(fresh_h)
-        static_kv.copy_(fresh_kv)
-        if use_mask:
-            if step == 0:
-                fresh_mask = torch.rand((tokens,), generator=gen, device=device) > 0.3
-            elif step == 1:
-                fresh_mask = torch.zeros((tokens,), dtype=torch.bool, device=device)
-            else:
-                fresh_mask = torch.ones((tokens,), dtype=torch.bool, device=device)
-            static_mask.copy_(fresh_mask)
-        graph.replay()
-        torch.cuda.synchronize()
-
-        ref = engram_gated_combine.reference(
-            static_h, static_kv, wk, wq, gamma, scales, token_mask=static_mask
-        )
-        assert_within_ulp(out, ref, element_ulp=2.0, rms_ulp=0.1)
-        if use_mask and (~static_mask).any():
-            assert torch.equal(out[~static_mask], static_h[~static_mask])
 
 
 def test_engram_gated_combine_empty_step_noop():

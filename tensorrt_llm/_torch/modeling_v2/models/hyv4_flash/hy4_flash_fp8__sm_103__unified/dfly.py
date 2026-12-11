@@ -131,13 +131,9 @@ class DFlyLayerWeights(nn.Module):
             (q_out // FP8_BLOCK, dims.q_lora_rank // FP8_BLOCK), torch.float32, device
         )
         self.linear_gate = _param((g_out, h), torch.float8_e4m3fn, device)
-        self.linear_gate_scale = _param(
-            (g_out // FP8_BLOCK, h // FP8_BLOCK), torch.float32, device
-        )
+        self.linear_gate_scale = _param((g_out // FP8_BLOCK, h // FP8_BLOCK), torch.float32, device)
         self.o_proj = _param((h, g_out), torch.float8_e4m3fn, device)
-        self.o_proj_scale = _param(
-            (h // FP8_BLOCK, g_out // FP8_BLOCK), torch.float32, device
-        )
+        self.o_proj_scale = _param((h // FP8_BLOCK, g_out // FP8_BLOCK), torch.float32, device)
 
         # Dense FP8 128x128 SwiGLU MLP: fused [gate; up] for flashinfer_silu_and_mul
         self.mlp_gate_up = _param((2 * inter_loc, h), torch.float8_e4m3fn, device)
@@ -212,9 +208,7 @@ class Hy4FlashDFlyDrafter(nn.Module):
 
         # Static block-offset arange for CUDA-graph capture (rebuilt in post_load so meta-init
         # materialization cannot zero a registered buffer).
-        self._block_offsets = torch.arange(
-            self.max_draft_len + 1, dtype=torch.int64, device=device
-        )
+        self._block_offsets = torch.arange(self.max_draft_len + 1, dtype=torch.int64, device=device)
 
     def post_load(self) -> None:
         dev = self.final_norm.device
@@ -461,7 +455,10 @@ class Hy4FlashDFlyDrafter(nn.Module):
             hist_idx_b = hist_indices_list[l_idx]  # [B, topk]
             hist_len_b = hist_lengths_list[l_idx]  # [B]
             hist_idx_r = (
-                hist_idx_b.unsqueeze(1).expand(bs, width, hist_idx_b.shape[-1]).reshape(rows, -1).contiguous()
+                hist_idx_b.unsqueeze(1)
+                .expand(bs, width, hist_idx_b.shape[-1])
+                .reshape(rows, -1)
+                .contiguous()
             )
             hist_len_r = hist_len_b.unsqueeze(1).expand(bs, width).reshape(rows).contiguous()
             hidden = self._run_draft_layer(
@@ -511,9 +508,7 @@ class Hy4FlashDFlyDrafter(nn.Module):
         commit_end = core.engram_slots.commit_end_pos
         if num_contexts == 0:
             kv_lens = attn_metadata.kv_lens_cuda[:batch_size].to(torch.int32)
-            commit_end[:batch_size].copy_(
-                (kv_lens - gen_width + num_accepted_tokens).clamp(min=0)
-            )
+            commit_end[:batch_size].copy_((kv_lens - gen_width + num_accepted_tokens).clamp(min=0))
         else:
             assert step.ctx_end_positions is not None
             commit_end[:num_contexts].copy_(step.ctx_end_positions)
@@ -667,7 +662,9 @@ class Hy4FlashDFlyDrafter(nn.Module):
             draft_len=draft_len,
         )
 
-        next_new_tokens = torch.cat((anchor_tokens.unsqueeze(1), next_draft_tokens), dim=1).contiguous()
+        next_new_tokens = torch.cat(
+            (anchor_tokens.unsqueeze(1), next_draft_tokens), dim=1
+        ).contiguous()
         attn_metadata.use_spec_decoding = True
         return {
             "logits": torch.empty(max(int(input_ids.numel()), 1), 0, device=dev),

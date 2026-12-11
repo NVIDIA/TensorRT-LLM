@@ -508,8 +508,12 @@ class HYV4VLImageProcessor:
             raise ValueError("images must be non-empty")
 
         do_resize_val = self.do_resize if do_resize is None else bool(do_resize)
-        shortest, longest = self._resolve_size(size=size, min_pixels=min_pixels, max_pixels=max_pixels)
-        rescale_factor_val = self.rescale_factor if rescale_factor is None else float(rescale_factor)
+        shortest, longest = self._resolve_size(
+            size=size, min_pixels=min_pixels, max_pixels=max_pixels
+        )
+        rescale_factor_val = (
+            self.rescale_factor if rescale_factor is None else float(rescale_factor)
+        )
         do_normalize_val = self.do_normalize if do_normalize is None else bool(do_normalize)
         mean_val = self.image_mean if image_mean is None else tuple(float(x) for x in image_mean)
         std_val = self.image_std if image_std is None else tuple(float(x) for x in image_std)
@@ -537,9 +541,7 @@ class HYV4VLImageProcessor:
                     antialias=True,
                 )
             do_rescale_item = (
-                (self.do_rescale and not already_scaled)
-                if do_rescale is None
-                else bool(do_rescale)
+                (self.do_rescale and not already_scaled) if do_rescale is None else bool(do_rescale)
             )
             batch_tensor = _rescale_and_normalize(
                 batch_tensor,
@@ -655,9 +657,7 @@ class HYV4VLVideoProcessor:
         )
         max_img_arg = kw.get("max_image_size", self.max_image_size)
         max_img_area = (
-            int(max_img_arg["longest_edge"])
-            if isinstance(max_img_arg, dict)
-            else int(max_img_arg)
+            int(max_img_arg["longest_edge"]) if isinstance(max_img_arg, dict) else int(max_img_arg)
         )
         p = int(kw.get("patch_size", self.patch_size))
         m = int(kw.get("merge_size", self.merge_size))
@@ -787,11 +787,11 @@ class HYV4VLVideoProcessor:
         )
         max_img_arg = self.max_image_size if max_image_size is None else max_image_size
         max_img_area = (
-            int(max_img_arg["longest_edge"])
-            if isinstance(max_img_arg, dict)
-            else int(max_img_arg)
+            int(max_img_arg["longest_edge"]) if isinstance(max_img_arg, dict) else int(max_img_arg)
         )
-        rescale_factor_val = self.rescale_factor if rescale_factor is None else float(rescale_factor)
+        rescale_factor_val = (
+            self.rescale_factor if rescale_factor is None else float(rescale_factor)
+        )
         do_normalize_val = self.do_normalize if do_normalize is None else bool(do_normalize)
         mean_val = self.image_mean if image_mean is None else tuple(float(x) for x in image_mean)
         std_val = self.image_std if image_std is None else tuple(float(x) for x in image_std)
@@ -822,9 +822,7 @@ class HYV4VLVideoProcessor:
                     antialias=True,
                 )
             do_rescale_item = (
-                (self.do_rescale and not already_scaled)
-                if do_rescale is None
-                else bool(do_rescale)
+                (self.do_rescale and not already_scaled) if do_rescale is None else bool(do_rescale)
             )
             clip = _rescale_and_normalize(
                 clip,
@@ -929,14 +927,22 @@ class HYV4FlashProcessor:
         if config is not None:
             vision_cfg = getattr(config, "vision_config", None)
             if vision_cfg is not None:
-                img_cfg.setdefault("patch_size", getattr(vision_cfg, "patch_size", _DEFAULT_PATCH_SIZE))
-                img_cfg.setdefault("merge_size", getattr(vision_cfg, "spatial_merge_size", _DEFAULT_MERGE_SIZE))
+                img_cfg.setdefault(
+                    "patch_size", getattr(vision_cfg, "patch_size", _DEFAULT_PATCH_SIZE)
+                )
+                img_cfg.setdefault(
+                    "merge_size", getattr(vision_cfg, "spatial_merge_size", _DEFAULT_MERGE_SIZE)
+                )
                 img_cfg.setdefault(
                     "temporal_patch_size",
                     getattr(vision_cfg, "temporal_patch_size", _DEFAULT_TEMPORAL_PATCH_SIZE),
                 )
-                vid_cfg.setdefault("patch_size", getattr(vision_cfg, "patch_size", _DEFAULT_PATCH_SIZE))
-                vid_cfg.setdefault("merge_size", getattr(vision_cfg, "spatial_merge_size", _DEFAULT_MERGE_SIZE))
+                vid_cfg.setdefault(
+                    "patch_size", getattr(vision_cfg, "patch_size", _DEFAULT_PATCH_SIZE)
+                )
+                vid_cfg.setdefault(
+                    "merge_size", getattr(vision_cfg, "spatial_merge_size", _DEFAULT_MERGE_SIZE)
+                )
                 vid_cfg.setdefault(
                     "temporal_patch_size",
                     getattr(vision_cfg, "temporal_patch_size", _DEFAULT_TEMPORAL_PATCH_SIZE),
@@ -1145,18 +1151,16 @@ def get_vision_position_ids(
     llm_grid_w = w_raw // int(spatial_merge_size)
 
     frame_stride = max(llm_grid_h, llm_grid_w + 1)
-    position_temporal = (
-        torch.arange(llm_grid_t, device=device, dtype=torch.long) * frame_stride
-    )
+    position_temporal = torch.arange(llm_grid_t, device=device, dtype=torch.long) * frame_stride
     position_height = torch.arange(llm_grid_h, device=device, dtype=torch.long)
     position_width = torch.arange(llm_grid_w + 1, device=device, dtype=torch.long)
 
     t_grid, h_grid, w_grid = torch.meshgrid(
         position_temporal, position_height, position_width, indexing="ij"
     )
-    vision_position_ids = torch.stack(
-        [t_grid, h_grid + t_grid, w_grid + t_grid], dim=0
-    ).reshape(3, -1)
+    vision_position_ids = torch.stack([t_grid, h_grid + t_grid, w_grid + t_grid], dim=0).reshape(
+        3, -1
+    )
     return vision_position_ids + int(start_position)
 
 
@@ -1231,9 +1235,7 @@ def get_rope_index(
             run_len = end_idx - start_idx
             if modality_type == 0:
                 llm_pos_ids_list.append(
-                    torch.arange(run_len, device=device, dtype=torch.long)
-                    .view(1, -1)
-                    .expand(3, -1)
+                    torch.arange(run_len, device=device, dtype=torch.long).view(1, -1).expand(3, -1)
                     + current_pos
                 )
                 current_pos += run_len
@@ -1274,9 +1276,13 @@ def get_rope_index(
             position_ids[:, batch_idx, valid_mask] = llm_positions
         else:
             position_ids[:, batch_idx] = llm_positions
-        mrope_position_deltas.append(int(llm_positions.max().item()) + 1 - int(current_input_ids.numel()))
+        mrope_position_deltas.append(
+            int(llm_positions.max().item()) + 1 - int(current_input_ids.numel())
+        )
 
-    deltas_tensor = torch.tensor(mrope_position_deltas, dtype=torch.long, device=device).unsqueeze(1)
+    deltas_tensor = torch.tensor(mrope_position_deltas, dtype=torch.long, device=device).unsqueeze(
+        1
+    )
     return position_ids, deltas_tensor
 
 
@@ -1658,7 +1664,9 @@ class HYV4FlashInputProcessor(BaseMultimodalInputProcessor, HYV4FlashDummyInputs
     def get_num_tokens_per_video(
         self,
         *,
-        video: Union[VideoData, Sequence[Union[Image.Image, np.ndarray, torch.Tensor]], torch.Tensor],
+        video: Union[
+            VideoData, Sequence[Union[Image.Image, np.ndarray, torch.Tensor]], torch.Tensor
+        ],
         video_metadata: Optional[dict] = None,
         video_audio: Optional[Any] = None,
         video_grid_thw: Optional[torch.Tensor] = None,
@@ -1680,7 +1688,9 @@ class HYV4FlashInputProcessor(BaseMultimodalInputProcessor, HYV4FlashDummyInputs
             frames = video.frames
         else:
             frames = video
-        num_frames = int(frames.shape[0]) if isinstance(frames, (torch.Tensor, np.ndarray)) else len(frames)
+        num_frames = (
+            int(frames.shape[0]) if isinstance(frames, (torch.Tensor, np.ndarray)) else len(frames)
+        )
         first_frame = frames[0]
         frame_h, frame_w = _image_hw(first_frame)
         _, grid_t, grid_h, grid_w = self._processor.video_processor.get_num_of_video_patches(
@@ -1744,16 +1754,17 @@ class HYV4FlashInputProcessor(BaseMultimodalInputProcessor, HYV4FlashDummyInputs
         )
         max_i32 = torch.iinfo(torch.int32).max
         if mrope_position_ids.numel() > 0:
-            if int(mrope_position_ids.min().item()) < 0 or int(mrope_position_ids.max().item()) > max_i32:
+            if (
+                int(mrope_position_ids.min().item()) < 0
+                or int(mrope_position_ids.max().item()) > max_i32
+            ):
                 raise ValueError("Hy4-Flash mRoPE positions exceed int32 bounds")
         return {
             "mrope_position_ids": mrope_position_ids.to("cpu", dtype=torch.long).clone(),
             "mrope_position_deltas": mrope_position_deltas.to("cpu", dtype=torch.int32).clone(),
         }
 
-    def export_decode_state(
-        self, multimodal_data: Dict[str, Any]
-    ) -> Optional[Dict[str, Any]]:
+    def export_decode_state(self, multimodal_data: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         """Serialize portable ``mrope_config`` for disaggregated decode restoration."""
         mrope_cfg = multimodal_data.get("mrope_config")
         if mrope_cfg is None:
@@ -1827,9 +1838,7 @@ class HYV4FlashInputProcessor(BaseMultimodalInputProcessor, HYV4FlashDummyInputs
             raise ValueError("Hy4-Flash mRoPE decode positions exceed model bounds")
 
         arrays["mrope_position_deltas"] = arrays["mrope_position_deltas"].astype(np.int32)
-        return {
-            "mrope_config": {name: torch.from_numpy(arr) for name, arr in arrays.items()}
-        }
+        return {"mrope_config": {name: torch.from_numpy(arr) for name, arr in arrays.items()}}
 
     def get_mm_item_metadata(
         self,
@@ -1848,8 +1857,7 @@ class HYV4FlashInputProcessor(BaseMultimodalInputProcessor, HYV4FlashDummyInputs
             bucket = multimodal_data.get(modality)
             if isinstance(bucket, dict) and bucket.get(grid_key) is not None:
                 grids_by_modality[modality] = [
-                    tuple(int(v) for v in row)
-                    for row in torch.as_tensor(bucket[grid_key]).tolist()
+                    tuple(int(v) for v in row) for row in torch.as_tensor(bucket[grid_key]).tolist()
                 ]
         if not grids_by_modality:
             return prepared
@@ -1944,7 +1952,9 @@ class HYV4FlashInputProcessor(BaseMultimodalInputProcessor, HYV4FlashDummyInputs
             if modality not in ("image", "video") and items
         )
         if unsupported:
-            raise ValueError(f"HYV4FlashInputProcessor supports image/video only, got {unsupported}")
+            raise ValueError(
+                f"HYV4FlashInputProcessor supports image/video only, got {unsupported}"
+            )
 
         images = mm_data.get("image")
         videos = mm_data.get("video")
@@ -1961,11 +1971,16 @@ class HYV4FlashInputProcessor(BaseMultimodalInputProcessor, HYV4FlashDummyInputs
             add_special = (
                 True if sampling_params is None else bool(sampling_params.add_special_tokens)
             )
-            ids = self._tokenizer(
-                text_prompt,
-                add_special_tokens=add_special,
-                return_tensors="pt",
-            ).input_ids[0].to(torch.int32).tolist()
+            ids = (
+                self._tokenizer(
+                    text_prompt,
+                    add_special_tokens=add_special,
+                    return_tensors="pt",
+                )
+                .input_ids[0]
+                .to(torch.int32)
+                .tolist()
+            )
             if sampling_params is not None and sampling_params.truncate_prompt_tokens is not None:
                 ids = ids[-sampling_params.truncate_prompt_tokens :]
             return ids, None

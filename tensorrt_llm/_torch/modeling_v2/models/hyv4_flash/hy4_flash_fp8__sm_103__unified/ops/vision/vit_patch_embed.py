@@ -270,9 +270,9 @@ class VitPatchEmbed(OpWrapper):
 
         pos_list: list[torch.Tensor] = []
         for t, h, w in _normalize_grids(grid_thw):
-            pos = _interpolate_pos_grid(
-                pos_grid_fp32, h, w, position_edge, interpolate_mode
-            ).to(target_dtype)
+            pos = _interpolate_pos_grid(pos_grid_fp32, h, w, position_edge, interpolate_mode).to(
+                target_dtype
+            )
             if t != 1:
                 pos = pos.repeat(t, 1)
             pos_list.append(pos)
@@ -301,9 +301,11 @@ class VitPatchEmbed(OpWrapper):
             embeddings = embeddings + patch_bias.float()
 
         position_edge = math.isqrt(position_weight.shape[0] - 1)
-        pos_grid_hwc = position_weight[1 : position_edge * position_edge + 1].reshape(
-            position_edge, position_edge, position_weight.shape[1]
-        ).float()
+        pos_grid_hwc = (
+            position_weight[1 : position_edge * position_edge + 1]
+            .reshape(position_edge, position_edge, position_weight.shape[1])
+            .float()
+        )
 
         pos_list: list[torch.Tensor] = []
         for t, h, w in _normalize_grids(grid_thw):
