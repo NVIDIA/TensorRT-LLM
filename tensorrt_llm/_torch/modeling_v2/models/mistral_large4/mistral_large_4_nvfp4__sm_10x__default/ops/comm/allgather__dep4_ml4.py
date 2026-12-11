@@ -106,15 +106,12 @@ class Allgather(OpWrapper):
       and at 71 MoE sites per graph (355 captured gathers in one pool, checked
       and burst replays in ascending/descending/shuffled/extremes orders),
       eager prefill calls up to 32768 rows/rank interleaved with graph replays,
-      ragged/dtype/subgroup/stream/order-disagreement checks, and wrapper
-      guards.
+      padded attention-DP token-count synchronization, and wrapper guards.
     - `allgather` (`process_group=None`, MPI-session NCCL communicator): all 11
-      certified cells (1..32768 rows/rank, bitwise equal to `reference`),
-      captured decode graphs at `[1, 2, 4, 8, 16]` (1 site and 71 MoE sites),
-      and unguarded silent-corruption hazard proofs (non-contiguous strided
-      view corrupts 87.14% of elements; oversized uniform `sizes` of length 5
-      returns shape `(20, 6144)` without raising) followed by `is_valid`
-      refusals.
+      certified cells, captured decode graphs at the same five batch sizes
+      (1 and 71 MoE sites), and guard refusals for invalid input shapes.
+    Generic dtype, subgroup, stream, and collective call-order tests live in
+    the shared catalog allgather matrix.
     CUDA graph behaviour is carried by the matrix's named checks rather than as
     a cell axis.
 
