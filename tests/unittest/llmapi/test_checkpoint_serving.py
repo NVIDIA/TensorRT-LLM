@@ -198,7 +198,7 @@ def test_liveness_and_readiness_are_independent(checkpoint_server, stage, health
         CheckpointStage.RUNNING,
         CheckpointStage.SERVING,
     )
-    server.generator._check_health = lambda: healthy
+    server.generator.check_health = lambda: healthy
     assert client.get("/health").status_code == (200 if healthy else 503)
     ready = healthy and lifecycle._readiness.admission_open
     assert client.get("/ready").status_code == (200 if ready else 503)
