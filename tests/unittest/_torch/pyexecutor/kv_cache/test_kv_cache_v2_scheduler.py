@@ -6576,6 +6576,102 @@ class TestLongContextDemotionExact:
         last_older = max(i for i, scheduled in enumerate(order) if 0 in scheduled)
         assert order[:last_older] == [[0]] * last_older, order
 
+    @pytest.mark.parametrize("mode", ["cached_probe", "no_walk", "mid_pass_evict"])
+    def test_probed_short_request_rechecks_aged_out_prefix_behind_started_prefill(self, mode):
+        """An apparently short cached probe or no-walk record must be rechecked
+        before bypassing the started-prefill guard (and caught post-prepare if
+        evicted mid-pass), so a second cold prefill cannot overtake a started
+        demoted prefill and deadlock a pool sized to run them serially."""
+        reused_live = {1: 7_800 if mode == "mid_pass_evict" else 0}
+        mgr = make_kv_cache_manager(tokens_per_block=64, enable_block_reuse=True)
+        mgr.committed_prompt_depth.side_effect = lambda prompt_len: prompt_len - 200
+        mgr.probe_context_reuse.side_effect = lambda req: reused_live.get(req.py_request_id, 0)
+        capacity, held = 12_000, {}
+
+        def resize(req, num_tokens):
+            if sum(held.values()) + num_tokens > capacity:
+                return False
+            held[req.py_request_id] = held.get(req.py_request_id, 0) + num_tokens
+            return True
+
+        def free(req):
+            held.pop(req.py_request_id, None)
+            mgr.kv_cache_map.pop(req.py_request_id, None)
+
+        def prepare_ctx(req, reuse_limit=None):
+            mgr.kv_cache_map[req.py_request_id] = Mock()
+            return True
+
+        mgr.prepare_context.side_effect = prepare_ctx
+        mgr.resize_context.side_effect = resize
+        mgr.free_resources.side_effect = free
+
+        sched = make_scheduler(
+            mgr,
+            max_num_tokens=1024,
+            ctx_chunk_config=(None, 64),
+            context_demote_uncached_tokens=1024,
+            context_demote_max_iters=8,
+            exact_context_demotion=False,
+            context_demote_probe=True,
+            context_demote_no_walk=(mode == "no_walk"),
+            enable_recompute_pause=False,
+        )
+
+        older = self._req(0, 8_000, 8_000)
+        newer = self._req(1, 8_000, None)
+        newer.is_dummy_request = False
+        newer.multimodal_hashes = None
+        newer.cache_salt = None
+        newer.py_conversation_params = SimpleNamespace(conversation_id="conv-1")
+        newer.get_tokens_view.return_value = list(range(8_000))
+        for req in (older, newer):
+            req.is_last_context_chunk = False
+
+        if mode == "cached_probe":
+            # Cached probe from an earlier pass before the prefix aged out.
+            sched._ctx_demote_probes[1] = 200
+        elif mode == "no_walk":
+            # Prior conversation turn recorded a 7_800-token committed prefix,
+            # which has since aged out of the live reuse tree (reused_live[1] == 0).
+            prior = self._req(99, 8_000, None)
+            prior.is_dummy_request = False
+            prior.py_conversation_params = SimpleNamespace(conversation_id="conv-1")
+            sched._ctx_prompt_records.record(prior, list(range(8_000)), 7_800)
+
+        active = [older]
+
+        def run_iteration():
+            out = sched.schedule_request(list(active), set())
+            for req in out.context_requests:
+                req.context_current_position += req.context_chunk_size
+                req.context_remaining_length -= req.context_chunk_size
+                req.is_first_context_chunk = False
+                req.is_last_context_chunk = req.context_remaining_length <= 1024
+                if req.context_remaining_length == 0:
+                    active.remove(req)
+                    free(req)
+            return ids(out.context_requests)
+
+        # `older` starts while demoted.
+        assert run_iteration() == [0]
+        active.append(newer)
+        if mode == "mid_pass_evict":
+            # Probe sees 7_800 at _defer_long_context on pass 1, while prepare_context
+            # finds no reuse (context_remaining_length stays 8_000); after that pass
+            # live probe reflects the eviction as well.
+            order = []
+            for _ in range(64):
+                if not active:
+                    break
+                order.append(run_iteration())
+                reused_live[1] = 0
+        else:
+            order = [run_iteration() for _ in range(64) if active]
+        assert not active, f"both prefills should finish serially; order {order}"
+        last_older = max(i for i, scheduled in enumerate(order) if 0 in scheduled)
+        assert order[:last_older] == [[0]] * last_older, order
+
     @pytest.mark.parametrize("exact", [True, False])
     def test_held_request_goes_after_the_last_started_demoted_prefill(self, exact):
         """Known-short requests first, then the demoted ones in arrival order,
@@ -7337,6 +7433,48 @@ class TestContextPrepareReclaimsNonDestructively:
         out = sched.schedule_request([make_ctx_request(0, 100)], set())
 
         assert out.context_requests == []
+        mgr.flush_deferred_closes.assert_called_once_with()
+        assert sched._stalled_schedules == 0
+
+
+class TestDisaggGenInitDeferredClose:
+    """When DISAGG_GENERATION_INIT cannot allocate because a deferred close still holds
+    pages, _try_schedule_disagg_gen_init flushes deferred closes and retries admission."""
+
+    def test_disagg_gen_init_flushes_single_deferred_close_and_admits(self):
+        closes_pending = [True]
+
+        def flush():
+            had, closes_pending[0] = closes_pending[0], False
+            return had
+
+        mgr = make_kv_cache_manager(has_cache_tier_below_gpu=False)
+        mgr.prepare_disagg_gen_init.side_effect = lambda req: not closes_pending[0]
+        mgr.flush_deferred_closes.side_effect = flush
+        sched = make_scheduler(mgr, max_num_tokens=1000)
+        waiting = make_disagg_request(7)
+
+        out = sched.schedule_request([waiting], set())
+
+        mgr.flush_deferred_closes.assert_called_once_with()
+        assert ids(out.fitting_disagg_gen_init_requests) == [7]
+
+    def test_disagg_gen_init_reclaim_counts_as_progress_when_retry_fails(self):
+        closes_pending = [True]
+
+        def flush():
+            had, closes_pending[0] = closes_pending[0], False
+            return had
+
+        mgr = make_kv_cache_manager(has_cache_tier_below_gpu=False)
+        mgr.prepare_disagg_gen_init.side_effect = lambda req: False
+        mgr.flush_deferred_closes.side_effect = flush
+        sched = make_scheduler(mgr, max_num_tokens=1000)
+        sched._stalled_schedules = 5
+
+        out = sched.schedule_request([make_disagg_request(7)], set())
+
+        assert out.fitting_disagg_gen_init_requests == []
         mgr.flush_deferred_closes.assert_called_once_with()
         assert sched._stalled_schedules == 0
 

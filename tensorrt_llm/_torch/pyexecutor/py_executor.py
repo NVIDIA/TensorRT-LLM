@@ -9912,9 +9912,13 @@ class PyExecutor:
                 if defer_kv_close and (
                         helper is None
                         or not self.kv_cache_manager._helper_releases or
-                        helper.num_pending(RELEASE) > helper_release_backlog):
+                        helper.num_pending(RELEASE) > helper_release_backlog or
+                    (not can_queue and (self.previous_batch is None
+                                        or not should_process_previous_batch))):
                     # Closes left by the previous iteration's terminations; the
-                    # host helper runs them in the GPU waits instead.
+                    # host helper runs them in the GPU waits instead. When no
+                    # forward is queued and no previous-batch wait will open a
+                    # helper window, drain even a single queued close here.
                     self.kv_cache_manager.flush_deferred_closes()
 
                 # Staged responses go out now, so the response threads work
@@ -10125,9 +10129,13 @@ class PyExecutor:
                 if not self.enable_attention_dp:
                     self._kv_connector_terminate_requests()
 
-                if defer_kv_close and not self.active_requests:
+                if defer_kv_close and (not self.active_requests or
+                                       (not can_queue
+                                        and self.previous_batch is None)):
                     # Requests terminated since the flush above: do not hold
-                    # their pages while the next fetch may block.
+                    # their pages while idle or when a waiting request (e.g.
+                    # DISAGG_GENERATION_INIT) has no forward in flight to open a
+                    # helper wait window.
                     self.kv_cache_manager.flush_deferred_closes()
 
                 if not can_queue:

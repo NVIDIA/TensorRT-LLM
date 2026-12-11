@@ -798,7 +798,7 @@ class ConversationManager:
             if turn.committed_digest:
                 if digests[turn.num_committed_tokens] == turn.committed_digest:
                     extended.add(id(turn))
-            elif turn.full_prefix_key is not None and is_text_only:
+            elif turn.full_prefix_key is not None:
                 t_full = (turn.num_committed_tokens // tpb) * tpb
                 cur_key = b"" if t_full == 0 else kv_cache._get_committed_prefix_key(t_full)
                 if cur_key is not None:

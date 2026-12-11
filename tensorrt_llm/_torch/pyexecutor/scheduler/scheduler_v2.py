@@ -1835,9 +1835,12 @@ class KVCacheV2Scheduler(RequestScheduler):
             elif (
                 self._ctx_demote_exact
                 and rid not in self._ctx_demote_released
-                and req.py_uncached_prefill_tokens is not None
                 and req.context_current_position == 0
                 and not self._holds_context_cache(req)
+                and (
+                    req.py_uncached_prefill_tokens is not None
+                    or (self._ctx_demote_probe and rid in self._ctx_demote_probes)
+                )
             ):
                 self._ctx_unverified_short.add(req.py_request_id)
             keep.append(req)
@@ -1855,6 +1858,43 @@ class KVCacheV2Scheduler(RequestScheduler):
         if started:
             arrival = {req.py_request_id: i for i, req in enumerate(pending_ctx)}
             first = arrival[deferred[started[0]].py_request_id]
+            # Recheck apparently short cached-probe / no-walk requests live before
+            # letting them bypass the started-prefill guard: their prefix may have
+            # aged out since the earlier probe or conversation record. Keep any
+            # that still look short in _ctx_unverified_short so the post-prepare
+            # check catches a prefix evicted mid-pass before prepare_context.
+            if self._ctx_demote_probe:
+                rechecked_long: list[LlmRequest] = []
+                for req in keep:
+                    rid = req.py_request_id
+                    if (
+                        req.py_uncached_prefill_tokens is None
+                        and rid in self._ctx_demote_probes
+                        and rid not in self._ctx_demote_released
+                        and arrival[rid] > first
+                        and not self._started_context(req)
+                    ):
+                        live_uncached = self._uncached_tokens(req)
+                        self._ctx_demote_probes[rid] = live_uncached
+                        if live_uncached > self._ctx_demote_uncached_tokens:
+                            self._ctx_unverified_short.discard(rid)
+                            aged_out = (
+                                self._ctx_demote_max_iters > 0
+                                and self._ctx_demote_skips.get(rid, 0) >= self._ctx_demote_max_iters
+                            )
+                            if aged_out:
+                                self._ctx_demote_released.add(rid)
+                            else:
+                                rechecked_long.append(req)
+                        else:
+                            self._ctx_unverified_short.add(rid)
+                if rechecked_long:
+                    long_ids = {req.py_request_id for req in rechecked_long}
+                    keep = [req for req in keep if req.py_request_id not in long_ids]
+                    deferred.extend(rechecked_long)
+                    deferred.sort(key=lambda r: arrival[r.py_request_id])
+                    demoted.update(long_ids)
+                    started = [i for i, req in enumerate(deferred) if self._started_context(req)]
             last = started[-1]
             held = [
                 req
@@ -2649,6 +2689,9 @@ class KVCacheV2Scheduler(RequestScheduler):
         # gets no transfer and no paired-reuse path here.
         try:
             prepared = self.kv_cache_manager.prepare_disagg_gen_init(req)
+            if not prepared and self.kv_cache_manager.flush_deferred_closes():
+                self._reclaimed_pages = True
+                prepared = self.kv_cache_manager.prepare_disagg_gen_init(req)
         except RemoteMemError as error:
             # Its prefix match resumed pages a failed remote cache level took with it: drop the match, and the next
             # pass matches again without them.
@@ -2934,11 +2977,14 @@ class KVCacheV2Scheduler(RequestScheduler):
                     # as at the door (see _defer_long_context).
                     self._ctx_demote_released.add(req.py_request_id)
                 else:
-                    # The exact remainder replaces the estimate, so the next
+                    # The exact remainder replaces the estimate or probe, so the next
                     # iteration demotes the request at the door, where the
                     # aging bound applies, without preparing it first.
-                    req.py_uncached_prefill_tokens = req.context_remaining_length
-                    req.py_uncached_prefill_probed = True
+                    if req.py_uncached_prefill_tokens is not None:
+                        req.py_uncached_prefill_tokens = req.context_remaining_length
+                        req.py_uncached_prefill_probed = True
+                    elif self._ctx_demote_probe:
+                        self._ctx_demote_probes[req.py_request_id] = req.context_remaining_length
                     return ScheduleAction.DEFER, 0, False
 
         # Calculate chunk size from remaining budget
