@@ -4622,3 +4622,210 @@ async def test_coordinator_finish_batch_settles_independent_stripes_concurrently
             if task is not None and not task.done():
                 await asyncio.gather(task, return_exceptions=True)
         await coordinator.stop()
+
+
+@pytest.mark.parametrize(
+    "bad_value", [-1.0, float("nan"),
+                  float("inf"), float("-inf")])
+def test_conversation_router_rejects_invalid_active_kv_params(bad_value):
+    with pytest.raises(ValueError, match="active_kv_ttl_s"):
+        ConversationRouter(server_role=None,
+                           servers=["s1", "s2"],
+                           active_kv_ttl_s=bad_value)
+    with pytest.raises(ValueError, match="active_kv_inflight_weight"):
+        ConversationRouter(server_role=None,
+                           servers=["s1", "s2"],
+                           active_kv_inflight_weight=bad_value)
+
+
+def test_create_router_unpacks_nested_args():
+    router = create_router(
+        RouterConfig(
+            type="conversation",
+            args={
+                "args": {
+                    "active_kv_ttl_s": 45.0,
+                    "active_kv_inflight_weight": 0.25,
+                }
+            },
+        ),
+        ["s1", "s2"],
+    )
+    assert isinstance(router, ConversationRouter)
+    assert router._active_kv_ttl_s == 45.0
+    assert router._active_kv_inflight_weight == 0.25
+
+    # Top-level keys take precedence over nested args.
+    override = create_router(
+        RouterConfig(
+            type="conversation",
+            args={
+                "active_kv_ttl_s": 90.0,
+                "args": {
+                    "active_kv_ttl_s": 45.0,
+                    "active_kv_inflight_weight": 0.25,
+                },
+            },
+        ),
+        ["s1", "s2"],
+    )
+    assert isinstance(override, ConversationRouter)
+    assert override._active_kv_ttl_s == 90.0
+    assert override._active_kv_inflight_weight == 0.25
+
+
+@pytest.mark.asyncio
+async def test_conversation_router_active_kv_placement_and_ttl_expiry(
+        monkeypatch):
+    from tensorrt_llm.serve import router as router_mod
+
+    clock = [1000.0]
+    monkeypatch.setattr(router_mod.time, "monotonic", lambda: clock[0])
+
+    router = ConversationRouter(
+        server_role=None,
+        servers=["s1", "s2"],
+        new_conversation_min_match_blocks=0,
+        active_kv_ttl_s=60.0,
+        active_kv_inflight_weight=0.5,
+    )
+
+    # First conversation lands on s1 and records resident KV.
+    req1 = ChatCompletionRequest(
+        model="m",
+        messages=[{
+            "role": "user",
+            "content": "a" * 4000
+        }],
+        conversation_params=ConversationParams(conversation_id="conv-a"),
+    )
+    s1, _ = await router.get_next_server(req1)
+    assert s1 == "s1"
+    kv_after_req1 = router._server_active_kv["s1"]
+    assert kv_after_req1 == 4000 // ConversationRouter.CHAR_PER_TOKEN
+    assert router._server_inflight_reqs["s1"] == 1
+    await router.finish_request(req1)
+    assert router._server_inflight_reqs["s1"] == 0
+    assert router._server_active_kv["s1"] == kv_after_req1
+
+    # Shorter follow-up on the same conversation keeps the high-water KV mark.
+    req1_short = ChatCompletionRequest(
+        model="m",
+        messages=[{
+            "role": "user",
+            "content": "short"
+        }],
+        conversation_params=ConversationParams(conversation_id="conv-a"),
+    )
+    s1_again, _ = await router.get_next_server(req1_short)
+    assert s1_again == "s1"
+    assert router._server_active_kv["s1"] == kv_after_req1
+    await router.finish_request(req1_short)
+
+    # New conversation sees s1's resident KV and routes to s2 instead.
+    req2 = ChatCompletionRequest(
+        model="m",
+        messages=[{
+            "role": "user",
+            "content": "b" * 400
+        }],
+        conversation_params=ConversationParams(conversation_id="conv-b"),
+    )
+    s2, _ = await router.get_next_server(req2)
+    assert s2 == "s2"
+    await router.finish_request(req2)
+    assert router._server_active_kv["s2"] > 0
+
+    # Advance past TTL: stale entries expire on next placement selection.
+    clock[0] = 1061.0
+    router._rr_counter = 0
+    req3 = ChatCompletionRequest(
+        model="m",
+        messages=[{
+            "role": "user",
+            "content": "c" * 400
+        }],
+        conversation_params=ConversationParams(conversation_id="conv-c"),
+    )
+    s3, _ = await router.get_next_server(req3)
+    assert s3 == "s1"
+    assert router._server_active_kv["s2"] == 0
+    assert "conv-a" not in router._active_kv_convs
+    assert "conv-b" not in router._active_kv_convs
+    await router.finish_request(req3)
+
+
+@pytest.mark.asyncio
+async def test_conversation_router_active_kv_undo_on_failure(monkeypatch):
+    from tensorrt_llm.serve import router as router_mod
+
+    clock = [2000.0]
+    monkeypatch.setattr(router_mod.time, "monotonic", lambda: clock[0])
+
+    router = ConversationRouter(
+        server_role=None,
+        servers=["s1", "s2"],
+        new_conversation_min_match_blocks=0,
+        active_kv_ttl_s=60.0,
+        active_kv_inflight_weight=0.5,
+    )
+
+    # Coordinator key path: failed initial request rolls back resident KV and inflight.
+    srv1, _, rid1 = await router.get_next_server_by_key(
+        {
+            "conversation_id": "conv-fail",
+            "num_tokens": 500,
+            "active_kv_tokens": 500,
+        },
+        req_id=101,
+    )
+    assert srv1 == "s1"
+    assert router._server_active_kv["s1"] == 500
+    assert router._server_inflight_reqs["s1"] == 1
+    await router.finish_request_by_id(rid1, success=False)
+    assert router._server_active_kv["s1"] == 0
+    assert router._server_inflight_reqs["s1"] == 0
+    assert "conv-fail" not in router._active_kv_convs
+
+    # Successful base request followed by two chained requests where both fail:
+    # must restore the committed base entry (500 tokens on s1).
+    srv_base, _, rid_base = await router.get_next_server_by_key(
+        {
+            "conversation_id": "conv-chain",
+            "num_tokens": 500,
+            "active_kv_tokens": 500,
+        },
+        req_id=200,
+    )
+    await router.finish_request_by_id(rid_base, success=True)
+    assert router._server_active_kv[srv_base] == 500
+
+    _, _, rid_a = await router.get_next_server_by_key(
+        {
+            "conversation_id": "conv-chain",
+            "num_tokens": 900,
+            "active_kv_tokens": 900,
+        },
+        req_id=201,
+    )
+    _, _, rid_b = await router.get_next_server_by_key(
+        {
+            "conversation_id": "conv-chain",
+            "num_tokens": 1400,
+            "active_kv_tokens": 1400,
+        },
+        req_id=202,
+    )
+    assert router._server_active_kv[srv_base] == 1400
+    assert router._server_inflight_reqs[srv_base] == 2
+
+    # Earlier chained request fails while later one is still active: later entry stays.
+    await router.finish_request_by_id(rid_a, success=False)
+    assert router._server_active_kv[srv_base] == 1400
+    assert router._server_inflight_reqs[srv_base] == 1
+
+    # Later chained request also fails: rolls back past rid_a to the committed 500 entry.
+    await router.finish_request_by_id(rid_b, success=False)
+    assert router._server_active_kv[srv_base] == 500
+    assert router._server_inflight_reqs[srv_base] == 0
+    assert router._active_kv_convs["conv-chain"][1] == 500

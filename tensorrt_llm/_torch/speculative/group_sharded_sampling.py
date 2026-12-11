@@ -254,7 +254,8 @@ def _slice_stats_kernel(
     if sampled:
         s = tl.where(valid, x * (1.0 / temperature), float("-inf"))
         m = tl.max(s, 0)
-        z = tl.sum(tl.where(valid, tl.exp(s - m), 0.0), 0)
+        m_finite = m > float("-inf")
+        z = tl.sum(tl.where(valid & m_finite, tl.exp(s - tl.where(m_finite, m, 0.0)), 0.0), 0)
         tl.store(part_a_ptr + row * num_chunks + chunk, m)
         tl.store(part_b_ptr + row * num_chunks + chunk, z.to(tl.int32, bitcast=True))
     else:
@@ -279,8 +280,15 @@ def _slice_stats_kernel(
         pb = tl.load(part_b_ptr + row * num_chunks + c, mask=live, other=0, volatile=True)
         if sampled:
             top = tl.max(pa, 0)
+            pa_valid = live & (pa > float("-inf"))
+            safe_pa_diff = tl.where(pa_valid, pa - top, 0.0)
             mass = tl.sum(
-                tl.where(live, pb.to(tl.float32, bitcast=True) * tl.exp(pa - top), 0.0), 0
+                tl.where(
+                    pa_valid,
+                    pb.to(tl.float32, bitcast=True) * tl.exp(safe_pa_diff),
+                    0.0,
+                ),
+                0,
             )
             word0 = top.to(tl.int32, bitcast=True)
             word1 = mass.to(tl.int32, bitcast=True)
@@ -342,11 +350,15 @@ def _slice_stats_1cta_kernel(
             ).to(tl.float32)
             s = tl.where(valid, x * inv_t, float("-inf"))
             m = tl.max(s, 0)
-            z = tl.sum(tl.where(valid, tl.exp(s - m), 0.0), 0)
+            m_finite = m > float("-inf")
+            z = tl.sum(tl.where(valid & m_finite, tl.exp(s - tl.where(m_finite, m, 0.0)), 0.0), 0)
             tl.store(part_a_ptr + row * num_chunks + chunk, m)
             tl.store(part_b_ptr + row * num_chunks + chunk, z.to(tl.int32, bitcast=True))
             new_top = tl.maximum(top, m)
-            mass = mass * tl.exp(top - new_top) + z * tl.exp(m - new_top)
+            top_finite = top > float("-inf")
+            top_scale = tl.where(top_finite, tl.exp(tl.where(top_finite, top - new_top, 0.0)), 0.0)
+            m_scale = tl.where(m_finite, tl.exp(tl.where(m_finite, m - new_top, 0.0)), 0.0)
+            mass = mass * top_scale + z * m_scale
             top = new_top
         word0 = top.to(tl.int32, bitcast=True)
         word1 = mass.to(tl.int32, bitcast=True)
@@ -434,7 +446,10 @@ def _select_kernel(
         tops = lo0.to(tl.float32, bitcast=True)
         masses = lo1.to(tl.float32, bitcast=True)
         top = tl.max(tops, 0)
-        weights = masses * tl.exp(tops - top)
+        tops_finite = tops > float("-inf")
+        weights = tl.where(
+            tops_finite, masses * tl.exp(tl.where(tops_finite, tops - top, 0.0)), 0.0
+        )
         total = tl.sum(weights, 0)
         u = _row_uniform(tl.load(params_ptr + row * 3 + 1), tl.load(params_ptr + row * 3 + 2))
         target = u * total
@@ -457,7 +472,10 @@ def _select_kernel(
             pb = tl.load(part_b_ptr + row * num_chunks + c, mask=live, other=0).to(
                 tl.float32, bitcast=True
             )
-            chunk_mass = tl.where(live, pb * tl.exp(pa - chosen_top), 0.0)
+            pa_valid = live & (pa > float("-inf"))
+            chunk_mass = tl.where(
+                pa_valid, pb * tl.exp(tl.where(pa_valid, pa - chosen_top, 0.0)), 0.0
+            )
             chunk_cum = tl.cumsum(chunk_mass, 0)
             chunk_pass = (chunk_cum > residual) & (chunk_mass > 0)
             last_chunk = tl.max(tl.where(chunk_mass > 0, c, -1), 0)

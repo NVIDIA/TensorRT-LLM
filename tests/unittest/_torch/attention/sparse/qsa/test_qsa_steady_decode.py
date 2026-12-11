@@ -489,3 +489,222 @@ def test_precomputed_steady_keys_handoff_through_parent(monkeypatch):
     assert taken == (False, False)
     assert md._precomputed_steady_block_table_keys == (b"old0", None)
     assert queries == ["target", "draft"]
+
+
+@pytest.mark.cpu_only
+def test_prepare_clears_qsa_prev_req_ids(monkeypatch):
+    """After `prepare()`, a subsequent steady step with the same request_ids must not enter the
+    incremental `[min_bc - 4, max_bc + 4)` slice path."""
+    md = _metadata(QsaRuntimePolicy(steady_decode=True, steady_replay_gap=True), draft=False)
+    md.beam_width = 1
+    md._seq_lens = torch.ones((2,), dtype=torch.int32)
+    md.request_ids = [3, 4]
+    old_key = ((32, 10), (32, 11))
+    new_key = ((33, 12), (32, 11))
+    newer_key = ((34, 13), (32, 11))
+    md._qsa_prev_req_ids = [(3, 4), None]
+    monkeypatch.setattr(TrtllmAttentionMetadata, "prepare", lambda self: None)
+    monkeypatch.setattr(md, "_refresh_qsa_speculative_snapshot_state", lambda: None, raising=False)
+    monkeypatch.setattr(md, "_refresh_qsa_device_state", lambda: None, raising=False)
+    md.prepare()
+    assert md._qsa_prev_req_ids == [None, None]
+
+    # Simulate key_prepared_block_offsets() recording old_key after prepare().
+    md._steady_block_table_keys = (old_key, None)
+    calls = []
+    monkeypatch.setattr(qsa_metadata, "_QSA_COPY_INCR", True)
+    monkeypatch.setattr(qsa_metadata, "_QSA_COPY_TRUNC", False)
+    monkeypatch.setattr(qsa_metadata, "_plain_block_offsets_copy", lambda *a: True)
+    monkeypatch.setattr(
+        qsa_metadata,
+        "triton_qsa_copy_block_offsets",
+        lambda **kw: calls.append((kw["col_start"], kw["live_width"], kw["changed_seqs"])),
+    )
+    key_box = [new_key]
+    md.kv_cache_manager = SimpleNamespace(
+        batch_block_table_key=lambda req_ids: key_box[0],
+        host_kv_cache_block_offsets=torch.zeros((1, 2, 2, 64), dtype=torch.int32),
+        index_mapper=SimpleNamespace(
+            get_copy_index=lambda *a: torch.zeros((2,), dtype=torch.int32)
+        ),
+        index_scales=torch.ones((1,), dtype=torch.int32),
+        kv_offset=torch.zeros((1,), dtype=torch.int32),
+    )
+    md.kv_cache_block_offsets = torch.zeros((1, 2, 2, 64), dtype=torch.int32)
+    md.qsa_block_table = torch.zeros((2, 64), dtype=torch.int32)
+    md._qsa_attention_pool_id = 0
+    md._qsa_page_index_scale = 1
+
+    # First steady step after prepare(): full copy (col_start=0, live_width=None, changed_seqs=None).
+    assert md._copy_changed_block_offsets(md._steady_block_table_keys) == (True, False)
+    assert calls[-1] == (0, None, None)
+
+    # Next steady step with same request_ids: incremental copy engages.
+    key_box[0] = newer_key
+    assert md._copy_changed_block_offsets(md._steady_block_table_keys) == (True, False)
+    cs, lw, chg = calls[-1]
+    assert cs == 29 and lw == 38 and chg is not None and chg.tolist() == [0]
+
+
+@pytest.mark.cpu_only
+def test_plain_copy_cache_does_not_bypass_stream_check(monkeypatch):
+    """Changing the current CUDA stream after `_plain_copy_cache` caches True must decline the
+    fused copy instead of reusing the cached True across streams."""
+    md = _metadata(QsaRuntimePolicy(steady_decode=True, steady_replay_gap=True), draft=False)
+    md.beam_width = 1
+    md._seq_lens = torch.ones((2,), dtype=torch.int32)
+    md.request_ids = [3, 4]
+    md._steady_block_table_keys = (((4, 1), (4, 2)), None)
+    cur_stream = [101]
+    monkeypatch.setattr(
+        torch.cuda, "current_stream", lambda *a, **k: SimpleNamespace(cuda_stream=cur_stream[0])
+    )
+    plain_calls = []
+    monkeypatch.setattr(
+        qsa_metadata,
+        "_plain_block_offsets_copy",
+        lambda m, b: plain_calls.append(cur_stream[0]) or True,
+    )
+    copy_calls = []
+    monkeypatch.setattr(
+        qsa_metadata, "triton_qsa_copy_block_offsets", lambda **kw: copy_calls.append(kw)
+    )
+    key_box = [((5, 3), (4, 2))]
+    md.kv_cache_manager = SimpleNamespace(
+        _stream=SimpleNamespace(cuda_stream=101),
+        batch_block_table_key=lambda req_ids: key_box[0],
+        host_kv_cache_block_offsets=torch.zeros((1, 2, 2, 16), dtype=torch.int32),
+        index_mapper=SimpleNamespace(
+            get_copy_index=lambda *a: torch.zeros((2,), dtype=torch.int32)
+        ),
+        index_scales=torch.ones((1,), dtype=torch.int32),
+        kv_offset=torch.zeros((1,), dtype=torch.int32),
+    )
+    md.kv_cache_block_offsets = torch.zeros((1, 2, 2, 16), dtype=torch.int32)
+    md.qsa_block_table = torch.zeros((2, 16), dtype=torch.int32)
+    md._qsa_attention_pool_id = 0
+    md._qsa_page_index_scale = 1
+
+    # Matching stream: populates cache and runs fused copy.
+    assert md._copy_changed_block_offsets(md._steady_block_table_keys) == (True, False)
+    assert len(plain_calls) == 1 and len(copy_calls) == 1
+
+    # Switched stream: must decline despite cached True.
+    cur_stream[0] = 202
+    key_box[0] = ((6, 4), (4, 2))
+    assert md._copy_changed_block_offsets(md._steady_block_table_keys) == (False, False)
+    assert len(copy_calls) == 1
+
+    # Back on matching stream: cached True works again without recomputing structural check.
+    cur_stream[0] = 101
+    assert md._copy_changed_block_offsets(md._steady_block_table_keys) == (True, False)
+    assert len(plain_calls) == 1 and len(copy_calls) == 2
+
+
+@pytest.mark.cpu_only
+def test_truncation_respects_spec_full_width_and_key_block_counts(monkeypatch):
+    """Speculative metadata must keep full-width staging (`live_width=None`), and non-speculative
+    truncation must never drop columns below `max(key[r][0])`."""
+    md = _metadata(QsaRuntimePolicy(steady_decode=True, steady_replay_gap=True), draft=False)
+    md.beam_width = 1
+    md._seq_lens = torch.ones((2,), dtype=torch.int32)
+    md.request_ids = [3, 4]
+    seen_lw = []
+    monkeypatch.setattr(qsa_metadata, "_QSA_COPY_INCR", False)
+    monkeypatch.setattr(qsa_metadata, "_QSA_COPY_TRUNC", True)
+    monkeypatch.setattr(qsa_metadata, "_plain_block_offsets_copy", lambda *a: True)
+    monkeypatch.setattr(
+        qsa_metadata,
+        "triton_qsa_copy_block_offsets",
+        lambda **kw: seen_lw.append(kw["live_width"]),
+    )
+    key = ((200, 7), (10, 2))
+    md.kv_cache_manager = SimpleNamespace(
+        tokens_per_block=32,
+        batch_block_table_key=lambda req_ids: key,
+        host_kv_cache_block_offsets=torch.zeros((1, 2, 2, 256), dtype=torch.int32),
+        index_mapper=SimpleNamespace(
+            get_copy_index=lambda *a: torch.zeros((2,), dtype=torch.int32)
+        ),
+        index_scales=torch.ones((1,), dtype=torch.int32),
+        kv_offset=torch.zeros((1,), dtype=torch.int32),
+    )
+    md.kv_cache_block_offsets = torch.zeros((1, 2, 2, 256), dtype=torch.int32)
+    md.qsa_block_table = torch.zeros((2, 256), dtype=torch.int32)
+    md._qsa_attention_pool_id = 0
+    md._qsa_page_index_scale = 1
+
+    # Speculative decoding requires full width (live_width=None).
+    md.is_spec_decoding_enabled = True
+    md._steady_block_table_keys = (((1, 0), (1, 0)), None)
+    assert md._copy_changed_block_offsets(md._steady_block_table_keys, kv_lens=[32, 32]) == (
+        True,
+        False,
+    )
+    assert seen_lw[-1] is None
+
+    # Non-speculative truncation must still cover key's max block count (200 -> rounded to 208).
+    md.is_spec_decoding_enabled = False
+    md._steady_block_table_keys = (((1, 0), (1, 0)), None)
+    assert md._copy_changed_block_offsets(md._steady_block_table_keys, kv_lens=[32, 32]) == (
+        True,
+        False,
+    )
+    assert seen_lw[-1] == 208
+
+
+@_CUDA
+def test_copy_block_offsets_rejects_pageable_changed_seqs_and_stages_on_cuda(monkeypatch):
+    """Pageable CPU `changed_seqs` is rejected by `triton_qsa_copy_block_offsets`, and
+    `_copy_changed_block_offsets` stages `changed_seqs` on CUDA when `prefer_pinned()` is False."""
+    host = torch.zeros((1, 4, 2, 16), dtype=torch.int32).pin_memory()
+    dst = torch.zeros((1, 4, 2, 16), dtype=torch.int32, device="cuda")
+    idx = torch.arange(2, dtype=torch.int32).pin_memory()
+    scales = torch.ones(1, dtype=torch.int32).pin_memory()
+    offset = torch.zeros(1, dtype=torch.int32).pin_memory()
+    pageable_chg = torch.tensor([0], dtype=torch.int32)
+    assert not pageable_chg.is_pinned() and not pageable_chg.is_cuda
+    with pytest.raises(ValueError, match="changed_seqs"):
+        triton_qsa_copy_block_offsets(
+            host_block_offsets=host,
+            block_offsets=dst,
+            copy_index=idx,
+            index_scales=scales,
+            kv_offset=offset,
+            num_seqs=2,
+            changed_seqs=pageable_chg,
+        )
+
+    # With prefer_pinned() == False (e.g. Confidential Compute), metadata stages changed_seqs on CUDA.
+    md = _metadata(QsaRuntimePolicy(steady_decode=True, steady_replay_gap=True), draft=False)
+    md.beam_width = 1
+    md._seq_lens = torch.ones((2,), dtype=torch.int32)
+    md.request_ids = [3, 4]
+    md._steady_block_table_keys = (((8, 0), (8, 0)), None)
+    md._qsa_prev_req_ids = [(3, 4), None]
+    seen_chg = []
+    orig_copy = qsa_metadata.triton_qsa_copy_block_offsets
+
+    def _capture(**kw):
+        seen_chg.append(kw["changed_seqs"])
+        return orig_copy(**kw)
+
+    monkeypatch.setattr(qsa_metadata, "_QSA_COPY_INCR", True)
+    monkeypatch.setattr(qsa_metadata, "prefer_pinned", lambda: False)
+    monkeypatch.setattr(qsa_metadata, "_plain_block_offsets_copy", lambda *a: True)
+    monkeypatch.setattr(qsa_metadata, "triton_qsa_copy_block_offsets", _capture)
+    md.kv_cache_manager = SimpleNamespace(
+        batch_block_table_key=lambda req_ids: ((9, 1), (8, 0)),
+        host_kv_cache_block_offsets=host,
+        index_mapper=SimpleNamespace(get_copy_index=lambda *a: idx),
+        index_scales=scales,
+        kv_offset=offset,
+    )
+    md.kv_cache_block_offsets = dst
+    md.qsa_block_table = torch.zeros((4, 16), dtype=torch.int32, device="cuda")
+    md._qsa_attention_pool_id = 0
+    md._qsa_page_index_scale = 1
+    assert md._copy_changed_block_offsets(md._steady_block_table_keys) == (True, False)
+    torch.cuda.synchronize()
+    assert len(seen_chg) == 1 and seen_chg[0] is not None
+    assert seen_chg[0].is_cuda and seen_chg[0].device == dst.device and seen_chg[0].tolist() == [0]

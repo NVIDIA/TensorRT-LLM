@@ -401,11 +401,23 @@ class QSAAttentionMetadata(TrtllmAttentionMetadata):
 
     def prepare(self) -> None:
         """Refresh host decisions, then rebuild graph-stable device mappings."""
+        self._qsa_prev_req_ids = [None, None]
         super().prepare()
         if not self.qsa_has_local_layers:
             return
         self._refresh_qsa_speculative_snapshot_state()
         self._refresh_qsa_device_state()
+
+    def _needs_full_block_offsets(self) -> bool:
+        """Whether speculative consumers require full-width block-offset staging."""
+        kv_cache_params = getattr(self, "kv_cache_params", None)
+        runtime_features = getattr(self, "runtime_features", None)
+        return (
+            self.draft_kv_cache_manager is not None
+            or bool(getattr(self, "is_spec_decoding_enabled", False))
+            or bool(getattr(kv_cache_params, "num_extra_kv_tokens", 0))
+            or bool(getattr(runtime_features, "has_speculative_draft_tokens", False))
+        )
 
     @property
     def supports_steady_decode_step(self) -> bool:
@@ -431,6 +443,7 @@ class QSAAttentionMetadata(TrtllmAttentionMetadata):
         before any reader (the overlap scheduler's KV-length correction and ``on_update_kv_lens``, or a
         decode prologue that writes it)."""
         if not self.qsa_policy.steady_decode:
+            self._qsa_prev_req_ids = [None, None]
             super().prepare_steady_decode_step(kv_lens, prompt_lens)
             return
         replay_gap = (
@@ -440,19 +453,28 @@ class QSAAttentionMetadata(TrtllmAttentionMetadata):
             and self.num_contexts == 0
         )
         last = tuple(self._steady_block_table_keys)
-        fused = self._copy_changed_block_offsets(last, kv_lens) if replay_gap else (False, False)
+        if replay_gap:
+            fused = self._copy_changed_block_offsets(last, kv_lens)
+        else:
+            self._qsa_prev_req_ids = [None, None]
+            fused = (False, False)
         super().prepare_steady_decode_step(kv_lens, prompt_lens)
         if not self.qsa_has_local_layers:
             return
         new = tuple(self._steady_block_table_keys)
+        prev_rids = getattr(self, "_qsa_prev_req_ids", None)
         self._refresh_qsa_speculative_snapshot_state()
         if (new[0] is None or new[0] != last[0]) and not fused[0]:
+            if prev_rids is not None:
+                prev_rids[0] = None
             self._refresh_qsa_block_table()
         if (
             self.draft_kv_cache_manager is not None
             and (new[1] is None or new[1] != last[1])
             and not fused[1]
         ):
+            if prev_rids is not None:
+                prev_rids[1] = None
             self._refresh_qsa_draft_block_table()
         if not replay_gap:
             self._refresh_qsa_token_mapping()
@@ -490,6 +512,11 @@ class QSAAttentionMetadata(TrtllmAttentionMetadata):
         for i, (manager, block_offsets, table) in enumerate(zip(managers, offsets, tables)):
             if manager is None or table is None:
                 continue
+            # Check the active CUDA stream outside the cache on every step so a
+            # stream switch cannot bypass stream equality via a cached True.
+            mgr_stream = getattr(getattr(manager, "_stream", None), "cuda_stream", None)
+            if mgr_stream is not None and mgr_stream != torch.cuda.current_stream().cuda_stream:
+                continue
             cache_k = (
                 id(manager),
                 tuple(block_offsets.shape) if block_offsets is not None else None,
@@ -522,11 +549,23 @@ class QSAAttentionMetadata(TrtllmAttentionMetadata):
                 _prev_rids = [None, None]
                 self._qsa_prev_req_ids = _prev_rids
             _cur_rids = tuple(self.request_ids)
+            _key_has_block_counts = (
+                isinstance(key, tuple)
+                and len(key) == num_seqs
+                and all(isinstance(k, tuple) and len(k) > 0 and isinstance(k[0], int) for k in key)
+            )
+            _last_has_block_counts = (
+                isinstance(last[i], tuple)
+                and len(last[i]) == num_seqs
+                and all(
+                    isinstance(k, tuple) and len(k) > 0 and isinstance(k[0], int) for k in last[i]
+                )
+            )
             if (
                 _QSA_COPY_INCR
-                and last[i] is not None
                 and _prev_rids[i] == _cur_rids
-                and len(key) == len(last[i]) == num_seqs
+                and _key_has_block_counts
+                and _last_has_block_counts
             ):
                 _chg = [r for r in range(num_seqs) if key[r] != last[i][r]]
                 if _chg:
@@ -549,15 +588,50 @@ class QSAAttentionMetadata(TrtllmAttentionMetadata):
                             ]
                             self._qsa_chg_host_bufs = _bufs
                             self._qsa_chg_host_idx = [0, 0]
+                            self._qsa_chg_dev_bufs = None
                         _slot = self._qsa_chg_host_idx[i]
                         self._qsa_chg_host_idx[i] = (_slot + 1) & 15
                         _b = _bufs[i][_slot]
                         for _ci, _rv in enumerate(_chg):
                             _b[_ci] = _rv
                         _chg_t = _b[: len(_chg)]
-            if _lw is None and _QSA_COPY_TRUNC and kv_lens is not None and len(kv_lens) > 0:
+                        # Triton dereferences changed_seqs on the GPU; when pinned
+                        # host memory is unavailable (e.g. Confidential Compute),
+                        # stage the slice onto a CUDA buffer on block_offsets.device.
+                        if block_offsets.is_cuda and not _chg_t.is_pinned():
+                            _dev_bufs = getattr(self, "_qsa_chg_dev_bufs", None)
+                            if (
+                                _dev_bufs is None
+                                or _dev_bufs[0][0].shape[0] < _b.shape[0]
+                                or _dev_bufs[0][0].device != block_offsets.device
+                            ):
+                                _dev_bufs = [
+                                    [
+                                        torch.empty(
+                                            (_b.shape[0],),
+                                            dtype=torch.int32,
+                                            device=block_offsets.device,
+                                        )
+                                        for _ in range(16)
+                                    ]
+                                    for _ in range(2)
+                                ]
+                                self._qsa_chg_dev_bufs = _dev_bufs
+                            _db = _dev_bufs[i][_slot][: len(_chg)]
+                            _db.copy_(_chg_t)
+                            _chg_t = _db
+            if (
+                _lw is None
+                and _QSA_COPY_TRUNC
+                and not self._needs_full_block_offsets()
+                and kv_lens is not None
+                and len(kv_lens) > 0
+            ):
                 _tpb = max(1, int(getattr(manager, "tokens_per_block", 32)))
                 _lw = ((int(max(kv_lens)) + 128 + _tpb - 1) // _tpb + 15) & ~15
+                if _key_has_block_counts:
+                    _max_key_blocks = max(k[0] for k in key)
+                    _lw = max(_lw, (_max_key_blocks + 15) & ~15)
             triton_qsa_copy_block_offsets(
                 host_block_offsets=manager.host_kv_cache_block_offsets,
                 block_offsets=block_offsets,

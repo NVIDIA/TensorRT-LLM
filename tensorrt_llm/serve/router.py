@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import asyncio
+import math
 import sys
 import time
 from abc import ABC, abstractmethod
@@ -1933,10 +1934,12 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
         if new_conversation_follow not in ("specific", "always"):
             raise ValueError("new_conversation_follow must be 'specific' or "
                              f"'always', got {new_conversation_follow!r}")
-        if active_kv_ttl_s < 0:
-            raise ValueError("active_kv_ttl_s must be >= 0")
-        if active_kv_inflight_weight < 0:
-            raise ValueError("active_kv_inflight_weight must be >= 0")
+        if not math.isfinite(active_kv_ttl_s) or active_kv_ttl_s < 0:
+            raise ValueError("active_kv_ttl_s must be a finite number >= 0")
+        if (not math.isfinite(active_kv_inflight_weight)
+                or active_kv_inflight_weight < 0):
+            raise ValueError(
+                "active_kv_inflight_weight must be a finite number >= 0")
         self._active_kv_ttl_s = float(active_kv_ttl_s)
         self._active_kv_inflight_weight = float(active_kv_inflight_weight)
         self._active_kv_convs: OrderedDict[str, tuple[str, int,
