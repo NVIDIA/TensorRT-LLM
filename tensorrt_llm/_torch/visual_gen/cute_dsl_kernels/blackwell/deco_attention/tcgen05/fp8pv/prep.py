@@ -314,7 +314,8 @@ def run(
         rows_q = rows_k = gmax
     elif grams is not None:
         rows_q = rows_k = grams
-    two_row_sets = rows_k is not rows_q
+    # one row tensor on sequences of two lengths is read once per operand: each clamps a row to its own sequence
+    two_row_sets = rows_k is not rows_q or (eig and grams is None and SK != SQ)
     nk, rows_k_addr = (rows_k.shape[-1], rows_k.data_ptr()) if two_row_sets else (0, 0)
     rows_mode = None if lens is None else (eig and rows_q.dim() == 2, eig and map_rows)
     # The V scan runs beside the eigensolver CTAs, V_CTAS_PER_SM per SM. A pass of at most V_SMALL_PASS_BYTES per
