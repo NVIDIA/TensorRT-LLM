@@ -27,9 +27,8 @@ from tensorrt_llm._torch.speculative.spec_sampler_base import SpecSampler
 def test_multistep_reservation_uses_graph_boundary_and_rolls_back_rank_failure(
     threshold, peer_reserved, expected
 ):
-    graphs = object.__new__(CUDAGraphRunner)
-    graphs._configured_seq_len_threshold = threshold
-    graphs.sparse_config = None
+    graphs = Mock(spec_set=CUDAGraphRunner)
+    graphs.short_long_seq_len_threshold = threshold
     request = SimpleNamespace(
         state=LlmRequestState.GENERATION_IN_PROGRESS,
         is_dummy=False,
