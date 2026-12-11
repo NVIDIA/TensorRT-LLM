@@ -425,9 +425,18 @@ def job_spec_from_script(name: str, text: str, submitted: float = 0.0) -> JobSpe
     return spec
 
 
+#: MPI/PRTE configuration settings (MCA parameters and root-container permissions) that do not
+#: attach a child process to the outer Slurm/PMIx allocation.
+_MPI_CONFIG_KEPT = re.compile(r"^(OMPI_ALLOW_|PRTE_ALLOW_|OMPI_MCA_|PMIX_MCA_|PRTE_MCA_)")
+
+
 def scrub_environment(env: Mapping[str, str]) -> dict[str, str]:
     """``env`` without the variables that attach a process to the allocation's MPI job."""
-    return {k: v for k, v in env.items() if not SCRUB_PATTERN.match(k)}
+    return {
+        k: v
+        for k, v in env.items()
+        if not SCRUB_PATTERN.match(k) or _MPI_CONFIG_KEPT.match(k)
+    }
 
 
 #: What a lead keeps of the allocation in the jobs it runs: the job's identity.

@@ -63,16 +63,27 @@ SINGLE_PROCESS_WORKER_ENV = "TLLM_WORKER_USE_SINGLE_PROCESS"
 MPI_SETTINGS_KEPT: tuple[str, ...] = (
     "OMPI_ALLOW_RUN_AS_ROOT",
     "OMPI_ALLOW_RUN_AS_ROOT_CONFIRM",
+    "PRTE_ALLOW_RUN_AS_ROOT",
+    "PRTE_ALLOW_RUN_AS_ROOT_CONFIRM",
 )
 #: The prefixes of MPI variables a run's environment may declare and keep through the scrub.
-_DECLARED_MPI_PREFIXES: tuple[str, ...] = ("OMPI_MCA_", "PMIX_MCA_", "OMPI_ALLOW_")
+_DECLARED_MPI_PREFIXES: tuple[str, ...] = (
+    "OMPI_MCA_",
+    "PMIX_MCA_",
+    "PRTE_MCA_",
+    "OMPI_ALLOW_",
+    "PRTE_ALLOW_",
+)
 
 
 def single_task_scrub(keep: Sequence[str] = ()) -> str:
     """The shell loop that unsets the MPI bootstrap environment, but ``keep`` and the settings."""
     kept = ["SLURM_PROCID", "SLURM_LOCALID", *MPI_SETTINGS_KEPT, *sorted(set(keep))]
     tests = " && ".join(f'[ "$v" != {name} ]' for name in dict.fromkeys(kept))
-    return f'for v in ${{!PMI@}} ${{!PMIX@}} ${{!MPI@}} ${{!OMPI@}} ${{!SLURM@}}; do {tests} && unset "$v"; done'
+    return (
+        "for v in ${!PMI@} ${!PMIX@} ${!PRTE@} ${!MPI@} ${!OMPI@} ${!SLURM@}; "
+        f'do {tests} && unset "$v"; done'
+    )
 
 
 SINGLE_TASK_MPI_SCRUB = single_task_scrub()

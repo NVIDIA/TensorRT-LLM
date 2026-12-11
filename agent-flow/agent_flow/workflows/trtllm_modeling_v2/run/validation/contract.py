@@ -376,6 +376,51 @@ def _for_unit(value: Any, unit: str, others: set[str]) -> list[Any]:
     return ["run", value]
 
 
+#: Infrastructure, transport, and cache variables in ``environment.env`` that
+#: move files or configure MPI/fabric without changing what a model computes.
+_INFRA_ENV_NAMES = frozenset(
+    {
+        "CLAUDE_CODE_TMPDIR",
+        "CUDA_CACHE_PATH",
+        "HF_DATASETS_CACHE",
+        "HF_DATASETS_OFFLINE",
+        "HF_HOME",
+        "HF_HUB_OFFLINE",
+        "HOME",
+        "LLM_MODELS_ROOT",
+        "PATH",
+        "PIP_CACHE_DIR",
+        "PYTHONNOUSERSITE",
+        "TMPDIR",
+        "TORCH_EXTENSIONS_DIR",
+        "TRITON_CACHE_DIR",
+        "XDG_CACHE_HOME",
+    }
+)
+_INFRA_ENV_PREFIXES = (
+    "FI_",
+    "NCCL_",
+    "OMPI_",
+    "PMI_",
+    "PMIX_",
+    "PRTE_",
+    "SLURM_",
+    "UCX_",
+)
+
+
+def _semantic_env(env: Any) -> dict[str, Any] | None:
+    """``environment.env`` without pure infrastructure, transport, and cache settings."""
+    if not isinstance(env, Mapping):
+        return None
+    kept = {
+        str(k): v
+        for k, v in env.items()
+        if str(k) not in _INFRA_ENV_NAMES and not str(k).startswith(_INFRA_ENV_PREFIXES)
+    }
+    return kept or None
+
+
 def check_inputs(
     task_data: Mapping[str, Any],
     test: verification_mod.Test,
@@ -424,7 +469,7 @@ def check_inputs(
         "parallel": task_data.get("parallel"),
         "runtime": resolve_runtime(task_data, unit),
         "accuracy": entries,
-        "env": environment.get("env") if isinstance(environment, Mapping) else None,
+        "env": _semantic_env(environment.get("env")) if isinstance(environment, Mapping) else None,
         "variant": variants_mod.variants(task_data).get(unit),
     }
     if test.whole_model:

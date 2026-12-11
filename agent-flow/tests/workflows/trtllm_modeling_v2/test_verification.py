@@ -260,6 +260,29 @@ def test_a_changed_entry_changes_the_check_and_its_purpose_does_not(tmp_path):
     assert first["core:e2e@tep4"].inputs == second["core:e2e@tep4"].inputs
 
 
+def test_transport_and_cache_env_settings_do_not_invalidate_check_inputs(tmp_path):
+    base_spec = _spec(tmp_path)
+    first = _contract(_load(tmp_path, base_spec))
+
+    infra_spec = _spec(tmp_path)
+    infra_spec["environment"]["env"].update(
+        {
+            "OMPI_MCA_btl_tcp_if_include": "bond0",
+            "PRTE_ALLOW_RUN_AS_ROOT": "1",
+            "PMIX_MCA_gds": "hash",
+            "TMPDIR": "/var/tmp/run",
+            "PIP_CACHE_DIR": "/scratch/pip",
+        }
+    )
+    with_infra = _contract(_load(tmp_path, infra_spec))
+    assert with_infra["core:e2e@tep4"].inputs == first["core:e2e@tep4"].inputs
+
+    semantic_spec = _spec(tmp_path)
+    semantic_spec["environment"]["env"]["TRTLLM_HY4F_ENGRAM_HOST_TABLE"] = "rank"
+    with_semantic = _contract(_load(tmp_path, semantic_spec))
+    assert with_semantic["core:e2e@tep4"].inputs != first["core:e2e@tep4"].inputs
+
+
 def test_the_bring_up_holds_the_flows_own_engine_checks_only(tmp_path):
     tests = _tests()
     tests["core"]["routing"]["stage"] = "landing"

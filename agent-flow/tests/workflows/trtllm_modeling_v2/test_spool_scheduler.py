@@ -860,8 +860,31 @@ def test_every_command_scrubs_the_allocations_launcher_environment():
         assert f"-u {name}" in command, name
     assert command.index(MULTI_TASK_SLURM_SCRUB) < command.index("mpirun")
     single = env.command("/p probe.py", single_process=True)
-    assert "${!PMIX@}" in single
+    assert "${!PMIX@}" in single and "${!PRTE@}" in single
+    assert "PRTE_ALLOW_RUN_AS_ROOT" in single
     assert "exec /p probe.py" in single
+
+    scrubbed = _spool_scheduler_scheduler.scrub_environment(
+        {
+            "PMIX_NAMESPACE": "slurm.pmix.1.0",
+            "PRTE_LAUNCHED": "1",
+            "OMPI_COMM_WORLD_SIZE": "4",
+            "SLURM_PROCID": "0",
+            "OMPI_ALLOW_RUN_AS_ROOT": "1",
+            "PRTE_ALLOW_RUN_AS_ROOT": "1",
+            "PRTE_ALLOW_RUN_AS_ROOT_CONFIRM": "1",
+            "OMPI_MCA_btl_tcp_if_include": "bond0",
+            "PMIX_MCA_gds": "hash",
+        }
+    )
+    assert scrubbed == {
+        "OMPI_ALLOW_RUN_AS_ROOT": "1",
+        "PRTE_ALLOW_RUN_AS_ROOT": "1",
+        "PRTE_ALLOW_RUN_AS_ROOT_CONFIRM": "1",
+        "OMPI_MCA_btl_tcp_if_include": "bond0",
+        "PMIX_MCA_gds": "hash",
+    }
+    assert not _spool_scheduler_scheduler.is_mpi_attached(scrubbed)
 
 
 def test_spool_exports_preserve_shell_quotes():
