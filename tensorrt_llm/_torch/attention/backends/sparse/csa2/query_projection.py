@@ -662,21 +662,19 @@ class FP8QueryGemmRunner(TunableRunner):
     kernel_cache: ClassVar[dict] = _COMPILED
     primes_cached_tactics: ClassVar[bool] = True
 
-    def __init__(self, with_amax: bool, positions_dtype: torch.dtype) -> None:
+    def __init__(
+        self, with_amax: bool, positions_dtype: torch.dtype, *, high_tactic: bool = False
+    ) -> None:
         self.with_amax = with_amax
         self.positions_dtype = positions_dtype
+        self.high_tactic = high_tactic and not with_amax
 
     def unique_id(self) -> tuple[bool, torch.dtype]:
         return (self.with_amax, self.positions_dtype)
 
-    def _high_tactic_supported(self, activation: torch.Tensor, weight: torch.Tensor) -> bool:
-        return (
-            not self.with_amax
-            and 1024 <= activation.shape[0] <= 2048
-            and activation.shape[1] == 1280
-            and weight.shape[0] == 32768
-            and get_sm_version() == 103
-        )
+    def tactic_space_key(self) -> tuple[str, ...] | None:
+        # Older builds cannot interpret the High tactic index.
+        return ("sm103_high_qb",) if self.high_tactic else None
 
     def get_valid_tactics(
         self, inputs: list[torch.Tensor], profile: OptimizationProfile | None, **kwargs
@@ -692,9 +690,7 @@ class FP8QueryGemmRunner(TunableRunner):
                 continue
             if tactic.tile == (128, 256) and not is_blackwell_datacenter():
                 continue
-            if idx == _HIGH_QUERY_TACTIC_INDEX and not self._high_tactic_supported(
-                activation, weight
-            ):
+            if idx == _HIGH_QUERY_TACTIC_INDEX and not self.high_tactic:
                 continue
             valid.append(idx)
         return valid
@@ -717,9 +713,7 @@ class FP8QueryGemmRunner(TunableRunner):
             )
             if self.with_amax and amax is None:
                 amax = torch.zeros(1, dtype=torch.int32, device=activation.device)
-        if tactic == _HIGH_QUERY_TACTIC_INDEX and not self._high_tactic_supported(
-            activation, weight
-        ):
+        if tactic == _HIGH_QUERY_TACTIC_INDEX and (not self.high_tactic or amax is not None):
             tactic = -1
         if tactic == -1:
             tile = _fp8_query_tile(m, n)
@@ -839,7 +833,8 @@ def fp8_query_gemm(
         from tensorrt_llm._torch.modules.linear import _FLASHINFER_MXFP8_AUTOTUNE_ACTIVE
 
         tune = _FLASHINFER_MXFP8_AUTOTUNE_ACTIVE.get() or AutoTuner.get().is_tuning_mode
-    runner = FP8QueryGemmRunner(amax is not None, positions.dtype)
+    high_tactic = 1024 <= m <= 2048 and (k, n) == (1280, 32768) and get_sm_version() == 103
+    runner = FP8QueryGemmRunner(amax is not None, positions.dtype, high_tactic=high_tactic)
     inputs = [activation, activation_scale, weight, weight_scale, alpha, positions, cos_sin]
     tuner = AutoTuner.get()
     if tune:

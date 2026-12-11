@@ -605,15 +605,16 @@ def mxfp8_query_gemm(
         from tensorrt_llm._torch.modules.mxfp8_cublaslt import supports_cublaslt_qb
 
         if supports_cublaslt_qb(activation, weight):
-            runner = CSA2QbMXFP8GemmRunner(torch.bfloat16, (*backends, "cublaslt"))
-            inputs = [activation, scales, weight, weight_scale]
-            tuner = AutoTuner.get()
-            tune = tuner.is_tuning_mode or flashinfer_mxfp8_autotune_active()
-            with autotune(tune_mode=tune, skip_dynamic_tuning_buckets=True, quiet=True):
-                _, tactic = tuner.choose_one(
-                    CSA2_QB_MXFP8_AUTOTUNED_OP, [runner], runner.tuning_config, inputs
-                )
-            return runner(inputs, tactic=tactic)
+            backends = (*backends, "cublaslt")
+        runner = CSA2QbMXFP8GemmRunner(torch.bfloat16, backends)
+        inputs = [activation, scales, weight, weight_scale]
+        tuner = AutoTuner.get()
+        tune = tuner.is_tuning_mode or flashinfer_mxfp8_autotune_active()
+        with autotune(tune_mode=tune, skip_dynamic_tuning_buckets=True, quiet=True):
+            _, tactic = tuner.choose_one(
+                CSA2_QB_MXFP8_AUTOTUNED_OP, [runner], runner.tuning_config, inputs
+            )
+        return runner(inputs, tactic=tactic)
     return mxfp8_gemm_autotuned(
         activation,
         scales,
