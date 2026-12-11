@@ -295,3 +295,60 @@ class TestConnectorReservationRecomputeCap:
         connector = _reserve(req, local_end=8, offered_end=32, tail=0)
         connector.trim_prefix_reservation.assert_called_once_with(req, 8, 32)
         assert req.context_current_position == 32
+
+
+class TestPromptLogprobsReuseClaimLimit:
+    """Requests returning prompt logprobs must score every prompt token in a
+    forward pass, so their reuse claim is capped to 0 regardless of spec tail
+    or disaggregated context-only mode. Plain return_context_logits requests
+    without prompt_logprobs keep normal prefix reuse."""
+
+    def _mgr(self, *, tail=0, shared_draft_block_width=0, is_draft=False):
+        return SimpleNamespace(
+            _spec_recompute_tail=tail,
+            _shared_draft_block_width=shared_draft_block_width,
+            tokens_per_block=4,
+            is_draft=is_draft,
+        )
+
+    @pytest.mark.parametrize("prompt_logprobs", [0, 2, True, False])
+    @pytest.mark.parametrize("is_context_only", [False, True])
+    @pytest.mark.parametrize("is_draft", [False, True])
+    def test_prompt_logprobs_caps_claim_to_zero(self, prompt_logprobs, is_context_only, is_draft):
+        mgr = self._mgr(tail=0, is_draft=is_draft)
+        req = SimpleNamespace(
+            prompt_len=32,
+            is_dummy=False,
+            is_context_only_request=is_context_only,
+            py_return_context_logits=True,
+            py_prompt_logprobs=prompt_logprobs,
+        )
+        assert KVCacheManagerV2.context_reuse_claim_limit(mgr, req) == 0
+
+    def test_dummy_request_is_not_capped_for_prompt_logprobs(self):
+        mgr = self._mgr(tail=0)
+        req = SimpleNamespace(
+            prompt_len=32,
+            is_dummy=True,
+            is_context_only_request=False,
+            py_return_context_logits=True,
+            py_prompt_logprobs=0,
+        )
+        assert KVCacheManagerV2.context_reuse_claim_limit(mgr, req) is None
+
+    @pytest.mark.parametrize("return_context_logits", [False, True])
+    @pytest.mark.parametrize("prompt_logprobs", [None, -1])
+    def test_request_without_prompt_logprobs_keeps_reuse_and_spec_tail(
+        self, return_context_logits, prompt_logprobs
+    ):
+        mgr_no_tail = self._mgr(tail=0)
+        mgr_with_tail = self._mgr(tail=6)
+        req = SimpleNamespace(
+            prompt_len=13,
+            is_dummy=False,
+            is_context_only_request=False,
+            py_return_context_logits=return_context_logits,
+            py_prompt_logprobs=prompt_logprobs,
+        )
+        assert KVCacheManagerV2.context_reuse_claim_limit(mgr_no_tail, req) is None
+        assert KVCacheManagerV2.context_reuse_claim_limit(mgr_with_tail, req) == 4

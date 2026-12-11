@@ -106,8 +106,8 @@ class Fp4BlockScaleMoeRunner(OpWrapper):
     `topk_weights` the combine weights, neither renormalized here. This rank
     answers for `[local_expert_offset, local_expert_offset + local_num_experts)`
     and contributes zero for every other id, so an expert-parallel split is N
-    calls whose outputs sum -- which is what the deepseek default target does
-    under moe_ep, one call per rank over its window; qwen4_exp makes one call
+    calls whose outputs sum. The DeepSeek default target uses this decomposition
+    through its shared NVFP4 adapter. qwen4_exp makes one call
     over its whole expert stack, Mistral Large 4's tep4
     deployment one call per rank over its 32-wide window, Mistral Large 4's dep4
     deployment the same per-rank call over the four ranks' gathered tokens, and
@@ -128,12 +128,9 @@ class Fp4BlockScaleMoeRunner(OpWrapper):
 
     ARCHS = frozenset({Arch.SM_100, Arch.SM_103})
 
-    # DeepSeek-R1-0528's routed geometry. The deepseek default target makes one
-    # call per rank over its moe_ep window at its moe_tp slice of the
-    # intermediate (dep4 with moe ep4: a 64-wide window at the full 2048; tp8:
-    # all 256 experts at 256), so the window cells here and the
-    # intermediate-slice ones in this entry's test are the shapes it runs, and the
-    # full stack is the single-rank one.
+    # This entry covers the full bank and expert windows at the R1 geometry.
+    # The DeepSeek target certifies its TP slices and static EPLB placements
+    # through trtllm_gen_nvfp4_moe.
     R1 = dict(hidden=7168, intermediate=2048, num_experts=256, top_k=8)
 
     CELLS: tuple[Cell, ...] = (
@@ -169,7 +166,16 @@ class Fp4BlockScaleMoeRunner(OpWrapper):
     a cooperative kernel (driven to 131072 rows at 128 experts).
 
     `act_type` 0 (SwiGlu) only. `gemm1_bias`, `gemm1_alpha`, `gemm1_beta`,
-    `gemm1_clamp_limit` and `gemm2_bias` are `None`. `hidden_states_scale` is
+    `gemm1_clamp_limit` and `gemm2_bias` are `None` at every cell above.
+
+    `gemm1_clamp_limit` is in accumulator units. The kernel clamps the FC1
+    accumulator, before `output1_scale_gate_scalar[e]` turns it into real
+    values. A model whose checkpoint defines the clamp in real units (a SwiGLU
+    limit `L`: up clamped to `[-L, L]`, gate to at most `L`) passes
+    `L / output1_scale_gate_scalar` per local expert; passing `L` itself
+    clamps at a different value than the checkpoint defines.
+    `test_gemm1_clamp_limit_is_in_accumulator_units` pins the unit on random
+    weights. `hidden_states_scale` is
     the linear (unswizzled) e4m3 block-scale layout, one scale per 16 elements
     of each row.
 

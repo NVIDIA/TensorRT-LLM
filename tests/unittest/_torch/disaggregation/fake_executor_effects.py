@@ -3,8 +3,8 @@
 """Stateful fake of the executor side of the coordinator's interfaces.
 
 Records what the coordinator asked the executor to do, in order, so tests can
-assert on outcomes (which requests were terminated, which responses were
-staged, which failed) rather than on call shapes.
+assert on requested effects and their ordering. A recorded termination is a
+teardown request; this fake does not model the executor's outstanding owners.
 """
 
 from typing import Collection, List, Optional, Sequence, Tuple

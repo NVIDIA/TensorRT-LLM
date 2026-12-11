@@ -20,7 +20,6 @@ _VISUAL_GEN_SERVICES = {
     "checkpoints.WeightLoader",
     "config.DiffusionModelConfig",
     "config.DiffusionPipelineConfig",
-    "config.create_attention_metadata_state",
     "cuda_graph_runner.resolved_extra_key",
     "mapping.VisualGenMapping",
     "models.modeling.BaseDiffusionModel",
@@ -41,18 +40,15 @@ _SHARED_SERVICES = {f"{_VG}.{name}" for name in _VISUAL_GEN_SERVICES} | {
     f"{_TORCH}.autotuner.TunableRunner",
     f"{_TORCH}.autotuner.TuningConfig",
     f"{_TORCH}.cute_dsl_utils.IS_CUTLASS_DSL_AVAILABLE",
-    f"{_TORCH}.cute_dsl_utils.IS_CUTLASS_DSL_RUBIN_AVAILABLE",
     f"{_TORCH}.distributed.AllReduce",
     f"{_TORCH}.flashinfer_utils.IS_FLASHINFER_AVAILABLE",
     f"{_TORCH}.utils.get_last_power_of_2_num_tokens_buckets",
-    f"{_TORCH}.utils.get_model_extra_attrs",
     f"{_TORCH}.utils.last_positive_power_of_2",
     f"{_V2}._native.load_native_op",
     "tensorrt_llm._utils.get_sm_version",
     "tensorrt_llm._utils.is_sm_100f",
     "tensorrt_llm._utils.mpi_disabled",
     "tensorrt_llm.bindings.internal.thop.BufferKind",
-    "tensorrt_llm.bindings.ipc_nvls_supported",
     "tensorrt_llm.functional.AllReduceStrategy",
     "tensorrt_llm.inputs.utils.load_image",
     "tensorrt_llm.logger.logger",
@@ -75,12 +71,12 @@ _PRIMTS = f"{_TORCH}.attention.backends.prims_ts"
 _VG_CUTE = f"{_VG}.cute_dsl_kernels"
 _SPARSE_KERNEL = f"{_VG_CUTE}.blackwell.video_sparse_attention"
 _H3_PROVIDERS = {
-    "components/trtllm_attention_prims.py": {
+    "components/attention_adapters/fmha_registry.py": {
         f"{_TORCH}.attention.backends.fmha.registry.FMHA_LIB_GROUPS",
         f"{_TORCH}.attention.backends.fmha.registry.FMHA_LIBS",
         f"{_TORCH}.attention.backends.fmha.registry.get_enabled_fmha_lib_classes",
     },
-    "components/linear.py": {
+    "components/linear_strategies.py": {
         f"{_TORCH}.modules.low_m_gemm.low_m_gemm_dispatcher",
         f"{_TORCH}.modules.low_m_gemm.low_m_gemm_takes_rows",
     },
