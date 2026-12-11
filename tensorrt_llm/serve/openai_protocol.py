@@ -926,13 +926,15 @@ class CompletionRequest(OpenAIBaseModel):
                            materialize_logit_bias: bool = True,
                            external_engine: bool = False) -> SamplingParams:
         sampling_logprobs = None
-        if self.logprobs:
+        if self.logprobs is not None:
             if backend == "pytorch" or gather_generation_logits:
                 sampling_logprobs = self.logprobs
             elif self.logprobs > 1:
                 raise ValueError(
                     "`logprobs` must be 1 or `gather_generation_logits` must be `True` to use `logprobs` > 1"
                 )
+            elif self.logprobs == 0:
+                sampling_logprobs = 0
 
         # As in the OpenAI API, an echoed prompt reports its logprobs too, on
         # PyTorch, where context logits are available on demand.
