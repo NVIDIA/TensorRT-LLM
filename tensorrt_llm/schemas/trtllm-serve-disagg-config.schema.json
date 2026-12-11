@@ -6660,6 +6660,12 @@
           "description": "The class name of the worker within the module.",
           "title": "Connector Worker Class"
         },
+        "context_only": {
+          "default": false,
+          "description": "Declares a server that only runs context phases, i.e. a disaggregated context server. A connector that transfers KV is then allowed with DSpark speculative decoding: drafts are verified, and rejected, only on the generation server, so the page lists this connector tracks never shrink. Admission rejects, with a per-request error, any request that needs decode; context-only requests and beam-width-one requests with max_tokens=1 are accepted.",
+          "title": "Context Only",
+          "type": "boolean"
+        },
         "control_grace_sec": {
           "default": 60.0,
           "description": "Grace period in seconds for pending ADP KV connector transfers after cancellation or shutdown. Can only shorten the existing transfer deadline. Expiration fails all ADP owners and requires process restart. Unused without attention DP.",
@@ -7514,7 +7520,7 @@
         },
         "fuse_qkv_index_projection": {
           "default": false,
-          "description": "Fuse Q/K/V and index-Q/index-K into one quantized projection. Index-Q is sharded with the KV heads and index-K is replicated. MSA batches also use a horizontal norm/RoPE/cache-insertion producer for prefill, mixed, and CUDA-graph decode execution. The MiniMax-M3-specific path requires the MSA implementation, indexer_kv_dtype='fp8', and an FP8 or NVFP4 main KV cache. With enable_kv_cache_offload, layers with an NVFP4 main KV cache skip the producer and run the unfused norm, RoPE and cache writes.",
+          "description": "Fuse Q/K/V and index-Q/index-K into one quantized projection. Index-Q is sharded with the KV heads and index-K is replicated. MSA batches also use a horizontal norm/RoPE/cache-insertion producer for prefill, mixed, and CUDA-graph decode execution. The MiniMax-M3-specific path requires the MSA implementation, indexer_kv_dtype='fp8' or 'nvfp4', and an FP8 or NVFP4 main KV cache. With enable_kv_cache_offload, layers with an NVFP4 main KV cache skip the producer and run the unfused norm, RoPE and cache writes.",
           "status": "prototype",
           "title": "Fuse Qkv Index Projection",
           "type": "boolean"
@@ -7532,10 +7538,11 @@
         },
         "indexer_kv_dtype": {
           "default": "bf16",
-          "description": "Storage and score-compute dtype for normalized index Q/K. 'fp8' uses unscaled E4M3 values with FP32 score accumulation and is supported only by the MSA implementation.",
+          "description": "Storage and score-compute dtype for normalized index Q/K. 'fp8' uses unscaled E4M3 values with FP32 score accumulation and is supported only by the MSA implementation. 'nvfp4' stores index-K as packed NVFP4 pages (E2M1 with E4M3 16-element scales, no global scale; 72 bytes per token instead of 128) with E4M3 index-Q: decode scores the pages directly, prefill dequantizes them to E4M3 first. It is not exact against 'fp8' (it changes which blocks are selected). It is supported only by the MiniMax-M3.1-Flash Modeling V2 targets on the MSA implementation.",
           "enum": [
             "bf16",
-            "fp8"
+            "fp8",
+            "nvfp4"
           ],
           "status": "prototype",
           "title": "Indexer Kv Dtype",
