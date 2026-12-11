@@ -859,7 +859,7 @@ def _is_1m(spec) -> bool:
 
 
 _CELLS = [
-    pytest.param(c, id=c.why[:60], marks=[pytest.mark.large] if c.spec.get("large") else [])
+    pytest.param(c, id=c.why[:60], marks=[pytest.mark.post_merge] if c.spec.get("large") else [])
     for c in op.CELLS
 ]
 

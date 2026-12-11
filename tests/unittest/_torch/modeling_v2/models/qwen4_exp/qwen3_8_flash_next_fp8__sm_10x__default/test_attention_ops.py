@@ -1528,7 +1528,7 @@ CASES = [
     pytest.param(
         entry, cell, check,
         id=f"{type(entry).__name__}: {cell.why[:44]}",
-        marks=[pytest.mark.high_cuda_memory] if cell.spec.get("large") else [],
+        marks=[pytest.mark.high_cuda_memory, pytest.mark.post_merge] if cell.spec.get("large") else [],
     )
     for entry, cells, check in _ENTRIES
     for cell in cells
@@ -1574,7 +1574,7 @@ _STABLE_CASES = [
     pytest.param(
         check, cell,
         id=f"{name}: {cell.why[:44]}",
-        marks=[pytest.mark.high_cuda_memory] if cell.spec.get("large") else [],
+        marks=[pytest.mark.high_cuda_memory, pytest.mark.post_merge] if cell.spec.get("large") else [],
     )
     for name, cells, check in (
         ("kv_store", qsa_paged_kv_store.CELLS, _stable_kv_store_is_shared),

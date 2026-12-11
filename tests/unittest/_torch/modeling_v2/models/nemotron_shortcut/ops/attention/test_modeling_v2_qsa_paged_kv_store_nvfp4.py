@@ -297,7 +297,9 @@ def _assert_straddles(spec, args) -> None:
 
 # A pool sized to a member's measured page count takes 47 GB of device memory.
 _CELL_PARAMS = [
-    pytest.param(c, marks=pytest.mark.high_cuda_memory) if c.spec.get("large") else c
+    pytest.param(c, marks=[pytest.mark.high_cuda_memory, pytest.mark.post_merge])
+    if c.spec.get("large")
+    else c
     for c in op.CELLS
 ]
 
