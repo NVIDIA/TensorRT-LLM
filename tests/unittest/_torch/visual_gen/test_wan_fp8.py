@@ -1,13 +1,16 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """Wan FP8 paths: TRTLLM per-tensor FP8 attention on the trtllm-gen dense FP8 kernels (SM107),
-static-FP8 WanBlock fusions against the unfused block, and the enable_fp8_block_fusions knob (CPU).
+static-FP8 WanBlock fusions against the unfused block (with the FFN residual handoff, the
+static-FP8 cross-attention and the output-head modulation), their load-time plans, and the
+enable_fp8_lossy_attention knob (CPU).
 """
 
 import json
 import math
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -33,10 +36,18 @@ from tensorrt_llm._torch.visual_gen.config import (
 )
 from tensorrt_llm._torch.visual_gen.models.wan.transformer_wan import (
     WanBlock,
+    WanFfnResidual,
     WanTransformer3DModel,
+    _modulation_kernel_applies,
+    load_cross_attention_q_amax,
+)
+from tensorrt_llm._torch.visual_gen.modules.residual_norm_quant import (
+    ResidualNormMode,
+    residual_norm_quant,
 )
 from tensorrt_llm._torch.visual_gen.pipeline_loader import PipelineLoader
 from tensorrt_llm._utils import get_sm_version
+from tensorrt_llm.logger import logger as trtllm_logger
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.quantization.mode import QuantAlgo
@@ -91,10 +102,10 @@ def _config(backend, quant_attention, fp8=True):
     return config
 
 
-def _block(config):
-    """A WanBlock with seeded weights: blocks built from equal configs are identical."""
+def _block(config, seed=0):
+    """A WanBlock with seeded weights: blocks built from equal configs and seeds are identical."""
     block = WanBlock(config, _layer_idx=0).cuda()
-    g = torch.Generator(device="cuda").manual_seed(0)
+    g = torch.Generator(device="cuda").manual_seed(seed)
 
     def randn(shape, scale):
         """Seeded normal tensor on the GPU."""
@@ -154,15 +165,28 @@ def _inputs(batch, seq, text_len=64, temb_std=TEMB_STD):
         ),
     ],
 )
-def test_fused_block_matches_unfused(backend, quant_attention):
-    """The fused FP8 block matches the unfused block."""
+@pytest.mark.parametrize("lossy_attention", [False, True])
+def test_fused_block_matches_unfused(backend, quant_attention, lossy_attention):
+    """The fused FP8 block matches the unfused block, with or without the lossy attention steps
+    (lossy_attention is the enable_fp8_lossy_attention setup)."""
     block = _block(_config(backend, quant_attention))
     unfused = _block(_config(backend, quant_attention))
     state_keys = set(block.state_dict())
-    assert block.plan_fp8_fusions()
+    assert block.plan_fp8_fusions(lossy_attention=lossy_attention)
     assert block._fp8_block and block.ffn._use_fp8_gelu_fusion
     assert block.attn1._fp8_output == block.attn1._fp8_qkv_producer
-    # Planning registers no new parameters or buffers (to_out's scale stays to_out's own).
+    # The lossy deferred attention rescale is off by default; only the planner with the lossy
+    # attention steps turns it on.
+    dense = getattr(block.attn1.attn, "_dense_fp8", None)
+    if dense is not None:
+        assert dense.defer_rescale == lossy_attention
+        assert not unfused.attn1.attn._dense_fp8.defer_rescale
+    # Static-FP8 cross-attention, with the lossy attention steps, where the cross-attention
+    # backend has static FP8 I/O (cuDNN FP8).
+    assert block.attn2.static_fp8_cross_attention == (
+        lossy_attention and block.attn2.attn.accepts_static_fp8_io()
+    )
+    # Planning registers no new parameters or buffers (the to_out scales stay to_out's own).
     assert set(block.state_dict()) == state_keys
 
     # Batch 2 gives each batch its own modulation rows; the compile test covers batch 1.
@@ -196,9 +220,9 @@ def test_fused_block_matches_unfused(backend, quant_attention):
     ],
 )
 def test_fused_block_compiles(backend, quant_attention, fullgraph):
-    """The fused FP8 block under torch.compile matches eager."""
+    """The fused FP8 block (with the lossy attention steps) under torch.compile matches eager."""
     block = _block(_config(backend, quant_attention))
-    assert block.plan_fp8_fusions()
+    assert block.plan_fp8_fusions(lossy_attention=True)
     x, text, temb, cos, sin = _inputs(1, 1560)
     with torch.no_grad():
         eager = block(x, text, temb, cos, sin)
@@ -219,6 +243,29 @@ def test_per_token_temb_takes_the_unfused_path():
         fused_plan = block(x, text, temb_per_token, cos, sin)
         reference = unfused(x, text, temb_per_token, cos, sin)
     assert _cosine(fused_plan, reference) > 0.999
+
+
+@_SM107_ONLY
+def test_unfused_fallback_runs_the_exact_rescale(monkeypatch):
+    """A block planned with the deferred rescale runs the dense FP8 kernels with the deferral on
+    its fused path and without it when it falls back to the unfused path."""
+    block = _block(_config("TRTLLM", _TRTLLM_FP8))
+    assert block.plan_fp8_fusions(lossy_attention=True)
+    assert block.attn1.attn._dense_fp8.defer_rescale
+    thresholds = []
+    fmha = torch.ops.trtllm.fmha_dense_fp8
+
+    def record(*args):
+        thresholds.append(args[-1])
+        return fmha(*args)
+
+    monkeypatch.setattr(torch.ops.trtllm, "fmha_dense_fp8", record)
+    x, text, temb, cos, sin = _inputs(1, 1560)
+    temb_per_token = temb[:, None].expand(1, 1560, 6, HIDDEN).contiguous()
+    with torch.no_grad():
+        block(x, text, temb, cos, sin)
+        block(x, text, temb_per_token, cos, sin)
+    assert thresholds == [dense_fp8.PREQUANTIZED_SKIP_CORRECTION_LOG2, 0.0]
 
 
 @_FP8_GPU
@@ -256,6 +303,101 @@ def test_row_parallel_linear_without_reduction_produces_partial_output(monkeypat
     assert linear.produces_partial_output()
     with pytest.raises(ValueError, match="tensor-parallel"):
         linear.forward_without_bias(torch.zeros(4, 128, dtype=torch.bfloat16))
+
+
+def _bitwise(a, b):
+    assert a.dtype == b.dtype and torch.equal(a, b)
+
+
+@_FP8_GPU
+@pytest.mark.parametrize(
+    "backend,quant_attention",
+    [
+        ("VANILLA", None),
+        pytest.param(
+            "TRTLLM",
+            _TRTLLM_FP8,
+            marks=_SM107_ONLY,
+        ),
+    ],
+)
+@pytest.mark.parametrize("batch", [1, 2])
+def test_ffn_residual_handoff_is_bitwise(backend, quant_attention, batch):
+    """The FFN residual applied in the next block's AdaLN1 pass equals its own residual pass."""
+    config = _config(backend, quant_attention)
+    # Different weights, so a residual applied with the wrong block's bias or gate shows up.
+    first, second = _block(config, seed=1), _block(config, seed=2)
+    assert first.plan_fp8_fusions(lossy_attention=True)
+    assert second.plan_fp8_fusions(lossy_attention=True)
+    x, text, temb, cos, sin = _inputs(batch, 1560)
+    with torch.no_grad():
+        reference = second(first(x, text, temb, cos, sin), text, temb, cos, sin)
+        x_pre, residual = first(x, text, temb, cos, sin, defer_ffn_residual=True)
+        assert isinstance(residual, WanFfnResidual)
+        handed_off = second(x_pre, text, temb, cos, sin, ffn_residual=residual)
+    _bitwise(handed_off, reference)
+
+
+@_FP8_GPU
+def test_ffn_residual_reaches_a_block_off_the_fp8_path():
+    """A block that does not take the static-FP8 path (per-token temb) applies the residual first."""
+    config = _config("VANILLA", None)
+    # Different weights, so a residual applied with the wrong block's bias or gate shows up.
+    first, second = _block(config, seed=1), _block(config, seed=2)
+    assert first.plan_fp8_fusions(lossy_attention=True)
+    assert second.plan_fp8_fusions(lossy_attention=True)
+    x, text, temb, cos, sin = _inputs(1, 256)
+    temb_per_token = temb[:, None].expand(1, 256, 6, HIDDEN).contiguous()
+    assert not second.takes_fp8_block_path(temb_per_token, x.shape[0])
+    with torch.no_grad():
+        x_pre, residual = first(x, text, temb, cos, sin, defer_ffn_residual=True)
+        x_full = first(x, text, temb, cos, sin)
+        handed_off = second(x_pre, text, temb_per_token, cos, sin, ffn_residual=residual)
+        reference = second(x_full, text, temb_per_token, cos, sin)
+    _bitwise(handed_off, reference)
+
+
+@_FP8_GPU
+def test_ffn_residual_handoff_compiles():
+    """The handoff traces under torch.compile(fullgraph=True) and stays close to eager (the
+    compiled graph may round the eager-only ops differently)."""
+    config = _config("VANILLA", None)
+    # Different weights, so a residual applied with the wrong block's bias or gate shows up.
+    first, second = _block(config, seed=1), _block(config, seed=2)
+    assert first.plan_fp8_fusions(lossy_attention=True)
+    assert second.plan_fp8_fusions(lossy_attention=True)
+    x, text, temb, cos, sin = _inputs(1, 1560)
+
+    def two_blocks(first_block, second_block, x):
+        x_pre, residual = first_block(x, text, temb, cos, sin, defer_ffn_residual=True)
+        return second_block(x_pre, text, temb, cos, sin, ffn_residual=residual)
+
+    with torch.no_grad():
+        eager = two_blocks(first, second, x)
+        compiled = two_blocks(
+            torch.compile(first, fullgraph=True), torch.compile(second, fullgraph=True), x
+        )
+    assert _cosine(compiled, eager) > 0.999
+
+
+@_FP8_GPU
+@pytest.mark.parametrize("batch", [1, 2])
+def test_output_modulation_kernel_matches_eager(batch):
+    """The output head's one-pass modulation on the model's chunked [B, 1, D] scale and shift."""
+    model = WanTransformer3DModel.__new__(WanTransformer3DModel)
+    g = torch.Generator(device="cuda").manual_seed(5)
+    x = torch.randn(batch, 3120, HIDDEN, device="cuda", generator=g).bfloat16()
+    table = torch.randn(1, 2, HIDDEN, device="cuda", generator=g) * 0.1
+    temb = (torch.randn(batch, HIDDEN, device="cuda", generator=g) * 0.1).bfloat16()
+    shift, scale = (table + temb.unsqueeze(1)).chunk(2, dim=1)
+    assert not scale.reshape(batch, -1).is_contiguous() or batch == 1
+    assert _modulation_kernel_applies(x, scale, shift, torch.bfloat16)
+    # Per-token rows and non-fp32 modulation keep the eager ops.
+    per_token = torch.zeros(batch, x.shape[1], HIDDEN, device="cuda")
+    assert not _modulation_kernel_applies(x, per_token, per_token, torch.bfloat16)
+    assert not _modulation_kernel_applies(x, scale.bfloat16(), shift, torch.bfloat16)
+    fused = model._modulate_output(x, scale, shift, torch.bfloat16)
+    _bitwise(fused, (x * (1 + scale) + shift).to(torch.bfloat16))
 
 
 # ---------------------------------------------------------------------------
@@ -578,8 +720,168 @@ def test_dense_fp8_routing(monkeypatch, sm, quant, sparse, expected):
     assert _needs_cudnn_fp8_fallback(config) is expected
 
 
+@_SM107_ONLY
+def test_prequantized_path_defers_the_output_rescale_only_when_asked():
+    """The lossy deferred output rescale is off by default and follows defer_fp8_rescale()."""
+    trtllm = _backend("TRTLLM", 40)
+    assert trtllm.accepts_fp8_qkv()
+    dense = trtllm._dense_fp8
+    assert not dense.defer_rescale
+    assert trtllm.defer_fp8_rescale(True)
+    assert dense.defer_rescale
+    assert not trtllm.defer_fp8_rescale(False)
+    assert not dense.defer_rescale
+
+
+def _wan_cross_attention(backend, heads=12, quant=_TRTLLM_FP8, **kwargs):
+    attn = Attention(
+        hidden_size=heads * HEAD_DIM,
+        num_attention_heads=heads,
+        qkv_mode=QKVMode.SEPARATE_QKV,
+        qk_norm=True,
+        qk_norm_mode="full",
+        config=_model_config(backend, quant, heads),
+        enable_sequence_parallel=False,
+        **kwargs,
+    ).cuda()
+    g = torch.Generator(device="cuda").manual_seed(9)
+    with torch.no_grad():
+        for name, p in attn.named_parameters():
+            if "norm" in name:
+                p.copy_(1.0 + 0.1 * torch.randn(p.shape, device="cuda", generator=g))
+            else:
+                p.copy_(0.02 * torch.randn(p.shape, device="cuda", generator=g))
+    return attn
+
+
+@_SM107_ONLY
+@pytest.mark.parametrize("heads", [24, 40])
+@pytest.mark.parametrize("calibrated", [False, True])
+def test_static_fp8_cross_attention(heads, calibrated):
+    """norm_q + static-scale e4m3 Q in one kernel feeding cuDNN FP8, against the per-call scale,
+    with the bound-derived scale or a calibrated maximum."""
+    attn = _wan_cross_attention("TRTLLM", heads)
+    assert isinstance(attn.attn, CuDNNAttention)
+    # Gaussian rows keep |norm_q(q)| near 8; a calibrated maximum of 16 leaves headroom.
+    q_amax = 16.0 if calibrated else None
+    state_keys = set(attn.state_dict())
+    assert attn.enable_fp8_cross_attention(q_amax)
+    # Enabling registers no new parameters or buffers (to_out's scale stays to_out's own).
+    assert set(attn.state_dict()) == state_keys
+    width = heads * HEAD_DIM
+    bound = width**0.5 * attn.norm_q.weight.float().abs().max() * (1.0 + 2.0**-8) ** 2
+    expected = min(bound.item(), q_amax) if calibrated else bound.item()
+    torch.testing.assert_close(attn._fp8_q_descale.item(), expected / E4M3_MAX)
+
+    g = torch.Generator(device="cuda").manual_seed(4)
+    x = torch.randn(2, 1560, width, device="cuda", generator=g).bfloat16()
+    text = torch.randn(2, 512, width, device="cuda", generator=g).bfloat16()
+    with torch.no_grad():
+        q, k, v = attn.get_qkv(x, text)
+        static = attn.fp8_cross_attention(q, k, v)
+        qn, kn = attn.apply_qk_norm(q, k)
+        dynamic = attn._attn_impl(qn, kn, v)
+    assert static.shape == dynamic.shape
+    assert (static.dtype == E4M3) == attn._fp8_cross_output
+    out = static.float() * attn.to_out[0].input_scale if static.dtype == E4M3 else static
+    assert _cosine(out, dynamic) > 0.995
+    # The static scale and the fp32 norm weight follow the module across devices.
+    attn.cpu()
+    assert attn._fp8_q_descale.device.type == attn._fp8_q_norm_weight.device.type == "cpu"
+
+
+@_SM107_ONLY
+def test_static_fp8_cross_attention_edge_cases():
+    """A masked call takes the unquantized fallback; an all-zero norm_q weight keeps a finite
+    scale, zero Q and a finite output; unusable calibrated maxima are rejected."""
+    heads, width = 24, 24 * HEAD_DIM
+    attn = _wan_cross_attention("TRTLLM", heads)
+    g = torch.Generator(device="cuda").manual_seed(4)
+    x = torch.randn(2, 1560, width, device="cuda", generator=g).bfloat16()
+    text = torch.randn(2, 64, width, device="cuda", generator=g).bfloat16()
+    mask = torch.ones(2, 64, dtype=torch.bool, device="cuda")
+    mask[:, 48:] = False
+
+    for bad in (float("inf"), float("nan"), 0.0, -1.0, 1e-38):
+        with pytest.raises(ValueError, match="calibrated Q amax"):
+            attn.enable_fp8_cross_attention(bad)
+        assert not attn.static_fp8_cross_attention
+
+    assert attn.enable_fp8_cross_attention()
+    with torch.no_grad():
+        q, k, v = attn.get_qkv(x, text)
+        masked = attn.fp8_cross_attention(q, k, v, key_padding_mask=mask)
+        qn, kn = attn.apply_qk_norm(q, k)
+        torch.testing.assert_close(masked, attn._attn_impl(qn, kn, v, key_padding_mask=mask))
+    assert masked.dtype == torch.bfloat16
+
+    with torch.no_grad():
+        attn.norm_q.weight.zero_()
+    assert attn.enable_fp8_cross_attention()
+    assert torch.isfinite(attn._fp8_q_inv_scale).all() and attn._fp8_q_descale.item() > 0
+    with torch.no_grad():
+        q, k, v = attn.get_qkv(x, text)
+        _, q8 = residual_norm_quant(
+            q,
+            ResidualNormMode.RMS_NORM,
+            q.shape[1],
+            weight=attn._fp8_q_norm_weight,
+            eps=float(attn.norm_q.variance_epsilon),
+            inv_out_scale=attn._fp8_q_inv_scale,
+        )
+        assert (q8.float() == 0).all(), "zero Q must stay zero, not NaN"
+        static = attn.fp8_cross_attention(q, k, v)
+        qn, kn = attn.apply_qk_norm(q, k)
+        dynamic = attn._attn_impl(qn, kn, v)
+    out = static.float() * attn.to_out[0].input_scale if static.dtype == E4M3 else static.float()
+    assert torch.isfinite(out).all()
+    assert _cosine(out, dynamic) > 0.995
+
+
+@_SM107_ONLY
+def test_failed_plan_leaves_no_fusion_enabled():
+    """A calibrated maximum that enable_fp8_cross_attention rejects fails the plan with the block
+    back in its unfused state."""
+    block = _block(_config("TRTLLM", _TRTLLM_FP8))
+    with pytest.raises(ValueError, match="calibrated Q amax"):
+        block.plan_fp8_fusions(lossy_attention=True, cross_attention_q_amax=float("inf"))
+    assert not block._fp8_block
+    assert not block.ffn._use_fp8_gelu_fusion
+    assert not block.attn1._fp8_output
+    assert not block.attn2.static_fp8_cross_attention
+    for linear in (getattr(block.attn1, "qkv_proj", None), getattr(block.attn2, "to_q", None)):
+        assert linear is None or not linear._fp8_fuse_bias
+
+
+@pytest.mark.parametrize(
+    "backend,quant",
+    [
+        pytest.param("VANILLA", None, marks=_FP8_GPU, id="bf16"),
+        pytest.param(
+            "TRTLLM",
+            _TRTLLM_FP8.model_copy(update={"ignore_steps": [0]}),
+            marks=_SM107_ONLY,
+            id="ignore_steps",
+        ),
+        pytest.param(
+            "TRTLLM",
+            _TRTLLM_FP8.model_copy(update={"ignore": ["*attn2*"]}),
+            marks=_SM107_ONLY,
+            id="ignore",
+        ),
+    ],
+)
+def test_static_fp8_cross_attention_is_off(backend, quant):
+    """BF16 cross-attention, and a layer excluded from attention quantization or with steps that
+    ignore it, keep the cross-attention without static FP8 Q or output."""
+    attn = _wan_cross_attention(backend, 24, quant=quant, module_name="blocks.0.attn2")
+    assert not attn.enable_fp8_cross_attention()
+    assert not attn.static_fp8_cross_attention
+    assert attn._fp8_q_descale is None
+
+
 # ---------------------------------------------------------------------------
-# Wan pipeline_config key enable_fp8_block_fusions.
+# Wan pipeline_config key enable_fp8_lossy_attention and the load-time block fusion plans.
 # ---------------------------------------------------------------------------
 
 
@@ -605,42 +907,44 @@ def wan_checkpoint(tmp_path: Path) -> str:
 
 
 @pytest.mark.cpu_only
-def test_block_fusions_default_off_and_override_reaches_the_model_config(
-    wan_checkpoint: str,
-) -> None:
-    """enable_fp8_block_fusions defaults off and an override reaches the model config."""
+def test_pipeline_config_keys(wan_checkpoint: str) -> None:
+    """enable_fp8_lossy_attention defaults off and an override reaches the model config; the
+    block fusions follow the checkpoint and take no key."""
     default_args = VisualGenArgs(model=wan_checkpoint)
     loader = PipelineLoader(default_args, device="cpu")
-    assert loader._resolve_pipeline_config(wan_checkpoint) == {"enable_fp8_block_fusions": False}
+    assert loader._resolve_pipeline_config(wan_checkpoint) == {
+        "enable_fp8_block_fusions": None,
+        "enable_fp8_lossy_attention": False,
+        "fp8_cross_attention_q_amax": "",
+    }
 
-    args = VisualGenArgs(model=wan_checkpoint, pipeline_config={"enable_fp8_block_fusions": True})
+    args = VisualGenArgs(model=wan_checkpoint, pipeline_config={"enable_fp8_lossy_attention": True})
     resolved = PipelineLoader(args, device="cpu")._resolve_pipeline_config(wan_checkpoint)
-    assert resolved == {"enable_fp8_block_fusions": True}
-
+    assert resolved == {
+        "enable_fp8_block_fusions": None,
+        "enable_fp8_lossy_attention": True,
+        "fp8_cross_attention_q_amax": "",
+    }
     config = DiffusionPipelineConfig.from_pretrained(
         wan_checkpoint, args=args, pipeline_config=resolved, device="cpu"
     )
-    assert config.extra_attrs["enable_fp8_block_fusions"] is True
+    assert config.extra_attrs["enable_fp8_lossy_attention"] is True
 
+    # The earlier opt-in key still loads; the model ignores it with a warning.
+    args = VisualGenArgs(model=wan_checkpoint, pipeline_config={"enable_fp8_block_fusions": True})
+    resolved = PipelineLoader(args, device="cpu")._resolve_pipeline_config(wan_checkpoint)
+    assert resolved["enable_fp8_block_fusions"] is True
 
-@pytest.mark.cpu_only
-def test_block_fusions_key_takes_a_bool_only(wan_checkpoint: str) -> None:
-    """A quoted "false" is rejected instead of being read as true."""
+    # A quoted "false" is rejected instead of being read as true.
     args = VisualGenArgs(
-        model=wan_checkpoint, pipeline_config={"enable_fp8_block_fusions": "false"}
+        model=wan_checkpoint, pipeline_config={"enable_fp8_lossy_attention": "false"}
     )
     with pytest.raises(ValueError, match="must be true or false"):
         PipelineLoader(args, device="cpu")._resolve_pipeline_config(wan_checkpoint)
 
 
-@pytest.mark.cpu_only
-@pytest.mark.parametrize("enabled", [False, True])
-def test_post_load_weights_plans_block_fusions_only_when_enabled(monkeypatch, enabled) -> None:
-    """post_load_weights plans block fusions only when enabled."""
-    planned = []
-    monkeypatch.setattr(
-        WanBlock, "plan_fp8_fusions", lambda self, log=False: planned.append(self) or False
-    )
+def _tiny_model(num_layers: int = 2, lossy_attention: bool = False) -> WanTransformer3DModel:
+    """A small BF16 Wan transformer on CPU with the lossy-attention key set."""
     heads, head_dim = 2, 128
     config = DiffusionModelConfig(
         pretrained_config=SimpleNamespace(
@@ -651,7 +955,7 @@ def test_post_load_weights_plans_block_fusions_only_when_enabled(monkeypatch, en
             freq_dim=256,
             in_channels=16,
             num_attention_heads=heads,
-            num_layers=2,
+            num_layers=num_layers,
             out_channels=16,
             patch_size=[1, 2, 2],
             qk_norm="rms_norm_across_heads",
@@ -663,7 +967,212 @@ def test_post_load_weights_plans_block_fusions_only_when_enabled(monkeypatch, en
         quant_config=QuantConfig(),
         skip_create_weights_in_init=False,
     )
-    config.extra_attrs["enable_fp8_block_fusions"] = enabled
-    model = WanTransformer3DModel(model_config=config)
+    config.extra_attrs["enable_fp8_lossy_attention"] = lossy_attention
+    return WanTransformer3DModel(model_config=config)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("fuses", [False, True])
+@pytest.mark.parametrize("lossy_attention", [False, True])
+def test_post_load_weights_always_plans_block_fusions(monkeypatch, fuses, lossy_attention) -> None:
+    """post_load_weights plans every block, with the lossy attention steps only when the key is
+    on; the key is ignored with a warning when no block fuses."""
+    planned = []
+
+    def plan(self, log=False, cross_attention_q_amax=None, lossy_attention=False):
+        planned.append(lossy_attention)
+        self._fp8_block = fuses
+        return fuses
+
+    monkeypatch.setattr(WanBlock, "plan_fp8_fusions", plan)
+    model = _tiny_model(lossy_attention=lossy_attention)
+    with patch.object(trtllm_logger, "warning") as warning:
+        model.post_load_weights()
+    # With the lossy key, a first pass without it finds out whether any block can fuse.
+    assert planned[-2:] == [lossy_attention] * 2
+    ignored = [
+        call
+        for call in warning.call_args_list
+        if "enable_fp8_lossy_attention is set but no Wan block" in str(call.args[0])
+    ]
+    assert len(ignored) == (1 if lossy_attention and not fuses else 0)
+
+
+@pytest.mark.cpu_only
+def test_output_modulation_follows_the_planned_block_fusions(monkeypatch) -> None:
+    """The one-pass output-head modulation runs only with planned block fusions, on GPU tensors."""
+    model = _tiny_model()
+    model.post_load_weights()  # BF16: no block fuses.
+    assert not model._fused_output_modulation
+    model = _tiny_model()
+    _plan(monkeypatch, model, set())
+    assert not model._fused_output_modulation
+    _plan(monkeypatch, model, {model.blocks[0]})
+    assert model._fused_output_modulation
+    # CPU tensors keep the eager ops (the kernel is checked on the GPU by
+    # test_output_modulation_kernel_matches_eager).
+    x = torch.zeros(2, 8, model.config.hidden_size, dtype=torch.bfloat16)
+    per_batch = torch.zeros(2, 1, model.config.hidden_size)
+    assert not _modulation_kernel_applies(x, per_batch, per_batch, torch.bfloat16)
+
+
+def _plan(monkeypatch, model, planned_blocks):
+    def plan(self, log=False, cross_attention_q_amax=None, lossy_attention=False):
+        self._fp8_block = self in planned_blocks
+        return self._fp8_block
+
+    monkeypatch.setattr(WanBlock, "plan_fp8_fusions", plan)
     model.post_load_weights()
-    assert len(planned) == (2 if enabled else 0)
+
+
+@pytest.mark.cpu_only
+def test_ffn_residual_handoff_plan(monkeypatch) -> None:
+    """Only a planned block followed by a planned block hands its FFN residual off, only for a
+    per-batch temb of x's batch, and through torch.compile's wrapper only."""
+    model = _tiny_model(num_layers=4)
+    blocks = list(model.blocks)
+    _plan(monkeypatch, model, {blocks[0], blocks[1], blocks[3]})
+
+    hidden = model.config.hidden_size
+    per_batch_temb = torch.zeros(1, 6, hidden)
+    per_token_temb = torch.zeros(1, 8, 6, hidden)
+    assert model._ffn_residual_handoff(per_batch_temb, 1) == [True, False, False, False]
+    assert model._ffn_residual_handoff(per_token_temb, 1) == [False] * 4
+    # A temb with another batch than x keeps every block on its own residual pass.
+    assert model._ffn_residual_handoff(per_batch_temb, 2) == [False] * 4
+
+    class Compiled(torch.nn.Module):
+        def __init__(self, block):
+            super().__init__()
+            self._orig_mod = block
+
+    class Wrapper(torch.nn.Module):
+        pass
+
+    model.blocks = torch.nn.ModuleList([Compiled(blocks[0]), Compiled(blocks[1])])
+    assert model._ffn_residual_handoff(per_batch_temb, 1) == [True, False]
+    model.blocks = torch.nn.ModuleList([Wrapper(), Compiled(blocks[1])])
+    assert model._ffn_residual_handoff(per_batch_temb, 1) == [False, False]
+
+
+@pytest.mark.cpu_only
+def test_transformer_loop_routes_the_ffn_residual(monkeypatch) -> None:
+    """The block loop passes each deferred FFN residual to the next block and defers nothing from
+    a block whose successor is off the static-FP8 path or from the last block."""
+    model = _tiny_model(num_layers=3)
+    blocks = list(model.blocks)
+    _plan(monkeypatch, model, {blocks[0], blocks[1]})  # fused, fused, unfused
+    hidden = model.config.hidden_size
+    calls = []
+    residuals = {}
+
+    def forward(
+        self, x, text, temb, cos, sin, timestep=None, ffn_residual=None, defer_ffn_residual=False
+    ):
+        idx = blocks.index(self)
+        calls.append((idx, ffn_residual, defer_ffn_residual))
+        if defer_ffn_residual:
+            residuals[idx] = WanFfnResidual(x, None, None)
+            return x, residuals[idx]
+        return x
+
+    monkeypatch.setattr(WanBlock, "forward", forward)
+    with torch.no_grad():
+        model(
+            torch.zeros(1, 16, 1, 4, 4, dtype=torch.bfloat16),
+            torch.tensor([0.5]),
+            torch.zeros(1, 8, 256, dtype=torch.bfloat16),
+        )
+    assert [(idx, defer) for idx, _, defer in calls] == [(0, True), (1, False), (2, False)]
+    assert calls[0][1] is None and calls[2][1] is None
+    assert calls[1][1] is residuals[0], "block 1 must receive block 0's deferred residual"
+    assert model._ffn_residual_handoff(torch.zeros(1, 6, hidden), 1) == [True, False, False]
+
+
+@pytest.mark.cpu_only
+def test_cross_attention_q_amax_file(tmp_path, monkeypatch) -> None:
+    """The calibrated Q maxima (times their margin) reach each planned block by module name; a
+    missing layer and an empty path leave the bound-derived scale; without
+    enable_fp8_lossy_attention the file is unused."""
+    assert load_cross_attention_q_amax("") == {}
+    seen = {}
+    fuses = {"blocks": True}
+
+    def plan(self, log=False, cross_attention_q_amax=None, lossy_attention=False):
+        seen[self.attn2.module_name] = cross_attention_q_amax
+        return fuses["blocks"]
+
+    monkeypatch.setattr(WanBlock, "plan_fp8_fusions", plan)
+
+    # Without enable_fp8_lossy_attention the file is not read (a missing file does not fail the
+    # load) and a warning says so.
+    model = _tiny_model()
+    model.model_config.extra_attrs["fp8_cross_attention_q_amax"] = str(tmp_path / "missing.json")
+    with patch.object(trtllm_logger, "warning") as warning:
+        model.post_load_weights()
+    assert seen == {"blocks.0.attn2": None, "blocks.1.attn2": None}
+    assert any(
+        "enable_fp8_lossy_attention is off" in str(call.args[0]) for call in warning.call_args_list
+    )
+
+    path = tmp_path / "q_amax.json"
+    path.write_text(json.dumps({"margin": 1.5, "amax": {"blocks.0.attn2": 4.0}}))
+    assert load_cross_attention_q_amax(str(path)) == {"blocks.0.attn2": 6.0}
+
+    model = _tiny_model(lossy_attention=True)
+    model.model_config.extra_attrs["fp8_cross_attention_q_amax"] = str(path)
+    model.post_load_weights()
+    assert seen == {"blocks.0.attn2": 6.0, "blocks.1.attn2": None}
+
+    path.write_text(json.dumps({"margin": 0.5, "amax": {}}))
+    with pytest.raises(ValueError, match="margin"):
+        load_cross_attention_q_amax(str(path))
+    path.write_text(json.dumps({"margin": 1.5, "blocks.0.attn2": 4.0}))
+    with pytest.raises(ValueError, match="'amax' object"):
+        load_cross_attention_q_amax(str(path))
+    with pytest.raises(FileNotFoundError):
+        load_cross_attention_q_amax(str(tmp_path / "missing.json"))
+    # A non-string path is rejected instead of being opened as a file descriptor.
+    with pytest.raises(ValueError, match="file path"):
+        load_cross_attention_q_amax(True)
+
+    for bad in ({"margin": "1.5", "amax": {}}, {"amax": {"blocks.0.attn2": "4"}}):
+        path.write_text(json.dumps(bad))
+        with pytest.raises(ValueError, match="number"):
+            load_cross_attention_q_amax(str(path))
+    # Maxima (times the margin) outside the range that keeps the e4m3 scale and its reciprocal
+    # finite: non-positive, too small, or overflowing with the margin.
+    for bad in (
+        {"amax": {"blocks.0.attn2": -4.0}},
+        {"amax": {"blocks.0.attn2": 1e-38}},
+        {"margin": 10.0, "amax": {"blocks.0.attn2": 1e308}},
+    ):
+        path.write_text(json.dumps(bad))
+        with pytest.raises(ValueError, match="between"):
+            load_cross_attention_q_amax(str(path))
+    path.write_text(json.dumps({"amax": {"blocks.0.attn2": 16.0}}))
+    assert load_cross_attention_q_amax(str(path)) == {"blocks.0.attn2": 16.0}
+
+    # A name of this transformer that is none of its layers fails the load.
+    path.write_text(json.dumps({"amax": {"blocks.0.attn2": 4.0, "blocks.7.attn2": 4.0}}))
+    with pytest.raises(ValueError, match="blocks.7.attn2"):
+        model.post_load_weights()
+
+    # Names of another transformer match no layer here: the bound scale everywhere, with a warning.
+    path.write_text(json.dumps({"amax": {"transformer_2.blocks.0.attn2": 4.0}}))
+    monkeypatch.setattr(model.model_config, "component_name", "transformer")
+    seen.clear()
+    with patch.object(trtllm_logger, "warning") as warning:
+        model.post_load_weights()
+    assert seen == {"blocks.0.attn2": None, "blocks.1.attn2": None}
+    assert any("match" in str(call.args[0]) for call in warning.call_args_list)
+
+    # The calibration is read only when a block can use it: a missing file is an error for a
+    # fusable checkpoint and ignored for one without fusable blocks.
+    model = _tiny_model(lossy_attention=True)
+    model.model_config.extra_attrs["fp8_cross_attention_q_amax"] = str(tmp_path / "missing.json")
+    fuses["blocks"] = False
+    model.post_load_weights()
+    fuses["blocks"] = True
+    with pytest.raises(FileNotFoundError):
+        model.post_load_weights()

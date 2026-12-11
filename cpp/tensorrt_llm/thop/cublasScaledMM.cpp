@@ -26,6 +26,7 @@
 #include <c10/cuda/CUDAGuard.h>
 #include <cublasLt.h>
 #include <cuda.h>
+#include <list>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -422,8 +423,18 @@ void cublaslt_fp8_epilogue_gemm(Tensor& out, Tensor const& a, Tensor const& b, T
     if (!hasAlgo)
     {
         static std::mutex algoMutex;
-        // The first valid heuristic per problem; absent when none fits the workspace.
-        static std::map<EpilogueAlgoKey, std::optional<cublasLtMatmulAlgo_t>> algos;
+
+        // The first valid heuristic per problem (absent when none fits the workspace), with an LRU order.
+        struct AlgoEntry
+        {
+            std::optional<cublasLtMatmulAlgo_t> algo;
+            std::list<EpilogueAlgoKey>::iterator pos;
+        };
+
+        static std::map<EpilogueAlgoKey, AlgoEntry> algos;
+        static std::list<EpilogueAlgoKey> recent; // most recently used first
+        // M varies with the token count, so bound the cache and evict the least recently used entry when full.
+        constexpr size_t kMaxEpilogueAlgos = 1024;
         std::lock_guard<std::mutex> lock(algoMutex);
         EpilogueAlgoKey const key{a.get_device(), m, n, k, lda, ldb, ldd, static_cast<int>(epi),
             static_cast<int>(outType), static_cast<int>(biasType)};
@@ -445,12 +456,22 @@ void cublaslt_fp8_epilogue_gemm(Tensor& out, Tensor const& a, Tensor const& b, T
                     "cublas_scaled_mm: no cuBLASLt algorithm for m=%d, n=%d, k=%d, epilogue=%d; using the default", m,
                     n, k, static_cast<int>(epi));
             }
-            it = algos.emplace(key, best).first;
+            if (algos.size() >= kMaxEpilogueAlgos)
+            {
+                algos.erase(recent.back());
+                recent.pop_back();
+            }
+            recent.push_front(key);
+            it = algos.emplace(key, AlgoEntry{best, recent.begin()}).first;
         }
-        hasAlgo = it->second.has_value();
+        else
+        {
+            recent.splice(recent.begin(), recent, it->second.pos);
+        }
+        hasAlgo = it->second.algo.has_value();
         if (hasAlgo)
         {
-            algo = *it->second;
+            algo = *it->second.algo;
         }
     }
     cublasWrapper->Gemm(CUBLAS_OP_T, CUBLAS_OP_N, n, m, k, /*A=*/b.data_ptr(), lda, /*B=*/a.data_ptr(), ldb,
@@ -490,7 +511,7 @@ Tensor& cublas_scaled_mm_out(Tensor const& mat_a, Tensor const& mat_b, Tensor co
         "cublas_scaled_mm: epilogue must be 0 (default) or 1 (GELU)");
     if (epilogue == static_cast<int64_t>(ScaledMmEpilogue::kDefault) && !d_scale.has_value())
     {
-        cublas_gemm_caller(out, mat_a, mat_b, scale_a, scale_b, bias, true);
+        cublas_gemm_caller(out, mat_a, mat_b, scale_a, scale_b, bias, /*fast_acc=*/true);
         return out;
     }
     cublaslt_fp8_epilogue_gemm(
