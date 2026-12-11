@@ -168,6 +168,8 @@ class _FmhaCacheKey(NamedTuple):
     read_only_kv_inputs: _ReadOnlyKVCacheInputs | None
     has_variable_window: bool
     use_spec_decoding: bool
+    # Eager and captured batches can have different library support constraints.
+    is_cuda_graph: bool
     has_block_sparse_inputs: bool
     # Skip-softmax thresholds can turn on mid-run, and only some kernels support them.
     has_skip_softmax_prefill: bool
@@ -546,6 +548,7 @@ class FmhaManager:
             read_only_kv_inputs=read_only_kv_inputs,
             has_variable_window=forward_args.variable_window_token_starts is not None,
             use_spec_decoding=metadata.use_spec_decoding,
+            is_cuda_graph=metadata.is_cuda_graph,
             has_block_sparse_inputs=block_sparse_inputs is not None,
             has_skip_softmax_prefill=bool(sparse_runtime_params.threshold_scale_factor_prefill),
             has_skip_softmax_decode=bool(sparse_runtime_params.threshold_scale_factor_decode),
