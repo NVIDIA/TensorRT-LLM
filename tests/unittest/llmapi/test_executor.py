@@ -496,6 +496,20 @@ def test_decode_cannot_bind_a_local_identity_to_an_unkeyed_handoff():
     assert local.multimodal_params.multimodal_input is not None
     assert local.multimodal_params.multimodal_input.multimodal_hashes == [[9] *
                                                                           8]
+    # Item spans or a layout that differ from the item decode prepared are
+    # rejected without hashes too.
+    elsewhere = replace(layout,
+                        multimodal_positions=[0],
+                        multimodal_run_positions=[0])
+    for handoff in (replace(params,
+                            multimodal_positions=[0],
+                            multimodal_lengths=[1]),
+                    replace(params,
+                            multimodal_positions=None,
+                            multimodal_lengths=None,
+                            multimodal_input_layout=elsewhere)):
+        with pytest.raises(ValueError, match="processed prompt"):
+            llm.generate_async(local, sampling, disaggregated_params=handoff)
 
     # Decode drops the prepared pixels, so it reclaims their export once.
     media = MultimodalParams(

@@ -354,10 +354,11 @@ def _bind_context_hashes(
     An earlier context worker sends its item hashes with, at most, the item
     positions and lengths. They key the spans and runs decode found when both
     workers count the same items at the same spans. Spans that differ are
-    rejected, as for a layout. Nothing is bound, and the request runs in a
-    private cache scope, when the context sent no spans to compare or another
-    number of hashes, or when decode found no runs: an item span without its
-    runs can cover text between them.
+    rejected, as for a layout, also when they come without hashes. Nothing is
+    bound, and the request runs in a private cache scope, when the context
+    sent no hashes, no spans to compare or another number of hashes, or when
+    decode found no runs: an item span without its runs can cover text between
+    them.
     """
     if local is None or not local.multimodal_positions:
         return None
@@ -365,7 +366,7 @@ def _bind_context_hashes(
         raise ValueError(
             "Multimodal handoff differs from the processed prompt or item runs")
     hashes = handoff.multimodal_hashes
-    if (handoff.multimodal_positions is None
+    if (not hashes or handoff.multimodal_positions is None
             or len(hashes) != len(local.multimodal_positions)):
         return None
     return MultimodalInput(
@@ -1392,6 +1393,7 @@ class BaseLLM:
 
         layout = disaggregated_params.multimodal_input_layout if disaggregated_params else None
         context_hashes = disaggregated_params.multimodal_hashes if disaggregated_params else None
+        context_spans = disaggregated_params.multimodal_positions if disaggregated_params else None
         raw_media = inputs.get("multi_modal_data") is not None or inputs.get(
             "multi_modal_embeddings") is not None
         decode_mrope_shape = None
@@ -1573,7 +1575,7 @@ class BaseLLM:
         if rebinds and multimodal_params is not None:
             # Only the context worker can identify the media represented by
             # transferred KV. The identity decode computed or received only
-            # checks the spans of the context's hashes.
+            # checks the item spans of the context's handoff.
             local_input = multimodal_params.multimodal_input
             if local_input is not None and placed_items is not None:
                 placed_items.append(local_input)
@@ -1619,7 +1621,11 @@ class BaseLLM:
                 (typed_layout is not None
                  and _conflicting_mm_field(typed_layout, layout, vars(layout)))
                     or (mm_input is not None
-                        and _conflicting_mm_field(mm_input, layout))):
+                        and _conflicting_mm_field(mm_input, layout))
+                    # A layout without hashes binds nothing. The items decode
+                    # placed still check it.
+                    or (local_input is not None and not hashes
+                        and _conflicting_mm_field(local_input, layout))):
                 raise ValueError(
                     "Multimodal handoff differs from the processed prompt or item runs"
                 )
@@ -1634,8 +1640,9 @@ class BaseLLM:
                 multimodal_params = replace(
                     multimodal_params or MultimodalParams(),
                     multimodal_input=copy.deepcopy(supplied))
-        elif rebinds and context_hashes:
-            # An earlier context worker sent its hashes without a layout.
+        elif rebinds and (context_hashes or context_spans):
+            # An earlier context worker sent its hashes or its item spans
+            # without a layout.
             bound = _bind_context_hashes(local_input, disaggregated_params)
             if bound is not None and self.args.kv_cache_config.enable_block_reuse:
                 multimodal_params = replace(multimodal_params
