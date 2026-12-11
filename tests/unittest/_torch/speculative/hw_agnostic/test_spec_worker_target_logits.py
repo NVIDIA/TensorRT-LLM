@@ -59,6 +59,7 @@ def _generation_request(post_processors, tokens=(1, 2, 3)):
         py_request_id=7,
         py_logits_post_processors=post_processors,
         py_beam_width=1,
+        py_draft_tokens=[],
         get_beam_width_by_iter=lambda for_next_iteration: 1,
         get_tokens=lambda beam: list(tokens),
     )

@@ -107,6 +107,7 @@ def test_forward_selects_current_speculative_rows(
     metadata = object.__new__(DSparkSpecMetadata) if dspark else SimpleNamespace()
     runner = object.__new__(DecoderRunner)
     runner._model = None
+    runner._mapping = SimpleNamespace(is_last_pp_rank=lambda: True)
     runner._config = SimpleNamespace(without_logits=False)
     runner._inputs = SimpleNamespace(preprocess_inputs=lambda inputs, **kwargs: inputs)
     runner.sample_in_graph_callable = None

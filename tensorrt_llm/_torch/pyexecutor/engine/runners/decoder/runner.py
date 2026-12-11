@@ -52,7 +52,7 @@ from tensorrt_llm._torch.pyexecutor.device_copy import CopyPlan, DeviceCopier, c
 from tensorrt_llm._torch.pyexecutor.guided_decoder import CapturableGuidedDecoder
 from tensorrt_llm._torch.pyexecutor.h2d_cache import H2DSkipCache
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
-from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
+from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest, get_draft_token_length
 from tensorrt_llm._torch.pyexecutor.resource_manager import (
     KVCacheManager,
     ResourceManager,
@@ -794,17 +794,18 @@ class DecoderRunner(ScheduledModelRunner):
         )
         assert kv_cache_manager is not None, "the legacy runner requires a KV cache manager"
         semantic_requests = scheduled_requests
-        without_logits = bool(getattr(self._config, "without_logits", False))
         output_plan = (
             ContextLogitsPlan.for_batch(
                 self._context_logits_heads,
                 semantic_requests,
-                is_spec_decode=without_logits or enable_spec_decode,
+                is_spec_decode=enable_spec_decode,
                 returns_full_context_logits=getattr(
                     self._model, "returns_full_context_logits", False
                 ),
             )
-            if gather_context_logits and self._mapping.is_last_pp_rank()
+            if gather_context_logits
+            and not self._config.without_logits
+            and self._mapping.is_last_pp_rank()
             else None
         )
         context_plan = (
@@ -1128,7 +1129,7 @@ class DecoderRunner(ScheduledModelRunner):
                 # Earlier pipeline stages hold placeholder logits; the last
                 # stage's context logits reach them as a result diff.
                 and self._mapping.is_last_pp_rank()
-                and not without_logits
+                and not self._config.without_logits
                 and isinstance(outputs, dict)
                 and _holds_token_rows(outputs.get("logits"))
                 and not outputs.get("context_logits_handled", False)
@@ -1285,13 +1286,11 @@ class DecoderRunner(ScheduledModelRunner):
 
         # If we have special gather_ids, gather the logits
         if gather_ids is not None:
-            mapping = getattr(self, "_mapping", None)
             if (
                 gather_context_logits
                 and not is_dummy
-                and (mapping is None or mapping.is_last_pp_rank())
+                and self._mapping.is_last_pp_rank()
                 and _holds_token_rows(logits)
-                and not outputs.get("context_logits_handled", False)
             ):
                 outputs = {
                     **outputs,
@@ -1475,8 +1474,7 @@ class DecoderRunner(ScheduledModelRunner):
                     # while only the leading beam_width rows per step hold live
                     # beams under a variable beam width array.
                     beam_width = request.get_beam_width_by_iter(for_next_iteration=False)
-                    draft_tokens = getattr(request, "py_draft_tokens", None) or ()
-                    row_stride = (1 + len(draft_tokens)) * request.py_beam_width
+                    row_stride = (1 + get_draft_token_length(request)) * request.py_beam_width
 
                 logits_processors = getattr(request, "py_logits_post_processors", None)
                 if logits_processors:

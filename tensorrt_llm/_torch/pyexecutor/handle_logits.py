@@ -9,7 +9,8 @@ import torch
 from tensorrt_llm._torch.pyexecutor.context_logits_plan import \
     store_context_logits
 from tensorrt_llm._torch.pyexecutor.llm_request import (LlmRequest,
-                                                        LlmRequestState)
+                                                        LlmRequestState,
+                                                        get_draft_token_length)
 from tensorrt_llm._utils import nvtx_range
 
 
@@ -32,7 +33,11 @@ class HandleLogits:
         Args:
             context_requests: List of context requests to process
             generation_requests: List of generation requests to process
-            logits: Input logits tensor
+            logits: Input logits tensor of shape
+                ``[context_rows + sum((1 + drafts) * beam_width), vocab]``
+                (context rows followed by ``(1 + drafts) * beam_width`` rows
+                per generation request; for generation requests with draft
+                tokens, one row per step is appended)
             beam_width: Beam width for the generation requests
             num_context_logits_prefix_sum: Prefix sum of the logits
             context_logits_handled: Whether ``logits`` holds one row per context
@@ -78,9 +83,8 @@ class HandleLogits:
 
         logits_offset = num_context_logits_prefix_sum[-1]
         for llm_req in generation_requests:
-            draft_tokens = getattr(llm_req, "py_draft_tokens", None) or ()
             logits_begin = logits_offset
-            logits_offset += (1 + len(draft_tokens)) * beam_width
+            logits_offset += (1 + get_draft_token_length(llm_req)) * beam_width
 
             if llm_req.state == LlmRequestState.GENERATION_COMPLETE:
                 # With the overlap scheduler, a request that stopped on its

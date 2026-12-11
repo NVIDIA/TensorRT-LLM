@@ -86,7 +86,7 @@ class CompletionOutput:
         prompt_logprobs (TokenLogprobs | SimpleTokenLogprobs, optional): The log probabilities per prompt token. Defaults to None.
         finish_reason (Literal['stop', 'length', 'timeout', 'cancelled'], optional): The reason why the sequence is finished. Defaults to None.
         stop_reason (int, str, optional): The stop string or token id that caused the completion to stop, None if the completion finished for some other reason. Defaults to None.
-        generation_logits (torch.Tensor, optional): The logits on the generated output token ids. Defaults to None.
+        generation_logits (torch.Tensor, optional): The logits on the generated output token ids (under NGram or user-provided speculative drafting, records one row per decoding step rather than one per emitted token when drafts are accepted). Defaults to None.
         additional_context_outputs (Dict[str, torch.Tensor], optional): The additional context outputs. Defaults to None.
         additional_generation_outputs (Dict[str, torch.Tensor], optional): The additional generation outputs. Defaults to None.
         disaggregated_params (tensorrt_llm.disaggregated_params.DisaggregatedParams, optional): Parameters needed for disaggregated serving. Includes the type of request, the first generated tokens, the context request id and the any additional state needing to be transferred from context and generation instances. Defaults to None.
