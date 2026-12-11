@@ -8,6 +8,17 @@ defaults:
     world_size: 16
 
 tests:
+  - case: stress_test/disaggregated/test_multinode.py::test_muse_spark_open_1p1d_tp4_ep4
+    launch:
+      mode: per_node
+      nodes: 2
+      tasks_per_node: 1
+      gpus_per_node: 4
+  - case: stress_test/disaggregated/test_multinode.py::test_glm_53_flash_1p1d_dep4
+    launch:
+      mode: per_node
+      tasks_per_node: 1
+      gpus_per_node: 4
   # Sustained cross-node KV transfer, followed by V4.1 GSM8K and DSpark acceptance checks.
   - case: stress_test/disaggregated/test_multinode.py::test_deepseek_v41_flash_1p1d_dep4
     launch:
@@ -81,11 +92,27 @@ tests:
   - case: accuracy/modeling_v2/deepseek_v41/flash_nvfp4__sm_103__tep8_moe_tp4_ep2/test_accuracy.py::TestModelingV2DeepseekV41FlashNvfp4Sm103Tep8MoeTp4Ep2::test_gsm8k[no_spec] TIMEOUT (120)
     launch:
       world_size: 8
+  - case: accuracy/modeling_v2/deepseek_v41/flash_nvfp4__sm_103__tep8_moe_tp4_ep2/test_accuracy.py::TestModelingV2DeepseekV41FlashNvfp4Sm103Tep8MoeTp4Ep2::test_mmmu TIMEOUT (120)
+    launch:
+      world_size: 8
   - case: accuracy/modeling_v2/deepseek_v41/flash_nvfp4__sm_103__dep/test_accuracy.py::TestModelingV2DeepseekV41FlashNvfp4Sm103Dep::test_gsm8k[dep8-no_spec] TIMEOUT (120)
+    launch:
+      world_size: 8
+  - case: accuracy/modeling_v2/deepseek_v41/flash_nvfp4__sm_103__dep/test_accuracy.py::TestModelingV2DeepseekV41FlashNvfp4Sm103Dep::test_mmmu[dep8] TIMEOUT (120)
+    launch:
+      world_size: 8
+  - case: accuracy/modeling_v2/deepseek_v41/flash_nvfp4__sm_103__default/test_accuracy.py::TestModelingV2DeepseekV41FlashNvfp4Sm103Default::test_gsm8k[tp8_ep8] TIMEOUT (120)
+    launch:
+      world_size: 8
+  - case: accuracy/modeling_v2/deepseek_v41/flash_nvfp4__sm_103__default/test_accuracy.py::TestModelingV2DeepseekV41FlashNvfp4Sm103Default::test_gsm8k[tp8_moetp8] TIMEOUT (120)
     launch:
       world_size: 8
   # ModelingV2 DeepSeek-V4.1-Flash dep at 32 ranks: 32 GB300 GPUs (SM103) over eight trays, attention DP + EP32.
   - case: accuracy/modeling_v2/deepseek_v41/flash_nvfp4__sm_103__dep/test_accuracy.py::TestModelingV2DeepseekV41FlashNvfp4Sm103Dep::test_gsm8k[dep32-dspark] TIMEOUT (120)
+    launch:
+      nodes: 8
+      world_size: 32
+  - case: accuracy/modeling_v2/deepseek_v41/flash_nvfp4__sm_103__dep/test_accuracy.py::TestModelingV2DeepseekV41FlashNvfp4Sm103Dep::test_mmmu[dep32] TIMEOUT (120)
     launch:
       nodes: 8
       world_size: 32
@@ -131,6 +158,22 @@ tests:
       mode: mpi
       world_size: 8
   - case: accuracy/test_disaggregated_multinode.py::TestDeepSeekV4ProDSparkMultinode::test_gsm8k_1p1d_dep4
+    launch:
+      mode: per_node
+      tasks_per_node: 1
+      gpus_per_node: 4
+  # Prefill and decode need separate four-rank groups for a real state transfer.
+  - case: accuracy/test_disaggregated_multinode.py::test_nemotron_shortcut_tp4_handoff[nvfp4]
+    launch:
+      mode: per_node
+      tasks_per_node: 1
+      gpus_per_node: 4
+  - case: accuracy/test_disaggregated_multinode.py::test_nemotron_shortcut_tp4_prefix_mtp_handoff[bf16]
+    launch:
+      mode: per_node
+      tasks_per_node: 1
+      gpus_per_node: 4
+  - case: accuracy/test_disaggregated_multinode.py::test_nemotron_shortcut_tp4_prefix_mtp_handoff[nvfp4]
     launch:
       mode: per_node
       tasks_per_node: 1

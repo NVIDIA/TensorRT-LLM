@@ -23,9 +23,7 @@ __extra_import_path__ = ["../../../.."]
 from _precision import true_fp32_matmul  # noqa: E402
 from _validating import assert_within_ulp, certifying, validating  # noqa: E402,F401
 
-from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.flash_nvfp4__sm_103__dep.ops.residual.hc_collapse import (
-    hc_collapse,
-)
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.residual.hc_collapse import hc_collapse
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.residual.hc_mixes import hc_mixes
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.residual.hc_post import hc_post
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.residual.hc_post_mapping import (
