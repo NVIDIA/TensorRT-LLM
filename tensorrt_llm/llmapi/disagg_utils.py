@@ -308,6 +308,13 @@ class DisaggServerConfig():
     ctx_frontend_affinity: Optional[Tuple[int, int]] = None
     # Generation priority from the predicted output length; None: off.
     output_length_prediction: Optional[OutputLengthPredictionConfig] = None
+    # Opt-in: relocate generation frontends and PostprocWorkers onto the
+    # disaggregated coordinator node and push ADP decode responses directly.
+    offload_generation_frontend: bool = False
+    # Optional network interface (e.g. "eth0", "ib0") for offload TCP binds.
+    offload_generation_frontend_bind_interface: Optional[str] = None
+    # Base loopback port on the coordinator node for offloaded GEN frontends.
+    offload_generation_frontend_port: int = 18677
 
 
 class MetadataServerConfig(StrictBaseModel):
@@ -447,6 +454,9 @@ def extract_disagg_cfg(
         conversation_affinity_header_for_subagents: Optional[str] = None,
         subagent_affinity_scope: Literal['context', 'both'] = 'context',
         output_length_prediction: Optional[OutputLengthPredictionConfig] = None,
+        offload_generation_frontend: bool = False,
+        offload_generation_frontend_bind_interface: Optional[str] = None,
+        offload_generation_frontend_port: int = 18677,
         **kwargs: Any) -> DisaggServerConfig:
     context_servers = context_servers or {}
     generation_servers = generation_servers or {}
@@ -562,6 +572,87 @@ def extract_disagg_cfg(
             OutputLengthPredictionConfig.model_validate(
                 output_length_prediction))
         check_output_length_prediction_schedule(config)
+    config.offload_generation_frontend = validate_config_bool(
+        offload_generation_frontend, "offload_generation_frontend")
+    config.offload_generation_frontend_bind_interface = (
+        _validate_non_empty_str(offload_generation_frontend_bind_interface,
+                                "offload_generation_frontend_bind_interface"))
+    if (isinstance(offload_generation_frontend_port, bool)
+            or not isinstance(offload_generation_frontend_port, int)
+            or not (1 <= offload_generation_frontend_port <= 65535)):
+        raise ValueError(
+            "offload_generation_frontend_port must be an integer in [1, 65535]")
+    config.offload_generation_frontend_port = offload_generation_frontend_port
+    if config.offload_generation_frontend:
+        if config.internal_request_auth_key is None:
+            raise ValueError(
+                "offload_generation_frontend requires internal_request_auth_key"
+            )
+        if config.disagg_coordinator_url is not None:
+            raise ValueError(
+                "offload_generation_frontend does not support disagg_coordinator_url"
+            )
+        gens = [sc for sc in config.server_configs if sc.type != "ctx"]
+        if not gens:
+            raise ValueError(
+                "offload_generation_frontend requires static generation servers "
+                "(dynamic disagg_cluster is unsupported)")
+        ctx_addrs = {(sc.hostname, sc.port)
+                     for sc in config.server_configs
+                     if sc.type == "ctx" and sc.hostname and sc.port is not None
+                     }
+        for idx, sc in enumerate(gens):
+            if (sc.hostname, sc.port) in ctx_addrs:
+                raise ValueError(
+                    "offload_generation_frontend does not support shared "
+                    f"context/generation address {sc.hostname}:{sc.port} on gen {idx}"
+                )
+        if offload_generation_frontend_port + len(gens) - 1 > 65535:
+            raise ValueError("offload_generation_frontend_port exceeds 65535")
+        offload_ports = set(
+            range(offload_generation_frontend_port,
+                  offload_generation_frontend_port + len(gens)))
+        reserved_coord_ports = {config.port}
+        if config.num_workers > 1:
+            coord_port_env = os.environ.get("TRTLLM_DISAGG_COORDINATOR_PORT")
+            if coord_port_env:
+                try:
+                    eff_coord_port = int(coord_port_env)
+                except ValueError:
+                    eff_coord_port = config.port - 1
+            else:
+                eff_coord_port = config.port - 1
+            reserved_coord_ports.add(eff_coord_port)
+        if offload_ports & reserved_coord_ports:
+            raise ValueError(
+                f"offload_generation_frontend_port range {sorted(offload_ports)} "
+                f"collides with coordinator port(s) {sorted(reserved_coord_ports)}"
+            )
+        for idx, sc in enumerate(gens):
+            if not sc.hostname or sc.port is None:
+                raise ValueError(
+                    f"offload_generation_frontend requires explicit urls on gen {idx}"
+                )
+            other = sc.other_args or {}
+            orch = other.get("orchestrator_type")
+            if orch in ("ray", "rpc"):
+                raise ValueError(
+                    f"offload_generation_frontend does not support orchestrator_type={orch!r}"
+                )
+            if other.get("serve_frontend_affinity_port_stride") is not None:
+                raise ValueError(
+                    "offload_generation_frontend does not support "
+                    f"serve_frontend_affinity_port_stride on gen {idx}")
+            nfe = other.get("num_serve_frontends", 1)
+            npp = other.get("num_postprocess_workers", 0)
+            if isinstance(nfe, bool) or not isinstance(nfe, int) or nfe <= 1:
+                raise ValueError(
+                    f"offload_generation_frontend requires num_serve_frontends > 1 on gen {idx}"
+                )
+            if isinstance(npp, bool) or not isinstance(npp, int) or npp <= 0:
+                raise ValueError(
+                    f"offload_generation_frontend requires num_postprocess_workers > 0 on gen {idx}"
+                )
     _warn_if_subagent_affinity_inactive(config)
     return config
 

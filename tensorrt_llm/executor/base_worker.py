@@ -65,7 +65,7 @@ from .startup_checks import no_visible_gpu_error
 from .utils import (ErrorResponse, PackedResponses, PostprocWorkerConfig,
                     RequestError, ResponseWrapper, bucket_responses_by_frontend,
                     context_length_exceeded_message, frontend_lane_index,
-                    get_metrics_dict, is_llm_response)
+                    get_frontend_id, get_metrics_dict, is_llm_response)
 
 if TYPE_CHECKING:
     from .._torch.disaggregation.kv_cache_transceiver import KvCacheTransceiver
@@ -112,6 +112,7 @@ class BaseWorker(GenerationExecutor):
         hf_model_dir: Optional[Path] = None,
         tokenizer: Optional[TokenizerBase] = None,
         llm_args: Optional[BaseLlmArgs] = None,
+        defer_start_worker: bool = False,
     ) -> None:
         # Direct worker construction also bypasses BaseLLM/worker_main.
         launch_queues = os.environ.get(LAUNCH_QUEUES_ENV)
@@ -142,6 +143,7 @@ class BaseWorker(GenerationExecutor):
         self._hf_model_dir = hf_model_dir
         self._tokenizer = tokenizer
         self.llm_args = llm_args
+        self._defer_start_worker = defer_start_worker
 
         self.engine = None
         self.result_queue: Optional[IpcQueue] = None
@@ -164,6 +166,9 @@ class BaseWorker(GenerationExecutor):
         # Requests already answered with an error by _maybe_wrap_response and
         # aborted; their remaining engine responses are dropped.
         self._refused_client_ids: Set[int] = set()
+        self._direct_postproc_enabled: bool = False
+        self._direct_pending_register: Set[int] = set()
+        self._direct_early_retired: Set[int] = set()
         self._await_response_helper = AwaitResponseHelper(weakref.proxy(self))
         self._backend = None if llm_args is None else llm_args.backend
         self._lora_config = llm_args.lora_config if llm_args is not None else None
@@ -228,6 +233,8 @@ class BaseWorker(GenerationExecutor):
         }
         if self._resource_governor_queue is not None:
             args["resource_governor_queue"] = self._resource_governor_queue
+        if self._defer_start_worker:
+            args["start_worker"] = False
 
         self.max_seq_len = self.llm_args.max_seq_len
         self.engine = create_py_executor(**args)
@@ -353,7 +360,8 @@ class BaseWorker(GenerationExecutor):
         can_cancel = getattr(self.engine, "_can_enqueue_cancellation", None)
         if (can_cancel() if callable(can_cancel) else
                 self.engine.can_enqueue_requests()):
-            request_id = self._client_id_to_request_id.get(client_id, None)
+            with self._results_lock:
+                request_id = self._client_id_to_request_id.get(client_id, None)
             if request_id is None:
                 cancel_transfer = getattr(self.engine,
                                           "_cancel_context_transfer", None)
@@ -855,6 +863,29 @@ class BaseWorker(GenerationExecutor):
         )
         if request.id is None:
             request.set_id(client_id)
+
+        # Direct per-ADP PostprocWorker push bypasses Rank 0 on responses for
+        # attached frontends (frontend_id > 0); skip GenerationResult on Rank 0
+        # and track request_id with exact completion-driven retirement.
+        if (getattr(self, "_direct_postproc_enabled", False)
+                and get_frontend_id(client_id) > 0):
+            with self._results_lock:
+                self._direct_pending_register.add(client_id)
+            try:
+                request_id = self._enqueue_request(request)
+            except BaseException:
+                with self._results_lock:
+                    self._direct_pending_register.discard(client_id)
+                    self._direct_early_retired.discard(client_id)
+                raise
+            with self._results_lock:
+                self._direct_pending_register.discard(client_id)
+                if client_id in self._direct_early_retired:
+                    self._direct_early_retired.discard(client_id)
+                else:
+                    self._client_id_to_request_id[client_id] = request_id
+            self._handle_background_error()
+            return None
 
         logprob_params = self._get_logprob_params(request)
 
@@ -1719,6 +1750,14 @@ class BaseWorker(GenerationExecutor):
         from .._utils import KVCacheEventSerializer
         return json.dumps(KVCacheEventSerializer.serialize(events))
 
+    def _retire_direct_client_ids(self, client_ids: Iterable[int]) -> None:
+        """Remove finished direct-pushed client_ids from _client_id_to_request_id."""
+        with self._results_lock:
+            for cid in client_ids:
+                if self._client_id_to_request_id.pop(cid, None) is None:
+                    if cid in self._direct_pending_register:
+                        self._direct_early_retired.add(cid)
+
     def _pop_result(self, client_id: int) -> Optional[GenerationResult]:
         """Retire the result and return it, or None if another path already retired it."""
         with self._results_lock:
@@ -2084,7 +2123,23 @@ class AwaitResponseHelper:
         if postproc_batches:
             for wid, batch in enumerate(postproc_batches):
                 if batch:
-                    self.worker.postproc_queues[wid].put(batch)
+                    try:
+                        self.worker.postproc_queues[wid].put(batch)
+                    except Exception as exc:
+                        # A timed-out send on an offloaded remote PostprocWorker
+                        # feed-in queue means those retired requests would never
+                        # reach the caller; surface fatally to engine & worker.
+                        import zmq
+                        if isinstance(exc, zmq.Again):
+                            err = RuntimeError(
+                                f"PostprocWorker {wid} feed-in send timed out: "
+                                f"{exc}")
+                            eng = getattr(self.worker, "engine", None)
+                            if eng is not None and getattr(
+                                    eng, "_event_loop_error", None) is None:
+                                eng._event_loop_error = err
+                            raise err from exc
+                        raise
 
         if rsp_batch:
             if (lanes := self.worker.frontend_result_queues) is not None:

@@ -18,6 +18,7 @@ import concurrent.futures
 import json
 import os
 import pickle  # nosec B403
+import secrets
 import shutil
 import sys
 import tempfile
@@ -43,7 +44,12 @@ from tensorrt_llm.logger import logger
 
 from ..._torch.pyexecutor.llm_request import release_undelivered_response
 from ..._utils import customized_gc_thresholds, mpi_rank, nvtx_range_debug
-from ...executor.ipc import FusedIpcQueue, IpcQueue, RawServeEngineFrame
+from ...executor.direct_postproc import (assert_non_wildcard_tcp_endpoint,
+                                         build_direct_reg_fp_msg,
+                                         derive_offload_keys,
+                                         resolve_offload_bind_ip)
+from ...executor.ipc import (FusedIpcQueue, HmacVerificationError, IpcQueue,
+                             RawServeEngineFrame)
 from ...executor.mpi_session import (MpiCommSession, MpiPoolSession, MpiSession,
                                      RemoteMpiCommSessionClient,
                                      validate_session_world_size)
@@ -52,7 +58,8 @@ from ...executor.request import (CancellingRequest, GenerationRequest,
 from ...executor.rpc import RPCClient
 from ...executor.rpc.rpc_common import RPCError, get_unique_ipc_addr
 # yapf: disable
-from ...executor.utils import (EngineDeadError, ErrorResponse, PackedResponses,
+from ...executor.utils import (EngineDeadError, ErrorResponse,
+                               OffloadWorkerConfig, PackedResponses,
                                PostprocWorkerConfig, RequestError,
                                WorkerCommIpcAddrs, _check_collective_rpc_guard,
                                create_mpi_comm_session,
@@ -404,6 +411,7 @@ class GenerationExecutorProxy(GenerationExecutor):
         worker_cls: type = GenerationExecutorWorker,
         postproc_worker_config: Optional[PostprocWorkerConfig] = None,
         is_llm_executor: Optional[bool] = None,
+        offload_frontend_config: Optional[dict] = None,
     ) -> None:
         # Set first: __del__ -> shutdown() reads these even if __init__ raises.
         self.workers_started = False
@@ -519,9 +527,45 @@ class GenerationExecutorProxy(GenerationExecutor):
                 prefix="trtllm_frontends_")
             self._multi_frontend_hmac = os.urandom(32)
 
-        # Generate RPC address and key for stats RPC
-        self.rpc_addr = get_unique_ipc_addr()
-        self.hmac_key = os.urandom(32)
+        self._offload_cfg: Optional[OffloadWorkerConfig] = None
+        self._offload_attach: Optional[dict] = None
+        self._direct_ppw_meta_queues: Optional[List[IpcQueue]] = None
+        self._direct_ppw_meta_lock: threading.Lock = threading.Lock()
+        if offload_frontend_config and self._num_frontends > 1:
+            if not postproc_worker_config.enabled or not offload_frontend_config.get(
+                    "auth_key"):
+                self._cleanup_multi_frontend_ipc_dir()
+                raise ValueError(
+                    "Offloaded generation frontends require num_postprocess_workers > 0 "
+                    "and internal_request_auth_key.")
+            raw_auth = offload_frontend_config["auth_key"]
+            auth_b = raw_auth.encode("utf-8") if isinstance(
+                raw_auth, str) else bytes(raw_auth)
+            nonce = secrets.token_hex(16)
+            ip = resolve_offload_bind_ip(
+                bind_host=offload_frontend_config.get("bind_host"),
+                interface=offload_frontend_config.get("bind_interface"))
+            keys = derive_offload_keys(
+                auth_b, nonce, postproc_worker_config.num_postprocess_workers)
+            assert self._multi_frontend_ipc_dir is not None
+            self._offload_cfg = OffloadWorkerConfig(
+                endpoints_path=os.path.join(self._multi_frontend_ipc_dir,
+                                            "offnode_endpoints.json"),
+                direct_ppw_endpoints_file=os.path.join(
+                    offload_frontend_config["dir"], ".offnode_ppw_direct.json"),
+                bind_ip=ip,
+                session_nonce=nonce,
+                auth_key=auth_b,
+                direct_ppw_hmac=keys.direct_ppw,
+                ppw_feedin_hmacs=keys.ppw_feedins,
+                deployment_id=offload_frontend_config.get("deployment_id"),
+            )
+            self._multi_frontend_hmac, self.hmac_key = keys.frontend, keys.rpc
+            self.rpc_addr = f"tcp://{ip}:*"
+            assert_non_wildcard_tcp_endpoint(self.rpc_addr)
+        else:
+            self.rpc_addr = get_unique_ipc_addr()
+            self.hmac_key = os.urandom(32)
 
         worker_kwargs = dict(**worker_kwargs,
                              worker_queues=self._setup_queues(),
@@ -549,6 +593,45 @@ class GenerationExecutorProxy(GenerationExecutor):
         logger.info(
             f"[startup][pid={os.getpid()}] executor_proxy/workers_ready: "
             f"elapsed={time.perf_counter() - proxy_start:.3f}s")
+
+        if self._offload_cfg is not None:
+            with open(self._offload_cfg.endpoints_path, "r",
+                      encoding="utf-8") as ep_handle:
+                ep = json.load(ep_handle)
+            self.rpc_addr = ep["rpc_addr"]
+            self._offload_attach = {
+                "mode":
+                "classic",
+                "offnode":
+                True,
+                "gen_ip":
+                self._offload_cfg.bind_ip,
+                "request_addr":
+                ep["request_addr"],
+                "launcher_result_addr":
+                self.result_queue.address[0],
+                "ppw_feedin_addrs":
+                list(ep["ppw_feedin_addrs"]),
+                "direct_postproc_active":
+                bool(ep.get("direct_postproc_active", False)),
+                "num_frontends":
+                self._num_frontends,
+                "model_world_size":
+                self.model_world_size,
+                "rpc_addr":
+                self.rpc_addr,
+                "prompt_tail_tokens":
+                self._prompt_tail.tail if self._prompt_tail is not None else 0,
+            }
+            self.request_queue = IpcQueue(
+                (ep["request_addr"], self._multi_frontend_hmac),
+                is_server=False,
+                socket_type=zmq.PUSH,
+                name="proxy_request_queue",
+                **self._serve_engine_queue_kwargs())
+            self._request_sender = _create_request_sender(
+                self.request_queue, self._error_queue,
+                self._serve_engine_wire_mode)
 
         # Create RPC client after workers are started (worker starts RPC server)
         self.rpc_client = RPCClient(self.rpc_addr, hmac_key=self.hmac_key)
@@ -917,7 +1000,23 @@ class GenerationExecutorProxy(GenerationExecutor):
 
     def _setup_queues(self) -> WorkerCommIpcAddrs:
         frontend_result_addrs = None
-        if self._num_frontends > 1:
+        offload_config = self._offload_cfg
+        if self._num_frontends > 1 and offload_config is not None:
+            hmac_key = self._multi_frontend_hmac
+            bind_ep = f"tcp://{offload_config.bind_ip}:*"
+            assert_non_wildcard_tcp_endpoint(bind_ep)
+            request_addr = (bind_ep, hmac_key)
+            self.request_queue = self._request_sender = None
+            self.result_queue = FusedIpcQueue(
+                (bind_ep, hmac_key),
+                is_server=True,
+                fuse_message=False,
+                socket_type=zmq.PULL,
+                name="proxy_result_queue",
+                **self._serve_engine_queue_kwargs())
+            frontend_result_addrs = [(self.result_queue.address[0], hmac_key)
+                                     for _ in range(self._num_frontends)]
+        elif self._num_frontends > 1:
             # The rank0 worker BINDS the request ingress (PULL) so every
             # frontend can PUSH-connect; each frontend (incl. this launcher,
             # frontend 0) binds its own result lane (PULL).
@@ -995,6 +1094,7 @@ class GenerationExecutorProxy(GenerationExecutor):
             resource_governor_queue_addr=self._resource_governor_queue.address
             if self._resource_governor_queue is not None else None,
             frontend_result_queue_addrs=frontend_result_addrs,
+            offload_config=offload_config,
         )
 
     def multi_frontend_attach_info(self) -> Optional[dict]:
@@ -1005,6 +1105,8 @@ class GenerationExecutorProxy(GenerationExecutor):
         """
         if self._num_frontends <= 1:
             return None
+        if self._offload_attach is not None:
+            return dict(self._offload_attach)
         ipc_dir = self._multi_frontend_ipc_dir
         hmac_key = self._multi_frontend_hmac
         attach_info = {
@@ -1258,6 +1360,17 @@ class GenerationExecutorProxy(GenerationExecutor):
                     timeout=self._DISPATCH_RESULT_POLL_TIMEOUT_S)
             except Empty:
                 return False, None
+            except Exception as exc:
+                if getattr(self, "_offload_cfg", None) is not None:
+                    from ...executor.zmq_wire import transport as _wt
+                    if isinstance(exc,
+                                  (HmacVerificationError, _wt.FrameAuthError,
+                                   _wt.FrameFormatError)):
+                        logger.warning(
+                            f"Launcher dropped unauthenticated result frame: {exc}"
+                        )
+                        return False, None
+                raise
         return True, result_queue.get()
 
     def dispatch_result_task(self) -> bool:
@@ -1379,6 +1492,18 @@ class GenerationExecutorProxy(GenerationExecutor):
                 event_loop = event_loop or queue.loop
             else:
                 queue.put(res)
+
+            if (isinstance(res, ErrorResponse)
+                    and getattr(res, "should_abort", False)
+                    and not getattr(result, "_aborted", False)
+                    and self._request_sender is not None):
+                result._aborted = True
+                try:
+                    self.abort_request(client_id)
+                except Exception as abort_exc:
+                    logger.debug(
+                        f"Failed to abort request {client_id} after error "
+                        f"response (ignored): {abort_exc}")
 
             # FIXME: Add type annotations and make 'res' type more homogeneous (e.g.
             #        include PostprocWorker.Output in is_llm_response and unify is_final APIs).
@@ -1739,12 +1864,30 @@ class GenerationExecutorProxy(GenerationExecutor):
             if self._request_sender is not None and getattr(
                     self._request_sender, "_closed", False):
                 return False
+        dmq = getattr(self, "_direct_ppw_meta_queues", None)
+        reg_msg = None
+        req_to_send = request
+        if dmq is not None and isinstance(request, GenerationRequest):
+            reg_msg = build_direct_reg_fp_msg(request)
+            if request.postproc_params is not None:
+                req_to_send = copy(request)
+                req_to_send.postproc_params = None
         if self._request_sender is None:
-            self.request_queue.put(request)
+            if reg_msg is not None and dmq is not None:
+                # Validate serialization before publishing REG_FP so pickling
+                # errors do not leave orphaned metadata in PostprocWorker.
+                pickle.dumps(req_to_send)
+                with self._direct_ppw_meta_lock:
+                    dmq[request.id % len(dmq)].put(reg_msg)
+            self.request_queue.put(req_to_send)
             return True
-        accepted = self._request_sender.send(
-            pickle.dumps(request, pickle.HIGHEST_PROTOCOL))
-        return accepted is not False
+        payload = pickle.dumps(req_to_send, protocol=pickle.HIGHEST_PROTOCOL)
+        if getattr(self._request_sender, "_closed", False):
+            return False
+        if reg_msg is not None and dmq is not None:
+            with self._direct_ppw_meta_lock:
+                dmq[request.id % len(dmq)].put(reg_msg)
+        return self._request_sender.send(payload) is not False
 
     def _close_request_sender(self, send_sentinel: bool = False) -> None:
         """Stop the request sender, if any, then send the shutdown sentinel if asked.
@@ -1758,7 +1901,7 @@ class GenerationExecutorProxy(GenerationExecutor):
         if sender is not None:
             send_sentinel = sender.close(timeout=5.0,
                                          send_sentinel=send_sentinel)
-        if send_sentinel:
+        if send_sentinel and self.request_queue is not None:
             _send_shutdown_sentinel(self.request_queue,
                                     self._serve_engine_wire_mode)
 
@@ -1946,7 +2089,8 @@ class GenerationExecutorProxy(GenerationExecutor):
             self.rpc_client = None
 
         # close all the sockets
-        if not self._abandon_request_queue_if_sender_alive():
+        if (self.request_queue is not None
+                and not self._abandon_request_queue_if_sender_alive()):
             self.request_queue.close()
         self.worker_init_status_queue.close()
         if not dispatcher_still_alive:
@@ -2668,6 +2812,8 @@ class GenerationExecutorFrontendProxy(GenerationExecutorProxy):
         self._request_sender = None
         self.result_queue = None
         self.rpc_client = None
+        self._direct_ppw_meta_queues: Optional[List[IpcQueue]] = None
+        self._direct_ppw_meta_lock: threading.Lock = threading.Lock()
         try:
             self.request_queue = IpcQueue(
                 (attach_info["request_addr"], hmac_key),
@@ -2687,6 +2833,23 @@ class GenerationExecutorFrontendProxy(GenerationExecutorProxy):
                 socket_type=zmq.PULL,
                 name=f"frontend_{frontend_id}_result_queue",
                 **self._serve_engine_queue_kwargs())
+
+            if attach_info.get("ppw_meta_addrs"):
+                meta_hmac_hex = attach_info.get("ppw_meta_hmac_key")
+                meta_hmac = (bytes.fromhex(meta_hmac_hex)
+                             if meta_hmac_hex else hmac_key)
+                self._direct_ppw_meta_queues = [
+                    IpcQueue(
+                        (addr, meta_hmac),
+                        is_server=False,
+                        socket_type=zmq.PUSH,
+                        name=f"frontend_{frontend_id}_ppw_meta_{i}",
+                    ) for i, addr in enumerate(attach_info["ppw_meta_addrs"])
+                ]
+                logger.info(
+                    f"Frontend {frontend_id} connected to "
+                    f"{len(self._direct_ppw_meta_queues)} local PPW meta IPC lanes"
+                )
 
             # Stats / KV events / disagg params share the rank0 worker's stats
             # RPC server with the launcher (ROUTER socket, multi-client).
@@ -2709,7 +2872,8 @@ class GenerationExecutorFrontendProxy(GenerationExecutorProxy):
                 logger.error(
                     f"Shutdown after attached frontend init failure failed: {exc}"
                 )
-            for queue in (self.request_queue, self.result_queue):
+            for queue in (self.request_queue, self.result_queue,
+                          *(self._direct_ppw_meta_queues or ())):
                 if queue is not None:
                     try:
                         queue.close()
@@ -2780,6 +2944,10 @@ class GenerationExecutorFrontendProxy(GenerationExecutorProxy):
         if self.rpc_client is not None:
             self.rpc_client.close()
             self.rpc_client = None
+        if getattr(self, "_direct_ppw_meta_queues", None):
+            for q in self._direct_ppw_meta_queues:
+                q.close()
+            self._direct_ppw_meta_queues = None
         if self._worker_process_monitor is not None:
             self._worker_process_monitor.close()
         # Drain any queued background errors before checking engine liveness so

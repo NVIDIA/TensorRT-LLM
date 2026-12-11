@@ -940,6 +940,8 @@ class LlmResult:
             self._result)
 
     def get_result(self):
+        if not isinstance(self._result, (bytes, bytearray)):
+            return self._result
         if tmp_res := tensorrt_llm.bindings.executor.deserialize_result(
                 self._result):
             return tmp_res

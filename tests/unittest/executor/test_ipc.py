@@ -425,6 +425,33 @@ class TestIpcBasics:
         """A LINGER chosen by the caller is not replaced by the close default."""
         assert self._close_within(self._orphaned_sender(linger_ms=0), timeout=10) < 0.5
 
+    def test_hmac_frame_rejection_short_and_forged(self):
+        """Signed ZeroMqQueue rejects short and forged frames with HmacVerificationError."""
+        from tensorrt_llm.executor.ipc import HmacVerificationError
+
+        rx = ZeroMqQueue(socket_type=zmq.PAIR, is_server=True, is_async=False, name="hmac_rx")
+        tx = ZeroMqQueue(
+            address=rx.address,
+            socket_type=zmq.PAIR,
+            is_server=False,
+            is_async=False,
+            name="hmac_tx",
+        )
+        try:
+            rx.setup_lazily()
+            tx.setup_lazily()
+            tx.put({"ok": 1})
+            assert rx.get(timeout=2.0) == {"ok": 1}
+            for bad in (b"short", b"payload" + b"\x00" * 32):
+                tx.socket.send(bad)
+                with pytest.raises(HmacVerificationError, match="HMAC verification failed"):
+                    rx.get(timeout=2.0)
+        finally:
+            for q in (tx, rx):
+                if q.socket is not None:
+                    q.socket.setsockopt(zmq.LINGER, 0)
+                q.close()
+
 
 class TestIpcAsyncBasics:
     """Test asynchronous IPC operations."""

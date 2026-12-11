@@ -440,6 +440,8 @@ class BaseLLM:
         self._executor_cls = kwargs.pop("executor_cls", GenerationExecutor)
         enable_routing_load = kwargs.pop("_enable_routing_load", False)
         openengine_discovery = kwargs.pop("_openengine_discovery", None)
+        self._offload_frontend_config = kwargs.pop("_offload_frontend_config",
+                                                   None)
         self._orchestrator_type = kwargs.get("orchestrator_type", None)
         self._llm_id = None
         self._disaggregated_params: dict | None = None
@@ -2576,18 +2578,21 @@ class _TorchLLM(BaseLLM):
             hf_model_dir=self._hf_model_dir,
             tokenizer=self.tokenizer,
             tokenizer_dir=self._tokenizer_dir,
-            llm_args=self.args)
+            llm_args=self.args,
+            offload_frontend_config=getattr(self, "_offload_frontend_config",
+                                            None))
 
     def _validate_args_for_torch_backend(self, kwargs: dict) -> None:
         """Validate that only arguments supported by the PyTorch backend are passed.
         """
         # Values of removed args are vetted by TorchLlmArgs._drop_removed_args.
-        accepted_keys = (set(TorchLlmArgs.model_fields.keys())
-                         | TORCH_LLMARGS_REMOVED_ARGS
-                         | {
-                             '_mpi_session', '_enable_routing_load',
-                             '_openengine_discovery', 'backend'
-                         })
+        accepted_keys = (
+            set(TorchLlmArgs.model_fields.keys())
+            | TORCH_LLMARGS_REMOVED_ARGS
+            | {
+                '_mpi_session', '_enable_routing_load', '_openengine_discovery',
+                '_offload_frontend_config', 'backend'
+            })
 
         # Check if any arguments not supported by the PyTorch backend are passed.
         unsupported_args = [key for key in kwargs if key not in accepted_keys]

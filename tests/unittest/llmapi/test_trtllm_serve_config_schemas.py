@@ -150,6 +150,14 @@ _COLD_PAGE_FORMAT_CASES = [
             True,
         ),
         (
+            generator.DISAGG_SCHEMA,
+            {"offload_generation_frontend": True, "internal_request_auth_key": "k"},
+            True,
+        ),
+        (generator.DISAGG_SCHEMA, {"offload_generation_frontend": True}, False),
+        (generator.DISAGG_SCHEMA, {"offload_generation_frontend": "yes"}, False),
+        (generator.DISAGG_SCHEMA, {"offload_generation_frontend_port": 0}, False),
+        (
             generator.SERVE_SCHEMA,
             {"multimodal_config": {"vision_gpu_normalize": "invalid"}},
             False,

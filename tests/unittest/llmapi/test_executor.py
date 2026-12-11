@@ -808,3 +808,45 @@ def test_nvtx_range_debug_disabled_is_noop(monkeypatch):
     assert nvtx_range_debug("test")(func) is func
     with nvtx_range_debug("test"):
         pass
+
+
+@pytest.mark.cpu_only
+def test_tp1_offload_selects_ipc_proxy_even_with_single_process_env(
+        monkeypatch):
+    """TLLM_WORKER_USE_SINGLE_PROCESS=1 must still use IPC proxy when offload is enabled."""
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    from tensorrt_llm.llmapi.engine_client.executor import GenerationExecutor
+
+    monkeypatch.setenv("TLLM_WORKER_USE_SINGLE_PROCESS", "1")
+    ipc_calls = []
+
+    def _fake_ipc(*args, **kwargs):
+        ipc_calls.append(kwargs)
+        return SimpleNamespace(kind="ipc", kwargs=kwargs)
+
+    monkeypatch.setattr(GenerationExecutor, "_create_ipc_executor",
+                        staticmethod(_fake_ipc))
+    llm_args = MagicMock()
+    llm_args.orchestrator_type = None
+    llm_args.parallel_config.world_size = 1
+
+    r_off = GenerationExecutor.create(
+        engine_dir="",
+        llm_args=llm_args,
+        model_world_size=1,
+        offload_frontend_config=None,
+    )
+    assert r_off.kwargs.get("use_worker") is True
+    assert "offload_frontend_config" not in r_off.kwargs
+
+    sentinel_cfg = SimpleNamespace(offload_dir="/tmp/offload")
+    r_on = GenerationExecutor.create(
+        engine_dir="",
+        llm_args=llm_args,
+        model_world_size=1,
+        offload_frontend_config=sentinel_cfg,
+    )
+    assert r_on.kwargs.get("use_worker") is False
+    assert r_on.kwargs.get("offload_frontend_config") is sentinel_cfg
