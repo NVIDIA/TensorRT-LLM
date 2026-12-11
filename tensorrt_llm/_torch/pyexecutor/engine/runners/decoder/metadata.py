@@ -140,6 +140,7 @@ class DecoderMetadata:
         try:
             self._arm_msa_policy(kv_cache_manager)
             self._arm_qsa_policy()
+            self._arm_draft_block_offset_guard(draft_kv_cache_manager)
         except Exception:
             # Not kept: a retry must not get the unarmed metadata back from the early return.
             self.attn_metadata = None
@@ -178,6 +179,30 @@ class DecoderMetadata:
             qsa = replace(qsa, steady_replay_gap=False)
         self.attn_metadata.qsa_policy = qsa
 
+    def _arm_draft_block_offset_guard(
+        self, draft_kv_cache_manager: KVCacheManager | KVCacheManagerV2 | None
+    ) -> None:
+        """Turn on the separate draft KV cache's unchanged block-table skip the model opted into."""
+        if not self.runtime_hooks.skip_unchanged_draft_block_offsets:
+            return
+        if not isinstance(draft_kv_cache_manager, KVCacheManagerV2) or not hasattr(
+            draft_kv_cache_manager, "skip_unchanged_draft_block_offsets"
+        ):
+            return
+        if draft_kv_cache_manager.mixed_precision_high_layers and getattr(
+            self.attn_metadata, "mixed_precision_block_offsets_redirect", False
+        ):
+            # The cold-page window rewrites the draft block offsets in place, so a skipped copy
+            # would leave redirected offsets behind.
+            logger.warning(
+                "The unchanged draft block-offset skip stays off: mixed-precision attention "
+                "redirects the draft block offsets in place."
+            )
+            return
+        draft_kv_cache_manager.skip_unchanged_draft_block_offsets = True
+        if self.runtime_hooks.patch_unchanged_draft_block_offsets:
+            draft_kv_cache_manager.patch_unchanged_draft_block_offsets = True
+
     def _arm_msa_policy(self, kv_cache_manager: KVCacheManager | KVCacheManagerV2 | None) -> None:
         """Hand the model's MiniMax-M3 MSA preparation choices to the metadata and the KV cache."""
         msa = self.runtime_hooks.msa
@@ -215,6 +240,15 @@ class DecoderMetadata:
         self.spec_metadata.skip_greedy_rng_upload = self.runtime_hooks.skip_greedy_rng_upload
         self.spec_metadata.pack_rng_uploads = self.runtime_hooks.pack_spec_rng_uploads
         self.spec_metadata.skip_verify_row_gather = self.runtime_hooks.skip_verify_row_gather
+        self.spec_metadata.tail_bookkeep = self.runtime_hooks.spec_tail_bookkeep
+        # Per-model opt-ins: set on this model's metadata and spec worker, never process-wide.
+        self.spec_metadata.context_onehot_index_fill = self.runtime_hooks.context_onehot_index_fill
+        if self.runtime_hooks.dspark_ancestral_override:
+            enable = getattr(
+                getattr(self.model, "spec_worker", None), "enable_ancestral_override", None
+            )
+            if enable is not None:
+                enable()
         if self.runtime_hooks.pack_spec_rng_uploads:
             logger.info(
                 "Sampled-step Philox uploads: written by the steady MTP stager on its steps, "

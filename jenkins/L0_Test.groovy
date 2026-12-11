@@ -781,8 +781,18 @@ def computeFatSqshPath(String fatSqshDir, String llmTarArtifactPath, String fatB
     return [name: name, path: "${fatSqshDir}/${name}.sqsh"]
 }
 
+def escapeShellDoubleQuoted(def value) {
+    return (value?.toString() ?: '')
+        .replace('\\', '\\\\')    // Backslash
+        .replace('"', '\\"')      // Double quote
+        .replace('$', '\\$')      // Dollar sign (prevent variable expansion)
+        .replace('`', '\\`')      // Backtick (prevent command substitution)
+}
+
 // Shared by the SLURM agent and sbatch flows.
 def generateFatBuildSbatchScript(Map args) {
+    def pipIndexUrl = escapeShellDoubleQuoted(args.pipIndexUrl)
+    def pipIndexExport = pipIndexUrl ? "export PIP_INDEX_URL=\"${pipIndexUrl}\"\n" : ""
     return """\
 #!/bin/bash
 #SBATCH --output=${args.fatBuildLogPath}
@@ -796,7 +806,7 @@ export FAT_TAR_NAME="${args.tarName}"
 export FAT_FETCH_HELPER_PATH="${args.fetchHelperPathNode}"
 export ARTIFACTORY_NETRC="${args.artifactoryNetrcPathNode}"
 export ARTIFACTORY_CREDENTIAL_ID="${LLM_ARTIFACTS_CREDENTIALS_ID}"
-bash "${args.fatBuildBodyPathNode}"
+${pipIndexExport}bash "${args.fatBuildBodyPathNode}"
 """.stripIndent()
 }
 
@@ -1346,7 +1356,8 @@ def runLLMTestlistWithAgent(pipeline, platform, testList, config=VANILLA_CONFIG,
                         tarName: tarName,
                         fetchHelperPathNode: scriptFetchHelperPathNode,
                         artifactoryNetrcPathNode: fatArtifactoryNetrcPathNode,
-                        fatBuildBodyPathNode: scriptFatBuildBodyPathNode
+                        fatBuildBodyPathNode: scriptFatBuildBodyPathNode,
+                        pipIndexUrl: env.PIP_INDEX_URL
                     )
                     pipeline.writeFile(file: scriptFatBuildSbatchPathLocal, text: scriptFatBuildSbatchContent)
                     Utils.exec(pipeline, script: "echo 'Fat builder sbatch script:' && cat ${scriptFatBuildSbatchPathLocal}")
@@ -2474,7 +2485,8 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                         tarName: tarName,
                         fetchHelperPathNode: scriptFetchHelperPathNode,
                         artifactoryNetrcPathNode: fatArtifactoryNetrcPathNode,
-                        fatBuildBodyPathNode: scriptFatBuildBodyPathNode
+                        fatBuildBodyPathNode: scriptFatBuildBodyPathNode,
+                        pipIndexUrl: env.PIP_INDEX_URL
                     )
                     pipeline.writeFile(file: scriptFatBuildSbatchPathLocal, text: scriptFatBuildSbatchContent)
                     // Prepare Container script: submits the CPU fat-sqsh builder job (if needed)
@@ -2746,6 +2758,7 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
 
                 // Define environment variables to export
                 def envVarNames = [
+                    'PIP_INDEX_URL',
                     'OPEN_SEARCH_DB_BASE_URL',
                     'OPEN_SEARCH_DB_CREDENTIALS_USR',
                     'OPEN_SEARCH_DB_CREDENTIALS_PSW',
@@ -2783,13 +2796,7 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                 def envExportStatements = envVarNames.collect { varName ->
                     // Original OCI/base reference; derived .sqsh identity is not captured.
                     def value = varName == 'TRTLLM_CI_RUNTIME_IMAGE' ? LLM_DOCKER_IMAGE : env."${varName}"
-                    def escapedValue = value?.toString() ?: ''
-                    escapedValue = escapedValue
-                        .replace('\\', '\\\\')    // Backslash
-                        .replace('"', '\\"')      // Double quote
-                        .replace('$', '\\$')      // Dollar sign (prevent variable expansion)
-                        .replace('`', '\\`')      // Backtick (prevent command substitution)
-                    "export ${varName}=\"${escapedValue}\""
+                    "export ${varName}=\"${escapeShellDoubleQuoted(value)}\""
                 }.join('\n')
 
                 def scriptLaunchPrefix = """#!/bin/bash
@@ -3824,7 +3831,7 @@ def trimForStageList(stageNameList)
     if (stageNameList == null) {
         return null
     }
-    trimedList = []
+    def trimedList = []
     stageNameList.each { stageName ->
         trimedList.add(stageName.trim().replaceAll('\\\\', ''))
     }
@@ -4032,14 +4039,12 @@ def BOLT_PROFILE_REF = "bolt_profile_ref"
 def BOLT_PUBLISH_VARIANT = "bolt_publish_variant"
 @Field
 def BOLT_PROFILE_BRANCH = "bolt_profile_branch"
-// Hoisted out of globalVars into BINDING variables in launchTestJobs. globalVars
-// is not a parameter of runLLMTestlistWithSbatch or runLLMTestlistOnPlatformImpl,
-// so reading it inside them throws MissingPropertyException; Build.groovy handles
-// BOLT_CONSUME_ENABLED the same way.
+// BOLT settings resolved from globalVars before dispatching test branches.
 BOLT_PINNED_REF = ""
 BOLT_TEST_BOLTED_TARBALL = false
 // Release scripts repository as [url: ..., commit: ...], resolved by L0_MergeRequest.
 TRTLLM_RELEASE_REPO = null
+@Field
 def globalVars = [
     (GITHUB_PR_API_URL): null,
     (CACHED_CHANGED_FILE_LIST): null,
@@ -6904,7 +6909,7 @@ def checkStageNameSet(stageNames, jobKeys, paramName) {
 }
 
 def checkStageName(stageNames) {
-    invalidStageName = stageNames.findAll { !(it ==~ /[-\+\w\[\]]+/) }
+    def invalidStageName = stageNames.findAll { !(it ==~ /[-\+\w\[\]]+/) }
     if (invalidStageName) {
         throw new Exception("Invalid stage name: [${invalidStageName}], we only support chars '-+_[]0-9a-zA-Z' .")
     }
@@ -7342,6 +7347,8 @@ def buildMultiNodeSBSAConfigs() {
     multiNodesSBSAConfigs += [
         // gen_only_no_context: gen1 (2 nodes, 8 GPUs), no ctx fleet = 8 GPUs; key-model modeling_v2 case
         "GB300-8_GPUs-2_Nodes-PyTorch-PerfSanity-GEN1-NODE2-GPU8-KeyModels-Post-Merge-2_of_2": ["auto:gb300-flex", "l0_gb300_multi_nodes_perf_sanity_gen1_node2_gpu8_key_models", 1, 1, 8, 2],
+        // gen_only_no_context: gen1 (4 nodes, 16 GPUs), no ctx fleet = 16 GPUs; key-model modeling_v2 case
+        "GB300-16_GPUs-4_Nodes-PyTorch-PerfSanity-GEN1-NODE4-GPU16-KeyModels-Post-Merge-2_of_2": ["auto:gb300-flex", "l0_gb300_multi_nodes_perf_sanity_gen1_node4_gpu16_key_models", 1, 1, 16, 4],
         // Kimi-K3 160k1k ctx_only: the DWDP16 ctx side as one 16-GPU attention-DP server on 4 nodes
         "GB300-16_GPUs-4_Nodes-PyTorch-PerfSanity-Node4-GPU16-Post-Merge-4_of_4": ["auto:gb300-flex", "l0_gb300_multi_nodes_perf_sanity_node4_gpu16", 1, 1, 16, 4],
         // gen_only_no_context: gen1 (8 nodes, 32 GPUs), no ctx fleet = 32 GPUs
@@ -7376,6 +7383,34 @@ def buildMultiNodeSBSAConfigs() {
         "GB300-12_GPUs-3_Nodes-PyTorch-Disagg-PerfSanity-CTX1-NODE1-GPU4-GEN2-NODE1-GPU4-AgentX-MistralLarge4-Post-Merge-4_of_4": ["auto:gb300-flex", "l0_gb300_multi_nodes_perf_sanity_ctx1_node1_gpu4_gen2_node1_gpu4_mistral_large4_agentx", 1, 1, 12, 3],
         // High concurrency (con360): 2P1D DEP4 ctx (2 nodes, 8 GPUs) + 1x DEP8 gen (2 nodes, 8 GPUs) = 16 GPUs
         "GB300-16_GPUs-4_Nodes-PyTorch-Disagg-PerfSanity-CTX2-NODE1-GPU4-GEN1-NODE2-GPU8-AgentX-MistralLarge4-Post-Merge-3_of_4": ["auto:gb300-flex", "l0_gb300_multi_nodes_perf_sanity_ctx2_node1_gpu4_gen1_node2_gpu8_mistral_large4_agentx", 1, 1, 16, 4],
+    ]
+    // GB300 Kimi K3.1 Pro MXFP4 PerfSanity post-merge: aggregated (2-node TEP8, 4-node DEP16)
+    // and disaggregated (standard 8k1k + AgentX Pareto points).
+    multiNodesSBSAConfigs += buildStageConfigs(
+        "GB300-8_GPUs-2_Nodes-PyTorch-PerfSanity-Node2-GPU8-Post-Merge-{split}_of_4",
+        "auto:gb300-flex",
+        "l0_gb300_multi_nodes_perf_sanity_node2_gpu8",
+        1,
+        8,
+        2
+    )
+    multiNodesSBSAConfigs += buildStageConfigs(
+        "GB300-16_GPUs-4_Nodes-PyTorch-PerfSanity-Node4-GPU16-KimiK31-Post-Merge-{split}_of_4",
+        "auto:gb300-flex",
+        "l0_gb300_multi_nodes_perf_sanity_node4_gpu16_kimi_k31",
+        2,
+        16,
+        4
+    )
+    multiNodesSBSAConfigs += [
+        // Kimi-K3.1 MXFP4 8k1k con128: ctx2 TEP8 (4 nodes, 16 GPUs) + gen1 DEP16 (4 nodes, 16 GPUs) = 32 GPUs
+        "GB300-32_GPUs-8_Nodes-PyTorch-Disagg-PerfSanity-CTX2-NODE2-GPU8-GEN1-NODE4-GPU16-Post-Merge-1_of_4": ["auto:gb300-flex", "l0_gb300_multi_nodes_perf_sanity_ctx2_node2_gpu8_gen1_node4_gpu16", 1, 1, 32, 8],
+        // Kimi-K3.1 MXFP4 AgentX con56: ctx1 TEP8 (2 nodes, 8 GPUs) + gen3 TEP8 (6 nodes, 24 GPUs) = 32 GPUs
+        "GB300-32_GPUs-8_Nodes-PyTorch-Disagg-PerfSanity-CTX1-NODE2-GPU8-GEN3-NODE2-GPU8-Post-Merge-2_of_4": ["auto:gb300-flex", "l0_gb300_multi_nodes_perf_sanity_ctx1_node2_gpu8_gen3_node2_gpu8", 1, 1, 32, 8],
+        // Kimi-K3.1 MXFP4 AgentX con1: ctx1 TEP8 (2 nodes, 8 GPUs) + gen1 TEP32 (8 nodes, 32 GPUs) = 40 GPUs
+        "GB300-40_GPUs-10_Nodes-PyTorch-Disagg-PerfSanity-CTX1-NODE2-GPU8-GEN1-NODE8-GPU32-Post-Merge-3_of_4": ["auto:gb300-flex", "l0_gb300_multi_nodes_perf_sanity_ctx1_node2_gpu8_gen1_node8_gpu32", 1, 1, 40, 10],
+        // Kimi-K3.1 MXFP4 AgentX con540: ctx2 DEP16 (8 nodes, 32 GPUs) + gen1 DEP16 (4 nodes, 16 GPUs) = 48 GPUs
+        "GB300-48_GPUs-12_Nodes-PyTorch-Disagg-PerfSanity-CTX2-NODE4-GPU16-GEN1-NODE4-GPU16-Post-Merge-4_of_4": ["auto:gb300-flex", "l0_gb300_multi_nodes_perf_sanity_ctx2_node4_gpu16_gen1_node4_gpu16", 1, 1, 48, 12],
     ]
     return multiNodesSBSAConfigs
 }
@@ -7707,7 +7742,7 @@ def launchTestJobs(pipeline, testFilter, globalVars)
     docBuildConfigs = [
         "CPU-Build_Docs": [docBuildSpec, {
             sh "rm -rf **/*.xml *.tar.gz"
-            runLLMDocBuild(pipeline, config=VANILLA_CONFIG, versionOverride)
+            runLLMDocBuild(pipeline, VANILLA_CONFIG, versionOverride)
         }],
     ]
 

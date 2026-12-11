@@ -29,6 +29,7 @@ from tensorrt_llm._torch.modules.rms_norm import RMSNorm
 from tensorrt_llm._torch.utils import MxFp8QuantizedTensor, is_torch_compiling
 from tensorrt_llm._utils import get_sm_version, is_blackwell_datacenter, is_sm_100f
 from tensorrt_llm.functional import PositionEmbeddingType, RotaryScalingType
+from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.math_utils import pad_up
 from tensorrt_llm.models.modeling_utils import QuantConfig
@@ -57,6 +58,8 @@ _PREFETCH_OUTPUT_CTAS = 8
 _PREFETCH_OUTPUT_BUDGET_NS = 24000
 # The fused decode splits a step's tokens over at most this many CTAs each (kMaxCombineSplits).
 _DECODE_MAX_SPLITS = 8
+# One-shot guard so multi-layer models do not repeat the inactive enable_mxfp8_splitk warning.
+_WARNED_SPLITK_INACTIVE = False
 
 # 8-column tiles per CTA of the small-M Q-A + KV and Q-B projections of full 16-row steps: half the
 # CTAs, each loading the step's rows once for both (the same bits). Smaller steps take
@@ -131,6 +134,7 @@ class _FP8Query:
     positions: torch.Tensor
     quant_q: torch.Tensor
     word: torch.Tensor | None
+    padded_rows: int = 0
     applied: bool = False
 
 
@@ -292,8 +296,32 @@ class DeepseekV41Attention(nn.Module):
         )
         self.index_heads = index_heads
         self.index_head_dim = index_head_dim
+        # Opt in to cutedsl_splitk on SM100/SM103 only when explicitly enabled via
+        # CSA2SparseAttentionConfig.enable_mxfp8_splitk (default False). wq_a and wkv share
+        # allowed backends so fused QKV-A decode remains eligible; FORCE_DETERMINISTIC=1
+        # still disables Split-K at runtime via is_force_deterministic() / mxfp8_splitk_allowed().
+        enable_splitk = bool(sparse_params is not None and sparse_params.enable_mxfp8_splitk)
+        splitk_backends = (
+            [*MXFP8_DEFAULT_BACKENDS, "cutedsl_splitk"]
+            if projection_quantization == "mxfp8" and enable_splitk and is_blackwell_datacenter()
+            else None
+        )
+        if enable_splitk and splitk_backends is None:
+            global _WARNED_SPLITK_INACTIVE
+            if not _WARNED_SPLITK_INACTIVE:
+                _WARNED_SPLITK_INACTIVE = True
+                logger.warning(
+                    "[CSA2] enable_mxfp8_splitk=True has no effect on projection_quantization=%s "
+                    "or non-SM100/SM103 hardware (requires MXFP8 projections and SM100/SM103).",
+                    projection_quantization,
+                )
         self.wq_a = Linear(
-            hidden_size, q_lora_rank, bias=False, dtype=torch.bfloat16, quant_config=quant_config
+            hidden_size,
+            q_lora_rank,
+            bias=False,
+            dtype=torch.bfloat16,
+            quant_config=quant_config,
+            mxfp8_allowed_backends=splitk_backends,
         )
         self.wq_b = Linear(
             q_lora_rank,
@@ -305,7 +333,12 @@ class DeepseekV41Attention(nn.Module):
             quant_config=quant_config,
         )
         self.wkv = Linear(
-            hidden_size, head_dim, bias=False, dtype=torch.bfloat16, quant_config=quant_config
+            hidden_size,
+            head_dim,
+            bias=False,
+            dtype=torch.bfloat16,
+            quant_config=quant_config,
+            mxfp8_allowed_backends=splitk_backends,
         )
         self.q_norm = RMSNorm(hidden_size=q_lora_rank, eps=eps, dtype=torch.bfloat16)
         self.kv_norm = RMSNorm(hidden_size=head_dim, eps=eps, dtype=torch.bfloat16)
@@ -369,7 +402,7 @@ class DeepseekV41Attention(nn.Module):
                 and mapping.tp_size == 1
                 and hidden_size == 5120
                 and num_groups * o_lora_rank == 8192
-                else None
+                else splitk_backends
             ),
         )
         self.rotary_emb = RotaryEmbedding(
@@ -927,7 +960,7 @@ class DeepseekV41Attention(nn.Module):
             if fp8_query is not None:
                 fp8_query.quant_q.record_stream(late_stream)
         with torch.cuda.stream(late_stream):
-            if fused and fp8_query is not None and not tune:
+            if fused and fp8_query is not None:
                 from .query_projection import fp8_query_gemm
 
                 fp8_query.applied = fp8_query_gemm(
@@ -940,6 +973,8 @@ class DeepseekV41Attention(nn.Module):
                     self.rotary_emb.rotary_cos_sin,
                     fp8_query.quant_q,
                     fp8_query.word,
+                    output_padded_rows=fp8_query.padded_rows,
+                    tune=tune,
                 )
             if fp8_query is not None and fp8_query.applied:
                 q = None
@@ -1004,12 +1039,15 @@ class DeepseekV41Attention(nn.Module):
             word = self._q_amax_word(hidden_states.device)
             if word is None:
                 return None
-        quant_q = torch.empty(
-            (hidden_states.shape[0], self.num_heads_tp * self.qk_head_dim),
+        from tensorrt_llm._torch.modules.mxfp8_swapab import alloc_tma_padded
+
+        quant_q, padded_rows = alloc_tma_padded(
+            hidden_states.shape[0],
+            self.num_heads_tp * self.qk_head_dim,
             dtype=torch.float8_e4m3fn,
             device=hidden_states.device,
         )
-        return _FP8Query(positions.reshape(-1), quant_q, word)
+        return _FP8Query(positions.reshape(-1), quant_q, word, padded_rows=padded_rows)
 
     def _row_transform(self, positions, norm=None) -> RowTransform:
         """Norm and RoPE to apply while cache rows are quantized (interleaved RoPE only)."""

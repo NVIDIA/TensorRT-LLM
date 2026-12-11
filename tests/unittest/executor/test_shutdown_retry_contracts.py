@@ -65,7 +65,15 @@ def _llm_args(per_layer_dynamic=True, **fields):
 
 
 def test_collective_shutdown_is_limited_to_per_layer_dynamic_eplb():
-    assert _uses_collective_shutdown(_llm_args())
+    args = _llm_args()
+    assert _uses_collective_shutdown(args)
+    placement = args.moe_config.load_balancer
+    placement.mode = "standard"
+    # Standard EPLB keeps rank-local teardown even when weight updates are enabled.
+    placement.layer_updates_per_iter = 1
+    assert not _uses_collective_shutdown(args)
+    placement.layer_updates_per_iter = 0
+    assert not _uses_collective_shutdown(args)
     assert not _uses_collective_shutdown(_llm_args(per_layer_dynamic=False))
     assert not _uses_collective_shutdown(SimpleNamespace(backend="pytorch"))
     assert not _uses_collective_shutdown(None)
