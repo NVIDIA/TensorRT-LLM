@@ -1385,6 +1385,10 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
         """
         if (self.enable_attention_dp and request.is_dummy_request) or self.capacity_only:
             return None
+        if is_unkeyed_request(request):
+            # A private request loads nothing, so no stored prefix ranks it
+            # and it renews no lease.
+            return None
 
         def probe() -> Optional[int]:
             try:

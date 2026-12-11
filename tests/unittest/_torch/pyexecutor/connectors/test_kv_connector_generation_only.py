@@ -74,6 +74,9 @@ def test_unkeyed_media_skips_connector_loads_and_saves():
     batch.context_requests_last_chunk = [keyed, private]
     manager.prefix_reservations_enabled = True
     scheduler.reserve_prefix.return_value = (32, False)
+    scheduler.probe_num_matched_tokens.return_value = 32
+    assert manager.probe_num_matched_tokens(private, 0) is None
+    assert manager.probe_num_matched_tokens(keyed, 0) == 32
     assert manager.reserve_prefix(private, 0) is None
     assert manager.get_num_new_matched_tokens(NativeLlmRequest(private), 0) == 0
     manager.update_state_after_alloc(private, [3])
@@ -86,6 +89,7 @@ def test_unkeyed_media_skips_connector_loads_and_saves():
     assert manager._scheduler_output is not None
     assert not manager._scheduler_output.cached_requests
     assert not manager.request_finished(private, [3])
+    scheduler.probe_num_matched_tokens.assert_called_once_with(keyed, 0)
     scheduler.reserve_prefix.assert_not_called()
     scheduler.get_num_new_matched_tokens.assert_not_called()
     scheduler.update_state_after_alloc.assert_not_called()
