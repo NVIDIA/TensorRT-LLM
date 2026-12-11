@@ -12,7 +12,9 @@ MoE backend / load balancer / combine format it does not run, CSA2 options that 
 the Engram ring, LoRA, and image input with the encoder on.
 """
 
+import ast
 import tempfile
+from pathlib import Path
 
 import pytest
 import torch
@@ -452,3 +454,56 @@ def test_direct_constructor_limits_fallbacks(monkeypatch):
         ),
     )
     assert any("no image class" in r for r in default_refused(dft_vis))
+
+
+def test_accuracy_gates_declare_supported_kv_cache_dtype(monkeypatch):
+    """Every DeepSeek-V4.1 Modeling V2 accuracy gate runs with ``modeling_v2='require'`` and must
+    declare a KV-cache dtype that the SM103 router admits (528-byte ``fp8_ds_mla``, not 512-byte ``fp8``)."""
+    from tensorrt_llm._torch.distributed.mnnvl_memory import MnnvlMemory
+
+    accuracy_dir = (
+        Path(__file__).resolve().parents[5]
+        / "integration"
+        / "defs"
+        / "accuracy"
+        / "modeling_v2"
+        / "deepseek_v41"
+    )
+    declared_dtypes: list[tuple[str, str]] = []
+    for path in sorted(accuracy_dir.rglob("*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and node.func.id == "KvCacheConfig"
+            ):
+                dtype_kw = next((kw for kw in node.keywords if kw.arg == "dtype"), None)
+                assert dtype_kw is not None and isinstance(dtype_kw.value, ast.Constant), (
+                    f"{path.relative_to(accuracy_dir)}:{node.lineno} KvCacheConfig must pass a literal dtype"
+                )
+                declared_dtypes.append(
+                    (f"{path.relative_to(accuracy_dir)}:{node.lineno}", str(dtype_kw.value.value))
+                )
+
+    assert declared_dtypes, f"No KvCacheConfig declarations found under {accuracy_dir}"
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a, **k: (10, 3))
+    monkeypatch.setattr(MnnvlMemory, "supports_mnnvl", staticmethod(lambda: True))
+    for site, kv_dtype in declared_dtypes:
+        args = TorchLlmArgs(
+            model=_DUMMY_MODEL,
+            modeling_v2="require",
+            kv_cache_config=KvCacheConfig(dtype=kv_dtype, tokens_per_block=128),
+        )
+        cfg = ModelConfig(
+            pretrained_config=_config(),
+            mapping=Mapping(
+                world_size=4, tp_size=4, enable_attention_dp=True, moe_ep_size=4, moe_tp_size=1
+            ),
+            sparse_attention_config=CSA2SparseAttentionConfig(),
+            quant_config=QuantConfig(kv_cache_quant_algo=QuantAlgo.FP8),
+            quant_config_dict=_experts(),
+        )
+        resolved = modeling_v2_resolve(cfg, args)
+        assert resolved is not None and _qualified(resolved) == _DEFAULT_TARGET, (site, kv_dtype)
