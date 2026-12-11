@@ -122,6 +122,7 @@ from tensorrt_llm.serve.multi_frontend import (FORWARDED_ROUTES,
                                                MultiFrontendServing,
                                                SharedClockOffset,
                                                follow_clock_offset)
+from tensorrt_llm.serve.openai_action_routes import attach_action_routes
 from tensorrt_llm.serve.openai_protocol import (
     ChatCompletionNamedToolChoiceParam, ChatCompletionRequest,
     ChatCompletionResponse, ChatCompletionResponseChoice,
@@ -2091,6 +2092,15 @@ class OpenAIServer(_VideoRoutesMixin):
                                self.delete_video,
                                methods=["DELETE"])
         self._register_memory_report_route()
+
+        # Action policy endpoints: sessions of an action policy as REST
+        # resources. A model that declares no action policy answers them
+        # with 501.
+        attach_action_routes(self.app,
+                             generator=self.generator,
+                             model=self.model,
+                             clock=self._adjusted_steady_clock,
+                             create_error_response=self.create_error_response)
 
     async def data_transceiver_state(self) -> JSONResponse:
         """Return the serialized DataTransceiverState as base64-encoded JSON."""

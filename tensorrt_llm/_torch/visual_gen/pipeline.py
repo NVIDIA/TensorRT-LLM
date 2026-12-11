@@ -337,6 +337,9 @@ class AdvanceResult:
 
 
 if TYPE_CHECKING:
+    from tensorrt_llm.visual_gen.params import VisualGenParams
+
+    from .action_policy import ActionPolicySpec
     from .cache import CacheAccelerator
     from .config import DiffusionModelConfig, DiffusionPipelineConfig
     from .executor import DiffusionRequest
@@ -993,6 +996,58 @@ class BasePipeline(nn.Module):
         Empty by default (pipeline takes no reference inputs).
         """
         return {}
+
+    @property
+    def action_policy_spec(self) -> Optional["ActionPolicySpec"]:
+        """What this pipeline observes and returns as an action policy, or ``None``.
+
+        A pipeline that maps observations to robot actions returns an
+        :class:`~tensorrt_llm._torch.visual_gen.action_policy.ActionPolicySpec`, and
+        ``trtllm-serve`` serves its sessions on ``/v1/actions/*`` with no per-model
+        code. The observation keys are extra parameters, so such a pipeline also merges
+        ``action_observation_param_specs(spec)`` into :attr:`extra_param_specs`.
+        ``None`` by default (not an action policy).
+        """
+        return None
+
+    def open_action_session(self, session_id: str, params: "VisualGenParams") -> "ActionPolicySpec":
+        """Open a session of this action policy and declare what its steps observe and return.
+
+        Runs on every rank when ``trtllm-serve`` opens a session
+        (``POST /v1/actions/sessions``) or an offline caller calls
+        ``VisualGen.open_action_session``. A pipeline that keeps episode state
+        (``ActionPolicySpec.sessions``) creates it here; the session's steps then name
+        it with the ``session_id`` extra parameter. A pipeline whose sessions differ,
+        such as by robot type or camera set, returns the declaration that matches
+        ``params``.
+
+        Args:
+            session_id: The session's id, unique among open sessions.
+            params: The session's settings, validated like the parameters of a
+                generation, with the seed resolved. Fields left out are ``None``.
+
+        Returns:
+            What the session's steps observe and return: :attr:`action_policy_spec` by
+            default.
+
+        Raises:
+            ValueError: The pipeline is not an action policy, or cannot serve these
+                settings.
+        """
+        del session_id, params
+        spec = self.action_policy_spec
+        if spec is None:
+            raise ValueError("the loaded pipeline is not an action policy")
+        return spec
+
+    def close_action_session(self, session_id: str) -> None:
+        """End a session opened by :meth:`open_action_session` and free its state.
+
+        Runs on every rank when the session is deleted or times out, or an offline
+        caller calls ``VisualGen.close_action_session``. An id that is not open is
+        ignored. Does nothing by default.
+        """
+        del session_id
 
     @property
     def default_generation_params(self) -> dict:

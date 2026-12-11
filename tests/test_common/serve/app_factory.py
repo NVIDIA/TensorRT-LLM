@@ -118,6 +118,8 @@ class AggConfig:
     perf_metrics_output_dir: bool = False  # sets args.perf_metrics_output_dir=<tmp>/perf
     env: tuple = ()  # (name, value) pairs applied before construction
     model_name: str = "fake-model"  # OpenAIServer(model=...): the /v1/models id
+    # VISUAL_GEN role: the generator serves a scripted action policy (FakeActionPolicy)
+    visual_gen_policy: bool = False
     tool_parser: Optional[str] = None
     reasoning_parser: Optional[str] = None
     num_postprocess_workers: int = 0  # > 0 takes the postprocess-worker path
@@ -246,9 +248,10 @@ class ServeTestEnv:
         if config.role is ServerRole.VISUAL_GEN:
             # Lazy import: only VisualGen tests pay the visual_gen import cost,
             # and importing it is what lets _is_visual_gen_instance say yes.
-            from test_common.serve.fakes_visual_gen import FakeVisualGen
+            from test_common.serve.fakes_visual_gen import FakeActionPolicy, FakeVisualGen
 
-            generator = FakeVisualGen(model=config.model_name)
+            fake_class = FakeActionPolicy if config.visual_gen_policy else FakeVisualGen
+            generator = fake_class(model=config.model_name)
         elif config.role is ServerRole.MM_ENCODER:
             generator = FakeMultimodalEncoder(args=args, executor=executor)
         elif config.role in (ServerRole.EMBEDDING, ServerRole.RERANK):

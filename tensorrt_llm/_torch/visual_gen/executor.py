@@ -39,6 +39,7 @@ from tensorrt_llm.logger import logger
 from tensorrt_llm.visual_gen.args import VisualGenArgs
 
 if TYPE_CHECKING:
+    from tensorrt_llm._torch.visual_gen.action_policy import ActionPolicySpec, ActionSessionCall
     from tensorrt_llm.visual_gen.params import VisualGenParams
 
 
@@ -381,6 +382,10 @@ class DiffusionRequest:
     # ``DiffusionExecutor._broadcast_request``.
     ref_sizes: Optional[List[int]] = field(default=None, repr=False)
     batch_info: Optional[BatchInfo] = None
+    # Set for a session call of an action policy, which runs in place of a generation;
+    # see ``DiffusionExecutor._process_action_session``. ``params`` is then ``None``, so
+    # the call is never batched.
+    action_session: Optional["ActionSessionCall"] = None
 
     def refs_to_shm(self) -> None:
         """Move reference payloads into shared memory, in place (producer side).
@@ -437,7 +442,9 @@ class DiffusionResponse:
         request_id: Unique identifier for the request.
         output: Generated media as :class:`PipelineOutput` with the
             model-specific fields populated. Set to ``None`` on the error
-            path; on the READY signal it carries a ``dict`` instead.
+            path; on the READY signal it carries a ``dict`` instead, and in
+            the answer to an action session call the session's
+            ``ActionPolicySpec`` (open) or ``None`` (close).
         error_msg: Error message if generation failed.
         error_type: Failure class when ``error_msg`` is set: ``"client"``
             (unusable request content → 400 / ``ValueError``), ``"capacity"``
@@ -580,6 +587,7 @@ class DiffusionExecutor:
             "extra_param_specs": self.pipeline.extra_param_specs,
             "supports_image_edit": self.pipeline.supports_image_edit,
             "ref_slot_specs": self.pipeline.ref_slot_specs,
+            "action_policy_spec": self.pipeline.action_policy_spec,
         }
 
     def _broadcast_request(self, req: Optional[DiffusionRequest]) -> Optional[DiffusionRequest]:
@@ -670,6 +678,9 @@ class DiffusionExecutor:
                 break
 
             logger.info(f"Worker {self.device_id}: Processing request {req.request_id}")
+            if req.action_session is not None:
+                self._process_action_session(req)
+                continue
             if req.batch_info is not None:
                 logger.info(
                     f"Dynamic batch: requests={req.batch_info.request_ids}, "
@@ -711,6 +722,36 @@ class DiffusionExecutor:
             for key, spec in specs.items():
                 if key not in params.extra_params:
                     params.extra_params[key] = spec.default
+
+    def _process_action_session(self, req: DiffusionRequest) -> None:
+        """Open or close a session of an action policy on this rank; rank 0 answers.
+
+        Opening answers with the session's ``ActionPolicySpec`` as the response's
+        ``output``, closing with ``None``. A failure answers with its message and the
+        pipeline's failure class, as a failed generation does.
+        """
+        call = req.action_session
+        try:
+            if call.op == "open":
+                output = self.pipeline.open_action_session(call.session_id, call.params)
+            elif call.op == "close":
+                self.pipeline.close_action_session(call.session_id)
+                output = None
+            else:
+                raise ValueError(f"unknown action session call {call.op!r}")
+            response = DiffusionResponse(request_id=req.request_id, output=output)
+        except Exception as e:
+            logger.error(
+                f"Worker {self.device_id}: action session {call.op} of {call.session_id!r} "
+                f"failed: {e}"
+            )
+            response = DiffusionResponse(
+                request_id=req.request_id,
+                error_msg=str(e),
+                error_type=self.pipeline.classify_request_failure(e),
+            )
+        if self.rank == 0:
+            self.response_queue.put(response)
 
     def process_request(self, req: DiffusionRequest):
         """Run one pipeline call and respond to every original request."""
@@ -1090,6 +1131,7 @@ class DiffusionRemoteClient:
             self.extra_param_specs: Dict = {}
             self.supports_image_edit: bool = False
             self.ref_slot_specs: Dict = {}
+            self.action_policy_spec: Optional["ActionPolicySpec"] = None
 
             # --- Launch workers ---
             # multiprocessing installs its own timeout-less child joins at import
@@ -1741,6 +1783,7 @@ class DiffusionRemoteClient:
                         self.extra_param_specs = payload.get("extra_param_specs", {})
                         self.supports_image_edit = bool(payload.get("supports_image_edit", False))
                         self.ref_slot_specs = payload.get("ref_slot_specs", {})
+                        self.action_policy_spec = payload.get("action_policy_spec")
                     if self._worker_failure is not None:
                         raise RuntimeError(self._worker_failure)
                     elapsed = time.time() - start_time

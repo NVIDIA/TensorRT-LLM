@@ -44,6 +44,7 @@ def test_visual_gen_output_is_dataclass():
         "audio_sample_rate",
         "error",
         "metrics",
+        "extras",
     }
 
 
@@ -73,6 +74,7 @@ def test_minimal_construction_defaults():
     assert out.audio_sample_rate is None
     assert out.error is None
     assert out.metrics is None
+    assert out.extras is None
 
 
 def test_round_trip_video_and_audio_rates():
@@ -209,6 +211,30 @@ def test_from_response_success_video_with_rates():
     assert out.metrics.generation == 20.0
 
 
+def test_from_response_carries_action_and_extras():
+    """An action policy's chunk and its model-specific results reach the output."""
+    action = torch.zeros(1, 24, 13)
+    extras = {"commands": [{"target_grip": 0.5}]}
+    resp = DiffusionResponse(
+        request_id=5, output=PipelineOutput(action=action, extras=extras), generation=0.2
+    )
+    out = to_visual_gen_output(resp)
+    assert out.action is action
+    assert out.extras is extras
+    assert out.video is None
+
+
+def test_extras_cross_the_worker_handoff_as_is():
+    """Only media tensors become handles; extras are never rebuilt, whatever their keys."""
+    extras = {"method_key": "planner", "commands": [{"target_grip": 0.5}]}
+    output = PipelineOutput(action=torch.ones(1, 4, 3), extras=extras)
+    output.to_handle(local=True)
+    assert isinstance(output.action, dict) and output.extras is extras
+    output.to_tensor()
+    assert torch.equal(output.action, torch.ones(1, 4, 3))
+    assert output.extras is extras
+
+
 # ---------------------------------------------------------------------------
 # split_visual_gen_output batch fan-out
 # ---------------------------------------------------------------------------
@@ -241,6 +267,17 @@ def test_batch_split_success_image():
         # Metrics shared across items (single batched inference).
         assert item.metrics is not None
         assert item.metrics.generation == 10.0
+        assert item.extras is None
+
+
+def test_batch_split_shares_extras():
+    """Extras describe the batched call as a whole, so every item shares the dict."""
+    extras = {"commands": [1, 2]}
+    pipeline_out = PipelineOutput(action=torch.zeros(2, 4, 3), extras=extras)
+    resp = DiffusionResponse(request_id=8, output=pipeline_out, generation=1.0)
+    items = split_visual_gen_output(resp, batch_size=2)
+    assert [item.action.shape for item in items] == [(4, 3), (4, 3)]
+    assert all(item.extras is extras for item in items)
 
 
 def test_batch_split_full_batch_failure():
@@ -864,8 +901,8 @@ def test_encoding_not_top_level_reexport():
 # ---------------------------------------------------------------------------
 
 
-def test_pipeline_output_has_nine_fields():
-    """PipelineOutput has the nine expected fields."""
+def test_pipeline_output_has_ten_fields():
+    """PipelineOutput has the ten expected fields."""
     field_names = {f.name for f in fields(PipelineOutput)}
     assert field_names == {
         "image",
@@ -877,6 +914,7 @@ def test_pipeline_output_has_nine_fields():
         "pre_denoise",
         "denoise",
         "post_denoise",
+        "extras",
     }
 
 
@@ -891,6 +929,7 @@ def test_pipeline_output_default_construction():
     assert p.pre_denoise == 0.0
     assert p.denoise == 0.0
     assert p.post_denoise == 0.0
+    assert p.extras is None
 
 
 def test_media_output_unimportable():

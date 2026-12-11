@@ -2940,6 +2940,199 @@ class VideoJobList(OpenAIBaseModel):
     object: str = Field(default="list", description="Object type")
 
 
+# ============================================================================
+# Action Policy API Protocol Classes (sessions of an action policy)
+# ============================================================================
+
+
+class ActionSessionMeta(OpenAIBaseModel):
+    """What the steps of an action session observe and return."""
+    policy_family: str = Field(description="Policy family, e.g. 'praxis'.")
+    cameras: List[str] = Field(
+        description=("Camera views every observation carries, each a frame "
+                     "stack [T, H, W, 3]."))
+    state_dim: Optional[int] = Field(
+        default=None,
+        description="Values per state row; null when the policy reads none.")
+    state_layout: str = Field(
+        default="", description="Meaning of the values of a state row.")
+    action_horizon: Optional[int] = Field(
+        default=None,
+        description=("Rows of a full action chunk; a step can return fewer. "
+                     "Null when the policy returns only predicted video."))
+    action_dim: Optional[int] = Field(
+        default=None,
+        description=("Values per action row; null when the policy returns "
+                     "only predicted video."))
+    action_layout: str = Field(
+        default="", description="Meaning of the values of an action row.")
+    predicted_video: bool = Field(
+        default=False,
+        description=("A step can ask for the predicted video with the "
+                     "return_video parameter."))
+
+
+class ActionParameterInfo(OpenAIBaseModel):
+    """One model-specific parameter of the served action policy."""
+    type: str = Field(description="Type of the value.")
+    default: Any = Field(
+        default=None,
+        description=("Value used when it is left out; null when there is "
+                     "none or JSON cannot show it."))
+    description: str = Field(default="", description="What the parameter does.")
+
+
+class ActionSessionLimits(OpenAIBaseModel):
+    """How many action sessions the server keeps open, and for how long."""
+    max_sessions: int = Field(
+        description="Sessions open at once; opening one more answers 429.")
+    idle_timeout_s: float = Field(
+        description=("Seconds a session may go without a step before the "
+                     "server ends it."))
+    open_sessions: int = Field(description="Sessions open now.")
+
+
+class ActionMetadataResponse(OpenAIBaseModel):
+    """Response of ``GET /v1/actions/metadata``: the served action policy."""
+    object: Literal["action.metadata"] = Field(default="action.metadata",
+                                               description="Object type.")
+    model: str = Field(description="The served model.")
+    meta: ActionSessionMeta = Field(
+        description=("What the steps of a session observe and return, unless "
+                     "the session's settings choose otherwise."))
+    defaults: Dict[str, Any] = Field(
+        default_factory=dict,
+        description=(
+            "Values a session uses for the parameters it leaves out: the "
+            "pipeline's default generation parameters and the non-null "
+            "defaults of its extra parameters."))
+    parameters: Dict[str, ActionParameterInfo] = Field(
+        default_factory=dict,
+        description=(
+            "The policy's model-specific parameters by name, which a "
+            "session's settings or a step's parameters set. The observation "
+            "keys are described by 'meta'."))
+    sessions: ActionSessionLimits = Field(description="Session limits.")
+
+
+class ActionSessionCreateRequest(OpenAIBaseModel):
+    """Request of ``POST /v1/actions/sessions``: opens an action session.
+
+    The body is JSON or msgpack. Unknown top-level fields are rejected with
+    HTTP 422.
+    """
+    settings: Dict[str, Any] = Field(
+        default_factory=dict,
+        description=(
+            "Parameters of every step of the session, checked when it opens. "
+            "seed, guidance_scale, num_inference_steps, negative_prompt, "
+            "max_sequence_length, height, width, num_frames and frame_rate "
+            "are the VisualGenParams fields of the same name; every other key "
+            "is a model-specific extra parameter. A seed left out is drawn "
+            "when the session opens."))
+    model: Optional[str] = Field(
+        default=None,
+        description=(
+            "Served model name, accepted for OpenAI-style clients and "
+            "routers. A different name is logged and otherwise ignored."))
+
+
+class ActionSession(OpenAIBaseModel):
+    """An action session.
+
+    Response of ``POST /v1/actions/sessions`` (HTTP 201) and of
+    ``GET /v1/actions/sessions/{session_id}``.
+    """
+    id: str = Field(description="Session id: 'as_' and hex digits.")
+    object: Literal["action.session"] = Field(default="action.session",
+                                              description="Object type.")
+    model: str = Field(description="The served model.")
+    created_at: int = Field(description="Unix timestamp of the open.")
+    status: Literal["idle", "running"] = Field(
+        description="'running' while a step runs, 'idle' otherwise.")
+    steps: int = Field(description="Steps the session has completed.")
+    idle_timeout_s: float = Field(
+        description=("Seconds the session may go without a step before the "
+                     "server ends it."))
+    expires_at: int = Field(
+        description=("Unix timestamp at which the server ends the session "
+                     "unless a step arrives first."))
+    settings: Dict[str, Any] = Field(
+        description="The session's settings, with the seed it uses.")
+    meta: ActionSessionMeta = Field(
+        description="What the session's steps observe and return.")
+
+
+class ActionStepRequest(OpenAIBaseModel):
+    """Request of ``POST /v1/actions/sessions/{session_id}/steps``.
+
+    The body is JSON, or msgpack (``Content-Type: application/msgpack``)
+    with arrays as msgpack-numpy maps. The observation keys and the step's
+    ``parameters`` reach the pipeline over the session's settings, as
+    ``VisualGenParams.extra_params`` and the fields named in the settings.
+    Unknown top-level fields are rejected with HTTP 422.
+    """
+    task: Optional[str] = Field(default=None,
+                                description="Language instruction of the step.")
+    observation: Dict[str, Any] = Field(
+        default_factory=dict,
+        description=(
+            "Observation of the step. 'images' maps each camera name to a "
+            "frame stack [T, H, W, 3] (uint8, or floats in [0, 1]) and "
+            "'state' holds robot state rows [T, D]. Each key reaches the "
+            "pipeline as the extra parameter of the same name; the session's "
+            "meta names what the policy reads."))
+    parameters: Dict[str, Any] = Field(
+        default_factory=dict,
+        description=("Parameters of this step only, such as return_video, "
+                     "over the session's settings."))
+    output_format: Optional[Literal["list", "numpy"]] = Field(
+        default=None,
+        description=(
+            "Array encoding of a msgpack response: 'numpy' (msgpack-numpy "
+            "maps, the default) or 'list' (nested arrays). JSON responses "
+            "always carry nested lists."))
+    return_timing: bool = Field(
+        default=True, description="Include 'timings' in the response.")
+
+
+class ActionStepResponse(OpenAIBaseModel):
+    """Response of ``POST /v1/actions/sessions/{session_id}/steps``.
+
+    Serialized as msgpack when the request's ``Content-Type`` or ``Accept``
+    names msgpack, as JSON otherwise. Arrays are msgpack-numpy maps in a
+    msgpack response with output_format 'numpy', nested lists otherwise.
+    """
+    id: str = Field(description="Step id: 'astep_' and hex digits.")
+    object: Literal["action.step"] = Field(default="action.step",
+                                           description="Object type.")
+    session_id: str = Field(description="The session of the step.")
+    index: int = Field(
+        description="Position of the step in its session, from 0.")
+    created: int = Field(default_factory=lambda: int(time.time()),
+                         description="Unix timestamp of the response.")
+    model: str = Field(description="The served model.")
+    action: Any = Field(
+        default=None,
+        description=("Action rows [rows, action_dim], float32. Left out when "
+                     "the policy returns only predicted video."))
+    video: Any = Field(
+        default=None,
+        description=("Predicted video [T, H, W, 3], uint8, when the step set "
+                     "return_video; left out otherwise."))
+    extras: Optional[Dict[str, Any]] = Field(
+        default=None,
+        description=("Model-specific results (VisualGenOutput.extras), such "
+                     "as robot commands."))
+    timings: Optional[Dict[str, float]] = Field(
+        default=None,
+        description=(
+            "Server-side timings in milliseconds: policy_ms (the engine's "
+            "time for the step), the GPU-stream phases pre_denoise_ms, "
+            "denoise_ms and post_denoise_ms when measured, and total_ms "
+            "(from request arrival to the policy's result)."))
+
+
 UCompletionRequest = Union[CompletionRequest, ChatCompletionRequest]
 UCompletionResponse = Union[CompletionResponse, ChatCompletionResponse]
 
