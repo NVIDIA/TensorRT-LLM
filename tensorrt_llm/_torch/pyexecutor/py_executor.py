@@ -2641,7 +2641,6 @@ class PyExecutor:
         watchdog = None
         self._event_loop_completed = False
         try:
-            self._apply_dynamo_recompile_limit()
             # Skip line profiler during warmup/memory estimation phase to avoid
             # saving incomplete results that would be overwritten anyway
             enable_profiler = bool(os.environ.get(
@@ -2653,6 +2652,9 @@ class PyExecutor:
             with notification, \
                  host_profiler_context(enable=enable_profiler), \
                  customized_gc_thresholds(self.garbage_collection_gen0_threshold):
+                # Inside the idle notification worker, which owns the prepared
+                # runtime from the thread's start: a raise here still closes it.
+                self._apply_dynamo_recompile_limit()
                 run_with_frame_stack_reserve(self.event_loop)
         except Exception as e:
             # A raise AFTER the loop reached its own normal-exit `break` (from
@@ -2974,10 +2976,15 @@ class PyExecutor:
                 "Remove sleep_config to keep the current configuration.")
 
     def start_worker(self):
-        with self.worker_lock:
+        with self.worker_lock, ExitStack() as unstarted:
             if not self.worker_started:
                 self._idle_notification_runtime = prepare_idle_notification(
                     self)
+                if self._idle_notification_runtime is not None:
+                    # Until the worker thread runs, whose loop then owns the
+                    # runtime, a failed start releases it here.
+                    unstarted.callback(
+                        self._idle_notification_runtime.close_unstarted, self)
                 if self.checkpoint is not None:
                     self.checkpoint.start()
                 # Model/KV-cache/transceiver construction can create threads
@@ -3060,6 +3067,7 @@ class PyExecutor:
                 self.worker_thread = threading.Thread(
                     target=self._event_loop_wrapper, daemon=True)
                 self.worker_thread.start()
+                unstarted.pop_all()
                 self.worker_started = True
             # Start the sampler's async worker, if it is enabled
             if (isinstance(self.sampler, AsyncWorkerMixin)
