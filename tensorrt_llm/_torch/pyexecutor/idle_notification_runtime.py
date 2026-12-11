@@ -1957,6 +1957,20 @@ class IdleNotificationRuntime:
             assign(again, False)
         return uses, reasons, held
 
+    def close_unstarted(self, executor: PyExecutor) -> None:
+        """Release this runtime for an ``executor`` whose worker failed to start.
+
+        Only :meth:`worker`'s teardown closes this rank's node wake group, so
+        a start that fails after :func:`prepare_idle_notification` closes it
+        here: its mapping is released, and rank 0's close also closes the
+        group. No collective runs, and the communicator stays retained
+        (``_RETAINED_COMMS``). The executor no longer holds this runtime.
+        """
+        executor._idle_notification_runtime = None
+        group, self._node_group = self._node_group, None
+        if group is not None:
+            _close_node_group(group)  # the start's own error is the one to raise
+
     @contextmanager
     def worker(self, executor: PyExecutor) -> Iterator[None]:
         import zmq
