@@ -5676,3 +5676,36 @@ def test_a_retiring_cancelled_receive_bounds_the_idle_pacing_wait(monkeypatch, r
 
     expected = None if retiring == "nothing" else 100.0 + transceiver_mod._POLLED_RETRY_S
     assert transceiver.next_progress_deadline() == expected
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("holding_first", [True, False], ids=["holding_first", "holding_last"])
+def test_a_receive_holding_resources_keeps_an_earlier_writer_deadline(
+    monkeypatch, holding_first
+) -> None:
+    """A receive holding resources leaves an earlier writer deadline standing.
+
+    A failed receive that still holds resources asks for the next poll within
+    the fixed pacing's 1 ms, and another failed receive whose writer wait the
+    next poll starts asks for it at once: the earlier wins, whichever session
+    comes first. Fail-before: the receive holding resources returned its 1 ms
+    at once, over the other's deadline.
+    """
+    transceiver = object.__new__(KvCacheTransceiverV2)
+    transceiver._init_receive_cancellation_state()
+    transceiver._cancelled_receive_fences = {}
+    monkeypatch.setattr(transceiver_mod, "time", SimpleNamespace(monotonic=lambda: 100.0))
+    holding, waiting = Mock(spec=RxSession), Mock(spec=RxSession)
+    for session in (holding, waiting):
+        session.has_failed.return_value = True
+    holding.writer_wait_deadline.return_value = None
+    waiting.writer_wait_deadline.return_value = 100.0  # the next poll starts its wait
+    order = [holding, waiting] if holding_first else [waiting, holding]
+    transceiver._recv_sessions = dict(enumerate(order))
+    monkeypatch.setattr(
+        KvCacheTransceiverV2,
+        "_ownership_blocks_retirement",
+        staticmethod(lambda session: session is holding),
+    )
+
+    assert transceiver.next_progress_deadline() == 100.0

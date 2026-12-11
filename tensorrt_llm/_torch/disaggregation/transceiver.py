@@ -1653,8 +1653,11 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
                 continue
             if self._ownership_blocks_retirement(session):
                 # _collect_done re-sends its cancellation each poll until every
-                # writer was told; poll again as soon as the fixed pacing would.
-                return now + _POLLED_RETRY_S
+                # writer was told; poll again as soon as the fixed pacing would,
+                # or sooner where another session's deadline comes first.
+                retry = now + _POLLED_RETRY_S
+                due = retry if due is None else min(due, retry)
+                continue
             deadline = session.writer_wait_deadline(now)
             if deadline is not None and (due is None or deadline < due):
                 due = deadline
