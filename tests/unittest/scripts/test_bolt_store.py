@@ -719,7 +719,9 @@ def test_apply_latest_removes_the_callers_netrc_before_it_stages_and_applies(
 
 def test_build_keeps_the_profile_credential_to_the_read() -> None:
     text = (REPO_ROOT / "jenkins/Build.groovy").read_text(encoding="utf-8")
-    call = text.index("scripts/bolt/internal/apply_latest.sh \\\n", text.index("def applyLatestBolt("))
+    call = text.index(
+        "scripts/bolt/internal/apply_latest.sh \\\n", text.index("def applyLatestBolt(")
+    )
     environment = text[text.rindex("withEnv([", 0, call) : call]
     script = text[text.rindex('"""', 0, call) : text.index('"""', call)]
 

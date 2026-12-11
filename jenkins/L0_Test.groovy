@@ -6587,7 +6587,7 @@ def runKitmakerWheelDryRuns(pipeline, List<String> wheelUrls, publish_to)
     def dryRuns = []
 
     stage("Kitmaker Publish Dry Run") {
-        catchError(buildResult: 'SUCCESS', stageResult: 'FAILURE') {
+        catchError(buildResult: 'SUCCESS', stageResult: 'FAILURE', catchInterruptions: false) {
             if (!TRTLLM_RELEASE_REPO?.url || !TRTLLM_RELEASE_REPO?.commit) {
                 error "TRTLLM_RELEASE_REPO is missing from globalVars; it is resolved by L0_MergeRequest"
             }
@@ -6605,7 +6605,7 @@ def runKitmakerWheelDryRuns(pipeline, List<String> wheelUrls, publish_to)
                 script: "${python_bin} -m pip install -r ${releaseScriptsDir}/requirements.txt")
             withCredentials([string(credentialsId: KITMAKER_CREDENTIALS_ID, variable: 'KITMAKER_API_TOKEN')]) {
                 for (wheelUrl in wheelUrls) {
-                    catchError(buildResult: 'SUCCESS', stageResult: 'FAILURE') {
+                    catchError(buildResult: 'SUCCESS', stageResult: 'FAILURE', catchInterruptions: false) {
                         retry(3) {
                             echo "Publishing Kitmaker wheel dry run for ${wheelUrl} with publish target ${publish_to}"
                             def resultData = sh(script: """${python_bin} ${releaseScriptsDir}/kitmaker_wheel.py publish \
@@ -6632,10 +6632,10 @@ def runKitmakerWheelDryRuns(pipeline, List<String> wheelUrls, publish_to)
         return
     }
     stage("Kitmaker Check Dry Run") {
-        catchError(buildResult: 'SUCCESS', stageResult: 'FAILURE') {
+        catchError(buildResult: 'SUCCESS', stageResult: 'FAILURE', catchInterruptions: false) {
             withCredentials([string(credentialsId: KITMAKER_CREDENTIALS_ID, variable: 'KITMAKER_API_TOKEN')]) {
                 for (dryRun in dryRuns) {
-                    catchError(buildResult: 'SUCCESS', stageResult: 'FAILURE') {
+                    catchError(buildResult: 'SUCCESS', stageResult: 'FAILURE', catchInterruptions: false) {
                         retry(3) {
                             echo "Checking Kitmaker wheel dry run ${dryRun.releaseUuid} (${dryRun.wheelUrl})"
                             sh """${python_bin} ${releaseScriptsDir}/kitmaker_wheel.py check \
@@ -7742,11 +7742,11 @@ def launchTestJobs(pipeline, testFilter, globalVars)
     ]
 
     def toStageName = { gpuType, key -> "${gpuType}-PackageSanityCheck-${key}".toString() }
-    def packageReleaseStageName = env.targetArch == AARCH64_TRIPLE ?
-        "CPU-PackageSanityCheck-arm" : "CPU-PackageSanityCheck-x86_64"
+    def wheelReleaseStageName = env.targetArch == AARCH64_TRIPLE ?
+        "CPU-WheelRelease-arm" : "CPU-WheelRelease-x86"
     fullSet += x86SanityCheckConfigs.collectEntries{ key, values -> [toStageName(values[0], key), null] }.keySet()
     fullSet += aarch64SanityCheckConfigs.collectEntries{ key, values -> [toStageName(values[0], key), null] }.keySet()
-    fullSet += ["CPU-PackageSanityCheck-x86_64", "CPU-PackageSanityCheck-arm"]
+    fullSet += ["CPU-WheelRelease-x86", "CPU-WheelRelease-arm"]
 
     sanityCheckConfigs = x86SanityCheckConfigs
     if (env.targetArch == AARCH64_TRIPLE) {
@@ -7905,69 +7905,73 @@ def launchTestJobs(pipeline, testFilter, globalVars)
         }, {}, true)
     }]}
 
-    def packageReleaseArch = env.targetArch == AARCH64_TRIPLE ? "arm64" : "amd64"
-    def packageReleaseSpec = createKubernetesPodConfig(LLM_DOCKER_IMAGE, "package", packageReleaseArch)
-    sanityCheckJobs[packageReleaseStageName] = [packageReleaseSpec, { attemptTag, isFinalAttempt, retryContext = null ->
-        stage("[${packageReleaseStageName}] Run") {
-            cacheErrorAndUploadResult(pipeline, packageReleaseStageName, {
-                def expectedVersion = (versionOverride ?: "").trim()
-                def kitmakerDryRun = testFilter[(IS_POST_MERGE)] ?: false
-                def kitmakerWheelUrls = []
+    def wheelReleaseArch = env.targetArch == AARCH64_TRIPLE ? "arm64" : "amd64"
+    def wheelReleaseSpec = createKubernetesPodConfig(LLM_DOCKER_IMAGE, "package", wheelReleaseArch)
+    def wheelReleaseJobs = [
+        (wheelReleaseStageName): [wheelReleaseSpec, { attemptTag, isFinalAttempt, retryContext = null ->
+            stage("[${wheelReleaseStageName}] Run") {
+                cacheErrorAndUploadResult(pipeline, wheelReleaseStageName, {
+                    def expectedVersion = (versionOverride ?: "").trim()
+                    def kitmakerDryRun = testFilter[(IS_POST_MERGE)] ?: false
+                    def kitmakerWheelUrls = []
 
-                for (entry in sanityCheckConfigs) {
-                    def key = entry.key
-                    def values = entry.value
-                    def cpu_arch = values[1]
-                    def isDlfw = values[2]
-                    def cpver = cpverFromSanityCheckKey(key)
-                    def boltConsume = globalVars[BOLT_CONSUME_BUILD]?.toString() == "true" &&
-                        (boltTriples ? cpu_arch in boltTriples : cpu_arch == AARCH64_TRIPLE)
-                    def publicWheelDirectory = isDlfw ? "${cpu_arch}/dlfw" : cpu_arch
-                    def wheelDir = "${ARTIFACT_PATH}/${publicWheelDirectory}"
-                    def suffix = "-${cpver}-${cpver}-${values[5]}.whl"
-                    def wheelName = publishedWheelName(pipeline, wheelDir, suffix, expectedVersion)
-                    def wheelArtifact = "${wheelDir}/${wheelName}"
-                    checkPublishedWheelBolt(pipeline, wheelArtifact, boltConsume)
+                    for (entry in sanityCheckConfigs) {
+                        def key = entry.key
+                        def values = entry.value
+                        def cpu_arch = values[1]
+                        def isDlfw = values[2]
+                        def needRepack = isDlfw && !expectedVersion.contains('+')
+                        def needKitmaker = kitmakerDryRun && !expectedVersion.contains('+')
+                        if (!needRepack && !needKitmaker) {
+                            continue
+                        }
+                        def cpver = cpverFromSanityCheckKey(key)
+                        def publicWheelDirectory = isDlfw ? "${cpu_arch}/dlfw" : cpu_arch
+                        def wheelDir = "${ARTIFACT_PATH}/${publicWheelDirectory}"
+                        def suffix = "-${cpver}-${cpver}-${values[5]}.whl"
+                        def wheelName = publishedWheelName(pipeline, wheelDir, suffix, expectedVersion)
+                        def wheelArtifact = "${wheelDir}/${wheelName}"
 
-                    if (isDlfw && !expectedVersion.contains('+')) {
-                        def workDir = "${pwd(tmp: true)}/dlfw-repack-${UUID.randomUUID().toString()}"
-                        def downloadedWheel = "${workDir}/${wheelName}"
-                        def localWheelDir = "local-version"
-                        sh "mkdir -p '${workDir}' && rm -rf '${localWheelDir}'"
-                        try {
-                            timeout(time: 40, unit: 'MINUTES') {
-                                fetchBuildArtifact(pipeline, wheelArtifact, downloadedWheel)
+                        if (needRepack) {
+                            def workDir = "${pwd(tmp: true)}/dlfw-repack-${UUID.randomUUID().toString()}"
+                            def downloadedWheel = "${workDir}/${wheelName}"
+                            def localWheelDir = "local-version"
+                            sh "mkdir -p '${workDir}' && rm -rf '${localWheelDir}'"
+                            try {
+                                timeout(time: 40, unit: 'MINUTES') {
+                                    fetchBuildArtifact(pipeline, wheelArtifact, downloadedWheel)
+                                }
+                                trtllm_utils.checkoutFile(LLM_REPO, env.gitlabCommit, "jenkins/scripts/repack_wheel.py", "repack-scripts")
+                                def ngcVersion = sh(returnStdout: true, script: 'echo "$NVIDIA_PYTORCH_VERSION"').trim()
+                                if (!(ngcVersion ==~ /\d+\.\d+/)) {
+                                    error("Invalid NVIDIA_PYTORCH_VERSION in the DLFW build image: '${ngcVersion}'")
+                                }
+                                def localVersion = "ngcpytorch${ngcVersion.replace('.', '')}"
+                                def localWheelPath = sh(returnStdout: true, script:
+                                    "python3 'repack-scripts/repack_wheel.py' '${downloadedWheel}' '${localVersion}' " +
+                                    "--output-dir '${localWheelDir}'").readLines().last().trim()
+                                def localWheelName = localWheelPath.tokenize('/').last()
+                                trtllm_utils.uploadArtifacts(
+                                    "${localWheelDir}/${localWheelName}",
+                                    trtllm_utils.llmArtifactsRepoPath("aws", "${UPLOAD_PATH}/${cpu_arch}/"),
+                                    "aws")
+                            } finally {
+                                sh "rm -rf '${workDir}' '${localWheelDir}'"
                             }
-                            trtllm_utils.checkoutFile(LLM_REPO, env.gitlabCommit, "jenkins/scripts/repack_wheel.py", "repack-scripts")
-                            def ngcVersion = sh(returnStdout: true, script: 'echo "$NVIDIA_PYTORCH_VERSION"').trim()
-                            if (!(ngcVersion ==~ /\d+\.\d+/)) {
-                                error("Invalid NVIDIA_PYTORCH_VERSION in the DLFW build image: '${ngcVersion}'")
-                            }
-                            def localVersion = "ngcpytorch${ngcVersion.replace('.', '')}"
-                            def localWheelPath = sh(returnStdout: true, script:
-                                "python3 'repack-scripts/repack_wheel.py' '${downloadedWheel}' '${localVersion}' " +
-                                "--output-dir '${localWheelDir}'").readLines().last().trim()
-                            def localWheelName = localWheelPath.tokenize('/').last()
-                            trtllm_utils.uploadArtifacts(
-                                "${localWheelDir}/${localWheelName}",
-                                trtllm_utils.llmArtifactsRepoPath("aws", "${UPLOAD_PATH}/${cpu_arch}/"),
-                                "aws")
-                        } finally {
-                            sh "rm -rf '${workDir}' '${localWheelDir}'"
+                        }
+
+                        if (needKitmaker) {
+                            kitmakerWheelUrls << trtllm_utils.llmArtifactsUrl("aws", wheelArtifact)
                         }
                     }
 
-                    if (kitmakerDryRun && !expectedVersion.contains('+')) {
-                        kitmakerWheelUrls << trtllm_utils.llmArtifactsUrl("aws", wheelArtifact)
+                    if (kitmakerWheelUrls) {
+                        runKitmakerWheelDryRuns(pipeline, kitmakerWheelUrls, KITMAKER_PUBLISH_TO)
                     }
-                }
-
-                if (kitmakerWheelUrls) {
-                    runKitmakerWheelDryRuns(pipeline, kitmakerWheelUrls, KITMAKER_PUBLISH_TO)
-                }
-            }, {}, true, attemptTag, isFinalAttempt, retryContext)
-        }
-    }]
+                }, {}, true, attemptTag, isFinalAttempt, retryContext)
+            }
+        }],
+    ]
 
     // OnDemand stages are available through --stage-list/--extra-stage only.
     multiGpuJobs = parallelJobs.findAll{(it.key =~ /\d+_GPUs/) && !it.key.contains("Post-Merge") && !it.key.contains("-OnDemand-")}
@@ -7976,13 +7980,14 @@ def launchTestJobs(pipeline, testFilter, globalVars)
 
     parallelJobs += docBuildJobs
     parallelJobs += sanityCheckJobs
+    parallelJobs += wheelReleaseJobs
     parallelJobs += agentFlowTestJobs
 
     onDemandJobs = parallelJobs.findAll {it.key.contains("-OnDemand-")}
     postMergeJobs = parallelJobs.findAll {it.key.contains("Post-Merge")}
 
     // Start as a normal pre-merge job
-    parallelJobsFiltered = parallelJobs - multiGpuJobs - postMergeJobs - onDemandJobs
+    parallelJobsFiltered = parallelJobs - multiGpuJobs - postMergeJobs - onDemandJobs - wheelReleaseJobs
 
     // Check if the multi GPU related file has changed or not. If changed, add multi GPU test stages.
     if (testFilter[(MULTI_GPU_FILE_CHANGED)]) {
@@ -8007,12 +8012,14 @@ def launchTestJobs(pipeline, testFilter, globalVars)
     if (testFilter[(IS_POST_MERGE)]) {
         parallelJobsFiltered += multiGpuJobs
         parallelJobsFiltered += postMergeJobs
+        parallelJobsFiltered += wheelReleaseJobs
     }
 
     // Check --skip-test, only run doc build and sanity check stages.
     if (testFilter[(ENABLE_SKIP_TEST)]) {
         echo "All test stages are skipped."
-        parallelJobsFiltered = docBuildJobs + sanityCheckJobs
+        parallelJobsFiltered = docBuildJobs + sanityCheckJobs +
+            (testFilter[(IS_POST_MERGE)] ? wheelReleaseJobs : [:])
     }
 
     // Check --add-multi-gpu-test, if true, add multi-GPU test stages back.
@@ -8136,7 +8143,7 @@ def launchTestJobs(pipeline, testFilter, globalVars)
     }
 
     if (globalVars[RUN_MODE] == "nightly_release") {
-        parallelJobsFiltered = docBuildJobs + sanityCheckJobs
+        parallelJobsFiltered = docBuildJobs + sanityCheckJobs + wheelReleaseJobs
     }
 
     echo "Check the passed GitLab bot testFilter parameters."
