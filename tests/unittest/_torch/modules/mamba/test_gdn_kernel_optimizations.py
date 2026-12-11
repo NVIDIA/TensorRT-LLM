@@ -1694,16 +1694,20 @@ def test_gdn_schedule_requires_variable_width_replay(backend):
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("replay", [False, True])
-def test_gdn_mtp_zero_draft_step_commits_target_state(replay):
+@pytest.mark.parametrize("family", ["qwen35", "qwen4_exp"])
+def test_gdn_mtp_zero_draft_step_commits_target_state(replay, family):
     """Zero drafts still advance GDN replay history and the Conv checkpoint."""
     from tensorrt_llm._torch.modules.fla.cache_manager import (
         GDNIntermediateState,
         GDNMtpReplayState,
         Qwen35HybridCacheManager,
     )
+    from tensorrt_llm._torch.modules.qwen4_exp.cache_manager import Qwen4ExpHybridCacheManager
     from tensorrt_llm._torch.speculative.interface import SpecWorkerBase
 
-    class Manager(Qwen35HybridCacheManager):
+    manager_cls = Qwen35HybridCacheManager if family == "qwen35" else Qwen4ExpHybridCacheManager
+
+    class Manager(manager_cls):
         accepted_counts: torch.Tensor | None = None
 
         def update_mamba_states(self, **kwargs):
