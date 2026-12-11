@@ -682,6 +682,7 @@ def _compiled_allreduce_boundary(
     own_slot: bool = False,
     handover_warp: bool = False,
     l2_prefetch: bool = False,
+    store_residual: bool = True,
 ):
     """``moe`` = (fc2 rows, top_k, scale dtype) for the MoE-finalize input, None otherwise."""
     import cuda.bindings.driver as cuda
@@ -705,6 +706,7 @@ def _compiled_allreduce_boundary(
         own_slot=own_slot,
         handover_warp=handover_warp,
         l2_prefetch=l2_prefetch,
+        store_residual=store_residual,
     )
     dev = torch.device("cuda")
     x = torch.empty((m, hidden), dtype=torch.bfloat16, device=dev)
@@ -762,6 +764,8 @@ def mhc_allreduce_post_collapse_norm(
     mxfp8: bool = False,
     nvfp4_scale: torch.Tensor | None = None,
     l2_prefetch: tuple[torch.Tensor, ...] = (),
+    *,
+    store_residual: bool = True,
 ) -> tuple[torch.Tensor, ...]:
     """:func:`mhc_post_collapse_norm` of the TP sum of ``x_partial`` (one-shot all-reduce in-kernel).
 
@@ -772,6 +776,8 @@ def mhc_allreduce_post_collapse_norm(
     normalized output as :func:`mhc_post_collapse_norm` does. Up to two contiguous
     ``l2_prefetch`` tensors (sizes multiples of 16 bytes) are read into L2 by the launch, for a
     later kernel.
+    With ``store_residual=False``, the first output has zero rows. The collapse
+    still rounds each updated residual stream to BF16 before accumulating.
     """
     import cuda.bindings.driver as cuda
     import cutlass
@@ -799,7 +805,7 @@ def mhc_allreduce_post_collapse_norm(
     comb = comb_mix_prev.reshape(m, mult * mult).to(torch.float32).contiguous()
     weight = norm_weight.to(torch.bfloat16).contiguous().view(1, hidden)
     out = torch.empty((m, hidden), dtype=torch.bfloat16, device=residual_prev.device)
-    res_out = torch.empty_like(res_flat)
+    res_out = torch.empty_like(res_flat) if store_residual else res_flat
     quant, quantized, scale_addr = _quantized_outputs(m, hidden, out.device, mxfp8, nvfp4_scale)
     table = allreduce.prepare(allreduce.nranks * m * hidden * res_flat.element_size())
     # A contiguous offset view can still violate the compiled kernel's 16-byte alignment.
@@ -828,6 +834,7 @@ def mhc_allreduce_post_collapse_norm(
         own_slot=is_blackwell_datacenter(),
         handover_warp=is_blackwell_datacenter(),
         l2_prefetch=bool(l2_prefetch),
+        store_residual=store_residual,
     )
     regions = [(t.data_ptr(), t.numel() * t.element_size()) for t in l2_prefetch] + [(0, 0)] * 2
     assert len(l2_prefetch) <= 2 and all(
@@ -858,9 +865,12 @@ def mhc_allreduce_post_collapse_norm(
         cutlass.Int64(regions[1][1]),
         stream,
     )
+    residual = res_out.view(m, mult, hidden)
+    if not store_residual:
+        residual = residual[:0]
     if quant:
-        return res_out.view(m, mult, hidden), out, quantized
-    return res_out.view(m, mult, hidden), out
+        return residual, out, quantized
+    return residual, out
 
 
 def mhc_post_update(

@@ -201,3 +201,75 @@ def test_stage0_table_gather_matches_production_stage0(monkeypatch, block):
 
         table.q_nope[0, 0, 0] += 1.0
         assert not check_stage0_table(table, w, freqs_cis, noise, block)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 3),
+    reason="Requires SM103",
+)
+@pytest.mark.parametrize("block", [BLOCK, 8])
+@torch.inference_mode()
+def test_sm103_fused_stage0_replay_preserves_inputs(block):
+    from tensorrt_llm._torch.attention.kernels.blackwell.dspark.generation_prepare import (
+        dspark_draft_block_inputs,
+    )
+    from tensorrt_llm._torch.models.dspark_stage0_table import (
+        Stage0Table,
+        stage0_block_inputs,
+        stage0_gather,
+    )
+    from tensorrt_llm._torch.models.modeling_dspark import precompute_dspark_freqs_cis
+
+    vocab = 19
+    noise = vocab - 1
+    gen = torch.Generator(device="cuda").manual_seed(6)
+    table = Stage0Table(vocab, HEADS, HEAD_DIM, ROPE, "cuda", hc_mult=HC)
+    table.modes = dict(q_re=2, q_im=1, kv_re=0, kv_im=2)
+    table.coeff_ready = block != 8
+    for buffer in (table.q_nope, table.q_rope, table.kv_nope, table.kv_rope, table.coeff):
+        buffer.normal_(generator=gen)
+    weights = torch.randn((vocab, HIDDEN), dtype=torch.bfloat16, device="cuda", generator=gen)
+    freqs = precompute_dspark_freqs_cis(ROPE, 128, device="cuda")
+    bonus = torch.zeros(1, dtype=torch.int64, device="cuda")
+    start = torch.zeros_like(bonus)
+
+    def fused():
+        result = stage0_block_inputs(table, bonus, start, weights, freqs, noise, block, HC)
+        assert result is not None
+        return result
+
+    def assert_same(got, want):
+        if isinstance(want, tuple):
+            for left, right in zip(got, want, strict=True):
+                assert_same(left, right)
+        elif want is None:
+            assert got is None
+        else:
+            assert got.dtype == want.dtype
+            assert torch.equal(got.view(torch.uint8), want.view(torch.uint8))
+
+    fused()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        inputs, (query, kv, coeffs), rope = fused()
+    for token, position in ((0, 0), (noise, 17), (-1, 119), (vocab, 43)):
+        bonus.fill_(token)
+        start.fill_(position)
+        graph.replay()
+        expected = dspark_draft_block_inputs(
+            bonus,
+            start,
+            weights,
+            freqs,
+            block_size=block,
+            noise_token_id=noise,
+            hc_mult=HC,
+            pre_mix=True,
+        )
+        assert expected is not None
+        expected_rope = torch.view_as_real(expected[2][1]).reshape(block, ROPE // 2, 2)
+        want_q, want_kv, want_rope, want_coeffs = stage0_gather(
+            table, bonus, expected_rope, noise, block
+        )
+        assert_same(inputs, expected)
+        assert_same((query, kv, coeffs, rope), (want_q, want_kv, want_coeffs, want_rope))

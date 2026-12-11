@@ -4079,27 +4079,50 @@ class DSv4DSparkDraftModel(nn.Module):
             )
         freqs_cis = self._dspark_freqs_table(bonus_token_ids.device)
         block_inputs = None
+        stage0 = rope_table = None
+        rows = bonus_token_ids.shape[0] * self.block_size
+        use_tp_attention = (
+            self._tp_attention_ready and valid_len is not None and 0 < rows <= _TP_ATTN_ROW_LIMIT
+        )
         if (
             bonus_token_ids.is_cuda
             and IS_CUTLASS_DSL_AVAILABLE
             and _get_dspark_arch_str() is not None
             and self.embed_tokens.tp_size == 1
         ):
-            block_inputs = dspark_draft_block_inputs(
-                bonus_token_ids,
-                start_pos,
-                self.embed_tokens.weight,
-                freqs_cis,
-                block_size=self.block_size,
-                noise_token_id=self.noise_token_id,
-                hc_mult=self.hc_mult,
-                pre_mix=self.uses_lagged_pre,
-            )
-        use_tp_attention = (
-            self._tp_attention_ready
-            and valid_len is not None
-            and 0 < bonus_token_ids.shape[0] * self.block_size <= _TP_ATTN_ROW_LIMIT
-        )
+            if (
+                use_tp_attention
+                and self.uses_lagged_pre
+                and get_sm_version() == 103
+                and os.environ.get("TRTLLM_DSPARK_STAGE0_PROLOGUE", "1") == "1"
+            ):
+                table = self._stage0_table_for(bonus_token_ids.shape[0], rows)
+                if table is not None:
+                    from .dspark_stage0_table import stage0_block_inputs
+
+                    fused = stage0_block_inputs(
+                        table,
+                        bonus_token_ids,
+                        start_pos,
+                        self.embed_tokens.weight,
+                        freqs_cis,
+                        self.noise_token_id,
+                        self.block_size,
+                        self.hc_mult,
+                    )
+                    if fused is not None:
+                        block_inputs, stage0, rope_table = fused
+            if block_inputs is None:
+                block_inputs = dspark_draft_block_inputs(
+                    bonus_token_ids,
+                    start_pos,
+                    self.embed_tokens.weight,
+                    freqs_cis,
+                    block_size=self.block_size,
+                    noise_token_id=self.noise_token_id,
+                    hc_mult=self.hc_mult,
+                    pre_mix=self.uses_lagged_pre,
+                )
         skip_bonus = block_inputs is not None and main_kv_written and use_tp_attention
         if skip_bonus:
             main_x = None
@@ -4117,11 +4140,13 @@ class DSv4DSparkDraftModel(nn.Module):
         if main_x is not None:
             main_x = main_x.unsqueeze(1)  # [G, 1, hidden] for the MQA K/V projection
         moe_input_ids = draft_ids.reshape(-1)
-        tp_step = stage0 = None
-        rows = x.shape[0] * self.block_size
+        tp_step = None
         if use_tp_attention:
-            table = self._stage0_table_for(x.shape[0], rows) if block_inputs is not None else None
-            rope_table = None
+            table = (
+                self._stage0_table_for(x.shape[0], rows)
+                if stage0 is None and block_inputs is not None
+                else None
+            )
             if table is not None:
                 from .dspark_stage0_table import stage0_gather
 
@@ -4305,6 +4330,10 @@ class DSv4DSparkDraftModel(nn.Module):
                 torch.cuda.current_stream().wait_event(deferred.coeff_event)
             *lead, hc, hidden = block_hidden.shape
             rows = deferred.x.shape[0]
+            store_residual = not (
+                get_sm_version() == 103
+                and os.environ.get("TRTLLM_DSPARK_DRAFT_HEAD_NO_RESIDUAL", "0") == "1"
+            )
             _, normalized = mhc_allreduce_post_collapse_norm(
                 deferred.x,
                 block_hidden.reshape(rows, hc, hidden),
@@ -4314,6 +4343,7 @@ class DSv4DSparkDraftModel(nn.Module):
                 last.norm.weight,
                 last.norm.variance_epsilon,
                 deferred.allreduce,
+                store_residual=store_residual,
             )
             h = normalized = normalized.view(*lead, hidden)
         elif self.uses_lagged_pre:
