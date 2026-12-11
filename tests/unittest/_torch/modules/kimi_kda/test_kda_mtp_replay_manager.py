@@ -313,7 +313,9 @@ def test_v2_manager_selects_the_kda_mtp_replay(manager_cls, kda_mtp_replay):
             assert history.stride()[1:] == (capacity * DIM, DIM, 1)
         assert layer_cache.prev_num_accepted_tokens.shape == (replay_slots,)
         assert layer_cache.candidate_x.shape == (4, num_spec + 1, 3 * 6 * DIM)
-        roles = {str(role) for role in mgr.get_disagg_ignored_roles()}
+        roles = {
+            buf.name for pool in mgr.kv_layout().pools for buf in pool.buffers if not buf.shared
+        }
         assert {"kda_mtp_k", "kda_mtp_u", "kda_mtp_g"} <= roles
     finally:
         mgr.shutdown()

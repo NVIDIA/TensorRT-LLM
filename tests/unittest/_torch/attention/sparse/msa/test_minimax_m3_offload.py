@@ -27,8 +27,6 @@ from tensorrt_llm._torch.attention.backends.sparse.minimax_m3.msa_backend import
 from tensorrt_llm._torch.disaggregation.native.peer import PeerRegistrar
 from tensorrt_llm._torch.disaggregation.native.rank_info import RankInfo
 from tensorrt_llm._torch.disaggregation.resource.cache_reuse import create_cache_reuse_adapter
-from tensorrt_llm._torch.disaggregation.resource.kv_extractor import KVRegionExtractorV1
-from tensorrt_llm._torch.disaggregation.resource.utils import get_pool_view_global_layer_ids
 from tensorrt_llm._torch.metadata import KVCacheParams
 from tensorrt_llm._torch.models.checkpoints.hf import rank_striped_read_ahead
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import Role
@@ -126,27 +124,18 @@ def test_m3_resident_and_offloaded_transfer_views_match(
             for name, manager in (("context", resident), ("generation", offloaded))
         ]
         for local, peer in (ranks, ranks[::-1]):
-            registrar = PeerRegistrar(local, KVRegionExtractorV1(local.page_table))
+            registrar = PeerRegistrar(local)
             registrar.register(peer.instance_name, peer.instance_rank, peer)
-            mapping = registrar.get_pool_mapping(peer)
-            assert set(mapping) == {
-                (group, pool)
-                for group, layer_group in enumerate(local.page_table.layer_groups)
-                for pool in range(len(layer_group.pool_views))
+            mappers = registrar.get_unified_pool_mappers(peer)
+            assert {(sp.layer_group_id, sp.pool_in_group) for sp, _, _ in mappers} == {
+                (pool.layer_group_id, pool.pool_in_group) for pool in local.kv_layout.pools
             }
             main_layer_sets = set()
-            for local_key, peer_key in mapping.items():
-                local_group = local.page_table.layer_groups[local_key[0]]
-                peer_group = peer.page_table.layer_groups[peer_key[0]]
-                local_view = local_group.pool_views[local_key[1]]
-                peer_view = peer_group.pool_views[peer_key[1]]
-                local_layers = frozenset(get_pool_view_global_layer_ids(local_view, local_group))
-                assert local_layers == frozenset(
-                    get_pool_view_global_layer_ids(peer_view, peer_group)
-                )
-                if local_view.pool_role == frozenset({"key", "value"}):
+            for local_pool, peer_pool, _mapper in mappers:
+                local_layers = frozenset(buf.layer for buf in local_pool.buffers)
+                assert local_layers == frozenset(buf.layer for buf in peer_pool.buffers)
+                if {buf.name for buf in local_pool.buffers} == {"key", "value"}:
                     main_layer_sets.add(local_layers)
-                registrar.get_kv_map(peer, local_key, peer_key)
             dense_layers = frozenset(range(4)) - frozenset(sparse_layers)
             assert main_layer_sets == {frozenset(sparse_layers)} | (
                 {dense_layers} if dense_layers else set()

@@ -274,26 +274,26 @@ def test_request_kv_bytes_counts_state_once_per_holding_rank(
     assert tc._request_kv_bytes(req, local_paged, _STATE_BYTES) == expected
 
 
-def test_chunk_bytes_by_kind_counts_paged_per_block_and_state_once(monkeypatch) -> None:
-    """Paged views count per valid block, STATE views once, excluded views not at all."""
+def test_chunk_bytes_by_kind_counts_paged_per_block_and_state_once() -> None:
+    """Paged pools count per valid block, STATE pools once, excluded pools not at all."""
     import numpy as np
 
     from tensorrt_llm._torch.disaggregation import transceiver as transceiver_module
-    from tensorrt_llm._torch.disaggregation.base import CacheKind
 
-    # Each pool view stands for its own slot byte count.
-    monkeypatch.setattr(transceiver_module, "get_pool_view_slot_bytes", lambda pv: pv)
-    page_table = SimpleNamespace(
-        layer_groups=[
-            SimpleNamespace(kind=CacheKind.PAGED, pool_views=[10, 1]),
-            SimpleNamespace(kind=CacheKind.STATE, pool_views=[100]),
-        ]
-    )
+    # Each pool stands for its own shared byte count.
+    pools = {
+        0: [
+            SimpleNamespace(pool_idx=0, is_state=False, shared_bytes=10),
+            SimpleNamespace(pool_idx=1, is_state=False, shared_bytes=1),
+        ],
+        1: [SimpleNamespace(pool_idx=0, is_state=True, shared_bytes=100)],
+    }
+    kv_layout = SimpleNamespace(pools_of=lambda lg_id: pools.get(lg_id, []))
     chunk = SimpleNamespace(
         block_ids_per_layer_groups=[np.array([3, 4, -1]), np.array([5])],
         excluded_pool_views={(0, 1)},
     )
 
-    paged, state = transceiver_module._chunk_bytes_by_kind(page_table, chunk)
+    paged, state = transceiver_module._chunk_bytes_by_kind(kv_layout, chunk)
 
     assert (paged, state) == (2 * 10, 100)

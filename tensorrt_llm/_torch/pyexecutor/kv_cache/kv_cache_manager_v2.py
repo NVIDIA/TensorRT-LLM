@@ -44,7 +44,6 @@ import numpy as np
 import torch
 from strenum import StrEnum
 
-from tensorrt_llm._torch.disaggregation.resource.page import MapperKind, RoleLayout
 from tensorrt_llm._torch.distributed.communicator import Distributed, ReduceOp
 from tensorrt_llm._torch.locality_domain_utils import is_locality_domain_enabled
 from tensorrt_llm._torch.model_config import _get_kv_cache_layer_specs
@@ -90,11 +89,9 @@ from tensorrt_llm.runtime.kv_cache_manager_v2 import (
     DEFAULT_BEAM_INDEX,
     DEFAULT_COLD_TIER_OFFLOAD_MIN_PRIORITY,
     GPU_LEVEL,
-    AttentionLayerConfig,
     AttnLifeCycle,
     BatchDesc,
     BeamIndex,
-    BufferConfig,
     CacheLevel,
     CacheTier,
     CacheTierConfig,
@@ -122,7 +119,6 @@ from tensorrt_llm.runtime.kv_cache_manager_v2 import (
     ResourceBusyError,
     ReusePolicy,
     ReuseScope,
-    SsmLayerConfig,
     SwaScratchReuseConfig,
     TokenIdExt,
     _KVCache,
@@ -168,7 +164,23 @@ from ..resource_manager import (
     scan_kv_buffer_for_invalid_values,
 )
 from ..scheduler import ScheduledRequests
-from .page_table import ByHead, PageTableSpec, Replicated, explicit_layer_specs, kv_dtype_name
+from .kv_layout import (
+    Arrangement,
+    AttentionLayerConfig,
+    BufferConfig,
+    BufferMapping,
+    KVLayout,
+    SsmLayerConfig,
+    _layer_ids,
+    build_manager_kv_layout,
+    by_head,
+    collect_buffer_mappings,
+    explicit_layer_specs,
+    kv_dtype_name,
+    layer_groups,
+    renumber_buffer_mappings,
+    replicated,
+)
 from .regions import RegionLayout, RegionProvider, lay_out_regions
 from .sparse_offload_memory import (
     HostHistoryReservations,
@@ -422,7 +434,7 @@ class Role:
     ALL = DataRole("all")
 
 
-# The roles the base manager splits by KV head (page_table_spec).
+# The roles the base manager splits by KV head (``_default_kv_mapping``).
 _HEAD_SPLIT_ROLES = frozenset(
     str(role) for role in (Role.KEY, Role.VALUE, Role.KEY_BLOCK_SCALE, Role.VALUE_BLOCK_SCALE)
 )
@@ -2692,6 +2704,25 @@ class KVCacheManagerV2(BaseResourceManager):
     _separate_nvfp4_coalescing: bool = True
     # Declared regions and, once laid out, the ownership of their buffers; see region_layout.
     _region_layout: Optional[RegionLayout] = None
+    # The transfer mappings the buffers declared at registration, collected while
+    # ``__init__`` builds the config (``collect_buffer_mappings``): internal layer id and
+    # role -> BufferMapping. Empty of a manager built without ``__init__`` -- its buffers
+    # take ``default_map_buffer``'s answer.
+    _buffer_mappings: Dict[Tuple[int, str], Any] = {}
+
+    # Whether a manager's attention windows may carry retention margins: the
+    # windows keep draft tokens, reuse backoff or replay captures beyond the
+    # tokens attention reads, so a window's pages no longer say how far back
+    # they read; a layout of them is refused. ``CSA2CacheManager`` and the
+    # FP8-DSA managers keep margins.
+    kv_retention_margins: bool = False
+
+    # Global layer id -> how many tokens of the prompt the layer's attention
+    # reads, where the engine walked it off the model's attention modules.
+    _attention_module_windows: Optional[Dict[int, int]] = None
+    # The order the paired attention backend writes a page of each role in
+    # (``paged_kv_arrangement``); a manager built without one declares none.
+    _paged_kv_arrangement: Optional[Callable[[str], Optional[Arrangement]]] = None
     # In-flight prefix sharing counters, logged by managers that report them:
     # scheduler passes a request waited for a prefix (count_prefix_waits),
     # distinct snapshot points asked of prefix owners, and those committed.
@@ -3635,20 +3666,22 @@ class KVCacheManagerV2(BaseResourceManager):
 
         self.vocab_size = vocab_size
 
-        config = self._build_manager_config(
-            kv_cache_config,
-            tokens_per_block=tokens_per_block,
-            cache_tiers=cache_tiers,
-        )
-        if host_tier_numa_node is not None:
-            config = replace(
-                config,
-                host_mem_backing=HostMemBackingConfig(
-                    numa_node=host_tier_numa_node, allow_remote_numa_fallback=False
-                ),
+        with collect_buffer_mappings() as buffer_mappings:
+            config = self._build_manager_config(
+                kv_cache_config,
+                tokens_per_block=tokens_per_block,
+                cache_tiers=cache_tiers,
             )
-        config = self._add_mixed_precision_layers(config)
-        config = self._lay_out_regions(config)
+            if host_tier_numa_node is not None:
+                config = replace(
+                    config,
+                    host_mem_backing=HostMemBackingConfig(
+                        numa_node=host_tier_numa_node, allow_remote_numa_fallback=False
+                    ),
+                )
+            config = self._add_mixed_precision_layers(config)
+            config = self._lay_out_regions(config)
+        self._buffer_mappings = dict(buffer_mappings)
         arena_bytes = sparse_arena_bytes(config, self.max_batch_size)
         if arena_bytes > reserved_arena_bytes:
             raise RuntimeError(
@@ -5251,6 +5284,13 @@ class KVCacheManagerV2(BaseResourceManager):
                 BufferConfig(
                     role=role,
                     size=layer.bytes_per_token(role) * tokens_per_block,
+                    mapping=by_head(
+                        total_heads=1 if layer.kv_factor == 1 else None,
+                        # An NVFP4 cache's block scales are FP8 E4M3 elements.
+                        dtype="fp8_e4m3"
+                        if role in scale_roles and kv_dtype_name(self) == "NVFP4"
+                        else None,
+                    ),
                     # Keep NVFP4 data (1), its scales (2), and other data (0)
                     # separate while preserving matching K/V page order.
                     coalescing_group=(
@@ -5429,6 +5469,7 @@ class KVCacheManagerV2(BaseResourceManager):
                             local_layer_idx=layer_id, data_role=role
                         )
                         * tokens_per_block,
+                        mapping=self._default_kv_mapping(role),
                     )
                     for role in buffer_type
                 ]
@@ -6294,6 +6335,7 @@ class KVCacheManagerV2(BaseResourceManager):
         # Regions are declared against the uncompacted layer ids and laid out after this.
         if self._region_layout is not None and self._region_layout.regions:
             self._region_layout = self._region_layout.renumbered(retained_layer_ids)
+        renumber_buffer_mappings(retained_layer_ids)
         # Runtime layer IDs are local offsets. Compact every per-layer view
         # together while preserving the model's global layer IDs and count.
         self.pp_layers = [self.pp_layers[i] for i in retained_layer_ids]
@@ -6474,9 +6516,6 @@ class KVCacheManagerV2(BaseResourceManager):
         """Append the mixed-precision high layer group for every mixed-precision layer."""
         if self.mixed_precision_low_dtype is None:
             return config
-        # Disaggregated transfer and KV cache sharing name every layer through this hook, also on a
-        # pipeline rank that holds no mixed-precision layer.
-        self.get_disagg_global_layer_ids = self._mixed_precision_global_layer_ids
         if self.kv_cache_type not in (CacheTypeCpp.SELF, CacheTypeCpp.SELFKONLY):
             raise NotImplementedError(
                 "Mixed precision currently supports dense self Attention only"
@@ -6747,40 +6786,57 @@ class KVCacheManagerV2(BaseResourceManager):
         """
         return None
 
-    def page_table_spec(self) -> PageTableSpec:
-        """What this manager says of its pages that its runtime config and storage do not: how
-        each role's bytes spread over ranks, which roles never move, are derived or are rebuilt
-        per request, how its layers are named and how its KV data is quantized.
-
-        The base manager lays out the roles it registers itself: K/V and their block scales
-        split by KV head, head-major (HND), as the TRTLLM attention kernels write them, a K-only
-        (MLA) cache holding one latent head, which every tensor rank holds whole; and index-K,
-        which every tensor rank projects alike. A K-only cache given layers of K and V of their
-        own (``layer_specs``), as a drafter's beside an MLA target's latent, splits each layer by
-        its own KV heads instead, the latent one head (``page_table._kv_heads``). A manager
-        registering other roles or laying these out otherwise returns its own, usually this one
-        with some fields replaced (``dataclasses.replace``); a role that moves and that its spec
-        does not lay out makes ``get_page_table`` fail rather than guess. Under mixed-precision
-        KV it names the layers (``_mixed_precision_layer_ids``)."""
+    def _default_kv_mapping(self, role: DataRole) -> BufferMapping:
+        """The transfer mapping one of the stock K/V roles declares at registration
+        (``_build_base_config``): ``index_key`` replicated, the rest split by head, a
+        latent cache's one head held whole by every rank. A subclass overrides it to
+        declare its own order or packed representation."""
+        if role == Role.INDEX_KEY:
+            return replicated()
         latent = self.kv_factor == 1 and all(
             int(layer.kv_factor) == 1 for layer in explicit_layer_specs(self).values()
         )
-        head_split = ByHead(total=1) if latent else ByHead()
-        return PageTableSpec(
-            role_layouts={
-                **{role: head_split for role in _HEAD_SPLIT_ROLES},
-                Role.INDEX_KEY: Replicated(),
-            },
-            layer_ids=self._mixed_precision_layer_ids(),
-            quant_mode={"FP8": "fp8", "NVFP4": "nvfp4"}.get(kv_dtype_name(self)),
+        # An NVFP4 cache's block scales are FP8 E4M3 elements, however its data is packed.
+        scale_dtype = (
+            "fp8_e4m3"
+            if role in (Role.KEY_BLOCK_SCALE, Role.VALUE_BLOCK_SCALE)
+            and kv_dtype_name(self) == "NVFP4"
+            else None
         )
+        return by_head(total_heads=1 if latent else None, dtype=scale_dtype)
+
+    def kv_layout(self, place: int | None = None, part: int | None = None) -> KVLayout:
+        """The layout of this manager's pools, stated once off itself: the
+        transferable views each physical pool's slots map to, the layer groups
+        their buffers belong to, this rank's place and part in its grids, and
+        the roles a receiver rebuilds rather than receives.
+        ``build_manager_kv_layout`` reads the manager once and maps its buffers
+        through the ``mapping=`` each declared at registration
+        (``_buffer_mappings``); another rank's layout is a second call at its
+        ``place`` and ``part``.
+        """
+        return build_manager_kv_layout(self, place=place, part=part)
+
+    def kv_layer_names(self) -> Dict[int, Tuple[int, int]]:
+        """Internal layer id -> (global layer id, model layer): the mixed-precision names
+        where this manager keeps them, its model layers' own names else."""
+        mixed = self._mixed_precision_layer_ids()
+        if mixed is not None:
+            return dict(mixed)
+        internal = sorted({lid for group in layer_groups(self) for lid in group})
+        return _layer_ids(self, internal)
+
+    def _declared_read_windows(self) -> Dict[int, int]:
+        """Global layer id -> how many tokens of the prompt the layer's attention reads,
+        where the engine walked it off the model's attention modules; empty where the engine
+        did not."""
+        declared = self._attention_module_windows
+        return dict(declared) if declared else {}
 
     def _mixed_precision_layer_ids(self) -> Optional[Dict[int, Tuple[int, int]]]:
         """Internal layer id -> (global layer id, model layer) under mixed-precision KV, as
         ``_mixed_precision_global_layer_ids`` and ``_mixed_precision_model_layer_ids`` name each
-        layer group's layers: model layer ``L``'s high layer ``2 * L + 1`` and every other layer
-        twice the id it has without, alike on every pipeline stage, whether it holds high layers
-        or not; None without mixed-precision KV."""
+        layer group's layers; None without mixed-precision KV."""
         if getattr(self, "mixed_precision_low_dtype", None) is None:
             return None
         layer_ids: Dict[int, Tuple[int, int]] = {}
@@ -6793,63 +6849,59 @@ class KVCacheManagerV2(BaseResourceManager):
                 layer_ids[int(layer)] = (int(global_layer), int(model_layer))
         return layer_ids
 
-    def get_disagg_role_mapper_kinds(self) -> dict[DataRole, MapperKind]:
-        """Map native cache roles to disaggregation mapper kinds.
+    def _kv_layout_explicit_layer_specs(self) -> Dict[int, Any]:
+        """The layer specs the manager was handed, as ``build_manager_kv_layout`` reads them
+        for a buffer's KV heads."""
+        return explicit_layer_specs(self)
 
-        ``Role.ALL`` is the required fallback for roles without an explicit
-        entry. The default is the head-major (HND) ``INDEXED`` layout written
-        by the TRTLLM attention kernels — correct for V1 and standard V2
-        managers. ``Role.INDEX_KEY`` defaults to ``REPLICATED``: every
-        index-key side cache shipped so far (DSA indexer-K on V1, MiniMax M3
-        on V2) computes its projection replicated across TP ranks, so the
-        cache bytes are identical per rank; the entry is inert unless a
-        subclass actually registers ``INDEX_KEY`` buffers via
-        ``_extra_buffers_per_layer``. Model-specific managers may declare
-        logical layouts without requiring the shared extractor to inspect
-        private attributes or role names. MiniMax M3, for example, maps
-        ordinary K/V to ``HND`` for its MSA backend and ``NHD`` for its
-        Triton backend, while keeping index-key ``REPLICATED``.
+    def _page_table_kv_heads(
+        self, model_layer: int, explicit: Dict[int, Any], tp_ranks: int
+    ) -> Tuple[int, Optional[int]]:
+        """(KV heads on this rank, KV heads over all tensor ranks or None if unknown) of a
+        model layer. A layer whose storage the manager was given (``explicit``) has heads of
+        its own: their total is the rank's where the ``tp_ranks`` ranks of an attention group
+        do not split heads (one, as under attention data parallelism), else the model's
+        (``num_kv_heads``) where the layer stores what the manager's own layers store
+        (``kv_factor``), one for a K-only layer of one head -- a latent every rank holds
+        whole -- and unknown for any other, such as a drafter's K and V beside a K-only
+        target's latent."""
+        pp_layers = [int(layer) for layer in self.pp_layers]
+        per_layer = list(self.num_kv_heads_per_layer or ())
+        index = pp_layers.index(model_layer) if model_layer in pp_layers else len(per_layer)
+        per_rank = int(per_layer[index] or 0) if index < len(per_layer) else 0
+        own = explicit.get(model_layer)
+        if own is not None and per_rank > 0:
+            if tp_ranks == 1:
+                return per_rank, per_rank
+            # Storage the manager was handed states heads on this rank only, so the model's
+            # ``num_kv_heads`` is no total for it; nor is it for a layer whose factor is not
+            # the manager's -- one, only where a one-head K-only latent is every rank's.
+            if self.layer_specs is not None or int(own.kv_factor) != int(self.kv_factor):
+                return per_rank, 1 if int(own.kv_factor) == 1 and per_rank == 1 else None
+        total = self.num_kv_heads
+        if isinstance(total, int):
+            return per_rank, int(total)
+        if total is None or model_layer >= len(total) or total[model_layer] is None:
+            return per_rank, None
+        return per_rank, int(total[model_layer])
 
-        This declaration does not influence storage pooling: V2 storage
-        coalesces buffers purely by ``(life_cycle, buffer size)``, so roles
-        with different transfer semantics may share a pool slot when their
-        per-block sizes coincide (e.g. MiniMax M3 at TP degrees where
-        K == V == INDEX_KEY bytes per block). The disagg page-table builder
-        splits each physical pool into one logical view per mapper kind, so
-        transfer correctness never depends on the coalescing outcome.
+    def _can_rebuild_derived(self) -> bool:
+        """Whether this manager implements ``rebuild_disagg_imported_cache`` beyond a no-op
+        the base may declare."""
+        rebuild = getattr(self, "rebuild_disagg_imported_cache", None)
+        if not callable(rebuild):
+            return False
+        base = getattr(KVCacheManagerV2, "rebuild_disagg_imported_cache", None)
+        return base is None or getattr(rebuild, "__func__", rebuild) is not base
 
-        Pool memory is layout-agnostic; this declaration describes what the
-        manager's paired attention backend actually writes. A static mapping
-        is valid only for a fixed manager/backend pair. A manager whose backend
-        selects the layout at runtime must derive the mapping from that
-        backend's configuration.
-        """
-        return {Role.ALL: MapperKind.INDEXED, Role.INDEX_KEY: MapperKind.REPLICATED}
+    def paged_kv_arrangement(self, role: str) -> Optional[Arrangement]:
+        """The order the attention backend this manager caches for writes the elements of one
+        page of ``role`` in; None where the backend declares none, and a buffer's mapping
+        states the order itself."""
+        declared = self._paged_kv_arrangement
+        return declared(role) if declared is not None else None
 
-    def get_disagg_role_layouts(self) -> dict[DataRole, RoleLayout]:
-        """Resharding geometry for roles whose mapper kind needs it.
-
-        SECTIONED roles declare ``section_bytes``; INDEXED roles whose head
-        count is not derivable from the attention topology declare
-        ``bytes_per_head``. Attention K/V and replicated roles need none, so
-        the base manager declares nothing. The page-table builder copies the
-        layout onto the role's ``PoolView``.
-        """
-        return {}
-
-    def get_disagg_ignored_roles(self) -> frozenset[DataRole]:
-        """Return local-only buffer roles excluded from disaggregation.
-
-        Specialized managers may register storage-only buffers to satisfy
-        physical pool layout constraints. Such buffers remain part of local
-        slot copies, but contain no model state that needs to be transferred
-        between disaggregated workers.
-        """
-        return frozenset()
-
-    def get_disagg_pool_view_partition(
-        self, layer_id: LayerId, role: DataRole
-    ) -> tuple[str, int] | None:
+    def pool_view_partition(self, layer_id: LayerId, role: DataRole) -> tuple[str, int] | None:
         """Keep different owners and KV-head counts in separate transfer views.
 
         Layers may share a physical pool when their buffers have equal byte

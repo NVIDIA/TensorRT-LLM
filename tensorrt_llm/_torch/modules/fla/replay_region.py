@@ -15,6 +15,7 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
     _compute_index_mapper_capacity,
     _read_guard_page_setting,
 )
+from tensorrt_llm._torch.pyexecutor.kv_cache.kv_layout import BufferConfig, local_only
 from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.common import (
     MambaAcceptanceBatch,
     MambaStateLayout,
@@ -32,7 +33,7 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.regions import (
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
 from tensorrt_llm._utils import prefer_pinned
 from tensorrt_llm.mapping import Mapping as ParallelMapping
-from tensorrt_llm.runtime.kv_cache_manager_v2 import BufferConfig, DataRole, _KVCache
+from tensorrt_llm.runtime.kv_cache_manager_v2 import DataRole, _KVCache
 
 if TYPE_CHECKING:
     from .cache_manager import GDNReplayState
@@ -121,7 +122,7 @@ class GDNReplayRegion:
         if not self.state.replay_shares_state_slot:
             return []
         return [
-            BufferConfig(role=role, size=dtype.itemsize * math.prod(shape))
+            BufferConfig(role=role, size=dtype.itemsize * math.prod(shape), mapping=local_only())
             for role, (dtype, shape) in self.layouts.get(global_layer, {}).items()
         ]
 

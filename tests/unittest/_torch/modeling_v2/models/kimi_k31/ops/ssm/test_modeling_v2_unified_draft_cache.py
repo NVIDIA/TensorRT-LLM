@@ -693,8 +693,8 @@ def test_a_draft_layer_reports_the_drafters_dtype_to_its_peers(monkeypatch):
     assert manager.get_layer_dtype(61) == manager.get_layer_dtype(62) == DataType.BF16
     assert manager.get_layer_dtype(0) == DataType.FP8
 
-    # What a context or generation rank publishes at registration (its page table needs the pools).
-    monkeypatch.setattr(rank_info, "build_page_table_from_manager", lambda kvm: None)
+    # What a context or generation rank publishes at registration (its KV layout needs the pools).
+    monkeypatch.setattr(manager, "kv_layout", lambda: None)
     manager.mapping = Mapping()
     manager.num_kv_heads_per_layer = [1] * 42
     manager.pp_layers = list(range(40))

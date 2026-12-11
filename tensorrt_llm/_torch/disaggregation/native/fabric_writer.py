@@ -331,11 +331,9 @@ def export_pools(memory_descs, device_id: int) -> Optional[bytes]:
 
 def export_rank_pools(rank_info) -> Optional[bytes]:
     """Export the device-resident KV pools of ``rank_info``."""
-    from tensorrt_llm._torch.disaggregation.resource.utils import get_unique_pool_memory_descs
-
     descs = []
-    if rank_info.page_table is not None:
-        descs = get_unique_pool_memory_descs(rank_info.page_table, rank_info.device_id, "VRAM")
+    if rank_info.kv_layout is not None:
+        descs = rank_info.kv_layout.unique_pool_memory_descs(rank_info.device_id, "VRAM")
     if not descs:
         return None
     return export_pools(descs, rank_info.device_id)

@@ -49,26 +49,32 @@ _INDEX_IN_DEVICE_MEMORY = 1
 
 def _manager_kv_layout(manager: Any) -> Optional[str]:
     """Effective physical row order (``"HND"`` or ``"NHD"``) of `manager`'s K/V cache, or None."""
-    page_table_spec = getattr(manager, "page_table_spec", None)
-    if callable(page_table_spec):
-        try:
-            spec = page_table_spec()
-            layout_of = getattr(spec, "layout_of", None)
-            if callable(layout_of):
-                from ..kv_cache.kv_cache_manager_v2 import Role
+    try:
+        from ..kv_cache.kv_cache_manager_v2 import Role
 
-                key_layout = layout_of(str(Role.KEY))
-                token_major = getattr(key_layout, "token_major", None)
-                if isinstance(token_major, bool):
-                    return "NHD" if token_major else "HND"
-        except Exception:  # noqa: BLE001 - mock managers may omit full storage state
-            pass
+        # The order the K buffers declared through their ``mapping=``: the
+        # built-in ``by_head`` order, else the order the attention backend
+        # declares for its pages.
+        for (_layer_id, role), mapping in (
+            getattr(manager, "_buffer_mappings", None) or {}
+        ).items():
+            if str(role) == str(Role.KEY):
+                kind = getattr(mapping, "declared_kind", None)
+                if kind == "nhd":
+                    return "NHD"
+                if kind == "indexed":
+                    return "HND"
+        arrangement_fn = getattr(manager, "paged_kv_arrangement", None)
+        if callable(arrangement_fn):
+            arrangement = arrangement_fn(str(Role.KEY))
+            order = getattr(arrangement, "value", None) or arrangement
+            if str(order).upper() in ("HND", "NHD"):
+                return str(order).upper()
+    except Exception:  # noqa: BLE001 - mock managers may omit full storage state
+        pass
     layout_name = getattr(manager, "_main_kv_layout_name", None)
     if callable(layout_name):
         return str(layout_name()).upper()
-    kv_layout = getattr(manager, "kv_layout", None)
-    if kv_layout is not None:
-        return str(kv_layout).upper()
     return None
 
 

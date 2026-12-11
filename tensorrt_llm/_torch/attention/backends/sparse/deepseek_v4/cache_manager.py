@@ -30,7 +30,13 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
     _get_generation_kv_capacity,
     get_scratch_entry,
 )
-from tensorrt_llm._torch.pyexecutor.kv_cache.page_table import ByHead, PageTableSpec
+from tensorrt_llm._torch.pyexecutor.kv_cache.kv_layout import (
+    AttentionLayerConfig,
+    BufferConfig,
+    BufferMapping,
+    by_head,
+    local_only,
+)
 from tensorrt_llm._torch.pyexecutor.kv_cache.sparse_offload_memory import sparse_cache_config
 from tensorrt_llm._torch.pyexecutor.resource_manager import scan_kv_buffer_for_invalid_values
 from tensorrt_llm._utils import (
@@ -50,9 +56,7 @@ from tensorrt_llm.math_utils import ceil_div
 from tensorrt_llm.runtime import ModelConfig
 from tensorrt_llm.runtime.kv_cache_manager_v2 import (
     BAD_PAGE_INDEX,
-    AttentionLayerConfig,
     BatchDesc,
-    BufferConfig,
     DataRole,
     HalfOpenRange,
     KVCacheDesc,
@@ -1176,8 +1180,16 @@ class DeepseekV4CacheManager(SparseOffloadCacheMixin, KVCacheManagerV2):
             *,
             is_sparse: bool,
         ) -> BufferConfig:
+            mapping = (
+                local_only()
+                if role in self._disagg_ignored_roles
+                else by_head(
+                    total_heads=1,
+                    packed_rep="fp8_ds_mla" if self.use_fp8_ds_mla else None,
+                )
+            )
             if not is_sparse:
-                return BufferConfig(role=role, size=page_bytes)
+                return BufferConfig(role=role, size=page_bytes, mapping=mapping)
             if self.use_fp8_ds_mla:
                 raise NotImplementedError(
                     "Sparse fp8_ds_mla compressed KV requires a selection layout with "
@@ -1186,7 +1198,7 @@ class DeepseekV4CacheManager(SparseOffloadCacheMixin, KVCacheManagerV2):
             # `size` is the whole page, as for any other buffer; the layer's sparse_cache
             # says how many selection units it divides into. num_kv_heads is 1 here, so a
             # unit is one contiguous range and the default sparse_unit_chunks of 1 is right.
-            return BufferConfig(role=role, size=page_bytes, is_sparse=True)
+            return BufferConfig(role=role, size=page_bytes, is_sparse=True, mapping=mapping)
 
         def _sparse_cache_config() -> SparseCacheConfig:
             topk = self._sparse_offload_topk
@@ -1619,34 +1631,16 @@ class DeepseekV4CacheManager(SparseOffloadCacheMixin, KVCacheManagerV2):
         # _build_cache_config, so their buffer sizes are only placeholders.
         return 1
 
-    def page_table_spec(self) -> PageTableSpec:
-        """The cache of each attention type and the compressed cache's block scales hold MLA
-        latents of one KV head, which every tensor rank holds whole: split by that one head as the
-        base manager splits an MLA cache. Storage-only NVFP4 alignment pages hold no state a peer
-        needs and never move. FP8 pages carrying their own scales are quantized as
-        ``"fp8_ds_mla"``. NVFP4 KV compresses the compressed cache to NVFP4 with its block scales
-        and keeps the other caches in FP8; the spec names it ``"nvfp4"``, as configured. Every
-        window it keeps holds its draft tokens beyond the one attention reads
-        (``retention_margins``)."""
-        spec = super().page_table_spec()
-        head_split = (COMPRESS_BLOCK_SCALE_ROLE, *_ATTENTION_TYPE_ROLES)
-        if self.use_fp8_ds_mla:
-            quant_mode = "fp8_ds_mla"
-        elif self._use_nvfp4_compress:
-            quant_mode = "nvfp4"
-        else:
-            quant_mode = spec.quant_mode
-        return replace(
-            spec,
-            role_layouts={**spec.role_layouts, **{role: ByHead(total=1) for role in head_split}},
-            untransferred_roles=spec.untransferred_roles | self._disagg_ignored_roles,
-            quant_mode=quant_mode,
-            retention_margins=True,
-        )
+    # Every window keeps its draft tokens beyond the one attention reads.
+    kv_retention_margins = True
 
-    def get_disagg_ignored_roles(self) -> frozenset[DataRole]:
-        """Exclude storage-only NVFP4 alignment pages from KV transfer."""
-        return self._disagg_ignored_roles
+    def _default_kv_mapping(self, role: DataRole) -> BufferMapping:
+        """The mapping the stock K/V roles declare; FP8 pages carrying their own
+        scales are packed ``"fp8_ds_mla"``."""
+        mapping = super()._default_kv_mapping(role)
+        if self.use_fp8_ds_mla:
+            return replace(mapping, packed_rep="fp8_ds_mla")
+        return mapping
 
     def get_indexer_k_cache_buffers(self, layer_idx: int) -> torch.Tensor:
         """
