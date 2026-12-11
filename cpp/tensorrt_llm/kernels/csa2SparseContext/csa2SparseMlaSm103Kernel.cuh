@@ -594,10 +594,20 @@ __device__ __forceinline__ void finalizeAndStoreOutput(SmemT& sm, KernelParams c
         }
         else if (gapLog2 < -100.0F)
         {
-            // Keep subnormal sink-dominated gain normal by pre-boosting the exponent by +64 in pure FP32.
-            float const pvShift = exp2Approx(gapLog2 + 64.0F);
-            oScale = (bmm2 * pvShift) * (1.0F / kPScale);
-            subnormalScale = (oScale != 0.0F && isfinite(oScale));
+            // Combine bmm2's power-of-two exponent with gapLog2 before exp2Approx so large bmm2 (e.g. 2^100) recovers
+            // subnormal sink weights (e.g. sink = 200*ln(2)); keep a +64 pre-boost if combined gain is still < 2^-100.
+            int bmm2Exp = 0;
+            float const bmm2Mant = frexpf(bmm2, &bmm2Exp);
+            float const combLog2 = gapLog2 + static_cast<float>(bmm2Exp);
+            if (combLog2 < -100.0F)
+            {
+                oScale = (bmm2Mant * exp2Approx(combLog2 + 64.0F)) * (1.0F / kPScale);
+                subnormalScale = (oScale != 0.0F && isfinite(oScale));
+            }
+            else
+            {
+                oScale = (bmm2Mant * exp2Approx(combLog2)) * (1.0F / kPScale);
+            }
         }
         else
         {

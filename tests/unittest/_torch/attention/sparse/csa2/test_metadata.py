@@ -3075,13 +3075,25 @@ def test_selected_decode_prepare_controls_indexer_dispatch(
 
 @pytest.mark.cpu_only
 def test_sm103_gen_fmha_non_sm103_python_fail_closed(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Non-SM103 capability and missing SM103 op fail closed in gen_fmha Python dispatch helpers."""
+    """Non-SM103 capability and missing native op symbol fail closed in gen_fmha Python helpers."""
     from tensorrt_llm._torch.attention.backends.sparse.csa2 import gen_fmha
 
     gen_fmha.gen_fmha_device_supported.cache_clear()
     try:
         monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *_a, **_kw: (10, 0))
         assert not gen_fmha.gen_fmha_device_supported(0)
+        assert not gen_fmha._gen_fmha_sm103_op_supported(0)
+
+        # Missing native probe symbol on an SM103-capable device must return False without entering CUDA context.
+        gen_fmha.gen_fmha_device_supported.cache_clear()
+        monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *_a, **_kw: (10, 3))
+        monkeypatch.setattr(torch.ops, "trtllm", SimpleNamespace())
+
+        def _forbid_cuda_device(_idx: int):
+            raise AssertionError("should not enter CUDA device context when op symbol is missing")
+
+        monkeypatch.setattr(torch.cuda, "device", _forbid_cuda_device)
+        assert gen_fmha.gen_fmha_device_supported(0)
         assert not gen_fmha._gen_fmha_sm103_op_supported(0)
     finally:
         gen_fmha.gen_fmha_device_supported.cache_clear()

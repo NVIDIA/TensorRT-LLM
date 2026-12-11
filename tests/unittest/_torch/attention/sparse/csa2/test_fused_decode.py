@@ -859,10 +859,10 @@ def _sm103_exact_inputs(
     idx = torch.randint(
         1, bank_rows - 32, (tokens, max_keys), device="cuda", generator=gen, dtype=torch.int32
     )
-    # Exercise a fully live contiguous 128-key TMA-2D tile on row 10 (kept at full length) and gather on the rest.
+    idx[:, -1] = spike
+    # Set after spike so row 10 stays strictly contiguous (1..128) in both swa128 and full2048 (TMA-2D path).
     if max_keys >= 128 and tokens > 10:
         idx[10, :128] = torch.arange(1, 129, device="cuda", dtype=torch.int32)
-    idx[:, -1] = spike
     lens = torch.full((tokens,), max_keys, device="cuda", dtype=torch.int32)
     for row, k in enumerate((1, 63, 64, 65, 127, 128, 129)):
         if row + 1 < tokens and k <= max_keys:
@@ -959,8 +959,16 @@ def test_sm103_exact_softmax_spiky_snr_and_cuda_graph(
     ref_fp8 = torch.empty((8, tokens, 4096), device="cuda", dtype=torch.float8_e4m3fn)
     ref_s = torch.full((8, 32, (tokens + 3) // 4 * 4), -1.0, device="cuda", dtype=torch.float32)
     ctx_fp8, ctx_s = torch.empty_like(ref_fp8), torch.full_like(ref_s, -1.0)
+    # Also verify non-overlapping token-major interleaved FP8 output & scale views [T, G, W].T(0, 1).
+    ctx_fp8_tm_buf = torch.empty((tokens, 8, 4096), device="cuda", dtype=torch.float8_e4m3fn)
+    ctx_s_tm_buf = torch.full(
+        (32, 8, (tokens + 3) // 4 * 4), -1.0, device="cuda", dtype=torch.float32
+    )
+    ctx_fp8_tm = ctx_fp8_tm_buf.transpose(0, 1)
+    ctx_s_tm = ctx_s_tm_buf.transpose(0, 1)
     ctx_op(bank, q_ref, unit, idx, lens, bmm1, bmm2, sinks, ref_fp8, ref_s, pos, cs)
     ctx_op(bank, q, None, idx, lens, bmm1, bmm2, sinks, ctx_fp8, ctx_s, pos, cs)
+    ctx_op(bank, q, None, idx, lens, bmm1, bmm2, sinks, ctx_fp8_tm, ctx_s_tm, pos, cs)
 
     mx_out = torch.empty_like(ref_fp8)
     mx_s = torch.full(
@@ -993,6 +1001,8 @@ def test_sm103_exact_softmax_spiky_snr_and_cuda_graph(
     )
     assert _snr_db(ctx_deq[:, 0], ref_deq[:, 0]) > 100.0
     assert _snr_db(ctx_deq, ref_deq) > 60.0
+    assert torch.equal(ctx_fp8_tm.view(torch.uint8), ctx_fp8.view(torch.uint8))
+    assert torch.equal(ctx_s_tm, ctx_s)
 
     assert (dec_zero[-1] == 0).all()
     exp_fp8, exp_sf = inverse_rope_mxfp8(dec_zero.flatten(1), pos, cs, 8)
@@ -1040,13 +1050,57 @@ def test_sm103_exact_softmax_spiky_snr_and_cuda_graph(
     sinks_1090 = torch.full((HEADS,), 1090.0, device="cuda", dtype=torch.float32)
     out_s1090 = torch.empty_like(out1)
     gen_op(bank_off, q_off, idx1, lens1, bmm1_off, bmm2, sinks_1090, out_s1090)
+    # Huge bmm2 (2^100) + sink = 200*ln(2) -> combines bmm2 exponent with sink gap before exp2Approx (~2^-100).
+    bank_v1 = torch.zeros((4, DIM), device="cuda", dtype=torch.float8_e4m3fn)
+    bank_v1[1].fill_(1.0)
+    bmm2_100 = torch.tensor([2.0**100], device="cuda", dtype=torch.float32)
+    sinks_200ln2 = torch.full((HEADS,), 200.0 * math.log(2.0), device="cuda", dtype=torch.float32)
+    out_b2_100 = torch.empty_like(out1)
+    gen_op(bank_v1, q_zero, idx1, lens1, bmm1_unit, bmm2_100, sinks_200ln2, out_b2_100)
+    # Observable SM103 vs legacy context dispatch check on swa128: with sink=90 and bmm2=2^110,
+    # SM103 produces ~4.76e-4 (>> 1e-12 FP8 scale floor) while legacy BF16-Q overflows exp2 to 0.
+    bmm2_110 = torch.tensor([2.0**110], device="cuda", dtype=torch.float32)
+    ctx_s90_fp8 = torch.empty((8, 1, 4096), device="cuda", dtype=torch.float8_e4m3fn)
+    ctx_s90_s = torch.empty((8, 32, 4), device="cuda", dtype=torch.float32)
+    leg_s90_fp8 = torch.empty_like(ctx_s90_fp8)
+    leg_s90_s = torch.empty_like(ctx_s90_s)
+    ctx_op(
+        bank_v448,
+        q_zero,
+        None,
+        idx1,
+        lens1,
+        bmm1_unit,
+        bmm2_110,
+        sinks_90,
+        ctx_s90_fp8,
+        ctx_s90_s,
+        pos[:1],
+        cs,
+    )
+    ctx_op(
+        bank_v448,
+        q_zero.to(torch.bfloat16),
+        unit,
+        idx1,
+        lens1,
+        bmm1_unit,
+        bmm2_110,
+        sinks_90,
+        leg_s90_fp8,
+        leg_s90_s,
+        pos[:1],
+        cs,
+    )
 
     # Negative logit scale bmm1=[-ln(2), -1] across 2, 65 and 129 live keys (both reduction boundaries).
+    # Give key 1 a distinct V=-16 on channels 1..511 (score still 0 via ch 0) so dropping key 128 unambiguously fails.
     bmm1_neg = torch.tensor([-math.log(2.0), -1.0], device="cuda", dtype=torch.float32)
     q_neg = torch.zeros((1, HEADS, DIM), device="cuda", dtype=torch.float8_e4m3fn)
     q_neg[:, :, 0] = 1.0
     bank_neg = torch.zeros((4, DIM), device="cuda", dtype=torch.float8_e4m3fn)
-    bank_neg[1, :] = 0.0
+    bank_neg[1, 0] = 0.0
+    bank_neg[1, 1:] = -16.0
     bank_neg[2, :] = 1.0
     neg_outs = {}
     for k_live in (2, 65, 129):
@@ -1059,7 +1113,7 @@ def test_sm103_exact_softmax_spiky_snr_and_cuda_graph(
         gen_op(bank_neg, q_neg, idx_neg, len_neg, bmm1_neg, bmm2, None, out_neg)
         neg_outs[k_live] = out_neg
 
-    # Out-of-bounds RoPE positions must match explicit row-0 rotation bitwise.
+    # Out-of-bounds RoPE positions must match explicit row-0 rotation bitwise on BOTH gen_op and legacy BF16-Q ctx_op.
     oob_pos = pos.clone()
     oob_pos[0], oob_pos[1] = -5, tokens + 100
     zero_pos = pos.clone()
@@ -1068,6 +1122,10 @@ def test_sm103_exact_softmax_spiky_snr_and_cuda_graph(
     mx_z0, mx_z0_s = torch.empty_like(mx_out), torch.empty_like(mx_s)
     gen_op(bank, q, idx, dec_lens, bmm1, bmm2, sinks, mx_oob, mx_oob_s, oob_pos, cs, False)
     gen_op(bank, q, idx, dec_lens, bmm1, bmm2, sinks, mx_z0, mx_z0_s, zero_pos, cs, False)
+    leg_oob_fp8, leg_oob_s = torch.empty_like(ref_fp8), torch.empty_like(ref_s)
+    leg_z0_fp8, leg_z0_s = torch.empty_like(ref_fp8), torch.empty_like(ref_s)
+    ctx_op(bank, q_ref, unit, idx, lens, bmm1, bmm2, sinks, leg_oob_fp8, leg_oob_s, oob_pos, cs)
+    ctx_op(bank, q_ref, unit, idx, lens, bmm1, bmm2, sinks, leg_z0_fp8, leg_z0_s, zero_pos, cs)
     torch.cuda.synchronize()
 
     assert torch.allclose(out1[0, 0].float(), bank_big[1].float(), atol=1.0, rtol=1e-3)
@@ -1078,18 +1136,34 @@ def test_sm103_exact_softmax_spiky_snr_and_cuda_graph(
     exp_s90_fp8, exp_s90_sf = inverse_rope_mxfp8(exp_s90_bf16.flatten(1), pos[:1], cs, 8)
     assert torch.equal(mx_s90.view(torch.uint8), exp_s90_fp8.view(torch.uint8))
     assert torch.equal(sf_s90, exp_s90_sf)
+    exp_b2_100 = torch.full_like(out_b2_100, 2.0**-100, dtype=torch.bfloat16)
+    assert torch.equal(out_b2_100.view(torch.int16), exp_b2_100.view(torch.int16))
+    assert (ctx_s90_fp8.float().abs() > 0).any() and (leg_s90_fp8.view(torch.uint8) == 0).all()
 
     for k_live, out_neg in neg_outs.items():
-        # 1 key with score 0 (weight 1, V=0) and (k_live-1) keys with score 1 (weight 0.5, V=1).
-        expected = (0.5 * (k_live - 1)) / (1.0 + 0.5 * (k_live - 1))
-        exp_bf16 = torch.tensor(expected, device="cuda", dtype=torch.bfloat16)
-        assert torch.allclose(out_neg.float(), exp_bf16.float(), atol=1e-2, rtol=1e-2)
+        # 1 key with score 0 (weight 1, V=[0, -16...]) and (k_live-1) keys with score 1 (weight 0.5, V=1).
+        exp_ch0 = (0.5 * (k_live - 1)) / (1.0 + 0.5 * (k_live - 1))
+        exp_rest = (-16.0 + 0.5 * (k_live - 1)) / (1.0 + 0.5 * (k_live - 1))
+        assert torch.allclose(
+            out_neg[:, :, 0].float(),
+            torch.tensor(exp_ch0, device="cuda", dtype=torch.bfloat16).float(),
+            atol=4e-3,
+            rtol=4e-3,
+        )
+        assert torch.allclose(
+            out_neg[:, :, 1:].float(),
+            torch.tensor(exp_rest, device="cuda", dtype=torch.bfloat16).float(),
+            atol=4e-3,
+            rtol=4e-3,
+        )
 
     assert torch.equal(mx_oob.view(torch.uint8), mx_z0.view(torch.uint8))
     assert torch.equal(mx_oob_s, mx_z0_s)
+    assert torch.equal(leg_oob_fp8.view(torch.uint8), leg_z0_fp8.view(torch.uint8))
+    assert torch.equal(leg_oob_s, leg_z0_s)
 
     # Exercise gen_sparse_attention with padded BF16 (stride=32776): works natively, rejected cleanly
-    # on CuTe fallback without overwriting output padding or mutating q.
+    # on CuTe fallback without overwriting output padding or mutating q, and rejects sink/projected_quant_q aliases.
     if max_keys <= 640:
         pad_buf = torch.full((tokens, HEADS * DIM + 8), 11.0, device="cuda", dtype=torch.bfloat16)
         pad_view = pad_buf[:, : HEADS * DIM].view(tokens, HEADS, DIM)
@@ -1105,11 +1179,24 @@ def test_sm103_exact_softmax_spiky_snr_and_cuda_graph(
         assert torch.equal(pad_view.view(torch.int16), dec_out.view(torch.int16))
         assert (pad_buf[:, HEADS * DIM :] == 11.0).all()
 
+        # Pre-staging alias guard must reject BF16 output aliasing attention_sinks or projected_quant_q.
+        packed_out = torch.empty((tokens, HEADS, DIM), device="cuda", dtype=torch.bfloat16)
+        aliased_sinks = packed_out.view(torch.float32).reshape(-1)[:HEADS]
+        with pytest.raises(ValueError, match="alias"):
+            gen_fmha.validate_gen_fmha_output(
+                q, tokens, HEADS, packed_out, fake_meta, sinks=aliased_sinks
+            )
+        aliased_proj_q = packed_out.view(torch.float8_e4m3fn)
+        with pytest.raises(ValueError, match="alias"):
+            gen_fmha.validate_gen_fmha_output(
+                q, tokens, HEADS, packed_out, fake_meta, projected_quant_q=aliased_proj_q
+            )
+
         pad_before = pad_buf.clone()
         q_before = q.clone()
         monkeypatch.setattr(gen_fmha, "_gen_fmha_sm103_op_supported", lambda _dev: False)
         with pytest.raises(ValueError, match="packed contiguous BF16"):
-            gen_fmha.validate_gen_fmha_output(q, tokens, HEADS, pad_view, fake_meta)
+            gen_fmha.validate_gen_fmha_output(q, tokens, HEADS, pad_view, fake_meta, sinks=sinks)
         with pytest.raises(ValueError, match="packed contiguous BF16"):
             gen_fmha.gen_sparse_attention(q, fake_meta, sinks, pad_view)
         assert torch.equal(pad_buf.view(torch.int16), pad_before.view(torch.int16))
@@ -1188,9 +1275,11 @@ def test_sm103_gen_fmha_high_batch_queue_wrap_concurrent_and_pdl_graph() -> None
     unit = torch.ones(1, device="cuda", dtype=torch.float32)
     sms = torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
 
-    # 1. Queue-wrap deadlock test on both 10w (M=1200) and 12w (M=22*sms): CTA 0 sees live item 0,
-    #    19 consecutive empty items (wrapping tokEmpty[16]), and a live tail on CTA 0 at item 20.
-    for tokens, tail_tok in ((1200, 1200 - 1), (22 * sms, 20 * sms)):
+    # 1. Empty-run coverage on CTA 0:
+    #    - 10w non-wrapping case (3*sms < 1536): CTA 0 processes live item 0, empty item 1, live item 2.
+    #    - 12w queue-wrap case (22*sms >= 1536): CTA 0 processes live item 0, 19 empty items (wrapping
+    #      tokEmpty[16]), and live tail item 20.
+    for tokens, tail_tok in ((3 * sms, 2 * sms), (22 * sms, 20 * sms)):
         bank, q, idx, lens, bmm1, bmm2, sinks = _sm103_exact_inputs(tokens, 256, 700 + tokens)
         lens.zero_()
         lens[0] = 64
@@ -1231,7 +1320,7 @@ def test_sm103_gen_fmha_high_batch_queue_wrap_concurrent_and_pdl_graph() -> None
     cs = torch.cat((ang.cos(), ang.sin()), dim=1).contiguous()
     sf_rows = ((tokens + 127) // 128) * 128
     out_bf16 = torch.full((tokens, HEADS, DIM), 3.0, device="cuda", dtype=torch.bfloat16)
-    out_mx = torch.full((8, tokens, 4096), 0, device="cuda", dtype=torch.uint8).view(
+    out_mx = torch.full((8, tokens, 4096), 0x5A, device="cuda", dtype=torch.uint8).view(
         torch.float8_e4m3fn
     )
     out_mx_s = torch.full((8 * sf_rows * 128,), 0xFF, device="cuda", dtype=torch.uint8)
@@ -1251,19 +1340,26 @@ def test_sm103_gen_fmha_high_batch_queue_wrap_concurrent_and_pdl_graph() -> None
     assert torch.equal(out_mx[:, nz].view(torch.uint8), exp_fp8[:, nz].view(torch.uint8))
     assert (out_mx[:, ~nz].view(torch.uint8) == 0).all() and torch.equal(out_mx_s, exp_sf)
 
-    # 3. High-batch (12w) PDL CUDA Graph replay with mutated lens and q between replays.
+    # 3. High-batch (12w) PDL CUDA Graph replay with in-graph producer->PDL-consumer dependency and
+    #    mutated inputs between replays.
     cg_out = torch.full_like(out_bf16, 5.0)
-    cg_lens = lens.clone()
-    cg_q = q.clone()
+    cg_lens_src = lens.clone()
+    cg_q_src = q.clone()
+    cg_lens_work = torch.zeros_like(lens)
+    cg_q_work = torch.zeros_like(q)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        gen_op(bank, cg_q, idx, cg_lens, bmm1, bmm2, sinks, cg_out, None, None, None, True)
-    cg_lens.copy_(
+        cg_q_work.copy_(cg_q_src)
+        cg_lens_work.copy_(cg_lens_src)
+        gen_op(
+            bank, cg_q_work, idx, cg_lens_work, bmm1, bmm2, sinks, cg_out, None, None, None, True
+        )
+    cg_lens_src.copy_(
         torch.where((torch.arange(tokens, device="cuda") % 3) == 0, 0, 320).to(torch.int32)
     )
-    cg_q.copy_((cg_q.float() * 0.5).to(torch.float8_e4m3fn))
+    cg_q_src.copy_((cg_q_src.float() * 0.5).to(torch.float8_e4m3fn))
     graph.replay()
     eager_out = torch.empty_like(cg_out)
-    gen_op(bank, cg_q, idx, cg_lens, bmm1, bmm2, sinks, eager_out, None, None, None, True)
+    gen_op(bank, cg_q_src, idx, cg_lens_src, bmm1, bmm2, sinks, eager_out, None, None, None, True)
     torch.cuda.synchronize()
     assert torch.equal(cg_out.view(torch.int16), eager_out.view(torch.int16))

@@ -35,9 +35,10 @@ instead of the trtllm-gen context FMHA, which serves every other tile. Staging
 is unchanged; the kernel reads FP8 Q, or quantizes BF16 Q with the staging scale
 on load to the bytes the context FP8 quantizer writes, and follows the trtllm-gen
 FP8 softmax (P rounded to E4M3 after scaling by 448, FP32 row sums, sink in the
-denominator). On SM103, SWA-128 (`maxKeys <= 128`) FP8-Q context tiles with
-grouped FP8 output dispatch to the exact-softmax 2-epilogue-WG
-`csa2Sm103Swa2EpiKernel`, while larger or BF16-output context tiles keep the
+denominator). On SM103 with a compiled `sm_103a` image (`isSm103EngineSupported()`), SWA-128
+(`maxKeys <= 128`) FP8-Q context tiles with grouped FP8 output dispatch to the
+exact-softmax 2-epilogue-WG `csa2Sm103Swa2EpiKernel`; without the `sm_103a`
+image, or for larger / BF16-output context tiles, they keep the legacy
 overlapped-rescale / TMA-store kernel.
 
 Generation steps of at most 16 query rows per rank instead attend the
@@ -95,8 +96,10 @@ positions clamp to row 0. Short grouped-FP8 context tiles (`maxKeys <= 128`)
 also require the compiled `sm_103a` image to select the SM103 two-epilogue-WG
 kernel. When the `sm_103a` image is absent or an operand does not meet the
 native contract, `gen_fmha.py` falls back to the CuTe DSL kernel
-(`attention/kernels/blackwell/sparse_mla/`, which requires a packed contiguous
-BF16 output). When `module.py` enables `output_mxfp8` (eight local `o_a`
+(`attention/kernels/blackwell/sparse_mla/`): BF16 fallback calls require a
+packed contiguous BF16 output, while calls with `output_mxfp8` enabled invoke
+CuTe with `epi="rope_mxfp8"` directly on the grouped MXFP8 buffers without a
+BF16 output buffer. When `module.py` enables `output_mxfp8` (eight local `o_a`
 groups, contiguous `int32` positions, a compatible `_o_a_mxfp8_scale`,
 non-small batch size, and non-NeoX RoPE), the core writes the grouped MXFP8
 `o_a` input directly; otherwise it writes BF16 (trading ~8–13% layer latency

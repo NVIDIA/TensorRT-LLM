@@ -470,7 +470,17 @@ class CSA2TrtllmAttention(TrtllmAttention):
         state = getattr(forward_args.sparse_backend_args, "state", None)
         mxfp8 = None if state is None else state.output_mxfp8
         if mxfp8 is None and forward_args.output is not None:
-            validate_gen_fmha_output(q, count, self.num_heads, forward_args.output, metadata)
+            validate_gen_fmha_output(
+                q,
+                count,
+                self.num_heads,
+                forward_args.output,
+                metadata,
+                sinks=forward_args.attention_sinks,
+                projected_quant_q=getattr(
+                    forward_args.sparse_backend_args, "projected_quant_q", None
+                ),
+            )
         if forward_args.output is None:
             forward_args.output = torch.empty(q.shape, dtype=q.dtype, device=q.device)
         self.sparse_attn_predict(q, None, metadata, forward_args, bank=True)
