@@ -79,11 +79,8 @@ class HandleLogits:
         logits_offset = num_context_logits_prefix_sum[-1]
         for llm_req in generation_requests:
             draft_tokens = getattr(llm_req, "py_draft_tokens", None) or ()
-            num_steps = 1 + len(draft_tokens)
-            req_beam_width = getattr(llm_req, "py_beam_width", beam_width)
-            row_stride = num_steps * req_beam_width
             logits_begin = logits_offset
-            logits_offset += row_stride
+            logits_offset += (1 + len(draft_tokens)) * beam_width
 
             if llm_req.state == LlmRequestState.GENERATION_COMPLETE:
                 # With the overlap scheduler, a request that stopped on its
