@@ -16,12 +16,15 @@ import contextlib
 import copy
 import dataclasses
 import functools
+import math
 import os
+import types
 from contextlib import (AbstractContextManager, ExitStack, contextmanager,
                         nullcontext)
 from typing import (TYPE_CHECKING, Any, Callable, Dict, Iterator, List,
                     Optional, Sequence, Union)
 
+import numpy as np
 import torch
 from torch.utils._pytree import tree_flatten
 
@@ -79,7 +82,8 @@ from ..speculative import (draft_prompt_lookahead, get_draft_block_width,
                            get_spec_decoder, should_use_separate_draft_kv_cache)
 from ..speculative.dflash_attention import (DFLASH_FOLDED_DECODE_LOWERING,
                                             dflash_trtllm_supports_page_size)
-from ..speculative.spec_sampler_base import SpecSampler
+from ..speculative.spec_sampler_base import (
+    SpecSampler, model_target_logprobs_unsupported_reason)
 from ..virtual_memory import preserve_contents
 from . import config_utils
 from .config_utils import (MambaKVCacheParams, _is_sliding_attention_layer,
@@ -88,6 +92,7 @@ from .config_utils import (MambaKVCacheParams, _is_sliding_attention_layer,
                            is_hybrid_linear, is_kimi_linear, is_mla,
                            resolve_vocab_size, uses_vswa_kv_cache_layout)
 from .connectors.kv_cache_connector import KvCacheConnectorManager
+from .disagg_gen_prefetch import disagg_gen_prefetch_leases
 from .dwdp import DwdpManager
 from .engine.lora import make_lora_model_config
 from .engine.multimodal import (_set_mm_encoder_capacity, is_multimodal,
@@ -95,7 +100,8 @@ from .engine.multimodal import (_set_mm_encoder_capacity, is_multimodal,
 from .engine.runners.common import get_speculative_model
 from .guided_decoder import CapturableGuidedDecoder, GuidedDecoder
 from .kv_cache.fp4_mla_layout_hooks import Fp4MlaLayoutHooks
-from .kv_cache.kv_cache_manager_v2 import (KVCacheLayerOwner, KVCacheLayerSpec,
+from .kv_cache.kv_cache_manager_v2 import (DRAFT_KV_OPT_IN_KWARGS,
+                                           KVCacheLayerOwner, KVCacheLayerSpec,
                                            KVCacheManagerV2, Role,
                                            _resolve_v2_max_attention_window_vec)
 from .kv_cache.mamba_cache_manager import (CppMambaHybridCacheManager,
@@ -1254,6 +1260,32 @@ def _fit_draft_pool_ratio(
         draft_kv_config.pool_ratio = [1.0]
 
 
+def _draft_kv_opt_ins(hooks) -> dict:
+    """The standalone-drafter KV-cache options ``hooks`` opt into, as keyword
+    arguments for the draft ``KVCacheManagerV2`` and its sizing classmethods
+    (``DRAFT_KV_OPT_IN_KWARGS``). Empty for a model that declares none; its draft
+    managers then get no opt-in keyword arguments."""
+    return {
+        name: True
+        for name in DRAFT_KV_OPT_IN_KWARGS if getattr(hooks, name)
+    }
+
+
+def _with_draft_kv_opt_ins(manager_cls, opt_ins, kwargs: dict) -> dict:
+    """``kwargs`` plus the draft opt-ins when ``manager_cls`` is a V2 manager,
+    which is the only one that takes them; other managers run without."""
+    if not opt_ins:
+        return kwargs
+    if not (isinstance(manager_cls, type)
+            and issubclass(manager_cls, KVCacheManagerV2)):
+        logger.warning(
+            f"The model asks for the draft KV cache options {sorted(opt_ins)}, "
+            f"which {getattr(manager_cls, '__name__', manager_cls)} does not "
+            "provide; running without them.")
+        return kwargs
+    return {**kwargs, **opt_ins}
+
+
 def _mm_encoder_profile_capacity(
         max_tokens_per_item: dict[str, int], max_num_tokens: int,
         batch_size: int) -> tuple[int, int, dict[str, int]]:
@@ -1290,6 +1322,9 @@ class KvCacheCreator:
     _gen_preemption_headroom: int = 0
     _encoder_profile_output: Optional[torch.Tensor] = None
     _encoder_transient_bytes: int = 0
+    # The model's standalone-drafter KV-cache opt-ins (``_draft_kv_opt_ins``);
+    # none without a drafter.
+    _draft_kv_opt_ins: types.MappingProxyType = types.MappingProxyType({})
 
     # This rank's donation (remote_cache_config.donor), started before the
     # estimation so that clients do not wait out the warmup; the final target
@@ -1322,6 +1357,11 @@ class KvCacheCreator:
         gen_preemption_headroom: int = 0,
     ):
         self._model_engine = model_engine
+        # Per-creator, applied to the draft manager it builds only; only a
+        # speculative engine builds one.
+        if speculative_config is not None:
+            self._draft_kv_opt_ins = _draft_kv_opt_ins(
+                runtime_hooks_of(model_engine.model))
         self._mapping = mapping
         self._kv_cache_config = kv_cache_config
         self._max_kv_tokens_in = self._kv_cache_config.max_tokens
@@ -1567,6 +1607,10 @@ class KvCacheCreator:
                            self._kv_cache_config)
         if tokens_per_block is None:
             tokens_per_block = self._tokens_per_block
+        if is_draft:
+            extra_kwargs = _with_draft_kv_opt_ins(manager_cls,
+                                                  self._draft_kv_opt_ins,
+                                                  extra_kwargs)
         if not is_draft:
             draft_specs = self._get_embedded_draft_layer_specs()
             if draft_specs:
@@ -1774,6 +1818,15 @@ class KvCacheCreator:
                 draft_kv_cache_config)
             if self._speculative_config.spec_dec_mode.is_external_drafter():
                 # External drafter: layers start from 0, normal PP distribution
+                if self._is_standalone_draft_pool():
+                    per_token_cost = self._standalone_draft_per_token_cost(
+                        draft_kv_cache_manager_cls, effective_draft_config,
+                        draft_kv_cache_config, draft_mapping,
+                        draft_tokens_per_block)
+                    return scaled(
+                        self._standalone_draft_pool_cost(
+                            per_token_cost, kv_cache_config,
+                            draft_tokens_per_block))
                 return scaled(
                     self._per_manager_cache_cost(
                         draft_kv_cache_manager_cls,
@@ -2319,12 +2372,21 @@ class KvCacheCreator:
             "override.")
         self._kv_cache_config.max_gpu_total_bytes = budget_bytes
 
-    def configure_kv_cache_capacity(self,
-                                    py_executor: PyExecutor = None) -> None:
-        """Perform KV cache capacity estimation.
+    def configure_kv_cache_capacity(
+        self,
+        py_executor: PyExecutor = None,
+        *,
+        preserve_kv_cache_managers: bool = False,
+    ) -> None:
+        """Perform KV cache capacity estimation and update ``kv_cache_config``.
+
         NOTE: for VSWA case, we calculate and set kv cache memory instead of using max_tokens in kv_cache_config.
 
-        This updates `kv_cache_config`.
+        Args:
+            py_executor: Profiling executor used for memory estimation, if any.
+            preserve_kv_cache_managers: When True, keep KV cache managers alive
+                during ``py_executor.release_resources()`` so the caller can
+                expand them in place instead of rebuilding.
         """
         mapping = self._mapping
 
@@ -2422,7 +2484,11 @@ class KvCacheCreator:
                     kv_stats_draft.allocated_bytes
                     if kv_stats_draft is not None else 0)
                 warmup.close()
-                py_executor.release_resources()
+                if preserve_kv_cache_managers:
+                    py_executor.release_resources(
+                        preserve_kv_cache_managers=True)
+                else:
+                    py_executor.release_resources()
                 py_executor.enable_iter_perf_stats = origin_iter_stats
                 py_executor.set_gather_responses(False)
 
@@ -2800,6 +2866,8 @@ class KvCacheCreator:
             max_seq_len=self._max_seq_len,
             max_batch_size=self._max_batch_size,
             gen_preemption_headroom=self._gen_preemption_headroom,
+            gen_completion_reservation=runtime_hooks_of(
+                self._model_engine.model).disagg_gen_completion_reservation,
             spec_config=self._speculative_config,
             sparse_attention_config=self._sparse_attention_config,
             max_num_tokens=self._max_num_tokens,
@@ -2823,6 +2891,7 @@ class KvCacheCreator:
             remote_donor=remote_donor,
             **self._unified_draft_cache_kwargs,
         )
+        _arm_kv_cache_gil_fast_path(kv_cache_manager, self._model_engine.model)
 
         if not self._skip_est:
             # When SWA is enabled, max_seq_len is updated inside kv_cache_manager.
@@ -3723,6 +3792,163 @@ class KvCacheCreator:
             self._get_num_draft_layers(),
         )
 
+    def _is_standalone_draft_pool(self) -> bool:
+        """Whether the separate draft pool is funded as a standalone drafter's.
+
+        True for the DFlash/DSpark drafter whose model opts into the draft
+        pool fixes (``RuntimeHooks.draft_pool_fixes``). Its pool mirrors the
+        target per request (``KVCacheManagerV2._prepare_draft_resources``) and
+        is never shared between requests: block reuse lets the target hold a
+        prompt prefix once for every request that matches it, while each mirror
+        stores the drafter's K/V for that prefix privately. The target's
+        per-token funding therefore does not bound the mirrors, and the pool is
+        funded as a fixed cost for the mirrors that can be resident at once
+        (``_standalone_draft_pool_cost``). The opt-in matters because only with
+        it does a mirror release its stale window pages before a context chunk
+        is allocated (``_resize_draft_context``), which the windowed funding
+        relies on.
+        """
+        spec_dec_mode = self._speculative_config.spec_dec_mode
+        if not (spec_dec_mode.is_dflash() or spec_dec_mode.is_dspark()):
+            return False
+        return self._draft_kv_opt_ins.get("draft_pool_fixes", False)
+
+    def _standalone_draft_mirror_window(self, kv_cache_config: KvCacheConfig,
+                                        tokens_per_block: int) -> Optional[int]:
+        """The largest attention window the standalone drafter's pool keeps,
+        as the manager will hold it, or None when a layer attends to the whole
+        context.
+
+        The manager extends sliding windows by the reuse-match backoff under
+        block reuse, then by the draft slot trail of a windowed DFlash/DSpark
+        drafter (``KVCacheManagerV2.__init__``), so the funded window does the
+        same at the draft pool's ``tokens_per_block``.
+        """
+        from .kv_cache import kv_cache_manager_v2 as kvcm
+        windows = self._get_draft_max_attention_window(self._max_seq_len,
+                                                       kv_cache_config)
+        if windows is None:
+            return None
+        if kv_cache_config.enable_block_reuse:
+            windows = kvcm._extend_swa_windows_for_reuse(
+                windows,
+                draft_prompt_lookahead(self._speculative_config) or 0,
+                self._max_seq_len)
+        windows = kvcm._extend_swa_windows_for_reuse(
+            windows,
+            kvcm._draft_slot_trail_tokens(self._speculative_config,
+                                          is_draft=True,
+                                          tokens_per_block=tokens_per_block),
+            self._max_seq_len)
+        if any(window is None or window >= self._max_seq_len
+               for window in windows):
+            return None
+        return max(windows)
+
+    def _standalone_draft_per_token_cost(self, manager_cls, model_config,
+                                         draft_kv_cache_config: KvCacheConfig,
+                                         mapping,
+                                         tokens_per_block: int) -> CacheCost:
+        """The standalone drafter's KV bytes per token, as a pure slope.
+
+        Costed with its windows, the drafter's pool is a window-sized fixed
+        cost with no per-token slope (``get_cache_size_per_token`` charges a
+        sliding-window layer per request, not per token), which is not what
+        ``_standalone_draft_pool_cost`` multiplies by. The same layers costed
+        without windows give the bytes one token of drafter K/V occupies, on
+        the same manager class and dtype path the pool is allocated with.
+        The allocator's one-request quota floor rides along for the
+        full-context pool, which is funded with this cost as is.
+        """
+        cost = self._per_manager_cache_cost(
+            manager_cls,
+            model_config,
+            draft_kv_cache_config.model_copy(
+                update={"max_attention_window": None}),
+            mapping=mapping,
+            tokens_per_block=tokens_per_block,
+            is_draft=True,
+            include_request_cost=True)
+        return dataclasses.replace(cost, bytes_per_request=None)
+
+    def _standalone_draft_pool_cost(self, per_token_cost: CacheCost,
+                                    kv_cache_config: KvCacheConfig,
+                                    tokens_per_block: int) -> CacheCost:
+        """Funding for the standalone drafter's pool.
+
+        ``per_token_cost`` is the drafter's KV cost per token
+        (``_standalone_draft_per_token_cost``): a slope and no fixed part.
+
+        The pool carries the drafter's attention windows, so a mirror's live
+        pages are bounded by what its window keeps plus what it is computing:
+        the manager releases pages below ``history + 1 - window`` on every
+        resize (``AttnLifeCycle::getStaleRange``), and the mirror carries the
+        chunk start as its history on each context resize and the generated
+        length on each generation update. The chunk is at most
+        ``max_num_tokens``; the generation headroom is counted twice because
+        the first generation step grows the mirror by another step before
+        ``update_resources`` advances its history; one page covers the live
+        interval straddling page boundaries at both ends. The number of such
+        mirrors is the number of requests that can hold KV at once
+        (``KVCacheManagerV2.max_admissible_sequences``, see
+        ``_compute_index_mapper_capacity``). The same bound holds with or
+        without block reuse.
+
+        Without a window a mirror keeps its whole context. Then the target's
+        per-token funding bounds the mirrors as long as the target holds every
+        token itself, and under block reuse the pool is funded for that many
+        full-length mirrors instead.
+        """
+        from .kv_cache.kv_cache_manager_v2 import (
+            _compute_index_mapper_capacity, _get_generation_kv_capacity)
+        if per_token_cost.slope <= 0 or per_token_cost.intercept != 0:
+            # A windowed cost (slope 0, fixed part) would fund the pool with
+            # zero bytes and the executor would fail to create the KV cache.
+            raise ValueError(
+                "Standalone draft pool funding needs the drafter's bytes per "
+                f"token as a pure slope, got {per_token_cost}.")
+        _, headroom = _get_generation_kv_capacity(
+            self._speculative_config,
+            is_draft=True,
+            draft_kv_reserve_guard=self._draft_kv_opt_ins.get(
+                "draft_kv_reserve_guard", False))
+        num_mirrors, _ = _compute_index_mapper_capacity(
+            self._max_batch_size,
+            self._mapping,
+            is_disagg=self._is_disagg,
+            disable_overlap_scheduler=self._disable_overlap_scheduler,
+            num_reserved_index_slots=0,
+            has_guard_page=False,
+            gen_preemption_headroom=self._gen_preemption_headroom,
+            prefetch_headroom=disagg_gen_prefetch_leases(
+                is_disagg=self._is_disagg, mapping=self._mapping))
+        window = self._standalone_draft_mirror_window(kv_cache_config,
+                                                      tokens_per_block)
+        if window is None:
+            if not kv_cache_config.enable_block_reuse:
+                return per_token_cost
+            tokens_per_mirror = self._max_seq_len + headroom
+        else:
+            tokens_per_mirror = (window + self._max_num_tokens + 2 * headroom +
+                                 tokens_per_block)
+        return self._standalone_draft_pool_worst_case_cost(
+            per_token_cost.slope, tokens_per_block, tokens_per_mirror,
+            num_mirrors, kv_cache_config.max_util_for_resume)
+
+    @staticmethod
+    def _standalone_draft_pool_worst_case_cost(
+            bytes_per_token: int, tokens_per_block: int,
+            tokens_per_request: int, num_mirrors: int,
+            max_util_for_resume: float) -> CacheCost:
+        """``num_mirrors`` mirrors of ``tokens_per_request`` tokens, page
+        rounded per request and scaled to the resume watermark like the
+        manager's fixed costs (``KVCacheManagerV2.get_cache_size_per_token``)."""
+        pages = num_mirrors * math.ceil(tokens_per_request / tokens_per_block)
+        resume_util = float(np.float32(max_util_for_resume))
+        return CacheCost(slope=0,
+                         intercept=math.ceil(pages / resume_util) *
+                         tokens_per_block * bytes_per_token)
+
     def _get_one_model_draft_kv_cache_config(
         self,
         kv_cache_config: KvCacheConfig,
@@ -3820,7 +4046,7 @@ class KvCacheCreator:
             logger.info(
                 f"Separate draft KV cache page size {draft_tokens_per_block} "
                 f"(target pool uses {self._tokens_per_block}).")
-        return _create_kv_cache_manager(
+        draft_kv_cache_manager = _create_kv_cache_manager(
             model_engine=None,
             max_cuda_graph_batch_size=self._model_engine.
             max_cuda_graph_batch_size,
@@ -3853,7 +4079,11 @@ class KvCacheCreator:
             cold_page_codec_provider=cold_page_codec_provider,
             joint_kv_cache_reuse=self._joint_kv_cache_reuse,
             remote_donor=remote_donor,
+            **self._draft_kv_opt_ins,
         )
+        _arm_kv_cache_gil_fast_path(draft_kv_cache_manager,
+                                    self._model_engine.model)
+        return draft_kv_cache_manager
 
     def _get_target_and_draft_cache_costs(
         self,
@@ -3960,8 +4190,11 @@ class KvCacheCreator:
             draft_bytes_per_mirror = (draft_kv.quota_per_request
                                       if draft_kv.quota_per_request is not None
                                       else draft_kv.bytes_per_request)
-            max_useful_draft_bytes = (self._max_batch_size *
-                                      draft_bytes_per_mirror)
+            # A disaggregated generation worker that prefetches KV holds that
+            # many more mirrors at once (disagg_gen_prefetch; 0 by default).
+            num_mirrors = self._max_batch_size + disagg_gen_prefetch_leases(
+                is_disagg=self._is_disagg, mapping=self._mapping)
+            max_useful_draft_bytes = num_mirrors * draft_bytes_per_mirror
             draft_slope_share = min(draft_slope_share, max_useful_draft_bytes)
         if draft_kv.quota_per_request is not None:
             if draft_kv.quota_per_request > slope_budget:
@@ -4626,9 +4859,9 @@ class KvCacheCreator:
                         budget_attr, self_kv_cache_config,
                         draft_kv_cache_config))
 
-        # Estimation managers are throwaway probes; the real build that
-        # follows runs the check against the same engine and scheduler
-        # settings.
+        # Estimation managers are throwaway probes; the real build or in-place
+        # expansion that follows runs the check against the same engine and
+        # scheduler settings.
         if not estimating_kv_cache:
             self._warn_if_admitted_concurrency_outruns_graph_capture()
 
@@ -4759,6 +4992,104 @@ class KvCacheCreator:
         if donor is not None:
             donor.close(error)
 
+    def can_reuse_kv_cache_manager_after_estimation(
+            self, resources: Dict, final_max_seq_len: int) -> bool:
+        """Return whether the estimation-phase KVCacheManagerV2 can be expanded in place.
+
+        When True, profiling can keep the existing VMM-backed KVCacheManagerV2
+        alive and resize its pools to the final capacity instead of tearing down
+        and constructing a second manager.
+
+        Args:
+            resources: Mapping from ``ResourceManagerType`` to estimation-phase managers.
+            final_max_seq_len: Final serving maximum sequence length.
+
+        Returns:
+            ``True`` when the estimation manager can safely be expanded in place.
+        """
+        if self._skip_est or not self._is_kv_cache_manager_v2:
+            return False
+        if self._llm_args.sleep_config is not None:
+            # Under sleep mode, INIT_KV_CACHE runs outside virtual_memory_scope
+            # ("_no_capture_init_kv_cache"), so any auxiliary torch tensors
+            # allocated during estimation construction would not be tagged under
+            # ExecutorMemoryType.KV_CACHE. Keep the final build under KV_CACHE.
+            return False
+        if (self._is_disagg and self._mapping.pp_size > 1
+                and self._kv_cache_config.enable_block_reuse):
+            # Disagg PP with block reuse uses DisaggPPTerminationHandler, whose
+            # termination ring frees the final profiling requests one round late;
+            # those caches remain open at profiling shutdown, so keep rebuild.
+            return False
+        if self._is_encoder_decoder(
+        ) or self._should_create_separate_draft_kv_cache():
+            return False
+        if self._llm_args.kv_cache_compression_config is not None:
+            return False
+        if getattr(self._speculative_config, "enable_confidence_scheduling",
+                   False):
+            return False
+        kv_cache_manager = resources.get(ResourceManagerType.KV_CACHE_MANAGER)
+        if type(kv_cache_manager) is not KVCacheManagerV2:
+            return False
+        if resources.get(
+                ResourceManagerType.DRAFT_KV_CACHE_MANAGER) is not None:
+            return False
+        if resources.get(
+                ResourceManagerType.CROSS_KV_CACHE_MANAGER) is not None:
+            return False
+        if resources.get(
+                ResourceManagerType.KV_CACHE_COMPRESSION_MANAGER) is not None:
+            return False
+
+        # Reconstruct the final config view that build_managers(..., False)
+        # would see so we don't reuse a manager whose final build would derive
+        # different per-layer windows or pool ratios.
+        final_cfg = self._kv_cache_config.model_copy(
+            update={
+                "pool_ratio": self._pool_ratio_in,
+                "avg_seq_len": self._avg_seq_len_in,
+                "max_tokens": self._max_kv_tokens_in,
+            })
+        model_config = self._model_engine.model.model_config
+        if _derive_v2_layer_type_attention_windows(
+                final_cfg, type(kv_cache_manager), model_config,
+                final_max_seq_len) is not None:
+            return False
+
+        return kv_cache_manager.can_expand_from_estimation(
+            final_cfg,
+            kv_connector_manager=self._kv_connector_manager,
+            enable_stats=self._enable_kv_cache_stats(),
+            kv_events_config=self._llm_args.kv_cache_config.kv_events_config,
+            cold_page_codec_provider=None,
+            remote_donor=self._remote_donor,
+        )
+
+    def expand_managers(self, resources: Dict, final_max_seq_len: int) -> bool:
+        """Expand the preserved estimation-phase KVCacheManagerV2 in place.
+
+        Args:
+            resources: Resource dictionary holding the preserved ``KV_CACHE_MANAGER``.
+            final_max_seq_len: Final serving maximum sequence length.
+
+        Returns:
+            ``True`` if expanded in place, or ``False`` if in-place resize was
+            rejected on any rank and the caller should fall back to rebuilding.
+        """
+        kv_cache_manager = resources[ResourceManagerType.KV_CACHE_MANAGER]
+        assert isinstance(kv_cache_manager, KVCacheManagerV2)
+        self._max_seq_len = final_max_seq_len
+        self._warn_if_admitted_concurrency_outruns_graph_capture()
+        if not kv_cache_manager.expand_from_estimation(
+                self._kv_cache_config,
+                max_seq_len=final_max_seq_len,
+        ):
+            return False
+        self._max_seq_len = kv_cache_manager.max_seq_len
+        kv_cache_manager.fp8_ctx_mla_kv_len_cap = self._fp8_ctx_mla_kv_len_cap
+        return True
+
     def teardown_managers(self, resources: Dict) -> None:
         """Clean up KV caches for model, draft model, and cross pool."""
         # The memory monitor stops reporting the pools being released. A
@@ -4773,19 +5104,18 @@ class KvCacheCreator:
             ResourceManagerType.KV_CACHE_COMPRESSION_MANAGER, None)
         if compression_manager is not None:
             compression_manager.shutdown()
-        resources[ResourceManagerType.KV_CACHE_MANAGER].shutdown()
-        del resources[ResourceManagerType.KV_CACHE_MANAGER]
-        draft_kv_cache_manager = resources[
-            ResourceManagerType.DRAFT_KV_CACHE_MANAGER]
-        if draft_kv_cache_manager:
+        kv_cache_manager = resources.pop(ResourceManagerType.KV_CACHE_MANAGER,
+                                         None)
+        if kv_cache_manager is not None:
+            kv_cache_manager.shutdown()
+        draft_kv_cache_manager = resources.pop(
+            ResourceManagerType.DRAFT_KV_CACHE_MANAGER, None)
+        if draft_kv_cache_manager is not None:
             draft_kv_cache_manager.shutdown()
-        del resources[ResourceManagerType.DRAFT_KV_CACHE_MANAGER]
-        cross_kv_cache_manager = resources.get(
-            ResourceManagerType.CROSS_KV_CACHE_MANAGER)
+        cross_kv_cache_manager = resources.pop(
+            ResourceManagerType.CROSS_KV_CACHE_MANAGER, None)
         if cross_kv_cache_manager is not None:
             cross_kv_cache_manager.shutdown()
-        if ResourceManagerType.CROSS_KV_CACHE_MANAGER in resources:
-            del resources[ResourceManagerType.CROSS_KV_CACHE_MANAGER]
 
 
 def _build_per_layer_num_kv_heads(
@@ -4865,6 +5195,15 @@ def _validate_recurrent_manager_cls(
         )
 
 
+def _arm_kv_cache_gil_fast_path(manager, model) -> None:
+    """Opt a KV cache manager V2 in to the GIL fast path when ``model``'s hooks ask for it
+    (RuntimeHooks.kv_cache_gil_fast_path); every other manager keeps releasing the GIL."""
+    if not isinstance(manager, KVCacheManagerV2):
+        return
+    if runtime_hooks_of(model).kv_cache_gil_fast_path:
+        manager.enable_gil_fast_path()
+
+
 def _create_kv_cache_manager(
         model_engine: Optional[ModelEngine],
         kv_cache_manager_cls,
@@ -4902,6 +5241,7 @@ def _create_kv_cache_manager(
         shared_draft_block_width: Optional[int] = None,
         remote_donor: Optional["RemoteMemDonor"] = None,
         gen_preemption_headroom: int = 0,
+        gen_completion_reservation: bool = False,
         **draft_cache_kwargs) -> KVCacheManager:
     """
     Args:
@@ -5080,6 +5420,8 @@ def _create_kv_cache_manager(
         manager_extra_kwargs[
             "shared_draft_block_width"] = shared_draft_block_width
         manager_extra_kwargs["remote_donor"] = remote_donor
+        manager_extra_kwargs[
+            "gen_completion_reservation"] = gen_completion_reservation
         manager_extra_kwargs.update(draft_cache_kwargs)
         # Vocab size also enables multimodal event decoding and its per-block
         # digest scan. Leave it unset for text-only engines. Without an engine
@@ -5212,6 +5554,10 @@ def _create_kv_cache_manager(
             manager_extra_kwargs["bounded_replay_on_generation"] = (
                 _model_config.extra_attrs.get("bounded_replay_on_generation",
                                               False))
+        elif (getattr(sparse_attention_config, "algorithm", None) == "dsa"
+              and issubclass(kv_cache_manager_cls, KVCacheManagerV2)):
+            manager_extra_kwargs[
+                "modeling_v2_target"] = _model_config.modeling_v2_target
         kv_cache_manager = construct_manager(
             kv_cache_config,
             tensorrt_llm.bindings.internal.batch_manager.CacheType.SELFKONLY,
@@ -5871,6 +6217,7 @@ def create_py_executor_resources(
         # V2: interleaved scheduler handles both capacity and budget
         draft_kv_cache_manager = resources.get(
             ResourceManagerType.DRAFT_KV_CACHE_MANAGER)
+        model_hooks = runtime_hooks_of(model_engine.model)
         scheduler_policy = (scheduler_config.capacity_scheduler_policy
                             if scheduler_config is not None else
                             CapacitySchedulerPolicy.MAX_UTILIZATION)
@@ -5906,6 +6253,14 @@ def create_py_executor_resources(
                 if scheduler_config is not None else None),
             exact_context_demotion=runtime_hooks_of(
                 model_engine.model).exact_context_demotion,
+            store_lease_touch=model_hooks.store_lease_touch,
+            enable_context_only_preemption=model_hooks.ctx_only_preemption,
+            # Least-progress victims where context-only preemption applies
+            # (a disaggregated context worker).
+            preempt_least_prefill_progress=model_hooks.ctx_only_preemption
+            and is_disagg,
+            srpt_aging=model_hooks.ctx_srpt_aging,
+            ctx_oop_retry_gate=model_hooks.ctx_oop_retry_gate,
         )
     elif (scheduler_config is not None
           and scheduler_config.use_python_scheduler):
@@ -6003,6 +6358,15 @@ def create_py_executor_resources(
     if kv_cache_manager is not None and kv_cache_manager.keeps_recurrent_state:
         mamba_cache_manager = kv_cache_manager
 
+    if is_disagg:
+        # Transfer options the model opts into; both sides must apply them before
+        # the transceiver exports its pools and creates its transfer agent.
+        from ..disaggregation.native import fabric_writer
+        from ..disaggregation.nixl import bounce_knobs
+        transfer_hooks = runtime_hooks_of(model_engine.model)
+        fabric_writer.set_model_default(transfer_hooks.kv_fabric_write)
+        bounce_knobs.set_model_scatter_on_order_stream(
+            transfer_hooks.bounce_scatter_on_order_stream)
     # Disaggregated serving's KV transfer buffers are allocated in C++ with
     # no size exposed to Python; the memory monitor names them by measuring.
     with monitor_startup.region(monitor_names.REGION_KV_TRANSFER_BUFFERS,
@@ -6223,6 +6587,11 @@ def instantiate_sampler(
         sampler = get_spec_decoder(sampler_args, engine.spec_config)
         runtime_hooks = runtime_hooks_of(engine.model)
         if isinstance(sampler, SpecSampler):
+            # Answered once, here: a closure over the engine would keep the model's weights reachable from
+            # the sampler after the executor shuts down.
+            logprobs_reason = model_target_logprobs_unsupported_reason(
+                engine.model)
+            sampler.bind_model_logprobs_check(lambda: logprobs_reason)
             if runtime_hooks.spec_step_fold is not None:
                 sampler.bind_spec_step_fold(runtime_hooks.spec_step_fold)
             sampler.d2h_side_stream_copies = runtime_hooks.sampler_d2h_side_stream

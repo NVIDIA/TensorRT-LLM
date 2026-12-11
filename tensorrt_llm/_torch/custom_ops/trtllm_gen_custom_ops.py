@@ -30,6 +30,7 @@ from tensorrt_llm._torch.utils import (ActType_TrtllmGen, Fp4QuantizedTensor,
 from ..autotuner import (AutoTuner, ConstraintSpec, DistributedTuningStrategy,
                          DynamicTensorSpec, OptimizationProfile, TunableRunner,
                          TuningConfig)
+from .fast_custom_op import fast_custom_op
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.moe.fused_moe.routing import BaseMoeRoutingMethod
@@ -68,7 +69,9 @@ _MOE_AUTOTUNE_DUMMY_DISTRIBUTION_ENV = (
 #      caller appended a `tune_max_num_tokens` bucket past it, route
 #      there — the caller added that bucket precisely so the kernel
 #      gets timed at runtime scale instead of being clamped to 8192.
-#   4. Otherwise clamp into the small pow2 ladder.
+#   4. Otherwise clamp into the small pow2 ladder, then apply any ascending
+#      `split_rows` boundaries (`b <= r < deflated -> r + 1`) so rows above a
+#      native-kernel row cutoff are tuned separately on the cubin path.
 _BALANCED = "balanced"
 _RANDOM = "random"
 
@@ -488,6 +491,7 @@ class FP4BlockScaleMoERunner(_TrtllmGenMoERunner):
     decode_early_release_rows = 0
     decode_spare_sms = 0
     cute_fc2_rows = 0
+    sm103_lowm_moe_rows = 0
 
     def __init__(self,
                  num_experts: int,
@@ -506,7 +510,8 @@ class FP4BlockScaleMoERunner(_TrtllmGenMoERunner):
                  decode_tuning: bool = False,
                  decode_early_release_rows: int = 0,
                  decode_spare_sms: int = 0,
-                 cute_fc2_rows: int = 0):
+                 cute_fc2_rows: int = 0,
+                 sm103_lowm_moe_rows: int = 0):
 
         self.num_experts = num_experts
         self.top_k = top_k
@@ -528,13 +533,36 @@ class FP4BlockScaleMoERunner(_TrtllmGenMoERunner):
         # Declared by the model (MoEDecodeOptions.cute_fc2_rows): un-finalized calls of up to that many rows run
         # their FC2 on the CuTe DSL kernel without the other decode kernels (decode_moe.cute_fc2_opt_in).
         self.cute_fc2_rows = cute_fc2_rows
+        # Declared by the model (MoEDecodeOptions.sm103_lowm_moe_rows): on SM103, un-finalized calls of up to
+        # that many rows run native SM103 low-M tcgen05 FC1 and packed-sSFB FC2 kernels where eligible.
+        self.sm103_lowm_moe_rows = sm103_lowm_moe_rows
         self.use_dp = use_dp
 
+        self._sm103_native_active = False
+        split_rows: Tuple[int, ...] = ()
+        if (sm103_lowm_moe_rows > 0 and not use_dp and not do_finalize
+                and act_type == int(ActType_TrtllmGen.SwiGlu)
+                and intermediate_size > 0 and intermediate_size % 64 == 0):
+            from ..moe.fused_moe.trtllm_gen import decode_moe
+            if decode_moe.sm103_lowm_moe_supported():
+                self._sm103_native_active = True
+                # Split buckets at every row count after which the runner switches kernels:
+                # the native FC1 limit and native rows; without decode tuning also cute_fc2_rows
+                # for weights where native FC2 declines and falls back to cubins above cute_fc2_rows.
+                points = {
+                    min(sm103_lowm_moe_rows,
+                        decode_moe.SM103_LOWM_FC1_MAX_TOKENS),
+                    sm103_lowm_moe_rows,
+                }
+                if not decode_tuning and cute_fc2_rows > 0:
+                    points.add(cute_fc2_rows)
+                split_rows = tuple(sorted(points))
         self.tuning_config = FP4BlockScaleMoERunner.get_tuning_config(
             self.num_experts // self.local_num_experts,
             tune_max_num_tokens=tune_max_num_tokens,
             use_dp=use_dp,
-            decode_tuning=decode_tuning)
+            decode_tuning=decode_tuning,
+            split_rows=split_rows)
         self.routing_key = _routing_key(num_experts, use_dp,
                                         routing_method_type, n_group,
                                         topk_group)
@@ -542,6 +570,8 @@ class FP4BlockScaleMoERunner(_TrtllmGenMoERunner):
     def _kernel_key(self) -> Tuple:
         key = (self.top_k, self.intermediate_size, self.local_num_experts,
                self.act_type)
+        if self._sm103_native_active:
+            key = key + ("sm103_lowm", self.sm103_lowm_moe_rows)
         # Without decode tuning the key is the base tuple. With it, finalized and un-finalized calls run
         # different kernels (decode_moe.select), so they are tuned apart.
         return key + (True, self.do_finalize) if self.decode_tuning else key
@@ -659,8 +689,15 @@ class FP4BlockScaleMoERunner(_TrtllmGenMoERunner):
             return self._forward_decode(args, kernel_runner, run, run_args,
                                         tactic, output, prerouted, engine_state,
                                         lamport_out, candidates)
-        if self.cute_fc2_rows > 0:
+        if self.cute_fc2_rows > 0 or self.sm103_lowm_moe_rows > 0:
             from ..moe.fused_moe.trtllm_gen import decode_moe
+            sm103_rows = (self.sm103_lowm_moe_rows
+                          if self.sm103_lowm_moe_rows > 0
+                          and decode_moe.sm103_lowm_moe_supported(
+                              args.gemm2_weights.device) else 0)
+            # Raise the bound above cute_fc2_rows only where the native FC2 serves these weights.
+            native_rows = (sm103_rows if sm103_rows > 0
+                           and decode_moe.sm103_lowm_fc2_serves(args) else 0)
             tile_k = decode_moe.cute_fc2_opt_in(
                 kernel_runner,
                 self.act_type,
@@ -668,19 +705,37 @@ class FP4BlockScaleMoERunner(_TrtllmGenMoERunner):
                 args,
                 top_k=self.top_k,
                 intermediate_size=self.intermediate_size,
-                rows=self.cute_fc2_rows,
+                rows=max(self.cute_fc2_rows, native_rows),
                 use_dp=self.use_dp,
                 do_finalize=self.do_finalize,
                 output=output)
             if tile_k is not None:
-                fc1 = getattr(kernel_runner, entry + "_fc1")
-                fc1_outputs = fc1(*decode_moe.fc1_only_args(run_args),
-                                  *table_args)
+                use_sm103 = (sm103_rows > 0
+                             and args.hidden_states.shape[0] <= sm103_rows)
+                fc1_outputs = decode_moe.run_fc1_for_cute_fc2(
+                    args,
+                    self.act_type,
+                    top_k=self.top_k,
+                    local_expert_offset=self.local_expert_offset,
+                    local_num_experts=local_num_experts,
+                    routing_tables=routing_tables,
+                    routing_tiles=routing_tiles,
+                    routing_max_ctas=routing_max_ctas,
+                    prerouted=prerouted,
+                    use_dp=self.use_dp,
+                    do_finalize=self.do_finalize,
+                    output=output,
+                    lamport_out=lamport_out,
+                    fallback_fc1=lambda: getattr(kernel_runner, entry + "_fc1")
+                    (*decode_moe.fc1_only_args(run_args), *table_args),
+                    use_sm103=use_sm103,
+                )
                 return decode_moe.run_cute_fc2(fc1_outputs,
                                                args,
                                                lamport_out,
                                                cubin_tile_k=tile_k,
-                                               record=True)
+                                               record=True,
+                                               use_sm103=use_sm103)
         # Every other call: the runner's own kernels; a Lamport buffer only
         # goes to ENGINE / CUTE_FC2.
         return run(*run_args, *table_args)
@@ -750,13 +805,37 @@ class FP4BlockScaleMoERunner(_TrtllmGenMoERunner):
                 topk_weights=topk_weights,
                 local_start=self.local_expert_offset)
         if kernel == decode_moe.DecodeKernel.CUTE_FC2:
-            fc1 = (kernel_runner.run_moe_prerouted_fc1
-                   if prerouted is not None else kernel_runner.run_moe_fc1)
             cubin_tile_k = decode_moe.fc2_cubin_tile_k(kernel_runner,
                                                        self.act_type, tactic)
-            return decode_moe.run_cute_fc2(
-                fc1(*decode_moe.fc1_only_args(run_args)), args, lamport_out,
-                cubin_tile_k)
+            use_sm103 = (self.sm103_lowm_moe_rows > 0
+                         and args.hidden_states.shape[0]
+                         <= self.sm103_lowm_moe_rows)
+            fc1_entry = getattr(
+                kernel_runner, "run_moe_prerouted_fc1"
+                if prerouted is not None else "run_moe_fc1")
+            fc1_outputs = decode_moe.run_fc1_for_cute_fc2(
+                args,
+                self.act_type,
+                top_k=self.top_k,
+                local_expert_offset=self.local_expert_offset,
+                local_num_experts=self.local_num_experts,
+                routing_tables=None,
+                routing_tiles=(),
+                routing_max_ctas=0,
+                prerouted=prerouted,
+                use_dp=self.use_dp,
+                do_finalize=self.do_finalize,
+                output=output,
+                lamport_out=lamport_out,
+                fallback_fc1=lambda: fc1_entry(*decode_moe.fc1_only_args(
+                    run_args)),
+                use_sm103=use_sm103,
+            )
+            return decode_moe.run_cute_fc2(fc1_outputs,
+                                           args,
+                                           lamport_out,
+                                           cubin_tile_k,
+                                           use_sm103=use_sm103)
         return run(*run_args)
 
     def get_valid_tactics(self, inputs: List[torch.Tensor],
@@ -783,13 +862,22 @@ class FP4BlockScaleMoERunner(_TrtllmGenMoERunner):
 
         return tactics
 
+    def tactic_name(self, tactic: List[int]) -> Optional[str]:
+        """The gemm1 / gemm2 kernel names of a ``[tileN, config]`` tactic; "fallback" for the default."""
+        tile_n, config = (int(v) for v in tactic)
+        if tile_n == -1 or config == -1:
+            return "fallback"
+        return self.get_runner().get_config_name(tile_n, config)
+
     @classmethod
     def get_dynamic_tensor_specs(
-            cls,
-            ep_size: int,
-            tune_max_num_tokens: int = 8192,
-            use_dp: bool = False,
-            decode_tuning: bool = False) -> Tuple[DynamicTensorSpec, ...]:
+        cls,
+        ep_size: int,
+        tune_max_num_tokens: int = 8192,
+        use_dp: bool = False,
+        decode_tuning: bool = False,
+        split_rows: Tuple[int, ...] = ()
+    ) -> Tuple[DynamicTensorSpec, ...]:
         HIDDEN_STATES_IDX = 2
         TUNED_DIM = 0
         MAX_PROFILE_BUCKET = 8192
@@ -801,6 +889,9 @@ class FP4BlockScaleMoERunner(_TrtllmGenMoERunner):
             m_values = tuple(
                 sorted(
                     set(m_values) | set(range(1, 8)) | set(range(8, 129, 8))))
+        extra_splits = {r + 1 for r in split_rows if 0 < r < MAX_PROFILE_BUCKET}
+        if extra_splits:
+            m_values = tuple(sorted(set(m_values) | extra_splits))
         if tune_max_num_tokens > MAX_PROFILE_BUCKET:
             m_values = tuple(m_values) + (tune_max_num_tokens, )
 
@@ -812,11 +903,16 @@ class FP4BlockScaleMoERunner(_TrtllmGenMoERunner):
                     and tune_max_num_tokens > MAX_PROFILE_BUCKET):
                 return tune_max_num_tokens
             if decode_tuning and deflated < 8:
-                return max(1, deflated)
-            if decode_tuning and deflated <= 128:
-                return deflated // 8 * 8
-            value = last_positive_power_of_2(deflated)
-            return min(max(1, value), MAX_PROFILE_BUCKET)
+                b = max(1, deflated)
+            elif decode_tuning and deflated <= 128:
+                b = deflated // 8 * 8
+            else:
+                value = last_positive_power_of_2(deflated)
+                b = min(max(1, value), MAX_PROFILE_BUCKET)
+            for r in split_rows:
+                if 0 < r < MAX_PROFILE_BUCKET and b <= r < deflated:
+                    b = r + 1
+            return b
 
         specs = (DynamicTensorSpec(HIDDEN_STATES_IDX,
                                    TUNED_DIM,
@@ -882,18 +978,23 @@ class FP4BlockScaleMoERunner(_TrtllmGenMoERunner):
 
     @classmethod
     @lru_cache(maxsize=None)
-    def get_tuning_config(cls,
-                          ep_size: int,
-                          tune_max_num_tokens: int = 8192,
-                          use_dp: bool = False,
-                          decode_tuning: bool = False) -> TuningConfig:
+    def get_tuning_config(
+        cls,
+        ep_size: int,
+        tune_max_num_tokens: int = 8192,
+        use_dp: bool = False,
+        decode_tuning: bool = False,
+        split_rows: Tuple[int, ...] = ()
+    ) -> TuningConfig:
         """``decode_tuning`` (declared by the model): exact buckets for the decode
         steps' token counts, and every rank runs rank 0's tactic, as ranks that
         time a decode shape differently would run different tactics and the
-        slowest rank sets every layer's pace."""
+        slowest rank sets every layer's pace. ``split_rows``: ascending row cutoffs
+        where the runner switches kernels; each cutoff ``r`` adds bucket ``r + 1``
+        so rows just above ``r`` are tuned separately from bucket ``<= r``."""
 
         dynamic_tensor_specs = cls.get_dynamic_tensor_specs(
-            ep_size, tune_max_num_tokens, use_dp, decode_tuning)
+            ep_size, tune_max_num_tokens, use_dp, decode_tuning, split_rows)
         constraint_specs = cls.get_constraint_specs()
 
         tuning_config = TuningConfig(
@@ -970,6 +1071,7 @@ def _run_fp4_block_scale_moe(routing_logits: Optional[torch.Tensor],
                              routing_tiles: Optional[List[int]] = None,
                              routing_max_ctas: int = 0,
                              cute_fc2_rows: int = 0,
+                             sm103_lowm_moe_rows: int = 0,
                              dynamic_experts: int = 0) -> List[torch.Tensor]:
     """``decode_tuning``: see ``FP4BlockScaleMoERunner.get_tuning_config``.
 
@@ -1034,6 +1136,7 @@ def _run_fp4_block_scale_moe(routing_logits: Optional[torch.Tensor],
         decode_early_release_rows=decode_early_release_rows,
         decode_spare_sms=decode_spare_sms,
         cute_fc2_rows=cute_fc2_rows,
+        sm103_lowm_moe_rows=sm103_lowm_moe_rows,
     )
 
     # Prepare dummy topk tensors and hook for AutoTuner profiling
@@ -1129,15 +1232,17 @@ def _run_fp4_block_scale_moe(routing_logits: Optional[torch.Tensor],
         if rows_in_lamport(result[0], lamport_fc2_out):
             return [result[0].new_empty(0), *result[1:]]
     # When output is provided and do_finalize=True, the result is written in-place to output.
-    # Return empty tensor to avoid aliasing constraint violation in PyTorch 2.9.1+
-    # (custom op output cannot be the same tensor as input).
+    # The schema declares no output that aliases an input, so return an empty
+    # placeholder rather than output itself.
     # Callers should use output directly when they provide it.
     if output is not None and do_finalize:
         return [torch.empty(0, device=output.device, dtype=output.dtype)]
     return result
 
 
-@torch.library.custom_op("trtllm::fp4_block_scale_moe_runner", mutates_args=())
+@fast_custom_op("trtllm::fp4_block_scale_moe_runner",
+                mutates_args=(),
+                device_types=None)
 def fp4_block_scale_moe_runner(routing_logits: Optional[torch.Tensor],
                                routing_bias: Optional[torch.Tensor],
                                hidden_states: torch.Tensor,
@@ -1180,6 +1285,7 @@ def fp4_block_scale_moe_runner(routing_logits: Optional[torch.Tensor],
                                *,
                                routing_max_ctas: int = 0,
                                cute_fc2_rows: int = 0,
+                               sm103_lowm_moe_rows: int = 0,
                                dynamic_experts: int = 0) -> List[torch.Tensor]:
     """The TRTLLM-Gen NVFP4 MoE runner (see ``_run_fp4_block_scale_moe``); functional: it writes no argument
     except ``output``, as on every model's path. The decode kernels that write state run in
@@ -1225,6 +1331,7 @@ def fp4_block_scale_moe_runner(routing_logits: Optional[torch.Tensor],
                                     routing_tiles=routing_tiles,
                                     routing_max_ctas=routing_max_ctas,
                                     cute_fc2_rows=cute_fc2_rows,
+                                    sm103_lowm_moe_rows=sm103_lowm_moe_rows,
                                     dynamic_experts=dynamic_experts)
 
 
@@ -1274,7 +1381,9 @@ def fp4_block_scale_moe_decode_runner(
         decode_engine_state: Optional[torch.Tensor] = None,
         lamport_fc2_out: Optional[torch.Tensor] = None,
         decode_early_release_rows: int = 0,
-        decode_spare_sms: int = 0) -> List[torch.Tensor]:
+        decode_spare_sms: int = 0,
+        *,
+        sm103_lowm_moe_rows: int = 0) -> List[torch.Tensor]:
     """``fp4_block_scale_moe_runner`` with the decode kernels a model declares (``decode_tuning``): the decode MoE
     engine writes its call state, the Lamport FC2 rows and, when it routes the call, the pre-routed tables, ids and
     weights. Under torch.compile it runs inside the opaque ``trtllm::moe_custom_op``."""
@@ -1320,7 +1429,8 @@ def fp4_block_scale_moe_decode_runner(
         decode_engine_state=decode_engine_state,
         lamport_fc2_out=lamport_fc2_out,
         decode_early_release_rows=decode_early_release_rows,
-        decode_spare_sms=decode_spare_sms)
+        decode_spare_sms=decode_spare_sms,
+        sm103_lowm_moe_rows=sm103_lowm_moe_rows)
 
 
 def fp4_block_scale_fake_output_without_finalize(
@@ -1397,6 +1507,7 @@ def _fp4_block_scale_moe_fake(
         *,
         routing_max_ctas: int = 0,
         cute_fc2_rows: int = 0,
+        sm103_lowm_moe_rows: int = 0,
         dynamic_experts: int = 0) -> List[torch.Tensor]:
     """The fake of both ops, registered for each with the decode op's parameters (their defaults are the plain op's);
     the decode op's state arguments do not shape the outputs."""
@@ -1404,6 +1515,8 @@ def _fp4_block_scale_moe_fake(
         # Whether the rows come back in the buffer depends on the kernel the
         # host picks per call; the model hands the buffer in eager calls only.
         raise NotImplementedError("the Lamport FC2 output is eager-only")
+    if output is not None and do_finalize:
+        return [hidden_states.new_empty(0, dtype=output.dtype)]
     if do_finalize:
         num_tokens = hidden_states.shape[0]
         hidden_size = hidden_states.shape[1] * 2
@@ -1656,7 +1769,9 @@ class FP8BlockScaleMoERunner(_TrtllmGenMoERunner):
         return tuning_config
 
 
-@torch.library.custom_op("trtllm::fp8_block_scale_moe_runner", mutates_args=())
+@fast_custom_op("trtllm::fp8_block_scale_moe_runner",
+                mutates_args=("output", ),
+                device_types=None)
 def fp8_block_scale_moe_runner(routing_logits: Optional[torch.Tensor],
                                routing_bias: torch.Tensor,
                                hidden_states: torch.Tensor,
@@ -1752,8 +1867,8 @@ def fp8_block_scale_moe_runner(routing_logits: Optional[torch.Tensor],
     input_tensors[-1] = topk_ids  # replace dummy topk_ids with actual
     result = kernel_runner(input_tensors, tactic=best_tactic, output=output)
     # When output is provided, the result is written in-place to output.
-    # Return empty tensor to avoid aliasing constraint violation in PyTorch 2.9.1+
-    # (custom op output cannot be the same tensor as input).
+    # The schema declares no output that aliases an input, so return an empty
+    # placeholder rather than output itself.
     # Callers should use output directly when they provide it.
     if output is not None:
         return torch.empty(0, device=result.device, dtype=result.dtype)
@@ -1786,9 +1901,10 @@ def _(routing_logits: torch.Tensor,
       output: Optional[torch.Tensor] = None,
       tune_max_num_tokens: int = 8192,
       use_dp: bool = False) -> torch.Tensor:
-    num_tokens = hidden_states.shape[0]
-    hidden_size = hidden_states.shape[1] * 2
-
+    if output is not None:
+        return hidden_states.new_empty(0, dtype=output.dtype)
+    # FP8 hidden states are not packed, so the row width is the hidden size.
+    num_tokens, hidden_size = hidden_states.shape
     return hidden_states.new_empty((num_tokens, hidden_size),
                                    dtype=torch.bfloat16)
 
@@ -2086,8 +2202,9 @@ class MxE4m3MxE2m1BlockScaleMoERunner(_TrtllmGenMoERunner):
         return tuning_config
 
 
-@torch.library.custom_op("trtllm::mxe4m3_mxe2m1_block_scale_moe_runner",
-                         mutates_args=())
+@fast_custom_op("trtllm::mxe4m3_mxe2m1_block_scale_moe_runner",
+                mutates_args=("output", ),
+                device_types=None)
 def mxe4m3_mxe2m1_block_scale_moe_runner(
         routing_logits: Optional[torch.Tensor],
         routing_bias: Optional[torch.Tensor],
@@ -2193,8 +2310,8 @@ def mxe4m3_mxe2m1_block_scale_moe_runner(
         tactic=[-1, -1] if best_tactic == -1 else best_tactic,
         output=output)
     # When output is provided, the result is written in-place to output.
-    # Return empty tensor to avoid aliasing constraint violation in PyTorch 2.9.1+
-    # (custom op output cannot be the same tensor as input).
+    # The schema declares no output that aliases an input, so return an empty
+    # placeholder rather than output itself.
     # Callers should use output directly when they provide it.
     if output is not None:
         return torch.empty(0, device=result.device, dtype=result.dtype)

@@ -491,6 +491,7 @@ exclude = [
     "tensorrt_llm/scaffolding/worker.py",
     "tensorrt_llm/scheduling_params.py",
     "tensorrt_llm/serve/__init__.py",
+    "tensorrt_llm/serve/_base/msgspec_route.py",
     "tensorrt_llm/serve/chat_utils.py",
     "tensorrt_llm/serve/cluster_storage.py",
     "tensorrt_llm/serve/disagg_auto_scaling.py",
@@ -848,7 +849,7 @@ convention = "google"
 
 [tool.ruff.lint.isort]
 known-first-party = ["tensorrt_llm"]
-known-third-party = ["triton_kernels"]
+known-third-party = ["nccl", "triton_kernels"]
 split-on-trailing-comma = false
 
 
@@ -880,6 +881,7 @@ infer-return-types = "never"
 # Tolerate unavailable optional modules while retaining types when installed.
 ignore-missing-imports = [
     "torch.*",
+    "nccl.bindings.nccl",
     "tensorrt_llm.bindings",
     "tensorrt_llm.bindings.*",
     "tensorrt_llm.llmapi.tracer",

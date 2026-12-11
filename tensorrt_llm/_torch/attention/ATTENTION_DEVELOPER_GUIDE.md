@@ -859,7 +859,9 @@ The FMHA package is split by role:
   The cache manager settles the layout of an NVFP4 DSA cache and publishes it
   as `mla_kv_cache_layout`. `TRTLLM_NVFP4_MLA_KV_CACHE_LAYOUT` defaults to
   `auto`: `DSACacheManagerV2` stores `fp8rope` records where generation reads
-  them in place. It keeps the `residual` layout, as `DSACacheManager` always
+  them in place. For aggregated serving, `auto` selects `residual` for the
+  target model's cache if the target declares `prefers_nvfp4_mla_residual_layout = True`.
+  It keeps the `residual` layout, as `DSACacheManager` always
   does, when the cache cannot hold records (a latent other than 512 + 64, a
   mixed-precision KV cache, or KV-cache offload, whose arena reads NVFP4
   latents with a block-scale pool) and when
