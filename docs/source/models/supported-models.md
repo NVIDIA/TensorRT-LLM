@@ -332,6 +332,7 @@ For full documentation, see the [Visual Generation](./visual-generation.md) page
 | `Qwen/Qwen-Image-Layered` | Image-to-Image |
 | `Qwen/Qwen-Image-Edit-2511` | Image Editing (text+images-to-image) |
 | `nvidia/Cosmos3-Nano` | Text-to-Image, Text-to-Video, Image-to-Video |
+| `nvidia/Cosmos3-Nano-Sim-Transfer` | Offline depth/segmentation/edge/blur-to-video; single-GPU BF16, bounded KV history ([example](source:examples/visual_gen/models/cosmos3/SIM_TRANSFER.md)) |
 | `nvidia/Cosmos3-Super` | Text-to-Image, Text-to-Video, Image-to-Video |
 | `nvidia/Cosmos3-Super-Text2Image-4Step` | Text-to-Image (DMD2-distilled, fixed 4-step schedule) |
 | `nvidia/Cosmos3-Super-Image2Video-4Step` | Image-to-Video (DMD2-distilled, fixed 4-step schedule) |

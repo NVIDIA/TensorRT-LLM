@@ -752,3 +752,19 @@ l0_b200:
   - unittest/_torch/kernels/parallel_hw_agnostic/test_scatter_kv_slots.py
   - kv_cache/test_prefix_aware_scheduling.py::TestServePrefixAwareScheduling::test_multi_round_qa_shared_prefix_smoke
   - disaggregated/test_workers.py::test_workers_kv_cache_aware_router_eviction
+
+- condition:
+    ranges:
+      system_gpu_count:
+        gte: 1
+        lte: 1
+    wildcards:
+      gpu:
+      - '*b100*'
+      - '*b200*'
+      linux_distribution_name: ubuntu*
+    terms:
+      stage: pre_merge
+      backend: pytorch
+  tests:
+  - examples/visual_gen/test_visual_gen_sim_transfer.py::test_sim_transfer_example_parity TIMEOUT (15)

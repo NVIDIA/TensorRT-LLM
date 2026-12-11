@@ -1,0 +1,86 @@
+{
+  "subjects": [
+    {
+      "description": "A barefoot woman wearing a fitted black dress with short cap sleeves, a rounded neckline, and gathered fabric gathered above the knees, dancing on a pale platform in an outdoor timber yard.",
+      "appearance_details": "Braided hair pulled back with loose strands framing her face, a small pendant hanging at her chest, white wired earbuds leading to a blue smartphone held in her left hand.",
+      "relationship": "Sole performer and focal point of the scene, holding a phone connected to her wired earbuds.",
+      "location": "Center foreground, standing atop a broad pale platform",
+      "relative_size": "Large within frame",
+      "orientation": "Facing generally toward the camera",
+      "pose": "Upright with shoulders and hips swaying, knees softly bent, weight shifting between feet",
+      "action": "Dancing with small bouncing steps, head tilts, open-palmed gestures, and arm movements while holding a phone",
+      "state_changes": "Shifts between feet, raises and lowers the phone, alternates between open arms and bringing hands to her chest, leans forward while continuing to dance.",
+      "clothing": "Fitted black dress with short cap sleeves, rounded neckline, and gathered fabric above the knees; barefoot; white wired earbuds",
+      "expression": "Smiling, mouth changing shape, with her head tilting back as she dances.",
+      "gender": "Female",
+      "age": "Adult",
+      "skin_tone_and_texture": "",
+      "facial_features": "Braided hair pulled back with loose strands beside her face; smiling mouth that changes shape during the dance",
+      "number_of_subjects": 1,
+      "number_of_arms": 2,
+      "number_of_legs": 2
+    }
+  ],
+  "background_setting": "An outdoor timber yard with stacks of rough brown boards and thick timber slabs flanking the pale platform. A large horizontal log with coarse bark rests on the left, with tall palms rising behind it. A dense green tree fills the right background. Beyond the dusty open yard stands a long, low building with a brown roof and dark doorways, alongside partly obscured vehicles and cargo structures. The sky is pale with a soft peach glow near the horizon.",
+  "lighting": {
+    "conditions": "Soft outdoor daylight near golden hour",
+    "direction": "Diffused ambient light with a warm glow from the horizon",
+    "shadows": "Gentle, soft-edged shadows beneath the subject and the stacked timber",
+    "illumination_effect": "Warm, atmospheric illumination that softens the dusty yard and gives the scene a tranquil, cinematic feel"
+  },
+  "aesthetics": {
+    "composition": "Low-angle framing centered on the dancing woman atop the platform, with timber stacks and palms flanking the sides and the long building receding in the background",
+    "color_scheme": "Warm earth tones of brown timber and dusty ground, contrasted with the subject's black dress, the pale platform, and the peach-tinged sky",
+    "mood_atmosphere": "Joyful, free-spirited, relaxed, warmly nostalgic",
+    "patterns": "Repeating linear patterns of stacked boards and timber slabs"
+  },
+  "cinematography": {
+    "camera_motion": "Static",
+    "framing": "Wide shot",
+    "camera_angle": "Low angle",
+    "depth_of_field": "Deep",
+    "focus": "The dancing woman on the platform",
+    "lens_focal_length": "Standard wide"
+  },
+  "style_medium": "Live-action video",
+  "artistic_style": "Realistic, cinematic documentary",
+  "context": "Candid outdoor dance moment captured in a working timber yard",
+  "actions": [
+    {
+      "time": "0:00-0:01",
+      "description": "The woman faces the low camera, smiling and tilting her head back as she begins swaying her shoulders and hips, phone held in her left hand."
+    },
+    {
+      "time": "0:01-0:02",
+      "description": "She shifts between her feet with small bouncing steps and gentle knee bends, free hand gesturing with an open palm."
+    },
+    {
+      "time": "0:02-0:03",
+      "description": "She raises the phone and points upward near her head with her free hand, then opens both arms outward."
+    },
+    {
+      "time": "0:03-0:04",
+      "description": "She briefly brings her hands toward her chest and leans forward while continuing to dance, the earbud cable and pendant swinging with her gestures."
+    }
+  ],
+  "text_and_signage_elements": [],
+  "segments": [
+    {
+      "segment_index": 0,
+      "time_range": "0:00-0:04",
+      "description": "A barefoot woman in a fitted black dress dances on a pale platform in an outdoor timber yard, swaying, bouncing, gesturing, and leaning forward while holding a blue smartphone connected to white wired earbuds.",
+      "key_changes": "Transitions from swaying and head tilts into bouncing steps, upward pointing, opening both arms, hands to chest, and a forward lean.",
+      "camera": "Static low-angle wide shot held throughout"
+    }
+  ],
+  "transitions": [],
+  "temporal_caption": "At 0:00, the woman stands on the pale platform facing the low camera, smiling and beginning to sway her shoulders and hips with the blue phone in her left hand. By 0:01, she tilts her head back and shifts weight between her bare feet in small bouncing steps, free hand opening in a gentle gesture. Around 0:02, she raises the phone and points upward near her head, then opens both arms wide as her braided hair and pendant move with her. By 0:03, she brings her hands briefly toward her chest and leans forward, continuing to dance as the earbud cable sways against the warm backdrop of stacked timber, palms, and a peach-tinted horizon through 0:04.",
+  "audio_description": "",
+  "resolution": {
+    "H": 480,
+    "W": 832
+  },
+  "aspect_ratio": "16,9",
+  "duration": "4s",
+  "fps": 30
+}
