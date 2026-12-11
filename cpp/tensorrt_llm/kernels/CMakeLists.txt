@@ -91,6 +91,7 @@ list(FILTER SRC_CPP EXCLUDE REGEX "csa2SparseDecode/.*")
 list(FILTER SRC_CU EXCLUDE REGEX "csa2SparseDecode/.*")
 list(FILTER SRC_CPP EXCLUDE REGEX "csa2Indexer/.*")
 list(FILTER SRC_CU EXCLUDE REGEX "csa2Indexer/.*")
+list(FILTER SRC_CU EXCLUDE REGEX "dsparkAttentionH8/.*")
 list(FILTER SRC_CPP EXCLUDE REGEX "fusedSampling/.*")
 list(FILTER SRC_CU EXCLUDE REGEX "fusedSampling/.*")
 # Marlin is built as its own architecture-scoped OBJECT library below.
@@ -176,11 +177,22 @@ endif()
 set_property(TARGET minimax_m3_sm107_src PROPERTY CUDA_ARCHITECTURES
                                                   ${MINIMAX_M3_SM107_ARCHS})
 
+if("103" IN_LIST CMAKE_CUDA_ARCHITECTURES_ORIG)
+  add_library(dspark_attention_h8_src OBJECT
+              dsparkAttentionH8/dsparkAttentionH8.cu)
+  set_target_properties(dspark_attention_h8_src
+                        PROPERTIES POSITION_INDEPENDENT_CODE ON)
+  set_cuda_architectures(dspark_attention_h8_src 103)
+endif()
+
 add_library(
   kernels_src STATIC
   ${SRC_CPP} ${SRC_CU} ${MOE_KERNELS_SRC}
   $<$<TARGET_EXISTS:marlin_src>:$<TARGET_OBJECTS:marlin_src>>
   $<TARGET_OBJECTS:minimax_m3_attn_src> $<TARGET_OBJECTS:minimax_m3_sm107_src>)
+if(TARGET dspark_attention_h8_src)
+  target_sources(kernels_src PRIVATE $<TARGET_OBJECTS:dspark_attention_h8_src>)
+endif()
 set_property(TARGET kernels_src PROPERTY POSITION_INDEPENDENT_CODE ON)
 set_property(TARGET kernels_src PROPERTY CUDA_RESOLVE_DEVICE_SYMBOLS ON)
 target_include_directories(

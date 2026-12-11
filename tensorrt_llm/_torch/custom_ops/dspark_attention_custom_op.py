@@ -3,6 +3,7 @@
 
 """Paged DSpark attention and Rubin FP8 projection operators."""
 
+import os
 from collections.abc import Callable
 from dataclasses import replace
 from typing import Tuple
@@ -65,6 +66,14 @@ def _attention_pdl(pdl: bool, arch_str: str) -> bool:
     from ..flashinfer_utils import get_env_enable_pdl
 
     return pdl and arch_str in ("sm_100", "sm_103") and get_env_enable_pdl()
+
+
+def _dspark_h8_sm103_enabled(arch: str, heads: int) -> bool:
+    return (
+        arch == "sm_103"
+        and heads == 8
+        and os.environ.get("TRTLLM_ENABLE_DSPARK_SM103_H8", "1") == "1"
+    )
 
 
 def _make_compile_gmem_pointer(dtype: Type[Numeric], assumed_align: int) -> Pointer:
@@ -262,6 +271,26 @@ def fused_dsv4_dspark_attention(
         )
     ):
         raise ValueError("All DSpark attention inputs must be on the same CUDA device")
+    if any(value.data_ptr() % 16 for value in (q, draft_block, kv_pages)):
+        raise ValueError("DSpark query, draft and pages must have 16-byte-aligned base addresses")
+    if _dspark_h8_sm103_enabled(arch_str, heads) and (0 < batch <= 4 or batch >= 8):
+        native = getattr(torch.ops.trtllm, "try_dspark_attention_h8_sm103", None)
+        if native is not None:
+            result = native(
+                q,
+                draft_block,
+                kv_pages,
+                block_tables,
+                positions,
+                valid_lengths,
+                capacities,
+                attn_sink,
+                inverse_rope_freqs,
+                softmax_scale,
+                _attention_pdl(pdl, arch_str),
+            )
+            if result is not None:
+                return result
     compiled = _get_dspark_attention_kernel(block, heads, page_size, arch_str, pdl=pdl)
     output = torch.empty_like(q)
     compiled(
@@ -454,6 +483,8 @@ def is_fused_dsv4_dspark_attention_supported(
             f"and trailing strides (512, 1), got {kv_cache.stride()}",
             "kv_cache_layout",
         )
+    if any(value.storage_offset() % 8 for value in (q, kv_cache)):
+        return _log_unsupported("q and kv_cache must be 16-byte aligned", "kv_base_alignment")
     if valid_len.shape != (q.shape[0],):
         return _log_unsupported(
             f"valid_len shape must be {(q.shape[0],)}, got {tuple(valid_len.shape)}",
@@ -544,8 +575,9 @@ def warmup_paged_dspark(
 
 def warmup_fused_dsv4_dspark_attention(block_size: int, eps: float, num_heads: int) -> None:
     """Best-effort prewarm of the production DSV4 DSpark fused-op path."""
+    arch = _get_dspark_arch_str()
     if (
-        _get_dspark_arch_str() is None
+        arch is None
         or block_size not in _DSV4_DSPARK_BLOCK_SIZES
         or num_heads not in _DSV4_DSPARK_SUPPORTED_NUM_HEADS
     ):
@@ -601,6 +633,9 @@ def warmup_fused_dsv4_dspark_attention(block_size: int, eps: float, num_heads: i
                 block_freqs,
                 eps,
             )
+            # Batch one can use the native kernel while larger graphs still need CuTe DSL.
+            if _dspark_h8_sm103_enabled(arch, num_heads):
+                _get_dspark_attention_kernel(block_size, num_heads, _DSV4_DSPARK_WINDOW_SIZE, arch)
             fused_dsv4_dspark_attention(
                 q,
                 draft_block,

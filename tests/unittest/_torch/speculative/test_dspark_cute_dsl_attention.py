@@ -8,6 +8,8 @@ from unittest.mock import Mock
 import pytest
 import torch
 import torch.nn.functional as F
+import triton
+import triton.language as tl
 from _torch.helpers import triton_num_compiled
 
 from tensorrt_llm._torch.custom_ops import dspark_attention_custom_op as attention_op
@@ -111,8 +113,10 @@ def _reference(
     attn_sink,
     inverse_rope_freqs,
     softmax_scale,
+    *,
+    accum_dtype=torch.float32,
 ):
-    """Gather absolute context positions and compute sink attention in FP32."""
+    """Gather absolute context positions and compute sink attention independently."""
     tables = block_tables.cpu()
     outputs = []
     for row, (end, length, capacity) in enumerate(
@@ -126,10 +130,11 @@ def _reference(
             kv = torch.cat((context, draft_block[row, : q.shape[1]]))
         else:
             kv = draft_block[row, : q.shape[1]]
-        scores = torch.einsum("shd,td->sht", q[row].float(), kv.float()) * softmax_scale
-        sink = attn_sink[None, :, None].expand(q.shape[1], -1, 1)
+        kv = kv.to(accum_dtype)
+        scores = torch.einsum("shd,td->sht", q[row].to(accum_dtype), kv) * softmax_scale
+        sink = attn_sink.to(accum_dtype)[None, :, None].expand(q.shape[1], -1, 1)
         probs = torch.cat((scores, sink), dim=-1).softmax(-1)[..., :-1]
-        outputs.append(torch.einsum("sht,td->shd", probs, kv.float()).to(q.dtype))
+        outputs.append(torch.einsum("sht,td->shd", probs, kv).to(q.dtype))
     return dspark._rope_last_dims_batched(
         torch.stack(outputs),
         _ROPE_DIM,
@@ -146,6 +151,7 @@ def _reference(
         ("block_size", "draft block size must be 1 to 8"),
         ("valid_len_dtype", "valid_len must use INT64"),
         ("freqs_shape", "inverse_rope_freqs shape must be"),
+        ("q_alignment", "q and kv_cache must be 16-byte aligned"),
     ],
 )
 def test_fused_dsv4_dspark_attention_support_gate_logs_rejection(monkeypatch, invalid_case, reason):
@@ -167,6 +173,8 @@ def test_fused_dsv4_dspark_attention_support_gate_logs_rejection(monkeypatch, in
         inputs[0] = q.repeat(1, 2, 1, 1)[:, :9].contiguous()
     elif invalid_case == "valid_len_dtype":
         inputs[2] = inputs[2].to(torch.int32)
+    elif invalid_case == "q_alignment":
+        inputs[0] = q.new_empty(q.numel() + 1)[1:].view_as(q)
     else:
         inputs[4] = freqs[:, :, :-1].contiguous()
 
@@ -193,6 +201,7 @@ def test_fused_dsv4_dspark_attention_support_gate_logs_rejection(monkeypatch, in
         ("page_stride", "positive 16-byte-aligned page stride"),
         ("draft_shape", "draft KV must have shape"),
         ("draft_layout", "must be contiguous"),
+        ("draft_alignment", "must have 16-byte-aligned base addresses"),
         ("table_dtype", "contiguous INT32 rows"),
         ("table_layout", "contiguous INT32 rows"),
         ("positions", "positions must be a contiguous INT64"),
@@ -220,6 +229,9 @@ def test_fused_dsv4_dspark_attention_rejects_invalid_inputs_before_launch(
         inputs["draft_block"] = inputs["draft_block"][:, :7].contiguous()
     elif invalid_case == "draft_layout":
         inputs["draft_block"] = F.pad(inputs["draft_block"], (0, 128))[..., :512]
+    elif invalid_case == "draft_alignment":
+        draft = inputs["draft_block"]
+        inputs["draft_block"] = draft.new_empty(draft.numel() + 1)[1:].view_as(draft)
     elif invalid_case == "table_dtype":
         inputs["block_tables"] = inputs["block_tables"].long()
     elif invalid_case == "table_layout":
@@ -252,6 +264,112 @@ def _write_reference(cache, main_kv, inputs):
             page = int(inputs["block_tables"][row, token // cache.shape[1]])
             cache[page, token % cache.shape[1]] = main_kv[row, 0]
     return cache
+
+
+@triton.jit
+def _copy_queries_with_early_pdl(src, dst, delay_ns: tl.constexpr, BLOCK: tl.constexpr):
+    tl.extra.cuda.gdc_launch_dependents()
+    start = tl.inline_asm_elementwise(
+        "mov.u64 $0, %globaltimer;", "=l", [], dtype=tl.int64, is_pure=False, pack=1
+    )
+    now = start
+    while now - start < delay_ns:
+        now = tl.inline_asm_elementwise(
+            "mov.u64 $0, %globaltimer;", "=l", [], dtype=tl.int64, is_pure=False, pack=1
+        )
+    offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    tl.store(dst + offsets, tl.load(src + offsets))
+
+
+@pytest.mark.skipif(get_sm_version() != 103, reason="Native DSpark H8 requires SM103")
+@pytest.mark.parametrize(
+    ("batch", "block", "page_size", "pdl"), [(4, 5, 32, False), (8, 8, 128, True)]
+)
+def test_dspark_h8_rule2_cuda_graph(batch, block, page_size, pdl, monkeypatch):
+    monkeypatch.delenv("TRTLLM_ENABLE_DSPARK_SM103_H8", raising=False)
+    monkeypatch.setenv("TRTLLM_ENABLE_PDL", "1" if pdl else "0")
+    inputs = _make_inputs(
+        heads=8,
+        block=block,
+        page_size=page_size,
+        positions=[390, 257, 0, 130] * (batch // 4),
+        valid_lengths=[128, 128, 0, 3] * (batch // 4),
+        capacities=[512, 240, 0, 512] * (batch // 4),
+    )
+    # The column containing position 256 is inside the window but beyond capacity.
+    inputs["block_tables"][1, 256 // page_size] = -1
+    native = torch.ops.trtllm.try_dspark_attention_h8_sm103
+
+    def forward(q):
+        return attention_op.fused_dsv4_dspark_attention(**(inputs | {"q": q}), pdl=True)
+
+    def checked_native(*args):
+        assert args[-1] is pdl
+        out = native(*args)
+        assert out is not None
+        return out
+
+    monkeypatch.setattr(torch.ops.trtllm, "try_dspark_attention_h8_sm103", checked_native)
+    assert native(*((inputs | {"q": inputs["q"].half()}).values()), pdl) is None
+    queries = inputs["q"]
+    assert forward(queries).dtype == torch.bfloat16
+    new_queries = torch.randn_like(queries)
+
+    def update_queries():
+        if pdl:
+            _copy_queries_with_early_pdl[(queries.numel() // 4096,)](
+                new_queries,
+                queries,
+                200_000,
+                BLOCK=4096,
+                # pyrefly: ignore [unexpected-keyword]
+                launch_pdl=True,
+            )
+        else:
+            queries.copy_(new_queries)
+
+    update_queries()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        update_queries()
+        captured = forward(queries)
+        chained = forward(captured)
+
+    for start in (127, 257):
+        inputs["positions"][0] = start
+        inputs["valid_lengths"][0] = min(start, 128)
+        new_queries.normal_()
+        queries.zero_()
+        graph.replay()
+        for out, q in ((captured, new_queries), (chained, captured)):
+            expected = _reference(**(inputs | {"q": q}), accum_dtype=torch.float64)
+            assert torch.isfinite(out).all()
+            torch.testing.assert_close(out, expected, rtol=5e-2, atol=3e-2)
+            cosine = F.cosine_similarity(out.double(), expected.double(), dim=-1).amin().item()
+            assert cosine >= 0.999998, f"Minimum Rule-2 cosine was {cosine:.9f}"
+
+
+@pytest.mark.skipif(get_sm_version() != 103, reason="Native DSpark H8 requires SM103")
+@pytest.mark.parametrize("native_override", [None, "0"], ids=["default", "disabled"])
+def test_dspark_h8_warmup_preserves_graph_fallback(native_override, monkeypatch):
+    if native_override is None:
+        monkeypatch.delenv("TRTLLM_ENABLE_DSPARK_SM103_H8", raising=False)
+    else:
+        monkeypatch.setenv("TRTLLM_ENABLE_DSPARK_SM103_H8", native_override)
+    expected_native_calls = int(native_override is None)
+    native = Mock(wraps=torch.ops.trtllm.try_dspark_attention_h8_sm103)
+    monkeypatch.setattr(torch.ops.trtllm, "try_dspark_attention_h8_sm103", native)
+    monkeypatch.setattr(attention_op, "_dspark_attention_kernel_cache", {})
+    attention_op.warmup_fused_dsv4_dspark_attention(5, 1e-6, 8)
+    assert native.call_count == expected_native_calls
+
+    inputs = _make_inputs(heads=8, batch=5, block=5, page_size=128)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = attention_op.fused_dsv4_dspark_attention(**inputs)
+    graph.replay()
+    torch.testing.assert_close(captured, _reference(**inputs), rtol=5e-2, atol=3e-2)
+    assert native.call_count == expected_native_calls
 
 
 @pytest.mark.parametrize(

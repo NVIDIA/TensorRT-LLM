@@ -74,6 +74,9 @@ add_th_common_family(
   csa2SparseContextOp.cpp
   csa2SparseDecodeOp.cpp
   csa2IndexerOp.cpp)
+if(TARGET dspark_attention_h8_src)
+  target_sources(th_common_attention PRIVATE dsparkAttentionH8Op.cpp)
+endif()
 target_include_directories(th_common_attention
                            PRIVATE ${TRTLLM_FMHA_PARAMS_GENERATED_INCLUDE_DIR})
 # pagedFp8ContextFmhaOp.cpp includes the trtllm-gen FMHA runner headers (see
