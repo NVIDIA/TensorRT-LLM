@@ -15,15 +15,17 @@
 
 """Dispatch fenced worker commands from the supervisor that owns the fleet allocation."""
 
+import asyncio
 import json
 import socket
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from urllib.parse import urlsplit
 
 import aiohttp
 from aiohttp import web
 
+from tensorrt_llm.commands.standby_capacity import allocation_reader
 from tensorrt_llm.executor.standby import STANDBY_ACTIONS
 from tensorrt_llm.serve.runtime_control_auth import (
     RuntimeControlReplayCache,
@@ -63,18 +65,18 @@ def _listen_address(coordinator_url: str, retained: str | None) -> tuple[str, in
 
 @asynccontextmanager
 async def worker_control(
-    groups: dict[str, ResourceGroup], key: str, coordinator_url: str, address: str | None = None
+    groups: dict[str, ResourceGroup],
+    allocations: dict[str, dict[str, list[str]]],
+    key: str,
+    coordinator_url: str,
+    address: str | None = None,
 ) -> AsyncIterator[str]:
     """Expose worker lifecycle RPCs for this fleet for the lifetime of its supervisor."""
-    endpoints = {
-        member.address: (member.control_transport, member.control_address or member.address)
-        for group in groups.values()
-        for member in group.templates.values()
-    }
-    worker = InstanceClient(key, endpoints)
+    members = {member.address for group in groups.values() for member in group.templates.values()}
+    worker = InstanceClient(key)
     cache = RuntimeControlReplayCache()
 
-    async def dispatch(request: web.Request) -> web.Response:
+    async def signed_body(request: web.Request) -> dict:
         body = await request.read()
         try:
             validate_runtime_control_request(
@@ -83,9 +85,18 @@ async def worker_control(
         except ValueError as exc:
             raise web.HTTPUnauthorized(text=str(exc)) from exc
         try:
-            command = json.loads(body)
+            payload = json.loads(body)
+            if not isinstance(payload, dict):
+                raise ValueError("Expected a JSON object")
+            return payload
+        except ValueError as exc:
+            raise web.HTTPBadRequest(text="Invalid request body") from exc
+
+    async def dispatch(request: web.Request) -> web.Response:
+        command = await signed_body(request)
+        try:
             member, action, params = command["worker"], command["action"], command["params"]
-            if not isinstance(member, str) or member not in endpoints:
+            if not isinstance(member, str) or member not in members:
                 raise web.HTTPNotFound(text="Unknown worker")
             if not isinstance(action, str) or (
                 action != "status" and action not in STANDBY_ACTIONS
@@ -103,9 +114,43 @@ async def worker_control(
             raise web.HTTPBadGateway(text=f"Worker {member}: {exc}") from exc
         return web.json_response(result)
 
+    locks = {group: asyncio.Lock() for group in allocations}
+    sessions = {group: AsyncExitStack() for group in allocations}
+    readers = {}
+
+    async def capacity(request: web.Request) -> web.Response:
+        fence = await signed_body(request)
+        if (
+            fence.keys() != {"group", "revision", "operation_id"}
+            or not isinstance(fence["group"], str)
+            or type(fence["revision"]) is not int
+            or fence["revision"] <= 0
+            or not isinstance(fence["operation_id"], str)
+            or not 0 < len(fence["operation_id"]) <= 128
+        ):
+            raise web.HTTPBadRequest(text="Invalid capacity request")
+        group = fence["group"]
+        if group not in allocations:
+            raise web.HTTPNotFound(text="Unknown resource group")
+        async with locks[group]:
+            try:
+                if group not in readers:
+                    readers[group] = await sessions[group].enter_async_context(
+                        allocation_reader(allocations[group])
+                    )
+                free = await readers[group]()
+            except (OSError, RuntimeError, asyncio.CancelledError) as exc:
+                readers.pop(group, None)
+                await sessions[group].aclose()
+                if isinstance(exc, asyncio.CancelledError):
+                    raise
+                raise web.HTTPServiceUnavailable(text=f"Cannot sample {group}: {exc}") from exc
+        return web.json_response({**fence, "free": free})
+
     host, port = _listen_address(coordinator_url, address)
     app = web.Application()
     app.router.add_post("/fleet/command", dispatch)
+    app.router.add_post("/fleet/capacity", capacity)
     runner = web.AppRunner(app, access_log=None)
     await runner.setup()
     try:
@@ -113,4 +158,7 @@ async def worker_control(
         bound_port = runner.addresses[0][1]
         yield f"[{host}]:{bound_port}" if ":" in host else f"{host}:{bound_port}"
     finally:
-        await runner.cleanup()
+        try:
+            await runner.cleanup()
+        finally:
+            await asyncio.gather(*(session.aclose() for session in sessions.values()))

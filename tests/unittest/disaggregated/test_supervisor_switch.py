@@ -14,6 +14,8 @@
 # limitations under the License.
 
 import asyncio
+import json
+import socket
 from contextlib import asynccontextmanager, contextmanager
 from unittest.mock import AsyncMock, Mock
 
@@ -30,8 +32,7 @@ def declaration():
         name: dict(
             address=f"host:{8100 + i}",
             role="context" if i == 0 else "generation",
-            cold_bytes=dict.fromkeys(gpus, 10),
-            wake_bytes=dict.fromkeys(gpus, 10),
+            gpu_uuids=gpus,
             parked_tags=["kv_cache"],
         )
         for i, (name, gpus) in enumerate(
@@ -44,7 +45,6 @@ def declaration():
                 templates=templates,
                 profiles={"prefill": ["prefill-0"], "decode": ["decode-0", "decode-1"]},
                 primary=["prefill-0"],
-                reserve_bytes=0,
             )
         }
     }
@@ -99,50 +99,71 @@ async def test_operator_selects_complete_profile_and_reconciles_lost_reply(concu
 
 
 @pytest.mark.asyncio
-async def test_capacity_waits_for_parked_state_and_resamples_same_operation():
-    state = {
-        "phase": "SLEEP",
-        "revision": 5,
-        "plan": {"group": "elastic", "expected_revision": 4, "operation_id": "switch-5"},
-    }
-    ack = []
-    attempts = []
+async def test_operator_cli_recovers_lost_wake_ack_and_repeated_commit(monkeypatch, capfd):
+    import uvicorn
+    from fastapi import FastAPI
+    from test_switch_transaction import Deployment
 
-    async def api(path, payload=None, **kwargs):
-        if path == "/switch/status/elastic":
-            return state.copy()
-        assert (
-            path == "/switch/capacity"
-            and payload["revision"] == 5
-            and payload["operation_id"] == "switch-5"
-        )
-        attempts.append(payload["free"])
-        if len(attempts) == 1:
-            raise TimeoutError()
-        ack.append(payload)
-        state["phase"] = "COMMITTED"
-        return state.copy()
+    from tensorrt_llm.commands import supervisor
+    from tensorrt_llm.serve.switch_transaction import mount_switch_routes
 
-    control = Mock(spec=Control, call=api)
-    sample = AsyncMock(side_effect=[{"GPU-0": 12}, {"GPU-0": 18}])
-    driver = standby_capacity.CapacitySupervisor(control, "elastic", {"localhost": ["GPU-0"]})
-    await driver.reconcile(sample)
-    sample.assert_not_called()
-    state["phase"] = "CHECK_CAPACITY"
-    await driver.reconcile(sample)
-    await driver.reconcile(sample)
-    assert attempts == [{"GPU-0": 12}, {"GPU-0": 18}] and len(ack) == 1
-
-    async def replaced(path, payload=None, **kwargs):
-        if payload:
-            state.update(phase="WAKE", revision=6)
-            raise ControlError(409, "old revision")
-        return state.copy()
-
-    control.call = replaced
-    state["phase"] = "CHECK_CAPACITY"
-    with pytest.raises(RuntimeError, match="Group changed"):
-        await driver.reconcile(AsyncMock(return_value={"GPU-0": 20}))
+    fleet = Deployment()
+    await fleet.setup()
+    _, worker = fleet.instances["B1"]
+    worker.wakeup = Mock(wraps=worker.wakeup)
+    secret = "operator-test-key"
+    monkeypatch.setenv("TRTLLM_RUNTIME_CONTROL_API_KEY", secret)
+    app = FastAPI()
+    mount_switch_routes(app, fleet.tx, secret)
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        server = uvicorn.Server(uvicorn.Config(app, log_level="error", lifespan="off"))
+        serving = asyncio.create_task(server.serve(sockets=[sock]))
+        try:
+            async with asyncio.timeout(5):
+                while not server.started:
+                    if serving.done():
+                        await serving
+                    await asyncio.sleep(0.01)
+            args = [
+                "switch",
+                "--coordinator",
+                f"http://127.0.0.1:{sock.getsockname()[1]}",
+                "--group",
+                "G",
+                "--to",
+                "four",
+            ]
+            available = fleet.free.copy()
+            fleet.free.update(dict.fromkeys(available, 0))
+            with pytest.raises(ControlError, match="409"):
+                await asyncio.wait_for(asyncio.to_thread(supervisor.main, args), 5)
+            parked = await fleet.tx.status("G")
+            assert parked["phase"] == "CHECK_CAPACITY"
+            assert fleet.published[-1] == set()
+            worker.wakeup.assert_not_called()
+            fleet.free.update(available)
+            fleet.failure = ("after", "B1", "wake")
+            # Each invocation resumes the parked plan and reports a persistent failure promptly.
+            for count in (1, 2):
+                with pytest.raises(ControlError, match="lost acknowledgement"):
+                    await asyncio.wait_for(asyncio.to_thread(supervisor.main, args), 5)
+                assert fleet.trace.count(("B1", "wake")) == count
+                assert fleet.published[-1] == set()
+            fleet.failure = None
+            for _ in range(2):
+                capfd.readouterr()
+                await asyncio.wait_for(asyncio.to_thread(supervisor.main, args), 5)
+                committed = json.loads(capfd.readouterr().out.strip().splitlines()[-1])
+                assert committed["phase"] == "COMMITTED"
+                assert committed["revision"] == parked["revision"]
+                assert committed["plan"] == parked["plan"]
+                assert committed["active"] == list(fleet.standbys)
+            assert [fleet.trace.count((name, "wake")) for name in fleet.standbys] == [1, 3, 1, 1]
+            worker.wakeup.assert_called_once()
+        finally:
+            server.should_exit = True
+            await serving
 
 
 @pytest.mark.asyncio
@@ -188,22 +209,6 @@ async def test_allocation_reader_reuses_nodes_and_requires_fresh_complete_sample
         ):
             pytest.fail("duplicate device accepted")
 
-    entered = asyncio.Event()
-
-    async def waiting(*args, **kw):
-        entered.set()
-        await asyncio.Event().wait()
-
-    stop = asyncio.Event()
-    driver = standby_capacity.CapacitySupervisor(
-        Mock(spec=Control, call=waiting), "elastic", allocation
-    )
-    task = asyncio.create_task(driver.run(stop))
-    await asyncio.wait_for(entered.wait(), 1)
-    stop.set()
-    await asyncio.wait_for(task, 1)
-    assert closed == ["worker1", "local", "worker1", "local"]
-
 
 @pytest.mark.asyncio
 async def test_grouped_worker_exit_keeps_other_resident_groups_alive(monkeypatch):
@@ -227,7 +232,6 @@ async def test_grouped_worker_exit_keeps_other_resident_groups_alive(monkeypatch
             },
             profiles={"prefill": [name]},
             primary=[name],
-            reserve_bytes=0,
         )
         members[group] = {
             name: dict(command=["trtllm-serve"], nodes={"localhost": dict(gpu_uuids=[gpu])})
@@ -252,6 +256,7 @@ async def test_grouped_worker_exit_keeps_other_resident_groups_alive(monkeypatch
     async def worker(control, group, name, report, command, timeout, ready, exits):
         processes[group] = "live"
         ready.set()
+        watching[group].set()
         try:
             if group == "failed":
                 await stop_worker.wait()
@@ -261,17 +266,12 @@ async def test_grouped_worker_exit_keeps_other_resident_groups_alive(monkeypatch
             processes[group] = "exited"
             exits[name] = group
 
-    async def watch(group):
-        watching[group].set()
-        await asyncio.Event().wait()
-
     monkeypatch.setattr(standby_launch, "launch", worker)
     task = asyncio.create_task(
         standby_launch.supervise(
             Mock(spec=Control, call=control_call),
             topology,
             1,
-            on_group_ready={g: (lambda group=g: watch(group)) for g in groups},
         )
     )
     try:

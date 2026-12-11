@@ -57,6 +57,7 @@ class Deployment:
         self.published = []
         self.failure = None
         self.free = {f"GPU-{n}": 100 for n in range(4)}
+        self.readings = []
         self.standbys = tuple(f"B{i}" for i in range(4))
         self.group = ResourceGroup(
             templates={
@@ -64,8 +65,7 @@ class Deployment:
                     address=f"{name}:8000",
                     role="generation" if name == "A" else "context",
                     parked_tags=("model",),
-                    cold_bytes=costs,
-                    wake_bytes=costs,
+                    gpu_uuids=tuple(costs),
                 )
                 for name, costs in {
                     "A": dict.fromkeys(self.free, 50),
@@ -73,14 +73,24 @@ class Deployment:
                 }.items()
             },
             primary=("A",),
-            reserve_bytes=10,
+            profiles={"one": ("A",), "four": self.standbys},
+            supervisor_address="supervisor:9200",
         )
         self.connect()
 
     def connect(self):
         self.tx = SwitchTransactionCoordinator(
-            {"G": self.group}, self.store, "test", self.command, self.publish
+            {"G": self.group},
+            self.store,
+            "test",
+            self.command,
+            self.publish,
+            measure_capacity=self.measure_capacity,
         )
+
+    async def measure_capacity(self, group, revision, operation_id):
+        self.readings.append((group, revision, operation_id))
+        return self.free.copy()
 
     async def publish(self, group, state, strict):
         self.published.append(set(state["routes"]))
@@ -108,8 +118,7 @@ class Deployment:
             name,
             state["revision"],
             op,
-            self.free,
-            {n: None for n in self.group.templates if n not in self.instances},
+            {gpu: self.free[gpu] for gpu in self.group.templates[name].devices},
         )
         permit = await self.tx.reserve_launch(*args)
         # A retried allocation cannot grant a second creation of the MPI job.
@@ -155,7 +164,14 @@ class Deployment:
             op,
             owner.instance_id,
             self.free,
-            dict.fromkeys(self.free, 10),
+            {
+                key: dict.fromkeys(self.group.templates[name].devices, value)
+                for key, value in (
+                    ("cold_bytes", 60),
+                    ("wake_bytes", 50),
+                    ("parked_growth_bytes", 10),
+                )
+            },
         )
 
     async def setup(self):
@@ -176,9 +192,6 @@ class Deployment:
 def test_grouped_profiles_are_atomic_before_unpublishing():
     async def run():
         dep = Deployment()
-        profiles = {"one": ("A",), "four": dep.standbys}
-        dep.group = ResourceGroup(**{**dep.group.model_dump(), "profiles": profiles})
-        dep.connect()
         await dep.setup()
         before = await dep.tx.status("G")
         for sources, targets in [
@@ -191,16 +204,12 @@ def test_grouped_profiles_are_atomic_before_unpublishing():
             assert await dep.tx.status("G") == before
         plan = await dep.plan(("A",), dep.standbys)
         state = await dep.tx.switch(plan)
-        assert state["phase"] == "CHECK_CAPACITY"
-        assert (await dep.tx.capacity("G", plan.operation_id, state["revision"], dep.free))[
-            "active"
-        ] == list(dep.standbys)
+        assert state["phase"] == "COMMITTED" and state["active"] == list(dep.standbys)
 
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("old_source_exited", [False, True])
-def test_bootstrap_switch_reverse_and_recover_lost_wake(old_source_exited):
+def test_bootstrap_switch_reverse_and_recover_lost_wake():
     async def run():
         dep = Deployment()
         with pytest.raises(SwitchConflict, match="Prepare standby"):
@@ -208,19 +217,28 @@ def test_bootstrap_switch_reverse_and_recover_lost_wake(old_source_exited):
         await dep.setup()
         assert dep.published == [set()] * 4 + [{"A"}]
         p = await dep.plan(("A",), dep.standbys)
-        state = await dep.tx.switch(p)
-        assert state["phase"] == "CHECK_CAPACITY"
-        with pytest.raises(SwitchConflict):
-            await dep.tx.capacity("G", p.operation_id, state["revision"], {})
+        spare = dep.free.copy()
+        for invalid, reason in [
+            ({}, "every assigned GPU"),
+            ({**spare, "GPU-0": True}, "every assigned GPU"),
+            ({**spare, "GPU-0": 49}, "below the per-GPU requirement"),
+        ]:
+            dep.free = invalid
+            with pytest.raises(SwitchConflict, match=reason):
+                await dep.tx.switch(p)
+            assert (await dep.tx.status("G"))["phase"] == "CHECK_CAPACITY"
+            assert not any(action == "wake" for _, action in dep.trace)
+        dep.free = spare
         dep.failure = ("after", "B1", "wake")
         with pytest.raises(SwitchConflict, match="lost acknowledgement"):
-            await dep.tx.capacity("G", p.operation_id, state["revision"], dep.free)
+            await dep.tx.switch(p)
         assert dep.published[-1] == set()
         assert (await dep.tx.status("G"))["confirmed"]["wake"] == ["B0", "B2", "B3"]
         dep.failure = None
         dep.connect()
-        committed = await dep.tx.resume("G")
+        committed = await dep.tx.switch(p)
         assert committed["phase"] == "COMMITTED"
+        assert dep.readings == [("G", committed["revision"], p.operation_id)] * 4
         timings = committed["command_timings"]
         assert set(timings["activate"]) == set(dep.standbys)
         assert (
@@ -230,23 +248,18 @@ def test_bootstrap_switch_reverse_and_recover_lost_wake(old_source_exited):
         assert timings["sleep"]["A"]["rpc_seconds"] >= 0
         assert timings["wake"]["B1"]["confirmed_at"] <= timings["activate"]["B1"]["confirmed_at"]
         assert dep.published[-1] == set(dep.standbys)
+        assert (await dep.tx.switch(p))["revision"] == committed["revision"]
+        reused = await dep.plan(dep.standbys, ("A",))
+        with pytest.raises(SwitchConflict, match="Operation ID"):
+            await dep.tx.switch(reused.model_copy(update={"operation_id": p.operation_id}))
         assert sum(event == ("B1", "wake") for event in dep.trace) == 2
         rev = await dep.plan(dep.standbys, ("A",))
         dep.failure = ("before", "B3", "sleep")
         with pytest.raises(SwitchConflict):
             await dep.tx.switch(rev)
-        with pytest.raises(SwitchConflict):
-            await dep.tx.cancel("G", rev.expected_revision + 1, rev.operation_id)
         assert ("A", "wake") not in dep.trace
-        if old_source_exited:
-            owner, _ = dep.instances.pop("B3")
-            await dep.tx.confirm_exit(
-                "G", "B3", rev.expected_revision + 1, rev.operation_id, owner.instance_id, True
-            )
         dep.failure = None
-        state = await dep.tx.resume("G")
-        assert state["phase"] == "CHECK_CAPACITY"
-        state = await dep.tx.capacity("G", rev.operation_id, state["revision"], dep.free)
+        state = await dep.tx.switch(rev)
         assert state["phase"] == "COMMITTED" and state["active"] == ["A"]
         assert dep.published[-1] == {"A"}
         with pytest.raises(SwitchConflict):
@@ -259,7 +272,7 @@ def test_missing_standby_preserves_source_and_blocks_live_or_drained_cold_start(
     async def run():
         dep = Deployment()
         await dep.setup()
-        old, _ = dep.instances.pop("B0")
+        dep.instances.pop("B0")
         with pytest.raises(ConnectionError):
             await dep.tx.switch(await dep.plan(("A",), dep.standbys))
         state = await dep.tx.status("G")
@@ -268,9 +281,7 @@ def test_missing_standby_preserves_source_and_blocks_live_or_drained_cold_start(
         for phase in ("SERVING", "DRAINED"):
             dep.instances["A"][0].phase = phase
             with pytest.raises(SwitchConflict):
-                await dep.tx.reserve_launch(
-                    "G", "B0", state["revision"], "repair", dep.free, {"B0": old.instance_id}
-                )
+                await dep.tx.reserve_launch("G", "B0", state["revision"], "repair", dep.free)
         assert "B0" not in dep.instances
 
     asyncio.run(run())
@@ -300,101 +311,7 @@ def test_reversible_source_rejection_restores_placement(action):
     asyncio.run(run())
 
 
-def test_target_exit_witness_releases_survivors_for_maintenance():
-    async def run():
-        dep = Deployment()
-        await dep.setup()
-        plan = await dep.plan(("A",), dep.standbys)
-        state = await dep.tx.switch(plan)
-        dep.failure = ("before", "B3", "wake")
-        with pytest.raises(SwitchConflict):
-            await dep.tx.capacity("G", plan.operation_id, state["revision"], dep.free)
-        args = ("G", "B3", state["revision"], plan.operation_id)
-        with pytest.raises(SwitchConflict):
-            await dep.tx.confirm_exit(*args, "stale-id", True)
-        dead, _ = dep.instances.pop("B3")
-        await dep.tx.confirm_exit(*args, dead.instance_id, True)
-        # Recovery survives coordinator turnover, retaining all previously woken jobs.
-        dep.connect()
-        state = await dep.tx.resume("G")
-        assert state["phase"] == "ABORTED" and state["routes"] == {}
-        assert all(owner.snapshot()["phase"] == "PARKED" for owner, _ in dep.instances.values())
-        await dep.launch("B3")
-        state = await dep.tx.switch(await dep.plan((), ("A",)))
-        state = await dep.tx.capacity(
-            "G", state["plan"]["operation_id"], state["revision"], dep.free
-        )
-        assert state["active"] == ["A"]
-
-    asyncio.run(run())
-
-
-@pytest.mark.parametrize("phase", ["PUBLISH", "PUBLISH_ACK", "FINISH", "COMMITTED"])
-def test_confirm_target_exit_across_atomic_publication(phase):
-    async def run():
-        dep = Deployment()
-        await dep.setup()
-        plan = await dep.plan(("A",), dep.standbys)
-        state = await dep.tx.switch(plan)
-        save = dep.store.compare_and_swap
-
-        async def stop_at_phase(key, expected, value):
-            committed = await save(key, expected, value)
-            if committed and json.loads(value)["phase"] == phase:
-                raise InterruptedError("coordinator stopped")
-            return committed
-
-        dep.store.compare_and_swap = stop_at_phase
-        with pytest.raises(InterruptedError):
-            await dep.tx.capacity("G", plan.operation_id, state["revision"], dep.free)
-        dep.store.compare_and_swap = save
-        state = await dep.tx.status("G")
-        assert state["phase"] == phase
-        if phase == "FINISH":
-            # The first target released its binding, but the coordinator lost its reply.
-            await dep.tx._issue("G", state, "B0", "finish")
-        retired, _ = dep.instances.pop("B3")
-        dep.connect()
-        exit_identity = ("G", "B3", state["revision"], plan.operation_id)
-        with pytest.raises(SwitchConflict):
-            await dep.tx.confirm_exit(*exit_identity, "wrong-generation", True)
-        isolated = await dep.tx.confirm_exit(*exit_identity, retired.instance_id, True)
-        assert not isolated["routes"] and not dep.published[-1]
-        dep.connect()
-        recovered = await dep.tx.resume("G")
-        assert recovered["phase"] == "ABORTED" and recovered["revision"] > state["revision"]
-        assert not recovered["routes"] and not recovered["active"]
-        assert all(w.snapshot()["phase"] == "PARKED" for w, _ in dep.instances.values())
-        await dep.launch("B3")
-
-    asyncio.run(run())
-
-
-def test_source_exit_during_bind_withdraws_group_before_recovery():
-    async def run():
-        dep = Deployment()
-        await dep.setup()
-        plan = await dep.plan(("A",), dep.standbys)
-        dep.failure = ("after", "A", "bind")
-        with pytest.raises(SwitchConflict):
-            await dep.tx.switch(plan)
-        state = await dep.tx.status("G")
-        assert state["phase"] == "BIND"
-        retired, _ = dep.instances.pop("A")
-        await dep.tx.confirm_exit(
-            "G", "A", state["revision"], plan.operation_id, retired.instance_id, True
-        )
-        assert not dep.published[-1]
-        dep.connect()
-        state = await dep.tx.resume("G")
-        assert state["phase"] == "CHECK_CAPACITY"
-        state = await dep.tx.capacity("G", plan.operation_id, state["revision"], dep.free)
-        assert state["phase"] == "COMMITTED" and set(state["routes"]) == set(dep.standbys)
-
-    asyncio.run(run())
-
-
-def test_soft_drain_and_stale_instance_heartbeat():
+def test_group_publication_retries_readiness_and_fences_stale_placements(monkeypatch):
     from tensorrt_llm.llmapi.disagg_utils import ServerRole
     from tensorrt_llm.serve.cluster_storage import WatchEventType
     from tensorrt_llm.serve.disagg_auto_scaling import WorkerInfo
@@ -408,9 +325,8 @@ def test_soft_drain_and_stale_instance_heartbeat():
         service.switch_transactions = dep.tx
         service._switch_publish_lock = asyncio.Lock()
         service._switch_discovery_lock = asyncio.Lock()
-        service._before_topology = None
         service._switch_registrations = {}
-        service._switch_versions = {}
+        service._pending_switch_routes = set()
         gen = service._gen_router = ConversationRouter(
             ServerRole.GENERATION, [], new_conversation_min_match_blocks=0
         )
@@ -437,32 +353,63 @@ def test_soft_drain_and_stale_instance_heartbeat():
             )
         assert ctx.servers == ["base:8000"]
         reads.clear()
-        gen.placement_guard = service._refresh_switch_placement
+        from tensorrt_llm.serve.cluster_storage import Etcd3ClusterStorage
+
+        storage = Etcd3ClusterStorage("etcd://127.0.0.1:2379", "test")
+        storage._routing_deadline = float("inf")
+        gen.placement_guard = storage.check_routing_lease
         known = WorkerInfo(
             "A-1", "A", 8000, ServerRole.GENERATION, dep.instances["A"][0].instance_id
         )
         old = WorkerInfo("A-0", "A", 8000, ServerRole.GENERATION)
         await service._on_worker_event(known, WatchEventType.SET)
         assert (await gen.get_next_server_by_key("existing"))[0] == "A:8000"
-        state, version = await dep.tx._read("G")
-        state["routes"] = {"A": "bound"}
-        await dep.tx._save("G", state, version)
-        await service._publish_switch_routes("G", state, True)
-        assert (await gen.get_next_server_by_key("existing"))[0] == "A:8000"
-        assert gen.new_placement_count == 0
-        for key in ("new", None, {"conversation_id": "other", "block_hashes": [42]}):
-            with pytest.raises(ValueError, match="No available servers"):
-                await gen.get_next_server_by_key(key)
+        with monkeypatch.context() as patch:
+
+            def no_storage_read(*args):
+                pytest.fail("Steady-state selection accessed the store")
+
+            patch.setattr(dep.store, "prefix_revisions", no_storage_read)
+            patch.setattr(dep.store, "read_revision", no_storage_read)
+            assert (await gen.get_next_server_by_key("new"))[0] == "A:8000"
+            storage._routing_deadline = 0
+            with pytest.raises(ValueError, match="lease expired"):
+                await gen.get_next_server_by_key("existing")
+            storage._routing_deadline = float("inf")
         await service._on_worker_event(old, WatchEventType.SET)
         assert gen.servers == [] and "A:8000" not in gen.server_infos()
+        dep.failure = ("before", "A", "status")
         await service._on_worker_event(old, WatchEventType.DELETE)
+        assert not gen.servers and service._pending_switch_routes == {"G"}
+        dep.failure = None
+        recovered = asyncio.Event()
+        with monkeypatch.context() as patch:
+            original = gen._on_servers_updated
+
+            def published(old, new):
+                original(old, new)
+                recovered.set()
+
+            patch.setattr(gen, "_on_servers_updated", published)
+            retry = asyncio.create_task(service._retry_switch_routes())
+            try:
+                await asyncio.wait_for(recovered.wait(), 5)
+            finally:
+                retry.cancel()
+                await asyncio.gather(retry, return_exceptions=True)
+        assert not service._pending_switch_routes
         assert gen.servers == ["A:8000"] and reads == ["A:8000", "A:8000"]
         dep.tx._publish = service._publish_switch_routes
+
+        async def measure_after_withdrawal(group, revision, operation):
+            assert ctx.servers == ["base:8000"] and not gen.servers
+            return await dep.measure_capacity(group, revision, operation)
+
+        dep.tx._measure_capacity = measure_after_withdrawal
         for sources, targets in [(("A",), dep.standbys), (dep.standbys, ("A",))]:
             plan = await dep.plan(sources, targets)
             state = await dep.tx.switch(plan)
-            assert ctx.servers == ["base:8000"] and not gen.servers
-            await dep.tx.capacity("G", plan.operation_id, state["revision"], dep.free)
+            assert state["phase"] == "COMMITTED"
             if targets == dep.standbys:
                 assert set(ctx.servers) == {"base:8000", *(f"{n}:8000" for n in targets)}
                 assert not gen.servers
@@ -471,7 +418,7 @@ def test_soft_drain_and_stale_instance_heartbeat():
         state, version = await dep.tx._read("G")
         state["routes"] = {}
         await dep.tx._save("G", state, version)
-        # No heartbeat: the /select routing entry point observes the other owner's withdrawal.
+        await service._publish_switch_routes("G", state, True)
         with pytest.raises(ValueError):
             await gen.get_next_server_by_key("existing")
         assert gen.servers == []
@@ -515,13 +462,11 @@ def test_reported_topology_reserves_routes_and_replays_early_heartbeat():
 
     async def run():
         dep = Deployment()
-        await dep.setup()
         service = object.__new__(DisaggCoordinatorService)
         service._switch_registrations = {}
-        service._switch_versions = {}
+        service._pending_switch_routes = set()
         service._switch_publish_lock = asyncio.Lock()
         service._switch_discovery_lock = asyncio.Lock()
-        service._before_topology = {}
         service._disagg_cluster_manager = None
         ctx = service._ctx_router = ConversationRouter(ServerRole.CONTEXT, ["A:8000"])
         gen = service._gen_router = ConversationRouter(ServerRole.GENERATION, [])
@@ -536,33 +481,25 @@ def test_reported_topology_reserves_routes_and_replays_early_heartbeat():
             "key",
             service._publish_switch_routes,
             on_topology=service._reserve_switch_endpoints,
-            native_router=True,
         )
         tx._command = dep.command
         fixed = WorkerInfo("fixed", "fixed", 8010, ServerRole.CONTEXT)
         await service._on_worker_event(fixed, WatchEventType.SET)
         for name, role in (("A", ServerRole.GENERATION), ("B0", ServerRole.CONTEXT)):
-            identity = dep.instances[name][0].instance_id
+            identity = "instance-" + name
             await service._on_worker_event(
                 WorkerInfo(name, name, 8000, role, identity), WatchEventType.SET
             )
         assert not gen.servers and ctx.servers == ["fixed:8010"]
-        # A different coordinator wins the declaration. The next local placement observes it,
-        # invalidates the static entry of the wrong role and honors the original signed worker.
-        remote = SwitchTransactionCoordinator.for_registration(
-            dep.store, "test", "key", dep.publish
-        )
-        await remote.register_topology(SwitchTopology(groups={"G": dep.group}))
-        await service._refresh_switch_placement()
-        assert ctx.servers == ["fixed:8010"]
-        assert gen.servers == ["A:8000"]
+        await tx.register_topology(SwitchTopology(groups={"G": dep.group}))
+        assert ctx.servers == ["fixed:8010"] and not gen.servers
+        assert service._switch_registrations["A:8000"]["A"].instance_id == "instance-A"
         assert tx.groups == {"G": dep.group}
 
     asyncio.run(run())
 
 
 def test_signed_http_two_coordinators_and_etcd_takeover(tmp_path):
-    import json
     import secrets
     import subprocess
 
@@ -603,7 +540,14 @@ def test_signed_http_two_coordinators_and_etcd_takeover(tmp_path):
         # Each owner opens its own independent etcd connection, without an attached topology.
         def owner():
             dep.store = Etcd3ClusterStorage(uri, "switch-test")
-            dep.tx = SwitchTransactionCoordinator({}, dep.store, "test", dep.command, dep.publish)
+            dep.tx = SwitchTransactionCoordinator(
+                {},
+                dep.store,
+                "test",
+                dep.command,
+                dep.publish,
+                measure_capacity=dep.measure_capacity,
+            )
             app = FastAPI()
             mount_switch_routes(app, dep.tx, secret)
             return httpx.AsyncClient(
@@ -630,6 +574,19 @@ def test_signed_http_two_coordinators_and_etcd_takeover(tmp_path):
                     break
                 except OSError:
                     await asyncio.sleep(0.025)
+            first_router = Etcd3ClusterStorage(uri, "switch-test")
+            next_router = Etcd3ClusterStorage(uri, "switch-test")
+            await first_router.acquire_routing_lease("test")
+            first_router.check_routing_lease()
+            with pytest.raises(RuntimeError, match="Another coordinator"):
+                await next_router.acquire_routing_lease("test")
+            await first_router.release_routing_lease()
+            with pytest.raises(ValueError, match="lease expired"):
+                first_router.check_routing_lease()
+            await next_router.acquire_routing_lease("test")
+            assert not await first_router.compare_and_swap("fenced", 0, "old")
+            assert await next_router.compare_and_swap("fenced", 0, "new")
+            await next_router.release_routing_lease()
             path = "/switch/topology"
             assert (await first.get(path)).status_code == 401
             assert (await get(first, path)).status_code == 404
@@ -637,7 +594,9 @@ def test_signed_http_two_coordinators_and_etcd_takeover(tmp_path):
             assert (await post(first, path, {"groups": {}})).status_code == 422
             assert (await post(first, path, {**topology, "policy": {"G": {}}})).status_code == 422
             other = json.loads(json.dumps(topology))
-            other["groups"]["G"]["reserve_bytes"] += 1
+            other["groups"]["G"]["supervisor_address"] = None
+            assert (await post(first, path, other)).status_code == 422
+            other["groups"]["G"]["supervisor_address"] = "other:9200"
             async with owner() as rival:
                 declarations = await asyncio.gather(
                     post(first, path, topology), post(rival, path, other)
@@ -646,8 +605,8 @@ def test_signed_http_two_coordinators_and_etcd_takeover(tmp_path):
                 accepted = topology if declarations[0].status_code == 200 else other
                 stored = (await get(first, path)).json()
                 assert (
-                    stored["groups"]["G"]["reserve_bytes"]
-                    == accepted["groups"]["G"]["reserve_bytes"]
+                    stored["groups"]["G"]["supervisor_address"]
+                    == accepted["groups"]["G"]["supervisor_address"]
                 )
                 # Explicit defaults and omitted defaults identify the same declaration.
                 accepted["groups"]["G"].pop("timeout_seconds")
@@ -660,32 +619,29 @@ def test_signed_http_two_coordinators_and_etcd_takeover(tmp_path):
                 ).status_code == 404
                 assert (await get(rival, status)).json() == before
             await dep.setup()
-            assert (await dep.tx.placement_versions())["G"] > 0
             plan = (await dep.plan(("A",), dep.standbys)).model_dump(mode="json")
             assert (await first.post("/switch", json=plan)).status_code == 401
+            spare = dep.free.copy()
+            dep.free = dict.fromkeys(spare, 0)
             async with owner() as competitor:
                 replies = await asyncio.gather(
                     post(first, "/switch", plan),
                     post(competitor, "/switch", {**plan, "operation_id": "racing"}),
                 )
-            assert sorted(r.status_code for r in replies) == [200, 409]
-            winner = next(r.json() for r in replies if r.status_code == 200)
+            assert all(r.status_code == 409 for r in replies)
+            assert sum("per-GPU requirement" in r.text for r in replies) == 1
+            winner = (await get(first, status)).json()
             assert winner["phase"] == "CHECK_CAPACITY"
             assert (
-                await post(first, "/switch/fleet_exited", exit_report(winner))
+                await post(first, "/switch/fleet_exited", {**exit_report(winner), "instances": {}})
             ).status_code == 409
         async with owner() as restarted:
             dep.failure = ("after", "B1", "wake")
-            body = {
-                "group": "G",
-                "operation_id": winner["plan"]["operation_id"],
-                "revision": winner["revision"],
-                "free": dep.free,
-            }
-            assert (await post(restarted, "/switch/capacity", body)).status_code == 409
+            dep.free = spare
+            assert (await post(restarted, "/switch", winner["plan"])).status_code == 409
         async with owner() as replacement:
             dep.failure = None
-            result = await post(replacement, "/switch/resume/G", {})
+            result = await post(replacement, "/switch", winner["plan"])
             assert result.status_code == 200
             assert result.json()["phase"] == "COMMITTED"
             assert set(result.json()["active"]) == set(dep.standbys)
@@ -716,7 +672,7 @@ def test_signed_http_two_coordinators_and_etcd_takeover(tmp_path):
             assert (await post(fresh, cleanup, report)).status_code == 409
             state = await dep.tx.status("G")
             permit = await dep.tx.reserve_launch(
-                "G", "B1", state["revision"], "new-launch", dep.free, {"A": None, "B1": None}
+                "G", "B1", state["revision"], "new-launch", {"GPU-1": 100}
             )
             state = await dep.tx.status("G")
             pending = exit_report(state)

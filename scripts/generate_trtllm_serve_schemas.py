@@ -253,18 +253,6 @@ def _launch_rules() -> list[dict]:
         *_dwdp_launch_rules(),
         *_encoder_parallel_launch_rules(),
         {
-            "if": _is_set_to(
-                "sleep_config",
-                {"type": "object", **_is_set_to("immutable_weights", {"const": True})},
-            ),
-            "then": {
-                "properties": {
-                    "ray_worker_extension_cls": {"type": "null"},
-                    "moe_config": {"properties": {"load_balancer": {"type": "null"}}},
-                }
-            },
-        },
-        {
             "if": _is_set_to("kv_cache_config", defer),
             "then": {
                 "properties": {

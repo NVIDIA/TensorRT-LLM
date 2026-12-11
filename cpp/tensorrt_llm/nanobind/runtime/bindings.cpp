@@ -148,17 +148,16 @@ void initBindings(nb::module_& m)
     m.def(
         "push_virtual_memory_allocator",
         [](std::string const& tag, tr::CudaVirtualMemoryAllocator::RestoreMode mode, uintptr_t stream,
-            std::string diskDirectory, bool immutable)
+            std::string diskDirectory)
         {
             static_assert(sizeof(uintptr_t) == sizeof(cudaStream_t));
             tr::pushVirtualMemoryAllocator(tag, mode,
                 std::make_shared<tr::CudaStream>(
                     reinterpret_cast<cudaStream_t>(stream), tensorrt_llm::common::getDevice(), false),
-                std::move(diskDirectory), immutable);
+                std::move(diskDirectory));
         },
         nb::arg("tag"), nb::arg("mode"), nb::arg("stream"), nb::arg("disk_backup_dir") = "",
-        nb::arg("immutable") = false, "Push a virtual memory allocator onto the allocator stack.",
-        nb::call_guard<nb::gil_scoped_release>());
+        "Push a virtual memory allocator onto the allocator stack.", nb::call_guard<nb::gil_scoped_release>());
 
     m.def("pop_virtual_memory_allocator", &tr::popVirtualMemoryAllocator,
         "Pop the top virtual memory allocator from the allocator stack", nb::call_guard<nb::gil_scoped_release>());

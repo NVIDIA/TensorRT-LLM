@@ -2519,40 +2519,6 @@
         {
           "if": {
             "properties": {
-              "sleep_config": {
-                "properties": {
-                  "immutable_weights": {
-                    "const": true
-                  }
-                },
-                "required": [
-                  "immutable_weights"
-                ],
-                "type": "object"
-              }
-            },
-            "required": [
-              "sleep_config"
-            ]
-          },
-          "then": {
-            "properties": {
-              "moe_config": {
-                "properties": {
-                  "load_balancer": {
-                    "type": "null"
-                  }
-                }
-              },
-              "ray_worker_extension_cls": {
-                "type": "null"
-              }
-            }
-          }
-        },
-        {
-          "if": {
-            "properties": {
               "kv_cache_config": {
                 "properties": {
                   "defer_generation_only_release": {
@@ -10673,12 +10639,6 @@
           },
           "title": "Disk Backup Dir"
         },
-        "immutable_weights": {
-          "default": false,
-          "description": "Back up explicitly tagged model weights only once. Requires fixed weights for the worker lifetime.",
-          "title": "Immutable Weights",
-          "type": "boolean"
-        },
         "restore_modes": {
           "additionalProperties": {
             "enum": [
@@ -11898,40 +11858,6 @@
             "not": {
               "const": true
             }
-          }
-        }
-      }
-    },
-    {
-      "if": {
-        "properties": {
-          "sleep_config": {
-            "properties": {
-              "immutable_weights": {
-                "const": true
-              }
-            },
-            "required": [
-              "immutable_weights"
-            ],
-            "type": "object"
-          }
-        },
-        "required": [
-          "sleep_config"
-        ]
-      },
-      "then": {
-        "properties": {
-          "moe_config": {
-            "properties": {
-              "load_balancer": {
-                "type": "null"
-              }
-            }
-          },
-          "ray_worker_extension_cls": {
-            "type": "null"
           }
         }
       }

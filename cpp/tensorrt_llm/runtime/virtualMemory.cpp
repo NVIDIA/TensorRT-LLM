@@ -193,7 +193,6 @@ IBuffer::UniquePtr OffloadConfigurator::detachHostBackup()
     {
         TLLM_CU_CHECK(cuStreamSynchronize(mStream));
     }
-    mBackupValid = false;
     return std::move(mBackedStorage);
 }
 
@@ -205,7 +204,6 @@ void OffloadConfigurator::setup(CUmemGenericAllocationHandle)
         {
             TLLM_CU_CHECK(cuMemcpyHtoD_v2(mAddress, mBackedStorage->data(), mSize));
             mBackedStorage.reset();
-            mBackupValid = false;
         }
         else
         {
@@ -218,14 +216,6 @@ void OffloadConfigurator::teardown(CUmemGenericAllocationHandle, bool destructin
 {
     if (destructing)
     {
-        mBackupValid = false;
-        return;
-    }
-
-    if (mReadOnly && mBackupValid && mBackedStorage != nullptr)
-    {
-        // A failed materialize can roll this allocation back while its restore copy is still queued.
-        TLLM_CU_CHECK(cuStreamSynchronize(mStream));
         return;
     }
 
@@ -239,19 +229,16 @@ void OffloadConfigurator::teardown(CUmemGenericAllocationHandle, bool destructin
         }
     }
     // We have to synchronize here, or the memory may be unmapped before the copy operation.
-    mBackupValid = false;
-    TLLM_CU_CHECK(cuMemcpyDtoH_v2(mBackedStorage->data(), mAddress, mSize));
-    mBackupValid = true;
+    TLLM_CU_CHECK_FREE_RESOURCE(cuMemcpyDtoH_v2(mBackedStorage->data(), mAddress, mSize));
 }
 
 #ifdef __linux__
 DiskOffloadConfigurator::DiskOffloadConfigurator(
-    CUdeviceptr address, size_t size, std::string const& directory, CUstream stream, bool readOnly)
+    CUdeviceptr address, size_t size, std::string const& directory, CUstream stream)
     : mAddress(address)
     , mSize(size)
     , mDiskSize(((size + kDiskAlignment - 1) / kDiskAlignment) * kDiskAlignment)
     , mStream(stream)
-    , mReadOnly(readOnly)
 {
     TLLM_CHECK_WITH_INFO(!directory.empty(), "DISK backing requires a backup directory");
     mFd = ::open(directory.c_str(), O_TMPFILE | O_RDWR | O_DIRECT | O_EXCL | O_CLOEXEC, 0600);
@@ -304,7 +291,7 @@ void DiskOffloadConfigurator::closeBackingFile() noexcept
 
 void DiskOffloadConfigurator::teardown(CUmemGenericAllocationHandle, bool destructing)
 {
-    if (destructing || (mReadOnly && mBackupValid))
+    if (destructing)
     {
         return;
     }
@@ -630,7 +617,6 @@ void CudaVirtualMemoryAllocator::allocate(Pointer* ptr, std::size_t n, int devic
     configurators.push_back(std::make_unique<UnicastConfigurator>(address, alignedSize,
         CUmemAccessDesc{CUmemLocation{CU_MEM_LOCATION_TYPE_DEVICE, {device}}, CU_MEM_ACCESS_FLAGS_PROT_READWRITE}));
 
-    bool const readOnly = mConfig->mImmutable;
     switch (mConfig->mMode)
     {
     case NONE: break;
@@ -638,17 +624,17 @@ void CudaVirtualMemoryAllocator::allocate(Pointer* ptr, std::size_t n, int devic
         configurators.push_back(std::make_unique<MemsetConfigurator>(address, n, 0, mConfig->mBackStream->get()));
         break;
     case CPU:
-        configurators.push_back(std::make_unique<OffloadConfigurator>(
-            address, n, MemoryType::kCPU, mConfig->mBackStream->get(), false, readOnly));
+        configurators.push_back(
+            std::make_unique<OffloadConfigurator>(address, n, MemoryType::kCPU, mConfig->mBackStream->get()));
         break;
     case PINNED:
-        configurators.push_back(std::make_unique<OffloadConfigurator>(
-            address, n, MemoryType::kPINNED, mConfig->mBackStream->get(), false, readOnly));
+        configurators.push_back(
+            std::make_unique<OffloadConfigurator>(address, n, MemoryType::kPINNED, mConfig->mBackStream->get()));
         break;
     case DISK:
 #ifdef __linux__
         configurators.push_back(std::make_unique<DiskOffloadConfigurator>(
-            address, n, mConfig->mDiskDirectory, mConfig->mBackStream->get(), readOnly));
+            address, n, mConfig->mDiskDirectory, mConfig->mBackStream->get()));
         break;
 #else
         TLLM_THROW("DISK backing requires Linux direct I/O");
@@ -702,15 +688,15 @@ CudaVirtualMemoryAllocator getVirtualMemoryAllocator()
 void pushVirtualMemoryAllocator(
     std::string const& tag, CudaVirtualMemoryAllocator::RestoreMode mode, std::shared_ptr<CudaStream> backStream)
 {
-    pushVirtualMemoryAllocator(tag, mode, std::move(backStream), {}, false);
+    pushVirtualMemoryAllocator(tag, mode, std::move(backStream), {});
 }
 
 void pushVirtualMemoryAllocator(std::string const& tag, CudaVirtualMemoryAllocator::RestoreMode mode,
-    std::shared_ptr<CudaStream> backStream, std::string diskDirectory, bool immutable)
+    std::shared_ptr<CudaStream> backStream, std::string diskDirectory)
 {
     std::unique_lock lock(sConfMutex);
-    sCurrentConf.swap(sConfStack.emplace_back(std::make_shared<AllocConf>(
-        getVirtualMemoryManager(), tag, mode, backStream, std::move(diskDirectory), immutable)));
+    sCurrentConf.swap(sConfStack.emplace_back(
+        std::make_shared<AllocConf>(getVirtualMemoryManager(), tag, mode, backStream, std::move(diskDirectory))));
 }
 
 void popVirtualMemoryAllocator()

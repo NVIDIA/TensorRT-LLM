@@ -5,7 +5,6 @@
 import copy
 import json
 import os
-import secrets
 import threading
 import time
 import uuid
@@ -37,7 +36,6 @@ _ALLOWED_PHASES = {
     "cancel_drain": {"SERVING", "DRAINED", "DRAINING"},
     "sleep": {"DRAINED"},
     "wake": {"PARKED"},
-    "probe": {"RUNTIME_READY"},
     "activate": {"RUNTIME_READY"},
     "finish": {"SERVING", "PARKED", "RUNTIME_READY"},
 }
@@ -53,7 +51,7 @@ def _command_parameters(action: str, payload: dict) -> tuple[float, list[str] | 
     allowed = set(ids)
     if action in {"sleep", "wake"}:
         allowed.add("tags")
-    if action in {"drain", "probe", "sleep", "wake"}:
+    if action in {"drain", "sleep", "wake"}:
         allowed.add("timeout_seconds")
     if payload.keys() - allowed:
         raise ValueError("Unexpected standby command fields.")
@@ -95,16 +93,6 @@ class StandbyInstance:
         self.closed = role == "standby"
         self.phase = "RUNTIME_READY" if self.closed else "SERVING"
         self.restore_phase = self.phase
-        self.probed = False
-        self.validation = None
-        profile = os.getenv("TRTLLM_STANDBY_PROBE")
-        if profile:
-            from .checkpoint import GenerationValidation
-
-            self.validation = GenerationValidation.model_validate_json(profile)
-        self.permit: str | None = None
-        self.probe_secret: str | None = None
-        self.probe_deadline = 0.0
         self.active_command: str | None = None
         self.drain: Future | None = None
         self.remaining: int | None = None
@@ -135,8 +123,6 @@ class StandbyInstance:
             and not self.closed
             and self.queue._checkpoint_session is None,
             "transport_ready": memory == "running" and self.phase in {"SERVING", "RUNTIME_READY"},
-            "probe_required": self.validation is not None,
-            "probe_passed": self.probed,
             "remaining_count": self.remaining,
             "last_error": self.last_error,
             "mutation_started": self.mutated,
@@ -145,18 +131,12 @@ class StandbyInstance:
             **self.backup,
         }
 
-    def admit(self, requests: list) -> None:
-        """Consume a single private permit under the queue's enqueue lock."""
+    def check_admission(self) -> None:
+        """Check the managed gate while holding the queue's enqueue lock."""
         if self.phase == "FAILED" or self.queue.admission_state.value == "failed":
             raise RuntimeError(ADMISSION_FAILED)
-        if (
-            len(requests) != 1
-            or self.permit is None
-            or time.monotonic() >= self.probe_deadline
-            or getattr(requests[0], "py_checkpoint_validation_token", None) != self.permit
-        ):
+        if self.closed:
             raise StandbyAdmissionError(ADMISSION_CLOSED)
-        self.permit = None
 
     def check_memory_owner(self) -> None:
         if (self.bound or self.closed) and not getattr(self.thread, "authorized", False):
@@ -181,23 +161,6 @@ class StandbyInstance:
         self.closed = self.phase != "SERVING"
         self.remaining = None
 
-    def _complete_probe(self, payload: dict) -> dict:
-        if (
-            payload.get("command_id") != self.active_command
-            or self.probe_secret is None
-            or payload.get("secret") != self.probe_secret
-        ):
-            raise StandbyConflictError("Stale standby probe completion.")
-        self.probed = (
-            self.permit is None
-            and time.monotonic() < self.probe_deadline
-            and self.validation is not None
-            and payload.get("output_ids") == self.validation.expected_token_ids
-        )
-        self.permit = self.probe_secret = None
-        self.last_error = None if self.probed else "Private inference probe failed."
-        return self._finish_command()
-
     def _record_executor_failure(self, worker: "BaseWorker") -> bool:
         error = getattr(worker.engine, "execution_error", None)
         if self.queue.active and error is None:
@@ -212,12 +175,6 @@ class StandbyInstance:
                 if action == "status":
                     return self.snapshot()
                 raise StandbyConflictError(self.last_error)
-            if action == "_complete_probe":
-                return self._complete_probe(payload)
-            if self.probe_secret is not None and time.monotonic() >= self.probe_deadline:
-                self.permit = self.probe_secret = None
-                self.last_error = "Private inference probe timed out."
-                self._finish_command()
             if action == "status":
                 return self.snapshot()
             timeout, tags = _command_parameters(action, payload)
@@ -262,7 +219,6 @@ class StandbyInstance:
                     raise StandbyConflictError("Standby revision cannot acquire this instance.")
                 if self.queue.admission_state.value == "parked":
                     self.phase, self.closed = "PARKED", True
-                self.probed = False
                 self.operation, self.revision, self.bound = op, revision, True
                 self.history.clear()
                 self.restore_phase = self.phase
@@ -274,11 +230,9 @@ class StandbyInstance:
             if self.phase not in _ALLOWED_PHASES[action]:
                 raise StandbyConflictError(f"Cannot {action} during {self.phase}.")
             if action == "activate" and (
-                self.queue.admission_state.value != "running"
-                or self.queue._parked_tags
-                or (self.validation is not None and not self.probed)
+                self.queue.admission_state.value != "running" or self.queue._parked_tags
             ):
-                raise StandbyConflictError("Activation requires resident, validated resources.")
+                raise StandbyConflictError("Activation requires resident resources.")
             if action == "cancel_drain" and self.mutated:
                 raise StandbyConflictError("Cannot undo a committed memory mutation.")
             if (
@@ -287,8 +241,6 @@ class StandbyInstance:
                 and (self.last_error or self.mutated)
             ):
                 raise StandbyConflictError("Unactivated target cannot release its operation.")
-            if action == "probe" and self.validation is None:
-                raise StandbyConflictError("No private probe is configured.")
             if action == "wake" and tags is not None and not set(tags) <= self.queue._parked_tags:
                 raise StandbyConflictError("Wake requested tags that are not parked.")
             self.active_command, self.current_key = cmd, key
@@ -304,19 +256,9 @@ class StandbyInstance:
             if action == "activate":
                 self.phase, self.closed = "SERVING", False
                 return self._finish_command()
-            if action == "probe":
-                self.probed = False
-                self.probe_secret = self.permit = secrets.token_urlsafe()
-                self.probe_deadline = time.monotonic() + timeout
-                return {
-                    **self.snapshot(),
-                    "_probe_token": self.permit,
-                    "_validation": self.validation.model_dump(mode="json"),
-                }
             previously_mutated = self.mutated
             drain = self.drain = Future() if action == "drain" else None
             self.closed = True
-            self.probed = False
             if action == "wake" and tags is None:
                 tags = sorted(self.queue._parked_tags)
             self.phase = {"drain": "DRAINING", "sleep": "PARKING", "wake": "WAKING"}[action]

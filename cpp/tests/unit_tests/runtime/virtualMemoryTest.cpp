@@ -282,7 +282,7 @@ TEST_F(VirtualMemoryTest, DiskBackupPaddingShortReadAndCleanup)
         ASSERT_EQ(::ftruncate(fd, 0), 0);
         EXPECT_THROW(backup.setup({}), std::exception);
 
-        // /dev/full provides a deterministic ENOSPC during the next mutable save.
+        // /dev/full provides a deterministic ENOSPC during the next save.
         int const full = ::open("/dev/full", O_WRONLY | O_CLOEXEC);
         ASSERT_GE(full, 0);
         ASSERT_EQ(::dup2(full, fd), fd);
@@ -295,42 +295,14 @@ TEST_F(VirtualMemoryTest, DiskBackupPaddingShortReadAndCleanup)
 }
 #endif
 
-TEST_F(VirtualMemoryTest, DetachedImmutableHostBackupIsRecreated)
-{
-    auto buffer = BufferManager::gpuSync(1);
-    auto const pointer = reinterpret_cast<CUdeviceptr>(buffer->data());
-    CudaStream stream;
-    OffloadConfigurator backup(pointer, 1, MemoryType::kCPU, stream.get(), false, true);
-    auto save = [&](uint8_t value)
-    {
-        TLLM_CU_CHECK(cuMemsetD8(pointer, value, 1));
-        backup.teardown({}, false);
-    };
-    auto readBack = [&]()
-    {
-        backup.setup({});
-        stream.synchronize();
-        uint8_t value{};
-        TLLM_CU_CHECK(cuMemcpyDtoH(&value, pointer, 1));
-        return value;
-    };
-    save(17);
-    save(29);
-    EXPECT_EQ(readBack(), 17);
-    EXPECT_NE(backup.detachHostBackup(), nullptr);
-    save(29);
-    EXPECT_EQ(readBack(), 29);
-}
-
-static void checkHostBackupFence(MemoryType backing, bool immutable)
+TEST_P(VirtualMemoryOffloadConfigurator, DetachWaitsForRestoreStream)
 {
     using namespace std::chrono_literals;
     std::size_t constexpr kSize = 4 * 1024 * 1024;
     std::uint8_t constexpr kValue = 42;
     auto buffer = BufferManager::gpuSync(kSize);
     CudaStream stream;
-    OffloadConfigurator configurator(
-        reinterpret_cast<CUdeviceptr>(buffer->data()), kSize, backing, stream.get(), false, immutable);
+    OffloadConfigurator configurator(reinterpret_cast<CUdeviceptr>(buffer->data()), kSize, GetParam(), stream.get());
     EXPECT_EQ(configurator.detachHostBackup(), nullptr);
     EXPECT_EQ(configurator.hostBackupBytes(), 0U);
     TLLM_CUDA_CHECK(cudaMemset(buffer->data(), kValue, kSize));
@@ -378,11 +350,6 @@ static void checkHostBackupFence(MemoryType backing, bool immutable)
             {
                 TLLM_CU_CHECK(cuCtxSetCurrent(context));
                 detachStarted.set_value();
-                if (immutable)
-                {
-                    configurator.teardown({}, false);
-                    return IBuffer::UniquePtr{};
-                }
                 return configurator.detachHostBackup();
             });
         ASSERT_EQ(detachStarted.get_future().wait_for(5s), std::future_status::ready);
@@ -390,11 +357,6 @@ static void checkHostBackupFence(MemoryType backing, bool immutable)
         EXPECT_EQ(detached.wait_for(100ms), std::future_status::timeout);
     }
     auto backup = detached.get();
-    if (immutable)
-    {
-        EXPECT_EQ(backup, nullptr);
-        backup = configurator.detachHostBackup();
-    }
     ASSERT_NE(backup, nullptr);
     EXPECT_EQ(backup->data(), backupAddress);
     EXPECT_EQ(configurator.mBackedStorage, nullptr);
@@ -403,16 +365,6 @@ static void checkHostBackupFence(MemoryType backing, bool immutable)
     std::vector<std::uint8_t> restored(kSize);
     TLLM_CUDA_CHECK(cudaMemcpy(restored.data(), buffer->data(), kSize, cudaMemcpyDeviceToHost));
     EXPECT_TRUE(std::all_of(restored.begin(), restored.end(), [](auto value) { return value == kValue; }));
-}
-
-TEST_P(VirtualMemoryOffloadConfigurator, DetachWaitsForRestoreStream)
-{
-    checkHostBackupFence(GetParam(), false);
-}
-
-TEST_P(VirtualMemoryOffloadConfigurator, ImmutableReleaseWaitsForRestoreStream)
-{
-    checkHostBackupFence(GetParam(), true);
 }
 
 // Test CUDAVirtualMemoryChunk calls creator and configurators in correct order

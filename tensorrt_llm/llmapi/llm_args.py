@@ -5754,12 +5754,6 @@ class SleepConfig(StrictBaseModel):
         "Local direct-I/O directory for DISK backups and preserved allocations inside discard scopes.",
     )
 
-    immutable_weights: bool = Field(
-        default=False,
-        description=
-        "Back up explicitly tagged model weights only once. Requires fixed weights for the worker lifetime.",
-    )
-
     @model_validator(mode="after")
     def _validate_disk_backing(self) -> "SleepConfig":
         from tensorrt_llm._torch.virtual_memory import RestoreMode
@@ -11075,16 +11069,6 @@ class TorchLlmArgs(BaseLlmArgs):
                 "because load-balancer device state is not included in the "
                 "committed GMS layout. Disable moe_config.load_balancer or "
                 "use LoadFormat.AUTO.")
-        return self
-
-    @model_validator(mode="after")
-    def validate_immutable_sleep_weights(self) -> "TorchLlmArgs":
-        if (self.sleep_config and self.sleep_config.immutable_weights
-                and (self.ray_worker_extension_cls is not None
-                     or self.moe_config.load_balancer is not None)):
-            raise ValueError(
-                "Immutable weights require a worker without weight-update extensions or MoE load balancing"
-            )
         return self
 
     @model_validator(mode="after")

@@ -92,7 +92,6 @@ def _scope(
     mode: RestoreMode = RestoreMode.NONE,
     *,
     disk_backup_dir: str | None = None,
-    immutable: bool = False,
 ) -> Generator[_MultiPoolProxy, None, None]:
     """A context manager that routes allocations to virtual memory allocator
     using given tag and backed mode.  Supports nesting.
@@ -104,9 +103,6 @@ def _scope(
     # TODO(ytong): Remove these ugly code after we upgrade to PyTorch 2.10,
     #  which natively supports MemPool nesting:
     #  https://github.com/pytorch/pytorch/commit/d038b0130ec7c20ebcac219301292fd8e98a1ace
-    if immutable and tag not in ("model_weights", "draft_model_weights"):
-        raise ValueError(
-            "Only model weight allocations can be declared immutable")
     if _pool_stack:
         parent_ctx, parent_proxy, _ = _pool_stack[-1]
         if disk_backup_dir is None:
@@ -118,7 +114,7 @@ def _scope(
     try:
         stream = torch.cuda.current_stream()
         push_virtual_memory_allocator(tag, mode, stream.cuda_stream,
-                                      disk_backup_dir or "", immutable)
+                                      disk_backup_dir or "")
         pushed_allocator = True
 
         proxy = _MultiPoolProxy(tag, mode, disk_backup_dir)

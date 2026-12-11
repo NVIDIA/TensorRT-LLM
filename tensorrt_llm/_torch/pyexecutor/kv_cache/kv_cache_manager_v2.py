@@ -125,7 +125,6 @@ from tensorrt_llm.runtime.kv_cache_manager_v2 import (
     SsmLayerConfig,
     SwaScratchReuseConfig,
     TokenIdExt,
-    _introspection,
     _KVCache,
     exact_div,
     gen_multimodal_cache_key_tokens,
@@ -1377,8 +1376,16 @@ def _derive_request_windows_from_layer_types(
 
 
 def _gpu_alloc_granularity(quota: int) -> int:
-    """Use the physical allocation unit chosen by the native GPU pool."""
-    return _introspection.tier_allocation_granularity(CacheTier.GPU_MEM, quota)
+    """GPU pool allocation granularity for a given quota.
+
+    Mirrors ``CacheLevelManager::cacheTierGranularity`` (storageManager.cpp):
+    2 MiB physical chunks, doubled up to 32 MiB as the quota grows past
+    multiples of 1 GiB.
+    """
+    page = 2 << 20
+    ratio = quota // (page * 512)
+    exponent = 0 if ratio == 0 else min(4, int(math.log2(ratio)))
+    return page << exponent
 
 
 def _get_static_cache_size_layer_components(
@@ -11821,15 +11828,9 @@ class KVCacheManagerV2(BaseResourceManager):
             math.ceil((retained // tokens_per_block) / resume_util) * tokens_per_block * layer_size
             for layer_size, retained, _ in entries
         ]
-        quota = sum(layer_bytes)
-        while quota:
-            granularity = _gpu_alloc_granularity(quota)
-            rounded = sum(pad_up(size, granularity) for size in layer_bytes)
-            # Rounding the pools can move the quota into the next allocation size.
-            if rounded == quota:
-                return quota
-            quota = rounded
-        return None
+        granularity = _gpu_alloc_granularity(sum(layer_bytes))
+        quota = sum(math.ceil(bytes_ / granularity) * granularity for bytes_ in layer_bytes)
+        return quota if quota > 0 else None
 
     def update_forward_resources(
         self, scheduled_batch: ScheduledRequests, *, wait_for_input_copy: Callable[[], None]

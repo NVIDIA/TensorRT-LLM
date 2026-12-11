@@ -3716,6 +3716,7 @@ async def test_coordinator_finish_batch_rejects_invalid_before_dispatch(
         bad_items = [[i, True] for i in range(COORDINATOR_FINISH_BATCH_MAX + 1)]
     coord = SimpleNamespace(
         cluster_storage=None,
+        mount_switch_routes=mock.Mock(),
         finish=mock.AsyncMock(),
         finish_batch=mock.AsyncMock(),
         ctx_router=SimpleNamespace(pooled=False),
@@ -3745,6 +3746,7 @@ async def test_coordinator_finish_batch_boundaries_and_pooled_rejection():
 
     coord = SimpleNamespace(
         cluster_storage=None,
+        mount_switch_routes=mock.Mock(),
         finish=mock.AsyncMock(),
         finish_batch=mock.AsyncMock(),
         ctx_router=SimpleNamespace(pooled=False),

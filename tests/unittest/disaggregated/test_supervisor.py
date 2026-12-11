@@ -13,6 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import asyncio
+import json
 from contextlib import asynccontextmanager
 from copy import deepcopy
 from pathlib import Path
@@ -25,11 +26,12 @@ from aiohttp import web
 from aiohttp.test_utils import TestServer
 from pydantic import ValidationError
 
-from tensorrt_llm.commands import supervisor
+from tensorrt_llm.commands import supervisor, supervisor_control
 from tensorrt_llm.commands.supervisor_config import FleetConfig
 from tensorrt_llm.commands.supervisor_control import worker_control
 from tensorrt_llm.serve.runtime_control_auth import (
     RuntimeControlReplayCache,
+    build_runtime_control_auth_headers,
     validate_runtime_control_request,
 )
 from tensorrt_llm.serve.switch_transaction import (
@@ -87,7 +89,11 @@ def test_named_fleet_compiles_profiles_and_restores_placement(monkeypatch, tmp_p
     active_controls = []
 
     @asynccontextmanager
-    async def worker_control(groups, key, coordinator_url, address=None):
+    async def worker_control(groups, allocations, key, coordinator_url, address=None):
+        assert allocations == {
+            "elastic": {h: inventory[h] for h in ("a", "b")},
+            "resident": {"c": inventory["c"]},
+        }
         active_controls.append(address)
         yield "localhost:9000"
 
@@ -97,7 +103,6 @@ def test_named_fleet_compiles_profiles_and_restores_placement(monkeypatch, tmp_p
     control, deployment, _ = warm.await_args.args
     assert control.url == "http://127.0.0.1:7999"
     lookup.assert_awaited_once_with("/switch/topology")
-    assert set(warm.await_args.kwargs["on_group_ready"]) == {"elastic"}
     elastic = deployment.groups["elastic"]
     assert elastic.primary == ("prefill-0",)
     assert elastic.profiles == {"prefill": ("prefill-0",), "decode": ("decode-0", "decode-1")}
@@ -152,7 +157,7 @@ def test_invalid_fleet_names_and_sizes():
             FleetConfig.model_validate(document)
 
 
-def test_supervisor_dispatches_signed_commands_to_owned_workers() -> None:
+def test_supervisor_dispatches_signed_commands_to_owned_workers(monkeypatch) -> None:
     async def exercise() -> None:
         key = "test-key"
         cache = RuntimeControlReplayCache()
@@ -181,24 +186,63 @@ def test_supervisor_dispatches_signed_commands_to_owned_workers() -> None:
                         parked_tags=("model",),
                     )
                 },
-                reserve_bytes=0,
+                profiles={"prefill": ("prefill-0",)},
                 primary=("prefill-0",),
             )
-            async with worker_control({"elastic": group}, key, "http://127.0.0.1") as endpoint:
-                owner = InstanceClient(key, {address: ("supervisor", endpoint)})
+            allocations = {"elastic": {"localhost": ["GPU-A"]}}
+            reads, closed = [], []
+
+            @asynccontextmanager
+            async def open_reader(nodes):
+                assert nodes == allocations["elastic"]
+                sample = AsyncMock(side_effect=[{"GPU-A": 15}, {"GPU-A": 20}])
+                reads.append(sample)
+                try:
+                    yield sample
+                finally:
+                    closed.append(True)
+
+            monkeypatch.setattr(supervisor_control, "allocation_reader", open_reader)
+            async with worker_control(
+                {"elastic": group}, allocations, key, "http://127.0.0.1"
+            ) as endpoint:
+                owner = InstanceClient(key, {address: endpoint})
                 assert await owner(address, "status", {}) == {"phase": "PARKED"}
                 command = {"operation_id": "switch", "group_revision": 3}
                 assert await owner(address, "bind", command) == command
                 async with aiohttp.ClientSession() as session:
                     async with session.post(f"http://{endpoint}/fleet/command", json={}) as reply:
                         assert reply.status == 401
-                owner.set_endpoints({"unknown:1": ("supervisor", endpoint)})
+                    capacity = "/fleet/capacity"
+                    async with session.post(f"http://{endpoint}{capacity}", json={}) as reply:
+                        assert reply.status == 401
+                    assert not reads
+                    fence = dict(group="elastic", operation_id="op", revision=3)
+                    for group_name, expected in (
+                        ("unknown", 404),
+                        ("elastic", 15),
+                        ("elastic", 20),
+                    ):
+                        payload = {**fence, "group": group_name}
+                        body = json.dumps(payload).encode()
+                        headers = build_runtime_control_auth_headers(key, "POST", capacity, body)
+                        async with session.post(
+                            f"http://{endpoint}{capacity}", data=body, headers=headers
+                        ) as reply:
+                            if group_name == "unknown":
+                                assert reply.status == expected and not reads
+                            else:
+                                assert reply.status == 200
+                                assert await reply.json() == {**fence, "free": {"GPU-A": expected}}
+                    assert len(reads) == 1 and reads[0].await_count == 2
+                unknown = InstanceClient(key, {"unknown:1": endpoint})
                 with pytest.raises(InstanceControlError) as rejected:
-                    await owner("unknown:1", "bind", command)
+                    await unknown("unknown:1", "bind", command)
                 assert rejected.value.status == 404
                 assert calls == [("GET", "/standby/status"), ("POST", "/standby/bind")]
+            assert closed == [True]
             async with worker_control(
-                {"elastic": group}, key, "http://127.0.0.1", endpoint
+                {"elastic": group}, allocations, key, "http://127.0.0.1", endpoint
             ) as restored:
                 assert restored == endpoint
 

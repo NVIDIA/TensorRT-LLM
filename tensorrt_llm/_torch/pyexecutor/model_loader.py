@@ -1299,7 +1299,6 @@ class ModelLoader:
 
     # Loaders built without __init__ keep the process's torch thread count.
     _weight_load_num_threads: Optional[int] = None
-    _immutable_weights: bool = False
 
     def __init__(self,
                  llm_args: TorchLlmArgs,
@@ -1334,8 +1333,6 @@ class ModelLoader:
         self.max_num_tokens = max_num_tokens
         self.max_seq_len = max_seq_len
         self.lora_config = lora_config
-        self._immutable_weights = bool(
-            llm_args.sleep_config and llm_args.sleep_config.immutable_weights)
         self.model_weights_memory_tag = model_weights_memory_tag
         self.model_weights_restore_mode = model_weights_restore_mode
         self._weight_load_num_threads = _weight_load_num_threads()
@@ -1677,8 +1674,7 @@ class ModelLoader:
                 is_meta_init=is_meta_init,
                 load_format=load_format,
                 model_weights_memory_tag=self.model_weights_memory_tag,
-                model_weights_restore_mode=self.model_weights_restore_mode,
-                immutable_weights=self._immutable_weights)
+                model_weights_restore_mode=self.model_weights_restore_mode)
             if weight_pool is not None:
                 self._weight_pool_proxy = weight_pool
 
@@ -1865,11 +1861,9 @@ class ModelLoader:
             None.
 
         Raises:
-            RuntimeError: The worker declared immutable weights, dense DWDP sharded
-                the model's dense weights, or the mapper was not initialized.
+            RuntimeError: Dense DWDP sharded the model's dense weights, or the
+                weight mapper was not initialized.
         """
-        if self._immutable_weights:
-            raise RuntimeError("Cannot reload immutable model weights")
         _reject_dense_dwdp_update(model, "reload weights")
         if self.weight_mapper is None:
             raise RuntimeError(
@@ -1892,11 +1886,9 @@ class ModelLoader:
         """Start an incremental update session on the persistent mapper.
 
         Raises:
-            RuntimeError: The worker declared immutable weights, the mapper was
-                not initialized, or its model uses dense DWDP sharding.
+            RuntimeError: The weight mapper was not initialized, or dense DWDP
+                sharded the dense weights of the model it is bound to.
         """
-        if self._immutable_weights:
-            raise RuntimeError("Cannot update immutable model weights")
         if self.weight_mapper is None:
             raise RuntimeError(
                 "Cannot update weights: weight_mapper was not initialized")

@@ -127,32 +127,6 @@ def test_failed_rank_commit_stays_closed(group):
     assert not q.can_enqueue_request()
 
 
-def test_initial_standby_private_probe_permit_is_one_use(group, monkeypatch):
-    q, _, worker, _ = group
-    monkeypatch.setenv(
-        "TRTLLM_STANDBY_PROBE", '{"prompt_token_ids":[1],"expected_token_ids":[2,3]}'
-    )
-    owner = q.standby = StandbyInstance(q, "standby")
-    bind = {"expected_instance_id": owner.instance_id, "group_revision": 1, "operation_id": "s"}
-    owner.execute(worker, "bind", {**bind, "command_id": "bind"})
-    with pytest.raises(StandbyConflictError):
-        owner.execute(worker, "activate", {**bind, "command_id": "activate"})
-    begin = owner.execute(worker, "probe", {**bind, "command_id": "probe"})
-    token = begin["_probe_token"]
-    req = Mock(py_checkpoint_validation_token=token)
-    q._generate_child_request_ids = Mock(return_value=None)
-    q.enqueue_request(req)
-    with pytest.raises(StandbyAdmissionError):
-        q.enqueue_request(req)
-    with pytest.raises(StandbyConflictError):
-        owner.execute(worker, "_complete_probe", {"command_id": "probe", "secret": "old"})
-    result = owner.execute(
-        worker, "_complete_probe", {"command_id": "probe", "secret": token, "output_ids": [2, 3]}
-    )
-    assert result["probe_passed"] and not result["admission_open"]
-    assert owner.execute(worker, "activate", {**bind, "command_id": "activate"})["admission_open"]
-
-
 def test_drain_poll_waits_for_peer_work_and_local_overlap(group):
     from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
 

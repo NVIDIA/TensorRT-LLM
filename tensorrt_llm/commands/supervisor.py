@@ -19,13 +19,11 @@ import asyncio
 import os
 import signal
 import sys
-from functools import partial
 from pathlib import Path
 
 import aiohttp
 import yaml
 
-from tensorrt_llm.commands.standby_capacity import CapacitySupervisor
 from tensorrt_llm.commands.standby_launch import (
     Control,
     ControlError,
@@ -56,7 +54,7 @@ def _retained_placement(
         placements[group] = {}
         for name, template in definition["templates"].items():
             nodes: dict[str, list[str]] = {}
-            for gpu in template.get("gpu_uuids") or template["cold_bytes"]:
+            for gpu in template["gpu_uuids"]:
                 if gpu not in hosts:
                     raise ValueError(
                         f"Registered instance {name!r} needs GPU {gpu!r} outside the current allocation"
@@ -108,7 +106,7 @@ async def run(model: str, config: Path, coordinator: Control) -> None:
     tags = tuple(tag.value for tag in ExecutorMemoryType if not tag.value.startswith("_no_capture"))
     definitions = {}
     launches = {}
-    watchers = {}
+    allocations = {}
     for group in fleet.instances:
         templates = {}
         launches[group.name] = {}
@@ -131,11 +129,9 @@ async def run(model: str, config: Path, coordinator: Control) -> None:
                 devices[key] = list(dict.fromkeys([*devices.get(key, ()), *gpus]))
         profiles = {profile.name: profile.members() for profile in group.group}
         definitions[group.name] = ResourceGroup(
-            templates=templates, reserve_bytes=0, primary=profiles[group.primary], profiles=profiles
+            templates=templates, primary=profiles[group.primary], profiles=profiles
         )
-        if len(profiles) > 1:
-            watcher = CapacitySupervisor(coordinator, group.name, devices)
-            watchers[group.name] = partial(watcher.run, asyncio.Event())
+        allocations[group.name] = devices
     addresses = (
         {group.get("supervisor_address") for group in registered["groups"].values()}
         if registered
@@ -144,7 +140,11 @@ async def run(model: str, config: Path, coordinator: Control) -> None:
     if len(addresses) > 1:
         raise ValueError("Registered groups refer to different supervisor addresses")
     async with worker_control(
-        definitions, coordinator.key, coordinator.url, address=next(iter(addresses), None)
+        definitions,
+        allocations,
+        coordinator.key,
+        coordinator.url,
+        address=next(iter(addresses), None),
     ) as address:
         topology = SupervisorTopology(
             groups={
@@ -153,7 +153,7 @@ async def run(model: str, config: Path, coordinator: Control) -> None:
             },
             launch=launches,
         )
-        await supervise(coordinator, topology, 1800, on_group_ready=watchers)
+        await supervise(coordinator, topology, 1800)
 
 
 async def _run(args: argparse.Namespace) -> None:

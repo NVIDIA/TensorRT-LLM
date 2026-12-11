@@ -103,11 +103,6 @@ _COLD_PAGE_FORMAT_CASES = [
             False,
         ),
         (generator.SERVE_SCHEMA, {"sleep_config": {"disk_backup_dir": "relative"}}, False),
-        (
-            generator.SERVE_SCHEMA,
-            {"sleep_config": {"immutable_weights": True}, "moe_config": {"load_balancer": {}}},
-            False,
-        ),
         (generator.SERVE_SCHEMA, {"max_batch_size": 8}, True),
         (generator.SERVE_SCHEMA, {"max_batch_szie": 8}, False),
         (generator.SERVE_SCHEMA, {"max_batch_size": "eight"}, False),

@@ -1828,7 +1828,7 @@ class OpenAIServer(_VideoRoutesMixin):
         if not isinstance(self.generator, LLM):
             from tensorrt_llm.executor.standby import StandbyDisabledError
             raise StandbyDisabledError("Standby control requires an LLM.")
-        return self.generator.standby_control(action, payload)
+        return self.generator._standby_control(action, payload)
 
     def _standby_role_configured(self) -> bool:
         if not isinstance(self.generator, LLM):

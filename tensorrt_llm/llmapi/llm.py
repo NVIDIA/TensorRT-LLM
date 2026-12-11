@@ -2373,8 +2373,7 @@ class _TorchLLM(BaseLLM):
             report for reply in replies if reply for report in reply if report
         ]
 
-    @set_api_status("prototype")
-    def standby_control(self, action: str, payload: dict) -> dict:
+    def _standby_control(self, action: str, payload: dict) -> dict:
         """Read or change this live MPI instance's managed placement state."""
         from tensorrt_llm.executor.standby import (STANDBY_ACTIONS,
                                                    StandbyConflictError,
@@ -2386,38 +2385,15 @@ class _TorchLLM(BaseLLM):
             raise StandbyDisabledError(
                 "Standby controls require an MPI worker group.")
 
-        def dispatch(operation: str, body: dict) -> dict:
-            reply, = self._collective_rpc("standby_control",
-                                          args=(operation, body))
-            errors = {
-                "conflict": StandbyConflictError,
-                "disabled": StandbyDisabledError,
-                "invalid": ValueError
-            }
-            if "_error" in reply:
-                raise errors[reply["_error"]](reply["message"])
-            return reply
-
-        reply = dispatch(action, payload)
-        token = reply.pop("_probe_token", None)
-        if token is None:
-            return reply
-        from tensorrt_llm.executor.checkpoint import GenerationValidation
-        from tensorrt_llm.serve.checkpoint import ExecutorCheckpointBackend
-
-        validation = GenerationValidation.model_validate(reply["_validation"])
-        completion = {"command_id": payload["command_id"], "secret": token}
-        try:
-            completion["output_ids"] = ExecutorCheckpointBackend(self).generate(
-                validation, token, payload.get("timeout_seconds", 60))
-        except (RuntimeError, TimeoutError, ValueError) as error:
-            logger.warning(f"Standby private inference probe failed: {error}")
-        try:
-            return dispatch("_complete_probe", completion)
-        except StandbyConflictError:
-            # Health polling can expire this command while the frontend is
-            # cancelling a timed-out request. Read its fenced, cached result.
-            return dispatch(action, payload)
+        reply, = self._collective_rpc("standby_control", args=(action, payload))
+        errors = {
+            "conflict": StandbyConflictError,
+            "disabled": StandbyDisabledError,
+            "invalid": ValueError
+        }
+        if "_error" in reply:
+            raise errors[reply["_error"]](reply["message"])
+        return reply
 
     @set_api_status("prototype")
     def get_memory_status(self) -> RuntimeMemoryStatus:

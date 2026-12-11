@@ -17,26 +17,13 @@
 
 import asyncio
 import json
-import logging
 import re
-from collections.abc import Awaitable, Callable
 from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
-from urllib.parse import quote
 from uuid import uuid4
 
-import aiohttp
-
 from . import standby_nvml
-from .standby_launch import (
-    Control,
-    ControlError,
-    _host_key,
-    _node_command,
-    confirm_sampled_capacity,
-)
-
-logger = logging.getLogger(__name__)
+from .standby_launch import _host_key, _node_command
 
 
 @asynccontextmanager
@@ -149,62 +136,3 @@ async def allocation_reader(allocation: dict[str, list[str]]):
             return free
 
         yield measure
-
-
-class CapacitySupervisor:
-    def __init__(self, control: Control, group: str, allocation: dict[str, list[str]]) -> None:
-        self.control = control
-        self.group = group
-        self.allocation = _allocation(allocation)
-
-    async def reconcile(self, measure_free: Callable[[], Awaitable[dict[str, int]]]) -> None:
-        state = await self.control.call(f"/switch/status/{quote(self.group, safe='')}")
-        if state["phase"] == "CHECK_CAPACITY":
-            if (
-                state["plan"]["group"] != self.group
-                or state["plan"]["expected_revision"] + 1 != state["revision"]
-            ):
-                raise RuntimeError("The parked plan does not own the reported group revision")
-            await confirm_sampled_capacity(self.control, self.group, state, measure_free)
-
-    async def run(self, stop: asyncio.Event) -> None:
-        if stop.is_set():
-            return
-        watcher = asyncio.create_task(self._watch())
-        stopping = asyncio.create_task(stop.wait())
-        try:
-            done, _ = await asyncio.wait((watcher, stopping), return_when=asyncio.FIRST_COMPLETED)
-            if watcher in done:
-                watcher.result()
-        finally:
-            watcher.cancel()
-            stopping.cancel()
-            await asyncio.gather(watcher, stopping, return_exceptions=True)
-
-    async def _watch(self) -> None:
-        delay = 0.5
-        while True:
-            try:
-                async with allocation_reader(self.allocation) as measure:
-                    while True:
-                        try:
-                            await self.reconcile(measure)
-                            delay = 0.5
-                        except (
-                            aiohttp.ClientError,
-                            ControlError,
-                            TimeoutError,
-                            RuntimeError,
-                        ) as exc:
-                            # Losing a race or an HTTP reply cannot authorize another revision.
-                            logger.warning(
-                                "Capacity confirmation for %s awaits reconciliation: %s",
-                                self.group,
-                                exc,
-                            )
-                            delay = min(10.0, 2 * delay)
-                        await asyncio.sleep(delay)
-            except (OSError, TimeoutError) as exc:
-                logger.warning("Cannot sample allocated GPUs for %s: %s", self.group, exc)
-                delay = min(10.0, 2 * delay)
-                await asyncio.sleep(delay)

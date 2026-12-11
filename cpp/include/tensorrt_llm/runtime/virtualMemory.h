@@ -372,14 +372,12 @@ struct MemsetConfigurator : CUDAVirtualMemoryChunk::Configurator
  */
 struct OffloadConfigurator : CUDAVirtualMemoryChunk::Configurator
 {
-    OffloadConfigurator(CUdeviceptr address, size_t size, MemoryType backType, CUstream stream, bool ondemand = false,
-        bool readOnly = false)
+    OffloadConfigurator(CUdeviceptr address, size_t size, MemoryType backType, CUstream stream, bool ondemand = false)
         : mAddress(address)
         , mSize(size)
         , mBackType(backType)
         , mStream(stream)
         , mOndemand(ondemand)
-        , mReadOnly(readOnly)
     {
     }
 
@@ -397,8 +395,6 @@ struct OffloadConfigurator : CUDAVirtualMemoryChunk::Configurator
     MemoryType mBackType;
     CUstream mStream;
     bool mOndemand;
-    bool mReadOnly{false};
-    bool mBackupValid{false};
 
     IBuffer::UniquePtr mBackedStorage;
 };
@@ -409,8 +405,7 @@ struct OffloadConfigurator : CUDAVirtualMemoryChunk::Configurator
  */
 struct DiskOffloadConfigurator : CUDAVirtualMemoryChunk::Configurator
 {
-    DiskOffloadConfigurator(
-        CUdeviceptr address, size_t size, std::string const& directory, CUstream stream, bool readOnly = false);
+    DiskOffloadConfigurator(CUdeviceptr address, size_t size, std::string const& directory, CUstream stream);
     ~DiskOffloadConfigurator() override;
 
     DiskOffloadConfigurator(DiskOffloadConfigurator const&) = delete;
@@ -428,7 +423,6 @@ struct DiskOffloadConfigurator : CUDAVirtualMemoryChunk::Configurator
     size_t mSize;
     size_t mDiskSize;
     CUstream mStream;
-    bool mReadOnly{false};
     bool mBackupValid{false};
     int mFd{-1};
 
@@ -575,7 +569,6 @@ public:
         std::atomic<std::size_t> mAlignment;
         RestoreMode mMode;
         std::string mDiskDirectory;
-        bool mImmutable{};
         bool mBackground{};
 
         friend class CudaVirtualMemoryAllocator;
@@ -590,14 +583,13 @@ public:
          *                   Note: Virtual Address Allocation is not async. The stream is not used in allocation.
          */
         Configuration(CudaVirtualMemoryManager& manager, std::string tag, RestoreMode mode, CudaStreamPtr backStream,
-            std::string diskDirectory = {}, bool immutable = false)
+            std::string diskDirectory = {})
             : mManager(manager)
             , mTag(std::move(tag))
             , mBackStream(std::move(backStream))
             , mAlignment(0)
             , mMode(mode)
             , mDiskDirectory(std::move(diskDirectory))
-            , mImmutable(immutable)
         {
         }
 
@@ -673,7 +665,7 @@ CudaVirtualMemoryAllocator getVirtualMemoryAllocator();
 void pushVirtualMemoryAllocator(
     std::string const& tag, CudaVirtualMemoryAllocator::RestoreMode mode, std::shared_ptr<CudaStream> backStream);
 void pushVirtualMemoryAllocator(std::string const& tag, CudaVirtualMemoryAllocator::RestoreMode mode,
-    std::shared_ptr<CudaStream> backStream, std::string diskDirectory, bool immutable);
+    std::shared_ptr<CudaStream> backStream, std::string diskDirectory);
 void popVirtualMemoryAllocator();
 
 } // namespace tensorrt_llm::runtime

@@ -386,9 +386,8 @@ class ExecutorRequestQueue:
         req_ids = []
         with self.enqueue_lock:
             assert self.active, "PyExecutor has already been shutdown."
-            if self.standby is not None and self.standby.closed:
-                requests = list(requests)
-                self.standby.admit(requests)
+            if self.standby is not None:
+                self.standby.check_admission()
             if self.admission_state is not RequestAdmissionState.RUNNING:
                 reason = (f" ({self._admission_failure_reason})"
                           if self._admission_failure_reason else "")

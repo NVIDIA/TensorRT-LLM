@@ -3720,22 +3720,6 @@ def test_SleepConfig_disk_requires_directory_and_excludes_native_kv(tmp_path):
 
 
 @pytest.mark.cpu_only
-def test_SleepConfig_immutable_weights_refuse_live_updates():
-    config = SleepConfig(immutable_weights=True)
-    with pytest.raises(ValueError, match="Immutable weights"):
-        TorchLlmArgs(model="dummy",
-                     sleep_config=config,
-                     ray_worker_extension_cls="test.Worker",
-                     orchestrator_type="ray")
-    loader = model_loader_mod.ModelLoader.__new__(model_loader_mod.ModelLoader)
-    loader._immutable_weights = True
-    with pytest.raises(RuntimeError, match="immutable model weights"):
-        loader.reload(torch.nn.Module(), {})
-    with pytest.raises(RuntimeError, match="immutable model weights"):
-        loader.begin_update_weights()
-
-
-@pytest.mark.cpu_only
 def test_SleepConfig_restore_modes_normalized_from_defaultdict():
     sleep_config = SleepConfig(restore_modes=defaultdict(
         lambda: RestoreMode.CPU, {

@@ -24,7 +24,7 @@ from typing import Literal, Protocol, Self
 
 import aiohttp
 from fastapi import Depends, FastAPI, HTTPException, Request
-from pydantic import BaseModel, ConfigDict, Field, StrictInt, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictInt, ValidationError, model_validator
 
 from .runtime_control_auth import (
     RuntimeControlReplayCache,
@@ -46,57 +46,28 @@ class _Model(BaseModel):
 
 
 class Template(_Model):
-    control_transport: Literal["http", "grpc"] = "http"
-    control_address: str | None = Field(default=None, min_length=1, pattern=r"^[^/\s]+:[0-9]+$")
     address: str = Field(min_length=1, pattern=r"^[^/\s]+:[0-9]+$")
     role: Literal["context", "generation"]
-    # Per physical UUID, calibrated peak HBM required at cold start and at wake, respectively.
-    cold_bytes: dict[str, int] = Field(default_factory=dict)
-    wake_bytes: dict[str, int] = Field(default_factory=dict)
-    gpu_uuids: tuple[str, ...] = ()
+    gpu_uuids: tuple[str, ...] = Field(min_length=1)
     parked_tags: tuple[str, ...] = Field(min_length=1)
-    probe: bool = False
 
     @property
     def devices(self) -> set[str]:
-        return set(self.gpu_uuids or self.cold_bytes)
+        return set(self.gpu_uuids)
 
     @model_validator(mode="after")
     def _check_devices(self) -> Self:
-        if self.gpu_uuids:
-            if (
-                self.cold_bytes
-                or self.wake_bytes
-                or len(self.devices) != len(self.gpu_uuids)
-                or not all(self.gpu_uuids)
-            ):
-                raise ValueError(
-                    "gpu_uuids must be unique and supplied instead of calibrated byte counts"
-                )
-            return self
-        if not self.cold_bytes or self.cold_bytes.keys() != self.wake_bytes.keys():
-            raise ValueError("cold_bytes and wake_bytes must cover the same physical GPU UUIDs")
-        if any(
-            not gpu or size <= 0
-            for costs in (self.cold_bytes, self.wake_bytes)
-            for gpu, size in costs.items()
-        ):
-            raise ValueError("GPU identities and positive measured byte counts are required")
+        if len(self.devices) != len(self.gpu_uuids) or not all(self.gpu_uuids):
+            raise ValueError("Each worker requires distinct physical GPU UUIDs")
         return self
 
 
 class ResourceGroup(_Model):
     templates: dict[str, Template] = Field(min_length=1)
-    reserve_bytes: int = Field(ge=0)
-    profiles: dict[str, tuple[str, ...]] = Field(default_factory=dict)
+    profiles: dict[str, tuple[str, ...]] = Field(min_length=1)
     supervisor_address: str | None = Field(default=None, pattern=r"^[^/\s]+:[0-9]+$")
-    # Optional adoption of an existing deployment with supervisor-verified instance identities.
-    initial_revision: int = Field(default=0, ge=0)
-    initial_instances: dict[str, str] = Field(default_factory=dict)
-    initial_active: tuple[str, ...] = ()
     primary: tuple[str, ...] = Field(min_length=1)
-    soft_drain_seconds: float = Field(default=0, ge=0)
-    timeout_seconds: float = Field(default=60, gt=0, le=3600)
+    timeout_seconds: float = Field(default=60.0, gt=0, le=3600)
 
     def devices(self, names: tuple[str, ...] | list[str]) -> set[str]:
         devices: set[str] = set()
@@ -110,31 +81,19 @@ class ResourceGroup(_Model):
         return devices
 
     @model_validator(mode="after")
-    def _check_initial(self) -> Self:
+    def _check_profiles(self) -> Self:
+        members = [name for profile in self.profiles.values() for name in profile]
         if (
-            self.initial_instances.keys() - self.templates.keys()
-            or set(self.initial_active) - self.initial_instances.keys()
-            or any(not value for value in self.initial_instances.values())
-            or any(self.templates[n].gpu_uuids for n in self.initial_instances)
+            not all(self.profiles)
+            or len(members) != len(set(members))
+            or set(members) != self.templates.keys()
+            or not any(set(self.primary) == set(profile) for profile in self.profiles.values())
         ):
-            raise ValueError("Initial placement must identify each adopted instance")
+            raise ValueError("Profiles must partition the workers and include the primary profile")
         try:
-            self.devices(self.initial_active)
             devices = self.devices(self.primary)
-            if self.profiles:
-                members = [name for profile in self.profiles.values() for name in profile]
-                if (
-                    not all(self.profiles)
-                    or len(members) != len(set(members))
-                    or set(members) != self.templates.keys()
-                    or not any(
-                        set(profile) == set(self.primary) for profile in self.profiles.values()
-                    )
-                    or any(self.devices(profile) != devices for profile in self.profiles.values())
-                ):
-                    raise ValueError(
-                        "Named profiles must partition templates, cover identical GPUs and include the primary profile"
-                    )
+            if any(self.devices(profile) != devices for profile in self.profiles.values()):
+                raise ValueError("Profiles in a group must cover identical physical GPUs")
         except SwitchConflict as exc:
             raise ValueError(str(exc)) from exc
         return self
@@ -157,7 +116,8 @@ class SwitchTopology(_Model):
     def _validate_deployment(self) -> Self:
         devices: set[str] = set()
         addresses: set[str] = set()
-        controls: set[tuple[str, str]] = set()
+        if len({group.supervisor_address for group in self.groups.values()}) != 1:
+            raise ValueError("A deployment must use one supervisor address")
         for name, group in self.groups.items():
             if not name or "/" in name:
                 raise ValueError("Resource group names must be nonempty path components")
@@ -171,26 +131,7 @@ class SwitchTopology(_Model):
                 if template.address in addresses:
                     raise ValueError(f"Duplicate switch endpoint {template.address}")
                 addresses.add(template.address)
-                control = template.control_transport, template.control_address or template.address
-                if control in controls:
-                    raise ValueError("Each template must have a distinct worker control endpoint")
-                controls.add(control)
         return self
-
-    def equivalent(self, other: Self) -> bool:
-        # The wire format uses arrays for sets of participants and allocation tags.
-        def normalized(deployment: SwitchTopology) -> dict:
-            obj = deployment.model_dump(mode="json")
-            for group in obj["groups"].values():
-                for profile in group["profiles"].values():
-                    profile.sort()
-                for key in ("initial_active", "primary"):
-                    group[key].sort()
-                for template in group["templates"].values():
-                    template["parked_tags"].sort()
-            return obj
-
-        return normalized(self) == normalized(other)
 
 
 class _Store(Protocol):
@@ -206,32 +147,50 @@ class InstanceControlError(SwitchConflict):
 
 
 class InstanceClient:
-    def __init__(self, api_key: str, endpoints: dict[str, tuple[str, str]] | None = None) -> None:
+    def __init__(self, api_key: str, supervisors: dict[str, str] | None = None) -> None:
         self._key = api_key
-        self._endpoints = endpoints or {}
-
-    def set_endpoints(self, endpoints: dict[str, tuple[str, str]]) -> None:
-        self._endpoints = endpoints
+        self.supervisors = supervisors or {}
 
     async def __call__(
         self, server: str, action: str, params: dict, *, timeout: float | None = None
     ) -> dict:
-        transport, address = self._endpoints.get(server, ("http", server))
+        address = self.supervisors.get(server)
         timeout = timeout if timeout is not None else params.get("timeout_seconds", 60) + 5
-        if transport == "grpc":
-            return await self._grpc(address, action, params, timeout)
-        if transport == "supervisor":
+        if address is not None:
             path = "/fleet/command"
             method = "POST"
             body = json.dumps({"worker": server, "action": action, "params": params}).encode()
             # Allow the supervisor to return the worker's own timeout response.
             timeout += 5
-        elif transport == "http":
+        else:
+            address = server
             path = f"/standby/{action}"
             method = "GET" if action == "status" else "POST"
             body = b"" if method == "GET" else json.dumps(params).encode()
-        else:
-            raise ValueError(f"Unknown standby control transport {transport}")
+        return await self._request(address, method, path, body, timeout)
+
+    async def capacity(
+        self, address: str, group: str, revision: int, operation_id: str
+    ) -> dict[str, int]:
+        receipt = {"group": group, "revision": revision, "operation_id": operation_id}
+        # The first capacity read may attach a Slurm step (300s) before sampling (15s).
+        response = await self._request(
+            address, "POST", "/fleet/capacity", json.dumps(receipt).encode(), 320
+        )
+        if (
+            not isinstance(response, dict)
+            or {key: response.get(key) for key in receipt} != receipt
+            or type(response.get("revision")) is not int
+        ):
+            raise SwitchConflict("Supervisor returned a stale capacity receipt")
+        free = response.get("free")
+        if not isinstance(free, dict):
+            raise SwitchConflict("Supervisor returned no physical GPU capacity")
+        return free
+
+    async def _request(
+        self, address: str, method: str, path: str, body: bytes, timeout: float
+    ) -> dict:
         headers = build_runtime_control_auth_headers(self._key, method, path, body)
         headers["Content-Type"] = "application/json"
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=timeout)) as session:
@@ -241,79 +200,9 @@ class InstanceClient:
                 if response.status != 200:
                     raise InstanceControlError(
                         response.status,
-                        f"{address} {action}: HTTP {response.status}: "
-                        f"{(await response.text())[:512]}",
+                        f"{address}{path}: HTTP {response.status}: {(await response.text())[:512]}",
                     )
                 return await response.json()
-
-    async def _grpc(self, address: str, action: str, params: dict, timeout: float) -> dict:
-        # The HTTP fleet can run without the optional OpenEngine dependencies.
-        import grpc
-
-        from tensorrt_llm.grpc.openengine.bindings import (
-            openengine_pb2_grpc,
-            server_pb2,
-            standby_pb2,
-            standby_pb2_grpc,
-        )
-        from tensorrt_llm.grpc.openengine.standby import (
-            CAPABILITY_KEY,
-            PROTOCOL_VERSION,
-            SERVICE_NAME,
-        )
-
-        if action == "status":
-            method = "Status"
-            request = standby_pb2.StandbyStatusRequest()
-        else:
-            method = "Execute"
-            fields = dict(params)
-            if "tags" in fields:
-                fields["tags"] = standby_pb2.StandbyCommand.Tags(values=fields["tags"])
-            request = standby_pb2.StandbyCommand(
-                action=standby_pb2.StandbyAction.Value(f"STANDBY_ACTION_{action.upper()}"), **fields
-            )
-        try:
-            async with asyncio.timeout(timeout), grpc.aio.insecure_channel(address) as channel:
-                info = await openengine_pb2_grpc.ControlStub(channel).GetServerInfo(
-                    server_pb2.GetServerInfoRequest()
-                )
-                if (
-                    CAPABILITY_KEY not in info.extra
-                    or info.extra[CAPABILITY_KEY] != PROTOCOL_VERSION
-                ):
-                    raise InstanceControlError(
-                        404, f"{address} does not advertise standby control v{PROTOCOL_VERSION}"
-                    )
-                headers = build_runtime_control_auth_headers(
-                    self._key,
-                    "POST",
-                    f"/{SERVICE_NAME}/{method}",
-                    request.SerializeToString(deterministic=True),
-                )
-                stub = standby_pb2_grpc.StandbyStub(channel)
-                response = await getattr(stub, method)(request, metadata=list(headers.items()))
-        except grpc.aio.AioRpcError as error:
-            status = {
-                grpc.StatusCode.UNAUTHENTICATED: 401,
-                grpc.StatusCode.PERMISSION_DENIED: 403,
-                grpc.StatusCode.UNIMPLEMENTED: 404,
-                grpc.StatusCode.INVALID_ARGUMENT: 400,
-                grpc.StatusCode.FAILED_PRECONDITION: 409,
-                grpc.StatusCode.UNAVAILABLE: 503,
-                grpc.StatusCode.DEADLINE_EXCEEDED: 504,
-            }.get(error.code(), 500)
-            raise InstanceControlError(
-                status, f"{address} {action}: {error.code().name}: {error.details()}"
-            ) from error
-        # Protobuf JSON casts uint64 to a string and omits boolean defaults.
-        return {
-            field.name: list(response.parked_tags)
-            if field.name == "parked_tags"
-            else getattr(response, field.name)
-            for field in response.DESCRIPTOR.fields
-            if not field.has_presence or response.HasField(field.name)
-        }
 
 
 class SwitchTransactionCoordinator:
@@ -328,6 +217,8 @@ class SwitchTransactionCoordinator:
         namespace: str,
         command: Callable[[str, str, dict], Awaitable[dict]],
         publish: Callable[[str, dict, bool], Awaitable[None]],
+        *,
+        measure_capacity: Callable[[str, int, str], Awaitable[dict[str, int]]] | None = None,
     ) -> None:
         self._store = store
         self._prefix = f"/trtllm-disagg/{namespace}/switch/"
@@ -336,13 +227,13 @@ class SwitchTransactionCoordinator:
         self._topology: SwitchTopology | None = None
         self._ready = False
         self._on_topology: Callable[[], Awaitable[None]] | None = None
-        self._native_router = False
         self._command = command
+        self._measure_capacity = measure_capacity or self._sample_supervisor
         self._publish = publish
         self.groups: dict[str, ResourceGroup] = {}
         self.members: dict[str, tuple[str, str]] = {}
         self._locks: dict[str, asyncio.Lock] = {}
-        self._fingerprints: dict[str, tuple[str, ...]] = {}
+        self._fingerprints: dict[str, str] = {}
         if groups:
             self._install(SwitchTopology(groups=groups))
             self._ready = True
@@ -353,55 +244,17 @@ class SwitchTransactionCoordinator:
         for name, group in self.groups.items():
             for member, template in group.templates.items():
                 self.members[template.address] = (name, member)
-            self._fingerprints[name] = self._fingerprint(group)
-        if isinstance(self._command, InstanceClient):
-            self._command.set_endpoints(
-                {
-                    template.address: (
-                        ("supervisor", group.supervisor_address)
-                        if group.supervisor_address
-                        else (
-                            template.control_transport,
-                            template.control_address or template.address,
-                        )
-                    )
-                    for group in self.groups.values()
-                    for template in group.templates.values()
-                }
-            )
-        self._topology = topology
-
-    @staticmethod
-    def _fingerprint(group: ResourceGroup) -> tuple[str, ...]:
-        topology = group.model_dump()
-        if not group.profiles:
-            topology.pop("profiles")
-        if group.supervisor_address is None:
-            topology.pop("supervisor_address")
-        # Retain the durable fingerprint of existing HTTP-only deployments.
-        for endpoint in topology["templates"].values():
-            if not endpoint["gpu_uuids"]:
-                endpoint.pop("gpu_uuids")
-            if endpoint["control_transport"] == "http":
-                endpoint.pop("control_transport")
-            if endpoint["control_address"] is None:
-                endpoint.pop("control_address")
-
-        # Older records encoded the omitted float defaults as 0 and 60. Explicitly supplied
-        # defaults produced 0.0 and 60.0. Both represent the same resource group.
-        def representations(value: float, default: int) -> tuple:
-            return (float(value), default) if value == default else (float(value),)
-
-        return tuple(
-            hashlib.sha256(
-                json.dumps(
-                    {**topology, "soft_drain_seconds": drain, "timeout_seconds": timeout},
-                    sort_keys=True,
-                ).encode()
+            self._fingerprints[name] = hashlib.sha256(
+                json.dumps(group.model_dump(mode="json"), sort_keys=True).encode()
             ).hexdigest()
-            for drain in representations(group.soft_drain_seconds, 0)
-            for timeout in representations(group.timeout_seconds, 60)
-        )
+        if isinstance(self._command, InstanceClient):
+            self._command.supervisors = {
+                template.address: group.supervisor_address
+                for group in self.groups.values()
+                if group.supervisor_address
+                for template in group.templates.values()
+            }
+        self._topology = topology
 
     @classmethod
     def for_registration(
@@ -412,23 +265,10 @@ class SwitchTransactionCoordinator:
         publish: Callable[[str, dict, bool], Awaitable[None]],
         *,
         on_topology: Callable[[], Awaitable[None]] | None = None,
-        native_router: bool = False,
     ) -> Self:
         owner = cls({}, store, namespace, InstanceClient(api_key), publish)
         owner._on_topology = on_topology
-        owner._native_router = native_router
         return owner
-
-    def _validate_transport(self, topology: SwitchTopology) -> None:
-        if self._native_router and any(
-            endpoint.control_transport == "grpc"
-            and endpoint.control_address in {None, endpoint.address}
-            for group in topology.groups.values()
-            for endpoint in group.templates.values()
-        ):
-            raise ValueError(
-                "Native routing needs a distinct gRPC control_address and HTTP data address"
-            )
 
     async def _load_topology(self, proposal: SwitchTopology | None) -> None:
         if self._ready and proposal is None:
@@ -439,50 +279,38 @@ class SwitchTransactionCoordinator:
                 if record is None:
                     if proposal is None:
                         return
-                    self._validate_transport(proposal)
-                    # A namespace upgraded from file-based provisioning can already own live groups.
-                    for key in await self._store.prefix_revisions(self._prefix):
-                        group = proposal.groups.get(key.removeprefix(self._prefix))
-                        data, _ = await self._store.read_revision(key)
-                        if (
-                            group is None
-                            or data is None
-                            or json.loads(data)["topology"] not in self._fingerprint(group)
-                        ):
-                            # A concurrent registrant may have created this group between
-                            # our initial read and the migration check.
-                            record, _ = await self._store.read_revision(self._topology_key)
-                            if record is None:
-                                raise SwitchConflict(
-                                    "Declaration conflicts with a durable switch group"
-                                )
-                            break
+                    # Never adopt a namespace whose group records have no deployment declaration.
+                    if not await self._store.prefix_revisions(self._prefix):
+                        await self._store.compare_and_swap(
+                            self._topology_key, 0, proposal.model_dump_json()
+                        )
+                    record, _ = await self._store.read_revision(self._topology_key)
                     if record is None:
-                        encoded = proposal.model_dump_json()
-                        if await self._store.compare_and_swap(self._topology_key, 0, encoded):
-                            record = encoded
-                        else:
-                            record, _ = await self._store.read_revision(self._topology_key)
-                            if record is None:
-                                raise SwitchConflict("Unable to establish durable topology")
-                declaration = json.loads(record)
-                # Previously stored manual deployments serialized an empty policy mapping.
-                if declaration.get("policy") == {}:
-                    declaration.pop("policy")
-                topology = SwitchTopology.model_validate(declaration)
-                self._validate_transport(topology)
+                        raise SwitchConflict(
+                            "Occupied namespace has no registered supervisor deployment"
+                        )
+                try:
+                    topology = SwitchTopology.model_validate_json(record)
+                except ValidationError as exc:
+                    raise SwitchConflict(
+                        "Stored deployment does not identify a compatible supervisor fleet"
+                    ) from exc
+                if any(not group.supervisor_address for group in topology.groups.values()):
+                    raise SwitchConflict("Stored deployment has no supervisor control address")
                 self._install(topology)
             if not self._ready:
                 if self._on_topology:
                     await self._on_topology()
                 self._ready = True
-            if proposal is not None and not self._topology.equivalent(proposal):
+            if proposal is not None and self._topology != proposal:
                 raise SwitchConflict("The namespace already has a different switch topology")
 
     async def restore_topology(self) -> None:
         await self._load_topology(None)
 
     async def register_topology(self, topology: SwitchTopology) -> dict:
+        if any(not group.supervisor_address for group in topology.groups.values()):
+            raise ValueError("Registration requires the supervisor control address")
         await self._load_topology(topology)
         return {"groups": sorted(self.groups)}
 
@@ -492,41 +320,32 @@ class SwitchTransactionCoordinator:
         key = self._prefix + group
         encoded, version = await self._store.read_revision(key)
         if encoded is None:
-            cfg = self.groups[group]
             record = dict(
-                revision=cfg.initial_revision,
+                revision=0,
                 phase="IDLE",
-                instances=cfg.initial_instances.copy(),
-                active=list(cfg.initial_active),
+                instances={},
+                active=[],
                 plan=None,
                 confirmed={},
-                results={},
                 command_timings={},
-                routes=dict.fromkeys(cfg.initial_active, "open"),
-                route_revision=cfg.initial_revision,
+                routes={},
+                route_revision=0,
                 launch=None,
                 committed_at=0.0,
-                topology=self._fingerprints[group][0],
+                topology=self._fingerprints[group],
             )
             await self._store.compare_and_swap(key, 0, json.dumps(record))
             encoded, version = await self._store.read_revision(key)
         if encoded is None:
             raise SwitchConflict("Unable to establish durable switch ownership")
         record = json.loads(encoded)
-        if record["topology"] not in self._fingerprints[group]:
+        if record["topology"] != self._fingerprints[group]:
             raise SwitchConflict("Deployment differs from the durable group topology")
         return record, version
 
     async def _save(self, group: str, state: dict, version: int) -> None:
         if not await self._store.compare_and_swap(self._prefix + group, version, json.dumps(state)):
             raise SwitchConflict("Switch record changed; read and reconcile the current operation")
-
-    async def placement_versions(self) -> dict[str, int]:
-        versions = await self._store.prefix_revisions(self._prefix)
-        return {g: versions.get(self._prefix + g, 0) for g in self.groups}
-
-    async def versioned_status(self, group: str) -> tuple[dict, int]:
-        return await self._read(group)
 
     async def status(self, group: str) -> dict:
         state, _ = await self._read(group)
@@ -539,9 +358,12 @@ class SwitchTransactionCoordinator:
         return status
 
     async def switch(self, plan: SwitchPlan) -> dict:
-        state, version = await self._read(plan.group)
         async with self._locks[plan.group]:
-            if state["plan"] != plan.model_dump(mode="json"):
+            state, version = await self._read(plan.group)
+            requested = plan.model_dump(mode="json")
+            if state["plan"] != requested:
+                if state["plan"] and plan.operation_id == state["plan"]["operation_id"]:
+                    raise SwitchConflict("Operation ID is already bound to a different switch plan")
                 if (
                     state["phase"] not in self.terminal
                     or state["launch"]
@@ -549,53 +371,36 @@ class SwitchTransactionCoordinator:
                 ):
                     raise SwitchConflict("Resource group is busy or its revision has changed")
                 cfg = self.groups[plan.group]
-                if cfg.profiles:
-                    profiles = [set(members) for members in cfg.profiles.values()]
-                    if set(plan.sources) not in profiles or set(plan.targets) not in profiles:
-                        raise SwitchConflict(
-                            "Switches must replace one complete named profile with another"
-                        )
-                source_devices = cfg.devices(plan.sources)
-                target_devices = cfg.devices(plan.targets)
+                profiles = list(map(frozenset, cfg.profiles.values()))
+                sources, targets = frozenset(plan.sources), frozenset(plan.targets)
                 if (
-                    set(plan.sources) != set(state["active"])
-                    or set(plan.sources) & set(plan.targets)
-                    or (not plan.sources and not plan.targets)
-                    or (plan.sources and plan.targets and source_devices != target_devices)
+                    sources not in profiles
+                    or targets not in profiles
+                    or sources == targets
+                    or len(sources) != len(plan.sources)
+                    or len(targets) != len(plan.targets)
                 ):
-                    raise SwitchConflict("Plan does not replace the active physical GPU set")
+                    raise SwitchConflict(
+                        "Switches must replace one complete named profile with another"
+                    )
+                if sources != set(state["active"]):
+                    raise SwitchConflict("Source profile is no longer active")
                 state.update(
-                    plan=plan.model_dump(mode="json"),
+                    plan=requested,
                     revision=state["revision"] + 1,
                     phase="PREFLIGHT",
                     confirmed={},
                     rejected={},
-                    exited={},
-                    results={},
                     command_timings={},
                     last_error=None,
                 )
-                state.pop("cancel_sources", None)
                 await self._save(plan.group, state, version)
             return await self._advance(plan.group)
 
     async def _preflight(self, group: str, state: dict) -> None:
         cfg = self.groups[group]
         plan = SwitchPlan.model_validate(state["plan"])
-        if not plan.sources:
-            # Resume parked jobs after a maintenance or cold-rebuild window.
-            wanted = cfg.devices(plan.targets)
-            for name, identity in state["instances"].items():
-                template = cfg.templates[name]
-                if name not in plan.targets and wanted & template.devices:
-                    self._require_parked(
-                        name,
-                        template,
-                        await self.instance_status(plan.group, name, identity),
-                    )
         for name in (*plan.targets, *plan.sources):
-            if name in state.get("exited", {}):
-                continue
             identity = state["instances"].get(name)
             if not identity:
                 raise SwitchConflict(f"Missing prewarmed instance {name}")
@@ -605,8 +410,17 @@ class SwitchTransactionCoordinator:
             if name in plan.targets:
                 self._wake_requirement(state, name, cfg.templates[name])
                 self._require_parked(name, cfg.templates[name], status)
-            elif status["phase"] != "SERVING" or not status["admission_open"]:
+            elif not self._serving(status):
                 raise SwitchConflict(f"Source {name} is unavailable")
+
+    @staticmethod
+    def _serving(status: dict) -> bool:
+        return (
+            status["phase"] == "SERVING"
+            and status["admission_open"]
+            and status["transport_ready"]
+            and not status["parked_tags"]
+        )
 
     @staticmethod
     def _require_parked(name: str, template: Template, status: dict) -> None:
@@ -617,7 +431,7 @@ class SwitchTransactionCoordinator:
         ):
             raise SwitchConflict(f"{name} has not parked all deployment-required tags")
 
-    async def _issue(self, group: str, state: dict, name: str, action: str) -> dict:
+    async def _issue(self, group: str, state: dict, name: str, action: str) -> None:
         identity = state["instances"][name]
         payload = dict(
             operation_id=state["plan"]["operation_id"],
@@ -627,7 +441,7 @@ class SwitchTransactionCoordinator:
         )
         if action == "sleep":
             payload["tags"] = list(self.groups[group].templates[name].parked_tags)
-        if action in {"drain", "sleep", "wake", "probe"}:
+        if action in {"drain", "sleep", "wake"}:
             payload["timeout_seconds"] = self.groups[group].timeout_seconds
         reply = await self._command(self.groups[group].templates[name].address, action, payload)
         if reply["instance_id"] != identity:
@@ -657,11 +471,8 @@ class SwitchTransactionCoordinator:
             reply["phase"] != "DRAINED" or reply["remaining_count"] or reply["admission_open"]
         ):
             raise SwitchConflict(f"{name} has outstanding requests")
-        elif action == "probe" and not reply["probe_passed"]:
-            raise SwitchConflict(f"{name} did not pass the private probe")
-        elif action in {"activate", "cancel_drain"} and not reply["admission_open"]:
+        elif action in {"activate", "cancel_drain"} and not self._serving(reply):
             raise SwitchConflict(f"{name} did not reopen admission")
-        return reply
 
     async def _run_phase(self, group: str, state: dict, names: list[str], action: str) -> None:
         """Submit concurrent Job-local commands, journaling each reply before the next phase."""
@@ -669,11 +480,10 @@ class SwitchTransactionCoordinator:
         async def issue(name: str) -> tuple[str, dict | None, Exception | None]:
             started = time.monotonic()
             try:
-                reply = await self._issue(group, state, name, action)
+                await self._issue(group, state, name, action)
                 return (
                     name,
                     {
-                        **reply,
                         "confirmed_at": time.time(),
                         "rpc_seconds": time.monotonic() - started,
                     },
@@ -699,15 +509,7 @@ class SwitchTransactionCoordinator:
                     confirmed = current["confirmed"].setdefault(action, [])
                     if name not in confirmed:
                         confirmed.append(name)
-                    current["results"][name] = {**result, "action": action}
-                    timings = current.setdefault("command_timings", {}).setdefault(action, {})
-                    timings.setdefault(
-                        name,
-                        {
-                            "confirmed_at": result["confirmed_at"],
-                            "rpc_seconds": result["rpc_seconds"],
-                        },
-                    )
+                    current["command_timings"].setdefault(action, {}).setdefault(name, result)
                 await self._save(group, current, version)
         finally:
             for task in tasks:
@@ -722,46 +524,15 @@ class SwitchTransactionCoordinator:
             phase = state["phase"]
             if phase in self.terminal:
                 return state
-            exited = state.get("exited", {})
-            sources = [n for n in state["plan"]["sources"] if n not in exited]
-            targets = [n for n in state["plan"]["targets"] if n not in exited]
+            sources, targets = state["plan"]["sources"], state["plan"]["targets"]
             calls = {
-                "BIND": (
-                    "bind",
-                    targets + sources,
-                    "UNPUBLISH"
-                    if set(exited).intersection(state["plan"]["sources"])
-                    else "SOFT_DRAIN",
-                ),
-                "BIND_TO_PARK": ("bind", targets + sources, "RELEASE_ALL"),
-                "ISOLATE_CANCEL": ("cancel_drain", sources, "ISOLATE"),
-                "CANCEL_BIND": ("bind", targets + sources, "RESTORE_SOURCE"),
-                "FINISH_PREVIOUS": ("finish", targets + sources, "RECOVERY_REVISION"),
-                "REBIND": ("bind", targets + sources, "RELEASE_ALL"),
+                "BIND": ("bind", targets + sources, "WITHDRAW"),
                 "DRAIN": ("drain", sources, "SLEEP"),
-                "SLEEP": (
-                    "sleep",
-                    sources,
-                    "RELEASE"
-                    if set(exited).intersection(state["plan"]["targets"])
-                    else "CHECK_CAPACITY"
-                    if targets
-                    else "PUBLISH",
-                ),
-                "WAKE": ("wake", targets, "PROBE"),
-                "PROBE": (
-                    "probe",
-                    [
-                        n
-                        for n in targets
-                        if self.groups[group].templates[n].probe
-                        or state["results"].get(n, {}).get("probe_required")
-                    ],
-                    "ACTIVATE",
-                ),
+                "SLEEP": ("sleep", sources, "CHECK_CAPACITY"),
+                "WAKE": ("wake", targets, "ACTIVATE"),
                 "ACTIVATE": ("activate", targets, "PUBLISH"),
                 "FINISH": ("finish", targets + sources, "COMMITTED"),
-                "CANCEL": ("cancel_drain", state.get("cancel_sources", []), "RESTORE_SOURCE"),
+                "CANCEL": ("cancel_drain", sources, "RESTORE_SOURCE"),
                 "ABORT_FINISH": ("finish", targets + sources, "ABORTED"),
             }
             if phase in calls:
@@ -784,58 +555,30 @@ class SwitchTransactionCoordinator:
                     await self._save(group, state, version)
                     raise
                 state["phase"] = "BIND"
-            elif phase == "ISOLATE":
-                await self._publish(group, state, False)
-                state["phase"] = "FINISH_PREVIOUS"
-            elif phase == "RECOVERY_REVISION":
-                # An old Finish can arrive after its acknowledgement was lost. Complete it on
-                # every survivor before binding a higher revision to park the isolated group.
-                state.update(
-                    phase="REBIND",
-                    revision=state["revision"] + 1,
-                    confirmed={},
-                    results={},
-                    command_timings={},
-                    rejected={},
-                )
-            elif phase in {"RELEASE", "RELEASE_ALL"}:
-                await self._release_targets(
-                    group, state, targets if phase == "RELEASE" else targets + sources
-                )
-                state.update(
-                    routes={}, active=[], phase="ABORT_FINISH", route_revision=state["revision"]
-                )
             elif phase == "CHECK_CAPACITY":
-                # Supervisor certifies observed per-card free bytes after every source sleep ACK.
-                return state
-            elif phase == "SOFT_DRAIN":
-                state["routes"] = dict.fromkeys(sources, "bound")
-                state["phase"] = "WAIT_BOUND"
-            elif phase == "WAIT_BOUND":
-                await self._publish(group, state, False)
-                if "soft_until" not in state:
-                    state["soft_until"] = time.time() + self.groups[group].soft_drain_seconds
-                elif time.time() < state["soft_until"]:
-                    await asyncio.sleep(state["soft_until"] - time.time())
-                    continue
-                else:
-                    state["routes"] = {}
-                    state["phase"] = "UNPUBLISH"
+                try:
+                    free = await self._check_capacity(group, state)
+                except (aiohttp.ClientError, OSError, SwitchConflict) as exc:
+                    state["last_error"] = str(exc) or type(exc).__name__
+                    await self._save(group, state, version)
+                    raise
+                state.update(phase="WAKE", free_after_sleep=free, last_error=None)
+            elif phase == "WITHDRAW":
+                state.update(routes={}, phase="UNPUBLISH")
             elif phase == "UNPUBLISH":
                 await self._publish(group, state, False)
-                state["phase"] = "DRAIN" if sources else "CHECK_CAPACITY"
+                state["phase"] = "DRAIN"
             elif phase in {"PUBLISH", "RESTORE_SOURCE"}:
                 publish = targets if phase == "PUBLISH" else sources
                 for name in publish:
                     snapshot = await self.instance_status(group, name, state["instances"][name])
-                    if snapshot["phase"] != "SERVING" or not snapshot["admission_open"]:
+                    if not self._serving(snapshot):
                         raise SwitchConflict(f"{name} lost readiness before group publication")
                 state["routes"] = dict.fromkeys(publish, "open")
                 state["phase"] = "PUBLISH_ACK" if phase == "PUBLISH" else "RESTORE_ACK"
             elif phase in {"PUBLISH_ACK", "RESTORE_ACK"}:
                 await self._publish(group, state, True)
                 state.update(active=list(state["routes"]), route_revision=state["revision"])
-                state.pop("soft_until", None)
                 if phase == "PUBLISH_ACK":
                     state.update(phase="FINISH", committed_at=time.time())
                 else:
@@ -850,43 +593,47 @@ class SwitchTransactionCoordinator:
             state = await self.status(group)
             if state["phase"] not in self.terminal and state["phase"] != "PREFLIGHT":
                 for name in (*state["plan"]["sources"], *state["plan"]["targets"]):
-                    if name in state.get("exited", {}):
-                        continue
                     observed = await self.instance_status(group, name, state["instances"][name])
-                    if name in state["routes"] and (
-                        observed["phase"] != "SERVING" or not observed["admission_open"]
-                    ):
+                    if name in state["routes"] and not self._serving(observed):
                         raise SwitchConflict(f"Recovering route {name} is no longer ready")
                 await self._publish(group, state, False)
             return await self._advance(group)
 
-    async def capacity(
-        self, group: str, operation_id: str, revision: int, free: dict[str, int]
-    ) -> dict:
-        async with self._locks[group]:
-            state, version = await self._read(group)
+    async def _sample_supervisor(
+        self, group: str, revision: int, operation_id: str
+    ) -> dict[str, int]:
+        address = self.groups[group].supervisor_address
+        if not address or not isinstance(self._command, InstanceClient):
+            raise SwitchConflict("No capacity reader for this group")
+        return await self._command.capacity(address, group, revision, operation_id)
+
+    async def _check_capacity(self, group: str, state: dict) -> dict[str, int]:
+        plan = state["plan"]
+        config = self.groups[group]
+        for name in plan["sources"]:
+            status = await self.instance_status(group, name, state["instances"][name])
+            self._require_parked(name, config.templates[name], status)
             if (
-                state["phase"] != "CHECK_CAPACITY"
-                or state["revision"] != revision
-                or state["plan"]["operation_id"] != operation_id
+                not status["bound"]
+                or status["group_revision"] != state["revision"]
+                or status["operation_id"] != plan["operation_id"]
             ):
-                raise SwitchConflict("No matching parked group awaits capacity confirmation")
-            for name in state["plan"]["sources"]:
-                if name in state.get("exited", {}):
-                    continue
-                status = await self.instance_status(group, name, state["instances"][name])
-                self._require_parked(name, self.groups[group].templates[name], status)
-            for target in state["plan"]["targets"]:
-                template = self.groups[group].templates[target]
-                self._check_capacity(group, self._wake_requirement(state, target, template), free)
-            state.update(phase="WAKE", free_after_sleep=free)
-            await self._save(group, state, version)
-            return await self._advance(group)
+                raise SwitchConflict(f"Parked source {name} belongs to a different switch")
+        free = await self._measure_capacity(group, state["revision"], plan["operation_id"])
+        if (
+            not isinstance(free, dict)
+            or set(free) != config.devices(plan["targets"])
+            or any(type(n) is not int or n < 0 for n in free.values())
+        ):
+            raise SwitchConflict("Supervisor must report fresh free HBM for every assigned GPU")
+        for target in plan["targets"]:
+            need = self._wake_requirement(state, target, config.templates[target])
+            if any(free[gpu] < size for gpu, size in need.items()):
+                raise SwitchConflict("Measured free HBM is below the per-GPU requirement")
+        return free
 
     @staticmethod
     def _wake_requirement(state: dict, member: str, template: Template) -> dict[str, int]:
-        if not template.gpu_uuids:
-            return template.wake_bytes
         measurement = state.get("hbm_measurements", {}).get(member, {})
         need = measurement.get("wake_bytes", {})
         if (
@@ -897,32 +644,10 @@ class SwitchTransactionCoordinator:
             raise SwitchConflict("Missing measured wake requirement for the current instance")
         return need
 
-    def _check_capacity(self, group: str, need: dict[str, int], free: dict[str, int]) -> None:
-        if any(
-            free.get(gpu, -1) < amount + self.groups[group].reserve_bytes
-            for gpu, amount in need.items()
-        ):
-            raise SwitchConflict("Measured free HBM is below the per-GPU requirement")
-
-    async def cancel(self, group: str, revision: int, operation_id: str) -> dict:
-        async with self._locks[group]:
-            state, version = await self._read(group)
-            if (
-                not state["plan"]
-                or state["revision"] != revision
-                or state["plan"]["operation_id"] != operation_id
-            ):
-                raise SwitchConflict("Stale cancellation")
-            if not await self._cancel_if_safe(group):
-                raise SwitchConflict(
-                    "Cannot safely cancel until every source confirms reversible state"
-                )
-            return await self._advance(group)
-
     async def _cancel_if_safe(self, group: str) -> bool:
         state, version = await self._read(group)
         phase = state["phase"]
-        if phase not in {"DRAIN", "SLEEP"} or state.get("exited"):
+        if phase not in {"DRAIN", "SLEEP"}:
             return False
         action = phase.lower()
         sources = state["plan"]["sources"]
@@ -943,114 +668,9 @@ class SwitchTransactionCoordinator:
                 or not status["bound"]
             ):
                 return False
-        state.update(phase="CANCEL", cancel_sources=sources)
+        state.update(phase="CANCEL")
         await self._save(group, state, version)
         return True
-
-    async def confirm_exit(
-        self,
-        group: str,
-        member: str,
-        revision: int,
-        operation_id: str,
-        instance_id: str,
-        all_ranks_exited: Literal[True],
-    ) -> dict:
-        """Fence a supervisor-confirmed dead generation and reconcile the whole placement."""
-        async with self._locks[group]:
-            state, version = await self._read(group)
-            plan = state["plan"]
-            if not all_ranks_exited or state["revision"] != revision or state["launch"]:
-                raise SwitchConflict("Exit proof does not match the resource-group revision")
-            owner = state.get("last_launch") if state["phase"] == "IDLE" else plan
-            if owner and owner["operation_id"] != operation_id:
-                raise SwitchConflict("Exit proof does not match the switch operation")
-            if state.get("exited", {}).get(member) == instance_id:
-                return state
-            if state["instances"].get(member) != instance_id:
-                raise SwitchConflict("Exit proof is for a different process generation")
-
-            phase = state["phase"]
-            if phase in self.terminal:
-                if member not in state["active"]:
-                    raise SwitchConflict("Instance is not in the active placement")
-                # No survivor is bound to the finished operation. Fence the complete active
-                # placement and acquire a fresh revision for the surviving jobs.
-                state.update(
-                    plan=SwitchPlan(
-                        group=group,
-                        sources=tuple(state["active"]),
-                        targets=(),
-                        expected_revision=revision,
-                        operation_id=operation_id,
-                    ).model_dump(mode="json"),
-                    confirmed={},
-                    results={},
-                    command_timings={},
-                    rejected={},
-                    exited={},
-                    phase="REBIND",
-                    revision=revision + 1,
-                )
-            else:
-                source = member in plan["sources"]
-                if not source and member not in plan["targets"]:
-                    raise SwitchConflict("Instance is not a participant in the current switch")
-                if phase in {
-                    "PREFLIGHT",
-                    "BIND",
-                    "CANCEL_BIND",
-                    "WAIT_BOUND",
-                    "SOFT_DRAIN",
-                    "UNPUBLISH",
-                }:
-                    exited = set(state.get("exited", {})) | {member}
-                    if exited.intersection(plan["sources"]) and exited.intersection(
-                        plan["targets"]
-                    ):
-                        state["phase"] = "BIND_TO_PARK"
-                    elif not source:
-                        state["phase"] = "ABORTED" if phase == "PREFLIGHT" else "CANCEL_BIND"
-                    elif phase in {"WAIT_BOUND", "SOFT_DRAIN", "UNPUBLISH"}:
-                        state["phase"] = "UNPUBLISH"
-                elif phase in {"CHECK_CAPACITY", "WAKE", "PROBE", "ACTIVATE"} and not source:
-                    state["phase"] = "RELEASE"
-                elif phase in {"PUBLISH", "PUBLISH_ACK", "FINISH"} and not source:
-                    state["phase"] = "ISOLATE"
-                elif phase in {"RESTORE_SOURCE", "RESTORE_ACK", "ABORT_FINISH"} and source:
-                    state["phase"] = "ISOLATE"
-                elif phase == "CANCEL" and source:
-                    state["cancel_sources"] = [s for s in state["cancel_sources"] if s != member]
-                    state["phase"] = "ISOLATE_CANCEL"
-
-            state.setdefault("exited", {})[member] = instance_id
-            del state["instances"][member]
-            if member in state["routes"] or state["phase"] in {
-                "ISOLATE",
-                "ISOLATE_CANCEL",
-                "REBIND",
-            }:
-                state.update(routes={}, active=[], route_revision=state["revision"])
-            await self._save(group, state, version)
-            await self._publish(group, state, False)
-            return state
-
-    async def _release_targets(self, group: str, state: dict, targets: list[str]) -> None:
-        # On failed target rollout, retain ownership until every survivor is parked. Transfer
-        # and admission errors still require fenced exit evidence if a live job cannot park.
-        for name in targets:
-            status = await self.instance_status(group, name, state["instances"][name])
-            if (
-                status["operation_id"] != state["plan"]["operation_id"]
-                or status["group_revision"] != state["revision"]
-                or not status["bound"]
-            ):
-                raise SwitchConflict(f"Cannot release unbound target {name}")
-            if status["phase"] in {"SERVING", "RUNTIME_READY", "DRAINING"}:
-                status = await self._issue(group, state, name, "drain")
-            if status["phase"] == "DRAINED":
-                status = await self._issue(group, state, name, "sleep")
-            self._require_parked(name, self.groups[group].templates[name], status)
 
     async def reserve_launch(
         self,
@@ -1059,14 +679,8 @@ class SwitchTransactionCoordinator:
         expected_revision: int,
         operation_id: str,
         free: dict[str, int],
-        exited: dict[str, str | None],
     ) -> dict:
-        """Grant a one-use cold-start permit against the supervisor's all-rank exit evidence.
-
-        An absent template must be explicitly certified absent by the launcher. Loss of a
-        heartbeat or a timed-out Status never constitutes exit. Lost permit replies leave the
-        group reserved until the supervisor reconciles the actual process tree.
-        """
+        """Reserve one new worker. Occupied members require whole-fleet shutdown."""
         async with self._locks[group]:
             state, version = await self._read(group)
             config = self.groups[group]
@@ -1078,41 +692,23 @@ class SwitchTransactionCoordinator:
             ):
                 raise SwitchConflict("Cold start conflicts with a resource-group owner")
             reserved = template.devices
-            if member in state["routes"]:
-                raise SwitchConflict("Must withdraw the existing instance before rebuilding it")
+            if member in state["instances"] or state["active"]:
+                raise SwitchConflict("Cannot launch into an occupied deployment")
+            open_primary = member in config.primary
             for name, peer in config.templates.items():
-                if not reserved & peer.devices:
+                if name == member or not reserved & peer.devices:
                     continue
-                old = state["instances"].get(name)
-                if name in exited and old == exited[name] and name not in state["routes"]:
-                    if name != member and member in config.primary and name not in config.primary:
-                        raise SwitchConflict(f"Prepare standby {name} before starting primary")
-                    state["instances"].pop(name, None)
-                    continue
-                if name == member or old is None or name in state["routes"]:
-                    raise SwitchConflict(f"Overlapping {name} has not parked or exited")
-                status = await self.instance_status(group, name, old)
-                self._require_parked(name, peer, status)
-            if template.gpu_uuids and (
-                set(free) != reserved
-                or any(type(n) is not int or n <= config.reserve_bytes for n in free.values())
-            ):
+                identity = state["instances"].get(name)
+                if identity:
+                    self._require_parked(
+                        name, peer, await self.instance_status(group, name, identity)
+                    )
+                elif open_primary and name not in config.primary:
+                    raise SwitchConflict(f"Prepare standby {name} before starting primary")
+            if set(free) != reserved or any(type(n) is not int or n <= 0 for n in free.values()):
                 raise SwitchConflict(
                     "Cold start requires fresh available HBM on every assigned GPU"
                 )
-            previous = state.get("hbm_measurements", {}).get(member, {})
-            self._check_capacity(group, template.cold_bytes or previous.get("cold_bytes", {}), free)
-            open_primary = member in config.primary
-            if open_primary:
-                # When a member of a multi-job primary is rebuilt during maintenance, its
-                # surviving parked peers must wake under a single group publication.
-                for peer_name in config.primary:
-                    if peer_name != member and peer_name in state["instances"]:
-                        peer_status = await self.instance_status(
-                            group, peer_name, state["instances"][peer_name]
-                        )
-                        if peer_status["phase"] == "PARKED":
-                            open_primary = False
             state["revision"] += 1
             state["launch"] = dict(
                 member=member, operation_id=operation_id, free_before=free, primary=open_primary
@@ -1124,13 +720,10 @@ class SwitchTransactionCoordinator:
                 operation_id=operation_id,
                 member=member,
                 gpu_uuids=sorted(reserved),
-                measure_hbm=bool(template.gpu_uuids),
+                measure_hbm=len(config.profiles) > 1,
                 address=template.address,
-                control_address=template.control_address or template.address,
-                control_transport=template.control_transport,
                 primary=open_primary,
                 parked_tags=list(template.parked_tags),
-                probe=template.probe,
                 timeout_seconds=config.timeout_seconds,
             )
 
@@ -1141,7 +734,6 @@ class SwitchTransactionCoordinator:
         identity: str,
         template: Template,
         measured: dict[str, dict[str, int]] | None,
-        reserve: int,
     ) -> None:
         keys = ("cold_bytes", "wake_bytes", "parked_growth_bytes")
         if (
@@ -1159,7 +751,7 @@ class SwitchTransactionCoordinator:
         if any(
             cold[gpu] <= 0
             or wake[gpu] <= 0
-            or max(cold[gpu], wake[gpu] + parked[gpu]) + reserve > before[gpu]
+            or max(cold[gpu], wake[gpu] + parked[gpu]) > before[gpu]
             for gpu in template.devices
         ):
             raise SwitchConflict("Invalid bootstrap HBM measurements or insufficient reserve")
@@ -1173,7 +765,6 @@ class SwitchTransactionCoordinator:
         operation_id: str,
         instance_id: str,
         free: dict[str, int],
-        max_parked_growth_bytes: dict[str, int] | None = None,
         measured_hbm: dict[str, dict[str, int]] | None = None,
     ) -> dict:
         async with self._locks[group]:
@@ -1202,48 +793,28 @@ class SwitchTransactionCoordinator:
                 or status["group_revision"] != revision
             ):
                 raise SwitchConflict("Instance did not finish the lifecycle for this launch permit")
-            if member_cfg.gpu_uuids:
-                self._record_hbm(
-                    state, member, instance_id, member_cfg, measured_hbm, cfg.reserve_bytes
-                )
+            if len(cfg.profiles) > 1:
+                self._record_hbm(state, member, instance_id, member_cfg, measured_hbm)
             if permit["primary"]:
-                if (
-                    status["phase"] != "SERVING"
-                    or not status["admission_open"]
-                    or (member_cfg.probe or status["probe_required"])
-                    and not status["probe_passed"]
-                ):
+                if not self._serving(status):
                     raise SwitchConflict("Primary has not completed warmup")
             else:
                 self._require_parked(member, member_cfg, status)
-                if member_cfg.gpu_uuids and not max_parked_growth_bytes:
-                    max_parked_growth_bytes = state["hbm_measurements"][member][
-                        "parked_growth_bytes"
-                    ]
-                if (
-                    max_parked_growth_bytes is None
-                    or member_cfg.devices - max_parked_growth_bytes.keys()
-                ):
-                    raise SwitchConflict("Missing per-GPU parked growth budget")
-                growth = {
-                    gpu: permit["free_before"][gpu] - free.get(gpu, -1)
-                    for gpu in member_cfg.devices
-                }
+                growth = state["hbm_measurements"][member]["parked_growth_bytes"]
                 if any(
-                    max_parked_growth_bytes.get(gpu, -1) < max(0, delta)
-                    for gpu, delta in growth.items()
+                    permit["free_before"][gpu] - free.get(gpu, -1) > growth[gpu]
+                    for gpu in member_cfg.devices
                 ):
-                    raise SwitchConflict("Parked HBM exceeds the per-GPU calibrated allowance")
-                state.setdefault("parked_growth_bytes", {})[member] = growth
-            if any(free.get(gpu, -1) < cfg.reserve_bytes for gpu in member_cfg.devices):
-                raise SwitchConflict("Insufficient observed HBM reserve after startup")
+                    raise SwitchConflict("Parked HBM exceeds the measured per-GPU growth")
+            if any(free.get(gpu, -1) < 0 for gpu in member_cfg.devices):
+                raise SwitchConflict("Missing observed free HBM after startup")
             state["instances"][member] = instance_id
             state.setdefault("instance_launch_ids", {})[member] = operation_id
             if permit["primary"]:
                 if all(n in state["instances"] for n in cfg.primary):
                     for n in cfg.primary:
                         s = await self.instance_status(group, n, state["instances"][n])
-                        if not s["admission_open"] or s["phase"] != "SERVING":
+                        if not self._serving(s):
                             raise SwitchConflict("Primary set is not ready")
                     state.update(
                         active=list(cfg.primary),
@@ -1298,7 +869,7 @@ class SwitchTransactionCoordinator:
             return state
 
     async def fleet_exited(self, report: "_FleetExit") -> dict:
-        """Clear only the terminal generation whose complete rank exits the supervisor witnessed."""
+        """Clear a group only after the supervisor witnessed every rank of its generation exit."""
         group = report.group
         receipt = report.model_dump(mode="json")
         async with self._locks[group]:
@@ -1306,8 +877,8 @@ class SwitchTransactionCoordinator:
             if state["revision"] == report.revision + 1 and state.get("last_fleet_exit") == receipt:
                 await self._publish(group, state, True)
                 return state
-            if state["phase"] not in self.terminal or state["revision"] != report.revision:
-                raise SwitchConflict("Fleet exit does not match the terminal generation")
+            if state["revision"] != report.revision:
+                raise SwitchConflict("Fleet exit does not match the deployment revision")
             if not state["instances"] and not state["launch"]:
                 raise SwitchConflict("There is no recorded fleet generation to release")
             witnessed = {
@@ -1338,7 +909,6 @@ class SwitchTransactionCoordinator:
                 active=[],
                 plan=None,
                 confirmed={},
-                results={},
                 command_timings={},
                 routes={},
                 route_revision=revision,
@@ -1347,8 +917,6 @@ class SwitchTransactionCoordinator:
                 topology=state["topology"],
                 last_fleet_exit=receipt,
             )
-            if state.get("hbm_measurements"):
-                empty["hbm_measurements"] = state["hbm_measurements"]
             await self._save(group, empty, version)
             await self._publish(group, empty, True)
             return empty
@@ -1360,19 +928,13 @@ class _Operation(_Model):
     operation_id: str = Field(min_length=1, max_length=128)
 
 
-class _Capacity(_Operation):
-    free: dict[str, int]
-
-
-class _Launch(_Capacity):
+class _Launch(_Operation):
+    free: dict[str, StrictInt]
     member: str
-    exited: dict[str, str | None]
 
 
-class _Launched(_Capacity):
-    max_parked_growth_bytes: dict[str, int] | None = None
+class _Launched(_Launch):
     measured_hbm: dict[str, dict[str, StrictInt]] | None = None
-    member: str
     instance_id: str = Field(min_length=1)
 
 
@@ -1384,10 +946,6 @@ class _FailedLaunch(_Operation):
 class _Exited(_Operation):
     member: str
     all_ranks_exited: Literal[True]
-
-
-class _ExitWitness(_Exited):
-    instance_id: str = Field(min_length=1)
 
 
 class _ResidentExit(_Model):
@@ -1427,7 +985,10 @@ def mount_switch_routes(
             raise HTTPException(401, str(exc)) from exc
 
     async def restore() -> None:
-        await transactions.restore_topology()
+        try:
+            await transactions.restore_topology()
+        except SwitchConflict as exc:
+            raise HTTPException(409, str(exc)) from exc
 
     deps = [Depends(authenticate), Depends(restore)]
 
@@ -1460,22 +1021,6 @@ def mount_switch_routes(
     async def status(group: str) -> dict:
         return await execute(transactions.status(group))
 
-    @app.post("/switch/resume/{group}", dependencies=deps)
-    async def resume(group: str) -> dict:
-        return await execute(transactions.resume(group))
-
-    @app.post("/switch/cancel", dependencies=deps)
-    async def cancel(op: _Operation) -> dict:
-        return await execute(transactions.cancel(**op.model_dump()))
-
-    @app.post("/switch/capacity", dependencies=deps)
-    async def capacity(report: _Capacity) -> dict:
-        return await execute(transactions.capacity(**report.model_dump()))
-
-    @app.post("/switch/confirm_exit", dependencies=deps)
-    async def confirm_exit(proof: _ExitWitness) -> dict:
-        return await execute(transactions.confirm_exit(**proof.model_dump()))
-
     @app.post("/switch/launch", dependencies=deps)
     async def reserve(request: _Launch) -> dict:
         return await execute(
@@ -1485,7 +1030,6 @@ def mount_switch_routes(
                 request.revision,
                 request.operation_id,
                 request.free,
-                request.exited,
             )
         )
 

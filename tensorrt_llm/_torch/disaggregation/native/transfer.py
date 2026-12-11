@@ -6977,16 +6977,10 @@ class TransferWorker:
         """Strict deregistration after VMM unmap. Keep failed descriptors owned."""
         if not self._shutdown_prepared or self._agent is None:
             raise RuntimeError("KV unmap requires a stopped transfer worker with registrations")
-        started = time.monotonic()
         while self._registered_mem:
             self._agent.deregister_memory(self._registered_mem[-1])
             self._registered_mem.pop()
-        deregistered = time.monotonic()
         self._agent.shutdown()
-        logger.info(
-            f"KV agent teardown: deregister_ms={(deregistered - started) * 1000:.2f} "
-            f"shutdown_ms={(time.monotonic() - deregistered) * 1000:.2f}"
-        )
         self._agent = None
         self._shutdown = True
 
@@ -7179,12 +7173,7 @@ class TransferWorker:
                 rank_info_auth_key=self._rank_info_auth_key,
                 rank_info_timeout_s=self._config.rx_timeout_s or _FALLBACK_TX_OVERALL_TIMEOUT_S,
             )
-            started = time.monotonic()
             self._rank_info.transfer_engine_info = bytes(self._agent.get_local_agent_desc())
-            logger.info(
-                f"KV agent descriptor: bytes={len(self._rank_info.transfer_engine_info)} "
-                f"serialize_ms={(time.monotonic() - started) * 1000:.2f}"
-            )
             self._rank_info.self_endpoint = self._receiver.endpoint
             self._agent_recovery_lock = threading.Lock()
             self._agent_recovery_stop = threading.Event()
@@ -7434,23 +7423,14 @@ class TransferWorker:
     def _register_kv_cache(self):
         assert self._rank_info.page_table is not None
         for memory_type in ("VRAM", "DRAM"):
-            started = time.monotonic()
             memory_descs = get_unique_pool_memory_descs(
                 self._rank_info.page_table, self._rank_info.device_id, memory_type
             )
             if memory_descs:
                 reg_memory_desc = RegMemoryDescs(memory_type, memory_descs)
-                registering = time.monotonic()
                 self._agent.register_memory(reg_memory_desc)
-                finished = time.monotonic()
+                logger.debug(f"Registered {memory_type} KV cache memory: {memory_descs}")
                 self._registered_mem.append(reg_memory_desc)
-                logger.info(
-                    f"KV {memory_type} registration: "
-                    f"regions={len(memory_descs)} bytes={sum(desc[1] for desc in memory_descs)} "
-                    f"descriptor_ms={(registering - started) * 1000:.2f} "
-                    f"register_ms={(finished - registering) * 1000:.2f}"
-                )
-                logger.debug("Registered %s KV cache memory: %s", memory_type, memory_descs)
 
     def _register_aux_buffer(self):
         assert self._aux_buffer is not None
@@ -7464,14 +7444,9 @@ class TransferWorker:
         if not ptr_descs:
             return
         reg_memory_desc = RegMemoryDescs("DRAM", ptr_descs)
-        started = time.monotonic()
         self._agent.register_memory(reg_memory_desc)
+        logger.debug(f"Registered auxiliary buffer memory with transfer agent: {reg_memory_desc}")
         self._registered_mem.append(reg_memory_desc)
-        logger.info(
-            f"KV auxiliary registration: "
-            f"regions={len(ptr_descs)} register_ms={(time.monotonic() - started) * 1000:.2f}"
-        )
-        logger.debug("Registered auxiliary buffer memory with transfer agent: %s", reg_memory_desc)
 
     @property
     def rank_info_server_endpoint(self) -> Optional[str]:

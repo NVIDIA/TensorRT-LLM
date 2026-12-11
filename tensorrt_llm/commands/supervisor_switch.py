@@ -47,7 +47,7 @@ async def switch(control: Control, group: str, profile: str) -> dict:
     targets = config.profiles[profile]
     wanted = set(targets)
     path = f"/switch/status/{quote(group, safe='')}"
-    deadline = time.monotonic() + config.soft_drain_seconds + 8 * config.timeout_seconds + 60
+    deadline = time.monotonic() + 8 * config.timeout_seconds + 60
 
     async def read_status() -> dict:
         while True:
@@ -65,7 +65,8 @@ async def switch(control: Control, group: str, profile: str) -> dict:
         raise RuntimeError(f"Group {group!r} has not finished preparing profile {profile!r}")
 
     terminal = {"IDLE", "COMMITTED", "ABORTED"}
-    if state["phase"] in terminal:
+    starting = state["phase"] in terminal
+    if starting:
         if _is_placed(state, wanted):
             return state
         plan = dict(
@@ -75,49 +76,56 @@ async def switch(control: Control, group: str, profile: str) -> dict:
             sources=state["active"],
             targets=list(targets),
         )
-        timeout = config.soft_drain_seconds + 4 * config.timeout_seconds + 30
-        for attempt in range(2):
-            try:
-                state = await control.call("/switch", plan, timeout=timeout)
-                break
-            except (aiohttp.ClientError, TimeoutError, ControlError) as error:
-                conflict = isinstance(error, ControlError) and error.status == 409
-                if isinstance(error, ControlError) and error.status < 500 and not conflict:
-                    raise
-                state = await read_status()
-                accepted = state.get("plan") or {}
-                if (
-                    state["revision"] == plan["expected_revision"] + 1
-                    and accepted.get("group") == group
-                    and accepted.get("expected_revision") == plan["expected_revision"]
-                    and set(accepted.get("targets", [])) == wanted
-                    and set(accepted.get("sources", [])) == set(plan["sources"])
-                ):
-                    plan = accepted
-                    break
-                if conflict or attempt or state["revision"] != plan["expected_revision"]:
-                    raise
-                # The request can have been lost before acceptance. Repeat exactly that plan.
     else:
         plan = state.get("plan")
-        if not plan or plan["group"] != group or set(plan["targets"]) != wanted:
+        if (
+            not plan
+            or plan["group"] != group
+            or set(plan["targets"]) != wanted
+            or plan["expected_revision"] + 1 != state["revision"]
+        ):
             raise RuntimeError(f"Group {group!r} is busy in {state['phase']}")
-    revision = plan["expected_revision"] + 1
-    while state.get("plan") == plan and state["revision"] == revision:
-        if state["phase"] == "COMMITTED" and _is_placed(state, wanted):
-            return state
-        if state["phase"] in terminal or state.get("last_error"):
-            raise RuntimeError(
-                f"Switch {plan['operation_id']} in {state['phase']}: {state.get('last_error')}"
-            )
-        if time.monotonic() >= deadline:
-            raise TimeoutError(
-                f"Group {group!r} operation {plan['operation_id']} remains in {state['phase']}"
-            )
-        await asyncio.sleep(0.5)
-        state = await read_status()
+
+    timeout = 8 * config.timeout_seconds + 60
+    # An accepted switch runs synchronously, including the supervisor's fresh capacity read.
+    for attempt in range(2):
+        try:
+            state = await control.call("/switch", plan, timeout=timeout)
+            break
+        except (aiohttp.ClientError, TimeoutError, ControlError) as error:
+            conflict = isinstance(error, ControlError) and error.status == 409
+            if isinstance(error, ControlError) and error.status < 500 and not conflict:
+                raise
+            state = await read_status()
+            accepted = state.get("plan") or {}
+            if (
+                state["revision"] == plan["expected_revision"] + 1
+                and accepted.get("group") == group
+                and accepted.get("expected_revision") == plan["expected_revision"]
+                and set(accepted.get("targets", [])) == wanted
+                and set(accepted.get("sources", [])) == set(plan["sources"])
+            ):
+                if accepted != plan and not starting:
+                    raise RuntimeError("The original switch operation was replaced") from error
+                if state["phase"] in terminal:
+                    plan = accepted
+                    break
+                if accepted == plan and (conflict or state.get("last_error")):
+                    raise
+                plan = accepted
+            elif conflict or state["revision"] != plan["expected_revision"]:
+                raise
+            if attempt:
+                raise
+    if (
+        state.get("plan") == plan
+        and state["revision"] == plan["expected_revision"] + 1
+        and state["phase"] == "COMMITTED"
+        and _is_placed(state, wanted)
+    ):
+        return state
     raise RuntimeError(
-        f"Group {group!r} changed while waiting for operation {plan['operation_id']}"
+        f"Switch {plan['operation_id']} did not commit: {state.get('last_error') or state['phase']}"
     )
 
 

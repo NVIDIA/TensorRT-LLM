@@ -1858,9 +1858,7 @@ def serve(
     if enable_sleep_mode and backend != "pytorch":
         raise click.UsageError(
             "--enable_sleep_mode is only supported by the PyTorch backend.")
-    if enable_sleep_mode and grpc and not (grpc_protocol == "openengine"
-                                           and os.getenv("TRTLLM_STANDBY_ROLE")
-                                           in {"active", "standby"}):
+    if enable_sleep_mode and grpc:
         raise click.UsageError(
             "--enable_sleep_mode is only supported by the HTTP server.")
     runtime_control_api_key = None
