@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Iterator
 
 import torch
 
-from tensorrt_llm._torch.memory_buffer_utils import release_lock
+from tensorrt_llm._torch.memory_buffer_utils import release_guard
 from tensorrt_llm.logger import logger
 
 from ..modules.multi_stream_utils import do_multi_stream
@@ -111,10 +111,10 @@ class EagerWorkspaceReclaimer:
                     # Drop the per-forward context plan before releasing the
                     # workspace, since _ContextPlan.workspace holds a strong
                     # reference to it until the next prepare().
-                    # Hold release_lock only while dropping the old storage so a
-                    # concurrent memory-monitor walk cannot pin it across the
-                    # replacement allocation below.
-                    with release_lock:
+                    # Hold release_guard() only while dropping the old storage
+                    # so a concurrent memory-monitor walk cannot pin it across
+                    # the replacement allocation below.
+                    with release_guard():
                         metadata.context_plan = None
                         # resize_(smaller) retains storage. Release first, then
                         # allocate; pure scratch has no payload to preserve.

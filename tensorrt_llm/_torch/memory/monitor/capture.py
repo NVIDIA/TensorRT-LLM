@@ -75,6 +75,8 @@ class MonitorCapture:
     baseline: dict[Group, int | None] | None = None
     #: Per-site untagged PyTorch bytes at the post-warmup baseline.
     baseline_sites: dict[str, int] | None = None
+    #: Runtime-claimed buffer/workspace category bytes at the post-warmup baseline.
+    baseline_runtime_claimed: dict[Category, int] | None = None
     #: Advice that overrides the summary's own, when the cause is known.
     suggestion: str = ""
     #: The executor's tuning suggestions at capture time.
@@ -311,8 +313,13 @@ def capture(
     totals = group_totals(frame)
     baseline = None if record_baseline else startup.baseline()
     baseline_sites = None if record_baseline else startup.baseline_sites()
+    baseline_runtime_claimed = None if record_baseline else startup.baseline_runtime_claimed()
     if record_baseline:
-        startup.record_baseline(totals.sizes, sites)
+        runtime_claimed = {
+            Category.MEMORY_BUFFERS: by_tag.get(MEMORY_BUFFERS, 0),
+            Category.ATTENTION_WORKSPACE: by_tag.get(ATTENTION_WORKSPACE, 0),
+        }
+        startup.record_baseline(totals.sizes, sites, runtime_claimed)
 
     return MonitorCapture(
         frame=frame,
@@ -331,6 +338,7 @@ def capture(
         headline=headline,
         baseline=baseline,
         baseline_sites=baseline_sites,
+        baseline_runtime_claimed=baseline_runtime_claimed,
         suggestion=suggestion,
         advice=_advice() if advise else {},
         unattributed_sites=sites or None,
@@ -409,6 +417,7 @@ def render_capture(snapshot: MonitorCapture) -> str:
         headline=snapshot.headline,
         baseline=snapshot.baseline,
         baseline_sites=snapshot.baseline_sites,
+        baseline_runtime_claimed=snapshot.baseline_runtime_claimed,
         advice=snapshot.advice,
         suggestion=snapshot.suggestion,
         startup_report=snapshot.startup_report,

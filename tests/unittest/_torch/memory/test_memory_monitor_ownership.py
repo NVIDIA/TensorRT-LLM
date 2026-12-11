@@ -562,10 +562,10 @@ def test_runtime_claims_attribute_buffers_and_attention_workspaces(
     assert dev1_addr not in dev0_ptrs
     assert not (dev1_ptrs & {ws_addr, buf_addr, global_buf_addr, cross_addr, graph_addr})
 
-    # 4. Walk holds memory_buffer_utils.release_lock while extracting storage pointers
+    # 4. Walk holds memory_buffer_utils.release_guard() while extracting storage pointers
     #    so release paths cannot race with it.
     lock_state = {"active": False, "extracted_under_lock": 0}
-    orig_release_lock = mbu.release_lock
+    orig_release_lock = mbu._release_lock
 
     class _TrackingLock:
         def __enter__(self) -> None:
@@ -580,17 +580,17 @@ def test_runtime_claims_attribute_buffers_and_attention_workspaces(
     orig_untyped_storage = checked_tensor.untyped_storage
 
     def _checked_storage() -> _FakeStorage:
-        assert lock_state["active"], "pointer extraction must run while release_lock is held"
+        assert lock_state["active"], "pointer extraction must run while release_guard() is held"
         lock_state["extracted_under_lock"] += 1
         return orig_untyped_storage()
 
     monkeypatch.setattr(checked_tensor, "untyped_storage", _checked_storage, raising=False)
     md.workspace = checked_tensor
-    monkeypatch.setattr(mbu, "release_lock", _TrackingLock())
+    monkeypatch.setattr(mbu, "_release_lock", _TrackingLock())
     claimed_runtime_storages(device_index=0)
     assert lock_state["extracted_under_lock"] >= 1
     assert not lock_state["active"]
-    monkeypatch.setattr(mbu, "release_lock", orig_release_lock)
+    monkeypatch.setattr(mbu, "_release_lock", orig_release_lock)
 
     # 5. Lazy resolution: replacing workspace storage and adding a pool block updates
     #    attribution without re-registering.
@@ -638,7 +638,57 @@ def test_runtime_claims_attribute_buffers_and_attention_workspaces(
     assert (live_addr, ATTENTION_WORKSPACE) in pruned_claims
     assert len(claims_mod._claimed_owners) == 5
 
-    # 7. Weak references: dropping remaining owners removes their claims cleanly.
+    # 7. Full-mode OOM leak check deducts post-warmup runtime-claimed buffer growth
+    #    from the profiled activation allowance so held memory is not mislabeled.
+    from tensorrt_llm._torch.memory.monitor.frame import DeviceReading, TorchReading, build_frame
+    from tensorrt_llm._torch.memory.monitor.schema import Basis, Entry, Placement, Source
+    from tensorrt_llm._torch.memory.monitor.startup import MemoryPlan, StartupReport
+    from tensorrt_llm._torch.memory.monitor.summary import group_totals, render_summary
+
+    frame = build_frame(
+        DeviceReading(total=80 * GIB, free=60 * GIB, process_used=20 * GIB),
+        TorchReading(reserved=20 * GIB, live=20 * GIB),
+        [
+            Entry(
+                category=Category.MEMORY_BUFFERS,
+                size_bytes=2 * GIB,
+                source=Source.TAG,
+                basis=Basis.LOGICAL,
+                owner="reusable memory buffers",
+                placement=Placement.TORCH_DEFAULT,
+            ),
+            Entry(
+                category=Category.ATTENTION_WORKSPACE,
+                size_bytes=1 * GIB,
+                source=Source.TAG,
+                basis=Basis.LOGICAL,
+                owner="attention workspace",
+                placement=Placement.TORCH_DEFAULT,
+            ),
+        ],
+    )
+    # Unattributed live is 17 GiB (up 4 GiB from 13 GiB baseline). Profiled activation
+    # was 5 GiB, but 3 GiB of regrown buffers moved to Runtime buffers, leaving a 2 GiB
+    # activation allowance and 2 GiB excess flagged as held memory.
+    summary_text = "\n".join(
+        render_summary(
+            frame,
+            group_totals(frame),
+            baseline={Group.TORCH_UNATTRIBUTED: 13 * GIB, Group.WORKSPACE: 0},
+            baseline_runtime_claimed={Category.MEMORY_BUFFERS: 0, Category.ATTENTION_WORKSPACE: 0},
+            headline="OOM",
+            startup_report=StartupReport(
+                plan=MemoryPlan(non_kv_peak=10 * GIB, activation=5 * GIB),
+                steps=None,
+                failed=None,
+            ),
+        )
+    )
+    assert "2.00 GiB more than the 2.00 GiB remaining of the profiled forward pass" in summary_text
+    assert "3.00 GiB set aside as buffers now under Runtime buffers" in summary_text
+    assert "holding on to memory" in summary_text
+
+    # 8. Weak references: dropping remaining owners removes their claims cleanly.
     del eager_md, md, pool, survivor
     gc.collect()
     assert not [

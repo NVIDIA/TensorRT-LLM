@@ -274,10 +274,10 @@ def _walk_runtime_storages_locked(
     get_global_buffers: Callable[[], object] | None,
     device_index: int | None,
 ) -> tuple[list[tuple[int, str]], list[str]]:
-    """Collect ``(storage_ptr, label)`` pairs under ``release_lock``.
+    """Collect ``(storage_ptr, label)`` pairs under ``release_guard()``.
 
     Returns only integer pointers and formatted error strings so no tensor or
-    exception traceback survives after ``release_lock`` is released.
+    exception traceback survives after ``release_guard()`` is released.
     """
     specific: list[tuple[int, str]] = []
     generic: list[tuple[int, str]] = []
@@ -329,13 +329,13 @@ def claimed_runtime_storages(device_index: int | None = None) -> list[tuple[int,
         ]
 
     mod = sys.modules.get("tensorrt_llm._torch.memory_buffer_utils")
-    release_lock = getattr(mod, "release_lock", None) if mod is not None else None
+    release_guard = getattr(mod, "release_guard", None) if mod is not None else None
     get_global_buffers = getattr(mod, "get_memory_buffers", None) if mod is not None else None
     if not callable(get_global_buffers):
         get_global_buffers = None
 
-    if release_lock is not None:
-        with release_lock:
+    if callable(release_guard):
+        with release_guard():
             found, errors = _walk_runtime_storages_locked(
                 snapshot, get_global_buffers, device_index
             )
