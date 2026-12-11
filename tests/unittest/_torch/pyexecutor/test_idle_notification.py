@@ -2974,13 +2974,16 @@ def test_equal_notices_with_ordinary_counts_between_still_wake_node_followers() 
 
 
 class _SignalledNodeGroup:
-    """A follower's real node wake group that flags each wait as it begins."""
+    """A follower's real node wake group that flags each wait as it begins, and records the
+    thread that waits (``thread``)."""
 
     def __init__(self, group, waiting: threading.Event) -> None:
         self._group = group
         self._waiting = waiting
+        self.thread: threading.Thread | None = None
 
     def wait(self, last: int, timeout: float | None = None) -> int:
+        self.thread = threading.current_thread()
         self._waiting.set()
         # The runtime waits without a limit. The test gives one, so that a wake
         # regression fails the follower with TimeoutError instead of hanging it.
@@ -3038,9 +3041,11 @@ def test_a_full_notice_cycle_wakes_a_real_node_follower_into_each_payload_broadc
     Count-only rounds sit between some notices (255 between the first two), and most notices
     carry the same count. After each wake the follower must reach the payload broadcast that
     carries the leader's requests; with ``overflow`` no notice carries its count, so every rank
-    first runs the resumed count collective. Fail-before: the epoch advanced on every count, the
-    second notice repeated the first one's word, and the follower went back to sleep while the
-    leader waited in the payload broadcast.
+    first runs the resumed count collective. At the wrap, where the epoch field goes from 255 to
+    0, the leader publishes only once the follower is seen asleep in its futex wait on its word,
+    so only the publish's wake can end that wait in time. Fail-before: the epoch advanced on every
+    count, the second notice repeated the first one's word, and the follower went back to sleep
+    while the leader waited in the payload broadcast.
     """
     from tensorrt_llm._torch.pyexecutor import cpu_wake
     from tensorrt_llm._torch.pyexecutor import idle_notification_runtime as runtime
@@ -3098,6 +3103,7 @@ def test_a_full_notice_cycle_wakes_a_real_node_follower_into_each_payload_broadc
             received = []
             with IdleNotificationRuntime(comm, None, tiers, groups[rank]).worker(executor):
                 broadcaster = executor.request_broadcaster
+                notification = broadcaster.idle_notification
                 for kind, size in schedule:
                     if rank:
                         received.append(broadcaster.broadcast([], prefer_cpu=True))
@@ -3107,11 +3113,16 @@ def test_a_full_notice_cycle_wakes_a_real_node_follower_into_each_payload_broadc
                     def fetch(requests=requests, kind=kind):
                         if kind == "notice":
                             # Work arrives once the follower waits on the word,
-                            # and with the native group once it is parked there:
-                            # each notice must then wake it.
+                            # and with the native group once it is counted there:
+                            # each notice must then wake it. At the wrap, only
+                            # once the follower sleeps in its futex wait.
                             assert waiting.wait(5)
                             waiting.clear()
-                            if impl == "native":
+                            wrap = notification.epoch == runtime._NODE_NOTICE_EPOCHS
+                            if wrap:
+                                follower = groups[1]
+                                assert _parked_on_word(follower.thread, follower_group._address)
+                            elif impl == "native":
                                 _wait_parked(leader_group)
                         return requests
 
@@ -7715,12 +7726,16 @@ def test_a_channel_allocates_its_buffers_before_niql_opens_its_endpoint(monkeypa
     assert domain._channels == 0
 
 
-def _niql_tcp_pairs(count: int, bind_device: str | None = None, plain_follower=False) -> list:
+def _niql_tcp_pairs(
+    count: int, bind_device: str | None = None, plain_follower=False, strict=False
+) -> list:
     """``count`` connected NIQL TCP channel pairs on loopback: (the leader's, the follower's).
 
     With ``bind_device`` both ends pin to it, telling NIQL the pair pins, as a pinned pair's
     ends do; with ``plain_follower`` only the leader does, and the follower offers only its
-    plain listener. If a channel fails to open or connect, every channel opened so far closes.
+    plain listener. With ``strict`` the leader's end is strict, and the connects get 1 s, not 5:
+    a strict end may refuse to dial at all, and the follower's admit then waits out its deadline.
+    If a channel fails to open or connect, every channel opened so far closes.
     """
     from tensorrt_llm._torch.pyexecutor import remote_wake
 
@@ -7742,9 +7757,9 @@ def _niql_tcp_pairs(count: int, bind_device: str | None = None, plain_follower=F
     try:
         for _ in range(count):
             follower = open_channel(True, **({} if plain_follower else pin))
-            leader = open_channel(False, **pin)
+            leader = open_channel(False, **pin, **({"strict": True} if strict else {}))
             pairs.append((leader, follower))
-            deadline = time.monotonic() + 5
+            deadline = time.monotonic() + (1 if strict else 5)
             admitted = []
 
             def admit_one(leader=leader, follower=follower, deadline=deadline):
@@ -8784,7 +8799,11 @@ def test_without_the_measure_or_a_safe_tcp_path_the_follower_keeps_rdma_alone(
 def test_native_measure_times_two_endpoints_and_leaves_both_clean() -> None:
     """NIQL for real, over two TCP pairs on loopback (the first stands in for RDMA, whose probes
     NIQL times the same way): both ends get one verdict with both medians, and afterwards each pair
-    carries a sealed notice at once, since nothing of the measure is left on either."""
+    carries a sealed notice at once, since nothing of the measure is left on either. The verdict
+    is NIQL's rule (``niql_remote_measure_choose``) on the medians it reports, under the names
+    the binding gives it."""
+    import ctypes
+
     from tensorrt_llm._torch.pyexecutor import remote_wake
 
     _remote_library_or_skip()
@@ -8805,8 +8824,27 @@ def test_native_measure_times_two_endpoints_and_leaves_both_clean() -> None:
         answer.join(10)
         assert took >= (remote_wake.MEASURE_STEPS - 1) * 0.005, took
         (answered,) = answers
-        assert verdict.status == 0 and verdict.choice in ("rdma", "tcp"), verdict
-        assert verdict.why in ("faster", "tie") and verdict.rdma_ns > 0 and verdict.tcp_ns > 0
+        assert verdict.status == 0 and verdict.rdma_ns > 0 and verdict.tcp_ns > 0, verdict
+        # NIQL's own rule on the two medians, not a copy of it: the first leg (RDMA's) unless the
+        # TCP median is lower by more than the tie band.
+        choose = remote_wake.bind_native(
+            os.environ.get(remote_wake._LIBRARY_ENV) or remote_wake._TH_COMMON_LIBRARY,
+            {
+                "niql_remote_measure_choose": (
+                    ctypes.c_int32,
+                    [ctypes.c_uint64, ctypes.c_uint64, ctypes.POINTER(ctypes.c_int32)],
+                    False,
+                )
+            },
+            "niql_remote_",
+        ).measure_choose
+        why = ctypes.c_int32()
+        leg = choose(verdict.rdma_ns, verdict.tcp_ns, ctypes.byref(why))
+        # NIQL_REMOTE_MEASURE_EP (1) or _FD (2); NIQL_REMOTE_M_FASTER (1) or _TIE (2).
+        assert (verdict.choice, verdict.why) == (
+            {1: "rdma", 2: "tcp"}[leg],
+            {1: "faster", 2: "tie"}[why.value],
+        )
         assert (answered.choice, answered.why, answered.rdma_ns, answered.tcp_ns) == (
             verdict.choice,
             verdict.why,
@@ -8897,12 +8935,20 @@ def test_native_pair_verdict_takes_the_gates_at_both_ends() -> None:
     assert in_vrfs.note == "pinned: the source to vrf_r1_n0, the destination to vrf_r1_n0"
 
 
-@pytest.mark.parametrize("plain_follower", [False, True])
-def test_native_pin_binds_both_ends_of_a_loopback_pair_to_the_device(plain_follower) -> None:
+@pytest.mark.parametrize(
+    "plain_follower, strict",
+    [(False, False), (True, False), (True, True)],
+    ids=["pinned", "plain", "strict"],
+)
+def test_native_pin_binds_both_ends_of_a_loopback_pair_to_the_device(
+    plain_follower, strict
+) -> None:
     """NIQL's TCP pin for real: a TCP channel pair whose ends both bind lo connects pinned, each end
     reports lo as its device, and a sealed notice goes through. A leader that binds lo while the
     follower offers only its plain listener connects to that listener: the leader's pin falls back
-    (-1), the follower asked none (0), and the notice still goes through."""
+    (-1), the follower asked none (0), and the notice still goes through. A strict leader facing
+    that follower dials nothing: its connect is refused (``ECONNREFUSED``), as the runtime's
+    strict pairs need, whose plain route a screen refused."""
     import socket
 
     from tensorrt_llm._torch.pyexecutor import remote_wake
@@ -8915,6 +8961,11 @@ def test_native_pin_binds_both_ends_of_a_loopback_pair_to_the_device(plain_follo
             probe.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, b"lo")
         except PermissionError as error:
             pytest.skip(f"this kernel refuses an unprivileged SO_BINDTODEVICE: {error}")
+    if strict:
+        with pytest.raises(OSError) as refused:
+            _niql_tcp_pairs(1, bind_device="lo", plain_follower=True, strict=True)
+        assert refused.value.errno == errno.ECONNREFUSED
+        return
     ((leader, follower),) = _niql_tcp_pairs(1, bind_device="lo", plain_follower=plain_follower)
     try:
         infos = [end.info() for end in (leader, follower)]
