@@ -620,7 +620,7 @@ class CSA2Indexer(Indexer):
         return -(-(o + s) // 256) * 256
 
     def _score_offload_parts(
-        self, recv: torch.Tensor, plan: CSA2PeerOffload, pbytes: list[int], heads: int
+        self, recv: torch.Tensor, plan: CSA2PeerOffload, pbytes: list[int], heads: int, ch_pay
     ) -> torch.Tensor:
         sels = torch.empty((plan.rows, self.index_topk), dtype=torch.int32, device=recv.device)
         off = row = 0
@@ -628,6 +628,10 @@ class CSA2Indexer(Indexer):
             c = recv[off : off + sz]
             vs = [c[o : o + s] for o, s in self._offload_segments(part.rows, part.keys, heads)]
             r, k = part.rows, part.keys
+            # Fault-gated copy into receiver-private memory keeps bounds strictly zeroed (rs=re=rl=0)
+            # even if a late peer write lands in the exported slot after a receive timeout.
+            safe_bounds = torch.empty((5, r), dtype=torch.int32, device=recv.device)
+            ch_pay.copy_if_ok(safe_bounds, vs[3].view(torch.int32).view(5, r), fallback_word=0)
             self._score_prefill_rows(
                 vs[0].view(torch.int8).view(r, heads, INDEX_DATA_BYTES),
                 vs[1].view(torch.int32).view(r, heads),
@@ -635,7 +639,7 @@ class CSA2Indexer(Indexer):
                 vs[4].view(torch.int8).view(k, INDEX_DATA_BYTES),
                 vs[5].view(torch.int32).view(k),
                 vs[6].view(torch.bool),
-                vs[3].view(torch.int32).view(5, r),
+                safe_bounds,
                 sels[row : row + r],
                 part.width,
                 part.schedule_logits,
@@ -648,11 +652,7 @@ class CSA2Indexer(Indexer):
     ) -> None:
         if weights.dtype != torch.float32:
             raise ValueError("CSA2 peer offload ships FP32 index weights")
-        from tensorrt_llm._torch.distributed.peer_offload_v2 import (
-            FLAG_FIRST_PART,
-            FLAG_LAST_PART,
-            peer_offload_v2_own_first,
-        )
+        from tensorrt_llm._torch.distributed.peer_offload_v2 import FLAG_FIRST_PART, FLAG_LAST_PART
 
         m, heads, dev = metadata.mapping, q_data.shape[1], q_data.device
         session = metadata._peer_offload_session
@@ -681,13 +681,15 @@ class CSA2Indexer(Indexer):
         q_scale_wire = q_scale.contiguous().view(torch.int32).reshape(q_data.shape[0], heads)
 
         if plan.role(m.tp_rank) == "send":
-            gathered, off, np_ = {}, 0, len(plan.parts)
+            # Whole-shipped parts precede the at-most-one split part in plan.parts; drop each
+            # whole gather immediately after pack_push_part so at most one gather is live at once.
+            split_pending = None
+            off, np_ = 0, len(plan.parts)
             for i, (part, sz) in enumerate(zip(plan.parts, pbytes)):
                 g = groups[part.group]
-                gathered[part.group] = self._gather_prefix(
+                kg, ksg, kvg, bg = self._gather_prefix(
                     metadata, kv_source, g.descriptors, g.keys, g.hi - g.lo, visible
                 )
-                kg, ksg, kvg, bg = gathered[part.group]
                 f, ko, ek = g.lo + part.split, part.key_offset, part.key_offset + part.keys
                 segs = self._offload_segments(part.rows, part.keys, heads)
                 q_sl = (q_data[f : g.hi], q_scale_wire[f : g.hi], weights[f : g.hi])
@@ -695,36 +697,64 @@ class CSA2Indexer(Indexer):
                 pf = (FLAG_FIRST_PART if i == 0 else 0) | (FLAG_LAST_PART if i == np_ - 1 else 0)
                 ch_pay.pack_push_part(segs, off, pf, q_sl, k_sl, bg, part.split, part.rows, ko)
                 off += sz
-            for part in plan.parts:
                 if part.split > 0:
-                    g, (kg, ksg, kvg, bg) = groups[part.group], gathered[part.group]
-                    f = g.lo + part.split
-                    self._score_prefill_rows(
-                        q_data[g.lo : f],
-                        q_scale_wire[g.lo : f],
-                        weights[g.lo : f],
-                        kg,
-                        ksg,
-                        kvg,
-                        bg[:, : part.split],
-                        output[g.lo : f],
-                        g.width,
-                        part.kept_schedule_logits,
-                    )
+                    if split_pending is not None:
+                        p_prev, kg_p, ksg_p, kvg_p, bg_p = split_pending
+                        g_p = groups[p_prev.group]
+                        f_p = g_p.lo + p_prev.split
+                        self._score_prefill_rows(
+                            q_data[g_p.lo : f_p],
+                            q_scale_wire[g_p.lo : f_p],
+                            weights[g_p.lo : f_p],
+                            kg_p,
+                            ksg_p,
+                            kvg_p,
+                            bg_p[:, : p_prev.split],
+                            output[g_p.lo : f_p],
+                            g_p.width,
+                            p_prev.kept_schedule_logits,
+                        )
+                    split_pending = (part, kg, ksg, kvg, bg)
+                else:
+                    del kg, ksg, kvg, bg
+            if split_pending is not None:
+                part, kg, ksg, kvg, bg = split_pending
+                g = groups[part.group]
+                f = g.lo + part.split
+                self._score_prefill_rows(
+                    q_data[g.lo : f],
+                    q_scale_wire[g.lo : f],
+                    weights[g.lo : f],
+                    kg,
+                    ksg,
+                    kvg,
+                    bg[:, : part.split],
+                    output[g.lo : f],
+                    g.width,
+                    part.kept_schedule_logits,
+                )
+                split_pending = None
+                del kg, ksg, kvg, bg
             _own({p.group for p in plan.parts})
             sel = ch_res.wait_results(plan.rows, int(output.shape[1]), dev)
             row = 0
             for part in plan.parts:
                 g = groups[part.group]
-                output[g.lo + part.split : g.hi].copy_(sel[row : row + part.rows])
+                ch_res.copy_if_ok(
+                    output[g.lo + part.split : g.hi],
+                    sel[row : row + part.rows],
+                    fallback_word=-1,
+                )
                 row += part.rows
             ch_res.ack_results()
             return
 
-        own_first = peer_offload_v2_own_first()
+        own_first = bool(getattr(session, "own_first", True))
         if own_first:
             _own(set())
-        sels = self._score_offload_parts(ch_pay.wait_payload(total_pay, dev), plan, pbytes, heads)
+        sels = self._score_offload_parts(
+            ch_pay.wait_payload(total_pay, dev), plan, pbytes, heads, ch_pay
+        )
         if not own_first:
             _own(set())
         ch_res.push_results_and_ack(sels, ack_channel=ch_pay)
