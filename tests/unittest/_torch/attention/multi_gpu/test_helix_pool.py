@@ -215,18 +215,73 @@ def test_mpi_worker_initializer_replaces_process_state(tmp_path: Path) -> None:
     worker_directory = tmp_path / "worker"
     worker_directory.mkdir()
     worker_temp = str(tmp_path / "temporary")
+    worker_path = ("worker-path",)
 
     with _isolated_worker_process_state(cuda_device=None):
         os.environ["STALE_PARENT_VALUE"] = "stale"
         _initialize_mpi_worker(
+            worker_path,
             (("EXPECTED_PARENT_VALUE", "current"),),
             str(worker_directory),
             worker_temp,
         )
 
+        assert tuple(sys.path) == worker_path
         assert dict(os.environ) == {"EXPECTED_PARENT_VALUE": "current"}
         assert os.getcwd() == str(worker_directory)
         assert tempfile.tempdir == worker_temp
+
+
+def test_create_mpi_pool_waits_for_worker_process_exit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sessions = []
+
+    class _FakeMpiPoolSession:
+        def __init__(
+            self,
+            n_workers: int,
+            wait_shutdown: bool,
+        ) -> None:
+            self.n_workers = n_workers
+            self.wait_shutdown = wait_shutdown
+            self.mpi_pool = _FakeExecutor(n_workers, _PROCESS_STATE, None)
+            self.initializer_calls: list[tuple[Callable[..., object], tuple[object, ...]]] = []
+            self.shutdown_calls: list[bool] = []
+            sessions.append(self)
+
+        def submit_sync(
+            self,
+            fn: Callable[..., object],
+            *args: object,
+        ) -> list[None]:
+            self.initializer_calls.append((fn, args))
+            return [None] * self.n_workers
+
+        def shutdown(self, wait: bool = True) -> None:
+            self.shutdown_calls.append(wait)
+            self.mpi_pool = None
+
+    monkeypatch.setattr(helix_test_utils, "MpiPoolSession", _FakeMpiPoolSession)
+    executor = helix_test_utils._create_mpi_pool(2, _PROCESS_STATE)
+    session = sessions[0]
+
+    assert session.wait_shutdown is True
+    assert session.initializer_calls == [
+        (
+            _initialize_mpi_worker,
+            (
+                _PROCESS_STATE.python_path,
+                _PROCESS_STATE.environment,
+                _PROCESS_STATE.working_directory,
+                _PROCESS_STATE.temporary_directory,
+            ),
+        )
+    ]
+    assert list(executor.map(lambda value: value + 1, [1])) == [2]
+
+    executor.shutdown(wait=True, cancel_futures=True)
+    assert session.shutdown_calls == [True]
 
 
 def test_isolated_executor_closes_cached_pool(

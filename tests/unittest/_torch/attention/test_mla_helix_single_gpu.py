@@ -137,6 +137,7 @@ def test_mla_helix_nvfp4_owner_only_append(
         torch.testing.assert_close(latent_out, reference_latent, atol=0, rtol=0)
 
 
+@pytest.mark.no_xdist
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @skip_pre_blackwell
 @pytest.mark.parametrize("fp8", [False, True], ids=["bf16-weights", "fp8-weights"])
