@@ -4151,7 +4151,7 @@
         },
         "mamba_ssm_cache_dtype": {
           "default": "auto",
-          "description": "The data type to use for the Mamba SSM cache. If set to 'auto', the data type will be inferred from the model config. GLM5-Next (GLM-5.3-Flash) supports only 'auto' or 'float32'. 'int8' is accepted only when the modeling_v2 target that claims the model declares its state-pool layout; it is refused otherwise.",
+          "description": "The data type to use for the Mamba SSM cache. If set to 'auto', the data type will be inferred from the model config. 'int8' is accepted only when the modeling_v2 target that claims the model declares its state-pool layout; it is refused otherwise.",
           "enum": [
             "auto",
             "float16",

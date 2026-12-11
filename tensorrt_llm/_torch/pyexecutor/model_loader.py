@@ -64,9 +64,9 @@ from ..moe.fused_moe.moe_load_balancer import (BaseMoeLoadBalancer,
                                                maybe_create_moe_load_balancer)
 from ..virtual_memory import RestoreMode
 from .config_utils import (is_hybrid_linear, is_minimax_m3, is_mla,
+                           normalize_kda_state_cache_dtype,
                            resolve_auto_ssm_cache_dtype,
-                           supports_fp4_mla_attention, uses_fp4_mla_attention,
-                           validate_kimi_kda_state_dtype)
+                           supports_fp4_mla_attention, uses_fp4_mla_attention)
 
 _KV_CACHE_MAP = {
     "fp8": QuantAlgo.FP8.value,
@@ -212,11 +212,10 @@ def validate_and_set_mamba_ssm_cache_dtype(
         mamba_ssm_cache_dtype: str,
         mamba_ssm_stochastic_rounding: bool = False,
         mamba_ssm_philox_rounds: int = 10) -> None:
-    mamba_ssm_cache_dtype = effective_mamba_ssm_cache_dtype(
-        config, mamba_ssm_cache_dtype)
-    validate_kimi_kda_state_dtype(config.pretrained_config,
-                                  mamba_ssm_cache_dtype,
-                                  mamba_ssm_stochastic_rounding)
+    mamba_ssm_cache_dtype = normalize_kda_state_cache_dtype(
+        config.pretrained_config,
+        effective_mamba_ssm_cache_dtype(config, mamba_ssm_cache_dtype),
+        mamba_ssm_stochastic_rounding)
 
     from ..models.modeling_utils import get_model_config_recurrent_state_spec
     from .kv_cache.mamba_cache_manager.common import MambaRole

@@ -1476,7 +1476,20 @@ def test_validate_and_set_mamba_ssm_cache_dtype_auto_across_families(family, exp
     assert all(plane.dtype == expected_auto_dtype for plane in ssm_planes)
 
 
-def test_glm5_next_rejects_non_float32_ssm_cache_dtype():
+@pytest.mark.parametrize("requested_dtype", ["bfloat16", "float16"])
+def test_glm5_next_legacy_ssm_cache_dtype_resolves_to_float32(requested_dtype):
+    from tensorrt_llm._torch.pyexecutor.model_loader import validate_and_set_mamba_ssm_cache_dtype
+
+    model_config = ModelConfig(pretrained_config=_text_config("glm"), quant_config=QuantConfig())
+    validate_and_set_mamba_ssm_cache_dtype(model_config, requested_dtype)
+    assert model_config.quant_config.mamba_ssm_cache_dtype == torch.float32
+
+    spec = model_config.get_recurrent_state_spec()
+    assert spec is not None
+    assert resolve_mamba_base_geometry(spec, model_config.mapping).ssm_state_dtype == torch.float32
+
+
+def test_glm5_next_rejects_int8_ssm_cache_dtype():
     from tensorrt_llm._torch.pyexecutor.model_loader import validate_and_set_mamba_ssm_cache_dtype
 
     config = _text_config("glm")
@@ -1485,7 +1498,7 @@ def test_glm5_next_rejects_non_float32_ssm_cache_dtype():
         ValueError,
         match="GLM5-next KDA recurrent-state cache supports float32.*Use 'auto' or 'float32'",
     ):
-        validate_and_set_mamba_ssm_cache_dtype(model_config, "bfloat16")
+        validate_and_set_mamba_ssm_cache_dtype(model_config, "int8")
     assert model_config.quant_config.mamba_ssm_cache_dtype is None
 
 

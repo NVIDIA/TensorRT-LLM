@@ -389,20 +389,29 @@ def resolve_auto_ssm_cache_dtype(config, fallback):
             or fallback)
 
 
-def validate_kimi_kda_state_dtype(config,
-                                  mamba_ssm_cache_dtype,
-                                  mamba_ssm_stochastic_rounding=False):
-    """Delegate KDA state-cache validation to the model owner."""
+def normalize_kda_state_cache_dtype(
+        config,
+        mamba_ssm_cache_dtype: torch.dtype,
+        mamba_ssm_stochastic_rounding: bool = False) -> torch.dtype:
+    """Validate KDA cache settings and resolve the state dtype."""
     if is_kimi_linear(config):
         from ..modules.kimi_kda.cache_manager import \
             validate_kimi_state_cache_dtype
         validate_kimi_state_cache_dtype(mamba_ssm_cache_dtype,
                                         mamba_ssm_stochastic_rounding)
     elif is_glm5_next(config) and mamba_ssm_cache_dtype != torch.float32:
+        if mamba_ssm_cache_dtype in (torch.float16, torch.bfloat16):
+            logger.warning_once(
+                "GLM5-Next KDA recurrent state requires float32. "
+                f"Using float32 for mamba_ssm_cache_dtype={mamba_ssm_cache_dtype}. "
+                "Set mamba_ssm_cache_dtype to 'auto' or 'float32'.",
+                key=f"glm5_next_kda_ssm_cache_dtype_{mamba_ssm_cache_dtype}")
+            return torch.float32
         raise ValueError(
             "GLM5-next KDA recurrent-state cache supports float32 only; "
             f"got mamba_ssm_cache_dtype={mamba_ssm_cache_dtype}. "
             "Use 'auto' or 'float32'.")
+    return mamba_ssm_cache_dtype
 
 
 def resolve_vocab_size(config) -> Optional[int]:
@@ -741,7 +750,8 @@ def build_mamba_kv_cache_params(config,
     if mamba_ssm_cache_dtype is None:
         mamba_ssm_cache_dtype = resolve_auto_ssm_cache_dtype(
             config, torch.bfloat16)
-    validate_kimi_kda_state_dtype(config, mamba_ssm_cache_dtype)
+    mamba_ssm_cache_dtype = normalize_kda_state_cache_dtype(
+        config, mamba_ssm_cache_dtype)
 
     return MambaKVCacheParams(
         state_size=state_size,

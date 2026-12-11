@@ -25,7 +25,6 @@ The following features have been tested on B200 with four GPUs per worker. Disag
 ### Limitations
 
 * KV cache block reuse requires a periodic Mamba snapshot policy; see [`kv_cache_config`](#kv_cache_config).
-* `kv_cache_config.mamba_ssm_cache_dtype` supports only `auto` or `float32` (KDA recurrent state is kept in FP32).
 
 See the [Model-Feature Support Matrix](../models/supported-models.md#model-feature-support-matrix-key-models) for the current support status.
 
@@ -220,7 +219,6 @@ These options provide control over TensorRT LLM's behavior and are set within th
   * `enable_block_reuse`: Enables prefix reuse. Requires `mamba_state_config.periodic_snapshot_interval` (for example `256`); without this policy, reuse is disabled.
   * `free_gpu_memory_fraction`: Fraction of free GPU memory reserved for caches after loading the model. **Recommendation**: `0.5`; reduce it if you encounter OOM errors.
   * `dtype`: Attention KV-cache data type. **Default**: `auto`, which follows the checkpoint's KV-cache quantization metadata. Set to `fp8` to reduce latent KV storage; this also works with MTP and attention data parallelism.
-  * `mamba_ssm_cache_dtype`: KDA recurrent-state data type. GLM5-Next (GLM-5.3-Flash) supports only `auto` (resolves to `float32`) or `float32`; other values are rejected at load.
 
 #### `cuda_graph_config`
 
