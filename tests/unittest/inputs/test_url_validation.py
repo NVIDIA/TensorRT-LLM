@@ -274,6 +274,7 @@ class TestSafeRequestGet:
         "url",
         [
             pytest.param(r"https://exa\mple.com/image.jpg", id="authority"),
+            pytest.param(r"http://127.0.0.1:9999\@example.com/secret", id="userinfo-authority"),
             pytest.param(r"https://example.com/images\photo.jpg", id="path"),
         ],
     )
