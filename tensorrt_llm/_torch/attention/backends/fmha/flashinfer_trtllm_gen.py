@@ -128,6 +128,8 @@ def _install_flashinfer_mla_decode_tuning_config_cache() -> None:
                 dim_idx=(0,),
                 gen_tuning_buckets=(1,),
                 map_to_tuning_buckets=_probe_spec,  # any stable callable
+                # This probes the 0.6.15 constructor. Newer releases take the TypeError fallback.
+                # pyrefly: ignore [unexpected-keyword]
                 tensor_initializers=[lambda shapes, dtype, device: None],
             )
 

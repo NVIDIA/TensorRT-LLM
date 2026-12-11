@@ -99,6 +99,7 @@ def _layer_norm_fwd_1pass_kernel(
         if not GATE_SIGMOID:
             gate *= z
         x *= gate
+    mean = 0.0
     if not IS_RMS_NORM:
         mean = tl.sum(x, axis=0) / N
         tl.store(Mean + row, mean)
@@ -114,6 +115,7 @@ def _layer_norm_fwd_1pass_kernel(
     w = tl.load(W + cols, mask=mask).to(tl.float32)
     if WEIGHT_IS_DELTA:
         w += 1.0
+    b = 0.0
     if HAS_BIAS:
         b = tl.load(B + cols, mask=mask).to(tl.float32)
     x_hat = (x - mean) * rstd if not IS_RMS_NORM else x * rstd

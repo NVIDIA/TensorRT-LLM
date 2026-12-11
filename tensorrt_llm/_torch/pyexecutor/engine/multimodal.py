@@ -711,6 +711,7 @@ class MultimodalItemScheduler:
             else encoder_inputs
         )
         with discard_nccl_window_tensor_outputs(scope_inputs):
+            outputs = []
             try:
                 if self._defer_encoder_input_transfer:
                     outputs = self.model._forward_multimodal_encoder_items(

@@ -23,6 +23,9 @@ class ConsumableWeightsDict:
     concurrent iteration while other threads may modify the dictionary.
     """
 
+    checkpoint_dir: str
+    checkpoint_prefix: str
+
     def __init__(self, weights: Dict[str, Any]):
         self._weights = weights
         self._lock = threading.Lock()

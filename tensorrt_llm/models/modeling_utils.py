@@ -511,9 +511,9 @@ class PretrainedConfig:
             config = json.load(f)
         obj = cls.from_dict(config)
         if obj.quantization.quant_algo == QuantAlgo.MIXED_PRECISION:
+            layer_config_path = str(config_file).replace(
+                'config.json', 'quant_cfg.json')
             try:
-                layer_config_path = str(config_file).replace(
-                    'config.json', 'quant_cfg.json')
                 obj.to_layer_quant_config(layer_config_path)
             except Exception as e:
                 raise RuntimeError(

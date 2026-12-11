@@ -619,6 +619,7 @@ class Qwen4ExpModel(DecoderModel):
         # ``input_ids``), so no decode information is lost. Prefill reuses the
         # device mirror already owned by attention metadata below.
         uniform_row_width = None
+        sequence_lengths = None
         if is_decode:
             input_ids = input_ids[:num_seq]
             seq_lens = None

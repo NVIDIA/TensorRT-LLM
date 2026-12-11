@@ -245,6 +245,7 @@ Choose the narrowest relevant setting in `pyproject.toml`:
 | `[tool.pyrefly].project-excludes` | Exclude an intentionally unsupported source subtree from ordinary checking. This is broader than ignoring a single diagnostic. |
 | `[tool.pyrefly].ignore-missing-imports` | Tolerate a missing external module while keeping its types when it is available. This does not suppress arbitrary undefined names. |
 | `[tool.pyrefly-exclusions].symbols` | Apply the wrapper's additional symbol filters for supported diagnostic forms. This is custom wrapper configuration, not a native Pyrefly setting. |
+| `[tool.pyrefly-exclusions].modules` | Filter diagnostics by a module's full import path. Listing `grpc` also covers submodules such as `grpc.aio`. |
 | `[tool.pyrefly-tests].search-path` | Expose existing local helper modules to the test pass without changing product import resolution. |
 
 Product checking uses the project root with fallback search disabled. Tests run

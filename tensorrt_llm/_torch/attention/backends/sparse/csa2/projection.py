@@ -148,7 +148,8 @@ def l2_touch(tensors: tuple[torch.Tensor, ...], sink: torch.Tensor, block: int =
         args += [tensor.view(torch.uint8).view(torch.int32), size // 4]
     while len(args) < 6:
         args += [sink, 0]
-    _l2_touch_kernel[(sink.numel(),)](*args, sink, block, num_warps=8)
+    a, a_words, b, b_words, c, c_words = args
+    _l2_touch_kernel[(sink.numel(),)](a, a_words, b, b_words, c, c_words, sink, block, num_warps=8)
 
 
 _PREFETCH_COMPILED = {}
@@ -241,6 +242,7 @@ def _rms_norm_mxfp8_kernel(
         _prefetch_share(PA, PA_BYTES, PA_LINES)
     if PB_LINES > 0:
         _prefetch_share(PB, PB_BYTES, PB_LINES)
+    weight = 1.0
     if NORM:
         weight = tl.load(W + columns, columns < N, 0).to(tl.float32)
     if PDL:
@@ -988,6 +990,7 @@ def _gptj_rope_small_m_kernel(
     if PDL:
         tl.extra.cuda.gdc_wait()
     x, y = tl.split(tl.reshape(tl.load(Q + offset, valid, 0.0).to(tl.float32), (BLOCK_H, 32, 2)))
+    nope = None
     if HAS_AMAX:
         channels = tl.arange(0, NOPE_BLOCK)[None, :]
         nope = tl.load(Q + base + channels, valid & (channels < HEAD_DIM - 64), 0.0)

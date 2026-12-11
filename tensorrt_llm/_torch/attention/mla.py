@@ -1107,7 +1107,6 @@ class MLA(nn.Module):
         """Resolve whether q_a_layernorm can fuse q_b_proj NVFP4 input quantization."""
         if self._qa_fused_scale is not None:
             return self._qa_fused_scale if self._qa_fused_scale is not False else None
-        eligible = False
         if (
             not self.is_lite
             and getattr(self, "q_a_layernorm", None) is not None
@@ -1116,12 +1115,12 @@ class MLA(nn.Module):
             qb = self.q_b_proj
             qa = self.q_a_layernorm
             if is_static_nvfp4_input_eligible(qb) and not qa.use_gemma and not qa.is_nvfp4:
-                eligible = True
-        if eligible:
-            self.q_a_layernorm.is_nvfp4 = True
-            self.q_a_layernorm.nvfp4_scale = qb.input_scale
-        self._qa_fused_scale = qb.input_scale if eligible else False
-        return self._qa_fused_scale if eligible else None
+                qa.is_nvfp4 = True
+                qa.nvfp4_scale = qb.input_scale
+                self._qa_fused_scale = qb.input_scale
+                return self._qa_fused_scale
+        self._qa_fused_scale = False
+        return None
 
     def _q_a_layernorm_maybe_fused(self, q: torch.Tensor, return_norm_out: bool = False):
         """Apply q_a_layernorm and fuse static NVFP4 input quantization when eligible."""

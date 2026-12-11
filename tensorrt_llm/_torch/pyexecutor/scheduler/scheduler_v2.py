@@ -1543,7 +1543,8 @@ class KVCacheV2Scheduler(RequestScheduler):
                     except RemoteMemError as error:
                         # Raised by its cache's resume, before anything was taken for it.
                         self._lost_kv_error = error
-                        action = self._on_lost_kv_cache(req, inflight_request_ids, recompute_paused)
+                        self._on_lost_kv_cache(req, inflight_request_ids, recompute_paused)
+                        continue
                     if action is ScheduleAction.STOP:
                         ctx_stopped = True
                         break
@@ -2384,8 +2385,8 @@ class KVCacheV2Scheduler(RequestScheduler):
         """
         pre_prepare_context_tokens = req.context_remaining_length
         draft_len = get_draft_token_length(req)
+        req_tokens = pre_prepare_context_tokens + draft_len
         if not self.enable_prefix_aware_scheduling:
-            req_tokens = pre_prepare_context_tokens + draft_len
             if not budget.can_fit_tokens(req_tokens):
                 return ScheduleAction.STOP, 0, False
             assert (

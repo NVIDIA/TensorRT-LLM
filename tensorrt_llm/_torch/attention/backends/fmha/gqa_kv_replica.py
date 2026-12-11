@@ -341,8 +341,11 @@ def _cp_prep_draft(
             HAS_BMM1_PTR,
             HAS_BMM2_PTR,
         )
-    tl.store(extra_o + (row.to(tl.int64) * HQL + h) * D + d, o_suf.to(extra_o.dtype.element_ty))
-    tl.store(extra_lse + row.to(tl.int64) * HQL + h, lse_suf)
+    tl.store(
+        extra_o + (row.to(tl.int64) * HQL + h) * D + d,
+        o_suf.to(extra_o.dtype.element_ty),  # pyrefly: ignore [unbound-name]
+    )
+    tl.store(extra_lse + row.to(tl.int64) * HQL + h, lse_suf)  # pyrefly: ignore [unbound-name]
     if LAUNCH_WITH_PDL:
         tl.extra.cuda.gdc_launch_dependents()
 

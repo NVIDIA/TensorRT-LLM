@@ -426,6 +426,9 @@ def _argmax_exchange_kernel(
         end = tl.minimum(start + chunk, v_shard)
         best_v = -float("inf")
         best_i = start
+        sample = 0
+        seed = 0
+        temperature = 1.0
         if GUMBEL:
             temperature = tl.load(temp_ptr + row).to(tl.float32)
             sample = temperature >= greedy_threshold
@@ -1374,6 +1377,7 @@ def _ll_merge_kernel(
             vld = tl.load(valid_ptr + ar_g[:, None] * v_sd + cp[None, :] * v_sp + t)
             ok = ok & (vld != 0)
         m = tl.max(tl.max(tl.where(ok, lse_full, float("-inf")), axis=1), axis=0)
+        xl = None
         if HAS_EXTRA:
             xl = tl.load(xl_ptr + t * xl_st + h)
             m = tl.maximum(m, xl)

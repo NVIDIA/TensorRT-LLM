@@ -1035,7 +1035,7 @@ class DiffusionRemoteClient:
 
             else:
                 # rank == 0 guaranteed — ranks 1..N-1 exited in VisualGen.__init__
-                rank, local_rank, world_size, master_addr, master_port = ext
+                _, _, _, master_addr, master_port = ext
                 req_port = find_free_port()
                 resp_port = find_free_port()
                 self.master_addr = master_addr
@@ -1146,6 +1146,7 @@ class DiffusionRemoteClient:
                 # External launch: rank 0 runs its own worker in a background thread.
                 # Other nodes' workers are already running (they were launched by the
                 # external launcher and will connect to our ZMQ server once it binds).
+                rank, local_rank, _, master_addr, master_port = ext
                 self._ext_worker_thread = _Thread(
                     target=run_diffusion_worker,
                     kwargs={

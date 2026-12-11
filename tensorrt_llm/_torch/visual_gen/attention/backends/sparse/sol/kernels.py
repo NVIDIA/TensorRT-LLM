@@ -198,6 +198,7 @@ def _block_statistics_kernel(
     base = x_ptr + batch * stride_x_batch + head * stride_x_head
     total = tl.zeros([COLS], dtype=tl.float32)
     total_sq = tl.zeros([COLS], dtype=tl.float32)
+    moment = 0.0
     if EXACT:
         moment = tl.zeros([HEAD_DIM, COLS], dtype=tl.float32)
     for start in range(0, num_blocks, ROWS):

@@ -150,13 +150,9 @@ def _compact_stop_history_kernel(
         history = base + tl.load(row + 2)
         width = tl.load(row + 4)
         scratch = history + window * width
-        if MODE == 0:
-            if ACCEPTED_TENSOR:
-                shift = tl.load(accepted + request)
-            else:
-                shift = accepted
-        if MODE == 2:
-            parent = tl.load(predecessors + request * predecessor_stride + beam)
+        tl.static_assert(MODE == 0 or MODE == 1 or MODE == 2)
+        shift = tl.load(accepted + request) if MODE == 0 and ACCEPTED_TENSOR else accepted
+        parent = tl.load(predecessors + request * predecessor_stride + beam) if MODE == 2 else beam
         for start in range(tl.cdiv(window, BLOCK)):
             position = start * BLOCK + tl.arange(0, BLOCK)
             valid = position < window
@@ -274,6 +270,7 @@ def compact_stop_words(
     result = torch.empty(tokens.shape, device=tokens.device, dtype=torch.bool)
     if requests == 0:
         return result
+    step_stride, request_stride, beam_stride = tokens.stride()
     if not single_token_only:
         _compact_stop_history_kernel[(requests, beams)](
             metadata,
@@ -281,7 +278,9 @@ def compact_stop_words(
             tokens,
             accepted,
             slots,
-            *tokens.stride(),
+            step_stride,
+            request_stride,
+            beam_stride,
             0,
             steps,
             isinstance(accepted, torch.Tensor),
@@ -293,7 +292,9 @@ def compact_stop_words(
         slots,
         tokens,
         result,
-        *tokens.stride(),
+        step_stride,
+        request_stride,
+        beam_stride,
         requests,
         steps,
         beams,
@@ -306,7 +307,9 @@ def compact_stop_words(
             tokens,
             accepted,
             slots,
-            *tokens.stride(),
+            step_stride,
+            request_stride,
+            beam_stride,
             0,
             steps,
             isinstance(accepted, torch.Tensor),

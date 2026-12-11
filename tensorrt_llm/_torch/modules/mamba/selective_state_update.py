@@ -137,6 +137,7 @@ def _selective_scan_update_kernel(
     # If HAS_STATE_BATCH_INDICES is true, then the ssm state's batch coordinate
     # is taken from the state_batch_indices_ptr Otherwise, the state coordinate
     # is the same as the batch id.
+    state_batch_idx = 0
     if HAS_STATE_BATCH_INDICES:
         state_batch_indices_ptr += pid_b
         state_batch_idx = tl.load(state_batch_indices_ptr).to(tl.int64)
@@ -167,8 +168,10 @@ def _selective_scan_update_kernel(
         mask &= state_batch_idx != pad_slot_id
     state = tl.load(state_ptrs, mask=mask, other=0.0).to(tl.float32)
 
+    dt_bias_ptrs = None
     if HAS_DT_BIAS:
         dt_bias_ptrs = dt_bias_ptr + offs_m * stride_dt_bias_dim
+    D_ptrs = None
     if HAS_D:
         D_ptr += pid_h * stride_D_head
         D_ptrs = D_ptr + offs_m * stride_D_dim
@@ -212,6 +215,7 @@ def _selective_scan_update_kernel(
         dt_ptrs = dt_ptr + offs_m * stride_dt_dim
         B_ptrs = B_ptr + offs_n * stride_B_dstate
         C_ptrs = C_ptr + offs_n * stride_C_dstate
+        z_ptrs = None
         if HAS_Z:
             z_ptrs = z_ptr + offs_m * stride_z_dim
         out_ptrs = out_ptr + offs_m * stride_out_dim
@@ -241,8 +245,10 @@ def _selective_scan_update_kernel(
 
         B = tl.load(B_ptrs, mask=offs_n < dstate, other=0.0).to(tl.float32)
         C = tl.load(C_ptrs, mask=offs_n < dstate, other=0.0).to(tl.float32)
+        D = 0.0
         if HAS_D:
             D = tl.load(D_ptrs, mask=offs_m < dim, other=0.0).to(tl.float32)
+        z = 0.0
         if HAS_Z:
             z = tl.load(z_ptrs, mask=offs_m < dim, other=0.0).to(tl.float32)
 

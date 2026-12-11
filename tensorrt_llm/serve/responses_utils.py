@@ -3042,6 +3042,7 @@ def _generate_streaming_event(
     if calls:
         yield from _close_open_item(streaming_events_helper)
 
+    call_fragments = None
     if incremental_calls:
         call_fragments = streaming_events_helper.tool_call_fragments(output_idx)
         _accumulate_tool_call_fragments(call_fragments, calls)
@@ -3485,6 +3486,7 @@ async def guard_responses_stream(
                 text = tail + chunk
                 delimiter, markers = _sse_delimiter_and_markers(text)
                 events_sent += text.count(delimiter) - tail.count(delimiter)
+                frame_rest = 0
                 if in_terminal_frame:
                     # A delimiter that ends the frame takes a byte of this chunk.
                     frame_rest = max(len(tail) - len(delimiter) + 1, 0)

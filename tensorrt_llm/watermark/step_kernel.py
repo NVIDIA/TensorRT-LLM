@@ -120,6 +120,7 @@ def _step_kernel(
     best_value = tl.full([BLOCK], neg_inf, dtype=tl.float32)
     best_index = tl.zeros([BLOCK], dtype=tl.int32)
     row_values = values_ptr + row.to(tl.int64) * stride_values
+    inv_temperature = 1.0
     if not FROM_PROBS:
         inv_temperature = 1.0 / tl.load(temperature_ptr + row)
     for start in range(low, high, BLOCK):

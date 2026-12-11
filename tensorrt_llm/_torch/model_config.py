@@ -2484,6 +2484,7 @@ class ModelConfig(Generic[TConfig]):
         if moe_tactic is None:
             moe_backend = moe_selection.resolve_backend(architecture,
                                                         quant_config)
+            kwargs['moe_backend'] = moe_backend
             moe_request = MoESelection(backend=moe_backend).request()
         else:
             # A tactic is the whole request; its literal is settled below,
@@ -2519,9 +2520,8 @@ class ModelConfig(Generic[TConfig]):
                 # experts do not narrow it.
                 tactic_layer_quant_config = cls._without_mtp_layers(
                     layer_quant_config, pretrained_config.num_hidden_layers)
-            moe_backend = moe_selection.resolve_backend(
+            kwargs['moe_backend'] = moe_selection.resolve_backend(
                 architecture, quant_config, tactic_layer_quant_config)
-        kwargs['moe_backend'] = moe_backend
         kwargs['moe_backend_requested'] = requested_moe_backend
 
         model_config = cls(pretrained_config=pretrained_config,

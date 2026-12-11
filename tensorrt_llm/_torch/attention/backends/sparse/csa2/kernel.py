@@ -446,6 +446,8 @@ def _glue_kernels():
             begin = Int32(0)
             end = Int32(0)
             scratch_pages = Int32(0)
+            slots = None
+            scratch_row = 0
             if cutlass.const_expr(self.with_scratch):
                 scratch_row = Int64(param_t[table, 3]) * Int64(seqs) + Int64(seq)
                 scratch_pages = Int32(param_t[table, 4])
@@ -1212,6 +1214,9 @@ def _glue_kernels():
             smem = SmemAllocator()
             n = Int64(count)
             indices_t = tensor2d(indices, n, Int64(self.top_k), indices_stride)
+            row_length = 0
+            row_start = 0
+            valid_t = False
             if cutlass.const_expr(self.packed):
                 valid_t = tensor1d(valid, Int64(2**62))
                 row_start = Int64(tensor1d(starts, n)[q])
@@ -7178,6 +7183,7 @@ def _cache_kernels():
             pdl_prologue(self.pdl, True)
             smem = SmemAllocator()
             warps = smem.allocate_tensor(Int32, cute.make_layout(self.THREADS // 32), 16)
+            exponent = 0
             if cutlass.const_expr(self.gated):
                 exponent = smem.allocate_tensor(Int32, cute.make_layout(1), 4)
             b = Int32(block)

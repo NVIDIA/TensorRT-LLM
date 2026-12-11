@@ -6,13 +6,12 @@ import os
 import secrets
 import string
 import uuid
-from functools import lru_cache, partial
+from functools import lru_cache
 from pathlib import Path
 from typing import (Any, Callable, Coroutine, Dict, Iterable, List, Literal,
                     Optional, Tuple, TypeAlias, TypedDict, Union, cast)
 
-from openai.types.chat import (ChatCompletionContentPartImageParam,
-                               ChatCompletionContentPartInputAudioParam)
+from openai.types.chat import ChatCompletionContentPartImageParam
 from openai.types.chat import \
     ChatCompletionContentPartParam as OpenAIChatCompletionContentPartParam
 from openai.types.chat import (ChatCompletionContentPartTextParam,
@@ -48,6 +47,15 @@ class ChatCompletionContentPartVideoParam(TypedDict, total=False):
     """Type definition for video content part parameters."""
     video_url: Required[VideoURL]
     type: Required[Literal["video_url"]]
+
+
+class _AudioURL(TypedDict):
+    url: str
+
+
+class _AudioURLPart(TypedDict):
+    type: Literal["audio_url"]
+    audio_url: _AudioURL
 
 
 class ImageEmbedsData(TypedDict, total=False):
@@ -86,6 +94,7 @@ class ChatCompletionContentPartVideoEmbedsParam(TypedDict, total=False):
 ChatCompletionContentPartParam: TypeAlias = Union[
     OpenAIChatCompletionContentPartParam,
     ChatCompletionContentPartVideoParam,
+    _AudioURLPart,
     ChatCompletionContentPartImageEmbedsParam,
     ChatCompletionContentPartVideoEmbedsParam,
     str,
@@ -123,22 +132,18 @@ _EMBEDS_METADATA_KEYS = {
     }),
 }
 
-# Parser Functions
-_TextParser = partial(cast, ChatCompletionContentPartTextParam)
-_ImageParser = partial(cast, ChatCompletionContentPartImageParam)
-_VideoParser = partial(cast, ChatCompletionContentPartVideoParam)
-_AudioParser = partial(cast, ChatCompletionContentPartInputAudioParam)
-
 MM_PARSER_MAP: dict[str, Callable[[ChatCompletionContentPartParam], Union[
     str, dict[str, str], None]]] = {
         "text":
-        lambda part: _TextParser(part).get("text", None),
+        lambda part: cast(ChatCompletionContentPartTextParam, part).get("text"),
         "image_url":
-        lambda part: _ImageParser(part).get("image_url", {}).get("url", None),
+        lambda part: cast(ChatCompletionContentPartImageParam, part).get(
+            "image_url", {}).get("url"),
         "video_url":
-        lambda part: _VideoParser(part).get("video_url", {}).get("url", None),
+        lambda part: cast(ChatCompletionContentPartVideoParam, part).get(
+            "video_url", {}).get("url"),
         "audio_url":
-        lambda part: _AudioParser(part).get("audio_url", {}).get("url", None),
+        lambda part: cast(_AudioURLPart, part).get("audio_url", {}).get("url"),
         "input_audio":
         lambda part: cast(dict, part).get("input_audio", None),
         "image_embeds":

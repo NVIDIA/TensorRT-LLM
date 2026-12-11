@@ -657,6 +657,7 @@ class ExternalCommMoEScheduler(MoEScheduler):
             or routing_aux is not None
         )
         supports_post_quant = moe.comm is None or moe.comm.supports_post_quant_dispatch()
+        x_sf = None
         used_fused_route_quant = False
         fused_result = None
         sort_tables = None
@@ -1111,6 +1112,7 @@ class ExternalCommMoEScheduler(MoEScheduler):
         moe = self.moe
 
         # ========== Chunk preparation ==========
+        all_rank_chunk_size_list = None
         if moe.use_dp:
             # DP: need all ranks' token counts for reducescatter
             all_rank_chunk_size_list = [

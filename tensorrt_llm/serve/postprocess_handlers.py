@@ -527,6 +527,7 @@ def chat_stream_post_processor(rsp: GenerationResultBase,
         # A constrained forced call skips the reasoning parser: the prompt ends
         # inside the tool call and guided decoding allows only the arguments
         # value, so none of the output is reasoning.
+        reasoning_delta_text = None
         if not constrained_forced_call:
             delta_text, reasoning_delta_text = apply_reasoning_parser(
                 args, i, delta_text, True, finished=emit_finish)

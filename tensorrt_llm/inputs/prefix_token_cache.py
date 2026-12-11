@@ -298,7 +298,7 @@ class PrefixTokenCache:
 
     def _encode(self, tokenizer: OffsetTokenizer, text: str) -> list[int]:
         found = self._lookup(text)
-        ids = None
+        splice = None
         if found is not None:
             entry = found.entry
             tail_ids, tail_offsets = self._tokenize(tokenizer, text[found.split_char :])
@@ -306,10 +306,12 @@ class PrefixTokenCache:
                 found, tail_ids, tail_offsets
             ):
                 ids = entry.ids[: found.split_token].tolist() + list(tail_ids)
-                base_token, base_char = found.split_token, found.split_char
-        if ids is None:
-            tail_ids, tail_offsets = self._tokenize(tokenizer, text)
-            ids, base_token, base_char = tail_ids, 0, 0
+                splice = ids, tail_offsets, found.split_token, found.split_char
+        if splice is None:
+            ids, tail_offsets = self._tokenize(tokenizer, text)
+            base_token, base_char = 0, 0
+        else:
+            ids, tail_offsets, base_token, base_char = splice
 
         # Where a prompt extending this one will be re-tokenized from.
         split_token = len(ids) - self._config.overlap

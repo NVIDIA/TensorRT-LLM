@@ -937,6 +937,7 @@ class DecoderCudaGraphs:
                 # real eager or BCG warmup or PCG
                 outputs = run_model(inputs)
         else:
+            capture_outputs = None
             needs_capture = self.cuda_graph_runner.needs_capture(key)
             if needs_capture:
 
@@ -956,6 +957,8 @@ class DecoderCudaGraphs:
                 )
 
             if self.cuda_graph_runner.is_warmup_only:
+                if not needs_capture:
+                    raise RuntimeError("Warmup-only execution requires graph capture")
                 outputs = capture_outputs
             elif needs_capture:
                 if self._capturing_in_one_pass:

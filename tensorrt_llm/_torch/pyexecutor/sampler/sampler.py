@@ -2446,8 +2446,10 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
         # really describe this batch: a forward that was skipped, repeated or
         # replaced (context-only steps, eager fallbacks) would
         # otherwise be sampled against another batch's destinations.
+        seq_slots_host = None
         if self._current_sample_type is not SampleType.FULL:
             staged = self._staged_batch
+            single_step_greedy = False
             if (
                 staged is not None
                 and self._in_graph_staged

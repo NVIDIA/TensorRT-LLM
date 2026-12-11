@@ -320,7 +320,8 @@ class ContextLogitsPlan:
                         storage_error = error
                 if end == count:
                     sampling[index].copy_(logits[-1])
-            del logits, buffers
+                del logits
+            del buffers
 
         # Contexts without requested logits need only their last row; project
         # those together with the generation rows.

@@ -607,8 +607,7 @@ def run_triton_fp8_block_scale_moe(
     # (token, expert) pair (not to be confused with the model's `top_k`).
     fuse_topk_reduce = top_k > 1
     if fuse_topk_reduce:
-        output = torch.zeros((num_tokens, hidden), dtype=torch.bfloat16, device=device)
-        gemm2_out = output
+        gemm2_out = torch.zeros((num_tokens, hidden), dtype=torch.bfloat16, device=device)
     else:
         # The unfused path uses the 3D C layout expected by the GEMM wrapper.
         gemm2_out = torch.empty((num_tokens, 1, hidden), dtype=torch.bfloat16, device=device)
@@ -628,8 +627,7 @@ def run_triton_fp8_block_scale_moe(
         reduce_topk=top_k,
     )
 
-    if not fuse_topk_reduce:
-        output = gemm2_out.squeeze(1)
+    output = gemm2_out if fuse_topk_reduce else gemm2_out.squeeze(1)
 
     if output_dtype is not None and output.dtype != output_dtype:
         output = output.to(output_dtype)

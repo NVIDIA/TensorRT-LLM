@@ -743,6 +743,8 @@ def _response_format_to_guided_decoding_params(
         content = {"type": "regex", "pattern": guided_decoding_params.regex}
     elif guided_decoding_params.grammar is not None:
         content = {"type": "grammar", "grammar": guided_decoding_params.grammar}
+    else:
+        return guided_decoding_params
 
     extension_format = structured_output_format_for(reasoning_parser)
     if extension_format is not None:

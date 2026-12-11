@@ -247,7 +247,7 @@ class DeepseekV41Attention(CSA2Attention):
             attended = torch.empty_like(projected[0])
 
             def attend_live_rows(*args):
-                self.attend_rows(*args, row_split.attn_metadata, row_split.rows)
+                self.attend_rows(*args, attn_metadata=row_split.attn_metadata, rows=row_split.rows)
 
             eager_on_graph(attend_live_rows)(hidden_states, positions, *projected, attended)
             return self._project_output(attended, positions)
@@ -3834,6 +3834,7 @@ class DeepseekV41ForCausalLM(DeepseekV4ForCausalLM):
       and shared experts always use FP8.
     """
 
+    model: DeepseekV41Model
     model_cls = DeepseekV41Model
     weight_loader_cls = DeepseekV41WeightLoader
     target_only_extra_attrs = (*DeepseekV4ForCausalLM.target_only_extra_attrs, MOE_DECODE_OPTIONS)

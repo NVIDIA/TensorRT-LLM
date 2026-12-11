@@ -675,6 +675,8 @@ class QSASparseHooks(AttentionSparseHooks):
                 is_decode=is_decode,
                 num_rows=num_tokens,
             )
+        prims_core = None
+        cu_seq_lens = None
         use_prims_ts = core_backend == "prims_ts"
         if use_prims_ts:
             from .prims_ts_core import prims_ts_sparse_gqa
@@ -683,7 +685,10 @@ class QSASparseHooks(AttentionSparseHooks):
                 "QSA PrimTS sparse core attention is active",
                 key="qsa_prims_ts_sparse_core_active",
             )
-            max_seq_len_kv = attn_metadata.qsa_block_table.shape[1] * tokens_per_block
+            prims_core = (
+                prims_ts_sparse_gqa,
+                attn_metadata.qsa_block_table.shape[1] * tokens_per_block,
+            )
 
         if is_decode:
             index_cache = attn_metadata.kv_cache_manager.get_index_k_buffer(attention.layer_idx)
@@ -722,6 +727,8 @@ class QSASparseHooks(AttentionSparseHooks):
             fuse_output_gate = False
             if use_prims_ts:
                 num_seqs = attn_metadata.num_seqs
+                assert prims_core is not None
+                prims_ts_sparse_gqa, max_seq_len_kv = prims_core
                 output = prims_ts_sparse_gqa(
                     q,
                     k_cache,
@@ -773,8 +780,6 @@ class QSASparseHooks(AttentionSparseHooks):
         )
         chunk_size = _query_chunk_size(num_tokens, score_columns)
         if use_prims_ts:
-            from .prims_ts_core import slice_request_boundaries
-
             cu_seq_lens = list(
                 itertools.accumulate(attn_metadata.seq_lens[: attn_metadata.num_seqs].tolist())
             )
@@ -809,6 +814,10 @@ class QSASparseHooks(AttentionSparseHooks):
             # its own packed_slice of top_k_output and visible_blocks; a shared
             # scratch buffer inside select_qsa_paged_tokens would corrupt the
             # pending chunk.
+            from .prims_ts_core import slice_request_boundaries
+
+            assert prims_core is not None and cu_seq_lens is not None
+            prims_ts_sparse_gqa, max_seq_len_kv = prims_core
             selected_next = select(*bounds[0])
             for i, (start, end) in enumerate(bounds):
                 selected = selected_next

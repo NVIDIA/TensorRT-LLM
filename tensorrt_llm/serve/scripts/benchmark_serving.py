@@ -372,19 +372,20 @@ async def benchmark(
             [random.choice(lora_modules) \
                 for _ in range(len(input_requests))])
 
-    if profile:
+    profile_request = input_requests[0] if profile else None
+    if profile_request is not None:
         print("Starting profiler...")
         profile_input = RequestFuncInput(
             model=model_id,
             model_name=model_name,
-            prompt=test_prompt,
+            prompt=profile_request.prompt,
             api_url=base_url + "/start_profile",
-            prompt_len=test_prompt_len,
-            output_len=test_output_len,
+            prompt_len=profile_request.prompt_len,
+            output_len=profile_request.expected_output_len,
             logprobs=logprobs,
             ignore_eos=ignore_eos,
             extra_body=extra_body,
-            multi_modal_content=test_mm_content,
+            multi_modal_content=profile_request.multi_modal_data,
         )
         profile_output = await request_func(request_func_input=profile_input,
                                             streaming=streaming)
@@ -466,14 +467,14 @@ async def benchmark(
         i += 1
     outputs: list[RequestFuncOutput] = await asyncio.gather(*tasks)
 
-    if profile:
+    if profile_request is not None:
         print("Stopping profiler...")
         profile_input = RequestFuncInput(
             model=model_id,
-            prompt=test_prompt,
+            prompt=profile_request.prompt,
             api_url=base_url + "/stop_profile",
-            prompt_len=test_prompt_len,
-            output_len=test_output_len,
+            prompt_len=profile_request.prompt_len,
+            output_len=profile_request.expected_output_len,
             logprobs=logprobs,
         )
         profile_output = await request_func(request_func_input=profile_input,

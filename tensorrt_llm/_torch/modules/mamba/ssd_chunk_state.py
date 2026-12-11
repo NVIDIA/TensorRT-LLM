@@ -308,10 +308,12 @@ def _chunk_state_fwd_kernel(
     dA_cs_last = tl.load(dA_cumsum_ptr +
                          (chunk_size - 1) * stride_dA_cs_csize).to(tl.float32)
     dA_cumsum_ptrs = dA_cumsum_ptr + offs_k * stride_dA_cs_csize
+    seq_idx_ptrs = None
     if HAS_SEQ_IDX:
         seq_idx_ptrs = seq_idx_ptr + offs_k * stride_seq_idx_seqlen
 
     chunk_size_limit = min(chunk_size, seqlen - pid_c * chunk_size)
+    seq_idx_last = 0
     if HAS_SEQ_IDX:
         seq_idx_last = tl.load(seq_idx_ptr +
                                (chunk_size_limit - 1) * stride_seq_idx_seqlen)
@@ -333,6 +335,7 @@ def _chunk_state_fwd_kernel(
         dA_cs_k = tl.load(dA_cumsum_ptrs,
                           mask=offs_k < chunk_size_limit - k,
                           other=0.0).to(tl.float32)
+        seq_idx_k = 0
         if HAS_SEQ_IDX:
             seq_idx_k = tl.load(seq_idx_ptrs,
                                 mask=offs_k < chunk_size_limit - k,
