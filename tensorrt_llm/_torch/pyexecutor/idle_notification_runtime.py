@@ -920,7 +920,7 @@ def _port_refusal(
     device: str | None,
     strict: bool,
     allow_frontend: bool,
-) -> tuple[str | None, str | None]:
+) -> tuple[str | None, str | None, str | None]:
     """Why the leader may not dial a follower's listeners, judged by the ports they listen on.
 
     The early screen runs before the follower's sockets have ports, and policy
@@ -932,31 +932,40 @@ def _port_refusal(
     whose strict dial then refuses with no
     connection at all. A pair that may fall back to its plain path, and whose
     pin binds a device, is dialed unpinned when only its pinned listener is
-    refused: NIQL would otherwise dial that listener first and fail.
+    refused: NIQL would otherwise dial that listener first and fail. When only
+    its plain listener is refused, it is dialed on its pinned listener alone,
+    strict, as the early screen does for a refused main-table route.
 
     Returns:
-        ``(refused, unpinned)``: why the pair may not be dialed at all
-        (``None``: it may); and why its pinned listener may not be (``None``:
-        it may, or the pair dials none).
+        ``(refused, unpinned, plain_refused)``: why the pair may not be dialed
+        at all (``None``: it may); why its pinned listener may not be
+        (``None``: it may, or the pair dials none); and why its plain listener
+        may not be where its pinned one may (``None`` otherwise): the leader
+        then dials that pair strict.
     """
     plain, pinned = ports
     if strict:
         if not pinned:
-            return None, None
+            return None, None, None
         why = remote_wake.refused_egress(address, None, allow_frontend, oif=device, port=pinned)
     elif not plain:
-        return f"{_LEADER_PATH} (its listener's port is unknown)", None
+        return f"{_LEADER_PATH} (its listener's port is unknown)", None, None
     else:
         if vrf:
             why = remote_wake.refused_egress(address, source, allow_frontend, oif=vrf, port=plain)
         else:
             why = remote_wake.refused_egress(address, source, allow_frontend, port=plain)
-        if why is None and device and pinned:
+        if device and pinned:
             pin_why = remote_wake.refused_egress(
                 address, None, allow_frontend, oif=device, port=pinned
             )
-            return None, None if pin_why is None else f"the pinned listener's route: {pin_why}"
-    return None if why is None else f"{_LEADER_PATH} by the port it listens on ({why})", None
+            if why is None:
+                unpinned = None if pin_why is None else f"the pinned listener's route: {pin_why}"
+                return None, unpinned, None
+            if pin_why is None:
+                return None, None, why
+    refused = None if why is None else f"{_LEADER_PATH} by the port it listens on ({why})"
+    return refused, None, None
 
 
 def _queue_port_refusal(endpoint: str, allow_frontend: bool) -> str | None:
@@ -1638,7 +1647,8 @@ class IdleNotificationRuntime:
         pin's device is judged instead, and the pair is served only while it
         stays pinned (:meth:`_link`): the leader dials it strict, so a pinned
         connection that fails at setup fails the pair rather than take the
-        refused route. It takes NIQL's verdict
+        refused route. The port screen does the same where only the plain
+        listener's port is refused (:func:`_port_refusal`). It takes NIQL's verdict
         for the pair (:func:`_leader_choice`) and broadcasts whom it connects to, with its
         descriptor for each, so the follower takes the same verdict from the
         same bytes, and the verdict's measure gap, which every rank needs to
@@ -1806,6 +1816,9 @@ class IdleNotificationRuntime:
             theirs = self._comm.gather(ours, root=0)
             blobs = None
             peers: dict[int, bytes] = {}
+            # The leader's: each pair the port screen leaves only its pinned path, and the plain
+            # listener's refusal.
+            pinned_by_port: dict[int, str] = {}
             if rank == 0:
                 blobs = [None] * size
                 on_address: dict[str | None, remote_wake.TcpDomain] = {}
@@ -1815,7 +1828,7 @@ class IdleNotificationRuntime:
                     local, choice, _ = plans[follower]
                     pin = choice.src_bind if choice is not None and choice.pin == 1 else None
                     strict = dialing[follower][3] is not None
-                    refusal, unpinned = _port_refusal(
+                    refusal, unpinned, plain_refused = _port_refusal(
                         *screens[follower], theirs[follower][2], pin, strict, self._allow_frontend
                     )
                     if refusal is not None:
@@ -1831,6 +1844,16 @@ class IdleNotificationRuntime:
                         # outside a VRF pins by device, and its screen judged no source, so the
                         # main table picks one.
                         pin, local = None, screens[follower][1]
+                    if plain_refused is not None:
+                        _log_at(
+                            f"MPI idle notification TCP route for rank {follower}: the plain "
+                            "listener's route is a never path by the port it listens on "
+                            f"({plain_refused}), the pinned listener's route through {pin} is "
+                            "not; the pair is served only while it stays pinned",
+                            True,
+                        )
+                        strict = True
+                        pinned_by_port[follower] = plain_refused
                     try:
                         if local not in on_address:
                             on_address[local] = remote_wake.TcpDomain(local)
@@ -1855,6 +1878,7 @@ class IdleNotificationRuntime:
                         continue
                     peers[follower] = theirs[follower][0]
             pinned_only = {f: plan[3] for f, plan in dialing.items() if plan[3] is not None}
+            pinned_only.update(pinned_by_port)
             missed = self._link(
                 rank, wanted, links, peers, blobs, mine, led, deadline, _REMOTE_DIAL_S, pinned_only
             )

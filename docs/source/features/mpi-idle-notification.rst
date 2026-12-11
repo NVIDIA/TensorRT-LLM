@@ -208,7 +208,9 @@ participating MPI rank through the launcher's normal environment mechanism:
     address there, the source its screen judged. Where that route leaves from
     such a device but NIQL's verdict pins the pair, the leader judges the
     pinned route instead (the kernel's route through the pin's device) and
-    serves the pair only while it stays pinned. It dials such a pair strict,
+    serves the pair only while it stays pinned. So it does where only the
+    route by the plain listener's port leaves from such a device, and the
+    route by the pinned listener's port does not. It dials such a pair strict,
     so it never takes the plain path: if the pinned connection fails at
     setup, the connect fails and the pair gets no socket notices. The remote
     tier applies the same rules
