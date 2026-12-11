@@ -1764,7 +1764,8 @@ def test_ulysses_refiner_masks_padding_and_restores_sequence(
                 return (expected_padded + 1)[:, :unpad_to]
 
         class MaskedBlock(nn.Module):
-            def forward(self, tensor, key_padding_mask, valid_seq_len):
+            def forward(self, tensor, key_padding_mask, valid_seq_len, *, step_context):
+                assert step_context is None
                 if backend == "TRTLLM":
                     assert valid_seq_len == (
                         sequence_length if padded_length != sequence_length else None
@@ -1785,6 +1786,7 @@ def test_ulysses_refiner_masks_padding_and_restores_sequence(
         refiner._padding_delivery = (
             H3PaddingDelivery.HOST_PREFIX if backend == "TRTLLM" else H3PaddingDelivery.MASK
         )
+        refiner._takes_step_context = False
         refiner.sharder = RankSharder()
         refiner.refiner_blocks = nn.ModuleList([MaskedBlock()])
         refiner.final_norm = nn.Identity()
