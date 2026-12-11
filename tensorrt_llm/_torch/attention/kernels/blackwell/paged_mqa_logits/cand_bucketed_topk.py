@@ -13,14 +13,15 @@ def try_cand_bucketed_topk_(
     output: torch.Tensor,
     page_rows: int,
 ) -> bool:
-    """Use the SM103 FP32 selector for supported CSA2 fused decode shapes."""
+    """Use the SM103 FP32 selector for short CSA2 fused decode rows."""
     from ....backends.sparse.csa2.sm103_support import sm103_indexer_supported
 
     op = getattr(torch.ops.trtllm, "csa2_cand_bucketed_topk_sm103", None)
     if (
         op is None
         or page_rows != 64
-        or not 1024 <= logits.shape[1] <= 16384
+        # The CuTe cluster selector is faster once the per-row work exceeds one CTA tile.
+        or not 1024 <= logits.shape[1] <= 4096
         or logits.shape[1] % 4
         or valid_pages.shape[1] < (logits.shape[1] + page_rows - 1) // page_rows
         or not sm103_indexer_supported(logits.device)

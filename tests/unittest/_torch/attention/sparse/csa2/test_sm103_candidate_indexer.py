@@ -33,13 +33,15 @@ def sm103(monkeypatch):
 def test_candidate_bucketed_topk_graph(sm103, monkeypatch):
     device = "cuda"
     torch.manual_seed(45)
-    rows, width, k = 8, 8192, 512
+    rows, width, k = 8, 4096, 512
     logits = torch.randn((rows, width), device=device)
     logits[1].fill_(1)  # Overflow the boundary bucket and resolve every tie by column.
     logits[2].fill_(float("-inf"))
     valid = torch.ones((rows, width // 64), device=device, dtype=torch.bool)
     valid[:, 1::7] = False
-    visible = torch.tensor([8192, 8192, 8192, 0, 1, 64, 65, 513], device=device, dtype=torch.int32)
+    visible = torch.tensor(
+        [width, width, width, 0, 1, 64, 65, 513], device=device, dtype=torch.int32
+    )
     out = torch.empty((rows, k), device=device, dtype=torch.int32)
     calls = []
     original = cand_bucketed_topk.try_cand_bucketed_topk_
@@ -56,6 +58,11 @@ def test_candidate_bucketed_topk_graph(sm103, monkeypatch):
     assert calls.pop() is False
     torch.testing.assert_close(out[0, :64], torch.arange(64, device=device, dtype=torch.int32))
     assert (out[0, 64:] == -1).all()
+    # Wide rows dispatch to the CuTe cluster selector even with a complete page mask.
+    fused_decode_select_(
+        logits[:1].repeat(1, 2), valid[:1].repeat(1, 2), short_visible, out[:1], 64
+    )
+    assert calls.pop() is False
     fused_decode_select_(logits, valid, visible, out, 64)
     assert calls == [True]
     graph = torch.cuda.CUDAGraph()
@@ -87,7 +94,7 @@ def test_fp4_paged_sparse_mqa_logits_graph(sm103, monkeypatch, enable_pdl):
     assert num_sms in (148, 152)
     torch.manual_seed(103)
     device = "cuda"
-    rows, blocks, page_rows, sparse_block = 1025, 256, 64, 8
+    rows, blocks, page_rows, sparse_block = 1025, 2048, 64, 8
     pages_count = blocks * sparse_block // page_rows
     packed = pack_rows(
         torch.randn((pages_count, page_rows, 128), device=device, dtype=torch.bfloat16), "index"

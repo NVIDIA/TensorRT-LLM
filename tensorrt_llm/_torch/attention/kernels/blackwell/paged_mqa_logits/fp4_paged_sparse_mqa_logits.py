@@ -15,15 +15,15 @@ def try_fp4_paged_sparse_mqa_logits(
     blocks: int,
     sparse_block: int,
 ) -> torch.Tensor | None:
-    """Score an SM103 high-row paged schedule with the stock DeepGEMM arithmetic."""
+    """Score an SM103 high-row paged schedule at full CSA2 candidate width."""
     from ....backends.sparse.csa2.sm103_support import sm103_indexer_supported
 
     op = getattr(torch.ops.trtllm, "csa2_fp4_paged_sparse_mqa_logits_sm103", None)
     if (
         op is None
         or sparse_block != 8
-        or not 0 < blocks <= 2048
-        or blocks % 4
+        # Small schedules do not amortize the native tail cursor initialization and claims.
+        or blocks != 2048
         or not 1024 <= q.shape[0] <= 8192
         or q.shape[1:] != (32, 64)
         or q.dtype != torch.int8
