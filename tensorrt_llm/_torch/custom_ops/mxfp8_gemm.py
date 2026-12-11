@@ -13,6 +13,7 @@ rounding boundaries; its accuracy contract is the MXFP8 operator tolerance again
 operands, rather than equality to another backend's output bytes.
 """
 
+from dataclasses import replace
 from functools import lru_cache
 from typing import ClassVar
 
@@ -29,6 +30,7 @@ from ..autotuner import (
     TunableRunner,
     TuningConfig,
 )
+from ..modules.mxfp8_cublaslt import CuBLASLtMXFP8GemmRunner
 from ..modules.mxfp8_swapab import (
     MXFP8DenseCuTeDSLRunner,
     MXFP8SplitKCuTeDSLRunner,
@@ -43,9 +45,10 @@ MXFP8_DEFAULT_BACKENDS = (
     "cutedsl_dense",
     "trtllm_cutlass",
 )
-_MXFP8_SUPPORTED_BACKENDS = (*MXFP8_DEFAULT_BACKENDS, "cutedsl_splitk", "cutedsl_sm107")
+_MXFP8_SUPPORTED_BACKENDS = (*MXFP8_DEFAULT_BACKENDS, "cutedsl_splitk", "cutedsl_sm107", "cublaslt")
 # Decode-graph GEMMs read their weights from HBM on every use: profile with a cold L2.
 _COLD_L2_FLUSH_BYTES = 256 << 20  # 256 MiB
+CSA2_QB_MXFP8_AUTOTUNED_OP = "trtllm::csa2_qb_mxfp8_gemm"
 
 
 def validate_mxfp8_backends(backends: tuple[str, ...]) -> tuple[str, ...]:
@@ -338,6 +341,8 @@ class MXFP8GemmUnifiedRunner(TunableRunner):
                 if backend == "trtllm_cutlass"
                 else Sm107MXFP8GemmRunner(output_dtype)
                 if backend == "cutedsl_sm107"
+                else CuBLASLtMXFP8GemmRunner(output_dtype)
+                if backend == "cublaslt"
                 else FlashInferMXFP8GemmRunner(output_dtype, backend)
             )
             for backend in self.allowed_backends
@@ -347,9 +352,12 @@ class MXFP8GemmUnifiedRunner(TunableRunner):
         return (self.output_dtype, self.allowed_backends)
 
     def tactic_space_key(self) -> tuple[str, ...] | None:
+        keys = []
         if "cutedsl_splitk" in self.runners and is_force_deterministic():
-            return ("force_deterministic",)
-        return None
+            keys.append("force_deterministic")
+        if "cublaslt" in self.runners:
+            keys.extend((str(torch.__version__), str(torch.version.cuda)))
+        return tuple(keys) or None
 
     @classmethod
     def share_library_kernel_caches(cls) -> None:
@@ -393,7 +401,18 @@ class MXFP8GemmUnifiedRunner(TunableRunner):
             # A profiling cache written without determinism must not launch non-deterministic
             # Split-K under FORCE_DETERMINISTIC=1; fall back to a deterministic backend.
             return self.forward(inputs, tactic=-1)
+        if backend == "cublaslt" and not self.runners[backend].get_valid_tactics(inputs, None):
+            return self.forward(inputs, tactic=-1)
         return self.runners[backend](inputs, tactic=sub_tactic)
+
+
+class CSA2QbMXFP8GemmRunner(MXFP8GemmUnifiedRunner):
+    """Tune Q-B independently because attention-DP ranks may take different paths."""
+
+    tuning_config = replace(
+        MXFP8GemmUnifiedRunner.tuning_config,
+        distributed_tuning_strategy=DistributedTuningStrategy.INDEPENDENT,
+    )
 
 
 def agree_mxfp8_tactics(custom_op: str) -> int:
@@ -414,6 +433,7 @@ def agree_mxfp8_tactics(custom_op: str) -> int:
             _MXFP8_QUANTIZE_AUTOTUNED_OP,
             CSA2_GROUPED_OUTPUT_AUTOTUNED_OP,
             CSA2_FP8_QUERY_AUTOTUNED_OP,
+            CSA2_QB_MXFP8_AUTOTUNED_OP,
         },
         majority=True,
     )
