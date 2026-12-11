@@ -80,9 +80,11 @@ def prepare(
 def attention(
     buffers: dict[str, torch.Tensor],
     o: torch.Tensor,
+    sk: int,
     lens: torch.Tensor | None,
     rescale_threshold: float,
 ) -> None:
-    """Run the attention of this kernel: BF16 o from the buffers that prepare has filled, with the lengths it took
-    and the rescale threshold of the softmax, one of constants.RESCALE_THRESHOLDS["fp8"]."""
-    launch.run(buffers, o, lens, rescale_threshold)
+    """Run the attention of this kernel: BF16 o from the buffers that prepare has filled, with the sequence length sk
+    of k and v, the lengths it took and the rescale threshold of the softmax, one of
+    constants.RESCALE_THRESHOLDS["fp8"]."""
+    launch.run(buffers, o, sk, lens, rescale_threshold)

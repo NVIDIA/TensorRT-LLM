@@ -107,16 +107,16 @@ _compiled = {}
 def run(
     buffers: dict[str, torch.Tensor],
     o: torch.Tensor,
+    SK: int,
     lens: torch.Tensor | None,
     rescale_threshold: float,
 ) -> None:
     """Run the attention on the current stream: BF16 o [B, SQ, H, 128] from the operands in the buffers of the call.
-    Nothing here reads a device value or allocates. lens: None, or the int32 valid prefix lengths [B], read in place
-    by the kernel variant with lengths; the plan follows the padded SQ. rescale_threshold: one of
-    constants.RESCALE_THRESHOLDS["nvfp4"]."""
+    Nothing here reads a device value or allocates. SK: the sequence length of k and v. lens: None, or the int32
+    valid prefix lengths [B], read in place by the kernel variant with lengths; the plan follows the padded SQ.
+    rescale_threshold: one of constants.RESCALE_THRESHOLDS["nvfp4"]."""
     q4 = buffers["q4"]
     B, SQ, H, _ = q4.shape
-    SK = buffers["keys"].shape[0]
     dev = q4.device
     stream = current_stream(dev)
     ptrs = [

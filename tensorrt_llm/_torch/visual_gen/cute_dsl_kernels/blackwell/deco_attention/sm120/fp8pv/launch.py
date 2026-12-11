@@ -183,16 +183,16 @@ _compiled = {}
 def run(
     buffers: dict[str, torch.Tensor],
     o: torch.Tensor,
+    SK: int,
     lens: torch.Tensor | None,
     rescale_threshold: float,
 ) -> None:
     """Write BF16 o [B, SQ, H, 128] = (P V' + S M) * v8_scale / l from the buffers of the call, on the current stream.
-    Nothing here reads a device value or allocates. lens: None, or the int32 valid prefix lengths [B] of the
-    preparation, read in place by the kernel variants with lengths; the launch plan follows the padded sequence.
-    rescale_threshold: one of constants.RESCALE_THRESHOLDS["fp8"]."""
+    Nothing here reads a device value or allocates. SK: the sequence length of k and v. lens: None, or the int32
+    valid prefix lengths [B] of the preparation, read in place by the kernel variants with lengths; the launch plan
+    follows the padded sequence. rescale_threshold: one of constants.RESCALE_THRESHOLDS["fp8"]."""
     q4 = buffers["q4"]
     B, SQ, H, _ = q4.shape
-    SK = buffers["k4"].shape[1]
     dev = q4.device
     stream = current_stream(dev)
     ops = (

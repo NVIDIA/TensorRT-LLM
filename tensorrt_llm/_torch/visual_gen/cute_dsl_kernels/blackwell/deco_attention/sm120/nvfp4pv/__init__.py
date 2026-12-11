@@ -39,14 +39,12 @@ def layout(b: int, s: int, sk: int, h: int, nsm: int, rank: tuple[int, int], bas
     q4          the QK channels of Q' as E2M1 in the first bytes of a token row
     q_sf        UE4M3 per token and 16 channels, in the scale atoms of the QK MMA
     img         per key tile the image of K', V', their scales and v_mean (layout.py); zero past the keys
-    keys        no bytes: its shape [sk, 0] gives the attention the sequence length of k and v
     score_scale, v4_scale: one float32 each
     """
     return {
         "q4": (torch.uint8, (b, s, h, QK_ROW_BYTES)),
         "q_sf": (torch.uint8, (b, h, key_tiles(s), QK_SCALE_ATOMS, 512)),
         "img": (torch.uint8, (b * h * key_tiles(sk) * STAGE,)),
-        "keys": (torch.uint8, (sk, 0)),
         "score_scale": (torch.float32, (1,)),
         "v4_scale": (torch.float32, (1,)),
         **prep.scratch(b, s, sk, h, nsm, rank, bases),
@@ -73,9 +71,11 @@ def prepare(
 def attention(
     buffers: dict[str, torch.Tensor],
     o: torch.Tensor,
+    sk: int,
     lens: torch.Tensor | None,
     rescale_threshold: float,
 ) -> None:
-    """Run the attention: BF16 o from the buffers of a call that prepare has filled; lens: those of prepare, or None;
-    rescale_threshold: the rescale threshold of the softmax, one of constants.RESCALE_THRESHOLDS["nvfp4"]."""
-    launch.run(buffers, o, lens, rescale_threshold)
+    """Run the attention: BF16 o from the buffers of a call that prepare has filled; sk: the sequence length of k and
+    v; lens: those of prepare, or None; rescale_threshold: the rescale threshold of the softmax, one of
+    constants.RESCALE_THRESHOLDS["nvfp4"]."""
+    launch.run(buffers, o, sk, lens, rescale_threshold)
