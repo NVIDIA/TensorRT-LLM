@@ -51,7 +51,12 @@ from ...utils import (
     is_gdn_replay_enabled,
     is_torch_compiling,
 )
-from ..fla.gdn_metadata import GDNMambaMetadata, GDNVerifyMode, InforwardSnapshotSplit
+from ..fla.gdn_metadata import (
+    GDNMambaMetadata,
+    GDNVerifyMode,
+    InforwardSnapshotSplit,
+    validate_replay_active_width,
+)
 from ..linear import (
     FP8QDQLinearMethod,
     FP8RowwiseLinearMethod,
@@ -1649,9 +1654,8 @@ class Qwen3NextGatedDeltaNet(nn.Module):
         assert replay_metadata is not None, (
             "GDN replay enabled but replay metadata was not allocated."
         )
-        assert 1 <= draft_token_num <= replay_metadata.replay_step_width, (
-            "GDN MTP replay active width exceeds allocated capacity: "
-            f"{draft_token_num} > {replay_metadata.replay_step_width}"
+        validate_replay_active_width(
+            draft_token_num, replay_metadata.replay_step_width, supports_dynamic_draft_len=True
         )
         if gdn_mtp_replay is None:
             raise RuntimeError("GDN MTP replay requires CUTLASS DSL")
@@ -1718,11 +1722,12 @@ class Qwen3NextGatedDeltaNet(nn.Module):
         The checkpoint is addressed by ``state_indices_d``; the history and its
         bookkeeping by ``replay_indices_d``, which default to the state slots.
         """
-        if draft_token_num != replay_metadata.replay_step_width:
-            raise RuntimeError(
-                "GDN replay does not support dynamic draft length yet: "
-                f"{draft_token_num} != {replay_metadata.replay_step_width}"
-            )
+        assert replay_metadata is not None, (
+            "GDN replay enabled but replay metadata was not allocated."
+        )
+        validate_replay_active_width(
+            draft_token_num, replay_metadata.replay_step_width, supports_dynamic_draft_len=False
+        )
         if draft_token_num > 8 or replay_metadata.replay_history_size > 16:
             raise RuntimeError(
                 "GDN cached replay requires draft_token_num <= 8 and replay_history_size <= 16."

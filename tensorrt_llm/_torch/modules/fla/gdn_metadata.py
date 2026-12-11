@@ -54,6 +54,22 @@ class GdnCopySite(CopySiteEnum):
     INFORWARD_SPLIT = ("recurrent.gdn_inforward_split", Direction.H2D)
 
 
+def validate_replay_active_width(
+    active_width: int, capacity: int, *, supports_dynamic_draft_len: bool
+) -> None:
+    """Check a step's width against capacity and the backend's width contract.
+
+    Width includes the target token, so a step with zero drafts has width one.
+    Allocation sizes remain unchanged when the active width changes.
+    """
+    assert 1 <= active_width <= capacity, (
+        f"GDN replay active width exceeds allocated capacity: {active_width} not in 1..{capacity}"
+    )
+    assert supports_dynamic_draft_len or active_width == capacity, (
+        f"GDN replay does not support dynamic draft length yet: {active_width} != {capacity}"
+    )
+
+
 class InforwardSnapshotSplit(NamedTuple):
     """Index tensors of one step's in-forward Mamba snapshot split.
 
