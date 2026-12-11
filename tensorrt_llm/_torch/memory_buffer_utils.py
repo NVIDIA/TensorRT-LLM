@@ -16,10 +16,12 @@ from tensorrt_llm.logger import logger
 GraphPoolHandle = tuple[int, int]
 GraphPoolLike = Union[GraphPoolHandle, "torch.cuda.MemPool"]
 
-_gc_defer_lock = threading.Lock()
+_gc_defer_lock = threading.RLock()
 _gc_defer_depth = 0
 _gc_defer_was_enabled = False
+_gc_deferred_enable = False
 _gc_enable_epoch = 0
+_gc_waiters: set[object] = set()
 
 
 class _DeferCyclicGC:
@@ -27,47 +29,69 @@ class _DeferCyclicGC:
 
     Disables automatic cyclic GC until every overlapping scope (CUDA graph
     capture or ``Buffers`` critical section) exits, then restores the enabled
-    state observed at the outermost entry. Disables GC *before* acquiring
-    ``_gc_defer_lock`` (using an epoch counter to preserve the prior enabled
-    state across concurrent exits) and uses explicit ``acquire()`` /
-    ``release()`` rather than ``with lock:`` so Python 3.12 cannot fire a
-    scheduled cyclic GC while the lock is held.
+    state observed at the outermost entry.
+
+    Entering threads announce themselves in ``_gc_waiters`` and call
+    ``gc.disable()`` *before* taking ``_gc_defer_lock`` (a re-entrant
+    ``RLock`` entered via ``with`` so ``KeyboardInterrupt`` cannot leak it),
+    while an exiting outermost scope defers ``gc.enable()`` whenever
+    ``_gc_waiters`` is non-empty (and re-disables if a waiter raced in).
+    Combined with ``_gc_enable_epoch`` checked at both depth 0 and depth > 0,
+    no exiting thread can re-enable GC while a waiter is acquiring the lock
+    and no concurrent interleaving can lose the original GC-enabled state.
     """
 
     __slots__ = ()
 
     def __enter__(self) -> None:
-        global _gc_defer_depth, _gc_defer_was_enabled
-        # Disable cyclic GC before taking _gc_defer_lock so a collection
-        # scheduled by another thread cannot fire on this thread while the
-        # lock is held. The epoch counter preserves the prior enabled state
-        # if another thread exits depth 1 -> 0 and calls gc.enable() between
-        # reading isenabled() and acquiring the lock.
-        epoch = _gc_enable_epoch
-        was_enabled = gc.isenabled()
-        gc.disable()
-        _gc_defer_lock.acquire()
+        global _gc_defer_depth, _gc_defer_was_enabled, _gc_deferred_enable
+        global _gc_enable_epoch
+        token = object()
+        was_enabled = False
+        _gc_waiters.add(token)
         try:
+            epoch = _gc_enable_epoch
+            was_enabled = gc.isenabled()
             gc.disable()
-            if _gc_defer_depth == 0:
-                _gc_defer_was_enabled = was_enabled or (_gc_enable_epoch
-                                                        != epoch)
-            elif was_enabled:
-                _gc_defer_was_enabled = True
-            _gc_defer_depth += 1
-        finally:
-            _gc_defer_lock.release()
+            with _gc_defer_lock:
+                gc.disable()
+                had_enabled = (was_enabled or _gc_deferred_enable
+                               or (_gc_enable_epoch != epoch))
+                if _gc_defer_depth == 0:
+                    _gc_defer_was_enabled = had_enabled
+                elif had_enabled:
+                    _gc_defer_was_enabled = True
+                _gc_deferred_enable = False
+                _gc_defer_depth += 1
+                _gc_waiters.discard(token)
+        except BaseException:
+            if token in _gc_waiters:
+                _gc_waiters.discard(token)
+                with _gc_defer_lock:
+                    if (_gc_defer_depth == 0
+                            and (was_enabled or _gc_deferred_enable)
+                            and not _gc_waiters):
+                        _gc_deferred_enable = False
+                        _gc_enable_epoch += 1
+                        gc.enable()
+                        if _gc_waiters:
+                            gc.disable()
+                            _gc_deferred_enable = True
+            raise
 
     def __exit__(self, *args: object) -> None:
-        global _gc_defer_depth, _gc_enable_epoch
-        _gc_defer_lock.acquire()
-        try:
+        global _gc_defer_depth, _gc_deferred_enable, _gc_enable_epoch
+        with _gc_defer_lock:
             _gc_defer_depth -= 1
             if _gc_defer_depth == 0 and _gc_defer_was_enabled:
-                _gc_enable_epoch += 1
-                gc.enable()
-        finally:
-            _gc_defer_lock.release()
+                if _gc_waiters:
+                    _gc_deferred_enable = True
+                else:
+                    _gc_enable_epoch += 1
+                    gc.enable()
+                    if _gc_waiters:
+                        gc.disable()
+                        _gc_deferred_enable = True
 
 
 _DEFER_CYCLIC_GC = _DeferCyclicGC()

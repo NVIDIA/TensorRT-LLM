@@ -101,6 +101,56 @@ def test_capture_gc_defers_cyclic_finalizers_until_last_capture() -> None:
             gc.disable()
 
 
+def test_defer_cyclic_gc_preserves_enabled_state_across_overlapping_epoch_change(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tensorrt_llm._torch import memory_buffer_utils as mbu
+
+    original_gc_enabled = gc.isenabled()
+    after_isenabled: list[object] = []
+    after_disable: list[object] = []
+
+    class _GcProxy:
+        def isenabled(self) -> bool:
+            res = gc.isenabled()
+            if after_isenabled:
+                step = after_isenabled.pop(0)
+                assert callable(step)
+                step()
+            return res
+
+        def disable(self) -> None:
+            gc.disable()
+            if after_disable:
+                step = after_disable.pop(0)
+                assert callable(step)
+                step()
+
+        def enable(self) -> None:
+            gc.enable()
+
+    scope_a = mbu.defer_cyclic_gc()
+    scope_b = mbu.defer_cyclic_gc()
+    scope_c = mbu.defer_cyclic_gc()
+    try:
+        gc.enable()
+        monkeypatch.setattr(mbu, "gc", _GcProxy())
+        scope_a.__enter__()
+        after_isenabled.append(lambda: scope_a.__exit__(None, None, None))
+        after_disable.append(lambda: scope_c.__enter__())
+        scope_b.__enter__()
+        scope_c.__exit__(None, None, None)
+        scope_b.__exit__(None, None, None)
+        assert gc.isenabled()
+        assert mbu._gc_defer_depth == 0
+        assert not mbu._gc_waiters
+    finally:
+        if original_gc_enabled:
+            gc.enable()
+        else:
+            gc.disable()
+
+
 @pytest.fixture(autouse=True)
 def reset_nccl_window_state(monkeypatch):
     with nccl_window_graph._pool_owners_lock:
