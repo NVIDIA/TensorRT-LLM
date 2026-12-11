@@ -1941,15 +1941,18 @@ def test_a_follower_drops_frames_that_fail_its_queue_hmac_check(monkeypatch, pha
     follower's wait, is dropped and logged at the first drop and each power of two, and the wait
     goes on to the leader's frame; a setup that never gets the hello names the drops. A peer that
     keeps such a frame ready does not hold the setup past the hello's bound ("flood"). Any other
-    error still ends the wait. Fail-before: the check's error kept every rank on the existing
-    wait at setup and ended a parked follower's loop; and with a forged frame always ready, the
-    wait read again with no time left, which takes a ready frame, so it outlived its bound."""
+    error still ends the wait. The flood runs on a fake clock that only the queue's reads move, so
+    no pause of the test's process can end the wait early. Fail-before: the check's error kept
+    every rank on the existing wait at setup and ended a parked follower's loop; and with a
+    forged frame always ready, the wait read again with no time left, which takes a ready frame,
+    so it outlived its bound."""
     from queue import Empty
 
     from tensorrt_llm._torch.pyexecutor import idle_notification_runtime as runtime
     from tensorrt_llm.logger import logger
 
     forged = RuntimeError(runtime._ZMQ_HMAC_FAILURE)
+    clock = [100.0]
     frames = {
         "hello": [forged] * 3 + [runtime._ZMQ_HELLO, (0, True, 2)],
         "notice": [runtime._ZMQ_HELLO] + [forged] * 4 + [(0, True, 2)],
@@ -1965,11 +1968,11 @@ def test_a_follower_drops_frames_that_fail_its_queue_hmac_check(monkeypatch, pha
 
         def get(self, timeout=None):
             if phase == "flood":
-                # Each read waits out its time, then takes a forged frame; a read with no time
-                # left would take one too.
+                # Each read takes a forged frame that arrives as its time runs out; a read with no
+                # time left would take one too.
                 if timeout is None or timeout <= 0:
                     raise AssertionError("read past the hello deadline")
-                time.sleep(timeout + 0.001)
+                clock[0] += timeout + 0.001
                 raise forged
             frame = frames.pop(0)
             if phase == "silent" and frame is not forged:
@@ -1983,6 +1986,10 @@ def test_a_follower_drops_frames_that_fail_its_queue_hmac_check(monkeypatch, pha
 
     _fake_zmq_queue(monkeypatch, Queue)
     monkeypatch.setattr(runtime, "_REMOTE_HELLO_S", 0.2)
+    if phase == "flood":
+        monkeypatch.setattr(
+            runtime, "time", SimpleNamespace(monotonic=lambda: clock[0], sleep=time.sleep)
+        )
     warning, info = Mock(), Mock()
     monkeypatch.setattr(logger, "warning", warning)
     monkeypatch.setattr(logger, "info", info)
@@ -3566,6 +3573,10 @@ def test_node_notices_round_trip(epoch, ready) -> None:
 
 @pytest.mark.parametrize("impl", ["python", "native"])
 def test_node_notice_count_crosses_a_real_node_group(impl) -> None:
+    """A follower parked on the group's word takes the leader's notice and its count. The waiter
+    is seen parked in its futex wait (and, natively, counted) before the publish, so only the
+    publish's wake can end its wait; a publish before the waiter reads the word would pass with
+    no wake at all."""
     from tensorrt_llm._torch.pyexecutor import idle_notification_runtime as runtime
 
     _node_wake_or_skip(impl)
@@ -3579,6 +3590,9 @@ def test_node_notice_count_crosses_a_real_node_group(impl) -> None:
             target=lambda: received.append(runtime._node_notice_decode(follower.wait(0, 60), 0))
         )
         waiter.start()
+        assert _parked_on_word(waiter, follower._address)
+        if impl == "native":
+            _wait_parked(leader)
         leader.publish(runtime._node_notice(0, True, 7))
         waiter.join(5)
         assert not waiter.is_alive()
@@ -5276,17 +5290,17 @@ def test_a_start_that_fails_after_setup_releases_the_prepared_runtime(monkeypatc
     """Setup leaves the runtime holding this rank's node wake group, which only the worker's
     teardown closes. A start that fails after setup, from its first step (the checkpoint's start)
     to the worker thread's own start, closes the group with no collective and drops the runtime
-    before the error goes on; a worker thread that started owns both. Fail-before: the failed
-    start left the group open and the runtime on the executor."""
+    before the error goes on; a worker thread that started owns both. The communicator is never
+    freed: MPI defines its free as a collective. Fail-before: the failed start left the group open
+    and the runtime on the executor."""
     from tensorrt_llm._torch.pyexecutor import idle_notification_runtime as runtime
     from tensorrt_llm._torch.pyexecutor import py_executor as pe
 
     operations = []
     tiers = [runtime.WakeTier.REMOTE, runtime.WakeTier.NODE]
     # A communicator without collectives: any collective would fail the test.
-    prepared = IdleNotificationRuntime(
-        SimpleNamespace(Free=Mock()), None, tiers, _FakeNodeGroup(operations)
-    )
+    comm = SimpleNamespace(Free=Mock())
+    prepared = IdleNotificationRuntime(comm, None, tiers, _FakeNodeGroup(operations))
     monkeypatch.setattr(pe, "prepare_idle_notification", lambda executor: prepared)
     monkeypatch.setenv("TLLM_NUMA_AWARE_WORKER_AFFINITY", "0")
     started = []
@@ -5322,6 +5336,7 @@ def test_a_start_that_fails_after_setup_releases_the_prepared_runtime(monkeypatc
         assert started == [executor._event_loop_wrapper] and executor.worker_started
         assert executor._idle_notification_runtime is prepared
         assert operations == []
+        comm.Free.assert_not_called()
         return
     error = {"checkpoint": "checkpoint failed", "thread": "can't start new thread"}[failing]
     with pytest.raises(RuntimeError, match=error):
@@ -5329,6 +5344,7 @@ def test_a_start_that_fails_after_setup_releases_the_prepared_runtime(monkeypatc
     assert started == [] and not executor.worker_started
     assert executor._idle_notification_runtime is None
     assert operations == ["close"] and prepared._node_group is None
+    comm.Free.assert_not_called()
 
 
 def test_the_worker_thread_enters_the_runtime_before_anything_that_can_raise(monkeypatch) -> None:
@@ -7833,11 +7849,14 @@ def test_auto_send_without_the_group_keeps_the_loop(monkeypatch) -> None:
 
 
 def test_loop_send_makes_no_group(monkeypatch) -> None:
+    """The loop sends each follower's notice in turn, with no wake group, and every follower takes
+    the leader's counts from its notices."""
     results, made = _group_send_world(
         monkeypatch, "loop", Mock(side_effect=AssertionError("group loaded"))
     )
     assert made == []
     assert results[0] == [(["first"], 1), (["second", "third"], 2)]
+    assert all(seen == [([], 1), ([], 2)] for seen in results[1:])
 
 
 def test_every_rank_takes_the_leaders_wake_switches(monkeypatch) -> None:
