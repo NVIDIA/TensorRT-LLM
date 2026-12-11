@@ -259,13 +259,29 @@ class _ErrorWithoutRepr(RuntimeError):
         raise RuntimeError("this error cannot be formatted")
 
 
+@pytest.mark.parametrize("logged", [True, False],
+                         ids=["warning_logged", "warning_raises"])
 @pytest.mark.parametrize("error", [RuntimeError, _ErrorWithoutRepr],
                          ids=["error", "error_whose_repr_raises"])
-def test_a_ring_that_fails_leaves_the_put_done(mock_dist, error):
+def test_a_ring_that_fails_leaves_the_put_done(mock_dist, monkeypatch, error,
+                                               logged):
     """The item is queued before its ring, so a ring that raises must not fail
     the submission: both items stay queued, and the shutdown request still
-    marks the queue inactive. The warning names the error's type, so an error
-    that cannot be formatted fails nothing either."""
+    marks the queue inactive. The warning, once, is a fixed text, so an error
+    that cannot be formatted fails nothing, and a warning that raises fails
+    nothing either. Fail-before: a warning that raised failed the submission
+    of an item already queued."""
+    from tensorrt_llm._torch.pyexecutor import executor_request_queue
+
+    warnings = []
+
+    def warning(message):
+        warnings.append(message)
+        if not logged:
+            raise RuntimeError("the logger failed")
+
+    monkeypatch.setattr(executor_request_queue, "logger",
+                        types.SimpleNamespace(warning=warning))
 
     def ring():
         raise error("the doorbell failed")
@@ -281,6 +297,7 @@ def test_a_ring_that_fails_leaves_the_put_done(mock_dist, error):
 
     assert executor_queue.request_queue.qsize() == 2
     assert not executor_queue.active
+    assert len(warnings) == 1 and "the item stays queued" in warnings[0]
 
 
 def test_a_ringable_queue_rings_only_while_its_ring_is_set(mock_dist):

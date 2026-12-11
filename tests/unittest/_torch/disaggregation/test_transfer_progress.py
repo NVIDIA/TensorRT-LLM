@@ -1117,14 +1117,26 @@ class _ErrorWithoutRepr(OSError):
         raise RuntimeError("this error cannot be formatted")
 
 
+@pytest.mark.parametrize("logged", [True, False], ids=["warning_logged", "warning_raises"])
 @pytest.mark.parametrize(
     "error", [OSError, _ErrorWithoutRepr], ids=["error", "error_whose_repr_raises"]
 )
-def test_a_ring_that_fails_leaves_the_governor_put_done(error):
+def test_a_ring_that_fails_leaves_the_governor_put_done(monkeypatch, error, logged):
     """The in-process governor queue rings after its put: a ring that raises leaves the request
-    queued, as the request queue's does. The warning names the error's type, so an error that
-    cannot be formatted fails nothing either."""
+    queued, as the request queue's does. The warning, once, is a fixed text, so an error that
+    cannot be formatted fails nothing, and a warning that raises fails nothing either.
+    Fail-before: a warning that raised failed the put of an item already queued."""
+    from tensorrt_llm.executor import utils as executor_utils
     from tensorrt_llm.executor.utils import IntraProcessQueue
+
+    warnings = []
+
+    def warning(message):
+        warnings.append(message)
+        if not logged:
+            raise RuntimeError("the logger failed")
+
+    monkeypatch.setattr(executor_utils, "logger", SimpleNamespace(warning=warning))
 
     def ring():
         raise error(errno.EBADF, "closed")
@@ -1134,6 +1146,7 @@ def test_a_ring_that_fails_leaves_the_governor_put_done(error):
     governor.put("truncate")
     governor.put("again")
     assert governor.drain() == ["truncate", "again"]
+    assert len(warnings) == 1 and "the item stays queued" in warnings[0]
 
 
 @pytest.mark.parametrize(

@@ -120,8 +120,8 @@ class _RingingQueue(queue.Queue):
     """A queue that rings a doorbell after each put, while ``ring`` is set.
 
     A ring that fails leaves the put done: the item is already queued, so the
-    submission stands. The first failure is logged by its type alone, since
-    formatting the error itself could raise.
+    submission stands. The first failure is logged once, as a fixed text, and
+    a warning that fails fails nothing either.
     """
 
     def __init__(self, ring: Optional[Callable[[], None]] = None):
@@ -136,12 +136,15 @@ class _RingingQueue(queue.Queue):
             return
         try:
             ring()
-        except Exception as error:
+        except Exception:
             if not self._ring_failed:
                 self._ring_failed = True
-                logger.warning(
-                    f"Request queue: the doorbell ring after a put failed "
-                    f"({type(error).__name__}); the item stays queued")
+                try:
+                    logger.warning(
+                        "Request queue: the doorbell ring after a put failed; "
+                        "the item stays queued")
+                except Exception:
+                    pass
 
 
 class ExecutorRequestQueue:
