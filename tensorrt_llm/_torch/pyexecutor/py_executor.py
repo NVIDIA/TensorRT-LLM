@@ -15935,7 +15935,7 @@ class PyExecutor:
             )
             if response is None:
                 continue
-            new_responses.append((request.py_request_id, response))
+            new_responses.append((_root_request_id(request), response))
 
         self._enqueue_responses(new_responses)
 

@@ -6613,10 +6613,7 @@ def test_dynamo_recompile_limit_is_reapplied_on_the_worker_thread():
     assert seen["applied"] == DYNAMO_RECOMPILE_LIMIT
 
 
-def test_early_response_suppresses_repeat_and_leaves_terminal_for_normal_pass() -> None:
-    from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
-    from tensorrt_llm.bindings import executor as native
-
+def _streaming_response_executor() -> PyExecutor:
     executor = _first_token_executor(overlap=True)
     executor.perf_manager = Mock()
     executor.iter_counter = 1
@@ -6624,6 +6621,14 @@ def test_early_response_suppresses_repeat_and_leaves_terminal_for_normal_pass() 
     executor.kv_cache_transceiver = None
     executor.force_terminate_ctx_for_partial_reuse = False
     executor._terminate_request = Mock()
+    return executor
+
+
+def test_early_response_suppresses_repeat_and_leaves_terminal_for_normal_pass() -> None:
+    from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
+    from tensorrt_llm.bindings import executor as native
+
+    executor = _streaming_response_executor()
     request = LlmRequest(
         request_id=42,
         input_tokens=[1, 2, 3],
@@ -6654,6 +6659,44 @@ def test_early_response_suppresses_repeat_and_leaves_terminal_for_normal_pass() 
     executor._handle_responses(emit_first_iter=False)
     assert len(executor._response_channel.responses[42]) == 2
     assert executor._terminate_request.call_count == 1
+
+
+def test_early_and_final_tokens_stay_in_order_across_return_sequences() -> None:
+    from tensorrt_llm.bindings import executor as native
+
+    executor = _streaming_response_executor()
+    parent = LlmRequest(
+        request_id=42,
+        input_tokens=[1, 2, 3],
+        max_new_tokens=2,
+        sampling_config=native.SamplingConfig(beam_width=1, num_return_sequences=2),
+        is_streaming=True,
+        exclude_input_from_output=True,
+    )
+    parent.create_child_request(43)
+    (child,) = parent.child_requests
+    executor.active_requests = [parent, child]
+    for request, token in ((parent, 10), (child, 20)):
+        request.state = LlmRequestState.GENERATION_IN_PROGRESS
+        request.add_new_tokens([token])
+        request.py_decoding_iter = 1
+    batch = types.SimpleNamespace(all_requests=lambda: [parent, child])
+    executor._emit_first_token_responses(batch)
+
+    for request, token in ((parent, 11), (child, 21)):
+        request.add_new_tokens([token])
+        request.py_decoding_iter = 2
+        request.finish_by_reason(native.FinishReason.LENGTH)
+    executor._handle_responses(emit_first_iter=False)
+
+    responses = executor._response_channel.await_any(0, is_shutdown=lambda: False)
+    results = [response.result.get_result() for response in responses]
+    assert [result.is_final for result in results] == [False, False, False, True]
+    for index, tokens in enumerate(([10, 11], [20, 21])):
+        assert [r.output_token_ids for r in results if r.sequence_index == index] == [
+            [[token]] for token in tokens
+        ]
+    assert [args[0] for args, _ in executor._terminate_request.call_args_list] == [parent, child]
 
 
 @pytest.mark.parametrize(
