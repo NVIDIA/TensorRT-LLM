@@ -14,7 +14,7 @@ import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -1786,8 +1786,10 @@ def test_a_follower_drops_frames_that_fail_its_queue_hmac_check(monkeypatch, pha
 def test_queue_limits_pass_the_largest_frames_and_refuse_one_byte_more() -> None:
     """The limits hold the hello and the largest notice the leader sends, over real queues set up
     as the runtime sets them up, and nothing larger: a peer the follower's queue accepts later is
-    disconnected for a frame one byte over, before the frame is queued. Fail-before: without the
-    limits, that frame reached the follower's queue."""
+    disconnected for a frame one byte over the largest frame the leader's queue puts on the wire
+    (measured by the queue's own framing, not by the limits), before the frame is queued. Every
+    send is bounded, and every socket opened so far closes whichever step fails. Fail-before:
+    without the limits, that frame reached the follower's queue."""
     from queue import Empty
 
     import zmq
@@ -1796,54 +1798,63 @@ def test_queue_limits_pass_the_largest_frames_and_refuse_one_byte_more() -> None
     from tensorrt_llm._torch.pyexecutor import idle_notification_runtime as runtime
     from tensorrt_llm.executor import ipc
 
+    def close_at_once(end) -> None:
+        if end.socket is not None:
+            end.socket.setsockopt(zmq.LINGER, 0)
+        end.close()
+
     limits = runtime._zmq_queue_limits()
     assert limits[zmq.RCVHWM] == 1
-    follower = ipc.ZeroMqQueue(
-        address=("tcp://127.0.0.1:*", None),
-        is_server=True,
-        name="idle-request-notification",
-        socket_options=limits,
-    )
-    monitor = follower.socket.get_monitor_socket(zmq.EVENT_ACCEPTED | zmq.EVENT_DISCONNECTED)
-    leader = ipc.ZeroMqQueue(
-        address=follower.address,
-        is_server=False,
-        name="idle-request-notification",
-        socket_options=limits,
-    )
-    peer_context = zmq.Context()
-    peer = peer_context.socket(zmq.PAIR)
-
-    def wait_for(event: int) -> None:
-        while monitor.poll(timeout=5000):
-            if recv_monitor_message(monitor)["event"] == event:
-                return
-        pytest.fail(f"no socket event {event} within 5 s")
-
     largest = (2**64 - 1, True, runtime.NODE_NOTICE_MAX_COUNT)
-    try:
+    with ExitStack() as opened:
+        follower = ipc.ZeroMqQueue(
+            address=("tcp://127.0.0.1:*", None),
+            is_server=True,
+            name="idle-request-notification",
+            socket_options=limits,
+        )
+        opened.callback(close_at_once, follower)
+        monitor = follower.socket.get_monitor_socket(zmq.EVENT_ACCEPTED | zmq.EVENT_DISCONNECTED)
+
+        def stop_monitor() -> None:
+            # Before the follower closes: its socket stops reporting, then the monitor closes.
+            follower.socket.disable_monitor()
+            monitor.close(linger=0)
+
+        opened.callback(stop_monitor)
+        leader = ipc.ZeroMqQueue(
+            address=follower.address,
+            is_server=False,
+            name="idle-request-notification",
+            socket_options=limits,
+        )
+        opened.callback(close_at_once, leader)
+        leader.socket.setsockopt(zmq.SNDTIMEO, 5000)
+        peer_context = opened.enter_context(zmq.Context())
+        peer = peer_context.socket(zmq.PAIR)
+        opened.callback(peer.close, linger=0)
+        peer.setsockopt(zmq.SNDTIMEO, 5000)
+
+        def wait_for(event: int) -> None:
+            while monitor.poll(timeout=5000):
+                if recv_monitor_message(monitor)["event"] == event:
+                    return
+            pytest.fail(f"no socket event {event} within 5 s")
+
+        # What put() sends: the pickled frame and its HMAC, as the queue frames it.
+        wire = max(len(leader._prepare_data(frame)) for frame in (runtime._ZMQ_HELLO, largest))
+        assert limits[zmq.MAXMSGSIZE] == wire
         for frame in (runtime._ZMQ_HELLO, largest, (0, False, None)):
             leader.put(frame)
             assert follower.get(timeout=5) == frame
-        leader.socket.setsockopt(zmq.LINGER, 0)
-        leader.close()
+        close_at_once(leader)
         wait_for(zmq.EVENT_DISCONNECTED)
         peer.connect(follower.address[0])
         wait_for(zmq.EVENT_ACCEPTED)
-        peer.send(b"\0" * (limits[zmq.MAXMSGSIZE] + 1))
+        peer.send(b"\0" * (wire + 1))
         wait_for(zmq.EVENT_DISCONNECTED)
         with pytest.raises(Empty):
             follower.get(timeout=0)
-    finally:
-        peer.close(linger=0)
-        peer_context.term()
-        if leader.socket is not None:
-            leader.socket.setsockopt(zmq.LINGER, 0)
-        leader.close()
-        follower.socket.disable_monitor()
-        monitor.close(linger=0)
-        follower.socket.setsockopt(zmq.LINGER, 0)
-        follower.close()
 
 
 class _HeldNoticeQueue:
