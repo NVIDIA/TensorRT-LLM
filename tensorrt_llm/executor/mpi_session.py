@@ -99,8 +99,8 @@ def _resolve_flashinfer_workspace_isolation(
     # instances on one node never share a FlashInfer workspace.
     isolate_workspace = (
         env.get("TRTLLM_FLASHINFER_WORKSPACE_PER_PROCESS", "1") != "0"
-        and (_FLASHINFER_WORKSPACE_ENV not in env
-             or (workspace_managed and not explicit_workspace_override)))
+        and (_FLASHINFER_WORKSPACE_ENV not in env or
+             (workspace_managed and not explicit_workspace_override)))
     return workspace_root if isolate_workspace else None
 
 
