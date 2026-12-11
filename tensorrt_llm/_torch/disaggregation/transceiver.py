@@ -253,6 +253,7 @@ def _validate_fp4_mla_bridge_profile(
         # which can still be writing after a failure is reported; the bridge cannot prove that
         # those writes stopped.
         and cache_transceiver_config.kv_cache_bounce_size_mb == 0
+        and not cache_transceiver_config.enable_fabric_d2d_transfer
         and not cache_transceiver_config.enable_pipelined_transfer
         and os.getenv("TRTLLM_DISABLE_KV_CACHE_TRANSFER_OVERLAP") != "1"
         and os.getenv("TRTLLM_DISAGG_LAYERWISE") != "1"
@@ -261,9 +262,8 @@ def _validate_fp4_mla_bridge_profile(
         raise ValueError(
             "FP4 MLA lifecycle bridge requires a disaggregated NVFP4 SELFKONLY "
             "KVCacheManagerV2, the C++ NIXL agent binding, a finite timeout, "
-            "no-retry ADP, PP1/CP1, "
-            "async monolithic non-layerwise transfer, and kv_cache_bounce_size_mb=0 "
-            "(transfer-agent bounce disabled)"
+            "no-retry ADP, PP1/CP1, async monolithic non-layerwise transfer, "
+            "kv_cache_bounce_size_mb=0, and enable_fabric_d2d_transfer=False"
         )
     return True
 
@@ -314,7 +314,8 @@ def _select_lifecycle_ownership(
                 if not context_first:
                     raise ValueError(
                         "KV lifecycle enforcement requires a supported no-retry FP4 MLA or "
-                        "direct BF16 context-first profile; the local configuration is unsupported"
+                        "direct BF16 context-first profile (with enable_fabric_d2d_transfer=False "
+                        "and kv_cache_bounce_size_mb=0); the local configuration is unsupported"
                     )
         if fp4 or context_first:
             communicator = _retirement_executor_comm(mapping, warn=False)
@@ -509,6 +510,16 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
                         "MPI/launcher termination may include other executors in the same job."
                     )
         self._agent_recovery = recovery_enabled
+        enable_fabric_d2d = bool(
+            cache_transceiver_config.enable_fabric_d2d_transfer and recovery_enabled
+        )
+        if cache_transceiver_config.enable_fabric_d2d_transfer and not recovery_enabled:
+            logger.warning(
+                "enable_fabric_d2d_transfer=True requires NIXL agent recovery to fence unproven "
+                "DMA failures (TRTLLM_NIXL_KVCACHE_BACKEND=UCX, C++ NIXL agent with request "
+                "release, and MPI with MPI_THREAD_MULTIPLE for world_size > 1); disabling Fabric "
+                "D2D and using standard NIXL."
+            )
         self._reuse_adapter: CacheReuseAdapter = create_cache_reuse_adapter(kv_cache_manager)
 
         self._device_id = torch.cuda.current_device()
@@ -573,6 +584,7 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
                 ),
                 agent_num_workers=cache_transceiver_config.nixl_num_workers,
                 agent_enable_numa_affinity=cache_transceiver_config.enable_nixl_numa_affinity,
+                enable_fabric_d2d_transfer=enable_fabric_d2d,
                 rank_info_auth_key=cache_transceiver_config._rank_info_auth_key,
                 recovery_fatal_callback=(
                     self._fail_unproven_transfer if recovery_enabled else None

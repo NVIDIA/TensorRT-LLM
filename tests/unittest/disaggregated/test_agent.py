@@ -343,6 +343,7 @@ class TestBindingsNixlTransferStatusRelease(TestCase):
         unraisable.assert_not_called()
 
 
+@pytest.mark.cpu_only
 @pytest.mark.skipif(not _HAS_CPP_NIXL_BINDING, reason="nixl C++ transfer-agent binding unavailable")
 class TestBindingsNixlTransferAgentShutdown(TestCase):
     """Cover BindingsNixlTransferAgent.shutdown() (#14137) idempotency.
@@ -402,6 +403,76 @@ class TestBindingsNixlTransferAgentShutdown(TestCase):
             numa_node=None,
         )
         cpp_agent.assert_called_once_with(base_config.return_value)
+
+    @patch(f"{_AGENT_CPP_MODULE}.CppNixlTransferAgent")
+    def test_disabled_fabric_works_with_legacy_base_agent_config_signature(self, cpp_agent):
+        """Omitting enable_fabric_d2d_transfer when False keeps older C++ bindings working."""
+        seen = {}
+
+        def legacy_base_agent_config(
+            name,
+            use_prog_thread,
+            *,
+            multi_thread,
+            use_listen_thread,
+            enable_telemetry,
+            backend_params,
+            rank,
+            world_size,
+            agent_buffer_size_mb,
+            bounce_params,
+            progress_thread_delay_us,
+            num_workers,
+            enable_numa_affinity,
+            numa_node,
+        ):
+            seen["name"] = name
+            return object()
+
+        with patch(f"{_AGENT_CPP_MODULE}.BaseAgentConfig", side_effect=legacy_base_agent_config):
+            BindingsNixlTransferAgent("legacyAgent", enable_fabric_d2d_transfer=False)
+
+        self.assertEqual(seen["name"], "legacyAgent")
+        cpp_agent.assert_called_once()
+
+    @patch(f"{_AGENT_CPP_MODULE}.CppNixlTransferAgent")
+    @patch(f"{_AGENT_CPP_MODULE}.BaseAgentConfig")
+    def test_fabric_d2d_true_is_forwarded_to_config(self, base_config, cpp_agent):
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("TRTLLM_NIXL_NUM_WORKERS", None)
+            BindingsNixlTransferAgent("fabricAgent", enable_fabric_d2d_transfer=True)
+
+        base_config.assert_called_once_with(
+            "fabricAgent",
+            True,
+            multi_thread=False,
+            use_listen_thread=False,
+            enable_telemetry=False,
+            backend_params={"num_threads": "1"},
+            rank=None,
+            world_size=None,
+            agent_buffer_size_mb=0,
+            bounce_params={},
+            progress_thread_delay_us=0,
+            num_workers=0,
+            enable_numa_affinity=False,
+            numa_node=None,
+            enable_fabric_d2d_transfer=True,
+        )
+        cpp_agent.assert_called_once_with(base_config.return_value)
+
+    def test_fabric_d2d_quiesced_preserved_after_shutdown(self):
+        for quiesced in (True, False):
+            agent = self._agent_with_mock_cpp()
+            cpp = agent._cpp_agent
+            cpp.fabric_d2d_quiesced = quiesced
+            agent.shutdown()
+            self.assertIsNone(agent._cpp_agent)
+            self.assertIs(agent.fabric_d2d_quiesced, quiesced)
+            if not quiesced:
+                # Retry observes later drain recovery while retaining the C++ owner.
+                cpp.fabric_d2d_quiesced = True
+                self.assertTrue(agent.fabric_d2d_quiesced)
 
     @pytest.mark.cpu_only
     @patch(f"{_AGENT_CPP_MODULE}.CppNixlTransferAgent")

@@ -130,6 +130,18 @@ add_tllm_gtest(
   LABELS
   "unit;executor;host")
 add_tllm_gtest(
+  postXferFabricTest
+  OWNER
+  executor
+  TIMEOUT
+  30
+  SOURCES
+  postXferFabricTest.cpp
+  LINK_LIBRARIES
+  tllm::executor_postxfer_fabric
+  LABELS
+  "unit;executor;host")
+add_tllm_gtest(
   ucxCommTest
   OWNER
   executor

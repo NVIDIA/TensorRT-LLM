@@ -101,9 +101,11 @@ namespace
 // are never smaller than 4 KiB.
 constexpr size_t kMinRegionChunkBytes = 4096;
 // Magic tag ("DRAMREG1") prefixing the optional DRAM region table after mBounceHandshake.
-// Omitted when mDramRegions is empty so legacy wire bytes stay identical; any future optional tail
-// section should follow with its own distinct 8-byte tag.
+// Omitted when mDramRegions is empty so legacy wire bytes stay identical.
 constexpr uint64_t kDramRegionsTag = 0x4452414D52454731ULL;
+// Magic tag ("FABREG01") prefixing the optional length-prefixed fabric-region tail.
+// Omitted when mFabricRegions is empty so legacy wire bytes stay identical.
+constexpr uint64_t kFabricRegionsTag = 0x4641425245473031ULL;
 } // namespace
 
 std::string AgentDesc::serialize() const
@@ -131,6 +133,11 @@ std::string AgentDesc::serialize() const
             su::serialize(r.totalLen, os);
             su::serialize(r.chunkSize, os);
         }
+    }
+    if (!mFabricRegions.empty())
+    {
+        su::serialize(kFabricRegionsTag, os);
+        su::serialize(mFabricRegions, os);
     }
     return os.str();
 }
@@ -193,80 +200,124 @@ AgentDesc AgentDesc::deserialize(std::string const& data)
     {
         bounceHandshake = readBytes("bounce handshake");
     }
-    // Optional tagged DRAM region table: parsed leniently so an unknown future tail tag or a malformed
-    // optional DRAM suffix degrades gracefully to uncoalesced DRAM transfers instead of rejecting the
-    // peer's valid backend blob, VRAM table, and bounce handshake.
+    // Optional tagged extension sections after the bounce handshake (DRAMREG1, FABREG01, or future
+    // TLV sections). Parsed leniently in a loop in any order so unknown or malformed optional tails
+    // never reject the peer's valid backend blob, VRAM table, or bounce handshake.
     std::vector<VramRegionMeta> dramRegions;
-    if (is.peek() != std::char_traits<char>::eof())
+    std::string fabricRegions;
+    while (is.peek() != std::char_traits<char>::eof())
     {
-        if (remainingBytes() < sizeof(kDramRegionsTag))
+        if (remainingBytes() < sizeof(uint64_t))
         {
             TLLM_LOG_WARNING_ONCE("agent_desc_short_optional_tail",
-                "AgentDesc::deserialize: ignoring truncated optional tail (%zu bytes remaining); DRAM coalescing "
-                "disabled for this peer",
-                remainingBytes());
+                "AgentDesc::deserialize: ignoring truncated optional tail (%zu bytes remaining)", remainingBytes());
+            break;
         }
-        else
+        auto const tailTag = su::deserialize<uint64_t>(is);
+        if (is.fail())
         {
-            auto const tailTag = su::deserialize<uint64_t>(is);
-            if (is.fail())
-            {
-                TLLM_LOG_WARNING_ONCE("agent_desc_tail_tag_read_fail",
-                    "AgentDesc::deserialize: failed to read optional tail tag; DRAM coalescing disabled for this peer");
-            }
-            else if (tailTag != kDramRegionsTag)
-            {
-                TLLM_LOG_DEBUG("AgentDesc::deserialize: ignoring unrecognized optional tail tag 0x%llx",
-                    static_cast<unsigned long long>(tailTag));
-            }
-            else if (remainingBytes() < sizeof(size_t))
+            TLLM_LOG_WARNING_ONCE("agent_desc_tail_tag_read_fail",
+                "AgentDesc::deserialize: failed to read optional tail tag; ignoring remaining tail");
+            break;
+        }
+        if (tailTag == kDramRegionsTag)
+        {
+            if (remainingBytes() < sizeof(size_t))
             {
                 TLLM_LOG_WARNING_ONCE("agent_desc_dram_truncated_count",
                     "AgentDesc::deserialize: truncated DRAM region count (%zu bytes remaining); DRAM coalescing "
                     "disabled for this peer",
                     remainingBytes());
+                break;
             }
-            else
+            auto const numDramRegions = su::deserialize<size_t>(is);
+            if (is.fail() || numDramRegions > remainingBytes() / regionBytes)
             {
-                auto const numDramRegions = su::deserialize<size_t>(is);
-                if (is.fail() || numDramRegions > remainingBytes() / regionBytes)
+                TLLM_LOG_WARNING_ONCE("agent_desc_dram_bad_count",
+                    "AgentDesc::deserialize: invalid DRAM region count %zu (%zu bytes remaining); DRAM coalescing "
+                    "disabled for this peer",
+                    numDramRegions, remainingBytes());
+                break;
+            }
+            std::vector<VramRegionMeta> parsedDram;
+            parsedDram.reserve(numDramRegions);
+            bool dramValid = true;
+            for (size_t i = 0; i < numDramRegions; ++i)
+            {
+                auto const baseAddr = su::deserialize<uintptr_t>(is);
+                auto const totalLen = su::deserialize<size_t>(is);
+                auto const chunkSize = su::deserialize<size_t>(is);
+                if (is.fail() || chunkSize != 0 || totalLen > std::numeric_limits<uintptr_t>::max() - baseAddr)
                 {
-                    TLLM_LOG_WARNING_ONCE("agent_desc_dram_bad_count",
-                        "AgentDesc::deserialize: invalid DRAM region count %zu (%zu bytes remaining); DRAM coalescing "
-                        "disabled for this peer",
-                        numDramRegions, remainingBytes());
-                }
-                else
-                {
-                    std::vector<VramRegionMeta> parsedDram;
-                    parsedDram.reserve(numDramRegions);
-                    bool dramValid = true;
-                    for (size_t i = 0; i < numDramRegions; ++i)
+                    TLLM_LOG_WARNING_ONCE("agent_desc_dram_bad_region",
+                        "AgentDesc::deserialize: invalid DRAM region entry %zu (chunkSize=%zu); DRAM "
+                        "coalescing disabled for this peer",
+                        i, chunkSize);
+                    dramValid = false;
+                    // Skip any remaining unread entries so following tagged sections stay aligned.
+                    auto const unreadEntries = numDramRegions - i - 1;
+                    if (!is.fail() && unreadEntries > 0)
                     {
-                        auto const baseAddr = su::deserialize<uintptr_t>(is);
-                        auto const totalLen = su::deserialize<size_t>(is);
-                        auto const chunkSize = su::deserialize<size_t>(is);
-                        if (is.fail() || chunkSize != 0 || totalLen > std::numeric_limits<uintptr_t>::max() - baseAddr)
-                        {
-                            TLLM_LOG_WARNING_ONCE("agent_desc_dram_bad_region",
-                                "AgentDesc::deserialize: invalid DRAM region entry %zu (chunkSize=%zu); DRAM "
-                                "coalescing disabled for this peer",
-                                i, chunkSize);
-                            dramValid = false;
-                            break;
-                        }
-                        parsedDram.push_back({baseAddr, totalLen, chunkSize});
+                        is.seekg(static_cast<std::streamoff>(unreadEntries * regionBytes), std::ios::cur);
                     }
-                    if (dramValid)
-                    {
-                        dramRegions = std::move(parsedDram);
-                    }
+                    break;
                 }
+                parsedDram.push_back({baseAddr, totalLen, chunkSize});
+            }
+            if (dramValid)
+            {
+                dramRegions = std::move(parsedDram);
+            }
+            if (is.fail())
+            {
+                break;
             }
         }
+        else if (tailTag == kFabricRegionsTag)
+        {
+            if (remainingBytes() < sizeof(size_t))
+            {
+                TLLM_LOG_WARNING_ONCE("agent_desc_fabric_truncated_len",
+                    "AgentDesc::deserialize: truncated fabric regions length (%zu bytes remaining); ignoring",
+                    remainingBytes());
+                break;
+            }
+            auto const fabricLen = su::deserialize<size_t>(is);
+            if (is.fail() || fabricLen > remainingBytes())
+            {
+                TLLM_LOG_WARNING_ONCE("agent_desc_fabric_bad_len",
+                    "AgentDesc::deserialize: fabric regions declares %zu bytes but only %zu remain; ignoring",
+                    fabricLen, remainingBytes());
+                break;
+            }
+            std::string parsed(fabricLen, '\0');
+            is.read(parsed.data(), static_cast<std::streamsize>(fabricLen));
+            if (is.fail())
+            {
+                break;
+            }
+            fabricRegions = std::move(parsed);
+        }
+        else
+        {
+            if (remainingBytes() < sizeof(size_t))
+            {
+                TLLM_LOG_DEBUG("AgentDesc::deserialize: ignoring unrecognized short optional tail tag 0x%llx",
+                    static_cast<unsigned long long>(tailTag));
+                break;
+            }
+            auto const skipLen = su::deserialize<size_t>(is);
+            if (is.fail() || skipLen > remainingBytes())
+            {
+                TLLM_LOG_DEBUG("AgentDesc::deserialize: stopping on unrecognized tail tag 0x%llx (len=%zu, rem=%zu)",
+                    static_cast<unsigned long long>(tailTag), skipLen, remainingBytes());
+                break;
+            }
+            is.seekg(static_cast<std::streamoff>(skipLen), std::ios::cur);
+        }
     }
-    return AgentDesc{
-        std::move(backendAgentDesc), std::move(regions), std::move(bounceHandshake), std::move(dramRegions)};
+    return AgentDesc{std::move(backendAgentDesc), std::move(regions), std::move(bounceHandshake),
+        std::move(dramRegions), std::move(fabricRegions)};
 }
 
 // ── VmmDescSplitter utilities (backend-agnostic, no NIXL dependency) ──

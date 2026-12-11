@@ -319,6 +319,13 @@ def _cross_field_rules(definitions: dict) -> None:
             ),
         ]
     )
+    # CacheTransceiverConfig.validate_bounce_config().
+    definitions["CacheTransceiverConfig"].setdefault("allOf", []).append(
+        when(
+            _is_set_to("enable_fabric_d2d_transfer", {"const": True}),
+            {"properties": {"kv_cache_bounce_size_mb": {"const": 0}}},
+        )
+    )
     # StoreHostDonorConfig._check_lends_something() and _check_numa_nodes().
     donor = definitions["StoreHostDonorConfig"]
     donor.setdefault("allOf", []).extend(

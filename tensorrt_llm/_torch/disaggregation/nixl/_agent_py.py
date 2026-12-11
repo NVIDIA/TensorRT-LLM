@@ -103,6 +103,7 @@ class NixlTransferAgent(BaseTransferAgent):
         num_workers: int | None = None,
         enable_numa_affinity: bool = False,
         numa_node: int | None = None,
+        enable_fabric_d2d_transfer: bool = False,
         **kwargs,
     ):
         """Initialize NixlTransferAgent.
@@ -122,12 +123,20 @@ class NixlTransferAgent(BaseTransferAgent):
         :param enable_numa_affinity: Accepted for interface consistency; ignored by the
             pure-Python agent.
         :param numa_node: Accepted for interface consistency; ignored by the pure-Python agent.
+        :param enable_fabric_d2d_transfer: Accepted for interface consistency; this pure-Python
+            agent has no PostXfer Fabric D2D path, so True is ignored with a warning.
         """
         if agent_buffer_size_mb > 0:
             logger.warning(
                 "kv_cache_bounce_size_mb > 0 requests the transfer-agent bounce buffer, which "
                 "the pure-Python NIXL agent does not implement; ignoring it and any "
                 "agent_bounce_params (standard NIXL transfers are used)"
+            )
+        if enable_fabric_d2d_transfer:
+            logger.warning(
+                "enable_fabric_d2d_transfer=True is only supported by the C++ NIXL agent "
+                "binding; ignoring it on the pure-Python NIXL agent (standard NIXL transfers "
+                "are used)"
             )
         if num_workers is not None or numa_node is not None:
             logger.warning(

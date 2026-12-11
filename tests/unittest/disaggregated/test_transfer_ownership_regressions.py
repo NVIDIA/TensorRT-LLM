@@ -4873,6 +4873,7 @@ def test_fp4_mla_bridge_uses_production_cache_layout(
         transceiver_runtime="PYTHON",
         kv_transfer_timeout_ms=60_000,
         kv_cache_bounce_size_mb=0,
+        enable_fabric_d2d_transfer=False,
         enable_pipelined_transfer=False,
     )
     profile = (mapping, manager, config)
@@ -4916,6 +4917,7 @@ def test_fp4_mla_bridge_uses_production_cache_layout(
     for target, attribute, value in (
         (config, "kv_transfer_timeout_ms", None),
         (config, "kv_cache_bounce_size_mb", 1),
+        (config, "enable_fabric_d2d_transfer", True),
         (mapping, "pp_size", 2),
         (mapping, "cp_size", 2),
     ):

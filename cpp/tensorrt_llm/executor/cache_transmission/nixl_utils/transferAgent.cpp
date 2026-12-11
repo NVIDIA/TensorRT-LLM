@@ -20,6 +20,7 @@
 #include "tensorrt_llm/common/ipUtils.h"
 #include "tensorrt_llm/common/logger.h"
 #include "tensorrt_llm/common/nvtxUtils.h"
+#include "tensorrt_llm/executor/cache_transmission/nixl_utils/postXferFabric.h"
 #include "tensorrt_llm/executor/transferAgent.h"
 #include "tensorrt_llm/runtime/utils/mpiUtils.h"
 
@@ -1327,6 +1328,31 @@ NixlTransferAgent::NixlTransferAgent(BaseAgentConfig const& config)
     // Bring up bounce v2 now, if enabled, so its shared arena is registered before any peer fetches
     // our metadata. This is a no-op when bounce is disabled or not built.
     maybeInitBounce(config.agentBufferSizeMb, config.bounceParams);
+    maybeInitPostXferFabric(config.enableFabricD2dTransfer, config.agentBufferSizeMb);
+}
+
+void NixlTransferAgent::maybeInitPostXferFabric(bool enableFabricD2dTransfer, size_t agentBufferSizeMb)
+{
+    if (!enableFabricD2dTransfer)
+    {
+        return;
+    }
+    if (agentBufferSizeMb > 0)
+    {
+        TLLM_LOG_WARNING(
+            "NixlTransferAgent(%s): enable_fabric_d2d_transfer cannot be combined with agentBufferSizeMb > 0; "
+            "disabling PostXfer Fabric D2D",
+            mName.c_str());
+        return;
+    }
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess)
+    {
+        (void) cudaGetLastError();
+        TLLM_LOG_WARNING(
+            "NixlTransferAgent(%s): cudaGetDevice failed; PostXfer Fabric D2D assuming device 0", mName.c_str());
+    }
+    mPostXferFabric = PostXferFabricTransport::tryCreate(mName, dev);
 }
 
 std::string NixlTransferAgent::normalizeBackend(std::string const& backend)
@@ -1435,11 +1461,16 @@ void NixlTransferAgent::registerMemory(RegisterDescs const& descs)
 
     // Record per-desc VMM chunk info for use in deregisterMemory / submitTransferRequests
     auto detectedRegionMap = VmmDescSplitter::detectVramRegionMap(descs);
-    mLocalVramRegionInfo.merge(detectedRegionMap);
 
     nixl_status_t status;
     status = mRawAgent->registerMem(NixlHelper::convertRegDlist(splitDescs), &mExtraParams);
     TLLM_CHECK(status == NIXL_SUCCESS);
+
+    if (mPostXferFabric && !detectedRegionMap.empty())
+    {
+        mPostXferFabric->registerLocalRegions(detectedRegionMap);
+    }
+    mLocalVramRegionInfo.merge(detectedRegionMap);
 
     if (descs.getType() == MemoryType::kDRAM)
     {
@@ -1464,6 +1495,18 @@ void NixlTransferAgent::deregisterMemory(RegisterDescs const& descs)
     // Split using per-region registry info to match what was registered
     auto splitDescs = VmmDescSplitter::splitDescsWithRegionMap(descs, mLocalVramRegionInfo);
 
+    // Pre-allocate the local-region removal list before calling deregisterMem so an OOM cannot
+    // leave NIXL deregistered while stale entries remain in mLocalVramRegionInfo or mPostXferFabric.
+    std::vector<std::uint64_t> removedBases;
+    if (descs.getType() == MemoryType::kVRAM && mPostXferFabric)
+    {
+        removedBases.reserve(descs.getDescs().size());
+        for (auto const& desc : descs.getDescs())
+        {
+            removedBases.push_back(desc.getAddr());
+        }
+    }
+
     nixl_status_t status;
     status = mRawAgent->deregisterMem(NixlHelper::convertRegDlist(splitDescs), &mExtraParams);
     TLLM_CHECK(status == NIXL_SUCCESS);
@@ -1474,6 +1517,10 @@ void NixlTransferAgent::deregisterMemory(RegisterDescs const& descs)
         for (auto const& desc : descs.getDescs())
         {
             mLocalVramRegionInfo.erase(desc.getAddr());
+        }
+        if (mPostXferFabric && !removedBases.empty())
+        {
+            mPostXferFabric->deregisterLocalRegions(removedBases);
         }
     }
     else if (descs.getType() == MemoryType::kDRAM)
@@ -1504,6 +1551,11 @@ void NixlTransferAgent::loadRemoteAgent(std::string const& name, AgentDesc const
         mBounce->transport->registerPeerHandshake(name, agentDesc.getBounceHandshake());
     }
 #endif
+
+    if (mPostXferFabric)
+    {
+        mPostXferFabric->enqueueImportPeer(name, agentDesc.getFabricRegions(), agentDesc.getVramRegions());
+    }
 
     // Replace per-peer VRAM and DRAM region tables wholesale so reloading a peer with fewer,
     // moved, or empty regions never leaves stale coalescing/splitting bounds behind.
@@ -1570,7 +1622,13 @@ AgentDesc NixlTransferAgent::getLocalAgentDesc()
         bounceHandshake = mBounce->transport->localHandshakeBlob();
     }
 #endif
-    return AgentDesc{nixlBlob, std::move(regions), std::move(bounceHandshake), std::move(dramRegions)};
+    std::string fabricRegions;
+    if (mPostXferFabric)
+    {
+        fabricRegions = mPostXferFabric->exportLocalRegions(mLocalVramRegionInfo);
+    }
+    return AgentDesc{
+        nixlBlob, std::move(regions), std::move(bounceHandshake), std::move(dramRegions), std::move(fabricRegions)};
 }
 
 void NixlTransferAgent::invalidateRemoteAgent(std::string const& name)
@@ -1593,7 +1651,49 @@ void NixlTransferAgent::invalidateRemoteAgent(std::string const& name)
         mBounce->transport->forgetPeer(name);
     }
 #endif
+    if (mPostXferFabric)
+    {
+        mPostXferFabric->forgetPeer(name);
+    }
     mRawAgent->invalidateRemoteMD(name);
+}
+
+bool NixlTransferAgent::isFabricD2dEnabled() const noexcept
+{
+    return mPostXferFabric != nullptr && !mPostXferFabric->isShutdown();
+}
+
+bool NixlTransferAgent::isFabricD2dQuiesced() const noexcept
+{
+    return mPostXferFabric == nullptr || mPostXferFabric->isStreamDrained()
+        || (mPostXferFabric->isShutdown() && mPostXferFabric->tryDrainCopyStream());
+}
+
+bool NixlTransferAgent::peerSupportsFabricD2d(std::string const& name) const
+{
+    std::shared_lock<std::shared_mutex> lock(mLock);
+    return mPostXferFabric != nullptr && mPostXferFabric->hasPeer(name);
+}
+
+bool NixlTransferAgent::peerFabricD2dFailed(std::string const& name) const
+{
+    std::shared_lock<std::shared_mutex> lock(mLock);
+    return mPostXferFabric != nullptr && mPostXferFabric->getPeerState(name) == PeerFabricState::kFailed;
+}
+
+std::uint64_t NixlTransferAgent::getFabricD2dSubmitCount() const noexcept
+{
+    return mPostXferFabric != nullptr ? mPostXferFabric->getSubmitCount() : 0U;
+}
+
+std::uint64_t NixlTransferAgent::getFabricD2dFallbackCount() const noexcept
+{
+    return mPostXferFabric != nullptr ? mPostXferFabric->getFallbackCount() : 0U;
+}
+
+std::uint64_t NixlTransferAgent::getFabricD2dBytes() const noexcept
+{
+    return mPostXferFabric != nullptr ? mPostXferFabric->getTotalBytes() : 0U;
 }
 
 bool NixlTransferAgent::peerSupportsBounce(std::string const& name) const
@@ -1610,6 +1710,16 @@ bool NixlTransferAgent::peerSupportsBounce(std::string const& name) const
 {
     std::shared_lock<std::shared_mutex> lock(mLock);
     TLLM_CHECK_WITH_INFO(!mShutdown.load(), "NixlTransferAgent::submitTransferRequests called after shutdown");
+
+    if (mPostXferFabric && request.getOp() == TransferOp::kWRITE && !request.getSyncMessage().has_value())
+    {
+        auto fabricStatus
+            = mPostXferFabric->trySubmitWrite(request.getRemoteName(), request.getSrcDescs(), request.getDstDescs());
+        if (fabricStatus != nullptr)
+        {
+            return fabricStatus;
+        }
+    }
 
 #ifdef TLLM_BOUNCE_V2
     // Bounce fast path for many-small-desc VRAM writes (opt-in). Falls through to the standard
@@ -1838,6 +1948,13 @@ void NixlTransferAgent::shutdown() noexcept
         return;
     }
     TLLM_LOG_DEBUG("NixlTransferAgent::shutdown");
+
+    if (mPostXferFabric)
+    {
+        // Keep mPostXferFabric pointer immutable after construction so lock-free observability
+        // getters remain data-race-free while shutdown() drains and releases all CUDA resources.
+        mPostXferFabric->shutdown();
+    }
 
 #ifdef TLLM_BOUNCE_V2
     // Stop the bounce transport first: its IO/scatter threads poll mRawAgent (getXferStatus),

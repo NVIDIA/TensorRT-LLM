@@ -7842,6 +7842,22 @@ class CacheTransceiverConfig(StrictBaseModel, PybindMirror):
         "or set to all_reusable. Invalid static settings fail at startup; "
         "per-request constraints reject the request.")
 
+    enable_fabric_d2d_transfer: bool = Field(
+        default=False,
+        description="Enable the opt-in MNNVL Fabric batched D2D KV transfer "
+        "fast path (cuMemcpyBatchAsync with "
+        "CU_MEMCPY_FLAG_PREFER_OVERLAP_WITH_COMPUTE) in the C++ NIXL transfer "
+        "agent. Default False preserves standard NIXL behavior. Requires the "
+        "Python transceiver with the C++ NIXL agent and UCX agent recovery on "
+        "both peers (TRTLLM_NIXL_KVCACHE_BACKEND=UCX; MPI with "
+        "MPI_THREAD_MULTIPLE for world_size > 1). Rejected with "
+        "kv_cache_bounce_size_mb > 0 and under PACT lifecycle enforcement. "
+        "Only notification-free VRAM-to-VRAM writes between VMM-backed pools "
+        "(including unified DSpark draft KV pools) within one NVLink/MNNVL "
+        "fabric domain qualify; all other transfers and probe/export/import "
+        "failures automatically fall back to standard NIXL. Ignored with a "
+        "warning by the C++ transceiver and the pure-Python NIXL agent.")
+
     agent_bounce_buffer_enable: bool = Field(
         default=False,
         status="deprecated",
@@ -7935,6 +7951,12 @@ class CacheTransceiverConfig(StrictBaseModel, PybindMirror):
                 "enables the C++ transfer-agent bounce buffer. Remove the "
                 "field; it will be deleted in a future release.",
                 key="cache_transceiver_config.agent_bounce_buffer_enable")
+        # Bounce reserves a dedicated VRAM arena and uses a different quiescence/drain
+        # lifecycle from Fabric D2D, so keep the two transfer fast paths mutually exclusive.
+        if self.kv_cache_bounce_size_mb > 0 and self.enable_fabric_d2d_transfer:
+            raise ValueError(
+                "kv_cache_bounce_size_mb > 0 and enable_fabric_d2d_transfer=True "
+                "are mutually exclusive; enable only one transfer fast path.")
         if self.agent_bounce_params:
             if self.kv_cache_bounce_size_mb == 0:
                 raise ValueError(

@@ -5163,6 +5163,17 @@ class TestStrictBaseModelArbitraryArgs:
             backend="NIXL", kv_cache_bounce_size_mb=384)._to_pybind()
         assert not any("bounce" in attr for attr in dir(pybind_config))
 
+        # enable_fabric_d2d_transfer defaults to False, stays Python-transceiver-only,
+        # and is mutually exclusive with kv_cache_bounce_size_mb > 0.
+        assert config.enable_fabric_d2d_transfer is False
+        fabric_pybind = CacheTransceiverConfig(
+            backend="NIXL", enable_fabric_d2d_transfer=True)._to_pybind()
+        assert not any("fabric_d2d" in attr for attr in dir(fabric_pybind))
+        with pytest.raises(ValidationError, match="mutually exclusive"):
+            CacheTransceiverConfig(backend="NIXL",
+                                   kv_cache_bounce_size_mb=64,
+                                   enable_fabric_d2d_transfer=True)
+
         # NIXL agent tuning fields default to backend-aware delay (None -> 2000 us on UCX,
         # 0 us on LIBFABRIC), unset worker count, and opt-in NUMA affinity (False).
         assert config.nixl_progress_thread_delay_us is None
