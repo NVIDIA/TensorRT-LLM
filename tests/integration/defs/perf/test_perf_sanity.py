@@ -6646,7 +6646,8 @@ def offers_gen_only_no_context(config_path: str) -> bool:
     That launch starts its proxy on port 0 with --report_addr, which trtllm-serve
     refuses for a fleet of disaggregated server workers, so a config that asks
     for one offers no gen_only_no_context id. A file that cannot be read or
-    parsed offers the id anyway; its run reports the error.
+    parsed, or whose num_workers is not a number, offers the id anyway: ids are
+    generated at import time, and the run of that id reports the error.
     """
     try:
         with open(config_path, "r") as f:
@@ -6654,10 +6655,10 @@ def offers_gen_only_no_context(config_path: str) -> bool:
         # Only a config that names the key can ask for a fleet; skipping the rest
         # keeps import-time collection from parsing every disagg config.
         config = yaml.safe_load(text) if "num_workers" in text else None
-    except (OSError, yaml.YAMLError):
+        extra = config.get("server_config_extra") if isinstance(config, dict) else None
+        return not isinstance(extra, dict) or disagg_server_num_workers(extra) <= 1
+    except (OSError, yaml.YAMLError, TypeError, ValueError):
         return True
-    extra = config.get("server_config_extra") if isinstance(config, dict) else None
-    return disagg_server_num_workers(extra) <= 1
 
 
 def get_disagg_test_cases() -> List[str]:
