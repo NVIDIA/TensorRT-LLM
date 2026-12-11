@@ -29,9 +29,8 @@ Multi-process, no Ray: run inside a container with >= 2 GPUs as
     TLLM_DISABLE_MPI=1 torchrun --nproc_per_node=2 -m pytest \\
         tests/unittest/_torch/distributed/test_torchdist_object_collectives.py -q
 
-The tests skip when not launched that way. No CI list launches this module under ``torchrun``
-(the ``unittest/_torch/distributed`` entry only runs it in the CPU stage, where it skips), so
-it is a local and QA test until a multi-GPU stage launches it.
+The subgroup-root regression spawns its own four ranks under plain pytest in
+the four-GPU H100 pre-merge stage. The other tests require the torchrun launch above.
 """
 
 import datetime
@@ -43,6 +42,7 @@ from unittest import mock
 import pytest
 import torch
 import torch.distributed as dist
+import torch.multiprocessing as mp
 
 WORLD_SIZE = int(os.environ.get("WORLD_SIZE", "1"))
 _LAUNCHED = (
@@ -51,14 +51,11 @@ _LAUNCHED = (
     and torch.cuda.device_count() >= WORLD_SIZE
 )
 
-pytestmark = pytest.mark.skipif(
-    not _LAUNCHED,
-    reason="needs TLLM_DISABLE_MPI=1 torchrun --nproc_per_node>=2 on a multi-GPU node",
-)
-
 
 @pytest.fixture(scope="module")
 def world():
+    if not _LAUNCHED:
+        pytest.skip("needs TLLM_DISABLE_MPI=1 torchrun --nproc_per_node>=2 on a multi-GPU node")
     local_rank = int(os.environ.get("LOCAL_RANK", "0"))
     torch.cuda.set_device(local_rank)
     dist.init_process_group("nccl", timeout=datetime.timedelta(seconds=180))
@@ -67,8 +64,8 @@ def world():
     dist.destroy_process_group()
 
 
-def _build_torchdist(world):
-    """Construct a real TorchDist under torchrun (no Ray).
+def _build_torchdist(world, pp_size=1):
+    """Construct a real TorchDist from the default process group (no Ray).
 
     Only the Ray-specific node discovery and the C++ process-group registration
     are stubbed; ``_init_cuda_object_groups`` (group creation, WORLD consensus,
@@ -78,7 +75,9 @@ def _build_torchdist(world):
     from tensorrt_llm.mapping import Mapping
 
     rank, world_size, _ = world
-    mapping = Mapping(world_size=world_size, tp_size=world_size, rank=rank)
+    mapping = Mapping(
+        world_size=world_size, tp_size=world_size // pp_size, pp_size=pp_size, rank=rank
+    )
 
     def fake_setup_local_comm(self):
         self.local_comm = dist.group.WORLD
@@ -93,6 +92,46 @@ def _build_torchdist(world):
 @pytest.fixture(scope="module")
 def td(world):
     return _build_torchdist(world)
+
+
+def _check_nccl_subgroup_roots(rank, rendezvous):
+    torch.cuda.set_device(rank)
+    dist.init_process_group(
+        "nccl",
+        rank=rank,
+        world_size=4,
+        init_method=rendezvous,
+        timeout=datetime.timedelta(seconds=180),
+    )
+    try:
+        comm = _build_torchdist((rank, 4, rank), pp_size=2)
+        # TP rows are [0, 1], [2, 3]; PP columns are [0, 2], [1, 3].
+        # In both dimensions the second subgroup excludes global rank zero.
+        tp_ranks = ((0, 1), (2, 3))[rank // 2]
+        pp_ranks = ((0, 2), (1, 3))[rank % 2]
+        for dim, members, broadcast, gather in (
+            ("tp", tp_ranks, comm.tp_broadcast, comm.tp_gather),
+            ("pp", pp_ranks, comm.pp_broadcast, comm.pp_gather),
+        ):
+            pg = comm._cuda_obj_pg(dim)
+            assert pg is not None and dist.get_backend(pg) == "nccl"
+            payload = {"rank": rank}
+            received = broadcast(payload, root=1)
+            gathered = gather(payload, dst=1)
+            assert received == {"rank": members[1]}
+            assert gathered == ([{"rank": r} for r in members] if rank == members[1] else None)
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.gpu4
+@pytest.mark.skipif(
+    WORLD_SIZE > 1 or torch.cuda.device_count() < 4, reason="needs plain pytest on four GPUs"
+)
+def test_nccl_subgroup_broadcast_and_gather_use_local_roots(tmp_path, monkeypatch):
+    monkeypatch.setenv("TLLM_DISABLE_MPI", "1")
+    monkeypatch.setenv("TLLM_CUDA_OBJECT_COLLECTIVES", "1")
+    mp.spawn(_check_nccl_subgroup_roots, args=((tmp_path / "nccl").as_uri(),), nprocs=4)
 
 
 def _pinning_expected():
