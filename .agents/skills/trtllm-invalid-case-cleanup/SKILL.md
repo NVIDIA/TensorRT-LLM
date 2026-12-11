@@ -40,15 +40,9 @@ Do **not** use this skill to write brand-new feature tests from scratch or perfo
 
 ## Workflow
 
-- **Audit** is the default for audit or review requests. Keep the checkout
-  read-only. Report findings and prepare any proposed patch in a scratch copy.
-  Do not run test cases in Audit. On an untrusted revision, inspect files as
-  data only. Do not run its scripts, import its helpers, or execute its
-  callables. Leave dynamic evidence you cannot resolve statically **Unresolved**.
-- **Apply** edits the confirmed findings the user asked to fix. Preserve
-  existing user changes and run the validation in step 7.
-- **Publish** uses step 8 when the user asks to commit, push, or open a PR.
-  Perform the Git and GitHub actions requested by the user.
+- **Audit** is the default for audit or review requests. Keep the checkout read-only. Report findings and prepare any proposed patch in a scratch copy. Do not run test cases in Audit. On an untrusted revision, inspect files as data only. Do not run its scripts, import its helpers, or execute its callables. Leave dynamic evidence you cannot resolve statically **Unresolved**.
+- **Apply** edits the confirmed findings the user asked to fix. Preserve existing user changes and run the validation in step 7.
+- **Publish** uses step 8 when the user asks to commit, push, or open a PR. Perform the Git and GitHub actions requested by the user.
 
 ## Instructions
 
@@ -56,24 +50,10 @@ Do not run the full test suite to discover invalid entries. Inspect code, list c
 
 ### 1. Enumerate All L0 and QA Entries and Their Schedules
 
-1. From the repository root, enumerate `tests/integration/test_lists/test-db/l0_*.yml`,
-   `tests/integration/test_lists/qa/*.{yml,txt}`, and
-   `tests/integration/test_lists/qa/functional/*.{yml,txt}`. Identify each QA consumer
-   from the QA README and file header. For the bundled evals only, use the
-   fixture's `test_lists/` alias as described in its README.
+1. From the repository root, enumerate `tests/integration/test_lists/test-db/l0_*.yml`, `tests/integration/test_lists/qa/*.{yml,txt}`, and `tests/integration/test_lists/qa/functional/*.{yml,txt}`. Identify each QA consumer from the QA README and file header. For the bundled evals only, use the fixture's `test_lists/` alias as described in its README.
 2. For L0, parse every context block (every top-level key other than `version`) and every entry under `tests:`, recording file path, line number, `condition` (`terms`, `ranges`, `wildcards`, `match_any`, `match_none`), scheduling directives (`ISOLATION`, `TIMEOUT (N)`), and selector text. Strip scheduling directives and YAML comments (`# ...`) when resolving node ids; scheduling options are not test claims, but must be retained when checking duplicate execution compatibility.
 3. QA database YAML uses the pinned trt-test-db reader. QA text lists go through --test-list. The functional multinode YAML supplies tests[].case and launch overrides on top of defaults.launch. The multinode perf YAML uses the separate trtllm-ci parser with clusters, tiers, and conditional waives. See the QA README and file header.
-4. Find every live consumer of the L0 context in `jenkins/L0_Test.groovy`.
-   Include Kubernetes, Slurm and multi-node maps, `buildStageConfigs`, and
-   direct render calls such as `sanityCheckJobs` / `toStageName` and other
-   `runLLMTestlistOnPlatform` calls for `l0_sanity_check`. Exclude commented and
-   on-demand-only stages from the scheduled lanes. Reuse `parse_stages_from_groovy`
-   and `block_matches_stage` in `jenkins/scripts/cbts/cbts/blocks.py` as a first
-   pass. The stage mapping script can omit stage-less blocks or closure-built
-   jobs. Confirm candidates against the runner's stage phase, backend,
-   orchestrator, auto-trigger and GPU count. Values discovered only when rendering
-   a stage (such as GPU model, CPU, distro, or compute capability) are not grounds
-   for ruling it out without evidence of the actual render values.
+4. Find every live consumer of the L0 context in `jenkins/L0_Test.groovy`. Include Kubernetes, Slurm and multi-node maps, `buildStageConfigs`, and direct render calls such as `sanityCheckJobs` / `toStageName` and other `runLLMTestlistOnPlatform` calls for `l0_sanity_check`. Exclude commented and on-demand-only stages from the scheduled lanes. Reuse `parse_stages_from_groovy` and `block_matches_stage` in `jenkins/scripts/cbts/cbts/blocks.py` as a first pass. The stage mapping script can omit stage-less blocks or closure-built jobs. Confirm candidates against the runner's stage phase, backend, orchestrator, auto-trigger and GPU count. Values discovered only when rendering a stage (such as GPU model, CPU, distro, or compute capability) are not grounds for ruling it out without evidence of the actual render values.
 5. For QA, a QA entry is platform-agnostic unless its own list states a platform restriction: a `condition` GPU or `clusters` value, or a launch field such as `nodes`, `world_size`, or `gpus_per_node`. A platform-agnostic entry can run on any QA platform that satisfies the test, so only entries that cannot run on any platform belong to C1.
 6. Record L0 stage runner flags from `jenkins/L0_Test.groovy`: `CPU-*` passes `--unittest-markexpr='cpu_only'`, `PackageSanityCheck` and `*-Sanity-Test` pass `""`, all other GPU stages pass `'not cpu_only'`, and only `*-Ray-*` passes `--run-ray`.
 
@@ -85,27 +65,10 @@ Resolve every L0 or QA entry according to its runner:
 - **Direct integration entries (`accuracy/`, `disaggregated/`, `examples/`, `llmapi/`, etc.):** Relative to `tests/integration/defs/`, filtered by `modify_by_test_list` and outer waives (`full:<platform>/` and `full:sm<N>/` in `tests/integration/defs/test_list_parser.py`).
 - **C++ test wrappers (`cpp/test_unit_tests.py::...`):** Trace both the Python wrapper and the underlying CTest/GTest binary under `cpp/tests/`.
 - **Perf sanity entries (`perf/test_perf_sanity.py::...`):** Resolve generated IDs against the config directories in use. The defaults are `tests/scripts/perf-sanity/aggregated` and `tests/scripts/perf-sanity/disaggregated`. Honor AGG_CONFIG_FOLDER and DISAGG_CONFIG_FOLDER when supplied. If a QA runner's override is unknown, leave IDs missing from the defaults unresolved.
-- **Generated perf entries:** `perf/test_perf.py::test_perf[...]` is generated
-  under `--perf`. Validate the label against `PerfTestConfig.load_from_str` /
-  `validate` and the scheduled GPU count. For
-  `perf/test_visual_gen_perf_sanity.py::test_visual_gen_e2e[...]`, resolve the
-  `vg` / `vg_upload` prefix, YAML stem and optional server-config suffix using
-  the module's generator. An absent literal `def` is not missing coverage.
-- **QA entries:** Use the list consumer identified in step 1. Check generated
-  temporary lists and inherited launch defaults when available.
-- **Parametrize IDs:** On a trusted checkout, reuse
-  `scripts/check_test_list.py --validate --report-unverifiable` and the
-  checked-in ID builders. Resolve literals and trace the ID expression before
-  checking its marks, waives, or claim. To reconstruct an ID without importing
-  the builder, reproduce only the inspected formatting logic in a standalone
-  snippet and pass it literal values from the checkout. For example, apply
-  the documented separator to formatted parameter names and values.
-  Do not execute test bodies or GPU-dependent generators. When static
-  resolution cannot settle an ID or runtime skip, report it as **Unresolved**.
-  See the selector reference.
-- **Inherited tests:** Follow the class MRO to the actual method and its
-  decorators. Use the validator's inherited-method lookup when available.
-  Leave an unresolved base or method **Unresolved**.
+- **Generated perf entries:** `perf/test_perf.py::test_perf[...]` is generated under `--perf`. Validate the label against `PerfTestConfig.load_from_str` / `validate` and the scheduled GPU count. For `perf/test_visual_gen_perf_sanity.py::test_visual_gen_e2e[...]`, resolve the `vg` / `vg_upload` prefix, YAML stem and optional server-config suffix using the module's generator. An absent literal `def` is not missing coverage.
+- **QA entries:** Use the list consumer identified in step 1. Check generated temporary lists and inherited launch defaults when available.
+- **Parametrize IDs:** On a trusted checkout, reuse `scripts/check_test_list.py --validate --report-unverifiable` and the checked-in ID builders. Resolve literals and trace the ID expression before checking its marks, waives, or claim. To reconstruct an ID without importing the builder, reproduce only the inspected formatting logic in a standalone snippet and pass it literal values from the checkout. For example, apply the documented separator to formatted parameter names and values. Do not execute test bodies or GPU-dependent generators. When static resolution cannot settle an ID or runtime skip, report it as **Unresolved**. See the selector reference.
+- **Inherited tests:** Follow the class MRO to the actual method and its decorators. Use the validator's inherited-method lookup when available. Leave an unresolved base or method **Unresolved**.
 - **`-k` and `-m` selectors:** Parse the list entry the way the runner does. A quoted `-k` or `-m` expression is one option; keep the quotes until the expression is extracted. `strip()` of the whole entry followed by a whitespace split drops the closing quote and splits the expression. Apply `--ignore` before selection, then follow **Resolving the selector** in `references/invalid-patterns.md`:
   1. Resolve bracket IDs before applying `-k`. When the builder imports a GPU library or reads the device, enumerate the CI ID format from the literal tables and do not call the generator.
   2. Apply pytest's case-insensitive -k substring matching to collected keywords, including the parameterized name, collection parents, markers, and extra keywords. Unknown hooks or runtime-added keywords can make an empty static result unresolved.
@@ -118,20 +81,12 @@ Resolve every L0 or QA entry according to its runner:
 
 An L0 entry belongs to C1 when, after resolving its selector and applying the filters and skip conditions of every live CI stage matched by its platform/configuration condition, zero selected subtests remain runnable on all matching stages. If its condition matches no live CI stage, the entry also fails C1 as unscheduled. A QA entry with no platform, cluster, GPU, or launch restriction is platform-agnostic: it passes the platform check, and a skip fails C1 only when it fires on every platform. An entry passes C1 when at least one selected subtest can run on at least one applicable platform or stage.
 
-> **Waives:** Apply skip waives only to matching nodes and lanes
-> (`full:<platform>/` or `full:sm<N>/`). Report fully covered entries as
-> **Waived** and audit uncovered selections separately. Preserve covered
-> registrations unless retiring them for a verified independent reason. See
-> step 7 for waives orphaned by a confirmed retirement.
+> **Waives:** Apply skip waives only to matching nodes and lanes (`full:<platform>/` or `full:sm<N>/`). Report fully covered entries as **Waived** and audit uncovered selections separately. Preserve covered registrations unless retiring them for a verified independent reason. See step 7 for waives orphaned by a confirmed retirement.
 
 Flag **C1 (Entirely Skipped)** for an unwaived entry when:
 
-- **No matching live stage:** Step 1 rules out every scheduled consumer with
-  known render values. Unknown runtime values or stage discovery gaps are
-  **Unresolved**.
-- **Missing or renamed id:** The consumer and its literal, inherited or
-  generated IDs prove the selector absent. Use the generated perf rules in
-  step 2 before classifying an ID.
+- **No matching live stage:** Step 1 rules out every scheduled consumer with known render values. Unknown runtime values or stage discovery gaps are **Unresolved**.
+- **Missing or renamed id:** The consumer and its literal, inherited or generated IDs prove the selector absent. Use the generated perf rules in step 2 before classifying an ID.
 - **Keyword or marker selects nothing:** A parsed `-k` or `-m` expression matches zero resolved node ids, or `--ignore` removes every selected file.
 - **Hardware / SM marker exclusion:** On every scheduled GPU/arch, all subtests trigger `skip_pre_blackwell`, `skip_pre_hopper`, `skip_no_hopper`, `skip_post_*`, `skip_rubin`, `force_ampere`, `skip_arm`, or `skip_x86`. A skip that does not trigger on any stage listed for that block is not C1.
 - **Device-count or topology mismatch:** Compare GPU count related guards against the mako condition related to the test entry. For QA, use the case's effective launch settings. Leave unknown runtime settings **Unresolved**.
@@ -143,15 +98,7 @@ Flag **C1 (Entirely Skipped)** for an unwaived entry when:
 
 Do not flag C1 for a partial skip: if at least one subtest in a directory or file entry runs on a matching stage, the entry passes C1.
 
-Before confirming a C1 finding, check history for the entry's own stage or
-QA lane. If a credible PASSED result comes from a run after the suspected issue
-took effect, keep the entry registered and report it as **Unresolved** for
-manual review. Include the static evidence and the run link. For unit-test
-list entries use the outer
-`test_unittests_v2[<entry>]` result only after the runner started distinguishing
-all-skipped runs. For direct entries use the node ID. Exclude aggregate and
-wrapper results that can pass without executing any inner test. If history
-is unavailable, record that and make the decision on the remaining evidence.
+Before confirming a C1 finding, check history for the entry's own stage or QA lane. If a credible PASSED result comes from a run after the suspected issue took effect, keep the entry registered and report it as **Unresolved** for manual review. Include the static evidence and the run link. For unit-test list entries use the outer `test_unittests_v2[<entry>]` result only after the runner started distinguishing all-skipped runs. For direct entries use the node ID. Exclude aggregate and wrapper results that can pass without executing any inner test. If history is unavailable, record that and make the decision on the remaining evidence.
 
 1. **Test history link:** Look up the node id and its scheduled stage or QA list on [TensorRT-LLM test history](https://trtllm-infra-dashboard.nvidia.com/test-history). Record the link, or `unavailable` when the dashboard cannot be opened.
 2. **Skipped since:** Record the date the skip started. Use the earlier of the commit that introduced the current skip (`git log -L` or `git log -S`, not a later sort-only change) and the NVBug filing date, or the earliest NVBug comment that mentions this skip. Record any cited NVBug beside that date. When neither exists, record `no tracked start`.
@@ -194,13 +141,7 @@ The Owner cell is the action-specific line author. Use the CODEOWNERS team only 
 
 ### 6. Report Findings
 
-Output scan totals (L0 and QA files/entries, valid, C1, C2, Waived and
-Unresolved), followed by **Invalid Entries**, **Coverage Summary**, and
-**Unresolved**. For each invalid entry record list, line, selector, schedule,
-criterion, type, evidence, history, skipped-since date, owner, suggested action,
-and coverage afterwards. In Coverage Summary, name the surviving test and
-stage or QA lane, or record lost coverage. Use one Unresolved row per distinct
-entry and name every block that repeats it.
+Output scan totals (L0 and QA files/entries, valid, C1, C2, Waived and Unresolved), followed by **Invalid Entries**, **Coverage Summary**, and **Unresolved**. For each invalid entry record list, line, selector, schedule, criterion, type, evidence, history, skipped-since date, owner, suggested action, and coverage afterwards. In Coverage Summary, name the surviving test and stage or QA lane, or record lost coverage. Use one Unresolved row per distinct entry and name every block that repeats it.
 
 Assign every invalid row a **Type** aside from **Criterion**, which describes a more detailed reason for the invalidness, using the first match:
 
@@ -216,41 +157,14 @@ Assign every invalid row a **Type** aside from **Criterion**, which describes a 
 
 Apply only the requested, confirmed cleanup.
 
-- Preserve tracked skips and temporarily disabled stage registrations. If only
-  commented stages remain and retirement is unclear, report the block. Move
-  entries only when the destination has the right coverage and cadence. If a
-  removal would empty a block or QA group that a live consumer still uses,
-  keep the last remaining test registered and include it in the report.
-  Record why it was flagged and why its registration was preserved.
-- Treat generated config-database lists (for example,
-  `tests/integration/test_lists/qa/llm_config_database.yml`) and their companion
-  benchmark configs as report-only. Examples of the companion configs are
-  `tests/scripts/perf-sanity/aggregated/config_database_b200_nvl.yaml` and
-  `tests/scripts/perf-sanity/aggregated/config_database_h200_sxm.yaml`.
-  In the finding, cite the relevant recipe from
-  `examples/configs/database/lookup.yaml` or the selection logic in
-  `scripts/generate_config_database_tests.py` when you can trace the cause.
-- Preserve active waives. When a confirmed removal or parameter change leaves an
-  orphaned waive, remove only the matching obsolete waive. If committing the
-  cleanup, include the waive deletion in the same commit as the removal or
-  parameter change that caused it. List every removed registration and each
-  obsolete waive deleted in the Decisions table. Verify against the full checkout with
-  `check_test_list.py --validate`. For perf waives, check both L0 and QA
-  registrations manually. Keep the last L0 registration if a perf waive is
-  still needed by QA, and leave `perf/test_perf.py` waives for manual review.
-- Keep unlisted Python functions unless an exact duplicate can be retired.
-  Put the reason for unlisting and restoration criteria in the PR description.
-- Report environment-dependent skips. A wiring or assertion change must be
-  sound on every collecting L0 stage and QA platform. Never turn an existing
-  skip into a failure while any collecting lane can still hit it. Leave shared
-  runners, conftest files and test helpers out of automated cleanup.
-- Drop a parametrized value only if its case is unreachable on every collecting
-  stage/build, no surviving registration or waive names it, retained entries
-  still collect, and dependent parameter tables and positional IDs stay stable.
-  Otherwise repair only the affected list entry or report the case as unresolved.
+- Preserve tracked skips and temporarily disabled stage registrations. If only commented stages remain and retirement is unclear, report the block. Move entries only when the destination has the right coverage and cadence. If a removal would empty a block or QA group that a live consumer still uses, keep the last remaining test registered and include it in the report. Record why it was flagged and why its registration was preserved.
+- Treat generated config-database lists (for example, `tests/integration/test_lists/qa/llm_config_database.yml`) and their companion benchmark configs as report-only. Examples of the companion configs are `tests/scripts/perf-sanity/aggregated/config_database_b200_nvl.yaml` and `tests/scripts/perf-sanity/aggregated/config_database_h200_sxm.yaml`. In the finding, cite the relevant recipe from `examples/configs/database/lookup.yaml` or the selection logic in `scripts/generate_config_database_tests.py` when you can trace the cause.
+- Preserve active waives. When a confirmed removal or parameter change leaves an orphaned waive, remove only the matching obsolete waive. If committing the cleanup, include the waive deletion in the same commit as the removal or parameter change that caused it. List every removed registration and each obsolete waive deleted in the Decisions table. Verify against the full checkout with `check_test_list.py --validate`. For perf waives, check both L0 and QA registrations manually. Keep the last L0 registration if a perf waive is still needed by QA, and leave `perf/test_perf.py` waives for manual review.
+- Keep unlisted Python functions unless an exact duplicate can be retired. Put the reason for unlisting and restoration criteria in the PR description.
+- Report environment-dependent skips. A wiring or assertion change must be sound on every collecting L0 stage and QA platform. Never turn an existing skip into a failure while any collecting lane can still hit it. Leave shared runners, conftest files and test helpers out of automated cleanup.
+- Drop a parametrized value only if its case is unreachable on every collecting stage/build, no surviving registration or waive names it, retained entries still collect, and dependent parameter tables and positional IDs stay stable. Otherwise repair only the affected list entry or report the case as unresolved.
 
-Run targeted validation and record the exact tested tree and any unavailable
-checks. For non-CPU edits, collect with the environment and markers of the affected stages:
+Run targeted validation and record the exact tested tree and any unavailable checks. For non-CPU edits, collect with the environment and markers of the affected stages:
 
 ```bash
 python3 scripts/check_test_list.py --validate --check-duplicate-waives
@@ -258,37 +172,15 @@ pytest --collect-only -q <each touched test file>
 pre-commit run --files <changed files>
 ```
 
-Check edited QA files using their own consumer and confirm that live groups
-still contain tests. When using the list checker's `--qa` collection path, use
-a disposable copy because it removes generated perf list files. With a matching
-build, run the affected `cpu_only` list-contract tests (config database sync,
-Modeling V2 CI selection and DeepSeek-V4.1 launch, or ModelExpress loader as
-applicable). For removals and moves, request explicit CPU L0 coverage in the
-PR validation plan: removal-only CBTS can select no test stage. On a validation
-failure caused by a finding, roll back its complete edit, including both ends
-of a move and any paired test or waive edit, and report it as **Unresolved**.
+Check edited QA files using their own consumer and confirm that live groups still contain tests. When using the list checker's `--qa` collection path, use a disposable copy because it removes generated perf list files. With a matching build, run the affected `cpu_only` list-contract tests (config database sync, Modeling V2 CI selection and DeepSeek-V4.1 launch, or ModelExpress loader as applicable). For removals and moves, request explicit CPU L0 coverage in the PR validation plan: removal-only CBTS can select no test stage. On a validation failure caused by a finding, roll back its complete edit, including both ends of a move and any paired test or waive edit, and report it as **Unresolved**.
 
 ### 8. Commit, Push, or Open a PR When Requested
 
-Keep the audit scope, proposed patch, and validation results available for review.
-If the user requests publication, put the selected changes on a branch based on
-upstream main, using an isolated worktree if the current checkout contains other
-changes. Run step 7 against the exact assembled changes before carrying
-forward any passing results. Mark checks unavailable there as not run.
-Use the user's fork and run only the requested Git and GitHub actions.
-Use the actual local author identity and sign each commit with git commit -s.
+Keep the audit scope, proposed patch, and validation results available for review. If the user requests publication, put the selected changes on a branch based on upstream main, using an isolated worktree if the current checkout contains other changes. Run step 7 against the exact assembled changes before carrying forward any passing results. Mark checks unavailable there as not run. Use the user's fork and run only the requested Git and GitHub actions. Use the actual local author identity and sign each commit with git commit -s.
 
-Keep confirmed untracked skips, retired dead blocks and duplicate removals
-in the first commit. Put other edits in the second commit. Tracked skips and
-temporary stage outages are report-only. Skip empty commits and stage only the matching hunks when both
-groups touch the same file. If a broad audit spans unrelated owners, group
-independent changes by ownership when the user requests multiple PRs.
+Keep confirmed untracked skips, retired dead blocks and duplicate removals in the first commit. Put other edits in the second commit. Tracked skips and temporary stage outages are report-only. Skip empty commits and stage only the matching hunks when both groups touch the same file. If a broad audit spans unrelated owners, group independent changes by ownership when the user requests multiple PRs.
 
-For a requested PR, fill the [PR description template](references/pr-description-template.md)
-and use `gh pr create --draft --body-file` with every `gh` invocation prefixed
-by the resolved `GH_CONFIG_DIR` (default `~/.config/gh`). Report the PR URL after creation. If tools or
-authentication are unavailable, preserve the audit, patch, and draft body and
-report the publication blocker.
+For a requested PR, fill the [PR description template](references/pr-description-template.md) and use `gh pr create --draft --body-file` with every `gh` invocation prefixed by the resolved `GH_CONFIG_DIR` (default `~/.config/gh`). Report the PR URL after creation. If tools or authentication are unavailable, preserve the audit, patch, and draft body and report the publication blocker.
 
 ## Examples
 
@@ -308,18 +200,14 @@ The following examples use the bundled eval fixtures.
 
 ## Validate the bundled eval cases
 
-After applying an eval case to a copy of the bundled `tests-mini` fixture, check
-the edited copy with Python 3.10+ and PyYAML. Pass the case ID from
-`evals/evals.json`.
+After applying an eval case to a copy of the bundled `tests-mini` fixture, check the edited copy with Python 3.10+ and PyYAML. Pass the case ID from `evals/evals.json`.
 
 ```bash
 python3 .agents/skills/trtllm-invalid-case-cleanup/scripts/validate_cleanup.py \
   /path/to/edited/tests-mini --case ticc-fallback-drops-claimed-flag
 ```
 
-The script checks the expected list removals, retained entries, waives, and
-required AST changes. The eval assertions cover the diagnosis, test remediation, and
-PR write-up.
+The script checks the expected list removals, retained entries, waives, and required AST changes. The eval assertions cover the diagnosis, test remediation, and PR write-up.
 
 ## Limitations
 
