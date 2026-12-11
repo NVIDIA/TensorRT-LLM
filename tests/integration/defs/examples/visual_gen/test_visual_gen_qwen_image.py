@@ -19,6 +19,7 @@ import math
 import os
 import shutil
 from dataclasses import dataclass
+from typing import Any
 
 import pytest
 import torch
@@ -59,6 +60,7 @@ QWENIMAGE_LPIPS_NEGATIVE_PROMPT_CFG_SCALE = 4.0
 QWENIMAGE_LPIPS_SEED = 42
 QWENIMAGE_LPIPS_THRESHOLD = 0.05
 
+QWEN_IMAGE_EDIT_MODEL_SUBPATH = "Qwen-Image-Edit-2511"
 QWEN_IMAGE_LAYERED_MODEL_SUBPATH = "Qwen-Image-Layered"
 QWEN_IMAGE_LAYERED_LPIPS_PROMPT = ""
 QWEN_IMAGE_LAYERED_LPIPS_NEGATIVE_PROMPT = " "
@@ -431,3 +433,90 @@ def test_qwen_image_layered_example(_visual_gen_deps, tmp_path, llm_root, llm_ve
             output_path,
         ],
     )
+
+
+def test_qwen_image_example(_visual_gen_deps, llm_root, llm_venv):
+    """Run examples/visual_gen/models/qwen_image.py with FP8 config end-to-end.
+
+    Validates that the Qwen-Image example script and
+    ``configs/qwen-image-fp8-1gpu.yaml`` work together as documented. Uses the
+    local Qwen-Image checkpoint and the shared FP8 blockwise dynamic-quant config.
+    """
+    model_path = get_checkpoint(QWEN_IMAGE_MODEL_SUBPATH)
+    model_index_path = os.path.join(model_path, "model_index.json")
+    assert os.path.isfile(model_index_path), (
+        f"Qwen-Image checkpoint is incomplete: {model_path} (missing {model_index_path})"
+    )
+
+    out_dir = os.path.join(
+        llm_venv.get_working_directory(), "visual_gen_output", "qwen_image_example"
+    )
+    os.makedirs(out_dir, exist_ok=True)
+    output_path = os.path.join(out_dir, "qwen_image_output.png")
+
+    script_path = os.path.join(llm_root, "examples", "visual_gen", "models", "qwen_image.py")
+    config_path = os.path.join(
+        llm_root, "examples", "visual_gen", "configs", "qwen-image-fp8-1gpu.yaml"
+    )
+    assert os.path.isfile(script_path), f"Example script not found: {script_path}"
+    assert os.path.isfile(config_path), f"Config not found: {config_path}"
+
+    venv_check_call(
+        llm_venv,
+        [
+            script_path,
+            "--model",
+            model_path,
+            "--visual_gen_args",
+            config_path,
+            "--output_path",
+            output_path,
+        ],
+    )
+    assert os.path.isfile(output_path), f"Example did not produce output at {output_path}"
+
+
+def test_qwen_image_edit_example(_visual_gen_deps: Any, llm_root: str, llm_venv: Any) -> None:
+    """Run examples/visual_gen/models/qwen_image_edit.py end-to-end.
+
+    Validates that the Qwen-Image-Edit example script and
+    ``configs/qwen-image-edit-2511-fp8-1gpu.yaml`` work together as documented.
+    """
+    model_path = get_checkpoint(QWEN_IMAGE_EDIT_MODEL_SUBPATH)
+    model_index_path = os.path.join(model_path, "model_index.json")
+    assert os.path.isfile(model_index_path), (
+        f"Qwen-Image-Edit-2511 checkpoint is incomplete: {model_path} (missing {model_index_path})"
+    )
+
+    out_dir = os.path.join(
+        llm_venv.get_working_directory(), "visual_gen_output", "qwen_image_edit_example"
+    )
+    os.makedirs(out_dir, exist_ok=True)
+    output_path = os.path.join(out_dir, "qwen_image_edit_output.png")
+
+    script_path = os.path.join(llm_root, "examples", "visual_gen", "models", "qwen_image_edit.py")
+    config_path = os.path.join(
+        llm_root, "examples", "visual_gen", "configs", "qwen-image-edit-2511-fp8-1gpu.yaml"
+    )
+    image_path = os.path.join(llm_root, "examples", "visual_gen", "cat_piano.png")
+    assert os.path.isfile(script_path), f"Example script not found: {script_path}"
+    assert os.path.isfile(config_path), f"Config not found: {config_path}"
+    assert os.path.isfile(image_path), f"Input image not found: {image_path}"
+
+    venv_check_call(
+        llm_venv,
+        [
+            script_path,
+            "--model",
+            model_path,
+            "--visual_gen_args",
+            config_path,
+            "--image",
+            image_path,
+            "--prompt",
+            "Add a small red wizard hat to the cat while preserving the source image.",
+            "--output_path",
+            output_path,
+        ],
+    )
+    assert os.path.isfile(output_path), f"Example did not produce output at {output_path}"
