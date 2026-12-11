@@ -2286,7 +2286,7 @@ def test_csa2_creation_preserves_resolved_context_cache_boundary(estimating, lay
         def __init__(self, *args, **kwargs):
             captured.update(kwargs)
 
-    pretrained = SimpleNamespace(
+    pretrained = PretrainedConfig(
         hidden_size=5120,
         head_dim=512,
         num_attention_heads=64,
@@ -2295,7 +2295,7 @@ def test_csa2_creation_preserves_resolved_context_cache_boundary(estimating, lay
         vocab_size=32000,
     )
     derived = {} if layer_limit is None else {"csa2_context_swa_layer_limit": layer_limit}
-    model_config = ModelConfig(pretrained_config=PretrainedConfig(**vars(pretrained)))
+    model_config = ModelConfig(pretrained_config=pretrained)
     model_config.extra_attrs.update(derived)
     _create_kv_cache_manager(
         model_engine=None,
