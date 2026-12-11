@@ -20,6 +20,7 @@ this file to give every tensor CUDA memory before checkpoint weights arrive.
 
 import copy
 import functools
+import itertools
 import traceback
 import warnings
 from typing import TYPE_CHECKING, Optional
@@ -44,6 +45,17 @@ _WEIGHT_TAG_TO_ENGINE_TAG = {
     ExecutorMemoryType.MODEL_WEIGHTS_MAIN: ExecutorMemoryType.MODEL_ENGINE_MAIN,
     ExecutorMemoryType.MODEL_WEIGHTS_DRAFT: ExecutorMemoryType.MODEL_ENGINE_DRAFT,
 }
+
+DEFER_MATERIALIZATION_ATTR = "_tllm_defer_materialization"
+
+
+def is_deferred_tensor(tensor: torch.Tensor) -> bool:
+    """Whether the model owns this tensor's allocation at a later checkpoint stage."""
+    return tensor.is_meta and getattr(tensor, DEFER_MATERIALIZATION_ATTR, False)
+
+
+def has_deferred_tensors(model: torch.nn.Module) -> bool:
+    return any(is_deferred_tensor(t) for t in itertools.chain(model.parameters(), model.buffers()))
 
 
 def create_model_with_meta_tensors(
@@ -80,14 +92,14 @@ def create_model_with_meta_tensors(
 
 
 def allocate_model_on_cuda(
-    model: DecoderModelForCausalLM,
+    model: torch.nn.Module,
     *,
     is_meta_init: bool,
     load_format: LoadFormat,
     model_weights_memory_tag: Optional[ExecutorMemoryType],
     model_weights_restore_mode: Optional[RestoreMode],
 ) -> Optional["_MultiPoolProxy"]:
-    """Move every model tensor to CUDA.
+    """Move ordinary model tensors to CUDA and retain deferred checkpoint tensors on meta.
 
     This is called before checkpoint weights are loaded.
 
@@ -118,9 +130,21 @@ def allocate_model_on_cuda(
     elif is_meta_init:
         init_meta_tensors_on_cuda(model)
 
-    # Ensure everything is at least on CUDA
-    # No-op if worked as expected
-    model.to("cuda")
+    if has_deferred_tensors(model):
+
+        def move_to_cuda(tensor: torch.Tensor) -> torch.Tensor:
+            if is_deferred_tensor(tensor):
+                # Dummy weights have no subsequent checkpoint load to allocate storage.
+                return (
+                    torch.empty_like(tensor, device="cuda")
+                    if load_format == LoadFormat.DUMMY
+                    else tensor
+                )
+            return tensor.to("cuda")
+
+        model._apply(move_to_cuda)
+    else:
+        model.to("cuda")
 
     logger.info(
         f"Use {get_rank_model_storage(model) / (1024**3):.2f} GB on CUDA for model weights."
@@ -147,7 +171,7 @@ def _init_meta_tensor_on_cuda(
 
     Called through ``model._apply`` by `init_meta_tensors_on_cuda`.
     """
-    if tensor.device != torch.device("meta"):
+    if not tensor.is_meta or is_deferred_tensor(tensor):
         return tensor
     if tensor not in meta_to_cuda_tensor:
         meta_to_cuda_tensor[tensor] = torch.empty_like(tensor, device="cuda")
@@ -155,7 +179,7 @@ def _init_meta_tensor_on_cuda(
 
 
 def _allocate_weights_in_tagged_scope(
-    model: DecoderModelForCausalLM,
+    model: torch.nn.Module,
     *,
     is_meta_init: bool,
     load_format: LoadFormat,
@@ -205,6 +229,8 @@ def _allocate_buffer_on_cuda(
     tensor: torch.Tensor, old_to_cuda_tensor: dict[torch.Tensor, torch.Tensor]
 ) -> torch.Tensor:
     """Return the CUDA tensor for a buffer: empty for meta, a copy otherwise."""
+    if is_deferred_tensor(tensor):
+        return tensor
     if tensor not in old_to_cuda_tensor:
         if tensor.device == torch.device("meta"):
             cuda_tensor = torch.empty_like(tensor, device="cuda")
@@ -223,6 +249,8 @@ def _allocate_weight_on_cuda(
     model_weights_memory_tag: ExecutorMemoryType,
 ) -> torch.Tensor:
     """Return a new CUDA tensor for a weight, keeping its values when asked."""
+    if is_deferred_tensor(tensor):
+        return tensor
     if tensor not in old_to_cuda_tensor:
         cuda_tensor = torch.empty_like(tensor, device="cuda")
         if tensor.device != torch.device("meta") and copy_real_weight_values:

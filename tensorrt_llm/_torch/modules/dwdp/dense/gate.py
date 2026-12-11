@@ -70,7 +70,13 @@ def validate_dense_gate(llm_args: TorchLlmArgs) -> DenseMode:
         )
     if llm_args.dwdp_config.enable_experts:
         return DenseMode.ATTACHED
-    _check_standalone(DenseConfig.from_dwdp_config(llm_args.dwdp_config).standalone_copy_mode())
+    copy_mode = DenseConfig.from_dwdp_config(llm_args.dwdp_config).standalone_copy_mode()
+    if llm_args.dwdp_config.copy_mode is None and copy_mode is not CopyMode.GATHER:
+        logger.info(
+            f"{LOG_PREFIX} dwdp_config.copy_mode is unset and this build does not register "
+            f"trtllm::dwdp_fabric_gather: the dense copies are batched"
+        )
+    _check_standalone(copy_mode)
     return DenseMode.STANDALONE
 
 
@@ -79,7 +85,7 @@ def _check_standalone(copy_mode: CopyMode) -> None:
     if mpi_disabled():
         _reject(
             "the MPI backend (the standalone dense group is an MPI sub-communicator over the "
-            "attention-DP group)",
+            "dense group)",
             "TLLM_DISABLE_MPI=1",
         )
     if copy_mode is not CopyMode.GATHER:
@@ -90,7 +96,8 @@ def _check_standalone(copy_mode: CopyMode) -> None:
             "this build does not register it",
         )
     logger.warning(
-        f"{LOG_PREFIX} dwdp_config.copy_mode='gather' without expert DWDP: the gather kernel "
+        f"{LOG_PREFIX} dense copies by the SM gather (dwdp_config.copy_mode 'gather' or unset) "
+        f"without expert DWDP: the gather kernel "
         f"holds SMs next to the MoE all-to-all. Setup applies "
         f"TRTLLM_CUTEDSL_DENSE_GEMM_SCHEDULER=clc_dynamic and TLLM_ROUTING_DISABLE_COOP_LAUNCH=1, "
         f"each unless it is set, so that the persistent dense GEMM grids do not run a second wave "

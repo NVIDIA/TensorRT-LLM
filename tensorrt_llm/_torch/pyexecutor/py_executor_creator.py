@@ -25,8 +25,9 @@ from tensorrt_llm._torch.modules.dwdp import dwdp_global_rank
 from tensorrt_llm._torch.modules.dwdp.dense.config import DenseConfig
 from tensorrt_llm._torch.modules.dwdp.dense.gate import validate_dense_gate
 from tensorrt_llm._torch.modules.dwdp.dense.manager import (
-    DenseDwdpManager, get_global_dense_dwdp_manager)
+    DenseDwdpManager, dense_group, get_global_dense_dwdp_manager)
 from tensorrt_llm._torch.modules.dwdp.dense.types import DenseMode
+from tensorrt_llm._torch.pyexecutor.model_loader import has_deferred_tensors
 from tensorrt_llm._torch.pyexecutor.resource_manager import (
     BaseResourceManager, ResourceManagerType)
 from tensorrt_llm._utils import (get_sm_version, local_mpi_comm, local_mpi_size,
@@ -1035,6 +1036,28 @@ def _create_py_executor_impl(
     return py_executor
 
 
+def _load_deferred_weights(model_engine, enable_sleep: bool) -> None:
+    model = model_engine.model
+    if not hasattr(model, "parameters") or not has_deferred_tensors(model):
+        return
+    load = getattr(model, "load_deferred_weights", None)
+    if load is None:
+        raise RuntimeError(
+            f"{type(model).__name__} kept weights on the meta device through "
+            "the load but has no load_deferred_weights()")
+    if enable_sleep:
+        raise RuntimeError(
+            f"{type(model).__name__} defers weights past the load, which "
+            "sleep mode does not support")
+    load()
+    if has_deferred_tensors(model):
+        raise RuntimeError(
+            f"{type(model).__name__}.load_deferred_weights() left weights on "
+            "the meta device")
+    torch.cuda.synchronize()
+    log_memory_usage("after loading the deferred weights")
+
+
 def _create_py_executor(
     llm_args: TorchLlmArgs,
     _startup_timer: _StartupTimer,
@@ -1287,10 +1310,9 @@ def _create_py_executor(
         dwdp_manager.__enter__()
         logger.info(f"Dwdp Manager initialized. Config: {dwdp_config}")
 
-    # Standalone dense DWDP shards the dense weights over the attention-DP
-    # group. Its manager is registered before the model is built, because the
-    # model's layers capture it then; with expert DWDP, DwdpManager creates and
-    # registers the dense manager itself.
+    # Standalone dense DWDP shards the dense weights over the attention-DP or
+    # Ulysses CP group. Its manager is registered before the model is built so
+    # the model captures it then; with expert DWDP, DwdpManager creates it.
     dense_dwdp_manager: Optional[DenseDwdpManager] = None
     if dense_mode is DenseMode.STANDALONE:
         dense_dwdp_manager = DenseDwdpManager(
@@ -1298,9 +1320,13 @@ def _create_py_executor(
             mapping=mapping,
             config=DenseConfig.from_dwdp_config(dwdp_config))
         dense_dwdp_manager.__enter__()
-        logger.info(
-            "Dense DWDP manager initialized (standalone): attention-DP group "
-            f"of {mapping.tp_size} ranks")
+        group = dense_group(mapping)
+        if group is not None:
+            logger.info(
+                f"Dense DWDP manager initialized (standalone): {group.name} group "
+                f"of {group.size} ranks")
+        else:
+            logger.info("Dense DWDP manager initialized (standalone)")
 
     _startup_timer.mark_initialization("configuration_and_distributed_init")
     mem_monitor = _ExecutorMemoryMonitor()
@@ -1776,6 +1802,16 @@ def _create_py_executor(
     if not skip_est:
         log_memory_usage("after loading weights")
 
+    # Standalone dense DWDP runs before KV cache estimation/sizing so the
+    # replicated dense weights it frees are available to both the temporary
+    # estimation cache and any deferred weight allocations.
+    if dense_dwdp_manager is not None and dwdp_manager is None:
+        dense_dwdp_manager.setup(model_engine.model)
+        dwdp_set_up = True
+        if not skip_est:
+            log_memory_usage("after dense DWDP setup")
+        _load_deferred_weights(model_engine, enable_sleep)
+
     estimating_kv_cache = kv_cache_creator.try_prepare_estimation(
         encoder_profile_scope=functools.partial(allocation_scope,
                                                 ExecutorMemoryType.MODEL_EXTRA))
@@ -1784,17 +1820,15 @@ def _create_py_executor(
     monitor_startup.set_sizing_pass(estimating_kv_cache)
 
     # Without the estimation, build_managers sizes the final KV cache from
-    # the device memory free now, so DWDP is set up first: the KV cache
-    # then gets the replicated dense weights dense DWDP frees, and the
-    # expert prefetch ring holds its memory before the KV cache takes its
-    # share of the rest. With the estimation, it is set up below, before
-    # the estimation run measures the memory.
-    if not estimating_kv_cache and (dwdp_manager is not None
-                                    or dense_dwdp_manager is not None):
+    # the device memory free now, so DWDP and deferred weights run first.
+    if not dwdp_set_up and not estimating_kv_cache and (
+            dwdp_manager is not None or dense_dwdp_manager is not None):
         manager = (dwdp_manager
                    if dwdp_manager is not None else dense_dwdp_manager)
         manager.setup(model_engine.model)
         dwdp_set_up = True
+    if not estimating_kv_cache:
+        _load_deferred_weights(model_engine, enable_sleep)
 
     with allocation_scope(ExecutorMemoryType.INIT_KV_CACHE if
                           estimating_kv_cache else ExecutorMemoryType.KV_CACHE):
@@ -1802,13 +1836,13 @@ def _create_py_executor(
 
     # DWDP setup: MNNVL handle exchange + composite VA weight buffer +
     # weight manager + MoE backend fixup (single entry point). Dense DWDP is set
-    # up there with expert DWDP, else here when it runs standalone. A launch
-    # without the estimation was set up above instead.
+    # up there with expert DWDP; standalone dense DWDP was set up above.
     if not dwdp_set_up:
         if dwdp_manager is not None:
             dwdp_manager.setup(model_engine.model)
         elif dense_dwdp_manager is not None:
             dense_dwdp_manager.setup(model_engine.model)
+    _load_deferred_weights(model_engine, enable_sleep)
 
     # Resource managers for speculative decoding
     # For user-specified drafters, use extra_resource_managers in PyTorchBackend config

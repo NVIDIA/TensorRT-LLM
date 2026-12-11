@@ -76,7 +76,9 @@ _MOVABLE_TYPES = (torch.Tensor, nn.Parameter)
 
 _MODULE_KINDS = (BindingKind.PARAMETER, BindingKind.BUFFER)
 
-_RootList = list[tuple[str, nn.Module]]
+#: ``(path, module, names)``: ``names`` None walks the module tree; a set walks only the module's
+#: own parameters and buffers of those names.
+_RootList = list[tuple[str, nn.Module, frozenset[str] | None]]
 
 
 @dataclass(eq=False)
@@ -119,7 +121,9 @@ def collect_dense_layout(
     Walk.  Layers in ascending index order; per layer the enabled segments in canonical order; per
     segment the roots ``layer.dense_dwdp_roots(segment.value)`` in the order returned; per root
     ``root.named_modules(prefix=root_path)`` in registration order, visiting a module reached twice
-    within one ``(layer, segment)`` once.  Per module, in this order: ``_parameters`` in insertion
+    within one ``(layer, segment)`` once.  A root given as ``(path, module, names)`` is walked
+    alone, and only its own parameters and buffers named in ``names`` are references (for decoders
+    keeping all layers' weights in one parameter table).  Per module, in this order: ``_parameters`` in insertion
     order (``PARAMETER``), ``_buffers`` in insertion order (``BUFFER``), then ``vars(module)``
     sorted by name: tensor values (``ATTRIBUTE``) and non-empty tuples or lists whose elements are
     all tensors (``SEQUENCE_ITEM``, one per element).  None entries are skipped.  Only tensors on
@@ -459,19 +463,29 @@ def _covered_roots(
 def _checked_roots(layer: int, kind: SegmentKind, roots: Sequence[object]) -> _RootList:
     checked = []
     for entry in roots:
+        names = None
         try:
-            path, module = entry
+            if isinstance(entry, tuple) and len(entry) == 3:
+                path, module, names = entry
+                names = frozenset(names)
+            else:
+                path, module = entry
         except (TypeError, ValueError):
             raise DenseLayoutError(
                 f"decoder layer {layer} returned {entry!r} as a {kind.value} root; "
-                f"expected a (path, nn.Module) pair"
+                f"expected a (path, nn.Module) pair or a (path, nn.Module, names) triple"
             ) from None
-        if not isinstance(path, str) or not isinstance(module, nn.Module):
+        if (
+            not isinstance(path, str)
+            or not isinstance(module, nn.Module)
+            or (names is not None and not all(isinstance(name, str) for name in names))
+        ):
             raise DenseLayoutError(
                 f"decoder layer {layer} returned ({path!r}, {type(module).__name__}) as a "
-                f"{kind.value} root; expected a (path, nn.Module) pair"
+                f"{kind.value} root; expected a (path, nn.Module) pair or a (path, nn.Module, "
+                f"names) triple with string names"
             )
-        checked.append((path, module))
+        checked.append((path, module, names))
     return checked
 
 
@@ -485,13 +499,16 @@ def _walk_segment(
     exclude: frozenset[str],
 ) -> list[_Reference]:
     references = []
-    visited: set[int] = set()
-    for root_path, root in roots:
-        for module_path, module in root.named_modules(prefix=root_path):
-            if id(module) in visited:
+    visited: set[tuple[int, frozenset[str] | None]] = set()
+    for root_path, root, names in roots:
+        modules = root.named_modules(prefix=root_path) if names is None else [(root_path, root)]
+        for module_path, module in modules:
+            if (id(module), names) in visited:
                 continue
-            visited.add(id(module))
+            visited.add((id(module), names))
             for kind, name, index, tensor in _module_tensors(module):
+                if names is not None and (kind not in _MODULE_KINDS or name not in names):
+                    continue
                 if tensor.device.type != device.type:
                     continue
                 storage = tensor.untyped_storage()

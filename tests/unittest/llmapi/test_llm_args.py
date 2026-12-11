@@ -7796,11 +7796,16 @@ class TestDwdpLaunch:
         (_DWDP_STANDALONE, _ATTENTION_DP),
         (_DWDP_STANDALONE, dict(**_ATTENTION_DP,
                                 disable_overlap_scheduler=False)),
+        (_DWDP_STANDALONE,
+         dict(context_parallel_size=8,
+              cp_config=CpConfig(cp_type=CpType.ULYSSES),
+              disable_overlap_scheduler=False)),
     ],
                              ids=[
                                  "expert", "expert-attention_dp",
                                  "expert-overlap_scheduler", "attached",
-                                 "standalone", "standalone-overlap_scheduler"
+                                 "standalone", "standalone-overlap_scheduler",
+                                 "standalone-ulysses"
                              ])
     def test_accepted_launches(self, dwdp: dict, fields: dict) -> None:
         self._check(dwdp, **fields)
@@ -7854,14 +7859,24 @@ class TestDwdpLaunch:
          "requires lora_config=None, but lora_config is set"),
         (_DWDP_ATTACHED,
          dict(speculative_config=MTPDecodingConfig(max_draft_len=1)),
-         "requires speculative_config=None, but speculative_config is set"),
+         "requires speculative_config=None or a DSpark or DFlash drafter with "
+         "context_kv_only=True, but speculative_config is a MTPDecodingConfig"),
         (_DWDP_STANDALONE, dict(**_ATTENTION_DP, enable_locality_domains=True),
          "requires enable_locality_domains=False, but "
          "enable_locality_domains=True"),
         (_DWDP_STANDALONE, dict(**_ATTENTION_DP, pipeline_parallel_size=2),
          "requires pipeline_parallel_size=1, but pipeline_parallel_size=2"),
         (_DWDP_STANDALONE, dict(**_ATTENTION_DP, context_parallel_size=2),
-         "requires context_parallel_size=1, but context_parallel_size=2"),
+         "requires enable_attention_dp=False with Ulysses context parallelism "
+         "(the dense group is the context-parallel group), but "
+         "enable_attention_dp=True"),
+        (_DWDP_STANDALONE,
+         dict(context_parallel_size=2,
+              cp_config=CpConfig(cp_type=CpType.HELIX)),
+         "requires cp_config.cp_type=ULYSSES with context_parallel_size > 1"),
+        (_DWDP_STANDALONE, dict(context_parallel_size=2,
+                                tensor_parallel_size=2),
+         "requires tensor_parallel_size=1 with Ulysses context parallelism"),
     ],
                              ids=[
                                  "attached-tensor_parallel",
@@ -7872,7 +7887,8 @@ class TestDwdpLaunch:
                                  "prefill_cuda_graph_backend", "sleep_config",
                                  "lora_config", "speculative_config",
                                  "enable_locality_domains", "pipeline_parallel",
-                                 "context_parallel"
+                                 "ulysses-with-attention_dp", "non-ulysses-cp",
+                                 "ulysses-with-tp"
                              ])
     def test_dense_dwdp_requirements(self, dwdp: dict, fields: dict,
                                      error: str) -> None:

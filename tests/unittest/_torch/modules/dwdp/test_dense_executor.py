@@ -296,3 +296,65 @@ def test_a_standalone_setup_refuses_a_model_without_dense_roots_before_its_group
             manager.setup(model)
         assert sm_reserve() == 30
         assert manager.dense is None
+
+
+def test_ulysses_cp_dense_group_and_manager_deepcopy(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Ulysses CP at tp_size=1 forms a standalone dense group, and deepcopy keeps identity."""
+    import copy
+
+    from tensorrt_llm.mapping import CpType
+
+    mapping = Mapping(
+        world_size=8, rank=3, tp_size=1, cp_size=8, cp_config={"cp_type": CpType.ULYSSES}
+    )
+    group = dense_manager.dense_group(mapping)
+    assert group is not None and group.name == "Ulysses CP"
+    assert (group.rank, group.size, group.ranks) == (3, 8, tuple(range(8)))
+
+    world = MagicMock()
+    monkeypatch.setattr(dense_manager, "mpi_disabled", lambda: False)
+    monkeypatch.setattr(dense_manager, "mpi_comm", lambda: world)
+    standalone_group(mapping)
+    world.group.Incl.assert_called_once_with(list(range(8)))
+
+    manager = DenseDwdpManager(
+        DenseMode.STANDALONE, mapping=mapping, config=DenseConfig(enabled=True)
+    )
+    assert copy.deepcopy(manager) is manager
+
+
+def test_deferred_materialization_helpers_and_loader_checks() -> None:
+    """Deferred meta tensors stay on meta until load_deferred_weights runs (and reject sleep)."""
+    import torch
+
+    from tensorrt_llm._torch.models.checkpoints import memory_init
+    from tensorrt_llm._torch.pyexecutor import py_executor_creator
+
+    mod = nn.Module()
+    deferred = nn.Parameter(torch.empty((4, 4), device="meta"))
+    setattr(deferred, memory_init.DEFER_MATERIALIZATION_ATTR, True)
+    mod.register_parameter("w", deferred)
+    assert memory_init.is_deferred_tensor(deferred)
+    assert memory_init.has_deferred_tensors(mod)
+
+    engine = SimpleNamespace(model=mod)
+    with pytest.raises(RuntimeError, match="no load_deferred_weights"):
+        py_executor_creator._load_deferred_weights(engine, enable_sleep=False)
+
+    mod.load_deferred_weights = lambda: None
+    with pytest.raises(RuntimeError, match="sleep mode does not support"):
+        py_executor_creator._load_deferred_weights(engine, enable_sleep=True)
+
+    with pytest.raises(RuntimeError, match="left weights on the meta device"):
+        py_executor_creator._load_deferred_weights(engine, enable_sleep=False)
+
+    mod.load_deferred_weights = lambda: mod.register_parameter("w", nn.Parameter(torch.zeros(4, 4)))
+    with MagicMock() as sync_mock:
+        orig_sync = torch.cuda.synchronize
+        torch.cuda.synchronize = sync_mock
+        try:
+            py_executor_creator._load_deferred_weights(engine, enable_sleep=False)
+        finally:
+            torch.cuda.synchronize = orig_sync
+        sync_mock.assert_called_once()
+    assert not memory_init.has_deferred_tensors(mod)

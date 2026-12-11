@@ -338,20 +338,29 @@ def test_only_the_serving_phase_gets_the_manager(
 
     given = (None, manager) if mode == "standalone" else (manager, None)
     final_kv_cache = ("build_managers", False)
-    expected = {
-        "estimated": [
-            ("build_managers", True),
-            "setup",
-            ("executor", None, None),
-            ("release", None, None),
-            final_kv_cache,
-            ("serving resources", *given),
-            "rebind",
-        ],
-        "not_estimated": ["setup", final_kv_cache],
-    }[kv_cache]
-    if kv_cache != "estimated":
-        expected.append(("executor", *given))
+    if kv_cache == "estimated":
+        if mode == "standalone":
+            expected = [
+                "setup",
+                ("build_managers", True),
+                ("executor", None, None),
+                ("release", None, None),
+                final_kv_cache,
+                ("serving resources", *given),
+                "rebind",
+            ]
+        else:
+            expected = [
+                ("build_managers", True),
+                "setup",
+                ("executor", None, None),
+                ("release", None, None),
+                final_kv_cache,
+                ("serving resources", *given),
+                "rebind",
+            ]
+    else:
+        expected = ["setup", final_kv_cache, ("executor", *given)]
     start = "prefetch_first_layers" if mode == "standalone" else "start_forward"
     assert log == ["gate"] * (mode != "expert") + expected + [start]
 

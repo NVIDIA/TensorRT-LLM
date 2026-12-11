@@ -18,8 +18,11 @@
 fields keep the values every launch uses and are set by tests only.
 """
 
+import dataclasses
+
 import pytest
 
+from tensorrt_llm._torch.modules.dwdp import fabric_gather
 from tensorrt_llm._torch.modules.dwdp.dense.config import DenseConfig
 from tensorrt_llm._torch.modules.dwdp.dense.types import DEFAULT_MIN_BYTES, CopyMode, SegmentKind
 from tensorrt_llm.llmapi.llm_args import DwdpConfig
@@ -35,9 +38,9 @@ pytestmark = pytest.mark.cpu_only
 def test_a_launch_sets_only_whether_dense_dwdp_is_on(
     dwdp_config: DwdpConfig | None, enabled: bool
 ) -> None:
-    """``from_dwdp_config`` takes ``enable_dense``; every other field keeps its default."""
-    assert DenseConfig.from_dwdp_config(dwdp_config) == DenseConfig(enabled=enabled)
+    """``from_dwdp_config`` takes ``enable_dense``; every field but ``copy`` keeps its default."""
     config = DenseConfig.from_dwdp_config(dwdp_config)
+    assert dataclasses.replace(config, copy=None) == DenseConfig(enabled=enabled)
     assert config.segments == (SegmentKind.ATTN, SegmentKind.MOE)
     assert (config.min_bytes, config.store_chunk_mb, config.strict) == (DEFAULT_MIN_BYTES, 0, False)
 
@@ -49,6 +52,21 @@ def test_a_launch_sets_the_standalone_transfer() -> None:
     )
     assert (config.copy, config.gather_kernel) == (CopyMode.GATHER, "tma")
     assert DenseConfig.from_dwdp_config(DwdpConfig(enable_dense=True)).gather_kernel is None
+
+
+@pytest.mark.parametrize(
+    "gather_op,expected",
+    [(object(), CopyMode.GATHER), (None, CopyMode.BATCHED)],
+    ids=["gather-op", "no-gather-op"],
+)
+def test_an_unset_copy_mode_gathers_unless_the_build_lacks_the_gather(
+    monkeypatch: pytest.MonkeyPatch, gather_op: object, expected: CopyMode
+) -> None:
+    monkeypatch.setattr(fabric_gather, "gather_op", lambda: gather_op)
+    config = DenseConfig.from_dwdp_config(DwdpConfig(enable_experts=False, enable_dense=True))
+    assert config.copy is expected
+    assert config.standalone_copy_mode() is expected
+    assert DenseConfig(enabled=True).standalone_copy_mode() is CopyMode.BATCHED
 
 
 def test_segments_are_canonical_and_start_with_attention() -> None:

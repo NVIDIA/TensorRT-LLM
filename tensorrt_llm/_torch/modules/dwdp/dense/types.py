@@ -167,7 +167,7 @@ class CopyMode(str, enum.Enum):
     """Transfer used to gather a layer into its slots.
 
     With expert DWDP it follows the expert DWDP transfer; standalone, ``DwdpConfig.copy_mode`` picks
-    it, batched when unset.
+    it; unset, the SM gather, or batched when the build lacks it.
     """
 
     GATHER = "gather"
@@ -189,8 +189,9 @@ class DenseMode(str, enum.Enum):
     and its transfer."""
 
     STANDALONE = "standalone"
-    """On an attention-DP instance with ``tp_size > 1``, without expert DWDP: the tp group, the
-    dense manager's own copy stream and ``DwdpConfig.copy_mode``."""
+    """Without expert DWDP, on an attention-DP instance with ``tp_size > 1`` (the tp group) or a
+    Ulysses context-parallel one at ``tp_size`` 1 (the CP group): the dense manager's own copy
+    stream and ``DwdpConfig.copy_mode``."""
 
 
 #: Key of one blob: ``(layer index, segment kind)``.
@@ -1084,10 +1085,16 @@ class DenseRootsProvider(Protocol):
 
     Setup verifies none of the last two: a hook that is missing or misplaced lets a layer read a
     slot that another layer's weights have refilled.
+
+    A decoder without per-layer modules (one parameter table for every layer) names its layers
+    with ``dense_dwdp_layers()`` instead of ``layers`` and its roots as ``(path, module, names)``:
+    only the module's own parameters and buffers named in ``names``.  Such a decoder may also
+    define ``dense_dwdp_rebind()``, which setup calls after it repoints the bindings and after it
+    rolls them back, so derived views follow the repointed parameters.
     """
 
-    def dense_dwdp_roots(self, segment: str) -> list[tuple[str, nn.Module]]:
-        """The ``(path, module)`` roots of ``segment``.
+    def dense_dwdp_roots(self, segment: str) -> list[tuple]:
+        """The ``(path, module)`` or ``(path, module, names)`` roots of ``segment``.
 
         Args:
             segment: ``"attn"`` or ``"moe"``.

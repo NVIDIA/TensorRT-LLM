@@ -177,7 +177,6 @@ def _dwdp_launch_rules() -> list[dict]:
             speculative_config=unset,
             enable_locality_domains={"const": False},
             pipeline_parallel_size={"const": 1},
-            context_parallel_size={"const": 1},
         ),
         # Attached to expert DWDP: tensor parallel size 1, the overlap scheduler off.
         when(
@@ -185,12 +184,45 @@ def _dwdp_launch_rules() -> list[dict]:
             tensor_parallel_size={"const": 1},
             disable_overlap_scheduler={"const": True},
         ),
-        # Standalone on an attention-DP instance.
-        when(
-            dwdp_fields(("enable_experts",), enable_experts=False),
-            tensor_parallel_size={"minimum": 2},
-            enable_attention_dp={"const": True},
-        ),
+        # Standalone on a Ulysses context-parallel instance (context_parallel_size > 1).
+        {
+            "if": {
+                "properties": {
+                    "dwdp_config": {
+                        "type": "object",
+                        **dwdp_fields(("enable_experts",), enable_experts=False),
+                    },
+                    "context_parallel_size": {"minimum": 2},
+                },
+                "required": ["dwdp_config", "context_parallel_size"],
+            },
+            "then": {
+                "properties": {
+                    "cp_config": _nullable({"properties": {"cp_type": {"const": "ULYSSES"}}}),
+                    "enable_attention_dp": {"const": False},
+                    "tensor_parallel_size": {"const": 1},
+                }
+            },
+        },
+        # Standalone on an attention-DP instance (context_parallel_size unset or 1).
+        {
+            "if": {
+                "properties": {
+                    "dwdp_config": {
+                        "type": "object",
+                        **dwdp_fields(("enable_experts",), enable_experts=False),
+                    },
+                    "context_parallel_size": {"const": 1},
+                },
+                "required": ["dwdp_config"],
+            },
+            "then": {
+                "properties": {
+                    "tensor_parallel_size": {"minimum": 2},
+                    "enable_attention_dp": {"const": True},
+                }
+            },
+        },
     ]
 
 
