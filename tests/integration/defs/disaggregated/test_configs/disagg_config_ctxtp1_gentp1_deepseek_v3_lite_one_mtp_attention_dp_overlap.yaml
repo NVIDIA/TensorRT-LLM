@@ -2,6 +2,7 @@ hostname: localhost
 model: DeepSeek-V3-Lite/fp8
 free_gpu_memory_fraction: 0.1
 backend: pytorch
+enable_autotuner: false
 cuda_graph_config: null
 speculative_config:
   decoding_type: MTP

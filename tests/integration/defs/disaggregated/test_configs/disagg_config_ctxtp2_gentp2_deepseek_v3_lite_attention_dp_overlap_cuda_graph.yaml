@@ -4,6 +4,8 @@ free_gpu_memory_fraction: 0.25
 backend: pytorch
 context_servers:
   num_instances: 1
+  # A context server never runs generation steps, so it replays no CUDA graph.
+  cuda_graph_config: null
   tensor_parallel_size: 2
   pipeline_parallel_size: 1
   enable_attention_dp: true
@@ -18,6 +20,7 @@ generation_servers:
   enable_attention_dp: true
   cuda_graph_config:
     enable_padding: false
+    max_batch_size: 8
   disable_overlap_scheduler: false
   cache_transceiver_config:
     backend: NIXL

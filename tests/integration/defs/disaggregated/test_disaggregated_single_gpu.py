@@ -782,110 +782,62 @@ def test_disaggregated_spec_dec_batch_slot_limit(model, spec_dec_model_path,
             print("All workers terminated.")
 
 
-@pytest.mark.parametrize("model", ["Qwen3-0.6B"])
-@pytest.mark.parametrize("generation_overlap", [False, True])
-def test_disaggregated_logprobs(model, generation_overlap):
-    """Verify that logprobs propagate correctly from prefill to decode.
+def check_logprobs_propagate(intercomm, prompt: str, max_tokens: int) -> None:
+    """Check that logprobs propagate from prefill to decode.
 
-    Ensures first_gen_log_probs is carried in DisaggregatedParams
-    so the generation_only worker receives one logprob per token.
+    The context phase must carry first_gen_log_probs in DisaggregatedParams
+    so the generation_only worker returns one logprob per token.
     """
-    worker_pytorch_configs = [
-        dict(disable_overlap_scheduler=True),
-        dict(disable_overlap_scheduler=not generation_overlap),
-    ]
+    # --- Context-only phase (prefill) with logprobs ---
+    ctx_requests = [(prompt,
+                     SamplingParams(max_tokens=max_tokens,
+                                    ignore_eos=True,
+                                    logprobs=1),
+                     DisaggregatedParams(request_type="context_only"))]
 
-    kv_cache_configs = [KvCacheConfig(max_tokens=2048 * 8) for _ in range(2)]
-    cache_transceiver_configs = [
-        CacheTransceiverConfig(backend="DEFAULT") for _ in range(2)
-    ]
-    model_names = [model_path(model) for _ in range(2)]
-    ranks = [0, 1]
-    worker_args = list(
-        zip(kv_cache_configs, cache_transceiver_configs, worker_pytorch_configs,
-            model_names, ranks))
+    ctx_responses = send_requests_to_worker(ctx_requests, 0, intercomm)
+    ctx_output = ctx_responses[0][0]
 
-    port_name = mpi_publish_name()
-    max_tokens = 10
-    prompt = "What is the capital of Germany?"
+    assert ctx_output.disaggregated_params is not None
+    assert ctx_output.disaggregated_params.request_type == "context_only"
+    assert len(ctx_output.token_ids) == 1
 
-    with mpi_worker_pool(env={
-            **single_host_ucx_env(),
-            "UCX_MM_ERROR_HANDLING": "y",
-    }) as executor:
-        futures = []
-        worker_arg = None
-        try:
-            for worker_arg in worker_args:
-                future = executor.submit(worker_entry_point, *worker_arg)
-                futures.append(future)
-        except Exception as e:
-            print(f"Error in worker {worker_arg}: {e}")
-            raise e
+    # The context phase must populate first_gen_log_probs.
+    dp = ctx_output.disaggregated_params
+    assert dp.first_gen_log_probs is not None, (
+        "first_gen_log_probs should be populated by the context phase")
+    assert len(dp.first_gen_log_probs) >= 1
+    for lp_entry in dp.first_gen_log_probs:
+        assert isinstance(lp_entry, dict)
+        for token_id, logprob_obj in lp_entry.items():
+            assert isinstance(token_id, int)
+            assert logprob_obj.logprob <= 0.0, (
+                "Log probabilities must be non-positive")
 
-        intercomm = None
-        try:
-            intercomm = mpi_initialize_intercomm(port_name)
-            mpi_wait_for_workers_ready(intercomm)
+    # --- Generation-only phase (decode) with logprobs ---
+    dp.request_type = "generation_only"
+    gen_requests = [(prompt,
+                     SamplingParams(max_tokens=max_tokens,
+                                    ignore_eos=True,
+                                    logprobs=1), dp)]
 
-            # --- Context-only phase (prefill) with logprobs ---
-            ctx_requests = [(prompt,
-                             SamplingParams(max_tokens=max_tokens,
-                                            ignore_eos=True,
-                                            logprobs=1),
-                             DisaggregatedParams(request_type="context_only"))]
+    gen_responses = send_requests_to_worker(gen_requests, 1, intercomm)
+    gen_output = gen_responses[0][0]
 
-            ctx_responses = send_requests_to_worker(ctx_requests, 0, intercomm)
-            ctx_output = ctx_responses[0][0]
+    # Without first_gen_log_probs propagation this either crashes
+    # (AttributeError) or returns fewer logprobs than tokens.
+    assert gen_output.logprobs is not None, (
+        "Generation phase should return logprobs")
+    assert len(gen_output.logprobs) == len(gen_output.token_ids), (
+        f"Expected one logprob per token: got {len(gen_output.logprobs)}"
+        f" logprobs for {len(gen_output.token_ids)} tokens")
 
-            assert ctx_output.disaggregated_params is not None
-            assert ctx_output.disaggregated_params.request_type == "context_only"
-            assert len(ctx_output.token_ids) == 1
-
-            # The context phase must populate first_gen_log_probs.
-            dp = ctx_output.disaggregated_params
-            assert dp.first_gen_log_probs is not None, (
-                "first_gen_log_probs should be populated by the context phase")
-            assert len(dp.first_gen_log_probs) >= 1
-            for lp_entry in dp.first_gen_log_probs:
-                assert isinstance(lp_entry, dict)
-                for token_id, logprob_obj in lp_entry.items():
-                    assert isinstance(token_id, int)
-                    assert logprob_obj.logprob <= 0.0, (
-                        "Log probabilities must be non-positive")
-
-            # --- Generation-only phase (decode) with logprobs ---
-            dp.request_type = "generation_only"
-            gen_requests = [(prompt,
-                             SamplingParams(max_tokens=max_tokens,
-                                            ignore_eos=True,
-                                            logprobs=1), dp)]
-
-            gen_responses = send_requests_to_worker(gen_requests, 1, intercomm)
-            gen_output = gen_responses[0][0]
-
-            # Without first_gen_log_probs propagation this either crashes
-            # (AttributeError) or returns fewer logprobs than tokens.
-            assert gen_output.logprobs is not None, (
-                "Generation phase should return logprobs")
-            assert len(gen_output.logprobs) == len(gen_output.token_ids), (
-                f"Expected one logprob per token: got {len(gen_output.logprobs)}"
-                f" logprobs for {len(gen_output.token_ids)} tokens")
-
-            for pos_idx, lp_entry in enumerate(gen_output.logprobs):
-                assert isinstance(
-                    lp_entry, dict), (f"logprobs[{pos_idx}] should be a dict")
-                for token_id, logprob_obj in lp_entry.items():
-                    assert isinstance(token_id, int)
-                    assert logprob_obj.logprob <= 0.0
-
-        except Exception as e:
-            print(f"Exception encountered: {e}", flush=True)
-            raise e
-        finally:
-            mpi_send_termination_request(intercomm)
-            for future in futures:
-                future.result()
+    for pos_idx, lp_entry in enumerate(gen_output.logprobs):
+        assert isinstance(lp_entry,
+                          dict), (f"logprobs[{pos_idx}] should be a dict")
+        for token_id, logprob_obj in lp_entry.items():
+            assert isinstance(token_id, int)
+            assert logprob_obj.logprob <= 0.0
 
 
 @pytest.mark.parametrize("model", ["Qwen3-0.6B"])
@@ -1003,8 +955,8 @@ def test_disaggregated_cancel_gen_requests(model):
 
 @pytest.mark.parametrize("model", ["Qwen3-0.6B"])
 @pytest.mark.parametrize("generation_overlap", [False, True])
-def test_disaggregated_logits(model, generation_overlap):
-    """Verify that generation logits propagate from prefill to decode in disagg."""
+def test_disaggregated_logits_and_logprobs(model, generation_overlap):
+    """Verify that generation logits and logprobs propagate from prefill to decode."""
     worker_pytorch_configs = []
 
     # Context worker
@@ -1160,6 +1112,8 @@ def test_disaggregated_logits(model, generation_overlap):
             assert stop_output.stop_reason == first_token
             assert stop_output.generation_logits.shape[0] == 0
 
+            check_logprobs_propagate(intercomm, prompt, max_tokens)
+
         except Exception as e:
             print(f"Exception encountered: {e}", flush=True)
             raise e
@@ -1173,15 +1127,65 @@ def test_disaggregated_logits(model, generation_overlap):
             print("All workers terminated.")
 
 
+def check_transfer_of_missing_blocks_fails(intercomm, prompt: str) -> None:
+    """Check a generation_only request for blocks the sender lacks.
+
+    Worker 0 (sender) has none of the prompt's blocks in its reuse tree, so the
+    sender must report the failure and worker 1 (receiver) must surface it as
+    an error instead of waiting for the hang detector, then keep serving.
+    """
+    # Get state from worker 0
+    print("Getting data_transceiver_state from empty worker 0", flush=True)
+    intercomm.send("GET_STATE", dest=0, tag=MPI_REQUEST)
+    state = intercomm.recv(source=0, tag=MPI_RESULT)
+    assert isinstance(state, bytes)
+    assert len(state) > 0
+    print(f"Got data_transceiver_state: {len(state)} bytes", flush=True)
+
+    # generation_only on worker 1 — sender has no blocks to serve.
+    print("Sending generation_only to worker 1 (sender has no blocks)",
+          flush=True)
+    DISAGG_REQ_ID = 43
+    disagg_params = DisaggregatedParams(
+        request_type="generation_only",
+        opaque_state=state,
+        first_gen_tokens=[0],
+        disagg_request_id=DISAGG_REQ_ID,
+    )
+    requests = [(prompt, SamplingParams(max_tokens=10,
+                                        ignore_eos=True), disagg_params)]
+    responses = send_requests_to_worker(requests, 1, intercomm)
+    assert len(responses) == 1
+    response = responses[0]
+    print(f"Worker 1 response: {response}", flush=True)
+    assert isinstance(response, str), \
+        f"Expected error string when sender has no blocks, got: {response!r}"
+    assert "cache transfer" in response.lower(), \
+        f"Expected cache-transfer error, got: {response!r}"
+
+    # Verify worker 1 still works for normal (non-disagg) requests
+    # after the failed transfer attempt.
+    print("Normal request on worker 1 after failed transfer", flush=True)
+    requests = [(prompt, SamplingParams(max_tokens=10, ignore_eos=True), None)]
+    responses = send_requests_to_worker(requests, 1, intercomm)
+    assert len(responses) == 1
+    output = responses[0][0]
+    print(f"Worker 1 normal output: {output.text}", flush=True)
+    assert len(output.token_ids) > 0, \
+        "Worker 1 should still serve normal requests after failed transfer"
+
+
 @pytest.mark.parametrize("model", ["Qwen3-0.6B"])
 @pytest.mark.parametrize("generation_overlap", [False])
 def test_arbitrary_kv_cache_transfer(model, generation_overlap):
     """Test KV cache transfer from the reuse tree.
 
     Flow:
-    1. Worker 0 runs a normal generate to fill the KV cache reuse tree.
-    2. Retrieve the data_transceiver_state from worker 0.
-    3. Worker 1 sends a generation_only request using the state from step 2.
+    1. While worker 0's reuse tree is empty, a generation_only request on
+       worker 1 for blocks worker 0 lacks fails with a cache-transfer error.
+    2. Worker 0 runs a normal generate to fill the KV cache reuse tree.
+    3. Retrieve the data_transceiver_state from worker 0.
+    4. Worker 1 sends a generation_only request using the state from step 3.
        The sender (worker 0) serves blocks directly from its reuse tree.
     """
     worker_pytorch_configs = []
@@ -1236,6 +1240,11 @@ def test_arbitrary_kv_cache_transfer(model, generation_overlap):
             intercomm = mpi_initialize_intercomm(port_name)
 
             mpi_wait_for_workers_ready(intercomm)
+
+            # A prompt that shares no block with the prompts below, so the
+            # failed transfer leaves nothing that the later requests reuse.
+            check_transfer_of_missing_blocks_fails(
+                intercomm, "Tell me a short story about a lighthouse keeper.")
 
             # Normal generate on worker 0 to fill KV cache reuse tree
             print("Filling KV cache reuse tree on worker 0", flush=True)
@@ -1311,135 +1320,6 @@ def test_arbitrary_kv_cache_transfer(model, generation_overlap):
                 f"Expected at most 1 cached token for unrelated prompt, got {cached2}"
             assert cached2 < cached1, \
                 "Unrelated prompt should have fewer cached tokens than transferred prompt"
-
-        except Exception as e:
-            print(f"Exception encountered: {e}", flush=True)
-            raise
-        finally:
-            print("Sending termination request", flush=True)
-            mpi_send_termination_request(intercomm)
-
-            print("Waiting for all workers to terminate. ", flush=True)
-            for future in futures:
-                future.result()
-            print("All workers terminated.")
-
-
-@pytest.mark.parametrize("model", ["Qwen3-0.6B"])
-@pytest.mark.parametrize("generation_overlap", [False])
-def test_arbitrary_kv_cache_transfer_missing_blocks(model, generation_overlap):
-    """Test that missing-block transfers fail.
-
-    When the receiver asks for blocks that don't exist on the sender,
-    the sender must notify the receiver so the request surfaces a
-    clear error instead of waiting for the hang detector.
-
-    Flow:
-    1. Worker 0 (sender) keeps an EMPTY KV cache reuse tree (no prior
-       generate call). Its reuse tree therefore has no blocks matching
-       any prompt the receiver might request.
-    2. Retrieve the data_transceiver_state from worker 0.
-    3. Worker 1 (receiver) sends a generation_only request using that
-       state. The sender attempts to look up the receiver's prompt
-       blocks in its empty reuse tree and fails with
-       "Couldn't find the requested block in the reuse tree".
-    4. The receiver surfaces the failure as an error string.
-    """
-    worker_pytorch_configs = []
-
-    # Worker 0 (sender)
-    worker_pytorch_configs.append(
-        dict(disable_overlap_scheduler=True,
-             cuda_graph_config=CudaGraphConfig()))
-
-    # Worker 1 (receiver)
-    worker_pytorch_configs.append(
-        dict(disable_overlap_scheduler=not generation_overlap,
-             cuda_graph_config=CudaGraphConfig()))
-
-    kv_cache_configs = [
-        KvCacheConfig(max_tokens=2048 * 8,
-                      enable_block_reuse=True,
-                      use_kv_cache_manager_v2=False) for _ in range(2)
-    ]
-    # Arbitrary transfer uses the C++ serialized DataTransceiverState protocol.
-    cache_transceiver_configs = [
-        CacheTransceiverConfig(backend="DEFAULT", transceiver_runtime="CPP")
-        for _ in range(2)
-    ]
-    model_names = [model_path(model) for _ in range(2)]
-    ranks = [0, 1]
-    worker_args = list(
-        zip(kv_cache_configs, cache_transceiver_configs, worker_pytorch_configs,
-            model_names, ranks))
-
-    port_name = mpi_publish_name()
-
-    prompt = "What is the capital of Germany?"
-
-    with mpi_worker_pool(env={
-            **single_host_ucx_env(),
-            "UCX_MM_ERROR_HANDLING": "y",
-    }) as executor:
-        futures = []
-        worker_arg = None
-        try:
-            for worker_arg in worker_args:
-                future = executor.submit(worker_entry_point, *worker_arg)
-                futures.append(future)
-        except Exception as e:
-            print(f"Error in worker {worker_arg}: {e}")
-            raise e
-
-        intercomm = None
-        try:
-            print("Launched all the workers.", flush=True)
-            intercomm = mpi_initialize_intercomm(port_name)
-
-            mpi_wait_for_workers_ready(intercomm)
-
-            # Get state from worker 0
-            print("Getting data_transceiver_state from empty worker 0",
-                  flush=True)
-            intercomm.send("GET_STATE", dest=0, tag=MPI_REQUEST)
-            state = intercomm.recv(source=0, tag=MPI_RESULT)
-            assert isinstance(state, bytes)
-            assert len(state) > 0
-            print(f"Got data_transceiver_state: {len(state)} bytes", flush=True)
-
-            # generation_only on worker 1 — sender has no blocks to serve.
-            print("Sending generation_only to worker 1 (sender has no blocks)",
-                  flush=True)
-            DISAGG_REQ_ID = 43
-            disagg_params = DisaggregatedParams(
-                request_type="generation_only",
-                opaque_state=state,
-                first_gen_tokens=[0],
-                disagg_request_id=DISAGG_REQ_ID,
-            )
-            requests = [(prompt, SamplingParams(max_tokens=10, ignore_eos=True),
-                         disagg_params)]
-            responses = send_requests_to_worker(requests, 1, intercomm)
-            assert len(responses) == 1
-            response = responses[0]
-            print(f"Worker 1 response: {response}", flush=True)
-            assert isinstance(response, str), \
-                f"Expected error string when sender has no blocks, got: {response!r}"
-            assert "cache transfer" in response.lower(), \
-                f"Expected cache-transfer error, got: {response!r}"
-
-            # Verify worker 1 still works for normal (non-disagg) requests
-            # after the failed transfer attempt.
-            print("Normal request on worker 1 after failed transfer",
-                  flush=True)
-            requests = [(prompt, SamplingParams(max_tokens=10,
-                                                ignore_eos=True), None)]
-            responses = send_requests_to_worker(requests, 1, intercomm)
-            assert len(responses) == 1
-            output = responses[0][0]
-            print(f"Worker 1 normal output: {output.text}", flush=True)
-            assert len(output.token_ids) > 0, \
-                "Worker 1 should still serve normal requests after failed transfer"
 
         except Exception as e:
             print(f"Exception encountered: {e}", flush=True)

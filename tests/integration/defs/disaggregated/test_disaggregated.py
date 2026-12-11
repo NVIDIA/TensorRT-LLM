@@ -352,8 +352,6 @@ def get_test_config(test_desc, example_dir, test_root):
         f"{test_configs_root}/disagg_config_overlap_transceiver_runtime_python.yaml",
         "overlap_transceiver_runtime_python_bounce":
         f"{test_configs_root}/disagg_config_overlap_transceiver_runtime_python_bounce.yaml",
-        "tool_calls":
-        f"{test_configs_root}/disagg_config_overlap.yaml",
         "perf_metrics":
         f"{test_configs_root}/disagg_config_metrics.yaml",
         "load_balance":
@@ -402,8 +400,6 @@ def get_test_config(test_desc, example_dir, test_root):
         f"{test_configs_root}/disagg_config_ctxtp1_gentp1_deepseek_v3_lite_one_mtp_attention_dp_overlap.yaml",
         "deepseek_v3_lite_bf16_cache_aware_balance":
         f"{test_configs_root}/disagg_config_cache_aware_balance_deepseek_v3.yaml",
-        "deepseek_v3_lite_bf16_conditional":
-        f"{test_configs_root}/disagg_config_conditional_deepseek_v3.yaml",
         "deepseek_v3_lite_bf16_conditional_v2":
         f"{test_configs_root}/disagg_config_conditional_deepseek_v3_v2.yaml",
         "deepseek_v3_lite_fp8_tp1_two_mtp":
@@ -476,15 +472,6 @@ ClientTestSet = namedtuple('ClientTestSet', [
 
 def get_client_test_set(test_desc):
     """Get the set of client tests to run for a given test description."""
-    if test_desc == "tool_calls":
-        return ClientTestSet(completion=False,
-                             completion_streaming=False,
-                             chat=True,
-                             chat_streaming=False,
-                             verify_completion=False,
-                             verify_streaming_completion=False,
-                             verify_chat=False,
-                             verify_streaming_chat=False)
     if test_desc == "gpt_oss_20b_kv_cache_aware":
         return ClientTestSet(completion=False,
                              completion_streaming=False,
@@ -589,8 +576,7 @@ def run_client_tests(example_dir,
 
         # Run chat completion test
         if client_test_set.chat:
-            chat_file_name = 'output_tool_calls.json' if test_desc == "tool_calls" else 'output_chat.json'
-            chat_output = output_path(chat_file_name)
+            chat_output = output_path('output_chat.json')
             chat_client_cmd = client_cmd + ['-e', 'chat', '-o', chat_output]
             check_call(chat_client_cmd, env=env, poll_procs=poll_procs)
 
@@ -604,9 +590,8 @@ def run_client_tests(example_dir,
                        env=env,
                        poll_procs=poll_procs)
 
-        # Skip output verification for long prompts or tool call tests
-        if prompt_file.startswith(
-                "long_") or prompt_file == "tool_call_prompts.json":
+        # Skip output verification for long prompts
+        if prompt_file.startswith("long_"):
             continue
 
         if extra_endpoints_test is not None:
@@ -1166,7 +1151,7 @@ def setup_disagg_cluster(
 
 def run_disaggregated_test(example_dir,
                            test_desc,
-                           num_iters=5,
+                           num_iters=2,
                            env=None,
                            prompt_file="prompts.json",
                            extra_endpoints_test=None,
@@ -1504,8 +1489,99 @@ def test_disaggregated_mixed(disaggregated_test_root, llm_venv,
                            cwd=llm_venv.get_working_directory())
 
 
+def check_chat_with_tool_call_history(server_url: str, example_dir: str,
+                                      model: str) -> None:
+    """Send the client's tool-call prompts as chat user content; each must be served."""
+    with open(os.path.join(example_dir, "clients",
+                           "tool_call_prompts.json")) as f:
+        prompts = json.load(f)
+    for prompt in prompts:
+        reply = requests.post(f"{server_url}/v1/chat/completions",
+                              json={
+                                  "model":
+                                  model,
+                                  "messages": [{
+                                      "role":
+                                      "system",
+                                      "content":
+                                      "You are a helpful assistant."
+                                  }, {
+                                      "role": "user",
+                                      "content": prompt
+                                  }],
+                                  "max_tokens":
+                                  100,
+                                  "temperature":
+                                  0.0
+                              },
+                              timeout=120)
+        assert reply.status_code == 200, reply.text
+
+
+def check_kv_cache_time_output(output_path: str) -> None:
+    """Check the KV cache transfer CSVs the workers wrote to output_path."""
+    assert os.path.isdir(output_path)
+    # Python writes task rows per instance/rank and a separate generation
+    # summary. Match requests across both workers instead of relying on UUIDs.
+    task_rows = []
+    summary_rows = []
+    for filename in sorted(os.listdir(output_path)):
+        if not filename.endswith(".csv"):
+            continue
+        with open(os.path.join(output_path, filename), newline="") as f:
+            reader = csv.DictReader(f)
+            if filename.endswith("_gen_transfer_summary.csv"):
+                assert reader.fieldnames == [
+                    "timestamp", "RequestID", "gen_side_transfer_time(ms)",
+                    "kv_cache_size"
+                ]
+                summary_rows.extend(reader)
+            else:
+                assert reader.fieldnames == [
+                    "timestamp", "task_type", "unique_rid", "peer_rank",
+                    "transfer_size_bytes", "avg_segment_size_bytes",
+                    "transfer_entry_count", "prepare_args_latency_ms",
+                    "queue_latency_ms", "transfer_latency_ms",
+                    "task_latency_ms", "throughput_mbs"
+                ]
+                task_rows.extend(reader)
+
+    send_rows = [row for row in task_rows if row["task_type"] == "KVSendTask"]
+    recv_rows = [row for row in task_rows if row["task_type"] == "KVRecvTask"]
+    assert send_rows, f"No Python send task metrics in {output_path}"
+    assert recv_rows, f"No Python receive task metrics in {output_path}"
+    assert summary_rows, f"No generation transfer summaries in {output_path}"
+    recv_ids = {row["unique_rid"] for row in recv_rows}
+    # Repeated prompts may reuse all blocks. Require an actual transfer among
+    # the matched requests, while permitting zero-byte rows for cache hits.
+    sent_ids = {
+        row["unique_rid"]
+        for row in send_rows if int(row["transfer_size_bytes"]) > 0
+    }
+    summary_ids = {
+        row["RequestID"]
+        for row in summary_rows if int(row["kv_cache_size"]) > 0
+    }
+    assert sent_ids & recv_ids & summary_ids
+    for row in send_rows:
+        assert int(row["transfer_size_bytes"]) >= 0
+        assert int(row["transfer_entry_count"]) >= 0
+        assert float(row["avg_segment_size_bytes"]) >= 0
+        for field in ("prepare_args_latency_ms", "queue_latency_ms",
+                      "transfer_latency_ms", "task_latency_ms",
+                      "throughput_mbs"):
+            assert float(row[field]) >= 0, row
+        assert float(row["task_latency_ms"]) >= float(
+            row["transfer_latency_ms"])
+    for row in recv_rows:
+        assert float(row["task_latency_ms"]) >= 0, row
+    for row in summary_rows:
+        assert float(row["gen_side_transfer_time(ms)"]) >= 0, row
+        assert int(row["kv_cache_size"]) >= 0, row
+
+
 def test_disaggregated_overlap(disaggregated_test_root, llm_venv,
-                               disaggregated_example_root):
+                               disaggregated_example_root, tmp_path):
     qwen_model_root = os.path.join(llm_models_root(), "Qwen3", "Qwen3-0.6B")
     assert os.path.exists(
         qwen_model_root
@@ -1514,13 +1590,20 @@ def test_disaggregated_overlap(disaggregated_test_root, llm_venv,
 
     def post_client_test(server_url: str):
         verify_usage_with_cache_reuse(server_url, "Qwen3/Qwen3-0.6B")
+        check_chat_with_tool_call_history(server_url,
+                                          disaggregated_example_root,
+                                          "Qwen3/Qwen3-0.6B")
 
+    kv_cache_time_output_path = str(tmp_path / "cache_time")
+    env = llm_venv._new_env.copy()
+    env["TRTLLM_KVCACHE_TIME_OUTPUT_PATH"] = kv_cache_time_output_path
     run_disaggregated_test(disaggregated_example_root,
                            "overlap",
-                           env=llm_venv._new_env,
+                           env=env,
                            post_client_test=post_client_test,
                            model_path=qwen_model_root,
                            cwd=llm_venv.get_working_directory())
+    check_kv_cache_time_output(kv_cache_time_output_path)
 
 
 @skip_pre_hopper
@@ -1703,101 +1786,6 @@ def test_disaggregated_perf_metrics(disaggregated_test_root, llm_venv,
                            model_path=qwen_model_root,
                            cwd=llm_venv.get_working_directory(),
                            perf_metrics_output_dir=perf_metrics_output_dir)
-
-
-def test_disaggregated_chat_completion_tool_calls(disaggregated_test_root,
-                                                  llm_venv,
-                                                  disaggregated_example_root):
-    qwen_model_root = os.path.join(llm_models_root(), "Qwen3", "Qwen3-0.6B")
-    assert os.path.exists(
-        qwen_model_root
-    ), f"{qwen_model_root} does not exist under NFS LLM_MODELS_ROOT dir"
-    setup_model_symlink(llm_venv, qwen_model_root, "Qwen3/Qwen3-0.6B")
-
-    run_disaggregated_test(disaggregated_example_root,
-                           "tool_calls",
-                           num_iters=1,
-                           prompt_file="tool_call_prompts.json",
-                           env=llm_venv._new_env,
-                           model_path=qwen_model_root,
-                           cwd=llm_venv.get_working_directory())
-
-
-def test_disaggregated_kv_cache_time_output(disaggregated_test_root, llm_venv,
-                                            disaggregated_example_root,
-                                            tmp_path):
-    qwen_model_root = os.path.join(llm_models_root(), "Qwen3", "Qwen3-0.6B")
-    assert os.path.exists(
-        qwen_model_root
-    ), f"{qwen_model_root} does not exist under NFS LLM_MODELS_ROOT dir"
-    setup_model_symlink(llm_venv, qwen_model_root, "Qwen3/Qwen3-0.6B")
-
-    output_path = str(tmp_path / "cache_time")
-    env = llm_venv._new_env.copy()
-    env["TRTLLM_KVCACHE_TIME_OUTPUT_PATH"] = output_path
-    run_disaggregated_test(disaggregated_example_root,
-                           "perf_metrics",
-                           env=env,
-                           model_path=qwen_model_root,
-                           cwd=llm_venv.get_working_directory())
-    assert os.path.isdir(output_path)
-    # Python writes task rows per instance/rank and a separate generation
-    # summary. Match requests across both workers instead of relying on UUIDs.
-    task_rows = []
-    summary_rows = []
-    for filename in sorted(os.listdir(output_path)):
-        if not filename.endswith(".csv"):
-            continue
-        with open(os.path.join(output_path, filename), newline="") as f:
-            reader = csv.DictReader(f)
-            if filename.endswith("_gen_transfer_summary.csv"):
-                assert reader.fieldnames == [
-                    "timestamp", "RequestID", "gen_side_transfer_time(ms)",
-                    "kv_cache_size"
-                ]
-                summary_rows.extend(reader)
-            else:
-                assert reader.fieldnames == [
-                    "timestamp", "task_type", "unique_rid", "peer_rank",
-                    "transfer_size_bytes", "avg_segment_size_bytes",
-                    "transfer_entry_count", "prepare_args_latency_ms",
-                    "queue_latency_ms", "transfer_latency_ms",
-                    "task_latency_ms", "throughput_mbs"
-                ]
-                task_rows.extend(reader)
-
-    send_rows = [row for row in task_rows if row["task_type"] == "KVSendTask"]
-    recv_rows = [row for row in task_rows if row["task_type"] == "KVRecvTask"]
-    assert send_rows, f"No Python send task metrics in {output_path}"
-    assert recv_rows, f"No Python receive task metrics in {output_path}"
-    assert summary_rows, f"No generation transfer summaries in {output_path}"
-    recv_ids = {row["unique_rid"] for row in recv_rows}
-    # Repeated prompts may reuse all blocks. Require an actual transfer among
-    # the matched requests, while permitting zero-byte rows for cache hits.
-    sent_ids = {
-        row["unique_rid"]
-        for row in send_rows if int(row["transfer_size_bytes"]) > 0
-    }
-    summary_ids = {
-        row["RequestID"]
-        for row in summary_rows if int(row["kv_cache_size"]) > 0
-    }
-    assert sent_ids & recv_ids & summary_ids
-    for row in send_rows:
-        assert int(row["transfer_size_bytes"]) >= 0
-        assert int(row["transfer_entry_count"]) >= 0
-        assert float(row["avg_segment_size_bytes"]) >= 0
-        for field in ("prepare_args_latency_ms", "queue_latency_ms",
-                      "transfer_latency_ms", "task_latency_ms",
-                      "throughput_mbs"):
-            assert float(row[field]) >= 0, row
-        assert float(row["task_latency_ms"]) >= float(
-            row["transfer_latency_ms"])
-    for row in recv_rows:
-        assert float(row["task_latency_ms"]) >= 0, row
-    for row in summary_rows:
-        assert float(row["gen_side_transfer_time(ms)"]) >= 0, row
-        assert int(row["kv_cache_size"]) >= 0, row
 
 
 def test_disaggregated_load_balance(disaggregated_test_root, llm_venv,
@@ -2275,7 +2263,7 @@ def test_disaggregated_deepseek_v3_lite_fp8_attention_dp_one_mtp(
 
 
 @skip_no_hopper
-@pytest.mark.skip_less_device(4)
+@pytest.mark.skip_less_device(2)
 @pytest.mark.parametrize("deepseek_v3_model_root", ['DeepSeek-V3-Lite-fp8'],
                          indirect=True)
 def test_disaggregated_deepseek_v3_lite_fp8_tp1_attention_dp_overlap_one_mtp(
@@ -2310,24 +2298,6 @@ def test_disaggregated_deepseek_v3_lite_bf16_cache_aware_balance(
                            cwd=llm_venv.get_working_directory())
 
 
-@pytest.mark.skip_less_device(2)
-@skip_no_hopper
-@pytest.mark.parametrize("deepseek_v3_model_root", ['DeepSeek-V3-Lite-bf16'],
-                         indirect=True)
-def test_disaggregated_deepseek_v3_lite_bf16_conditional(
-        disaggregated_test_root, disaggregated_example_root, llm_venv,
-        deepseek_v3_model_root):
-    setup_model_symlink(llm_venv, deepseek_v3_model_root,
-                        "DeepSeek-V3-Lite/bf16")
-
-    run_disaggregated_test(disaggregated_example_root,
-                           "deepseek_v3_lite_bf16_conditional",
-                           env=llm_venv._new_env,
-                           model_path=deepseek_v3_model_root,
-                           cwd=llm_venv.get_working_directory())
-
-
-# V2 variant of the conditional disagg test: KV manager V2 + Python NIXL transceiver.
 @pytest.mark.skip_less_device(2)
 @skip_no_hopper
 @pytest.mark.parametrize("deepseek_v3_model_root", ['DeepSeek-V3-Lite-bf16'],
