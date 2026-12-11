@@ -2313,29 +2313,50 @@ def test_last_notice_reaches_a_socket_follower_before_close(monkeypatch, complet
     comm.Free.assert_not_called()
 
 
+@pytest.mark.parametrize("noticed", [True, False], ids=["noticed", "no_notice"])
 @pytest.mark.parametrize("met", [True, False], ids=["met", "unmet"])
-def test_a_zeromq_follower_that_misses_teardown_ends_the_world(monkeypatch, met) -> None:
+def test_a_zeromq_follower_that_misses_teardown_ends_the_world(monkeypatch, met, noticed) -> None:
     """ZeroMqQueue reports no delivery, and its close sends a queued notice only within its linger:
     only the meeting shows that a follower had its last notice. So a completed loop's ranks meet
-    before any queue closes. If not every rank arrives, the leader fails the loop with
+    before any queue closes. If not every rank arrives once a notice went out (here the one that
+    carries the shutdown request, still queued at teardown), the leader fails the loop with
     IdleNotificationUndelivered, and the executor's rank-crash kill ends a world in which the
-    follower may still wait. Fail-before: a ZeroMqQueue group never met, and its leader's loop
-    ended as completed."""
+    follower may still wait. A loop that sent no notice (its shutdown came in an ordinary count)
+    left no follower waiting for one: the missed meeting is only logged. Fail-before: a
+    ZeroMqQueue group never met, and its leader's loop ended as completed; then a missed meeting
+    ended the world even when no notice had gone out."""
     from tensorrt_llm._torch.pyexecutor import idle_notification_runtime as runtime
+    from tensorrt_llm.logger import logger
 
     monkeypatch.setattr(runtime, "_REMOTE_MEET_S", 0.05)
-    _, _, _, comm, executor = _held_notice_group(monkeypatch, met=met)
+    warning = Mock()
+    monkeypatch.setattr(logger, "warning", warning)
+    _, _, queues, comm, executor = _held_notice_group(monkeypatch, met=met)
     worker = IdleNotificationRuntime(comm, None).worker(executor)
-    if met:
+    escalates = noticed and not met
+    with (
+        pytest.raises(runtime.IdleNotificationUndelivered, match=r"followers \[1\]")
+        if escalates
+        else nullcontext()
+    ):
         with worker:
+            if noticed:
+                notification = executor.request_broadcaster.idle_notification
+                notification.count(0, [], Mock(side_effect=[-1]), lambda: ["shutdown"])
+                assert queues[0].pending == [(0, True, 1)]
             executor._event_loop_completed = True
-    else:
-        with pytest.raises(runtime.IdleNotificationUndelivered, match=r"followers \[1\]"):
-            with worker:
-                executor._event_loop_completed = True
     assert comm.Ibarrier.call_count == 1
     comm.Free.assert_not_called()
     assert len(runtime._UNMET_MEETINGS) == int(not met)
+    missed = [call.args[0] for call in warning.call_args_list if "reached teardown" in call.args[0]]
+    assert missed == (
+        []
+        if met
+        else [
+            "MPI idle notification: not every rank reached teardown within 0.05 s; closing "
+            "without waiting further"
+        ]
+    )
 
 
 @pytest.mark.parametrize("completed", [True, False], ids=["completed", "failed"])
@@ -2351,8 +2372,11 @@ def test_teardown_never_frees_the_group_communicator(monkeypatch, completed, met
     _, _, _, comm, executor = _held_notice_group(monkeypatch, met=met)
     worker = IdleNotificationRuntime(comm, None).worker(executor)
     if completed and not met:
+        # After a notice, a missed meeting fails the loop: that path frees nothing either.
         with pytest.raises(runtime.IdleNotificationUndelivered):
             with worker:
+                notification = executor.request_broadcaster.idle_notification
+                notification.count(0, [], Mock(side_effect=[-1]), lambda: ["shutdown"])
                 executor._event_loop_completed = True
     else:
         with worker:

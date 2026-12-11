@@ -2079,12 +2079,16 @@ class IdleNotificationRuntime:
         # with RDMA or ZeroMqQueue followers, which every rank knows from the
         # agreed setups.
         meet = False
+        # Whether the leader has put a notice on its ZeroMqQueues: before the
+        # first, no follower of those queues can be waiting for one.
+        noticed = False
 
         def check_owner() -> None:
             if threading.get_ident() != owner:
                 raise RuntimeError("Idle notification socket used from another thread")
 
         def send(notice: Notice) -> None:
+            nonlocal noticed
             check_owner()
             # A group's remote followers use their own channels, so with a wake
             # group there are no ZeroMqQueue senders.
@@ -2098,6 +2102,7 @@ class IdleNotificationRuntime:
                 record = remote_wake.notice_record(*notice)
                 for _, channel, key in direct:
                     channel.send(remote_wake.seal(key, record))
+            noticed = noticed or bool(senders)
             for queue in senders:
                 queue.put(notice)
             if node_group is not None:
@@ -2470,8 +2475,10 @@ class IdleNotificationRuntime:
                 ]
             # A queue's close sends what is queued only within its bounded linger, and
             # ZeroMqQueue reports no delivery: without the meeting, no follower of a
-            # completed loop's queues is confirmed.
-            if completed and not met:
+            # completed loop's queues is confirmed once a notice went out on them. A
+            # loop that sent none (its shutdown came in an ordinary count) left no
+            # follower waiting for one.
+            if completed and not met and noticed:
                 unconfirmed += zmq_followers
             for channel in [entry[1] for entry in direct] + (
                 [direct_in[0]] if direct_in is not None else []
