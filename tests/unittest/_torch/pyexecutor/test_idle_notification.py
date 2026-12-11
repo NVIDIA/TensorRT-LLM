@@ -2315,6 +2315,54 @@ def test_partial_worker_setup_closes_queues_without_collective_cleanup(monkeypat
     comm.Free.assert_not_called()
 
 
+@pytest.mark.parametrize("close_fails", [False, True])
+@pytest.mark.parametrize("rank", [0, 1])
+def test_a_setup_step_that_raises_closes_the_links_set_up_before_it(
+    monkeypatch, rank, close_fails
+) -> None:
+    """RDMA serves followers 1 and 2, then the TCP setup for follower 3 raises (its gather fails,
+    say). The links that the setups agreed on are held only by the call until it returns them, so
+    the raise closes each one, once, on the leader and on a follower, and the error goes on. A
+    close that fails (the first link's, with ``close_fails``) is logged and the next link still
+    closes, and the setup's own error is the one that goes on. Fail-before: nothing closed the
+    RDMA links; and then a close that failed left the next link open and replaced the error."""
+    from tensorrt_llm._torch.pyexecutor import idle_notification_runtime as runtime
+    from tensorrt_llm.logger import logger
+
+    closed = []
+
+    def channel(follower: int) -> SimpleNamespace:
+        def close() -> None:
+            closed.append(follower)
+            if close_fails and len(closed) == 1:
+                raise OSError(errno.EIO, "the queue pair's destroy failed")
+
+        return SimpleNamespace(close=close)
+
+    tiers = [runtime.WakeTier.REMOTE] * 4
+    worker = IdleNotificationRuntime(SimpleNamespace(), "192.0.2.1", tiers, remote=("rdma", "tcp"))
+
+    def setup_rdma(this_rank, remaining):
+        if this_rank == 0:
+            return [(1, channel(1), b"key"), (2, channel(2), b"key")], {3: "not-fabric"}
+        return (channel(this_rank), b"key"), {3: "not-fabric"}
+
+    warning = Mock()
+    monkeypatch.setattr(logger, "warning", warning)
+    monkeypatch.setattr(worker, "_setup_rdma", setup_rdma)
+    monkeypatch.setattr(
+        worker, "_setup_tcp", Mock(side_effect=RuntimeError("the TCP setup's gather failed"))
+    )
+    with pytest.raises(RuntimeError, match="gather failed"):
+        worker._connect_followers(rank, [1, 2, 3])
+    assert closed == ([1, 2] if rank == 0 else [1])
+    assert [call.args[0] for call in warning.call_args_list] == (
+        ["MPI idle notification: a link's close ([Errno 5] the queue pair's destroy failed)"]
+        if close_fails
+        else []
+    )
+
+
 @pytest.mark.parametrize("completed", [False, True])
 def test_worker_context_exception_uses_actual_loop_completion(monkeypatch, completed) -> None:
     """An exception out of the executor's body tears down as the loop actually ended: a loop
