@@ -6,11 +6,9 @@
 from __future__ import annotations
 
 import errno
-import hashlib
 import ipaddress
 import json
 import os
-import pickle  # nosec B403
 import socket
 import threading
 import time
@@ -409,20 +407,25 @@ def _zmq_queue_limits() -> dict[int, int]:
     frame therefore holds every legitimate backlog. The largest legitimate
     frame is the hello or a notice with a count of at most
     NODE_NOTICE_MAX_COUNT and an epoch within 64 bits (it advances once per
-    notice), pickled and signed as ZeroMqQueue does. ZeroMQ disconnects a peer
+    notice), as ZeroMqQueue encodes it for ``put``. ZeroMQ disconnects a peer
     whose frame is larger before buffering it. The leader never reads its own
     queues, so there the same limits bound what a peer at a follower's address
     could queue.
     """
     import zmq
 
-    from tensorrt_llm.executor.ipc import _PICKLE_PROTOCOL
+    from tensorrt_llm.executor.ipc import ZeroMqQueue
 
+    # ZeroMqQueue's own encoding, on a queue that opens no socket: a frame's length does not
+    # depend on the key's value.
+    encoding = ZeroMqQueue.__new__(ZeroMqQueue)
+    encoding.use_hmac_encryption = True
+    encoding.hmac_key = b"\0"
     largest = max(
-        len(pickle.dumps(frame, _PICKLE_PROTOCOL))
+        len(encoding._prepare_data(frame))
         for frame in (_ZMQ_HELLO, (2**64 - 1, True, NODE_NOTICE_MAX_COUNT))
     )
-    return {zmq.RCVHWM: 1, zmq.MAXMSGSIZE: largest + hashlib.sha256().digest_size}
+    return {zmq.RCVHWM: 1, zmq.MAXMSGSIZE: largest}
 
 
 def _error_name(error: OSError) -> str:

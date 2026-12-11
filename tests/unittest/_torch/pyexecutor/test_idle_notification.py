@@ -1868,8 +1868,6 @@ def test_a_fatal_leaders_shutdown_reaches_a_peer_that_holds_or_finished_its_requ
 def test_worker_owns_transport_and_never_frees_communicator_on_failure(monkeypatch, clean) -> None:
     import zmq
 
-    from tensorrt_llm.executor import ipc
-
     queues = []
 
     from tensorrt_llm._torch.pyexecutor.idle_notification_runtime import _ZMQ_HELLO
@@ -1888,7 +1886,7 @@ def test_worker_owns_transport_and_never_frees_communicator_on_failure(monkeypat
         def close(self) -> None:
             self.closed = True
 
-    monkeypatch.setattr(ipc, "ZeroMqQueue", Queue)
+    _fake_zmq_queue(monkeypatch, Queue)
     comm = SimpleNamespace(
         allgather=Mock(return_value=[None, None]),
         gather=Mock(return_value=None),
@@ -1923,6 +1921,20 @@ def _check_queue_limits(socket_options) -> None:
     assert socket_options == _zmq_queue_limits()
 
 
+def _fake_zmq_queue(monkeypatch, fake) -> None:
+    """Put ``fake`` in ZeroMqQueue's place for this test's transport.
+
+    The queues' limits (_zmq_queue_limits) come from ZeroMqQueue's own encoding, which a fake does
+    not have, so they are taken from the real class first and kept.
+    """
+    from tensorrt_llm._torch.pyexecutor import idle_notification_runtime as runtime
+    from tensorrt_llm.executor import ipc
+
+    limits = runtime._zmq_queue_limits()
+    monkeypatch.setattr(runtime, "_zmq_queue_limits", lambda: dict(limits))
+    monkeypatch.setattr(ipc, "ZeroMqQueue", fake)
+
+
 @pytest.mark.parametrize("phase", ["hello", "notice", "silent", "flood"])
 def test_a_follower_drops_frames_that_fail_its_queue_hmac_check(monkeypatch, phase) -> None:
     """A frame that fails the follower's ZeroMqQueue HMAC check, at setup or in a parked
@@ -1935,7 +1947,6 @@ def test_a_follower_drops_frames_that_fail_its_queue_hmac_check(monkeypatch, pha
     from queue import Empty
 
     from tensorrt_llm._torch.pyexecutor import idle_notification_runtime as runtime
-    from tensorrt_llm.executor import ipc
     from tensorrt_llm.logger import logger
 
     forged = RuntimeError(runtime._ZMQ_HMAC_FAILURE)
@@ -1970,7 +1981,7 @@ def test_a_follower_drops_frames_that_fail_its_queue_hmac_check(monkeypatch, pha
         def close(self) -> None:
             pass
 
-    monkeypatch.setattr(ipc, "ZeroMqQueue", Queue)
+    _fake_zmq_queue(monkeypatch, Queue)
     monkeypatch.setattr(runtime, "_REMOTE_HELLO_S", 0.2)
     warning, info = Mock(), Mock()
     monkeypatch.setattr(logger, "warning", warning)
@@ -2015,13 +2026,35 @@ def test_a_follower_drops_frames_that_fail_its_queue_hmac_check(monkeypatch, pha
         assert hello_outcome is None
 
 
-def test_queue_limits_pass_the_largest_frames_and_refuse_one_byte_more() -> None:
+def test_queue_limits_follow_the_queues_own_encoding(monkeypatch) -> None:
+    """The frame limit is the largest frame as ZeroMqQueue itself encodes it for put(), so an
+    encoding that grows (a longer signature, a header) moves the limit with it. Fail-before: the
+    limit was its own copy of the encoding (the pickled frame and a SHA-256 digest), which did not
+    move, so the leader's hello would no longer fit and notification would be off on a ZeroMqQueue
+    group."""
+    import zmq
+
+    from tensorrt_llm._torch.pyexecutor import idle_notification_runtime as runtime
+    from tensorrt_llm.executor import ipc
+
+    before = runtime._zmq_queue_limits()[zmq.MAXMSGSIZE]
+    encode = ipc.ZeroMqQueue._prepare_data
+    monkeypatch.setattr(
+        ipc.ZeroMqQueue, "_prepare_data", lambda self, obj: encode(self, obj) + bytes(16)
+    )
+    assert runtime._zmq_queue_limits() == {zmq.RCVHWM: 1, zmq.MAXMSGSIZE: before + 16}
+
+
+@pytest.mark.parametrize("grown", [0, 16])
+def test_queue_limits_pass_the_largest_frames_and_refuse_one_byte_more(monkeypatch, grown) -> None:
     """The limits hold the hello and the largest notice the leader sends, over real queues set up
     as the runtime sets them up, and nothing larger: a peer the follower's queue accepts later is
     disconnected for a frame one byte over the largest frame the leader's queue puts on the wire
-    (measured by the queue's own framing, not by the limits), before the frame is queued. Every
-    send is bounded, and every socket opened so far closes whichever step fails. Fail-before:
-    without the limits, that frame reached the follower's queue."""
+    (measured by the queue's own framing, not by the limits), before the frame is queued. With an
+    encoding that grows by ``grown`` bytes, the limits grow with it and the same frames pass.
+    Every send is bounded, and every socket opened so far closes whichever step fails.
+    Fail-before: without the limits, that frame reached the follower's queue; with limits copied
+    from the encoding ("16"), the leader's frames were over them."""
     from queue import Empty
 
     import zmq
@@ -2029,6 +2062,16 @@ def test_queue_limits_pass_the_largest_frames_and_refuse_one_byte_more() -> None
 
     from tensorrt_llm._torch.pyexecutor import idle_notification_runtime as runtime
     from tensorrt_llm.executor import ipc
+
+    if grown:
+        # ZeroMqQueue's encoding grows: each frame gains a trailer, which the parse drops again.
+        encode, parse = ipc.ZeroMqQueue._prepare_data, ipc.ZeroMqQueue._parse_data
+        monkeypatch.setattr(
+            ipc.ZeroMqQueue, "_prepare_data", lambda self, obj: encode(self, obj) + bytes(grown)
+        )
+        monkeypatch.setattr(
+            ipc.ZeroMqQueue, "_parse_data", lambda self, data: parse(self, data[:-grown])
+        )
 
     def close_at_once(end) -> None:
         if end.socket is not None:
@@ -2144,7 +2187,6 @@ def _held_notice_group(monkeypatch, met: bool):
     Returns ``(delivered, trace, queues, comm, executor)``: what reached the follower, the
     meeting's and the queues' closes in order, the leader's queues, its communicator and executor.
     """
-    from tensorrt_llm.executor import ipc
 
     delivered, trace, queues = [], [], []
 
@@ -2161,7 +2203,7 @@ def _held_notice_group(monkeypatch, met: bool):
         trace.append("met")
         return True
 
-    monkeypatch.setattr(ipc, "ZeroMqQueue", open_queue)
+    _fake_zmq_queue(monkeypatch, open_queue)
     comm = SimpleNamespace(
         allgather=Mock(return_value=[None, None]),
         gather=Mock(return_value=[None, ("tcp://192.0.2.2:1234", b"key")]),
@@ -2251,12 +2293,10 @@ def test_teardown_never_frees_the_group_communicator(monkeypatch, completed, met
 
 
 def test_partial_worker_setup_closes_queues_without_collective_cleanup(monkeypatch) -> None:
-    from tensorrt_llm.executor import ipc
-
     receiver = SimpleNamespace(
         address=("tcp://192.0.2.1:1234", b"test-only-authentication"), socket=Mock(), close=Mock()
     )
-    monkeypatch.setattr(ipc, "ZeroMqQueue", Mock(return_value=receiver))
+    _fake_zmq_queue(monkeypatch, Mock(return_value=receiver))
     comm = SimpleNamespace(gather=Mock(side_effect=RuntimeError("setup failed")), Free=Mock())
     executor = SimpleNamespace(
         dist=SimpleNamespace(rank=1),
@@ -2284,7 +2324,6 @@ def test_worker_context_exception_uses_actual_loop_completion(monkeypatch, compl
     import zmq
 
     from tensorrt_llm._torch.pyexecutor.idle_notification_runtime import _ZMQ_HELLO
-    from tensorrt_llm.executor import ipc
 
     receiver = SimpleNamespace(
         address=("tcp://192.0.2.1:1234", b"test-only-authentication"),
@@ -2292,7 +2331,7 @@ def test_worker_context_exception_uses_actual_loop_completion(monkeypatch, compl
         close=Mock(),
         get=Mock(return_value=_ZMQ_HELLO),
     )
-    monkeypatch.setattr(ipc, "ZeroMqQueue", Mock(return_value=receiver))
+    _fake_zmq_queue(monkeypatch, Mock(return_value=receiver))
     comm = SimpleNamespace(
         allgather=Mock(return_value=[None, None]),
         gather=Mock(return_value=None),
@@ -2325,13 +2364,11 @@ def test_worker_context_exception_uses_actual_loop_completion(monkeypatch, compl
 def test_queue_cleanup_error_does_not_skip_peers_normal_collective(monkeypatch) -> None:
     import zmq
 
-    from tensorrt_llm.executor import ipc
-
     first = SimpleNamespace(
         socket=Mock(), put=Mock(), close=Mock(side_effect=zmq.ZMQError(zmq.EINVAL))
     )
     second = SimpleNamespace(socket=Mock(), put=Mock(), close=Mock())
-    monkeypatch.setattr(ipc, "ZeroMqQueue", Mock(side_effect=[first, second]))
+    _fake_zmq_queue(monkeypatch, Mock(side_effect=[first, second]))
     # Each follower's endpoint as its bound queue reports it (the leader screens its port).
     endpoints = [None, ("tcp://192.0.2.2:41001", b"key"), ("tcp://192.0.2.3:41002", b"key")]
     comm = SimpleNamespace(
@@ -3006,7 +3043,6 @@ def test_leader_counts_followers_by_tier_without_naming_a_transport(monkeypatch,
 
 def test_leader_sends_socket_notices_then_one_node_wake(monkeypatch) -> None:
     from tensorrt_llm._torch.pyexecutor import idle_notification_runtime as runtime
-    from tensorrt_llm.executor import ipc
 
     operations = []
     group = _FakeNodeGroup(operations)
@@ -3024,7 +3060,7 @@ def test_leader_sends_socket_notices_then_one_node_wake(monkeypatch) -> None:
         def close(self) -> None:
             operations.append("socket-close")
 
-    monkeypatch.setattr(ipc, "ZeroMqQueue", Queue)
+    _fake_zmq_queue(monkeypatch, Queue)
     node_tier, remote = runtime.WakeTier.NODE, runtime.WakeTier.REMOTE
     # The leader gathers the remote followers' addresses for its route screen, then the
     # endpoints; the screen's verdict is broadcast.
@@ -3817,10 +3853,9 @@ def test_remote_notices_are_authenticated_before_they_are_read(case) -> None:
 @pytest.mark.parametrize("size", [2, 4])
 def test_remote_followers_read_their_own_tcp_channel(monkeypatch, size) -> None:
     from tensorrt_llm._torch.pyexecutor import idle_notification_runtime as runtime
-    from tensorrt_llm.executor import ipc
 
     # Every follower is on another node; no ZeroMqQueue may be created.
-    monkeypatch.setattr(ipc, "ZeroMqQueue", Mock(side_effect=AssertionError("ZeroMqQueue used")))
+    _fake_zmq_queue(monkeypatch, Mock(side_effect=AssertionError("ZeroMqQueue used")))
     fabric = _FakeNiql()
     _use_fake_niql(monkeypatch, fabric)
     world = _ThreadWorld(size)
@@ -4004,10 +4039,9 @@ def test_zeromq_queue_screens_the_leaders_route_before_any_queue_opens(monkeypat
     screens that route as the TCP path does. A refused route leaves every rank on the
     existing wait before any queue opens. Fail-before: the leader dialled it unscreened."""
     from tensorrt_llm._torch.pyexecutor import idle_notification_runtime as runtime
-    from tensorrt_llm.executor import ipc
     from tensorrt_llm.logger import logger
 
-    monkeypatch.setattr(ipc, "ZeroMqQueue", Mock(side_effect=AssertionError("ZeroMqQueue used")))
+    _fake_zmq_queue(monkeypatch, Mock(side_effect=AssertionError("ZeroMqQueue used")))
     info = Mock()
     monkeypatch.setattr(logger, "info", info)
     screened = []
@@ -4046,13 +4080,11 @@ def test_zeromq_queue_screens_the_leaders_dial_by_the_port_the_queue_took(monkey
     device. So the leader screens each queue again by the port it took, before it opens its own
     queue to it. Fail-before: the leader opened a queue to follower 2 and dialed it."""
     from tensorrt_llm._torch.pyexecutor import idle_notification_runtime as runtime
-    from tensorrt_llm.executor import ipc
     from tensorrt_llm.logger import logger
 
     boxes, made = {}, []
-    monkeypatch.setattr(
-        ipc,
-        "ZeroMqQueue",
+    _fake_zmq_queue(
+        monkeypatch,
         lambda address, is_server, name, socket_options: _ThreadQueue(
             address, is_server, name, socket_options, boxes=boxes, made=made
         ),
@@ -4161,13 +4193,11 @@ def test_a_zeromq_queue_that_is_not_proven_keeps_every_rank_on_the_existing_wait
     import zmq
 
     from tensorrt_llm._torch.pyexecutor import idle_notification_runtime as runtime
-    from tensorrt_llm.executor import ipc
     from tensorrt_llm.logger import logger
 
     boxes, made = {}, []
-    monkeypatch.setattr(
-        ipc,
-        "ZeroMqQueue",
+    _fake_zmq_queue(
+        monkeypatch,
         lambda address, is_server, name, socket_options: _ThreadQueue(
             address,
             is_server,
@@ -4230,7 +4260,6 @@ def test_a_zeromq_queue_that_is_not_proven_keeps_every_rank_on_the_existing_wait
 @pytest.mark.parametrize("failure", ["listen", "connect"])
 def test_one_remote_setup_failure_keeps_zeromq_queue_on_every_rank(monkeypatch, failure) -> None:
     from tensorrt_llm._torch.pyexecutor import idle_notification_runtime as runtime
-    from tensorrt_llm.executor import ipc
     from tensorrt_llm.logger import logger
 
     boxes = {}
@@ -4259,7 +4288,7 @@ def test_one_remote_setup_failure_keeps_zeromq_queue_on_every_rank(monkeypatch, 
         def close(self) -> None:
             pass
 
-    monkeypatch.setattr(ipc, "ZeroMqQueue", Queue)
+    _fake_zmq_queue(monkeypatch, Queue)
     monkeypatch.setattr(runtime, "_REMOTE_SETUP_S", 1.0)
     info = Mock()
     monkeypatch.setattr(logger, "info", info)
@@ -4359,9 +4388,7 @@ def test_remote_zmq_selection_keeps_zeromq_queue(monkeypatch) -> None:
         def close(self) -> None:
             pass
 
-    from tensorrt_llm.executor import ipc
-
-    monkeypatch.setattr(ipc, "ZeroMqQueue", Queue)
+    _fake_zmq_queue(monkeypatch, Queue)
     comm = SimpleNamespace(
         allgather=Mock(return_value=[None, None]),
         gather=Mock(side_effect=[[None, "192.0.2.2"], [None, endpoint]]),
@@ -6305,9 +6332,8 @@ def test_the_leader_connects_to_each_tcp_follower_from_its_own_card_on_its_rail(
     the VRF), else from the source the main routing table picks, which the screen judges."""
     from tensorrt_llm._torch.pyexecutor import idle_notification_runtime as runtime
     from tensorrt_llm._torch.pyexecutor import remote_wake
-    from tensorrt_llm.executor import ipc
 
-    monkeypatch.setattr(ipc, "ZeroMqQueue", Mock(side_effect=AssertionError("ZeroMqQueue used")))
+    _fake_zmq_queue(monkeypatch, Mock(side_effect=AssertionError("ZeroMqQueue used")))
     fabric = _FakeNiql()
     _use_fake_niql(monkeypatch, fabric)
     rails = _rail_cards()
@@ -6368,10 +6394,9 @@ def test_a_leader_without_a_card_on_a_followers_rail_never_dials_it(monkeypatch)
     and the group keeps the existing wait."""
     from tensorrt_llm._torch.pyexecutor import idle_notification_runtime as runtime
     from tensorrt_llm._torch.pyexecutor import remote_wake
-    from tensorrt_llm.executor import ipc
     from tensorrt_llm.logger import logger
 
-    monkeypatch.setattr(ipc, "ZeroMqQueue", Mock(side_effect=AssertionError("ZeroMqQueue used")))
+    _fake_zmq_queue(monkeypatch, Mock(side_effect=AssertionError("ZeroMqQueue used")))
     fabric = _FakeNiql()
     _use_fake_niql(monkeypatch, fabric)
     monkeypatch.setattr(remote_wake, "topology", lambda *args, **kwargs: _rail_cards())
@@ -6993,7 +7018,6 @@ def test_one_rdma_follower_and_one_tcp_follower_share_a_group(monkeypatch) -> No
 
 def test_a_refused_leader_path_keeps_the_existing_wait_not_zeromq_queue(monkeypatch) -> None:
     from tensorrt_llm._torch.pyexecutor import idle_notification_runtime as runtime
-    from tensorrt_llm.executor import ipc
     from tensorrt_llm.logger import logger
 
     fabric = _FakeNiql(reasons={2: "not-fabric"})
@@ -7001,7 +7025,7 @@ def test_a_refused_leader_path_keeps_the_existing_wait_not_zeromq_queue(monkeypa
     monkeypatch.setattr(
         runtime.remote_wake, "refused_egress", Mock(return_value="default-route on front0")
     )
-    monkeypatch.setattr(ipc, "ZeroMqQueue", Mock(side_effect=AssertionError("ZeroMqQueue used")))
+    _fake_zmq_queue(monkeypatch, Mock(side_effect=AssertionError("ZeroMqQueue used")))
     info = Mock()
     monkeypatch.setattr(logger, "info", info)
     world = _ThreadWorld(3)
@@ -8167,9 +8191,8 @@ def _run_pin_pair(
     """
     from tensorrt_llm._torch.pyexecutor import idle_notification_runtime as runtime
     from tensorrt_llm._torch.pyexecutor import remote_wake
-    from tensorrt_llm.executor import ipc
 
-    monkeypatch.setattr(ipc, "ZeroMqQueue", Mock(side_effect=AssertionError("ZeroMqQueue used")))
+    _fake_zmq_queue(monkeypatch, Mock(side_effect=AssertionError("ZeroMqQueue used")))
     fabric = _FakeNiql(pins=pins, no_ports=no_ports)
     _use_fake_niql(monkeypatch, fabric)
     followers = followers or {1: ("mlx5_0", "ib_p1r1")}
@@ -8804,9 +8827,8 @@ def _run_measured_pair(
     it starts to serve. ``tcp_refused`` refuses TCP domains on those addresses (the fake's)."""
     from tensorrt_llm._torch.pyexecutor import idle_notification_runtime as runtime
     from tensorrt_llm._torch.pyexecutor import remote_wake
-    from tensorrt_llm.executor import ipc
 
-    monkeypatch.setattr(ipc, "ZeroMqQueue", Mock(side_effect=AssertionError("ZeroMqQueue used")))
+    _fake_zmq_queue(monkeypatch, Mock(side_effect=AssertionError("ZeroMqQueue used")))
     fabric = _FakeNiql(tcp_refused=tcp_refused)
     _use_fake_niql(monkeypatch, fabric)
     rails = _topology(_card("mlx5_0", address="127.0.0.1", netdevs=("ib0",)), choice="mlx5_0")
