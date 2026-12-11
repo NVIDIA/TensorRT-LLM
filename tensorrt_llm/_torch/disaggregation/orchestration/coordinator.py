@@ -2494,7 +2494,8 @@ class DisaggTransferCoordinator:
         timeout, or for a ring alone without either. Mirrors
         ``check_transfer_timeouts``: a context send that still waits for its peer
         is exempt until the peer-wait cap, and its clock otherwise starts when
-        the peer is ready.
+        the peer is ready. The wait counts from a clock read after the scan, so
+        time the scan took (a descheduled thread's, say) is not waited again.
         """
         if (
             self._legacy_retire_retry
@@ -2533,7 +2534,7 @@ class DisaggTransferCoordinator:
                 return True, None
             if timeout_s is not None and req.py_kv_transfer_start_time is not None:
                 deadlines.append(req.py_kv_transfer_start_time + timeout_s)
-        return False, _seconds_until_first(deadlines, now)
+        return False, _seconds_until_first(deadlines, time.monotonic())
 
 
 class NoopDisaggCoordinator(DisaggTransferCoordinator):
