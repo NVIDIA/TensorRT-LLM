@@ -191,10 +191,13 @@ def _reduce_k_sum(st, row_sum):
 @cute.jit
 def _store_smoothing_factors(st, ga_diag, gk_diag, m, sa, nq_f, nk_f, live, record, write_record):
     """Thread tidx < 128: compute smoothing factors via common.expmath.smoothing_factors, publish them into shared
-    arrays (sTau, sD, sE, sE2, sLam) and write the record."""
+    arrays (sTau, sD, sE, sE2, sLam) and write the record. Zeroes sD (the Gk Gram scale) whenever centered K variance
+    collapses to FP32 cancellation noise so the entire covariance row and column stay zero."""
     d_bits, d_q, inv_bits, d_k = smoothing_factors(ga_diag, gk_diag, m, sa, nq_f, nk_f, live)
+    k_var = gk_diag - (sa + sa) * m + nk_f * m * m
+    k_gram = Float32(cutlass.select_(k_var > gk_diag * Float32(1.0e-6), d_k, Float32(0.0)))
     st.sTau[st.tidx] = d_q
-    st.sD[st.tidx] = d_k
+    st.sD[st.tidx] = k_gram
     st.sE[st.tidx] = m
     st.sE2[st.tidx] = sa
     st.sLam[st.tidx] = m * d_k

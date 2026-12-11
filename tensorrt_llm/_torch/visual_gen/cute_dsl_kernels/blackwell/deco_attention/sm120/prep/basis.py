@@ -355,8 +355,10 @@ def channel_factors(st, has_rows: cutlass.Constexpr, k_mean_p, bh, record, write
             nk_f = Float32(1.0)
             live = Int32(1)
         d_bits, d_q, inv_bits, d_k = smoothing_factors(ga_diag, gk_diag, m, sa, nq_f, nk_f, live)
+        k_var = gk_diag - (sa + sa) * m + nk_f * m * m
+        k_gram = Float32(cutlass.select_(k_var > gk_diag * Float32(1.0e-6), d_k, zero))
         cute.arch.store(sptr(Float32, fact + FACT_D), d_q)
-        cute.arch.store(sptr(Float32, fact + FACT_INV_D), d_k)
+        cute.arch.store(sptr(Float32, fact + FACT_INV_D), k_gram)
         cute.arch.store(sptr(Float32, fact + FACT_MEAN), m)
         cute.arch.store(sptr(Float32, fact + FACT_SUM), sa)
         cute.arch.store(sptr(Float32, fact + FACT_CENTER), m * d_k)

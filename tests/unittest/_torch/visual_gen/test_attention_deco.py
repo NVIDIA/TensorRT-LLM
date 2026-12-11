@@ -2008,8 +2008,9 @@ def test_deco_mxfp8_qk_and_wide_nvfp4(require_deco_kernels) -> None:
             err = float((o_mc[:, q_tile].float() - ref_mc[:, q_tile]).norm() / ref_mc[:, q_tile].norm())
             assert err < limit, f"cluster_m=2 {qk_dtype} {rank} tile {q_tile}: {err}"
 
-    # 5. Edge blocks on MXFP8: all-zero Q, mid-range [2^24, 2^27) anchor Q=K=1500, and far-anchor
-    # constant Q = K = 8192 all stay finite and match uniform V.
+    # 5. Edge blocks on MXFP8: all-zero Q, far-anchor constant Q = K = 8192, and a two-tile
+    # mid-range anchor test (67,108,880 vs 67,108,888 in [2^26, 2^27) with V = 1 vs 0) whose
+    # exact weight 1/257 distinguishes FAR_ANCHOR_LOG2 = 2^16 from the old 2^27 path (1/17).
     v_nc = (torch.randn((1, 512, 2, 128), device=device) + 1.0).bfloat16()
     v_unif = v_nc.float().mean(dim=1, keepdim=True).expand_as(v_nc)
     ws_edge = torch.empty(
@@ -2019,7 +2020,6 @@ def test_deco_mxfp8_qk_and_wide_nvfp4(require_deco_kernels) -> None:
     )
     for q_edge, k_edge in (
         (torch.zeros_like(v_nc), torch.randn_like(v_nc)),
-        (torch.full_like(v_nc, 1500.0), torch.full_like(v_nc, 1500.0)),
         (torch.full_like(v_nc, 8192.0), torch.full_like(v_nc, 8192.0)),
     ):
         o_edge = torch.empty_like(v_nc)
@@ -2028,6 +2028,26 @@ def test_deco_mxfp8_qk_and_wide_nvfp4(require_deco_kernels) -> None:
         )
         assert torch.isfinite(o_edge).all()
         assert float((o_edge.float() - v_unif).norm() / v_unif.norm()) < 0.02
+
+    from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.blackwell.deco_attention.inputs import (
+        hadamard,
+    )
+
+    h128 = hadamard(device).float()
+    u_even = (h128[:, 0] + h128[:, 1]) * 0.5
+    u_odd = (h128[:, 32] - h128[:, 33]) * 0.5
+    q_m6 = (4096.0 * u_even + 1.0 * u_odd).view(1, 1, 1, 128).expand(1, 256, 1, 128).contiguous().bfloat16()
+    k_m6 = torch.empty((1, 256, 1, 128), device=device, dtype=torch.bfloat16)
+    k_m6[:, :128] = (2048.0 * u_even + 2.0 * u_odd).bfloat16()
+    k_m6[:, 128:] = (2048.0 * u_even + 3.0 * u_odd).bfloat16()
+    v_m6 = torch.zeros((1, 256, 1, 128), device=device, dtype=torch.bfloat16)
+    v_m6[:, :128] = 1.0
+    o_m6 = torch.empty_like(v_m6)
+    deco_attention.attention(
+        deco_attention.prepare(q_m6, k_m6, v_m6, ws_edge, "fp8", (0, 0), qk="mxfp8"), o_m6
+    )
+    assert torch.isfinite(o_m6).all()
+    assert abs(float(o_m6.float().mean()) - 1.0 / 257.0) < 1e-3
 
     # 6. Fused qk_smoothing + separate bases: both tagged (mixed-modality sample 1) and untagged
     # (unequal Q/K sample rates via sampled rows, including rank (0, 0)), plus CUDA graph capture.
@@ -2189,3 +2209,42 @@ def test_deco_qk_smoothing_and_separate_bases_all_gpus(require_deco_kernels) -> 
                 err_on = float((out_on.float() - ref_full).norm() / ref_full.norm())
                 assert err_on < 0.5 * err_off, f"unmasked {v_dtype} {rank}: {err_off}->{err_on}"
                 assert err_on < abs_limit, f"unmasked {v_dtype} {rank}: {err_on} >= {abs_limit}"
+
+    # Multi-channel constant-offset K covariance guard: with 64 constant BF16 channels at 241.0 and
+    # 64 unit-variance channels, separate-basis Gk must place zero energy on the constant channels.
+    from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.blackwell.deco_attention.inputs import (
+        hadamard,
+    )
+
+    s_const = 1024
+    q_c = torch.ones((1, s_const, 1, 128), device=device, dtype=torch.bfloat16)
+    k_c = torch.randn((1, s_const, 1, 128), device=device, dtype=torch.bfloat16)
+    v_c = torch.randn((1, s_const, 1, 128), device=device, dtype=torch.bfloat16)
+    k_c[..., :64] = 241.0
+    tags_c = torch.zeros(s_const, dtype=torch.int64, device=device)
+    tags_c[-17:] = 1
+    grams_c, km_c = deco_attention.modality_grams_and_k_mean(
+        q_c, k_c, tags_c, None, q_rows=s_const, k_rows=s_const
+    )
+    ws_c = torch.empty(
+        deco_attention.workspace_size(
+            1, s_const, 1, device, "fp8", (32, 32), bases="separate", qk_smoothing=True
+        ),
+        dtype=torch.uint8,
+        device=device,
+    )
+    ops_c = deco_attention.prepare(
+        q_c,
+        k_c,
+        v_c,
+        ws_c,
+        "fp8",
+        (32, 32),
+        grams=grams_c,
+        bases="separate",
+        qk_smoothing=True,
+        k_mean=km_c,
+    )
+    v_in = (ops_c.basis[0][0, 0] @ hadamard(device).float().t()) / (128.0**0.5)
+    assert float(v_in[:, :64].pow(2).sum()) < 1e-4
+    assert float(v_in[:, 64:].pow(2).sum()) > 31.9
