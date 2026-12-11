@@ -279,13 +279,22 @@ class ZmqControlClient:
                 completion_thread.join(timeout=0.05)
 
 
-def _peek_native_stats(worker: object) -> tuple[list[object], int] | None:
-    """Return (non-destructive stats snapshot, replaceable idle-heartbeat tail count)."""
+def _is_per_rank_dict_entry(entry: object) -> bool:
+    return (
+        isinstance(entry, tuple)
+        and len(entry) == 2
+        and entry[0] == "per_rank_dict"
+        and isinstance(entry[1], dict)
+    )
+
+
+def _peek_native_stats(worker: object) -> tuple[list[object], int, list[object], bool] | None:
+    """Return (snapshot, replaceable idle-heartbeat tail count, raw engine entries, exact_raw)."""
     engine = getattr(worker, "engine", None)
     peek_with_tail = getattr(engine, "_peek_iteration_stats_with_heartbeat_tail", None)
     if callable(peek_with_tail):
-        rows, hb_tail = peek_with_tail()
-        return list(rows), int(hb_tail)
+        rows, hb_tail, raw_entries = peek_with_tail()
+        return list(rows), int(hb_tail), list(raw_entries), True
     peek = getattr(engine, "peek_latest_iteration_stats", None)
     lock = getattr(engine, "stats_lock", None)
     if lock is not None:
@@ -304,7 +313,7 @@ def _peek_native_stats(worker: object) -> tuple[list[object], int] | None:
                     and all(kept is row for kept, row in zip(rows[-count:], previous))
                     else 0
                 )
-                return rows, hb_tail
+                return rows, hb_tail, rows, True
     if callable(peek):
         rows = list(peek())
         hb_tail = 0
@@ -320,8 +329,18 @@ def _peek_native_stats(worker: object) -> tuple[list[object], int] | None:
             and all(kept is row for kept, row in zip(rows[-count:], previous))
         ):
             hb_tail = count
-        return rows, hb_tail
+        return rows, hb_tail, rows, False
     return None
+
+
+def _drain_native_stats(worker: object) -> tuple[list[object], list[object], bool]:
+    """Drain native stats and return (rows, raw_entries, exact_raw)."""
+    fetch_raw = getattr(worker, "_fetch_stats_with_raw_entries", None)
+    if callable(fetch_raw):
+        rows, raw_entries, exact_raw = fetch_raw()
+        return list(rows), list(raw_entries), bool(exact_raw)
+    rows = list(worker.fetch_stats())
+    return rows, rows, False
 
 
 def _read_native_kv_dropped_count(worker: object) -> int | None:
@@ -390,6 +409,7 @@ class ZmqControlServer:
         )
         self._stats: deque[stats_pb2.IterationStats] = deque(maxlen=maxlen)
         self._last_peeked_stats: list[tuple[object, stats_pb2.IterationStats]] = []
+        self._last_peeked_exact_raw: bool = True
         # Native retention is per rank. A pull can contain more rows than the
         # history window, and a partial consume must retain the unread tail.
         self._partial_consume_tail: deque[stats_pb2.IterationStats] = deque()
@@ -704,7 +724,11 @@ class ZmqControlServer:
             self._unread_stats.popleft()
 
     def _promote_evicted_peeked_stats(
-        self, raw_current: list[object], current: list[stats_pb2.IterationStats]
+        self,
+        raw_current: list[object],
+        current: list[stats_pb2.IterationStats],
+        *,
+        exact_raw: bool,
     ) -> None:
         """Move rows evicted from the front of the native buffer into _stats."""
         prev = self._last_peeked_stats
@@ -718,17 +742,17 @@ class ZmqControlServer:
             if prev_raw is first_raw:
                 self._stats.extend(row for _, row in prev[:idx])
                 return
-        # Only fall back to (iter, rank) when peek/drain wrapped an existing row
-        # into a fresh ("per_rank_dict", dict) tuple for pending rank observations.
-        if (
-            isinstance(first_raw, tuple)
-            and len(first_raw) == 2
-            and first_raw[0] == "per_rank_dict"
-            and isinstance(first_raw[1], dict)
-        ):
+        # When either side came from a legacy peek/drain that did not preserve
+        # pre-overlay engine.stats identities, fall back to (iter, rank) if an
+        # observation overlay tuple is present.
+        if not (self._last_peeked_exact_raw and exact_raw):
+            first_wrapped = _is_per_rank_dict_entry(first_raw)
             first_key = (current[0].iter, current[0].rank)
-            for idx, (_, row) in enumerate(prev):
-                if (row.iter, row.rank) == first_key:
+            for idx, (prev_raw, row) in enumerate(prev):
+                if (first_wrapped or _is_per_rank_dict_entry(prev_raw)) and (
+                    row.iter,
+                    row.rank,
+                ) == first_key:
                     self._stats.extend(prev_row for _, prev_row in prev[:idx])
                     return
         self._stats.extend(row for _, row in prev)
@@ -746,16 +770,17 @@ class ZmqControlServer:
         if not request.consume:
             peeked = _peek_native_stats(worker)
             if peeked is not None:
-                peeked_rows, hb_tail = peeked
+                peeked_rows, hb_tail, raw_entries, exact_raw = peeked
                 pending = [
                     iteration_stats_from_native(_as_dict(row, worker._stats_serializer))
                     for row in peeked_rows
                 ]
-                self._promote_evicted_peeked_stats(peeked_rows, pending)
+                self._promote_evicted_peeked_stats(raw_entries, pending, exact_raw=exact_raw)
                 # Exclude replaceable idle-heartbeat tail rows from promotion tracking
                 # so replacing them in-place never promotes stale heartbeats into _stats.
-                paired = list(zip(peeked_rows, pending))
+                paired = list(zip(raw_entries, pending))
                 self._last_peeked_stats = paired[:-hb_tail] if hb_tail > 0 else paired
+                self._last_peeked_exact_raw = exact_raw
                 history: deque[stats_pb2.IterationStats] = deque(
                     (*self._stats, *pending), maxlen=self._stats.maxlen
                 )
@@ -785,12 +810,13 @@ class ZmqControlServer:
 
         stats: list[stats_pb2.IterationStats] = []
         if should_fetch:
-            rows = worker.fetch_stats()
+            rows, raw_entries, exact_raw = _drain_native_stats(worker)
             stats = [
                 iteration_stats_from_native(_as_dict(row, worker._stats_serializer)) for row in rows
             ]
-            self._promote_evicted_peeked_stats(rows, stats)
+            self._promote_evicted_peeked_stats(raw_entries, stats, exact_raw=exact_raw)
             self._last_peeked_stats = []
+            self._last_peeked_exact_raw = True
             self._stats.extend(stats)
             self._unread_stats.extend(stats)
             self._trim_unread_stats(stats)

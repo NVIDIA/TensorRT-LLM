@@ -92,8 +92,40 @@ def test_cancel_before_first_token_has_no_forced_prefix(
 
     output = result.outputs[0]
     assert output.finish_reason == "cancelled"
-    assert output.token_ids == []
+    # Non-streaming with exclude_input_from_output=False echoes the prompt (matching C++),
+    # while streaming or exclude_input_from_output=True keeps the cancelled chunk empty.
+    expected_tokens = [0, FORCED_BOS] if (wire_echo and not streaming) else []
+    assert output.token_ids == expected_tokens
+    assert output.length == 0
     assert output.logprobs == []
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+def test_cancel_before_first_token_prompt_echo_matches_native(streaming: bool) -> None:
+    """Decoder-only prompt echo on zero-token CANCELLED matches native in both streaming modes."""
+    prompt = [31, 47]
+    native_sp = SamplingParams(
+        max_tokens=8, logprobs=0, logprobs_simple_format=True, exclude_input_from_output=False
+    )
+    native = GenerationResultBase(id=1, sampling_params=native_sp)
+    native._streaming = streaming
+    native.prompt_token_ids = prompt
+    # Native C++ includes prompt tokens in non-streaming CANCELLED, empty in streaming CANCELLED.
+    native_tokens = [] if streaming else list(prompt)
+    native._handle_response(_response(native_tokens, FinishReason.CANCELLED, [], is_final=True))
+
+    wire_sp = SamplingParams(
+        max_tokens=8, logprobs=0, logprobs_simple_format=True, exclude_input_from_output=False
+    )
+    wire = GenerationResultBase(id=2, sampling_params=wire_sp)
+    wire._streaming = streaming
+    wire._generation_request = SimpleNamespace(_wire_generated_only=True, prompt_token_ids=prompt)
+    wire.prompt_token_ids = prompt
+    wire._handle_response(_response([], FinishReason.CANCELLED, [], is_final=True))
+
+    assert wire.outputs[0].finish_reason == native.outputs[0].finish_reason == "cancelled"
+    assert wire.outputs[0].token_ids == native.outputs[0].token_ids
+    assert wire.outputs[0].logprobs == native.outputs[0].logprobs == []
 
 
 @pytest.mark.parametrize("streaming", [False, True])

@@ -3802,71 +3802,70 @@ class PyExecutor:
     def can_shutdown(self) -> bool:
         return self.executor_request_queue.can_enqueue_control_request()
 
+    @staticmethod
+    def _overlay_pending_rank_observations(latest_stats: list,
+                                           pending: dict) -> None:
+        if not pending:
+            return
+        for index in range(len(latest_stats) - 1, -1, -1):
+            entry = latest_stats[index]
+            if isinstance(entry, str):
+                row = json.loads(entry)
+            elif isinstance(entry, IterationStatsRecord):
+                if (entry.attention_dp_rank or 0) not in pending:
+                    continue
+                row = entry.to_dict()
+            else:
+                continue
+            fields = pending.pop(row.get("attentionDpRank", 0), None)
+            if fields is not None:
+                row.update(fields)
+                latest_stats[index] = ("per_rank_dict", row)
+            if not pending:
+                break
+
     def _peek_iteration_stats_with_heartbeat_tail(self):
-        """Return (snapshot, replaceable_heartbeat_tail_count) without draining."""
+        """Return (snapshot, replaceable_heartbeat_tail_count, raw_entries) without draining."""
         if not self.enable_iter_perf_stats:
-            return [], 0
+            return [], 0, []
 
         with self.stats_lock:
-            latest_stats = list(self.stats)
+            raw_entries = list(self.stats)
+            latest_stats = list(raw_entries)
             pending = dict(self._pending_rank_observations)
             previous = getattr(self, "_idle_heartbeat_rows", ())
             count = len(previous)
             hb_tail = (count if count and len(latest_stats) >= count and all(
                 kept is row
                 for kept, row in zip(latest_stats[-count:], previous)) else 0)
-        if pending:
-            for index in range(len(latest_stats) - 1, -1, -1):
-                entry = latest_stats[index]
-                if isinstance(entry, str):
-                    row = json.loads(entry)
-                elif isinstance(entry, IterationStatsRecord):
-                    if (entry.attention_dp_rank or 0) not in pending:
-                        continue
-                    row = entry.to_dict()
-                else:
-                    continue
-                fields = pending.pop(row.get("attentionDpRank", 0), None)
-                if fields is not None:
-                    row.update(fields)
-                    latest_stats[index] = ("per_rank_dict", row)
-                if not pending:
-                    break
-        return latest_stats, hb_tail
+        PyExecutor._overlay_pending_rank_observations(latest_stats, pending)
+        return latest_stats, hb_tail, raw_entries
 
     def peek_latest_iteration_stats(self):
         """Return a non-destructive snapshot of buffered iteration stats."""
-        latest_stats, _ = self._peek_iteration_stats_with_heartbeat_tail()
+        latest_stats, _, _ = PyExecutor._peek_iteration_stats_with_heartbeat_tail(
+            self)
         return latest_stats
+
+    def _drain_iteration_stats_with_raw_entries(self):
+        """Drain buffered iteration stats and return (overlaid_rows, raw_entries)."""
+        if not self.enable_iter_perf_stats:
+            return [], []
+
+        with self.stats_lock:
+            raw_entries, self.stats = self.stats, []
+            latest_stats = list(raw_entries)
+            pending = self._pending_rank_observations
+            PyExecutor._overlay_pending_rank_observations(latest_stats, pending)
+        return latest_stats, raw_entries
 
     def get_latest_iteration_stats(self):
         """
         Returns the per-iterations statistics computed since last call to this method.
         Includes the bounded iteration history and the latest changed snapshot per rank.
         """
-        if not self.enable_iter_perf_stats:
-            return []
-
-        with self.stats_lock:
-            latest_stats, self.stats = self.stats, []
-            pending = self._pending_rank_observations
-            if pending:
-                for index in range(len(latest_stats) - 1, -1, -1):
-                    entry = latest_stats[index]
-                    if isinstance(entry, str):
-                        row = json.loads(entry)
-                    elif isinstance(entry, IterationStatsRecord):
-                        if (entry.attention_dp_rank or 0) not in pending:
-                            continue
-                        row = entry.to_dict()
-                    else:
-                        continue
-                    fields = pending.pop(row.get("attentionDpRank", 0), None)
-                    if fields is not None:
-                        row.update(fields)
-                        latest_stats[index] = ("per_rank_dict", row)
-                    if not pending:
-                        break
+        latest_stats, _ = PyExecutor._drain_iteration_stats_with_raw_entries(
+            self)
         return latest_stats
 
     def _read_kv_cache_capacity(self) -> dict:

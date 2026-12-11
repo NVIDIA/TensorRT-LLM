@@ -439,7 +439,8 @@ class GenerationResultBase:
              or getattr(self, "_streaming", False) or wire_generated_only)):
             decoder_output_prefix = \
                 self.sampling_params._decoder_output_token_prefix
-        if (not cancelled_without_tokens
+        if ((not cancelled_without_tokens
+             or not getattr(self, "_streaming", False))
                 and not self.sampling_params.exclude_input_from_output
                 and wire_generated_only):
             prompt_prefix = getattr(self, "prompt_token_ids", ())

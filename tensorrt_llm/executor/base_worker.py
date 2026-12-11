@@ -254,6 +254,15 @@ class BaseWorker(GenerationExecutor):
     def fetch_stats(self) -> list:
         return self.engine.get_latest_iteration_stats()
 
+    def _fetch_stats_with_raw_entries(self) -> tuple[list, list, bool]:
+        drain_raw = getattr(self.engine,
+                            "_drain_iteration_stats_with_raw_entries", None)
+        if callable(drain_raw):
+            rows, raw_entries = drain_raw()
+            return rows, raw_entries, True
+        rows = self.fetch_stats()
+        return rows, rows, False
+
     def fetch_kv_cache_capacity(self) -> dict:
         if self.engine is None:
             return {}

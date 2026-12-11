@@ -703,6 +703,148 @@ def test_control_unread_stats_preserve_attention_dp_siblings(
     h13_3 = server13._get_iteration_stats(control_pb2.GetIterationStatsRequest(consume=False))
     assert [r.iter_latency_ms for r in h13_3.stats] == [1.0, 2.0, 3.0, 4.0]
 
+    # Pending rank-0 observation wraps iter 8 on peek #1, then moves to iter 9 on peek #2
+    # (exposing original unwrapped iter 8): history must not duplicate iter 8, and consume
+    # still returns [8, 9].
+    def _overlay_obs(rows: list[object], pending: dict[int, dict[str, object]]) -> list[object]:
+        out = list(rows)
+        rem = dict(pending)
+        for idx in range(len(out) - 1, -1, -1):
+            if isinstance(out[idx], str):
+                row = json.loads(out[idx])
+                fields = rem.pop(row.get("attentionDpRank", 0), None)
+                if fields is not None:
+                    row.update(fields)
+                    out[idx] = ("per_rank_dict", row)
+            if not rem:
+                break
+        return out
+
+    obs_engine = SimpleNamespace(
+        _num_embeddings=256,
+        enable_iter_perf_stats=True,
+        max_stats_len=4,
+        stats=[json.dumps({"iter": 8, "attentionDpRank": 0})],
+        stats_lock=threading.Lock(),
+        _pending_rank_observations={0: {"kvTransferOutcomes": {"success": 1}}},
+        _idle_heartbeat_rows=[],
+    )
+    obs_engine._peek_iteration_stats_with_heartbeat_tail = lambda: (
+        _overlay_obs(obs_engine.stats, obs_engine._pending_rank_observations),
+        0,
+        list(obs_engine.stats),
+    )
+
+    def _drain_obs(eng: SimpleNamespace) -> tuple[list[object], list[object]]:
+        raw, eng.stats = eng.stats, []
+        overlaid = _overlay_obs(raw, eng._pending_rank_observations)
+        eng._pending_rank_observations.clear()
+        return overlaid, raw
+
+    worker14 = _Worker()
+    worker14.engine = obs_engine
+    worker14._stats_serializer = lambda row: json.dumps(row[1]) if isinstance(row, tuple) else row
+    worker14._fetch_stats_with_raw_entries = lambda: (*_drain_obs(obs_engine), True)
+    server14 = ZmqControlServer(worker14, get_unique_ipc_addr(), os.urandom(32))
+    h14_1 = server14._get_iteration_stats(control_pb2.GetIterationStatsRequest(consume=False))
+    assert [r.iter for r in h14_1.stats] == [8]
+    obs_engine.stats.append(json.dumps({"iter": 9, "attentionDpRank": 0}))
+    h14_2 = server14._get_iteration_stats(control_pb2.GetIterationStatsRequest(consume=False))
+    assert [r.iter for r in h14_2.stats] == [8, 9]
+    c14 = server14._get_iteration_stats(control_pb2.GetIterationStatsRequest(consume=True))
+    assert [r.iter for r in c14.stats] == [8, 9]
+    h14_3 = server14._get_iteration_stats(control_pb2.GetIterationStatsRequest(consume=False))
+    assert [r.iter for r in h14_3.stats] == [8, 9]
+
+    # Same-(iter, rank) full and partial eviction followed by drain with pending observation
+    # must preserve evicted rows in history while returning exact drained rows on consume.
+    ev_row_a = json.dumps({"iter": 8, "attentionDpRank": 0, "iterLatencyMS": 1.0})
+    ev_row_b = json.dumps({"iter": 8, "attentionDpRank": 0, "iterLatencyMS": 2.0})
+    ev_engine = SimpleNamespace(
+        _num_embeddings=256,
+        enable_iter_perf_stats=True,
+        max_stats_len=1,
+        stats=[ev_row_a],
+        stats_lock=threading.Lock(),
+        _pending_rank_observations={0: {"kvTransferOutcomes": {"success": 1}}},
+        _idle_heartbeat_rows=[],
+    )
+    ev_engine._peek_iteration_stats_with_heartbeat_tail = lambda: (
+        _overlay_obs(ev_engine.stats, ev_engine._pending_rank_observations),
+        0,
+        list(ev_engine.stats),
+    )
+    worker15 = _Worker()
+    worker15.engine = ev_engine
+    worker15.llm_args.iter_stats_max_iterations = 5
+    worker15._stats_serializer = lambda row: json.dumps(row[1]) if isinstance(row, tuple) else row
+    worker15._fetch_stats_with_raw_entries = lambda: (*_drain_obs(ev_engine), True)
+    server15 = ZmqControlServer(worker15, get_unique_ipc_addr(), os.urandom(32))
+    h15_1 = server15._get_iteration_stats(control_pb2.GetIterationStatsRequest(consume=False))
+    assert [r.iter_latency_ms for r in h15_1.stats] == [1.0]
+    ev_engine.stats = [ev_row_b]
+    c15 = server15._get_iteration_stats(control_pb2.GetIterationStatsRequest(consume=True))
+    assert [r.iter_latency_ms for r in c15.stats] == [2.0]
+    h15_2 = server15._get_iteration_stats(control_pb2.GetIterationStatsRequest(consume=False))
+    assert [r.iter_latency_ms for r in h15_2.stats] == [1.0, 2.0]
+
+    # Partial eviction [A, B] -> [B] with pending observation on drain also keeps A in history.
+    ev_row_c = json.dumps({"iter": 9, "attentionDpRank": 0, "iterLatencyMS": 3.0})
+    ev_row_d = json.dumps({"iter": 9, "attentionDpRank": 0, "iterLatencyMS": 4.0})
+    ev_engine.stats = [ev_row_c, ev_row_d]
+    ev_engine._pending_rank_observations = {0: {"kvTransferOutcomes": {"success": 2}}}
+    h15_3 = server15._get_iteration_stats(control_pb2.GetIterationStatsRequest(consume=False))
+    assert [r.iter_latency_ms for r in h15_3.stats] == [1.0, 2.0, 3.0, 4.0]
+    ev_engine.stats = [ev_row_d]
+    c15_2 = server15._get_iteration_stats(control_pb2.GetIterationStatsRequest(consume=True))
+    assert [r.iter_latency_ms for r in c15_2.stats] == [4.0]
+    h15_4 = server15._get_iteration_stats(control_pb2.GetIterationStatsRequest(consume=False))
+    assert [r.iter_latency_ms for r in h15_4.stats] == [1.0, 2.0, 3.0, 4.0]
+
+    # Legacy compat peek/drain (exact_raw=False) with pending observation must not duplicate
+    # unchanged wrapped rows across repeated peeks or peek -> drain.
+    compat_engine = SimpleNamespace(
+        _num_embeddings=256,
+        enable_iter_perf_stats=True,
+        max_stats_len=4,
+        stats=[json.dumps({"iter": 8, "attentionDpRank": 0})],
+        stats_lock=threading.Lock(),
+        _pending_rank_observations={0: {"kvTransferOutcomes": {"success": 1}}},
+        _idle_heartbeat_rows=[],
+    )
+    compat_engine.peek_latest_iteration_stats = lambda: _overlay_obs(
+        compat_engine.stats, compat_engine._pending_rank_observations
+    )
+    worker16 = _Worker()
+    worker16.engine = compat_engine
+    worker16._stats_serializer = lambda row: json.dumps(row[1]) if isinstance(row, tuple) else row
+    worker16.fetch_stats = lambda: _drain_obs(compat_engine)[0]
+    server16 = ZmqControlServer(worker16, get_unique_ipc_addr(), os.urandom(32))
+    assert [
+        r.iter
+        for r in server16._get_iteration_stats(
+            control_pb2.GetIterationStatsRequest(consume=False)
+        ).stats
+    ] == [8]
+    assert [
+        r.iter
+        for r in server16._get_iteration_stats(
+            control_pb2.GetIterationStatsRequest(consume=False)
+        ).stats
+    ] == [8]
+    assert [
+        r.iter
+        for r in server16._get_iteration_stats(
+            control_pb2.GetIterationStatsRequest(consume=True)
+        ).stats
+    ] == [8]
+    assert [
+        r.iter
+        for r in server16._get_iteration_stats(
+            control_pb2.GetIterationStatsRequest(consume=False)
+        ).stats
+    ] == [8]
+
 
 @pytest.mark.parametrize("max_count", [0, 1])
 def test_control_preserves_large_native_kv_event_batch(max_count: int) -> None:
