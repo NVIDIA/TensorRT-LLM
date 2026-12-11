@@ -965,6 +965,13 @@ class Attention(nn.Module):
             gate = gate.reshape(attention_output.shape)
         return attention_output * torch.sigmoid(gate)
 
+    def _apply_output_gate_for_projection(
+        self, attention_output: torch.Tensor, gate: torch.Tensor, *,
+        has_lora: bool
+    ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
+        """Apply the gate at the output projection's input boundary."""
+        return self.apply_output_gate(attention_output, gate)
+
     def convert_qkv(self, q, k, v):
         if k is None and v is None and not self.support_fused_qkv:
             q, k, v = self.split_qkv(q)
@@ -1286,7 +1293,9 @@ class Attention(nn.Module):
         if output_sf is not None:
             output = Fp4QuantizedTensor(output, output_sf)
         if output_gate is not None and backend_gate is None:
-            output = self.apply_output_gate(output, output_gate)
+            output = self._apply_output_gate_for_projection(output,
+                                                            output_gate,
+                                                            has_lora=has_lora)
 
         return output
 

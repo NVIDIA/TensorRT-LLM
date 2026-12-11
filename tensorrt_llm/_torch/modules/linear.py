@@ -248,6 +248,40 @@ def _fp8_block_scale_small_m_tuned(input: torch.Tensor, weight: torch.Tensor,
     return hit
 
 
+def can_fuse_fp8_block_input(module: Linear, input: torch.Tensor) -> bool:
+    """Whether a BF16 producer may supply packed UE8M0 input to this Linear.
+
+    The caller must exclude active LoRA. Keep small-M and alternative backend
+    dispatch on their normal BF16 input paths.
+    """
+    if (is_torch_compiling() or not input.is_cuda
+            or input.dtype != torch.bfloat16 or input.ndim != 2
+            or not input.is_contiguous() or input.shape[0] < 1024
+            or input.shape[1] % 512 != 0 or torch.is_grad_enabled()
+            or torch.cuda.is_current_stream_capturing()):
+        return False
+    if (type(module.quant_method) is not FP8BlockScalesLinearMethod
+            or module.tp_size != 1 or module.dtype != torch.bfloat16
+            or module.disable_deep_gemm or module.use_cute_dsl_blockscaling_mm
+            or module._locality_domain_weight_shards is not None
+            or not is_sm_100f()):
+        return False
+    weight, scale = module.weight, module.weight_scale
+    if (weight.dtype != torch.float8_e4m3fn or weight.ndim != 2
+            or weight.shape[1] != input.shape[1] or not weight.is_contiguous()
+            or weight.device != input.device or scale.device != input.device
+            or scale.dtype != torch.int32
+            or scale.shape != (weight.shape[0], input.shape[1] // 512)
+            or scale.stride() != (1, weight.shape[0])):
+        return False
+    if input.shape[0] <= max(module.fp8_low_m_gemm.max_m,
+                             module.fp8_low_m_gemm.kernel_max_m):
+        return False
+    block_scale = getattr(module, "weight_scale_block128", None)
+    return not (block_scale is not None and _fp8_block_scale_small_m_tuned(
+        input, weight, scale, block_scale))
+
+
 def _uses_fp8_small_m_gemm(module: Linear) -> bool:
     """Whether the model opted ``module`` into the small-M kernel race (``use_fp8_small_m_gemm``
     set before the weight transforms)."""
