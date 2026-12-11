@@ -1579,14 +1579,24 @@ def test_pace_idle_keeps_the_sleep_on_more_ranks(monkeypatch) -> None:
         pytest.param(
             True, 1, False, {"TRTLLM_DISABLE_KV_CACHE_TRANSFER_OVERLAP": "1"}, False, id="sync"
         ),
+        pytest.param(
+            True,
+            1,
+            False,
+            {"TRTLLM_DISAGG_BENCHMARK_GEN_ONLY": "1"},
+            False,
+            id="gen_only_benchmark",
+        ),
     ],
 )
 def test_pacing_waits_for_progress_only_where_every_change_rings(
     monkeypatch, rings, world_size, kv_connector, env, paces
 ) -> None:
     """pace_idle waits for TRANSFER_PROGRESS only with a transceiver whose
-    threads ring it, one rank, asynchronous receives and no KV connector;
-    anything else keeps the 1 ms sleep."""
+    threads ring it, one rank, asynchronous receives (not the synchronous
+    transfer, nor the generation-only benchmark, which has no context side)
+    and no KV connector; anything else keeps the 1 ms sleep. The group form,
+    on two ranks, follows the same switches."""
     for name in ("TRTLLM_DISABLE_KV_CACHE_TRANSFER_OVERLAP", "TRTLLM_DISAGG_BENCHMARK_GEN_ONLY"):
         monkeypatch.delenv(name, raising=False)
     for name, value in env.items():
@@ -1597,6 +1607,11 @@ def test_pacing_waits_for_progress_only_where_every_change_rings(
     paced = coordinator_module.paces_on_transfer_progress(transceiver, dist, kv_connector)
 
     assert paced is (paces and coordinator_module.TransferProgress.supported())
+    if world_size == 1:
+        grouped = coordinator_module.paces_on_transfer_progress(
+            transceiver, SimpleNamespace(world_size=2), kv_connector, group=True
+        )
+        assert grouped is (paces and coordinator_module.TransferProgress.supported())
 
 
 def _paced_harness(monkeypatch, rings=0, **kwargs):

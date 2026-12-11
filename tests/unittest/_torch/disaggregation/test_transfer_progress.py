@@ -257,8 +257,9 @@ def test_a_registered_deadline_bounds_the_wait(doorbell):
 
     owner = object()
     doorbell._poller = Bounded()
-    doorbell.wake_by(time.monotonic() + 0.05, owner, "clock")
+    # The clock starts before the deadline counts from it, so a slow test cannot shorten the wait.
     start = time.monotonic()
+    doorbell.wake_by(start + 0.05, owner, "clock")
     assert doorbell.wait(doorbell.rings(), None, owner=owner) is False
     assert 0.04 <= time.monotonic() - start < 5.0
     assert len(asked) == 1 and 0 <= asked[0] <= 50
@@ -404,6 +405,50 @@ def test_stop_ends_the_thread_after_the_fences_queued_before_and_a_later_fence_s
         _stop(doorbell)
 
 
+def test_ring_after_rings_once_the_fence_completes_and_not_before(doorbell, monkeypatch):
+    """ring_after has a side stream wait for the recorded fence and record a blocking-sync event
+    after it, which the fence helper synchronizes on before it rings: no ring while the fence is
+    pending, and one once it completes. Fail-before: no test ran the real ring_after, so one that
+    rang at once, or recorded its event without the stream's wait, passed."""
+    entered, completed = threading.Event(), threading.Event()
+    events = []
+
+    class Stream:
+        def __init__(self):
+            self.waits_for = []
+
+        def wait_event(self, event):
+            self.waits_for.append(event)
+
+    class Event:
+        def __init__(self, blocking=False):
+            self.blocking, self.after = blocking, None
+            events.append(self)
+
+        def record(self, stream):
+            self.after = list(stream.waits_for)
+
+        def synchronize(self):
+            entered.set()
+            completed.wait(5)
+
+    cuda = SimpleNamespace(current_device=lambda: 0, Stream=Stream, Event=Event)
+    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(cuda=cuda))
+    fence = object()  # the admission's recorded readiness event
+    since = doorbell.rings()
+    try:
+        doorbell.ring_after(fence)
+        assert entered.wait(5), "the helper did not wait for the fence"
+        assert doorbell.rings() == since, "it rang before the fence completed"
+        assert [(e.blocking, e.after) for e in events] == [(True, [fence])]
+        completed.set()
+        assert doorbell.wait(since, 5.0) is True
+        assert doorbell.rings() == since + 1
+    finally:
+        completed.set()
+        _stop(doorbell)
+
+
 def test_a_fence_thread_that_cannot_start_leaves_none_behind(doorbell, monkeypatch):
     """A fence helper that cannot start (no thread left to start) raises to the caller, which
     leaves that fence's receive to polling (DisaggTransferCoordinator.receive_gen_init), and leaves
@@ -494,26 +539,56 @@ class _GatedFences(queue.SimpleQueue):
         super().put(item, block, timeout)
 
 
+class _SignalingLock:
+    """A lock that sets ``asked`` when the thread named ``name`` asks for it, before it waits."""
+
+    def __init__(self, lock, name: str) -> None:
+        self._lock, self._name = lock, name
+        self.asked = threading.Event()
+
+    def __enter__(self):
+        if threading.current_thread().name == self._name:
+            self.asked.set()
+        return self._lock.__enter__()
+
+    def __exit__(self, *exc):
+        return self._lock.__exit__(*exc)
+
+    def locked(self) -> bool:
+        return self._lock.locked()
+
+
 def test_a_stop_between_a_fences_pick_and_its_put_still_rings_for_it(doorbell, monkeypatch):
     """A fence goes on the helper's queue under the lock that stop() takes to detach the queue. A
     stop that comes while a submit holds the queue then waits for the put and queues its None
-    after the fence, so the helper rings for the fence before it ends."""
+    after the fence, so the helper rings for the fence before it ends. The submit goes on only
+    once the stop waits for the lock. Fail-before: the submit went on at once, so a stop that
+    detached the queue without the lock passed whenever it ran after the put."""
     monkeypatch.setattr(progress_module.queue, "SimpleQueue", _GatedFences)
     since = doorbell.rings()
     doorbell._ring_when_done(_DoneFence())  # the helper starts, on a gated queue
     assert doorbell.wait(since, 5.0) is True
     fences = doorbell._fences
+    lock = doorbell._lock = _SignalingLock(doorbell._lock, "stopper")
     fences.gate.clear()
     since = doorbell.rings()
     submit = threading.Thread(target=doorbell._ring_when_done, args=(_DoneFence(),))
-    submit.start()
-    assert fences.at_gate.wait(5)
-    held = doorbell._lock.locked()
-    stopper = threading.Thread(target=doorbell.stop, args=(5,))
-    stopper.start()
-    fences.gate.set()
-    submit.join(5)
-    stopper.join(5)
+    stopper = threading.Thread(target=doorbell.stop, args=(5,), name="stopper")
+    try:
+        submit.start()
+        assert fences.at_gate.wait(5)
+        held = lock.locked()
+        stopper.start()
+        assert lock.asked.wait(5), "stop did not wait for the lock"
+        assert doorbell._fences is fences, "stop detached the queue while the submit held it"
+        fences.gate.set()
+        submit.join(5)
+        stopper.join(5)
+    finally:
+        fences.gate.set()
+        for thread in (submit, stopper):
+            if thread.ident is not None:
+                thread.join(5)
     assert held, "the fence was put outside the lock, so stop's None could come first"
     assert doorbell.wait(since, 5.0) is True
     assert doorbell._fence_thread is None

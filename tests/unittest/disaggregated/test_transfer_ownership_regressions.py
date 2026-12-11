@@ -3953,10 +3953,11 @@ def test_the_receivers_listener_rings_when_aux_completes_the_receive(monkeypatch
 
     Such a receive completes only once its AUX results land: its KV results leave it
     transferring, and the receive status poll reads the AUX result that completes it.
-    Fail-before: an AUX branch that returned without the ring passed every test.
+    Fail-before: an AUX branch that returned without the ring passed every test, and so
+    did one that rang before it published the completion.
     """
-    rings = []
-    monkeypatch.setattr(transfer_mod.TRANSFER_PROGRESS, "ring", lambda: rings.append(1))
+    # The rings before the AUX result that completes the receive are not under test here.
+    monkeypatch.setattr(transfer_mod.TRANSFER_PROGRESS, "ring", lambda: None)
     monkeypatch.setattr(transfer_mod.tensorrt_llm.bindings, "global_steady_clock_now", lambda: 0)
     aux = transfer_mod.AuxBuffer(max_slot_num=1, beam_width=1, max_draft_len=1)
     rid = 144
@@ -3975,10 +3976,15 @@ def test_the_receivers_listener_rings_when_aux_completes_the_receive(monkeypatch
     assert session.status == SessionStatus.TRANSFERRING
     assert listen([b"ctx", *transfer_mod._make_aux_result_msg(3, rid, AgentResult.SUCCESS)])
     assert session.status == SessionStatus.TRANSFERRING
-    rung = len(rings)
+    # The ring comes once the completion is published: the executor it wakes reads TRANSFERRED,
+    # rather than read TRANSFERRING and park again with no later ring.
+    statuses = []
+    monkeypatch.setattr(
+        transfer_mod.TRANSFER_PROGRESS, "ring", lambda: statuses.append(session.status)
+    )
     assert listen([b"ctx", *transfer_mod._make_aux_result_msg(4, rid, AgentResult.SUCCESS)])
     assert session.status == SessionStatus.TRANSFERRED
-    assert len(rings) == rung + 1
+    assert statuses == [SessionStatus.TRANSFERRED]
 
 
 @pytest.mark.cpu_only

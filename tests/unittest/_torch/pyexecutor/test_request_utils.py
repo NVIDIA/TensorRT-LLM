@@ -2015,16 +2015,28 @@ class TestBroadcasterClock:
         b.broadcast([])
         assert b.rank0_now is not None and b.rank0_local == b.rank0_now
 
-        monkeypatch.setattr(request_utils, "time", SimpleNamespace(monotonic=lambda: 77.0))
+        # The local clock moves on during each collective, so only a read after the receipt
+        # gives 77.0; one before it gives 70.0.
+        clock = {"now": 70.0}
+        monkeypatch.setattr(request_utils, "time", SimpleNamespace(monotonic=lambda: clock["now"]))
+
+        def received(value):
+            def collective(*args, **kwargs):
+                clock["now"] = 77.0
+                return value
+
+            return collective
+
         other = self._dist(rank=1)
-        other.broadcast_int64 = Mock(return_value=[0, 1_000_000, -1])
+        other.broadcast_int64 = Mock(side_effect=received([0, 1_000_000, -1]))
         b = RequestBroadcaster(other, self._hang_detector(), sync_clock=True)
         b.broadcast([])
         assert (b.rank0_now, b.rank0_local) == (pytest.approx(1.0), 77.0)
 
+        clock["now"] = 70.0
         single = self._dist(rank=1)
         single.supports_single_round_broadcast = True
-        single.broadcast_or_none_with_header = Mock(return_value=((5_000_000, -1), None))
+        single.broadcast_or_none_with_header = Mock(side_effect=received(((5_000_000, -1), None)))
         b = RequestBroadcaster(single, self._hang_detector(), sync_clock=True)
         assert b.broadcast([]) == []
         assert (b.rank0_now, b.rank0_local) == (pytest.approx(5.0), 77.0)
