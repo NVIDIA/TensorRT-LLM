@@ -6,9 +6,9 @@ from types import SimpleNamespace
 import torch
 from torch.nn import functional as F
 
-from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
+from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell
 
-from ._key_padding import KeyPadding
+from ._key_padding import AttentionOpWrapper
 from ._trtllm_context_params import (
     _ContextForwardArgs,
     _ContextParams,
@@ -138,7 +138,7 @@ def _validate_inputs(q, k, v, workspace, skip_stats, num_heads, sage_block_sizes
     return kv_heads
 
 
-class TrtllmContextAttention(OpWrapper):
+class TrtllmContextAttention(AttentionOpWrapper):
     """Noncausal self-attention on equal-length sequences, scaled by 1/sqrt(D), without a KV cache.
 
     Dense attention takes packed [B,S,Hq+2*Hkv,D] QKV. Sage takes separate BSHD
@@ -165,9 +165,6 @@ class TrtllmContextAttention(OpWrapper):
             dict(batch=1, length=256, heads=4, kv_heads=4, sage=True, sage_qk_int8=True),
         ),
     )
-
-    def key_padding(self) -> KeyPadding:
-        return KeyPadding.NONE
 
     @torch.compiler.disable
     def __call__(

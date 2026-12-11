@@ -28,6 +28,7 @@ from typing import Any
 
 import torch
 
+from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.blackwell import _deco_eligibility
 from tensorrt_llm.logger import logger
 from tensorrt_llm.visual_gen.args import DeCoQuantAttentionConfig
 
@@ -43,7 +44,7 @@ except (ImportError, OSError) as e:
     _deco_import_error = e
 
 # Self-attention over fewer rows runs on VANILLA, such as the text of a token refiner.
-MIN_SEQ_LEN = 8192
+MIN_SEQ_LEN = _deco_eligibility.SELF_ATTENTION_MIN_SEQ_LEN
 
 
 def supported_v_dtypes() -> tuple[str, ...]:
@@ -54,16 +55,6 @@ def supported_v_dtypes() -> tuple[str, ...]:
         return deco_attention.pv_formats()
     except NotImplementedError:
         return ()
-
-
-def _as_kernel_input(x: torch.Tensor) -> torch.Tensor:
-    """Keep aligned contiguous tensors and strided views into fused QKV projections."""
-    assert deco_attention is not None
-    aligned = x.data_ptr() % deco_attention.TENSOR_ALIGNMENT == 0
-    if aligned and (x.is_contiguous() or deco_attention.token_rows(x)):
-        return x
-    # contiguous() would keep an already-contiguous view with a misaligned address.
-    return x.clone(memory_format=torch.contiguous_format)
 
 
 class DeCoAttention(AttentionBackend):
@@ -162,17 +153,9 @@ class DeCoAttention(AttentionBackend):
     def _fallback_reason(
         q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, attention_mask: Any
     ) -> str | None:
-        if not (q.shape == k.shape == v.shape):
-            return "cross-attention (q and k of different shapes)"
-        if not q.is_cuda:
-            return "inputs that are not on a CUDA device"
-        if q.numel() == 0:
-            return "empty inputs"
-        if q.shape[1] < MIN_SEQ_LEN:
-            return f"a sequence of {q.shape[1]} rows, under the {MIN_SEQ_LEN} the kernels take"
-        if not q.dtype == k.dtype == v.dtype == torch.bfloat16:
-            dtypes = sorted({str(x.dtype) for x in (q, k, v)} - {"torch.bfloat16"})
-            return f"{' and '.join(dtypes)} inputs"
+        reason = _deco_eligibility.ineligible_reason(q, k, v, quantize_min_seq_len=MIN_SEQ_LEN)
+        if reason is not None:
+            return reason
         if attention_mask != PredefinedAttentionMask.FULL:
             return "an attention mask"
         return None
@@ -209,49 +192,19 @@ class DeCoAttention(AttentionBackend):
         """Prepare operands and launch attention outside the compiled caller."""
         kernels = deco_attention
         assert kernels is not None
-        kernels.capture_graph(q.device)
-        batch_size, seq_len, num_heads, _ = q.shape
-        if token_tags is not None and token_tags.numel() != seq_len:
-            raise ValueError(
-                f"DeCo-Attention got {token_tags.numel()} token tags for a sequence of "
-                f"{seq_len} tokens."
-            )
-        valid_lengths = None
-        if key_padding_mask is not None:
-            valid_lengths = key_padding_mask.to(device=q.device, dtype=torch.bool).sum(
-                dim=1, dtype=torch.int32
-            )
-
-        q, k, v = map(_as_kernel_input, (q, k, v))
         config = self.quant_attention_config
-        rows, grams = kernels.basis_inputs(
+        return kernels.run_self_attention(
             q,
             k,
-            self._rank,
-            key_padding_mask,
-            valid_lengths,
-            token_tags,
-            q_rate=config.q_sample_rate,
-            k_rate=config.k_sample_rate,
-            min_rows=config.min_sample_rows,
+            v,
+            pv=config.v_dtype,
+            rank=self._rank,
+            q_sample_rate=config.q_sample_rate,
+            k_sample_rate=config.k_sample_rate,
+            min_sample_rows=config.min_sample_rows,
+            key_padding_mask=key_padding_mask,
+            token_tags=token_tags,
         )
-        with torch.cuda.device(q.device):
-            num_bytes = kernels.workspace_size(
-                batch_size, seq_len, num_heads, q.device, config.v_dtype, self._rank
-            )
-            workspace = torch.empty(num_bytes, dtype=torch.uint8, device=q.device)
-            operands = kernels.prepare(
-                q,
-                k,
-                v,
-                workspace,
-                config.v_dtype,
-                self._rank,
-                rows=rows,
-                grams=grams,
-                valid_seq_lens=valid_lengths,
-            )
-            return kernels.attention(operands, torch.empty_like(q))
 
     @torch.compiler.disable
     def _note_unquantized(self, reason: str) -> None:

@@ -38,6 +38,9 @@ class _FakeMiniMaxH3Transformer(torch.nn.Module):
         self.config = SimpleNamespace(patch_size=(1, 2, 2))
         self.static_context: tuple[torch.Tensor, torch.Tensor] | None = None
         self.static_context_calls = 0
+        self.static_context_ignored_flags: list[bool] = []
+        self.prepared_static_contexts: dict[bool, object] = {}
+        self.seen_static_contexts: list[object] = []
         self.forward_calls = 0
         self.inference_modes: list[bool] = []
         self.attention_timesteps: list[torch.Tensor] = []
@@ -46,9 +49,14 @@ class _FakeMiniMaxH3Transformer(torch.nn.Module):
         self,
         encoder_hidden_states: torch.Tensor,
         position_ids: torch.Tensor,
+        *,
+        step_context: object = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         self.static_context_calls += 1
+        ignored = bool(getattr(step_context, "attention_quant_ignored", False))
+        self.static_context_ignored_flags.append(ignored)
         self.static_context = (encoder_hidden_states, position_ids)
+        self.prepared_static_contexts[ignored] = self.static_context
         return self.static_context
 
     def forward(
@@ -60,7 +68,9 @@ class _FakeMiniMaxH3Transformer(torch.nn.Module):
         **kwargs: object,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         self.attention_timesteps.append(kwargs["timestep"].clone())
-        assert static_context is self.static_context
+        self.seen_static_contexts.append(static_context)
+        if self.static_context_calls == 1:
+            assert static_context is self.static_context
         self.forward_calls += 1
         self.inference_modes.append(torch.is_inference_mode_enabled())
         # Non-zero: an all-zero velocity is what _check_denoise_step treats

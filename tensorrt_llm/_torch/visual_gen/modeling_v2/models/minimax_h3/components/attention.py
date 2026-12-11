@@ -27,7 +27,7 @@ from tensorrt_llm.visual_gen.sparse_attention import VideoSparseAttentionConfig
 from ..ops.qkv_qk_rope import h3_qkv_qk_norm_rope
 from ..ops.rope import apply_minimax_h3_qk_norm_rope_bf16, apply_minimax_h3_rotary_emb
 from ..ops.vsa import H3VSAMetadata, h3_vsa_attention
-from .attention_adapters.base import filter_adapter_inputs
+from .attention_adapters.base import H3StepContext, filter_adapter_inputs
 from .attention_adapters.dispatch import create_h3_attention
 from .attention_adapters.runtime import H3AttentionRuntime
 from .linear import Linear, shard_bounds
@@ -261,6 +261,7 @@ class MiniMaxH3Attention(nn.Module):
         valid_seq_len: Optional[int] = None,
         vsa_metadata: H3VSAMetadata | None = None,
         token_tags: Optional[torch.Tensor] = None,
+        step_context: H3StepContext | None = None,
     ) -> torch.Tensor:
         if self.use_async_ulysses:
             return self.forward_async(
@@ -270,6 +271,7 @@ class MiniMaxH3Attention(nn.Module):
                 timestep=timestep,
                 valid_seq_len=valid_seq_len,
                 token_tags=token_tags,
+                step_context=step_context,
             )
         query, key, value = self._project_qkv(hidden_states, rotary_emb)
         hidden_states = self._attn_impl(
@@ -281,6 +283,7 @@ class MiniMaxH3Attention(nn.Module):
             valid_seq_len=valid_seq_len,
             timestep=timestep,
             token_tags=token_tags,
+            step_context=step_context,
         )
         return self.to_out[0](hidden_states)
 
@@ -347,6 +350,7 @@ class MiniMaxH3Attention(nn.Module):
         timestep: Optional[torch.Tensor] = None,
         valid_seq_len: Optional[int] = None,
         token_tags: Optional[torch.Tensor] = None,
+        step_context: H3StepContext | None = None,
     ) -> torch.Tensor:
         batch_size, sequence_length = hidden_states.shape[:2]
         head_dim = self.head_dim
@@ -376,6 +380,7 @@ class MiniMaxH3Attention(nn.Module):
                 "valid_seq_len": valid_seq_len,
                 "timestep": timestep,
                 "token_tags": token_tags,
+                "step_context": step_context,
             },
         )
         assert isinstance(self.attn, H3UlyssesAttention)
@@ -435,18 +440,28 @@ class MiniMaxH3VSAAttention(MiniMaxH3Attention):
         valid_seq_len=None,
         vsa_metadata: H3VSAMetadata | None = None,
         token_tags=None,
+        step_context: H3StepContext | None = None,
     ):
         if vsa_metadata is None:
             raise RuntimeError("MiniMax-H3 VSA requires packed-sequence metadata.")
         q, k, v = self._project_qkv(hidden_states, rotary_emb)
         shape = (*hidden_states.shape[:2], self.local_num_attention_heads, self.head_dim)
         gate = self.to_gate_compress(hidden_states).view(shape)
+        attn_impl = (
+            self._attn_impl
+            if step_context is None
+            else (
+                lambda qt, kt, vt, **kw: self._attn_impl(
+                    qt, kt, vt, step_context=step_context, **kw
+                )
+            )
+        )
         out = h3_vsa_attention(
             q.view(shape),
             k.view(shape),
             v.view(shape),
             gate,
             vsa_metadata,
-            self._attn_impl,
+            attn_impl,
         )
         return self.to_out[0](out.flatten(2))

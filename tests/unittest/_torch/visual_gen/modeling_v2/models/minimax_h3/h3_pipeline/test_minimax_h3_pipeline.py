@@ -17,6 +17,7 @@
 
 import itertools
 import json
+from collections.abc import Callable
 from contextlib import contextmanager
 from datetime import timedelta
 from pathlib import Path
@@ -248,9 +249,10 @@ def test_pipeline_reuses_static_context_across_joint_denoise_steps(ignore_linear
     assert bool((actual_times[1:] <= actual_times[:-1]).all())
 
 
-def test_pipeline_clears_denoise_step_on_all_dispatcher_variants() -> None:
+def test_pipeline_passes_step_context_explicitly_across_dispatcher_variants() -> None:
     from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.attention_adapters import (
         H3AttentionRuntime,
+        H3StepContext,
     )
 
     pipeline = _SyntheticMiniMaxH3Pipeline()
@@ -261,18 +263,18 @@ def test_pipeline_clears_denoise_step_on_all_dispatcher_variants() -> None:
     quantized.attention_runtime = shared_runtime
     bf16.attention_runtime = shared_runtime
 
-    observed_prepare_steps: list[tuple[str, tuple[int, int] | None]] = []
-    observed_forward_steps: list[tuple[str, tuple[int, int] | None]] = []
+    observed_prepare_contexts: list[tuple[str, object]] = []
+    observed_forward_contexts: list[tuple[str, object]] = []
     for name, model in (("quantized", quantized), ("bf16", bf16)):
         orig_prepare = model.prepare_static_context
         orig_forward = model.forward
 
-        def _wrap_prepare(*args, _name=name, _model=model, _orig=orig_prepare, **kwargs):
-            observed_prepare_steps.append((_name, _model.attention_runtime.denoise_step))
+        def _wrap_prepare(*args, _name=name, _orig=orig_prepare, **kwargs):
+            observed_prepare_contexts.append((_name, kwargs.get("step_context")))
             return _orig(*args, **kwargs)
 
-        def _wrap_forward(*args, _name=name, _model=model, _orig=orig_forward, **kwargs):
-            observed_forward_steps.append((_name, _model.attention_runtime.denoise_step))
+        def _wrap_forward(*args, _name=name, _orig=orig_forward, **kwargs):
+            observed_forward_contexts.append((_name, kwargs.get("step_context")))
             return _orig(*args, **kwargs)
 
         model.prepare_static_context = _wrap_prepare
@@ -297,16 +299,15 @@ def test_pipeline_clears_denoise_step_on_all_dispatcher_variants() -> None:
             num_inference_steps=4,
         )
         assert pipeline.transformer is quantized
-        assert pipeline.attention_runtime.denoise_step is None
-        assert quantized.attention_runtime.denoise_step is None
-        assert bf16.attention_runtime.denoise_step is None
+        assert not hasattr(pipeline.attention_runtime, "denoise_step")
 
-    assert observed_forward_steps[:3] == [
-        ("quantized", (0, 3)),
-        ("quantized", (1, 3)),
-        ("bf16", (2, 3)),
+    expected_req = [
+        ("quantized", H3StepContext(denoise_step=(0, 3))),
+        ("quantized", H3StepContext(denoise_step=(1, 3))),
+        ("bf16", H3StepContext(denoise_step=(2, 3))),
     ]
-    assert all(step is None for _, step in observed_prepare_steps)
+    assert observed_forward_contexts == expected_req + expected_req
+    assert all(ctx is None for _, ctx in observed_prepare_contexts)
 
 
 def test_shared_denoise_refreshes_cache_state_per_request() -> None:
@@ -2012,19 +2013,240 @@ def test_pipeline_rejects_unvalidated_ulysses_attention(
 
 
 @pytest.mark.parametrize(
-    "recipe",
+    ("backend", "world_size", "recipe"),
     [
-        QuantAttentionConfig(qk_dtype="fp8", v_dtype="fp8", ignore=["transformer_blocks.0.attn"]),
-        QuantAttentionConfig(qk_dtype="fp8", v_dtype="fp8", ignore_steps=[0]),
+        (
+            "CUTEDSL",
+            1,
+            QuantAttentionConfig(
+                qk_dtype="fp8", v_dtype="fp8", ignore=["transformer_blocks.0.attn"]
+            ),
+        ),
+        ("CUTEDSL", 1, QuantAttentionConfig(qk_dtype="fp8", v_dtype="fp8", ignore_steps=[0])),
+        (
+            "CUTEDSL",
+            2,
+            DeCoQuantAttentionConfig(
+                qk_dtype="nvfp4",
+                v_dtype="fp8",
+                ignore=["transformer_blocks.0.attn"],
+            ),
+        ),
+        (
+            "CUTEDSL",
+            2,
+            DeCoQuantAttentionConfig(
+                qk_dtype="nvfp4",
+                v_dtype="fp8",
+                ignore_steps=[0],
+            ),
+        ),
     ],
-    ids=["ignore", "ignore_steps"],
+    ids=["ignore", "ignore_steps", "deco-ulysses-ignore", "deco-ulysses-ignore-steps"],
 )
-def test_pipeline_rejects_attention_quant_exclusions(recipe: QuantAttentionConfig) -> None:
-    config = _ulysses_pipeline_config(1)
-    config.attention.backend = "CUTEDSL"
+def test_pipeline_accepts_attention_quant_exclusions(
+    monkeypatch: pytest.MonkeyPatch,
+    backend: str,
+    world_size: int,
+    recipe: QuantAttentionConfig | DeCoQuantAttentionConfig,
+) -> None:
+    initialized = []
+    monkeypatch.setattr(
+        family_pipeline.BasePipeline,
+        "__init__",
+        lambda self, cfg: (torch.nn.Module.__init__(self), initialized.append(cfg))[1],
+    )
+    config = _ulysses_pipeline_config(world_size)
+    config.attention.backend = backend
     config.attention.quant_attention_config = recipe
-    with pytest.raises(NotImplementedError, match="quant_attention_config.ignore"):
-        MiniMaxH3Pipeline(config)
+    MiniMaxH3Pipeline(config)
+    assert initialized == [config]
+
+
+def test_h3_forward_prepares_unquantized_static_context_for_ignore_steps() -> None:
+    """When attention ignore_steps is active, refiner static_context tracks step_context."""
+    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.attention_adapters import (
+        H3ScheduledQuantAttention,
+        H3StepContext,
+        H3VanillaAttention,
+    )
+    from tensorrt_llm._torch.visual_gen.quantization.transformer_quant_dispatcher import (
+        TransformerQuantSchedule,
+    )
+
+    pipeline = _SyntheticMiniMaxH3Pipeline()
+    pipeline._transformer_quant_schedules = {
+        "transformer": TransformerQuantSchedule(attention=frozenset({0}))
+    }
+    quant_child = H3VanillaAttention(num_heads=2, head_dim=16)
+    unquant_child = H3VanillaAttention(num_heads=2, head_dim=16)
+    scheduled = H3ScheduledQuantAttention(quantized=quant_child, unquantized=unquant_child)
+    observed_active: list[object] = []
+    observed_contexts: list[object] = []
+    orig_forward = pipeline.transformer.forward
+
+    def _recording_forward(**kwargs: object) -> tuple[torch.Tensor, torch.Tensor]:
+        step_ctx = kwargs.get("step_context")
+        assert isinstance(step_ctx, H3StepContext)
+        observed_contexts.append(step_ctx)
+        observed_active.append(scheduled.resolve_adapter(step_ctx))
+        return orig_forward(**kwargs)
+
+    pipeline.transformer.forward = _recording_forward  # type: ignore[method-assign]
+
+    pipeline.forward(
+        prompt="a sunny park",
+        seed=0,
+        height=32,
+        width=32,
+        num_frames=124,
+        frame_rate=24.0,
+        num_inference_steps=3,
+    )
+    # Static context was prepared once quantized (False) and once unquantized (True), and each
+    # step received the context prepared for its exact attention_quant_ignored flag.
+    assert pipeline.transformer.static_context_calls == 2
+    assert pipeline.transformer.static_context_ignored_flags == [False, True]
+    assert len(pipeline.transformer.seen_static_contexts) == 2
+    assert (
+        pipeline.transformer.seen_static_contexts[0]
+        is pipeline.transformer.prepared_static_contexts[True]
+    )
+    assert (
+        pipeline.transformer.seen_static_contexts[1]
+        is pipeline.transformer.prepared_static_contexts[False]
+    )
+    assert (
+        pipeline.transformer.prepared_static_contexts[True]
+        is not pipeline.transformer.prepared_static_contexts[False]
+    )
+    assert observed_active == [unquant_child, quant_child]
+    assert observed_contexts == [
+        H3StepContext(denoise_step=(0, 2), attention_quant_ignored=True),
+        H3StepContext(denoise_step=(1, 2), attention_quant_ignored=False),
+    ]
+
+
+def test_h3_forward_combined_linear_and_attention_ignore_steps_and_releases_before_decode() -> None:
+    """Overlapping Linear + attention ignore_steps prepares, attaches, routes, and releases contexts."""
+    import gc
+    import weakref
+
+    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.attention_adapters import (
+        H3StepContext,
+    )
+    from tensorrt_llm._torch.visual_gen.quantization.transformer_quant_dispatcher import (
+        TransformerQuantDispatcher,
+        TransformerQuantSchedule,
+    )
+
+    class _TrackableContext:
+        def __init__(self, variant: str, ignored: bool) -> None:
+            self.variant = variant
+            self.ignored = ignored
+            self.layout_attached = False
+
+    pipeline = _SyntheticMiniMaxH3Pipeline()
+    quantized = pipeline.transformer
+    bf16 = _FakeMiniMaxH3Transformer()
+
+    # Overlap schedule across 3 denoising updates (num_inference_steps=4):
+    # step 0 -> quantized + attention ignored (True)
+    # step 1 -> bf16      + attention ignored (True)
+    # step 2 -> bf16      + attention quantized (False)
+    schedule = TransformerQuantSchedule(linear=frozenset({1, 2}), attention=frozenset({0, 1}))
+    dispatcher = TransformerQuantDispatcher(schedule)
+    dispatcher.add(False, quantized)
+    dispatcher.add(True, bf16)
+    pipeline._transformer_quant_dispatchers = torch.nn.ModuleDict({"transformer": dispatcher})
+    pipeline._transformer_quant_schedules = {"transformer": schedule}
+
+    prepared_refs: list[weakref.ref[_TrackableContext]] = []
+    step_records: list[tuple[str, bool, bool, bool]] = []
+
+    def _attach_layout_info(ctx: _TrackableContext, **_kwargs: object) -> None:
+        ctx.layout_attached = True
+
+    for name, model in (("quantized", quantized), ("bf16", bf16)):
+        model.attach_layout_info = _attach_layout_info
+
+        def _make_prepare(
+            _name: str, _model: _FakeMiniMaxH3Transformer
+        ) -> Callable[..., _TrackableContext]:
+            def _prepare(
+                encoder_hidden_states: torch.Tensor,
+                position_ids: torch.Tensor,
+                *,
+                step_context: H3StepContext | None = None,
+            ) -> _TrackableContext:
+                del encoder_hidden_states, position_ids
+                ignored = (
+                    step_context.attention_quant_ignored if step_context is not None else False
+                )
+                ctx = _TrackableContext(_name, ignored)
+                prepared_refs.append(weakref.ref(ctx))
+                _model.static_context_calls += 1
+                _model.static_context_ignored_flags.append(ignored)
+                return ctx
+
+            return _prepare
+
+        def _make_forward(_name: str) -> Callable[..., tuple[torch.Tensor, torch.Tensor]]:
+            def _forward(
+                *,
+                hidden_states: torch.Tensor,
+                audio_hidden_states: torch.Tensor,
+                static_context: _TrackableContext,
+                step_context: H3StepContext | None = None,
+                **_kwargs: object,
+            ) -> tuple[torch.Tensor, torch.Tensor]:
+                assert step_context is not None
+                active_ignored = step_context.attention_quant_ignored
+                step_records.append(
+                    (
+                        _name,
+                        active_ignored,
+                        static_context.variant == _name
+                        and static_context.ignored == active_ignored,
+                        static_context.layout_attached,
+                    )
+                )
+                return torch.ones_like(hidden_states), torch.ones_like(audio_hidden_states)
+
+            return _forward
+
+        model.prepare_static_context = _make_prepare(name, model)
+        model.forward = _make_forward(name)
+
+    decode_alive_counts: list[int] = []
+    orig_decode_latents = pipeline.decode_latents
+
+    def _checking_decode_latents(*args: object, **kwargs: object) -> object:
+        gc.collect()
+        decode_alive_counts.append(sum(ref() is not None for ref in prepared_refs))
+        return orig_decode_latents(*args, **kwargs)
+
+    pipeline.decode_latents = _checking_decode_latents  # type: ignore[method-assign]
+
+    pipeline.forward(
+        prompt="a sunny park",
+        seed=0,
+        height=32,
+        width=32,
+        num_frames=124,
+        frame_rate=24.0,
+        num_inference_steps=4,
+    )
+
+    assert quantized.static_context_ignored_flags == [False, True]
+    assert bf16.static_context_ignored_flags == [False, True]
+    assert len(prepared_refs) == 4
+    assert step_records == [
+        ("quantized", True, True, True),
+        ("bf16", True, True, True),
+        ("bf16", False, True, True),
+    ]
+    assert decode_alive_counts == [0]
 
 
 @pytest.mark.parametrize("size", [0, 9])
@@ -2172,3 +2394,175 @@ def test_pipeline_accepts_masked_ulysses_backends(
     config.attention.backend = backend
     config.attention.quant_attention_config = recipe
     MiniMaxH3Pipeline(config)
+
+
+def test_h3_pipeline_owns_shared_attention_runtime_and_cleans_up_in_order() -> None:
+    from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig
+    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.attention_adapters import (
+        H3CudnnCache,
+        H3FlashInferCache,
+        H3TrtllmWorkspaceCache,
+    )
+    from tensorrt_llm.models.modeling_utils import QuantAlgo
+    from tensorrt_llm.visual_gen.args import LinearQuantConfig
+
+    pretrained = SimpleNamespace(
+        num_attention_heads=2,
+        attention_head_dim=128,
+        hidden_size=256,
+        num_layers=2,
+        num_refiner_layers=1,
+        ffn_dim=32,
+        in_channels=2,
+        audio_in_channels=3,
+        patch_size=(1, 1, 1),
+        text_dim=5,
+        freq_dim=8,
+        time_embed_hidden_dim=12,
+        time_embed_dim=6,
+        rope_freq_dim=16,
+        rope_theta=10000.0,
+        norm_eps=1e-5,
+        qk_norm_eps=1e-5,
+        final_norm_eps=1e-5,
+    )
+    quant_cfg = LinearQuantConfig(quant_algo=QuantAlgo.FP8, ignore_steps=[0])
+    model_cfg = DiffusionModelConfig(
+        pretrained_config=pretrained,
+        attention=AttentionConfig(backend="CUDNN"),
+        quant_config=quant_cfg,
+        dynamic_weight_quant=True,
+        attention_metadata_state=None,
+        skip_create_weights_in_init=True,
+    )
+    pipeline_cfg = DiffusionPipelineConfig(
+        model_configs={"transformer": model_cfg},
+        attention=model_cfg.attention,
+        quant_config=quant_cfg,
+        dynamic_weight_quant=True,
+        device="cpu",
+        skip_create_weights_in_init=True,
+    )
+    pipeline = MiniMaxH3Pipeline(pipeline_cfg)
+    assert model_cfg.attention_metadata_state is None
+    variants = [model for _, model in pipeline.transformer_quant_models()]
+    assert len(variants) == 2
+    for variant in variants:
+        assert variant.attention_runtime is pipeline.attention_runtime
+        assert (
+            variant.token_refiner.refiner_blocks[0].attn.attn.runtime is pipeline.attention_runtime
+        )
+        assert variant.transformer_blocks[0].attn.attn.runtime is pipeline.attention_runtime
+        assert variant.transformer_blocks[1].attn.attn.runtime is pipeline.attention_runtime
+
+    assert not hasattr(pipeline.attention_runtime, "denoise_step")
+    cudnn_cache = pipeline.attention_runtime.find_resource(H3CudnnCache)
+    assert cudnn_cache is not None
+    assert pipeline.attention_runtime.find_resource(H3TrtllmWorkspaceCache) is None
+    assert pipeline.attention_runtime.find_resource(H3FlashInferCache) is None
+    cudnn_cache.graphs[("k",)] = object()
+    pipeline._sleep_manager = SimpleNamespace(
+        sleep=lambda *, on_drained=None: on_drained() if on_drained is not None else None
+    )
+    pipeline._check_sleep_world_size = lambda: None
+    pipeline.sleep()
+    assert not cudnn_cache.graphs
+
+    events: list[str] = []
+    orig_runtime_cleanup = pipeline.attention_runtime.cleanup
+
+    def _record_runtime_cleanup() -> None:
+        events.append("attention_runtime")
+        orig_runtime_cleanup()
+
+    pipeline.attention_runtime.cleanup = _record_runtime_cleanup
+    thop_cache = pipeline.attention_runtime.get_resource(H3TrtllmWorkspaceCache)
+    w_tmp = thop_cache.get(torch.device("cpu"), 1, 32)
+    w_tmp.scratch = torch.zeros(4)
+    pipeline._profiler = SimpleNamespace(close_window=lambda: events.append("profiler"))
+    pipeline.offloader = SimpleNamespace(cleanup=lambda: events.append("offloader"))
+    pipeline._cuda_graph_runners = {
+        "transformer": SimpleNamespace(
+            _get_pool=lambda: None, clear=lambda: events.append("cuda_graphs")
+        )
+    }
+    pipeline.cleanup()
+    assert w_tmp.scratch is None
+    assert not thop_cache.workspaces
+    assert events == ["profiler", "offloader", "cuda_graphs", "attention_runtime"]
+
+
+def test_h3_sleep_drains_active_generation_before_releasing_attention_runtime(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import threading
+    from contextlib import nullcontext
+
+    from tensorrt_llm._torch.visual_gen import sleep as sleep_mod
+    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.attention_adapters import (
+        H3AttentionRuntime,
+        H3TrtllmWorkspaceCache,
+    )
+
+    monkeypatch.setattr(sleep_mod.torch.cuda, "device", lambda _d: nullcontext())
+    monkeypatch.setattr(sleep_mod.torch.cuda, "synchronize", lambda _d=None: None)
+    monkeypatch.setattr(sleep_mod.torch.cuda, "empty_cache", lambda: None)
+    monkeypatch.setattr(sleep_mod.virtual_memory, "scope", lambda _tag, _mode: nullcontext())
+    monkeypatch.setattr(sleep_mod.virtual_memory, "release_with_tag", lambda _tag: 1)
+
+    manager = sleep_mod.PipelineSleepManager("CPU", torch.device("cpu"))
+    with manager.loading():
+        pass
+    runtime = H3AttentionRuntime()
+    thop_cache = runtime.get_resource(H3TrtllmWorkspaceCache)
+    workspace = thop_cache.get(torch.device("cpu"), 1, 64)
+    workspace.scratch = torch.zeros(4)
+
+    pipeline = MiniMaxH3Pipeline.__new__(MiniMaxH3Pipeline)
+    torch.nn.Module.__init__(pipeline)
+    pipeline.attention_runtime = runtime
+    pipeline.transformer = None
+    pipeline._sleep_manager = manager
+    pipeline._check_sleep_world_size = lambda: None
+
+    workspace_acquired = threading.Event()
+    allow_forward_finish = threading.Event()
+    errors: list[BaseException] = []
+
+    def active_generation() -> None:
+        try:
+            with manager.generation():
+                ws = thop_cache.get(torch.device("cpu"), 1, 64)
+                workspace_acquired.set()
+                assert allow_forward_finish.wait(timeout=5.0)
+                assert ws.scratch is not None
+        except BaseException as exc:  # pragma: no cover - surfaced on main thread
+            errors.append(exc)
+
+    def run_sleep() -> None:
+        try:
+            pipeline.sleep()
+        except BaseException as exc:  # pragma: no cover - surfaced on main thread
+            errors.append(exc)
+
+    gen_thread = threading.Thread(target=active_generation)
+    gen_thread.start()
+    assert workspace_acquired.wait(timeout=5.0)
+
+    sleep_thread = threading.Thread(target=run_sleep)
+    sleep_thread.start()
+    with manager._condition:
+        assert manager._condition.wait_for(lambda: manager._state == "sleeping", timeout=5.0)
+    assert workspace.scratch is not None
+    with pytest.raises(RuntimeError, match="sleeping"):
+        manager.ensure_awake()
+
+    allow_forward_finish.set()
+    gen_thread.join(timeout=5.0)
+    sleep_thread.join(timeout=5.0)
+    assert not gen_thread.is_alive()
+    assert not sleep_thread.is_alive()
+    assert not errors
+    assert pipeline.is_sleeping
+    assert workspace.scratch is None
+    assert not thop_cache.workspaces

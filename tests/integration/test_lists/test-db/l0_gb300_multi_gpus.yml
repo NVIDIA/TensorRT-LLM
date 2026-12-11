@@ -27,6 +27,9 @@ l0_gb300_multi_gpus:
   - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_103__tp8/ops/comm
   # One ordered sequence in one job: the cases share module-global rank state.
   - unittest/_torch/modeling_v2/comm
+  - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/components/test_distributed_transformer_and_vae.py::test_h3_ulysses_and_parallel_vae[DECO-nccl]
+  - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/components/test_distributed_transformer_and_vae.py::test_h3_ulysses_and_parallel_vae[DECO-async]
+  - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/components/test_distributed_transformer_and_vae.py::test_h3_deco_ulysses_quant_exclusions
   # Kimi K3.1 multi-rank unit tests (gpu2 / gpu4, an MPI pool each) of the sm_103 targets and the family's ops and
   # kernels; the single-GPU tests of these directories run pre-merge on l0_gb300.
   - unittest/_torch/modeling_v2/models/kimi_k31/kimi_k31_pro_mxfp4__sm_103__tep -m "gpu2 or gpu4"

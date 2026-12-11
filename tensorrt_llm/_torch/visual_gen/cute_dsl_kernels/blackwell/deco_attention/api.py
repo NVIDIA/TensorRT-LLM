@@ -59,8 +59,11 @@ from typing import NamedTuple
 
 import torch
 
+from .._deco_eligibility import HEAD_DIM as HEAD_DIM
+from .._deco_eligibility import SELF_ATTENTION_MIN_SEQ_LEN as SELF_ATTENTION_MIN_SEQ_LEN
+from .._deco_eligibility import ineligible_reason as ineligible_reason
 from . import target
-from .constants import BASES, HEAD_DIM, RESCALE_THRESHOLDS
+from .constants import BASES, RESCALE_THRESHOLDS
 from .inputs import Compensation, rank_pair, sample_rows
 from .runtime import Basis
 

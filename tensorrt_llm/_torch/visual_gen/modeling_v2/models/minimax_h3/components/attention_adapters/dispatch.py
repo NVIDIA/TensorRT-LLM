@@ -6,7 +6,12 @@
 from __future__ import annotations
 
 from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig
-from tensorrt_llm.visual_gen.args import AttentionConfig
+from tensorrt_llm.models.modeling_utils import QuantConfig
+from tensorrt_llm.visual_gen.args import (
+    AttentionConfig,
+    BaseQuantAttentionConfig,
+    DeCoQuantAttentionConfig,
+)
 from tensorrt_llm.visual_gen.sparse_attention import SolAttentionConfig
 
 from .....catalog.attention import KeyPadding
@@ -14,12 +19,13 @@ from .base import H3AttentionAdapter, H3PaddingDelivery
 from .block_sparse import H3BlockSparseAttention
 from .cudnn import H3CudnnAttention
 from .cute_fmha import H3CuteFMHAAttention
-from .deco import H3DeCoAttention
+from .deco import H3DeCoAttention, H3DeCoUnquantizedAttention
 from .fa4 import H3FA4Attention
 from .flashinfer import H3FlashInferAttention
 from .prims_dense import H3PrimsDenseAttention
 from .prims_routed import H3PrimsRoutedAttention
 from .runtime import H3AttentionRuntime
+from .scheduled_quant import H3ScheduledQuantAttention
 from .scheduled_sparse import H3ScheduledSparseAttention
 from .skip_softmax_threshold import normalize_sol_params
 from .sol import H3SolAttention
@@ -92,6 +98,24 @@ def takes_token_tags(attention_config: AttentionConfig) -> bool:
     return bool(cls is not None and "token_tags" in cls.accepted_inputs)
 
 
+def takes_step_context(attention_config: AttentionConfig) -> bool:
+    """Whether the H3 attention adapter for ``attention_config`` consumes ``H3StepContext``."""
+    recipe = getattr(attention_config, "quant_attention_config", None)
+    if recipe is not None and recipe.ignore_steps:
+        return True
+    cls = resolve_h3_attention_cls(attention_config)
+    if cls is None:
+        return False
+    if "step_context" in cls.accepted_inputs:
+        return True
+    schedule = _scheduled_sparse_spec(attention_config.sparse_attention_config)
+    if schedule is not None:
+        dense_config = attention_config.model_copy(update={"sparse_attention_config": None})
+        dense_cls = resolve_h3_attention_cls(dense_config)
+        return bool(dense_cls is not None and "step_context" in dense_cls.accepted_inputs)
+    return False
+
+
 def _scheduled_sparse_spec(
     sparse: object,
 ) -> tuple[tuple[int, ...], float | None] | None:
@@ -101,34 +125,77 @@ def _scheduled_sparse_spec(
     return None
 
 
-def create_h3_attention(
+def _qualified_module_name(component_name: str | None, module_name: str) -> str:
+    if (
+        not component_name
+        or module_name == component_name
+        or module_name.startswith(f"{component_name}.")
+    ):
+        return module_name
+    return f"{component_name}.{module_name}"
+
+
+def _is_quant_excluded(
+    recipe: BaseQuantAttentionConfig,
+    component_name: str | None,
+    module_name: str,
+) -> bool:
+    if not recipe.ignore:
+        return False
+    qualified = _qualified_module_name(component_name, module_name)
+    matcher = QuantConfig(exclude_modules=recipe.ignore)
+    if matcher.is_module_excluded_from_quantization(qualified):
+        return True
+    if component_name and qualified.startswith(f"{component_name}."):
+        return matcher.is_module_excluded_from_quantization(
+            qualified.removeprefix(f"{component_name}.")
+        )
+    return False
+
+
+def _unquantized_model_config(config: DiffusionModelConfig) -> DiffusionModelConfig:
+    """Return a shallow model config with attention quantization disabled."""
+    return config.model_copy(
+        deep=False,
+        update={
+            "attention": config.attention.model_copy(update={"quant_attention_config": None}),
+        },
+    )
+
+
+def _build_unquantized_counterpart(
     config: DiffusionModelConfig,
     *,
     num_heads: int,
     head_dim: int,
     layer_idx: int,
     module_name: str,
-    runtime: H3AttentionRuntime | None = None,
+    runtime: H3AttentionRuntime,
 ) -> H3AttentionAdapter | H3ScheduledSparseAttention:
-    """Resolve and build the MiniMax-H3 attention adapter for ``config.attention``.
+    recipe = config.attention.quant_attention_config
+    if isinstance(recipe, DeCoQuantAttentionConfig):
+        return H3DeCoUnquantizedAttention(num_heads=num_heads, head_dim=head_dim)
+    return _build_h3_attention(
+        _unquantized_model_config(config),
+        num_heads=num_heads,
+        head_dim=head_dim,
+        layer_idx=layer_idx,
+        module_name=module_name,
+        runtime=runtime.scoped("bf16"),
+    )
 
-    Args:
-        config: Model configuration carrying ``attention``, ``quant_config``, ``torch_dtype``,
-            ``component_name`` and ``pretrained_config``.
-        num_heads: Local query head count after TP and Ulysses partitioning.
-        head_dim: Per-head channel width.
-        layer_idx: Transformer block index.
-        module_name: Layer path relative to the transformer component.
-        runtime: Shared ``H3AttentionRuntime`` holding GPU workspaces, plans, and cuDNN graphs;
-            when omitted, a local runtime instance is created.
-    """
+
+def _build_h3_attention(
+    config: DiffusionModelConfig,
+    *,
+    num_heads: int,
+    head_dim: int,
+    layer_idx: int,
+    module_name: str,
+    runtime: H3AttentionRuntime,
+) -> H3AttentionAdapter | H3ScheduledSparseAttention:
     attention = config.attention
     recipe = attention.quant_attention_config
-    if recipe is not None and (recipe.ignore or recipe.ignore_steps):
-        raise NotImplementedError(
-            "MiniMax-H3 does not yet support quant_attention_config.ignore or "
-            "quant_attention_config.ignore_steps."
-        )
     cls = resolve_h3_attention_cls(attention)
     if cls is None:
         sparse = attention.sparse_attention_config
@@ -137,7 +204,6 @@ def create_h3_attention(
             f"quant={type(recipe).__name__ if recipe is not None else None}, "
             f"sparse={sparse.algorithm if sparse is not None else None!r}"
         )
-    runtime = runtime if runtime is not None else H3AttentionRuntime()
     schedule = _scheduled_sparse_spec(attention.sparse_attention_config)
     if schedule is not None:
         dense_layers, disabled_until = schedule
@@ -149,7 +215,7 @@ def create_h3_attention(
                     "attention": attention.model_copy(update={"sparse_attention_config": None}),
                 },
             )
-            dense_child = create_h3_attention(
+            dense_child = _build_h3_attention(
                 dense_config,
                 num_heads=num_heads,
                 head_dim=head_dim,
@@ -174,6 +240,74 @@ def create_h3_attention(
                 disabled_until_timestep=disabled_until,
             )
     return cls.build(
+        config,
+        num_heads=num_heads,
+        head_dim=head_dim,
+        layer_idx=layer_idx,
+        module_name=module_name,
+        runtime=runtime,
+    )
+
+
+def create_h3_attention(
+    config: DiffusionModelConfig,
+    *,
+    num_heads: int,
+    head_dim: int,
+    layer_idx: int,
+    module_name: str,
+    runtime: H3AttentionRuntime | None = None,
+) -> H3AttentionAdapter | H3ScheduledSparseAttention | H3ScheduledQuantAttention:
+    """Resolve and build the MiniMax-H3 attention adapter for ``config.attention``.
+
+    Supports ``quant_attention_config.ignore`` (load-time unquantized selection per layer) and
+    ``quant_attention_config.ignore_steps`` (runtime per-step switching via
+    ``H3ScheduledQuantAttention`` with isolated ``bf16`` runtime resource scope).
+
+    Args:
+        config: Model configuration carrying ``attention``, ``quant_config``, ``torch_dtype``,
+            ``component_name`` and ``pretrained_config``.
+        num_heads: Local query head count after TP and Ulysses partitioning.
+        head_dim: Per-head channel width.
+        layer_idx: Transformer block index.
+        module_name: Layer path relative to the transformer component.
+        runtime: Shared ``H3AttentionRuntime`` holding GPU workspaces, plans, and cuDNN graphs;
+            when omitted, a local runtime instance is created.
+    """
+    runtime = runtime if runtime is not None else H3AttentionRuntime()
+    recipe = config.attention.quant_attention_config
+    if recipe is not None:
+        if _is_quant_excluded(recipe, config.component_name, module_name):
+            return _build_unquantized_counterpart(
+                config,
+                num_heads=num_heads,
+                head_dim=head_dim,
+                layer_idx=layer_idx,
+                module_name=module_name,
+                runtime=runtime,
+            )
+        if recipe.ignore_steps:
+            quantized = _build_h3_attention(
+                config,
+                num_heads=num_heads,
+                head_dim=head_dim,
+                layer_idx=layer_idx,
+                module_name=module_name,
+                runtime=runtime,
+            )
+            unquantized = _build_unquantized_counterpart(
+                config,
+                num_heads=num_heads,
+                head_dim=head_dim,
+                layer_idx=layer_idx,
+                module_name=module_name,
+                runtime=runtime,
+            )
+            return H3ScheduledQuantAttention(
+                quantized=quantized,
+                unquantized=unquantized,
+            )
+    return _build_h3_attention(
         config,
         num_heads=num_heads,
         head_dim=head_dim,

@@ -80,6 +80,9 @@ l0_gb300:
   - unittest/_torch/kernels/parallel/test_fp8_block_scale_low_m_gemm.py::test_prequantized_matches_bf16_kernel
   - unittest/_torch/kernels/parallel/test_locality_domain_utils.py::TestLocalityDomainInitialization::test_initialize_allocators_concurrent_across_devices
   - unittest/_torch/misc/test_autotuner.py::test_nvmmh_tactics_compute_the_product
+  - unittest/_torch/visual_gen/modeling_v2/catalog/attention/test_deco_attention.py
+  - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/components/test_dense_attention.py::test_h3_deco_unpadded_ignore_steps_cuda
+  - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/components/test_dense_attention.py::test_h3_deco_padded_ignore_steps_cuda
   - unittest/_torch/moe/test_moe_sorted_routing.py
   # Qwen3.5 decode kernels: low-M warp-MMA GEMM, TRTLLM-gen NVFP4 MoE decode / route fronts, draft experts,
   # GDN fused target verify.

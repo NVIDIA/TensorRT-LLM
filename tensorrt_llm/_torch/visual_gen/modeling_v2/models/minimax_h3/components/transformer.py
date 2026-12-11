@@ -19,7 +19,7 @@
 
 from dataclasses import dataclass, field
 from types import SimpleNamespace
-from typing import Optional
+from typing import Any, Optional
 
 import torch
 import torch.nn as nn
@@ -29,7 +29,7 @@ from diffusers.models.embeddings import TimestepEmbedding, Timesteps
 from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig
 from tensorrt_llm._torch.visual_gen.models.modeling import BaseDiffusionModel
 from tensorrt_llm.quantization.mode import QuantAlgo
-from tensorrt_llm.visual_gen.args import AttentionConfig
+from tensorrt_llm.visual_gen.args import AttentionConfig, VCQuantAttentionConfig
 
 from ....catalog.attention import KeyPadding
 from ..ops.adaln import gate_res_norm_mod as h3_gate_res_norm_mod
@@ -48,9 +48,12 @@ from .attention import (
 from .attention_adapters import (
     H3AttentionRuntime,
     H3PaddingDelivery,
+    H3StepContext,
     key_padding,
     padding_delivery,
+    takes_step_context,
     takes_token_tags,
+    vc_smooth_phase,
 )
 from .linear import Linear
 from .mlp import GatedMLP
@@ -411,11 +414,13 @@ class MiniMaxH3TokenRefinerBlock(nn.Module):
         hidden_states: torch.Tensor,
         key_padding_mask: Optional[torch.Tensor] = None,
         valid_seq_len: Optional[int] = None,
+        step_context: H3StepContext | None = None,
     ) -> torch.Tensor:
         hidden_states = hidden_states + self.attn(
             _norm_2d(self.norm1, hidden_states),
             key_padding_mask=key_padding_mask,
             valid_seq_len=valid_seq_len,
+            step_context=step_context,
         )
         residual = hidden_states
         hidden_states = _norm_2d(self.norm2, hidden_states)
@@ -442,9 +447,9 @@ class MiniMaxH3TokenRefiner(nn.Module):
         attention_runtime: H3AttentionRuntime | None = None,
     ) -> None:
         super().__init__()
-        self._padding_delivery = padding_delivery(
-            _dense_attention_model_config(model_config).attention
-        )
+        dense_attention = _dense_attention_model_config(model_config).attention
+        self._padding_delivery = padding_delivery(dense_attention)
+        self._takes_step_context = takes_step_context(dense_attention)
         self.sharder = H3SequenceSharder(
             model_config.visual_gen_mapping,
             num_attention_heads=num_attention_heads,
@@ -477,16 +482,23 @@ class MiniMaxH3TokenRefiner(nn.Module):
     def _supports_key_padding_mask(self) -> bool:
         return self._padding_delivery is not H3PaddingDelivery.NONE
 
-    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        *,
+        step_context: H3StepContext | None = None,
+    ) -> torch.Tensor:
         seq_len = hidden_states.shape[1]
         hidden_states, key_padding_mask, valid_seq_len = shard_refiner_inputs(
             hidden_states, self.sharder, self._padding_delivery
         )
+        block_step_context = step_context if self._takes_step_context else None
         for block in self.refiner_blocks:
             hidden_states = block(
                 hidden_states,
                 key_padding_mask=key_padding_mask,
                 valid_seq_len=valid_seq_len,
+                step_context=block_step_context,
             )
         hidden_states = _norm_2d(self.final_norm, hidden_states)
         return self.sharder.gather(hidden_states, dim=1, unpad_to=seq_len)
@@ -576,6 +588,7 @@ class MiniMaxH3TransformerBlock(nn.Module):
         valid_seq_len: Optional[int] = None,
         vsa_metadata: H3VSAMetadata | None = None,
         token_tags: Optional[torch.Tensor] = None,
+        step_context: H3StepContext | None = None,
         precomputed_mod: Optional[torch.Tensor] = None,
         prev_ff_output: Optional[torch.Tensor] = None,
         prev_gate_mlp: Optional[torch.Tensor] = None,
@@ -592,6 +605,7 @@ class MiniMaxH3TransformerBlock(nn.Module):
                 valid_seq_len,
                 vsa_metadata,
                 token_tags,
+                step_context=step_context,
                 precomputed_mod=precomputed_mod,
                 prev_ff_output=prev_ff_output,
                 prev_gate_mlp=prev_gate_mlp,
@@ -622,6 +636,7 @@ class MiniMaxH3TransformerBlock(nn.Module):
             valid_seq_len,
             vsa_metadata=vsa_metadata,
             token_tags=token_tags,
+            step_context=step_context,
         )
 
         residual = hidden_states
@@ -648,6 +663,7 @@ class MiniMaxH3TransformerBlock(nn.Module):
         vsa_metadata: H3VSAMetadata | None,
         token_tags: Optional[torch.Tensor],
         *,
+        step_context: H3StepContext | None = None,
         precomputed_mod: Optional[torch.Tensor] = None,
         prev_ff_output: Optional[torch.Tensor] = None,
         prev_gate_mlp: Optional[torch.Tensor] = None,
@@ -687,6 +703,7 @@ class MiniMaxH3TransformerBlock(nn.Module):
             valid_seq_len,
             vsa_metadata=vsa_metadata,
             token_tags=token_tags,
+            step_context=step_context,
         )
         hidden_states, norm_hidden_states = h3_gate_res_norm_mod(
             hidden_states,
@@ -743,6 +760,7 @@ class MiniMaxH3Transformer3DModel(BaseDiffusionModel):
         self._padding_delivery = padding_delivery(model_config.attention)
         self._requires_trailing_padding = padding is KeyPadding.PREFIX
         self._takes_token_tags = takes_token_tags(model_config.attention)
+        self._takes_step_context = takes_step_context(model_config.attention)
         quant_algo = model_config.quant_config.quant_algo
         dynamic_weights = model_config.dynamic_weight_quant
         dynamic_supported = (
@@ -917,6 +935,29 @@ class MiniMaxH3Transformer3DModel(BaseDiffusionModel):
         """Release attention workspaces, plan caches, cuDNN graphs, and CUDA streams."""
         self.attention_runtime.cleanup()
 
+    def register_cuda_graph_extra_key_fns(self, runner: Any) -> None:
+        """Key VC-Attention and ``ignore_steps`` CUDA graphs from explicit ``step_context``."""
+        super().register_cuda_graph_extra_key_fns(runner)
+        quant_config = self.model_config.attention.quant_attention_config
+        if quant_config is not None and quant_config.ignore_steps:
+            runner.register_extra_key_fn(
+                "attention_quant_ignored",
+                lambda *args, **kwargs: (
+                    step_ctx.attention_quant_ignored
+                    if isinstance(step_ctx := kwargs.get("step_context"), H3StepContext)
+                    else False
+                ),
+            )
+        if isinstance(quant_config, VCQuantAttentionConfig) and not quant_config.repair_budget:
+            runner.register_extra_key_fn(
+                "vc_smooth_phase",
+                lambda *args, **kwargs: (
+                    vc_smooth_phase(step_ctx.denoise_step)
+                    if isinstance(step_ctx := kwargs.get("step_context"), H3StepContext)
+                    else None
+                ),
+            )
+
     # Family Linears that fuse several checkpoint Linears, and the checkpoint names the
     # fused module stands for, relative to the parent module.
     _FUSED_CHECKPOINT_LINEARS = {
@@ -975,11 +1016,13 @@ class MiniMaxH3Transformer3DModel(BaseDiffusionModel):
         self,
         encoder_hidden_states: torch.Tensor,
         position_ids: torch.Tensor,
+        *,
+        step_context: H3StepContext | None = None,
     ) -> MiniMaxH3StaticContext:
         """Project/refine text and build RoPE once for an entire request."""
 
         text_embeds = self.context_embedder(encoder_hidden_states.to(self.context_embedder.dtype))
-        text_embeds = self.token_refiner(text_embeds)
+        text_embeds = self.token_refiner(text_embeds, step_context=step_context)
         return MiniMaxH3StaticContext(
             text_embeds=text_embeds,
             rotary_emb=self.rope(position_ids),
@@ -1224,6 +1267,7 @@ class MiniMaxH3Transformer3DModel(BaseDiffusionModel):
         static_context: Optional[MiniMaxH3StaticContext] = None,
         vsa_metadata: H3VSAMetadata | None = None,
         precomputed_adaln: Optional[MiniMaxH3StepAdaLN] = None,
+        step_context: H3StepContext | None = None,
     ) -> MiniMaxH3TransformerOutput | tuple[torch.Tensor, torch.Tensor]:
         """Predict packed velocities using native conditioning and normalized attention time.
 
@@ -1267,9 +1311,15 @@ class MiniMaxH3Transformer3DModel(BaseDiffusionModel):
                 raise ValueError(
                     "encoder_hidden_states and position_ids are required to prepare static context."
                 )
+            refiner_step_context = (
+                H3StepContext(attention_quant_ignored=True)
+                if step_context is not None and step_context.attention_quant_ignored
+                else None
+            )
             static_context = self.prepare_static_context(
                 encoder_hidden_states,
                 position_ids,
+                step_context=refiner_step_context,
             )
 
         if static_context.sequence_length != sequence_length:
@@ -1388,9 +1438,13 @@ class MiniMaxH3Transformer3DModel(BaseDiffusionModel):
             ),
         )
 
-        attention_inputs = {} if vsa_metadata is None else {"vsa_metadata": vsa_metadata}
+        attention_inputs: dict[str, Any] = (
+            {} if vsa_metadata is None else {"vsa_metadata": vsa_metadata}
+        )
         if self._takes_token_tags:
             attention_inputs["token_tags"] = padded_token_tags
+        if self._takes_step_context and step_context is not None:
+            attention_inputs["step_context"] = step_context
         can_defer = (
             packed_hidden_states.dtype == torch.bfloat16
             and packed_hidden_states.is_cuda

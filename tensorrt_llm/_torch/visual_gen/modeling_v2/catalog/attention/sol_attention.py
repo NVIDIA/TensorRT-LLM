@@ -5,9 +5,9 @@ import math
 
 import torch
 
-from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
+from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell
 
-from ._key_padding import KeyPadding
+from ._key_padding import AttentionOpWrapper
 from .prims_routed_attention import prims_routed_attention
 from .sol_predictor import SOL_BLOCK_SIZE, sol_predictor
 
@@ -32,7 +32,7 @@ def sol_attention_ineligible_reason(q, k, v) -> str | None:
     return None
 
 
-class SolAttention(OpWrapper):
+class SolAttention(AttentionOpWrapper):
     """Noncausal attention with exact 64-token tiles and pooled K/V for the other tiles."""
 
     ARCHS = frozenset({Arch.SM_100, Arch.SM_103})
@@ -40,9 +40,6 @@ class SolAttention(OpWrapper):
         Cell("diagonal threshold and partial final tile", dict(tokens=321, thresh_type="diag")),
         Cell("exact score variance", dict(tokens=384, thresh_type="exact")),
     )
-
-    def key_padding(self) -> KeyPadding:
-        return KeyPadding.NONE
 
     @torch.compiler.disable
     def __call__(self, q, k, v, *, tau: float, thresh_type: str, sm_scale: float):

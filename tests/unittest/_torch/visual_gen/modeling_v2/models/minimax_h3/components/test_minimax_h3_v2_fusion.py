@@ -280,3 +280,247 @@ def test_gated_mlp_caches_sm_version_in_init_for_fp8_block_swiglu(
     out_sm107 = mlp_sm107(x)
     assert out_sm107.shape == (1, 4, 128)
     assert block_fp8_calls == 1
+
+
+@pytest.mark.cpu_only
+def test_h3_cudnn_ignore_shares_caches_without_mutating_model_config(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    import tensorrt_llm.visual_gen.args as vg_args
+    from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig
+    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.attention_adapters import (
+        H3CudnnAttention,
+    )
+    from tensorrt_llm.mapping import Mapping
+    from tensorrt_llm.models.modeling_utils import QuantConfig
+    from tensorrt_llm.visual_gen.args import AttentionConfig, QuantAttentionConfig
+
+    monkeypatch.setattr(vg_args, "get_sm_version", lambda: 100)
+    pretrained_config = SimpleNamespace(
+        num_attention_heads=2,
+        attention_head_dim=16,
+        hidden_size=32,
+        num_layers=3,
+        num_refiner_layers=1,
+        ffn_dim=32,
+        in_channels=2,
+        audio_in_channels=3,
+        patch_size=(1, 1, 1),
+        text_dim=5,
+        freq_dim=8,
+        time_embed_hidden_dim=12,
+        time_embed_dim=6,
+        rope_freq_dim=1,
+        rope_theta=10000.0,
+        norm_eps=1e-5,
+        qk_norm_eps=1e-5,
+        final_norm_eps=1e-5,
+    )
+    model_config = DiffusionModelConfig(
+        component_name="transformer",
+        pretrained_config=pretrained_config,
+        quant_config=QuantConfig(),
+        mapping=Mapping(),
+        attention=AttentionConfig(
+            backend="CUDNN",
+            quant_attention_config=QuantAttentionConfig(
+                qk_dtype="fp8",
+                v_dtype="fp8",
+                ignore=["token_refiner.*", "transformer_blocks.0.attn"],
+            ),
+        ),
+        attention_metadata_state=None,
+    )
+    model = MiniMaxH3Transformer3DModel(model_config)
+    assert model_config.attention_metadata_state is None
+
+    refiner_attn = model.token_refiner.refiner_blocks[0].attn.attn
+    block0_attn = model.transformer_blocks[0].attn.attn
+    block1_attn = model.transformer_blocks[1].attn.attn
+    block2_attn = model.transformer_blocks[2].attn.attn
+    assert isinstance(refiner_attn, H3CudnnAttention) and refiner_attn.recipe is None
+    assert isinstance(block0_attn, H3CudnnAttention) and block0_attn.recipe is None
+    assert isinstance(block1_attn, H3CudnnAttention) and block1_attn.recipe is not None
+    assert isinstance(block2_attn, H3CudnnAttention) and block2_attn.recipe is not None
+
+    assert refiner_attn.runner._graphs is block0_attn.runner._graphs
+    assert refiner_attn.runner._scales is block0_attn.runner._scales
+    assert block1_attn.runner._graphs is block2_attn.runner._graphs
+    assert block1_attn.runner._scales is block2_attn.runner._scales
+    assert refiner_attn.runner._graphs is not block1_attn.runner._graphs
+    assert refiner_attn.runner._scales is not block1_attn.runner._scales
+
+    refiner_attn.runner._graphs[("bf16",)] = object()
+    block1_attn.runner._graphs[("quant",)] = object()
+    model.cleanup()
+    assert not refiner_attn.runner._graphs
+    assert not block1_attn.runner._graphs
+
+
+@pytest.mark.cpu_only
+def test_h3_transformer_propagates_step_context_and_cuda_graph_extra_keys(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    import tensorrt_llm.visual_gen.args as vg_args
+    from tensorrt_llm._torch.attention.backends.fmha.registry import FMHA_LIBS
+    from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig
+    from tensorrt_llm._torch.visual_gen.cuda_graph_runner import (
+        CUDAGraphRunner,
+        CUDAGraphRunnerConfig,
+    )
+    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.attention_adapters import (
+        H3PrimsDenseAttention,
+        H3ScheduledQuantAttention,
+        H3StepContext,
+        H3TrtllmContextAttention,
+        takes_step_context,
+    )
+    from tensorrt_llm.visual_gen.args import AttentionConfig, VCQuantAttentionConfig
+
+    monkeypatch.setattr(vg_args, "get_sm_version", lambda: 100)
+    vc_attn = AttentionConfig(
+        backend="TRTLLM",
+        quant_attention_config=VCQuantAttentionConfig(
+            qk_dtype="bf16", v_dtype="fp8", ignore_steps=[0]
+        ),
+    )
+    assert takes_step_context(vc_attn)
+
+    for name in ("prims_ts", "prims_ts_block_sparse"):
+        monkeypatch.setattr(FMHA_LIBS[name], "is_available", staticmethod(lambda layer: True))
+    monkeypatch.setenv("TLLM_FMHA_LIBS", "+prims_ts")
+    _patch_cpu_ops(monkeypatch)
+
+    pretrained = SimpleNamespace(
+        num_attention_heads=1,
+        attention_head_dim=64,
+        hidden_size=64,
+        num_layers=1,
+        num_refiner_layers=1,
+        ffn_dim=64,
+        in_channels=2,
+        audio_in_channels=3,
+        patch_size=(1, 1, 1),
+        text_dim=5,
+        freq_dim=8,
+        time_embed_hidden_dim=12,
+        time_embed_dim=6,
+        rope_freq_dim=8,
+        rope_theta=10000.0,
+        norm_eps=1e-5,
+        qk_norm_eps=1e-5,
+        final_norm_eps=1e-5,
+    )
+    model_cfg = DiffusionModelConfig(
+        pretrained_config=pretrained,
+        attention=vc_attn,
+        attention_metadata_state=None,
+    )
+    model = MiniMaxH3Transformer3DModel(model_cfg).eval()
+    assert model_cfg.attention_metadata_state is None
+    assert model._takes_step_context
+
+    # CUDA Graph extra keys derive both attention_quant_ignored and vc_smooth_phase from step_context.
+    runner = CUDAGraphRunner(CUDAGraphRunnerConfig(use_cuda_graph=True))
+    model.register_cuda_graph_extra_key_fns(runner)
+    assert runner._get_extra_key() == (("attention_quant_ignored", False),)
+    assert runner._get_extra_key(
+        step_context=H3StepContext(denoise_step=(0, 20), attention_quant_ignored=True)
+    ) == (("attention_quant_ignored", True), ("vc_smooth_phase", 3))
+    assert runner._get_extra_key(
+        step_context=H3StepContext(denoise_step=(1, 20), attention_quant_ignored=False)
+    ) == (("attention_quant_ignored", False), ("vc_smooth_phase", 1))
+    assert runner._get_extra_key(
+        step_context=H3StepContext(denoise_step=(4, 20), attention_quant_ignored=False)
+    ) == (("attention_quant_ignored", False), ("vc_smooth_phase", 2))
+    assert runner._get_extra_key(
+        step_context=H3StepContext(denoise_step=(5, 20), attention_quant_ignored=False)
+    ) == (("attention_quant_ignored", False), ("vc_smooth_phase", 0))
+
+    recorded: list[tuple[str, str, H3StepContext | None]] = []
+    refiner_sched = model.token_refiner.refiner_blocks[0].attn.attn
+    trunk_sched = model.transformer_blocks[0].attn.attn
+    assert isinstance(refiner_sched, H3ScheduledQuantAttention)
+    assert isinstance(trunk_sched, H3ScheduledQuantAttention)
+    assert isinstance(refiner_sched.quantized, H3PrimsDenseAttention)
+    assert isinstance(refiner_sched.unquantized, H3TrtllmContextAttention)
+    assert isinstance(trunk_sched.quantized, H3PrimsDenseAttention)
+    assert isinstance(trunk_sched.unquantized, H3TrtllmContextAttention)
+
+    def _spy_quant(label: str):
+        def _run(
+            q: torch.Tensor,
+            k: torch.Tensor,
+            v: torch.Tensor,
+            *,
+            step_context: H3StepContext | None = None,
+        ) -> torch.Tensor:
+            recorded.append((label, "quant", step_context))
+            return q
+
+        return _run
+
+    def _spy_unquant(label: str):
+        def _fwd(q: torch.Tensor, k=None, v=None, **_kwargs: object) -> torch.Tensor:
+            del k, v
+            recorded.append((label, "bf16", None))
+            return q.flatten(2)
+
+        return _fwd
+
+    monkeypatch.setattr(refiner_sched.quantized, "_run_dense", _spy_quant("refiner"))
+    monkeypatch.setattr(refiner_sched.unquantized, "forward", _spy_unquant("refiner"))
+    monkeypatch.setattr(trunk_sched.quantized, "_run_dense", _spy_quant("trunk"))
+    monkeypatch.setattr(trunk_sched.unquantized, "forward", _spy_unquant("trunk"))
+
+    layout = build_packed_sequence(
+        torch.full((2,), MINIMAX_H3_TEXT_TAG, dtype=torch.long),
+        num_latent_frames=1,
+        latent_height=1,
+        latent_width=1,
+        num_audio_latents=1,
+        patch_size=(1, 1, 1),
+    )
+    u_ts, ts_idx = build_row_timesteps(layout, 0.0, 0.0, 0.1, 1.0)
+    prompt = torch.zeros((1, 2, 5), dtype=torch.bfloat16)
+    v_lat = torch.zeros((1, layout.video_indices.numel(), 2), dtype=torch.float32)
+    a_lat = torch.zeros((1, layout.audio_indices.numel(), 3), dtype=torch.float32)
+
+    with torch.inference_mode():
+        static_quant = model.prepare_static_context(
+            prompt, layout.position_ids, step_context=H3StepContext(attention_quant_ignored=False)
+        )
+        static_bf16 = model.prepare_static_context(
+            prompt, layout.position_ids, step_context=H3StepContext(attention_quant_ignored=True)
+        )
+        for idx, ignored, ctx in (
+            (0, True, static_bf16),
+            (10, False, static_quant),
+        ):
+            model(
+                hidden_states=v_lat,
+                audio_hidden_states=a_lat,
+                encoder_hidden_states=None,
+                timestep=torch.tensor([1.0 - 0.1 * idx]),
+                conditioning_timesteps=u_ts,
+                timestep_indices=ts_idx,
+                token_tags=layout.token_tags,
+                position_ids=None,
+                video_indices=layout.video_indices,
+                audio_indices=layout.audio_indices,
+                text_indices=layout.text_indices,
+                return_dict=False,
+                static_context=ctx,
+                step_context=H3StepContext(denoise_step=(idx, 20), attention_quant_ignored=ignored),
+            )
+
+    assert recorded == [
+        ("refiner", "quant", H3StepContext(denoise_step=None, attention_quant_ignored=False)),
+        ("refiner", "bf16", None),
+        ("trunk", "bf16", None),
+        ("trunk", "quant", H3StepContext(denoise_step=(10, 20), attention_quant_ignored=False)),
+    ]

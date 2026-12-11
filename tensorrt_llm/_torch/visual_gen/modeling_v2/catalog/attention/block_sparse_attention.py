@@ -3,11 +3,13 @@
 
 import torch
 
-from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
+from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell
 from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.blackwell.video_sparse_attention import (
     CUTE_AVAILABLE,
     block_sparse_attn_from_indices_cute,
 )
+
+from ._key_padding import AttentionOpWrapper
 
 __all__ = ["block_sparse_attention", "is_block_sparse_attention_supported"]
 
@@ -29,7 +31,7 @@ def is_block_sparse_attention_supported(
     )
 
 
-class BlockSparseAttention(OpWrapper):
+class BlockSparseAttention(AttentionOpWrapper):
     """CuTe attention on contiguous FP16/BF16 BHSD tensors with head dimension 128.
 
     Each 64-token query tile supplies its own KV tile indices. Paired query

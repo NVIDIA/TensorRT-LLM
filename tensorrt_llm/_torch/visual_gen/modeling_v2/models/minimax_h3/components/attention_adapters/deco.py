@@ -88,3 +88,46 @@ class H3DeCoAttention(H3AdapterBase):
             key_padding_mask=key_padding_mask,
             token_tags=token_tags,
         )
+
+
+class H3DeCoUnquantizedAttention(H3AdapterBase):
+    """Unquantized counterpart for DeCo layers and steps excluded via ``ignore`` / ``ignore_steps``.
+
+    Uses CuTe FMHA on SM100/SM103/SM107 when unpadded, and delegates padded calls or GPUs without
+    CuTe FMHA (such as SM120) to ``deco_attention_unquantized`` with identical prefix semantics.
+    """
+
+    accepted_inputs = frozenset({"key_padding_mask", "token_tags"})
+
+    def __init__(self, *, num_heads: int, head_dim: int) -> None:
+        """Initialize the unquantized DeCo fallback adapter.
+
+        Args:
+            num_heads: Local query head count.
+            head_dim: Per-head channel width.
+        """
+        from .....catalog.attention.cute_fmha import is_cute_fmha_supported
+
+        super().__init__(num_heads=num_heads, head_dim=head_dim)
+        self._cute_fmha_supported = is_cute_fmha_supported()
+
+    def forward(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        *,
+        batch_size: int | None = None,
+        seq_len: int | None = None,
+        seq_len_kv: int | None = None,
+        key_padding_mask: torch.Tensor | None = None,
+        token_tags: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        del batch_size, seq_len, seq_len_kv, token_tags
+        if key_padding_mask is None and q.is_cuda and self._cute_fmha_supported:
+            from .cute_fmha import run_cute_fmha
+
+            return run_cute_fmha(q, k, v, self.scale)
+        from .....catalog.attention.deco_attention import deco_attention_unquantized
+
+        return deco_attention_unquantized(q, k, v, key_padding_mask)
