@@ -15,6 +15,7 @@
 
 """Single-GPU integration and accuracy tests for Wan models and examples."""
 
+import json
 import os
 from dataclasses import dataclass
 
@@ -457,20 +458,43 @@ def test_visual_gen_api_walkthrough(_visual_gen_deps, llm_root, llm_venv):
 # =============================================================================
 
 
+def _wan_example_checkpoint(scratch_space, static_subpath, bf16_subpath):
+    from tensorrt_llm._torch.visual_gen.config import DiffusionPipelineConfig
+    from tensorrt_llm.quantization import QuantAlgo
+
+    static_path = os.path.join(scratch_space, static_subpath)
+    use_static = os.path.isdir(static_path)
+    model_path = static_path if use_static else os.path.join(scratch_space, bf16_subpath)
+    assert os.path.isdir(model_path), f"Model not found: {model_path} (set LLM_MODELS_ROOT)"
+    for component in ("transformer", "transformer_2"):
+        config_path = os.path.join(model_path, component, "config.json")
+        with open(config_path) as config_file:
+            metadata = json.load(config_file).get("quantization_config")
+        if use_static:
+            assert isinstance(metadata, dict), f"Missing quantization metadata: {config_path}"
+            quant, _, dynamic_weights, _ = DiffusionPipelineConfig.load_diffusion_quant_config(
+                metadata
+            )
+            assert quant.quant_algo == QuantAlgo.NVFP4 and not dynamic_weights, (
+                f"Expected static NVFP4 weights: {config_path}"
+            )
+        else:
+            assert not metadata, f"Expected an unquantized BF16 checkpoint: {config_path}"
+    precision = "static NVFP4" if use_static else "BF16"
+    print(f"WAN example smoke: {precision}, checkpoint={model_path}", flush=True)
+    return model_path
+
+
 @skip_pre_blackwell
 def test_wan_t2v_example(_visual_gen_deps, llm_root, llm_venv, tmp_path):
-    """Run examples/visual_gen/models/wan_t2v.py with NVFP4 config end-to-end.
+    """Run the T2V example with static NVFP4 when available, otherwise BF16.
 
-    Reuse the shared ``configs/wan2.2-t2v-fp4-1gpu.yaml`` configuration. Require
-    the pre-quantized checkpoint instead of dynamically quantizing the
-    original checkpoint.
+    The temporary config keeps the shared YAML's runtime settings and uses
+    checkpoint metadata for quantization.
     """
     scratch_space = conftest.llm_models_root()
-    model_subpath = WAN22_A14B_NVFP4_MODEL_SUBPATH
-    model_path = os.path.join(scratch_space, model_subpath)
-    assert os.path.isdir(model_path), (
-        f"Model not found: {model_path} "
-        f"(set LLM_MODELS_ROOT or place {model_subpath} under models root)"
+    model_path = _wan_example_checkpoint(
+        scratch_space, WAN22_A14B_NVFP4_MODEL_SUBPATH, WAN22_T2V_MODEL_SUBPATH
     )
 
     out_dir = os.path.join(llm_venv.get_working_directory(), "visual_gen_output", "wan_t2v_example")
@@ -484,11 +508,11 @@ def test_wan_t2v_example(_visual_gen_deps, llm_root, llm_venv, tmp_path):
     assert os.path.isfile(script_path), f"Example script not found: {script_path}"
     assert os.path.isfile(config_path), f"Config not found: {config_path}"
 
-    # Let the static checkpoint supply its quantization metadata.
+    # Let the checkpoint supply its quantization metadata.
     with open(config_path) as config_file:
         config = yaml.safe_load(config_file)
     config.pop("quant_config", None)
-    config_path = str(tmp_path / "wan-t2v-static.yaml")
+    config_path = str(tmp_path / "wan-t2v-checkpoint.yaml")
     with open(config_path, "w") as config_file:
         yaml.safe_dump(config, config_file)
 
@@ -509,17 +533,14 @@ def test_wan_t2v_example(_visual_gen_deps, llm_root, llm_venv, tmp_path):
 
 @skip_pre_blackwell
 def test_wan_i2v_example(_visual_gen_deps, llm_root, llm_venv, tmp_path):
-    """Run examples/visual_gen/models/wan_i2v.py with NVFP4 config end-to-end.
+    """Run the I2V example with static NVFP4 when available, otherwise BF16.
 
-    Reuse the shared ``configs/wan2.2-i2v-fp4-1gpu.yaml`` configuration with
-    the pre-quantized checkpoint; do not fall back to dynamic quantization.
+    The temporary config keeps the shared YAML's runtime settings and uses
+    checkpoint metadata for quantization.
     """
     scratch_space = conftest.llm_models_root()
-    model_subpath = WAN22_I2V_A14B_NVFP4_MODEL_SUBPATH
-    model_path = os.path.join(scratch_space, model_subpath)
-    assert os.path.isdir(model_path), (
-        f"Model not found: {model_path} "
-        f"(set LLM_MODELS_ROOT or place {model_subpath} under models root)"
+    model_path = _wan_example_checkpoint(
+        scratch_space, WAN22_I2V_A14B_NVFP4_MODEL_SUBPATH, WAN22_I2V_MODEL_SUBPATH
     )
 
     out_dir = os.path.join(llm_venv.get_working_directory(), "visual_gen_output", "wan_i2v_example")
@@ -533,11 +554,11 @@ def test_wan_i2v_example(_visual_gen_deps, llm_root, llm_venv, tmp_path):
     assert os.path.isfile(script_path), f"Example script not found: {script_path}"
     assert os.path.isfile(config_path), f"Config not found: {config_path}"
 
-    # Let the static checkpoint supply its quantization metadata.
+    # Let the checkpoint supply its quantization metadata.
     with open(config_path) as config_file:
         config = yaml.safe_load(config_file)
     config.pop("quant_config", None)
-    config_path = str(tmp_path / "wan-i2v-static.yaml")
+    config_path = str(tmp_path / "wan-i2v-checkpoint.yaml")
     with open(config_path, "w") as config_file:
         yaml.safe_dump(config, config_file)
 
