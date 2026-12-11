@@ -127,6 +127,12 @@ class ModelingV2DeepseekV41FlashNvfp4Sm103Default(
         self.model.load(weights)
         load_head(self, weights)
 
+    def cache_derived_state(self) -> None:
+        super().cache_derived_state()
+        from tensorrt_llm._torch.modules.bf16_argmax_head import configure_bf16_head
+
+        configure_bf16_head(self.lm_head)
+
     def post_load_weights(self) -> None:
         super().post_load_weights()
         self.model.post_load()

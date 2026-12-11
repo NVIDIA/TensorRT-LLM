@@ -877,7 +877,11 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
                     or lm_head.output_dtype not in (None, torch.bfloat16)
                 ):
                     self._vocab_sharded_sampler = GroupShardedVerify.create(
-                        mapping, lm_head.weight, group_size, _GROUP_VERIFY_MAX_ROWS
+                        mapping,
+                        lm_head.weight,
+                        group_size,
+                        _GROUP_VERIFY_MAX_ROWS,
+                        use_sm103_bf16_head=lm_head.use_sm103_bf16_head,
                     )
                 logger.info(
                     "DSpark verify head: "
@@ -1177,7 +1181,19 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
                     keys=key_buf,
                 )
             else:
-                tokens = bf16_head_argmax(normalized, lm_head.weight, valid_n=valid_n, keys=key_buf)
+                from ..kernels.blackwell.argmax_epilogue import argmax_tokens_from_keys
+                from ..modules.bf16_argmax_head import try_bf16_head_keys
+
+                native_keys = None
+                if lm_head.use_sm103_bf16_head:
+                    native_keys = try_bf16_head_keys(
+                        normalized, lm_head.weight, valid_vocab=valid_n, keys=key_buf
+                    )
+                tokens = (
+                    argmax_tokens_from_keys(native_keys)
+                    if native_keys is not None
+                    else bf16_head_argmax(normalized, lm_head.weight, valid_n=valid_n, keys=key_buf)
+                )
             self._fused_target_tokens = tokens
             return normalized.new_empty((rows, 0))
 

@@ -174,6 +174,7 @@ add_th_common_family(
   weightOnlyQuantOp.cpp
   finegrained_mixed_dtype_gemm_thop.cpp
   lmHeadArgmaxOp.cpp
+  gb3Bf16LmHeadArgmaxOp.cpp
   tinygemm2.cpp
   LINK_LIBRARIES
   tllm::torch_tensor_allocators

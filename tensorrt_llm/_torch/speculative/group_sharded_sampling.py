@@ -45,6 +45,7 @@ from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
 
 from ..distributed.peer_buffers import PeerBuffers, PeerTransport
+from ..modules.bf16_argmax_head import try_bf16_head_keys
 from ..pyexecutor.sampler.ops.vanilla import GREEDY_TEMPERATURE_THRESHOLD
 from .sharded_sampling import prefer_argmax
 
@@ -415,7 +416,16 @@ class GroupShardedVerify:
     the same ``R``.
     """
 
-    def __init__(self, group: Mapping, weight: torch.Tensor, max_rows: int, buffers: PeerBuffers):
+    def __init__(
+        self,
+        group: Mapping,
+        weight: torch.Tensor,
+        max_rows: int,
+        buffers: PeerBuffers,
+        *,
+        use_sm103_bf16_head: bool = False,
+    ):
+        self._use_sm103_bf16_head = use_sm103_bf16_head
         self.group_size = group.tp_size
         self.rank = group.tp_rank
         self.first_dp_rank = group.rank - group.tp_rank
@@ -510,7 +520,13 @@ class GroupShardedVerify:
 
     @classmethod
     def create(
-        cls, mapping: Mapping, weight: torch.Tensor, group_size: int, max_rows: int
+        cls,
+        mapping: Mapping,
+        weight: torch.Tensor,
+        group_size: int,
+        max_rows: int,
+        *,
+        use_sm103_bf16_head: bool = False,
     ) -> Optional["GroupShardedVerify"]:
         """The sampler of this rank's group of ``group_size`` consecutive attention-DP ranks, or None where the group is
         unsupported (the same answer on every rank). Collective over the attention-DP group."""
@@ -537,7 +553,7 @@ class GroupShardedVerify:
         buffers = PeerBuffers.create(group, nbytes, transport=PeerTransport.IPC)
         if buffers is None:
             return None
-        return cls(group, weight, max_rows, buffers)
+        return cls(group, weight, max_rows, buffers, use_sm103_bf16_head=use_sm103_bf16_head)
 
     def supports(self, rows: int, all_rank_rows: Optional[List[int]]) -> bool:
         """Whether every member of this rank's group runs ``rows`` rows (``all_rank_rows``: every attention-DP
@@ -631,21 +647,32 @@ class GroupShardedVerify:
         )
         _wait_kernel[(1,)](self.arrival, self.calls, NRANKS=g)
         self._fused_argmax_active = False
-        if use_fused:
-            assert self._local_keys is not None
-            from ..kernels.blackwell.argmax_epilogue import bf16_head_argmax_keys
-
-            bf16_head_argmax_keys(
-                self.rows[:total_rows],
+        inputs = self.rows[:total_rows]
+        native_keys = None
+        if self._use_sm103_bf16_head and not sampled and self._local_keys is not None:
+            native_keys = try_bf16_head_keys(
+                inputs,
                 self.weight,
-                self._local_keys,
-                valid_n=self.local_vocab,
+                valid_vocab=self.local_vocab,
                 vocab_offset=self.vocab_offset,
+                keys=self._local_keys,
             )
+        if native_keys is not None or use_fused:
+            if native_keys is None:
+                assert self._local_keys is not None
+                from ..kernels.blackwell.argmax_epilogue import bf16_head_argmax_keys
+
+                bf16_head_argmax_keys(
+                    inputs,
+                    self.weight,
+                    self._local_keys,
+                    valid_n=self.local_vocab,
+                    vocab_offset=self.vocab_offset,
+                )
             self._fused_argmax_active = True
             return self.slice_logits[:total_rows, :0]
         out = self.slice_logits[:total_rows]
-        torch.mm(self.rows[:total_rows], self.weight.t(), out=out)
+        torch.mm(inputs, self.weight.t(), out=out)
         return out
 
     def sample(self, slice_logits: torch.Tensor) -> torch.Tensor:
