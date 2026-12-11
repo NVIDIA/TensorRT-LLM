@@ -423,6 +423,13 @@ TEST_P(AgentCommTest, AgentConnectionManagerDiscardsInvalidParallelConfig)
         EXPECT_EQ(recvRequestInfo.getRequestId(), 21u);
 
         DataContext readySendContext{static_cast<int>(validRequestInfo.getRequestId())};
+        ReadySignalInfo truncatedReadyInfo{connectionManager0->getAgentName(), readySendContext, true};
+        std::stringstream truncatedReadyStream;
+        NotificationInfo::serialize(NotificationInfo{truncatedReadyInfo}, truncatedReadyStream);
+        std::string truncatedReadyPayload = truncatedReadyStream.str();
+        ASSERT_FALSE(truncatedReadyPayload.empty());
+        truncatedReadyPayload.pop_back();
+        connectionManager1->getAgent()->notifySyncMessage(connectionManager0->getAgentName(), truncatedReadyPayload);
         connection1->sendReadySignal(readySendContext, true);
 
         auto [readyStatus, readyTimedOut] = runWithBoundedTerminate(10000,

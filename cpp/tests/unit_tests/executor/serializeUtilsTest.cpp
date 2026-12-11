@@ -1604,4 +1604,52 @@ TEST(SerializeUtilsTest, CacheStateParallelConfigValidation)
     texec::ContextPhaseParams emptyParams(
         texec::VecTokens{1, 2}, 123, emptyBuffer, texec::VecTokens{10, 20, 30}, 1, "disagg_info_endpoint_24680");
     EXPECT_EQ(emptyParams.getSerializedState(), emptyValidState);
+
+    auto expectTruncatedNotification = [](std::string const& payload)
+    {
+        std::istringstream stream(payload);
+        try
+        {
+            (void) texec::kv_cache::NotificationInfo::deserialize(stream);
+            FAIL() << "Expected Truncated NotificationInfo exception";
+        }
+        catch (std::exception const& err)
+        {
+            EXPECT_NE(std::string(err.what()).find("Truncated NotificationInfo"), std::string::npos) << err.what();
+        }
+    };
+
+    expectTruncatedNotification("");
+
+    texec::kv_cache::NotificationSyncInfo syncInfo{"agent0", texec::kv_cache::DataContext{42}};
+    std::ostringstream syncStream;
+    texec::kv_cache::NotificationInfo::serialize(texec::kv_cache::NotificationInfo{syncInfo}, syncStream);
+    std::string syncPayload = syncStream.str();
+    ASSERT_GT(syncPayload.size(), 1u);
+    expectTruncatedNotification(syncPayload.substr(0, syncPayload.size() - 1));
+    std::istringstream validSyncStream(syncPayload);
+    auto decodedSync = texec::kv_cache::NotificationInfo::deserialize(validSyncStream);
+    ASSERT_TRUE(std::holds_alternative<texec::kv_cache::NotificationSyncInfo>(decodedSync.mInfo));
+    EXPECT_EQ(std::get<texec::kv_cache::NotificationSyncInfo>(decodedSync.mInfo).mContext.getTag(), 42);
+
+    texec::kv_cache::ReadySignalInfo readyInfo{"agent0", texec::kv_cache::DataContext{43}, true};
+    std::ostringstream readyStream;
+    texec::kv_cache::NotificationInfo::serialize(texec::kv_cache::NotificationInfo{readyInfo}, readyStream);
+    std::string readyPayload = readyStream.str();
+    ASSERT_GT(readyPayload.size(), 1u);
+    expectTruncatedNotification(readyPayload.substr(0, readyPayload.size() - 1));
+    std::istringstream validReadyStream(readyPayload);
+    auto decodedReady = texec::kv_cache::NotificationInfo::deserialize(validReadyStream);
+    ASSERT_TRUE(std::holds_alternative<texec::kv_cache::ReadySignalInfo>(decodedReady.mInfo));
+    EXPECT_TRUE(std::get<texec::kv_cache::ReadySignalInfo>(decodedReady.mInfo).mIsReady);
+
+    texec::kv_cache::RequestAndBufferInfo reqNotif{"agent0", "addr0",
+        tensorrt_llm::batch_manager::RequestInfo{
+            7, texec::DataTransceiverState{defaultDpOff, texec::kv_cache::CommState{0, "127.0.0.1"}}},
+        {}, std::nullopt, 0, {1}};
+    std::ostringstream reqNotifStream;
+    texec::kv_cache::NotificationInfo::serialize(texec::kv_cache::NotificationInfo{reqNotif}, reqNotifStream);
+    std::string reqNotifPayload = reqNotifStream.str();
+    ASSERT_GT(reqNotifPayload.size(), 1u);
+    expectTruncatedNotification(reqNotifPayload.substr(0, reqNotifPayload.size() - 1));
 }
