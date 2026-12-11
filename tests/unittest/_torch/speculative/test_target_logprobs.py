@@ -10,9 +10,7 @@ from tensorrt_llm import LLM, SamplingParams
 from tensorrt_llm._torch.speculative.mtp import MTPSpecMetadata
 from tensorrt_llm._torch.speculative.target_logprobs import (
     OUTPUT_KEY,
-    combine_shard_stats,
     publish_target_logprobs,
-    shard_stats,
     target_logprobs,
 )
 from tensorrt_llm.llmapi import Eagle3DecodingConfig, KvCacheConfig, MTPDecodingConfig
@@ -33,31 +31,10 @@ def _reference(logits, tokens, lens, temperature, num_contexts, width):
     return out
 
 
-def _sharded(full, tokens, lens, temperature, num_contexts, width, vocab, tp):
-    """Scores from per-rank vocabulary shards (the last one padded with zero columns) and one combine."""
-    shard = -(-vocab // tp)
-    padded = torch.zeros(full.shape[0], shard * tp, dtype=full.dtype, device=full.device)
-    padded[:, :vocab] = full
-    stats = [
-        shard_stats(
-            padded[:, r * shard : (r + 1) * shard].contiguous(),
-            tokens,
-            lens,
-            temperature,
-            num_contexts=num_contexts,
-            width=width,
-            col_base=r * shard,
-            vocab_size=vocab,
-        )
-        for r in range(tp)
-    ]
-    return combine_shard_stats(torch.cat(stats), temperature, tokens.shape[0], width)
-
-
 @pytest.mark.parametrize(
     "dtype,num_contexts,num_gens,width,vocab",
     [
-        # Many rows: one program per row; the vocabulary does not divide over the shards.
+        # Many rows: one program per row; the vocabulary is not a multiple of the block size.
         (torch.bfloat16, 2, 6, 6, 32003),
         # Few rows over a large vocabulary: rows are split over the vocabulary and combined.
         (torch.bfloat16, 0, 1, 6, 151936),
@@ -66,7 +43,7 @@ def _sharded(full, tokens, lens, temperature, num_contexts, width, vocab, tp):
     ],
 )
 def test_target_logprobs_matches_reference(dtype, num_contexts, num_gens, width, vocab):
-    """Dense scores and scores combined from four vocabulary shards both equal the fp64 log-softmax."""
+    """The scores equal the fp64 log-softmax."""
     torch.manual_seed(0)
     batch = num_contexts + num_gens
     lens = torch.randint(1, width + 1, (batch,))
@@ -79,10 +56,8 @@ def test_target_logprobs_matches_reference(dtype, num_contexts, num_gens, width,
     expected = _reference(logits, tokens, lens, temperature, num_contexts, width)
     args = (tokens.cuda(), lens.to(torch.int32).cuda(), temperature.cuda())
 
-    dense = target_logprobs(logits.cuda(), *args, num_contexts=num_contexts, width=width)
-    torch.testing.assert_close(dense.cpu().double(), expected, atol=2e-4, rtol=1e-5)
-    sharded = _sharded(logits.cuda(), *args, num_contexts, width, vocab, tp=4)
-    torch.testing.assert_close(sharded.cpu().double(), expected, atol=2e-4, rtol=1e-5)
+    out = target_logprobs(logits.cuda(), *args, num_contexts=num_contexts, width=width)
+    torch.testing.assert_close(out.cpu().double(), expected, atol=2e-4, rtol=1e-5)
 
 
 @pytest.mark.parametrize("vocab", [4096, 151936])  # single pass and split over the vocabulary
@@ -98,7 +73,6 @@ def test_the_most_likely_token_scores_zero_at_any_temperature(vocab):
     temperature = torch.tensor([1e-8], device="cuda")
     out = target_logprobs(logits, tokens, lens, temperature, num_contexts=1, width=1)
     assert out.item() == 0.0
-    assert _sharded(logits, tokens, lens, temperature, 1, 1, vocab, tp=2).item() == 0.0
 
     tied = torch.full((1, 2), 16777216.0, device="cuda")
     out = target_logprobs(
@@ -109,7 +83,7 @@ def test_the_most_likely_token_scores_zero_at_any_temperature(vocab):
 
 def test_degenerate_rows_score_cleanly():
     """A guided-decoding mask (-inf) leaves the normaliser finite, a fully masked row has no distribution and scores
-    0 on every path, padding tokens are never read, and an empty batch scores nothing."""
+    0, padding tokens are never read, and an empty batch scores nothing."""
     vocab, width = 4096, 3
     ones = torch.ones(1, device="cuda")
     logits = torch.randn(width, vocab, device="cuda")
@@ -125,7 +99,6 @@ def test_degenerate_rows_score_cleanly():
     masked = torch.full((1, vocab), float("-inf"), device="cuda")
     token, one = torch.zeros((1, 1), dtype=torch.int32, device="cuda"), lens // 2
     assert target_logprobs(masked, token, one, ones, num_contexts=1, width=1).item() == 0.0
-    assert _sharded(masked, token, one, ones, 1, 1, vocab, tp=2).item() == 0.0
 
     empty = torch.zeros(0, 3, dtype=torch.int32, device="cuda")
     no_lens, no_divisors = (
@@ -136,7 +109,6 @@ def test_degenerate_rows_score_cleanly():
     assert target_logprobs(
         no_logits, empty, no_lens, no_divisors, num_contexts=0, width=3
     ).shape == (0, 3)
-    assert _sharded(no_logits, empty, no_lens, no_divisors, 0, 3, 16, tp=1).shape == (0, 3)
 
 
 def test_batch_shapes_do_not_compile_new_kernels():
