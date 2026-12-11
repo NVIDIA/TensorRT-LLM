@@ -129,6 +129,16 @@ def gen_only_no_context_server_counts() -> Tuple[int, int]:
     return 0, 1
 
 
+def disagg_server_num_workers(server_config_extra: Optional[dict]) -> int:
+    """Number of worker processes server_config_extra asks the disagg server for.
+
+    Above 1, trtllm-serve starts a fleet: that many SO_REUSEPORT workers on one
+    public port, delegating to a coordinator that listens on a second port. It
+    refuses port 0 and --report_addr for a fleet.
+    """
+    return int((server_config_extra or {}).get("num_workers", 1) or 1)
+
+
 # DISAGG_SERVING_TYPE of the single MPI step that hosts every context server of
 # a DWDP case. Its ranks publish hostname files as CTX_<rank>.txt, so readers
 # keyed on the "CTX" prefix see one file per context server as usual.
@@ -3775,14 +3785,12 @@ class DisaggTestCmds(NamedTuple):
         return config_path
 
     def _disagg_server_num_workers(self) -> int:
-        """Number of worker processes server_config_extra asks the disagg server for.
+        """disagg_server_num_workers() of this case's server_config_extra.
 
-        Above 1, trtllm-serve starts a fleet: that many SO_REUSEPORT workers on
-        one public port, delegating to a coordinator that listens on a second
-        port. It refuses port 0 and --report_addr for a fleet, so the
-        DISAGG_SERVER launch reserves both ports and publishes the address.
+        For a fleet, the DISAGG_SERVER launch reserves both of its ports and
+        publishes the address.
         """
-        return int((self.server_config_extra or {}).get("num_workers", 1) or 1)
+        return disagg_server_num_workers(self.server_config_extra)
 
     def _disagg_server_addr_file(self, server_idx: int) -> str:
         """Path the disagg server reports its bound address to."""
@@ -6632,6 +6640,26 @@ def get_aggr_test_cases() -> List[str]:
     return test_cases
 
 
+def offers_gen_only_no_context(config_path: str) -> bool:
+    """Whether a disagg config can run as gen_only_no_context.
+
+    That launch starts its proxy on port 0 with --report_addr, which trtllm-serve
+    refuses for a fleet of disaggregated server workers, so a config that asks
+    for one offers no gen_only_no_context id. A file that cannot be read or
+    parsed offers the id anyway; its run reports the error.
+    """
+    try:
+        with open(config_path, "r") as f:
+            text = f.read()
+        # Only a config that names the key can ask for a fleet; skipping the rest
+        # keeps import-time collection from parsing every disagg config.
+        config = yaml.safe_load(text) if "num_workers" in text else None
+    except (OSError, yaml.YAMLError):
+        return True
+    extra = config.get("server_config_extra") if isinstance(config, dict) else None
+    return disagg_server_num_workers(extra) <= 1
+
+
 def get_disagg_test_cases() -> List[str]:
     """Generate disagg test cases with benchmark modes."""
     disagg_config_dir = DISAGG_CONFIG_FOLDER
@@ -6667,9 +6695,13 @@ def get_disagg_test_cases() -> List[str]:
                 test_cases.append(f"{test_type}-{label}-{config_yml}")
 
         # ctx_only and gen_only_no_context test cases (use aggr prefix)
+        with_gen_only_no_context = offers_gen_only_no_context(
+            os.path.join(disagg_config_dir, f"{config_yml}.yaml")
+        )
         for test_type in AGG_TEST_TYPES:
             test_cases.append(f"{test_type}-ctx_only-{config_yml}")
-            test_cases.append(f"{test_type}-{GEN_ONLY_NO_CONTEXT_MODE}-{config_yml}")
+            if with_gen_only_no_context:
+                test_cases.append(f"{test_type}-{GEN_ONLY_NO_CONTEXT_MODE}-{config_yml}")
             # Allowlisted, for the same reason the e2e ids are.
             if config_yml in CTX_ONLY_TIME_BREAKDOWN_CONFIGS:
                 label = format_test_label("ctx_only", time_breakdown=True)
