@@ -379,7 +379,7 @@ def make_inputs(run: Any, handle: Any, ctx: Any) -> Any:
         ),
         seq_lens=torch.ones(plan["batch"], dtype=torch.int),
         request_ids=request_ids,
-        prompt_lens=[plan["kv_len"]] * plan["batch"],
+        prompt_lens=[plan["cached"]] * plan["batch"],
         runtime_features=AttentionRuntimeFeatures(),
     )
     metadata.prepare()
