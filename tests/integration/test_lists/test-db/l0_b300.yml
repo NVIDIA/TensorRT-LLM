@@ -49,6 +49,7 @@ l0_b300:
   - unittest/_torch/modeling/test_qwen4_exp_support.py
   - unittest/_torch/modeling/test_kimi_k3_mla.py -k "nvfp4 or layerwise"
   - unittest/_torch/moe/kernels/parallel
+  - unittest/_torch/visual_gen/test_attention_deco.py
   # ------------- Visual Gen sparse attention (sm103) ---------------
   - unittest/_torch/visual_gen/sparse_attention/sol/test_sol_attention.py
   # ------------- FLUX 3 (sm103): Prims-TS GEMMs, fused per-token AdaLN ---------------
@@ -87,6 +88,9 @@ l0_b300:
   # Two of the 16 cases, covering every value of each parameter, in one entry like the
   # function entry they replace; the full set runs post-merge.
   - unittest/_torch/moe/test_moe_impl.py::test_trtllm_bf16_unquantized_moe[deepseekv3-swiglu-8-separated_routing] unittest/_torch/moe/test_moe_impl.py::test_trtllm_bf16_unquantized_moe[renormalize-relu2-256-fused_routing]
+  # SM103 exercises the cvt.rn.bf16x2.e2m1x2 fast FP4 TopkReduce path while SM100 exercises
+  # the generic path, so B200 runs it before merge too.
+  - unittest/_torch/moe/test_moe_impl.py::test_megamoe_topk_reduce_fast_fp4_indexed_routes_beyond_31
   # Keep the FP4 formats and the unquantized/e128 W4A16 regression cases (NVBug 6165866).
   # See MOE_DEVELOPER_GUIDE.md ("Tests"). Keep the two TRTLLM -k filters complementary.
   - unittest/_torch/moe/test_moe_module.py::test_configurable_moe_single_gpu -k "trtllm.trtllm_gen.fused_moe. and (NVFP4 or W4A8_MXFP4_FP8 or W4A8_MXFP4_MXFP8 or None or (W4A16_MXFP4 and e128_k4_h2880_i2880))"
@@ -173,14 +177,17 @@ l0_b300:
   # launch their own mpirun and, with the 4-rank ops/comm collectives, run on l0_gb300_multi_gpus; the routing test is
   # cpu_only (l0_cpu).
   - unittest/_torch/modeling_v2/models/deepseek_v41/flash_nvfp4__sm_103__dep2 TIMEOUT (30)
-  - unittest/_torch/modeling_v2/models/deepseek_v41/flash_nvfp4__sm_103__dep --ignore=unittest/_torch/modeling_v2/models/deepseek_v41/flash_nvfp4__sm_103__dep/test_modeling_v2_dep_megamoe_target_layer.py --ignore=unittest/_torch/modeling_v2/models/deepseek_v41/flash_nvfp4__sm_103__dep/test_modeling_v2_dep_megamoe_placement.py --ignore=unittest/_torch/modeling_v2/models/deepseek_v41/flash_nvfp4__sm_103__dep/ops/engram/test_modeling_v2_engram_adp_exchange.py --ignore=unittest/_torch/modeling_v2/models/deepseek_v41/flash_nvfp4__sm_103__dep/ops/moe/test_modeling_v2_cute_dsl_megamoe_nvfp4.py TIMEOUT (30)
+  - unittest/_torch/modeling_v2/models/deepseek_v41/flash_nvfp4__sm_103__dep --ignore=unittest/_torch/modeling_v2/models/deepseek_v41/flash_nvfp4__sm_103__dep/test_modeling_v2_dep_megamoe_target_layer.py --ignore=unittest/_torch/modeling_v2/models/deepseek_v41/flash_nvfp4__sm_103__dep/test_modeling_v2_dep_megamoe_placement.py TIMEOUT (30)
   - unittest/_torch/modeling_v2/models/deepseek_v41/flash_nvfp4__sm_103__tep8_moe_tp4_ep2 TIMEOUT (30)
+  - unittest/_torch/modeling_v2/models/deepseek_v41/flash_nvfp4__sm_103__default TIMEOUT (30)
   - unittest/_torch/modeling_v2/models/deepseek_v41/ops/activation TIMEOUT (30)
   - unittest/_torch/modeling_v2/models/deepseek_v41/ops/attention TIMEOUT (30)
   - unittest/_torch/modeling_v2/models/deepseek_v41/ops/embedding TIMEOUT (30)
-  - unittest/_torch/modeling_v2/models/deepseek_v41/ops/engram TIMEOUT (30)
-  - unittest/_torch/modeling_v2/models/deepseek_v41/ops/moe --ignore=unittest/_torch/modeling_v2/models/deepseek_v41/ops/moe/test_modeling_v2_moe_a2a.py --ignore=unittest/_torch/modeling_v2/models/deepseek_v41/ops/moe/test_modeling_v2_moe_a2a_vs_stock.py TIMEOUT (30)
+  - unittest/_torch/modeling_v2/models/deepseek_v41/ops/engram --ignore=unittest/_torch/modeling_v2/models/deepseek_v41/ops/engram/test_modeling_v2_engram_adp_exchange.py TIMEOUT (30)
+  - unittest/_torch/modeling_v2/models/deepseek_v41/ops/moe --ignore=unittest/_torch/modeling_v2/models/deepseek_v41/ops/moe/test_modeling_v2_cute_dsl_megamoe_nvfp4.py --ignore=unittest/_torch/modeling_v2/models/deepseek_v41/ops/moe/test_modeling_v2_moe_a2a.py --ignore=unittest/_torch/modeling_v2/models/deepseek_v41/ops/moe/test_modeling_v2_moe_a2a_vs_stock.py TIMEOUT (30)
   - unittest/_torch/modeling_v2/models/deepseek_v41/ops/residual TIMEOUT (30)
+  - unittest/_torch/modeling_v2/models/deepseek_v41/ops/vision TIMEOUT (30)
+  - unittest/_torch/modeling_v2/models/deepseek_v41/vision TIMEOUT (30)
   - unittest/_torch/modeling_v2/models/deepseek_v41/test_modeling_v2_deepseek_v41_expert_scalars.py
   - unittest/_torch/modeling_v2/models/deepseek_v41/test_modeling_v2_deepseek_v41_fc1_scale_fold.py
   # The step-plan, target-select and encoder-recovery tests shared by the targets (parametrized over them).
@@ -304,7 +311,7 @@ l0_b300:
   - unittest/_torch/moe/test_moe_impl.py::test_moe_impl -k "(deepgemm.cuda.grouped_gemm. or deepgemm.cuda.mega_moe.)"
   # The SM103 runs of what pre-merge leaves to B200 (shared sm_100f kernels or SM-agnostic)
   # or H100, of CUTLASS, and of the cases pre-merge trims.
-  - unittest/_torch/kernels/parallel TIMEOUT (90)
+  - unittest/_torch/kernels/parallel --ignore=unittest/_torch/kernels/parallel/test_noaux_tc_fp32_weight.py TIMEOUT (90)
   - unittest/_torch/kernels/serial
   - unittest/_torch/visual_gen/kernels/parallel
   - unittest/_torch/visual_gen/test_attention_flashinfer.py

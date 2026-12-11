@@ -197,13 +197,14 @@ def _dep(size: int) -> dict:
     return dict(world_size=size, tp_size=size, enable_attention_dp=True)
 
 
-def _helix(cp: int) -> dict:
+def _helix(cp: int, tp: int = 1) -> dict:
+    """Helix TP ``tp`` x CP ``cp``, the experts EP-only over the tp x cp ranks."""
     return dict(
-        world_size=cp,
-        tp_size=1,
+        world_size=tp * cp,
+        tp_size=tp,
         cp_size=cp,
         cp_config={"cp_type": "HELIX"},
-        moe_ep_size=cp,
+        moe_ep_size=tp * cp,
         moe_tp_size=1,
     )
 
@@ -661,6 +662,14 @@ _LOAD_TIME_REFUSALS = {
         ),
         "its 36 attention heads over the 8 Helix ranks",
     ),
+    # The DFlash2 drafter shards its one latent over every rank: the target's CP groups at TP 1 only.
+    "dflash2-helix-tp2xcp4": (
+        dict(
+            config_kwargs=dict(mapping=_helix(4, tp=2), spec_config=_DFLASH2),
+            kv=dict(enable_block_reuse=False),
+        ),
+        "run Helix with DFlash2 at tp_size 1, or draft with DSpark",
+    ),
     "context-server-without-transceiver": (
         dict(env=dict(TRTLLM_DISAGG_ROLE="context"), config_kwargs=dict(spec_config=_DFLASH2)),
         "without cache_transceiver_config",
@@ -724,14 +733,14 @@ def test_k31_refuses_what_the_mxfp4_targets_refuse_at_load(monkeypatch, case, mo
         modeling_v2_resolve(config, _llm_args(mode, **args))
 
 
-def _mapping(tp, adp=False, moe=None, pp=1, cp=1):
+def _mapping(tp, adp=False, moe=None, pp=1, cp=1, helix=False):
     """A Mapping stand-in: the routing reads only these fields."""
     moe_tp, moe_ep = moe if moe is not None else (None, None)
     return types.SimpleNamespace(
         tp_size=tp,
         pp_size=pp,
         cp_size=cp,
-        has_cp_helix=lambda: False,
+        has_cp_helix=lambda: helix and cp > 1,
         enable_attention_dp=adp,
         moe_tp_ep_user_specified=moe is not None,
         moe_tp_size=moe_tp,
@@ -744,10 +753,31 @@ def _mapping(tp, adp=False, moe=None, pp=1, cp=1):
     [
         (_mapping(8, moe=(2, 2)), "must equal tp_size", False),
         (_mapping(16, adp=True, moe=(1, 16)), None, False),
-        (_mapping(8, cp=2), "Helix requires TP1", False),
+        (_mapping(8, cp=2), "context parallelism is Helix", False),
+        (_mapping(4, adp=True, cp=2, helix=True), "context parallelism is Helix", False),
+        (_mapping(1, cp=8, helix=True), None, False),
+        (_mapping(2, cp=4, helix=True), None, False),
+        (_mapping(4, cp=2, helix=True), None, False),
+        (_mapping(2, cp=4, helix=True, moe=(2, 4)), None, False),
+        (_mapping(2, cp=4, helix=True, moe=(2, 2)), "must equal tp_size 8", False),
+        (_mapping(3, cp=2, helix=True), "Helix TP 3 x CP 2", False),
+        (_mapping(8, cp=8, helix=True), "Helix TP 8 x CP 8", False),
         (_mapping(3, moe=(1, 3)), "must divide the 896", True),
     ],
-    ids=["moe-split-product", "dep16-ep16", "cp2", "moe-ep-3"],
+    ids=[
+        "moe-split-product",
+        "dep16-ep16",
+        "cp2-not-helix",
+        "helix-attention-dp",
+        "helix-tp1xcp8",
+        "helix-tp2xcp4",
+        "helix-tp4xcp2",
+        "helix-tp2xcp4-moetp2ep4",
+        "helix-moe-split-product",
+        "helix-tp3xcp2",
+        "helix-tp8xcp8",
+        "moe-ep-3",
+    ],
 )
 def test_k31_mapping_rules(monkeypatch, mapping, missed, widened):
     """MoE split and divisibility rules no Mapping built from LLM arguments reaches. Every admitted
@@ -801,6 +831,15 @@ _DSPARK_ADMITTED = {
         kv=dict(enable_block_reuse=False),
         cache_transceiver_config=_DISAGG,
     ),
+    # Helix TP x CP: the drafter's query and KV heads split over the TP ranks, its pages over each CP group.
+    **{
+        f"disagg-helix-tp{tp}xcp{cp}-generation": dict(
+            config_kwargs=dict(mapping=_helix(cp, tp=tp), spec_config=_DSPARK),
+            kv=dict(enable_block_reuse=False),
+            cache_transceiver_config=_DISAGG,
+        )
+        for tp, cp in ((2, 2), (2, 4), (4, 2), (2, 8), (4, 4), (8, 2), (16, 2))
+    },
     # A hub drafter before download: its config is checked once it is a local directory.
     "drafter-not-local": dict(
         config_kwargs=dict(
@@ -944,6 +983,18 @@ _DSPARK_REFUSED = {
         ),
         "its 36 query heads over the 8 Helix ranks",
     ),
+    # 96 query heads split over the 8 Helix ranks; 6 KV heads do not split over the 4 TP ranks.
+    "kv-heads-over-helix-tp4xcp2": (
+        dict(
+            config_kwargs=dict(
+                mapping=_helix(2, tp=4),
+                spec_config=_dspark(layer=dict(num_key_value_heads=6)),
+            ),
+            kv=dict(enable_block_reuse=False),
+            cache_transceiver_config=_DISAGG,
+        ),
+        "its 6 KV heads over the 4 TP ranks of the Helix layout",
+    ),
     "context-server-without-transceiver": (
         dict(env=dict(TRTLLM_DISAGG_ROLE="context"), config_kwargs=dict(spec_config=_DSPARK)),
         "without cache_transceiver_config",
@@ -1050,6 +1101,14 @@ def test_k31_helix_routes_with_managed_cache(kv):
         kv=kv,
     )
     config = _model_config(_k31_config(), spec_config=_DFLASH2, **_helix(8))
+    assert _qualified(modeling_v2_resolve(config, args)) == _TARGET
+
+
+@pytest.mark.parametrize("tp, cp", [(2, 4), (4, 2)], ids=["tp2xcp4", "tp4xcp2"])
+def test_k31_helix_tp_x_cp_routes_without_a_drafter(tp, cp):
+    """Helix with TP above 1 runs the general target: the heads split over the tp x cp ranks."""
+    config = _model_config(_k31_config(), **_helix(cp, tp=tp))
+    args = _llm_args(mode="require", kv={"enable_block_reuse": False})
     assert _qualified(modeling_v2_resolve(config, args)) == _TARGET
 
 

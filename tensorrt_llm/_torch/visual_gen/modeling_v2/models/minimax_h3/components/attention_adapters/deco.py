@@ -12,6 +12,7 @@ from tensorrt_llm.visual_gen.args import AttentionConfig, DeCoQuantAttentionConf
 
 from .....catalog.attention import KeyPadding
 from .base import H3AdapterBase
+from .runtime import H3AttentionRuntime
 
 
 class H3DeCoAttention(H3AdapterBase):
@@ -46,9 +47,10 @@ class H3DeCoAttention(H3AdapterBase):
         head_dim: int,
         layer_idx: int,
         module_name: str,
+        runtime: H3AttentionRuntime | None = None,
     ) -> H3DeCoAttention:
         """Construct ``H3DeCoAttention`` from a model config."""
-        del layer_idx, module_name
+        del layer_idx, module_name, runtime
         recipe = config.attention.quant_attention_config
         assert isinstance(recipe, DeCoQuantAttentionConfig)
         return cls(recipe, num_heads=num_heads, head_dim=head_dim)

@@ -319,6 +319,51 @@ def _cross_field_rules(definitions: dict) -> None:
             ),
         ]
     )
+    # StoreHostDonorConfig._check_lends_something() and _check_numa_nodes().
+    donor = definitions["StoreHostDonorConfig"]
+    donor.setdefault("allOf", []).extend(
+        [
+            when(
+                _is_set_to("late_size_per_node", {"const": "auto"}),
+                _is_set_to("late_auto", {"type": "object"}),
+            ),
+            when(
+                _is_set_to("late_auto", {"type": "object"}),
+                _is_set_to("late_size_per_node", {"const": "auto"}),
+            ),
+        ]
+    )
+    for branch in donor["properties"]["numa_nodes"]["anyOf"]:
+        if branch.get("type") == "array":
+            branch.update(minItems=1, uniqueItems=True)
+    # Integer sizes, from the _check_size() validators of both donor models;
+    # string sizes are parsed at runtime.
+    size_minima = {
+        "StoreHostDonorConfig": {
+            "startup_size_per_node": 0,
+            "late_size_per_node": 0,
+            "local_buffer_size": 1,
+        },
+        "StoreHostDonorLateAutoConfig": {
+            "host_budget_per_gpu": 1,
+            "store_per_gpu": 0,
+            "process_peak_per_gpu": 0,
+            "head_process_peak_per_gpu": 0,
+            "margin_per_gpu": 0,
+            "granularity": 1,
+            "job_memory_limit": 1,
+        },
+    }
+    for model, fields in size_minima.items():
+        for name, minimum in fields.items():
+            for branch in definitions[model]["properties"][name]["anyOf"]:
+                if branch.get("type") == "integer":
+                    branch["minimum"] = minimum
+    # StoreHostDonorLateAutoConfig._check_head_hosts().
+    late_auto = definitions["StoreHostDonorLateAutoConfig"]
+    for branch in late_auto["properties"]["head_hosts"]["anyOf"]:
+        if branch.get("type") == "array":
+            branch.update(minItems=1, items={"type": "string", "pattern": r"\S"})
     # SchedulerConfig.validate_waiting_queue_max_wait_s().
     definitions["SchedulerConfig"].setdefault("allOf", []).append(
         when(

@@ -23,18 +23,18 @@ draft stages are loaded by the engine's draft-model loader).
 
 import torch
 
-from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.flash_nvfp4__sm_103__dep.ops.moe.megamoe_pack_experts import (
-    megamoe_expert_scalars,
-    megamoe_pack_experts,
-)
-from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.flash_nvfp4__sm_103__dep.ops.moe.megamoe_shared_expert import (
-    megamoe_pack_shared_expert,
-)
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_o_projection import (
     requantize_block128,
 )
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.engram.engram_table.table import (
     table_share_key,
+)
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.moe.megamoe_pack_experts import (
+    megamoe_expert_scalars,
+    megamoe_pack_experts,
+)
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.moe.megamoe_shared_expert import (
+    megamoe_pack_shared_expert,
 )
 from tensorrt_llm.logger import logger
 
@@ -71,6 +71,8 @@ def load(core, weights: dict) -> None:
                 getattr(layer, f"hc_{n}_{part}").data.copy_(weights[p + f"hc_{n}_{part}"])
         layer.moe.gate_weight.data.copy_(weights[p + "ffn.gate.weight"])
         layer.moe.gate_bias.data.copy_(weights[p + "ffn.gate.bias"])
+        if layer.moe.gate_bias_vl is not None:
+            layer.moe.gate_bias_vl.data.copy_(weights[p + "ffn.gate.bias_vl"])
         if layer.shared is not None:  # FP8 128x128 tiles, as stock (absent when fused into MegaMoE)
             load_shared_expert_fp8(layer.shared, weights, p + "ffn.", dev)
         if core.mega_cfg is None:

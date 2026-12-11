@@ -19,6 +19,7 @@ import functools
 
 from .._compile_cache import build_and_load_attention_kernel
 from .._scales import fake_scale
+from .._worktile_scope import with_scalar_work_tile_info
 
 import torch
 
@@ -32,6 +33,7 @@ from .config import _BlockSparseCompileKey, _make_block_sparse_config
 _COMPILE_OPTIONS = "--enable-tvm-ffi --opt-level 3"
 
 
+@with_scalar_work_tile_info
 def _compile_block_sparse(key: _BlockSparseCompileKey) -> Callable[..., object]:
     """Compile one contiguous or paged attention adapter for ``key``.
 

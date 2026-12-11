@@ -1871,7 +1871,7 @@
             }
           ],
           "default": null,
-          "description": "Sampling variants captured as CUDA graphs with one-engine speculative decoding. 'greedy' serves decode batches whose requests all decode greedily; 'advanced' serves batches with a sampled request, one whose temperature, top-k, top-p or min-p does not resolve to greedy decoding (a seed or a penalty alone does not); 'temperature_only' serves sampled batches whose sampled requests are unseeded and set only a temperature of at least 1e-4, where the target tokens are sampled from vocabulary-sharded logits or a fused Blackwell BF16 Gumbel-Max target head: MTP-Eagle one-model decode with spec-decode fast paths, or with TLLM_SPEC_VOCAB_PARALLEL_TEMPERATURE=1 and an eligible vocabulary-sharded LM head. Both MTP-Eagle paths require tensor parallelism without attention DP, relaxed acceptance, guided decoding or watermark_config. Embedded DSpark drafts in the target checkpoint (the DeepSeek-V4 family) support this without pipeline parallelism: from vocabulary shards (with tensor parallelism, or with attention DP and enable_lm_head_tp_in_adp), or from a replicated BF16 LM head on Blackwell (SM100/SM103). Both need no rejection sampling or penalties; elsewhere the first capture rejects it. By default every variant the engine supports is captured. Without 'temperature_only', temperature-only batches use 'advanced'. Without 'greedy', greedy batches use the sampled graphs ('temperature_only' if listed, else 'advanced') and still decode greedily, but add sampling-parameter and RNG-state uploads, take the sampled path in eager steps too, can break exact ties differently on 'advanced', and lose the argmax fast paths: with rejection sampling, argmax drafting and its LM-head-TP path, and the vocabulary-sharded target argmax where the model has one (models with the spec-decode fast paths and embedded DSpark drafts keep it by listing 'temperature_only', unless they use rejection sampling; DFlash with tensor parallelism keeps its shard selection without rejection sampling and with advanced_sampling_mode 'no_topk_no_topp'). Without 'advanced', a sampled batch that 'temperature_only' does not serve runs eagerly; under attention DP the whole step then runs eagerly on every rank.",
+          "description": "Sampling variants captured as CUDA graphs with one-engine speculative decoding. 'greedy' serves decode batches whose requests all decode greedily and none asks for target logprobs; 'advanced' serves batches with a sampled request, one whose temperature, top-k, top-p or min-p does not resolve to greedy decoding (a seed or a penalty alone does not); 'temperature_only' serves sampled batches whose sampled requests are unseeded and set only a temperature of at least 1e-4, where the target tokens are sampled from vocabulary-sharded logits or a fused Blackwell BF16 Gumbel-Max target head: MTP-Eagle one-model decode with spec-decode fast paths, or with TLLM_SPEC_VOCAB_PARALLEL_TEMPERATURE=1 and an eligible vocabulary-sharded LM head. Both MTP-Eagle paths require tensor parallelism without attention DP, relaxed acceptance, guided decoding or watermark_config. Embedded DSpark drafts in the target checkpoint (the DeepSeek-V4 family) support this without pipeline parallelism: from vocabulary shards (with tensor parallelism, or with attention DP and enable_lm_head_tp_in_adp), or from a replicated BF16 LM head on Blackwell (SM100/SM103). Both need no rejection sampling or penalties; elsewhere the first capture rejects it. By default every variant the engine supports is captured. Without 'temperature_only', temperature-only batches use 'advanced'. Without 'greedy', greedy batches use the sampled graphs ('temperature_only' if listed, else 'advanced') and still decode greedily, but add sampling-parameter and RNG-state uploads, take the sampled path in eager steps too, can break exact ties differently on 'advanced', and lose the argmax fast paths: with rejection sampling, argmax drafting and its LM-head-TP path, and the vocabulary-sharded target argmax where the model has one (models with the spec-decode fast paths and embedded DSpark drafts keep it by listing 'temperature_only', unless they use rejection sampling; DFlash with tensor parallelism keeps its shard selection without rejection sampling and with advanced_sampling_mode 'no_topk_no_topp'). Without 'advanced', a sampled batch that 'temperature_only' does not serve runs eagerly; under attention DP the whole step then runs eagerly on every rank.",
           "status": "prototype",
           "title": "Sampling Variants"
         }
@@ -2645,7 +2645,7 @@
         },
         "batch_wait_timeout_iters": {
           "default": 0,
-          "description": "Maximum number of iterations the scheduler will wait to accumulate new coming requests for improved GPU utilization efficiency. If greater than 0, the scheduler will delay batch processing to gather more requests up to the specified iteration limit. If 0, disables timeout-iters-based batching delays.",
+          "description": "Maximum number of iterations the scheduler will wait to accumulate new coming requests for improved GPU utilization efficiency. If greater than 0, the scheduler will delay batch processing to gather more requests up to the specified iteration limit. If 0, disables timeout-iters-based batching delays. Context is held only while generation requests are scheduled and the scheduled tokens stay below batch_wait_max_tokens_ratio * max_num_tokens, so a hold needs batch_wait_max_tokens_ratio > 0. Each request is held for at most this many iterations in total and is never held again once released, so continuation chunks of a chunked prompt are not held.",
           "minimum": 0,
           "status": "prototype",
           "title": "Batch Wait Timeout Iters",
@@ -4289,6 +4289,22 @@
           "default": null,
           "description": "Speculative decoding config.",
           "title": "Speculative Config"
+        },
+        "store_host_donor": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/StoreHostDonorConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Host memory this server lends to a Mooncake store pool, registered by the worker itself; needs no KV connector.",
+          "status": "prototype",
+          "telemetry": {
+            "exclude": true
+          }
         },
         "stream_interval": {
           "default": 1,
@@ -6644,6 +6660,12 @@
           "description": "The class name of the worker within the module.",
           "title": "Connector Worker Class"
         },
+        "context_only": {
+          "default": false,
+          "description": "Declares a server that only runs context phases, i.e. a disaggregated context server. A connector that transfers KV is then allowed with DSpark speculative decoding: drafts are verified, and rejected, only on the generation server, so the page lists this connector tracks never shrink. Admission rejects, with a per-request error, any request that needs decode; context-only requests and beam-width-one requests with max_tokens=1 are accepted.",
+          "title": "Context Only",
+          "type": "boolean"
+        },
         "control_grace_sec": {
           "default": 60.0,
           "description": "Grace period in seconds for pending ADP KV connector transfers after cancellation or shutdown. Can only shorten the existing transfer deadline. Expiration fails all ADP owners and requires process restart. Unused without attention DP.",
@@ -7498,7 +7520,7 @@
         },
         "fuse_qkv_index_projection": {
           "default": false,
-          "description": "Fuse Q/K/V and index-Q/index-K into one quantized projection. Index-Q is sharded with the KV heads and index-K is replicated. MSA batches also use a horizontal norm/RoPE/cache-insertion producer for prefill, mixed, and CUDA-graph decode execution. The MiniMax-M3-specific path requires the MSA implementation, indexer_kv_dtype='fp8', and an FP8 or NVFP4 main KV cache. With enable_kv_cache_offload, layers with an NVFP4 main KV cache skip the producer and run the unfused norm, RoPE and cache writes.",
+          "description": "Fuse Q/K/V and index-Q/index-K into one quantized projection. Index-Q is sharded with the KV heads and index-K is replicated. MSA batches also use a horizontal norm/RoPE/cache-insertion producer for prefill, mixed, and CUDA-graph decode execution. The MiniMax-M3-specific path requires the MSA implementation, indexer_kv_dtype='fp8' or 'nvfp4', and an FP8 or NVFP4 main KV cache. With enable_kv_cache_offload, layers with an NVFP4 main KV cache skip the producer and run the unfused norm, RoPE and cache writes.",
           "status": "prototype",
           "title": "Fuse Qkv Index Projection",
           "type": "boolean"
@@ -7516,10 +7538,11 @@
         },
         "indexer_kv_dtype": {
           "default": "bf16",
-          "description": "Storage and score-compute dtype for normalized index Q/K. 'fp8' uses unscaled E4M3 values with FP32 score accumulation and is supported only by the MSA implementation.",
+          "description": "Storage and score-compute dtype for normalized index Q/K. 'fp8' uses unscaled E4M3 values with FP32 score accumulation and is supported only by the MSA implementation. 'nvfp4' stores index-K as packed NVFP4 pages (E2M1 with E4M3 16-element scales, no global scale; 72 bytes per token instead of 128) with E4M3 index-Q: decode scores the pages directly, prefill dequantizes them to E4M3 first. It is not exact against 'fp8' (it changes which blocks are selected). It is supported only by the MiniMax-M3.1-Flash Modeling V2 targets on the MSA implementation.",
           "enum": [
             "bf16",
-            "fp8"
+            "fp8",
+            "nvfp4"
           ],
           "status": "prototype",
           "title": "Indexer Kv Dtype",
@@ -10607,6 +10630,413 @@
       "title": "SparseKvCacheOffloadConfig",
       "type": "object"
     },
+    "StoreHostDonorConfig": {
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "late_size_per_node": {
+                "const": "auto"
+              }
+            },
+            "required": [
+              "late_size_per_node"
+            ]
+          },
+          "then": {
+            "properties": {
+              "late_auto": {
+                "type": "object"
+              }
+            },
+            "required": [
+              "late_auto"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "late_auto": {
+                "type": "object"
+              }
+            },
+            "required": [
+              "late_auto"
+            ]
+          },
+          "then": {
+            "properties": {
+              "late_size_per_node": {
+                "const": "auto"
+              }
+            },
+            "required": [
+              "late_size_per_node"
+            ]
+          }
+        }
+      ],
+      "description": "Plain host memory this server lends to a Mooncake store pool.\n\nThe worker itself registers the memory with the pool's master, so no KV\nconnector and no helper process is needed; a server that also runs the\n'mooncake-store' connector keeps its connector client separate. Each\nper-node size is split evenly over the node's CPU NUMA nodes and one of\nthis server's ranks per NUMA node registers that share with its memory\nbound there (in a container this needs --cap-add SYS_NICE). Every server\non a node lends the sizes, and in a disaggregated config a top-level\nstore_host_donor is copied into every server section.\nTLLM_DISABLE_STORE_HOST_DONOR=1 turns it off.",
+      "properties": {
+        "device_name": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "RDMA devices, comma separated. Defaults to every active InfiniBand device at the host's highest link rate. Mooncake's own discovery ('auto-discovery', MC_MS_AUTO_DISC) and MC_FORCE_TCP are refused: they can register over tcp.",
+          "status": "prototype",
+          "telemetry": {
+            "exclude": true
+          },
+          "title": "Device Name"
+        },
+        "late_auto": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/StoreHostDonorLateAutoConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Budget the late size is computed from when late_size_per_node is 'auto'.",
+          "status": "prototype",
+          "telemetry": {
+            "exclude": true
+          }
+        },
+        "late_delay_seconds": {
+          "default": 0.0,
+          "description": "0 registers the late size after warmup, before the executor starts serving. A positive value registers it that many seconds after the executor started, on a background thread.",
+          "minimum": 0,
+          "status": "prototype",
+          "telemetry": {
+            "exclude": true
+          },
+          "title": "Late Delay Seconds",
+          "type": "number"
+        },
+        "late_mode": {
+          "default": "auto",
+          "description": "How the late size is registered: mounted on the startup client ('same_client'), through a second client ('new_client'), or the former when the Mooncake bindings support it ('auto').",
+          "enum": [
+            "auto",
+            "same_client",
+            "new_client"
+          ],
+          "status": "prototype",
+          "telemetry": {
+            "exclude": true
+          },
+          "title": "Late Mode",
+          "type": "string"
+        },
+        "late_size_per_node": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "default": 0,
+          "description": "Host bytes per node, for this server's ranks on it, registered after this server's ranks finished warmup and CUDA graph capture; other servers on the node may still be starting. 'auto' sizes it per GPU from the late_auto budget.",
+          "status": "prototype",
+          "telemetry": {
+            "exclude": true
+          },
+          "title": "Late Size Per Node"
+        },
+        "local_buffer_size": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "default": "1GiB",
+          "description": "Transfer buffer of each donor client, on top of the lent sizes.",
+          "status": "prototype",
+          "telemetry": {
+            "exclude": true
+          },
+          "title": "Local Buffer Size"
+        },
+        "local_hostname": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Address the segments are registered under. Defaults to the interface that routes to the master.",
+          "status": "prototype",
+          "telemetry": {
+            "exclude": true
+          },
+          "title": "Local Hostname"
+        },
+        "master": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The pool: a master's 'host:port', or the 'file://<manifest>' a master published (as mooncake_store.pool). Defaults to $MOONCAKE_MASTER, then to $MOONCAKE_CONFIG_PATH.",
+          "status": "prototype",
+          "telemetry": {
+            "exclude": true
+          },
+          "title": "Master"
+        },
+        "master_timeout": {
+          "default": 60.0,
+          "description": "Seconds to wait for a 'file://' pool manifest to appear. Expiring fails the server at startup.",
+          "exclusiveMinimum": 0,
+          "status": "prototype",
+          "telemetry": {
+            "exclude": true
+          },
+          "title": "Master Timeout",
+          "type": "number"
+        },
+        "numa_nodes": {
+          "anyOf": [
+            {
+              "items": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "minItems": 1,
+              "type": "array",
+              "uniqueItems": true
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "CPU NUMA nodes to split each node's sizes over. Defaults to every NUMA node with CPUs that this process may allocate on.",
+          "status": "prototype",
+          "telemetry": {
+            "exclude": true
+          },
+          "title": "Numa Nodes"
+        },
+        "protocol": {
+          "const": "rdma",
+          "default": "rdma",
+          "description": "Transport the pool reaches this memory over. Only rdma: a tcp segment is committed only when the pool writes it, so the room checks before registration could not hold.",
+          "status": "prototype",
+          "telemetry": {
+            "exclude": true
+          },
+          "title": "Protocol",
+          "type": "string"
+        },
+        "startup_size_per_node": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "default": 0,
+          "description": "Host bytes per node, for this server's ranks on it, registered while the model loads, as a binary size ('512GiB') or a byte count. Each server on a node lends this much.",
+          "status": "prototype",
+          "telemetry": {
+            "exclude": true
+          },
+          "title": "Startup Size Per Node"
+        }
+      },
+      "title": "StoreHostDonorConfig",
+      "type": "object"
+    },
+    "StoreHostDonorLateAutoConfig": {
+      "additionalProperties": false,
+      "description": "Size the late donation per GPU from a host-memory budget.\n\nAfter warmup each GPU (rank) lends\n``max(0, host_budget_per_gpu - store_per_gpu - peak - margin_per_gpu\n- startup)``, where ``peak`` is ``head_process_peak_per_gpu`` on the head\nnode (the node that runs the pool master and the frontend) and\n``process_peak_per_gpu`` elsewhere, and ``startup`` is\n``startup_size_per_node`` over this server's ranks on the node. The\nresult is cut to the job's memory bound and rounded down to\n``granularity`` per NUMA node. AUTO needs a bound: a cgroup v2\nmemory.max above the process, or ``job_memory_limit``.",
+      "properties": {
+        "granularity": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "default": "1GiB",
+          "description": "Each NUMA node's late share is rounded down to a multiple of this.",
+          "status": "prototype",
+          "telemetry": {
+            "exclude": true
+          },
+          "title": "Granularity"
+        },
+        "head_hosts": {
+          "anyOf": [
+            {
+              "items": {
+                "pattern": "\\S",
+                "type": "string"
+              },
+              "minItems": 1,
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Host names that count as head nodes. Default: the node the pool master runs on. A node whose role cannot be determined counts as a head node.",
+          "status": "prototype",
+          "telemetry": {
+            "exclude": true
+          },
+          "title": "Head Hosts"
+        },
+        "head_process_peak_per_gpu": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "description": "Peak process memory per GPU on the head node, frontend included, measured over a full run.",
+          "status": "prototype",
+          "telemetry": {
+            "exclude": true
+          },
+          "title": "Head Process Peak Per Gpu"
+        },
+        "host_budget_per_gpu": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "description": "Host memory one GPU may account for (store plus process), e.g. a quarter of the node's memory on a 4-GPU node.",
+          "status": "prototype",
+          "telemetry": {
+            "exclude": true
+          },
+          "title": "Host Budget Per Gpu"
+        },
+        "job_memory_limit": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Memory limit of this job on the node, checked against the host memory in use on the node, in addition to any cgroup v2 memory.max above this process. Device memory on GPU NUMA nodes is not counted; host pages placed there are. Required for 'auto' when no cgroup limit applies.",
+          "status": "prototype",
+          "telemetry": {
+            "exclude": true
+          },
+          "title": "Job Memory Limit"
+        },
+        "margin_per_gpu": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "default": "2560MiB",
+          "description": "Memory per GPU kept out of the donation.",
+          "status": "prototype",
+          "telemetry": {
+            "exclude": true
+          },
+          "title": "Margin Per Gpu"
+        },
+        "process_peak_per_gpu": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "description": "Peak process memory per GPU on a node without the frontend, measured over a full run.",
+          "status": "prototype",
+          "telemetry": {
+            "exclude": true
+          },
+          "title": "Process Peak Per Gpu"
+        },
+        "store_per_gpu": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "description": "Host store this GPU already holds outside the donor (the KV connector's global segment). Checked against global_segment_size in $MOONCAKE_CONFIG_PATH when that file is readable.",
+          "status": "prototype",
+          "telemetry": {
+            "exclude": true
+          },
+          "title": "Store Per Gpu"
+        }
+      },
+      "required": [
+        "host_budget_per_gpu",
+        "store_per_gpu",
+        "process_peak_per_gpu",
+        "head_process_peak_per_gpu"
+      ],
+      "title": "StoreHostDonorLateAutoConfig",
+      "type": "object"
+    },
     "TelemetryConfig": {
       "additionalProperties": false,
       "description": "Telemetry configuration for usage data collection.\n\nControls opt-out behavior and tracks which entry point invoked TRT-LLM.",
@@ -11499,7 +11929,7 @@
     },
     "batch_wait_timeout_iters": {
       "default": 0,
-      "description": "Maximum number of iterations the scheduler will wait to accumulate new coming requests for improved GPU utilization efficiency. If greater than 0, the scheduler will delay batch processing to gather more requests up to the specified iteration limit. If 0, disables timeout-iters-based batching delays.",
+      "description": "Maximum number of iterations the scheduler will wait to accumulate new coming requests for improved GPU utilization efficiency. If greater than 0, the scheduler will delay batch processing to gather more requests up to the specified iteration limit. If 0, disables timeout-iters-based batching delays. Context is held only while generation requests are scheduled and the scheduled tokens stay below batch_wait_max_tokens_ratio * max_num_tokens, so a hold needs batch_wait_max_tokens_ratio > 0. Each request is held for at most this many iterations in total and is never held again once released, so continuation chunks of a chunked prompt are not held.",
       "minimum": 0,
       "status": "prototype",
       "title": "Batch Wait Timeout Iters",
@@ -13206,6 +13636,22 @@
       "default": null,
       "description": "Speculative decoding config.",
       "title": "Speculative Config"
+    },
+    "store_host_donor": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/StoreHostDonorConfig"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Host memory this server lends to a Mooncake store pool, registered by the worker itself; needs no KV connector.",
+      "status": "prototype",
+      "telemetry": {
+        "exclude": true
+      }
     },
     "stream_interval": {
       "default": 1,

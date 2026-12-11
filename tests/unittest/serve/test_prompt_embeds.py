@@ -20,6 +20,7 @@ from test_common.llm_data import llm_models_root
 from test_common.serve.app_factory import AggConfig, ServeTestEnv, isolated_serve_env
 
 from tensorrt_llm.inputs.prompt_embeds import PromptEmbeds
+from tensorrt_llm.llmapi.llm_args import CacheTransceiverConfig
 from tensorrt_llm.serve.chat_utils import parse_chat_messages_coroutines
 from tensorrt_llm.serve.openai_protocol import ResponsesRequest
 from tensorrt_llm.serve.openai_server import OpenAIServer
@@ -377,6 +378,7 @@ def test_disaggregated_request_rejected(
     Disaggregated workers are launched without the flag, so the request type is checked first.
     """
     server, client = _client(serve_env, enabled=enabled)
+    server.generator.args.cache_transceiver_config = CacheTransceiverConfig(backend="DEFAULT")
     rows = torch.zeros(2, HIDDEN)
     params = {"disaggregated_params": {"request_type": request_type}}
     with client:

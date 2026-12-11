@@ -9,9 +9,11 @@ vision BF16; a DSA indexer on every MLA layer) has a general target and two SM 1
 and sm_107 (Rubin). It derives its layout from the engine's ``Mapping`` and serves attention TP
 (1, 2, 4, 8, 16 or 32 ranks, experts split by any MoE TP x EP that divides the 96 heads and 896
 experts) and attention DP (2, 4, 8, 16 or 32 ranks, EP-only), as context, generation or
-aggregated servers, and Helix context parallelism (TP 1 without attention DP, CP over 2, 4, 8, 16 or
-32 ranks, the experts split over the TP x CP group, block reuse disabled; functional only, as the
-engine's Helix support runs it), with the TRTLLM attention backend, an FP8 latent KV cache
+aggregated servers, and Helix context parallelism (no attention DP; TP x CP over 2, 4, 8, 16 or 32
+ranks, such as TP 1 x CP 8, TP 2 x CP 4 or TP 4 x CP 2, the heads and the experts split over the
+TP x CP group, block reuse disabled; TP above 1 without speculative decoding or with DSpark, TP 1
+with DFlash2; functional only, as the engine's Helix support runs it), with the TRTLLM attention
+backend, an FP8 latent KV cache
 (``kv_cache_config.dtype='fp8'``) or the checkpoint's BF16 latents (``auto``: the checkpoint declares no
 KV-cache scheme), FP8 index keys, a position-free DSA indexer (``dsa_config``
 ``index_rope_dim`` 0) on the GVR / CUDA radix Top-K (no ``use_cute_dsl_topk``), an FP32 KDA recurrent
@@ -534,11 +536,18 @@ def _dspark_mismatch(spec_config, mapping) -> Optional[str]:
     backbone = dspark_backbone_config(raw)
     heads, kv_heads = backbone["num_attention_heads"], backbone["num_key_value_heads"]
     if mapping.has_cp_helix():
+        # The query heads split over the TP ranks and each TP rank's share again over its CP group, whose ranks
+        # each hold some pages of the context; a TP rank reads its own KV heads out of the context rows.
         ranks = mapping.tp_size * mapping.cp_size
         if heads % ranks:
             return (
                 f"{_layout_facts(mapping)}: the DSpark drafter shards its {heads} query heads over the {ranks} "
                 "Helix ranks (tp x cp), which must divide them"
+            )
+        if kv_heads % mapping.tp_size:
+            return (
+                f"{_layout_facts(mapping)}: the DSpark drafter splits its {kv_heads} KV heads over the "
+                f"{mapping.tp_size} TP ranks of the Helix layout, which must divide them"
             )
     elif not mapping.enable_attention_dp and (
         heads % mapping.tp_size or kv_heads % mapping.tp_size
@@ -607,10 +616,21 @@ def _dspark_ring_mismatch(llm_args: TorchLlmArgs, spec_config, mapping) -> Optio
 
 
 def _draft_heads_mismatch(spec_config, mapping) -> Optional[str]:
-    """Why the DFlash2 drafter's attention heads do not split over the Helix ranks, or None: no
-    Helix, or a drafter config.json that is not a local file yet (a hub drafter before download)."""
+    """Why the DFlash2 drafter does not run on the Helix layout, or None: no Helix, or attention heads
+    that split over the Helix ranks (a drafter config.json that is not a local file yet, a hub
+    drafter before download, is checked once it is).
+
+    The drafter keeps one context latent per token, which it shards by page over every rank of the
+    layout, and the unified draft cache holds a drafter's pages on the target's CP groups: the two
+    agree at TP 1 only. DSpark takes Helix with TP above 1 (:func:`_dspark_mismatch`)."""
     if not mapping.has_cp_helix():
         return None
+    if mapping.tp_size != 1:
+        return (
+            f"{_layout_facts(mapping)}: the DFlash2 drafter shards its context latents by page over "
+            "every rank of the layout, which the target's Helix CP groups hold at TP 1 only; run "
+            "Helix with DFlash2 at tp_size 1, or draft with DSpark"
+        )
     heads = (_draft_checkpoint_config(spec_config) or {}).get("num_attention_heads")
     ranks = mapping.tp_size * mapping.cp_size
     if isinstance(heads, int) and heads % ranks:
@@ -717,10 +737,8 @@ def _mapping_mismatch(mapping) -> Optional[str]:
             f"the Kimi K3.1 target has no pipeline parallelism "
             f"(pp={mapping.pp_size}, cp={mapping.cp_size})"
         )
-    if mapping.cp_size > 1 and (
-        not mapping.has_cp_helix() or mapping.tp_size != 1 or mapping.enable_attention_dp
-    ):
-        return "Kimi K3.1 Helix requires TP1 without attention DP"
+    if mapping.cp_size > 1 and (not mapping.has_cp_helix() or mapping.enable_attention_dp):
+        return "Kimi K3.1 context parallelism is Helix (cp_type HELIX) without attention DP"
     tp = mapping.tp_size * mapping.cp_size
     moe_tp, moe_ep = _moe_split(mapping)
     if mapping.enable_attention_dp:
@@ -729,6 +747,12 @@ def _mapping_mismatch(mapping) -> Optional[str]:
         if moe_tp != 1:
             return f"attention DP runs the experts EP-only, got moe_tp={moe_tp}"
     elif tp not in _ATTENTION_TP_SIZES:
+        if mapping.cp_size > 1:
+            return (
+                f"Helix TP {mapping.tp_size} x CP {mapping.cp_size}: the target splits the heads over the "
+                f"tp x cp ranks, and runs {_ATTENTION_TP_SIZES} of them (divisors of the {_NUM_HEADS} heads "
+                "with an even drafter MLP)"
+            )
         return (
             f"attention TP {tp} without attention DP: the target runs {_ATTENTION_TP_SIZES} "
             f"(divisors of the {_NUM_HEADS} heads with an even drafter MLP)"

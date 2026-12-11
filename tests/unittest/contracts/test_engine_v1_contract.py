@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""CPU unit tests for the frozen trtllm.engine.v1 (v1.1) contract and columnar wire_codec."""
+"""CPU unit tests for the frozen trtllm.engine.v1 (v1.2) contract and columnar wire_codec."""
 
 from __future__ import annotations
 
@@ -50,9 +50,9 @@ _EXPECTED_PROTOS = (
 def test_manifest_and_proto_tree_digest_match() -> None:
     manifest = json.loads((_CONTRACT_DIR / "manifest.json").read_text(encoding="utf-8"))
     assert manifest["contract"] == "trtllm.engine.v1"
-    assert manifest["protocol_version"] == {"major": 1, "minor": 1}
+    assert manifest["protocol_version"] == {"major": 1, "minor": 2}
     assert pb.PROTOCOL_MAJOR == 1
-    assert pb.PROTOCOL_MINOR == 1
+    assert pb.PROTOCOL_MINOR == 2
 
     per_file: dict[str, str] = {}
     h = hashlib.sha256()
@@ -66,6 +66,18 @@ def test_manifest_and_proto_tree_digest_match() -> None:
     assert manifest["files"] == per_file
     assert manifest["tree_digest"] == computed_digest
     assert pb.TREE_DIGEST == computed_digest
+
+
+def test_v1_2_request_fields() -> None:
+    sampling = pb.request_pb2.SamplingParams.DESCRIPTOR.fields_by_name
+    for field, number in (("use_beam_search", 23), ("watermarking", 24)):
+        assert sampling[field].number == number
+        assert sampling[field].has_presence
+    assert sampling["decoder_output_token_prefix"].number == 25
+    assert sampling["decoder_output_token_prefix"].is_repeated
+    disagg = pb.request_pb2.DisaggParams.DESCRIPTOR.fields_by_name
+    assert disagg["prompt_tail_omitted_tokens"].number == 5
+    assert disagg["prompt_tail_omitted_tokens"].default_value == 0
 
 
 def test_v1_1_additions_and_reserved_fields() -> None:

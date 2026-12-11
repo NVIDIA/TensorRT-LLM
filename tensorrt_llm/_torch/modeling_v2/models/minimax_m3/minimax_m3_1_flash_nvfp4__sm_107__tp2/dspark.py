@@ -765,7 +765,6 @@ class _DraftA1Logits(nn.Module):
 _WORKER_HOOKS = (
     "enable_lean_glue",
     "enable_window_capped_decode",
-    "enable_full_slot_arena",
     "enable_fc_tp_split",
     "enable_fused_ar_norm",
     "enable_fused_ar_norm_op",
@@ -1632,7 +1631,6 @@ class M3DSparkWorker(TailBookkeepMixin, S4WorkerMixin, DSparkWorker):
         # bitwise: the TRTLLM-Gen tile / KV split changes, not the keys read).
         s5_max_batch = s5_max_batch_for(k) if m31_enabled("DRAFT_WINDOW_CAPPED_DECODE") else 0
         self.enable_window_capped_decode(draft_model, s5_max_batch)
-        self.enable_full_slot_arena()
         # DRAFT_FC_TP_SPLIT (opt-in): the drafter's replicated fc split row-parallel with one fp32 all-reduce (not
         # bitwise: the partial-sum order changes). Collective.
         s2 = self.enable_fc_tp_split(draft_model, m31_enabled("DRAFT_FC_TP_SPLIT"))

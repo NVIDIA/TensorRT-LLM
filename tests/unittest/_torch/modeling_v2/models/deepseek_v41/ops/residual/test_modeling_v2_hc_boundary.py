@@ -32,7 +32,10 @@ import tensorrt_llm._torch.custom_ops  # noqa: F401 -- registers torch.ops.trtll
 __extra_import_path__ = ["../../../.."]
 from _validating import assert_within_ulp, certifying, validating  # noqa: E402,F401
 
-from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.residual.hc_boundary import hc_boundary
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.residual.hc_boundary import (
+    hc_boundary,
+    hc_boundary_prewarm,
+)
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.residual.hc_mega_boundary import (
     MIN_ROWS,
     hc_mega_boundary,
@@ -174,6 +177,29 @@ def test_boundary_sinkhorn_on_a_side_stream(n, post):
     torch.testing.assert_close(got[3], plain[3], rtol=1e-5, atol=1e-6)
 
 
+def test_prewarm_compiles_every_tile_of_an_eager_step_once():
+    """After the prewarm every rows tile of the single-pass kernel is compiled in the four variants an eager step takes
+    (post update or not, MXFP8 layer input or not; Sinkhorn in the launch), so a serving step never compiles; a second
+    call does nothing."""
+    from tensorrt_llm._torch.kernels.blackwell.mhc import mhc_boundary as kernel
+
+    if not hc_boundary.supported(5120):
+        pytest.skip("the single-pass kernel is not available here")
+    first = hc_boundary_prewarm(torch.device(DEV), 5120, ITERS)
+    assert all(r in {t * kernel.CLUSTERS for t in kernel.TILES} for r, _, _ in first), first
+    for tile in kernel.TILES:
+        for rows in (tile * kernel.CLUSTERS, max(1, (tile - 1) * kernel.CLUSTERS + 1)):
+            for post in (False, True):
+                for mx in (False, True):
+                    assert kernel.compiled(5120, post, ITERS, rows, mxfp8=mx), (
+                        tile,
+                        rows,
+                        post,
+                        mx,
+                    )
+    assert hc_boundary_prewarm(torch.device(DEV), 5120, ITERS) == ()
+
+
 @_SM103
 @pytest.mark.parametrize(
     "cell", hc_mega_boundary.CELLS, ids=[c.why[:44] for c in hc_mega_boundary.CELLS]
@@ -186,6 +212,8 @@ def test_mega_boundary_cells(cell, certifying):  # noqa: F811
     _check_boundary(hc_mega_boundary(*args), hc_mega_boundary.reference(*args))
 
 
+# MV2-EXCEPTION(unit-test): verifies hc_mega_boundary prewarm creates the default capture stream before CUDA graph
+# capture (tests once-only prewarm behavior per CODE_RULES.md, not per-op graph replay).
 @_SM103
 def test_mega_boundary_capture_after_eager_launches_before_any_graph(monkeypatch):
     """A capture whose eager launches all ran before any CUDA graph existed takes the kernel: the first eager launch

@@ -38,6 +38,7 @@ from tensorrt_llm.inputs.utils import load_image
 from tensorrt_llm.logger import logger
 
 from .components.attention_adapters import resolve_h3_attention_cls
+from .components.attention_adapters.runtime import H3AttentionRuntime
 from .components.text_encoder import encode_text_tokens
 from .components.tiled_vae import TiledAutoencoderKLMiniMaxH3
 from .components.vae import (
@@ -149,6 +150,7 @@ class H3PipelineBase(BasePipeline):
         self.processor = None
         self._sleep_manager: Optional["PipelineSleepManager"] = None
         self._sleep_loading: bool = False
+        self.attention_runtime = H3AttentionRuntime()
         super().__init__(pipeline_config)
 
     def default_offload_stages(self) -> tuple[tuple[str, ...], ...]:
@@ -215,7 +217,7 @@ class H3PipelineBase(BasePipeline):
         if self._sleep_manager is None:
             raise RuntimeError("Pipeline sleep was not enabled during loading")
         self._check_sleep_world_size()
-        self._sleep_manager.sleep()
+        self._sleep_manager.sleep(on_drained=self._release_attention_runtimes)
 
     def wake_up(self) -> None:
         """Restore managed GPU memory before admitting more inference."""
@@ -751,8 +753,35 @@ class H3PipelineBase(BasePipeline):
             self._audio_decode_stream = stream
         return stream
 
+    def _iter_attention_runtimes(self) -> Iterator[H3AttentionRuntime]:
+        seen: set[int] = set()
+        runtime = getattr(self, "attention_runtime", None)
+        if runtime is not None:
+            seen.add(id(runtime))
+            yield runtime
+        if getattr(self, "transformer", None) is not None:
+            for _, model in self.transformer_quant_models():
+                model_runtime = getattr(model, "attention_runtime", None)
+                if model_runtime is not None and id(model_runtime) not in seen:
+                    seen.add(id(model_runtime))
+                    yield model_runtime
+
+    def _publish_denoise_step(self, denoise_step: tuple[int, int] | None) -> None:
+        super()._publish_denoise_step(denoise_step)
+        for runtime in self._iter_attention_runtimes():
+            runtime.denoise_step = denoise_step
+
+    def _release_attention_runtimes(self) -> None:
+        for runtime in self._iter_attention_runtimes():
+            runtime.cleanup()
+
     def cleanup(self) -> None:
+        super().cleanup()
+        device = getattr(self, "_device", None)
+        if device is not None and device.type == "cuda" and torch.cuda.is_available():
+            torch.cuda.synchronize(device)
         self._audio_decode_stream = None
+        self._release_attention_runtimes()
         vae = getattr(self, "vae", None)
         decoder = getattr(vae, "decoder", None) if vae is not None else None
         if decoder is not None:
@@ -760,7 +789,6 @@ class H3PipelineBase(BasePipeline):
                 cache = getattr(decoder, attr, None)
                 if isinstance(cache, dict):
                     cache.clear()
-        super().cleanup()
 
     def decode_latents(
         self,

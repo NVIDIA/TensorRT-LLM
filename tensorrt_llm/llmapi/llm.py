@@ -70,7 +70,7 @@ from ..sampling_params import LogitsProcessor, SamplingParams
 from ..scheduling_params import SchedulingParams
 from .engine_client.postprocessor_hook import (PostProcessorHook,
                                                load_post_processor_hook)
-from .llm_args import (ENCODER_RUNNER_MANAGED_INPUTS,
+from .llm_args import (_RUNTIME_MEMORY_TYPES, ENCODER_RUNNER_MANAGED_INPUTS,
                        TORCH_LLMARGS_EXPLICIT_DOCSTRING,
                        TORCH_LLMARGS_REMOVED_ARGS, ExecutorMemoryType,
                        MoeConfig, RuntimeMemoryStatus, TorchLlmArgs,
@@ -81,11 +81,6 @@ from .tokenizer import TokenizerBase
 # TODO[chunweiy]: move the following symbols back to utils scope, and remove the following import
 from .utils import (append_docstring, exception_handler, logger_debug,
                     set_api_status)
-
-_RUNTIME_MEMORY_TYPES = tuple(
-    memory_type for memory_type in ExecutorMemoryType
-    if memory_type not in (ExecutorMemoryType.INIT_KV_CACHE,
-                           ExecutorMemoryType.INIT_EXTRA_RESOURCES))
 
 
 class RequestOutput(DetokenizedGenerationResultBase, GenerationResult):
@@ -1927,7 +1922,9 @@ class BaseLLM:
             sampling_params,
             fused_sampling=bool(mode is not None and mode.is_fused),
             logit_edits_unsupported=spec_sampler_base.
-            logit_edits_unsupported_reason(self.args.speculative_config))
+            logit_edits_unsupported_reason(self.args.speculative_config),
+            target_logprobs_unsupported=spec_sampler_base.
+            target_logprobs_unsupported_reason(self.args.speculative_config))
         if reason is not None:
             raise RequestError(reason)
 

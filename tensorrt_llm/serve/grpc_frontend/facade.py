@@ -42,7 +42,6 @@ from tensorrt_llm.llmapi.engine_client.grpc.errors import (
     EngineUnsupportedError,
     make_completion_output,
     make_logprob,
-    redact_addresses,
 )
 from tensorrt_llm.llmapi.engine_client.grpc.frame_decoder import (
     DecodedPromptLogprobs,
@@ -1656,8 +1655,7 @@ class ServeEngineLLM:
         )
         self._healthy = False
         self._verified_ready = False
-        safe_reason = redact_addresses(reason, self.endpoint)
-        self._executor._set_fatal_error(RuntimeError(safe_reason))
+        self._executor._set_fatal_error(RuntimeError(reason))
         if self._on_engine_lost is not None:
             self._on_engine_lost(self)
 

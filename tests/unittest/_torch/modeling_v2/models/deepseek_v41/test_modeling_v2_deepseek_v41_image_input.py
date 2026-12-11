@@ -30,6 +30,7 @@ _TARGETS = {
         "flash_nvfp4__sm_103__tep8_moe_tp4_ep2",
         "ModelingV2DeepseekV41FlashNvfp4Sm103Tep8MoeTp4Ep2",
     ),
+    "default": ("flash_nvfp4__sm_103__default", "ModelingV2DeepseekV41FlashNvfp4Sm103Default"),
 }
 
 
@@ -65,10 +66,14 @@ def test_refuse_image_input():
 def test_each_target_refuses_image_context_requests_at_admission(name):
     """The engine calls `validate_request` on every new request (a ValueError fails that request only)."""
     target = getattr(_module(name), _TARGETS[name][1])
+    text_only = SimpleNamespace(model=SimpleNamespace(serves_images=False))
     with pytest.raises(ValueError, match="serves text only"):
-        target.validate_request(None, _request(_IMAGE))
-    target.validate_request(None, _request(_IMAGE, generation_only=True))
-    target.validate_request(None, _request(None))
+        target.validate_request(text_only, _request(_IMAGE))
+    target.validate_request(text_only, _request(_IMAGE, generation_only=True))
+    target.validate_request(text_only, _request(None))
+    if name != "default":
+        with_encoder = SimpleNamespace(model=SimpleNamespace(serves_images=True))
+        target.validate_request(with_encoder, _request(_IMAGE))
 
 
 @pytest.mark.parametrize(

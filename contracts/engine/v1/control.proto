@@ -171,6 +171,8 @@ message LoadInfo {
   uint64 dropped_rows = 14;
   // Sampling time of the whole load sample (unix nanoseconds, wall clock); unset = unknown.
   optional uint64 sampled_at_unix_nanos = 15;
+  // Free blocks in the primary KV pool at sampling time.
+  optional uint32 kv_blocks_free = 16;
 }
 
 // Runtime KV cache capacity (same meaning as Capabilities.kv; a separate RPC because the KV pool may be
@@ -182,6 +184,8 @@ message KvCapacityResponse {
   uint32 tokens_per_block = 2;
   uint64 max_tokens = 3;
   uint32 host_blocks = 4;
+  // True if the runtime publishes streaming KV events.
+  bool kv_events_enabled = 5;
 }
 
 // ============================================================================
@@ -196,6 +200,8 @@ message GetIterationStatsRequest {
   // Maximum records to return; 0 = all available records (bounded by
   // Capabilities.metrics.iteration_stats_max).
   uint32 max_count = 2;
+  // Consume unread rows as in the native executor statistics API. Otherwise read the history.
+  bool consume = 3;
 }
 
 message GetIterationStatsResponse {

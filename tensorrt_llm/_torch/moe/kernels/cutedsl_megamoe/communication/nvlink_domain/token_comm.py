@@ -1,3 +1,5 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 """Metadata-push routing and fused non-deterministic token communication."""
 
 import dataclasses
@@ -1445,6 +1447,8 @@ class TokenCommNonDeterministic(KernelComponent):
             "ring_token_blocks": OptionalRequirement(Optional[int]),
             "ring_retire_region": OptionalRequirement(Optional[str]),
             "ring_retire_threshold": OptionalRequirement(Optional[int]),
+            "nvlink_barrier_mode": OptionalRequirement(str),
+            "grid_sync_spin_ns": OptionalRequirement(int),
         }
 
     def __init__(self, problem_desc: ProblemDesc, impl_desc: ImplDesc) -> None:
@@ -1529,6 +1533,22 @@ class TokenCommNonDeterministic(KernelComponent):
         # selected by a per-rank call epoch. Call n zeroes the copy call n + 1 uses right after its pulls, so the
         # tail needs only the drain barrier: no shared reset and no publish barrier after it.
         self.tail_parity = bool(impl_desc.get("tail_parity", False))
+        requested_barrier_mode = str(impl_desc.get("nvlink_barrier_mode", "standard"))
+        if requested_barrier_mode not in ("standard", "lockfree", "lockfree_double_buffered"):
+            raise ValueError(
+                f"Unsupported nvlink_barrier_mode {requested_barrier_mode!r}; "
+                "expected 'standard', 'lockfree', or 'lockfree_double_buffered'."
+            )
+        # Fail-closed guard: lock-free warp-ballot NVLink barrier supports at most 32 ranks.
+        if self.world_size > NvlinkBarrier.max_lockfree_world_size:
+            self.nvlink_barrier_mode = "standard"
+        elif requested_barrier_mode == "lockfree_double_buffered" and not self.tail_parity:
+            self.nvlink_barrier_mode = "lockfree"
+        else:
+            self.nvlink_barrier_mode = requested_barrier_mode
+        self.use_lockfree_barrier = self.nvlink_barrier_mode in ("lockfree", "lockfree_double_buffered")
+        self.use_local_tail_parity = self.nvlink_barrier_mode == "lockfree_double_buffered"
+        self.grid_sync_spin_ns = max(0, int(impl_desc.get("grid_sync_spin_ns", 0)))
 
         self._validate_configuration()
         self._router = (
@@ -1536,7 +1556,12 @@ class TokenCommNonDeterministic(KernelComponent):
             if self.one_round_dispatch
             else _MetadataPushRouter(problem_desc, impl_desc)
         )
-        self._nvlink_barrier = NvlinkBarrier(world_size=self.world_size, barrier_id=self.grid_sync_barrier_id)
+        self._nvlink_barrier = NvlinkBarrier(
+            world_size=self.world_size,
+            barrier_id=self.grid_sync_barrier_id,
+            lockfree_barrier=self.use_lockfree_barrier,
+            grid_sync_spin_ns=self.grid_sync_spin_ns,
+        )
         self._device_workspace = None
         self._token_comm_args = None
         self._local_rank = None
@@ -2090,7 +2115,9 @@ class TokenCommNonDeterministic(KernelComponent):
             linear_cta_idx,
             combine_cta_ordinal,
         )
-        self._nvlink_barrier.assign_device_members(device_workspace, token_comm_args.peer_rank_ptr_mapper)
+        self._nvlink_barrier.assign_device_members(
+            device_workspace, token_comm_args.peer_rank_ptr_mapper, local_rank=local_rank
+        )
 
     @property
     def name_token(self) -> str:
@@ -3091,6 +3118,10 @@ class TokenCommNonDeterministic(KernelComponent):
             self._device_workspace.reset_next_tail_shared(
                 global_warp_idx * Int32(32) + lane_idx, self.dispatch_cta_count * self.dispatch_warp_count * 32
             )
+            if cutlass.const_expr(self.use_local_tail_parity):
+                self._device_workspace.reset_next_tail_local(
+                    global_warp_idx * Int32(32) + lane_idx, self.dispatch_cta_count * self.dispatch_warp_count * 32
+                )
             iket.range_pop()
         if cutlass.const_expr(self.token_back_enabled and self.token_back_mode != "standalone_warps"):  # nosec B105
             iket.range_push("token_in.transfer_barrier")
@@ -3700,14 +3731,14 @@ class TokenCommNonDeterministic(KernelComponent):
         return current_token + global_worker_count
 
     @cute.jit
-    def reset_tail(self) -> None:
+    def reset_tail(self, pdl_after_drain: bool = False) -> None:
         """Reset communication state with the four token-in transfer warps."""
         transfer_warp_idx = self._transfer_warp_idx
         lane_idx = self._lane_idx
         transfer_thread_idx = transfer_warp_idx * Int32(32) + lane_idx
         if cutlass.const_expr(self.tail_parity):
-            # Tail parity keeps the cross-rank drain: its zeroing of the next call's shared copy in token_in is
-            # ordered by this rank's drain arrival (fence.acq_rel.sys + release).
+            # Tail parity keeps the cross-rank drain: its zeroing of the next call's shared (and under
+            # local_tail_parity, local) copy in token_in is ordered by this rank's drain arrival.
             iket.range_push("tail.nvlink_drain")
             self._nvlink_barrier.arrive_and_wait(
                 self.transfer_thread_count,
@@ -3716,8 +3747,11 @@ class TokenCommNonDeterministic(KernelComponent):
                 transfer_thread_idx,
                 prologue_grid_sync=True,
                 epilogue_grid_sync=False,
+                arrive_only_gather=self.use_lockfree_barrier,
             )
             iket.range_pop()
+            if cutlass.const_expr(pdl_after_drain):
+                cute.arch.griddepcontrol_launch_dependents()
         else:
             # Only a local drain before the reset. Peers write this rank's shared tail counters (sizes,
             # sizes_ready, metadata_ready) solely from their routers, each push ending in a system-fenced
@@ -3736,11 +3770,20 @@ class TokenCommNonDeterministic(KernelComponent):
         global_reset_thread = self._linear_cta_idx * Int32(self.transfer_thread_count) + transfer_thread_idx
         if cutlass.const_expr(self.tail_parity):
             # Shared tail-reset counters: this call's copy is zeroed during call n + 1 (as that call's "next" copy),
-            # the next call's copy was zeroed after this call's pulls, so only the rank-local counters are reset here
-            # and no publish barrier follows (the next launch on this rank is stream-ordered after this one).
-            iket.range_push("tail.reset_local")
-            self._device_workspace.reset_tail_space("local", global_reset_thread, total_reset_threads)
-            iket.range_pop()
+            # the next call's copy was zeroed after this call's pulls, so only the rank-local counters (if not also
+            # double-buffered) are reset here and no publish barrier follows (the next launch on this rank is
+            # stream-ordered after this one).
+            if cutlass.const_expr(self.use_local_tail_parity):
+                pass
+            elif cutlass.const_expr(self.use_lockfree_barrier):
+                if self._linear_cta_idx == Int32(0):
+                    iket.range_push("tail.reset_local_cta0")
+                    self._device_workspace.reset_tail_space("local", transfer_thread_idx, self.transfer_thread_count)
+                    iket.range_pop()
+            else:
+                iket.range_push("tail.reset_local")
+                self._device_workspace.reset_tail_space("local", global_reset_thread, total_reset_threads)
+                iket.range_pop()
             if self._linear_cta_idx == Int32(0):
                 if transfer_thread_idx == Int32(0):
                     self._device_workspace.advance_epoch(self._device_workspace.epoch_value + Int32(1))
@@ -3759,6 +3802,8 @@ class TokenCommNonDeterministic(KernelComponent):
                 epilogue_grid_sync=False,
             )
             iket.range_pop()
+            if cutlass.const_expr(pdl_after_drain):
+                cute.arch.griddepcontrol_launch_dependents()
         if cutlass.const_expr(os.environ.get("MEGA_USE_NCU", "0") == "1"):
             iket.range_push("tail.ncu_finalize")
             self._nvlink_barrier.finalize(
