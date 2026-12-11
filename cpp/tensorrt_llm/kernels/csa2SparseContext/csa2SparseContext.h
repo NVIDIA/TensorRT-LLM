@@ -78,7 +78,7 @@ struct Csa2SparseContextParams
     int32_t const* lens{nullptr};    //!< int32 [numTokens] keys per query.
 
     float const* bmm1Scale{nullptr}; //!< FP32 [2] (device): {logit scale, logit scale * log2(e)}.
-    float const* bmm2Scale{nullptr}; //!< FP32 [1] (device): output scale.
+    float const* bmm2Scale{nullptr}; //!< FP32 [1] (device): output scale (|bmm2Scale| >= 2^-31 for -100 <= gap < 0).
     float const* attnSinks{nullptr}; //!< FP32 [64] in natural-log units, or nullptr for no sink.
 
     void* out{nullptr};              //!< BF16 [numTokens, 64, 512], unit channel stride, 16-B aligned.

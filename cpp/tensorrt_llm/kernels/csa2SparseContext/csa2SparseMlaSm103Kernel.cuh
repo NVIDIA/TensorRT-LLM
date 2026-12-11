@@ -411,7 +411,7 @@ __device__ __forceinline__ void storeMxfp8Half(KernelParams const& p, float cons
                 float2ToBf16x2(mulF32x2(make_float2(o[j * 32 + 2 * e], o[j * 32 + 2 * e + 1]), oScale2)));
         }
         bool const doRope = (kHalf == 1) && (oHalf == 1) && (j >= 2);
-        float amax = doRope ? 0.0F : __bfloat162float(__float2bfloat16_rn(oMax[j] * fabsf(oScale)));
+        float amax = doRope ? 0.0F : __bfloat162float(__float2bfloat16_rn(fabsf(oMax[j] * oScale)));
         if (doRope)
         {
 #pragma unroll
@@ -540,7 +540,7 @@ __device__ __forceinline__ void loadAndStoreOutputHalf(KernelParams const& p, ui
 #pragma unroll
             for (int c = 0; c < 4; ++c)
             {
-                oMax[c] = (oMax[c] * oScale) * 0x1p-64F;
+                oMax[c] = (oMax[c] * fabsf(oScale)) * 0x1p-64F;
 #pragma unroll
                 for (int i = 0; i < 32; i += 2)
                 {
