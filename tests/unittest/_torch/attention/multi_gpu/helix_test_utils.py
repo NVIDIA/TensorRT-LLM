@@ -28,7 +28,6 @@ from types import SimpleNamespace
 from typing import Protocol, TypeVar
 
 import torch
-from mpi4py.futures import MPIPoolExecutor
 
 import tensorrt_llm
 from tensorrt_llm._torch.attention.backends.interface import KVCacheParams
@@ -37,6 +36,7 @@ from tensorrt_llm._torch.nccl_window_tensor_scope import discard_nccl_window_ten
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequestState
 from tensorrt_llm._utils import str_dtype_to_binding, torch_dtype_to_str
+from tensorrt_llm.executor.mpi_session import MpiPoolSession
 from tensorrt_llm.llmapi.llm_args import KvCacheConfig
 from tensorrt_llm.mapping import Mapping
 
@@ -103,33 +103,62 @@ def _pool_process_signature(state: _PoolProcessState) -> _PoolProcessSignature:
 
 
 def _initialize_mpi_worker(
+    python_path: tuple[str, ...],
     environment: tuple[tuple[str, str], ...],
     working_directory: str,
     temporary_directory: str | None,
 ) -> None:
     """Replace MPI-launch state with the parent state captured for this pool."""
+    sys.path[:] = python_path
     os.environ.clear()
     os.environ.update(environment)
     os.chdir(working_directory)
     tempfile.tempdir = temporary_directory
 
 
+class _WaitableMPIPoolExecutor:
+    """Expose the executor API while waiting for worker process exit on shutdown."""
+
+    def __init__(self, world_size: int, process_state: _PoolProcessState) -> None:
+        session = MpiPoolSession(
+            n_workers=world_size,
+            wait_shutdown=True,
+        )
+        try:
+            session.submit_sync(
+                _initialize_mpi_worker,
+                process_state.python_path,
+                process_state.environment,
+                process_state.working_directory,
+                process_state.temporary_directory,
+            )
+        except BaseException:
+            session.shutdown(wait=True)
+            raise
+        self._session = session
+
+    def map(
+        self,
+        fn: Callable[..., _ResultT],
+        *iterables: Iterable[object],
+    ) -> Iterator[_ResultT]:
+        pool = self._session.mpi_pool
+        if pool is None:
+            raise RuntimeError("The Helix MPI pool has already been shut down.")
+        return pool.map(fn, *iterables)
+
+    def shutdown(self, wait: bool = True, *, cancel_futures: bool = False) -> None:
+        # MpiPoolSession owns worker teardown and waits for process exit. It
+        # does not expose pending-future cancellation separately.
+        del cancel_futures
+        self._session.shutdown(wait=wait)
+
+
 def _create_mpi_pool(
     world_size: int,
     process_state: _PoolProcessState,
-) -> MPIPoolExecutor:
-    # ``path`` is applied before the initializer, so workers can import the
-    # same test helpers as pytest while the initializer synchronizes process state.
-    return MPIPoolExecutor(
-        max_workers=world_size,
-        initializer=_initialize_mpi_worker,
-        initargs=(
-            process_state.environment,
-            process_state.working_directory,
-            process_state.temporary_directory,
-        ),
-        path=list(process_state.python_path),
-    )
+) -> _WaitableMPIPoolExecutor:
+    return _WaitableMPIPoolExecutor(world_size, process_state)
 
 
 class _MPIPoolGroup:
