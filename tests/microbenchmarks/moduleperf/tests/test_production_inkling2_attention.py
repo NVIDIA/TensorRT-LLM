@@ -22,7 +22,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from moduleperf.adapters.attention_subgraph import AttentionModuleAdapter
+from moduleperf.adapters.attention_module import AttentionModuleAdapter
 from moduleperf.adapters.base import InputPack, ModuleHandle
 from moduleperf.recipes import subgraph
 from moduleperf.recipes.production import inkling2_attention as recipe

@@ -339,16 +339,15 @@ def build(run: Any, ctx: Any) -> Any:
     from tensorrt_llm._torch.configs import Inkling2TextConfig
     from tensorrt_llm._torch.model_config import ModelConfig
 
-    from ...adapters.attention_subgraph import inputs_seed, weight_seed
+    from ...adapters.attention_module import inputs_seed, torch_device, weight_seed
     from ...adapters.base import ModuleHandle
     from ...inputs.synthetic import input_seed
-    from ..v2_thop_attention import _torch_device
 
     modeling = importlib.import_module(_MODELING)
     weights_mod = importlib.import_module(_WEIGHTS)
     cache_mod = importlib.import_module(_CACHE)
     plan = step_plan(run.case)
-    device = _torch_device(torch, ctx.device)
+    device = torch_device(torch, ctx.device)
     torch.cuda.set_device(device)
     seed = weight_seed(run, ctx, RECIPE)
     mapping = _mapping(ctx)
@@ -417,7 +416,7 @@ def build(run: Any, ctx: Any) -> Any:
 
 
 def make_inputs(run: Any, handle: Any, ctx: Any) -> Any:
-    from ...adapters.attention_subgraph import inputs_seed
+    from ...adapters.attention_module import inputs_seed
     from ...adapters.base import InputPack
 
     s = handle.state

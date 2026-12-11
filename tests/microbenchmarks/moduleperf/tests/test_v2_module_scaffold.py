@@ -24,8 +24,8 @@ import types
 from pathlib import Path
 
 import pytest
-from moduleperf.adapters.attention_subgraph import AttentionModuleAdapter
-from moduleperf.adapters.moe_subgraph import MoeV2ModuleAdapter, MoeV2SubgraphAdapter
+from moduleperf.adapters.attention_module import AttentionModuleAdapter
+from moduleperf.adapters.moe_module import MoeV2ModuleAdapter
 from moduleperf.adapters.registry import adapter_name_for_impl
 from moduleperf.recipes import production, subgraph
 from moduleperf.runner.report import registered_stages
@@ -71,36 +71,33 @@ def test_registry_routes_v2_module():
 
 
 def test_v2_module_row_validates_and_reports_stages(fake_production_moe):
-    row = _row(
-        "smoke_moe_subgraph.csv",
-        "deepseek_v41_router_experts_nvfp4",
-        impl="v2_module",
-        recipe=fake_production_moe.name,
-    )
+    row = _row("smoke_moe_module.csv", "deepseek_v41_moe_module", recipe=fake_production_moe.name)
     case = MoeV2ModuleAdapter().validate_row(row)
     assert case.impl == "v2_module"
     assert case.provenance["recipe"]["weight_semantics"] == "production_loader"
     assert registered_stages(case) == ["router", "experts"]
 
 
-def test_v2_subgraph_adapter_rejects_production_recipe(fake_production_moe):
-    row = _row(
-        "smoke_moe_subgraph.csv",
-        "deepseek_v41_router_experts_nvfp4",
-        recipe=fake_production_moe.name,
-    )
-    with pytest.raises(ValueError, match="impl=v2_module"):
-        MoeV2SubgraphAdapter().validate_row(row)
+def test_recipes_measure_only_v2_module():
+    with pytest.raises(ValueError, match="impl=v2_module only"):
+        subgraph.SubgraphRecipe(
+            name="fake_v1_recipe",
+            module="moe",
+            model_core="fake",
+            import_path="moduleperf_test_fake_v1_recipe",
+            stages=("experts",),
+            weight_layout_source="fake/weights.py",
+            impl="v1_configurable",
+        )
+    assert {recipe.impl for recipe in subgraph.recipes().values()} == {"v2_module"}
 
 
-def test_v2_module_adapters_reject_subgraph_recipes():
-    moe_row = _row("smoke_moe_subgraph.csv", "deepseek_v41_router_experts_nvfp4", impl="v2_module")
-    with pytest.raises(ValueError, match="impl=v2_subgraph"):
+def test_v2_module_adapters_reject_other_impls():
+    moe_row = _row("smoke_moe_module.csv", "deepseek_v41_moe_module", impl="v1_configurable")
+    with pytest.raises(ValueError, match="impl must be 'v2_module'"):
         MoeV2ModuleAdapter().validate_row(moe_row)
-    attention_row = _row(
-        "smoke_attention_subgraph.csv", "glm5_next_sparse_mla_decode", impl="v2_module"
-    )
-    with pytest.raises(ValueError, match="impl=v2_subgraph"):
+    attention_row = _row("smoke_attention_module.csv", "glm5_next_attention_module", impl="v1_mla")
+    with pytest.raises(ValueError, match="requires impl=v2_module"):
         AttentionModuleAdapter().validate_row(attention_row)
 
 

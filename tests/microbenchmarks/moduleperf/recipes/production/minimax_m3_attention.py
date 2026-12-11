@@ -334,8 +334,8 @@ def build(run: Any, ctx: Any) -> Any:
     from tensorrt_llm.models.modeling_utils import QuantConfig
     from tensorrt_llm.quantization.mode import QuantAlgo
 
+    from ...adapters.attention_module import torch_device as _torch_device
     from ...adapters.base import ModuleHandle
-    from ..v2_thop_attention import _torch_device
 
     modeling = importlib.import_module(f"{_TARGET}.modeling")
     weights_mod = importlib.import_module(f"{_TARGET}.weights")
@@ -493,7 +493,7 @@ def make_inputs(run: Any, handle: Any, ctx: Any) -> Any:
 
     from tensorrt_llm._torch.metadata import KVCacheParams
 
-    from ...adapters.attention_subgraph import inputs_seed
+    from ...adapters.attention_module import inputs_seed
     from ...adapters.base import InputPack
 
     s, plan = handle.state, handle.state["plan"]

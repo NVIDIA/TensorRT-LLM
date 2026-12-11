@@ -23,7 +23,7 @@ import types
 from pathlib import Path
 
 import pytest
-from moduleperf.adapters.attention_subgraph import AttentionModuleAdapter, AttentionSubgraphAdapter
+from moduleperf.adapters.attention_module import AttentionModuleAdapter
 from moduleperf.adapters.base import InputPack, ModuleHandle
 from moduleperf.recipes import subgraph
 from moduleperf.recipes.production import kimi_k31_helix8_attention as prod
@@ -34,7 +34,7 @@ pytestmark = pytest.mark.cpu_only
 CASES = Path(__file__).resolve().parents[1] / "cases"
 CSV_PATH = CASES / "production" / "kimi_k31_helix8_attention.csv"
 CASE_ID = "attention__v2_module__kimi_k31_helix8_sparse_decode_b8_kv8k__generation__time"
-PAIRED_ID = "attention__v2_subgraph__kimi_k31_sparse_decode_b8_kv8k__generation__time"
+SINGLE_GPU_ID = "attention__v2_module__kimi_k31_sparse_decode_b8_kv8k__generation__time"
 
 
 def _row(**overrides: str) -> dict[str, str]:
@@ -64,13 +64,13 @@ def test_case_row_matches_schema_and_existing_recipe_shapes():
     with CSV_PATH.open(newline="") as handle:
         assert tuple(next(csv.reader(handle))) == tuple(ATTENTION_CSV_COLUMNS)
     row = _row()
-    existing_csv = CASES / "smoke_attention_subgraph.csv"
+    existing_csv = CASES / "smoke_attention_module.csv"
     with existing_csv.open(newline="") as handle:
-        existing = next(r for r in csv.DictReader(handle) if r["case_id"] == PAIRED_ID)
+        existing = next(r for r in csv.DictReader(handle) if r["case_id"] == SINGLE_GPU_ID)
     assert (
         row["case_id"]
         == CASE_ID
-        == existing["case_id"].replace("v2_subgraph__kimi_k31_", "v2_module__kimi_k31_helix8_")
+        == existing["case_id"].replace("v2_module__kimi_k31_", "v2_module__kimi_k31_helix8_")
     )
     assert (row["impl"], row["recipe"], row["world_size"]) == ("v2_module", prod.RECIPE.name, "8")
     assert (row["model"], row["e2e_case_id"]) == (prod.MODEL, prod.MODEL)
@@ -88,11 +88,6 @@ def test_row_validates_through_module_adapter():
     assert case.impl == "v2_module"
     assert case.provenance["weight_semantics"] == "production_loader_synthetic"
     assert registered_stages(case) == ["projection", "attention", "output"]
-
-
-def test_subgraph_adapter_rejects_production_recipe():
-    with pytest.raises(ValueError, match="impl=v2_module"):
-        AttentionSubgraphAdapter().validate_row(_row(impl="v2_subgraph"))
 
 
 @pytest.mark.parametrize(

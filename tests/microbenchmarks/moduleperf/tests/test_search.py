@@ -23,7 +23,7 @@ def _case(search="none", max_configs=None):
     return CaseSpec(
         case_id="moe__search_unit__moe__time",
         module="moe",
-        impl="v2_op",
+        impl="v2_module",
         model="unit",
         recipe="unit_recipe",
         world_size=1,

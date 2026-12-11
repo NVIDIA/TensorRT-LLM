@@ -180,7 +180,7 @@ def step_plan(case: Any) -> dict[str, Any]:
     batch = int(case_value(case, "batch_size"))
     kv = int(case_value(case, "num_cached_tokens")) + 1
     tpb = GEOMETRY["tokens_per_block"]
-    # As the v2_subgraph recipe: request b's KV length after the step is kv - b % 4.
+    # Request b's KV length after the step is kv - b % 4.
     kv_lens = [kv - b % 4 for b in range(batch)]
     # Sizing as v1_attention's MLA manager: one spare block per sequence, no reuse.
     max_seq_len = kv + tpb
@@ -266,14 +266,13 @@ def build(run: Any, ctx: Any) -> Any:
 
     from tensorrt_llm.mapping import Mapping as ParallelMapping
 
-    from ...adapters.attention_subgraph import weight_seed
+    from ...adapters.attention_module import torch_device, weight_seed
     from ...adapters.base import ModuleHandle
-    from ..v2_thop_attention import _torch_device
 
     dims_mod, mla, streams = _target("dims"), _target("layers.mla"), _target("layers.streams")
     checkpoint = _target("checkpoint")
     check_composition(inspect.getsource(mla.MlaLayer.generation_partial))
-    device = _torch_device(torch, ctx.device)
+    device = torch_device(torch, ctx.device)
     torch.cuda.set_device(device)
     plan = step_plan(run.case)
     text = _text_config(text_config_fields())
@@ -372,12 +371,11 @@ def make_inputs(run: Any, handle: Any, ctx: Any) -> Any:
     )
     from tensorrt_llm._torch.metadata import KVCacheParams
 
-    from ...adapters.attention_subgraph import inputs_seed
+    from ...adapters.attention_module import inputs_seed, torch_device
     from ...adapters.base import InputPack
-    from ..v2_thop_attention import _torch_device
 
     s, plan = handle.state, handle.state["plan"]
-    device = _torch_device(torch, ctx.device)
+    device = torch_device(torch, ctx.device)
     seed = inputs_seed(run, ctx)
     g = torch.Generator(device=device).manual_seed(seed)
     batch = plan["batch"]

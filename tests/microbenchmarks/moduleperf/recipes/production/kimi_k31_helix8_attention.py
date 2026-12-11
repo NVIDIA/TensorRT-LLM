@@ -87,8 +87,8 @@ import importlib
 import inspect
 from typing import Any, Mapping
 
-from .. import v2_kimi_k31_attention as op_recipe
 from ..subgraph import ChainStage, SubgraphRecipe, case_value, register
+from . import kimi_k31_attention as tp1_recipe
 
 MODEL = "kimi_k31_pro_nvfp4__sm_107__helix8"
 _PACKAGE = "tensorrt_llm._torch.modeling_v2.models.kimi_k31"
@@ -131,7 +131,7 @@ RECIPE = register(
 
 #: The per-rank MLA kernel geometry: the same as the TP1 recipe row (every helix rank computes
 #: all 96 heads, padded to 128, over its share of the KV).
-GEOMETRY: Mapping[str, Any] = op_recipe.GEOMETRY
+GEOMETRY: Mapping[str, Any] = tp1_recipe.GEOMETRY
 
 #: The mix rows ``_layer_views`` reads for every layer, besides the MLA rows.
 _MIX_ROWS = (
@@ -181,7 +181,7 @@ def validate(case: Any) -> None:
             f"{RECIPE.name} runs the helix CP{HELIX_CP} group with world_size={WORLD_SIZE}, "
             f"got {case.world_size}"
         )
-    for key in op_recipe._EXACT:
+    for key in tp1_recipe._EXACT:
         got = case_value(case, key)
         if got != GEOMETRY[key]:
             raise ValueError(
@@ -543,9 +543,8 @@ def build(run: Any, ctx: Any) -> Any:
     from tensorrt_llm.models.modeling_utils import QuantConfig
     from tensorrt_llm.quantization.mode import QuantAlgo
 
-    from ...adapters.attention_subgraph import weight_seed
+    from ...adapters.attention_module import torch_device, weight_seed
     from ...adapters.base import ModuleHandle
-    from ..v2_thop_attention import _torch_device
 
     if ctx.world_size != WORLD_SIZE:
         raise ValueError(f"{RECIPE.name} needs {WORLD_SIZE} real ranks, got {ctx.world_size}")
@@ -558,7 +557,7 @@ def build(run: Any, ctx: Any) -> Any:
         raise RuntimeError(f"{RECIPE.name}: the target's layout changed: {layout}")
     hooks = modeling.ModelingV2KimiK31ProNvfp4Sm107Helix8.runtime_hooks
 
-    device = _torch_device(torch, ctx.device)
+    device = torch_device(torch, ctx.device)
     torch.cuda.set_device(device)
     rank = int(ctx.rank)
     plan = step_plan(run.case, rank)
@@ -784,7 +783,7 @@ def make_inputs(run: Any, handle: Any, ctx: Any) -> Any:
 
     import torch
 
-    from ...adapters.attention_subgraph import inputs_seed
+    from ...adapters.attention_module import inputs_seed
     from ...adapters.base import InputPack
 
     s = handle.state

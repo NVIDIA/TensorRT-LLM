@@ -25,7 +25,7 @@ import types
 from pathlib import Path
 
 import pytest
-from moduleperf.adapters.attention_subgraph import AttentionModuleAdapter
+from moduleperf.adapters.attention_module import AttentionModuleAdapter
 from moduleperf.adapters.base import InputPack, ModuleHandle
 from moduleperf.recipes import subgraph
 from moduleperf.recipes.production import deepseek_v41_attention as recipe

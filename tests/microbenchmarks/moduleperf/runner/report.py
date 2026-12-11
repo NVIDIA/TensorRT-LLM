@@ -28,8 +28,8 @@ from typing import Any, Mapping, Optional, Sequence
 
 from ..specs import STATUSES, jsonable
 
-#: Impls whose ``recipe`` names a registered subgraph recipe or production module.
-RECIPE_IMPLS = frozenset({"v2_subgraph", "v2_module"})
+#: Impls whose ``recipe`` names a registered production-module recipe.
+RECIPE_IMPLS = frozenset({"v2_module"})
 
 _VERSION_RE = re.compile(r"^\d{8}-[0-9a-f]{10}$")
 _MANDATORY_ROW_KEYS = frozenset(
@@ -144,7 +144,7 @@ def probe_environment(
 
 
 def registered_stages(case: Any) -> Optional[list[str]]:
-    """Stage names of the registered recipe of a v2_subgraph / v2_module case, else None."""
+    """Stage names of the registered recipe of a v2_module case, else None."""
     recipe = getattr(case, "recipe", "") or ""
     if getattr(case, "impl", "") not in RECIPE_IMPLS or not recipe:
         return None
@@ -155,7 +155,7 @@ def registered_stages(case: Any) -> Optional[list[str]]:
 
 
 def default_measured_boundary(case: Any) -> list[str]:
-    """Stage names a row measures: registered subgraph stages, else one callable."""
+    """Stage names a row measures: registered recipe stages, else one callable."""
     stages = registered_stages(case)
     if stages:
         return stages

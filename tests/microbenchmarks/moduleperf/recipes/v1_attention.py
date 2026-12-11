@@ -45,7 +45,6 @@ if TYPE_CHECKING:
 
 GQA_IMPL = "v1_gqa"
 MLA_IMPL = "v1_mla"
-DSA_IMPL = "v1_dsa"
 RECIPE_KEY = "v1_attention"
 
 QUANT_MODE_BF16 = 0
@@ -900,7 +899,6 @@ def make_input_tensors(
 
 
 __all__ = [
-    "DSA_IMPL",
     "GQA_IMPL",
     "MLA_IMPL",
     "QUANT_MODE_BF16",

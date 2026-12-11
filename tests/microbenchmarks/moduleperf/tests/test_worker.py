@@ -41,7 +41,7 @@ def _case(isolation="inproc"):
     return CaseSpec(
         case_id="moe__worker_unit__moe__time",
         module="moe",
-        impl="v2_op",
+        impl="v2_module",
         model="unit",
         recipe="unit_recipe",
         world_size=1,
@@ -395,7 +395,7 @@ def test_isolation_child_writes_optional_result_file(monkeypatch, tmp_path):
     payload_path = tmp_path / "payload.json"
     result_path = tmp_path / "result.json"
     payload_path.write_text(
-        json.dumps(isolation_module._isolation_payload(run, "moe_op", ctx, timing)),
+        json.dumps(isolation_module._isolation_payload(run, "moe_module", ctx, timing)),
         encoding="utf-8",
     )
     assert isolation_module.main([str(payload_path), str(result_path)]) == 0
@@ -419,7 +419,7 @@ def test_isolation_child_nonzero_catastrophic_error_exits_nonzero(monkeypatch, t
     payload_path = tmp_path / "payload.json"
     result_path = tmp_path / "result.json"
     payload_path.write_text(
-        json.dumps(isolation_module._isolation_payload(run, "moe_op", ctx, timing)),
+        json.dumps(isolation_module._isolation_payload(run, "moe_module", ctx, timing)),
         encoding="utf-8",
     )
     assert isolation_module.main([str(payload_path), str(result_path)]) == 1

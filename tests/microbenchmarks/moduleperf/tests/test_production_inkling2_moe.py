@@ -25,7 +25,7 @@ from types import SimpleNamespace
 
 import pytest
 from moduleperf.adapters.base import CaseSpec, InputPack, ModuleHandle, RunSpec
-from moduleperf.adapters.moe_subgraph import MoeV2ModuleAdapter, MoeV2SubgraphAdapter
+from moduleperf.adapters.moe_module import MoeV2ModuleAdapter
 from moduleperf.recipes import subgraph
 from moduleperf.recipes.production import inkling2_moe as recipe
 from moduleperf.runner.report import registered_stages
@@ -83,11 +83,6 @@ def test_rows_the_production_core_cannot_run_are_rejected(overrides, message):
         return
     with pytest.raises(ValueError, match=message):
         MoeV2ModuleAdapter().validate_row(row)
-
-
-def test_subgraph_adapter_refuses_the_production_recipe():
-    with pytest.raises(ValueError, match="impl=v2_module"):
-        MoeV2SubgraphAdapter().validate_row(_row(impl="v2_subgraph"))
 
 
 class _FakeCore:
@@ -286,7 +281,7 @@ def test_quant_config_names_the_layer_nvfp4(tmp_path):
     assert "model.llm.layers.0.mlp.experts.w13_weight" in payload
 
 
-def test_case_is_not_a_subgraph_case():
+def test_row_validates_through_the_module_adapter():
     assert isinstance(MoeV2ModuleAdapter().validate_row(_row()), CaseSpec)
 
 

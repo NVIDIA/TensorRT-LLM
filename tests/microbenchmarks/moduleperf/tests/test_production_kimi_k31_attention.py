@@ -22,7 +22,7 @@ import types
 from pathlib import Path
 
 import pytest
-from moduleperf.adapters.attention_subgraph import AttentionModuleAdapter, AttentionSubgraphAdapter
+from moduleperf.adapters.attention_module import AttentionModuleAdapter
 from moduleperf.adapters.base import InputPack, ModuleHandle
 from moduleperf.recipes import subgraph
 from moduleperf.recipes.production import kimi_k31_attention as prod
@@ -54,23 +54,16 @@ def test_recipe_is_registered_as_production_module():
         assert callable(getattr(prod, fn))
 
 
-def test_case_row_matches_schema_and_existing_recipe_row():
+def test_case_row_matches_schema_and_identity():
     from moduleperf.specs import ATTENTION_CSV_COLUMNS
 
     with CSV_PATH.open(newline="") as handle:
         assert tuple(next(csv.reader(handle))) == tuple(ATTENTION_CSV_COLUMNS)
     row = _row()
-    existing_csv = CSV_PATH.parent / "smoke_attention_subgraph.csv"
-    with existing_csv.open(newline="") as handle:
-        existing = next(
-            r for r in csv.DictReader(handle) if r["recipe"] == "kimi_k31_sparse_decode"
-        )
-    assert row["case_id"] == existing["case_id"].replace("v2_subgraph", "v2_module")
+    assert (
+        row["case_id"] == "attention__v2_module__kimi_k31_sparse_decode_b8_kv8k__generation__time"
+    )
     assert (row["impl"], row["recipe"], row["world_size"]) == ("v2_module", prod.RECIPE.name, "1")
-    ignored = {"case_id", "impl", "recipe", "notes"}
-    assert {k: v for k, v in row.items() if k not in ignored} == {
-        k: v for k, v in existing.items() if k not in ignored
-    }
 
 
 def test_row_validates_through_module_adapter():
@@ -83,11 +76,6 @@ def test_row_validates_through_module_adapter():
     assert plan["pages_per_request"] == 128
     assert plan["max_position_embeddings"] == 8192
     assert plan["max_tokens"] == 4 * 8 * 8192
-
-
-def test_subgraph_adapter_rejects_production_recipe():
-    with pytest.raises(ValueError, match="impl=v2_module"):
-        AttentionSubgraphAdapter().validate_row(_row(impl="v2_subgraph"))
 
 
 @pytest.mark.parametrize(

@@ -49,7 +49,7 @@ from dataclasses import replace
 from typing import Any, Callable, Mapping, Sequence
 
 from moduleperf.adapters.base import CaseSpec, InputPack, ModuleHandle, RunSpec
-from moduleperf.adapters.moe_op import (
+from moduleperf.adapters.moe_module import (
     _input_seed,
     _parallel_mapping,
     _rank_parallel,

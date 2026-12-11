@@ -23,8 +23,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from moduleperf.adapters.moe_subgraph import MoeV2ModuleAdapter, MoeV2SubgraphAdapter, _impl
-from moduleperf.recipes import v2_deepseek_v41_moe
+from moduleperf.adapters.moe_module import MoeV2ModuleAdapter, _impl
 from moduleperf.recipes.production import deepseek_v41_moe as recipe
 from moduleperf.recipes.subgraph import get_recipe
 from moduleperf.runner.report import registered_stages
@@ -60,7 +59,7 @@ def _install(monkeypatch, name: str, **attrs) -> None:
 
 
 def _small_geometry(monkeypatch):
-    geometry = v2_deepseek_v41_moe.DeepseekV41MoeGeometry(
+    geometry = recipe.DeepseekV41MoeGeometry(
         key="dsv41_cpu_h128_i128_e8_k2",
         hidden_size=128,
         intermediate_size=128,
@@ -73,7 +72,7 @@ def _small_geometry(monkeypatch):
         norm_topk_prob=True,
         geometry_source="CPU regression geometry",
     )
-    monkeypatch.setitem(v2_deepseek_v41_moe.DEEPSEEK_V41_MODEL_GEOMETRIES, geometry.key, geometry)
+    monkeypatch.setitem(recipe.DEEPSEEK_V41_MODEL_GEOMETRIES, geometry.key, geometry)
     return geometry
 
 
@@ -217,16 +216,11 @@ def test_rejects_rows_the_production_module_cannot_run(overrides, match):
         MoeV2ModuleAdapter().validate_row(_row(**overrides))
 
 
-def test_v2_subgraph_adapter_rejects_the_production_recipe():
-    with pytest.raises(ValueError, match="impl=v2_module"):
-        MoeV2SubgraphAdapter().validate_row(_row(impl="v2_subgraph"))
-
-
 def test_production_config_must_match_geometry(monkeypatch):
     geometry = _small_geometry(monkeypatch)
     _install_fake_production(monkeypatch, geometry, [])
     with pytest.raises(ValueError, match="differs from the recipe geometry"):
-        recipe.production_config(v2_deepseek_v41_moe.get_geometry("deepseek_v4_1_flash"))
+        recipe.production_config(recipe.get_geometry("deepseek_v4_1_flash"))
 
 
 def _build(monkeypatch, num_tokens: str, rank: int = 1):
@@ -275,7 +269,7 @@ def test_build_uses_production_constructors_loaders_and_a2a(monkeypatch):
     assert moe.a2a is handle.state["a2a"]
     assert torch.equal(
         moe.gate_weight,
-        v2_deepseek_v41_moe.build_router_weights(
+        recipe.build_router_weights(
             geometry=geometry,
             seed=handle.introspection["actual_config"]["seeds"]["router"],
             device="cpu",

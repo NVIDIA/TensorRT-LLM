@@ -13,17 +13,17 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Per-family V2 subgraph recipe registry.
+"""Per-family V2 production-module recipe registry.
 
-A V2 ModelCore has no common module shape, so ``v2_subgraph`` adapters never
-reflect over model code.  Each family supplies a recipe module implementing
-:class:`SubgraphRecipeImpl`; the adapters dispatch on ``case.recipe``.
+A V2 ModelCore has no common module shape, so the ``v2_module`` adapters never
+reflect over model code.  Each family supplies a recipe module in the
+``production`` subpackage implementing :class:`SubgraphRecipeImpl`, which builds
+the production ModelCore module itself and calls its production forward; the
+adapters dispatch on ``case.recipe``.
 
-``RECIPE_MODULES`` names the module of every recipe; a module is imported
-(registering its ``RECIPE``) on first lookup.  ``impl=v2_module`` rows name a
-module of the ``production`` subpackage instead, which builds the production
-ModelCore module itself; every module there is imported on lookup.  Recipe
-modules keep torch/CUDA imports inside function bodies, so lookups stay CPU-only.
+Every module of the ``production`` subpackage is imported (registering its
+``RECIPE``) on the first lookup.  Recipe modules keep torch/CUDA imports inside
+function bodies, so lookups stay CPU-only.
 """
 
 from __future__ import annotations
@@ -36,19 +36,29 @@ from typing import Any, Callable, Mapping, Protocol, Sequence
 from ..adapters.base import InputPack, ModuleHandle
 from ..specs import CaseSpec, RunContext, RunSpec
 
+#: The CSV ``impl`` every registered recipe measures.
+RECIPE_IMPL = "v2_module"
+
 
 @dataclass(frozen=True)
 class SubgraphRecipe:
-    """Static description of one registered subgraph recipe."""
+    """Static description of one registered production-module recipe."""
 
     name: str  # CSV ``recipe`` value
     module: str  # "moe" | "attention"
     model_core: str  # modeling_v2/models/<model_core>
     import_path: str  # module implementing SubgraphRecipeImpl
     stages: tuple[str, ...]  # ordered measured boundary, e.g. ("router", "experts")
-    weight_layout_source: str  # op/test file the synthetic layout is derived from
+    weight_layout_source: str  # production/test file the synthetic layout is derived from
     weight_semantics: str = "synthetic_random"
-    impl: str = "v2_subgraph"  # CSV ``impl`` the recipe measures: "v2_subgraph" | "v2_module"
+    impl: str = RECIPE_IMPL  # CSV ``impl`` the recipe measures; only ``v2_module``
+
+    def __post_init__(self) -> None:
+        if self.impl != RECIPE_IMPL:
+            raise ValueError(
+                f"recipe {self.name!r} declares impl={self.impl!r}; recipes measure "
+                f"impl={RECIPE_IMPL} only"
+            )
 
 
 @dataclass(frozen=True)
@@ -82,24 +92,6 @@ class SubgraphRecipeImpl(Protocol):
         """
 
 
-# CSV ``recipe`` value -> module of this package whose import registers it.
-RECIPE_MODULES: Mapping[str, str] = {
-    "inkling2_router_experts_nvfp4": "v2_inkling2_moe",
-    "beam_router_experts_nvfp4": "v2_beam_moe",
-    "glm5_next_router_experts_fp8": "v2_glm5_next_moe",
-    "mistral_large4_router_experts_nvfp4": "v2_mistral_large4_moe",
-    "minimax_m3_1_flash_router_experts_nvfp4": "v2_minimax_m3_1_flash_moe",
-    "kimi_k31_router_experts_nvfp4": "v2_kimi_k31_moe",
-    "deepseek_v41_router_experts_nvfp4": "v2_deepseek_v41_moe",
-    "inkling2_prologue_paged_attention": "v2_inkling2_attention",
-    "glm5_next_sparse_mla_decode": "v2_glm5_next_attention",
-    "minimax_m3_sparse_decode": "v2_minimax_m3_attention",
-    "beam_thop_attention": "v2_beam_attention",
-    "mistral_large4_sparse_mla_decode": "v2_mistral_large4_attention",
-    "kimi_k31_sparse_decode": "v2_kimi_k31_attention",
-    "deepseek_v41_sparse_decode": "v2_deepseek_v41_attention",
-}
-
 _RECIPES: dict[str, SubgraphRecipe] = {}
 _PRODUCTION_PACKAGE = "production"
 _production_imported = False
@@ -116,29 +108,20 @@ def _import_production() -> None:
     _production_imported = True
 
 
-def _import_recipe(name: str) -> None:
-    module = RECIPE_MODULES.get(name)
-    if module is not None and name not in _RECIPES:
-        importlib.import_module(f"{__package__}.{module}")
-
-
 def register(recipe: SubgraphRecipe) -> SubgraphRecipe:
     existing = _RECIPES.get(recipe.name)
     if existing is not None and existing != recipe:
-        raise ValueError(f"subgraph recipe {recipe.name!r} registered twice")
+        raise ValueError(f"recipe {recipe.name!r} registered twice")
     _RECIPES[recipe.name] = recipe
     return recipe
 
 
 def recipes(module: str | None = None) -> Mapping[str, SubgraphRecipe]:
-    for name in RECIPE_MODULES:
-        _import_recipe(name)
     _import_production()
     return {k: v for k, v in sorted(_RECIPES.items()) if module is None or v.module == module}
 
 
 def get_recipe(module: str, name: str) -> SubgraphRecipe:
-    _import_recipe(name)
     if name not in _RECIPES:
         _import_production()
     recipe = _RECIPES.get(name)
@@ -166,7 +149,7 @@ def load_impl(module: str, name: str) -> Any:
 
 
 __all__ = [
-    "RECIPE_MODULES",
+    "RECIPE_IMPL",
     "ChainStage",
     "SubgraphRecipe",
     "SubgraphRecipeImpl",
