@@ -5,7 +5,10 @@
 import pytest
 import torch
 
-from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.common.vision_rope import apply_vision_rope_
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.common.vision_rope import (
+    apply_vision_rope_,
+    check_prompt_mrope_positions,
+)
 
 
 @pytest.mark.cpu_only
@@ -25,3 +28,12 @@ def test_rotates_packed_qk_in_place_without_changing_v():
 
     torch.testing.assert_close(qkv[:, : 2 * heads], expected, atol=1e-2, rtol=1e-2)
     assert torch.equal(qkv[:, 2 * heads :], v_before)
+
+    check_prompt_mrope_positions(torch.arange(24, dtype=torch.int32).view(3, 1, 8), 8, 128)
+    for bad, match in (
+        (torch.zeros(3, 2, 8, dtype=torch.int32), r"\[3, 1, 8\]"),
+        (torch.tensor([[[-1, 0, 1, 2]]] * 3, dtype=torch.int32), "rotary table"),
+        (torch.tensor([[[0, 1, 2, 128]]] * 3, dtype=torch.int32), "rotary table"),
+    ):
+        with pytest.raises(ValueError, match=match):
+            check_prompt_mrope_positions(bad, bad.shape[-1], 128)

@@ -107,13 +107,14 @@ def _tuned_bucket(rows: int, count: int, num_experts: int, tune: int) -> int:
 
 
 @pytest.mark.parametrize("cell", op.CELLS, ids=[c.why for c in op.CELLS])
-def test_certified_cells(cell, certifying) -> None:  # noqa: F811 — fixture by name
+def test_certified_cells(cell, certifying, monkeypatch) -> None:  # noqa: F811 — fixture by name
     s = cell.spec
     args, routing = _call(cell)
     certifying(op)
     ref = op.reference(*args, **routing)
-    AutoTuner.get().clear_cache()
-    _compare(op(*args, **routing), ref)
+    with monkeypatch.context() as mp:
+        mp.setattr(AutoTuner, "_instance", AutoTuner())
+        _compare(op(*args, **routing), ref)
 
     logits, x, w1, w2, experts, top_k, inter, _ = args
     offset, count = s["window"]

@@ -6421,8 +6421,9 @@ class ModelingV2Qwen435bA3bBf16Sm103Default(
         return list(_vision.DEVICE_PATHS)
 
     def validate_request(self, request) -> None:
-        """Reject at admission a media request the vision tower would assert on."""
-        _vision.validate_request(self.vision_tower, request)
+        """Reject at admission a media request the vision tower or rotary table would reject."""
+        max_positions = getattr(getattr(self, "model", None), "max_positions", None)
+        _vision.validate_request(self.vision_tower, request, max_positions=max_positions)
 
     def forward(
         self,

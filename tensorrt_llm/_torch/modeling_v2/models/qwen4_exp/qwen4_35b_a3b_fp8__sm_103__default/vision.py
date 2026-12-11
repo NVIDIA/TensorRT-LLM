@@ -26,7 +26,7 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.vision.patch_embed_con
 )
 from tensorrt_llm.inputs.multimodal import get_multimodal_item_metadata
 
-from ..common.vision_rope import apply_vision_rope_
+from ..common.vision_rope import apply_vision_rope_, check_prompt_mrope_positions
 from ..ops.vision.triton_pos_embed_interpolate import triton_pos_embed_interpolate
 
 #: Tower rope base (`vision_config` has no rope field); unrelated to the text 1e7.
@@ -586,7 +586,7 @@ def _chunk_rows(tower: VisionTower, data: dict, items: list, start: int, count: 
     return parts[0] if len(parts) == 1 else torch.cat(parts, 0)
 
 
-def validate_request(tower, request) -> None:
+def validate_request(tower, request, max_positions: int | None = None) -> None:
     """Admission check the executor runs on every new request, from its host-side payload only.
 
     It refuses what the forward would assert on: an assert inside the step ends the executor.
@@ -609,17 +609,7 @@ def validate_request(tower, request) -> None:
         return
 
     mrope_ids = (data.get("mrope_config") or {}).get("mrope_position_ids")
-    if (
-        mrope_ids is None
-        or mrope_ids.dim() != 3
-        or mrope_ids.shape[0] != _POSITION_AXES
-        or mrope_ids.shape[2] != request.prompt_len
-    ):
-        raise ValueError(
-            f"a media request needs the [{_POSITION_AXES}, 1, {request.prompt_len}] "
-            "mrope_config.mrope_position_ids from the input processor, one position per prompt "
-            f"token; got {None if mrope_ids is None else tuple(mrope_ids.shape)}"
-        )
+    check_prompt_mrope_positions(mrope_ids, request.prompt_len, max_positions, _POSITION_AXES)
 
     if len(grids) > 1:
         metadata = get_multimodal_item_metadata(data)

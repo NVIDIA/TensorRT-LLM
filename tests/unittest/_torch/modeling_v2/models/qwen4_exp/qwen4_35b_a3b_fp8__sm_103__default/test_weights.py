@@ -92,7 +92,7 @@ def test_without_mtp_the_draft_module_is_left_unread():
     claimed = claimed_keys(rank_manifest(WT.MODEL_WEIGHTS, d, "tep4"))
     mtp = {k for k in STORED if k.startswith("mtp.")}
     assert not claimed & mtp
-    assert mtp <= WT.MODEL_WEIGHTS.expected_unconsumed(d, set(STORED))
+    assert WT.MODEL_WEIGHTS.expected_unconsumed(d, set(STORED)) == mtp
 
 
 @pytest.mark.parametrize(
