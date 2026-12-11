@@ -2218,10 +2218,13 @@ class DisaggTransferCoordinator:
         no sleep then; the queue is checked last, only while a transfer is
         pending. So is KV this pass freed (a transfer's last claim, a finished
         request's resources or a deferred close): it may fit a request that
-        the scheduler, which ran first, could not fit. On more ranks the next
-        pass starts with a collective, which would wait for the ranks still
-        sleeping, so the sleep stays. The checks are rank-local; the sleep
-        only paces and never gates a collective.
+        the scheduler, which ran first, could not fit. So is a context send's
+        failure that this pass's reap found after the send left the transfer
+        manager: the next pass's loop head fails its request, and nothing
+        rings for that. On more ranks the next pass starts with a collective,
+        which would wait for the ranks still sleeping, so the sleep stays. The
+        checks are rank-local; the sleep only paces and never gates a
+        collective.
         Logically cancelled receives remain pending while their published
         accesses or unpublished CUDA fences drain.
 
@@ -2238,7 +2241,11 @@ class DisaggTransferCoordinator:
         if not self._waiting_on_transfer():
             return
         single_rank = self._dist is None or self._dist.world_size == 1
-        if single_rank and (self._released_kv or self._registry.has_queued_requests()):
+        if single_rank and (
+            self._released_kv
+            or self._pending_ctx_transfer_failures
+            or self._registry.has_queued_requests()
+        ):
             return
         if self._paces_on_progress:
             self._pace_on_progress()
@@ -2418,8 +2425,10 @@ class DisaggTransferCoordinator:
         ``PaceGroup`` bounds; then it sends go. A rank whose pending work
         became one that only polling advances since the vote, that holds
         requests the next fetch takes (those behind a control request that
-        fired after the vote ring nothing), or that freed KV in this pass (it
-        may fit a request the scheduler could not), ends the park at once.
+        fired after the vote ring nothing), that freed KV in this pass (it
+        may fit a request the scheduler could not), or that holds a context
+        send's failure for its next loop head (nothing rings for it), ends the
+        park at once.
         Otherwise each rank keeps the fixed pacing: a 1 ms sleep while a
         transfer is pending here. Only the leader's gate decides, so only the
         leader counts rings.
@@ -2430,7 +2439,12 @@ class DisaggTransferCoordinator:
             self._pace_verdict = False
             self._pace_epoch += 1
             polled_only, timeout = self._idle_wait_timeout()
-            if polled_only or self._released_kv or self._registry.has_queued_requests():
+            if (
+                polled_only
+                or self._released_kv
+                or self._pending_ctx_transfer_failures
+                or self._registry.has_queued_requests()
+            ):
                 timeout = 0.0
             parked_at = time.monotonic()
             with self._pause_hang_detector():

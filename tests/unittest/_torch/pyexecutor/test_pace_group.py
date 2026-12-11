@@ -1837,6 +1837,7 @@ def _coordinator(
     c._pace_verdict = False
     c._pace_epoch = 0
     c._pace_world_rings = None
+    c._pending_ctx_transfer_failures = set()
     return c
 
 
@@ -2015,6 +2016,22 @@ def test_a_transfer_released_in_the_pass_ends_the_groups_pace_at_once():
             c._pace_verdict = True
             c.pace_idle()
             assert c._pace_group.pace.call_args.args[2] == 0.5
+
+
+def test_a_context_send_failure_held_for_the_next_loop_head_ends_the_groups_pace_at_once():
+    """A context send can fail after it left the transfer manager. Its sender rang as the session
+    settled, often before the pass's snapshot, and the pass's reap keeps the failure for the next
+    loop head, which fails the request and frees its KV: nothing rings for that. A rank holding
+    such a failure ends the group's pace at once, as a single rank's does not start.
+    Fail-before: the group parked until the leader's bound or a deadline, and the request's error
+    response and its KV waited with it."""
+    for leader in (True, False):
+        for pending, timeout in (({7}, 0.0), (set(), 0.5)):
+            c = _coordinator(leader=leader)
+            c._pending_ctx_transfer_failures = set(pending)
+            c._pace_verdict = True
+            c.pace_idle()
+            assert c._pace_group.pace.call_args.args[2] == timeout
 
 
 def test_only_the_leader_keeps_its_gates_count():
