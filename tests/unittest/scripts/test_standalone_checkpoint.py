@@ -17,6 +17,8 @@
 import importlib
 import json
 import os
+import select
+import signal
 import subprocess
 import sys
 import time
@@ -677,6 +679,62 @@ def test_lost_publish_reply_blocks_another_attempt(
     with pytest.raises(FileExistsError):
         restore()
     assert not peers.mock_calls
+
+
+def test_sigint_during_restore_keeps_deployment_fenced(
+    capture: Callable[[], None],
+    coordinator: ModuleType,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Interrupt a real coordinator after dispatch but before a restore receipt."""
+    capture()
+    adapter = tmp_path / "adapter"
+    adapter.write_text(
+        f"#!{sys.executable} -I\n"
+        + dedent("""\
+            import json, signal, sys
+            request = json.load(sys.stdin)
+            if request["action"] != "restore":
+                sys.exit(1)  # No proof of containment on discard.
+            print(request["attempt"], file=sys.stderr, flush=True)
+            signal.alarm(20)
+            signal.pause()
+            """),
+        encoding="utf-8",
+    )
+    adapter.chmod(0o700)
+    cli = [coordinator.__file__, "--state", str(tmp_path), "--host-adapter", str(adapter)]
+    monkeypatch.setenv("TRTLLM_RUNTIME_CONTROL_API_KEY", KEY)
+    with subprocess.Popen(
+        [sys.executable, *cli, "--template", TEMPLATE, "restore"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    ) as proc:
+        try:
+            assert proc.stderr is not None
+            assert select.select([proc.stderr], [], [], 10)[0], "Restore did not reach the adapter"
+            attempt = proc.stderr.readline().strip()
+            active = tmp_path / TEMPLATE / "active-restore.json"
+            assert json.loads(active.read_bytes()) == {"attempt": attempt}
+            proc.send_signal(signal.SIGINT)
+            stdout, stderr = proc.communicate(timeout=10)
+        finally:
+            proc.kill()
+    assert proc.returncode != 0 and stdout == "", stderr
+    journal = active.parent / attempt
+    assert not (journal / "publishing.json").exists()
+    assert not (journal / "published.json").exists()
+    assert not (journal / "publication-acknowledged.json").exists()
+    assert json.loads(active.read_bytes()) == {"attempt": attempt}
+    pending = tmp_path / "pending-operation.json"
+    assert json.loads(pending.read_bytes())["attempt"] == attempt
+    monkeypatch.setattr(sys, "argv", [*cli, "--template", "e" * 32, "restore"])
+    with pytest.raises(RuntimeError, match="Unconfirmed deployment operation"):
+        coordinator.main()
+    assert json.loads(pending.read_bytes())["attempt"] == attempt
 
 
 @pytest.mark.parametrize("marker", ["SLURM_JOB_ID", "KUBERNETES_SERVICE_HOST"])
