@@ -877,7 +877,9 @@ def _make_kv_cache_creator(disable_overlap_scheduler: bool, is_v2: bool = True) 
     )
     # Short-circuit the post-construction max_seq_len fixup.
     c._skip_est = True
-    c._get_model_kv_cache_manager_cls = Mock(return_value=Mock())
+    c._get_model_kv_cache_manager_cls = Mock(
+        return_value=KVCacheManagerV2 if is_v2 else KVCacheManager
+    )
     c._should_create_separate_draft_kv_cache = Mock(return_value=False)
     c._enable_kv_cache_stats = Mock(return_value=False)
     return c

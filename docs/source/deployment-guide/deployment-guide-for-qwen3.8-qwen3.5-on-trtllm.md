@@ -509,7 +509,7 @@ conversation with three retained turns and branch snapshots. They disable
 generation CUDA graphs (`cuda_graph_config: null`) because they only run
 context requests.
 
-Decode workers keep `GUARANTEED_NO_EVICT` scheduling, padded CUDA graphs for
+Decode workers keep `MAX_UTILIZATION` scheduling, padded CUDA graphs for
 every batch size up to `max_batch_size` (a coarser list on DEP8),
 `stream_interval: 20`, `replicate_embedding: true`, `max_seq_len: 262148`, and
 `kv_cache_config.avg_seq_len: 102150`, a cache-sizing input for the source

@@ -141,7 +141,8 @@ streaming: false
 no_chunked_context: false
 
 # [optional] KV cache scheduler policy (throughput subcommand only).
-#            Choices: guaranteed_no_evict | max_utilization. Default: guaranteed_no_evict
+#            Choices: guaranteed_no_evict | max_utilization. When unset, KV cache manager V1
+#            runs guaranteed_no_evict and V2 runs max_utilization.
 scheduler_policy: guaranteed_no_evict
 
 # [optional] Expert cluster parallelism size (MoE models with expert cluster parallelism).

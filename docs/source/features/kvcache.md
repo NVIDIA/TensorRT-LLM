@@ -150,6 +150,32 @@ applies.
 For the native V2 cold-storage representation and codec extension contract, see
 [KVCacheManagerV2 Cold-Page Codec Design](../developer-guide/kv-cache-cold-page-codec.md).
 
+### Capacity Scheduling Policy with KV Cache Manager V2
+
+The V2 scheduler runs `MAX_UTILIZATION` unless
+`scheduler_config.capacity_scheduler_policy` sets `GUARANTEED_NO_EVICT`
+explicitly; the field's default keeps `MAX_UTILIZATION`.
+
+With `GUARANTEED_NO_EVICT`, a request is admitted only while every admitted
+request can still finish on the GPU: its prompt, its output up to
+`max_new_tokens`, and speculative padding. Admitted requests are then never
+suspended or preempted for pages. A request that does not fit waits. Requests
+that arrived after it wait behind it even when they would fit, so that smaller
+requests cannot starve it, whatever the `context_scheduling_policy`; requests
+that arrived before it are not held back. A request that can never fit is
+rejected. Admission leaves the GPU headroom above
+`kv_cache_config.max_util_for_resume` free. Cache tiers below GPU still take
+reusable pages of finished requests.
+
+The V2 scheduler logs a warning and runs `MAX_UTILIZATION` instead when the
+deployment has any of the following:
+
+* `max_beam_width` above 1, or pipeline parallelism.
+* Windowed layers, including the windowed pools of mixed-precision KV and some
+  sparse attention layouts, or recurrent (Mamba) layers.
+* A separate draft KV cache or a cross-attention KV cache.
+* `enable_kv_pool_rebalance`.
+
 ### Mixed-Precision KV Cache (Prototype)
 
 The V2 manager can store the full KV history of every full-attention layer in
