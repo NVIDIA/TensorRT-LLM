@@ -387,7 +387,14 @@ def build(run: RunSpec, ctx: Any) -> ModuleHandle:
         max_seq_len=None,
         torch_dtype=torch.bfloat16,
     )
-    core = modeling.MistralLarge4TpModelingV2(model_config)
+    # The production weight table declares every parameter with a device-less ``torch.empty``
+    # (the engine's meta-init intercepts it and materializes on the device later).  Construct
+    # the core under the rank's CUDA device so those parameters, and the ``_layer_views``
+    # operands derived from them, live on this rank's GPU -- otherwise ``_fill_moe_weights``
+    # copies CUDA data into CPU parameters and ``PrefillTarget._mlp`` fails with
+    # ``mat_b must be a CUDA tensor``.
+    with torch.device(device):
+        core = modeling.MistralLarge4TpModelingV2(model_config)
     seed = _stable_seed("moduleperf-weight", run.candidate_id, int(ctx.random_seed), RECIPE_NAME)
     shapes = _fill_moe_weights(core, MOE_LAYER, seed, device)
     target = modeling.PrefillTarget(core)
