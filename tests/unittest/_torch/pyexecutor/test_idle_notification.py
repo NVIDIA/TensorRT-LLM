@@ -7948,8 +7948,10 @@ def test_a_refused_plain_route_still_refuses_a_pair_the_pin_does_not_clear(
 def test_a_pinned_listener_refused_by_its_port_is_dialed_unpinned(monkeypatch) -> None:
     """A pair that may fall back to its plain path, whose plain listener's route passes by its port
     and whose pinned listener's does not (a policy rule by destination port), is dialed on its
-    plain listener alone: NIQL would otherwise dial the pinned one first, and fail. Fail-before:
-    only the plain listener was screened, and the leader's channel asked for the pin."""
+    plain listener alone, from the source that listener's screen judged: none, so the main table
+    picks it. NIQL would otherwise dial the pinned one first, and fail. Fail-before: the leader's
+    channel bound its card's address, a source no screen judged (a policy rule by source could
+    steer it)."""
 
     def screen(peer, local=None, allow_frontend=False, *, port=0, oif=None):
         return "storage on ib_p2r1" if oif is not None and port == 50001 else None
@@ -7957,8 +7959,9 @@ def test_a_pinned_listener_refused_by_its_port_is_dialed_unpinned(monkeypatch) -
     run = _run_pin_pair(monkeypatch, _pin_choice(**_PINNED), egress=Mock(side_effect=screen))
     assert [transport for transport, _ in run.results] == ["tcp", "tcp"]
     assert run.results[0][1] == (["request"], 1)
-    # The follower still offers its pinned listener; the leader's channel binds no device.
-    assert run.binds == [(1, "ib_p1r1", "127.0.0.1"), (0, None, "127.0.0.1")]
+    # The follower still offers its pinned listener; the leader's channel binds no device and no
+    # address.
+    assert run.binds == [(1, "ib_p1r1", "127.0.0.1"), (0, None, None)]
     assert run.pinned == [(1, True), (0, False)]
     assert run.plain_dials == []
     assert run.routes == [

@@ -1749,7 +1749,10 @@ class IdleNotificationRuntime:
                             "the leader dials its plain listener alone",
                             True,
                         )
-                        pin = None
+                        # Dial from the source the plain listener's screen judged. Only a card
+                        # outside a VRF pins by device, and its screen judged no source, so the
+                        # main table picks one.
+                        pin, local = None, screens[follower][1]
                     try:
                         if local not in on_address:
                             on_address[local] = remote_wake.TcpDomain(local)
