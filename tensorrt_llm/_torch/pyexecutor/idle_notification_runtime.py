@@ -482,8 +482,9 @@ def _meet(comm: MPI.Comm, until: float) -> MPI.Request | None:
     """Wait until every rank of ``comm`` has arrived, or until ``until``.
 
     MPI has no barrier with a time limit, so this tests a nonblocking one and
-    sleeps between tests. It runs at most twice per executor: where MPI refused
-    the split by node at setup, and when a completed loop tears down.
+    sleeps between tests. It runs at most three times per executor: where MPI
+    refused the split by node at this setup, or at the group pace's
+    (``pace_group.prepare_pace_group``), and when a completed loop tears down.
 
     Args:
         comm: The group's communicator.
