@@ -2020,15 +2020,22 @@ class IdleNotificationRuntime:
 
             A frame that fails the check is dropped before it is parsed, and the
             wait goes on, so a peer without the key cannot end the follower's
-            loop. Raises ``queue.Empty`` once ``timeout`` seconds have passed.
+            loop. Raises ``queue.Empty`` once ``timeout`` seconds have passed,
+            also while such frames keep arriving: the deadline is checked before
+            each read.
             """
             nonlocal rejected
             until = None if timeout is None else time.monotonic() + timeout
             while True:
+                remaining = None
+                if until is not None:
+                    remaining = until - time.monotonic()
+                    if remaining <= 0:
+                        from queue import Empty
+
+                        raise Empty
                 try:
-                    return queue.get(
-                        timeout=None if until is None else max(0.0, until - time.monotonic())
-                    )
+                    return queue.get(timeout=remaining)
                 except RuntimeError as error:
                     if str(error) != _ZMQ_HMAC_FAILURE:
                         raise
