@@ -1627,6 +1627,7 @@ class CacheLevelsBatch:
         manager = metadata.kv_cache_manager
         #: The KV cache manager whose two levels are read.
         self.manager = manager
+        self._is_cuda_graph = bool(metadata.is_cuda_graph)
         #: ``[max sequences, max blocks]`` int32: the block's slot in the read-in-place level, -1 if not there.
         self.block_table = metadata.get_empty(
             metadata.cuda_graph_buffers,
@@ -1685,8 +1686,9 @@ class CacheLevelsBatch:
         self._prepare_level1_columns(metadata, num_seqs)
 
     def _reads_level1(self, has_level1: bool) -> bool:
-        # A captured graph replays the same kernels for every later batch: always read both levels there.
-        return has_level1 or torch.cuda.is_current_stream_capturing()
+        # A captured graph (and its pre-capture warmup/prepare) replays the same kernels for every later batch:
+        # always read both levels there so every captured kernel warms up before capture and level1_columns stays fresh.
+        return has_level1 or self._is_cuda_graph or torch.cuda.is_current_stream_capturing()
 
     def needs_gather(self, is_generation: bool) -> bool:
         """Whether this step needs the two-level gather path (False on all-hot eager batches)."""
@@ -1987,6 +1989,7 @@ class CacheLevelsBatch:
             metadata.num_contexts,
             metadata.num_seqs,
             bool(metadata.is_ragged_verify),
+            bool(torch.cuda.is_current_stream_capturing()),
         )
         kernel_table1 = cache.get(cache_key)
         if kernel_table1 is None:
