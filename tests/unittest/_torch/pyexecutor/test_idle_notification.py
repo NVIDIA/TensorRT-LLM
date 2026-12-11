@@ -2555,10 +2555,10 @@ def test_auto_selection_uses_capabilities_without_force(monkeypatch, scenario) -
     if scenario == "vrf":
         # Only the VRF holds the card's address: NIQL binds it there, and ZeroMqQueue, which binds
         # by the main table, cannot carry the follower.
-        assert result._card == ("mlx5_0", "roce", "vrf-rail1-a")
+        assert result._card == ("mlx5_0", "roce", "vrf-rail1-a", 1)
         assert comm.allgather.call_args_list[-1].args[0] == (None, True)
     elif scenario == "auto":
-        assert result._card == ("mlx5_0", "roce", "")
+        assert result._card == ("mlx5_0", "roce", "", 1)
     # Choosing the address opens no socket: NIQL's TCP channel binds it at setup.
     socket_factory.assert_not_called()
 
@@ -4890,7 +4890,7 @@ def test_last_rdma_notice_is_flushed_before_its_queue_pair_closes(monkeypatch, c
     follower = fabric.channel(fabric.domain(None, receiver=True), receive=True)
     key = remote_wake.new_key()
     comm = SimpleNamespace(
-        gather=Mock(return_value=[None, (follower.blob(), key, "mlx5_0", "ib", "", 1)]),
+        gather=Mock(return_value=[None, (follower.blob(), key, "mlx5_0", 1, "ib", "", 1)]),
         scatter=Mock(return_value=None),
         allgather=Mock(return_value=[(None, {}), (None, {})]),
         Ibarrier=Mock(return_value=SimpleNamespace(Test=Mock(return_value=True))),
@@ -5034,7 +5034,7 @@ def test_a_leader_that_cannot_confirm_its_last_notices_fails_only_if_a_rank_is_m
     follower = fabric.channel(fabric.domain(None, receiver=True), receive=True)
     key = remote_wake.new_key()
     comm = SimpleNamespace(
-        gather=Mock(return_value=[None, (follower.blob(), key, "mlx5_0", "ib", "", 1)]),
+        gather=Mock(return_value=[None, (follower.blob(), key, "mlx5_0", 1, "ib", "", 1)]),
         scatter=Mock(return_value=None),
         allgather=Mock(return_value=[(None, {}), (None, {})]),
         Ibarrier=Mock(return_value=SimpleNamespace(Test=Mock(return_value=met))),
@@ -5091,7 +5091,7 @@ def test_a_last_notice_that_lands_during_the_meeting_does_not_fail_the_leader(mo
         return False
 
     comm = SimpleNamespace(
-        gather=Mock(return_value=[None, (follower.blob(), key, "mlx5_0", "ib", "", 1)]),
+        gather=Mock(return_value=[None, (follower.blob(), key, "mlx5_0", 1, "ib", "", 1)]),
         scatter=Mock(return_value=None),
         allgather=Mock(return_value=[(None, {}), (None, {})]),
         Ibarrier=Mock(return_value=SimpleNamespace(Test=lands)),
@@ -5378,17 +5378,19 @@ def test_rdma_leader_sends_to_each_follower_from_its_rail(monkeypatch) -> None:
             {},
         ),
         ({"link": "roce", "vrf": "vrf_r1"}, {"link": "roce", "vrf": "vrf_r2"}),
+        ({}, {}),
     ],
-    ids=["same_link_layer", "other_link_layer", "other_vrf"],
+    ids=["same_link_layer", "other_link_layer", "other_vrf", "two_fabric_ports"],
 )
 def test_rdma_ends_open_the_port_their_card_names(monkeypatch, first_port, second_port) -> None:
     # mlx5_0's first port serves LNet or a file system's server, and its second is the fabric
-    # card; or both are fabric cards on two rails, each in its own VRF. The follower receives on
-    # port 2 (NIQL's fabric pick), and its offer describes that port's card, not the first one of
-    # its device's name. The leader checks port 2, the port of that name in the follower's VRF,
-    # and opens port 2: by device name alone, NIQL would open the first active port, the excluded
-    # one or the one on the other rail. Fail-before ("other_vrf"): the leader took the first
-    # port of the name, in the other VRF.
+    # card; or both are fabric cards on two rails, each in its own VRF, or both InfiniBand ports
+    # with no VRF. The follower receives on port 2 (NIQL's fabric pick), and its offer describes
+    # that port's card, not the first one of its device's name, and names the port. The leader
+    # checks port 2, the port of that name in the follower's VRF and of its port, and opens port
+    # 2: by device name alone, NIQL would open the first active port, the excluded one or the one
+    # on the other rail. Fail-before ("other_vrf"): the leader took the first port of the name,
+    # in the other VRF; ("two_fabric_ports"): with no VRF to tell the ports apart, it took port 1.
     cards = (
         _card("mlx5_0", port=1, **first_port),
         _card("mlx5_0", port=2, **second_port),
@@ -6017,12 +6019,12 @@ def test_two_ranks_on_one_host_take_their_own_cards_addresses(monkeypatch, shape
 
     expected = {
         "ib": [
-            (_GPU_NODE0, ("mlx5_0", "ib", ""), "172.16.1.5", None),
-            (_GPU_NODE1, ("mlx5_11", "ib", ""), "172.16.12.5", None),
+            (_GPU_NODE0, ("mlx5_0", "ib", "", 1), "172.16.1.5", None),
+            (_GPU_NODE1, ("mlx5_11", "ib", "", 1), "172.16.12.5", None),
         ],
         "roce-vrf": [
-            (_GPU_NODE0, ("roce_vf0_r1", "roce", "vrf_r1"), "10.40.1.2", "vrf_r1"),
-            (_GPU_NODE1, ("roce_vf0_r3", "roce", "vrf_r3"), "10.40.3.2", "vrf_r3"),
+            (_GPU_NODE0, ("roce_vf0_r1", "roce", "vrf_r1", 1), "10.40.1.2", "vrf_r1"),
+            (_GPU_NODE1, ("roce_vf0_r3", "roce", "vrf_r3", 1), "10.40.3.2", "vrf_r3"),
         ],
     }[shape]
     for gpu, card, address, vrf in expected:
@@ -6148,7 +6150,7 @@ def test_a_per_host_rail_map_is_an_override_only_on_its_own_socket(monkeypatch, 
     result = runtime.prepare_idle_notification(executor)
     vrf = card.replace("roce_vf0_", "vrf_")
     address = {"roce_vf0_r1": "10.40.1.2", "roce_vf0_r3": "10.40.3.2"}[card]
-    assert (result._address, result._card) == (address, (card, "roce", vrf))
+    assert (result._address, result._card) == (address, (card, "roce", vrf, 1))
     bound = f"; its card is in VRF {vrf}"
     assert _address_lines(log) == [
         (
@@ -6221,7 +6223,7 @@ def test_the_front_end_opt_in_routes_only_a_follower_without_a_card(monkeypatch,
     result = runtime.prepare_idle_notification(executor)
     route = "its route to the leader's host leader (198.51.100.1)"
     if case == "card":
-        assert (result._address, result._card) == ("172.16.1.5", ("mlx5_0", "ib", ""))
+        assert (result._address, result._card) == ("172.16.1.5", ("mlx5_0", "ib", "", 1))
         resolve.assert_not_called()
         assert screens == [("172.16.1.5", False)]
         # Its card, even with the opt-in set: nothing fell back, so DEBUG.
@@ -6320,8 +6322,8 @@ def test_the_leader_connects_to_each_tcp_follower_from_its_own_card_on_its_rail(
     tiers = [runtime.WakeTier.REMOTE] * 3
     vrf = leader_bind == "vrf"
     cards = {
-        1: ("roce_vf0_r1", "roce", "vrf_r1" if vrf else ""),
-        2: ("roce_vf0_r3", "roce", "vrf_r3" if vrf else ""),
+        1: ("roce_vf0_r1", "roce", "vrf_r1" if vrf else "", 1),
+        2: ("roce_vf0_r3", "roce", "vrf_r3" if vrf else "", 1),
     }
 
     def run(rank):
@@ -6377,7 +6379,7 @@ def test_a_leader_without_a_card_on_a_followers_rail_never_dials_it(monkeypatch)
     monkeypatch.setattr(logger, "info", info)
     world = _ThreadWorld(3)
     tiers = [runtime.WakeTier.REMOTE] * 3
-    cards = {1: ("roce_vf0_r1", "roce", "vrf_r1"), 2: ("roce_vf1_r9", "roce", "vrf_p9")}
+    cards = {1: ("roce_vf0_r1", "roce", "vrf_r1", 1), 2: ("roce_vf1_r9", "roce", "vrf_p9", 1)}
 
     def run(rank):
         _RANK.value = rank
@@ -8223,7 +8225,7 @@ def _run_pin_pair(
             tiers,
             None,
             remote=("tcp",),
-            card=(followers[rank][0], "ib", vrf) if rank else None,
+            card=(followers[rank][0], "ib", vrf, 1) if rank else None,
         )
         executor = _remote_executor(rank)
         with worker.worker(executor):
@@ -8673,9 +8675,9 @@ def test_the_leader_describes_each_port_of_a_device_at_its_own_address(monkeypat
     cache = {}
     sources = []
     for card, netdev in [
-        (("mlx5_0", "ib", ""), "ib_p1r1"),
-        (("mlx5_0", "roce", ""), "roce_p2r2"),
-        (("mlx5_0", "ib", ""), "ib_p1r1"),
+        (("mlx5_0", "ib", "", 1), "ib_p1r1"),
+        (("mlx5_0", "roce", "", 2), "roce_p2r2"),
+        (("mlx5_0", "ib", "", 1), "ib_p1r1"),
     ]:
         local, _, refusal = runtime._leader_socket_source(topology, *card)
         assert refusal is None
@@ -8856,7 +8858,7 @@ def _run_measured_pair(
             tiers,
             None,
             remote=("rdma", "tcp"),
-            card=("mlx5_0", "ib", "") if rank else None,
+            card=("mlx5_0", "ib", "", 1) if rank else None,
             measure=measure,
         )
         executor = _remote_executor(rank)
