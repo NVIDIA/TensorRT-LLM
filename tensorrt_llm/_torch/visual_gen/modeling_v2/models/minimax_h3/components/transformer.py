@@ -376,7 +376,6 @@ class MiniMaxH3TokenRefinerBlock(nn.Module):
         qk_norm_eps: float,
         model_config: DiffusionModelConfig,
         layer_idx: int,
-        attention_runtime: H3AttentionRuntime | None = None,
         fuse_bf16_gate_up_swiglu: bool = False,
         attention_runtime: H3AttentionRuntime | None = None,
     ) -> None:
@@ -440,7 +439,6 @@ class MiniMaxH3TokenRefiner(nn.Module):
         qk_norm_eps: float,
         final_norm_eps: float,
         model_config: DiffusionModelConfig,
-        attention_runtime: H3AttentionRuntime | None = None,
         fuse_bf16_gate_up_swiglu: bool = False,
         attention_runtime: H3AttentionRuntime | None = None,
     ) -> None:
@@ -463,7 +461,6 @@ class MiniMaxH3TokenRefiner(nn.Module):
                     qk_norm_eps=qk_norm_eps,
                     model_config=model_config,
                     layer_idx=layer_idx,
-                    attention_runtime=attention_runtime,
                     fuse_bf16_gate_up_swiglu=fuse_bf16_gate_up_swiglu,
                     attention_runtime=attention_runtime,
                 )
@@ -519,7 +516,6 @@ class MiniMaxH3TransformerBlock(nn.Module):
         model_config: DiffusionModelConfig,
         layer_idx: int,
         attention_cls: type[MiniMaxH3Attention] | None = None,
-        attention_runtime: H3AttentionRuntime | None = None,
         fuse_bf16_gate_up_swiglu: bool = False,
         attention_runtime: H3AttentionRuntime | None = None,
     ) -> None:
@@ -883,7 +879,6 @@ class MiniMaxH3Transformer3DModel(BaseDiffusionModel):
             qk_norm_eps=qk_norm_eps,
             final_norm_eps=final_norm_eps,
             model_config=model_config,
-            attention_runtime=attention_runtime,
             fuse_bf16_gate_up_swiglu=fuse_bf16_gate_up_swiglu,
             attention_runtime=self.attention_runtime,
         )
@@ -900,7 +895,6 @@ class MiniMaxH3Transformer3DModel(BaseDiffusionModel):
                     qk_norm_eps=qk_norm_eps,
                     model_config=model_config,
                     layer_idx=layer_idx,
-                    attention_runtime=attention_runtime,
                     fuse_bf16_gate_up_swiglu=fuse_bf16_gate_up_swiglu,
                     attention_runtime=self.attention_runtime,
                 )
