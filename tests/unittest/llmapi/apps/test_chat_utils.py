@@ -1183,22 +1183,17 @@ class TestRequestLocalMediaPaths:
 
     @pytest.mark.asyncio
     @pytest.mark.skipif(not os.path.isdir("/proc/self/fd"), reason="the check reads /proc/self/fd")
-    @pytest.mark.parametrize("descriptor_dir", ["/proc/self/fd", None])
     async def test_a_non_regular_file_outside_the_root_gets_the_location_refusal(
-        self, monkeypatch, media_dirs, descriptor_dir
+        self, monkeypatch, media_dirs
     ):
         """A file reached through a swapped directory is refused for its location.
 
-        The refusal is the same whatever the file is, and whichever way decoders
-        reach the descriptor.
+        The refusal is the same whatever the file is.
         """
         import posixpath
 
-        from tensorrt_llm.inputs import media_io
-
         allowed, other = media_dirs
         monkeypatch.setenv(self._ENV, str(allowed))
-        monkeypatch.setattr(media_io, "_DESCRIPTOR_DIR", descriptor_dir)
         sub = allowed / "sub"
         sub.mkdir()
         (sub / "pipe.png").write_bytes(b"")
@@ -1269,15 +1264,6 @@ class TestRequestLocalMediaPaths:
         monkeypatch.setattr(media_io, "open_allowed_local_media", open_then_grow)
         with pytest.raises(ValueError, match="exceeds maximum allowed size"):
             await self._load(f"file://{path}")
-
-    @pytest.mark.asyncio
-    async def test_loaded_without_descriptor_directory(self, monkeypatch, media_dirs):
-        """Without /proc/self/fd the open file is read into memory and decoded from bytes."""
-        allowed, _ = media_dirs
-        monkeypatch.setenv(self._ENV, str(allowed))
-        monkeypatch.setattr("tensorrt_llm.inputs.media_io._DESCRIPTOR_DIR", None)
-        image = await self._load(f"file://{allowed}/img.png")
-        assert image.size == (8, 8)
 
     @pytest.mark.asyncio
     async def test_misconfigured_directory_refused_generically(

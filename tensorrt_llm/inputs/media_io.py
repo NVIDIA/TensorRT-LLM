@@ -1126,12 +1126,6 @@ def is_local_media_url(url: str) -> bool:
     return urlparse(url).scheme in ("", "file")
 
 
-# A directory whose entries name this process's open descriptors. An opened
-# file is read through ``<dir>/<fd>`` without looking up the request's path
-# again. Where this directory is unavailable, read directly from the open
-# descriptor.
-_DESCRIPTOR_DIR = next((d for d in ("/proc/self/fd", "/dev/fd") if os.path.isdir(d)), None)
-
 # A directory where ``readlink`` on a descriptor's entry gives the location of
 # the open file. ``None`` where the platform has none; `open_allowed_local_media`
 # then skips its post-open location check.
@@ -1609,12 +1603,8 @@ class BaseMediaIO(ABC, Generic[_MediaT]):
     def _load_allowed_local_file(self, url: str) -> _MediaT:
         fd = open_allowed_local_media(url)
         try:
-            if _DESCRIPTOR_DIR is None:
-                return self.load_bytes(_read_open_media(fd, url))
-            # The file can grow after the size check at open.
-            return self.load_bytes(
-                _safe_read_local_file(f"{_DESCRIPTOR_DIR}/{fd}", max_bytes=_MAX_RESPONSE_BYTES)
-            )
+            # The file can grow after the size check at open; the read is bounded.
+            return self.load_bytes(_read_open_media(fd, url))
         finally:
             os.close(fd)
 
