@@ -33,6 +33,7 @@ PUBLIC_MODEL_ARCHITECTURES = frozenset(
         "Cohere2ForCausalLM",
         "Cosmos3EdgeForConditionalGeneration",
         "Cosmos3ForConditionalGeneration",
+        "Cosmos3NanoSimTransferPipeline",
         "DSparkMiniMaxDraftModel",
         "DeciLMForCausalLM",
         "DeepSeekV2ForCausalLM",

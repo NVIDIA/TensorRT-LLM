@@ -1,0 +1,23 @@
+{
+  "model": "nvidia/Cosmos3-Nano-Sim-Transfer",
+  "revision": "3af18a4b0fd3dad879b7010c6145f01f5e25723e",
+  "runtime": "vllm/vllm-omni:cosmos3",
+  "image_digest": "sha256:3ebd890bc438ca994858cd2f290b06033264917a780355a1afec0c5e5bafbd9e",
+  "seed": 2025,
+  "height": 480,
+  "width": 832,
+  "num_frames": 121,
+  "fps": 30,
+  "window_frames": 30,
+  "sink_frames": 3,
+  "max_prompt_tokens": 4096,
+  "emphasize_control_in_prompt": true,
+  "source_sha256": "0b279f08c06d46e68320f9018b0aeccea38a6964248c035d1ab5a0519908af77",
+  "files_sha256": {
+    "example2_upsampled_prompt.json": "777140da4e591b4c7434d1fd17094be4cddaf727a958d9df50c3792482436f32",
+    "reference_60.png": "8f7e235326b5b49a0e443613aac83dda29cf5b46dbe0e2fc7286f1ad67fa8529",
+    "reference_120.png": "8aac2ecc9377db48d3a8f6b7cdfda69ca4c0901518212fd3a2e39670b0ec2e12",
+    "reference_0.png": "5f9feea32aa08cde13627f898f23897b0b3eca584cec8acfdc9260216b7e9d57",
+    "example2_edge.mp4": "234b56511f4ab21bf10eb9c18c12fba414f0be95c5d2f0eda57086197569065d"
+  }
+}
