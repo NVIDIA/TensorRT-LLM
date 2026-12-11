@@ -17,6 +17,8 @@ from tensorrt_llm._torch.pyexecutor.model_engine import (
 from tensorrt_llm.llmapi.llm_args import (
     _DEFAULT_PREFILL_CAPTURE_NUM_TOKENS,
     Eagle3DecodingConfig,
+    MoeConfig,
+    MoeLoadBalancerConfig,
     MTPDecodingConfig,
     NGramDecodingConfig,
     PrefillCudaGraphBackend,
@@ -24,6 +26,8 @@ from tensorrt_llm.llmapi.llm_args import (
     TorchLlmArgs,
 )
 from tensorrt_llm.mapping import Mapping
+
+pytestmark = pytest.mark.cpu_only
 
 
 def _eagle3() -> Eagle3DecodingConfig:
@@ -66,6 +70,7 @@ def test_explicit_prefill_backend_is_kept(backend):
         ({"attn_backend": "FLASHINFER"}, Mapping()),
         ({"max_beam_width": 2}, Mapping()),
         ({"env_overrides": {"TRTLLM_ENABLE_CHECKPOINT_LIFECYCLE": "1"}}, Mapping()),
+        ({"moe_config": MoeConfig(load_balancer=MoeLoadBalancerConfig(num_slots=8))}, Mapping()),
         ({}, Mapping(world_size=2, tp_size=2, enable_attention_dp=True)),
         ({}, Mapping(world_size=2, pp_size=2)),
         ({}, Mapping(world_size=2, cp_size=2)),
@@ -79,6 +84,7 @@ def test_explicit_prefill_backend_is_kept(backend):
         "flashinfer",
         "beam_search",
         "checkpoint",
+        "moe_load_balancer",
         "attention_dp",
         "pipeline_parallel",
         "context_parallel",
