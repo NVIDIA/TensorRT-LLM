@@ -850,6 +850,17 @@ receives each retained batch as `[delimiter, topic, seq, payload]`, terminated b
 with an empty payload. Only the last ```buffer_steps``` batches are retained, so a replay
 can legitimately start above the requested sequence — that too is a gap.
 
+### Disaggregated completion reservation
+
+`kv_cache_config.enable_disagg_completion_reservation: true` reserves logical
+capacity for each admitted request to finish without allocating all pages early.
+It requires KV cache manager V2, `host_cache_size: 0`, no disk tier, beam width 1,
+one pipeline stage, and full attention on every layer. Context-only requests
+reserve prompt completion; full and generation-only requests also reserve decode
+growth. Later admissions wait behind a request deferred for capacity. See
+[Completion headroom on disaggregated servers](kv-cache-connector.md#completion-headroom-on-disaggregated-servers)
+for connector declarations and eligibility diagnostics.
+
 ### Deprecated Properties
 
 Property ```use_uvm``` has been deprecated and will be removed in a future release.

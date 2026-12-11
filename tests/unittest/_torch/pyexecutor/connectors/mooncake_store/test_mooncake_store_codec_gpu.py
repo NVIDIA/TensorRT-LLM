@@ -191,13 +191,17 @@ def memory_store(tmp_path, monkeypatch):
 def make_llm_args():
     return SimpleNamespace(
         model="/models/codec-test",
+        disable_overlap_scheduler=True,
         kv_cache_config=SimpleNamespace(tokens_per_block=TOKENS_PER_BLOCK),
         tensor_parallel_size=1,
+        enable_attention_dp=False,
         pipeline_parallel_size=1,
         context_parallel_size=1,
         sparse_attention_config=None,
+        speculative_config=None,
         kv_connector_config=SimpleNamespace(
-            connector="mooncake-store", mooncake_store=SimpleNamespace(run_dir=None)
+            connector="mooncake-store",
+            mooncake_store=SimpleNamespace(run_dir=None, local_reuse_backoff="off"),
         ),
     )
 

@@ -16,8 +16,10 @@
 
 Every rejection here is a configuration whose failure mode is a wrong answer
 rather than a slow one: KV replayed without all of the state it was computed
-with. Beam search, attention data parallelism and Mamba caches are rejected for
-all connectors in `py_executor`, so they are not repeated here.
+with. Beam search and Mamba caches are rejected for all connectors in
+`py_executor`, and so is speculative decoding outside the speculative-prefill-only
+mode, so they are not repeated here. What is left for speculation is the
+drafter: only one whose KV this connector keys and moves may run next to it.
 
 Checks run at construction, before any request is admitted, so a bad deployment
 fails at startup instead of after the first cache hit.
@@ -34,10 +36,13 @@ if TYPE_CHECKING:
     from .config import MooncakeStoreConnectorConfig
 
 __all__ = [
+    "validate_attention_dp_config",
     "validate_donation_budget",
     "validate_layout",
     "validate_llm_args",
     "validate_node_budget",
+    "validate_speculative_config",
+    "validate_staging_allocation",
 ]
 
 _GIB = 1 << 30
@@ -80,6 +85,107 @@ def validate_llm_args(llm_args: TorchLlmArgs) -> None:
         )
 
 
+def validate_attention_dp_config(
+    llm_args: TorchLlmArgs, config: "MooncakeStoreConnectorConfig"
+) -> None:
+    """Reject aggregated ADP writers whose page indices can outlive a rollback."""
+    transceiver = getattr(llm_args, "cache_transceiver_config", None)
+    is_disagg = transceiver is not None and transceiver.backend is not None
+    if llm_args.enable_attention_dp is True and config.role.saves and not is_disagg:
+        raise NotImplementedError(
+            "The mooncake-store connector does not support aggregated attention-DP "
+            "serving with role 'producer' or 'both': a skipped generation pass can "
+            "release pages without resetting the connector's page indices. Use a "
+            "disaggregated context server, or a role that does not save KV."
+        )
+
+
+def validate_speculative_config(
+    llm_args: TorchLlmArgs, config: "MooncakeStoreConnectorConfig"
+) -> None:
+    """Reject a drafter whose KV this connector cannot key or restore.
+
+    Only one-model MTP and EAGLE3 keep their draft KV in the target pool, which
+    is registered with the connector, with an established prompt lookahead the
+    block keys cover. Any other drafter's state would be missing or stale after
+    a restored prefix. Runs before the store is opened, since the cache managers
+    that would otherwise refuse a separate draft KV cache are built after the
+    connector.
+
+    Args:
+        llm_args: The engine arguments.
+        config: The resolved connector configuration. A capacity-only role
+            addresses no page, so its drafter does not matter.
+
+    Raises:
+        NotImplementedError: When a server that transfers KV runs a drafter
+            other than one-model MTP or EAGLE3, or keeps the draft layers in a
+            separate KV cache.
+    """
+    spec_config = getattr(llm_args, "speculative_config", None)
+    if spec_config is None or config.capacity_only:
+        return
+    # Imported here: the speculative package pulls in every drafter, which a
+    # process that imports this package without serving does not need.
+    from tensorrt_llm._torch.speculative import (
+        draft_prompt_lookahead,
+        should_use_separate_draft_kv_cache,
+    )
+
+    mode = spec_config.spec_dec_mode
+    if not (mode.is_mtp_one_model() or mode.is_eagle3_one_model()):
+        raise NotImplementedError(
+            f"The mooncake-store connector does not support speculative decoding "
+            f"mode {mode.name}. Only one-model MTP and EAGLE3 keep their draft KV "
+            "in the target KV cache with an established prompt lookahead, which "
+            "the block keys cover; any other drafter's state would be missing or "
+            "stale after a restored prefix. Run one-model MTP or EAGLE3 on a "
+            "disaggregated context server, or use role 'capacity'."
+        )
+    if draft_prompt_lookahead(spec_config) is None:
+        # Both admitted modes define it; kept so a future change cannot key
+        # draft KV with a lookahead nobody established.
+        raise NotImplementedError(
+            f"The mooncake-store connector needs the prompt lookahead of "
+            f"speculative decoding mode {mode.name}, which is not established."
+        )
+    if config.role.saves:
+        # A pass whose runtime draft length is zero skips the draft forward,
+        # yet its blocks would be published with draft KV it never wrote.
+        # `max_concurrency` becomes a schedule only when `max_draft_len` is
+        # already set at construction; one resolved later stays untranslated.
+        if (
+            spec_config.draft_len_schedule is not None
+            or getattr(spec_config, "max_concurrency", None) is not None
+        ):
+            raise NotImplementedError(
+                "The mooncake-store connector cannot save KV with a dynamic draft "
+                "length (draft_len_schedule or max_concurrency): a batch above the "
+                "schedule runs no draft forward, so its blocks would be published "
+                "without the draft KV a reader restores. Drop the schedule, or use "
+                "role 'consumer' or 'capacity'."
+            )
+        if (
+            getattr(spec_config, "acceptance_rate_window_size", None)
+            and getattr(spec_config, "acceptance_rate_threshold", None) is not None
+        ):
+            raise NotImplementedError(
+                "The mooncake-store connector cannot save KV with the acceptance-rate "
+                "speculation gate (acceptance_rate_window_size and "
+                "acceptance_rate_threshold): once the gate disables speculation, "
+                "passes run no draft forward, so their blocks would be published "
+                "without draft KV. Drop the gate, or use role 'consumer' or 'capacity'."
+            )
+    if should_use_separate_draft_kv_cache(spec_config):
+        raise NotImplementedError(
+            "The mooncake-store connector does not support a separate draft KV "
+            "cache: the draft layers would live in a cache the connector never "
+            "sees, so a restored prefix would carry stale draft KV. Run on a "
+            "disaggregated context server, where one-model draft layers share "
+            "the target KV cache."
+        )
+
+
 def _available_host_memory() -> Optional[int]:
     """Host memory the kernel says is available, or `None` if unknowable.
 
@@ -103,15 +209,35 @@ def _available_host_memory() -> Optional[int]:
         return None
 
 
+def _node_available_memory(ranks_on_node: int) -> Optional[int]:
+    """One available-memory figure every rank of this server on the node agrees on.
+
+    Each rank reads the kernel's figure, then the local ranks take the smallest.
+    The exchange is a collective, so no rank leaves it, and so none mounts its
+    segment or pins staging, before every rank has read: a rank that read after
+    a peer mounted would otherwise count that segment twice and refuse a
+    deployment its peers accept. `HfWeightLoader._get_local_available_host_memory`
+    agrees on its reading the same way. A rank that cannot read makes every rank
+    skip the check, as one rank alone would.
+    """
+    reading = _available_host_memory()
+    if ranks_on_node <= 1:
+        return reading
+    from mpi4py import MPI
+
+    from tensorrt_llm._utils import local_mpi_comm
+
+    agreed = local_mpi_comm().allreduce(-1 if reading is None else reading, op=MPI.MIN)
+    return None if agreed < 0 else agreed
+
+
 def validate_node_budget(
     config: "MooncakeStoreConnectorConfig",
     *,
     ranks_on_node: Optional[int] = None,
     available_bytes: Optional[int] = None,
     may_encode_pages: bool = False,
-    staging_bytes_per_direction: Optional[int] = None,
-    include_segment: bool = True,
-) -> None:
+) -> Optional[int]:
     """Reject a segment size this node cannot afford once every rank asks.
 
     Contribution is per rank but host DRAM is a per-node limit, so eight ranks
@@ -125,58 +251,62 @@ def validate_node_budget(
         ranks_on_node: Ranks of this server sharing this physical node.
             Defaults to the local MPI communicator's size.
         available_bytes: Host memory to measure against. Defaults to the
-            kernel's own figure.
+            smallest figure the local ranks read before any of them mounts or
+            pins (a collective over the local ranks; see `_node_available_memory`).
         may_encode_pages: Whether pages may go through the cache's cold-page
-            codec, whose arenas are pinned staging of the same ceiling whether
-            or not `stage_through_host` is set. Only the cache knows once it is
-            built, so a caller that cannot rule it out passes True.
-        staging_bytes_per_direction: Override for the pinned staging size per
-            active direction per rank. Defaults to ``MAX_STAGING_BUFFER_BYTES``;
-            used to re-check oversized encoded arenas whose single-page floor
-            exceeds the default ceiling.
-        include_segment: Whether the local pool segment is still unallocated and
-            should be counted against ``available_bytes``. Pass ``False`` after
-            ``_open_store()`` has already mounted the segment so current
-            ``MemAvailable`` is not double-charged for it.
+            codec, whose arenas are pinned staging of the same per-direction
+            budget whether or not `stage_through_host` is set. Only the cache
+            knows once it is built, so a caller that cannot rule it out passes
+            True. Arenas larger than that budget, or opened although nothing
+            was counted, are re-checked by `validate_staging_allocation`.
+
+    Returns:
+        The available host memory this decision used, taken before this
+        server pins anything, or None when nothing was measured: when the
+        figure is unknowable, or when this rank neither lends memory nor
+        transfers KV. `validate_staging_allocation` checks against the same
+        figure.
     """
-    from tensorrt_llm._utils import local_mpi_size
-
     if ranks_on_node is None:
-        try:
-            ranks_on_node = max(1, local_mpi_size())
-        except Exception:  # noqa: BLE001 - a missing communicator must not block startup
-            ranks_on_node = 1
+        ranks_on_node = _local_ranks()
 
-    segment_per_rank = max(0, config.global_segment_size) if include_segment else 0
+    segment_per_rank = max(0, config.global_segment_size)
     segment_claim = ranks_on_node * segment_per_rank
     # Staging is pinned for the process's lifetime and comes out of the same
     # DRAM, so it belongs in the sum even when no segment is mounted.
     staging_claim = 0
     if config.stage_through_host or may_encode_pages:
-        from .staging import MAX_STAGING_BUFFER_BYTES
-
-        per_direction = (
-            MAX_STAGING_BUFFER_BYTES
-            if staging_bytes_per_direction is None
-            else int(staging_bytes_per_direction)
-        )
-        # One pool per direction, and a capacity-only rank opens neither.
+        # One budget per direction, and a capacity-only rank opens neither.
+        # `async_load` adds nothing: the load direction is either the
+        # synchronous load pool or the load workers' pools splitting the same
+        # budget, never both (see `MooncakeStoreConnectorWorker._open_staging`).
+        # A cold-page codec's arenas take the same budget instead of the raw
+        # pools. A pool raised to one page because its share is below one page
+        # needs the layout, so `validate_staging_allocation` checks it before
+        # pinning.
         directions = int(config.role.loads) + int(config.role.saves)
-        staging_claim = ranks_on_node * directions * per_direction
+        staging_claim = ranks_on_node * directions * config.staging_buffer_bytes
 
     claimed = segment_claim + staging_claim
-    if claimed <= 0:
-        return
+    # A role that transfers KV is measured even when it claims nothing yet: a
+    # cold-page codec it did not expect still opens pinned arenas once the
+    # layout is known, and `validate_staging_allocation` needs this figure,
+    # read before any rank pins, to check them.
+    transfers = config.role.loads or config.role.saves
+    if claimed <= 0 and not transfers:
+        return None
 
     if available_bytes is None:
-        available_bytes = _available_host_memory()
+        available_bytes = _node_available_memory(ranks_on_node)
+    if claimed <= 0:
+        return available_bytes
     if available_bytes is None:
         logger.warning(
             "mooncake-store: cannot read this node's available memory, so the "
             f"{claimed / _GIB:.1f} GiB the {ranks_on_node} rank(s) here claim "
             "for the pool is not checked against it."
         )
-        return
+        return None
 
     budget = available_bytes - NODE_BUDGET_RESERVE_BYTES
     if claimed <= budget:
@@ -186,19 +316,27 @@ def validate_node_budget(
             f"{budget / _GIB:.1f} GiB available after a "
             f"{NODE_BUDGET_RESERVE_BYTES / _GIB:.0f} GiB reserve."
         )
-        return
+        return available_bytes
 
     affordable = (budget - staging_claim) // ranks_on_node
     if affordable > 0:
         remedy = (
             f"Lower segment_size to at most {affordable / _GIB:.1f} GiB, or run "
-            f"fewer ranks per node."
+            "fewer ranks per node"
         )
+        # Naming the staging knobs only where staging is pinned at all, and
+        # stage_through_host only where it is what pins it.
+        if not staging_claim:
+            remedy += "."
+        elif config.stage_through_host and not may_encode_pages:
+            remedy += ", lower staging_buffer_bytes, or turn off stage_through_host."
+        else:
+            remedy += ", or lower staging_buffer_bytes."
     else:
         remedy = (
             f"Lending nothing would not be enough: the {staging_claim / _GIB:.1f} "
             f"GiB of pinned staging buffers alone overruns the budget. Run fewer "
-            f"ranks per node"
+            f"ranks per node or lower staging_buffer_bytes"
             + (
                 ", or turn off stage_through_host."
                 if config.stage_through_host and not may_encode_pages
@@ -222,6 +360,71 @@ def validate_node_budget(
         f"weights and the runtime's own host buffers. {remedy} "
         f"Contribution is per rank, so a server's demand on its node grows "
         f"with its parallelism."
+    )
+
+
+def _local_ranks() -> int:
+    """Ranks of this server on this node: the local MPI communicator's size."""
+    from tensorrt_llm._utils import local_mpi_size
+
+    try:
+        return max(1, local_mpi_size())
+    except Exception:  # noqa: BLE001 - a missing communicator must not block startup
+        return 1
+
+
+def validate_staging_allocation(
+    pinned_bytes: int,
+    configured_bytes: int,
+    *,
+    segment_bytes: int,
+    available_bytes: Optional[int],
+    ranks_on_node: Optional[int] = None,
+) -> None:
+    """Redo the node check with the staging pools' real size, before any is pinned.
+
+    `validate_node_budget` runs before the layout is known and counts
+    `staging_buffer_bytes` per direction, or nothing when no staging was
+    expected. A pool is never smaller than one page, so a share below one page
+    (for example the budget split over many asynchronous load workers) pins
+    more, as does a cold-page codec's arena whose half must hold one encoded
+    page. A codec can also appear where startup ruled one out. Once the layout
+    is known, the node total is recomputed with the real size.
+
+    It is measured against the figure `validate_node_budget` read, not a fresh
+    one: by now other ranks on the node may have pinned their own pools, and a
+    fresh reading would count them twice. Every rank therefore reaches the same
+    decision whatever order they pin in.
+
+    Args:
+        pinned_bytes: What this rank's staging pools will pin.
+        configured_bytes: What `validate_node_budget` counted for them.
+        segment_bytes: The segment each rank lends, also counted per rank.
+        available_bytes: What `validate_node_budget` returned; None skips the
+            check, as that function did.
+        ranks_on_node: Ranks of this server sharing this physical node.
+            Defaults to the local MPI communicator's size.
+
+    Raises:
+        ValueError: When the ranks here cannot pin that much and keep the reserve.
+    """
+    if pinned_bytes <= configured_bytes or available_bytes is None:
+        return
+    if ranks_on_node is None:
+        ranks_on_node = _local_ranks()
+    claimed = ranks_on_node * (max(0, segment_bytes) + pinned_bytes)
+    budget = available_bytes - NODE_BUDGET_RESERVE_BYTES
+    if claimed <= budget:
+        return
+    raise ValueError(
+        f"mooncake-store: {ranks_on_node} rank(s) on this node would claim "
+        f"{claimed / _GIB:.2f} GiB for segments and staging; staging alone is more than the "
+        f"{ranks_on_node * configured_bytes / _GIB:.2f} GiB staging_buffer_bytes "
+        "allows, because every staging pool or encoded arena holds at least one "
+        f"whole page. Only {available_bytes / _GIB:.1f} GiB is available and "
+        f"{NODE_BUDGET_RESERVE_BYTES / _GIB:.0f} GiB of that is reserved. Raise "
+        "staging_buffer_bytes to at least one page per pool, lower "
+        "async_load_workers or segment_size, or turn off stage_through_host."
     )
 
 

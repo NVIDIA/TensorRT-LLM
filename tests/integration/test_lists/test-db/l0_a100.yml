@@ -299,6 +299,7 @@ l0_a100:
     - llmapi/test_llm_api_connector_mooncake.py::test_mooncake_e2e_cross_engine_prefix_reuse
     - llmapi/test_llm_api_connector_mooncake.py::test_mooncake_e2e_cross_engine_prefix_reuse_through_the_page_codec
     - llmapi/test_llm_api_connector_mooncake.py::test_mooncake_e2e_chunked_prefill_survives_a_small_cache
+    - llmapi/test_llm_api_connector_mooncake.py::test_mooncake_e2e_async_load_matches_sync_tokens
     # third-party policy checks CPU-only
     - thirdparty/test_cmake_third_party.py::test_cmake_listfiles
     - thirdparty/test_git_modules.py::test_gitmodules
