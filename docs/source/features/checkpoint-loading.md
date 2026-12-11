@@ -515,10 +515,10 @@ config, which every rank applies before loading, and leaves DWDP context
 instances out. A server's YAML `env_vars`, then the job's environment, take
 precedence.
 
-`trtllm-bench` sets it to `1` through `env_overrides` when the checkpoint is a
-directory on Lustre and the Lustre client of the node it runs on ages idle locks
-out within 10 minutes. A value in the environment or in the `env_overrides` of
-`--extra_llm_api_options` takes precedence; `0` keeps the page cache.
+`trtllm-bench` sets it to `1` through `env_overrides`, so that a later drop of
+the checkpoint's pages does not land in its measurement. A value in the
+environment or in the `env_overrides` of `--extra_llm_api_options` takes
+precedence; `0` keeps the page cache.
 
 ## Startup Telemetry
 

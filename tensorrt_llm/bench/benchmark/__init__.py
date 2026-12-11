@@ -10,7 +10,6 @@ import yaml
 from pydantic import AliasChoices, BaseModel, Field
 
 from tensorrt_llm import LLM as PyTorchLLM
-from tensorrt_llm._torch.mmap_utils import is_on_lustre, lustre_lock_max_age_ms
 from tensorrt_llm._torch.pyexecutor.config_utils import load_pretrained_config
 from tensorrt_llm.bench.benchmark.utils.processes import IterationWriter
 from tensorrt_llm.bench.dataclasses.configuration import RuntimeConfig
@@ -121,22 +120,18 @@ class GeneralExecSettings(BaseModel):
 
 
 _RELEASE_CHECKPOINT_PAGE_CACHE_ENV = "TRTLLM_RELEASE_CHECKPOINT_PAGE_CACHE"
-# A Lustre client that drops the cached pages of a file whose lock nothing has
-# used for this long, or less, drops the checkpoint while the benchmark runs.
-_MAX_LUSTRE_LOCK_AGE_MS = 10 * 60 * 1000
 
 
 def _release_checkpoint_page_cache_by_default(kwargs: dict) -> None:
-    """Release the page cache of a checkpoint directory on Lustre once loaded.
+    """Release the checkpoint's page cache once it is loaded, before benchmarking.
 
-    The Lustre client of a node drops the cached pages of a file whose lock
-    nothing has used for ``lru_max_age``. If that is 10 minutes or less, the
-    checkpoint's pages are dropped while the benchmark runs, and the page
-    migration that follows slows its steps. Setting
-    ``TRTLLM_RELEASE_CHECKPOINT_PAGE_CACHE=1`` in ``env_overrides``, which
-    every rank applies before loading, moves both into startup. A value set in
-    the environment or in ``env_overrides`` is kept. This node's Lustre
-    settings decide for every rank.
+    Left cached, the checkpoint's pages are dropped at a time the benchmark does
+    not choose, for example by a Lustre client once their locks have been idle
+    for ``lru_max_age``, and the page migration that follows slows the steps
+    measured then. Setting ``TRTLLM_RELEASE_CHECKPOINT_PAGE_CACHE=1`` in
+    ``env_overrides``, which every rank applies before loading, moves both into
+    startup, at the cost of reading the checkpoint from storage again at the next
+    start. A value set in the environment or in ``env_overrides`` is kept.
 
     Args:
         kwargs: The keyword arguments of the LLM constructor, updated in place.
@@ -146,19 +141,10 @@ def _release_checkpoint_page_cache_by_default(kwargs: dict) -> None:
     env_overrides = kwargs.get("env_overrides") or {}
     if _RELEASE_CHECKPOINT_PAGE_CACHE_ENV in env_overrides:
         return
-    checkpoint = kwargs.get("model")
-    if not isinstance(checkpoint, (str, os.PathLike)):
-        return
-    max_age_ms = lustre_lock_max_age_ms()
-    if (max_age_ms is None or max_age_ms > _MAX_LUSTRE_LOCK_AGE_MS
-            or not os.path.isdir(checkpoint)
-            or not is_on_lustre(os.fspath(checkpoint))):
-        return
     logger.info(
-        f"Setting {_RELEASE_CHECKPOINT_PAGE_CACHE_ENV}=1: the checkpoint is on "
-        "Lustre, whose client on this node drops the cached pages of a file "
-        f"whose lock nothing has used for {max_age_ms / 1000:.0f} s, which "
-        "would land in the benchmark. Set it to 0 to keep them cached.")
+        f"Setting {_RELEASE_CHECKPOINT_PAGE_CACHE_ENV}=1: the checkpoint's page "
+        "cache is released after loading, so that it is not dropped while the "
+        "benchmark measures. Set it to 0 to keep the checkpoint cached.")
     kwargs["env_overrides"] = {
         **env_overrides, _RELEASE_CHECKPOINT_PAGE_CACHE_ENV: "1"
     }

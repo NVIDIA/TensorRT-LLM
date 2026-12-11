@@ -14,6 +14,7 @@
 # limitations under the License.
 import io
 import json
+from collections.abc import Callable
 from copy import deepcopy
 from pathlib import Path
 from types import SimpleNamespace
@@ -930,57 +931,30 @@ _RELEASE_ENV = "TRTLLM_RELEASE_CHECKPOINT_PAGE_CACHE"
 
 
 @pytest.fixture
-def lustre_checkpoint(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
-    """A checkpoint directory on Lustre, on a node whose Lustre client ages idle locks out.
-
-    The locks age out after 10 minutes. ``get_llm`` returns the LLM's keyword arguments.
-    """
+def llm_kwargs(monkeypatch: pytest.MonkeyPatch) -> Callable[..., dict]:
+    """``get_llm``, returning the LLM's keyword arguments instead of an LLM."""
     monkeypatch.delenv(_RELEASE_ENV, raising=False)
-    monkeypatch.setattr(benchmark_module, "lustre_lock_max_age_ms", lambda: 600_000)
-    monkeypatch.setattr(benchmark_module, "is_on_lustre", lambda path: path == str(tmp_path))
     monkeypatch.setattr(benchmark_module, "PyTorchLLM", lambda **kwargs: kwargs)
-    return tmp_path
-
-
-def _llm_kwargs(model: Path | str, **kwargs: object) -> dict:
     runtime_config = SimpleNamespace(iteration_log=None, backend="pytorch")
-    return benchmark_module.get_llm(runtime_config, {"model": model, **kwargs})
+
+    def get_llm_kwargs(**kwargs: object) -> dict:
+        return benchmark_module.get_llm(runtime_config, {"model": "org/model", **kwargs})
+
+    return get_llm_kwargs
 
 
-def test_get_llm_releases_the_page_cache_of_a_checkpoint_on_lustre(
-    lustre_checkpoint: Path,
-) -> None:
-    llm_kwargs = _llm_kwargs(lustre_checkpoint, env_overrides={"OTHER": "x"})
-
-    assert llm_kwargs["env_overrides"] == {"OTHER": "x", _RELEASE_ENV: "1"}
-
-
-@pytest.mark.parametrize("max_age_ms", [600_001, None])
-def test_get_llm_keeps_the_page_cache_where_lustre_keeps_idle_pages_longer(
-    monkeypatch: pytest.MonkeyPatch, lustre_checkpoint: Path, max_age_ms: int | None
-) -> None:
-    # None: no Lustre client.
-    monkeypatch.setattr(benchmark_module, "lustre_lock_max_age_ms", lambda: max_age_ms)
-
-    assert "env_overrides" not in _llm_kwargs(lustre_checkpoint)
-
-
-def test_get_llm_keeps_the_page_cache_of_a_checkpoint_elsewhere(
-    tmp_path: Path, lustre_checkpoint: Path
-) -> None:
-    local = tmp_path / "local"
-    local.mkdir()
-
-    assert "env_overrides" not in _llm_kwargs(local)
-    # A model name, not a directory.
-    assert "env_overrides" not in _llm_kwargs("org/model")
+def test_get_llm_releases_the_checkpoint_page_cache(llm_kwargs: Callable[..., dict]) -> None:
+    assert llm_kwargs()["env_overrides"] == {_RELEASE_ENV: "1"}
+    assert llm_kwargs(env_overrides={"OTHER": "x"})["env_overrides"] == {
+        "OTHER": "x",
+        _RELEASE_ENV: "1",
+    }
 
 
 def test_get_llm_keeps_an_explicit_page_cache_setting(
-    monkeypatch: pytest.MonkeyPatch, lustre_checkpoint: Path
+    monkeypatch: pytest.MonkeyPatch, llm_kwargs: Callable[..., dict]
 ) -> None:
-    llm_kwargs = _llm_kwargs(lustre_checkpoint, env_overrides={_RELEASE_ENV: "0"})
-    assert llm_kwargs["env_overrides"] == {_RELEASE_ENV: "0"}
+    assert llm_kwargs(env_overrides={_RELEASE_ENV: "0"})["env_overrides"] == {_RELEASE_ENV: "0"}
 
     monkeypatch.setenv(_RELEASE_ENV, "0")
-    assert "env_overrides" not in _llm_kwargs(lustre_checkpoint)
+    assert "env_overrides" not in llm_kwargs()

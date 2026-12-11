@@ -21,8 +21,6 @@ import pytest
 
 from tensorrt_llm._torch import mmap_utils
 from tensorrt_llm._torch.mmap_utils import (
-    is_on_lustre,
-    lustre_lock_max_age_ms,
     page_cache_bytes,
     populate_file_pages,
     release_file_page_cache,
@@ -253,54 +251,3 @@ def test_page_cache_bytes_parses_meminfo(
     monkeypatch.setattr(mmap_utils, "_MEMINFO_PATH", str(meminfo))
 
     assert page_cache_bytes() == expected
-
-
-def _mount(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, file_system: str) -> Path:
-    """Mount ``tmp_path``'s device as ``file_system`` in a fake mountinfo, beside
-    another device's Lustre mount, and return a file on it."""
-    device = os.stat(tmp_path).st_dev
-    device_id = f"{os.major(device)}:{os.minor(device)}"
-    other_id = f"{os.major(device)}:{os.minor(device) + 1}"
-    mountinfo = tmp_path / "mountinfo"
-    mountinfo.write_bytes(
-        # A mount point that is not valid UTF-8.
-        f"30 1 {other_id} / /other\xff rw - lustre 10.0.0.1@o2ib:/other rw\n".encode("latin-1")
-        + f"36 1 {device_id} / /data rw,relatime shared:1 master:2 - {file_system} src rw\n".encode()
-    )
-    monkeypatch.setattr(mmap_utils, "_MOUNTINFO_PATH", str(mountinfo))
-    checkpoint = tmp_path / "model.safetensors"
-    checkpoint.write_bytes(b"w")
-    return checkpoint
-
-
-@pytest.mark.parametrize("file_system, expected", [("lustre", True), ("ext4", False)])
-def test_is_on_lustre_reads_the_file_system_of_the_device(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, file_system: str, expected: bool
-) -> None:
-    checkpoint = _mount(tmp_path, monkeypatch, file_system)
-
-    assert is_on_lustre(str(checkpoint)) is expected
-    assert is_on_lustre(str(tmp_path)) is expected
-
-
-def test_is_on_lustre_is_false_if_the_path_or_the_mounts_cannot_be_read(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    checkpoint = _mount(tmp_path, monkeypatch, "lustre")
-
-    assert not is_on_lustre(str(tmp_path / "missing"))
-    monkeypatch.setattr(mmap_utils, "_MOUNTINFO_PATH", str(tmp_path / "no-mountinfo"))
-    assert not is_on_lustre(str(checkpoint))
-
-
-def test_lustre_lock_max_age_ms_is_the_shortest_readable_age(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(mmap_utils, "_LUSTRE_LOCK_AGE_GLOB", str(tmp_path / "*" / "lru_max_age"))
-    assert lustre_lock_max_age_ms() is None
-
-    for namespace, age in [("mdc", "3900000\n"), ("osc-0", "600000\n"), ("osc-1", "bad\n")]:
-        (tmp_path / namespace).mkdir()
-        (tmp_path / namespace / "lru_max_age").write_text(age)
-
-    assert lustre_lock_max_age_ms() == 600000

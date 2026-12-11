@@ -20,15 +20,12 @@ cannot grow unbounded during weight load on host-memory-constrained nodes,
 fault a file's pages into the page cache ahead of use (`populate_file_pages`),
 or drop a file's page cache once its data is no longer needed
 (`release_file_page_cache`) and wait for the page migration that the freed
-memory triggers (`wait_for_page_migration_to_settle`). `is_on_lustre` and
-`lustre_lock_max_age_ms` tell whether a Lustre client drops a file's cached
-pages by itself, and how soon. Callers must establish that a tensor is
-file-backed before using `advise_tensor_pageout`.
+memory triggers (`wait_for_page_migration_to_settle`). Callers must establish
+that a tensor is file-backed before using `advise_tensor_pageout`.
 """
 
 import ctypes
 import errno as errno_codes
-import glob
 import mmap
 import os
 import time
@@ -42,8 +39,6 @@ __all__ = [
     "release_file_page_cache",
     "page_cache_bytes",
     "wait_for_page_migration_to_settle",
-    "is_on_lustre",
-    "lustre_lock_max_age_ms",
 ]
 
 _MADV_DONTNEED = 4
@@ -284,8 +279,6 @@ def advise_tensor_pageout(tensor, mode: str = "dontneed"):
 
 _MEMINFO_PATH = "/proc/meminfo"
 _VMSTAT_PATH = "/proc/vmstat"
-_MOUNTINFO_PATH = "/proc/self/mountinfo"
-_LUSTRE_LOCK_AGE_GLOB = os.path.join("/sys/fs", "lustre", "ldlm", "namespaces", "*", "lru_max_age")
 
 
 def release_file_page_cache(paths: Iterable[str]) -> int:
@@ -372,44 +365,3 @@ def wait_for_page_migration_to_settle(
         previous, previous_time = current, now
         if now - quiet_since >= quiet_s or now - start >= max_wait_s:
             return now - start
-
-
-def is_on_lustre(path: str) -> bool:
-    """Whether ``path`` is on a Lustre file system.
-
-    Looks the device of ``path`` up in ``/proc/self/mountinfo``. False if either
-    cannot be read.
-    """
-    try:
-        device = os.stat(path).st_dev
-        # Bytes: mount points and sources need not be valid UTF-8.
-        with open(_MOUNTINFO_PATH, "rb") as mountinfo:
-            lines = mountinfo.readlines()
-    except OSError:
-        return False
-    device_id = f"{os.major(device)}:{os.minor(device)}".encode()
-    for line in lines:
-        # <id> <parent id> <major:minor> <root> <mount point> <options>
-        # [<optional fields>...] - <file system type> <source> <super options>
-        mount, separator, file_system = line.partition(b" - ")
-        fields = mount.split()
-        if separator and len(fields) > 2 and fields[2] == device_id:
-            return file_system.split()[:1] == [b"lustre"]
-    return False
-
-
-def lustre_lock_max_age_ms() -> int | None:
-    """How long, in ms, this node's Lustre client keeps a lock nothing uses.
-
-    The shortest ``ldlm.namespaces.*.lru_max_age``. Once a file's lock has been
-    unused that long, the client cancels it and drops the file's cached pages.
-    Returns None without a Lustre client.
-    """
-    ages = []
-    for path in glob.glob(_LUSTRE_LOCK_AGE_GLOB):
-        try:
-            with open(path) as age:
-                ages.append(int(age.read().strip()))
-        except (OSError, ValueError):
-            continue
-    return min(ages) if ages else None
