@@ -135,12 +135,11 @@ class _RpcWorkerStub(RpcWorkerMixin, _WorkerBaseStub):
 class _FakeIpcQueue:
     def __init__(self, *args, **kwargs) -> None:
         self.address = "unused"
-        self.socket = SimpleNamespace(poll=lambda timeout: True)
 
     def setup_lazily(self) -> None:
         pass
 
-    def get(self) -> None:
+    def get(self, timeout: float | None = None) -> None:
         # The shutdown sentinel: the collector thread exits at once.
         return None
 
@@ -151,6 +150,9 @@ class _FakeProcessPool:
 
     def submit(self, *args) -> Future:
         return Future()
+
+    def shutdown(self, wait: bool = True) -> None:
+        pass
 
 
 def _start_postproc_workers(
@@ -458,6 +460,231 @@ def test_submit_rejection_preserves_transport_error_route(
         assert worker._response_queue.empty()
     else:
         assert worker._response_queue is None
+
+
+def test_postproc_collector_stops_promptly_after_unauthenticated_frame() -> None:
+    """Postproc collector uses bounded get() and exits on shutdown after invalid frames."""
+    import zmq
+
+    worker = _RpcWorkerStub([])
+    worker.postproc_config = SimpleNamespace(
+        num_postprocess_workers=1, postprocess_tokenizer_dir=None, post_processor_hook=None
+    )
+    worker._postproc_collector_stop = Event()
+    worker._postproc_futures = []
+    worker._postproc_collector_thread = None
+    worker._postproc_input_queues = None
+    worker._postproc_collector = None
+    worker._postproc_pool = None
+    raw_ctx = zmq.Context()
+    raw_push = raw_ctx.socket(zmq.PUSH)
+    raw_push.setsockopt(zmq.LINGER, 0)
+    rejected = Event()
+    cycled_after_reject = Event()
+    collector_errors: list[BaseException] = []
+    try:
+        from queue import Empty
+
+        with patch("concurrent.futures.ProcessPoolExecutor", _FakeProcessPool):
+            worker.init_postproc_workers()
+        orig_verify_hmac = worker._postproc_collector._verify_hmac
+        orig_get = worker._postproc_collector.get
+
+        def tracked_verify_hmac(data, actual_hmac) -> bool:
+            valid = orig_verify_hmac(data, actual_hmac)
+            if not valid:
+                rejected.set()
+            return valid
+
+        def tracked_get(*args, **kwargs):
+            try:
+                return orig_get(*args, **kwargs)
+            except Empty:
+                if rejected.is_set():
+                    cycled_after_reject.set()
+                raise
+            except BaseException as exc:
+                collector_errors.append(exc)
+                cycled_after_reject.set()
+                raise
+
+        worker._postproc_collector._verify_hmac = tracked_verify_hmac
+        worker._postproc_collector.get = tracked_get
+        raw_push.connect(worker._postproc_collector.address_endpoint)
+        raw_push.send(b"unauthenticated" * 16)
+        assert rejected.wait(timeout=3.0), "Collector did not verify and reject the invalid frame"
+        assert cycled_after_reject.wait(timeout=3.0), (
+            "Collector did not return from bounded get() after rejecting the invalid frame"
+        )
+        assert not collector_errors, f"Collector raised after invalid frame: {collector_errors}"
+        signed_batch = [{"request_id": 1}]
+        raw_push.send(worker._postproc_collector._prepare_data(signed_batch))
+        assert worker._response_queue.get(timeout=3.0) == signed_batch
+        assert worker._postproc_collector_thread.is_alive()
+        worker._postproc_collector_stop.set()
+        worker._postproc_collector_thread.join(timeout=3.0)
+        assert not worker._postproc_collector_thread.is_alive()
+    finally:
+        worker._postproc_collector_stop.set()
+        collector_exited = True
+        if worker._postproc_collector_thread is not None:
+            if (
+                worker._postproc_collector_thread.is_alive()
+                and worker._postproc_collector is not None
+            ):
+                try:
+                    raw_push.send(worker._postproc_collector._prepare_data(None), flags=zmq.NOBLOCK)
+                except zmq.ZMQError:
+                    pass
+            worker._postproc_collector_thread.join(timeout=3.0)
+            collector_exited = not worker._postproc_collector_thread.is_alive()
+            worker._postproc_collector_thread = None
+        raw_push.close()
+        raw_ctx.term()
+        for queue in worker._postproc_input_queues or []:
+            if queue.socket is not None:
+                queue.socket.setsockopt(zmq.LINGER, 0)
+            queue.close()
+        worker._postproc_input_queues = None
+        if worker._postproc_collector is not None:
+            if collector_exited:
+                if worker._postproc_collector.socket is not None:
+                    worker._postproc_collector.socket.setsockopt(zmq.LINGER, 0)
+                worker._postproc_collector.close()
+            else:
+                worker._postproc_collector.abandon_on_del()
+            worker._postproc_collector = None
+        worker._postproc_pool = None
+
+
+def test_shutdown_postproc_workers_defers_close_when_collector_still_alive(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Started collector owns final close on both delayed-read and pre-stop error exits."""
+    import threading
+
+    import zmq
+
+    from tensorrt_llm.executor import ipc as ipc_module
+    from tensorrt_llm.executor.ipc import ZeroMqQueue
+
+    orig_ipc_queue = ipc_module.IpcQueue
+    orig_close = ZeroMqQueue.close
+
+    def make_ipc_queue(*args, **kwargs):
+        if kwargs.get("name") == "rpc_worker_postproc_collector":
+            return orig_ipc_queue(*args, **kwargs)
+        return _FakeIpcQueue(*args, **kwargs)
+
+    def _run_case(error_before_stop: bool) -> None:
+        in_get = Event()
+        release_get = Event()
+        in_excepthook = Event()
+        release_excepthook = Event()
+        close_threads: list[threading.Thread] = []
+        collector_thread: threading.Thread | None = None
+        orig_join = None
+        collector = None
+
+        worker = _RpcWorkerStub([])
+        worker.postproc_config = SimpleNamespace(
+            num_postprocess_workers=1, postprocess_tokenizer_dir=None, post_processor_hook=None
+        )
+        worker._postproc_collector_stop = Event()
+        worker._postproc_futures = []
+        worker._postproc_collector_thread = None
+        worker._postproc_input_queues = None
+        worker._postproc_collector = None
+        worker._postproc_pool = None
+
+        def tracked_get(queue_self: ZeroMqQueue, timeout: float | None = None):
+            nonlocal collector_thread
+            if queue_self is worker._postproc_collector:
+                collector_thread = threading.current_thread()
+                in_get.set()
+                if error_before_stop:
+                    raise RuntimeError("simulated collector recv error")
+                release_get.wait(5.0)
+                return None
+            return None
+
+        def tracked_close(queue_self: ZeroMqQueue) -> None:
+            if queue_self is worker._postproc_collector:
+                caller = threading.current_thread()
+                owner = collector_thread or worker._postproc_collector_thread
+                close_threads.append(caller)
+                if caller is not owner:
+                    return
+            if queue_self.socket is not None:
+                queue_self.socket.setsockopt(zmq.LINGER, 0)
+            orig_close(queue_self)
+
+        orig_excepthook = threading.excepthook
+
+        def tracked_excepthook(args: threading.ExceptHookArgs) -> None:
+            owner = collector_thread or worker._postproc_collector_thread
+            if args.thread is owner:
+                in_excepthook.set()
+                release_excepthook.wait(5.0)
+                return
+            orig_excepthook(args)
+
+        with monkeypatch.context() as mp:
+            mp.setattr("tensorrt_llm.executor.ipc.IpcQueue", make_ipc_queue)
+            mp.setattr("concurrent.futures.ProcessPoolExecutor", _FakeProcessPool)
+            mp.setattr(ZeroMqQueue, "get", tracked_get)
+            mp.setattr(ZeroMqQueue, "close", tracked_close)
+            if error_before_stop:
+                mp.setattr(threading, "excepthook", tracked_excepthook)
+            try:
+                worker.init_postproc_workers()
+                collector = worker._postproc_collector
+                if collector_thread is None:
+                    collector_thread = worker._postproc_collector_thread
+                assert collector is not None and collector_thread is not None
+                assert in_get.wait(timeout=2.0), "collector did not enter get()"
+                if error_before_stop:
+                    assert in_excepthook.wait(timeout=2.0), "collector did not enter excepthook"
+
+                orig_join = collector_thread.join
+                collector_thread.join = lambda timeout=None: orig_join(timeout=0.05)  # type: ignore[method-assign]
+
+                worker.shutdown_postproc_workers()
+                assert collector_thread.is_alive()
+                assert worker._postproc_collector_thread is collector_thread
+                if not error_before_stop:
+                    assert close_threads == [], "shutdown closed live collector socket cross-thread"
+                    assert collector.socket is not None and collector.context is not None
+                else:
+                    assert all(t is collector_thread for t in close_threads)
+
+                release_get.set()
+                release_excepthook.set()
+                orig_join(timeout=3.0)
+                assert not collector_thread.is_alive()
+                assert close_threads == [collector_thread]
+                assert collector.socket is None and collector.context is None
+            finally:
+                release_get.set()
+                release_excepthook.set()
+                worker._postproc_collector_stop.set()
+                owner = collector_thread or worker._postproc_collector_thread
+                if owner is not None:
+                    join_fn = orig_join if orig_join is not None else owner.join
+                    join_fn(timeout=3.0)
+                owner_exited = owner is None or not owner.is_alive()
+                worker._postproc_input_queues = None
+                if collector is not None:
+                    if owner_exited:
+                        if collector.socket is not None or collector.context is not None:
+                            if collector.socket is not None:
+                                collector.socket.setsockopt(zmq.LINGER, 0)
+                            orig_close(collector)
+                    else:
+                        collector.abandon_on_del()
+
+    _run_case(error_before_stop=False)
+    _run_case(error_before_stop=True)
 
 
 @pytest.mark.parametrize("rpc_enabled", [False, True], ids=["ipc", "rpc"])
