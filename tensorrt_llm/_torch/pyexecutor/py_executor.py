@@ -10891,9 +10891,15 @@ class PyExecutor:
         if bool(
                 self.dist.tp_allgather_int64([int(reserved)],
                                              prefer_cpu=True)[:, 0].all()):
+            logger.info_once(
+                "DSpark multi-step graph reserved the full KV window",
+                key="dspark_multistep_kv_window_reserved")
             return extra
         if reserved:
             self.kv_cache_manager.release_generation_graph(request, extra)
+        logger.info_once(
+            "DSpark multi-step graph could not reserve the full KV window",
+            key="dspark_multistep_kv_window_unavailable")
         return 0
 
     def _run_multistep_decode(self, request: LlmRequest, batch_outputs,
@@ -10915,6 +10921,10 @@ class PyExecutor:
                     ValueError) as error:
                 logger.warning(
                     f"Could not prepare DSpark multi-step replay: {error}")
+        else:
+            logger.info_once(
+                "DSpark multi-step graph requires a uniform generation sample",
+                key="dspark_multistep_requires_uniform_sample")
         if not bool(
                 self.dist.tp_allgather_int64([int(chain is not None)],
                                              prefer_cpu=True)[:, 0].all()):

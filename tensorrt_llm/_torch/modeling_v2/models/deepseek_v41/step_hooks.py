@@ -50,7 +50,5 @@ def step_hooks(spec_config) -> RuntimeHooks:
         and os.environ.get("TRTLLM_DSPARK_MULTISTEP_GRAPH", "0") == "1"
         and get_sm_version() == 103
     ):
-        return dataclasses.replace(
-            SPEC_STEP_HOOKS, steady_decode_prepare=True, multistep_decode_graph=True
-        )
+        return dataclasses.replace(SPEC_STEP_HOOKS, multistep_decode_graph=True)
     return SPEC_STEP_HOOKS if spec_config is not None else STEP_HOOKS

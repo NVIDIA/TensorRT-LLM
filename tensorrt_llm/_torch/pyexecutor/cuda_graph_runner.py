@@ -1813,6 +1813,9 @@ class CUDAGraphRunner:
                 or key in self._hostfunc_graph_keys
                 or key in self._step_input_prologue_keys
                 or key in self._prologue_copiers):
+            logger.info_once(
+                "DSpark multi-step graph requires a child without host callbacks or input copies",
+                key="dspark_multistep_requires_self_contained_child")
             return None
         signature = (key, followups, *(tensor.data_ptr() for tensor in tensors))
         if signature != self._multistep_chain_signature:
