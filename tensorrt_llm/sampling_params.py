@@ -156,7 +156,9 @@ class LogitsProcessor(ABC):
 
         Args:
             req_id (int): Request id.
-            logits (torch.Tensor): Logits tensor to be modified.
+            logits (torch.Tensor): Logits tensor to be modified. On the PyTorch backend its shape is
+                beam_width * 1 * vocab_size, and it is a view into the step's logits, so edits must be
+                made in place.
             token_ids (List[List[int]]): Token ids produced by the request so far.
                 The shape is beam_width * sequence_length. Under beam search on the
                 PyTorch backend, row ``i`` is the prompt plus the hypothesis held by the
@@ -190,11 +192,27 @@ class BatchedLogitsProcessor(ABC):
     ) -> None:
         """Batched logits processing callback. The callback is expected to inplace modify the logits.
 
+        On the PyTorch backend the callback runs on every rank of the last pipeline stage that holds
+        the requests (each tensor-parallel and context-parallel rank), and each rank samples from its
+        own edits; nothing is shared between ranks. So:
+
+        * The callback must make the same edits on every rank, which a callback whose edits depend
+          only on its arguments does. Ranks whose edits differ produce wrong output without an error,
+          and once they disagree on when a request stops, the engine can hang. A callback that raises
+          on only some ranks has the same effect.
+        * Side effects run once per such rank, not once per step.
+        * With attention data parallelism each rank calls it with only the requests it owns.
+        * With Helix context parallelism, a rank's ``token_ids`` hold only that rank's part of the
+          prompt.
+
         Args:
             req_ids (List[int]): A batch of request ids.
-            logits (List[torch.Tensor]): A batch of the logits tensors.
+            logits (List[torch.Tensor]): A batch of the logits tensors. On the PyTorch backend each is
+                beam_width * 1 * vocab_size, the shape the request's own ``LogitsProcessor`` gets, and a
+                view into the step's logits, so edits must be made in place.
             token_ids (List[List[List[int]]]): A batch of the token ids produced by the requests so far.
-                The shape is batch * beam_width * sequence_length.
+                The shape is batch * beam_width * sequence_length. Each entry is what the
+                request's own ``LogitsProcessor`` would receive (see its ``token_ids``).
             stream_ptr (int): The operation stream used by the logits tensors.
             client_ids (List[Optional[int]]): A batch of optional client ids.
         """
@@ -243,6 +261,10 @@ class SamplingParams:
             If a list, each processor is applied in order during generation (supported in PyTorch backend only).
         apply_batched_logits_processor (bool): Whether to apply batched logits postprocessor callback. Defaults to False.
             The BatchedLogitsProcessor class is recommended for callback creation. The callback must be provided when initializing LLM.
+            The callback is called once per decoding step with every scheduled request that sets this, after each
+            request's own logits_processor(s). On the PyTorch backend it runs on every rank of the last pipeline
+            stage that holds the request, each sampling from its own edits, so it must make the same edits on every
+            rank; see BatchedLogitsProcessor.__call__. It is not supported together with speculative decoding there.
 
         n (int): Number of sequences to generate. Defaults to 1.
         best_of (int, optional): Number of sequences to consider for best output. Defaults to None.

@@ -3,6 +3,7 @@
 
 """Resolved settings for scheduled decoder execution."""
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
@@ -65,6 +66,9 @@ class DecoderRunnerConfig(RunnerConfig):
     spec_samples_sharded_temperature: bool = field(default=False, kw_only=True)
     guided_decoding_enabled: bool = field(default=False, kw_only=True)
     watermark_config: "WatermarkConfig | None" = field(default=None, kw_only=True)
+    # LLM(batched_logits_processor=...): called once per step with the requests
+    # that set SamplingParams.apply_batched_logits_processor.
+    batched_logits_processor: Callable | None = field(default=None, kw_only=True)
     # The executor serves disaggregated (a cache transceiver is configured).
     is_disagg: bool = field(kw_only=True)
     # The model opts into loads-first MTP staging, CUDA graph padding and admissions.

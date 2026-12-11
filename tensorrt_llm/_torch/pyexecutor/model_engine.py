@@ -644,6 +644,7 @@ class ModelEngine:
             spec_samples_sharded_temperature=self.spec_samples_sharded_temperature,
             guided_decoding_enabled=self.llm_args.guided_decoding_backend is not None,
             watermark_config=self.llm_args.watermark_config,
+            batched_logits_processor=self.llm_args.batched_logits_processor,
             is_disagg=is_disagg_enabled(self.llm_args.cache_transceiver_config),
             steady_decode_prepare=runtime_hooks_of(self.model).steady_decode_prepare,
             **extra_fields,

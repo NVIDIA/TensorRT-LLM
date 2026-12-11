@@ -785,6 +785,8 @@ class BaseWorker(GenerationExecutor):
                     watermarking=request.sampling_params.watermarking,
                     prompt_trimmed_prefix=trimmed_prefix,
                     prompt_embeds=request.prompt_embeds,
+                    apply_batched_logits_processor=request.sampling_params.
+                    apply_batched_logits_processor,
                 ),
             )
 
