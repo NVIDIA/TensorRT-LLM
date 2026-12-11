@@ -108,7 +108,9 @@ def write_dataset_to_file(dataset_generator, output_file, *, stage_rows=False):
     if output_file is None:
         if stage_rows:
             # A tokenizer failure must not send a valid-looking prefix down a pipeline.
-            with tempfile.TemporaryFile(mode="w+") as staged:
+            with tempfile.TemporaryFile(
+                mode="w+", encoding="utf-8", errors="surrogatepass", newline=""
+            ) as staged:
                 staged.writelines(lines)
                 staged.seek(0)
                 shutil.copyfileobj(staged, sys.stdout)
@@ -125,7 +127,9 @@ def write_dataset_to_file(dataset_generator, output_file, *, stage_rows=False):
 
     if not os.path.lexists(output_file):
         # Generate on the destination filesystem and publish the complete file in one step.
-        with tempfile.TemporaryDirectory(dir=output_file.parent) as directory:
+        with tempfile.TemporaryDirectory(
+            dir=output_file.parent, prefix=".trtllm-dataset-"
+        ) as directory:
             staged_path = Path(directory) / "rows"
             with staged_path.open("w") as staged:
                 staged.writelines(lines)
