@@ -379,6 +379,7 @@ _TP2_CASES = [
 
 
 class TestWanTokenShardedTP:
+    @pytest.mark.gpu2
     def test_tp2_cases(self):
         """T2V B=1, I2V, per-token temb (S=8, padded S=9) and expand_timesteps, TP2, one spawn."""
         run_test_in_distributed(
@@ -491,6 +492,7 @@ def _logic_compiled_blocks(rank, world_size):
 
 
 class TestWanTokenShardedTPCompile:
+    @pytest.mark.gpu2
     def test_compiled_blocks_tp2(self):
         """Per-block torch.compile at TP2, two shapes and a revisit: matches eager and adds no
         graph break beyond plain TP's."""
@@ -536,6 +538,7 @@ def _logic_cuda_graph(rank, world_size):
 
 
 class TestWanTokenShardedTPCudaGraph:
+    @pytest.mark.gpu2
     def test_cuda_graph_tp2(self):
         """CUDAGraphRunner at TP2, two keys (one padded) with switches and revisits: bitwise
         equal to eager."""
@@ -774,7 +777,12 @@ def _logic_nvfp4_block(rank, world_size, *, batch, thw):
 class TestWanTokenShardedTPNVFP4Block:
     @pytest.mark.parametrize(
         "world_size,batch,thw",
-        [(2, 2, (1, 16, 16)), (3, 2, (3, 5, 7)), (4, 2, (3, 5, 7)), (8, 2, (4, 15, 16))],
+        [
+            pytest.param(2, 2, (1, 16, 16), marks=pytest.mark.gpu2),
+            (3, 2, (3, 5, 7)),
+            (4, 2, (3, 5, 7)),
+            pytest.param(8, 2, (4, 15, 16), marks=pytest.mark.gpu8),
+        ],
         ids=["tp2_S256", "tp3_S105", "tp4_S105_padded", "tp8_S960"],
     )
     def test_static_nvfp4_block(self, world_size, batch, thw):
@@ -881,7 +889,12 @@ def _logic_fp8_block_scales_block(rank, world_size, *, batch, thw):
 class TestWanTokenShardedTPFP8BlockScalesBlock:
     @pytest.mark.parametrize(
         "world_size,batch,thw",
-        [(2, 2, (1, 16, 16)), (3, 2, (3, 5, 7)), (4, 2, (3, 5, 7)), (8, 2, (4, 15, 16))],
+        [
+            pytest.param(2, 2, (1, 16, 16), marks=pytest.mark.gpu2),
+            (3, 2, (3, 5, 7)),
+            (4, 2, (3, 5, 7)),
+            pytest.param(8, 2, (4, 15, 16), marks=pytest.mark.gpu8),
+        ],
         ids=["tp2_S256", "tp3_S105", "tp4_S105_padded", "tp8_S960"],
     )
     def test_fp8_block_scales_block(self, world_size, batch, thw):
@@ -919,6 +932,7 @@ def _logic_vsa_rejected(rank, world_size):
 
 
 class TestWanTokenShardedTPRejections:
+    @pytest.mark.gpu2
     def test_vsa_rejected(self):
         """Token-sharded TP with VSA raises."""
         run_test_in_distributed(world_size=2, test_fn=_logic_vsa_rejected)

@@ -3,16 +3,16 @@
 
 """Real NCCL coverage of H3 TP, Ulysses padding and distributed spatial VAE tiles."""
 
-import os
-from datetime import timedelta
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
 import torch
 import torch.distributed as dist
-import torch.multiprocessing as mp
 from diffusers import AutoencoderKLMiniMaxH3
+
+__extra_import_path__ = ["../../../.."]
+from multi_gpu._worker_pool import run_distributed
 
 from tensorrt_llm._torch.visual_gen.config import (
     DiffusionModelConfig,
@@ -33,29 +33,18 @@ from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.visual_gen.args import AttentionConfig, DeCoQuantAttentionConfig, ParallelConfig
 
 
-def _run_rank(rank, world_size, rendezvous, check, args, kwargs):
-    os.environ.update(RANK=str(rank), WORLD_SIZE=str(world_size))
-    torch.cuda.set_device(rank)
-    dist.init_process_group(
-        "nccl",
-        init_method=rendezvous,
-        rank=rank,
-        world_size=world_size,
-        timeout=timedelta(seconds=180),
-    )
-    try:
-        check(rank, world_size, *args, **kwargs)
-    finally:
-        dist.destroy_process_group()
-
-
 @pytest.fixture
-def run_h3_ranks(tmp_path, monkeypatch):
-    monkeypatch.setenv("TLLM_DISABLE_MPI", "1")
-    rendezvous = (tmp_path / "rendezvous").as_uri()
-
+def run_h3_ranks():
     def launch(world_size, check, *args, **kwargs):
-        mp.spawn(_run_rank, args=(world_size, rendezvous, check, args, kwargs), nprocs=world_size)
+        run_distributed(
+            world_size,
+            check,
+            *args,
+            dist_backend="nccl",
+            timeout=300,
+            preload=("tensorrt_llm",),
+            **kwargs,
+        )
 
     return launch
 

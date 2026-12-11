@@ -14,6 +14,7 @@ import os
 
 os.environ["TLLM_DISABLE_MPI"] = "1"
 
+from contextlib import contextmanager
 from typing import Callable
 
 import pytest
@@ -72,20 +73,41 @@ def _run(world_size: int, test_fn: Callable, *args):
         if i != j
     ):
         pytest.skip("direct halo exchange needs peer access between all the GPUs")
-    # Fresh ranks per test: the direct halo exchange holds symmetric-memory handles for the
-    # life of the process, and _model patches the conv selection in the worker.
     run_distributed(
-        world_size, test_fn, *args, dist_backend="nccl", reuse=False, preload=("tensorrt_llm",)
+        world_size, test_fn, *args, dist_backend="nccl", reuse=True, preload=("tensorrt_llm",)
     )
+
+
+@contextmanager
+def _isolated_worker_state(cache_root: str, rank: int, spatial: bool):
+    """Isolate per-rank cuDNN plan cache and restore patched conv selection for pool reuse."""
+    from tensorrt_llm._torch.visual_gen.models.wan import cudnn_conv
+
+    prev_xdg = os.environ.get("XDG_CACHE_HOME")
+    orig_spatial = WinoVaeCausalConv3d._spatial_selected
+    rank_cache = os.path.join(cache_root, f"rank-{rank}")
+    os.makedirs(rank_cache, exist_ok=True)
+    os.environ["XDG_CACHE_HOME"] = rank_cache
+    cudnn_conv._plan_choices = None
+    cudnn_conv._convs.clear()
+    if spatial:
+        WinoVaeCausalConv3d._spatial_selected = lambda *args: True
+    try:
+        yield
+    finally:
+        WinoVaeCausalConv3d._spatial_selected = orig_spatial
+        cudnn_conv._plan_choices = None
+        cudnn_conv._convs.clear()
+        if prev_xdg is None:
+            os.environ.pop("XDG_CACHE_HOME", None)
+        else:
+            os.environ["XDG_CACHE_HOME"] = prev_xdg
 
 
 def _model(device: str, option_set: str) -> tuple[WinoVae, WanVAE]:
     """The bf16 WinoVae under test and the native model in fp32 on the same weights (the
     reference both the sharded and the single-GPU run are judged against)."""
-    options, spatial = OPTION_SETS[option_set]
-    if spatial:
-        # This worker process only: every eligible conv takes spatial Winograd.
-        WinoVaeCausalConv3d._spatial_selected = lambda *args: True
+    options, _ = OPTION_SETS[option_set]
     torch.manual_seed(0)
     model = WinoVae(SMALL_CONFIG, WinoVaeOptions.from_dict(options)).to(device=device)
     for p in model.parameters():
@@ -150,29 +172,37 @@ def _logic_decode(
     split_dim: str,
     option_set: str,
     frames: int,
+    cache_root: str,
     latent_hw: tuple[int, int] = (8, 12),
 ):
     device = f"cuda:{rank}"
-    model, native = _model(device, option_set)
-    gen = torch.Generator().manual_seed(1)
-    # Latent 8 x 12 (pixels 128 x 192) divides by two and four along either axis; 9 x 13
-    # divides along neither, exercising unequal shards.
-    latent = torch.randn(1, SMALL_CONFIG["z_dim"], frames, *latent_hw, generator=gen).to(
-        device, torch.bfloat16
-    )
-    with torch.inference_mode():
-        ref32 = native.decode(latent.float(), return_dict=False)[0]
-        single = model.decode(latent, return_dict=False)[0].clone()
-        parallel = _parallel(model, world_size, split_dim)
-        got = parallel.decode(latent, return_dict=False)[0]
-    _check(
-        got,
-        single,
-        ref32,
-        split_dim,
-        f"rank {rank}: decode {split_dim} {option_set}",
-        latent_hw[0 if split_dim == "height" else 1],
-    )
+    _, spatial = OPTION_SETS[option_set]
+    with _isolated_worker_state(cache_root, rank, spatial):
+        model, native = _model(device, option_set)
+        gen = torch.Generator().manual_seed(1)
+        # Latent 8 x 12 (pixels 128 x 192) divides by two and four along either axis; 9 x 13
+        # divides along neither, exercising unequal shards.
+        latent = torch.randn(1, SMALL_CONFIG["z_dim"], frames, *latent_hw, generator=gen).to(
+            device, torch.bfloat16
+        )
+        with torch.inference_mode():
+            ref32 = native.decode(latent.float(), return_dict=False)[0]
+            single = model.decode(latent, return_dict=False)[0].clone()
+            parallel = _parallel(model, world_size, split_dim)
+            got = parallel.decode(latent, return_dict=False)[0]
+        _check(
+            got,
+            single,
+            ref32,
+            split_dim,
+            f"rank {rank}: decode {split_dim} {option_set}",
+            latent_hw[0 if split_dim == "height" else 1],
+        )
+        torch.cuda.synchronize()
+        dist.barrier()
+        del parallel, model, native, got, single, ref32, latent
+        torch.cuda.synchronize()
+        dist.barrier()
 
 
 def _logic_encode(
@@ -181,62 +211,72 @@ def _logic_encode(
     split_dim: str,
     option_set: str,
     frames: int,
+    cache_root: str,
     pixel_hw: tuple[int, int] = (128, 192),
 ):
     device = f"cuda:{rank}"
-    model, native = _model(device, option_set)
-    gen = torch.Generator().manual_seed(2)
-    pixels = (torch.rand(1, 3, frames, *pixel_hw, generator=gen) * 2 - 1).to(device, torch.bfloat16)
-    with torch.inference_mode():
-        ref32 = native.encode(pixels.float(), return_dict=False)[0].mode()
-        single = model.encode(pixels, return_dict=False)[0].mode().clone()
-        parallel = _parallel(model, world_size, split_dim)
-        got = parallel.encode(pixels, return_dict=False)[0].mode()
-    _check(
-        got,
-        single,
-        ref32,
-        split_dim,
-        f"rank {rank}: encode {split_dim} {option_set}",
-        pixel_hw[0 if split_dim == "height" else 1],
-        SMALL_CONFIG["scale_factor_spatial"],
-    )
+    _, spatial = OPTION_SETS[option_set]
+    with _isolated_worker_state(cache_root, rank, spatial):
+        model, native = _model(device, option_set)
+        gen = torch.Generator().manual_seed(2)
+        pixels = (torch.rand(1, 3, frames, *pixel_hw, generator=gen) * 2 - 1).to(
+            device, torch.bfloat16
+        )
+        with torch.inference_mode():
+            ref32 = native.encode(pixels.float(), return_dict=False)[0].mode()
+            single = model.encode(pixels, return_dict=False)[0].mode().clone()
+            parallel = _parallel(model, world_size, split_dim)
+            got = parallel.encode(pixels, return_dict=False)[0].mode()
+        _check(
+            got,
+            single,
+            ref32,
+            split_dim,
+            f"rank {rank}: encode {split_dim} {option_set}",
+            pixel_hw[0 if split_dim == "height" else 1],
+            SMALL_CONFIG["scale_factor_spatial"],
+        )
+        torch.cuda.synchronize()
+        dist.barrier()
+        del parallel, model, native, got, single, ref32, pixels
+        torch.cuda.synchronize()
+        dist.barrier()
 
 
 class TestParallelWinoVaeDecode:
     @pytest.mark.parametrize("split_dim", ["height", "width"])
     @pytest.mark.parametrize("option_set", list(OPTION_SETS))
     @pytest.mark.parametrize("frames", [1, 5])
-    def test_decode_2gpu(self, split_dim: str, option_set: str, frames: int) -> None:
-        _run(2, _logic_decode, split_dim, option_set, frames)
+    def test_decode_2gpu(self, split_dim: str, option_set: str, frames: int, tmp_path) -> None:
+        _run(2, _logic_decode, split_dim, option_set, frames, str(tmp_path))
 
     # Four ranks: every rank but the edges has two neighbours, so both halo lines travel in
     # one exchange (the 8 x 12 latent divides by four along either axis).
     @pytest.mark.parametrize("split_dim", ["height", "width"])
     @pytest.mark.parametrize("option_set", ["direct", "direct_no_spatial"])
-    def test_decode_4gpu(self, split_dim: str, option_set: str) -> None:
-        _run(4, _logic_decode, split_dim, option_set, 5)
+    def test_decode_4gpu(self, split_dim: str, option_set: str, tmp_path) -> None:
+        _run(4, _logic_decode, split_dim, option_set, 5, str(tmp_path))
 
     # Unequal shards: a 9 x 13 latent over four ranks is 3/2/2/2 rows or 4/3/3/3 columns.
     @pytest.mark.parametrize("split_dim", ["height", "width"])
     @pytest.mark.parametrize("option_set", ["direct", "nccl", "direct_no_spatial"])
-    def test_decode_4gpu_uneven(self, split_dim: str, option_set: str) -> None:
-        _run(4, _logic_decode, split_dim, option_set, 5, (9, 13))
+    def test_decode_4gpu_uneven(self, split_dim: str, option_set: str, tmp_path) -> None:
+        _run(4, _logic_decode, split_dim, option_set, 5, str(tmp_path), (9, 13))
 
 
 class TestParallelWinoVaeEncode:
     @pytest.mark.parametrize("split_dim", ["height", "width"])
     @pytest.mark.parametrize("option_set", ["direct", "direct_no_spatial"])
-    def test_encode_2gpu(self, split_dim: str, option_set: str) -> None:
-        _run(2, _logic_encode, split_dim, option_set, 9)
+    def test_encode_2gpu(self, split_dim: str, option_set: str, tmp_path) -> None:
+        _run(2, _logic_encode, split_dim, option_set, 9, str(tmp_path))
 
-    def test_encode_4gpu(self) -> None:
-        _run(4, _logic_encode, "width", "direct", 9)
+    def test_encode_4gpu(self, tmp_path) -> None:
+        _run(4, _logic_encode, "width", "direct", 9, str(tmp_path))
 
     # Unequal shards in 16-pixel units: 144 x 208 pixels is 9 x 13 units over four ranks.
     @pytest.mark.parametrize("split_dim", ["height", "width"])
-    def test_encode_4gpu_uneven(self, split_dim: str) -> None:
-        _run(4, _logic_encode, split_dim, "direct", 9, (144, 208))
+    def test_encode_4gpu_uneven(self, split_dim: str, tmp_path) -> None:
+        _run(4, _logic_encode, split_dim, "direct", 9, str(tmp_path), (144, 208))
 
 
 def _logic_gather_rows(rank: int, world_size: int, extents: list[int]):
