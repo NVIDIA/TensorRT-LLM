@@ -268,6 +268,10 @@ class TestBaseToolParser:
         assert parser._ends_with_partial_token("text [TOOL_CALLS] ",
                                                "[TOOL_CALLS] ") == 0
 
+        # The longest partial match wins when bot_token repeats its first char
+        assert parser._ends_with_partial_token("Hi <|open|>tools<",
+                                               "<|open|>tools<|sep|>") == 14
+
     def test_parse_streaming_increment_no_tool_call(self, sample_tools):
         """Test streaming parser returns normal text when no tool call present."""
         parser = ConcreteToolParser()
