@@ -4,24 +4,15 @@
 # Adapted from https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/layers/attention/fla/op.py
 # -*- coding: utf-8 -*-
 
-import os
-
 import triton
 import triton.language as tl
-import triton.language.extra.libdevice as tldevice
 
 from .utils import is_gather_supported
 
-if os.environ.get("FLA_USE_FAST_OPS", "0") == "1":
-    exp = tldevice.fast_expf
-    exp2 = tldevice.exp2
-    log = tldevice.fast_logf
-    log2 = tldevice.fast_log2f
-else:
-    exp = tl.exp
-    exp2 = tl.math.exp2
-    log = tl.log
-    log2 = tl.log2
+exp = tl.exp
+exp2 = tl.math.exp2
+log = tl.log
+log2 = tl.log2
 
 
 @triton.jit
