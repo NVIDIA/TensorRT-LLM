@@ -5575,10 +5575,11 @@ class PyExecutor:
         if getattr(self, "_resource_governor_woken", None) is not None:
             self._wake_on_resource_governor_queue(None)
         # So do the deadlines it registered with the doorbell, which is the
-        # process's and may outlive this executor.
+        # process's and may outlive this executor, and its fence helper.
         owner = getattr(self, "_pacing_owner", None)
         if owner is not None:
             TRANSFER_PROGRESS.drop_deadlines(math.inf, owner)
+            TRANSFER_PROGRESS.release(owner)
 
         for i in range(self.num_micro_batches):
             try:

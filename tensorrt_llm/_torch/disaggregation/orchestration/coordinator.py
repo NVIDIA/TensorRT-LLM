@@ -974,7 +974,7 @@ class DisaggTransferCoordinator:
             # follows its fence; wake pace_idle when the fence completes.
             for request_id, fence in fences.items():
                 try:
-                    TRANSFER_PROGRESS.ring_after(fence)
+                    TRANSFER_PROGRESS.ring_after(fence, self._pacing_owner)
                 except Exception as error:
                     # Whatever kept the fence from ringing (no thread left to start its helper),
                     # its receive is published by a poll, which the fixed pacing keeps running.

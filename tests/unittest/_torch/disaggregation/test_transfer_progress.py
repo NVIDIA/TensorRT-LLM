@@ -4,6 +4,8 @@
 
 import contextlib
 import errno
+import functools
+import itertools
 import os
 import queue
 import select
@@ -11,7 +13,7 @@ import subprocess
 import sys
 import threading
 import time
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 
 import pytest
 
@@ -303,12 +305,22 @@ def test_each_executors_waits_see_only_its_own_deadlines(doorbell):
     assert doorbell.next_deadline(first) == later + 2.0
 
 
+_OWNER = object()
+"""The executor token (wake_by, ring_after) of the tests that pace one executor's fences."""
+
+
+def _helper(progress, owner=_OWNER):
+    """``owner``'s fence helper thread, or None."""
+    helper = progress._helpers.get(owner)
+    return None if helper is None else helper[1]
+
+
 def _stop(progress):
-    """End the helper thread before the test returns: the per-test thread-leak check runs then,
+    """End the helper threads before the test returns: the per-test thread-leak check runs then,
     before any teardown."""
-    thread = progress._fence_thread
+    threads = [thread for _, thread in progress._helpers.values()]
     progress.stop(5)
-    assert thread is None or not thread.is_alive()
+    assert not any(thread.is_alive() for thread in threads)
 
 
 @pytest.mark.parametrize("fails", [False, True], ids=["completes", "fails"])
@@ -324,7 +336,7 @@ def test_the_fence_thread_rings_after_the_fence(doorbell, fails):
                 raise RuntimeError("device error")
 
     since = doorbell.rings()
-    doorbell._ring_when_done(_Fence())
+    doorbell._ring_when_done(_Fence(), _OWNER)
     try:
         assert doorbell.wait(since, 5.0) is True
         assert synced.is_set()
@@ -348,14 +360,14 @@ def test_a_failed_fence_rings_and_the_thread_rings_after_the_next(doorbell, monk
             released.wait(5)
 
     since = doorbell.rings()
-    doorbell._ring_when_done(_FailingFence())
+    doorbell._ring_when_done(_FailingFence(), _OWNER)
     try:
         assert doorbell.wait(since, 5.0) is True
         since = doorbell.rings()
-        doorbell._ring_when_done(_Fence())
+        doorbell._ring_when_done(_Fence(), _OWNER)
         released.set()
         assert doorbell.wait(since, 5.0) is True
-        assert doorbell._fence_thread.is_alive() and uncaught == []
+        assert _helper(doorbell).is_alive() and uncaught == []
     finally:
         released.set()
         _stop(doorbell)
@@ -369,8 +381,8 @@ def test_the_fence_thread_ends_quietly_at_exit(doorbell, monkeypatch):
     uncaught = []
     monkeypatch.setattr(threading, "excepthook", uncaught.append)
     since = doorbell.rings()
-    doorbell._ring_when_done(_FailingFence())
-    thread = doorbell._fence_thread
+    doorbell._ring_when_done(_FailingFence(), _OWNER)
+    thread = _helper(doorbell)
     try:
         assert doorbell.wait(since, 5.0) is True
         assert len(at_exit) == 1
@@ -378,7 +390,7 @@ def test_the_fence_thread_ends_quietly_at_exit(doorbell, monkeypatch):
         function(*args)  # as the interpreter does at exit: stop() without waiting
         thread.join(5)
         assert not thread.is_alive() and uncaught == []
-        assert doorbell._fence_thread is None
+        assert doorbell._helpers == {}
     finally:
         _stop(doorbell)
 
@@ -392,17 +404,36 @@ def test_stop_ends_the_thread_after_the_fences_queued_before_and_a_later_fence_s
     doorbell,
 ):
     since = doorbell.rings()
-    doorbell._ring_when_done(_DoneFence())
-    first = doorbell._fence_thread
+    doorbell._ring_when_done(_DoneFence(), _OWNER)
+    first = _helper(doorbell)
     doorbell.stop(5)
     assert not first.is_alive() and doorbell.rings() == since + 1
     since = doorbell.rings()
-    doorbell._ring_when_done(_DoneFence())
+    doorbell._ring_when_done(_DoneFence(), _OWNER)
     try:
         assert doorbell.wait(since, 5.0) is True
-        assert doorbell._fence_thread is not first
+        assert _helper(doorbell) is not first
     finally:
         _stop(doorbell)
+
+
+def _private_streams(monkeypatch, make) -> list:
+    """Stand in multi_stream_utils.private_stream, which ring_after takes its ring streams from: one
+    stream per device and purpose, made by ``make`` and kept, as the real one keeps each. Returns
+    the streams made, in order."""
+    made = []
+
+    @functools.cache
+    def private_stream(device: int, purpose: str):
+        stream = make()
+        stream.device, stream.purpose = device, purpose
+        made.append(stream)
+        return stream
+
+    module = ModuleType("tensorrt_llm._torch.modules.multi_stream_utils")
+    module.private_stream = private_stream
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    return made
 
 
 def test_ring_after_rings_once_the_fence_completes_and_not_before(doorbell, monkeypatch):
@@ -434,10 +465,11 @@ def test_ring_after_rings_once_the_fence_completes_and_not_before(doorbell, monk
 
     cuda = SimpleNamespace(current_device=lambda: 0, Stream=Stream, Event=Event)
     monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(cuda=cuda))
+    _private_streams(monkeypatch, Stream)
     fence = object()  # the admission's recorded readiness event
     since = doorbell.rings()
     try:
-        doorbell.ring_after(fence)
+        doorbell.ring_after(fence, _OWNER)
         assert entered.wait(5), "the helper did not wait for the fence"
         assert doorbell.rings() == since, "it rang before the fence completed"
         assert [(e.blocking, e.after) for e in events] == [(True, [fence])]
@@ -467,13 +499,231 @@ def test_a_fence_thread_that_cannot_start_leaves_none_behind(doorbell, monkeypat
 
     monkeypatch.setattr(progress_module.threading, "Thread", FirstStartFails)
     with pytest.raises(RuntimeError, match="can't start new thread"):
-        doorbell._ring_when_done(_DoneFence())
-    assert doorbell._fence_thread is None and doorbell._fences is None
+        doorbell._ring_when_done(_DoneFence(), _OWNER)
+    assert doorbell._helpers == {}
     since = doorbell.rings()
-    doorbell._ring_when_done(_DoneFence())
+    doorbell._ring_when_done(_DoneFence(), _OWNER)
     try:
         assert doorbell.wait(since, 5.0) is True
         assert len(starts) == 2
+    finally:
+        _stop(doorbell)
+
+
+class _HeldFence:
+    """A fence whose ``synchronize`` returns only once ``done`` is set: GPU work still running."""
+
+    def __init__(self) -> None:
+        self.entered, self.done = threading.Event(), threading.Event()
+
+    def synchronize(self):
+        self.entered.set()
+        self.done.wait(10)
+
+
+def test_each_executors_fence_rings_on_a_helper_of_its_own(doorbell):
+    """Two executors pace in one process (in-process workers). The first's fence is still pending
+    when the second's completes: the second's rings at once, on a helper of its own, and the
+    first's rings once its fence completes. Fail-before: one helper synchronized every fence of
+    the process in turn, so the completed fence waited for the pending one, and so did the
+    publish of its receive and its executor's pace."""
+    first, second = object(), object()
+    held = _HeldFence()
+    try:
+        doorbell._ring_when_done(held, first)
+        assert held.entered.wait(5), "the first executor's helper did not wait for its fence"
+        since = doorbell.rings()
+        doorbell._ring_when_done(_DoneFence(), second)
+        assert doorbell.wait(since, 5.0) is True, "the second executor's fence did not ring"
+        assert doorbell.rings() == since + 1 and not held.done.is_set()
+        assert _helper(doorbell, first) is not _helper(doorbell, second)
+        since = doorbell.rings()
+        held.done.set()
+        assert doorbell.wait(since, 5.0) is True
+    finally:
+        held.done.set()
+        _stop(doorbell)
+
+
+def _cuda_stand_in(monkeypatch) -> tuple[list, list]:
+    """A torch.cuda for ring_after: the ring streams it takes (private_stream), and its completion
+    events, each with the stream it was recorded on and the events that stream had waited for by
+    then. Its events complete at once. Its ``Stream()`` hands out a pool's 32 streams in turn, as
+    PyTorch's does on each device."""
+    events = []
+
+    class Stream:
+        def __init__(self):
+            self.waits_for = []
+
+        def wait_event(self, event):
+            self.waits_for.append(event)
+
+    class Event:
+        def __init__(self, blocking=False):
+            self.stream, self.after = None, None
+            events.append(self)
+
+        def record(self, stream):
+            self.stream, self.after = stream, list(stream.waits_for)
+
+        def synchronize(self):
+            pass
+
+    pool, turn = [Stream() for _ in range(32)], itertools.count()
+    cuda = SimpleNamespace(
+        current_device=lambda: 0, Stream=lambda: pool[next(turn) % len(pool)], Event=Event
+    )
+    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(cuda=cuda))
+    return _private_streams(monkeypatch, Stream), events
+
+
+def test_each_executor_records_its_fences_on_a_ring_stream_of_its_own(doorbell, monkeypatch):
+    """ring_after records an executor's completion event on a side stream of that executor's on
+    the device, after that stream waits for the executor's fence: on the GPU, one executor's
+    completion follows its own fences only, in order, and never another executor's on the same
+    device. Fail-before: one ring stream per device ordered every completion after every fence
+    recorded before it, whichever executor's."""
+    _, events = _cuda_stand_in(monkeypatch)
+    first, second = object(), object()
+    try:
+        doorbell.ring_after("first's fence", first)
+        doorbell.ring_after("second's fence", second)
+        doorbell.ring_after("first's next fence", first)
+        ring = [event.stream for event in events]
+        assert ring[2] is ring[0] and ring[1] is not ring[0]
+        assert [event.after for event in events] == [
+            ["first's fence"],
+            ["second's fence"],
+            ["first's fence", "first's next fence"],
+        ]
+    finally:
+        _stop(doorbell)
+
+
+def test_each_executors_ring_stream_is_a_private_stream_of_its_own(doorbell, monkeypatch):
+    """ring_after takes each executor's ring stream from private_stream, under a purpose of that
+    executor's, never from PyTorch's pool, whose 32 streams per device go round to every
+    torch.cuda.Stream() of the process: there two executors' ring streams can be one stream, and a
+    ring stream can be a model's or a communicator's, whose later work then waits for the fence.
+    Here 31 pool streams are drawn between the two executors' first fences. Fail-before: the ring
+    streams came from the pool, and the second executor's was the first's."""
+    streams, events = _cuda_stand_in(monkeypatch)
+    pool = sys.modules["torch"].cuda.Stream
+    first, second = object(), object()
+    try:
+        doorbell.ring_after("first's fence", first)
+        drawn = [pool() for _ in range(31)]  # the process's other streams, a model's say
+        doorbell.ring_after("second's fence", second)
+        ring = [event.stream for event in events]
+        assert ring[1] is not ring[0], "the two executors' ring streams are one stream"
+        assert not any(stream is other for stream in ring for other in drawn), "a pool stream"
+        assert ring == streams and len({stream.purpose for stream in streams}) == 2
+        assert all(stream.device == 0 for stream in streams)
+    finally:
+        _stop(doorbell)
+
+
+def test_stop_ends_every_executors_helper_after_its_queued_fences(doorbell):
+    """stop(), as at exit, ends each executor's helper once it has rung after the fences queued
+    before: none is left writing while the interpreter finalizes, and none rings late."""
+    owners, held = [object(), object()], [_HeldFence(), _HeldFence()]
+    try:
+        for owner, fence in zip(owners, held):
+            doorbell._ring_when_done(fence, owner)
+        assert all(fence.entered.wait(5) for fence in held)
+        threads = [_helper(doorbell, owner) for owner in owners]
+        since = doorbell.rings()
+        doorbell.stop()  # each helper's end goes after its fence; stop does not wait
+        assert doorbell._helpers == {} and all(thread.is_alive() for thread in threads)
+        for fence in held:
+            fence.done.set()
+        for thread in threads:
+            thread.join(5)
+        assert not any(thread.is_alive() for thread in threads)
+        assert doorbell.rings() == since + 2
+    finally:
+        for fence in held:
+            fence.done.set()
+        _stop(doorbell)
+
+
+def test_release_ends_one_executors_helper_and_frees_its_ring_stream_after_its_fences(
+    doorbell, monkeypatch
+):
+    """An executor's loop exit releases its fence helper, which still rings after the fence queued
+    before, while another executor's helper rings on. The released executor's ring stream goes to
+    a later executor (a rebind's new token), but only once that helper has rung after the
+    released executor's fences, so the later executor's fences never wait behind them. The
+    process keeps a private stream per executor pacing at once, not one per token. A later fence
+    of the released token starts a new helper. Fail-before: each executor's first fence drew a
+    pool stream, and none was taken back."""
+    streams, events = _cuda_stand_in(monkeypatch)
+    first, second, third, fourth = (object() for _ in range(4))
+    held = _HeldFence()
+
+    def ring_after(fence, owner):
+        since = doorbell.rings()
+        doorbell.ring_after(fence, owner)
+        assert doorbell.wait(since, 5.0) is True
+        return events[-1].stream
+
+    try:
+        first_stream = ring_after("a fence", first)
+        ring_after("a fence", second)
+        doorbell._ring_when_done(held, first)
+        assert held.entered.wait(5)
+        released, kept = _helper(doorbell, first), _helper(doorbell, second)
+        since = doorbell.rings()
+        doorbell.release(first)
+        assert first not in doorbell._helpers and released.is_alive()
+        third_stream = ring_after("third's fence", third)
+        assert third_stream is not first_stream, "the released stream went on with a fence on it"
+        held.done.set()
+        released.join(5)
+        assert not released.is_alive() and doorbell.rings() == since + 2
+        fourth_stream = ring_after("fourth's fence", fourth)
+        assert fourth_stream is first_stream, "the released executor's ring stream was not reused"
+        assert ring_after("first's fence after its release", first) not in streams[:3]
+        assert _helper(doorbell, first) not in (None, released) and kept.is_alive()
+        assert len(streams) == 4
+    finally:
+        held.done.set()
+        _stop(doorbell)
+
+
+def test_a_helper_that_cannot_start_leaves_another_executors_helper_ringing(doorbell, monkeypatch):
+    """One executor's fence helper cannot start (no thread left to start): that fence raises to its
+    caller, which polls its receive on the fixed sleep, and leaves nothing behind for that
+    executor, while another executor's running helper rings on. The first executor's next fence
+    starts its helper."""
+    real_thread = threading.Thread
+    refuse = []
+
+    class StartMayFail(real_thread):
+        def start(self):
+            if refuse:
+                refuse.pop()
+                raise RuntimeError("can't start new thread")
+            super().start()
+
+    monkeypatch.setattr(progress_module.threading, "Thread", StartMayFail)
+    first, second = object(), object()
+    try:
+        since = doorbell.rings()
+        doorbell._ring_when_done(_DoneFence(), second)
+        assert doorbell.wait(since, 5.0) is True
+        running = _helper(doorbell, second)
+        refuse.append(True)
+        with pytest.raises(RuntimeError, match="can't start new thread"):
+            doorbell._ring_when_done(_DoneFence(), first)
+        assert first not in doorbell._helpers
+        since = doorbell.rings()
+        doorbell._ring_when_done(_DoneFence(), second)
+        assert doorbell.wait(since, 5.0) is True and _helper(doorbell, second) is running
+        since = doorbell.rings()
+        doorbell._ring_when_done(_DoneFence(), first)
+        assert doorbell.wait(since, 5.0) is True and _helper(doorbell, first) is not None
     finally:
         _stop(doorbell)
 
@@ -566,13 +816,13 @@ def test_a_stop_between_a_fences_pick_and_its_put_still_rings_for_it(doorbell, m
     detached the queue without the lock passed whenever it ran after the put."""
     monkeypatch.setattr(progress_module.queue, "SimpleQueue", _GatedFences)
     since = doorbell.rings()
-    doorbell._ring_when_done(_DoneFence())  # the helper starts, on a gated queue
+    doorbell._ring_when_done(_DoneFence(), _OWNER)  # the helper starts, on a gated queue
     assert doorbell.wait(since, 5.0) is True
-    fences = doorbell._fences
+    fences = doorbell._helpers[_OWNER][0]
     lock = doorbell._lock = _SignalingLock(doorbell._lock, "stopper")
     fences.gate.clear()
     since = doorbell.rings()
-    submit = threading.Thread(target=doorbell._ring_when_done, args=(_DoneFence(),))
+    submit = threading.Thread(target=doorbell._ring_when_done, args=(_DoneFence(), _OWNER))
     stopper = threading.Thread(target=doorbell.stop, args=(5,), name="stopper")
     try:
         submit.start()
@@ -580,7 +830,8 @@ def test_a_stop_between_a_fences_pick_and_its_put_still_rings_for_it(doorbell, m
         held = lock.locked()
         stopper.start()
         assert lock.asked.wait(5), "stop did not wait for the lock"
-        assert doorbell._fences is fences, "stop detached the queue while the submit held it"
+        held_queue = doorbell._helpers.get(_OWNER, (None,))[0]
+        assert held_queue is fences, "stop detached the queue while the submit held it"
         fences.gate.set()
         submit.join(5)
         stopper.join(5)
@@ -591,20 +842,54 @@ def test_a_stop_between_a_fences_pick_and_its_put_still_rings_for_it(doorbell, m
                 thread.join(5)
     assert held, "the fence was put outside the lock, so stop's None could come first"
     assert doorbell.wait(since, 5.0) is True
-    assert doorbell._fence_thread is None
+    assert doorbell._helpers == {}
 
 
 # Run in a fresh interpreter, which loads the progress module from its file: the module registers
 # its own fork hook for its TRANSFER_PROGRESS, and the child checks what that hook left.
 _FORKED_CHILD = """
-import errno, importlib.util, os, sys
+import errno, functools, importlib.util, os, sys, types
 
 spec = importlib.util.spec_from_file_location("progress_under_test", sys.argv[1])
 progress = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(progress)
 doorbell = progress.TRANSFER_PROGRESS
 assert doorbell.start()
-doorbell.ring()
+
+
+class Stream:
+    def wait_event(self, event):
+        pass
+
+
+class Done:
+    def __init__(self, blocking=False):
+        pass
+
+    def record(self, stream):
+        pass
+
+    def synchronize(self):
+        pass
+
+
+# ring_after's torch and private streams, stood in
+torch = types.ModuleType("torch")
+torch.cuda = types.SimpleNamespace(current_device=lambda: 0, Event=Done)
+streams = types.ModuleType("tensorrt_llm._torch.modules.multi_stream_utils")
+streams.private_stream = functools.cache(lambda device, purpose: Stream())
+sys.modules.update({"torch": torch, streams.__name__: streams})
+
+
+def rings_after_a_fence(owner):
+    since = doorbell.rings()
+    doorbell.ring_after(object(), owner)
+    return doorbell.wait(since, 5.0)
+
+
+owners = (object(), object())
+assert all(rings_after_a_fence(owner) for owner in owners)  # each executor's helper runs
+assert sorted(doorbell._slots.values()) == [0, 1]  # and each has its ring stream
 fd = doorbell.fileno()
 pid = os.fork()
 if pid == 0:
@@ -615,25 +900,35 @@ if pid == 0:
             closed = False
         except OSError as error:
             closed = error.errno == errno.EBADF
-        reset = not doorbell.started and doorbell.rings() == 0 and doorbell._fence_thread is None
-        code = 0 if closed and reset else 3
+        reset = (
+            not doorbell.started
+            and doorbell.rings() == 0
+            and doorbell._helpers == {}
+            and doorbell._slots == {}
+            and doorbell._free_slots == []
+            and doorbell._slots_made == 0
+        )
+        # None of the parent's helper threads runs here: a fence starts the child's own.
+        own = reset and doorbell.start() and rings_after_a_fence(owners[0])
+        code = 0 if closed and reset and own else 3
     finally:
         os._exit(code)
 _, status = os.waitpid(pid, 0)
 assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0, f"child status {status}"
 os.fstat(fd)
 assert doorbell.started and doorbell.fileno() == fd
-since = doorbell.rings()
-doorbell.ring()
-assert doorbell.rings() == since + 1
+assert all(rings_after_a_fence(owner) for owner in owners)  # the parent's helpers ring on
+doorbell.stop(5)
 """
 
 
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork")
 def test_a_forked_child_starts_without_the_doorbell():
     """The module's registered fork hook, in a real child: the child closes its copy of the
-    eventfd and starts with no doorbell, while the parent's descriptor stays open and its
-    doorbell rings."""
+    eventfd and starts with no doorbell and with no executor's fence helper or ring-stream slot,
+    since none of the parent's helper threads runs in it (a fence queued for one would never
+    ring); its own doorbell's fence starts a helper of the child's that rings. The parent's
+    descriptor stays open, and every executor's helper there rings on."""
     if not TransferProgress.supported():
         pytest.skip("needs eventfd and poll")
     child = subprocess.run(

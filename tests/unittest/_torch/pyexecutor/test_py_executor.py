@@ -4216,6 +4216,22 @@ class TestExecutorLoopCleanup:
             doorbell.watch.assert_called_once_with(42)
             doorbell.unwatch.assert_called_once_with(42)
 
+    def test_the_pacing_deadlines_and_fence_helper_leave_with_the_loop(self, monkeypatch):
+        """The loop's exit drops the deadlines its executor registered with the process's
+        doorbell, and ends the executor's fence helper once its queued fences have rung: a
+        rebound executor paces under a new token, with a helper of its own."""
+        from tensorrt_llm._torch.pyexecutor import py_executor
+
+        doorbell = Mock()
+        monkeypatch.setattr(py_executor, "TRANSFER_PROGRESS", doorbell)
+        stub = _CleanupStub()
+        stub._pacing_owner = owner = object()
+
+        stub._executor_loop_cleanup()
+
+        doorbell.drop_deadlines.assert_called_once_with(float("inf"), owner)
+        doorbell.release.assert_called_once_with(owner)
+
 
 _STATE_GENERATION_IN_PROGRESS = LlmRequestState.GENERATION_IN_PROGRESS
 _STATE_GENERATION_TO_COMPLETE = LlmRequestState.GENERATION_TO_COMPLETE

@@ -10,10 +10,13 @@ While a KV transfer is pending and the executor loop has nothing else to do, the
 - the request queue, when an item is put on it;
 - the resource governor's queue, when a request is put on it in this process; one that comes
   from another process arrives on a ZeroMQ socket, whose descriptor the doorbell watches instead;
-- a helper thread, when a CUDA fence the loop polls completes.
+- an executor's fence helper thread, when a CUDA fence its loop polls completes.
 
 Each executor also registers deadlines that it re-checks each iteration, under a token of its own:
 two executors of a process may pace at once, and only an executor's own waits end at its deadlines.
+Under the same token each executor has its own fence helper, and a ring stream of its own on each
+device that no other work of the process shares: one executor's fence never waits for another's,
+and no other work waits for a fence.
 
 A ring only counts, with no system call, unless the loop is waiting. The loop snapshots the count
 before its polls, then arms the doorbell, re-checks the count and parks only if nothing rang since
@@ -25,6 +28,7 @@ process whose executor keeps the fixed sleep is unchanged.
 """
 
 import atexit
+import heapq
 import os
 import queue
 import select
@@ -57,9 +61,17 @@ class TransferProgress:
         self._deadlines: dict[object, dict[str, float]] = {}
         self._rings = 0
         self._armed = False
-        self._ring_streams = {}
-        self._fences: Optional[queue.SimpleQueue] = None
-        self._fence_thread: Optional[threading.Thread] = None
+        # Each executor's fence helper (ring_after), by its token: the queue its thread takes the
+        # fences from, and the thread.
+        self._helpers: dict[object, tuple[queue.SimpleQueue, threading.Thread]] = {}
+        # Each executor's ring-stream slot, by its token: its ring stream on a device is the
+        # private stream of the slot's purpose (_ring_stream), which the process keeps. Slots of
+        # released executors, free once their fences have rung, go to later executors first.
+        self._slots: dict[object, int] = {}
+        self._free_slots: list[int] = []
+        self._slots_made = 0
+        # Whether stop() runs at exit, which one registration covers for every helper.
+        self._stops_at_exit = False
         self._relay: Optional[Callable[[], None]] = None
         # Descriptors whose readiness ends a parked wait as a ring does (watch).
         self._watched: Set[int] = set()
@@ -153,38 +165,64 @@ class TransferProgress:
         if relay is not None:
             relay()
 
-    def ring_after(self, event) -> None:
+    def ring_after(self, event, owner: object) -> None:
         """Ring once a recorded CUDA event completes, without waiting for it on this thread.
 
         A side stream waits for the event and records a blocking-sync event, which a helper thread
         synchronizes on (releasing the GIL, asleep in the driver) before it rings. No stream waits
-        on the GIL.
+        on the GIL. Each executor (``owner``) has its own helper, which takes its fences in order,
+        and its own side stream on each device: a private stream, not one from PyTorch's pool,
+        whose streams go round to every ``torch.cuda.Stream()`` of the process. One executor's
+        fence never waits behind another's, on the GPU or in a helper, and no other work waits
+        behind a fence.
 
         Args:
             event: A recorded ``torch.cuda.Event``; None rings nothing.
+            owner: The executor's token, as :meth:`wake_by` takes it.
+
+        Raises:
+            RuntimeError: ``owner``'s helper thread could not start; its next fence tries again.
         """
         if self._fd is None or event is None:
             return
         import torch
 
-        device = torch.cuda.current_device()
-        stream = self._ring_streams.get(device)
-        if stream is None:
-            stream = self._ring_streams[device] = torch.cuda.Stream()
+        stream = self._ring_stream(owner, torch.cuda.current_device())
         done = torch.cuda.Event(blocking=True)
         stream.wait_event(event)
         done.record(stream)
-        self._ring_when_done(done)
+        self._ring_when_done(done, owner)
 
-    def _ring_when_done(self, done) -> None:
-        """Hand ``done`` (anything with ``synchronize()``) to the helper thread, which rings after it.
+    def _ring_stream(self, owner: object, device: int):
+        """``owner``'s ring stream on ``device``: the private stream of its slot.
 
-        The fence goes on the queue under the lock that ``stop`` takes to detach it, so it is
-        queued before ``stop``'s None, or on a new thread's queue.
+        ``owner``'s first fence takes a slot, the lowest that a released executor left free, or a
+        new one; it keeps it until :meth:`release`. ``private_stream`` keeps each stream for the
+        process's life, so a rebind's new token takes the old token's stream back instead of
+        adding one.
+        """
+        from tensorrt_llm._torch.modules.multi_stream_utils import private_stream
+
+        with self._lock:
+            slot = self._slots.get(owner)
+            if slot is None:
+                if self._free_slots:
+                    slot = heapq.heappop(self._free_slots)
+                else:
+                    slot, self._slots_made = self._slots_made, self._slots_made + 1
+                self._slots[owner] = slot
+        return private_stream(device, f"kv_transfer_ring_{slot}")
+
+    def _ring_when_done(self, done, owner: object) -> None:
+        """Hand ``done`` (anything with ``synchronize()``) to ``owner``'s helper, which rings after it.
+
+        The fence goes on the queue under the lock that ``stop`` and ``release`` take to detach it,
+        so it is queued before their None, or on a new helper's queue. ``owner``'s first fence, or
+        its first after them, starts its helper.
         """
         with self._lock:
-            fences = self._fences
-            if fences is None:  # set and cleared with the thread
+            helper = self._helpers.get(owner)
+            if helper is None:
                 fences = queue.SimpleQueue()
                 thread = threading.Thread(
                     target=self._ring_after_fences,
@@ -193,40 +231,64 @@ class TransferProgress:
                     daemon=True,
                 )
                 # Published only once it runs: a start that fails (no thread left to start) leaves
-                # no queue that nothing reads, and the next fence tries again.
+                # no queue that nothing reads, and ``owner``'s next fence tries again; no other
+                # executor's helper is touched.
                 thread.start()
-                self._fences, self._fence_thread = fences, thread
-                # At exit, end the thread at its next fence: it is then never writing while the
-                # interpreter finalizes.
-                atexit.register(self.stop)
-            fences.put(done)
+                helper = self._helpers[owner] = (fences, thread)
+                if not self._stops_at_exit:
+                    # At exit, end every helper at its next fence: none is then writing while the
+                    # interpreter finalizes.
+                    atexit.register(self.stop)
+                    self._stops_at_exit = True
+            helper[0].put(done)
 
     def stop(self, timeout: Optional[float] = None) -> None:
-        """End the fence helper thread once it has rung after the fences queued before.
+        """End every executor's fence helper once it has rung after the fences queued before.
 
-        A later fence starts a new thread.
+        An executor's later fence starts a new helper.
 
         Args:
-            timeout: Seconds to wait for the thread to end; None does not wait.
+            timeout: Seconds to wait for the helpers to end, all within it; None does not wait.
         """
         with self._lock:
-            thread, fences = self._fence_thread, self._fences
-            self._fence_thread = self._fences = None
-        if thread is None or fences is None:  # set and cleared together
-            return
-        fences.put(None)
+            helpers = list(self._helpers.values())
+            self._helpers = {}
+        for fences, _ in helpers:
+            fences.put(None)
         if timeout is not None:
-            thread.join(timeout)
+            until = time.monotonic() + timeout
+            for _, thread in helpers:
+                thread.join(max(until - time.monotonic(), 0.0))
+
+    def release(self, owner: object) -> None:
+        """End ``owner``'s fence helper once it has rung after the fences queued before.
+
+        For an executor whose loop has exited; a later fence of ``owner`` starts a new helper.
+        ``owner``'s ring-stream slot goes back for a later executor once that helper has rung
+        after those fences, when no work of ``owner``'s is left on its streams. Without a helper
+        to ring them (its start failed, or ``stop`` ended it) the slot is not reused. Does not
+        wait.
+        """
+        with self._lock:
+            helper = self._helpers.pop(owner, None)
+            slot = self._slots.pop(owner, None)
+        if helper is not None:
+            helper[0].put(slot)
 
     def _ring_after_fences(self, fences: queue.SimpleQueue) -> None:
-        """Ring after each fence in turn, until the None that ``stop`` queues.
+        """Ring after each fence in turn, until the end that ``stop`` or ``release`` queues.
 
         A fence that fails rings too, and the thread goes on to the next: the loop's own poll
-        finds the error.
+        finds the error. ``stop``'s end is None. ``release``'s is the released executor's slot,
+        if it took one, which is free once the fences before it have rung.
         """
         while True:
             done = fences.get()
             if done is None:
+                return
+            if isinstance(done, int):
+                with self._lock:
+                    heapq.heappush(self._free_slots, done)
                 return
             try:
                 done.synchronize()
@@ -359,9 +421,10 @@ class TransferProgress:
             self._park.release()
 
     def _forget(self) -> None:
-        # A forked child must not share its parent's doorbell, streams or helper thread. The child's
-        # copy of the eventfd is its own descriptor: closing it here leaves the parent's open. The
-        # inherited lock is not taken: another thread may have held it at the fork.
+        # A forked child must not share its parent's doorbell, ring-stream slots or helper threads,
+        # none of which runs in it. The child's copy of the eventfd is its own descriptor: closing
+        # it here leaves the parent's open. The inherited lock is not taken: another thread may
+        # have held it at the fork. The exit registration of stop() is inherited with its flag.
         fd, self._fd = self._fd, None
         if fd is not None:
             try:
@@ -374,9 +437,10 @@ class TransferProgress:
         self._deadlines = {}
         self._rings = 0
         self._armed = False
-        self._ring_streams = {}
-        self._fences = None
-        self._fence_thread = None
+        self._helpers = {}
+        self._slots = {}
+        self._free_slots = []
+        self._slots_made = 0
         self._relay = None
         self._watched = set()
 
