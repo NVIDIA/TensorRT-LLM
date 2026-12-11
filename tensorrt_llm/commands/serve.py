@@ -51,26 +51,32 @@ from tensorrt_llm._utils import set_prometheus_multiproc_dir
 from tensorrt_llm.commands import _telemetry as _command_telemetry
 from tensorrt_llm.commands._config_overrides import (ConfigOverride,
                                                      ConfigOverrideError,
-                                                     apply_config_overrides,
                                                      parse_config_overrides)
 from tensorrt_llm.commands._serve_stability import stability_option
 from tensorrt_llm.commands.mooncake import (mooncake_donor, mooncake_master,
                                             mooncake_pool_report)
+from tensorrt_llm.commands.serve_cli._config_sources import ConfigSources
 from tensorrt_llm.commands.serve_cli._net import (_bind_listener,
                                                   _diagnose_port_in_use,
                                                   _listener_address_family,
                                                   _publish_bound_address)
+from tensorrt_llm.commands.serve_cli._serve_options import (
+    GrpcProtocol, first_unsupported_grpc_option)
 from tensorrt_llm.commands.utils import (collect_explicit_cli_keys,
                                          get_is_diffusion_only_model)
 from tensorrt_llm.executor.mpi_session import find_free_ipc_addr
 from tensorrt_llm.executor.startup_checks import no_visible_gpu_error
 from tensorrt_llm.executor.utils import MAX_NUM_FRONTENDS, LlmLauncherEnvs
 from tensorrt_llm.inputs.multimodal import MultimodalServerConfig
-from tensorrt_llm.llmapi.disagg_utils import (
-    CtxGenServerConfig, DisaggClusterConfig, DisaggServerConfig,
-    MetadataServerConfig, ServerRole, extract_disagg_cluster_config,
-    parse_disagg_config_file, parse_metadata_server_config_file,
-    validate_config_bool, validate_internal_request_auth_key)
+from tensorrt_llm.llmapi.disagg_utils import (CtxGenServerConfig,
+                                              DisaggClusterConfig,
+                                              DisaggServerConfig,
+                                              MetadataServerConfig, ServerRole)
+
+# isort: split
+from tensorrt_llm.llmapi.disagg_utils import (extract_disagg_cluster_config,
+                                              parse_disagg_config_file,
+                                              parse_metadata_server_config_file)
 from tensorrt_llm.llmapi.llm_args import (SERVE_CLI_CONFIG_FIELDS,
                                           BaseCudaGraphConfig,
                                           CacheTransceiverConfig,
@@ -176,10 +182,6 @@ def _apply_effective_telemetry_config(llm_args: dict,
     return llm_args
 
 
-def _pop_bool_config_option(config: dict[str, Any], key: str) -> bool:
-    return validate_config_bool(config.pop(key, False), key)
-
-
 def is_non_default_or_required(param_name, value, explicit_cli_keys):
     """
     Check if a parameter should be explicitly included in llm_args.
@@ -240,15 +242,6 @@ def _parse_config_overrides(
             assignments,
             allowed_roots=_LLM_ARGS_FIELDS,
         )
-    except ConfigOverrideError as error:
-        raise click.BadParameter(str(error), param_hint="--set") from error
-
-
-def _apply_config_overrides(
-        config: Dict[str, Any],
-        overrides: Sequence[ConfigOverride]) -> Dict[str, Any]:
-    try:
-        return apply_config_overrides(config, overrides)
     except ConfigOverrideError as error:
         raise click.BadParameter(str(error), param_hint="--set") from error
 
@@ -1694,7 +1687,7 @@ def serve(
     enable_prompt_embeds: bool,
     middleware: tuple[str, ...],
     grpc: bool,
-    grpc_protocol: str,
+    grpc_protocol: GrpcProtocol,
     openengine_enable_load_metrics: bool,
     openengine_metrics_port: Optional[int],
     openengine_metrics_host: Optional[str],
@@ -2032,29 +2025,20 @@ def serve(
             agent_types=agent_types,
             explicit_cli_keys=explicit_cli_keys)
 
-        llm_args_extra_dict = dict(raw_llm_args_extra_dict)
-        extra_allow_request_chat_template = _pop_bool_config_option(
-            llm_args_extra_dict, "allow_request_chat_template")
-        allow_request_chat_template = (allow_request_chat_template
-                                       or extra_allow_request_chat_template)
-        internal_disagg_auth_key = validate_internal_request_auth_key(
-            llm_args_extra_dict.pop("internal_request_auth_key", None))
-        # Apply to the raw mapping first so a higher-precedence override can
-        # replace an invalid YAML value before nested config construction.
-        llm_args_extra_dict = _apply_config_overrides(llm_args_extra_dict,
-                                                      parsed_config_overrides)
-        set_top_level_fields = {
-            override.path[0]
-            for override in parsed_config_overrides if len(override.path) == 1
-        }
-        merge_explicit_cli_keys = explicit_cli_keys - set_top_level_fields
-        llm_args = update_llm_args_with_extra_dict(
-            llm_args,
-            llm_args_extra_dict,
-            explicit_cli_keys=merge_explicit_cli_keys)
-        # Reapply to the effective mapping so --set remains the final source
-        # even when an explicit convenience flag targets the same nested field.
-        llm_args = _apply_config_overrides(llm_args, parsed_config_overrides)
+        resolved = ConfigSources(command="serve",
+                                 yaml=raw_llm_args_extra_dict,
+                                 cli_llm_args=llm_args,
+                                 cli_explicit=frozenset(explicit_cli_keys),
+                                 overrides=parsed_config_overrides).resolve()
+        llm_args = resolved.llm_args
+        allow_request_chat_template = (
+            allow_request_chat_template
+            or resolved.server_yaml["allow_request_chat_template"])
+        internal_disagg_auth_key = resolved.server_yaml[
+            "internal_request_auth_key"]
+        explicit_frontends_requested = (
+            "num_serve_frontends" in explicit_cli_keys
+            or "num_serve_frontends" in resolved.llm_yaml)
         if enable_sleep_mode and llm_args.get("sleep_config") is None:
             llm_args = {**llm_args, "sleep_config": SleepConfig()}
         if enable_checkpoint_mode:
@@ -2063,12 +2047,8 @@ def serve(
             if llm_args.get("kv_connector_config") is not None:
                 raise click.UsageError(
                     "Checkpoint mode does not support KV connectors.")
-            explicit_frontends = (
-                "num_serve_frontends" in explicit_cli_keys
-                or "num_serve_frontends" in llm_args_extra_dict
-                or "num_serve_frontends" in set_top_level_fields)
-            if explicit_frontends and llm_args.get("num_serve_frontends",
-                                                   1) != 1:
+            if explicit_frontends_requested and llm_args.get(
+                    "num_serve_frontends", 1) != 1:
                 raise click.UsageError(
                     "Checkpoint mode requires num_serve_frontends=1.")
             overrides = dict(llm_args.get("env_overrides") or {})
@@ -2088,10 +2068,6 @@ def serve(
                     "Native checkpoint controls require --enable_checkpoint_mode."
                 )
 
-        explicit_frontends_requested = (
-            "num_serve_frontends" in explicit_cli_keys
-            or "num_serve_frontends" in llm_args_extra_dict
-            or "num_serve_frontends" in set_top_level_fields)
         if engine_endpoint is not None:
 
             def _coerce_external_engine_int(name: str, value: object, *,
@@ -2229,33 +2205,28 @@ def serve(
                     "Multiple gRPC frontends require --grpc-protocol openengine."
                 )
 
-            # gRPC mode: launch gRPC server instead of OpenAI HTTP server
-            # Check for unsupported arguments that are silently ignored in gRPC mode
-            unsupported_args = {
-                "tool_parser":
-                tool_parser,
-                "middleware":
-                middleware if middleware else None,
-                "chat_template":
-                chat_template,
-                "allow_request_chat_template":
-                allow_request_chat_template
-                if allow_request_chat_template else None,
-                "enable_prompt_embeds":
-                enable_prompt_embeds if enable_prompt_embeds else None,
-                "metadata_server_config_file":
-                metadata_server_config_file,
-                "server_role":
-                server_role,
-                "disagg_cluster_config":
-                disagg_cluster_config,
-            }
-            for name, value in unsupported_args.items():
-                if value is not None:
-                    raise ConfigInputError(
-                        f"Argument '{name}' is not supported when running in gRPC mode. "
-                        f"The gRPC server is designed for use with external routers that handle "
-                        f"these features (e.g., tool parsing, chat templates).")
+            # gRPC mode: launch gRPC server instead of OpenAI HTTP server.
+            # Reject the HTTP-only options the gRPC server would silently
+            # ignore; which ones is declared in serve_cli/_serve_options.py.
+            unsupported = first_unsupported_grpc_option(
+                grpc_protocol, {
+                    "tool_parser": tool_parser,
+                    "middleware": middleware,
+                    "chat_template": chat_template,
+                    "allow_request_chat_template": allow_request_chat_template,
+                    "enable_prompt_embeds": enable_prompt_embeds,
+                    "metadata_server_config_file": metadata_server_config_file,
+                    "server_role": server_role,
+                    "disagg_cluster_config": disagg_cluster_config,
+                    "media_io_kwargs": media_io_kwargs,
+                    "num_input_processor_workers": num_input_processor_workers,
+                    "num_media_load_workers": num_media_load_workers,
+                })
+            if unsupported is not None:
+                raise ConfigInputError(
+                    f"Argument '{unsupported}' is not supported when running in gRPC mode. "
+                    f"The gRPC server is designed for use with external routers that handle "
+                    f"these features (e.g., tool parsing, chat templates).")
             if internal_disagg_auth_key is not None:
                 _set_rank_info_auth_key(
                     llm_args, internal_disagg_auth_key.encode("utf-8"))
@@ -2539,12 +2510,15 @@ def serve_encoder(
         component="server",
         explicit_cli_telemetry="telemetry" in explicit_cli_keys,
     )
-    extra_allow_request_chat_template = _pop_bool_config_option(
-        encoder_args_extra_dict, "allow_request_chat_template")
-    allow_request_chat_template = (allow_request_chat_template
-                                   or extra_allow_request_chat_template)
-    encoder_args = update_llm_args_with_extra_dict(
-        llm_args, encoder_args_extra_dict, explicit_cli_keys=explicit_cli_keys)
+    resolved = ConfigSources(
+        command="mm_embedding_serve",
+        yaml=encoder_args_extra_dict,
+        cli_llm_args=llm_args,
+        cli_explicit=frozenset(explicit_cli_keys)).resolve()
+    encoder_args = resolved.llm_args
+    allow_request_chat_template = (
+        allow_request_chat_template
+        or resolved.server_yaml["allow_request_chat_template"])
 
     encoder_args = _apply_effective_telemetry_config(encoder_args,
                                                      telemetry=telemetry)
@@ -2599,8 +2573,11 @@ def _prepare_encode_only_llm_args(
         component="server",
         explicit_cli_telemetry="telemetry" in explicit_cli_keys,
     )
-    llm_args = update_llm_args_with_extra_dict(
-        llm_args, extra_dict, explicit_cli_keys=explicit_cli_keys)
+    llm_args = ConfigSources(
+        command=server_name,
+        yaml=extra_dict,
+        cli_llm_args=llm_args,
+        cli_explicit=frozenset(explicit_cli_keys)).resolve().llm_args
     llm_args = _apply_effective_telemetry_config(llm_args, telemetry=telemetry)
 
     effective_tp = llm_args.get("tensor_parallel_size") or 1
