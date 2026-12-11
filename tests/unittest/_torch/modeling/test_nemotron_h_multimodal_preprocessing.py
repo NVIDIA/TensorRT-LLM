@@ -2437,6 +2437,10 @@ class TestFastPathVideoWithExtractedAudio:
         assert typed_ids == [*ids, 501]
         assert typed_extra["multimodal_input"] == extra["multimodal_input"]
         assert extra["multimodal_input"].multimodal_item_run_cu_offsets == [0, 1]
+        # A video without a frame label wrote no part: it is not placed.
+        video = VideoData(video.frames, {**video.metadata, "frames_indices": []}, audio=audio)
+        with pytest.raises(ValueError, match="cannot place"):
+            process({"prompt": "<video>", "multi_modal_data": {"video": [video]}}, None)
 
 
 class TestNemotronEpdEvs:
