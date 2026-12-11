@@ -19,7 +19,15 @@ import torch
 from tensorrt_llm.quantization.mode import QuantAlgo
 from tensorrt_llm.quantization.utils.fp4_utils import nvfp4_scaling_vector_size
 
-from ..._router_index import NoTarget, engine_kv_cache_quant_algo, routes
+from ..._router_index import (
+    NoTarget,
+    _modeling_v2_set_explicitly,
+    engine_kv_cache_quant_algo,
+    routes,
+)
+from .qwen3_5_27b_fp8__sm_120__tp4 import claim as _fp8_tp4_claim
+from .qwen3_5_27b_fp8__sm_120__tp4.options import OPTIONS_KEY as _FP8_TP4_OPTIONS_KEY
+from .qwen3_5_27b_fp8__sm_120__tp4.options import options_of as _fp8_tp4_options_of
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.model_config import ModelConfig
@@ -312,10 +320,50 @@ def route(
         # fmt: on
         return ModelingV2Qwen3827BNvfp4Sm120Tp1
 
+    # Qwen3.5/3.6-27B-FP8 (128x128 block scales) on four sm120 GPUs, tp4, with or without MTP.
+    if (
+        compute_capability == (12, 0)
+        and shape == _TEXT_SHAPE
+        and _fp8_tp4_claim.fp8_block_scales_recipe(model_config)
+    ):
+        # An explicit request is never dropped silently: bad options raise ValueError, and a
+        # deployment the target declines below raises instead of falling back.
+        options = _fp8_tp4_options_of(pretrained_config)
+        try:
+            _fp8_tp4_claim.check_topology(model_config)
+            _fp8_tp4_claim.check_speculative(spec_config)
+            if options is not None and options.draft_vocab_file and spec_config is None:
+                raise ValueError("draft_vocab_file needs MTP speculative decoding")
+            _check_layer_pattern(text)
+            _check_text_config(text)
+            _check_rope(text)
+            _check_runtime(model_config, llm_args)
+            _fp8_tp4_claim.check_engine(model_config, llm_args)
+        except NoTarget as why:
+            if options is not None:
+                raise ValueError(
+                    f"{_FP8_TP4_OPTIONS_KEY} is set but the qwen3_5_27b_fp8__sm_120__tp4 "
+                    f"target does not claim this deployment: {why}"
+                ) from None
+            raise
+        if options is not None and not _modeling_v2_set_explicitly(llm_args):
+            raise ValueError(
+                f"{_FP8_TP4_OPTIONS_KEY} needs modeling_v2='auto' or 'require' set explicitly; "
+                "the target is otherwise not built"
+            )
+
+        # fmt: off
+        # isort: off
+        from .qwen3_5_27b_fp8__sm_120__tp4.modeling import ModelingV2Qwen3527BFp8Sm120Tp4
+        # isort: on
+        # fmt: on
+        return ModelingV2Qwen3527BFp8Sm120Tp4
+
     raise NoTarget(
         f"compute capability {compute_capability}, text shape {shape}, "
         f"{'the' if recipe else 'not the'} FP8/NVFP4 MIXED_PRECISION recipe, "
         f"{mapping.world_size} ranks, speculative decoding "
         f"{spec_config.spec_dec_mode.name if spec_config is not None else 'off'}; "
-        "the one qwen3_5 target is Qwen3.8-27B-NVFP4 on sm120, tp1, without speculative decoding"
+        "the qwen3_5 targets are Qwen3.8-27B-NVFP4 on sm120 tp1 without speculative decoding, "
+        "and Qwen3.5/3.6-27B-FP8 on sm120 tp4 (qwen3_5_27b_fp8__sm_120__tp4)"
     )
