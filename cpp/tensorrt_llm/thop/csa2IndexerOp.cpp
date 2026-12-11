@@ -148,11 +148,13 @@ void csa2CandBucketedTopkSm103(
 }
 
 std::optional<at::Tensor> csa2SparsePagedMqaLogitsSm103(at::Tensor const& q, at::Tensor const& scales,
-    at::Tensor const& pages, at::Tensor const& weights, at::Tensor const& schedule, int64_t blocks, bool enablePdl)
+    at::Tensor const& pages, at::Tensor const& weights, at::Tensor const& schedule, int64_t blocks, int64_t numSms,
+    bool enablePdl)
 {
     TORCH_CHECK(q.is_cuda(), "csa2_fp4_paged_sparse_mqa_logits_sm103 requires CUDA inputs");
     c10::cuda::CUDAGuard const guard(q.device());
-    if (!csa2::sparsePagedMqaSupported())
+    if (!csa2::sparsePagedMqaSupported() || (numSms != 148 && numSms != 152)
+        || numSms > at::cuda::getCurrentDeviceProperties()->multiProcessorCount)
     {
         return std::nullopt;
     }
@@ -177,14 +179,16 @@ std::optional<at::Tensor> csa2SparsePagedMqaLogitsSm103(at::Tensor const& q, at:
         "csa2_fp4_paged_sparse_mqa_logits_sm103: expected aligned BF16 weights [rows, 32]");
     TORCH_CHECK(blocks > 0 && blocks <= 2048 && blocks % 4 == 0,
         "csa2_fp4_paged_sparse_mqa_logits_sm103: expected 1..2048 sparse blocks, in multiples of four");
-    // DeepGEMM's metadata allocation, whose schedule was built with 152 SMs and 640-token splits.
+    // DeepGEMM's metadata allocation for 640-token splits. The device also checks its header.
     auto const maxSplits = rows * ((blocks + 79) / 80);
-    auto const maxEntries
-        = ((maxSplits + csa2::kSparsePagedMqaSms - 1) / csa2::kSparsePagedMqaSms) * csa2::kSparsePagedMqaSms;
+    auto const maxEntries = ((maxSplits + numSms - 1) / numSms) * numSms;
     TORCH_CHECK(schedule.device() == q.device() && schedule.scalar_type() == at::kByte && schedule.dim() == 1
-            && schedule.is_contiguous() && isAlignedPtr(schedule.data_ptr(), 16)
-            && schedule.numel() == 16 + maxSplits * (16 + 80 * 8) + maxEntries * 16,
+            && schedule.is_contiguous() && isAlignedPtr(schedule.data_ptr(), 16),
         "csa2_fp4_paged_sparse_mqa_logits_sm103: expected matching DeepGEMM paged schedule");
+    if (schedule.numel() != 16 + maxSplits * (16 + 80 * 8) + maxEntries * 16)
+    {
+        return std::nullopt;
+    }
     auto const width = blocks * 8;
     auto const stride = (width + 511) / 512 * 512;
     auto logits = at::empty({rows, stride}, q.options().dtype(at::kBFloat16));
@@ -194,8 +198,8 @@ std::optional<at::Tensor> csa2SparsePagedMqaLogitsSm103(at::Tensor const& q, at:
             static_cast<uint16_t const*>(weights.data_ptr()), pages.data_ptr<uint8_t>(), schedule.data_ptr<uint8_t>(),
             static_cast<uint16_t*>(logits.data_ptr()), static_cast<uint32_t*>(counter.data_ptr()),
             static_cast<int32_t>(rows), static_cast<int32_t>(stride), static_cast<int32_t>(pages.stride(0)),
-            weights.stride(0), enablePdl},
-        at::cuda::getCurrentCUDAStream(q.get_device()));
+            static_cast<int32_t>(blocks), weights.stride(0), enablePdl},
+        static_cast<int32_t>(numSms), at::cuda::getCurrentCUDAStream(q.get_device()));
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     return logits.narrow(1, 0, width);
 }
@@ -709,7 +713,7 @@ TORCH_LIBRARY_FRAGMENT(trtllm, m)
         "bool enable_pdl) -> ()");
     m.def(
         "csa2_fp4_paged_sparse_mqa_logits_sm103(Tensor q, Tensor scales, Tensor pages, Tensor weights, "
-        "Tensor schedule, int blocks, bool enable_pdl) -> Tensor?");
+        "Tensor schedule, int blocks, int num_sms, bool enable_pdl) -> Tensor?");
     m.def(
         "csa2_sparse_topk_blocks_sm103(Tensor logits, Tensor counts, Tensor sparse_blocks, Tensor(a!) output, "
         "bool enable_pdl) -> ()");

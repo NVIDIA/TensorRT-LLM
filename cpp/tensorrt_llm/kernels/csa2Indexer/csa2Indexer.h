@@ -89,8 +89,6 @@ struct CandBucketedTopkParams
 //! Select exact FP32 Top-K over backed, visible columns, in ascending column order.
 void runCandBucketedTopk(CandBucketedTopkParams const& params, cudaStream_t stream);
 
-constexpr int kSparsePagedMqaSms = 152;
-
 struct SparsePagedMqaParams
 {
     uint8_t const* q;
@@ -103,6 +101,7 @@ struct SparsePagedMqaParams
     int32_t rows;
     int32_t logitsStride;
     int32_t pageStride;
+    int32_t blocks;
     int64_t weightStride;
     bool enablePdl;
 };
@@ -111,7 +110,7 @@ struct SparsePagedMqaParams
 bool sparsePagedMqaSupported();
 
 //! Score an existing DeepGEMM schedule without changing the MMA or reduction.
-void runSparsePagedMqa(SparsePagedMqaParams const& params, cudaStream_t stream);
+void runSparsePagedMqa(SparsePagedMqaParams const& params, int32_t numSms, cudaStream_t stream);
 
 struct SparseTopkBlocksParams
 {

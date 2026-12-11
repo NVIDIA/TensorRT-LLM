@@ -37,6 +37,7 @@ def try_fp4_paged_sparse_mqa_logits(
     from tensorrt_llm.deep_gemm import get_num_sms
 
     with torch.cuda.device(q.device):
-        if get_num_sms() != 152:
-            return None
-    return op(q, scales, pages, weights, schedule, blocks, get_env_enable_pdl())
+        num_sms = get_num_sms()
+    if num_sms not in (148, 152):
+        return None
+    return op(q, scales, pages, weights, schedule, blocks, num_sms, get_env_enable_pdl())

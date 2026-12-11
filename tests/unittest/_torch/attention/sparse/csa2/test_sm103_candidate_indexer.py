@@ -5,11 +5,16 @@ import pytest
 import torch
 
 from tensorrt_llm._torch.attention.backends.sparse.csa2.decode_select import fused_decode_select_
+from tensorrt_llm._torch.attention.backends.sparse.csa2.indexer import CSA2Indexer
+from tensorrt_llm._torch.attention.backends.sparse.csa2.params import CSA2Layout
 from tensorrt_llm._torch.attention.backends.sparse.csa2.quantization import (
     pack_index_queries_split,
     pack_rows,
 )
-from tensorrt_llm._torch.attention.backends.sparse.csa2.sm103_support import sm103_indexer_supported
+from tensorrt_llm._torch.attention.backends.sparse.csa2.sm103_support import (
+    DISABLE_SM103_INDEXER_ENV,
+    sm103_indexer_supported,
+)
 from tensorrt_llm._torch.attention.kernels.blackwell.paged_mqa_logits import (
     cand_bucketed_topk,
     fp4_paged_sparse_mqa_logits,
@@ -17,9 +22,11 @@ from tensorrt_llm._torch.attention.kernels.blackwell.paged_mqa_logits import (
 
 
 @pytest.fixture
-def sm103():
-    if not sm103_indexer_supported():
-        pytest.skip("Requires GB300 and the SM103 CSA2 kernels")
+def sm103(monkeypatch):
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 3):
+        pytest.skip("Requires SM103")
+    monkeypatch.delenv(DISABLE_SM103_INDEXER_ENV, raising=False)
+    assert sm103_indexer_supported()
 
 
 @torch.inference_mode()
@@ -43,6 +50,12 @@ def test_candidate_bucketed_topk_graph(sm103, monkeypatch):
         return ran
 
     monkeypatch.setattr(cand_bucketed_topk, "try_cand_bucketed_topk_", dispatch)
+    # The CuTe selector only needs flags for the visible prefix.
+    short_visible = torch.full_like(visible[:1], 64)
+    fused_decode_select_(logits[:1], valid[:1, :1], short_visible, out[:1], 64)
+    assert calls.pop() is False
+    torch.testing.assert_close(out[0, :64], torch.arange(64, device=device, dtype=torch.int32))
+    assert (out[0, 64:] == -1).all()
     fused_decode_select_(logits, valid, visible, out, 64)
     assert calls == [True]
     graph = torch.cuda.CUDAGraph()
@@ -64,16 +77,14 @@ def test_candidate_bucketed_topk_graph(sm103, monkeypatch):
         torch.testing.assert_close(out, expected, rtol=0, atol=0)
 
 
+@pytest.mark.parametrize("enable_pdl", ["0", "1"])
 @torch.inference_mode()
-def test_fp4_paged_sparse_mqa_logits_graph(sm103):
-    from tensorrt_llm.deep_gemm import (
-        fp8_fp4_paged_sparse_mqa_logits,
-        get_num_sms,
-        get_paged_sparse_mqa_logits_metadata,
-    )
+def test_fp4_paged_sparse_mqa_logits_graph(sm103, monkeypatch, enable_pdl):
+    from tensorrt_llm.deep_gemm import get_num_sms, get_paged_sparse_mqa_logits_metadata
 
-    if get_num_sms() != 152:
-        pytest.skip("Requires the full SM103 sparse schedule")
+    monkeypatch.setenv("TRTLLM_ENABLE_PDL", enable_pdl)
+    num_sms = get_num_sms()
+    assert num_sms in (148, 152)
     torch.manual_seed(103)
     device = "cuda"
     rows, blocks, page_rows, sparse_block = 1025, 256, 64, 8
@@ -96,32 +107,47 @@ def test_fp4_paged_sparse_mqa_logits_graph(sm103):
     counts = torch.full((rows,), blocks * sparse_block, device=device, dtype=torch.int32)
     counts[:7] = torch.tensor([0, 1, 7, 64, 639, 640, 641], device=device, dtype=torch.int32)
     cols = torch.arange(blocks * sparse_block, device=device)
+    positions = cols.to(torch.int32).expand(rows, -1).contiguous()
+    layout = CSA2Layout((1, 1), (0,), (0, 1), 0, candidate_topk_blocks=blocks)
+    indexer = CSA2Indexer(layout, 1, 32, 128)
+    native_calls = []
+    native_score = fp4_paged_sparse_mqa_logits.try_fp4_paged_sparse_mqa_logits
 
-    def score(native):
+    def dispatch(*args):
+        out = native_score(*args)
+        native_calls.append(out is not None)
+        return out
+
+    monkeypatch.setattr(fp4_paged_sparse_mqa_logits, "try_fp4_paged_sparse_mqa_logits", dispatch)
+
+    def score():
         schedule = get_paged_sparse_mqa_logits_metadata(
             counts, table, requests, page_rows, ids, q.dtype, sparse_block
         )
-        if native:
-            out = fp4_paged_sparse_mqa_logits.try_fp4_paged_sparse_mqa_logits(
-                q, scales, pages, weights, schedule, blocks, sparse_block
-            )
-            assert out is not None
-            return out
-        return fp8_fp4_paged_sparse_mqa_logits(
-            (q.unsqueeze(1), scales.unsqueeze(1)), pages, weights, schedule, blocks, sparse_block
+        logits = indexer._sparse_candidate_logits(
+            q, scales, weights, ids, paged=(pages, table, counts, requests, schedule)
         )
+        output = torch.empty((rows, layout.index_topk), device=device, dtype=torch.int32)
+        return logits, indexer._select_mapped_logits(logits, positions, output, counts, False)
 
-    expected, actual = score(False), score(True)
-    mask = cols[None, :] < counts[:, None]
-    assert torch.equal(actual[mask].view(torch.int16), expected[mask].view(torch.int16))
+    def check(actual, selected):
+        with monkeypatch.context() as disabled:
+            disabled.setenv(DISABLE_SM103_INDEXER_ENV, "1")
+            expected, expected_selected = score()
+        mask = cols[None, :] < counts[:, None]
+        assert torch.equal(actual[mask].view(torch.int16), expected[mask].view(torch.int16))
+        assert torch.equal(selected, expected_selected)
+
+    check(*score())
+    assert native_calls == [True, False]
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        actual = score(True)
+        weights.neg_()
+        actual, selected = score()
+    assert native_calls[-1] is True
     for replay in range(2):
         if replay:
             table.copy_(table.roll(1, 1))
             counts[::3] = 129
         graph.replay()
-        expected = score(False)
-        mask = cols[None, :] < counts[:, None]
-        assert torch.equal(actual[mask].view(torch.int16), expected[mask].view(torch.int16))
+        check(actual, selected)

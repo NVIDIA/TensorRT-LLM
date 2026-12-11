@@ -22,6 +22,7 @@ def try_cand_bucketed_topk_(
         or page_rows != 64
         or not 1024 <= logits.shape[1] <= 16384
         or logits.shape[1] % 4
+        or valid_pages.shape[1] < (logits.shape[1] + page_rows - 1) // page_rows
         or not sm103_indexer_supported(logits.device)
     ):
         return False

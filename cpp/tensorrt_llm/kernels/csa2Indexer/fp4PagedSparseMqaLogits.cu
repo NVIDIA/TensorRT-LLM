@@ -43,14 +43,15 @@ using namespace deep_gemm::layout::sparse_mqa_logits;
 constexpr int kThreads = get_num_threads(5);
 constexpr int kSmemBytes = sizeof(SharedStorage<kBlockQ, 8, 640, 2, 5, 5, Qk>);
 
+template <int kNumSms>
 __global__ __launch_bounds__(kThreads, 1) void fp4PagedSparseMqaLogits(SparsePagedMqaParams const __grid_constant__ a,
     CUtensorMap const __grid_constant__ q, CUtensorMap const __grid_constant__ scales,
     CUtensorMap const __grid_constant__ weights)
 {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1030
-    deep_gemm::sm100_sparse_mqa_logits_core_impl<8, 2, 5, 5, 5, kSparsePagedMqaSms, kBlockQ, false, Qk, KvAccessor,
-        true>(a.logitsStride, reinterpret_cast<nv_bfloat16*>(a.logits), a.schedule, q, scales, weights,
-        KvAccessor(a.pages, a.pageStride), a.tailCursor);
+    deep_gemm::sm100_sparse_mqa_logits_core_impl<8, 2, 5, 5, 5, kNumSms, kBlockQ, false, Qk, KvAccessor, true>(
+        a.logitsStride, reinterpret_cast<nv_bfloat16*>(a.logits), a.schedule, q, scales, weights,
+        KvAccessor(a.pages, a.pageStride), a.tailCursor, a.blocks);
 #else
     __trap();
 #endif
@@ -70,6 +71,31 @@ CUtensorMap makeMap(void const* address, CUtensorMapDataType dtype, uint64_t col
     return map;
 }
 
+template <int kNumSms>
+void launchSparsePagedMqa(SparsePagedMqaParams const& params, cudaStream_t stream)
+{
+    static std::array<std::atomic<bool>, 64> configured{};
+    int const device = common::getDevice();
+    bool const cachedDevice = device >= 0 && device < static_cast<int>(configured.size());
+    if (!cachedDevice || !configured[device].load(std::memory_order_acquire))
+    {
+        TLLM_CUDA_CHECK(cudaFuncSetAttribute(
+            fp4PagedSparseMqaLogits<kNumSms>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemBytes));
+        if (cachedDevice)
+        {
+            configured[device].store(true, std::memory_order_release);
+        }
+    }
+    auto const q = makeMap(params.q, CU_TENSOR_MAP_DATA_TYPE_16U4_ALIGN8B, kHeadDim,
+        static_cast<uint64_t>(params.rows) * kNumHeads, kHeadDim / 2, kBlockQ * kNumHeads, CU_TENSOR_MAP_SWIZZLE_64B);
+    auto const scales = makeMap(params.scales, CU_TENSOR_MAP_DATA_TYPE_INT32, kNumHeads, params.rows,
+        kNumHeads * sizeof(int32_t), kBlockQ, CU_TENSOR_MAP_SWIZZLE_NONE);
+    auto const weights = makeMap(params.weights, CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, kNumHeads, params.rows,
+        params.weightStride * sizeof(uint16_t), kBlockQ, CU_TENSOR_MAP_SWIZZLE_NONE);
+    common::launchWithPdl("fp4_paged_sparse_mqa_logits", params.enablePdl, fp4PagedSparseMqaLogits<kNumSms>,
+        dim3(kNumSms), dim3(kThreads), kSmemBytes, stream, params, q, scales, weights);
+}
+
 } // namespace
 #endif
 
@@ -82,29 +108,17 @@ bool sparsePagedMqaSupported()
 #endif
 }
 
-void runSparsePagedMqa(SparsePagedMqaParams const& params, cudaStream_t stream)
+void runSparsePagedMqa(SparsePagedMqaParams const& params, int32_t numSms, cudaStream_t stream)
 {
 #if defined(TRTLLM_CSA2_SPARSE_MQA) && !defined(PLACEHOLDER_KERNELS)
-    static std::array<std::atomic<bool>, 64> configured{};
-    int const device = common::getDevice();
-    bool const cachedDevice = device >= 0 && device < static_cast<int>(configured.size());
-    if (!cachedDevice || !configured[device].load(std::memory_order_acquire))
+    if (numSms == 148)
     {
-        TLLM_CUDA_CHECK(
-            cudaFuncSetAttribute(fp4PagedSparseMqaLogits, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemBytes));
-        if (cachedDevice)
-        {
-            configured[device].store(true, std::memory_order_release);
-        }
+        launchSparsePagedMqa<148>(params, stream);
     }
-    auto const q = makeMap(params.q, CU_TENSOR_MAP_DATA_TYPE_16U4_ALIGN8B, kHeadDim,
-        static_cast<uint64_t>(params.rows) * kNumHeads, kHeadDim / 2, kBlockQ * kNumHeads, CU_TENSOR_MAP_SWIZZLE_64B);
-    auto const scales = makeMap(params.scales, CU_TENSOR_MAP_DATA_TYPE_INT32, kNumHeads, params.rows,
-        kNumHeads * sizeof(int32_t), kBlockQ, CU_TENSOR_MAP_SWIZZLE_NONE);
-    auto const weights = makeMap(params.weights, CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, kNumHeads, params.rows,
-        params.weightStride * sizeof(uint16_t), kBlockQ, CU_TENSOR_MAP_SWIZZLE_NONE);
-    common::launchWithPdl("fp4_paged_sparse_mqa_logits", params.enablePdl, fp4PagedSparseMqaLogits,
-        dim3(kSparsePagedMqaSms), dim3(kThreads), kSmemBytes, stream, params, q, scales, weights);
+    else
+    {
+        launchSparsePagedMqa<152>(params, stream);
+    }
 #else
     TLLM_THROW("fp4_paged_sparse_mqa_logits requires an sm_103a build with DeepGEMM");
 #endif
