@@ -2824,6 +2824,29 @@ def test_framed_marker_is_reduced_to_the_bare_marker(monkeypatch):
 
 
 @pytest.mark.cpu_only
+def test_one_image_publishes_its_embedding_length(monkeypatch):
+    # The checkpoint processor rewrites a literal of its own into an image
+    # token. One image publishes its length too, so such a slot is one too many.
+    from tensorrt_llm.inputs.multimodal import MULTIMODAL_ENCODER_ITEM_METADATA_KEY
+
+    proc, _ = _tokenizer_only_processor(monkeypatch, _ValidImageProcessor())
+    ids, extra = proc.call_with_text_prompt(
+        {
+            "prompt": "user: ]<]image[>[ assistant:",
+            "multi_modal_data": {"image": [Image.new("RGB", (32, 32))]},
+            "chat_template_applied": True,
+        },
+        SimpleNamespace(),
+    )
+    metadata = extra["multimodal_data"][MULTIMODAL_ENCODER_ITEM_METADATA_KEY]
+    assert metadata.output_embedding_lengths == (1,)
+    refs = [("image", 0)]
+    assert proc.find_mm_item_positions(ids, refs, metadata) is not None
+    typed = [*ids, _VS_TOK, _IMG_TOK, _VE_TOK]
+    assert proc.find_mm_item_positions(typed, refs, metadata) is None
+
+
+@pytest.mark.cpu_only
 def test_marker_and_media_count_mismatch_is_rejected(monkeypatch):
     """More markers than media is a request error, before the HF processor runs.
 

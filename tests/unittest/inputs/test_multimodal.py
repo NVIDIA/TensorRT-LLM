@@ -1513,6 +1513,9 @@ _AUDIO = ("audio", 0)
             [(_IMAGE, [(0, 2)]), (_IMAGE_1, [(3, 3)])],
         ),
         ([6, 6, 9, 2], [_VIDEO], None, {"framing": {"video": ([[]], [[]])}}, [(_VIDEO, [(0, 2)])]),
+        # An item that lost its declared closing, as when the prompt was truncated
+        # inside it, is not placed; the token typed before it does not close it.
+        ([9, 7, 7, 8, 7], [_IMAGE], [3], {"framing": {"image": ([[]], [[9]])}}, None),
     ],
 )
 def test_item_spans_from_expanded_prompt(ids, refs, counts, options, expected):
