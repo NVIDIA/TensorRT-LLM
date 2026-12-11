@@ -1914,3 +1914,50 @@ def test_a_paced_receive_rings_when_its_admission_fence_completes(monkeypatch) -
     h.coordinator.receive_gen_init([request])
 
     assert rung_after == [fence]
+
+
+def test_a_receive_whose_fence_cannot_ring_is_polled_until_it_is_published(monkeypatch) -> None:
+    """A receive published only after its admission fence asks the doorbell to ring once the fence
+    completes. Where that cannot start (no thread left for the fence helper), the admission stands
+    all the same: the receive is work that only polling advances, so the pace keeps the fixed 1 ms
+    sleep until a poll finds its fence done and publishes it, and the pace after that parks again.
+    The failure is logged once. Fail-before: receive_gen_init raised, which ended the executor
+    loop."""
+    for name in ("TRTLLM_DISABLE_KV_CACHE_TRANSFER_OVERLAP", "TRTLLM_DISAGG_BENCHMARK_GEN_ONLY"):
+        monkeypatch.delenv(name, raising=False)
+
+    def cannot_start(fence):
+        raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(coordinator_module.TRANSFER_PROGRESS, "ring_after", cannot_start)
+    logger = Mock()
+    monkeypatch.setattr(coordinator_module, "logger", logger)
+    h, waits, sleeps = _paced_harness(
+        monkeypatch, kv_transfer_timeout_ms=None, defer_unready_gen_receives=True
+    )
+    fences = {7: Mock(), 8: Mock()}
+    for fence in fences.values():
+        fence.query.return_value = False
+    h.kv_cache_manager.take_disagg_receive_ready = Mock(
+        side_effect=lambda req: fences[req.py_request_id]
+    )
+    requests = [
+        _Request(rid, is_context_only_request=False, state=LlmRequestState.DISAGG_GENERATION_INIT)
+        for rid in fences
+    ]
+    h.active.extend(requests)
+
+    h.coordinator.receive_gen_init(requests)
+    for request in requests:
+        request.is_disagg_generation_transmission_in_progress = True  # as its state now reads
+    h.coordinator.pace_idle()
+
+    assert (waits, sleeps) == ([], [0.001])
+    assert logger.warning.call_count == 1
+    for rid, fence in fences.items():
+        fence.query.return_value = True
+        h.coordinator.poll_gen_transfers()
+        assert f"request_and_receive_async:{rid}" in h.transceiver.call_log
+        h.coordinator.pace_idle()
+    # Request 8 still waited for its poll after request 7's; then the pace parked.
+    assert (waits, sleeps) == ([None], [0.001, 0.001])
