@@ -189,7 +189,11 @@ participating MPI rank through the launcher's normal environment mechanism:
     from, which is the leader's own card's address when it binds inside that
     card's VRF, else the source address the kernel's route lookup gives for
     a TCP connection to the follower (policy routing included, a rule that
-    selects by protocol too). That first lookup carries no destination port,
+    selects by protocol too). Such a route can leave through another device
+    than the one that holds its source address (a rule or a route's
+    preferred source can name another device's address): that device is
+    judged by the same rules, and a refusal of either device refuses the
+    connection. That first lookup carries no destination port,
     since the follower's socket has none yet; before it dials, the leader
     looks up the route again with the port the follower's listener took, so a
     rule that selects by port applies too. A kernel before Linux

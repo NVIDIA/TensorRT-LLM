@@ -49,11 +49,12 @@ A completed exchange flushes each sending channel before it closes it:
 destroying a queue pair drops sends the NIC has not finished.
 
 A TCP channel's notices never take a front-end, management or storage path:
-the network device that holds a follower's address, and the one that holds the
-address the leader's connection to it leaves from, must meet none of NIQL's
-never rules (``niql_remote_path_rules``: a default route, a mounted network file
-system's server reached through it, or a name in LNet's networks), as an RDMA
-card must not. An address NIQL cannot judge, IPv6 included, is refused. An
+the network device that holds a follower's address, the one that holds the
+address the leader's connection to it leaves from, and the one that
+connection's route leaves through must meet none of NIQL's never rules
+(``niql_remote_path_rules`` and ``niql_remote_netdev_rules``: a default route,
+a mounted network file system's server reached through it, or a name in
+LNet's networks), as an RDMA card must not. An address NIQL cannot judge, IPv6 included, is refused. An
 operator may allow the front end, a device that carries a default route and is
 not LNet's (``refused_path``'s ``allow_frontend``).
 """
@@ -114,6 +115,14 @@ def _interface_addresses() -> dict[str, str]:
 NEVER_RULES = ("default-route", "storage", "lnet")
 UNCHECKED = "unchecked"
 _NEVER_FLAGS = ((0x10, "default-route"), (0x20, "storage"), (0x40, "lnet"), (0x10000, UNCHECKED))
+
+
+class _Egress(ctypes.Structure):
+    """``niql_remote_egress`` (niql_remote.h, ABI 2.6): a TCP route's source and output device."""
+
+    _fields_ = [("size", ctypes.c_uint32), ("src", ctypes.c_char * 16), ("dev", ctypes.c_char * 16)]
+
+
 _PATH_SIGNATURES = {
     # name: (restype, argtypes, releases the GIL): /proc reads and a route lookup, at setup only.
     "niql_remote_path_rules": (
@@ -127,11 +136,18 @@ _PATH_SIGNATURES = {
         ],
         True,
     ),
-    # NIQL ABI 2.1: the kernel's route for TCP, by protocol and port (and a device); 1 on a
-    # kernel before 4.17, which NIQL answers as niql_remote_egress_addr's UDP query does.
-    "niql_remote_egress_tcp": (
+    # NIQL ABI 2.6: a network device's never rules, by its name.
+    "niql_remote_netdev_rules": (
         ctypes.c_int32,
-        [ctypes.c_char_p, ctypes.c_uint16, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_size_t],
+        [ctypes.c_char_p, ctypes.c_char_p, ctypes.POINTER(ctypes.c_uint32)],
+        True,
+    ),
+    # NIQL ABI 2.6: the kernel's route for TCP, by protocol and port (and a device), with the
+    # device it leaves through; 1 on a kernel before 4.17, which NIQL answers with the route for
+    # the destination alone.
+    "niql_remote_egress_route": (
+        ctypes.c_int32,
+        [ctypes.c_char_p, ctypes.c_uint16, ctypes.c_char_p, ctypes.POINTER(_Egress)],
         True,
     ),
 }
@@ -181,39 +197,78 @@ def path_rules(address: str, sys_root: str | None = None) -> tuple[str, tuple[st
     return netdev.value.decode(), tuple(name for bit, name in _NEVER_FLAGS if flags.value & bit)
 
 
-def egress_address(peer: str, port: int = 0, oif: str | None = None) -> str:
-    """The IPv4 source address the kernel picks for a TCP connection to ``peer``.
+def netdev_rules(netdev: str, sys_root: str | None = None) -> tuple[str, ...]:
+    """The never rules the network device ``netdev`` meets, judged by its name.
 
-    NIQL's ``niql_remote_egress_tcp``: the kernel's route lookup for TCP to
+    NIQL's ``niql_remote_netdev_rules``: the rules :func:`path_rules` applies to
+    the device it finds for an address, for a device named directly, such as
+    the one a route leaves through (:func:`egress_address`), which need not hold
+    an address. NIQL judges both with the same code, so the two agree on a
+    device.
+
+    Args:
+        netdev: A network device's name.
+        sys_root: A root for the ``/proc`` and ``/sys`` reads (tests), as for
+            :func:`path_rules`.
+
+    Returns:
+        The rules it meets in ``NEVER_RULES`` order, then ``UNCHECKED`` when a
+        storage check that concerns it could not run.
+
+    Raises:
+        OSError: The helper cannot be loaded (:func:`remote_library`), or this
+            host has no network device of that name (``ENODEV``).
+    """
+    lib = remote_library()
+    flags = ctypes.c_uint32(0)
+    _check(
+        lib.netdev_rules(
+            None if sys_root is None else sys_root.encode(), netdev.encode(), ctypes.byref(flags)
+        ),
+        "niql_remote_netdev_rules",
+    )
+    return tuple(name for bit, name in _NEVER_FLAGS if flags.value & bit)
+
+
+def egress_address(peer: str, port: int = 0, oif: str | None = None) -> tuple[str, str]:
+    """The IPv4 source address the kernel picks for a TCP connection to ``peer``, and its device.
+
+    NIQL's ``niql_remote_egress_route``: the kernel's route lookup for TCP to
     ``peer`` (and ``port``, 0 for none; through the network device ``oif`` when
     given), policy routing included, so a rule that selects by protocol or port
-    applies too. A kernel before Linux 4.17 cannot look up a route by protocol
-    and port: NIQL then answers as a connected UDP socket's local address would
-    (``niql_remote_egress_addr``), and the first such answer is logged.
+    applies too. The device is the one the route leaves through, which need not
+    hold the source address: a rule or a route's preferred source can name
+    another device's address. A kernel before Linux 4.17 cannot look up a route
+    by protocol and port: NIQL then answers with the route for the destination
+    alone, which a connected UDP socket's local address follows, and the first
+    such answer is logged.
+
+    Returns:
+        ``(source, device)``.
 
     Raises:
         OSError: The helper cannot be loaded (:func:`remote_library`), ``oif``
             is not a network device (``ENODEV``), or no route reaches ``peer``.
     """
     lib = remote_library()
-    source = ctypes.create_string_buffer(64)
-    found = lib.egress_tcp(
-        peer.encode(), port, None if oif is None else oif.encode(), source, len(source)
+    out = _Egress(size=ctypes.sizeof(_Egress))
+    found = lib.egress_route(
+        peer.encode(), port, None if oif is None else oif.encode(), ctypes.byref(out)
     )
-    _check(found, "niql_remote_egress_tcp")
+    _check(found, "niql_remote_egress_route")
     if found == 1:
         _udp_route_query_noted()
-    return source.value.decode()
+    return out.src.decode(), out.dev.decode()
 
 
 @functools.cache
 def _udp_route_query_noted() -> None:
-    """Log, once per process, that the route screen took the UDP route query's answer."""
+    """Log, once per process, that the route screen took the destination's route alone."""
     from tensorrt_llm.logger import logger
 
     logger.info(
         "MPI idle notification: this kernel cannot route by TCP port (before 4.17); "
-        "the route screen used the UDP route query"
+        "the route screen used the route for the destination alone"
     )
 
 
@@ -272,16 +327,22 @@ def refused_egress(
     It leaves from ``local`` when the socket binds that address (inside its
     VRF), else from the source address the kernel picks for a TCP connection
     to ``peer`` (:func:`egress_address`, by ``port`` and through ``oif`` when
-    given, policy routing included). The device that holds that address is
-    judged as in :func:`refused_path`. A peer this host has no path to is
-    refused as ``no path to <peer> (<errno text>)``.
+    given, policy routing included), through the device that route names. The
+    device that holds the source address is judged as in :func:`refused_path`,
+    and so is the device an unbound connection's route leaves through where it
+    is another one (:func:`netdev_rules`): a refusal of either refuses, naming
+    its device. A peer this host has no path to is refused as ``no path to
+    <peer> (<errno text>)``.
 
     Args:
         egress: Stands in for :func:`egress_address` (tests).
     """
+    device = ""
     try:
-        query = egress or egress_address
-        source = local if local is not None else query(peer, port=port, oif=oif)
+        if local is not None:
+            source = local
+        else:
+            source, device = (egress or egress_address)(peer, port=port, oif=oif)
     except OSError as error:
         if error.errno in (errno.ENETUNREACH, errno.EHOSTUNREACH):
             return f"no path to {peer} ({os.strerror(error.errno)})"
@@ -290,7 +351,14 @@ def refused_egress(
         netdev, rules = path_rules(source, sys_root)
     except OSError as error:
         return _unscreened(error)
-    return _refusal(netdev, rules, allow_frontend)
+    refused = _refusal(netdev, rules, allow_frontend)
+    if refused is not None or not device or device == netdev:
+        return refused
+    try:
+        rules = netdev_rules(device, sys_root)
+    except OSError as error:
+        return f"the route's device {device} is not screened ({error.strerror or error})"
+    return _refusal(device, rules, allow_frontend)
 
 
 def new_key() -> bytes:
@@ -694,6 +762,7 @@ _REMOTE_STRUCTS = (
     ("niql_remote_stats", _Stats),
     ("niql_remote_topo_opts", _TopologyOptions),
     ("niql_remote_topo", _Topology),
+    ("niql_remote_egress", _Egress),
 )
 
 
