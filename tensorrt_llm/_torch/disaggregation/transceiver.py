@@ -63,6 +63,7 @@ from tensorrt_llm._torch.disaggregation.native.transfer import (
     TxSession,
     _validate_rank_info_auth_key,
     agent_recovery_supported,
+    is_standby_worker,
 )
 from tensorrt_llm._torch.disaggregation.orchestration.cancellation import (
     ReceiveCancellation,
@@ -521,6 +522,11 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         rank = self._dist.rank
         logger.info(f"KvCacheTransceiverV2 setup: rank={rank} broadcast instance name (collective)")
         self._instance_name = self._broadcast_instance_name()
+        self._initial_instance_name = self._instance_name
+        self._sleep_epoch = 0
+        self._transport_state: Literal["ready", "prepared", "stopped", "parked", "registering"] = (
+            "ready"
+        )
         logger.info(
             f"KvCacheTransceiverV2 setup: rank={rank} creating TransferWorker "
             "(native NIXL agent init + KV memory registration)"
@@ -552,6 +558,7 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
                 kv_cache_manager=kv_cache_manager,
                 device_id=self._device_id,
                 instance_name=self._instance_name,
+                generation=self._instance_name if is_standby_worker() else "",
                 # Context-only requests are released after KV transfer completes, so many batches
                 # can be in-flight simultaneously. AuxBuffer holds only small CPU metadata, so a
                 # large multiplier is cheap.
@@ -822,6 +829,7 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         endpoints = cast(list, self._dist.allgather(self._transfer_worker.sender_endpoint))
         layer_num = len(self._kv_cache_manager.pp_layers)
         layer_num_per_pp = cast(list, getattr(self._dist, "pp_allgather")(layer_num))
+        self._layer_num_per_pp = layer_num_per_pp
         self._transfer_worker.populate_instance_and_rank_info(
             endpoints=endpoints, layer_num_per_pp=layer_num_per_pp
         )
@@ -877,6 +885,98 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
             lock = threading.Lock()
             self._shutdown_lock = lock
         return lock
+
+    @property
+    def transport_parked(self) -> bool:
+        return self._transport_state == "parked"
+
+    def prepare_sleep(self) -> None:
+        """Run with the executor parked, before any irreversible resource release."""
+        with self._get_shutdown_lock():
+            if self._transport_state != "ready":
+                raise RuntimeError(
+                    f"KV transport cannot prepare sleep from {self._transport_state}"
+                )
+            for rid in list(self._cancelled_receive_fences):
+                if not self._retire_cancelled_receive_fence(rid):
+                    raise RuntimeError(f"Unpublished receive {rid} still owns destination memory")
+            if (
+                self._send_sessions
+                or self._recv_sessions
+                or self._wait_reqs
+                or self._cancelled_gen_receives
+                or self._fatal_gen_admissions
+                or self._receive_cancellation_intents
+                or self._pending_rank_info_admissions
+                or self._rank_info_start_failures
+                or self._gen_deferred_receives
+            ):
+                raise RuntimeError("KV transfers or cancellation fences still await retirement")
+            self._transfer_worker.prepare_sleep()
+            self._transport_state = "prepared"
+
+    def abort_sleep(self) -> None:
+        with self._get_shutdown_lock():
+            if self._transport_state == "prepared":
+                self._transfer_worker.abort_sleep()
+                self._transport_state = "ready"
+
+    def stop_before_kv_unmap(self) -> None:
+        with self._get_shutdown_lock():
+            if self._transport_state != "prepared":
+                raise RuntimeError("KV transport missing PREPARE before unmap")
+            self._transport_state = "stopped"
+            self._context_info_endpoint = ""
+            self._transfer_worker.stop_for_sleep()
+
+    def finish_kv_unmap(self) -> None:
+        with self._get_shutdown_lock():
+            if self._transport_state != "stopped":
+                raise RuntimeError("KV transport must be stopped before deregistration")
+            self._transfer_worker.release_after_kv_unmap()
+            self._transport_state = "parked"
+
+    def rebuild_after_kv_map(self) -> None:
+        """Create a fresh agent identity after all required tags have been restored."""
+        with self._get_shutdown_lock():
+            if not self.transport_parked:
+                raise RuntimeError("KV transport rebuild requires released registrations")
+            self._sleep_epoch += 1
+            # The NIXL agent appends its rank directly to this name.
+            name = f"{self._initial_instance_name}_e{self._sleep_epoch}_"
+            self._transfer_worker = self._transfer_worker.rebuild(name)
+            self._page_table = self._transfer_worker.page_table
+            self._instance_name = name
+            self._transport_state = "registering"
+
+    def wake_endpoints(self) -> tuple[int, str, str, str]:
+        if self._transport_state != "registering":
+            raise RuntimeError("KV transport has no newly registered endpoints")
+        return (
+            self._dist.rank,
+            self._instance_name,
+            self._transfer_worker.sender_endpoint,
+            self._transfer_worker.rank_info_server_endpoint or "",
+        )
+
+    def publish_wake_endpoints(self, records: list[tuple[int, str, str, str]]) -> None:
+        with self._get_shutdown_lock():
+            ordered = sorted(records)
+            if (
+                self._transport_state != "registering"
+                or len(ordered) != self._mapping.world_size
+                or any(
+                    rank != i or name != self._instance_name or not sender
+                    for i, (rank, name, sender, _) in enumerate(ordered)
+                )
+                or not ordered[0][3]
+            ):
+                raise RuntimeError("Incomplete or mismatched KV transport endpoint generation")
+            self._transfer_worker.populate_instance_and_rank_info(
+                [item[2] for item in ordered], self._layer_num_per_pp
+            )
+            self._context_info_endpoint = ordered[0][3]
+            self._transport_state = "ready"
 
     def prepare_shutdown(self) -> None:
         """Retire sessions and stop transfers without deregistering the KV pools."""

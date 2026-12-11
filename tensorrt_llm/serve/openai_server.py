@@ -1495,6 +1495,14 @@ class OpenAIServer(_VideoRoutesMixin):
         # Over-length prompts are detected from the message text because they
         # cross the executor IPC boundary as plain strings (RequestError), so
         # no exception type survives to here.
+        from tensorrt_llm.executor.standby import (ADMISSION_CLOSED,
+                                                   ADMISSION_FAILED)
+        if message == ADMISSION_CLOSED:
+            status_code = HTTPStatus.SERVICE_UNAVAILABLE
+            err_type = "ServiceUnavailableError"
+        elif message == ADMISSION_FAILED:
+            status_code = HTTPStatus.INTERNAL_SERVER_ERROR
+            err_type = "InternalServerError"
         code: Union[int, str] = status_code.value
         if is_context_length_exceeded_message(message):
             code = CONTEXT_LENGTH_EXCEEDED_CODE
@@ -1592,19 +1600,24 @@ class OpenAIServer(_VideoRoutesMixin):
                 "/_resource_governor/ will not be available.")
             self.resource_governor = None
 
+        stream_dependencies = ([Depends(self._check_standby_stream)]
+                               if self._standby_role_configured() else [])
         self.app.add_api_route("/v1/completions",
                                self.openai_completion,
-                               methods=["POST"])
+                               methods=["POST"],
+                               dependencies=stream_dependencies)
         self.app.add_api_route(
             "/v1/chat/completions",
             self.openai_chat if not self.use_harmony else self.chat_harmony,
-            methods=["POST"])
+            methods=["POST"],
+            dependencies=stream_dependencies)
         # Anthropic Messages API adapter (e.g. Claude Code as a client).
         # Not supported together with the harmony chat path (gpt-oss).
         if not self.use_harmony:
             self.app.add_api_route("/v1/messages",
                                    self.anthropic_messages,
-                                   methods=["POST"])
+                                   methods=["POST"],
+                                   dependencies=stream_dependencies)
             # Claude Code calls this before most turns to decide whether to
             # compact its context. Leaving it unregistered 404s every call,
             # which the client cannot act on.
@@ -1633,7 +1646,8 @@ class OpenAIServer(_VideoRoutesMixin):
                                    methods=["GET"])
         self.app.add_api_route("/v1/responses",
                                self.openai_responses,
-                               methods=["POST"])
+                               methods=["POST"],
+                               dependencies=stream_dependencies)
         self.app.add_api_route('/v1/responses/{response_id}',
                                self.openai_responses_get_response,
                                methods=["GET"])
@@ -1717,6 +1731,8 @@ class OpenAIServer(_VideoRoutesMixin):
             route_path = getattr(route, "path", None)
             if route_path is None:
                 raise ValueError("Runtime control route is unavailable.")
+            if route_path == "/standby/{action}":
+                route_path = "/standby/" + raw_request.path_params["action"]
             validate_runtime_control_request(
                 self._runtime_control_api_key,
                 raw_request.method,
@@ -1797,6 +1813,77 @@ class OpenAIServer(_VideoRoutesMixin):
                                self.runtime_memory_status,
                                methods=["GET"],
                                dependencies=dependencies)
+
+        if self._standby_controls_enabled():
+            self.app.add_api_route("/standby/status",
+                                   self.standby_status,
+                                   methods=["GET"],
+                                   dependencies=dependencies)
+            self.app.add_api_route("/standby/{action}",
+                                   self.standby_command,
+                                   methods=["POST"],
+                                   dependencies=dependencies)
+
+    def _dispatch_standby_control(self, action: str, payload: dict) -> dict:
+        if not isinstance(self.generator, LLM):
+            from tensorrt_llm.executor.standby import StandbyDisabledError
+            raise StandbyDisabledError("Standby control requires an LLM.")
+        return self.generator._standby_control(action, payload)
+
+    def _standby_role_configured(self) -> bool:
+        if not isinstance(self.generator, LLM):
+            return False
+        overrides = getattr(self.generator.args, "env_overrides", None) or {}
+        return bool(
+            os.getenv("TRTLLM_STANDBY_ROLE")
+            or overrides.get("TRTLLM_STANDBY_ROLE"))
+
+    def _standby_controls_enabled(self) -> bool:
+        return self._enable_runtime_control_endpoints and self._standby_role_configured(
+        )
+
+    async def _check_standby_stream(self, raw_request: Request) -> None:
+        """Reject new streams while closed, before SSE commits its HTTP headers."""
+        from tensorrt_llm.executor.standby import ADMISSION_CLOSED
+
+        payload = await raw_request.json()
+        if isinstance(payload, dict) and payload.get("stream"):
+            status = await asyncio.to_thread(self._dispatch_standby_control,
+                                             "status", {})
+            if not status["admission_open"]:
+                if status["phase"] == "FAILED":
+                    raise HTTPException(500,
+                                        detail=status["last_error"]
+                                        or "Standby instance failed.")
+                raise HTTPException(503, detail=ADMISSION_CLOSED)
+
+    async def standby_status(self) -> JSONResponse:
+        return await self._standby_response("status", {})
+
+    async def standby_command(self, action: str, payload: dict) -> JSONResponse:
+        from tensorrt_llm.executor.standby import STANDBY_ACTIONS
+        if action not in STANDBY_ACTIONS:
+            return JSONResponse(status_code=404,
+                                content={"error": "Unknown standby action."})
+        return await self._standby_response(action, payload)
+
+    async def _standby_response(self, action: str,
+                                payload: dict) -> JSONResponse:
+        from tensorrt_llm.executor.standby import (StandbyConflictError,
+                                                   StandbyDisabledError)
+        from tensorrt_llm.serve.checkpoint import _PROBE_LOOP
+        binding = _PROBE_LOOP.set(asyncio.get_running_loop())
+        try:
+            result = await asyncio.to_thread(self._dispatch_standby_control,
+                                             action, payload)
+            return JSONResponse(content=result)
+        except (StandbyConflictError, StandbyDisabledError,
+                ValueError) as error:
+            code = (409 if isinstance(error, StandbyConflictError) else
+                    404 if isinstance(error, StandbyDisabledError) else 400)
+            return JSONResponse(status_code=code, content={"error": str(error)})
+        finally:
+            _PROBE_LOOP.reset(binding)
 
     def _register_rl_control_routes(self) -> None:
         if not self._enable_rl_control_endpoints:
@@ -2261,8 +2348,9 @@ class OpenAIServer(_VideoRoutesMixin):
                     logger.error(f"Health generate check response body: {body}")
                 except Exception:
                     pass  # Ignore errors trying to get body details
-                return Response(status_code=500,
-                                content="Generation health check failed")
+                return Response(
+                    status_code=503 if response.status_code == 503 else 500,
+                    content="Generation health check failed")
 
         except Exception as e:
             logger.error(f"Health generate check encountered exception: {e}")
@@ -4612,7 +4700,12 @@ class OpenAIServer(_VideoRoutesMixin):
 
     @staticmethod
     def _runtime_control_error_response(error: Exception) -> JSONResponse:
-        if isinstance(error, ValueError):
+        from tensorrt_llm.executor.standby import StandbyConflictError
+
+        if isinstance(error, StandbyConflictError) or isinstance(
+                getattr(error, "cause", None), StandbyConflictError):
+            status_code = HTTPStatus.CONFLICT
+        elif isinstance(error, ValueError):
             status_code = HTTPStatus.BAD_REQUEST
         elif (isinstance(error, RuntimeError) and
               ("already parked" in str(error) or "while state is" in str(error)

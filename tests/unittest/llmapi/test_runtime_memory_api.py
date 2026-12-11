@@ -425,3 +425,13 @@ def test_runtime_memory_api_requires_sleep_config():
         llm.resume()
     with pytest.raises(ValueError, match="not enabled"):
         llm.get_memory_status()
+
+
+def test_legacy_memory_controls_report_standby_owner_conflict():
+    from tensorrt_llm.executor.rpc.rpc_common import RPCError
+    from tensorrt_llm.executor.standby import StandbyConflictError
+    from tensorrt_llm.serve.openai_server import OpenAIServer
+
+    conflict = StandbyConflictError("Standby owns the runtime memory control boundary.")
+    for error in (conflict, RPCError(str(conflict), cause=conflict)):
+        assert OpenAIServer._runtime_control_error_response(error).status_code == 409

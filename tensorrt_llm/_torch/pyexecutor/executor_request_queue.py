@@ -28,6 +28,7 @@ PROFILE_STOP_REQUEST_ID = -4
 PREFIX_LOAD_COMPLETION_REQUEST_ID = -5
 # Rank 0 asks every rank to vote on draining the current benchmark stage.
 BENCHMARK_STAGE_VOTE_REQUEST_ID = -6
+STANDBY_DRAIN_REQUEST_ID = -7
 # Shortest wait between two idle_tick calls in get_from_request_queue.
 _MIN_IDLE_TICK_WAIT_S = 0.001
 
@@ -92,7 +93,8 @@ class RequestQueueItem:
                     or self.is_control_request or self.is_profile_start_request
                     or self.is_profile_stop_request
                     or self.is_prefix_load_completion_request
-                    or self.is_benchmark_stage_vote_request)
+                    or self.is_benchmark_stage_vote_request
+                    or self.id == STANDBY_DRAIN_REQUEST_ID)
 
     @property
     def is_prefix_load_completion_request(self):
@@ -146,6 +148,7 @@ class ExecutorRequestQueue:
         self._pending_sleep_tags: frozenset[str] = frozenset()
         self._parked_tags: frozenset[str] = frozenset()
         self._pending_wakeup_tags: frozenset[str] = frozenset()
+        self.standby = None
         self._checkpoint_session: Optional[str] = None
         self._checkpoint_validation_token: Optional[str] = None
         self.batch_wait_timeout_ms = batch_wait_timeout_ms
@@ -166,6 +169,8 @@ class ExecutorRequestQueue:
         if not session:
             raise ValueError("Checkpoint session must not be empty.")
         with self.enqueue_lock:
+            if self.standby is not None:
+                self.standby.check_memory_owner()
             if self.admission_state is not RequestAdmissionState.RUNNING:
                 raise RuntimeError(
                     "Checkpoint requires resident, running memory.")
@@ -259,6 +264,8 @@ class ExecutorRequestQueue:
     def begin_sleep_transition(self, tags: Iterable[str]) -> None:
         """Close admission before the executor starts draining for sleep."""
         with self.enqueue_lock:
+            if self.standby is not None:
+                self.standby.check_memory_owner()
             if self._checkpoint_session is not None:
                 raise RuntimeError(
                     "Checkpoint owns the resident memory lifecycle.")
@@ -293,6 +300,8 @@ class ExecutorRequestQueue:
     def begin_wakeup_transition(self, tags: Iterable[str]) -> None:
         """Keep admission closed while parked resources are restored."""
         with self.enqueue_lock:
+            if self.standby is not None:
+                self.standby.check_memory_owner()
             wakeup_tags = frozenset(tags)
             self._transition_admission_state(
                 RequestAdmissionState.PARKED,
@@ -377,6 +386,8 @@ class ExecutorRequestQueue:
         req_ids = []
         with self.enqueue_lock:
             assert self.active, "PyExecutor has already been shutdown."
+            if self.standby is not None:
+                self.standby.check_admission()
             if self.admission_state is not RequestAdmissionState.RUNNING:
                 reason = (f" ({self._admission_failure_reason})"
                           if self._admission_failure_reason else "")
@@ -465,6 +476,8 @@ class ExecutorRequestQueue:
             checkpoint_session: Optional[str] = None) -> None:
         """Enqueue a control-action sentinel. See ``PyExecutor.control_action``."""
         with self.enqueue_lock:
+            if self.standby is not None:
+                self.standby.check_memory_owner()
             if self._checkpoint_session != checkpoint_session:
                 raise RuntimeError(
                     "Checkpoint owns the scheduler control boundary.")
@@ -508,7 +521,8 @@ class ExecutorRequestQueue:
         with self.enqueue_lock:
             return (self.active and self.dist.rank == 0
                     and self.admission_state is RequestAdmissionState.RUNNING
-                    and self._checkpoint_session is None)
+                    and self._checkpoint_session is None
+                    and (self.standby is None or not self.standby.closed))
 
     def can_enqueue_control_request(self) -> bool:
         """Return whether rank zero can enqueue shutdown/control sentinels."""
