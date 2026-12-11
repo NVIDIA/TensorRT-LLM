@@ -1181,6 +1181,12 @@ def test_sequence_group_drains_in_publication_order(single: bool) -> None:
         (2, 2)
     ]
 
+    # A later request reusing the key, whose group retired on another rank, delivers.
+    reused = sequence(1, None)
+    reused.py_client_id = 8
+    channel.publish([(1, token(reused))])
+    assert [r.client_id for r in channel.await_single(1, 0, **_NO_EXECUTOR_ERROR)] == [8]
+
 
 _NO_SHUTDOWN = {"is_shutdown": lambda: False}
 _NO_EXECUTOR_ERROR = {
