@@ -8227,7 +8227,7 @@ def test_the_wake_group_notifies_every_tcp_follower_and_wakes_the_node(impl) -> 
 # pinned).
 
 
-def _endpoint(host, device, netdev, address, *, vrf="", wanted=True, idle_us=0, **pin):
+def _endpoint(host, device, netdev, address, *, port=1, vrf="", wanted=True, idle_us=0, **pin):
     """A descriptor's bytes as NIQL lays them out, read back as ``remote_wake.Endpoint``.
 
     ``idle_us`` is the deepest idle state's target residency (0 unknown). ``pin`` sets the card's
@@ -8245,7 +8245,7 @@ def _endpoint(host, device, netdev, address, *, vrf="", wanted=True, idle_us=0, 
     desc.card.netdev = netdev.encode()
     desc.card.ipv4 = address.encode()
     desc.card.vrf = vrf.encode()
-    desc.card.port = 1
+    desc.card.port = port
     desc.card.tier = 1
     desc.card.link_layer = 1
     desc.card.nvectors = -errno.ENOENT
@@ -8820,12 +8820,12 @@ def test_the_leader_describes_each_port_of_a_device_at_its_own_address(monkeypat
     )
     ports = {
         "127.0.0.1": _endpoint("host0", "mlx5_0", "ib_p1r1", "127.0.0.1"),
-        "127.0.0.2": _endpoint("host0", "mlx5_0", "roce_p2r2", "127.0.0.2"),
+        "127.0.0.2": _endpoint("host0", "mlx5_0", "roce_p2r2", "127.0.0.2", port=2),
     }
     described = []
 
-    def describe(gpu_pci, device, *, local_ip=None):
-        described.append((device, local_ip))
+    def describe(gpu_pci, device, *, port=None, local_ip=None):
+        described.append((device, port, local_ip))
         return ports[local_ip]
 
     monkeypatch.setattr(remote_wake, "describe", describe)
@@ -8843,16 +8843,136 @@ def test_the_leader_describes_each_port_of_a_device_at_its_own_address(monkeypat
     ]:
         local, _, refusal = runtime._leader_socket_source(topology, *card)
         assert refusal is None
-        follower = _endpoint("host1", card[0], netdev, "127.0.0.9").data
+        follower = _endpoint("host1", card[0], netdev, "127.0.0.9", port=card[3]).data
         source, choice, note = runtime._leader_choice(topology, None, card, follower, local, cache)
         assert note is None
         sources.append((local, source.address, choice.src_bind))
-    assert described == [("mlx5_0", "127.0.0.1"), ("mlx5_0", "127.0.0.2")]
+    assert described == [("mlx5_0", 1, "127.0.0.1"), ("mlx5_0", 2, "127.0.0.2")]
     assert sources == [
         ("127.0.0.1", "127.0.0.1", "ib_p1r1"),
         ("127.0.0.2", "127.0.0.2", "roce_p2r2"),
         ("127.0.0.1", "127.0.0.1", "ib_p1r1"),
     ]
+
+
+def _two_port_roce_host(tmp_path) -> str:
+    """A host tree NIQL reads (its ``sys_root``): GPU 0000:03:00.0 and a RoCE card, mlx5_0, behind
+    one PCIe switch on NUMA node 0, whose two ports each hold an IPv4 GID on their own network
+    device: port 1 10.66.1.11 on eth_p1, port 2 10.66.2.11 on eth_p2. No route, mount or LNet
+    network marks either device."""
+    root = tmp_path / "two-port-roce"
+
+    def put(path, text):
+        target = root / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text)
+
+    def pci(bridges, bdf, vendor, cls):
+        function = root / "sys/devices/pci0000:00" / bridges / bdf
+        put(function.relative_to(root) / "numa_node", "0\n")
+        put(function.relative_to(root) / "vendor", vendor + "\n")
+        put(function.relative_to(root) / "class", cls + "\n")
+        (root / "sys/bus/pci/devices").mkdir(parents=True, exist_ok=True)
+        (root / "sys/bus/pci/devices" / bdf).symlink_to(
+            f"../../../devices/pci0000:00/{bridges}/{bdf}"
+        )
+
+    def gid(words):
+        return ":".join(f"{word:04x}" for word in words) + "\n"
+
+    for cpu in range(8):
+        (root / f"sys/devices/system/cpu/cpu{cpu}/node{cpu // 4}").mkdir(parents=True)
+    pci("0000:00:01.0/0000:01:00.0/0000:02:00.0", "0000:03:00.0", "0x10de", "0x030200")
+    card = "0000:00:01.0/0000:01:00.0/0000:02:01.0"
+    pci(card, "0000:04:00.0", "0x15b3", "0x020000")
+    device = root / "sys/class/infiniband/mlx5_0"
+    device.mkdir(parents=True)
+    (device / "device").symlink_to(f"../../../devices/pci0000:00/{card}/0000:04:00.0")
+    for port, (ip, netdev) in {1: ("10.66.1.11", "eth_p1"), 2: ("10.66.2.11", "eth_p2")}.items():
+        base = f"sys/class/infiniband/mlx5_0/ports/{port}"
+        put(f"{base}/state", "4: ACTIVE\n")
+        put(f"{base}/link_layer", "Ethernet\n")
+        put(f"{base}/rate", "400 Gb/sec (4X)\n")
+        a, b, c, d = (int(part) for part in ip.split("."))
+        for k in range(4):
+            words = (
+                (0, 0, 0, 0, 0, 0xFFFF, a << 8 | b, c << 8 | d)
+                if k == 3
+                else (0xFE80, 0, 0, 0, 0x0200, 0, 0, 0x0300 + port)
+            )
+            put(f"{base}/gids/{k}", gid(words))
+            put(f"{base}/gid_attrs/types/{k}", "RoCE v2\n" if k >= 2 else "IB/RoCE v1\n")
+            put(f"{base}/gid_attrs/ndevs/{k}", f"{netdev}\n")
+        put(f"sys/class/net/{netdev}/type", "1\n")
+    put(
+        "proc/net/route",
+        "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n",
+    )
+    put("proc/self/mountinfo", "")
+    put("niql-ifaddrs", "eth_p1 10.66.1.11\neth_p2 10.66.2.11\n")
+    return str(root)
+
+
+def test_the_leader_describes_the_port_of_its_card_on_the_followers_rail(
+    monkeypatch, tmp_path
+) -> None:
+    """In NIQL's own reading of a host tree, the leader's card on a follower's rail is port 2 of a
+    RoCE card whose two ports each hold an address on their own network device. The leader's
+    descriptor for the pair names that port (NIQL's device:port entry): port 2, its address and
+    its network device. Fail-before: the lookup named the device alone, NIQL described its first
+    port, which holds another address, and the leader had no descriptor for the pair."""
+    import functools
+
+    from tensorrt_llm._torch.pyexecutor import idle_notification_runtime as runtime
+
+    _helper_or_skip(_remote_wake.pair_library, "NIQL's pair verdict in the helper")
+    # Only the tree's cards count, not a job list of the host running the test.
+    monkeypatch.delenv("NCCL_IB_HCA", raising=False)
+    monkeypatch.delenv("UCX_NET_DEVICES", raising=False)
+    root = _two_port_roce_host(tmp_path)
+    gpu = "0000:03:00.0"
+    topology = _remote_wake.topology(gpu, sys_root=root)
+    assert [(card.device, card.port, card.address) for card in topology.cards] == [
+        ("mlx5_0", 1, "10.66.1.11"),
+        ("mlx5_0", 2, "10.66.2.11"),
+    ]
+    monkeypatch.setattr(
+        _remote_wake, "describe", functools.partial(_remote_wake.describe, sys_root=root)
+    )
+    monkeypatch.setattr(_remote_wake, "pair_choice", lambda source, destination: "verdict")
+    follower = _endpoint("host1", "mlx5_0", "eth_p2", "10.66.2.9", port=2).data
+    source, choice, note = runtime._leader_choice(
+        topology, gpu, ("mlx5_0", "roce", "", 2), follower, "10.66.2.11", {}
+    )
+    assert (note, choice) == (None, "verdict")
+    assert (source.device, source.port, source.address, source.netdev) == (
+        "mlx5_0",
+        2,
+        "10.66.2.11",
+        "eth_p2",
+    )
+    # A follower on port 1 of the same card gets port 1's descriptor.
+    own, note = runtime._own_endpoint(gpu, "mlx5_0", 1, "10.66.1.11")
+    assert note is None and (own.port, own.address, own.netdev) == (1, "10.66.1.11", "eth_p1")
+
+
+def test_an_end_refuses_a_descriptor_of_another_port(monkeypatch) -> None:
+    """NIQL describes the port the end names; a descriptor of another port of the device, which
+    is a card of its own, is refused, as is one with another address."""
+    from tensorrt_llm._torch.pyexecutor import idle_notification_runtime as runtime
+
+    asked = []
+
+    def describe(gpu_pci, device, **kwargs):
+        asked.append((device, kwargs))
+        return _endpoint("host0", device, "eth_p1", "10.66.2.11", port=1)
+
+    monkeypatch.setattr(_remote_wake, "describe", describe)
+    assert runtime._own_endpoint(None, "mlx5_0", 2, "10.66.2.11") == (
+        None,
+        "its descriptor's card mlx5_0 is port 1, not its card's port 2",
+    )
+    assert asked == [("mlx5_0", {"port": 2, "local_ip": "10.66.2.11"})]
 
 
 @pytest.mark.parametrize("who", ["follower", "leader", "address"])

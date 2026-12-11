@@ -800,18 +800,27 @@ def _checked_address(address: str, allow_frontend: bool) -> str | None:
 
 
 def _own_endpoint(
-    gpu_pci: str | None, device: str, address: str
+    gpu_pci: str | None, device: str, port: int, address: str
 ) -> tuple[remote_wake.Endpoint | None, str | None]:
     """One end's descriptor for NIQL's verdict on a TCP pair: its description of the card holding ``address``.
 
+    The card is ``device``'s ``port``: another port of the device is a card of
+    its own, with its own address and network device.
+
     Returns:
         ``(endpoint, None)``; or ``(None, why)`` when NIQL cannot describe the
-        card, or describes it with another address than the channel's.
+        card, or describes another port, or describes it with another address
+        than the channel's.
     """
     try:
-        endpoint = remote_wake.describe(gpu_pci, device, local_ip=address)
+        endpoint = remote_wake.describe(gpu_pci, device, port=port, local_ip=address)
     except (OSError, ValueError) as error:
         return None, f"no descriptor ({error})"
+    if endpoint.port != port:
+        return None, (
+            f"its descriptor's card {endpoint.device or device} is port {endpoint.port}, "
+            f"not its card's port {port}"
+        )
     if endpoint.address != address:
         return None, (
             f"its descriptor's card {endpoint.device or device} holds "
@@ -853,7 +862,7 @@ def _leader_choice(
         return None, None, "the leader: no card on the follower's rail"
     key = (rail.device, rail.port, address)
     if key not in described:
-        described[key] = _own_endpoint(gpu_pci, rail.device, address)
+        described[key] = _own_endpoint(gpu_pci, rail.device, rail.port, address)
     source, note = described[key]
     if source is None:
         return None, None, f"the leader: {note}"
@@ -1637,7 +1646,10 @@ class IdleNotificationRuntime:
                 if self._card is None:
                     own_note = "no card holds its address"
                 else:
-                    own, own_note = _own_endpoint(self._gpu_pci, self._card[0], self._address)
+                    card_device, _, _, card_port = self._card
+                    own, own_note = _own_endpoint(
+                        self._gpu_pci, card_device, card_port, self._address
+                    )
                 offer = (self._address, self._card, None if own is None else own.data, own_note)
         offers = self._comm.gather(offer, root=0)
         # The leader: whom it connects to and from where, its verdict for each pair, and its
