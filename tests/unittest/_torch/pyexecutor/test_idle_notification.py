@@ -1568,6 +1568,70 @@ def test_a_rank_local_shutdown_votes_with_its_idle_peers(shutdown) -> None:
     assert notices == []
 
 
+def test_a_fatal_error_that_cleared_its_ranks_work_keeps_that_rank_on_the_busy_path() -> None:
+    """Without attention DP a fatal error fails this rank's live and waiting requests and clears
+    them on this rank only (_handle_errors), while its peers still hold the same requests. The rank
+    whose fatal path cleared work therefore skips the vote and takes the busy path, as its peers do,
+    so the count and payload broadcasts carry the shutdown request its fatal path enqueued. The
+    fetch and broadcast bodies are the real ones. Fail-before: rank 0, at no live request once its
+    fatal path cleared its one, waited in the vote's allgather while rank 1 broadcast the count.
+    """
+    from tensorrt_llm._torch.pyexecutor import idle_notification_runtime as runtime
+    from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
+
+    barrier = threading.Barrier(2, timeout=5)
+    slots = [None, None]
+    kinds = ([], [])
+
+    def collective(rank, kind, value):
+        kinds[rank].append(kind)
+        slots[rank] = (kind, value)
+        barrier.wait()
+        pair = list(slots)
+        barrier.wait()
+        assert pair[0][0] == pair[1][0], f"collective mismatch: {pair[0][0]} != {pair[1][0]}"
+        return [value for _, value in pair]
+
+    request = _QueueItem()  # the shutdown request rank 0's fatal path enqueued
+    notices = []
+
+    def run(rank):
+        executor = _ordinary_executor()
+        executor.dist.rank = rank
+        executor.dist.has_pp = False
+        executor.dist.supports_single_round_broadcast = False
+        executor.dist.allgather = lambda value: collective(rank, "allgather", value)
+        executor.dist.broadcast_int64 = lambda header, **kw: collective(rank, "count", header)[0]
+        executor.dist.broadcast = lambda payload, root=0: collective(rank, "payload", payload)[0]
+        # Rank 0's fatal path cleared its one live request; rank 1 still holds it.
+        executor.is_shutdown = rank == 0
+        executor._fatal_cleared_work = rank == 0
+        executor._idle_notification_runtime = object()
+        executor.hang_detector = SimpleNamespace(pause=nullcontext)
+        executor.executor_request_queue = SimpleNamespace(
+            get_from_request_queue=lambda timeout, **kw: [request],
+            can_fetch_without_waiting=lambda **kwargs: False,
+        )
+        executor._handle_special_queue_items = lambda items: items
+        broadcaster = RequestBroadcaster(executor.dist, executor.hang_detector)
+        parked = Mock(side_effect=AssertionError("no rank parks"))
+        broadcaster.idle_notification = IdleRequestNotification(
+            notices.append, parked, runtime.NODE_NOTICE_MAX_COUNT
+        )
+        executor.request_broadcaster = broadcaster
+        added = []
+        waiting = Mock()
+        waiting.__len__ = Mock(return_value=0)
+        waiting.add_requests = added.append
+        PyExecutor._fetch_and_enqueue_requests(executor, waiting, 0 if rank == 0 else 1)
+        return added
+
+    added = _run_ranks(2, run)
+    assert kinds[0] == kinds[1] == ["count", "payload"]
+    assert added == [[[request]]] * 2
+    assert notices == []
+
+
 @pytest.mark.parametrize("clean", [False, True])
 def test_worker_owns_transport_and_never_frees_communicator_on_failure(monkeypatch, clean) -> None:
     import zmq
