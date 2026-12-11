@@ -305,6 +305,44 @@ class TestIpcBasics:
                 use_hmac_encryption=True,  # But encryption enabled
             )
 
+    def test_a_pickled_message_that_fails_the_hmac_check_raises_frame_auth_error(self):
+        """A pickled message with a broken HMAC raises FrameAuthError.
+
+        FrameAuthError is a RuntimeError with the message the check always gave, and the queue
+        still takes the next message.
+        """
+        from tensorrt_llm.executor.zmq_wire.transport import FrameAuthError
+
+        server = ZeroMqQueue(
+            address=None,
+            socket_type=zmq.PAIR,
+            is_server=True,
+            is_async=False,
+            name="test_hmac_server",
+            use_hmac_encryption=True,
+        )
+        client = ZeroMqQueue(
+            address=server.address,
+            socket_type=zmq.PAIR,
+            is_server=False,
+            is_async=False,
+            name="test_hmac_client",
+            use_hmac_encryption=True,
+        )
+        try:
+            forged = bytearray(client._prepare_data({"message": "forged"}))
+            forged[-1] ^= 1
+            client.send_raw(bytes(forged))
+            client.put({"message": "hello"})
+            with pytest.raises(FrameAuthError, match="^HMAC verification failed$") as failed:
+                server.get(timeout=5)
+            assert isinstance(failed.value, RuntimeError)
+            assert server.get(timeout=5) == {"message": "hello"}
+        finally:
+            for queue in (client, server):
+                queue.socket.setsockopt(zmq.LINGER, 0)
+                queue.close()
+
     def test_put_noblock_retry(self):
         """Test put_noblock with retry mechanism."""
         server = ZeroMqQueue(

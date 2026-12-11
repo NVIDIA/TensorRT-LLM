@@ -507,7 +507,12 @@ class ZeroMqQueue:
         return data
 
     def _parse_data(self, data: bytes) -> Any:
-        """Parse data and optionally verify HMAC signature."""
+        """Parse data and optionally verify HMAC signature.
+
+        Raises:
+            FrameAuthError: The HMAC does not match, for a pickled message as
+                for a serve_engine.v1 frame. It is a RuntimeError.
+        """
         if self._serve_engine_wire_enabled:
             raw = self._parse_serve_engine_frame(data)
             if raw is not None:
@@ -519,7 +524,8 @@ class ZeroMqQueue:
 
             # Verify HMAC
             if not self._verify_hmac(message_data, actual_hmac):
-                raise RuntimeError("HMAC verification failed")
+                from .zmq_wire.transport import FrameAuthError
+                raise FrameAuthError("HMAC verification failed")
 
             return pickle.loads(message_data)  # nosec B301
         else:

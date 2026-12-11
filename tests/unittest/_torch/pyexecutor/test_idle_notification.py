@@ -1940,25 +1940,28 @@ def test_a_follower_drops_frames_that_fail_its_queue_hmac_check(monkeypatch, pha
     """A frame that fails the follower's ZeroMqQueue HMAC check, at setup or in a parked
     follower's wait, is dropped and logged at the first drop and each power of two, and the wait
     goes on to the leader's frame; a setup that never gets the hello names the drops. A peer that
-    keeps such a frame ready does not hold the setup past the hello's bound ("flood"). Any other
-    error still ends the wait. The flood runs on a fake clock that only the queue's reads move, so
-    no pause of the test's process can end the wait early. Fail-before: the check's error kept
-    every rank on the existing wait at setup and ended a parked follower's loop; and with a
-    forged frame always ready, the wait read again with no time left, which takes a ready frame,
-    so it outlived its bound."""
+    keeps such a frame ready does not hold the setup past the hello's bound ("flood"). The drop
+    goes by FrameAuthError, the check's error: any other error, a plain RuntimeError with the
+    same message among them, still ends the wait. The flood runs on a fake clock that only the
+    queue's reads move, so no pause of the test's process can end the wait early. Fail-before:
+    the check's error kept every rank on the existing wait at setup and ended a parked follower's
+    loop; with a forged frame always ready, the wait read again with no time left, which takes a
+    ready frame, so it outlived its bound; and a wait that matched the error's message dropped the
+    plain RuntimeError too."""
     from queue import Empty
 
     from tensorrt_llm._torch.pyexecutor import idle_notification_runtime as runtime
+    from tensorrt_llm.executor.zmq_wire.transport import FrameAuthError
     from tensorrt_llm.logger import logger
 
-    forged = RuntimeError(runtime._ZMQ_HMAC_FAILURE)
+    forged = FrameAuthError("HMAC verification failed")
     clock = [100.0]
     frames = {
         "hello": [forged] * 3 + [runtime._ZMQ_HELLO, (0, True, 2)],
         "notice": [runtime._ZMQ_HELLO] + [forged] * 4 + [(0, True, 2)],
         "silent": [forged] * 2,
         "flood": [],
-    }[phase] + [RuntimeError("closed")]
+    }[phase] + [RuntimeError("HMAC verification failed")]
 
     class Queue:
         def __init__(self, **kwargs):
@@ -2010,8 +2013,9 @@ def test_a_follower_drops_frames_that_fail_its_queue_hmac_check(monkeypatch, pha
             assert notification is None
         else:
             assert notification.count(1, [], Mock(return_value=-1), None) == ([], 2)
-            with pytest.raises(RuntimeError, match="closed"):
+            with pytest.raises(RuntimeError, match="^HMAC verification failed$") as ended:
                 notification.count(1, [], Mock(return_value=-1), None)
+            assert type(ended.value) is RuntimeError
 
     drops = {"hello": 3, "notice": 4, "silent": 2, "flood": 1}[phase]
     assert [call.args[0] for call in warning.call_args_list] == [
@@ -2031,6 +2035,64 @@ def test_a_follower_drops_frames_that_fail_its_queue_hmac_check(monkeypatch, pha
         ]
     else:
         assert hello_outcome is None
+
+
+def test_a_follower_drops_a_frame_that_fails_a_real_queues_hmac_check(monkeypatch) -> None:
+    """Over real ZeroMqQueues, a frame whose HMAC does not match, ahead of the leader's hello,
+    is dropped where the follower waits for the hello, and the follower then takes the hello and
+    a notice. The other drop tests raise FrameAuthError themselves; this one gets the error from
+    ZeroMqQueue, so a queue that raised another error for such a frame fails here."""
+    from tensorrt_llm._torch.pyexecutor import idle_notification_runtime as runtime
+    from tensorrt_llm.executor import ipc
+    from tensorrt_llm.logger import logger
+
+    leaders = []
+
+    def gather(value, root=0):
+        if isinstance(value, tuple):
+            # The follower's queue address and key, which rank 0 dials as the leader does: a
+            # frame with a broken HMAC, then the hello and a notice.
+            leader = ipc.ZeroMqQueue(
+                address=value,
+                is_server=False,
+                name="idle-request-notification",
+                socket_options=runtime._zmq_queue_limits(),
+            )
+            leaders.append(leader)
+            forged = bytearray(leader._prepare_data(runtime._ZMQ_HELLO))
+            forged[-1] ^= 1
+            leader.send_raw(bytes(forged))
+            leader.put(runtime._ZMQ_HELLO)
+            leader.put((0, True, 2))
+        return None
+
+    warning = Mock()
+    monkeypatch.setattr(logger, "warning", warning)
+    comm = SimpleNamespace(
+        allgather=Mock(side_effect=lambda failure: [None, failure]),
+        gather=Mock(side_effect=gather),
+        Free=Mock(),
+        Ibarrier=Mock(return_value=SimpleNamespace(Test=Mock(return_value=True))),
+    )
+    executor = SimpleNamespace(
+        dist=SimpleNamespace(rank=1),
+        request_broadcaster=SimpleNamespace(idle_notification=None),
+        _event_loop_completed=True,
+    )
+    try:
+        with IdleNotificationRuntime(comm, "127.0.0.1").worker(executor):
+            notification = executor.request_broadcaster.idle_notification
+            assert notification is not None
+            assert notification.count(1, [], Mock(return_value=-1), None) == ([], 2)
+    finally:
+        for leader in leaders:
+            leader.close()
+    assert len(leaders) == 1
+    assert comm.allgather.call_args.args[0] is None  # the follower took the hello
+    assert [call.args[0] for call in warning.call_args_list] == [
+        "MPI idle notification: remote follower 1 dropped 1 frame(s) that failed its "
+        "ZeroMqQueue's HMAC check"
+    ]
 
 
 def test_queue_limits_follow_the_queues_own_encoding(monkeypatch) -> None:
