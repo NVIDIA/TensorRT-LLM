@@ -7719,6 +7719,26 @@ def test_a_channel_send_raises_what_it_cannot_send(result, finish, complete, err
         _channel_on(lib).send(b"sealed notice")
 
 
+@pytest.mark.parametrize(
+    "result, outcome",
+    [(0, True), (20, True), (-errno.EAGAIN, False), (-errno.ECONNRESET, ConnectionResetError)],
+    ids=["whole", "torn", "refused", "failed"],
+)
+def test_a_channel_send_nowait_finishes_nothing(result, outcome) -> None:
+    """A group pace's relay sends with ``send_nowait``: the one niql_remote_send_nowait, and nothing
+    that finishes a frame after it. It returns whether the transport took the message, whole or in
+    part (the endpoint holds a torn frame's rest for its next send), and raises a failed
+    endpoint's error. A send that went on to finish a torn or refused frame would wait here."""
+    lib = _SendLib(result, finish=0, complete=0)
+    channel = _channel_on(lib)
+    if isinstance(outcome, bool):
+        assert channel.send_nowait(b"sealed relay") is outcome
+    else:
+        with pytest.raises(outcome):
+            channel.send_nowait(b"sealed relay")
+    assert lib.calls == [("send_nowait", b"sealed relay")]
+
+
 def test_the_send_keeps_the_gil_and_what_finishes_it_releases_it() -> None:
     """niql_remote_send_nowait never waits, so it keeps the GIL (ctypes.PyDLL), as the node
     publish does; niql_remote_send_by and niql_remote_send_complete can wait, so they release it.
