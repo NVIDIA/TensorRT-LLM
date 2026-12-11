@@ -967,20 +967,33 @@ def test_self_review_regressions_perf_metrics_redaction_and_logprobs() -> None:
     assert record is not None
     assert record["phases"]["server"]["timing_metrics"]["kv_cache_size"] == 0
 
-    # 2. redact_addresses strips bare UDS paths, IPv4:port, and [IPv6]:port without corrupting words.
-    assert "<engine>" in errors_mod.redact_addresses(
-        "failed to open /run/trtllm/engine.sock", "unix:///run/trtllm/engine.sock"
+    # 2. Public-error policy replaces non-client/internal engine messages with stable
+    #    endpoint-free text while preserving actionable 4xx client-fault messages and logical fields.
+    internal_err = errors_mod.error_info_to_exception(
+        pb.common_pb2.ErrorInfo(
+            code=pb.common_pb2.ERROR_CODE_INTERNAL,
+            message="failed to open /run/trtllm/engine.sock at 10.20.30.40:50051 and [::1]:8000",
+            field="route[10.20.30.40:50051]",
+        ),
+        target="unix:///run/trtllm/engine.sock",
     )
-    assert "/run/trtllm/engine.sock" not in errors_mod.redact_addresses(
-        "failed to open /run/trtllm/engine.sock", "unix:///run/trtllm/engine.sock"
+    assert "/run/trtllm/engine.sock" not in str(internal_err)
+    assert "10.20.30.40:50051" not in str(internal_err)
+    assert "[::1]:8000" not in str(internal_err)
+    assert internal_err.field is None
+    assert internal_err.engine_message == errors_mod.error_code_to_public_message(
+        pb.common_pb2.ERROR_CODE_INTERNAL
     )
-    redacted_ip = errors_mod.redact_addresses("peer 10.20.30.40:50051 and [::1]:8000 failed")
-    assert "10.20.30.40:50051" not in redacted_ip
-    assert "[::1]:8000" not in redacted_ip
-    assert (
-        errors_mod.redact_addresses("unsupported option on port:50051", "port:50051")
-        == "unsupported option on <engine>"
+    client_err = errors_mod.error_info_to_exception(
+        pb.common_pb2.ErrorInfo(
+            code=pb.common_pb2.ERROR_CODE_UNSUPPORTED,
+            message="sampling.top_k is not supported by this engine",
+            field="sampling.top_k",
+        ),
+        target="dns:///sampling:50051",
     )
+    assert client_err.field == "sampling.top_k"
+    assert "sampling.top_k is not supported" in str(client_err)
 
     # 3. _format_token_logprob preserves topk rank ordering with sampled token fallback.
     formatted = facade_mod._format_token_logprob(

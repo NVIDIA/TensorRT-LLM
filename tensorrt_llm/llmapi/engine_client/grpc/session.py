@@ -21,6 +21,12 @@ from google.protobuf.message import Message as ProtoMessage
 
 from tensorrt_llm.contracts.engine.v1 import bindings as pb
 from tensorrt_llm.contracts.engine.v1 import grpc_stubs, wire_codec
+from tensorrt_llm.llmapi.engine_client._error_policy import (
+    PUBLIC_DECODE_ERROR_MESSAGE,
+    PUBLIC_STARTUP_TIMEOUT_MESSAGE,
+    format_engine_disconnected_message,
+    format_startup_rpc_error_message,
+)
 
 from .capabilities import CapabilityCache
 from .errors import (
@@ -28,8 +34,9 @@ from .errors import (
     EngineProtocolError,
     EngineRequestError,
     EngineStartupError,
+    EngineValidationError,
+    error_code_to_public_message,
     error_info_to_exception,
-    redact_addresses,
 )
 from .frame_decoder import DecodedRow, FrameDecoder
 
@@ -471,18 +478,25 @@ class SessionClient:
                 await asyncio.wait_for(call.write(open_msg), timeout=timeout)
                 first = await asyncio.wait_for(call.read(), timeout=timeout)
             except asyncio.TimeoutError as exc:
+                logger.warning(
+                    "SessionOpen handshake timed out after %.1fs for %s",
+                    timeout,
+                    self._endpoint,
+                )
                 raise EngineStartupError(
-                    redact_addresses(
-                        f"SessionOpen handshake timed out after {timeout:.1f}s for {self._endpoint}",
-                        self._endpoint,
-                    ),
+                    PUBLIC_STARTUP_TIMEOUT_MESSAGE,
                     fatal=False,
                 ) from exc
             except grpc.aio.AioRpcError as exc:
                 rpc_code = exc.code()
-                detail = redact_addresses(str(exc.details() or rpc_code.name), self._endpoint)
+                logger.warning(
+                    "SessionOpen failed for %s (%s): %s",
+                    self._endpoint,
+                    rpc_code.name,
+                    exc.details() or rpc_code.name,
+                )
                 raise EngineStartupError(
-                    f"SessionOpen failed ({rpc_code.name}): {detail}",
+                    format_startup_rpc_error_message(rpc_code.name),
                     fatal=(rpc_code == grpc.StatusCode.FAILED_PRECONDITION),
                 ) from exc
 
@@ -716,8 +730,9 @@ class SessionClient:
         else:
             h = int(req_copy.handle)
             if h < 0 or h > _UINT64_MAX:
-                raise ValueError(
-                    f"Request handle {h} is outside valid uint64 range [0, {_UINT64_MAX}]"
+                raise EngineValidationError(
+                    f"Request handle {h} is outside valid uint64 range [0, {_UINT64_MAX}]",
+                    field="handle",
                 )
             if h in self._inflight or self._is_handle_used(h):
                 raise EngineRequestError(
@@ -739,13 +754,13 @@ class SessionClient:
             )
             single_sb_size = probe_sb.ByteSize()
             if max_submit_bytes > 0 and single_sb_size > max_submit_bytes:
-                raise ValueError(
+                raise EngineValidationError(
                     f"Single request SubmitBatch size {single_sb_size} exceeds session limit "
                     f"max_submit_bytes={max_submit_bytes}"
                 )
             single_msg_size = pb.session_pb2.ClientMessage(submit_batch=probe_sb).ByteSize()
             if single_msg_size > max_msg_bytes:
-                raise ValueError(
+                raise EngineValidationError(
                     f"Single request ClientMessage size {single_msg_size} exceeds channel limit "
                     f"channel_max_send_bytes={max_msg_bytes}"
                 )
@@ -1288,14 +1303,16 @@ class SessionClient:
         if not (raw_row_flags & wire_codec.ROW_FLAG_REQUEST_DONE):
             self.cancel(h, reason=pb.common_pb2.CANCEL_REASON_CLIENT_DISCONNECTED)
         detail = str(exc) or repr(exc)
-        msg = redact_addresses(
-            f"Failed to decode output row for handle={h}: {detail}", self._endpoint
+        logger.warning(
+            "Isolating per-row decode failure from %s for handle=%d: %s",
+            self._endpoint,
+            h,
+            detail,
         )
-        logger.warning("Isolating per-row decode failure for handle=%d: %s", h, msg)
         stream._fail(
             EngineRequestError(
                 pb.common_pb2.ERROR_CODE_INTERNAL,
-                msg,
+                PUBLIC_DECODE_ERROR_MESSAGE,
                 retry_scope=_retry_scope_for_phase(stream.phase),
             )
         )
@@ -1547,10 +1564,16 @@ class SessionClient:
             self._call = None
 
         err_code = pb.common_pb2.ERROR_CODE_ENGINE_DEAD
-        detail = "Session stream terminated unexpectedly"
+        detail = format_engine_disconnected_message()
         if isinstance(exc, grpc.aio.AioRpcError):
             rpc_code = exc.code()
             rpc_detail = exc.details() or rpc_code.name
+            logger.warning(
+                "Session stream to %s broken (%s): %s",
+                self._endpoint,
+                rpc_code.name,
+                rpc_detail,
+            )
             rpc_detail_lower = rpc_detail.lower()
             if rpc_code == grpc.StatusCode.UNAVAILABLE and (
                 "slow" in rpc_detail_lower
@@ -1558,12 +1581,12 @@ class SessionClient:
                 or "stall" in rpc_detail_lower
             ):
                 err_code = pb.common_pb2.ERROR_CODE_SLOW_CONSUMER
-                detail = "Session closed by engine as slow consumer"
+                detail = error_code_to_public_message(pb.common_pb2.ERROR_CODE_SLOW_CONSUMER)
             else:
-                detail = f"Session stream disconnected ({rpc_code.name})"
+                detail = format_engine_disconnected_message(rpc_code.name)
         elif exc is not None:
-            logger.warning("Session stream broken with exception: %r", exc)
-            detail = "Session stream terminated due to transport error"
+            logger.warning("Session stream to %s broken with exception: %r", self._endpoint, exc)
+            detail = format_engine_disconnected_message()
 
         self._fail_all_inflight(err_code, detail, engine_fatal=False)
         if self._flush_event is not None:
@@ -1577,7 +1600,6 @@ class SessionClient:
                 logger.warning("on_disconnect callback failed: %r", cb_exc)
 
     def _fail_all_inflight(self, code: int, message: str, *, engine_fatal: bool = False) -> None:
-        safe_message = redact_addresses(message, self._endpoint)
         while self._pending_submits:
             _req, stream = self._pending_submits.popleft()
             self._inflight.setdefault(stream.handle, stream)
@@ -1591,7 +1613,7 @@ class SessionClient:
             stream._fail(
                 EngineRequestError(
                     code=code,
-                    message=safe_message,
+                    message=message,
                     retry_scope=_retry_scope_for_phase(stream.phase),
                     engine_fatal=engine_fatal,
                 )
