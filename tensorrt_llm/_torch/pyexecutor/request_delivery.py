@@ -105,18 +105,18 @@ class ResponseChannel:
                 return
             for req_id, resp, result_wait_queue in routed:
                 # A sequence group's responses all carry its parent's id; one
-                # bucket keeps them in delivery order, ahead of its error. The
+                # bucket keeps them in delivery order, ahead of its error. That
                 # error ends the client's result, so no token of that client
                 # follows it, even after a reader took the error, until
                 # ``retire``. A later request reusing the key reopens it.
                 key = resp.request_id if type(resp) is LlmResponse else req_id
                 if type(resp) is LlmResponse:
-                    if resp.has_error():
+                    if resp.ends_sequence_group:
                         self._ended.pop(key, None)
                         self._ended[key] = resp.client_id
                         if len(self._ended) > _MAX_ENDED_KEYS:
                             del self._ended[next(iter(self._ended))]
-                    elif key in self._ended:
+                    elif key in self._ended and not resp.has_error():
                         if self._ended[key] == resp.client_id:
                             continue
                         del self._ended[key]

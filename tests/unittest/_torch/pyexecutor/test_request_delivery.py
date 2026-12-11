@@ -135,9 +135,19 @@ def test_a_routed_response_reaches_its_queue_after_the_request_is_released():
 def test_a_repeated_error_keeps_its_ended_key_past_eviction(monkeypatch):
     monkeypatch.setattr(request_delivery, "_MAX_ENDED_KEYS", 2)
     channel = ResponseChannel()
-    channel.publish([(key, _response(key)) for key in (1, 2, 1, 3)])
+    ends = [
+        LlmResponse(request_id=k, error_msg="x", ends_sequence_group=True) for k in (1, 2, 1, 3)
+    ]
+    channel.publish([(r.request_id, r) for r in ends])
     channel.await_any(0, is_shutdown=lambda: False)
 
     channel.publish([(key, LlmResponse(request_id=key)) for key in (1, 2)])
 
     assert [r.request_id for r in channel.await_any(0, is_shutdown=lambda: False)] == [2]
+
+
+def test_a_single_sequence_error_does_not_end_its_key():
+    """A retry reusing the request id, with the default client id, still delivers."""
+    channel = ResponseChannel()
+    channel.publish([(1, _response(1, client_id=1)), (1, LlmResponse(request_id=1, client_id=1))])
+    assert len(channel.await_any(0, is_shutdown=lambda: False)) == 2

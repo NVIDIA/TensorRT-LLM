@@ -1106,7 +1106,7 @@ def test_failed_sequence_group_gets_one_error_response(
 @pytest.mark.parametrize("single", [False, True], ids=["await_any", "await_single"])
 def test_sequence_group_drains_in_publication_order(single: bool) -> None:
     """A child's error drains after the group's tokens, and nothing drains after it."""
-    group = SequenceGroupState()
+    group = SequenceGroupState(size=2)
 
     def sequence(request_id: int, parent_id: int | None) -> types.SimpleNamespace:
         return types.SimpleNamespace(
@@ -1226,7 +1226,9 @@ def test_ended_sequence_group_retires_without_another_response() -> None:
     assert executor.active_requests == []
 
     channel = ResponseChannel()
-    channel.publish([(1, LlmResponse(request_id=1, error_msg="bad grammar"))])
+    channel.publish(
+        [(1, LlmResponse(request_id=1, error_msg="bad grammar", ends_sequence_group=True))]
+    )
     channel.await_any(0, **_NO_SHUTDOWN)
     executor._response_channel = channel
     executor.gather_all_responses = False
@@ -1304,7 +1306,9 @@ def test_ended_group_key_stays_closed_for_its_staged_responses() -> None:
     """A sibling response staged before its group retired is dropped when the stage flushes afterwards."""
     group = SequenceGroupState(error_sent=True, size=2)
     channel = ResponseChannel()
-    channel.publish([(1, LlmResponse(request_id=1, error_msg="bad grammar"))])
+    channel.publish(
+        [(1, LlmResponse(request_id=1, error_msg="bad grammar", ends_sequence_group=True))]
+    )
     channel.await_any(0, **_NO_SHUTDOWN)
     executor = _make_stream_executor([])
     executor._response_channel = channel

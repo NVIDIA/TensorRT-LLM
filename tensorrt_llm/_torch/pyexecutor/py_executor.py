@@ -14690,7 +14690,8 @@ class PyExecutor:
             error_responses[group_id] = LlmResponse(
                 request_id=group_id,
                 error_msg=error_msg if held is None else held[1],
-                client_id=request.py_client_id)
+                client_id=request.py_client_id,
+                ends_sequence_group=group is not None and group.size > 1)
         if requests is None:
             parked = self._held_transfer_failures()
             if parked:

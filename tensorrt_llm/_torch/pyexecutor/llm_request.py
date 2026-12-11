@@ -975,6 +975,8 @@ class LlmResponse:
     error_msg: Optional[str] = None
     result: Optional[LlmResult] = None
     client_id: Optional[int] = None
+    # An error that ends an n>1 group, whose other sequences may still publish.
+    ends_sequence_group: bool = False
 
     def has_error(self):
         return self.error_msg is not None
