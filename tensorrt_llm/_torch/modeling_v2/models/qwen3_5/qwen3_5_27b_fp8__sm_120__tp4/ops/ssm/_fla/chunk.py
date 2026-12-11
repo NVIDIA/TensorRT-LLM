@@ -17,9 +17,7 @@ from .chunk_scaled_dot_kkt import \
 from .cumsum import chunk_local_cumsum
 from .l2norm import l2norm_fwd
 from .solve_tril import solve_tril
-from .utils import (SUPPRESS_LEVEL,
-                                                   autocast_custom_fwd,
-                                                   input_guard)
+from .utils import autocast_custom_fwd, input_guard
 from .wy_fast import recompute_w_u_fwd
 
 
@@ -74,10 +72,7 @@ def chunk_gated_delta_rule_fwd(
         cu_seqlens=cu_seqlens,
         output=output,
     )
-    if SUPPRESS_LEVEL < 3:
-        return g, o, A, final_state, None, None, None
-    elif SUPPRESS_LEVEL >= 3:
-        return g, o, A, final_state, w, h, v_new
+    return g, o, A, final_state, None, None, None
 
 
 class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
