@@ -247,6 +247,15 @@ _COMPONENT_ONLY_FAMILIES: set[str] = {"inkling2"}
 # Routed targets waived from having accuracy tests, as ``<family>/<target>``, with why no accuracy
 # test can run them. An entry is invalid once its target gains accuracy tests or is no longer routed.
 _WAIVED_ACCURACY_TARGETS: dict[str, str] = {
+    "minimax_m3/minimax_m3_1_flash_nvfp4__sm_103__tp4": (
+        "a disaggregated TP4 worker pair with an NVFP4 index-K cache; CI has no such deployment yet"
+    ),
+    "minimax_m3/minimax_m3_1_flash_nvfp4__sm_103__dep": (
+        "a 16-GPU attention-DP generation worker with an NVFP4 index-K cache; CI has no such deployment yet"
+    ),
+    "minimax_m3/minimax_m3_1_flash_nvfp4__sm_103__dep4ctx": (
+        "a disaggregated attention-DP context worker with an NVFP4 index-K cache; CI has no such deployment yet"
+    ),
     "minimax_m3/minimax_m3_1_flash_nvfp4__sm_103__tp16": (
         "a 16-rank TP16 decode worker (16 GB300 GPUs on four trays) at one request with the DSpark drafter, served "
         "behind a context worker; no CI stage or QA functional launcher starts this deployment"

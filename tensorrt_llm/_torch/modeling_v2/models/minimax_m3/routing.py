@@ -341,6 +341,12 @@ def _m31_disagg_generation(llm_args: TorchLlmArgs) -> bool:
     return llm_args.cache_transceiver_config is not None and not role.startswith(("context", "ctx"))
 
 
+def _m31_disagg_context(llm_args: TorchLlmArgs) -> bool:
+    """Whether this worker is a disaggregated context worker: the context role with a KV cache transceiver."""
+    role = os.environ.get("TRTLLM_DISAGG_ROLE", "").strip().lower()
+    return llm_args.cache_transceiver_config is not None and role.startswith(("context", "ctx"))
+
+
 def _m31_engine_refused(
     llm_args: TorchLlmArgs, spec_config: Optional[Any], generation_topology: bool
 ) -> List[str]:
@@ -423,12 +429,26 @@ def _m31_sm103_tp16(m) -> bool:
     )
 
 
+def _m31_sm103_caches_refused(kv_cache_quant_algo: Any, sparse: Any) -> List[str]:
+    """The caches every MiniMax-M3.1-Flash sm_103 target is written for: NVFP4 KV, an NVFP4 index-K cache and the
+    five-way QKV + index projection."""
+    refused = []
+    if kv_cache_quant_algo != QuantAlgo.NVFP4:
+        refused.append("a KV cache other than NVFP4")
+    if getattr(sparse, "indexer_kv_dtype", None) != "nvfp4":
+        refused.append("an index-K cache other than NVFP4 (indexer_kv_dtype)")
+    if not getattr(sparse, "fuse_qkv_index_projection", False):
+        refused.append("no fused QKV and index projection (fuse_qkv_index_projection)")
+    return refused
+
+
 def _m31_sm103_tp16_refused(
     llm_args: TorchLlmArgs,
     compute_capability: Tuple[int, int],
     mapping: Any,
     kv_cache_quant_algo: Any,
     spec_config: Optional[Any],
+    sparse: Any,
 ) -> List[str]:
     """What the MiniMax-M3.1-Flash sm_103 tp16 ModelCore does not run for this deployment of the M3.1 checkpoint;
     empty when it is admitted."""
@@ -439,8 +459,7 @@ def _m31_sm103_tp16_refused(
         refused.append(
             "not 16 ranks of tensor-parallel attention and experts (MoE TP16, EP1) without attention DP"
         )
-    if kv_cache_quant_algo not in (QuantAlgo.FP8, QuantAlgo.NVFP4):
-        refused.append("a KV cache other than FP8 or NVFP4")
+    refused.extend(_m31_sm103_caches_refused(kv_cache_quant_algo, sparse))
     max_batch_size = getattr(llm_args, "max_batch_size", None)
     if max_batch_size != _M31_SM103_TP16_MAX_BATCH_SIZE:
         refused.append(f"max_batch_size {max_batch_size}, not {_M31_SM103_TP16_MAX_BATCH_SIZE}")
@@ -455,6 +474,109 @@ def _m31_sm103_tp16_refused(
     if draft_len != _M31_SM103_TP16_DRAFT_LEN:
         refused.append(f"max_draft_len {draft_len}, not {_M31_SM103_TP16_DRAFT_LEN}")
     refused.extend(_m31_engine_refused(llm_args, spec_config, generation_topology=True))
+    return refused
+
+
+# MiniMax-M3.1-Flash on 4 GB300 GPUs with tensor-parallel attention and experts: the context worker and the
+# generation worker of a TP4 deployment, with the DSpark drafter.
+def _m31_sm103_tp4_refused(
+    llm_args: TorchLlmArgs,
+    compute_capability: Tuple[int, int],
+    mapping: Any,
+    kv_cache_quant_algo: Any,
+    spec_config: Optional[Any],
+    sparse: Any,
+) -> List[str]:
+    """What the MiniMax-M3.1-Flash sm_103 tp4 ModelCore does not run; empty when it is admitted."""
+    refused = []
+    if compute_capability != _SM:
+        refused.append("not sm103 (GB300)")
+    if _parallel(mapping) != "tp4":
+        refused.append(
+            "not 4 ranks of tensor-parallel attention and experts (MoE TP4, EP1) without attention DP"
+        )
+    refused.extend(_m31_sm103_caches_refused(kv_cache_quant_algo, sparse))
+    if spec_config is None:
+        refused.append("no speculative decoding (needs the standalone MiniMax DSpark drafter)")
+        return refused
+    speculation_miss = _m31_speculation_mismatch(spec_config)
+    if speculation_miss is not None:
+        refused.append(speculation_miss)
+        return refused
+    refused.extend(_m31_engine_refused(llm_args, spec_config, generation_topology=True))
+    return refused
+
+
+# MiniMax-M3.1-Flash generation worker on 16 GB300 GPUs: attention DP over every rank, the routed experts split over
+# all of them (EP16) on the MegaMoE backend, with the DSpark drafter's 7 draft tokens.
+_M31_SM103_DEP_WORLD = 16
+_M31_SM103_DEP_DRAFT_LEN = 7
+
+
+def _m31_sm103_dep_refused(
+    llm_args: TorchLlmArgs,
+    compute_capability: Tuple[int, int],
+    mapping: Any,
+    kv_cache_quant_algo: Any,
+    spec_config: Optional[Any],
+    sparse: Any,
+) -> List[str]:
+    """What the MiniMax-M3.1-Flash sm_103 DEP16 generation ModelCore does not run; empty when it is admitted."""
+    refused = []
+    if compute_capability != _SM:
+        refused.append("not sm103 (GB300)")
+    if not (_dep(mapping) and mapping.world_size == _M31_SM103_DEP_WORLD):
+        refused.append("not attention DP over 16 ranks with EP16 experts")
+    backend = str(getattr(llm_args.moe_config, "backend", "")).upper()
+    if backend != "MEGAMOE_CUTEDSL":
+        refused.append(f"MoE backend {backend or 'unset'}, not MEGAMOE_CUTEDSL")
+    refused.extend(_m31_sm103_caches_refused(kv_cache_quant_algo, sparse))
+    if not _m31_disagg_generation(llm_args):
+        refused.append("not a disaggregated generation worker")
+    if spec_config is None:
+        refused.append("no speculative decoding (needs the standalone MiniMax DSpark drafter)")
+        return refused
+    speculation_miss = _m31_speculation_mismatch(spec_config)
+    if speculation_miss is not None:
+        refused.append(speculation_miss)
+        return refused
+    draft_len = getattr(spec_config, "max_draft_len", None)
+    if draft_len != _M31_SM103_DEP_DRAFT_LEN:
+        refused.append(f"max_draft_len {draft_len}, not {_M31_SM103_DEP_DRAFT_LEN}")
+    refused.extend(_m31_engine_refused(llm_args, spec_config, generation_topology=True))
+    return refused
+
+
+# MiniMax-M3.1-Flash context worker on 4 GB300 GPUs: attention DP over every rank, the routed experts split over all
+# of them (EP4) on the MegaMoE backend, without speculative decoding.
+_M31_SM103_DEP4CTX_WORLD = 4
+
+
+def _m31_sm103_dep4ctx_refused(
+    llm_args: TorchLlmArgs,
+    compute_capability: Tuple[int, int],
+    mapping: Any,
+    kv_cache_quant_algo: Any,
+    spec_config: Optional[Any],
+    sparse: Any,
+) -> List[str]:
+    """What the MiniMax-M3.1-Flash sm_103 DEP4 context ModelCore does not run; empty when it is admitted."""
+    refused = []
+    if compute_capability != _SM:
+        refused.append("not sm103 (GB300)")
+    if not (_dep(mapping) and mapping.world_size == _M31_SM103_DEP4CTX_WORLD):
+        refused.append("not attention DP over 4 ranks with EP4 experts")
+    backend = str(getattr(llm_args.moe_config, "backend", "")).upper()
+    if backend != "MEGAMOE_CUTEDSL":
+        refused.append(f"MoE backend {backend or 'unset'}, not MEGAMOE_CUTEDSL")
+    if getattr(sparse, "implementation", None) != "msa":
+        refused.append("a sparse attention implementation other than msa")
+    refused.extend(_m31_sm103_caches_refused(kv_cache_quant_algo, sparse))
+    if not _m31_disagg_context(llm_args):
+        refused.append("not a disaggregated context worker")
+    if spec_config is not None:
+        refused.append("speculative decoding, which this context worker does not run")
+    refused.extend(_m31_engine_refused(llm_args, None, generation_topology=False))
     return refused
 
 
@@ -595,7 +717,7 @@ def route(
         # The low-latency decode worker on 16 GB300 GPUs (sm103): one request with the DSpark drafter's 7 draft
         # tokens per step, two TP8 replica groups that split the routed experts of each decode step.
         sm103_tp16_refused = _m31_sm103_tp16_refused(
-            llm_args, compute_capability, mapping, kv_cache_quant_algo, spec_config
+            llm_args, compute_capability, mapping, kv_cache_quant_algo, spec_config, sparse
         )
         if not sm103_tp16_refused:
             from .minimax_m3_1_flash_nvfp4__sm_103__tp16.modeling import (
@@ -603,6 +725,35 @@ def route(
             )
 
             return ModelingV2MiniMaxM31FlashNvfp4Sm103Tp16
+        # The other sm103 (GB300) workers: tp4 context and generation, the DEP16 generation worker and the DEP4
+        # context worker.
+        sm103_tp4_refused = _m31_sm103_tp4_refused(
+            llm_args, compute_capability, mapping, kv_cache_quant_algo, spec_config, sparse
+        )
+        if not sm103_tp4_refused:
+            from .minimax_m3_1_flash_nvfp4__sm_103__tp4.modeling import (
+                ModelingV2MiniMaxM31FlashNvfp4Sm103Tp4,
+            )
+
+            return ModelingV2MiniMaxM31FlashNvfp4Sm103Tp4
+        sm103_dep_refused = _m31_sm103_dep_refused(
+            llm_args, compute_capability, mapping, kv_cache_quant_algo, spec_config, sparse
+        )
+        if not sm103_dep_refused:
+            from .minimax_m3_1_flash_nvfp4__sm_103__dep.modeling import (
+                ModelingV2MiniMaxM31FlashNvfp4Sm103Dep,
+            )
+
+            return ModelingV2MiniMaxM31FlashNvfp4Sm103Dep
+        sm103_dep4ctx_refused = _m31_sm103_dep4ctx_refused(
+            llm_args, compute_capability, mapping, kv_cache_quant_algo, spec_config, sparse
+        )
+        if not sm103_dep4ctx_refused:
+            from .minimax_m3_1_flash_nvfp4__sm_103__dep4ctx.modeling import (
+                ModelingV2MiniMaxM31FlashNvfp4Sm103Dep4ctx,
+            )
+
+            return ModelingV2MiniMaxM31FlashNvfp4Sm103Dep4ctx
         m31_topology = _m31_topology(mapping)
         m31_refused = _m31_refused(
             llm_args, compute_capability, m31_topology, kv_cache_quant_algo, spec_config
@@ -652,8 +803,16 @@ def route(
             )
 
             return ModelingV2MiniMaxM31FlashNvfp4Sm107Dep
-        if compute_capability == _SM and _m31_sm103_tp16(mapping):
-            m31_refused = sm103_tp16_refused
+        if compute_capability == _SM:
+            # Report the sm103 target whose topology this deployment has, if any.
+            if _m31_sm103_tp16(mapping):
+                m31_refused = sm103_tp16_refused
+            elif _parallel(mapping) == "tp4":
+                m31_refused = sm103_tp4_refused
+            elif _dep(mapping) and mapping.world_size == _M31_SM103_DEP_WORLD:
+                m31_refused = sm103_dep_refused
+            elif _dep(mapping) and mapping.world_size == _M31_SM103_DEP4CTX_WORLD:
+                m31_refused = sm103_dep4ctx_refused
         raise NoTarget(
             f"MiniMax-M3.1-Flash: {'; '.join(m31_refused)}; got compute capability {compute_capability}, parallel "
             f"ws={mapping.world_size} tp={mapping.tp_size} pp={mapping.pp_size} cp={mapping.cp_size} "
@@ -664,9 +823,13 @@ def route(
             "with 2, 4 or 8 ranks of tensor-parallel attention and experts, 2 ranks of tensor-parallel or "
             "attention-DP attention with EP2 experts (the context worker), or attention DP with expert "
             "parallelism over 4, 8 or 16 ranks, with a standalone MiniMax DSpark drafter or no speculative "
-            "decoding, and an FP8 or NVFP4 KV cache; or on sm103 (GB300) with 16 ranks of tensor-parallel attention "
-            f"and experts at max_batch_size {_M31_SM103_TP16_MAX_BATCH_SIZE}, with a standalone MiniMax DSpark "
-            f"drafter at max_draft_len {_M31_SM103_TP16_DRAFT_LEN}, and an FP8 or NVFP4 KV cache"
+            "decoding, and an FP8 or NVFP4 KV cache; or on sm103 (GB300), with an NVFP4 KV cache, an NVFP4 "
+            "index-K cache and the fused QKV and index projection: 16 ranks of tensor-parallel attention and "
+            f"experts at max_batch_size {_M31_SM103_TP16_MAX_BATCH_SIZE} with a standalone MiniMax DSpark drafter at "
+            f"max_draft_len {_M31_SM103_TP16_DRAFT_LEN}; 4 ranks of tensor-parallel attention and experts with the "
+            "DSpark drafter; the generation worker with attention DP and EP16 MegaMoE experts over 16 ranks with "
+            f"the DSpark drafter at max_draft_len {_M31_SM103_DEP_DRAFT_LEN}; or the context worker with attention "
+            "DP and EP4 MegaMoE experts over 4 ranks without speculative decoding"
         )
 
     raise NoTarget(

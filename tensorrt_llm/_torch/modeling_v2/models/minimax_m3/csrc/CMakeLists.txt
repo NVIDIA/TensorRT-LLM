@@ -75,6 +75,16 @@ add_modeling_v2_target(
 # Runs the family's shared code only.
 add_modeling_v2_target(minimax_m3 minimax_m3_1_flash_nvfp4__sm_107__tp2ctx
                        ARCHS 100f 107a)
+add_modeling_v2_target(
+  minimax_m3 minimax_m3_1_flash_nvfp4__sm_103__dep
+  ARCHS 103a
+  SOURCES *.cu *.cpp
+  REQUIRES MULTI_DEVICE)
+add_modeling_v2_target(
+  minimax_m3 minimax_m3_1_flash_nvfp4__sm_103__dep4ctx
+  ARCHS 100f
+  SOURCES *.cu *.cpp
+  REQUIRES MULTI_DEVICE)
 
 # The MiniMax-M3 targets call the shared fixed copies in m3/ (family_ops()), so
 # a build that selects only them still builds the family library.
