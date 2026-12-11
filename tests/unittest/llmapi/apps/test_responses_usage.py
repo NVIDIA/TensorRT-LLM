@@ -788,7 +788,9 @@ def test_the_engine_keeps_the_int32_prompt_only_for_a_relayed_context_response(
     prompt, so no other request keeps the array, even when it asks for that encoding.
     """
     calls = []
-    client, prompts = serve("qwen3", calls=calls)
+    client, prompts = serve(
+        "qwen3", calls=calls, cache_transceiver_config=CacheTransceiverConfig(backend="DEFAULT")
+    )
     body = {
         "model": "test-model",
         "stream": stream,
