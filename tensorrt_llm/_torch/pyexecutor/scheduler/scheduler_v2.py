@@ -461,6 +461,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         self._no_schedule_after_state_value = no_schedule_after_state.value
         self._context_init_state_value = LlmRequestState.CONTEXT_INIT.value
         self._generation_in_progress_state_value = LlmRequestState.GENERATION_IN_PROGRESS.value
+        self._schedule_generation_prefix = None
         if (
             type(self) is KVCacheV2Scheduler
             and self._single_beam
@@ -1171,8 +1172,8 @@ class KVCacheV2Scheduler(RequestScheduler):
         # Membership costs two binding calls per request; the set is usually empty.
         has_inflight = len(inflight_request_ids) > 0
         if (
-            self._schedule_generation_prefix is not None
-            and req_it_end > 1
+            req_it_end > 1
+            and self._schedule_generation_prefix is not None
             and self.max_num_requests > 0
             and not has_inflight
             and exclusive_remote_mode is None
@@ -1190,15 +1191,16 @@ class KVCacheV2Scheduler(RequestScheduler):
                     if self._try_allocate_generation(req):
                         req_it = 1
                         budget.num_tokens = head_tokens
-                        remaining_tokens = budget.remaining_tokens
+                        remaining_tokens = None if max_tokens is None else max_tokens - head_tokens
                         remaining_requests = self.max_num_requests - 1
                         if req_it_end > 2 and remaining_requests > 1 and remaining_tokens != 0:
                             admitted, tokens, failed_allocation_tokens = (
                                 self._schedule_generation_prefix(
-                                    requests_list[1:],
+                                    requests_list,
                                     remaining_requests,
                                     remaining_tokens,
                                     self._try_allocate_generation,
+                                    req_it,
                                 )
                             )
                             req_it += admitted
@@ -1212,9 +1214,9 @@ class KVCacheV2Scheduler(RequestScheduler):
                     if failed_allocation_tokens is not None:
                         req = requests_list[req_it]
                         action, tokens, scheduled_beam_width, req_it_end = (
-                            self._try_schedule_generation(
+                            self._recover_generation_allocation(
                                 req,
-                                budget,
+                                failed_allocation_tokens,
                                 requests_list,
                                 req_it,
                                 req_it_end,
@@ -1222,8 +1224,7 @@ class KVCacheV2Scheduler(RequestScheduler):
                                 evicted,
                                 recompute_paused,
                                 inflight_request_ids,
-                                scheduled_beam_width,
-                                failed_allocation_tokens,
+                                1,
                             )
                         )
                         if action is ScheduleAction.STOP:
@@ -3210,36 +3211,59 @@ class KVCacheV2Scheduler(RequestScheduler):
         recompute_paused: RequestList,
         inflight_request_ids: set[int],
         scheduled_beam_width: int,
-        failed_allocation_tokens: int | None = None,
     ) -> tuple[ScheduleAction, int, int, int]:
         """Try to schedule a generation request.
 
         Returns ``(action, tokens, scheduled_beam_width, req_it_end)``.
         *tokens* is meaningful only when *action* is ``SCHEDULED``.
         """
-        if failed_allocation_tokens is None:
-            beam_width = (
-                1 if self._single_beam else req.get_beam_width_by_iter(for_next_iteration=False)
-            )
-            req_tokens = beam_width + get_draft_token_length(req)
-            if not budget.can_fit_tokens(req_tokens):
-                return ScheduleAction.STOP, 0, scheduled_beam_width, req_it_end
-            if scheduled_beam_width == 0:
-                scheduled_beam_width = beam_width
-            elif scheduled_beam_width != beam_width:
-                return ScheduleAction.SKIP, 0, scheduled_beam_width, req_it_end
-            self._lost_kv_error = None
-            success = self._try_allocate_generation(req)
-        else:
-            # The single-beam fast path already checked the budget and attempted allocation.
-            req_tokens = failed_allocation_tokens
-            scheduled_beam_width = 1
-            success = False
+        beam_width = (
+            1 if self._single_beam else req.get_beam_width_by_iter(for_next_iteration=False)
+        )
+        req_tokens = beam_width + get_draft_token_length(req)
+        if not budget.can_fit_tokens(req_tokens):
+            return ScheduleAction.STOP, 0, scheduled_beam_width, req_it_end
+        if scheduled_beam_width == 0:
+            scheduled_beam_width = beam_width
+        elif scheduled_beam_width != beam_width:
+            return ScheduleAction.SKIP, 0, scheduled_beam_width, req_it_end
+
+        self._lost_kv_error = None
+        if self._try_allocate_generation(req):
+            return ScheduleAction.SCHEDULED, req_tokens, scheduled_beam_width, req_it_end
+        return self._recover_generation_allocation(
+            req,
+            req_tokens,
+            requests_list,
+            req_it,
+            req_it_end,
+            recompute_pause_state,
+            evicted,
+            recompute_paused,
+            inflight_request_ids,
+            scheduled_beam_width,
+        )
+
+    def _recover_generation_allocation(
+        self,
+        req: LlmRequest,
+        req_tokens: int,
+        requests_list: RequestList,
+        req_it: int,
+        req_it_end: int,
+        recompute_pause_state: _RecomputePauseState,
+        evicted: RequestList,
+        recompute_paused: RequestList,
+        inflight_request_ids: set[int],
+        scheduled_beam_width: int,
+    ) -> tuple[ScheduleAction, int, int, int]:
+        """Recover a generation request whose initial KV allocation failed."""
         if self._lost_kv_error is not None:
             lost = self._on_lost_kv_cache(req, inflight_request_ids, recompute_paused)
             return lost, 0, scheduled_beam_width, req_it_end
 
-        if not success and self.kv_cache_manager.flush_deferred_closes():
+        success = False
+        if self.kv_cache_manager.flush_deferred_closes():
             # Finished requests whose close is deferred
             # (kv_cache_config.defer_generation_only_release) still hold pages.
             # Closing them now is never earlier than the immediate close they
