@@ -1458,3 +1458,55 @@ def test_dflash_keeps_the_speculative_config_its_options_declare(tmp_path):
         "--spec_decode_algo=DFlash",
         "--spec_decode_max_draft_len=3",
     ]
+
+
+def test_serve_driver_pins_single_frontend_for_single_process_tp1() -> None:
+    spec = {"model": "/ckpt", "world_size": 1, "serve_args": ["--config", "cfg.yaml"]}
+    argv = serve_driver.server_argv(spec, 8000, single_process=True)
+    assert argv[-2:] == ["--num_serve_frontends", "1"]
+    assert "--num_serve_frontends" not in serve_driver.server_argv(spec, 8000, single_process=False)
+
+    for explicit in (["--num_serve_frontends=2"], ["--num_serve_frontends", "2"]):
+        got = serve_driver.server_argv(
+            {"model": "/ckpt", "world_size": 1, "serve_args": ["--config", "cfg.yaml", *explicit]},
+            8000,
+            single_process=True,
+        )
+        assert got[-len(explicit) :] == explicit
+        assert sum(a.split("=", 1)[0] == "--num_serve_frontends" for a in got) == 1
+
+
+def test_entry_contract_accepts_symbolic_archs_and_helper_built_cells(tmp_path: Path) -> None:
+    symbolic = tmp_path / "symbolic_op.py"
+    symbolic.write_text(
+        "from ..archs import SERVED_ARCHS\n"
+        "def _cell(m):\n    return Cell(why='m', spec={'m': m})\n"
+        "class Op(OpWrapper):\n"
+        "    ARCHS = SERVED_ARCHS\n"
+        "    CELLS = tuple(_cell(m) for m in (1, 8))\n"
+        "    def __call__(self): pass\n"
+        "    def reference(self): pass\n",
+        encoding="utf-8",
+    )
+    contract = delivery.entry_contract(symbolic)
+    assert contract.problems == (), contract
+    assert delivery._contract_detail(contract) == "Op: declared cells on declared archs"
+
+    for name, body in (
+        ("empty", "ARCHS = frozenset()\n    CELLS = ()"),
+        ("inherited_empty", "ARCHS = OpWrapper.ARCHS\n    CELLS = OpWrapper.CELLS"),
+        ("invalid_literals", "ARCHS = frozenset({'todo'})\n    CELLS = (1, None)"),
+    ):
+        bad = tmp_path / f"{name}_op.py"
+        bad.write_text(
+            "class Op(OpWrapper):\n"
+            f"    {body}\n"
+            "    def __call__(self): pass\n"
+            "    def reference(self): pass\n",
+            encoding="utf-8",
+        )
+        problems = delivery.entry_contract(bad).problems
+        assert any("CELLS" in p for p in problems) and any("ARCHS" in p for p in problems), (
+            name,
+            problems,
+        )
