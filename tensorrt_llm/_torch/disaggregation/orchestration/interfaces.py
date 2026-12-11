@@ -102,3 +102,11 @@ class ActiveRequestRegistry(Protocol):
         polling advances it.
         """
         ...
+
+    def holds_encoder_steps(self) -> bool:
+        """Whether an encoder step this rank submitted waits to be published.
+
+        A later pass's poll publishes it once its ready event has completed,
+        and nothing rings for that: only polling advances it.
+        """
+        ...

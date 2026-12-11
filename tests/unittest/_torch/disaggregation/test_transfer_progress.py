@@ -1729,6 +1729,38 @@ def test_a_cancellation_held_behind_a_drain_is_work_only_polling_advances(
     assert c._polled_only() is held
 
 
+@pytest.mark.parametrize("pending", [True, False], ids=["step_pending", "none_pending"])
+def test_a_pending_encoder_step_is_work_only_polling_advances(pending):
+    """An encoder-decoder model's encoder step on one rank waits to be published until a later
+    pass's poll finds its ready event complete, and nothing rings for that. The registry reports
+    the pending step, and the coordinator counts it as work that only polling advances: a single
+    rank's pace keeps the fixed sleep while a step is pending, and a group's vote rules the park
+    out. Fail-before: neither saw the step, so a single rank parked until unrelated transfer
+    progress or a deadline."""
+    from tensorrt_llm._torch.disaggregation.orchestration import coordinator as coordinator_module
+    from tensorrt_llm._torch.pyexecutor.disagg_adapter import PyExecutorRequestRegistry
+    from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
+
+    transfers = SimpleNamespace(requests_in_transfer=dict)
+    executor = object.__new__(PyExecutor)
+    executor.dist = SimpleNamespace(rank=0, world_size=1)
+    executor.active_requests = []
+    executor.control_requests = []
+    executor.pending_encoder_steps = [SimpleNamespace(requests=[])] if pending else []
+    c = object.__new__(coordinator_module.DisaggTransferCoordinator)
+    c._registry = PyExecutorRequestRegistry(executor)
+    c._transfers = transfers
+    c._transceiver = SimpleNamespace(
+        kv_transfer_timeout_ms=None, next_progress_deadline=lambda: None
+    )
+    c._legacy_retire_retry = False
+    c._deferred_gen_receives = c._pending_gen_cancellation_intents = {}
+    c._unrung_gen_receives = set()
+    c._peer_failed_gen_cancellations = {}
+    assert c._idle_wait_timeout() == ((True, None) if pending else (False, None))
+    assert c._polled_only() is pending
+
+
 def test_the_paces_wait_counts_from_a_clock_read_after_its_deadline_scan(monkeypatch):
     """The pace turns its first transfer deadline into a wait from a clock read after the scan of
     the deadlines: time the scan took (here 0.1 s, as for a thread descheduled in it) is not waited
