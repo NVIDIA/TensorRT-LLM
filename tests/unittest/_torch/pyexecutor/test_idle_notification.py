@@ -5533,6 +5533,80 @@ def test_the_card_that_holds_an_address_is_found_by_its_gid_or_its_interface() -
     assert remote_wake.card_holding(found, "203.0.113.9", interfaces) is None
 
 
+@pytest.mark.parametrize("failing", [False, True], ids=["read", "second_gpu_unreadable"])
+def test_the_probe_prints_each_gpus_view_or_only_why_it_cannot(monkeypatch, failing) -> None:
+    """``remote_wake --probe`` reads the host's cards, then each GPU's view of them, and prints a
+    line per GPU, then one JSON line with every card and each GPU's choice, why and card tiers. A
+    read that fails, the second GPU's too, prints only its diagnostic and returns 1: no GPU's
+    line and no JSON line. Fail-before ("second_gpu_unreadable"): the error escaped the probe
+    with a traceback, after the first GPU's line."""
+    import io
+    from contextlib import redirect_stderr, redirect_stdout
+
+    from tensorrt_llm._torch.pyexecutor import remote_wake
+
+    gpus = [_GPU_NODE0, _GPU_NODE1]
+    near, far = dict(tier=1), dict(tier=0, why="other-socket")
+    views = {
+        None: _topology(_card("mlx5_0"), _card("mlx5_1", numa=1)),
+        _GPU_NODE0: replace(
+            _topology(_card("mlx5_0", **near), _card("mlx5_1", numa=1, **far), choice="mlx5_0"),
+            line="mlx5_0 (tier 1)",
+        ),
+        _GPU_NODE1: replace(
+            _topology(_card("mlx5_0", **far), _card("mlx5_1", numa=1, **near), choice="mlx5_1"),
+            numa=1,
+            line="mlx5_1 (tier 1)",
+        ),
+    }
+    read = []
+
+    def topology(gpu_pci=None, **options):
+        read.append(gpu_pci)
+        if failing and gpu_pci == _GPU_NODE1:
+            raise OSError(errno.EIO, "Input/output error")
+        return views[gpu_pci]
+
+    monkeypatch.setattr(remote_wake, "topology", topology)
+    monkeypatch.setattr(remote_wake, "_topology_gpus", lambda sys_root: list(gpus))
+    monkeypatch.setattr(remote_wake.socket, "gethostname", lambda: "host0.example")
+    out, err = io.StringIO(), io.StringIO()
+    with redirect_stdout(out), redirect_stderr(err):
+        status = remote_wake.probe(["--probe"])
+
+    assert read == [None, *gpus]
+    if failing:
+        assert (status, out.getvalue()) == (1, "")
+        assert err.getvalue() == "remote_wake --probe: [Errno 5] Input/output error\n"
+        return
+    assert (status, err.getvalue()) == (0, "")
+    *lines, last = out.getvalue().splitlines()
+    assert lines == [
+        f"host0 GPU {_GPU_NODE0}: mlx5_0 (tier 1)",
+        f"host0 GPU {_GPU_NODE1}: mlx5_1 (tier 1)",
+    ]
+    assert last.startswith("JSON ")
+    found = json.loads(last[len("JSON ") :])
+    assert found["host"] == "host0"
+    assert [card["device"] for card in found["cards"]] == ["mlx5_0", "mlx5_1"]
+    assert found["gpus"] == [
+        {
+            "gpu": _GPU_NODE0,
+            "numa": 0,
+            "choice": "mlx5_0",
+            "why": "ok",
+            "tiers": {"mlx5_0:1": 1, "mlx5_1:1": "other-socket"},
+        },
+        {
+            "gpu": _GPU_NODE1,
+            "numa": 1,
+            "choice": "mlx5_1",
+            "why": "ok",
+            "tiers": {"mlx5_0:1": "other-socket", "mlx5_1:1": 1},
+        },
+    ]
+
+
 @pytest.mark.parametrize("shape", ["ib", "roce-vrf"])
 def test_two_ranks_on_one_host_take_their_own_cards_addresses(monkeypatch, shape) -> None:
     """With no address map, each rank's socket address is its own GPU's card's: ranks whose GPUs
@@ -7442,6 +7516,26 @@ def test_a_channel_passes_niql_the_pairs_pin(bind_device, pinned, strict, option
     )
     assert opened == [options]
     assert domain._channels == 1
+
+
+def test_a_channel_allocates_its_buffers_before_niql_opens_its_endpoint(monkeypatch) -> None:
+    """A channel's receive buffers are allocated before NIQL opens its endpoint: an allocation
+    that fails leaves no open endpoint, which nothing would close, and its domain counts no
+    channel, so the domain still closes when released. Fail-before: NIQL had opened the
+    endpoint, and the domain had counted it, when the allocation failed."""
+    import ctypes
+
+    from tensorrt_llm._torch.pyexecutor import remote_wake
+
+    open_ep = Mock(return_value=0)
+    domain = SimpleNamespace(
+        _lib=SimpleNamespace(open_ep=open_ep), _handle=ctypes.c_void_p(1), _channels=0
+    )
+    monkeypatch.setattr(ctypes, "create_string_buffer", Mock(side_effect=MemoryError))
+    with pytest.raises(MemoryError):
+        remote_wake.Channel(domain, receive=True)
+    open_ep.assert_not_called()
+    assert domain._channels == 0
 
 
 def _niql_tcp_pairs(count: int, bind_device: str | None = None, plain_follower=False) -> list:
