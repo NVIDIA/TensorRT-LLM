@@ -427,6 +427,7 @@ def test_sol_trtllm_predictor_and_dense_prefix(monkeypatch):
     assert not torch.equal(cute_sparse_out, cute_dense_out)
 
 
+@requires_blackwell
 def test_h3_trtllm_workspace_lru_bounds_gpu_memory_and_cleans_up() -> None:
     """Bounded workspace LRU keeps GPU allocation steady across sequence lengths and releases on cleanup."""
 
