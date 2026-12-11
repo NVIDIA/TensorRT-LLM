@@ -1242,8 +1242,12 @@ def test_generation_mrope_budget_stops_at_rotary_table():
                                  multimodal_params=params).set_id(1)
 
     def enqueued_max_tokens() -> int:
-        assert worker._enqueue_request(make_request()) == 42
-        return worker.engine.enqueue_request.call_args.args[0].max_tokens
+        request = make_request()
+        assert worker._enqueue_request(request) == 42
+        max_tokens = worker.engine.enqueue_request.call_args.args[0].max_tokens
+        # A wire frontend is told the budget that the request runs with.
+        assert request._wire_effective_max_tokens == max_tokens
+        return max_tokens
 
     # Decode starts at position 4 - 1 and forwards max_tokens - 2 more at
     # most: the final sampled token is never forwarded. The worker's budget
