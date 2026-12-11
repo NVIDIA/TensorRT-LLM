@@ -1445,6 +1445,12 @@ class Qwen4ExpHybridCacheManager(
         self._inforward_stage_qsa_tail_pos = None
         super().shutdown()
 
+    @property
+    @override
+    def commits_every_generation_step(self) -> bool:
+        """Commit the target token even when the schedule selects zero drafts."""
+        return isinstance(self._speculative_state, GDNMtpReplayState)
+
 
 def get_qwen4_exp_ple_cache_params(config, *, total_layers: int, is_draft: bool):
     """Align target-only PLE state with a target/draft cache layout."""
