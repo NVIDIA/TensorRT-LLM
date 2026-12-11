@@ -54,7 +54,8 @@ from tensorrt_llm.commands._config_overrides import (ConfigOverride,
                                                      apply_config_overrides,
                                                      parse_config_overrides)
 from tensorrt_llm.commands._serve_stability import stability_option
-from tensorrt_llm.commands.mooncake import mooncake_master, mooncake_pool_report
+from tensorrt_llm.commands.mooncake import (mooncake_donor, mooncake_master,
+                                            mooncake_pool_report)
 from tensorrt_llm.commands.serve_cli._net import (_bind_listener,
                                                   _diagnose_port_in_use,
                                                   _listener_address_family,
@@ -937,18 +938,14 @@ def _is_pplx_decider_checkpoint(model: str,
         )
         return False
 
-    if not isinstance(decision_config, dict):
+    from tensorrt_llm.serve.render.pplx_decision import \
+        validate_pplx_checkpoint_contract
+    try:
+        validate_pplx_checkpoint_contract(decision_config,
+                                          require_calibration=False)
+    except ValueError:
         return False
-    from tensorrt_llm._torch.models.modeling_pplx_decider import \
-        PPLX_DECIDER_NUM_LABELS
-    codes = decision_config.get("codes")
-    token_ids = decision_config.get("token_ids")
-    return (decision_config.get("attention_mode") == "noncausal_full_attention"
-            and decision_config.get("pooling") == "last"
-            and isinstance(codes, list)
-            and len(codes) == PPLX_DECIDER_NUM_LABELS
-            and isinstance(token_ids, list)
-            and len(token_ids) == PPLX_DECIDER_NUM_LABELS)
+    return True
 
 
 def _resolve_embedding_architecture_override(
@@ -978,7 +975,9 @@ def _resolve_embedding_architecture_override(
     architecture = architectures[0]
     if architecture == "Qwen3_5Model" and _is_pplx_decider_checkpoint(
             model, revision):
-        target = "PplxDeciderForDecision"
+        from tensorrt_llm.serve.render.pplx_decision import \
+            PPLX_DECIDER_ARCHITECTURE
+        target = PPLX_DECIDER_ARCHITECTURE
     else:
         target = _EMBEDDING_ARCH_MAP.get(architecture)
     if target is None:
@@ -3901,7 +3900,9 @@ main = DefaultGroup(
         "mm_embedding_serve": serve_encoder,
         "embeddings": serve_embedding,
         # The part of a Mooncake pool that outlives and is shared by every
-        # server, and the report of what they collectively contributed to it.
+        # server, a donor lending a node's memory to it, and the report of
+        # what they collectively contributed to it.
+        "mooncake_donor": mooncake_donor,
         "mooncake_master": mooncake_master,
         "mooncake_pool_report": mooncake_pool_report,
         "rerank": serve_rerank,

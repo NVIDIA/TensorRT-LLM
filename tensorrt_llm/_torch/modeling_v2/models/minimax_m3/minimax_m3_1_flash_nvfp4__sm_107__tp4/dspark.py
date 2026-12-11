@@ -71,13 +71,12 @@ from tensorrt_llm._torch.speculative.interface import (
     _FORCE_ACCEPT_RNG_COUNTER_STRIDE,
     _FORCE_ACCEPT_RNG_POOL_SIZE,
     _FORCE_ACCEPT_RNG_SLOT_STRIDE,
-    _RNG_SLOT_SPAN,
     should_use_separate_draft_kv_cache,
 )
 from tensorrt_llm.logger import logger
 
 from ..kernels import m3_nnt_fold
-from ..m31_tail_bookkeep import tail_bookkeep_draft_len, tail_bookkeep_log_once
+from ..m31_tail_bookkeep import TailBookkeepMixin
 from ..ops.embedding.m31_embedding import m3_embedding
 from ..ops.gemm.m31_fc_shard import FcShard
 from ..ops.spec.m31_force_vec import m3_force_vec
@@ -582,7 +581,6 @@ def tp4_ancestral_route() -> bool:
 _WORKER_HOOKS = (
     "enable_lean_glue",
     "enable_window_capped_decode",
-    "enable_full_slot_arena",
     "enable_fc_tp_split",
     "enable_fused_ar_norm",
     "enable_fused_ar_norm_op",
@@ -600,14 +598,14 @@ _WORKER_HOOKS = (
 )
 
 
-class M3DSparkWorker(S4WorkerMixin, DSparkWorker):
+class M3DSparkWorker(TailBookkeepMixin, S4WorkerMixin, DSparkWorker):
     """The in-tree ``DSparkWorker`` with the calls this target's shell makes on its worker. W1: the one-launch Markov
     chain (``S4WorkerMixin``, switch ``TRTLLM_M31_DISABLE_DRAFT_S4``). N3 A2: the strict acceptance and the next-step
     input tokens in one launch each (switch ``TRTLLM_M31_DISABLE_STRICT_ACCEPT_FUSED``). N3 P / A1: the verify logits
     (switches ``TRTLLM_M31_DISABLE_VERIFY_LOGITS_COPY_FUSED`` / ``TRTLLM_M31_DISABLE_VERIFY_LOGITS_ALLGATHER_MC``).
-    TAILBK R1 / Z1: the one-request Philox rows from the per-token window and no padding-row zeroing in captured batch-1
-    graphs, bitwise (spec_metadata's tail_bookkeep; switch ``TRTLLM_M31_DISABLE_TAIL_BOOKKEEP``). Everything else is the
-    in-tree path."""
+    TAILBK one_request_rng_rows / skip_pad_row_zeroing: the one-request Philox rows from the per-token window and no
+    padding-row zeroing in captured batch-1 graphs, bitwise (spec_metadata's tail_bookkeep; switch
+    ``TRTLLM_M31_DISABLE_TAIL_BOOKKEEP``). Everything else is the in-tree path."""
 
     def _samples_block_ancestrally(self, draft_model, spec_metadata) -> bool:
         """TP4_ANCESTRAL (off by default): the in-tree ancestral draft only when opted in or with the Gumbel block
@@ -1144,9 +1142,9 @@ class M3DSparkWorker(S4WorkerMixin, DSparkWorker):
 
     def _forward_impl(self, *args, **kwargs):
         """The S4 / DFlash step; a forked step's aux stream is always joined (and kept captures always written)
-        before the step returns, and its state does not outlive the step. TAILBK R1's offsets window also lives for
-        one step only (set by its accept call, read by its draft block), so a step whose accept did not stash one
-        recomputes it. This is the worker's only _forward_impl override: both step-scoped states are handled here."""
+        before the step returns, and its state does not outlive the step. TAILBK one_request_rng_rows's offsets window
+        also lives for one step only (set by its accept call, read by its draft block), so a step whose accept did not
+        stash one recomputes it (``TailBookkeepMixin._forward_impl``, which this override wraps, resets it too)."""
         attn = kwargs.get("attn_metadata", args[4] if len(args) > 4 else None)
         self._nnt_fold_step = attn is not None and int(getattr(attn, "num_contexts", 1)) == 0
         self._tailbk_win = None
@@ -1294,8 +1292,6 @@ class M3DSparkWorker(S4WorkerMixin, DSparkWorker):
         s5_on = (S5_DEFAULT_ON or m31_enabled("S5")) and not m31_disabled("S5")
         s5_max_batch = s5_max_batch_for(k) if s5_on else 0
         self.enable_window_capped_decode(draft_model, s5_max_batch)
-        # The context arena spans every seq slot (CUDA graph metadata narrows max_num_requests to its bucket).
-        self.enable_full_slot_arena()
         # S2: the drafter's replicated fc split row-parallel with one fp32 all-reduce (not bitwise: the partial-sum
         # order changes). Collective. OFF by default : opt in with TRTLLM_M31_ENABLE_S2=1;
         # TRTLLM_M31_DISABLE_S2 still wins.
@@ -1825,121 +1821,6 @@ class M3DSparkWorker(S4WorkerMixin, DSparkWorker):
         return super()._prepare_next_new_tokens(
             accepted_tokens, next_draft_tokens, batch_indices_cuda, batch_size, num_accepted_tokens
         )
-
-    # TAILBK (RuntimeHooks.spec_tail_bookkeep, armed by modeling.py's TAILBK; spec_metadata.tail_bookkeep): R1 and Z1,
-    # this worker's part of the sampler tail bookkeeping (B1 / S1 / A1 are the shared branches in interface.py). The
-    # sm_107 TP8 target's FOLD_F3 (R1's window written by the REJ_MC rejection launch) needs REJ_MC, which this target
-    # does not install: R1 here always computes the window with its own add.
-    _tailbk_win = None  # R1: (spec_metadata, offsets window) the accept call left for this forward's draft block
-
-    # R1's window is reset at both ends of every step by the one _forward_impl override above (with TAIL_FORK's join):
-    # a second override here would replace that one and leave a forked step's aux stream unjoined.
-
-    def _rng_state_per_request(self, spec_metadata, start=0, end=None, repeat=1, *, slot):
-        """TAILBK R1: at one decode request, the accept and draft-block Philox (seed, offset) rows read from the
-        per-token buffers (one int64 add per step instead of eight launches), else the in-tree expansion.
-
-        ``_populate_request_rng_state`` writes row r (0..K) of the request's per-token window as
-        ``seeds[r] = seed`` and ``offsets[r] = o + r * SPAN`` (o = ``request_offsets[0]``; the host sum fits int64,
-        or its upload would have raised), uploaded with ``request_seeds`` / ``request_offsets`` on every sampled step.
-        The in-tree rows are ``(o + slot * SPAN) + k * SPAN``: draft row k at slot K + 1 is ``offsets[k] + (K + 1) *
-        SPAN`` and the accept row at slot 2K + 1 is ``offsets[K] + (K + 1) * SPAN``. Integer addition is associative
-        and commutative mod 2^64, so the window ``offsets[0:K + 1] + (K + 1) * SPAN`` holds exactly the in-tree
-        offsets, even where they wrap, and the seeds are the request's seed by construction. The returned tensors are
-        contiguous int64 views with one entry per row, as the in-tree ones. Preconditions are host state and shapes
-        (``tail_bookkeep_draft_len``), so the choice is fixed per captured graph."""
-        state = self._tailbk_rng_window(spec_metadata, start, end, repeat, slot)
-        if state is not None:
-            return state
-        return super()._rng_state_per_request(spec_metadata, start, end, repeat, slot=slot)
-
-    def _tailbk_rng_window(self, spec_metadata, start, end, repeat: int, slot: int):
-        """R1's (seed, offset) rows, or None (the in-tree expansion) outside its preconditions."""
-        k = tail_bookkeep_draft_len(spec_metadata, start, end)
-        if k == 0:
-            return None
-        first = spec_metadata.rng_draft_slot(0)
-        if first != k + 1 or spec_metadata.rng_accept_slot != first + k:
-            return None
-        accept = repeat == 1 and slot == spec_metadata.rng_accept_slot
-        block = repeat == k and slot == first
-        if not (accept or block):
-            return None
-        stash = self._tailbk_win
-        if block and stash is not None and stash[0] is spec_metadata:
-            win = stash[1]
-        else:
-            win = spec_metadata.offsets[: k + 1] + first * _RNG_SLOT_SPAN
-        tail_bookkeep_log_once(
-            "R1", "Philox seeds / offsets from the per-token window (one add per step)"
-        )
-        if accept:
-            self._tailbk_win = (spec_metadata, win)
-            return spec_metadata.request_seeds[0:1], win[k : k + 1]
-        self._tailbk_win = None
-        return spec_metadata.seeds[:k], win[:k]
-
-    def _zero_padding_rows(
-        self,
-        logits,
-        spec_metadata,
-        num_contexts: int,
-        batch_size: int,
-        rows_per_request: int,
-        *,
-        packed_verify: bool = False,
-    ):
-        """TAILBK Z1: no padding-row zeroing while a batch-1 decode graph is captured, else the in-tree zeroing.
-
-        Why the in-tree result is a bitwise copy of ``logits`` on every replay of such a graph:
-        (i) a batch-1 graph replays exactly one real request. ``CUDAGraphRunner._get_padded_batch`` only appends
-            dummies after the batch's own requests, up to the graph's size, and the executor forwards no empty batch
-            without attention DP (``_can_queue``: batch_size > 0), so a size-1 graph never holds a dummy. Under
-            attention DP an empty rank does run a dummy, so attention DP is excluded.
-        (ii) a real request's slot is its ``py_seq_slot`` in ``[0, slot_capacity)`` and the padding marker is
-            ``dummy_slot_row == slot_capacity`` (``prepare_rejection_sampling_buffers``), so the padding mask is
-            all-false and the in-tree ``masked_fill`` copies ``logits`` unchanged.
-        (iii) every consumer is out-of-place (the non-fused probs: the softmax / top-k mask ops allocate their outputs,
-            top-p reads probs; this target installs no softmax override), so returning ``logits`` itself instead of
-            that copy exposes no write to the caller's verify logits. The fused modes are not audited and keep the
-            copy.
-        (iv) the consumers see the layout the copy would have: the skip needs contiguous logits at a 256-byte aligned
-            address (the copy is a fresh contiguous allocation, which the caching allocator aligns at least that much;
-            the verify logits here are the A1 all-gather's or the NCCL path's fresh output), so a consumer that
-            dispatches on layout takes the same path.
-        Eager steps (the graph warmup's dummy included) keep the in-tree zeroing; so do padded graphs (2..8), which
-        can hold dummies, and ragged verification (its layout check). Host state only, fixed per captured graph."""
-        if self._tailbk_skips_padding_rows(logits, spec_metadata, num_contexts, batch_size):
-            tail_bookkeep_log_once("Z1", "padding-row zeroing skipped in captured batch-1 graphs")
-            return logits
-        return super()._zero_padding_rows(
-            logits,
-            spec_metadata,
-            num_contexts,
-            batch_size,
-            rows_per_request,
-            packed_verify=packed_verify,
-        )
-
-    def _tailbk_skips_padding_rows(
-        self, logits, spec_metadata, num_contexts: int, batch_size: int
-    ) -> bool:
-        """Z1's exact condition: tail bookkeeping on, one generation request and no context rows (num_gens == 1),
-        no ragged verification, a non-fused sampling mode, no attention DP, contiguous 256-byte aligned logits and a
-        capturing stream."""
-        if not getattr(spec_metadata, "tail_bookkeep", False):
-            return False
-        if not logits.is_contiguous() or logits.data_ptr() % 256 != 0:
-            return False
-        if num_contexts != 0 or batch_size != 1 or getattr(spec_metadata, "is_ragged_verify", True):
-            return False
-        mode = getattr(spec_metadata, "advanced_sampling_mode", None)
-        if mode is None or mode.is_fused:
-            return False
-        mapping = getattr(self, "mapping", None)
-        if mapping is None or getattr(mapping, "enable_attention_dp", True):
-            return False
-        return torch.cuda.is_current_stream_capturing()
 
 
 def build_dspark(

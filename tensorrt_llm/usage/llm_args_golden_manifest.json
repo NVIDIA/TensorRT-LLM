@@ -1100,6 +1100,11 @@
       "path": "kv_connector_config.connector"
     },
     {
+      "capture_policy": "bool",
+      "kind": "value",
+      "path": "kv_connector_config.context_only"
+    },
+    {
       "capture_policy": "float",
       "kind": "value",
       "path": "kv_connector_config.control_grace_sec"
@@ -1890,6 +1895,11 @@
     {
       "capture_policy": "bool",
       "kind": "value",
+      "path": "sparse_attention_config.enable_mxfp8_splitk"
+    },
+    {
+      "capture_policy": "bool",
+      "kind": "value",
       "path": "sparse_attention_config.fuse_qkv_index_projection"
     },
     {
@@ -1938,7 +1948,8 @@
     {
       "allowed_values": [
         "bf16",
-        "fp8"
+        "fp8",
+        "nvfp4"
       ],
       "capture_policy": "literal",
       "kind": "categorical",
