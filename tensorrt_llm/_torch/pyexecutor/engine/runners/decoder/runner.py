@@ -1713,13 +1713,16 @@ class DecoderRunner(ScheduledModelRunner):
             result.accepted,
             positions,
             hook_positions,
-            plan.rows,
             plan.lookup,
             plan.history,
             plan.multipliers,
             plan.hashes,
         )
-        return graphs.prepare_multistep_chain(bindings, result, refresh, tensors, followups)
+        # Admission can rematerialize the row map while targeting the same
+        # history rows. The parent retains its original row map through refresh.
+        return graphs.prepare_multistep_chain(
+            bindings, result, refresh, tensors, followups, plan.request_rows
+        )
 
     @property
     def previous_request_ids(self):
