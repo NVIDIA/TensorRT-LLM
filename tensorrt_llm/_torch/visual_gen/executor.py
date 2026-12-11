@@ -1616,9 +1616,12 @@ class DiffusionRemoteClient:
             raise
 
         pending_error = None
-        while not self._shutdown_complete.is_set():
+        while True:
             try:
                 self._shutdown_complete.wait()
+                # Cleanup signals completion from inside the thread, just before it exits.
+                self._shutdown_thread.join()
+                break
             except BaseException as e:
                 # Python signal handlers always run on the main thread, even
                 # when the kernel delivered the signal to another thread.
