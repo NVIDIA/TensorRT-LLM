@@ -1,0 +1,40 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+# Reference DEP16 fault-tolerant serving configuration for DeepSeek-R1 FP4 on
+# 4x GB200 NVL72 nodes (4 GPUs/node, world_size=16).
+#
+# EPLB variants:
+#   - No EPLB (default below): num_slots: 256, layer_updates_per_iter: 0
+#   - Offline EPLB:            num_slots: 288, layer_updates_per_iter: 0
+#   - Online EPLB:             num_slots: 288, layer_updates_per_iter: 1
+
+tensor_parallel_size: 16
+moe_expert_parallel_size: 16
+enable_attention_dp: true
+attention_dp_config:
+  batching_wait_iters: 0
+  enable_balance: true
+  timeout_iters: 60
+enable_wide_ep_fault_tolerance: true
+print_iter_log: true
+disable_overlap_scheduler: false
+max_batch_size: 128
+max_seq_len: 2304
+stream_interval: 20
+num_postprocess_workers: 4
+cuda_graph_config:
+  enable_padding: true
+  max_batch_size: 128
+kv_cache_config:
+  dtype: fp8
+  free_gpu_memory_fraction: 0.5
+  use_kv_cache_manager_v2: true
+speculative_config:
+  decoding_type: MTP
+  num_nextn_predict_layers: 1
+moe_config:
+  backend: CUTEDSL
+  use_low_precision_moe_combine: true
+  load_balancer:
+    num_slots: 256
+    layer_updates_per_iter: 0
