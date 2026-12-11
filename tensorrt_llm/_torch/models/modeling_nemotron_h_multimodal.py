@@ -2483,12 +2483,13 @@ class NemotronHMultimodalInputProcessor(
                 for run, counts, slots, stream in zip(
                     runs, num_tokens_per_frame_lst, output_lengths["video"], video_audios
                 ):
-                    if audio_data is not None and stream is not None:
+                    # A video without a frame label wrote no part and is not placed.
+                    if run and audio_data is not None and stream is not None:
                         run[-1] += 1 + slots - sum(counts) + 1
                 extra["multimodal_item_run_cu_offsets"] = list(
                     accumulate(map(len, runs), initial=0)
                 )
-                extra["multimodal_run_lengths"] = sum(runs, [])
+                extra["multimodal_run_lengths"] = [size for run in runs for size in run]
             multimodal_data["video"] = video_data
 
         if audios is not None:

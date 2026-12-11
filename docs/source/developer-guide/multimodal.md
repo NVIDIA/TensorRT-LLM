@@ -174,11 +174,13 @@ different lengths match on one side. An item whose bounds enclose a run of
 framing tokens without an embedding slot is
 still not placed. Nemotron-H declares `<img>` and `</img>` for images and
 videos and `<so_start>` and `<so_end>` for audio; a video whose audio the
-processor includes ends with `<so_end>`. With EVS only the first framed part
-of a video (a frame, or a group of `video_temporal_patch_size` frames) holds
-embedding slots in the prompt, so Nemotron-H then declares no video bounds
-and gives the number of framed parts that it wrote for each video as run
-counts, with the token count of each part. A framing token that stands apart
+processor includes ends with `<so_end>`. With EVS a framed part of a video
+(a frame, or a group of `video_temporal_patch_size` frames) can hold no
+embedding slot: the submitted prompt keeps the slots of all its frames in the
+first part until the encoder has pruned them. Nemotron-H then declares no
+video bounds and gives the number of framed parts that it wrote for each
+video as run counts, with the token count of each part; the sound of a video
+counts in its last part. A framing token that stands apart
 from those parts is then one run too many, and the request is not placed; one
 typed directly after a video comes after the end of its last run and stays
 text. Step3.7-VL declares `<patch_start>` and
