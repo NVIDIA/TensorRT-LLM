@@ -656,6 +656,10 @@ nvidia/MiniMax-M3-NVFP4:
     spec_dec_algo: Eagle3
     accuracy: 90.485
 
+translated/Lara-4-Mini-Base:
+  # A40 TP1 BF16 baseline over the full 1319-sample split.
+  - accuracy: 64.90
+
 zai-org/GLM-4.7:
   # B200 TP8/EP8 MTP baseline over the full 1319-sample split.
   - spec_dec_algo: MTP

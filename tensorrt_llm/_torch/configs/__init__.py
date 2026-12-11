@@ -50,6 +50,7 @@ from tensorrt_llm._torch.configs.kimi_k3 import KimiK3Config, KimiK3VisionConfig
 from tensorrt_llm._torch.configs.kimi_k31 import KimiK31Config
 from tensorrt_llm._torch.configs.kimi_linear import KimiLinearConfig
 from tensorrt_llm._torch.configs.laguna import LagunaConfig
+from tensorrt_llm._torch.configs.lara_mini import LaraMiniConfig
 from tensorrt_llm._torch.configs.minicpmv4_6 import MiniCPMV4_6Config, MiniCPMV4_6VisionConfig
 from tensorrt_llm._torch.configs.mistral_large4 import MistralLarge4Config
 from tensorrt_llm._torch.configs.musespark_open import MuseSparkOpenConfig
@@ -126,6 +127,7 @@ def _register_custom_configs_with_transformers() -> None:
         "kimi_k31": KimiK31Config,
         "kimi_linear": KimiLinearConfig,
         "laguna": LagunaConfig,
+        "lara_mini": LaraMiniConfig,
         # minicpmv4_6 is only registered in transformers>=5.7.0; register our
         # own composite config so AutoTokenizer.from_pretrained works on older
         # releases (the model itself is built via load_pretrained_config).
@@ -202,6 +204,7 @@ __all__ = [
     "KimiK31Config",
     "KimiLinearConfig",
     "LagunaConfig",
+    "LaraMiniConfig",
     "MiniCPMV4_6Config",
     "MiniCPMV4_6VisionConfig",
     "MistralLarge4Config",
