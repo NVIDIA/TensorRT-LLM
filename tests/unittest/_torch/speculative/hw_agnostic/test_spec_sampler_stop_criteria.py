@@ -359,7 +359,11 @@ def test_spec_host_switches_guards_and_plain_fallback(monkeypatch: pytest.Monkey
         and ("spec_host", "declined", "fused_update", "ragged verify_lens") in logger._appeared_keys
     )
     dyn_req = type("DynReq", (LlmRequest,), {})
+    assert _spec_req(0, cls=dyn_req).py_seq_slot == 0
     assert spec_host.type_check(dyn_req) == (True, "")
+    dyn_hits0 = spec_host.counters()["plain_cache_hits"]
+    assert spec_host.type_check(dyn_req) == (True, "")
+    assert spec_host.counters()["plain_cache_hits"] >= dyn_hits0 + 1
     dyn_req.py_rewind_len = property(lambda _s: 0)
     for cls, sub in (
         (_RecordingReq, "__setattr__"),
@@ -371,14 +375,14 @@ def test_spec_host_switches_guards_and_plain_fallback(monkeypatch: pytest.Monkey
     ):
         plain, reason = spec_host.type_check(cls)
         assert not plain and sub in reason
-    req_sa, declines0 = (
-        _spec_req(0, cls=_RecordingReq),
-        spec_host.counters()["fused_update_declines"],
-    )
+    req_plain, req_sa = _spec_req(0, slot=0), _spec_req(1, slot=1, cls=_RecordingReq)
+    declines0 = spec_host.counters()["fused_update_declines"]
     req_sa._writes.clear()
-    sampler.update_requests(_state([req_sa], [[[3]], [[END_ID]], [[4]], [[6]]], [2]))
+    mixed_nt = [[[3], [8]], [[END_ID], [9]], [[4], [1]], [[6], [2]]]
+    sampler.update_requests(_state([req_plain, req_sa], mixed_nt, [1, 2]))
     assert spec_host.counters()["fused_update_declines"] == declines0 + 1
-    assert req_sa.get_tokens(0) == [1, 2, 3, END_ID]
+    assert req_plain.get_tokens(0) == [1, 2, 3] and req_plain.py_decoding_iter == 1
+    assert req_sa.get_tokens(0) == [1, 2, 8, 9] and req_sa.py_decoding_iter == 1
     assert {"py_draft_tokens", "py_decoding_iter"} <= set(req_sa._writes)
 
     bi = sys.modules["tensorrt_llm.bindings.internal"]
@@ -392,6 +396,7 @@ def test_spec_host_switches_guards_and_plain_fallback(monkeypatch: pytest.Monkey
             mp.setattr(logger, "_appeared_keys", set())
             mp.setattr(spec_host, "_module", None)
             mp.setattr(spec_host, "_available", None)
+            mp.setenv(spec_host.SPEC_HOST_ACCUMULATE_STATS_ENV_VAR, "1")
             if fake is None:
                 mp.delattr(bi, "spec_host", raising=False)
                 mp.delitem(sys.modules, key, raising=False)
@@ -409,6 +414,12 @@ def test_spec_host_switches_guards_and_plain_fallback(monkeypatch: pytest.Monkey
             r_fb = _spec_req(0)
             sampler.update_requests(_state([r_fb], [[[3]], [[END_ID]], [[4]], [[6]]], [2]))
             assert r_fb.get_tokens(0) == [1, 2, 3, END_ID] and r_fb.py_decoding_iter == 1
+            r_fb.py_num_draft_tokens_verified, r_fb.py_num_accepted_draft_tokens = 2, 1
+            r_fb.py_per_pos_drafted, r_fb.py_per_pos_accepted = [0, 0], [0, 0]
+            ex._accumulate_spec_dec_stats(SimpleNamespace(requests=[r_fb]))
+            assert r_fb.py_num_draft_tokens_verified == 0
+            assert r_fb.py_total_draft_tokens == 2 and r_fb.py_total_accepted_draft_tokens == 1
+            assert r_fb.py_per_pos_drafted == [1, 1] and r_fb.py_per_pos_accepted == [1, 0]
 
 
 def test_spec_host_scan_accumulate_and_store_parity(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -537,6 +548,7 @@ def test_spec_host_scan_accumulate_and_store_parity(monkeypatch: pytest.MonkeyPa
     on_res = _run_store_step(True)
     c1 = spec_host.counters()
     assert on_res == off_res and on_res[0] == [0, 2, 1] and on_res[1] == [3, 1, 0]
+    assert [toks for toks, _ in on_res[2]] == [[1, 2, 4], [1, 2, 8, 9], [1, 2, 12, 13, 14]]
     assert c1["scan2_calls"] == c0["scan2_calls"] + 1
     assert c1["fused_update_calls"] == c0["fused_update_calls"] + 1
 
