@@ -31,10 +31,11 @@ The single-step flow of PyExecutor involves:
 - Adding output tokens for each request and handling finished requests.
 
 Set `TLLM_V2_GEN_HOST_CPP=1` before starting the engine to opt into the native
-host scheduler for leading single-beam generation requests with KV Cache
-Manager V2. It uses the existing KV allocation and rollback methods. The
-Python scheduler handles requests outside that prefix, cache pressure, and
-configurations with PEFT or in-flight requests. The option defaults to off.
+host scheduler for single-beam generation requests with KV Cache Manager V2.
+The scheduler attempts the first request's KV allocation in Python and enters
+the native loop after that allocation succeeds. The Python scheduler handles
+requests outside the generation prefix, allocation recovery, and configurations
+with PEFT or in-flight requests. The option defaults to off.
 
 ## Multimodal Request Data
 
