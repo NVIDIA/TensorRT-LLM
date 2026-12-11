@@ -1262,7 +1262,12 @@ class TestRequestLocalMediaPaths:
             return fd
 
         monkeypatch.setattr(media_io, "open_allowed_local_media", open_then_grow)
-        with pytest.raises(ValueError, match="exceeds maximum allowed size"):
+        with (
+            monkeypatch.context() as patched,
+            pytest.raises(ValueError, match="exceeds maximum allowed size"),
+        ):
+            # The size seen on the open file is checked before any byte is read.
+            patched.setattr(os, "read", lambda *_: pytest.fail("read an oversized file"))
             await self._load(f"file://{path}")
 
     @pytest.mark.asyncio

@@ -1210,10 +1210,13 @@ def open_allowed_local_media(url: str) -> int:
 def _read_open_media(fd: int, url: str) -> bytes:
     """Read the regular file behind ``fd`` from the start, bounded by the media size limit."""
     try:
+        # A file that grew past the limit since the open is refused unread.
+        size = os.fstat(fd).st_size
+        _check_media_size(size, _MAX_RESPONSE_BYTES)
         # Read the reported size plus one byte, so a file that grew since the
         # fstat is noticed; only then spend the remaining budget on it.
         budget = _MAX_RESPONSE_BYTES + 1
-        chunk_size = os.fstat(fd).st_size + 1
+        chunk_size = size + 1
         chunks: list[bytes] = []
         while budget > 0:
             chunk = os.read(fd, min(chunk_size, budget))
