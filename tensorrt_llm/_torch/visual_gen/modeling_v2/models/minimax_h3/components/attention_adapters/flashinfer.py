@@ -15,6 +15,17 @@ from .base import H3AdapterBase
 from .runtime import H3AttentionRuntime
 
 
+class H3FlashInferCache:
+    """Shared FlashInfer prefill plan and workspace cache registered on ``H3AttentionRuntime``."""
+
+    def __init__(self) -> None:
+        self.state: dict[str, dict[tuple[object, ...], object]] = {}
+
+    def cleanup(self) -> None:
+        """Clear cached FlashInfer plans and workspace buffers."""
+        self.state.clear()
+
+
 class H3FlashInferAttention(H3AdapterBase):
     """FlashInfer prefill adapter backed by ``flashinfer_prefill``."""
 
@@ -69,6 +80,7 @@ class H3FlashInferAttention(H3AdapterBase):
         super().__init__(num_heads=num_heads, head_dim=head_dim)
         self.recipe = config.attention.quant_attention_config
         self.runtime = runtime if runtime is not None else H3AttentionRuntime()
+        self.cache = self.runtime.get_resource(H3FlashInferCache)
         self.accepted_inputs = (
             frozenset({"key_padding_mask"})
             if self.key_padding(config.attention) is not KeyPadding.NONE
@@ -77,7 +89,7 @@ class H3FlashInferAttention(H3AdapterBase):
         self.runner = FlashInferPrefillRunner(
             num_heads=num_heads,
             head_dim=head_dim,
-            plan_cache=self.runtime.flashinfer_state,
+            plan_cache=self.cache.state,
         )
 
     def forward(

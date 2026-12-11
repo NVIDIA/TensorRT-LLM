@@ -26,6 +26,30 @@ class _UlyssesMapping(Protocol):
 _TInner = TypeVar("_TInner")
 
 
+class H3UlyssesStreamPool:
+    """Shared per-device async-Ulysses CUDA stream pool registered on ``H3AttentionRuntime``."""
+
+    def __init__(self) -> None:
+        self.streams: dict[int, torch.cuda.Stream] = {}
+
+    def get_stream(self, device: int | None = None) -> torch.cuda.Stream:
+        """Return the shared async-Ulysses CUDA stream for ``device``.
+
+        Args:
+            device: CUDA device index, defaulting to ``torch.cuda.current_device()``.
+        """
+        dev_idx = torch.cuda.current_device() if device is None else device
+        stream = self.streams.get(dev_idx)
+        if stream is None:
+            stream = torch.cuda.Stream(device=dev_idx)
+            self.streams[dev_idx] = stream
+        return stream
+
+    def cleanup(self) -> None:
+        """Release all cached async-Ulysses CUDA streams."""
+        self.streams.clear()
+
+
 class H3UlyssesAttention:
     """Convert rank-local sequence rows to rank-local heads for one H3 attention call."""
 
@@ -64,7 +88,7 @@ class H3UlyssesAttention:
             return self._stream
         if self._runtime is None:
             raise RuntimeError("Async Ulysses attention requires a CUDA stream or runtime.")
-        return self._runtime.get_ulysses_stream()
+        return self._runtime.get_resource(H3UlyssesStreamPool).get_stream()
 
     def _output(self, out: torch.Tensor, batch: int, seq: int) -> torch.Tensor:
         if self.inner_heads_first:

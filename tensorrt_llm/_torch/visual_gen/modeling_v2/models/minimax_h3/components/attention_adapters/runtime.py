@@ -1,93 +1,97 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Pipeline-owned runtime resource container for MiniMax-H3 attention adapters and Ulysses streams."""
+"""Pipeline-owned runtime resource container for MiniMax-H3 attention adapters."""
 
 from __future__ import annotations
 
-from collections import OrderedDict
+from collections.abc import Callable
+from typing import Protocol, TypeVar
 
-import torch
 
-from .....catalog.attention.trtllm_context_attention import TrtllmContextWorkspace
+class H3SharedResource(Protocol):
+    """Lifecycle contract for pipeline-scoped caches and streams shared across H3 layers."""
 
-MAX_THOP_WORKSPACES = 4
+    def cleanup(self) -> None:
+        """Release retained GPU buffers, compiled plans, graphs, or CUDA streams."""
+        ...
+
+
+_TResource = TypeVar("_TResource", bound=H3SharedResource)
 
 
 class H3AttentionRuntime:
-    """Typed runtime caches and streams owned by an H3 pipeline and passed to its transformer.
+    """Pipeline-owned lifecycle container for shared H3 attention resources and step state.
 
-    Releases retained GPU scratch buffers, plan caches, cuDNN graphs, and CUDA streams in
-    ``cleanup()``.
+    Each attention adapter or wrapper defines its own ``H3SharedResource`` class and
+    retrieves its shared instance via ``get_resource()``. Calling ``cleanup()`` releases
+    every registered resource in place so existing layers stay wired across sleep/wake
+    cycles and resets ``denoise_step``.
     """
 
-    def __init__(self, *, max_thop_workspaces: int = MAX_THOP_WORKSPACES) -> None:
-        """Initialize attention caches and bounded TRTLLM workspace LRU state.
-
-        Args:
-            max_thop_workspaces: Maximum number of cached ``TrtllmContextWorkspace`` entries
-                retained before evicting the least recently used entry. Must be >= 1.
-        """
-        if max_thop_workspaces < 1:
-            raise ValueError(f"max_thop_workspaces must be >= 1, got {max_thop_workspaces}.")
-        self.max_thop_workspaces = max_thop_workspaces
-        self.thop_workspaces: OrderedDict[tuple[torch.device, int, int], TrtllmContextWorkspace] = (
-            OrderedDict()
-        )
-        self.block_sparse_plans: dict[tuple[object, ...], object] = {}
-        self.prims_dense_plans: dict[tuple[object, ...], object] = {}
-        self.cudnn_graphs: dict[tuple[object, ...], object] = {}
-        self.cudnn_softmax_scales: dict[
-            torch.device, tuple[torch.Tensor, torch.Tensor, torch.Tensor]
-        ] = {}
-        self.flashinfer_state: dict[str, dict[tuple[object, ...], object]] = {}
-        self.ulysses_streams: dict[int, torch.cuda.Stream] = {}
+    def __init__(self) -> None:
+        """Initialize an empty resource container with no active backend caches."""
+        self._resources: dict[object, H3SharedResource] = {}
         self.denoise_step: tuple[int, int] | None = None
 
-    def get_thop_workspace(
-        self, device: torch.device, batch: int, length: int
-    ) -> TrtllmContextWorkspace:
-        """Return a cached TRTLLM context workspace with bounded LRU eviction.
+    def get_resource(
+        self,
+        resource_cls: type[_TResource],
+        *,
+        scope: object = None,
+        factory: Callable[[], _TResource] | None = None,
+    ) -> _TResource:
+        """Return the shared ``resource_cls`` instance for ``scope``, creating it once.
 
         Args:
-            device: Device on which workspace buffers are allocated.
-            batch: Batch size of the packed sequence.
-            length: Sequence length of the packed sequence.
+            resource_cls: Concrete ``H3SharedResource`` class owned by the caller.
+            scope: Optional hashable discriminator when multiple isolated instances of
+                ``resource_cls`` coexist in one pipeline.
+            factory: Optional zero-argument constructor used instead of ``resource_cls()``.
         """
-        key = (device, batch, length)
-        workspace = self.thop_workspaces.get(key)
-        if workspace is not None:
-            self.thop_workspaces.move_to_end(key)
-            return workspace
-        workspace = TrtllmContextWorkspace(batch, length, device)
-        self.thop_workspaces[key] = workspace
-        while len(self.thop_workspaces) > self.max_thop_workspaces:
-            _, evicted = self.thop_workspaces.popitem(last=False)
-            evicted.scratch = None
-        return workspace
+        key = resource_cls if scope is None else (resource_cls, scope)
+        existing = self._resources.get(key)
+        if existing is not None:
+            if not isinstance(existing, resource_cls):
+                raise TypeError(
+                    f"Resource registered for {key!r} has type {type(existing).__name__}, "
+                    f"expected {resource_cls.__name__}."
+                )
+            return existing
+        created = resource_cls() if factory is None else factory()
+        if not isinstance(created, resource_cls):
+            raise TypeError(
+                f"Factory for {key!r} returned {type(created).__name__}, "
+                f"expected {resource_cls.__name__}."
+            )
+        self._resources[key] = created
+        return created
 
-    def get_ulysses_stream(self, device: int | None = None) -> torch.cuda.Stream:
-        """Return the shared async-Ulysses CUDA stream for ``device``.
+    def find_resource(
+        self,
+        resource_cls: type[_TResource],
+        *,
+        scope: object = None,
+    ) -> _TResource | None:
+        """Return the registered ``resource_cls`` instance for ``scope``, or ``None`` if absent.
 
         Args:
-            device: CUDA device index, defaulting to ``torch.cuda.current_device()``.
+            resource_cls: Concrete ``H3SharedResource`` class to look up.
+            scope: Optional hashable discriminator matching the ``get_resource()`` call.
         """
-        dev_idx = torch.cuda.current_device() if device is None else device
-        stream = self.ulysses_streams.get(dev_idx)
-        if stream is None:
-            stream = torch.cuda.Stream(device=dev_idx)
-            self.ulysses_streams[dev_idx] = stream
-        return stream
+        key = resource_cls if scope is None else (resource_cls, scope)
+        existing = self._resources.get(key)
+        if existing is None:
+            return None
+        if not isinstance(existing, resource_cls):
+            raise TypeError(
+                f"Resource registered for {key!r} has type {type(existing).__name__}, "
+                f"expected {resource_cls.__name__}."
+            )
+        return existing
 
     def cleanup(self) -> None:
-        """Release all GPU workspaces, plan caches, cuDNN graphs, and CUDA streams."""
-        for workspace in self.thop_workspaces.values():
-            workspace.scratch = None
-        self.thop_workspaces.clear()
-        self.block_sparse_plans.clear()
-        self.prims_dense_plans.clear()
-        self.cudnn_graphs.clear()
-        self.cudnn_softmax_scales.clear()
-        self.flashinfer_state.clear()
-        self.ulysses_streams.clear()
+        """Release all registered adapter caches and streams and clear ``denoise_step``."""
+        for resource in self._resources.values():
+            resource.cleanup()
         self.denoise_step = None

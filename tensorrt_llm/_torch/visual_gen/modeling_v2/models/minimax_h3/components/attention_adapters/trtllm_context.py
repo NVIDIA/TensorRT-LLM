@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import os
+from collections import OrderedDict
 
 import torch
 
@@ -15,7 +16,10 @@ from tensorrt_llm.visual_gen.args import AttentionConfig, SageQuantAttentionConf
 from tensorrt_llm.visual_gen.sparse_attention import SkipSoftmaxAttentionConfig
 
 from .....catalog.attention import KeyPadding
-from .....catalog.attention.trtllm_context_attention import trtllm_context_attention
+from .....catalog.attention.trtllm_context_attention import (
+    TrtllmContextWorkspace,
+    trtllm_context_attention,
+)
 from .fmha_registry import H3FmhaRegistry
 from .runtime import H3AttentionRuntime
 from .skip_softmax_threshold import (
@@ -30,6 +34,52 @@ from .trtllm_common import (
     trim_host_prefix,
     validate_trtllm_self_attention,
 )
+
+MAX_THOP_WORKSPACES = 4
+
+
+class H3TrtllmWorkspaceCache:
+    """Bounded LRU cache of ``TrtllmContextWorkspace`` instances shared across H3 layers."""
+
+    def __init__(self, *, max_workspaces: int = MAX_THOP_WORKSPACES) -> None:
+        """Initialize bounded TRTLLM context workspace cache.
+
+        Args:
+            max_workspaces: Maximum number of cached ``TrtllmContextWorkspace`` entries
+                retained before evicting the least recently used entry. Must be >= 1.
+        """
+        if max_workspaces < 1:
+            raise ValueError(f"max_workspaces must be >= 1, got {max_workspaces}.")
+        self.max_workspaces = max_workspaces
+        self.workspaces: OrderedDict[tuple[torch.device, int, int], TrtllmContextWorkspace] = (
+            OrderedDict()
+        )
+
+    def get(self, device: torch.device, batch: int, length: int) -> TrtllmContextWorkspace:
+        """Return a cached TRTLLM context workspace with bounded LRU eviction.
+
+        Args:
+            device: Device on which workspace buffers are allocated.
+            batch: Batch size of the packed sequence.
+            length: Sequence length of the packed sequence.
+        """
+        key = (device, batch, length)
+        workspace = self.workspaces.get(key)
+        if workspace is not None:
+            self.workspaces.move_to_end(key)
+            return workspace
+        workspace = TrtllmContextWorkspace(batch, length, device)
+        self.workspaces[key] = workspace
+        while len(self.workspaces) > self.max_workspaces:
+            _, evicted = self.workspaces.popitem(last=False)
+            evicted.scratch = None
+        return workspace
+
+    def cleanup(self) -> None:
+        """Release all retained GPU scratch buffers and clear cached workspace entries."""
+        for workspace in self.workspaces.values():
+            workspace.scratch = None
+        self.workspaces.clear()
 
 
 class H3TrtllmContextAttention(H3TrtllmAttentionBase):
@@ -118,6 +168,7 @@ class H3TrtllmContextAttention(H3TrtllmAttentionBase):
             num_kv_heads=num_kv_heads,
         )
         self.fmha = H3FmhaRegistry()
+        self.workspace_cache = self.runtime.get_resource(H3TrtllmWorkspaceCache)
         self.quant_mode = int(quant_config.layer_quant_mode) if quant_config is not None else 0
         self.recipe = attention_config.quant_attention_config if attention_config else None
         self.sparse = sparse_params
@@ -146,7 +197,7 @@ class H3TrtllmContextAttention(H3TrtllmAttentionBase):
     ) -> torch.Tensor:
         if not self.fmha.fallback_enabled:
             raise RuntimeError("Uncached H3 context attention requires the fallback FMHA library.")
-        workspace = self.runtime.get_thop_workspace(q.device, batch, length)
+        workspace = self.workspace_cache.get(q.device, batch, length)
         if self.skip_stats is None or self.skip_stats.device != q.device:
             self.skip_stats = q.new_zeros((2,), dtype=torch.uint32)
         if self.print_stats:

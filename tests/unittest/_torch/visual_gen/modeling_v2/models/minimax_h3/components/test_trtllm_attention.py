@@ -15,6 +15,7 @@ from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.att
     H3ScheduledSparseAttention,
     H3SkipSoftmax,
     H3TrtllmContextAttention,
+    H3TrtllmWorkspaceCache,
     create_h3_attention,
 )
 from tensorrt_llm.visual_gen.args import (
@@ -413,10 +414,10 @@ def test_sol_trtllm_predictor_and_dense_prefix(monkeypatch):
 def test_h3_trtllm_workspace_lru_bounds_gpu_memory_and_cleans_up() -> None:
     """Bounded workspace LRU keeps GPU allocation steady across sequence lengths and releases on cleanup."""
 
-    def _retained_scratch_bytes(rt: H3AttentionRuntime) -> int:
+    def _retained_scratch_bytes(cache: H3TrtllmWorkspaceCache) -> int:
         return sum(
             ws.scratch.numel() * ws.scratch.element_size()
-            for ws in rt.thop_workspaces.values()
+            for ws in cache.workspaces.values()
             if ws.scratch is not None
         )
 
@@ -436,19 +437,19 @@ def test_h3_trtllm_workspace_lru_bounds_gpu_memory_and_cleans_up() -> None:
         smooth_k=True,
     )
     attn_config = AttentionConfig(backend="TRTLLM", quant_attention_config=recipe)
-    warmup_runtime = H3AttentionRuntime()
+    runtime = H3AttentionRuntime()
     attn = H3TrtllmContextAttention(
-        num_heads=32, head_dim=128, runtime=warmup_runtime, attention_config=attn_config
+        num_heads=32, head_dim=128, runtime=runtime, attention_config=attn_config
     )
+    cache = runtime.find_resource(H3TrtllmWorkspaceCache)
+    assert cache is attn.workspace_cache
+
     q_warm, k_warm, v_warm = _make_qkv(256, seed=0)
     out_warm = attn.forward(q_warm, k_warm, v_warm, batch_size=1, seq_len=256)
     assert torch.isfinite(out_warm).all()
     del q_warm, k_warm, v_warm, out_warm
-    warmup_runtime.cleanup()
-    del warmup_runtime
-
-    runtime = H3AttentionRuntime()
-    attn.runtime = runtime
+    runtime.cleanup()
+    assert len(cache.workspaces) == 0
     torch.cuda.synchronize()
     baseline_bytes = torch.cuda.memory_allocated()
 
@@ -467,14 +468,14 @@ def test_h3_trtllm_workspace_lru_bounds_gpu_memory_and_cleans_up() -> None:
             first_out_cpu = out.cpu()
         del q, k, v, out
         torch.cuda.synchronize()
-        assert len(runtime.thop_workspaces) <= MAX_THOP_WORKSPACES
+        assert len(cache.workspaces) <= MAX_THOP_WORKSPACES
         if idx == 0:
-            first_ws = runtime.thop_workspaces[(device, 1, lengths[0])]
+            first_ws = cache.workspaces[(device, 1, lengths[0])]
         elif idx == 1:
-            second_ws = runtime.thop_workspaces[(device, 1, lengths[1])]
+            second_ws = cache.workspaces[(device, 1, lengths[1])]
         if idx == MAX_THOP_WORKSPACES - 1:
             retained_after_cap = torch.cuda.memory_allocated()
-            retained_scratch_after_cap = _retained_scratch_bytes(runtime)
+            retained_scratch_after_cap = _retained_scratch_bytes(cache)
             # Revisit lengths[0] so move_to_end makes lengths[1] the LRU entry.
             q0, k0, v0 = _make_qkv(lengths[0], seed=100)
             out0 = attn.forward(q0, k0, v0, batch_size=1, seq_len=lengths[0])
@@ -482,21 +483,21 @@ def test_h3_trtllm_workspace_lru_bounds_gpu_memory_and_cleans_up() -> None:
             torch.testing.assert_close(out0.cpu(), first_out_cpu, rtol=0, atol=0)
             del q0, k0, v0, out0
             torch.cuda.synchronize()
-            assert list(runtime.thop_workspaces.keys())[-1] == (device, 1, lengths[0])
-            assert runtime.thop_workspaces[(device, 1, lengths[0])] is first_ws
+            assert list(cache.workspaces.keys())[-1] == (device, 1, lengths[0])
+            assert cache.workspaces[(device, 1, lengths[0])] is first_ws
         elif idx == MAX_THOP_WORKSPACES:
             assert second_ws is not None and second_ws.scratch is None
-            assert (device, 1, lengths[1]) not in runtime.thop_workspaces
+            assert (device, 1, lengths[1]) not in cache.workspaces
             assert first_ws is not None and first_ws.scratch is not None
-            assert (device, 1, lengths[0]) in runtime.thop_workspaces
+            assert (device, 1, lengths[0]) in cache.workspaces
 
     steady_bytes = torch.cuda.memory_allocated()
-    steady_scratch_bytes = _retained_scratch_bytes(runtime)
-    assert len(runtime.thop_workspaces) == MAX_THOP_WORKSPACES
+    steady_scratch_bytes = _retained_scratch_bytes(cache)
+    assert len(cache.workspaces) == MAX_THOP_WORKSPACES
     assert retained_after_cap - baseline_bytes > 50 * 1024 * 1024
     assert retained_scratch_after_cap > 50 * 1024 * 1024
     assert first_ws is not None and first_ws.scratch is None
-    assert (device, 1, lengths[0]) not in runtime.thop_workspaces
+    assert (device, 1, lengths[0]) not in cache.workspaces
     assert steady_scratch_bytes <= int(retained_scratch_after_cap * 1.25)
     assert steady_bytes <= baseline_bytes + int((retained_after_cap - baseline_bytes) * 1.25)
 
@@ -518,15 +519,15 @@ def test_h3_trtllm_workspace_lru_bounds_gpu_memory_and_cleans_up() -> None:
         revisited_out.float().reshape(-1), expected.reshape(-1), dim=0
     ).item()
     assert cos_sim > 0.99
-    revisited_ws = runtime.thop_workspaces[(device, 1, lengths[0])]
+    revisited_ws = cache.workspaces[(device, 1, lengths[0])]
     assert revisited_ws is not first_ws and revisited_ws.scratch is not None
-    assert len(runtime.thop_workspaces) == MAX_THOP_WORKSPACES
+    assert len(cache.workspaces) == MAX_THOP_WORKSPACES
     del q_revisit, k_revisit, v_revisit, revisited_out, expected
     torch.cuda.synchronize()
 
     runtime.cleanup()
     torch.cuda.synchronize()
-    assert len(runtime.thop_workspaces) == 0
-    assert _retained_scratch_bytes(runtime) == 0
+    assert len(cache.workspaces) == 0
+    assert _retained_scratch_bytes(cache) == 0
     assert revisited_ws.scratch is None
     assert torch.cuda.memory_allocated() <= baseline_bytes + 1 * 1024 * 1024

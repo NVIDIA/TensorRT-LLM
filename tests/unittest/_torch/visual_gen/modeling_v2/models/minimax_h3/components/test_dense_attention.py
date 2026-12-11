@@ -19,17 +19,22 @@ from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.att
     H3AttentionRuntime,
     H3BlockSparseAttention,
     H3CudnnAttention,
+    H3CudnnCache,
     H3CuteFMHAAttention,
     H3DeCoAttention,
     H3FA4Attention,
     H3FlashInferAttention,
+    H3FlashInferCache,
     H3PaddingDelivery,
     H3PrimsDenseAttention,
+    H3PrimsDensePlanCache,
     H3PrimsRoutedAttention,
+    H3PrimsRoutedPlanCache,
     H3ScheduledSparseAttention,
     H3SkipSoftmax,
     H3SolAttention,
     H3TrtllmContextAttention,
+    H3TrtllmWorkspaceCache,
     H3VanillaAttention,
     create_h3_attention,
     filter_adapter_inputs,
@@ -771,19 +776,26 @@ def test_h3_dense_attention_padding(backend):
 def test_h3_attention_runtime_lru_eviction_and_validation() -> None:
     assert MAX_THOP_WORKSPACES == 4
     for invalid in (0, -1):
-        with pytest.raises(ValueError, match="max_thop_workspaces must be >= 1"):
-            H3AttentionRuntime(max_thop_workspaces=invalid)
+        with pytest.raises(ValueError, match="max_workspaces must be >= 1"):
+            H3TrtllmWorkspaceCache(max_workspaces=invalid)
 
-    runtime = H3AttentionRuntime(max_thop_workspaces=2)
-    w1 = runtime.get_thop_workspace(torch.device("cpu"), 1, 64)
+    runtime = H3AttentionRuntime()
+    thop_cache = runtime.get_resource(
+        H3TrtllmWorkspaceCache,
+        factory=lambda: H3TrtllmWorkspaceCache(max_workspaces=2),
+    )
+    assert runtime.find_resource(H3TrtllmWorkspaceCache) is thop_cache
+    assert runtime.find_resource(H3CudnnCache) is None
+
+    w1 = thop_cache.get(torch.device("cpu"), 1, 64)
     w1.scratch = torch.zeros(4)
-    w2 = runtime.get_thop_workspace(torch.device("cpu"), 1, 128)
+    w2 = thop_cache.get(torch.device("cpu"), 1, 128)
     w2.scratch = torch.zeros(4)
     # Touch w1 so w2 becomes LRU.
-    assert runtime.get_thop_workspace(torch.device("cpu"), 1, 64) is w1
-    w3 = runtime.get_thop_workspace(torch.device("cpu"), 1, 256)
+    assert thop_cache.get(torch.device("cpu"), 1, 64) is w1
+    w3 = thop_cache.get(torch.device("cpu"), 1, 256)
     w3.scratch = torch.zeros(4)
-    assert list(runtime.thop_workspaces.keys()) == [
+    assert list(thop_cache.workspaces.keys()) == [
         (torch.device("cpu"), 1, 64),
         (torch.device("cpu"), 1, 256),
     ]
@@ -791,42 +803,61 @@ def test_h3_attention_runtime_lru_eviction_and_validation() -> None:
     assert w1.scratch is not None and w3.scratch is not None
 
     scale = torch.ones(1)
-    runtime.cudnn_graphs[("k",)] = object()
-    runtime.cudnn_softmax_scales[torch.device("cpu")] = (scale, scale, scale)
-    runtime.flashinfer_state["v2_flashinfer_plans"] = {("k",): object()}
-    runtime.block_sparse_plans[("k",)] = object()
-    runtime.prims_dense_plans[("k",)] = object()
+    cudnn_cache = runtime.get_resource(H3CudnnCache)
+    cudnn_bf16_cache = runtime.get_resource(H3CudnnCache, scope="bf16")
+    assert cudnn_bf16_cache is not cudnn_cache
+    cudnn_cache.graphs[("k",)] = object()
+    cudnn_cache.softmax_scales[torch.device("cpu")] = (scale, scale, scale)
+    cudnn_bf16_cache.graphs[("bf16",)] = object()
+    flashinfer_cache = runtime.get_resource(H3FlashInferCache)
+    flashinfer_cache.state["v2_flashinfer_plans"] = {("k",): object()}
+    routed_cache = runtime.get_resource(H3PrimsRoutedPlanCache)
+    routed_cache.plans[("k",)] = object()
+    dense_cache = runtime.get_resource(H3PrimsDensePlanCache)
+    dense_cache.plans[("k",)] = object()
     runtime.denoise_step = (2, 10)
     runtime.cleanup()
 
     assert w1.scratch is None and w3.scratch is None
-    assert not runtime.thop_workspaces
-    assert not runtime.cudnn_graphs
-    assert not runtime.cudnn_softmax_scales
-    assert not runtime.flashinfer_state
-    assert not runtime.block_sparse_plans
-    assert not runtime.prims_dense_plans
+    assert not thop_cache.workspaces
+    assert not cudnn_cache.graphs
+    assert not cudnn_cache.softmax_scales
+    assert not cudnn_bf16_cache.graphs
+    assert not flashinfer_cache.state
+    assert not routed_cache.plans
+    assert not dense_cache.plans
     assert runtime.denoise_step is None
+
+    # Registered resources stay attached in place across sleep/wake cycles so subsequent cleanups
+    # release newly populated buffers as well.
+    w_wake = thop_cache.get(torch.device("cpu"), 1, 64)
+    w_wake.scratch = torch.zeros(4)
+    cudnn_cache.graphs[("wake",)] = object()
+    runtime.cleanup()
+    assert w_wake.scratch is None
+    assert not thop_cache.workspaces
+    assert not cudnn_cache.graphs
 
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize(
-    "backend,expected_cls",
+    "backend,expected_cls,expected_resource_cls",
     [
-        ("CUDNN", H3CudnnAttention),
-        ("FLASHINFER", H3FlashInferAttention),
-        ("TRTLLM", H3TrtllmContextAttention),
+        ("CUDNN", H3CudnnAttention, H3CudnnCache),
+        ("FLASHINFER", H3FlashInferAttention, H3FlashInferCache),
+        ("TRTLLM", H3TrtllmContextAttention, H3TrtllmWorkspaceCache),
+        ("VANILLA", H3VanillaAttention, None),
     ],
 )
 def test_h3_attention_adapters_share_runtime_without_mutating_config(
-    backend: str, expected_cls: type
+    backend: str, expected_cls: type, expected_resource_cls: type | None
 ) -> None:
     runtime = H3AttentionRuntime()
     cfg = DiffusionModelConfig(
         attention=AttentionConfig(backend=backend),
         attention_metadata_state=None,
     )
-    adapter = create_h3_attention(
+    adapter0 = create_h3_attention(
         cfg,
         num_heads=2,
         head_dim=128,
@@ -834,9 +865,28 @@ def test_h3_attention_adapters_share_runtime_without_mutating_config(
         module_name="attn",
         runtime=runtime,
     )
-    assert isinstance(adapter, expected_cls)
+    adapter1 = create_h3_attention(
+        cfg,
+        num_heads=2,
+        head_dim=128,
+        layer_idx=1,
+        module_name="attn",
+        runtime=runtime,
+    )
+    assert isinstance(adapter0, expected_cls)
+    assert isinstance(adapter1, expected_cls)
     assert cfg.attention_metadata_state is None
-    assert adapter.runtime is runtime
+    if expected_resource_cls is None:
+        for res_cls in (H3CudnnCache, H3FlashInferCache, H3TrtllmWorkspaceCache):
+            assert runtime.find_resource(res_cls) is None
+    else:
+        assert adapter0.runtime is runtime
+        assert adapter1.runtime is runtime
+        active = runtime.find_resource(expected_resource_cls)
+        assert active is not None
+        for other_cls in (H3CudnnCache, H3FlashInferCache, H3TrtllmWorkspaceCache):
+            if other_cls is not expected_resource_cls:
+                assert runtime.find_resource(other_cls) is None
 
 
 @pytest.mark.cpu_only
@@ -923,15 +973,17 @@ def test_h3_pipeline_owns_shared_attention_runtime_and_cleans_up_in_order() -> N
 
     pipeline._publish_denoise_step((2, 10))
     assert pipeline.attention_runtime.denoise_step == (2, 10)
-    pipeline.attention_runtime.cudnn_graphs[("k",)] = object()
-    pipeline.attention_runtime.flashinfer_state["v2_flashinfer_plans"] = {("k",): object()}
+    cudnn_cache = pipeline.attention_runtime.find_resource(H3CudnnCache)
+    assert cudnn_cache is not None
+    assert pipeline.attention_runtime.find_resource(H3TrtllmWorkspaceCache) is None
+    assert pipeline.attention_runtime.find_resource(H3FlashInferCache) is None
+    cudnn_cache.graphs[("k",)] = object()
     pipeline._sleep_manager = SimpleNamespace(
         sleep=lambda *, on_drained=None: on_drained() if on_drained is not None else None
     )
     pipeline._check_sleep_world_size = lambda: None
     pipeline.sleep()
-    assert not pipeline.attention_runtime.cudnn_graphs
-    assert not pipeline.attention_runtime.flashinfer_state
+    assert not cudnn_cache.graphs
     assert pipeline.attention_runtime.denoise_step is None
 
     events: list[str] = []
@@ -942,7 +994,8 @@ def test_h3_pipeline_owns_shared_attention_runtime_and_cleans_up_in_order() -> N
         orig_runtime_cleanup()
 
     pipeline.attention_runtime.cleanup = _record_runtime_cleanup
-    w_tmp = pipeline.attention_runtime.get_thop_workspace(torch.device("cpu"), 1, 32)
+    thop_cache = pipeline.attention_runtime.get_resource(H3TrtllmWorkspaceCache)
+    w_tmp = thop_cache.get(torch.device("cpu"), 1, 32)
     w_tmp.scratch = torch.zeros(4)
     pipeline._profiler = SimpleNamespace(close_window=lambda: events.append("profiler"))
     pipeline.offloader = SimpleNamespace(cleanup=lambda: events.append("offloader"))
@@ -953,7 +1006,7 @@ def test_h3_pipeline_owns_shared_attention_runtime_and_cleans_up_in_order() -> N
     }
     pipeline.cleanup()
     assert w_tmp.scratch is None
-    assert not pipeline.attention_runtime.thop_workspaces
+    assert not thop_cache.workspaces
     assert events == ["profiler", "offloader", "cuda_graphs", "attention_runtime"]
 
 
@@ -995,11 +1048,13 @@ def test_h3_ulysses_attention_delegates_stream_to_runtime_and_releases_on_cleanu
     assert isinstance(wrapped, ulysses_attention.H3UlyssesAttention)
     assert wrapped._boxed_group is boxed
     assert wrapped._stream is None
-    assert not runtime.ulysses_streams
+    assert runtime.find_resource(ulysses_attention.H3UlyssesStreamPool) is None
     assert created == []
 
     stream = wrapped._get_stream()
-    assert stream is runtime.ulysses_streams[0]
+    pool = runtime.find_resource(ulysses_attention.H3UlyssesStreamPool)
+    assert pool is not None
+    assert stream is pool.streams[0]
     assert wrapped._get_stream() is stream
     assert len(created) == 1
 
@@ -1007,12 +1062,14 @@ def test_h3_ulysses_attention_delegates_stream_to_runtime_and_releases_on_cleanu
     del stream
     created.clear()
     runtime.cleanup()
-    assert not runtime.ulysses_streams
+    assert not pool.streams
     assert stream_ref() is None
 
     recreated = wrapped._get_stream()
-    assert recreated is runtime.ulysses_streams[0]
+    assert recreated is pool.streams[0]
     assert len(created) == 1
+    runtime.cleanup()
+    assert not pool.streams
 
     standalone = ulysses_attention.wrap_parallel_attention(
         inner, visual_gen_mapping=vgm, async_ulysses=True, runtime=None
@@ -1044,7 +1101,8 @@ def test_h3_sleep_drains_active_generation_before_releasing_attention_runtime(
     with manager.loading():
         pass
     runtime = H3AttentionRuntime()
-    workspace = runtime.get_thop_workspace(torch.device("cpu"), 1, 64)
+    thop_cache = runtime.get_resource(H3TrtllmWorkspaceCache)
+    workspace = thop_cache.get(torch.device("cpu"), 1, 64)
     workspace.scratch = torch.zeros(4)
 
     pipeline = MiniMaxH3Pipeline.__new__(MiniMaxH3Pipeline)
@@ -1061,7 +1119,7 @@ def test_h3_sleep_drains_active_generation_before_releasing_attention_runtime(
     def active_generation() -> None:
         try:
             with manager.generation():
-                ws = runtime.get_thop_workspace(torch.device("cpu"), 1, 64)
+                ws = thop_cache.get(torch.device("cpu"), 1, 64)
                 workspace_acquired.set()
                 assert allow_forward_finish.wait(timeout=5.0)
                 assert ws.scratch is not None
@@ -1094,4 +1152,4 @@ def test_h3_sleep_drains_active_generation_before_releasing_attention_runtime(
     assert not errors
     assert pipeline.is_sleeping
     assert workspace.scratch is None
-    assert not runtime.thop_workspaces
+    assert not thop_cache.workspaces

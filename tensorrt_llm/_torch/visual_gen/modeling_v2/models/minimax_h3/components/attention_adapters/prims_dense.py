@@ -50,6 +50,17 @@ class PrimTSValueGrouping:
             self.centroids.copy_(centroids)
 
 
+class H3PrimsDensePlanCache:
+    """Shared PrimTS dense plan cache registered on ``H3AttentionRuntime``."""
+
+    def __init__(self) -> None:
+        self.plans: dict[tuple[object, ...], object] = {}
+
+    def cleanup(self) -> None:
+        """Clear cached PrimTS dense plans."""
+        self.plans.clear()
+
+
 class H3PrimsDenseAttention(H3TrtllmAttentionBase):
     """Per-tensor FP8 and VC-Attention backed by ``prims_dense_attention``."""
 
@@ -143,7 +154,8 @@ class H3PrimsDenseAttention(H3TrtllmAttentionBase):
             raise RuntimeError(
                 f"{label} requires an available dense PrimTS provider (TLLM_FMHA_LIBS=+prims_ts)."
             )
-        self.dense_plans = self.runtime.prims_dense_plans
+        self.plan_cache = self.runtime.get_resource(H3PrimsDensePlanCache)
+        self.dense_plans = self.plan_cache.plans
         self.vc_shape: tuple[int, ...] | None = None
         self.vc_grouping: PrimTSValueGrouping | None = None
         self.vc_step: int | None = None

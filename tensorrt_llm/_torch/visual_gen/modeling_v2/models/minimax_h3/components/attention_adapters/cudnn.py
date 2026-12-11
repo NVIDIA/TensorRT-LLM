@@ -15,6 +15,21 @@ from .base import H3AdapterBase
 from .runtime import H3AttentionRuntime
 
 
+class H3CudnnCache:
+    """Shared cuDNN SDPA graph and softmax-scale cache registered on ``H3AttentionRuntime``."""
+
+    def __init__(self) -> None:
+        self.graphs: dict[tuple[object, ...], object] = {}
+        self.softmax_scales: dict[
+            torch.device, tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+        ] = {}
+
+    def cleanup(self) -> None:
+        """Clear cached cuDNN graphs and per-device softmax scale tensors."""
+        self.graphs.clear()
+        self.softmax_scales.clear()
+
+
 class H3CudnnAttention(H3AdapterBase):
     """cuDNN dense SDPA adapter backed by ``cudnn_sdpa``."""
 
@@ -63,6 +78,7 @@ class H3CudnnAttention(H3AdapterBase):
         super().__init__(num_heads=num_heads, head_dim=head_dim)
         self.recipe = config.attention.quant_attention_config
         self.runtime = runtime if runtime is not None else H3AttentionRuntime()
+        self.cache = self.runtime.get_resource(H3CudnnCache)
         self.runner = CudnnSdpaRunner(
             num_heads=num_heads,
             head_dim=head_dim,
@@ -74,8 +90,8 @@ class H3CudnnAttention(H3AdapterBase):
             sm_scale=self.scale,
             qk_dtype=self.recipe.qk_dtype if self.recipe else None,
             v_dtype=self.recipe.v_dtype if self.recipe else None,
-            graphs=self.runtime.cudnn_graphs,
-            scales=self.runtime.cudnn_softmax_scales,
+            graphs=self.cache.graphs,
+            scales=self.cache.softmax_scales,
         )
 
     def forward(

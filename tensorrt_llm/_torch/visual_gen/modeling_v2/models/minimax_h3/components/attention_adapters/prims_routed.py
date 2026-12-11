@@ -72,6 +72,17 @@ def _vsa_routes_to_prims(routes: H3VSARoutes, *, batch: int, heads: int) -> Prim
     )
 
 
+class H3PrimsRoutedPlanCache:
+    """Shared PrimTS block-sparse plan cache registered on ``H3AttentionRuntime``."""
+
+    def __init__(self) -> None:
+        self.plans: dict[tuple[object, ...], object] = {}
+
+    def cleanup(self) -> None:
+        """Clear cached PrimTS block-sparse plans."""
+        self.plans.clear()
+
+
 class H3PrimsRoutedAttention(H3TrtllmAttentionBase):
     """Block-sparse (VSA / SOL) and V-smoothed Sage adapter via ``prims_routed_attention``."""
 
@@ -167,6 +178,7 @@ class H3PrimsRoutedAttention(H3TrtllmAttentionBase):
             num_kv_heads=num_kv_heads,
         )
         self.fmha = H3FmhaRegistry()
+        self.plan_cache = self.runtime.get_resource(H3PrimsRoutedPlanCache)
         self.recipe = recipe
         self.sparse = sparse_params
         self.sol_params = sol_params
@@ -263,7 +275,7 @@ class H3PrimsRoutedAttention(H3TrtllmAttentionBase):
             q,
             k,
             v,
-            plans=self.runtime.block_sparse_plans,
+            plans=self.plan_cache.plans,
             quantization=quantization,
             **(routes or {}),
         )
