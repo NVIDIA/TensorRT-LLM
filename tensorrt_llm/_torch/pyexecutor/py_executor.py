@@ -10058,8 +10058,11 @@ class PyExecutor:
                     "Send generation requests through the disaggregated server."
                 )
 
-        if getattr(self.kv_cache_manager, "requires_context_only_requests",
-                   False) is True:
+        if getattr(
+                getattr(self, "kv_cache_manager", None),
+                "requires_context_only_requests",
+                False,
+        ) is True:
             if (request.is_generation_only_request
                     or (not request.is_context_only_request
                         and request.max_new_tokens > 1)):

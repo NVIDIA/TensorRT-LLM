@@ -6591,8 +6591,17 @@ def test_pp_mamba_rebalance_synchronizes_execution_stream_before_rebalance(
 
 
 def test_pp_mamba_skips_single_token_context_graph_promotion() -> None:
-    """PP>1 with banked speculative Mamba state must not promote 1-token contexts into decode graphs."""
-    from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.graphs import DecoderCudaGraphs
+    """Graph promotion must agree across PP ranks for both non-last-bank and last-stage-only Mamba."""
+    from tensorrt_llm._torch.modules.mamba.cache_manager import Mamba2State
+    from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import CUDAGraphRunner
+    from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.graphs import (
+        DecoderCudaGraphs,
+        compute_dynamic_draft_len_mapping,
+    )
+    from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import (
+        MambaHybridCacheManagerV2,
+    )
+    from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.common import MambaStateLayout
 
     def _make_req(rid: int, *, is_context: bool) -> types.SimpleNamespace:
         return make_llm_request_stub(
@@ -6616,60 +6625,103 @@ def test_pp_mamba_skips_single_token_context_graph_promotion() -> None:
     batch.context_requests_last_chunk = [ctx_req]
     batch.generation_requests = [gen_req]
 
+    spec_cfg = MTPDecodingConfig(max_draft_len=2, draft_len_schedule={1: 2})
+    runner_cfg = types.SimpleNamespace(
+        spec_config=spec_cfg,
+        max_beam_width=1,
+        cuda_graph_batch_sizes=[1, 4],
+    )
+    draft_len_map = compute_dynamic_draft_len_mapping(runner_cfg)
+    assert draft_len_map == {1: 2, 4: 0}
+
     def _make_capture(pp_size: int, rank: int) -> DecoderCudaGraphs:
+        graph_runner = CUDAGraphRunner.__new__(CUDAGraphRunner)
+        graph_runner.enabled = True
+        graph_runner.supported_batch_sizes = [1, 4]
+        graph_runner.dynamic_draft_len_mapping = draft_len_map
         cap = DecoderCudaGraphs.__new__(DecoderCudaGraphs)
-        cap._config = types.SimpleNamespace(
-            spec_config=MTPDecodingConfig(max_draft_len=2),
-            max_beam_width=1,
-        )
-        cap.cuda_graph_runner = types.SimpleNamespace(enabled=True)
+        cap._config = runner_cfg
+        cap.cuda_graph_runner = graph_runner
         cap._context_promotion_supported = True
         cap._model_uses_ple_recurrent_state = False
         cap._model_resets_recurrent_state_in_context = False
         cap.mapping = Mapping(world_size=pp_size, rank=rank, tp_size=1, pp_size=pp_size)
         return cap
 
-    banked_mgr = types.SimpleNamespace(
-        uses_pp_speculative_state_banks=True,
-        supports_pp_speculative_state_commit=True,
-    )
-    plain_mgr = types.SimpleNamespace(
-        uses_pp_speculative_state_banks=False,
-        supports_pp_speculative_state_commit=False,
-    )
+    def _make_mgr(
+        pp_size: int, rank: int, layer_mask: tuple[bool, ...]
+    ) -> MambaHybridCacheManagerV2:
+        mapping = Mapping(world_size=pp_size, rank=rank, tp_size=1, pp_size=pp_size)
+        local_layers = tuple(
+            idx
+            for idx in range(len(layer_mask))
+            if mapping.pp_rank_of_layer(idx, len(layer_mask)) == rank
+        )
+        mamba_local = tuple(idx for idx in local_layers if layer_mask[idx])
+        mgr = object.__new__(MambaHybridCacheManagerV2)
+        mgr.local_num_mamba_layers = len(mamba_local)
+        mgr.spec_config = spec_cfg
+        mgr._speculative_state = Mamba2State()
+        mgr._state_layout = MambaStateLayout(
+            layer_mask=layer_mask,
+            pp_layers=local_layers,
+            mamba_pp_layers=mamba_local,
+            mapping=mapping,
+            conv_state_shape=(4, 3),
+            ssm_state_shape=(2, 4, 4),
+            conv_state_dtype=torch.float32,
+            ssm_state_dtype=torch.float32,
+            n_groups_per_rank=2,
+            max_batch_size=4,
+            state_index_capacity=8,
+            slot_capacity=8,
+            spec_config=spec_cfg,
+        )
+        return mgr
 
-    # PP>1 + banked speculative Mamba skips promotion on every rank when spec decode is enabled.
-    for rank in (0, 1):
-        out_batch, promoted = _make_capture(2, rank).promote_final_contexts(
+    def _transfer_rows(
+        cap: DecoderCudaGraphs, mgr: MambaHybridCacheManagerV2
+    ) -> tuple[frozenset[int], int]:
+        out_batch, promoted = cap.promote_final_contexts(
             batch,
-            banked_mgr,
+            mgr,
             enable_spec_decode=True,
             runtime_draft_len=0,
             ced_enabled=False,
         )
-        assert out_batch is batch
-        assert promoted == frozenset()
+        if out_batch.num_context_requests == 0:
+            rows = cap.cuda_graph_runner._round_up_batch_size_with_draft_len(
+                len(out_batch.generation_requests), 0
+            )
+            assert rows > 0
+            return promoted, rows
+        return promoted, out_batch.num_context_requests + len(out_batch.generation_requests)
 
-    # Non-banked PP>1 and PP=1 still allow zero-draft single-token context promotion.
-    promoted_batch_plain, promoted_plain = _make_capture(2, 0).promote_final_contexts(
-        batch,
-        plain_mgr,
-        enable_spec_decode=True,
-        runtime_draft_len=0,
-        ced_enabled=False,
-    )
-    assert promoted_plain == frozenset({10})
-    assert promoted_batch_plain.generation_requests == [ctx_req, gen_req]
+    # Non-last PP stage owns Mamba: both ranks report uses_pp_speculative_state_banks=True,
+    # skip promotion symmetrically, and stay on the 2-row eager transfer shape.
+    non_last_mgrs = [_make_mgr(2, rank, (True, False)) for rank in (0, 1)]
+    assert [m.uses_pp_speculative_state_banks for m in non_last_mgrs] == [True, True]
+    assert [m.supports_pp_speculative_state_commit for m in non_last_mgrs] == [True, False]
+    non_last_results = [
+        _transfer_rows(_make_capture(2, rank), non_last_mgrs[rank]) for rank in (0, 1)
+    ]
+    assert non_last_results == [(frozenset(), 2), (frozenset(), 2)]
 
-    promoted_batch_pp1, promoted_pp1 = _make_capture(1, 0).promote_final_contexts(
-        batch,
-        banked_mgr,
-        enable_spec_decode=True,
-        runtime_draft_len=0,
-        ced_enabled=False,
-    )
-    assert promoted_pp1 == frozenset({10})
-    assert promoted_batch_pp1.generation_requests == [ctx_req, gen_req]
+    # Only last PP stage owns Mamba: uses_pp_speculative_state_banks is False on both ranks
+    # while supports_pp_speculative_state_commit is True only on rank 1. Both ranks must still
+    # promote symmetrically and pad to the same 4-row CUDA graph transfer shape.
+    last_only_mgrs = [_make_mgr(2, rank, (False, True)) for rank in (0, 1)]
+    assert [m.uses_pp_speculative_state_banks for m in last_only_mgrs] == [False, False]
+    assert [m.supports_pp_speculative_state_commit for m in last_only_mgrs] == [False, True]
+    last_only_results = [
+        _transfer_rows(_make_capture(2, rank), last_only_mgrs[rank]) for rank in (0, 1)
+    ]
+    assert last_only_results == [(frozenset({10}), 4), (frozenset({10}), 4)]
+
+    # PP=1 allows zero-draft single-token context promotion regardless of local Mamba layers.
+    pp1_mgr = _make_mgr(1, 0, (True, False))
+    assert pp1_mgr.uses_pp_speculative_state_banks is False
+    assert _transfer_rows(_make_capture(1, 0), pp1_mgr) == (frozenset({10}), 4)
 
 
 def test_pp_mamba_context_only_worker_rejects_multistep_decode_admission() -> None:
@@ -6712,6 +6764,10 @@ def test_pp_mamba_context_only_worker_rejects_multistep_decode_admission() -> No
         exe._validate_request(_req(ctx_only=False, gen_only=False, max_new=4))
     with pytest.raises(ValueError, match="cannot run multi-step decode"):
         exe._validate_request(_req(ctx_only=False, gen_only=True, max_new=1))
+
+    # Partial executors without kv_cache_manager must bypass the check cleanly.
+    del exe.kv_cache_manager
+    exe._validate_request(_req(ctx_only=False, gen_only=False, max_new=4))
 
 
 # -- first-token logprobs and logits transferred from prefill -----------------

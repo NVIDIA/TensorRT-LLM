@@ -661,11 +661,7 @@ class DecoderCudaGraphs:
             and self._config.spec_config.is_linear_tree
             and not (
                 self.mapping.pp_size > 1
-                and (
-                    getattr(kv_cache_manager, "uses_pp_speculative_state_banks", False) is True
-                    or getattr(kv_cache_manager, "supports_pp_speculative_state_commit", False)
-                    is True
-                )
+                and getattr(kv_cache_manager, "uses_pp_speculative_state_banks", False) is True
             )
         )
         # TODO: Generalize these conservative gates as actual-draft, beam, and
