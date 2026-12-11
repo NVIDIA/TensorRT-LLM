@@ -15,7 +15,7 @@
 
 from __future__ import annotations
 
-from typing import Dict, FrozenSet, List, Optional, Set, Tuple
+from typing import Dict, List, Set
 
 from .page import (
     AttentionLayerGroup,
@@ -176,41 +176,82 @@ def get_hosted_global_layer_ids(page_table: KVCachePageTable, kind: CacheKind) -
     }
 
 
-def get_replicated_role_layers(
-    page_table: KVCachePageTable, kind: CacheKind
-) -> Set[Tuple[FrozenSet[str], int]]:
-    """``(pool_role, global_layer_id)`` pairs of every REPLICATED view of *kind*."""
+def get_role_layers(
+    page_table: KVCachePageTable,
+    kind: CacheKind,
+    *,
+    mapper_kind: MapperKind | None = None,
+) -> set[tuple[frozenset[str], int]]:
+    """Return ``(pool_role, global_layer_id)`` pairs of transferable views of *kind*.
+
+    Args:
+        page_table: Page table to inspect.
+        kind: Cache kind (``CacheKind.PAGED`` or ``CacheKind.STATE``) to filter layer groups by.
+        mapper_kind: When provided, include only pool views using this ``MapperKind``; when
+            ``None``, include all transferable pool views of *kind*.
+    """
     return {
         (pool_view.pool_role, global_layer_id)
         for layer_group in page_table.layer_groups
         if layer_group.kind == kind
         for pool_view in layer_group.pool_views
-        if pool_view.mapper_kind == MapperKind.REPLICATED
+        if mapper_kind is None or pool_view.mapper_kind == mapper_kind
         for global_layer_id in get_pool_view_global_layer_ids(pool_view, layer_group)
     }
 
 
-def find_replicated_role_mismatch(
-    self_page_table: Optional[KVCachePageTable],
-    peer_page_table: Optional[KVCachePageTable],
+def find_role_mismatch_sides(
+    self_page_table: KVCachePageTable | None,
+    peer_page_table: KVCachePageTable | None,
     kind: CacheKind,
-) -> List[Tuple[List[str], int]]:
-    """Replicated roles that only one side declares on a layer both sides host.
+    *,
+    mapper_kind: MapperKind | None = None,
+) -> tuple[dict[tuple[str, ...], list[int]], dict[tuple[str, ...], list[int]]]:
+    """Return transferable roles declared on only one side for shared global layers.
 
-    Pool matching drops a view with no counterpart silently, so a role the peer
-    never declares would leave the receiver holding zeroed state instead of
-    raising. Returns a sorted list of ``(sorted_role_names, global_layer_id)``;
-    empty when the two sides agree or either page table is missing.
+    Args:
+        self_page_table: Local worker page table, or ``None``.
+        peer_page_table: Remote peer page table, or ``None``.
+        kind: Cache kind to compare.
+        mapper_kind: Optional ``MapperKind`` filter; ``None`` compares all transferable views.
+
+    Returns:
+        ``(local_only, peer_only)`` mappings from sorted role-name tuple to sorted shared
+        global layer IDs. Both are empty when sides agree or either page table is ``None``.
     """
     if self_page_table is None or peer_page_table is None:
-        return []
+        return {}, {}
     shared = get_hosted_global_layer_ids(self_page_table, kind) & get_hosted_global_layer_ids(
         peer_page_table, kind
     )
-    differing = get_replicated_role_layers(self_page_table, kind) ^ get_replicated_role_layers(
-        peer_page_table, kind
+    self_roles = get_role_layers(self_page_table, kind, mapper_kind=mapper_kind)
+    peer_roles = get_role_layers(peer_page_table, kind, mapper_kind=mapper_kind)
+
+    def _group(pairs: set[tuple[frozenset[str], int]]) -> dict[tuple[str, ...], list[int]]:
+        grouped: dict[tuple[str, ...], list[int]] = {}
+        for role, gid in pairs:
+            if gid in shared:
+                grouped.setdefault(tuple(sorted(role)), []).append(gid)
+        return {role: sorted(gids) for role, gids in sorted(grouped.items())}
+
+    return _group(self_roles - peer_roles), _group(peer_roles - self_roles)
+
+
+def find_replicated_role_mismatch(
+    self_page_table: KVCachePageTable | None,
+    peer_page_table: KVCachePageTable | None,
+    kind: CacheKind,
+) -> list[tuple[list[str], int]]:
+    """Replicated roles that only one side declares on a layer both sides host."""
+    local_only, peer_only = find_role_mismatch_sides(
+        self_page_table, peer_page_table, kind, mapper_kind=MapperKind.REPLICATED
     )
-    return sorted((sorted(role), gid) for role, gid in differing if gid in shared)
+    return sorted(
+        (list(role), gid)
+        for side in (local_only, peer_only)
+        for role, gids in side.items()
+        for gid in gids
+    )
 
 
 def get_layer_group_num_layers(layer_group: AttentionLayerGroup) -> int:
