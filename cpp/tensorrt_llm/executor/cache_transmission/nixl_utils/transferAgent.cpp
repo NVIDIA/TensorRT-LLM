@@ -1409,6 +1409,7 @@ std::vector<int> NixlTransferAgent::parseCpuList(std::string_view cpuList)
 
 void NixlTransferAgent::registerMemory(RegisterDescs const& descs)
 {
+    std::lock_guard<std::mutex> registration(mRegistrationMutex);
     std::unique_lock<std::shared_mutex> lock(mLock);
     TLLM_CHECK_WITH_INFO(!mShutdown.load(), "NixlTransferAgent::registerMemory called after shutdown");
     // Split VRAM descriptors at VMM chunk boundaries so each sub-descriptor
@@ -1438,10 +1439,14 @@ void NixlTransferAgent::registerMemory(RegisterDescs const& descs)
     std::string localMD;
     status = mRawAgent->getLocalMD(localMD);
     TLLM_CHECK(status == NIXL_SUCCESS);
+    lock.unlock();
+    mRegisteredVram.add(descs);
 }
 
 void NixlTransferAgent::deregisterMemory(RegisterDescs const& descs)
 {
+    std::lock_guard<std::mutex> registration(mRegistrationMutex);
+    mRegisteredVram.remove(descs);
     std::unique_lock<std::shared_mutex> lock(mLock);
     TLLM_CHECK_WITH_INFO(!mShutdown.load(), "NixlTransferAgent::deregisterMemory called after shutdown");
     // Split using per-region registry info to match what was registered

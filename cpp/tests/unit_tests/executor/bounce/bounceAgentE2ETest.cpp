@@ -19,9 +19,10 @@
 // with BaseAgentConfig::agentBufferSizeMb > 0. Real agents (2..N), real RDMA, wired exactly as production disagg
 // does (tensorrt_llm/_torch/disaggregation/native/transfer.py): one-directional AgentDesc exchange
 // (senders load the receiver, never the reverse) and the receiver self-bootstraps each sender from
-// its WANT — no manual addPeer, no connection-info path. NOTE: the KV src/dst buffers are
+// its WANT; no connection-info path. NOTE: the KV src buffers are
 // intentionally NOT NIXL-registered, so the standard path's createXferReq would fail on them --
-// a SUCCESS here proves the bounce fast path was taken (only the bounce arena is registered).
+// a SUCCESS here proves the bounce fast path was taken. dst is registered with the receiver
+// (registerDst) because a bounce scatter writes only VRAM registered there.
 
 #include "bounceTestNixlNode.h"
 
@@ -42,6 +43,7 @@ namespace kvc = tensorrt_llm::executor::kv_cache;
 using bounce_test::freeXferBufs;
 using bounce_test::hasCuda;
 using bounce_test::makeXferBufs;
+using bounce_test::registerDst;
 using bounce_test::verifyXferBufs;
 using bounce_test::XferBufs;
 
@@ -187,6 +189,7 @@ TEST(BounceAgentE2E, SubmitTransferRequestsUsesBounce)
     a->loadRemoteAgent("bAgentB", b->getLocalAgentDesc());
 
     auto bufs = makeXferBufs(/*nDescs=*/24, /*descBytes=*/600, /*seed=*/7);
+    registerDst(*b, bufs);
     auto req = makeReq(bufs, "bAgentB");
     auto status = a->submitTransferRequests(req);
     ASSERT_NE(status, nullptr);
@@ -194,9 +197,9 @@ TEST(BounceAgentE2E, SubmitTransferRequestsUsesBounce)
         << "bounce transfer via submitTransferRequests did not succeed";
     EXPECT_TRUE(verifyXferBufs(bufs));
 
+    freeXferBufs(bufs);
     a->shutdown();
     b->shutdown();
-    freeXferBufs(bufs);
 }
 
 // A non-power-of-two arena can clamp the effective chunk cap below the configured cap. A descriptor
@@ -276,7 +279,7 @@ TEST(BounceAgentE2E, ConcurrentSubmitUsesBounce)
     }
 
     // One-directional bootstrap, exactly like transfer.py: only the sender (A) loads the receiver
-    // (B); B self-bootstraps A from the first WANT (BounceReceiver::onWant). No manual addPeer — the agent's own
+    // (B); B self-bootstraps A from the first WANT (BounceReceiver::onWant). The agent's own
     // bounce transport is wired through loadRemoteAgent(AgentDesc).
     a->loadRemoteAgent("cAgentB", b->getLocalAgentDesc());
 
@@ -288,6 +291,7 @@ TEST(BounceAgentE2E, ConcurrentSubmitUsesBounce)
     for (int i = 0; i < kThreads; ++i)
     {
         bufs.push_back(makeXferBufs(/*nDescs=*/16, /*descBytes=*/500, /*seed=*/static_cast<std::uint32_t>(i + 1)));
+        registerDst(*b, bufs.back());
         routes.emplace_back(a.get(), "cAgentB");
     }
 
@@ -297,18 +301,18 @@ TEST(BounceAgentE2E, ConcurrentSubmitUsesBounce)
         EXPECT_TRUE(verifyXferBufs(x)) << "byte mismatch / cross-talk for seed=" << x.seed;
     }
 
-    a->shutdown();
-    b->shutdown();
     for (auto& x : bufs)
     {
         freeXferBufs(x);
     }
+    a->shutdown();
+    b->shutdown();
 }
 
 // Production-path BIDIRECTIONAL concurrency: two bounce-enabled agents each submit to the OTHER at
 // once, so both arenas serve sender (gather) AND receiver (scatter) roles simultaneously. Both are
 // senders here, so — exactly like transfer.py when two ranks each write to each other — each loads
-// the other's AgentDesc; there is still NO manual addPeer (loadRemoteAgent wires each agent's own
+// the other's AgentDesc (loadRemoteAgent wires each agent's own
 // bounce transport). Every transfer must land byte-exact with no cross-talk or hang over the
 // production API.
 TEST(BounceAgentE2E, ConcurrentBidirectionalUsesBounce)
@@ -340,6 +344,7 @@ TEST(BounceAgentE2E, ConcurrentBidirectionalUsesBounce)
         bufs.push_back(makeXferBufs(/*nDescs=*/16, /*descBytes=*/500, /*seed=*/static_cast<std::uint32_t>(i + 1)));
         // Even threads send A->B; odd threads send B->A (both arenas act as both roles).
         bool const a2b = (i % 2 == 0);
+        registerDst(a2b ? *b : *a, bufs.back());
         routes.emplace_back(a2b ? a.get() : b.get(), a2b ? "biAgentB" : "biAgentA");
     }
 
@@ -349,12 +354,12 @@ TEST(BounceAgentE2E, ConcurrentBidirectionalUsesBounce)
         EXPECT_TRUE(verifyXferBufs(x)) << "byte mismatch / cross-talk for seed=" << x.seed;
     }
 
-    a->shutdown();
-    b->shutdown();
     for (auto& x : bufs)
     {
         freeXferBufs(x);
     }
+    a->shutdown();
+    b->shutdown();
 }
 
 // Production-path MULTI-AGENT (N>2): 1 receiver + S sender agents, every sender writing to the one
@@ -403,6 +408,7 @@ TEST(BounceAgentE2E, MultiAgentManySendersToOneReceiver)
     for (int i = 0; i < kSenders; ++i)
     {
         bufs.push_back(makeXferBufs(/*nDescs=*/16, /*descBytes=*/500, /*seed=*/static_cast<std::uint32_t>(100 + i)));
+        registerDst(*recv, bufs.back());
         routes.emplace_back(senders[i].get(), recvName.c_str());
     }
 
@@ -412,13 +418,68 @@ TEST(BounceAgentE2E, MultiAgentManySendersToOneReceiver)
         EXPECT_TRUE(verifyXferBufs(x)) << "byte mismatch / cross-talk for seed=" << x.seed;
     }
 
+    for (auto& x : bufs)
+    {
+        freeXferBufs(x);
+    }
     for (auto& s : senders)
     {
         s->shutdown();
     }
     recv->shutdown();
-    for (auto& x : bufs)
+}
+
+// The receiver drops a WANT without its current receive token, which a sender learns only from the
+// receiver's AgentDesc: a stale AgentDesc fails at the request timeout and writes nothing.
+TEST(BounceAgentE2E, BounceNeedsTheReceiversCurrentAgentDesc)
+{
+    if (!hasCuda())
     {
-        freeXferBufs(x);
+        GTEST_SKIP() << "no CUDA device";
     }
+    auto const shortTimeoutConfig = [](std::string name)
+    {
+        auto cfg = makeBounceConfig(std::move(name));
+        cfg.bounceParams["request_timeout_ms"] = "2000";
+        return cfg;
+    };
+    std::string skipMsg;
+    auto staleSender = tryMakeAgent(shortTimeoutConfig("tokenAgentStale"), skipMsg);
+    auto currentSender = staleSender ? tryMakeAgent(shortTimeoutConfig("tokenAgentCurrent"), skipMsg) : nullptr;
+    auto receiver = currentSender ? tryMakeAgent(shortTimeoutConfig("tokenAgentRecv"), skipMsg) : nullptr;
+    if (!staleSender || !currentSender || !receiver)
+    {
+        GTEST_SKIP() << "NIXL agent/backend unavailable: " << skipMsg;
+    }
+
+    auto const current = receiver->getLocalAgentDesc();
+    kvc::bounce::BounceHandshake staleHandshake;
+    ASSERT_TRUE(kvc::bounce::decodeHandshake(current.getBounceHandshake(), staleHandshake));
+    staleHandshake.receiveToken.bytes.back() ^= 0x01;
+    kvc::AgentDesc const stale{
+        current.getBackendAgentDesc(), current.getVramRegions(), kvc::bounce::encodeHandshake(staleHandshake)};
+    staleSender->loadRemoteAgent("tokenAgentRecv", stale);
+    currentSender->loadRemoteAgent("tokenAgentRecv", current);
+    EXPECT_TRUE(staleSender->peerSupportsBounce("tokenAgentRecv"));
+
+    auto bufs = makeXferBufs(/*nDescs=*/24, /*descBytes=*/600, /*seed=*/9);
+    registerDst(*receiver, bufs);
+    auto staleReq = makeReq(bufs, "tokenAgentRecv");
+    auto staleStatus = staleSender->submitTransferRequests(staleReq);
+    ASSERT_NE(staleStatus, nullptr);
+    EXPECT_EQ(waitTerminal(staleStatus, 30), kvc::TransferState::kFAILURE);
+    EXPECT_TRUE(dstUntouched(bufs)) << "a WANT with a stale receive token led to a write";
+    EXPECT_EQ(staleSender->getBounceSubmitCount(), 1U);
+
+    auto req = makeReq(bufs, "tokenAgentRecv");
+    auto status = currentSender->submitTransferRequests(req);
+    ASSERT_NE(status, nullptr);
+    EXPECT_EQ(waitTerminal(status, 30), kvc::TransferState::kSUCCESS);
+    EXPECT_TRUE(verifyXferBufs(bufs));
+    EXPECT_EQ(currentSender->getBounceSubmitCount(), 1U);
+
+    freeXferBufs(bufs);
+    staleSender->shutdown();
+    currentSender->shutdown();
+    receiver->shutdown();
 }
