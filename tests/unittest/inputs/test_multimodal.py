@@ -1450,8 +1450,11 @@ _AUDIO = ("audio", 0)
         ([7, 7, 7], [_IMAGE, _IMAGE_1], None, {}, None),
         ([1, 2, 3], [], None, {}, None),
         ([1, 2, 3], [_IMAGE], [2], {}, None),
-        # A detached framing token requires the producer's run counts.
+        # A detached framing token requires the producer's run counts, for
+        # one image, for images that text separates and for a video.
         ([8, 1, 8, 7, 9], [_IMAGE], None, {}, None),
+        ([8, 1, 8, 7, 9, 0, 8, 7, 9], [_IMAGE, _IMAGE_1], [1, 1], {}, None),
+        ([9, 1, 8, 6, 9], [_VIDEO], None, {}, None),
         (
             [8, 1, 8, 7, 9],
             [_IMAGE],
