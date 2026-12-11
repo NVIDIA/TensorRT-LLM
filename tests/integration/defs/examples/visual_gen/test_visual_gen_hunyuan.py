@@ -15,8 +15,11 @@
 
 """Single-GPU integration and accuracy tests for HunyuanVideo 1.5."""
 
+import os
+
 import pytest
 import torch
+from defs.common import venv_check_call
 from defs.examples.visual_gen.visual_gen_test_utils import (
     _assert_lpips_below_threshold,
     _cleanup_cuda,
@@ -122,3 +125,40 @@ def test_hunyuan_t2v_lpips_against_golden(request, _visual_gen_deps, tmp_path):
         "hunyuan_t2v_lpips_golden_video.mp4",
     )
     _assert_lpips_below_threshold(score, HUNYUAN_LPIPS_THRESHOLD)
+
+
+def test_hunyuan_t2v_example(_visual_gen_deps, llm_root, llm_venv):
+    """Run examples/visual_gen/models/hunyuan_t2v.py with the FP8 config end-to-end.
+
+    Validates that the HunyuanVideo 1.5 example script and
+    ``configs/hunyuan-t2v-fp8-1gpu.yaml`` work together as documented in the
+    README, at the example's own 480p defaults.
+    """
+    model_path = get_checkpoint(HUNYUAN_T2V_MODEL_SUBPATH)
+
+    out_dir = os.path.join(llm_venv.get_working_directory(), "visual_gen_output", "hunyuan_example")
+    os.makedirs(out_dir, exist_ok=True)
+    output_path = os.path.join(out_dir, "hunyuan_t2v_output.mp4")
+    if os.path.exists(output_path):
+        os.remove(output_path)
+
+    script_path = os.path.join(llm_root, "examples", "visual_gen", "models", "hunyuan_t2v.py")
+    config_path = os.path.join(
+        llm_root, "examples", "visual_gen", "configs", "hunyuan-t2v-fp8-1gpu.yaml"
+    )
+    assert os.path.isfile(script_path), f"Example script not found: {script_path}"
+    assert os.path.isfile(config_path), f"Config not found: {config_path}"
+
+    venv_check_call(
+        llm_venv,
+        [
+            script_path,
+            "--model",
+            model_path,
+            "--visual_gen_args",
+            config_path,
+            "--output_path",
+            output_path,
+        ],
+    )
+    assert os.path.isfile(output_path), f"Example did not produce output at {output_path}"
