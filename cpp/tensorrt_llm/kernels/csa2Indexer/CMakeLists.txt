@@ -16,7 +16,7 @@
 #
 
 add_library(
-  csa2_indexer_sm103_src OBJECT csa2IndexerKernels.cu
+  csa2_indexer_sm103_src OBJECT csa2IndexerBlockSelect.cu csa2IndexerKernels.cu
                                 csa2IndexerReindexSelect.cu csa2IndexerStage.cu)
 
 # These kernels use SM100-family PTX (tcgen05 block-scaled MXFP4 MMA, cluster

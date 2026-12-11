@@ -1820,7 +1820,9 @@ class CSA2Indexer(Indexer):
                 )
         return True
 
-    def _block_select_applies(self, metadata, decode_count, prior, publish, publication) -> bool:
+    def _block_select_applies(
+        self, metadata, decode_count, prior, publish, publication, device
+    ) -> bool:
         """Whether the split-row scorer writes block maxima for ``block_select_``."""
         return (
             getattr(metadata, "csa2_indexer_split_heads", 0) == self.n_heads
@@ -1829,6 +1831,7 @@ class CSA2Indexer(Indexer):
                 metadata.csa2_indexer_max_seq_len,
                 self.index_topk,
                 self.layout.candidate_topk_blocks if publish is not None else 0,
+                device,
             )
             and prior is None
             and not self.top_k._gvr_emission_armed
@@ -1862,7 +1865,9 @@ class CSA2Indexer(Indexer):
             .reshape(decode_count, 1, self.n_heads)
         )
         block_max = None
-        if self._block_select_applies(metadata, decode_count, prior, publish, publication):
+        if self._block_select_applies(
+            metadata, decode_count, prior, publish, publication, q_data.device
+        ):
             aligned = -(-metadata.csa2_indexer_max_seq_len // 256) * 256
             block_max = get_memory_buffers().get_buffer(
                 [decode_count, aligned // 32],

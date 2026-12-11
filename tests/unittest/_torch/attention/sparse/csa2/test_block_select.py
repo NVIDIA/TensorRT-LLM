@@ -6,6 +6,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
+from tensorrt_llm._torch.attention.backends.sparse.csa2 import block_select
 from tensorrt_llm._torch.attention.backends.sparse.csa2 import indexer as csa2_indexer
 from tensorrt_llm._torch.attention.backends.sparse.csa2 import metadata as csa2_metadata
 from tensorrt_llm._torch.attention.backends.sparse.csa2.indexer import CSA2Indexer
@@ -39,13 +40,27 @@ def _block_scores(logits, valid, visible):
     or torch.cuda.get_device_capability() not in ((10, 0), (10, 3), (10, 7)),
     reason="CSA2 block selection requires SM100, SM103 or SM107",
 )
-@pytest.mark.parametrize("next_n", [4, 6])
+@pytest.mark.parametrize("next_n, graph_width", [(4, 0), (6, 0), (4, 1 << 17), (4, 1 << 20)])
 @torch.inference_mode()
-def test_block_select_matches_topk_decode(monkeypatch, next_n):
+def test_block_select_matches_topk_decode(monkeypatch, next_n, graph_width):
+    if graph_width and torch.cuda.get_device_capability() != (10, 3):
+        pytest.skip("SM103 mid-batch graph dispatch requires SM103")
     torch.manual_seed(4401 + next_n)
-    batch = _paged_decode_batch(next_n, (4100, 1000))
+    # The 128K graph hits the native 64-row boundary. At 1M, use a batch above the CuTe minimum.
+    batch = _paged_decode_batch(next_n, (4100, 1000), requests=16 if graph_width == 1 << 17 else 20)
     metadata, state, visible = batch.metadata, batch.state, batch.visible
     rows, width = batch.rows, batch.width
+    native_launches = []
+    if graph_width:
+        # A graph can reserve a long context while the current visible rows are short.
+        metadata.csa2_global_max_positions[0] = graph_width
+        op = torch.ops.trtllm.csa2_block_select_sm103
+
+        def record_native(logits, maxima, valid, visible, output, published, *args):
+            native_launches.append((tuple(logits.shape), published is not None))
+            return op(logits, maxima, valid, visible, output, published, *args)
+
+        monkeypatch.setattr(torch.ops.trtllm, "csa2_block_select_sm103", record_native)
     options = CSA2Params(layout=batch.layout, enable_heuristic_topk=True)
     source, consumer = (CSA2Indexer(batch.layout, i, 32, 128, options) for i in (0, 1))
     # A FULL layer without a publication, block-selecting at this batch size too.
@@ -60,7 +75,7 @@ def test_block_select_matches_topk_decode(monkeypatch, next_n):
     def keep_logits(*args, **kwargs):
         scored["split_heads"] = metadata.csa2_indexer_split_heads
         logits = paged(*args, **kwargs)
-        scored["logits"] = logits.clone()
+        scored["logits"] = logits[:, :width].clone()
         return logits
 
     monkeypatch.setattr(source, "_paged_mqa_logits", keep_logits)
@@ -122,6 +137,10 @@ def test_block_select_matches_topk_decode(monkeypatch, next_n):
     assert not launched
     new = run(True)
     assert len(launched) == 4
+    if graph_width == 1 << 17:
+        assert native_launches == [((64, graph_width), True), ((64, graph_width), False)] * 2
+    elif graph_width == 1 << 20:
+        assert native_launches == [((80, graph_width), False)] * 2
     check(old, new)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
@@ -133,3 +152,197 @@ def test_block_select_matches_topk_decode(monkeypatch, next_n):
         check(run(False), replayed)
 
     _replay_paged_decode(batch, graph, check_replay)
+
+
+def test_block_select_dispatch_uses_tensor_device(monkeypatch):
+    sm103, sm100 = torch.device("cuda:0"), torch.device("cuda:1")
+    monkeypatch.setattr(torch.ops.trtllm, "csa2_block_select_sm103", object(), raising=False)
+    monkeypatch.setattr(block_select, "sm103_indexer_supported", lambda device: device != sm100)
+    monkeypatch.setattr(
+        torch.cuda, "get_device_capability", lambda device: (10, 0 if device == sm100 else 3)
+    )
+    # At this width a non-publishing selector requires its native implementation.
+    args = (512, 786440, 512, 0)
+    assert csa2_metadata.block_select_batch(*args, device=sm103)
+    assert not csa2_metadata.block_select_batch(*args, device=sm100)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 3),
+    reason="Native CSA2 BlockSelect requires SM103",
+)
+@pytest.mark.parametrize(
+    "rows,width,publish_k",
+    [(64, 131061, 2048), (192, 16421, 0), (1024, 4133, 0)],
+    ids=["mid-slim-publication", "mid-radix", "high-l02"],
+)
+@torch.inference_mode()
+def test_sm103_block_select_exact_with_fallback(monkeypatch, rows, width, publish_k):
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.sm103_support import (
+        DISABLE_SM103_INDEXER_ENV,
+    )
+
+    device = torch.device("cuda")
+    monkeypatch.delenv(DISABLE_SM103_INDEXER_ENV, raising=False)
+    monkeypatch.setenv("TRTLLM_ENABLE_PDL", "1")
+    assert block_select.sm103_block_select_supported(rows, width, 512, publish_k, device)
+
+    padded = -(-width // 128) * 128
+    columns = torch.arange(padded, dtype=torch.int32, device=device)
+    # Differences of a few FP32 ULPs (all round to the same BF16 value), with ties.
+    scores = (0x3F800000 + (columns * 3) % 719).view(torch.float32)
+    storage = scores.repeat(rows, 1)
+    storage[1, :] = -0.0
+    storage[1, 1::2] = 0.0
+    storage[2, :] = (columns % 23).view(torch.float32)
+    logits = storage[:, :width]
+    valid = torch.ones((rows, padded // 64), dtype=torch.bool, device=device)
+    valid[:, 3::7] = False
+    valid[0, (width - 1) // 64] = False  # Included in the publication by its pin.
+    visible = torch.full((rows,), width, dtype=torch.int32, device=device)
+    visible[1:5] = torch.tensor([1701, 1563, 117, 0], dtype=torch.int32, device=device)
+
+    def masks_and_maxima():
+        backed = (columns < visible[:, None]) & valid[:, columns // 64]
+        maxima = storage.masked_fill(~backed, -torch.inf).reshape(rows, -1, 32).amax(-1)
+        return backed, maxima
+
+    backed, maxima = masks_and_maxima()
+    output = torch.empty((rows, 512), dtype=torch.int32, device=device)
+    publication = None
+    if publish_k:
+        publication = (
+            torch.empty((rows, 8 * publish_k), dtype=torch.int32, device=device),
+            torch.empty((rows, publish_k), dtype=torch.int32, device=device),
+            torch.empty(rows, dtype=torch.int32, device=device),
+        )
+    results = (output, *publication) if publication is not None else (output,)
+
+    def launch():
+        block_select.block_select_(logits, maxima, valid, visible, output, publication, publish_k)
+
+    def check_exact():
+        native = [t.clone() for t in results]
+        with monkeypatch.context() as patch:
+            patch.setenv(DISABLE_SM103_INDEXER_ENV, "1")
+            launch()  # A fallback layer overwrites the same buffers.
+        for actual, expected in zip(results, native):
+            assert torch.equal(actual, expected)
+        launch()  # A native layer can immediately reuse the fallback buffers.
+        for actual, expected in zip(results, native):
+            assert torch.equal(actual, expected)
+        # Independent flat FP32 oracle with stable lowest-index ties.
+        for row in range(5):
+            live = columns[backed[row]]
+            order = torch.argsort(storage[row, live], descending=True, stable=True)
+            selected = live[order[:512]].sort().values
+            assert torch.equal(output[row], F.pad(selected, (0, 512 - selected.numel()), value=-1))
+        if publication is not None:
+            positions, ids, counts = publication
+            assert torch.equal(counts, (positions >= 0).sum(1))
+            assert ids[0, counts[0].sub(1) // 8] == (int(visible[0]) - 1) // 8
+
+    launch()
+    check_exact()
+    if publish_k:
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            launch()
+        visible[0] -= 91
+        backed, updated_maxima = masks_and_maxima()
+        maxima.copy_(updated_maxima)
+        graph.replay()
+        check_exact()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA tensor validation")
+def test_sm103_block_select_rejects_overlapping_output_rows():
+    if not hasattr(torch.ops.trtllm, "csa2_block_select_sm103"):
+        pytest.skip("Native CSA2 BlockSelect op unavailable")
+    device = "cuda"
+    logits = torch.empty((2, 64), dtype=torch.float32, device=device)
+    maxima = torch.empty((2, 4), dtype=torch.float32, device=device)
+    valid = torch.empty((2, 1), dtype=torch.bool, device=device)
+    visible = torch.empty(2, dtype=torch.int32, device=device)
+    output, positions, ids = (
+        torch.empty((2, width), dtype=torch.int32, device=device) for width in (512, 64, 8)
+    )
+    counts = torch.empty_like(visible)
+    select = torch.ops.trtllm.csa2_block_select_sm103
+    for out, published, sparse_ids in (
+        (output[:1].expand_as(output), positions, ids),
+        (output, positions[:1].expand_as(positions), ids),
+        (output, positions, ids.as_strided(ids.shape, (4, 1))),
+    ):
+        with pytest.raises(RuntimeError, match="unsupported .* geometry"):
+            select(logits, maxima, valid, visible, out, published, sparse_ids, counts, False)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 3),
+    reason="Native CSA2 StageCD requires SM103",
+)
+@pytest.mark.parametrize("rows", [512, 513])
+@torch.inference_mode()
+def test_sm103_stagecd_late_pdl(rows):
+    assert torch.ops.trtllm.csa2_indexer_sm103_supported()
+    device = torch.device("cuda")
+    capacity = 160
+    # Zero FP8 payload with unit scales, plus a real SWA and main descriptor.
+    swa = torch.zeros((1, 528), dtype=torch.uint8, device=device)
+    swa[:, 512:] = 127
+    main = torch.zeros((1, 288), dtype=torch.uint8, device=device)
+    main[:, 256:] = 0x38
+    swa_slots = torch.zeros((rows, 128), dtype=torch.int64, device=device)
+    desc = torch.full((rows, capacity), -1, dtype=torch.int32, device=device)
+    desc[:, 0], desc[:, 128] = 1 << 30, 0
+    tags = torch.full_like(desc, -1)
+    own = torch.zeros(rows, dtype=torch.int32, device=device)
+    primary = torch.empty((rows, 128, 512), dtype=torch.float8_e4m3fn, device=device)
+    extra = torch.empty((rows, 32, 512), dtype=torch.float8_e4m3fn, device=device)
+    counter = torch.empty(1, dtype=torch.int32, device=device)
+    scale = torch.ones(1, dtype=torch.float32, device=device)
+    staged = torch.zeros(2, dtype=torch.float32, device=device)
+    bmm1, bmm2 = torch.empty_like(staged), torch.empty_like(scale)
+
+    def launch(pdl):
+        torch.ops.trtllm.csa2_stage_dequant_sm103(
+            swa,
+            main,
+            swa_slots,
+            desc,
+            tags,
+            own,
+            primary,
+            extra,
+            counter,
+            scale,
+            staged,
+            scale,
+            scale,
+            bmm1,
+            bmm2,
+            rows,
+            128,
+            capacity,
+            0,
+            0.125,
+            False,
+            pdl,
+            pdl,
+        )
+
+    stage_rows = (primary[:, 0].view(torch.uint8), extra[:, 0].view(torch.uint8))
+    launch(False)
+    baseline = [t.clone() for t in (*stage_rows, counter, staged, bmm1, bmm2)]
+    assert all(torch.count_nonzero(t).item() == 0 for t in baseline[:2])
+    launch(True)
+    for tensor in stage_rows:
+        tensor.fill_(0x7F)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        launch(True)
+        consumed = tuple(t.clone() for t in (*stage_rows, counter, staged, bmm1, bmm2))
+    graph.replay()
+    for actual, expected in zip(consumed, baseline):
+        assert torch.equal(actual, expected)

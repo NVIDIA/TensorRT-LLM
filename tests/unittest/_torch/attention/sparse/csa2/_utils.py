@@ -469,52 +469,51 @@ class _PagedIndexOwner:
         return self.tokens_per_block // 64
 
 
-def _paged_decode_batch(next_n, starts, width=_DECODE_PAGES * _PagedIndexOwner.tokens_per_block):
+def _paged_decode_batch(
+    next_n,
+    starts,
+    width=_DECODE_PAGES * _PagedIndexOwner.tokens_per_block,
+    requests=_DECODE_REQUESTS,
+):
     """Decode rows of ``next_n`` queries per request over a candidate source's paged index rows, at most
     ``width`` positions: the first request reaches ``width``, the next ones start at ``starts``, the rest
     at random."""
     page = _PagedIndexOwner.tokens_per_block
-    rows = _DECODE_REQUESTS * next_n
+    rows = requests * next_n
     layout = CSA2Layout(
         (1, 1), (0,), (0, 1), 0, candidate_topk_blocks=2048, candidate_block_size=8, index_topk=512
     )
     keys = pack_rows(
-        torch.randn(
-            _DECODE_REQUESTS * _DECODE_PAGES * page, 128, device="cuda", dtype=torch.bfloat16
-        ),
+        torch.randn(requests * _DECODE_PAGES * page, 128, device="cuda", dtype=torch.bfloat16),
         "index",
     )
     owner = _PagedIndexOwner(layout, keys, next_n - 1)
-    lengths = torch.randint(700, width - next_n, (_DECODE_REQUESTS,)).tolist()
+    lengths = torch.randint(700, width - next_n, (requests,)).tolist()
     lengths[: 1 + len(starts)] = [width - next_n, *starts]
     table = (
-        torch.randperm(_DECODE_REQUESTS * _DECODE_PAGES, device="cuda")
-        .view(_DECODE_REQUESTS, _DECODE_PAGES)
-        .int()
+        torch.randperm(requests * _DECODE_PAGES, device="cuda").view(requests, _DECODE_PAGES).int()
     )
     visible = torch.tensor(
         [start + t + 1 for start in lengths for t in range(next_n)],
         device="cuda",
         dtype=torch.int32,
     )
-    metadata = CSA2TrtllmMetadata(max_num_requests=_DECODE_REQUESTS, max_num_tokens=rows)
+    metadata = CSA2TrtllmMetadata(max_num_requests=requests, max_num_tokens=rows)
     metadata.kv_cache_manager = owner
     metadata.mapping = Mapping()
     metadata.is_cuda_graph = True
     metadata.csa2_kv_sources = {0: 0, 1: 0}
     metadata.csa2_num_context_requests = 0
-    metadata.csa2_request_query_ranges = [
-        (r * next_n, (r + 1) * next_n) for r in range(_DECODE_REQUESTS)
-    ]
+    metadata.csa2_request_query_ranges = [(r * next_n, (r + 1) * next_n) for r in range(requests)]
     metadata.csa2_request_start_positions = lengths
-    metadata.csa2_request_lengths = [next_n] * _DECODE_REQUESTS
+    metadata.csa2_request_lengths = [next_n] * requests
     metadata.csa2_global_max_positions = {0: width}
     metadata.csa2_global_page_sizes = {0: page}
     metadata.csa2_global_page_tables = {0: table}
     metadata.csa2_visible_lengths = {0: visible, 1: visible}
-    requests = torch.arange(_DECODE_REQUESTS, device="cuda").repeat_interleave(next_n)
-    metadata.csa2_token_requests = requests
-    metadata.csa2_decode_row_requests = requests.int()
+    row_requests = torch.arange(requests, device="cuda").repeat_interleave(next_n)
+    metadata.csa2_token_requests = row_requests
+    metadata.csa2_decode_row_requests = row_requests.int()
     metadata.csa2_indices = {}
     metadata.csa2_candidates = {}
     metadata.csa2_candidate_blocks = {}
@@ -547,7 +546,7 @@ def _replay_paged_decode(batch, graph, check):
     queries of ``batch``, calling ``check()`` after each replay."""
     for step in range(3):
         # A request's rows keep consecutive visibilities.
-        shrink = torch.randint(0, 600, (_DECODE_REQUESTS,), device="cuda", dtype=torch.int32)
+        shrink = torch.randint(0, 600, (batch.table.shape[0],), device="cuda", dtype=torch.int32)
         batch.visible.sub_(shrink.repeat_interleave(batch.next_n)).clamp_(min=1)
         holes = torch.rand(batch.table.shape, device="cuda") < 0.05 * step
         holes[:, -1] = False
