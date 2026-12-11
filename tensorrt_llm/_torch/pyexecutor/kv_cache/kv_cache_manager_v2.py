@@ -2035,6 +2035,18 @@ def _settle_context_cursor(req: LlmRequest, reuse: int, tokens_per_block: int) -
     req.context_chunk_size = req.context_remaining_length
 
 
+def _requests_prompt_logprobs(req: LlmRequest) -> bool:
+    """Whether ``req`` requests prompt logprobs (requiring full prompt forward).
+
+    Accepts non-negative ``int`` values (including ``bool``, which
+    ``SamplingParams`` and ``context_logits_plan`` also accept as enabled)
+    while ignoring ``None``, negative sentinels, and unset test ``Mock``
+    attributes.
+    """
+    prompt_logprobs = getattr(req, "py_prompt_logprobs", None)
+    return isinstance(prompt_logprobs, int) and prompt_logprobs >= 0
+
+
 def _spec_recompute_claim_limit(
     req: LlmRequest,
     *,
@@ -7413,6 +7425,14 @@ class KVCacheManagerV2(BaseResourceManager):
         """Whether lookups write SWA branch points, which need forced context chunking."""
         return self._record_branch_snapshots
 
+    @property
+    def chunks_at_snapshot_points(self) -> bool:
+        """Whether contexts need FORCE_CHUNK so that block reuse can save the recurrent state at
+        their snapshot points (`LlmRequest.expect_snapshot_points`): at a chunk end, or inside
+        the forward on managers with in-forward snapshots. False for a manager of attention
+        layers alone."""
+        return False
+
     def _record_branch_snapshot_point(
         self, req: LlmRequest, kv_cache: _KVCache, num_lookup_tokens: Optional[int]
     ) -> None:
@@ -7729,20 +7749,30 @@ class KVCacheManagerV2(BaseResourceManager):
         return None
 
     def context_reuse_claim_limit(self, req: LlmRequest) -> int | None:
-        """Reuse-claim cap that leaves ``req`` its spec recompute tail, or None.
+        """Reuse-claim cap for ``req``, or None when uncapped.
 
-        The claim is capped rather than the cursor rewound afterwards: a capped
-        claim is a shorter match, so the core materializes every page the
-        recompute needs (SWA life cycles onboard only the sink and live-window
-        pages at the matched endpoint). The tail check runs first: partially
-        constructed managers carry only the class-level zero tail.
+        A request that asks for prompt logprobs must score every prompt token
+        in a forward pass so the returned rows align with the prompt, so its
+        lookup claim is capped to 0 while newly computed blocks remain
+        committable for later requests. Plain ``return_context_logits``
+        requests without ``prompt_logprobs`` keep normal prefix reuse.
 
-        A context-only (disaggregated) request is not capped unless the
-        drafter's layers share this manager: only then are its draft pages
-        transferred with the target's; otherwise the generation worker's
-        drafter starts from an empty context whatever the context server
-        recomputes.
+        Otherwise, the cap leaves ``req`` its spec recompute tail. The claim is
+        capped rather than the cursor rewound afterwards: a capped claim is a
+        shorter match, so the core materializes every page the recompute needs
+        (SWA life cycles onboard only the sink and live-window pages at the
+        matched endpoint). The spec-tail check short-circuits before reading
+        any other manager fields so partially constructed managers carrying
+        only the class-level zero tail still work.
+
+        A context-only (disaggregated) request is not capped for the spec
+        recompute tail unless the drafter's layers share this manager: only
+        then are its draft pages transferred with the target's; otherwise the
+        generation worker's drafter starts from an empty context whatever the
+        context server recomputes.
         """
+        if _requests_prompt_logprobs(req) and getattr(req, "is_dummy", False) is not True:
+            return 0
         if not self._spec_recompute_tail:
             return None
         if req.is_context_only_request and not self._shared_draft_block_width:
@@ -8421,6 +8451,10 @@ class KVCacheManagerV2(BaseResourceManager):
         if req.is_generation_only_request:
             # The connector API rejects these outright; a disagg generation
             # server gets its prompt KV from the context worker.
+            return False
+        if _requests_prompt_logprobs(req):
+            # A request asking for prompt logprobs must run the full prompt
+            # forward rather than skipping over a connector-served prefix.
             return False
         return not req.is_disagg_generation_init_state
 

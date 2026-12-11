@@ -188,6 +188,7 @@ class TrtllmTrtllmGenNvfp4Impl(TRTLLMGenNvfp4Base):
             with_routing_tables=with_tables,
             routing_tiles=tiles,
             one_cluster=self.one_cluster_route,
+            native_sm103=self.sm103_lowm_route_quant,
             **scope,
         )
         return MoEFusedRouteQuant(
