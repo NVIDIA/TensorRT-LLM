@@ -843,9 +843,9 @@ def test_static_fp8_gen_attention_runs_on_deco(
         out = layer(hidden_states.bfloat16(), k_und, v_und, freqs_cos, torch.zeros_like(freqs_cos))
     assert out.shape == hidden_states.shape and torch.isfinite(out).all()
 
-    # The kernels take one K/V head per Q head: the backend repeats the grouped heads for them.
+    # The kernels take the grouped K/V heads as they are and read the K/V head of each Q head in place.
     q_shape = (1, gen_len, num_heads, head_dim)
-    assert kernel_calls == [(q_shape, (1, text_len + gen_len, num_heads, head_dim))]
+    assert kernel_calls == [(q_shape, (1, text_len + gen_len, num_kv_heads, head_dim))]
     (q, k, v, attn_out) = backend_calls[0]
     assert q.shape == q_shape and k.shape == v.shape == (1, text_len + gen_len, *und_shape[2:])
     assert torch.equal(k[:, :text_len], k_und) and torch.equal(v[:, :text_len], v_und)
