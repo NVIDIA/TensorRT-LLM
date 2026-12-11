@@ -514,6 +514,40 @@ def test_a_successor_that_stops_heart_beating_is_dropped_and_jobs_start_again(
     assert _spool_scheduler_rc(spool, "next") == 0
 
 
+def test_drained_handover_session_yields_to_queued_successor_only_when_no_gpu_job_fits(tmp_path):
+    task, spool = _handover_task(tmp_path), tmp_path / "gates-3"
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    (workspace / "task.yaml").write_text(yaml.safe_dump(task), encoding="utf-8")
+    cfg = status.load_config(workspace)
+
+    old = _sched(spool, job="1130840", ends_in=1800)
+    old.device_memory_mib = lambda: {"0": 0}
+    paths = SpoolPaths(spool)
+    ack = paths.handover_ack("1130840")
+    ack.parent.mkdir(parents=True, exist_ok=True)
+    ack.write_text(json.dumps({"successor": "1130846"}), encoding="utf-8")
+
+    # With an ack on disk, monitor knows a successor is already queued; with empty pending/,
+    # the drained session stays up so short worker tests can still run.
+    old.tick()
+    assert old.handover["queued_successor"] == "1130846"
+    assert status.poll_once(cfg) is None
+    assert old._yield_to_queued_successor(old.clock()) is None
+
+    # A short fitting GPU job (wall=5m < 30m remaining) is admitted rather than yielding early.
+    (paths.pending / "short-fit.sh").write_text("#!/bin/bash\n#spool: gpus=1 wall=5m\ntrue\n")
+    (paths.pending / "oversized-gate.sh").write_text("#!/bin/bash\n#spool: gpus=1 wall=2h\ntrue\n")
+    _spool_scheduler_pump(old, lambda: _spool_scheduler_rc(spool, "short-fit") is not None)
+    assert _spool_scheduler_rc(spool, "short-fit") == 0
+
+    # Once all fitting work is done and only oversized GPU work remains in pending/, serve() exits 0
+    # and removes its watcher record so QoS-capped clusters can start the queued successor.
+    assert old.serve() == 0
+    assert not (paths.watchers / f"{old.watcher_id}.json").exists()
+    assert "queued successor 1130846" in paths.status.read_text(encoding="utf-8")
+
+
 def test_monitor_cli_tells_a_busy_orchestrator_from_one_that_has_exited(
     tmp_path, monkeypatch, capsys
 ):

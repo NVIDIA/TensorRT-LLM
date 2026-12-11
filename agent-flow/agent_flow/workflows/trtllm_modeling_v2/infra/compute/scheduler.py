@@ -625,6 +625,10 @@ class SpoolPaths:
         self.snapshot = self.root / "status.json"
         self.handover = self.root / HANDOVER_DIRNAME
 
+    def handover_ack(self, allocation: str) -> Path:
+        """The ack file naming the successor job submitted to follow ``allocation``."""
+        return self.handover / "acks" / f"{allocation}.json"
+
     def ensure(self) -> None:
         for name in self.SUBDIRS:
             (self.root / name).mkdir(parents=True, exist_ok=True)
@@ -866,6 +870,14 @@ class Scheduler:
             if self.handover.get("successor") and not self.jobs:
                 self._append_status(
                     f"watcher: handed over to {self.handover['successor']}, exiting at {utc_iso()}"
+                )
+                (self.paths.watchers / f"{self.watcher_id}.json").unlink(missing_ok=True)
+                return 0
+            queued = self._yield_to_queued_successor(self.clock())
+            if queued is not None:
+                self._append_status(
+                    f"watcher: drained in hand-over with queued successor {queued} and no "
+                    f"fitting GPU job; exiting at {utc_iso()}"
                 )
                 (self.paths.watchers / f"{self.watcher_id}.json").unlink(missing_ok=True)
                 return 0
@@ -1256,6 +1268,41 @@ class Scheduler:
             self.handover["successor"] = successor
         elif self.handover.pop("successor", None):
             self._append_status(f"watcher: no live successor at {utc_iso(now)}")
+        ack = read_json(self.paths.handover_ack(self.slurm_job)) if self.slurm_job else None
+        if isinstance(ack, Mapping):
+            queued = str(ack.get("successor") or ack.get("job_id") or "submitted")
+            self.handover["queued_successor"] = queued
+        else:
+            self.handover.pop("queued_successor", None)
+
+    def _yield_to_queued_successor(self, now: float) -> str | None:
+        """Name the queued successor when this drained session holds only oversized GPU work.
+
+        Under a per-user node cap, keeping an idle ending allocation alive can block its
+        own queued successor (`QOSMaxNodePerUserLimit`). Yield only when in hand-over, a
+        successor job is acknowledged for this allocation, no watcher of this allocation
+        runs a job, and pending GPU work exists with every pending GPU job held by
+        hand-over wall margin.
+        """
+        queued = self.handover.get("queued_successor")
+        if not queued or self.handover.get("successor") or self.jobs:
+            return None
+        if self.slurm_job and any(
+            w.get("running")
+            for w in self.paths.live_watchers(WATCHER_STALE_S, now)
+            if w.get("slurm_job") == self.slurm_job and w.get("watcher") != self.watcher_id
+        ):
+            return None
+        gpu_pending = [
+            spec
+            for spec in self._last_pending
+            if spec.holds_gpus and not spec.errors and not (self.paths.cancel / spec.name).exists()
+        ]
+        if not gpu_pending:
+            return None
+        if all(self._handover_hold(spec, now) is not None for spec in gpu_pending):
+            return str(queued)
+        return None
 
     def _handover_hold(self, spec: JobSpec, now: float) -> "Hold | None":
         ends_at = self.config.ends_at
