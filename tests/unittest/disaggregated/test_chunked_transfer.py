@@ -622,6 +622,8 @@ def _logprob_rx_session() -> RxSession:
 
 def test_receiver_restores_the_first_accepted_first_token_logprobs() -> None:
     """The first authenticated SUCCESS sets the logprobs; a later writer cannot replace them."""
+    from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
+
     session = _logprob_rx_session()
     receiver = SimpleNamespace(_get_session=lambda _rid: session)
     first = [{5: Logprob(-0.5, 1)}]
@@ -639,10 +641,15 @@ def test_receiver_restores_the_first_accepted_first_token_logprobs() -> None:
     Receiver._process_aux_agent_result(receiver, b"", success(1, b"token-1", other))
     assert session._aux_status == TaskStatus.TRANSFERRED
 
+    session._aux_buffer.get_slot_data = lambda _slot: ([5], [], (8, 0))
     request = MagicMock()
     request.py_disaggregated_params = DisaggregatedParams(request_type="generation_only")
     session.unpack_aux(request)
-    assert request.py_disaggregated_params.first_gen_log_probs == [first[0]]
+    params = request.py_disaggregated_params
+    assert params.first_gen_log_probs == [first[0]]
+    # A generation request in the simple format reads the sampled token's score.
+    request.py_logprobs_simple_format = True
+    assert PyExecutor._first_gen_log_probs_in_request_format(request, params) == [-0.5]
 
 
 @pytest.mark.parametrize(

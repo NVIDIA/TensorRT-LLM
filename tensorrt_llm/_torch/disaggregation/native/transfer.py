@@ -6354,6 +6354,8 @@ class RxSession(RxSessionBase):
         request.py_draft_tokens = draft_tokens  # type: ignore[attr-defined]
         if request.py_disaggregated_params is not None and self._first_gen_log_probs is not None:
             request.py_disaggregated_params.first_gen_log_probs = self._first_gen_log_probs
+            # The request-format conversion keys each score by its token.
+            request.py_disaggregated_params.first_gen_tokens = list(first_gen_tokens)
         if request.py_disaggregated_params is not None:
             request.py_disaggregated_params.ctx_usage = {
                 "prompt_tokens": prompt_tokens,
