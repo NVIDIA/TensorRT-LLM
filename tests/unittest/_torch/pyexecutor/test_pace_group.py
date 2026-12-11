@@ -1193,6 +1193,11 @@ def test_every_rank_selects_the_paces_tiers_alike_across_hosts(monkeypatch, noti
         ),
     )
     monkeypatch.setattr(logger, "info", Mock())
+    # The setup imports mpi4py for its relay pairs (none here): a stand-in, as for the thread
+    # ranks' communicator, so the test neither needs nor starts MPI.
+    monkeypatch.setitem(
+        sys.modules, "mpi4py", SimpleNamespace(MPI=SimpleNamespace(Exception=_MpiError))
+    )
 
     def set_up(rank, comm):
         attached = notification_tiers[rank] is WakeTier.NODE
@@ -1501,6 +1506,8 @@ class _World:
         self._lock = threading.Lock()
         self._states: dict = {}
         self._arrived: dict = {}
+        # Every member group that Incl made, which the setup must free.
+        self.groups: list = []
 
     def state(self, key: tuple, size: int):
         with self._lock:
@@ -1572,18 +1579,36 @@ class _WorldComm:
         return _WorldComm(self._world, key, members, self._world_rank)
 
     def Get_group(self):
-        return SimpleNamespace(
-            Incl=lambda ranks: [self._members[r] for r in ranks], Free=lambda: None
-        )
+        def incl(ranks):
+            group = _Group(self._members[r] for r in ranks)
+            self._world.groups.append(group)
+            return group
 
-    def Create_group(self, group, tag=0) -> "_WorldComm":
-        key = self._key + ("group", tuple(group), tag)
-        pair = _WorldComm(self._world, key, list(group), self._world_rank)
-        pair._all("create", None)
-        return pair
+        return SimpleNamespace(Incl=incl, Free=lambda: None)
+
+    def Create(self, group) -> "_WorldComm | None":
+        """``group``'s communicator, which every member of this one makes; None off the group."""
+        members = list(group)
+        self._all("create", tuple(members))
+        self._made += 1
+        if self._world_rank not in members:
+            return None
+        key = self._key + (self._made, "group", tuple(members))
+        return _WorldComm(self._world, key, members, self._world_rank)
 
     def Free(self) -> None:
         pass
+
+
+class _Group(list):
+    """A group of world ranks, as MPI's Incl makes one: it counts its frees."""
+
+    def __init__(self, ranks) -> None:
+        super().__init__(ranks)
+        self.frees = 0
+
+    def Free(self) -> None:
+        self.frees += 1
 
 
 class _StandInChannel:
@@ -1724,7 +1749,7 @@ def two_hosts(monkeypatch):
     ):
         opened["before"] = _open_fds()
         wake_groups.clear()
-        world = _World(_HOSTS, timeout)
+        world = opened["world"] = _World(_HOSTS, timeout)
 
         def body(rank):
             _here.rank = rank
@@ -1745,17 +1770,23 @@ def two_hosts(monkeypatch):
                 group.close()
         assert _open_fds() == opened["before"], "the setup left descriptors open"
         assert [group.closed for group in wake_groups] == [1] * len(wake_groups)
+        made = opened["world"].groups
+        assert [group.frees for group in made] == [1] * len(made), "a member group was not freed"
 
-    yield SimpleNamespace(run=run, close=close, info=info, wake_groups=wake_groups)
+    yield SimpleNamespace(
+        run=run, close=close, info=info, wake_groups=wake_groups, world=lambda: opened["world"]
+    )
     os.close(doorbell.fileno())
 
 
 def test_the_setup_on_two_hosts_leaves_every_rank_active(two_hosts):
     """The follower beside the leader gets the pace word and the leader's eventfd; each follower on
-    the other host a go pair and a relay pair; every rank makes the same collectives."""
+    the other host a go pair and a relay pair; every rank makes the same collectives, each relay
+    pair's communicator among them, and frees the member group it made for each."""
     groups = two_hosts.run()
     try:
         assert all(group is not None for group in groups)
+        assert len(two_hosts.world().groups) == len(_HOSTS) * 2  # two relay pairs, on every rank
         leader, beside, *elsewhere = groups
         assert (len(leader._go), len(leader._relays), leader._word is not None) == (2, 2, True)
         # The leader's go: one wake group over its go endpoints and the pace's word.
@@ -1876,6 +1907,62 @@ def test_a_split_by_node_refused_on_some_ranks_only_is_raised_after_the_meeting(
         else:
             assert isinstance(outcome, threading.BrokenBarrierError), outcome  # still in the split
     assert len(unmet) == len(refused) and error.call_count == len(refused)
+
+
+def _refusing_relay_pairs(monkeypatch, refused) -> None:
+    """MPI refuses a relay pair's communicator on a world rank where ``refused(rank, members)``."""
+    real = _WorldComm.Create
+
+    def create(self, group):
+        if refused(self._world_rank, list(group)):
+            raise _MpiError("out of communicator ids")
+        return real(self, group)
+
+    monkeypatch.setattr(_WorldComm, "Create", create)
+
+
+def test_a_relay_pair_refused_on_every_rank_leaves_every_rank_inactive(two_hosts, monkeypatch):
+    """MPI refuses the first relay pair's communicator (it may run out of communicator ids). Every
+    rank makes that call, so the refusal reaches every rank at it; the ranks meet, as on a refused
+    split, and every rank returns inactive with the refusal as its reason. Nothing the setup
+    opened stays open, and every member group it made is freed. Fail-before: only the pair's
+    members made the call, and the refusal escaped their setup while the other ranks waited in
+    their next collective."""
+    _refusing_relay_pairs(monkeypatch, lambda rank, members: members[0] == 2)
+    groups = two_hosts.run(timeout=2.0, caught=True)
+    two_hosts.close(groups)
+    assert groups == [None] * len(_HOSTS), groups
+    lines = [call.args[0] for call in two_hosts.info.call_args_list]
+    assert len(lines) == len(_HOSTS), lines
+    reason = (
+        "Group pace inactive: rank 0: MPI cannot create the communicator of the relay pair with "
+        "rank 2 (out of communicator ids)"
+    )
+    assert all(line.startswith(reason) for line in lines), lines
+
+
+def test_a_relay_pair_refused_on_one_rank_only_is_raised_after_the_meeting(two_hosts, monkeypatch):
+    """MPI in error may refuse a relay pair's communicator on one rank only, while the others wait
+    in the call (the stand-in gives up their wait after its timeout; MPI's would not). The refused
+    rank meets the others for at most _SPLIT_MEET_S, and since they do not come, it raises the
+    refusal and keeps the meeting's request for the process's life: no rank falls back to an
+    inactive group that the others cannot reach. The member groups are freed on every rank."""
+    from tensorrt_llm._torch.pyexecutor import idle_notification_runtime
+    from tensorrt_llm.logger import logger
+
+    monkeypatch.setattr(idle_notification_runtime, "_SPLIT_MEET_S", 0.2)
+    unmet: list = []
+    monkeypatch.setattr(idle_notification_runtime, "_UNMET_MEETINGS", unmet)
+    error = Mock()
+    monkeypatch.setattr(logger, "error", error)
+    _refusing_relay_pairs(monkeypatch, lambda rank, members: rank == 0 and members[0] == 2)
+    outcomes = two_hosts.run(timeout=2.0, caught=True)
+    two_hosts.close(outcomes)
+    assert isinstance(outcomes[0], _MpiError), outcomes[0]
+    for outcome in outcomes[1:]:
+        assert isinstance(outcome, threading.BrokenBarrierError), outcome  # still in the call
+    assert len(unmet) == 1 and error.call_count == 1
+    assert "the communicator of the relay pair with rank 2" in error.call_args.args[0]
 
 
 def test_a_log_line_that_raises_changes_no_outcome(two_hosts, monkeypatch):

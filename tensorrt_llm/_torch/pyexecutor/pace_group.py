@@ -575,6 +575,32 @@ def _inactive(comm, why: Optional[str]) -> bool:
     return failure is not None
 
 
+def _met_after_refusal(comm, rank: int, what: str) -> bool:
+    """After MPI refused ``what`` on this rank: whether every rank arrived at a meeting.
+
+    MPI in error may refuse a call on some ranks only: the others then still wait in it, or have
+    completed it and gone on to their next collective on ``comm``, which a refused rank's barrier
+    does not match. So the ranks it refused meet for at most ``_SPLIT_MEET_S`` (``_meet``), as idle
+    notification's setup does, and all arrive only where every rank refused. Where not every rank
+    arrives, the meeting's request is kept (``_UNMET_MEETINGS``), this rank logs why, and the
+    caller raises the refusal.
+    """
+    from .idle_notification_runtime import _SPLIT_MEET_S, _UNMET_MEETINGS, _meet
+
+    unmet = _meet(comm, time.monotonic() + _SPLIT_MEET_S)
+    if unmet is None:
+        return True
+    _UNMET_MEETINGS.append(unmet)
+    with _local_step([], "its log"):
+        from tensorrt_llm.logger import logger
+
+        logger.error(
+            f"Group pace: MPI refused {what} on rank {rank}, but not every rank arrived within "
+            f"{_SPLIT_MEET_S:g} s; raising the refusal"
+        )
+    return False
+
+
 def prepare_pace_group(
     executor: PyExecutor, runtime: IdleNotificationRuntime
 ) -> Optional[PaceGroup]:
@@ -588,10 +614,12 @@ def prepare_pace_group(
     reason, and the rank goes on to the next collective: every rank then ends
     inactive with that reason, instead of waiting in a collective or ending
     the worker. The pairs' setup is idle notification's, with its own error
-    handling. MPI can refuse the setup's split by node even where idle
-    notification's own went through (it may run out of communicator ids): the
-    ranks it refused meet, as idle notification's setup does (``_meet``), and
-    where every rank arrives, every rank ends inactive with the refusal.
+    handling. MPI can refuse the setup's split by node, or a relay pair's
+    communicator, even where idle notification's own went through (it may run
+    out of communicator ids). Every rank makes both calls, in the same order,
+    so a refusal reaches every rank at one call: the ranks it refused meet, as
+    idle notification's setup does (``_meet``), and where every rank arrives,
+    every rank ends inactive with the refusal.
 
     Returns:
         The rank's ``PaceGroup``, or None on every rank: silently when no rank
@@ -601,16 +629,12 @@ def prepare_pace_group(
     Raises:
         _NodeSplitUnavailable: MPI refused the split by node on this rank, and
             not every rank arrived at the meeting within ``_SPLIT_MEET_S``:
-            the others may still wait in the split.
+            the others may still wait in the split, or in their next
+            collective.
+        MPI.Exception: MPI refused a relay pair's communicator on this rank,
+            likewise.
     """
-    from .idle_notification_runtime import (
-        _SPLIT_MEET_S,
-        _UNMET_MEETINGS,
-        _meet,
-        _NodeSplitUnavailable,
-        _select_wake_tiers,
-        _SocketAddress,
-    )
+    from .idle_notification_runtime import _NodeSplitUnavailable, _select_wake_tiers, _SocketAddress
 
     comm = runtime._comm
     rank = comm.Get_rank()
@@ -651,19 +675,8 @@ def prepare_pace_group(
                     fd = TRANSFER_PROGRESS.fileno()
             leader_fd, beside = _hand_off_eventfd(comm, rank, fd, problems)
         except _NodeSplitUnavailable as error:
-            # MPI in error may refuse the split on some ranks only, while the others still wait
-            # in it: the ranks it refused meet for at most _SPLIT_MEET_S, and only where every
-            # rank arrives does the group stay inactive. Otherwise this rank raises the refusal.
-            unmet = _meet(comm, time.monotonic() + _SPLIT_MEET_S)
-            if unmet is not None:
-                _UNMET_MEETINGS.append(unmet)
-                with _local_step([], "its log"):
-                    from tensorrt_llm.logger import logger
-
-                    logger.error(
-                        f"Group pace: MPI refused the split by node on rank {rank}, but not every "
-                        f"rank arrived within {_SPLIT_MEET_S:g} s; raising the refusal"
-                    )
+            # Only where every rank arrives does the group stay inactive.
+            if not _met_after_refusal(comm, rank, "the split by node"):
                 raise
             _inactive(comm, str(error))
             return None
@@ -689,11 +702,11 @@ def prepare_pace_group(
         # the leader (which receives).
         relayed = [r for r in remote if r not in beside]
         addresses: dict = {}
+        from mpi4py import MPI
+
         world = comm.Get_group()
         try:
             for follower in relayed:
-                if rank not in (0, follower):
-                    continue
                 receives_at = None
                 if rank == 0:
                     if hosts[follower] not in addresses:
@@ -706,11 +719,22 @@ def prepare_pace_group(
                             None, "no relay address", None, None, None
                         )
                     receives_at = addresses[hosts[follower]]
-                # Idle notification's communicator is the executor's world, an
-                # intracommunicator: the kind Create_group belongs to.
-                pair = cast("MPI.Intracomm", comm).Create_group(
-                    world.Incl([follower, 0]), tag=follower
-                )
+                # Every rank makes the pair's communicator, in the same order, so that MPI's
+                # refusal comes on every rank at this call. Idle notification's communicator is
+                # the executor's world, an intracommunicator: the kind Create belongs to.
+                members = world.Incl([follower, 0])
+                try:
+                    pair = cast("MPI.Intracomm", comm).Create(members)
+                except MPI.Exception as error:
+                    what = f"the communicator of the relay pair with rank {follower}"
+                    if not _met_after_refusal(comm, rank, what):
+                        raise
+                    _inactive(comm, f"MPI cannot create {what} ({error})")
+                    return None
+                finally:
+                    members.Free()
+                if rank not in (0, follower):
+                    continue  # MPI.COMM_NULL: not a member
                 try:
                     p_uses, p_reasons, p_links = _runtime_like(
                         runtime, pair, [WakeTier.REMOTE, WakeTier.REMOTE], receives_at
