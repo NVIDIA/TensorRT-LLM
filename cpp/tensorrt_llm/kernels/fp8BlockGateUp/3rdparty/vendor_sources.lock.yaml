@@ -1,0 +1,13 @@
+schema_version: 1
+vendors:
+  deepgemm-fp8-gate-up:
+    url: https://github.com/deepseek-ai/DeepGEMM.git
+    branch: main
+    commit: b64107f2b9599ca76445b7f62eedf66bae1d095b
+    source: deep_gemm/include/deep_gemm/impls
+    destination: 3rdparty/deepgemm
+    include:
+    - sm100_fp8_fp4_gemm_1d1d.cuh
+    patch: 3rdparty/vendor_patches/deepgemm-fp8-gate-up.patch
+    patch_digest: sha256:0edad5dea5f6471acb8f5851995c2c564114257ed4ab0298337e4f0bad8f1a2c
+    digest: sha256-tree-v1:5e4d57a5069ab9119fef69c4a74549401b4c842f6839db8e210b243d329add9a

@@ -157,6 +157,7 @@ add_th_common_family(
   fp4BatchedQuantize.cpp
   fp4xFp8GemmTrtllmGen.cpp
   fp8BlockScalingGemm.cpp
+  fp8BlockGateUp.cpp
   fp8RowwiseGemm.cpp
   fp8Quantize.cpp
   dsv3FusedAGemmOp.cpp
@@ -207,6 +208,11 @@ add_th_common_family(
 add_library(tllm::torch_gemm_quant ALIAS th_common_gemm_quant)
 if(ENABLE_CUBLASLT_FP4_GEMM)
   target_link_libraries(th_common_gemm_quant PRIVATE ${CUBLASLT_LIB})
+endif()
+
+if(BUILD_DEEP_GEMM)
+  set_property(SOURCE fp8BlockGateUp.cpp APPEND
+               PROPERTY COMPILE_DEFINITIONS TLLM_ENABLE_FP8_BLOCK_GATE_UP)
 endif()
 
 # TODO: th_common_moe does not compile with USING_OSS_CUTLASS_MOE_GEMM=OFF
