@@ -1418,6 +1418,7 @@ class Qwen3NextGatedDeltaNet(nn.Module):
         ):
             from ...kernels.fused_ops.gdn_fp8_block_quant import gdn_norm_fp8_block_quant
 
+            logger.info_once("Using GDN gated norm/block-FP8 fusion", key="gdn_norm_block_fp8")
             quant, scales = gdn_norm_fp8_block_quant(attn_out, z, self.norm.weight, self.norm.eps)
             return self.out_proj((quant, scales), all_reduce_params=all_reduce_params)
         if self._out_proj_fp8_per_token and (rms_norm_gated_fp8_per_token_eligible(attn_out, z)):

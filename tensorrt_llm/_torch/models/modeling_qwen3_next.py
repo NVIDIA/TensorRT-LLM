@@ -1569,6 +1569,8 @@ class _Qwen3NextDecoderLayerBase(DecoderLayer):
                     spec_metadata):
                 from ..kernels.fused_ops.norm_fp8_block_quant import \
                     gemma_residual_norm_fp8_block_quant
+                logger.info_once("Using residual norm/block-FP8 input fusion",
+                                 key="qwen_residual_block_fp8")
                 norm = self.post_attention_layernorm
                 block_fp8 = gemma_residual_norm_fp8_block_quant(
                     hidden_states, residual, norm.weight, norm.variance_epsilon)
@@ -1761,6 +1763,8 @@ class Qwen3NextAttention(Qwen3Attention):
                 and not torch._C._overlaps(attention_output, gate)):
             from ..kernels.fused_ops.gate_fp8_block_quant import \
                 sigmoid_mul_fp8_block_quant
+            logger.info_once("Using attention output gate/block-FP8 fusion",
+                             key="qwen_output_gate_block_fp8")
             return sigmoid_mul_fp8_block_quant(attention_output, gate)
         return super()._apply_output_gate_for_projection(attention_output,
                                                          gate,
