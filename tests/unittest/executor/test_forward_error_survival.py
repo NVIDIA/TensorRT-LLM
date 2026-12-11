@@ -646,6 +646,8 @@ def _terminating_executor():
     executor.async_transfer_manager = Mock()
     executor._disagg_pp_termination_handler = None
     executor._do_terminate_request = Mock()
+    executor._pending_transfer_responses = []
+    executor._pending_response_terminations = []
     return executor
 
 
@@ -657,7 +659,14 @@ def test_terminate_request_defers_free_while_transfer_holds_a_claim():
     _terminate_request, which would otherwise double-free.
     """
     executor = _terminating_executor()
-    request = SimpleNamespace(py_request_id=7, is_dummy_request=False)
+    request = SimpleNamespace(
+        py_request_id=7,
+        is_dummy_request=False,
+        py_request_termination_requested=False,
+        py_request_terminated=False,
+        py_request_resources_released=False,
+        py_request_pp_termination_agreed=False,
+    )
     executor.async_transfer_manager.requests_in_transfer.return_value = {7: request}
 
     PyExecutor._terminate_request(executor, request)

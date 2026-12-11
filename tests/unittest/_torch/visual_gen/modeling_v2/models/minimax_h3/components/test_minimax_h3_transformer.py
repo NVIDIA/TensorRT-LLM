@@ -36,7 +36,7 @@ from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components imp
     attention as attention_module,
 )
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components import (
-    linear,
+    linear_strategies,
     projection_weights,
 )
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components import (
@@ -53,6 +53,9 @@ from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.att
     H3DeCoAttention,
     H3PaddingDelivery,
     H3PrimsRoutedAttention,
+)
+from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.ulysses_attention import (
+    H3UlyssesAttention,
 )
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.ops import (
     ffn_swiglu as ffn_swiglu_module,
@@ -460,7 +463,7 @@ def test_fp8_block_scales_forward_with_excluded_ff_down_proj() -> None:
     block_ff = model.transformer_blocks[0].ff
     assert block_ff.gate_up_proj.has_fp8_block_scales
     assert not block_ff.down_proj.has_fp8_block_scales
-    assert block_ff.down_proj.packed_sm100
+    assert block_ff.gate_up_proj.packed_sm100
     with torch.no_grad():
         for name, param in model.named_parameters():
             if name.endswith("weight_scale") or ("norm" in name and name.endswith("weight")):
@@ -1888,7 +1891,7 @@ def test_prefix_backend_rejects_interior_padding(backend: str, require_deco_kern
         model(**inputs)
 
 
-class _RecordingAsyncUlysses:
+class _RecordingAsyncUlysses(H3UlyssesAttention):
     """Stands in for an async UlyssesAttention: runs the three closures and returns Q."""
 
     heads_first = False
@@ -2109,8 +2112,8 @@ def test_static_nvfp4_forward_passes_the_checkpoint_activation_scale(
         calls["alpha"] = torch.as_tensor(alpha).float().reshape(())
         return torch.zeros(q.shape[0], 32, dtype=dtype)
 
-    monkeypatch.setattr(linear, "tunable_fp4_quantize", quantize)
-    monkeypatch.setattr(linear, "nvfp4_gemm", gemm)
+    monkeypatch.setattr(linear_strategies, "tunable_fp4_quantize", quantize)
+    monkeypatch.setattr(linear_strategies, "nvfp4_gemm", gemm)
     config = _make_static_model_config()
     name = "proj"
     weights = {
