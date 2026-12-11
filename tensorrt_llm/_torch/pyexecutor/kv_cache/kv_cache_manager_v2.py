@@ -8027,9 +8027,18 @@ class KVCacheManagerV2(BaseResourceManager):
         Returns True if the cache is (or becomes) active on GPU, False if
         resume was refused (e.g. GPU pressure above max_util_for_resume)
         or no cache exists for the request.
+
+        A suspended cache whose index slot was released early
+        (``release_index_slot``) is refused too: the request only waits to be
+        freed (a finished context-only request held for PP-synchronized
+        termination, or one whose send failed), restoring its page index
+        buffers would look up the released slot, and ``_remove_kv_cache``
+        closes the suspended cache.
         """
         kv_cache = self.kv_cache_map.get(req.py_request_id)
         if kv_cache is None:
+            return False
+        if not kv_cache.is_active and req.py_request_id in self._early_freed_index_requests:
             return False
         return self._resume_and_restore(req.py_request_id, kv_cache)
 

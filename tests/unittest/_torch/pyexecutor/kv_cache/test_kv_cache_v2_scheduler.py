@@ -140,6 +140,31 @@ def test_deferred_close_that_raises_still_forgets_its_request() -> None:
     assert list(manager._deferred_closes) == [(8, later)]
 
 
+@pytest.mark.parametrize("early_freed", [False, True])
+def test_resume_refused_after_early_index_release(early_freed: bool) -> None:
+    """A rebalance suspends a finished context-only request that released its index slot early (it waits for
+    PP-synchronized termination); resuming it would look the released slot up, so the resume is refused and the free
+    closes the suspended cache."""
+    manager, cache = _manager_for_release(7)
+    manager._resume_and_restore = Mock(return_value=True)
+    request = _finished_request(7, generation_only=False)
+    if early_freed:
+        manager.release_index_slot(7)
+    cache.is_active = False  # suspended for adjust()
+
+    assert manager.resume_request(request) is not early_freed
+    assert manager._resume_and_restore.call_count == (0 if early_freed else 1)
+    if not early_freed:
+        return
+
+    manager.free_resources(request)
+
+    cache.close.assert_called_once_with()
+    manager.index_mapper.remove_sequence.assert_called_once_with(7)  # by the early release only
+    assert 7 not in manager.kv_cache_map
+    assert not manager._early_freed_index_requests
+
+
 def test_an_id_reused_before_the_flush_keeps_its_own_early_free() -> None:
     """The deferred request leaves nothing under its id, so a new request with the same id whose index slot was freed
     early (a context-only worker) still skips the second slot release when it is removed."""

@@ -96,8 +96,11 @@ from tensorrt_llm._torch.disaggregation.native.perf_logger import PerfTimer, per
 from tensorrt_llm._torch.disaggregation.native.rank_info import RankInfo, validate_protocol_version
 from tensorrt_llm._torch.disaggregation.native.utils import get_local_ip
 from tensorrt_llm._torch.disaggregation.nixl.agent import NixlTransferAgent
-from tensorrt_llm._torch.disaggregation.resource.kv_extractor import KVRegionExtractorV1
-from tensorrt_llm._torch.disaggregation.resource.page import CacheKind
+from tensorrt_llm._torch.disaggregation.resource.kv_extractor import (
+    KVRegionExtractorV1,
+    build_page_table_from_manager,
+)
+from tensorrt_llm._torch.disaggregation.resource.page import CacheKind, KVCachePageTable
 from tensorrt_llm._torch.disaggregation.resource.utils import (
     get_physical_pool,
     get_unique_pool_memory_descs,
@@ -843,6 +846,11 @@ class Sender(SenderBase):
     # long after the context side gave up on it (its request may wait in the generation queue
     # for minutes), so this outlives the stale-request-info TTL.
     _RETIRED_SESSION_TTL_S = 600.0
+    # Set by TransferWorker.end_kv_pool_resize once a resize changed this rank's KV pool layout
+    # without kv_pool_rebalance_config.allow_cross_node_disagg; never reverts. A resize unmaps
+    # and remaps pool memory, which is validated for intra-node transfers only, so from then on
+    # this rank sends no KV to a peer on another host (see _cross_host_refusal).
+    _refuse_cross_host_peers: bool = False
 
     def __init__(
         self,
@@ -2899,6 +2907,15 @@ class Sender(SenderBase):
         # critical section small.  When not provided, we fetch it here (legacy / standalone path).
         if req_info_snapshot is None:
             req_info_snapshot = dict(self._get_req_info(task._unique_rid) or {})
+        refusal = next(
+            filter(None, map(self._cross_host_refusal, req_info_snapshot.values())), None
+        )
+        if refusal is not None:
+            # The request cannot complete without that peer's share, so no peer is written: each
+            # one gets a failed result now instead of waiting out its transfer timeout.
+            for info in req_info_snapshot.values():
+                self._send_failed_task_result_to_receiver(task, info)
+            raise ValueError(refusal)
         first_error: Optional[Exception] = None
         for info in req_info_snapshot.values():
             try:
@@ -2910,6 +2927,30 @@ class Sender(SenderBase):
                     first_error = error
         if first_error is not None:
             raise first_error
+
+    def _cross_host_refusal(self, info: RecvReqInfo) -> Optional[str]:
+        """Why this rank sends no KV to the peer that sent ``info``, or None.
+
+        Set once this rank has resized its KV pools (``_refuse_cross_host_peers``) and the peer's
+        registered endpoint is on another host. Checked where a send meets its peers, on this side,
+        where both the resize and the peer's host are known: no send session exists while the
+        pools are resized, so every write after a resize passes here. A peer that has not
+        registered gets None; no write to it can be built either.
+        """
+        if not self._refuse_cross_host_peers:
+            return None
+        try:
+            peer = self._registrar.get_peer_rank_info(info.instance_name, info.instance_rank)
+        except KeyError:
+            return None
+        if not self._registrar.is_on_another_host(peer):
+            return None
+        return (
+            f"generation peer {info.instance_name} rank {info.instance_rank} is on another host "
+            "and this context rank has rebalanced its KV pools, which is validated for intra-node "
+            "transfers only (set kv_cache_config.kv_pool_rebalance_config.allow_cross_node_disagg "
+            "on the context server to allow it)"
+        )
 
     def _dispatch_task_to_peer(self, task: KVSendTask | AuxSendTask, info: RecvReqInfo) -> None:
         owned = False
@@ -2929,6 +2970,9 @@ class Sender(SenderBase):
             ):
                 peer = self._registrar.get_peer_rank_info(info.instance_name, info.instance_rank)
                 validate_context_first_peer(self._registrar.self_rank_info, peer)
+            refusal = self._cross_host_refusal(info)
+            if refusal is not None:
+                raise ValueError(refusal)
             if task._perf_timer is not None:
                 task._perf_timer.record_task_start(info.instance_rank)
             trans_meta = (
@@ -3188,6 +3232,19 @@ class Sender(SenderBase):
             raise ValueError("REQUEST_DATA must carry a KV result report token")
         info.kv_result_report_token = _check_kv_result_report_token(message[2])
         self._note_peer_heard(info.instance_name + str(info.instance_rank))
+        refusal = self._cross_host_refusal(info)
+        if refusal is not None:
+            logger.warning_once(
+                f"Failing KV transfers to a generation peer: {refusal}.",
+                key=("kv_pool_resized_cross_host_peer", info.instance_name, info.instance_rank),
+            )
+            with self._sessions_lock:
+                refused_session = self._get_session(info.unique_rid)
+            if refused_session is not None:
+                # Failed first, so the terminal path below answers this peer (and every later
+                # one) FAILED. Without a session yet, its info is parked as usual and the send
+                # that would use it refuses (dispatch_task).
+                refused_session.set_exception(refusal)
         # _sessions_lock prevents a race between session lookup and req_info save.
         # session.lock atomically saves peer info and snapshots tasks against send().
         received_timestamp = None
@@ -3637,6 +3694,9 @@ class TxSession(TxSessionBase):
         self.receiver_ready: bool = False
         # time.monotonic() when receiver_ready turned True, i.e. every peer rank had asked.
         self.peer_ready_time: Optional[float] = None
+        # When the context side opened the send, so that the rebalance drain
+        # can tell how long a send has been waiting for receiver_ready.
+        self.created_monotonic = time.monotonic()
         self.kv_tasks = []
         self.aux_task = None
         self._reported_aux_peer_ranks: set[int] = set()
@@ -4876,6 +4936,16 @@ class Receiver(ReceiverBase):
     def _should_register_peer(self, params: DisaggregatedParams) -> bool:
         endpoint = self._extract_info_endpoint(params)
         return endpoint not in self._sender_ep_instance_map
+
+    @property
+    def has_registered_with_peers(self) -> bool:
+        """Whether any context peer holds this rank's page table and agent desc.
+
+        ``REGISTER_RANK_INFO`` is the only way a peer learns them, and it is
+        sent from ``_get_sender_info`` alone, which records the peer here.
+        Entries are never removed, so once True this stays True.
+        """
+        return bool(self._sender_ep_instance_map)
 
     def _get_or_connect_dealer(self, endpoint: Optional[str]):
         if endpoint is None:
@@ -6386,6 +6456,71 @@ class RankInfoServer:
         self.shutdown()
 
 
+# Incremental KV pool registration (see TransferWorker._register_kv_tails): the
+# registration unit, and a switch back to registering every pool as a whole.
+_KV_REG_SEGMENT_BYTES = 64 << 20
+
+
+def _incremental_kv_registration_enabled() -> bool:
+    """Whether a server that resizes its KV pools may register them in segments.
+
+    Only the C++ NIXL wrapper splits transfer descriptors at registered-region
+    boundaries; the pure-Python agent hands whole-slot descriptors to NIXL, and a
+    slot that straddles two segments is covered by neither.
+    """
+    return (
+        os.environ.get("TLLM_KV_INCREMENTAL_REGISTRATION", "1") != "0"
+        and not use_pure_python_transfer_agent()
+    )
+
+
+def _paged_kv_pools(page_table: KVCachePageTable) -> Optional[Dict[int, tuple]]:
+    """Every KV pool as base -> (slot stride, pool group, num slots).
+
+    None when a layer group is not paged attention (recurrent state shares
+    allocations between roles), a pool lives in host memory (registered as
+    DRAM), or a pool is localized (locality domains), where incremental
+    registration does not apply.
+
+    A localized pool maps each locality domain's slot chunks at their own
+    offsets, with unmapped holes between them (``mapped_ranges``), and a
+    resize can unmap a chunk in the middle of the pool. Incremental
+    registration assumes a pool is backed from its base to its length and
+    only changes at its tail, so such a pool is registered whole, one entry
+    per mapped range, and re-registered on every resize.
+    """
+    if any(lg.kind == CacheKind.STATE for lg in page_table.layer_groups):
+        return None
+    if page_table.has_host_pools:
+        return None
+    pools = {}
+    for pg_idx, pg in enumerate(page_table.pool_groups):
+        for pool in pg.pools:
+            if getattr(pool, "mapped_ranges", None) is not None:
+                return None
+            pools.setdefault(
+                int(pool.base_address), (int(pool.slot_stride_bytes), pg_idx, int(pool.num_slots))
+            )
+    return pools
+
+
+def _kv_pool_layout(page_table: Optional[KVCachePageTable]) -> Optional[tuple]:
+    """Every pool's base, slot count and mapped ranges: what a resize changes, if anything."""
+    if page_table is None:
+        return None
+    return tuple(
+        (
+            int(pool.base_address),
+            int(pool.num_slots),
+            tuple(tuple(r) for r in mapped)
+            if (mapped := getattr(pool, "mapped_ranges", None)) is not None
+            else None,
+        )
+        for pg in page_table.pool_groups
+        for pool in pg.pools
+    )
+
+
 def _create_nixl_agent(
     name: str,
     rank: int,
@@ -6481,6 +6616,10 @@ class TransferWorkerConfig:
 
 
 class TransferWorker:
+    # The KV pool layout begin_kv_pool_resize found, for end_kv_pool_resize to compare; on the
+    # class for workers built without __init__.
+    _kv_layout_before_resize: Optional[tuple] = None
+
     def __init__(self, config: TransferWorkerConfig):
         self._shutdown_prepared = False
         self._config = config
@@ -6682,6 +6821,12 @@ class TransferWorker:
                 "per-descriptor NIXL transfers are in use."
             )
         self._registered_mem: list = []
+        # The KV pools' entries in _registered_mem (one per memory type);
+        # swapped on a pool resize.
+        self._kv_registered_mem: List[RegMemoryDescs] = []
+        # Incremental registration: per pool base, (start, end, descs) segments
+        # in address order covering [0, end of the last one). None: legacy.
+        self._kv_segments: Optional[Dict[int, list]] = None
         try:
             self._register_kv_cache()
             if self._aux_buffer is not None:
@@ -6951,15 +7096,190 @@ class TransferWorker:
 
     def _register_kv_cache(self):
         assert self._rank_info.page_table is not None
+        if self._kv_segments is not None:
+            self._register_kv_tails()
+            return
+        # Whole pools, as without rebalancing; the first resize switches to
+        # segments where they apply (begin_kv_pool_resize).
         for memory_type in ("VRAM", "DRAM"):
             memory_descs = get_unique_pool_memory_descs(
                 self._rank_info.page_table, self._rank_info.device_id, memory_type
             )
             if memory_descs:
                 reg_memory_desc = RegMemoryDescs(memory_type, memory_descs)
-                self._agent.register_memory(reg_memory_desc)
+                self._register_kv_memory(reg_memory_desc)
                 logger.debug(f"Registered {memory_type} KV cache memory: {memory_descs}")
-                self._registered_mem.append(reg_memory_desc)
+                self._kv_registered_mem.append(reg_memory_desc)
+
+    # -- Incremental KV pool registration ---------------------------------------
+    #
+    # NIXL registration costs ~280 us per physical chunk of a pool, and the
+    # ranks of a node serialize on it, so re-registering every pool made a
+    # rebalance cost 250-600 ms. So from its first resize on, a server registers
+    # each pool as segments of _KV_REG_SEGMENT_BYTES (a server that never
+    # resizes keeps the whole-pool registration); a resize drops only the segments that reach past
+    # the pool's planned length (before adjust() unmaps them) and then registers
+    # [end of the last kept segment, new length). Pools never move, so kept
+    # segments stay valid; NIXL keys regions by base address and splits
+    # transfers at region boundaries.
+
+    def _register_kv_tails(self) -> None:
+        """Register every pool from the end of its last segment to its length."""
+        for base, (stride, _, num_slots) in _paged_kv_pools(self._rank_info.page_table).items():
+            segs = self._kv_segments.setdefault(base, [])
+            length = num_slots * stride
+            covered = segs[-1][1] if segs else 0
+            if length < covered:
+                # adjust() shrank the pool below the planned length, so the
+                # tail past `length` was unmapped while still registered.
+                # planCacheLevel and adjustCacheLevel share one computation,
+                # so this should not happen.
+                logger.error(
+                    f"KV pool {base:#x}: {length} bytes after resize, below the "
+                    f"{covered} bytes still registered; deregistering the excess."
+                )
+                while segs and segs[-1][1] > length:
+                    self._deregister_kv_segment(segs.pop()[2])
+                covered = segs[-1][1] if segs else 0
+            if covered < length and covered % _KV_REG_SEGMENT_BYTES:
+                # The last segment ends mid-chunk (the old pool length). A
+                # multi-chunk VMM descriptor must start at a chunk boundary
+                # (VmmDescSplitter::splitVmmDescs), so redo that segment from
+                # its aligned start instead of appending at `covered`.
+                covered = segs[-1][0]
+                self._deregister_kv_segment(segs.pop()[2])
+            for start in range(covered, length, _KV_REG_SEGMENT_BYTES):
+                end = min(start + _KV_REG_SEGMENT_BYTES, length)
+                descs = RegMemoryDescs(
+                    "VRAM",
+                    [
+                        (
+                            base + start,
+                            end - start,
+                            self._rank_info.device_id,
+                            f"kv_pool_{base:x}_{start:x}",
+                        )
+                    ],
+                )
+                self._register_kv_memory(descs)
+                segs.append((start, end, descs))
+
+    def _deregister_kv_segment(self, descs: RegMemoryDescs) -> None:
+        self._deregister_kv_memory(descs)
+
+    def _kv_agent_usable(self) -> bool:
+        """Whether KV (de)registration may call the agent.
+
+        Not while it has failed: agent recovery shuts it down and registers
+        every ``_registered_mem`` entry on its replacement, so the resize then
+        updates only that list. A failed wrapper may still be set (one whose
+        ``shutdown()`` raised).
+        """
+        sender = getattr(self, "_sender", None)
+        return self._agent is not None and getattr(sender, "_agent_failed", False) is not True
+
+    def _register_kv_memory(self, descs: RegMemoryDescs) -> None:
+        if self._kv_agent_usable():
+            self._agent.register_memory(descs)
+        self._registered_mem.append(descs)
+
+    def _deregister_kv_memory(self, descs: RegMemoryDescs) -> None:
+        self._registered_mem.remove(descs)
+        if self._kv_agent_usable():
+            self._agent.deregister_memory(descs)
+
+    def _planned_kv_lengths(self) -> Optional[Dict[int, int]]:
+        """Each pool's length in bytes after the next adjust(), or None if unknown."""
+        impl = getattr(self._config.kv_cache_manager, "impl", None)
+        planned = getattr(impl, "planned_slot_counts", None)
+        if planned is None:
+            return None
+        page_table = self._rank_info.page_table
+        current = [int(d.num_slots) for d in impl.pool_group_descs]
+        pools = _paged_kv_pools(page_table)
+        if pools is None or len(planned) != len(current):
+            return None
+        if any(current[pg] != num_slots for _, pg, num_slots in pools.values()):
+            # The page table's pool groups are not the manager's, in order.
+            return None
+        return {base: planned[pg] * stride for base, (stride, pg, _) in pools.items()}
+
+    def begin_kv_pool_resize(self) -> None:
+        """Deregister the KV pools ahead of ``KvCacheManager::adjust()``.
+
+        It has to come before ``adjust()``: a shrinking pool has the tail of
+        its registered region unmapped (``cuMemUnmap``) by the resize. Which
+        pools change is only known afterwards, so every KV pool is dropped.
+        The NIXL wrapper's ``registerMemory`` merges region info without
+        overwriting, so a pool cannot be re-registered at a new size without
+        this either.
+
+        The caller guarantees that no send or receive is in flight and that
+        no peer holds this rank's page table (see
+        ``Receiver.has_registered_with_peers``).
+
+        With incremental registration only the segments reaching past a pool's
+        planned length are dropped; without a plan, every segment is. The first
+        resize drops the whole-pool registration made at startup and, where
+        segments apply (``_incremental_kv_registration_enabled`` and
+        ``_paged_kv_pools``), has ``end_kv_pool_resize`` register in segments.
+        """
+        self._kv_layout_before_resize = _kv_pool_layout(self._rank_info.page_table)
+        if self._kv_segments is not None:
+            planned = self._planned_kv_lengths()
+            for base, segs in self._kv_segments.items():
+                new_len = planned.get(base, 0) if planned is not None else 0
+                while segs and segs[-1][1] > new_len:
+                    self._deregister_kv_segment(segs.pop()[2])
+            return
+        regs, self._kv_registered_mem = self._kv_registered_mem, []
+        for reg in regs:
+            self._deregister_kv_memory(reg)
+        if _incremental_kv_registration_enabled():
+            pools = _paged_kv_pools(self._rank_info.page_table)
+            if pools is not None:
+                self._kv_segments = {base: [] for base in pools}
+
+    def end_kv_pool_resize(self, intra_node_only: bool = True) -> None:
+        """Rebuild the local page table and re-register the KV pools.
+
+        ``intra_node_only`` (no ``allow_cross_node_disagg``): if the resize
+        changed a pool's slot count or mapped ranges, this rank's sender
+        refuses every later send to a peer on another host
+        (``Sender._cross_host_refusal``). A failed ``adjust()`` that changed
+        nothing marks nothing.
+
+        Must run after every ``begin_kv_pool_resize``, whether or not
+        ``adjust()`` succeeded. Base addresses survive a resize and only
+        ``num_slots`` changes, so the slot layouts, the bounce sizing and the
+        per-peer caches stay valid; what is refreshed is every copy of the page
+        table, the registration, and the agent desc that ``REGISTER_RANK_INFO``
+        hands to peers.
+        """
+        page_table = build_page_table_from_manager(self._config.kv_cache_manager)
+        # Single attribute assignments: RankInfoServer serializes _rank_info
+        # from its listener thread, and generation peers read only geometry
+        # from it, never num_slots or the agent desc.
+        self._rank_info.page_table = page_table
+        self._kv_extractor = KVRegionExtractorV1(page_table)
+        self._peer_registrar.replace_self_extractor(self._kv_extractor)
+        self._register_kv_cache()
+        if self._kv_agent_usable():
+            # Otherwise the recovery that replaces the agent publishes its descriptor.
+            self._rank_info.transfer_engine_info = bytes(self._agent.get_local_agent_desc())
+        before, self._kv_layout_before_resize = self._kv_layout_before_resize, None
+        if intra_node_only and (before is None or before != _kv_pool_layout(page_table)):
+            sender = getattr(self, "_sender", None)
+            if sender is not None:
+                sender._refuse_cross_host_peers = True
+
+    @property
+    def has_registered_with_peers(self) -> bool:
+        return self._receiver.has_registered_with_peers
+
+    @property
+    def has_cross_node_peer(self) -> bool:
+        return self._peer_registrar.has_cross_node_peer
 
     def _register_aux_buffer(self):
         assert self._aux_buffer is not None
