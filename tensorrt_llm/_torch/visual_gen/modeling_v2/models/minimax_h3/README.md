@@ -21,7 +21,7 @@ python examples/visual_gen/models/minimax_h3.py \
 | FastH3 | [fasth3/](fasth3/) uses the checkpoint's learned compression gate and video sparse attention. | The released eight-step checkpoint supplies nine sigma points. |
 | H3-Image | [h3_image/](h3_image/) owns image conditioning, spatial decoding and six learned output heads, and reuses H3 family transformer components. | Fixed six-step PDD schedule, without CFG. |
 
-The [H3 router](pipeline_registry.py) checks `fastvideo_inference.json`. A `fasth3-` schema selects FastH3, and an ordinary base checkpoint selects the base pipeline. Each worker logs its target in `AutoPipeline: Creating`.
+The [H3 router](pipeline_registry.py) selects H3-Image for an image pipeline manifest. Otherwise it checks `fastvideo_inference.json`: a `fasth3-` schema selects FastH3, and an ordinary base checkpoint selects the base pipeline. Each worker logs its target in `AutoPipeline: Creating`.
 
 ## Attention and parallelism
 

@@ -8,7 +8,7 @@ from unittest.mock import Mock
 import pytest
 import torch
 
-from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig
+from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig, DiffusionPipelineConfig
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_image import (
     MiniMaxH3ImagePipeline,
 )
@@ -23,6 +23,10 @@ from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_image.trans
     MiniMaxH3ImageTransformer2DModel,
 )
 from tensorrt_llm._torch.visual_gen.pipeline_registry import PIPELINE_REGISTRY, AutoPipeline
+from tensorrt_llm._torch.visual_gen.quantization.transformer_quant_dispatcher import (
+    TransformerQuantDispatcher,
+    TransformerQuantSchedule,
+)
 from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.quantization.mode import QuantAlgo
 from tensorrt_llm.visual_gen.args import AttentionConfig
@@ -36,6 +40,7 @@ from tensorrt_llm.visual_gen.params import VisualGenParams
         ("modular_model_index.json", "MiniMaxH3ImageModularPipeline"),
     ],
 )
+@pytest.mark.cpu_only
 def test_minimax_h3_image_manifest(tmp_path, filename, name):
     (tmp_path / filename).write_text(json.dumps({"_class_name": name}))
     assert AutoPipeline._detect_from_checkpoint(str(tmp_path)) == name
@@ -45,6 +50,7 @@ def test_minimax_h3_image_manifest(tmp_path, filename, name):
     assert entries[0].pipeline_cls is MiniMaxH3ImagePipeline
 
 
+@pytest.mark.cpu_only
 def test_minimax_h3_image_request_defaults():
     # Request metadata must be discoverable without allocating model weights.
     pipeline = MiniMaxH3ImagePipeline.__new__(MiniMaxH3ImagePipeline)
@@ -62,8 +68,7 @@ def test_minimax_h3_image_request_defaults():
     assert area.range == (1024, 4096**2)
 
 
-# modular_model_index.json: round each knot through clean-ward time in FP32,
-# including the penultimate one (which doesn't survive this round trip exactly).
+# Fixed sigma knots from the released image checkpoint.
 _SAMPLE_SIGMAS = [
     1.0,
     0.9675236940383911,
@@ -75,11 +80,10 @@ _SAMPLE_SIGMAS = [
 ]
 
 
+@pytest.mark.cpu_only
 def test_minimax_h3_image_schedule():
     schedule = ImagePDDSchedule(torch.device("cpu"))
-    times = torch.tensor([1 - sigma for sigma in _SAMPLE_SIGMAS], dtype=torch.float32)
-    sigmas = 1 - times
-    torch.testing.assert_close(schedule.timesteps, times[:-1], rtol=0, atol=0)
+    sigmas = torch.tensor(_SAMPLE_SIGMAS, dtype=torch.float32)
     torch.testing.assert_close(schedule.sigmas, sigmas, rtol=0, atol=0)
     x = torch.tensor([[-1, 2], [3, -4]], dtype=torch.bfloat16)
     direction = torch.tensor([[0.5, -0.25], [-0.75, 2]], dtype=torch.bfloat16)
@@ -95,13 +99,20 @@ def test_minimax_h3_image_schedule():
         schedule.step(0, x, x[:1])
 
 
+@pytest.mark.cpu_only
 def test_minimax_h3_image_canvas():
     assert generation_canvas(512, 1024, 1024) == (512, 1024)
     assert generation_canvas(512, 512, 2048**2) == (2048, 2048)
     with pytest.raises(ValueError, match="min_generation_area"):
         generation_canvas(512, 512, 0)
+    assert generation_canvas(4096, 4096, 1024) == (4096, 4096)
+    with pytest.raises(ValueError, match="Requested image"):
+        generation_canvas(16384, 16384, 1024)
+    with pytest.raises(ValueError, match="Aligned image"):
+        generation_canvas(1, 131072, 2048**2)
 
 
+@pytest.mark.cpu_only
 def test_minimax_h3_image_packed_positions():
     # A 1x4 grid spans 1/2 unit vertically and 2 units horizontally,
     # anchored on the text length on the temporal RoPE axis.
@@ -141,12 +152,14 @@ def _image_config(**overrides):
 
 
 @pytest.mark.parametrize("override", [{"num_pdd_heads": 5}, {"patch_size": (1, 1, 1)}])
+@pytest.mark.cpu_only
 def test_image_transformer_rejects_incompatible_checkpoint(override):
     with pytest.raises(ValueError, match="six-head.*1x2x2"):
         MiniMaxH3ImageTransformer2DModel(_image_config(**override))
 
 
 @pytest.mark.parametrize("algo", [QuantAlgo.FP8, QuantAlgo.FP8_BLOCK_SCALES, QuantAlgo.NVFP4])
+@pytest.mark.cpu_only
 def test_image_transformer_dynamic_quantization(algo):
     config = _image_config(
         hidden_size=128,
@@ -178,12 +191,14 @@ def test_image_transformer_dynamic_quantization(algo):
 
 
 @pytest.mark.parametrize("algo", [QuantAlgo.FP8, QuantAlgo.FP8_BLOCK_SCALES, QuantAlgo.NVFP4])
+@pytest.mark.cpu_only
 def test_image_transformer_rejects_static_quantization(algo):
     config = _image_config().model_copy(update=dict(quant_config=QuantConfig(quant_algo=algo)))
     with pytest.raises(ValueError, match="dynamically quantized"):
         MiniMaxH3ImageTransformer2DModel(config)
 
 
+@pytest.mark.cpu_only
 def test_image_transformer_nvfp4_requires_dynamic_activation_scales():
     config = _image_config().model_copy(
         update=dict(
@@ -195,6 +210,7 @@ def test_image_transformer_nvfp4_requires_dynamic_activation_scales():
         MiniMaxH3ImageTransformer2DModel(config)
 
 
+@pytest.mark.cpu_only
 @torch.inference_mode()
 def test_image_transformer_loads_all_pdd_heads():
     from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.linear import (
@@ -253,6 +269,22 @@ def test_image_transformer_packed_forward_selects_one_head():
     assert base.isfinite().all() and not torch.equal(base[:, 0], base[:, 1])
     for i in range(1, 6):
         torch.testing.assert_close(model(rows, sigma, context, i), base + i)
+    captured = []
+    handle = model.transformer_blocks[0].register_forward_pre_hook(
+        lambda module, args: captured.append((args[1].clone(), args[2].clone()))
+    )
+    try:
+        for value in (0.25, 0.75):
+            model(rows, rows.new_tensor(value), context, 0)
+    finally:
+        handle.remove()
+    for value, (embedding, tags) in zip((0.25, 0.75), captured):
+        frequencies = torch.tensor([1, 0.1, 0.01, 0.001], device=rows.device)
+        angles = (1 - value) * frequencies
+        expected = model.time_embedder(torch.cat((angles.cos(), angles.sin()))[None])
+        torch.testing.assert_close(embedding, expected)
+        torch.testing.assert_close(tags, torch.tensor([1, 1, 0, 0, 0, 0], device=rows.device))
+    assert not torch.equal(captured[0][0], captured[1][0])
     with pytest.raises(ValueError, match="PDD head"):
         model(rows, sigma, context, 6)
     with pytest.raises(ValueError, match="one noise level"):
@@ -272,11 +304,12 @@ def test_image_transformer_packed_forward_selects_one_head():
         ({"image_reference": {"format": "bytes", "content": b"unused"}}, "text-to-image"),
     ],
 )
+@pytest.mark.cpu_only
 def test_image_pipeline_rejects_unsupported_request(overrides, message):
     pipeline = MiniMaxH3ImagePipeline.__new__(MiniMaxH3ImagePipeline)
     params = VisualGenParams(**(pipeline.default_generation_params | overrides))
     with pytest.raises(ValueError, match=message):
-        pipeline.infer(SimpleNamespace(prompt="a red cube", params=params))
+        pipeline.prepare_request(SimpleNamespace(prompt="a red cube", params=params))
 
 
 @pytest.mark.parametrize(
@@ -291,6 +324,7 @@ def test_image_pipeline_rejects_unsupported_request(overrides, message):
         (None, "nonempty prompt string"),
     ],
 )
+@pytest.mark.cpu_only
 def test_image_pipeline_rejects_invalid_prompt(prompt, message):
     pipeline = MiniMaxH3ImagePipeline.__new__(MiniMaxH3ImagePipeline)
     params = VisualGenParams(**pipeline.default_generation_params)
@@ -299,6 +333,7 @@ def test_image_pipeline_rejects_invalid_prompt(prompt, message):
 
 
 @pytest.mark.parametrize("prompt", ["a red cube", ["a red cube"]], ids=["scalar", "singleton"])
+@pytest.mark.cpu_only
 def test_image_pipeline_six_step_latent_update(prompt):
     # Exercise infer, including seed/patch ordering, all six velocity updates,
     # RGB truncation and output sizing. Learned components are test doubles.
@@ -345,3 +380,111 @@ def test_image_pipeline_six_step_latent_update(prompt):
     assert output.image.shape == (1, 31, 61, 3) and output.image.dtype == torch.uint8
     rgb = torch.tensor([123, 116, 103], dtype=torch.uint8)
     torch.testing.assert_close(output.image, rgb.expand_as(output.image))
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("converted", [False, True])
+def test_image_pipeline_selects_converted_config(tmp_path, monkeypatch, converted):
+    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_image import (
+        pipeline as impl,
+    )
+
+    cfg = {"_class_name": "MiniMaxH3ImageTransformer2DModel", "hidden_size": 123}
+    (tmp_path / "transformer_diffusers").mkdir()
+    (tmp_path / "transformer_diffusers/config.json").write_text(json.dumps(cfg))
+    raw = SimpleNamespace(**cfg) if converted else SimpleNamespace(_name_or_path=str(tmp_path))
+    config = DiffusionPipelineConfig(
+        model_configs={"transformer": _image_config().model_copy(update={"pretrained_config": raw})}
+    )
+    pipeline = MiniMaxH3ImagePipeline.__new__(MiniMaxH3ImagePipeline)
+    torch.nn.Module.__init__(pipeline)
+    pipeline.pipeline_config = config
+    constructor = Mock(return_value=torch.nn.Identity())
+    monkeypatch.setattr(impl, "MiniMaxH3ImageTransformer2DModel", constructor)
+    pipeline._init_transformer()
+    actual = constructor.call_args.args[0].pretrained_config
+    assert actual.hidden_size == 123
+    assert actual._class_name == cfg["_class_name"]
+    if converted:
+        assert actual is raw
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    ("field", "value", "message"),
+    [
+        ("cuda_graph", SimpleNamespace(enable=True), "cuda_graph_config"),
+        ("cache", object(), "cache_config"),
+        ("cpu_offload_config", SimpleNamespace(enable=True), "cpu_offload_config"),
+        ("visual_gen_mapping", SimpleNamespace(world_size=2), "single GPU"),
+        ("attention", SimpleNamespace(quant_attention_config=object()), "quant_attention_config"),
+    ],
+)
+def test_image_pipeline_rejects_unsupported_configuration(field, value, message):
+    config = DiffusionPipelineConfig().model_copy(update={field: value})
+    pipeline = MiniMaxH3ImagePipeline.__new__(MiniMaxH3ImagePipeline)
+    torch.nn.Module.__init__(pipeline)
+    pipeline.pipeline_config = config
+    with pytest.raises(ValueError, match=message):
+        pipeline._init_transformer()
+
+
+@pytest.mark.cpu_only
+def test_image_pipeline_warmup_and_null_area(monkeypatch):
+    pipeline = MiniMaxH3ImagePipeline.__new__(MiniMaxH3ImagePipeline)
+    torch.nn.Module.__init__(pipeline)
+    pipeline.pipeline_config = DiffusionPipelineConfig()
+    pipeline.forward = Mock()
+    params = VisualGenParams(
+        **pipeline.default_generation_params, extra_params={"min_generation_area": None}
+    )
+    req = SimpleNamespace(prompt="a red cube", params=params)
+    pipeline.infer(req)
+    assert pipeline.forward.call_args.args[4] == 2048**2
+    assert pipeline.request_warmup_cache_key(req) == pipeline.warmup_cache_key(2048, 2048)
+    shapes, steps = pipeline.resolve_warmup_plan()
+    assert shapes == [(2048, 2048, 1)] and steps == 6
+    pipeline.forward.reset_mock()
+    pipeline._run_warmup(2048, 2048, 1, steps)
+    assert pipeline.forward.call_count == 2
+    assert len(pipeline.forward.call_args_list[0].args[0]) < len(
+        pipeline.forward.call_args_list[1].args[0]
+    )
+    assert pipeline.classify_request_failure(ValueError("unsupported request")) == "client"
+
+
+@pytest.mark.cpu_only
+def test_image_pipeline_ignore_steps_uses_matching_static_context():
+    class Transformer(torch.nn.Module):
+        def __init__(self, label):
+            super().__init__()
+            self.label = label
+            self.config = SimpleNamespace(in_channels=2)
+            self.steps = []
+
+        def prepare_static_context(self, **kwargs):
+            return self.label
+
+        def forward(self, rows, *, timestep, static_context, pdd_step_index):
+            assert static_context == self.label
+            self.steps.append(pdd_step_index)
+            return torch.zeros_like(rows)
+
+    pipeline = MiniMaxH3ImagePipeline.__new__(MiniMaxH3ImagePipeline)
+    torch.nn.Module.__init__(pipeline)
+    pipeline._device = torch.device("cpu")
+    pipeline._is_warmup = True
+    pipeline.scheduler = ImagePDDSchedule(pipeline.device)
+    pipeline.tokenizer = Mock(return_value={"input_ids": [3]})
+    pipeline.text_encoder = Mock()
+    pipeline.text_encoder.encode.return_value = torch.zeros(1, 1, 8)
+    pipeline.vae = Mock(return_value=torch.zeros(1, 3, 32, 32))
+    dispatcher = TransformerQuantDispatcher(TransformerQuantSchedule(linear=frozenset({0, 2})))
+    quantized, bf16 = Transformer("quantized"), Transformer("bf16")
+    dispatcher.add(False, quantized)
+    dispatcher.add(True, bf16)
+    pipeline._transformer_quant_dispatchers = {"transformer": dispatcher}
+    pipeline.transformer = quantized
+    pipeline.forward("a red cube", 32, 32, 42, min_generation_area=1024)
+    assert bf16.steps == [0, 2]
+    assert quantized.steps == [1, 3, 4, 5]

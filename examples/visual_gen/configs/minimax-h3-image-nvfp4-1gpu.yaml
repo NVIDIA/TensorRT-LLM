@@ -10,5 +10,3 @@ cuda_graph_config:
   enable: false
 torch_compile_config:
   enable: false
-compilation_config:
-  skip_warmup: true

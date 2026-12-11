@@ -3,9 +3,8 @@
 
 """Native image-only H3 transformer: shared H3 blocks and a readout per PDD step."""
 
-import math
-
 import torch
+from diffusers.models.embeddings import TimestepEmbedding, Timesteps
 from torch import nn
 
 from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig
@@ -21,6 +20,7 @@ from ..components.transformer import (
     MiniMaxH3Transformer3DModel,
     MiniMaxH3TransformerBlock,
 )
+from ..packing import MINIMAX_H3_TEXT_TAG, MINIMAX_H3_VIDEO_TAG
 from .schedule import NUM_PDD_STEPS
 
 
@@ -31,7 +31,7 @@ class MiniMaxH3ImageTransformer2DModel(MiniMaxH3Transformer3DModel):
     image readouts are stored in the converted transformer checkpoint itself.
     """
 
-    def __init__(self, model_config: DiffusionModelConfig):
+    def __init__(self, model_config: DiffusionModelConfig) -> None:
         # The AV constructor allocates extra projections which are absent from
         # the image checkpoint. Only the common H3 blocks are constructed here.
         BaseDiffusionModel.__init__(self, model_config)
@@ -60,15 +60,10 @@ class MiniMaxH3ImageTransformer2DModel(MiniMaxH3Transformer3DModel):
         self.context_embedder = nn.Linear(
             cfg.text_dim, cfg.hidden_size, dtype=model_config.torch_dtype
         )
-        self.time_embedder = nn.Sequential()
-        self.time_embedder.add_module(
-            "linear_1", nn.Linear(cfg.freq_dim, cfg.time_embed_hidden_dim, dtype=torch.float32)
-        )
-        self.time_embedder.add_module("act", nn.SiLU())
-        self.time_embedder.add_module(
-            "linear_2",
-            nn.Linear(cfg.time_embed_hidden_dim, cfg.time_embed_dim, dtype=torch.float32),
-        )
+        self.time_proj = Timesteps(cfg.freq_dim, flip_sin_to_cos=True, downscale_freq_shift=0)
+        self.time_embedder = TimestepEmbedding(
+            cfg.freq_dim, cfg.time_embed_hidden_dim, out_dim=cfg.time_embed_dim
+        ).to(dtype=torch.float32)
         self.rope = MiniMaxH3RotaryPosEmbed(cfg.rope_freq_dim, cfg.rope_theta)
         shared = dict(
             hidden_size=cfg.hidden_size,
@@ -78,6 +73,8 @@ class MiniMaxH3ImageTransformer2DModel(MiniMaxH3Transformer3DModel):
             norm_eps=cfg.norm_eps,
             qk_norm_eps=cfg.qk_norm_eps,
             model_config=model_config,
+            # Keep the unfused BF16 arithmetic used by the image parity baseline.
+            fuse_bf16_gate_up_swiglu=False,
         )
         self.token_refiner = MiniMaxH3TokenRefiner(
             num_layers=cfg.num_refiner_layers, final_norm_eps=cfg.final_norm_eps, **shared
@@ -124,15 +121,12 @@ class MiniMaxH3ImageTransformer2DModel(MiniMaxH3Transformer3DModel):
         hidden = torch.cat((text, self.proj_in(hidden_states.float()).to(text.dtype)), dim=1)
         if hidden.shape[1] != static_context.sequence_length:
             raise ValueError("RoPE coordinates must cover exactly the packed text and image rows")
-        tags = torch.zeros(hidden.shape[1], device=hidden.device, dtype=torch.long)
-        tags[: text.shape[1]] = 1
-        # H3 conditions on data-ward time, not on descending noise (timestep).
-        half = self.config.freq_dim // 2
-        exponent = -math.log(10000.0) * torch.arange(
-            half, device=hidden.device, dtype=torch.float32
+        tags = torch.full(
+            (hidden.shape[1],), MINIMAX_H3_VIDEO_TAG, device=hidden.device, dtype=torch.long
         )
-        angles = (1 - timestep.float()).reshape(1, 1) * torch.exp(exponent / half)
-        temb = self.time_embedder(torch.cat((angles.cos(), angles.sin()), dim=-1))
+        tags[: text.shape[1]] = MINIMAX_H3_TEXT_TAG
+        # H3 conditions on data-ward time, not on descending noise (timestep).
+        temb = self.time_embedder(self.time_proj((1 - timestep.float()).reshape(1)))
         for block in self.transformer_blocks:
             hidden = block(hidden, temb, tags, static_context.rotary_emb, timestep=timestep)
         hidden = self.norm_out(hidden, temb, torch.zeros_like(tags))

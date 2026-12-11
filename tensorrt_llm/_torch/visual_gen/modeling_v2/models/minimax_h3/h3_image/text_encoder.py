@@ -5,11 +5,12 @@
 
 import torch
 import torch.nn.functional as F
+from torch import nn
 
 from ..components.text_encoder_tp import MiniMaxH3TensorParallelTextEncoder
 
 
-def _normalize(x, weight, eps):
+def _normalize(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
     # The checkpoint's learned scale applies to the rounded normalized vector,
     # not to the fp32 product. The difference accumulates over 50 layers.
     xf = x.float()
@@ -17,12 +18,14 @@ def _normalize(x, weight, eps):
     return (xf * inv).to(x.dtype) * weight
 
 
-def _rotate(x, cos, sin):
+def _rotate(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
     left, right = x.chunk(2, dim=-1)
     return x * cos + torch.cat((-right, left), dim=-1) * sin
 
 
-def _project(x, packed, widths):
+def _project(
+    x: torch.Tensor, packed: nn.Module, widths: int | tuple[int, ...]
+) -> tuple[torch.Tensor, ...]:
     # These are views of already rank-local weights. Keep the individual GEMM
     # shapes: one larger GEMM can select a different BF16 reduction order.
     weights = packed.weight.split(widths, dim=0)

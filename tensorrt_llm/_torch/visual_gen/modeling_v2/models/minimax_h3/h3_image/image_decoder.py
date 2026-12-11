@@ -5,6 +5,7 @@
 """Decode-only image VAE for the H3 text-to-image pipeline (no temporal layers)."""
 
 import math
+from types import SimpleNamespace
 
 import torch
 from torch import nn
@@ -14,7 +15,7 @@ from ..ops.rope import apply_minimax_h3_rotary_emb
 
 
 class _DecoderAttention(nn.Module):
-    def __init__(self, heads, head_dim, eps):
+    def __init__(self, heads: int, head_dim: int, eps: float) -> None:
         super().__init__()
         dim = heads * head_dim
         self.heads = heads
@@ -24,8 +25,8 @@ class _DecoderAttention(nn.Module):
         self.to_v = nn.Linear(dim, dim)
         self.to_out = nn.Sequential(nn.Linear(dim, dim))
 
-    def forward(self, x, rotary):
-        def rotate(projection):
+    def forward(self, x: torch.Tensor, rotary: tuple[torch.Tensor, torch.Tensor]) -> torch.Tensor:
+        def rotate(projection: nn.Linear) -> torch.Tensor:
             t = projection(x).unflatten(-1, (self.heads, -1))
             norm = F.rms_norm(t.float(), (t.size(-1),), eps=self.eps).to(t.dtype)
             return apply_minimax_h3_rotary_emb(norm, *rotary).transpose(1, 2)
@@ -36,17 +37,17 @@ class _DecoderAttention(nn.Module):
 
 
 class _SwiGLU(nn.Module):
-    def __init__(self, dim, inner):
+    def __init__(self, dim: int, inner: int) -> None:
         super().__init__()
         self.proj = nn.Linear(dim, 2 * inner)
 
-    def forward(self, x):
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
         up, gate = self.proj(x).chunk(2, dim=-1)
         return up * F.silu(gate)
 
 
 class _DecoderBlock(nn.Module):
-    def __init__(self, cfg):
+    def __init__(self, cfg: SimpleNamespace) -> None:
         super().__init__()
         dim = cfg.decoder_num_attention_heads * cfg.decoder_attention_head_dim
         inner = dim * cfg.decoder_ffn_mult
@@ -61,14 +62,14 @@ class _DecoderBlock(nn.Module):
             {"net": nn.Sequential(_SwiGLU(dim, inner), nn.Identity(), nn.Linear(inner, dim))}
         )
 
-    def forward(self, x, rotary):
+    def forward(self, x: torch.Tensor, rotary: tuple[torch.Tensor, torch.Tensor]) -> torch.Tensor:
         dtype = self.attn.to_q.weight.dtype
         x = x + self.scale1 * self.attn(self.norm1(x.float()).to(dtype), rotary)
         return x + self.scale2 * self.ff["net"](self.norm2(x.float()).to(dtype))
 
 
 class _TileDecoder(nn.Module):
-    def __init__(self, cfg):
+    def __init__(self, cfg: SimpleNamespace) -> None:
         super().__init__()
         dim = cfg.decoder_num_attention_heads * cfg.decoder_attention_head_dim
         self.patch = math.prod(cfg.spatial_downsample_factors)
@@ -89,7 +90,7 @@ class _TileDecoder(nn.Module):
             persistent=False,
         )
 
-    def forward(self, z):
+    def forward(self, z: torch.Tensor) -> torch.Tensor:
         b, _, h, w = z.shape
         x = self.proj_in(z.flatten(2).transpose(1, 2).to(self.proj_in.weight.dtype))
         suffix = self.register_tokens.expand(b, -1, -1).to(x.dtype)
@@ -113,7 +114,7 @@ class _TileDecoder(nn.Module):
         )
 
 
-def _tile_starts(length, tile=16, overlap=4):
+def _tile_starts(length: int, tile: int = 16, overlap: int = 4) -> list[int]:
     if length <= tile:
         return [0]
     intervals = math.ceil((length - tile) / (tile - overlap))
@@ -122,7 +123,7 @@ def _tile_starts(length, tile=16, overlap=4):
     return [i * stride + max(0, i - (intervals - extra)) for i in range(intervals + 1)]
 
 
-def _blend(previous, tile, overlap, axis):
+def _blend(previous: torch.Tensor, tile: torch.Tensor, overlap: int, axis: int) -> torch.Tensor:
     n = tile.size(axis)
     weight = torch.arange(overlap, device=tile.device, dtype=tile.dtype) / overlap
     shape = [1] * tile.ndim
@@ -136,7 +137,7 @@ def _blend(previous, tile, overlap, axis):
 
 
 class MiniMaxH3ImageDecoder(nn.Module):
-    def __init__(self, cfg):
+    def __init__(self, cfg: SimpleNamespace) -> None:
         super().__init__()
         self.decoder = _TileDecoder(cfg)
         if self.decoder.patch != 16:
@@ -147,7 +148,8 @@ class MiniMaxH3ImageDecoder(nn.Module):
                 name, torch.tensor(getattr(cfg, name)).view(1, -1, 1, 1), persistent=False
             )
 
-    def forward(self, latents):
+    def forward(self, latents: torch.Tensor) -> torch.Tensor:
+        """Decode normalized [B, C, H, W] latents to [B, out_channels, 16H, 16W] pixels."""
         z = latents.float() * self.latents_std + self.latents_mean
         ys, xs = [_tile_starts(n) for n in z.shape[-2:]]
         previous = None
