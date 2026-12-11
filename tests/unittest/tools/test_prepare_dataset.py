@@ -375,3 +375,61 @@ def test_synthetic_dataset_stages_file_and_matches_stdout(
     assert actual.exit_code == 0, actual.exception
     assert output.read_bytes() == expected.stdout.encode()
     assert len(output.read_bytes().splitlines()) == 3
+
+
+def test_synthetic_dataset_stdout_empty_on_token_error(capsys):
+    from tensorrt_llm.bench.dataset.utils import write_dataset_to_file
+
+    def rows():
+        yield "first"
+        raise ValueError("invalid token")
+
+    with pytest.raises(ValueError, match="invalid token"):
+        write_dataset_to_file(rows(), None, stage_rows=True)
+    assert capsys.readouterr().out == ""
+
+
+def test_synthetic_dataset_publishes_new_file_without_copy(tmp_path, monkeypatch):
+    from tensorrt_llm.bench.dataset import utils
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("a new file should require no readback or second copy")
+
+    monkeypatch.setattr(utils.tempfile, "TemporaryFile", unexpected)
+    monkeypatch.setattr(utils.shutil, "copyfileobj", unexpected)
+    output = tmp_path / "data.jsonl"
+    utils.write_dataset_to_file(["first", "second"], output, stage_rows=True)
+    assert output.read_text() == "first\nsecond\n"
+    assert list(tmp_path.iterdir()) == [output]
+
+
+def test_synthetic_dataset_preserves_link_target(tmp_path):
+    from tensorrt_llm.bench.dataset.utils import write_dataset_to_file
+
+    target = tmp_path / "target"
+    target.write_text("previous\n")
+    link = tmp_path / "output"
+    link.symlink_to(target)
+    inode = target.stat().st_ino
+    write_dataset_to_file(["updated"], link, stage_rows=True)
+    assert link.is_symlink()
+    assert target.stat().st_ino == inode
+    assert target.read_text() == "updated\n"
+
+
+def test_synthetic_dataset_preserves_concurrent_symlink(tmp_path, monkeypatch):
+    from tensorrt_llm.bench.dataset import utils
+
+    target = tmp_path / "target"
+    target.write_text("old\n")
+    output = tmp_path / "output"
+    link = os.link
+
+    def create_concurrently(source, destination):
+        destination.symlink_to(target)
+        link(source, destination)
+
+    monkeypatch.setattr(os, "link", create_concurrently)
+    utils.write_dataset_to_file(["new"], output, stage_rows=True)
+    assert output.is_symlink()
+    assert target.read_text() == "new\n"

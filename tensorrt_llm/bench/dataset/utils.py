@@ -1,9 +1,11 @@
+import errno
 import json
 import math
 import os
 import random
+import shutil
+import sys
 import tempfile
-from contextlib import ExitStack
 from pathlib import Path
 
 import numpy as np
@@ -102,19 +104,46 @@ def gen_random_tokens(ip_lens, tokenizer, random_seed):
 
 
 def write_dataset_to_file(dataset_generator, output_file, *, stage_rows=False):
-    if output_file is None:
-        for item in dataset_generator:
-            print(item)
-        return
-    output_file = Path(output_file)
     lines = (item + "\n" for item in dataset_generator)
-    with ExitStack() as stack:
+    if output_file is None:
         if stage_rows:
-            # Token generation can fail mid-stream. Keep the destination untouched until it succeeds.
-            staged = stack.enter_context(tempfile.TemporaryFile(mode="w+"))
-            staged.writelines(lines)
-            staged.seek(0)
-            lines = staged
-        output_file.parent.mkdir(parents=True, exist_ok=True)
-        with output_file.open("w") as f:
-            f.writelines(lines)
+            # A tokenizer failure must not send a valid-looking prefix down a pipeline.
+            with tempfile.TemporaryFile(mode="w+") as staged:
+                staged.writelines(lines)
+                staged.seek(0)
+                shutil.copyfileobj(staged, sys.stdout)
+        else:
+            sys.stdout.writelines(lines)
+        return
+
+    output_file = Path(output_file)
+    output_file.parent.mkdir(parents=True, exist_ok=True)
+    if not stage_rows:
+        with output_file.open("w") as output:
+            output.writelines(lines)
+        return
+
+    if not os.path.lexists(output_file):
+        # Generate on the destination filesystem and publish the complete file in one step.
+        with tempfile.TemporaryDirectory(dir=output_file.parent) as directory:
+            staged_path = Path(directory) / "rows"
+            with staged_path.open("w") as staged:
+                staged.writelines(lines)
+            try:
+                os.link(staged_path, output_file)
+                return
+            except OSError as error:
+                if error.errno not in (errno.EEXIST, errno.EOPNOTSUPP, errno.ENOSYS, errno.EPERM):
+                    raise
+                # Filesystems without hard links and targets created concurrently use normal
+                # open semantics, including following symlinks and retaining existing file modes.
+                with staged_path.open() as staged, output_file.open("w") as output:
+                    shutil.copyfileobj(staged, output)
+        return
+
+    # Preserve the existing inode, permissions, and links when overwriting a destination.
+    with tempfile.TemporaryFile(mode="w+") as staged:
+        staged.writelines(lines)
+        staged.seek(0)
+        with output_file.open("w") as output:
+            shutil.copyfileobj(staged, output)
