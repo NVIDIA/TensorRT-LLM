@@ -611,6 +611,23 @@ in the same order as the standard preparation path.
 Other architectures and shapes, vocabulary-sharded heads, attention-DP
 group-split heads, and builds that enable `FAST_MATH` use their existing paths.
 
+### Experimental multi-step DSpark CUDA graph
+
+Set `TRTLLM_DSPARK_MULTISTEP_GRAPH=1` to opt into eight-step DSpark decode on
+SM103 with DeepSeek-V4.1 Modeling V2. The default is `0`. The executor runs
+the first step normally and replays up to seven follow-up steps in one CUDA
+graph launch. Each follow-up uses the previous step's accepted tokens and
+drafts. The executor reserves KV capacity before launching the group and
+reclaims unused capacity when it reads the results.
+
+The graph is eligible for one active, non-streaming request with greedy
+sampling, EOS ignored, and no stop sequences. It requires tensor-parallel
+attention, KV cache manager V2, and the overlap scheduler. Requests that
+approach their token limit, cross a graph boundary, or cannot reserve the
+required capacity use the ordinary single-step path. All tensor-parallel
+ranks must agree before launching the follow-up graph. Look for the
+`DSpark multi-step CUDA graph launched` log message to confirm activation.
+
 ### Packed FP4 MLA wave planning
 
 `TRTLLM_FP4_MLA_PACKED_WAVE_PLAN=1` enables the optional wave-simulation

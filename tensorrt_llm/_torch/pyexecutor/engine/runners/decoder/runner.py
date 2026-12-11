@@ -397,7 +397,10 @@ class DecoderRunner(ScheduledModelRunner):
         self._inputs.attach_cuda_graph_runners(
             self._graphs.cuda_graph_runner, self._graphs.breakable_cuda_graph_runner
         )
-        self._metadata.keep_steady_growth_blocks = self._inputs.steady_decode_prepare_enabled
+        self._metadata.keep_steady_growth_blocks = (
+            self._inputs.steady_decode_prepare_enabled
+            and not self.runtime_hooks.multistep_decode_graph
+        )
         self._initialize_moe_workspace_reclaimer()
         # Read through the model's extra attrs by the MegaMoE route staging, which drops padding rows.
         self._live_row_word = engine_word(model, mapping)
@@ -651,6 +654,7 @@ class DecoderRunner(ScheduledModelRunner):
             private_metadata_buffers=self.runtime_hooks.skips_unchanged_metadata_uploads,
             prioritize_decode_graphs=self.runtime_hooks.prioritize_decode_graphs,
             stage_decode_inputs=self.runtime_hooks.stage_decode_inputs,
+            multistep_decode_graph=self.runtime_hooks.multistep_decode_graph,
             skip_adp_count_gather=self.runtime_hooks.skip_adp_count_gather,
             enable_in_graph_sampling=self._config.enable_in_graph_sampling,
             sampling_variants=None if sampling_variants is None else frozenset(sampling_variants),
@@ -784,6 +788,8 @@ class DecoderRunner(ScheduledModelRunner):
         is_dummy: bool,
     ) -> Any:
         scheduled_requests = forward_inputs.batch
+        if self.runtime_hooks.multistep_decode_graph and self.cuda_graph_runner is not None:
+            self.cuda_graph_runner.last_multistep_replay_key = None
         if (
             getattr(self._inputs, "_dspark_context_worker", False)
             and not is_dummy
@@ -1635,6 +1641,85 @@ class DecoderRunner(ScheduledModelRunner):
     def steady_mtp_reads_output_rows(self) -> bool:
         """Whether steady MTP graph prepare can read the previous step's output rows."""
         return self._graphs.enabled and self._inputs.steady_decode_prepare_enabled
+
+    def prepare_multistep_decode(
+        self, request: LlmRequest, outputs: dict[str, Any], followups: int
+    ):
+        """Prepare a single-request CUDA graph chain from this iteration's replay."""
+        from tensorrt_llm._torch.speculative.dspark_decode_graph import (
+            DecodeGraphInputs,
+            DecodeGraphOutputs,
+        )
+
+        graphs = self.cuda_graph_runner
+        steady = self._inputs._steady_mtp
+        record = steady.record if steady is not None else None
+        key = graphs.last_multistep_replay_key if graphs is not None else None
+        if (
+            key is None
+            or record is None
+            or record.request_ids != [request.py_request_id]
+            or record.num_padding
+            or key.draft_len != record.runtime_draft_len
+            or graphs.graph_metadata[key]["attn_metadata"] is not record.attn_metadata
+            or outputs.get("verify_lens") is not None
+        ):
+            return None
+        width = record.tokens_per_step
+        result = DecodeGraphOutputs(
+            tokens=outputs["new_tokens"].view(-1),
+            next_tokens=outputs["next_new_tokens"].view(-1),
+            draft_tokens=outputs["next_draft_tokens"].view(-1),
+            accepted=outputs["new_tokens_lens"].view(-1),
+        )
+        if (
+            result.tokens.numel() != width
+            or result.next_tokens.numel() != width
+            or result.draft_tokens.numel() != width - 1
+            or result.accepted.numel() != 1
+        ):
+            return None
+        positions = graphs.shared_static_tensors["position_ids"][0, :width]
+        bindings = DecodeGraphInputs(
+            input_ids=graphs.shared_static_tensors["input_ids"][:width],
+            draft_tokens=self._buffers.draft_tokens_cuda.view(-1)[: width - 1],
+            position_offsets=self._buffers.previous_pos_id_offsets_cuda[:width],
+            kv_offsets=self._buffers.previous_kv_lens_offsets_cuda[:1],
+        )
+        hook = graphs.fusible_engram_hook
+        plan = record.glue_plan
+        if (
+            hook is None
+            or isinstance(plan, bool)
+            or plan is None
+            or not hook.provider.decode_refresh_plan_current(plan)
+        ):
+            return None
+        hook_positions = graphs.pre_replay_hook_positions(width).view(-1)
+        launch = hook.provider.decode_refresh_launcher(plan, bindings.input_ids, hook_positions)
+
+        def refresh() -> None:
+            torch.add(positions, bindings.position_offsets, out=hook_positions)
+            launch()
+
+        tensors = (
+            bindings.input_ids,
+            bindings.draft_tokens,
+            bindings.position_offsets,
+            bindings.kv_offsets,
+            result.tokens,
+            result.next_tokens,
+            result.draft_tokens,
+            result.accepted,
+            positions,
+            hook_positions,
+            plan.rows,
+            plan.lookup,
+            plan.history,
+            plan.multipliers,
+            plan.hashes,
+        )
+        return graphs.prepare_multistep_chain(bindings, result, refresh, tensors, followups)
 
     @property
     def previous_request_ids(self):

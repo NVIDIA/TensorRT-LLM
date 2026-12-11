@@ -333,6 +333,8 @@ class RuntimeHooks:
     merge_tuned_tactics_across_ranks: bool = False
     # Opt into one-model MTP staging with graph padding and admissions.
     steady_decode_prepare: bool = False
+    # Opt into retaining a single-request decode graph for multi-step replay.
+    multistep_decode_graph: bool = False
     # Streaming: also emit a response on decoding iterations 2..N, so the first
     # counted text reaches the client one step after the first token instead of
     # one stream interval later (a reasoning parser holds a leading reasoning
