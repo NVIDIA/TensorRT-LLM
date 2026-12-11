@@ -32,6 +32,7 @@ from tensorrt_llm._torch.pyexecutor import _util
 from tensorrt_llm._torch.pyexecutor.disagg_gen_prefetch import (
     DEFAULT_DISAGG_GEN_PREFETCH_REQUESTS,
     DISAGG_GEN_PREFETCH_REQUESTS_ENV,
+    PREFETCH_ADP_ENV,
     PRIORITIZE_FIRST_TOKEN_ENV,
     get_disagg_gen_prefetch_requests,
     resolve_disagg_gen_prefetch_requests,
@@ -56,6 +57,7 @@ _ELIGIBLE = dict(is_disagg=True, enable_attention_dp=False, has_pp=False)
 @pytest.fixture(autouse=True)
 def _scheduler_option_unset(monkeypatch):
     monkeypatch.delenv(PRIORITIZE_FIRST_TOKEN_ENV, raising=False)
+    monkeypatch.delenv(PREFETCH_ADP_ENV, raising=False)
 
 
 @pytest.fixture
@@ -106,6 +108,31 @@ def test_resolve_ignores_unsupported_executors(prefetch_env, override):
     prefetch_env("2")
     kwargs = {**_ELIGIBLE, **override}
     assert resolve_disagg_gen_prefetch_requests(**kwargs) == 0
+
+
+@pytest.mark.parametrize("value", [None, "", "0", "true", "2"])
+def test_attention_dp_is_refused_without_the_opt_in(prefetch_env, monkeypatch, value):
+    prefetch_env("2")
+    if value is not None:
+        monkeypatch.setenv(PREFETCH_ADP_ENV, value)
+    assert resolve_disagg_gen_prefetch_requests(**{**_ELIGIBLE, "enable_attention_dp": True}) == 0
+
+
+def test_attention_dp_opt_in_gives_per_rank_seats(prefetch_env, monkeypatch):
+    monkeypatch.setenv(PREFETCH_ADP_ENV, "1")
+    prefetch_env("2")
+    assert resolve_disagg_gen_prefetch_requests(**{**_ELIGIBLE, "enable_attention_dp": True}) == 2
+    prefetch_env(None)
+    assert (
+        resolve_disagg_gen_prefetch_requests(**{**_ELIGIBLE, "enable_attention_dp": True})
+        == DEFAULT_DISAGG_GEN_PREFETCH_REQUESTS
+    )
+    # The other refusals still apply.
+    for override in ({"has_pp": True}, {"is_disagg": False}, {"kv_cache_manager_is_v2": False}):
+        kwargs = {**_ELIGIBLE, "enable_attention_dp": True, **override}
+        assert resolve_disagg_gen_prefetch_requests(**kwargs) == 0
+    monkeypatch.setenv(PRIORITIZE_FIRST_TOKEN_ENV, "1")
+    assert resolve_disagg_gen_prefetch_requests(**{**_ELIGIBLE, "enable_attention_dp": True}) == 0
 
 
 def test_resolve_gate(prefetch_env):
@@ -327,6 +354,12 @@ def test_admission_capacity_unchanged_without_the_attribute():
 def test_admission_capacity_ignores_prefetch_under_attention_dp():
     ex = _executor(2, prefetch=1, attention_dp=True)
     assert ex._get_request_admission_capacity() == 4 * 2
+
+
+def test_admission_capacity_counts_attention_dp_seats_per_rank():
+    ex = _executor(2, prefetch=1, attention_dp=True)
+    ex._adp_rank_request_cap = 3
+    assert ex._get_request_admission_capacity() == 4 * 3
 
 
 def _item(req_id, request_type, child_req_ids=None):

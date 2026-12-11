@@ -44,6 +44,8 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.subagent_idle_drop import (
     parse_triggers,
 )
 
+pytestmark = pytest.mark.cpu_only
+
 TPB = 32
 IDLE_S = 240.0
 
@@ -785,3 +787,62 @@ class TestParentResume:
         d.tracker.clear()
         assert d.tracker._children == {} and len(d.tracker._resumed) == 0
         assert d.tracker._parent_seen == {}
+
+
+class TestReattach:
+    """``reattach``: a chain whose pages came back in new pages (KV round trip land, keep_away_tail ``idle_drop``)."""
+
+    def test_absorbed_without_reordering(self) -> None:
+        d = Driver()
+        d.commit("a", 0, 100, 0.0)
+        d.commit("b", 0, 100, 1.0)
+        order = list(d.tracker._chains)
+        commit_time = d.tracker._chains["a"].commit_time
+        landed = FakeHandle("a@land", 6, d.log)
+        assert d.tracker.reattach("a", landed) == "absorbed"
+        assert ("absorb", "a#0<-a@land") in d.log and not landed.valid
+        assert list(d.tracker._chains) == order  # the same order on every stage
+        assert d.tracker._chains["a"].commit_time == commit_time
+        assert d.tracker.total_refs == 4 + 4 + 6
+        assert d.tracker.stats["reattached"] == 1
+        # The next demotion covers the landed pages as well.
+        d.tracker.apply(["a"])
+        assert ("demote", "a#0") in d.log and d.tracker.stats["blocks"] == 9
+
+    def test_demoted_while_away_is_demoted_at_once(self) -> None:
+        d = Driver()
+        d.commit("a", 0, 100, 0.0)
+        d.tracker.apply(["a"])  # the idle demotion fired while the chain was away
+        landed = FakeHandle("a@land", 6, d.log)
+        assert d.tracker.reattach("a", landed) == "demoted"
+        assert ("demote", "a@land") in d.log
+        s = d.tracker.stats
+        assert s["reattach_demoted"] == 1 and s["drops"] == 1 and s["blocks"] == 3 + 5
+        assert not d.tracker.is_tracked("a")
+
+    def test_untracked_only_releases(self) -> None:
+        d = Driver()
+        landed = FakeHandle("x@land", 3, d.log)
+        assert d.tracker.reattach("x", landed) == "untracked"
+        assert ("release", "x@land") in d.log
+        assert d.tracker.stats["reattach_untracked"] == 1
+
+    def test_errors_release_the_handle(self) -> None:
+        d = Driver()
+        d.commit("a", 0, 100, 0.0)
+        d.handles[0].fail = "absorb"
+        landed = FakeHandle("a@land", 2, d.log)
+        assert d.tracker.reattach("a", landed) == "error"
+        assert ("release", "a@land") in d.log and d.tracker.stats["plan_errors"] == 1
+        d.tracker.apply(["a"])
+        bad = FakeHandle("a@land2", 2, d.log)
+        bad.fail = "demote"
+        assert d.tracker.reattach("a", bad) == "error"
+        assert d.tracker.stats["drop_errors"] == 1 and ("release", "a@land2") in d.log
+
+    def test_stats_line_shows_reattach_only_once_used(self) -> None:
+        d = Driver()
+        d.commit("a", 0, 100, 0.0)
+        assert "reattached=" not in d.tracker.format_stats()
+        d.tracker.reattach("a", FakeHandle("a@land", 1, d.log))
+        assert "reattached=1 reattach_demoted=0 reattach_untracked=0" in d.tracker.format_stats()

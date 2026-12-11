@@ -523,7 +523,13 @@ class MultiRequestPrepAppendAttention:
         if not (
             _dense.TEP8_WIDE64_PREP_FOLD
             and _dense.TEP8_WIDE64_WIDE_2CTA
-            and _dense.TEP8_WIDE64_MAX_ROWS < rows <= _dense.TEP8_WIDE64_WIDE_MAX_ROWS
+            and (
+                _dense.TEP8_WIDE64_MAX_ROWS
+                if not getattr(_dense, "AD_FA_PREPFOLD", False)
+                else _dense.TEP8_WIDE64_MIN_ROWS - 1  # the fold also covers 33..64-row steps
+            )
+            < rows
+            <= _dense.TEP8_WIDE64_WIDE_MAX_ROWS
             # The fold's epilogue covers one 128-token tile; wider QKV calls run unfolded.
             and rows <= _dense.TEP8_WIDE64_PREP_FOLD_MAX_ROWS
         ):

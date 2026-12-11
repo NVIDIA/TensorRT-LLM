@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""The pipeline-parallel micro-batch ring and its depth (synchronous relay).
+"""The pipeline-parallel micro-batch ring with ``TLLM_PP_RING_DEPTH`` (synchronous relay).
 
 The multi-rank tests run the real ``PyExecutor._executor_loop_pp`` on ``pp_size``
 threads, one executor per rank, with an MPI stand-in whose ``isend_object`` completes
@@ -31,10 +31,11 @@ import torch
 
 from tensorrt_llm._torch.pyexecutor import py_executor as py_executor_module
 from tensorrt_llm._torch.pyexecutor.pp_ring import (
-    DISAGG_RING_DEPTH,
+    PP_RING_DEPTH_ENV,
     executed_microbatch_offset,
     last_rank_due_relay_slot,
     relay_lag,
+    requested_pp_ring_depth,
     resolve_num_micro_batches,
 )
 from tensorrt_llm._torch.pyexecutor.pp_stage_agree import PPStageAgreement, probe_lag
@@ -50,34 +51,22 @@ _POLL_S = 0.05
 # --------------------------------------------------------------------------- resolution
 
 
-def ring_slots(pp_size: int, ring_depth: Optional[int]) -> int:
-    """Slots of a ring ``ring_depth`` deep (``None``: the default ring of ``pp_size`` slots).
-
-    The loop runs any depth of at least ``pp_size``; a disaggregated server uses
-    ``max(pp_size, DISAGG_RING_DEPTH)`` (``resolve_num_micro_batches``), the harness
-    below also runs the depths in between.
-    """
-    depth = pp_size if ring_depth is None else int(ring_depth)
-    assert depth >= pp_size
-    return depth
-
-
 @pytest.mark.parametrize("pp_size", [1, 2, 4, 8])
-def test_aggregated_executor_keeps_the_default_ring(pp_size):
-    assert resolve_num_micro_batches(pp_size, False, MIN_ASYNC) == pp_size
-    assert resolve_num_micro_batches(pp_size, True, MIN_ASYNC) == max(pp_size, MIN_ASYNC)
-    assert resolve_num_micro_batches(pp_size, False, MIN_ASYNC, disaggregated=False) == pp_size
+def test_unset_knob_keeps_the_default_ring(pp_size):
+    assert resolve_num_micro_batches(pp_size, False, MIN_ASYNC, {}) == pp_size
+    assert resolve_num_micro_batches(pp_size, True, MIN_ASYNC, {}) == max(pp_size, MIN_ASYNC)
+    assert resolve_num_micro_batches(pp_size, False, MIN_ASYNC, {PP_RING_DEPTH_ENV: ""}) == pp_size
 
 
 @pytest.mark.parametrize("pp_size", [2, 3, 4, 8])
 def test_default_offsets_equal_the_stock_expressions(pp_size):
-    """Off a disaggregated server every offset is the one the loop computed before."""
+    """With the knob unset every offset is the one the loop computed before the knob."""
     for async_relay in (False, True):
-        n = resolve_num_micro_batches(pp_size, async_relay, MIN_ASYNC)
+        n = resolve_num_micro_batches(pp_size, async_relay, MIN_ASYNC, {})
         lag = relay_lag(pp_size, n, async_relay)
         assert executed_microbatch_offset(True, lag) == -1
         assert executed_microbatch_offset(False, lag) == 1 - pp_size
-    n = resolve_num_micro_batches(pp_size, False, MIN_ASYNC)
+    n = resolve_num_micro_batches(pp_size, False, MIN_ASYNC, {})
     for microbatch_id in range(n):
         assert (
             last_rank_due_relay_slot(microbatch_id, relay_lag(pp_size, n, False), n)
@@ -85,18 +74,28 @@ def test_default_offsets_equal_the_stock_expressions(pp_size):
         )
 
 
-def test_disaggregated_ring_is_used_by_the_synchronous_relay_only():
-    assert DISAGG_RING_DEPTH == 8
-    assert resolve_num_micro_batches(4, False, MIN_ASYNC, disaggregated=True) == 8
+def test_ring_depth_is_used_by_the_synchronous_relay_only():
+    env = {PP_RING_DEPTH_ENV: "8"}
+    assert resolve_num_micro_batches(4, False, MIN_ASYNC, env) == 8
     assert relay_lag(4, 8, False) == 8
     assert executed_microbatch_offset(False, 8) == -7
     # The asynchronous relay keeps its window and its pp_size lag.
-    assert resolve_num_micro_batches(4, True, MIN_ASYNC, disaggregated=True) == MIN_ASYNC
+    assert resolve_num_micro_batches(4, True, MIN_ASYNC, env) == MIN_ASYNC
     assert relay_lag(4, MIN_ASYNC, True) == 4
-    # A non-PP executor keeps its one slot.
-    assert resolve_num_micro_batches(1, False, MIN_ASYNC, disaggregated=True) == 1
-    # A pipeline deeper than the disaggregated depth keeps one slot per stage.
-    assert resolve_num_micro_batches(16, False, MIN_ASYNC, disaggregated=True) == 16
+    # A non-PP executor ignores the knob.
+    assert resolve_num_micro_batches(1, False, MIN_ASYNC, env) == 1
+    assert resolve_num_micro_batches(4, False, MIN_ASYNC, {PP_RING_DEPTH_ENV: "4"}) == 4
+
+
+@pytest.mark.parametrize("raw", ["0", "-2", "eight", "2.5"])
+def test_invalid_ring_depth_is_refused(raw):
+    with pytest.raises(ValueError):
+        requested_pp_ring_depth({PP_RING_DEPTH_ENV: raw})
+
+
+def test_ring_shallower_than_the_pipeline_is_refused():
+    with pytest.raises(ValueError, match="smaller than pipeline_parallel_size"):
+        resolve_num_micro_batches(4, False, MIN_ASYNC, {PP_RING_DEPTH_ENV: "3"})
 
 
 # --------------------------------------------------------------------------- MPI stand-in
@@ -524,10 +523,10 @@ class _Executor(PyExecutor):
 
 
 def _make_executor(world, rank, num_micro_batches, prompts, token_budget, gpu, log, adopt=True):
-    """One PP rank. ``adopt``: the leader-batch adoption, with a follower pass
-    that schedules nothing, so only adoption sizes the follower's chunks.
-    Otherwise there is no adoption and the follower's own pass sizes them, as
-    the first rank's pass does (identical pools)."""
+    """One PP rank. ``adopt``: TLLM_PP_ADOPT_LEADER_SCHEDULE=1, with a follower
+    pass that schedules nothing, so only adoption sizes the follower's chunks.
+    Otherwise the knob is unset and the follower's own pass sizes them, as the
+    first rank's pass does (identical pools)."""
     exe = object.__new__(_Executor)
     exe.dist = _Dist(world, rank)
     exe.device_id = 0
@@ -560,7 +559,7 @@ def _make_executor(world, rank, num_micro_batches, prompts, token_budget, gpu, l
         )
 
     def _adopt(req, size):
-        assert adopt, "adoption ran without the leader-batch adoption"
+        assert adopt, "adoption ran with the knob unset"
         req.context_chunk_size = size
         return True
 
@@ -586,7 +585,7 @@ def _make_executor(world, rank, num_micro_batches, prompts, token_budget, gpu, l
 
 def _run_pipeline(
     pp_size,
-    ring_depth,
+    ring_env,
     prompts,
     token_budget,
     buffered,
@@ -599,7 +598,7 @@ def _run_pipeline(
     monkeypatch.setattr(torch.cuda, "set_device", lambda device: None)
     monkeypatch.setattr(py_executor_module, "CUASSERT", lambda result: result)
     monkeypatch.setattr(py_executor_module, "cudart", MagicMock())
-    num_micro_batches = ring_slots(pp_size, ring_depth)
+    num_micro_batches = resolve_num_micro_batches(pp_size, False, MIN_ASYNC, ring_env)
     world = _World(pp_size, eager_mpi)
     log = _Log(pp_size)
     links = [_Link(buffered, capacity) for _ in range(pp_size - 1)]
@@ -673,6 +672,7 @@ def test_real_loop_runs_every_chunk_on_every_stage_in_order(
     pp_size = 4
     prompts = [3 * 64 + 10, 64, 5 * 64, 2 * 64 + 1, 7 * 64]
     token_budget = 64
+    env = {} if ring_depth is None else {PP_RING_DEPTH_ENV: str(ring_depth)}
     rng = random.Random(ring_depth or 0)
     costs = {}
 
@@ -683,7 +683,7 @@ def test_real_loop_runs_every_chunk_on_every_stage_in_order(
 
     executors, log, _, n = _run_pipeline(
         pp_size,
-        ring_depth,
+        env,
         prompts,
         token_budget,
         buffered,
@@ -696,8 +696,8 @@ def test_real_loop_runs_every_chunk_on_every_stage_in_order(
     expected = _expected_chunks(prompts, token_budget)
     for rank in range(pp_size):
         # Every stage ran exactly the first rank's chunks, micro-batch by micro-batch
-        # (sized by the follower adoption, or by the follower's own pass without
-        # it), and each request's chunks in order.
+        # (sized by the follower adoption, or by the follower's own pass with the
+        # knob unset), and each request's chunks in order.
         ran = iter(log.chunks[rank])
         assert [sorted(next(ran) for _ in batch) for batch in expected] == [
             sorted(batch) for batch in expected
@@ -722,7 +722,7 @@ def test_non_final_chunks_of_different_requests_overlap_across_stages(monkeypatc
     pp_size = 4
     prompts = [96, 96, 96, 96]
     executors, log, _, _ = _run_pipeline(
-        pp_size, 8, prompts, 48, True, 2, lambda mb: 0.003, monkeypatch
+        pp_size, {PP_RING_DEPTH_ENV: "8"}, prompts, 48, True, 2, lambda mb: 0.003, monkeypatch
     )
     expected = _expected_chunks(prompts, 48)
     # FCFS gives each micro-batch one 48-token chunk; requests follow one another in
@@ -746,6 +746,7 @@ def test_real_loop_other_pipeline_depths(
     """pp 2 and 3 (the second-last rank is the first rank at pp 2) with deeper rings."""
     prompts = [3 * 64 + 10, 64, 5 * 64, 2 * 64 + 1]
     token_budget = 64
+    env = {} if ring_depth is None else {PP_RING_DEPTH_ENV: str(ring_depth)}
     rng = random.Random(pp_size * 10 + (ring_depth or 0))
     costs = {}
 
@@ -756,7 +757,7 @@ def test_real_loop_other_pipeline_depths(
 
     executors, log, _, n = _run_pipeline(
         pp_size,
-        ring_depth,
+        env,
         prompts,
         token_budget,
         buffered,
@@ -807,6 +808,7 @@ def test_real_loop_with_idle_gaps_between_bursts(ring_depth, eager_mpi, adopt, m
     pp_size = 4
     prompts = [128, 64, 192, 64, 128, 64]
     release = {0: 0, 1: 0, 2: 12, 3: 13, 4: 30, 5: 31}
+    env = {} if ring_depth is None else {PP_RING_DEPTH_ENV: str(ring_depth)}
     original = _make_executor
 
     def make_gated(*args, **kwargs):
@@ -818,7 +820,7 @@ def test_real_loop_with_idle_gaps_between_bursts(ring_depth, eager_mpi, adopt, m
     monkeypatch.setattr(sys.modules[__name__], "_make_executor", make_gated)
     executors, log, _, _ = _run_pipeline(
         pp_size,
-        ring_depth,
+        env,
         prompts,
         64,
         True,
@@ -848,7 +850,7 @@ def test_real_loop_with_idle_gaps_between_bursts(ring_depth, eager_mpi, adopt, m
 
 class _AgreeingExecutor(_Executor):
     """First-rank FCFS scheduling that skips the first chunks the PP stage
-    agreement holds until every stage reported them."""
+    agreement (``TLLM_PP_STAGE_AGREE=1``) holds until every stage reported them."""
 
     def _schedule(self):
         batch = ScheduledRequests()
@@ -901,7 +903,8 @@ def test_real_loop_with_the_stage_agreement_exchange(pp_size, ring_depth, eager_
     matched, and the first rank admits each first chunk only after the reports."""
     prompts = [3 * 64 + 10, 64, 5 * 64, 2 * 64 + 1]
     token_budget = 64
-    num_micro_batches = ring_slots(pp_size, ring_depth)
+    env = {} if ring_depth is None else {PP_RING_DEPTH_ENV: str(ring_depth)}
+    num_micro_batches = resolve_num_micro_batches(pp_size, False, MIN_ASYNC, env)
     lag = probe_lag(relay_lag(pp_size, num_micro_batches, False))
     original = _make_executor
 
@@ -922,7 +925,7 @@ def test_real_loop_with_the_stage_agreement_exchange(pp_size, ring_depth, eager_
     monkeypatch.setattr(sys.modules[__name__], "_make_executor", make_agreeing)
     executors, log, _, n = _run_pipeline(
         pp_size,
-        ring_depth,
+        env,
         prompts,
         token_budget,
         True,
@@ -1042,7 +1045,8 @@ def test_real_loop_gives_reservations_back_under_page_pressure(
     iteration's pass."""
     prompts = [3 * 64 + 10, 64, 5 * 64, 2 * 64 + 1, 64 + 7]
     token_budget = 64
-    num_micro_batches = ring_slots(pp_size, ring_depth)
+    env = {} if ring_depth is None else {PP_RING_DEPTH_ENV: str(ring_depth)}
+    num_micro_batches = resolve_num_micro_batches(pp_size, False, MIN_ASYNC, env)
     lag = probe_lag(relay_lag(pp_size, num_micro_batches, False))
     leader_log = {}
     adoptions = []
@@ -1079,7 +1083,7 @@ def test_real_loop_gives_reservations_back_under_page_pressure(
     monkeypatch.setattr(sys.modules[__name__], "_make_executor", make_pressured)
     executors, log, _, n = _run_pipeline(
         pp_size,
-        ring_depth,
+        env,
         prompts,
         token_budget,
         True,
@@ -1117,9 +1121,10 @@ def test_real_loop_takes_its_offsets_from_the_ring_helpers(ring_depth, monkeypat
     """The PP loop places executed micro-batches and the relay through the
     ``pp_ring`` helpers: every non-last stage's executed slot is the one
     ``executed_microbatch_offset`` gives for ``relay_lag`` of its ring, and the
-    last stage's due relay slot is ``last_rank_due_relay_slot``. On the default
-    ring these are the stock ``1 - pp_size`` offset and slot."""
+    last stage's due relay slot is ``last_rank_due_relay_slot``. With the knob
+    unset these are the stock ``1 - pp_size`` offset and slot."""
     pp_size = 4
+    env = {} if ring_depth is None else {PP_RING_DEPTH_ENV: str(ring_depth)}
     lags, offsets, due = [], [], []
 
     def spy_lag(*args):
@@ -1141,7 +1146,7 @@ def test_real_loop_takes_its_offsets_from_the_ring_helpers(ring_depth, monkeypat
     monkeypatch.setattr(py_executor_module, "executed_microbatch_offset", spy_offset)
     monkeypatch.setattr(py_executor_module, "last_rank_due_relay_slot", spy_due)
     _, _, _, n = _run_pipeline(
-        pp_size, ring_depth, [3 * 64, 2 * 64, 64], 64, False, 2, lambda mb: 0.001, monkeypatch
+        pp_size, env, [3 * 64, 2 * 64, 64], 64, False, 2, lambda mb: 0.001, monkeypatch
     )
     assert n == (ring_depth or pp_size)
     assert lags and offsets

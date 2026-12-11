@@ -2147,3 +2147,122 @@ def test_worker_reports_how_far_the_store_holds_full_attention_only_under_window
             hit = worker.find_prefix_hit(hashes, 0, rewind_tokens=TOKENS_PER_BLOCK)
             assert hit == PrefixHit(7, {1: window_from})
             assert hit.full_blocks == want
+
+
+# ---- SWA window anchors (TRTLLM_MOONCAKE_STORE_WINDOW_ANCHOR_TOKENS) ----
+
+
+def anchored_prompt(scheduler, blocks=8, chunk_blocks=4):
+    """A cold prompt in chunks of `chunk_blocks`; returns each iteration's metadata."""
+    tokens = list(range(blocks * TOKENS_PER_BLOCK))
+    request = make_context_request(1, tokens, last_chunk=False)
+    request.context_chunk_size = chunk_blocks * TOKENS_PER_BLOCK
+    scheduler.get_num_new_matched_tokens(request, 0)
+    metas = []
+    for chunk in range(blocks // chunk_blocks):
+        lo, hi = chunk * chunk_blocks, (chunk + 1) * chunk_blocks
+        full, window = list(range(10 + lo, 10 + hi)), list(range(20 + lo, 20 + hi))
+        request.context_current_position = lo * TOKENS_PER_BLOCK
+        request.is_last_context_chunk = hi == blocks
+        data = window_data(1, tokens if chunk == 0 else [], full, window, lo * TOKENS_PER_BLOCK)
+        output = (
+            SchedulerOutput(new_requests=[data])
+            if chunk == 0
+            else SchedulerOutput(cached_requests=[data])
+        )
+        metas.append(scheduler.build_connector_meta(output))
+    return metas
+
+
+def test_scheduler_window_anchors_are_off_by_default(store_config):
+    first, last = anchored_prompt(make_window_scheduler(store_config))
+    assert pages_of(first.saves[0], 1) == []
+    assert pages_of(last.saves[0], 1) == [26, 27]
+
+
+def test_scheduler_saves_a_window_anchor_at_a_chunk_boundary(store_config, monkeypatch):
+    """With anchors on, a chunk that ends a block-aligned span of at least the spacing saves the window it ends with,
+    exactly the pages a prompt ending there would save, after the chunk's full-attention blocks."""
+    monkeypatch.setenv(worker_module.WINDOW_ANCHOR_TOKENS_ENV, str(4 * TOKENS_PER_BLOCK))
+    first, last = anchored_prompt(make_window_scheduler(store_config))
+    (saves,) = first.saves
+    assert pages_of(saves, 0) == [10, 11, 12, 13]
+    # The window reads the blocks overlapping the last WINDOW tokens before block 4: blocks 2 and 3.
+    assert pages_of(saves, 1) == [22, 23]
+    assert saves.pages[-1].layer_group_id == 1
+    # The prompt end still saves its own window, and only once.
+    assert pages_of(last.saves[0], 1) == [26, 27]
+
+
+def test_scheduler_window_anchors_respect_the_spacing(store_config, monkeypatch):
+    monkeypatch.setenv(worker_module.WINDOW_ANCHOR_TOKENS_ENV, str(8 * TOKENS_PER_BLOCK))
+    metas = anchored_prompt(make_window_scheduler(store_config), blocks=12, chunk_blocks=4)
+    # Spacing of 8 blocks: no anchor at block 4, one at block 8, then the prompt end at 12.
+    assert [pages_of(meta.saves[0], 1) for meta in metas] == [[], [26, 27], [30, 31]]
+
+
+def test_scheduler_window_anchor_needs_a_block_aligned_chunk_end(store_config, monkeypatch):
+    monkeypatch.setenv(worker_module.WINDOW_ANCHOR_TOKENS_ENV, str(TOKENS_PER_BLOCK))
+    scheduler = make_window_scheduler(store_config)
+    tokens = list(range(8 * TOKENS_PER_BLOCK))
+    request = make_context_request(1, tokens, last_chunk=False)
+    request.context_chunk_size = 4 * TOKENS_PER_BLOCK - 1
+    scheduler.get_num_new_matched_tokens(request, 0)
+    meta = scheduler.build_connector_meta(
+        SchedulerOutput(new_requests=[window_data(1, tokens, [10, 11, 12, 13], [20, 21, 22, 23])])
+    )
+    assert pages_of(meta.saves[0], 1) == []
+
+
+def test_worker_resumes_at_a_window_anchor_inside_an_earlier_prompt(store_config, fake_store):
+    """A prompt that diverges inside an earlier one resumes at the anchor below the divergence, not from scratch."""
+    with make_worker(fake_store, layout=make_window_layout(num_slots=32)) as worker:
+        shared = [bytes([index]) * 16 for index in range(12)]
+        for block_hash in shared:
+            fake_store.objects.add(worker._namespaces[0].key(block_hash))
+        # The earlier prompt (12 blocks) stored its prompt-end window at block 12 and a window anchor at block 4.
+        store_window(fake_store, worker, shared, 12)
+        anchor_from = store_window(fake_store, worker, shared, 4)
+        # The new prompt shares 6 blocks, then diverges: no stored window within the rewind of block 6.
+        query = shared[:6] + [bytes([200 + index]) * 16 for index in range(6)]
+        assert worker.find_prefix_hit(query, 0, rewind_tokens=TOKENS_PER_BLOCK) == PrefixHit(
+            4, {1: anchor_from}
+        )
+        # Without the anchor the same lookup finds no complete window and resumes nowhere.
+        fake_store.objects -= {worker._namespaces[1].key(block_hash) for block_hash in shared[:4]}
+        assert worker.find_prefix_hit(query, 0, rewind_tokens=TOKENS_PER_BLOCK).blocks == 0
+
+
+# ---- [MCLK] per-lookup log (TRTLLM_MC_LOOKUP_LOG; logging only, default off) ----
+
+
+def _mclk_lines(monkeypatch):
+    lines = []
+    monkeypatch.setattr(
+        scheduler_module.logger, "info", lambda message, *a, **k: lines.append(str(message))
+    )
+    return lines
+
+
+def test_scheduler_lookup_log_is_off_by_default(store_config, monkeypatch):
+    lines = _mclk_lines(monkeypatch)
+    scheduler = make_scheduler(store_config, hit_blocks=1)
+    scheduler.get_num_new_matched_tokens(make_request(7, list(range(3 * TOKENS_PER_BLOCK))), 0)
+    assert not [line for line in lines if "[MCLK]" in line]
+
+
+def test_scheduler_lookup_log_names_the_outcome_and_changes_no_offer(store_config, monkeypatch):
+    lines = _mclk_lines(monkeypatch)
+    prompt = list(range(3 * TOKENS_PER_BLOCK))
+    scheduler = make_scheduler(store_config, hit_blocks=1)
+    base = scheduler.get_num_new_matched_tokens(make_request(8, prompt), 0)
+    monkeypatch.setattr(scheduler_module, "_MC_LOOKUP_LOG", True)
+    scheduler = make_scheduler(store_config, hit_blocks=1)
+    logged = scheduler.get_num_new_matched_tokens(make_request(9, prompt), 0)
+    assert logged == base  # logging only
+    scheduler.get_num_new_matched_tokens(make_request(10, prompt), TOKENS_PER_BLOCK + 1)
+    mclk = [line for line in lines if "[MCLK]" in line]
+    assert len(mclk) == 2
+    assert "req=9 call=1" in mclk[0] and f"n={len(prompt)} gpu=0" in mclk[0] and "hit=1" in mclk[0]
+    assert "req=10" in mclk[1] and "outcome=partial_block" in mclk[1]
+    assert all(" fp=" in line for line in mclk)

@@ -31,7 +31,6 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from tensorrt_llm._torch.disaggregation import pp_dflash_context
 from tensorrt_llm._torch.disaggregation.resource.kv_extractor import build_page_table_from_manager
 from tensorrt_llm._torch.pyexecutor.kv_cache import kv_cache_manager_v2 as kv_cache_v2_module
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
@@ -46,7 +45,7 @@ from tensorrt_llm.llmapi.llm_args import DFlashDecodingConfig, KvCacheConfig
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.runtime.kv_cache_manager_v2 import BufferConfig
 
-_FP8_KNOB = "TRTLLM_DFLASH_FP8_DRAFT_KV"
+_KNOB = "TRTLLM_PP_DFLASH_CONTEXT"
 TARGET_LAYERS = 62
 DRAFT_LAYERS = 5
 DRAFT_IDS = list(range(TARGET_LAYERS, TARGET_LAYERS + DRAFT_LAYERS))
@@ -78,12 +77,6 @@ class _OneProcessGroup:
     @staticmethod
     def allgather(value):
         return [value]
-
-
-@pytest.fixture(autouse=True)
-def _fp8_draft_kv_requested(monkeypatch):
-    # The FP8 draft layers keep a pool of their own only under the knob.
-    monkeypatch.setenv(_FP8_KNOB, "1")
 
 
 @pytest.fixture
@@ -186,9 +179,10 @@ def _group(manager, layer: int):
 
 @pytest.mark.parametrize("layout", list(_LAYOUTS))
 def test_fp8_draft_layers_change_only_the_draft_pool(monkeypatch, one_process, layout):
-    # The context stage is a stage of a pipeline-parallel DFlash context server
-    # (what its model construction records); the other layouts are not.
-    monkeypatch.setattr(pp_dflash_context, "_pp_dflash_context_server", layout == "ctx_stage3")
+    if layout == "ctx_stage3":
+        monkeypatch.setenv(_KNOB, "1")
+    else:
+        monkeypatch.delenv(_KNOB, raising=False)
     target_layers, _, tp = _LAYOUTS[layout]
     bf16 = _manager(layout, DataType.BF16)
     fp8 = _manager(layout, DataType.FP8)
@@ -220,9 +214,10 @@ def test_fp8_draft_layers_change_only_the_draft_pool(monkeypatch, one_process, l
 
 @pytest.mark.parametrize("layout", list(_LAYOUTS))
 def test_fp8_draft_layers_get_transfer_views_of_their_own(monkeypatch, one_process, layout):
-    # The context stage is a stage of a pipeline-parallel DFlash context server
-    # (what its model construction records); the other layouts are not.
-    monkeypatch.setattr(pp_dflash_context, "_pp_dflash_context_server", layout == "ctx_stage3")
+    if layout == "ctx_stage3":
+        monkeypatch.setenv(_KNOB, "1")
+    else:
+        monkeypatch.delenv(_KNOB, raising=False)
     _, _, tp = _LAYOUTS[layout]
     manager = _manager(layout, DataType.FP8)
     try:

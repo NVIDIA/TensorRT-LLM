@@ -14,9 +14,10 @@
 # limitations under the License.
 """Admission back-pressure of a pipeline-parallel DFlash context server in the real PP loop.
 
-The real ``PyExecutor._executor_loop_pp`` with the stage agreement on the
-threaded loop harness of ``test_pp_ring_depth.py``, with the admission ledger
-of a pipeline-parallel DFlash context server (``pp_admission.py``). Stand-in: a block pool
+The real ``PyExecutor._executor_loop_pp`` with the stage agreement
+(``TLLM_PP_STAGE_AGREE=1``) on the threaded loop harness of
+``test_pp_ring_depth.py``, with the admission ledger on
+(``TRTLLM_PP_DFLASH_CONTEXT=1``, ``pp_admission.py``). Stand-in: a block pool
 per stage in which a running prompt holds all of its blocks from its first
 chunk to its last; the last stage's pool fits only about one prompt, the first
 rank's all of them.
@@ -24,8 +25,8 @@ rank's all of them.
 Checked: the followers' reports carry their pool snapshots on the existing
 report message (every message matched); the first rank holds new prompts
 back until the last stage has room, so no follower ever fails to allocate a
-chunk it adopts; every stage runs the same chunks; every prompt finishes. On
-any other server nothing changes: no snapshot rides on the reports and nothing
+chunk it adopts; every stage runs the same chunks; every prompt finishes. With
+the switch unset nothing changes: no snapshot rides on the reports and nothing
 is held.
 """
 
@@ -35,8 +36,7 @@ import types
 import pytest
 import test_pp_ring_depth as ring
 
-from tensorrt_llm._torch.disaggregation import pp_dflash_context
-from tensorrt_llm._torch.pyexecutor import py_executor as py_executor_module
+from tensorrt_llm._torch.disaggregation.pp_dflash_context import PP_DFLASH_CONTEXT_ENV
 from tensorrt_llm._torch.pyexecutor.pp_admission import (
     ADMISSION_REPORT_KEY,
     Constraint,
@@ -45,7 +45,7 @@ from tensorrt_llm._torch.pyexecutor.pp_admission import (
     blocks_for,
 )
 from tensorrt_llm._torch.pyexecutor.pp_ctx_diag import PPCtxDiag
-from tensorrt_llm._torch.pyexecutor.pp_stage_agree import PPStageAgreement
+from tensorrt_llm._torch.pyexecutor.pp_stage_agree import PP_STAGE_AGREE_ENV, PPStageAgreement
 from tensorrt_llm._torch.pyexecutor.pp_utils import PPCommTag
 from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
 from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
@@ -151,7 +151,8 @@ def _run(
     reuse_enabled=True,
     ctx_diag=False,
 ):
-    num_micro_batches = ring.ring_slots(pp_size, ring_depth)
+    env = {} if ring_depth is None else {ring.PP_RING_DEPTH_ENV: str(ring_depth)}
+    num_micro_batches = ring.resolve_num_micro_batches(pp_size, False, ring.MIN_ASYNC, env)
     lag = ring.probe_lag(ring.relay_lag(pp_size, num_micro_batches, False))
     reports = []
     adoptions = []
@@ -203,15 +204,7 @@ def _run(
 
     monkeypatch.setattr(ring, "_make_executor", make)
     executors, log, _, n = ring._run_pipeline(
-        pp_size,
-        ring_depth,
-        PROMPTS,
-        64,
-        True,
-        2,
-        lambda mb: 0.002,
-        monkeypatch,
-        eager_mpi=eager_mpi,
+        pp_size, env, PROMPTS, 64, True, 2, lambda mb: 0.002, monkeypatch, eager_mpi=eager_mpi
     )
     return executors, log, reports, adoptions, held_log, n
 
@@ -275,7 +268,7 @@ def test_the_context_counters_count_every_iteration_the_first_rank_held(pp_size,
 
 
 @pytest.mark.parametrize("pp_size", [2, 4])
-def test_other_server_sends_no_snapshot_and_holds_nothing(pp_size, monkeypatch):
+def test_switch_unset_sends_no_snapshot_and_holds_nothing(pp_size, monkeypatch):
     """With block reuse on the reports still flow, without the snapshot."""
     largest = max(blocks_for(p, TPB) for p in PROMPTS)
     capacities = [10 * largest] * pp_size
@@ -291,8 +284,8 @@ def test_other_server_sends_no_snapshot_and_holds_nothing(pp_size, monkeypatch):
 
 
 @pytest.mark.parametrize("pp_size", [2, 4])
-def test_other_server_without_reuse_exchanges_no_reports(pp_size, monkeypatch):
-    """Without block reuse or the admission ledger no report is exchanged at all."""
+def test_switch_and_reuse_off_exchange_no_reports(pp_size, monkeypatch):
+    """With block reuse and the switch both off no report is exchanged at all."""
     largest = max(blocks_for(p, TPB) for p in PROMPTS)
     capacities = [10 * largest] * pp_size
     executors, log, reports, _, held_log, _ = _run(
@@ -319,23 +312,22 @@ def _bare_executor(pp_size, agreement, manager, max_num_tokens=8192):
     return exe
 
 
-def test_construction_follows_the_server(monkeypatch):
+def test_construction_follows_the_switch(monkeypatch):
     agreement = PPStageAgreement(0, 4, 3, reuse_enabled=True)
     pool = _BlockPool(10)
-    # Not a pipeline-parallel DFlash context server: no ledger.
-    monkeypatch.setattr(pp_dflash_context, "_pp_dflash_context_server", False)
+    monkeypatch.delenv(PP_DFLASH_CONTEXT_ENV, raising=False)
     assert _bare_executor(4, agreement, pool)._create_pp_admission() is None
-    monkeypatch.setattr(pp_dflash_context, "_pp_dflash_context_server", True)
+    monkeypatch.setenv(PP_DFLASH_CONTEXT_ENV, "1")
     assert _bare_executor(1, None, pool)._create_pp_admission() is None
     # Without the stage agreement there are no reports to carry the snapshots.
     assert _bare_executor(4, None, pool)._create_pp_admission() is None
     ledger = _bare_executor(4, agreement, pool)._create_pp_admission()
     assert isinstance(ledger, PPAdmissionLedger) and ledger.max_chunk_tokens == 8192
-    # KV cache managers that cannot report their pools: no back-pressure, logged.
-    infos = []
-    monkeypatch.setattr(py_executor_module.logger, "info", infos.append)
-    assert _bare_executor(4, agreement, object())._create_pp_admission() is None
-    assert any("report their" in line for line in infos)
+    with pytest.raises(ValueError, match="report their pools"):
+        _bare_executor(4, agreement, object())._create_pp_admission()
+    monkeypatch.setenv(PP_DFLASH_CONTEXT_ENV, "0")
+    assert _bare_executor(4, agreement, pool)._create_pp_admission() is None
+    assert PP_STAGE_AGREE_ENV == "TLLM_PP_STAGE_AGREE"
 
 
 def test_class_defaults_keep_the_pass_unchanged():

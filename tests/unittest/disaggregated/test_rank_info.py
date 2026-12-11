@@ -256,3 +256,23 @@ def test_rank_info_from_bytes_defaults_missing_draft_layer_count() -> None:
     del payload["num_draft_layers"]
 
     assert RankInfo.from_bytes(msgpack.packb(payload)).num_draft_layers == 0
+
+
+def test_rank_info_round_trip_return_is_sent_only_when_set():
+    kw = dict(
+        instance_name="ctx_0",
+        instance_rank=0,
+        tp_size=1,
+        tp_rank=0,
+        pp_size=1,
+        pp_rank=0,
+        layer_num_per_pp=[32],
+        sender_endpoints=["tcp://10.0.0.1:5000"],
+        self_endpoint="tcp://10.0.0.1:5001",
+        transfer_engine_info=b"",
+    )
+    plain = RankInfo(**kw)
+    assert "round_trip_return" not in msgpack.unpackb(plain.to_bytes(), strict_map_key=False)
+    assert RankInfo.from_bytes(plain.to_bytes()).round_trip_return is None
+    kv_round_trip = RankInfo(**kw, round_trip_return="return_path")
+    assert RankInfo.from_bytes(kv_round_trip.to_bytes()).round_trip_return == "return_path"

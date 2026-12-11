@@ -59,7 +59,7 @@ Construction decides the plan (``dispatch.compose``) and adopts the text model a
   knob): the stage's QKV, o_proj, pool and unpool calls of ``MIN_ROWS`` rows or more run the
   Rubin MXFP8 GEMM, at TP1 tactics for the shapes the TEP table does not list.
 * ``fmk_pure_context_fmha`` (``kernels/fmk_pure_context_fmha``, at construction; numeric,
-  on only by its knob): the full-attention layers of the stage
+  on only by its knob until its accuracy gate holds): the full-attention layers of the stage
   run the context FMHA of pure context steps on the TEP target's multi-instance paged
   context FMHA, built and planned at the stage's 128 query / 16 KV heads. Without it the
   stage's context FMHA is the built-in trtllm-gen one.

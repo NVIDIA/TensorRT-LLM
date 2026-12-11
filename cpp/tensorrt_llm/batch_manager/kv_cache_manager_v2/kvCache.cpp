@@ -18,6 +18,7 @@
 #include "kv_cache_manager_v2/kvCache.h"
 #include "kv_cache_manager_v2/batch.h"
 #include "kv_cache_manager_v2/blockRadixTree.h"
+#include "kv_cache_manager_v2/chainAway.h"
 #include "kv_cache_manager_v2/common.h"
 #include "kv_cache_manager_v2/exceptions.h"
 #include "kv_cache_manager_v2/kvCacheManager.h"
@@ -2722,6 +2723,30 @@ std::unique_ptr<ChainDemoteHandle> KvCache::planCommittedChainDemote(int fromBlo
     if (pages.empty())
         return nullptr;
     return std::make_unique<ChainDemoteHandle>(*mManager, pages);
+}
+
+std::unique_ptr<ChainAwayHandle> KvCache::planCommittedChainAway(uint64_t tag)
+{
+    KVCM2_REJECT_IF_POISONED();
+    auto const apiLock = mManager->lockExclusive();
+    if (mCommitState != CommitState::USER_STOP)
+        throw LogicError("plan_committed_chain_away() requires stop_committing()");
+    auto const fullLc = moveableFullAttentionLifeCycle(mManager->lifeCycles());
+    if (!fullLc.has_value() || numCommittedTokens() == 0)
+        return nullptr;
+
+    std::vector<SharedPtr<Block>> blocks;
+    blocks.reserve(static_cast<size_t>(mNumCommittedBlocks));
+    for (int ordinal = 0; ordinal < mNumCommittedBlocks; ++ordinal)
+    {
+        SharedPtr<Block> const& block = mBlocks[BlockOrdinal{ordinal}].treeBlock;
+        if (block == nullptr || block->isOrphan())
+            break;
+        blocks.push_back(block);
+    }
+    if (blocks.empty())
+        return nullptr;
+    return std::make_unique<ChainAwayHandle>(*mManager, blocks, *fullLc, tag);
 }
 
 // ---------------------------------------------------------------------------

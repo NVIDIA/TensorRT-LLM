@@ -1,8 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""PP followers adopt the first rank's chunks in its allocation order.
+"""PP followers adopt the first rank's chunks in its allocation order (opt-in).
 
-With the PP stage agreement (``pp_stage_agree.py``) the first rank's
+``TLLM_PP_ADOPT_IN_ADMISSION_ORDER=1`` (``pp_stage_agree.py``). The first rank's
 scheduler pass allocates context chunks in its admission order, and the batch
 lists them in another one (non-last chunks before last chunks). A KV cache
 resume is refused above a pool utilization (``max_util_for_resume``), not when
@@ -29,6 +29,7 @@ from test_pp_stage_agreement_adversarial import _set_micro_batches
 
 from tensorrt_llm._torch.pyexecutor.kv_cache import kv_cache_manager_v2 as kv_v2_module
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
+from tensorrt_llm._torch.pyexecutor.pp_stage_agree import pp_adopt_in_admission_order_enabled
 from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
 from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests, SerializableSchedulerOutput
 from tensorrt_llm._torch.pyexecutor.scheduler import scheduler_v2 as scheduler_v2_module
@@ -38,6 +39,7 @@ pytestmark = pytest.mark.cpu_only
 TPB = base.TOKENS_PER_BLOCK
 CHUNK = base.MAX_NUM_TOKENS
 STALL = scheduler_v2_module.KVCacheV2Scheduler._DEADLOCK_STALL_ITERS
+ORDER_ENV = "TLLM_PP_ADOPT_IN_ADMISSION_ORDER"
 
 # Request 9 starts a 10-chunk prompt with nothing to reuse. Request 8 arrives
 # two iterations later: a 24576-token committed prefix (held by its stage
@@ -106,7 +108,7 @@ def _pools(num_stages, gate=1.0):
 
 
 def _enable_order(ranks):
-    """What ``PyExecutor.__init__`` sets with the stage agreement."""
+    """What ``PyExecutor.__init__`` sets with the knob on."""
     for executor in ranks:
         executor._pp_adopt_in_admission_order = True
         executor.scheduler.record_context_admission_order = True
@@ -196,7 +198,7 @@ def _gate_between(num_stages, monkeypatch):
 def test_batch_order_adoption_is_refused_the_resume_the_first_rank_was_granted(
     num_stages, monkeypatch
 ):
-    """Control (batch order): the failure the admission order fixes. Every stage has the same pool;
+    """Control (knob off): the failure the knob fixes. Every stage has the same pool;
     the follower grows the started prompt first, crosses the gate, and cannot
     adopt the reserved first chunk."""
     gate = _gate_between(num_stages, monkeypatch)
@@ -215,7 +217,7 @@ def test_batch_order_adoption_is_refused_the_resume_the_first_rank_was_granted(
 
 @pytest.mark.parametrize("num_stages", [2, 4])
 def test_admission_order_adoption_resumes_where_the_first_rank_did(num_stages, monkeypatch):
-    """Admission order: the follower resumes the reservation before it grows the started
+    """Knob on: the follower resumes the reservation before it grows the started
     prompt, as the first rank did, and both prompts run on every stage with no
     refused resume (``_drive``: every first chunk from the stage's own
     reservation at the admitted depth)."""
@@ -261,7 +263,7 @@ def test_the_wire_carries_the_allocation_order_and_the_batch_another(monkeypatch
     assert all(w.context_admission_order == list(w.context_chunks) for w in wires[:-1])
 
 
-def test_batch_order_sends_no_order_and_adopts_in_batch_order(monkeypatch):
+def test_knob_off_sends_no_order_and_adopts_in_batch_order(monkeypatch):
     ranks = _ranks(2, False, monkeypatch)
     assert ranks[0].scheduler.record_context_admission_order is False
     wires = _run_to_admission(ranks)
@@ -300,9 +302,19 @@ def test_order_leaves_out_requests_the_batch_no_longer_holds():
     assert plain.context_admission_order is None
 
 
-def test_executor_class_default_adopts_in_batch_order():
-    """An executor built without ``__init__`` (no stage agreement) keeps the batch order."""
-    assert getattr(PyExecutor, "_pp_adopt_in_admission_order", False) is False
+@pytest.mark.parametrize(
+    "environ, pp_size, expected",
+    [
+        ({}, 4, False),
+        ({ORDER_ENV: "1"}, 4, False),  # no chunks on the wire to order
+        ({ORDER_ENV: "1", "TLLM_PP_STAGE_AGREE": "1"}, 4, True),
+        ({ORDER_ENV: "1", "TLLM_PP_ADOPT_LEADER_SCHEDULE": "1"}, 4, True),
+        ({ORDER_ENV: "0", "TLLM_PP_STAGE_AGREE": "1"}, 4, False),
+        ({ORDER_ENV: "1", "TLLM_PP_STAGE_AGREE": "1"}, 1, False),
+    ],
+)
+def test_knob(environ, pp_size, expected):
+    assert pp_adopt_in_admission_order_enabled(pp_size, environ) is expected
 
 
 def test_leader_order_is_taken_once():
@@ -318,7 +330,7 @@ def test_leader_order_is_taken_once():
 
 
 def test_failure_detail_names_the_order_and_the_pool_state(monkeypatch):
-    """In admission order, a follower that still cannot adopt (its pool is smaller) says
+    """Knob on, a follower that still cannot adopt (its pool is smaller) says
     which order it adopted in and what its pool held."""
     gate = _gate_between(2, monkeypatch)
     ranks = _ranks(2, True, monkeypatch, gate)
@@ -331,7 +343,7 @@ def test_failure_detail_names_the_order_and_the_pool_state(monkeypatch):
     assert "stand-in pool:" in message
 
 
-def test_failure_detail_is_empty_in_batch_order():
+def test_failure_detail_is_empty_with_the_knob_off():
     follower = types.SimpleNamespace(_pp_adopt_in_admission_order=False)
     assert PyExecutor._pp_adopt_failure_detail(follower, ScheduledRequests(), None) == ""
 

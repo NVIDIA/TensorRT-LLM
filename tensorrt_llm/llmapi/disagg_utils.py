@@ -439,6 +439,14 @@ def extract_router_config(server_cfg: dict) -> RouterConfig:
     args = server_cfg.pop("router", {})
     router_type = args.pop("type", "round_robin")
 
+    # Balanced placement (spill / size_class) exists only on the conversation
+    # router; any other router would silently ignore the keys.
+    for key in ("spill", "size_class"):
+        if args.get(key) is not None and router_type != "conversation":
+            raise ValueError(
+                f"router.{key} requires router type 'conversation', got {router_type!r}"
+            )
+
     if router_type == "kv_cache_aware" and "model_path" not in args:
         model_path = server_cfg.get("model")
         if model_path is not None:

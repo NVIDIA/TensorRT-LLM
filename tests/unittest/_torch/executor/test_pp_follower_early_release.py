@@ -1,8 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""PP followers apply released reservations before adopting the batch.
+"""PP followers apply released reservations before adopting the batch (opt-in).
 
-With the PP stage agreement and block reuse (``pp_stage_agree.py``). The first rank
+``TLLM_PP_FOLLOWER_EARLY_RELEASE=1`` (``pp_stage_agree.py``). The first rank
 lowers a reservation (a follower stage claimed less) in
 ``PPStageAgreement.step``, before its scheduler pass: its deep prefix is no
 longer held when the pass resumes another reserved first chunk. A follower that
@@ -32,6 +32,7 @@ pytestmark = pytest.mark.cpu_only
 
 TPB = base.TOKENS_PER_BLOCK
 STALL = scheduler_v2_module.KVCacheV2Scheduler._DEADLOCK_STALL_ITERS
+EARLY_ENV = "TLLM_PP_FOLLOWER_EARLY_RELEASE"
 
 # Request DEEP: a 400-block committed prefix on stages 0 and 1, none on the last
 # stage, so the agreement lowers it to 0 one report lag after the first claim.
@@ -141,7 +142,7 @@ def _counting_drive(ranks, max_iterations, arrivals=None):
 
 
 def test_control_follower_adopts_above_the_gate_one_lag_after_the_first_claim(monkeypatch):
-    """Without the early release: the first rank lowers DEEP and resumes SHARED in the same
+    """Knob off: the first rank lowers DEEP and resumes SHARED in the same
     iteration, one report lag after it claimed both; follower A still holds
     DEEP's prefix, is above the gate and cannot adopt SHARED. Follower B never
     held it."""
@@ -167,7 +168,7 @@ def test_control_follower_adopts_above_the_gate_one_lag_after_the_first_claim(mo
 
 def test_failure_detail_names_the_reservation_held_deeper(monkeypatch):
     """The follower's error lists the reservation it still holds deeper than the
-    message proposes (printed with the early release, or with admission order)."""
+    message proposes (printed with the knob on, or with admission order)."""
     ranks = _ranks(False, monkeypatch)
     for executor in ranks:
         executor._pp_adopt_in_admission_order = True
@@ -182,7 +183,7 @@ def test_failure_detail_names_the_reservation_held_deeper(monkeypatch):
 
 
 def test_early_release_adopts_where_the_first_rank_resumed(monkeypatch):
-    """With the early release: follower A lowers DEEP before it adopts the batch, resumes SHARED
+    """Knob on: follower A lowers DEEP before it adopts the batch, resumes SHARED
     at the first rank's utilization, and both prompts run on every stage, each
     first chunk from the stage's own reservation (``_drive``'s checks)."""
     lines = []

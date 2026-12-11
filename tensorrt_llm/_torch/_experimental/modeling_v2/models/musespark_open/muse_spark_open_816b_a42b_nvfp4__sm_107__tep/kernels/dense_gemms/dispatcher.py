@@ -802,6 +802,14 @@ TEP8_WIDE64_2CTA_PRESTAGE = True
 #: query, FP8 K/V append, FMHA scale words, cu_seqlens -- in its epilogue, the prep's statements on the
 #: reduced tile: the prep launch and its dependency edge go. The same bytes as 2cta + the packed prep.
 TEP8_WIDE64_PREP_FOLD = False
+#: The no-qkv_out prep-fold kernel (``ops/gemm/splitk_gemm_2cta_prep_kf``), with 33..64-row QKV calls folded
+#: too.
+AD_FA_PREPFOLD = __import__("os").environ.get("MUSESPARK_OPEN_AD_FA_PREPFOLD", "0") == "1"
+#: The most rows that kernel folds (64 by default: the 33..64-row band); above it the served PREP_FOLD kernel
+#: runs.
+AD_FA_PREPFOLD_MAX_ROWS = int(
+    __import__("os").environ.get("MUSESPARK_OPEN_AD_FA_PREPFOLD__MAX_ROWS", "64")
+)
 #: WIDE_SPLIT_K's values: 0 keeps the served tactic's split_k.
 TEP8_WIDE64_WIDE_SPLIT_KS = (0, 4, 8)
 TEP8_WIDE64_WIDE_SPLIT_K = 0
@@ -1241,6 +1249,15 @@ class DenseGemmDispatcher:
                 # ``tep8_wide64_max_rows``: 65..MAX_ROWS-row QKV in one launch (every row's bits).
                 return self._wide_tiles(input_tensor, weight, rows, k)
             return None
+        if (
+            AD_FA_PREPFOLD
+            and self.prep_fold is not None
+            and site.role == "qkv"
+            and TEP8_WIDE64_MIN_ROWS <= rows <= TEP8_WIDE64_MAX_ROWS
+        ):
+            # MUSESPARK_OPEN_AD_FA_PREPFOLD=1: an armed 33..64-row QKV call (5..8 requests) runs the 2-CTA
+            # prep-fold launch too (the 2-CTA kernel at split_k 4 gives every row its 64-row-call bits).
+            return self._wide_2cta(input_tensor, weight, rows, k)
         if rows < TEP8_WIDE64_MIN_ROWS and not (
             # ``tep8_direct_hop``'s MIN_ROWS below the wide64 band: an armed step's o_proj still
             # scatters (below); every other call keeps the 9..32-row wide table.
@@ -1417,6 +1434,17 @@ class DenseGemmDispatcher:
             if operands is not None:
                 from ...ops.gemm import splitk_gemm_2cta_prep as _fold
 
+                ad_kf = AD_FA_PREPFOLD and rows <= AD_FA_PREPFOLD_MAX_ROWS
+                if ad_kf:
+                    # The no-qkv_out fold kernel (no qkv_out store: nothing reads it on this path; the
+                    # preprocess it stands in for is elided and the FMHA reads the E4M3 query from the workspace).
+                    from ...ops.gemm import splitk_gemm_2cta_prep_kf as _fold
+
+                    operands = {key: val for key, val in operands.items() if key != "qkv_out"}
+                    logger.info_once(
+                        f"[musespark_open] ad_fa_prepfold: no-qkv_out prep-fold engaged at {rows} rows",
+                        key=f"musespark_open.ad_fa_prepfold.{rows}",
+                    )
                 _fold.run_splitk_2cta_prep_fold(
                     input_tensor.view(-1, k),
                     weight,
@@ -1427,6 +1455,10 @@ class DenseGemmDispatcher:
                     **operands,
                 )
                 fold.finish(out)
+                if ad_kf:
+                    # The fold kernel wrote no qkv_out: a generation preprocess that does not match the fold would run
+                    # on it (attention_forward._ElidingThop) and must fail loudly instead.
+                    fold.result[4]._ad_no_qkv_out = True
                 logger.info_once(
                     f"[musespark_open] tep8_wide64_splitk PREP_FOLD: {TEP8_WIDE64_MAX_ROWS + 1}.."
                     f"{TEP8_WIDE64_WIDE_MAX_ROWS}-row multi-request decode steps run the QKV "

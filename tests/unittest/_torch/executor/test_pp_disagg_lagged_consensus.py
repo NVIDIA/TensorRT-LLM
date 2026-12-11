@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""A PP context worker that sends KV, with and without the lagged send agreement.
+"""A PP context worker that sends KV, with and without ``TLLM_PP_DISAGG_LAGGED_CONSENSUS``.
 
 The real ``PyExecutor._executor_loop_pp`` and ``_handle_executed_batch`` run on
 ``pp_size`` threads, with the real disagg coordinator, the real
@@ -13,13 +13,13 @@ objects with rendezvous isends, and world collectives matched by call order),
 and scheduling (FCFS chunks) and response handling.
 
 Stock, every PP rank enters PP-group collectives several times per iteration,
-which caps the pipeline at about two micro-batches in flight. With the lagged
-agreement (``pp_lagged_consensus.py``, on wherever it applies) no rank enters
-any collective, the first rank runs the ring depth ahead, and a failing,
-cancelled or timed-out send is settled the same way on every stage.
+which caps the pipeline at about two micro-batches in flight. With the knob no
+rank enters any collective, the first rank runs the ring depth ahead, and a
+failing, cancelled or timed-out send is settled the same way on every stage.
 """
 
 import contextlib
+import os
 import pickle
 import queue
 import threading
@@ -38,6 +38,7 @@ from tensorrt_llm._torch.disaggregation.base.transfer import (
 )
 from tensorrt_llm._torch.disaggregation.orchestration.pp_lagged_consensus import (
     PP_DISAGG_DECISION_TAG,
+    PP_DISAGG_LAGGED_CONSENSUS_ENV,
     PP_DISAGG_REPORT_TAG,
     PPDisaggLaggedConsensus,
 )
@@ -49,6 +50,7 @@ from tensorrt_llm._torch.disaggregation.orchestration.transfer_manager import As
 from tensorrt_llm._torch.disaggregation.transceiver import KvCacheTransceiverV2
 from tensorrt_llm._torch.pyexecutor import py_executor as py_executor_module
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequestState
+from tensorrt_llm._torch.pyexecutor.pp_ring import PP_RING_DEPTH_ENV, resolve_num_micro_batches
 from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
 from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
 from tensorrt_llm.disaggregated_params import DisaggScheduleStyle
@@ -56,15 +58,6 @@ from tensorrt_llm.disaggregated_params import DisaggScheduleStyle
 pytestmark = pytest.mark.cpu_only
 
 MIN_ASYNC = PyExecutor.MIN_ASYNC_MICRO_BATCH_NUM
-
-
-def ring_slots(pp_size: int, ring_depth: Optional[int]) -> int:
-    """Slots of a ring ``ring_depth`` deep (``None``: the default ring of ``pp_size`` slots)."""
-    depth = pp_size if ring_depth is None else int(ring_depth)
-    assert depth >= pp_size
-    return depth
-
-
 TIMEOUT_S = 20.0
 STOP_CHECK_EVERY = 16
 
@@ -279,11 +272,19 @@ class _Fabric:
     ``plan[(rank, request_id)]`` is one of ``ok`` (completes), ``fail`` (fails
     after its writes drained), ``peer_cancel`` (the generation side cancels it)
     or ``hang`` (never finishes until cancelled locally); default ``ok``.
+    ``hang_mid_write``: as ``hang``, but a write is in flight when the local
+    cancel comes; the write ends ``MID_WRITE_DRAIN_S`` later (the transport
+    fails it), and until then the cancel cannot release the pages.
     """
 
     def __init__(self, delay_s: float, plan: Optional[Dict[tuple, str]] = None):
         self.delay_s = delay_s
         self.plan = dict(plan or {})
+        # Every session made from this fabric, in creation order.
+        self.sessions: List["_TxSession"] = []
+
+
+MID_WRITE_DRAIN_S = 0.05
 
 
 class _TxSession:
@@ -292,13 +293,25 @@ class _TxSession:
         self._behaviour = behaviour
         self._due = time.monotonic() + delay_s
         self._cancelled = False
+        self._cancelled_at: Optional[float] = None
         self.closed = False
+        # Cancels refused because a write was still in flight.
+        self.refused_cancels = 0
+
+    def _mid_write(self) -> bool:
+        return (
+            self._behaviour == "hang_mid_write"
+            and self._cancelled_at is not None
+            and time.monotonic() < self._cancelled_at + MID_WRITE_DRAIN_S
+        )
 
     @property
     def status(self) -> SessionStatus:
+        if self._mid_write():
+            return SessionStatus.TRANSFERRING
         if self._cancelled:
             return SessionStatus.CANCELLED
-        if self._behaviour == "hang" or time.monotonic() < self._due:
+        if self._behaviour in ("hang", "hang_mid_write") or time.monotonic() < self._due:
             return SessionStatus.TRANSFERRING
         return {
             "ok": SessionStatus.TRANSFERRED,
@@ -321,9 +334,14 @@ class _TxSession:
         return WaitResult.TIMEOUT if blocking else None
 
     def has_transferring_tasks(self) -> bool:
+        if self._mid_write():
+            self.refused_cancels += 1
+            return True
         return False
 
     def cancel(self, by_peer: bool = False) -> bool:
+        if self._cancelled_at is None:
+            self._cancelled_at = time.monotonic()
         self._cancelled = True
         return True
 
@@ -339,7 +357,11 @@ class _TransferWorker:
 
     def create_tx_session(self, req):
         rid = get_unique_rid(req)
-        return _TxSession(rid, self._fabric.plan.get((self._rank, rid), "ok"), self._fabric.delay_s)
+        session = _TxSession(
+            rid, self._fabric.plan.get((self._rank, rid), "ok"), self._fabric.delay_s
+        )
+        self._fabric.sessions.append(session)
+        return session
 
     def sweep_stale_req_infos(self):
         pass
@@ -685,7 +707,7 @@ def _make_executor(world, rank, num_micro_batches, prompts, token_budget, gpu, l
     exe.speculation_gate = None
     exe._mm_encoder_item_scheduling_enabled = False
     exe._is_kv_manager_v2 = False
-    # The leader-batch adoption: the follower pass below schedules
+    # TLLM_PP_ADOPT_LEADER_SCHEDULE=1: the follower pass below schedules
     # nothing, so the followers run the first rank's chunks by adoption.
     exe._pp_adopt_leader_chunks = True
     exe._pp_rebalance_drain_iters = None
@@ -734,10 +756,6 @@ def _make_executor(world, rank, num_micro_batches, prompts, token_budget, gpu, l
     transfers._rank = rank
     transfers._executor = exe
     exe.async_transfer_manager = transfers
-    if exe.kv_cache_transceiver is not None and not cfg.get("lagged", True):
-        # The stock arm: a transceiver the lagged agreement does not cover (as
-        # with pipelined transfer) keeps the PP-group collectives.
-        exe.kv_cache_transceiver.pp_lagged_consensus_refusal = lambda: ["the stock collectives"]
     exe._init_disagg_pp_termination()
     return exe
 
@@ -761,7 +779,12 @@ def _run(
     monkeypatch.setattr(torch.cuda, "set_device", lambda device: None)
     monkeypatch.setattr(py_executor_module, "CUASSERT", lambda result: result)
     monkeypatch.setattr(py_executor_module, "cudart", MagicMock())
-    n = ring_slots(pp_size, ring_depth)
+    if lagged:
+        monkeypatch.setenv(PP_DISAGG_LAGGED_CONSENSUS_ENV, "1")
+    else:
+        monkeypatch.delenv(PP_DISAGG_LAGGED_CONSENSUS_ENV, raising=False)
+    ring_env = {} if ring_depth is None else {PP_RING_DEPTH_ENV: str(ring_depth)}
+    n = resolve_num_micro_batches(pp_size, False, MIN_ASYNC, ring_env)
     world = _World(pp_size)
     log = _Log(pp_size)
     links = [_Link() for _ in range(pp_size - 1)]
@@ -784,7 +807,6 @@ def _run(
         "require_terminated": lagged if require_terminated is None else require_terminated,
         "max_iterations": max_iterations,
         "transceiver": transceiver,
-        "lagged": lagged,
     }
     executors = [
         _make_executor(world, r, n, list(prompts), token_budget, gpus[r], log, cfg)
@@ -825,9 +847,8 @@ def _num_microbatches(prompts, token_budget):
 # --------------------------------------------------------------------------- (a) / (b)
 
 
-def test_wiring_stock_where_it_does_not_apply_and_lagged_where_it_does(monkeypatch):
-    """A transceiver the agreement does not cover: the stock handler and no
-    agreement; otherwise the lagged pair."""
+def test_wiring_off_by_default_and_on_with_the_knob(monkeypatch):
+    """Unset: the stock handler and no agreement; set: the lagged pair."""
     world = _World(4)
     log = _Log(4)
     cfg = {
@@ -837,13 +858,13 @@ def test_wiring_stock_where_it_does_not_apply_and_lagged_where_it_does(monkeypat
         "require_terminated": False,
         "max_iterations": 10,
         "transceiver": True,
-        "lagged": False,
     }
+    monkeypatch.delenv(PP_DISAGG_LAGGED_CONSENSUS_ENV, raising=False)
     exe = _make_executor(world, 1, 4, [64], 64, None, log, cfg)
     assert type(exe._disagg_pp_termination_handler) is DisaggPPTerminationHandler
     assert exe._pp_disagg_lag is None
     assert not exe.kv_cache_transceiver._pp_lagged_consensus
-    cfg["lagged"] = True
+    monkeypatch.setenv(PP_DISAGG_LAGGED_CONSENSUS_ENV, "1")
     exe = _make_executor(world, 1, 8, [64], 64, None, log, cfg)
     assert type(exe._disagg_pp_termination_handler) is LaggedDisaggPPTerminationHandler
     assert isinstance(exe._pp_disagg_lag, PPDisaggLaggedConsensus)
@@ -1019,9 +1040,10 @@ def test_cpu_period_against_a_ctx_without_transceiver(monkeypatch):
 # --------------------------------------------------------------------------- (c) failures
 
 
-# The PP loop flags transfer timeouts only while it handles executed batches
-# (_handle_executed_batch -> check_transfer_timeouts), so these runs keep
-# work flowing well past the timeout: 40 requests x 2 chunks x 2 ms per stage.
+# Stock, the PP loop flags transfer timeouts only while it handles executed
+# batches (_handle_executed_batch -> check_transfer_timeouts; with an agreement
+# on, idle passes check too: test_pp_dead_gen_send_timeout_loop.py), so these
+# runs keep work flowing well past the timeout: 40 requests x 2 chunks x 2 ms.
 FAILURE_RUN_REQUESTS = 40
 FAILURE_TIMEOUT_MS = 60
 
@@ -1112,7 +1134,7 @@ def test_generation_first_requests_dispatch_only_where_peer_info_arrived(monkeyp
 
     Peer info reaches the stages at different times (stage 2 last). No stage may
     start a request's KV send before that stage has the peer info, every stage
-    promotes the same requests, and with the lagged agreement no collective is entered.
+    promotes the same requests, and with the knob no collective is entered.
     """
     gen_first = {1, 4, 7}
     arrival_s = {0: 0.0, 1: 0.03, 2: 0.15, 3: 0.08}
@@ -1172,3 +1194,8 @@ def test_generation_first_requests_dispatch_only_where_peer_info_arrived(monkeyp
     if lagged:
         assert all(not calls for calls in world.collectives.values())
         assert all(exe._pp_disagg_lag.num_promoted == len(gen_first) for exe in executors)
+
+
+def test_env_is_restored():
+    # The knob must not leak out of this module's tests.
+    assert os.environ.get(PP_DISAGG_LAGGED_CONSENSUS_ENV) is None

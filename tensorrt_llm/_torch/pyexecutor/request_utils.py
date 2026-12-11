@@ -377,8 +377,8 @@ class RequestBroadcaster:
         self.dist = dist
         self.hang_detector = hang_detector
         # Request-payload sends to the next PP rank not yet waited on; at most
-        # one is in flight (DEFAULT_PP_REQ_SEND_DEPTH).
-        self.send_requests_queue = PPRequestSendQueue()
+        # TRTLLM_PP_REQ_SEND_DEPTH of them (default 1) are in flight.
+        self.send_requests_queue = PPRequestSendQueue.from_env(rank=getattr(dist, "rank", None))
 
     def broadcast(self, new_requests: List) -> Tuple[List, Optional[Tuple]]:
         """Broadcast requests and Python objects across ranks."""

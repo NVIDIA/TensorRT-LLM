@@ -203,6 +203,21 @@ SPLITK_WIDE_POOL_TILE = "64x16"
 #: line and the unpool keeps its served tile (``_wide_unpool_tactic``): no run publishes uncensused.
 SPLITK_WIDE_UNPOOL_TILES = {"64x32": None, "64x64": (64, 64, 4, 5)}
 SPLITK_WIDE_UNPOOL_TILE = "64x32"
+#: ``configure``'s ``tep8_publish_splitk_pool_carveout_tactic`` (the lever's POOL_CARVEOUT with
+#: POOL_CARVEOUT_TILE, named ``TEP8_POOL_CARVEOUT_TILE``): when set, the pool slice's tile in that one
+#: launch (WIDE_TILE_MIN_ROWS..MAX_ROWS rows) instead of WIDE_POOL_TILE's, a tactic that
+#: ``splitk_gemm.configure``'s ``right_sized`` names: its launch requests its own shared memory (64x32 at 3
+#: stages ~98 KiB, 64x64 at 2 ~113 KiB, 64x32 at 2 ~74 KiB, vs the opt-in 227 KiB of every served tile) and its
+#: kernel gets the preferred carveout, so its CTAs can start on SMs the router push's CTAs hold (~110 KiB
+#: each) instead of waiting for free SMs. split_k 4: each row's one-request bits. Publishes only while its
+#: producer key (the request is in it) is certified at this SM count (``_wide_tile_tactic``), else WIDE_POOL_TILE's
+#: tile, with an ERROR line. ``MUSESPARK_OPEN_POOL_CARVEOUT_SHADOW=1`` (diagnostic): every eager (not captured)
+#: call on it also runs WIDE_POOL_TILE's tile on the same operands into a scratch tensor and logs the
+#: differing elements (``_pool_carveout_shadow``).
+TEP8_POOL_CARVEOUT_TACTIC: Optional[Tuple[int, int, int, int]] = None
+TEP8_POOL_CARVEOUT_TILE = ""
+_POOL_CARVEOUT_SHADOW = os.environ.get("MUSESPARK_OPEN_POOL_CARVEOUT_SHADOW", "") == "1"
+_pool_shadow_stats = {"calls": 0, "bad": 0, "rows": set()}
 #: ``configure``'s ``tep8_publish_splitk_wide_tile_min_rows`` (the lever's WIDE_TILE_MIN_ROWS): the
 #: fewest rows of a slice that takes WIDE_POOL_TILE / WIDE_UNPOOL_TILE; a 65..(this - 1)-row slice keeps
 #: the served tile in its one launch (same split_k: the same bits either way). 65 (default): the whole
@@ -261,6 +276,18 @@ CERTIFIED_SPLITK_PRODUCERS_TP8 = frozenset(
             ("534e6f639ccb0b27b855884d278a2883", (64, 32, 4, 8), "owner", "v4", "opt-in", True),
             ("534e6f639ccb0b27b855884d278a2883", (64, 64, 4, 5), "owner", "v4", "opt-in", True),
         ),
+        # tep8_publish_splitk__POOL_CARVEOUT's right-sized pool tiles (64x32s3 / 64x64s2 / 64x32s2: the request is the
+        # allocator's bytes + 1 KiB, the kernel carveout 100): census (test_modeling_v2_wide128_bits.py, 212 SMs): under
+        # a concurrent poller every slot element
+        # read only as the sentinel or its final value and was observed before its store, at 97 / 104 / 128 / 129 / 160 /
+        # 192 / 200 / 255 / 256 rows, two trials each; each row bitwise WIDE_POOL_TILE 64x64's one launch, the 33..64-row
+        # tactic and the 8-row cells. Only the gate's flattened key set reads this entry (no publisher key has 4 fields).
+        (
+            212,
+            ("534e6f639ccb0b27b855884d278a2883", (64, 32, 4, 3), "owner", "v4", 100352, True),
+            ("534e6f639ccb0b27b855884d278a2883", (64, 64, 4, 2), "owner", "v4", 116736, True),
+            ("534e6f639ccb0b27b855884d278a2883", (64, 32, 4, 2), "owner", "v4", 75776, True),
+        ),
     }
 )
 #: Whether the kernel launches with programmatic dependent launch (the model's ``dispatch.LAUNCH_PDL``): it reads only
@@ -278,11 +305,13 @@ def _splitk_site_key(
     return keys.pop() if len(keys) == 1 else None
 
 
-def _wide_tile_tactic(splitk, site: str, knob: str, tile: str, tactic):
+def _wide_tile_tactic(
+    splitk, site: str, knob: str, tile: str, tactic, fallback: str = "its 33..64-row tile"
+):
     """``tactic`` (``site``'s one-launch tile named ``tile`` by the lever's ``knob``) when its producer
     key at the one launch's options is a certified key of this SM count (any site's), else None: the
-    served tile publishes, logged as an ERROR when the knob cannot engage (an uncertified key, or no
-    key: the census gate fails then too), a warning when MAX_ROWS 64 leaves it no band."""
+    ``fallback`` tile publishes, logged as an ERROR when the knob cannot engage (an uncertified key, or
+    no key: the census gate fails then too), a warning when MAX_ROWS 64 leaves it no band."""
     try:
         sms = torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
         key = _splitk_site_key(splitk, tactic, (SPLITK_MAX_ROWS,))
@@ -303,7 +332,7 @@ def _wide_tile_tactic(splitk, site: str, knob: str, tile: str, tactic):
                 if no_band
                 else f"its producer key {key} is not certified at {sms} SMs"
             )
-            + f"; the {site} keeps its 33..64-row tile"
+            + f"; the {site} keeps {fallback}"
         )
         return None
     logger.info(
@@ -321,7 +350,21 @@ def _wide_tile_tactic(splitk, site: str, knob: str, tile: str, tactic):
 
 
 def _wide_pool_tactic(splitk):
-    """``SPLITK_WIDE_POOL_TILE``'s tactic, or None (``_wide_tile_tactic``)."""
+    """``TEP8_POOL_CARVEOUT_TACTIC`` when set and certified, else ``SPLITK_WIDE_POOL_TILE``'s tactic, or
+    None (``_wide_tile_tactic``)."""
+    if TEP8_POOL_CARVEOUT_TACTIC is not None:
+        tactic = _wide_tile_tactic(
+            splitk,
+            "pool",
+            "POOL_CARVEOUT_TILE",
+            TEP8_POOL_CARVEOUT_TILE,
+            TEP8_POOL_CARVEOUT_TACTIC,
+            fallback=f"WIDE_POOL_TILE {SPLITK_WIDE_POOL_TILE}",
+        )
+        if tactic is not None:
+            return tactic
+    if SPLITK_WIDE_POOL_TILES[SPLITK_WIDE_POOL_TILE] is None:
+        return None
     return _wide_tile_tactic(
         splitk,
         "pool",
@@ -414,7 +457,10 @@ def _splitk_publisher():
                         )
     except Exception as error:  # noqa: BLE001 - an unusable producer keeps cuBLAS
         reason = f"split-K kernel unavailable ({error!r})"
-    if publisher is not None and SPLITK_WIDE_POOL_TILES[SPLITK_WIDE_POOL_TILE] is not None:
+    if publisher is not None and (
+        TEP8_POOL_CARVEOUT_TACTIC is not None
+        or SPLITK_WIDE_POOL_TILES[SPLITK_WIDE_POOL_TILE] is not None
+    ):
         _splitk_state["wide_pool"] = _wide_pool_tactic(splitk)
     if publisher is not None and SPLITK_WIDE_UNPOOL_TILES[SPLITK_WIDE_UNPOOL_TILE] is not None:
         _splitk_state["wide_unpool"] = _wide_unpool_tactic(splitk)
@@ -537,6 +583,8 @@ def configure(
     tep8_publish_splitk_wide_pool_tile: str = "64x16",
     tep8_publish_splitk_wide_unpool_tile: str = "64x32",
     tep8_publish_splitk_wide_tile_min_rows: int = SPLITK_MAX_ROWS + 1,
+    tep8_publish_splitk_pool_carveout_tactic: Optional[Tuple[int, int, int, int]] = None,
+    tep8_publish_splitk_pool_carveout_tile: str = "",
     tep8_pool_programmatic: bool = False,
     tep8_join_pdl: bool = False,
     join_cluster: bool = False,
@@ -562,6 +610,9 @@ def configure(
             (``SPLITK_WIDE_UNPOOL_TILE``), a name of ``SPLITK_WIDE_UNPOOL_TILES``.
         tep8_publish_splitk_wide_tile_min_rows: the fewest rows of a slice that takes those two
             tiles (``SPLITK_WIDE_TILE_MIN_ROWS``): ``SPLITK_MAX_ROWS`` + 1..``SPLITK_WIDE_LIMIT``.
+        tep8_publish_splitk_pool_carveout_tactic: the pool slice's right-sized one-launch tactic
+            (``TEP8_POOL_CARVEOUT_TACTIC``; split_k 4), named ``tep8_publish_splitk_pool_carveout_tile``;
+            None: WIDE_POOL_TILE's.
         tep8_pool_programmatic: the TP8 pool slice GEMM's fork edge from the post-attention hop
             is made programmatic while capturing (``TEP8_POOL_PROGRAMMATIC``).
         tep8_join_pdl: the post-FFN join launches with PDL and an entry trigger
@@ -585,7 +636,17 @@ def configure(
         JOIN_CLUSTER, \
         JOIN_ENTRY_TRIGGER
     global SPLITK_WIDE_MAX_ROWS, PUBLISH_MIN_ROWS, SPLITK_WIDE_POOL_TILE, SPLITK_WIDE_UNPOOL_TILE
-    global SPLITK_WIDE_TILE_MIN_ROWS
+    global SPLITK_WIDE_TILE_MIN_ROWS, TEP8_POOL_CARVEOUT_TACTIC, TEP8_POOL_CARVEOUT_TILE
+    carveout_tactic = (
+        None
+        if tep8_publish_splitk_pool_carveout_tactic is None
+        else tuple(int(f) for f in tep8_publish_splitk_pool_carveout_tactic)
+    )
+    if carveout_tactic is not None and (len(carveout_tactic) != 4 or carveout_tactic[2] != 4):
+        raise ValueError(
+            "projection_publish: tep8_publish_splitk_pool_carveout_tactic "
+            f"{carveout_tactic} is not a split_k 4 tactic (mma_m, mma_n, 4, ab_stages)"
+        )
     tile_rows = int(tep8_publish_splitk_wide_tile_min_rows)
     if not SPLITK_MAX_ROWS + 1 <= tile_rows <= SPLITK_WIDE_LIMIT:
         raise ValueError(
@@ -619,6 +680,8 @@ def configure(
     SPLITK_WIDE_POOL_TILE = str(tep8_publish_splitk_wide_pool_tile)
     SPLITK_WIDE_UNPOOL_TILE = str(tep8_publish_splitk_wide_unpool_tile)
     SPLITK_WIDE_TILE_MIN_ROWS = tile_rows
+    TEP8_POOL_CARVEOUT_TACTIC = carveout_tactic
+    TEP8_POOL_CARVEOUT_TILE = str(tep8_publish_splitk_pool_carveout_tile)
     TEP8_PUBLISH_SPLITK = bool(tep8_publish_splitk)
     TEP8_POOL_PROGRAMMATIC = bool(tep8_pool_programmatic)
     TEP8_JOIN_PDL = bool(tep8_join_pdl)
@@ -1325,7 +1388,16 @@ def publish_projection(hidden: torch.Tensor, weight: torch.Tensor, slot: torch.T
             if hidden.shape[0] < SPLITK_WIDE_TILE_MIN_ROWS:
                 pass  # WIDE_TILE_MIN_ROWS: the served tile (the same bits)
             elif (hidden.shape[1], weight.shape[0]) == POOL_SLICE:
+                served = tactic
                 tactic = _splitk_state.get("wide_pool") or tactic
+                if (
+                    TEP8_POOL_CARVEOUT_TACTIC is not None
+                    and tuple(tactic) == TEP8_POOL_CARVEOUT_TACTIC
+                    and _POOL_CARVEOUT_SHADOW
+                ):
+                    _run_splitk_wide(hidden, weight, slot, splitk_tactic(*tactic))
+                    _pool_carveout_shadow(hidden, weight, tactic, served, splitk_tactic)
+                    return
             elif (hidden.shape[1], weight.shape[0]) == UNPOOL_SLICE:
                 tactic = _splitk_state.get("wide_unpool") or tactic
             _run_splitk_wide(hidden, weight, slot, splitk_tactic(*tactic))
@@ -1392,6 +1464,34 @@ def _low_rows_operands(hidden: torch.Tensor, weight: torch.Tensor, slot: torch.T
     return tactic, hidden, weight
 
 
+def _pool_carveout_shadow(hidden, weight, tactic, served, splitk_tactic) -> None:
+    """``MUSESPARK_OPEN_POOL_CARVEOUT_SHADOW``: on an eager call (not captured), the pool slice on the
+    POOL_CARVEOUT tile and on the tile it replaces (WIDE_POOL_TILE's, else the 33..64-row tactic),
+    both into scratch tensors from the same operands (the slot itself is the transport's, polled and
+    reset by its consumers), compared bit for bit; one line per call with differences, else on the
+    first 4 calls and every 500th. Synchronizes (the comparison's ``item``)."""
+    if torch.cuda.is_current_stream_capturing():
+        return
+    replaced = SPLITK_WIDE_POOL_TILES[SPLITK_WIDE_POOL_TILE] or served
+    rows = hidden.shape[0]
+    out = torch.empty(rows, weight.shape[0], dtype=hidden.dtype, device=hidden.device)
+    ref = torch.empty_like(out)
+    _run_splitk_wide(hidden, weight, out, splitk_tactic(*tactic))
+    _run_splitk_wide(hidden, weight, ref, splitk_tactic(*replaced))
+    differing = int((out.view(torch.int16) != ref.view(torch.int16)).sum().item())
+    stats = _pool_shadow_stats
+    stats["calls"] += 1
+    stats["bad"] += int(differing > 0)
+    stats["rows"].add(rows)
+    if differing or stats["calls"] <= 4 or stats["calls"] % 500 == 0:
+        print(
+            f"[pool_carveout_shadow] rows {rows}: {tuple(tactic)} vs {tuple(replaced)}: {differing} "
+            f"differing elements of {out.numel()}; calls {stats['calls']}, with differences "
+            f"{stats['bad']}, row counts {len(stats['rows'])} ({min(stats['rows'])}..{max(stats['rows'])})",
+            flush=True,
+        )
+
+
 def _run_splitk_wide(
     hidden: torch.Tensor, weight: torch.Tensor, slot: torch.Tensor, tactic
 ) -> None:
@@ -1421,6 +1521,8 @@ def _run_splitk_wide(
         **sk._launch_options(SPLITK_MAX_ROWS, tactic.split_k),
     )
     compiled(*cute_tensors[:3], sk._cuda.CUstream(torch.cuda.current_stream(a.device).cuda_stream))
+    # POOL_CARVEOUT: a right-sized tactic's kernel gets its carveout after its first launch (no-op otherwise).
+    sk.carveout_after_launch(tactic, compiled, cute_tensors[:3])
 
 
 class _GuardWords:

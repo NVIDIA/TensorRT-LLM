@@ -27,7 +27,7 @@ reuse guard on its claims, on a bare manager whose cache claim is a fake.
   prefetched, reserved and resumed first chunk hashes its prompt once, a failed resume keeps the
   keys for the retry, a resumed first chunk drops them, and every limit and mark equals the
   path without held keys; without the knob, no keys are held and the calls hash as before;
-* with the context-path counters' guard timing (``PPCtxDiag.guard_timing``), every guard
+* with the context-path counters' guard timing (``TRTLLM_PP_CTX_DIAG_GUARD=1``), every guard
   call is counted per kind with the guard's prefix hash count; without it, none is.
 """
 

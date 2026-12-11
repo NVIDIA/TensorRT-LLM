@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""The PP stage agreement and the lagged send agreement in one real PP loop.
+"""``TLLM_PP_STAGE_AGREE=1`` and ``TLLM_PP_DISAGG_LAGGED_CONSENSUS=1`` in one real PP loop.
 
 The real ``PyExecutor._executor_loop_pp`` with the real stage agreement
 (exchange, answer, admitted-depth check, adoption, drain) and the real lagged
@@ -10,7 +10,7 @@ loop harness of ``test_pp_disagg_lagged_consensus.py``. Stand-in: a V2 pool
 per stage with per-stage reusable prefixes and sliding-window-like pruning
 (odd stages can claim only 0 or their whole prefix).
 
-Checked: no PP or world collective with both agreements; every message matched; the
+Checked: no PP or world collective with both knobs; every message matched; the
 same iteration count on every rank and in both agreements; every first chunk
 admitted at the largest depth every stage can claim exactly, from each stage's
 reservation; commits at the handled chunk's end; identical send outcomes and
@@ -31,8 +31,13 @@ import torch
 
 from tensorrt_llm._torch.pyexecutor import py_executor as py_executor_module
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequestState
+from tensorrt_llm._torch.pyexecutor.pp_ring import PP_RING_DEPTH_ENV, resolve_num_micro_batches
 from tensorrt_llm._torch.pyexecutor.pp_stage_agree import (
-    pp_stage_agree_layout,
+    PP_FOLLOWER_EARLY_RELEASE_ENV,
+    PP_STAGE_AGREE_ENV,
+    pp_adopt_leader_schedule_enabled,
+    pp_follower_early_release_enabled,
+    pp_swa_stage_keep_quota_enabled,
     reuse_cap,
     set_reserved_depth,
 )
@@ -241,14 +246,10 @@ def _make(world, rank, n, prompts, budget, gpu, log, cfg):
     exe._is_kv_manager_v2 = True
     exe.kv_connector_manager = None
     # Real knob wiring (overrides the harness's hard-coded adoption).
-    # A disaggregated PP server, as PyExecutor.__init__ wires it: the agreement,
-    # the leader-batch adoption it builds on and, with block reuse, the early
-    # release (turned off for the arm that checks the release after adoption).
-    exe._pp_disaggregated = True
+    exe._pp_adopt_leader_chunks = pp_adopt_leader_schedule_enabled(exe.dist.pp_size)
     exe._pp_stage_agree = exe._create_pp_stage_agreement()
-    exe._pp_adopt_leader_chunks = exe._pp_stage_agree is not None
-    exe._pp_follower_early_release = exe._pp_stage_agree.reuse_enabled and cfg.get(
-        "early_release", True
+    exe._pp_follower_early_release = (
+        exe._pp_stage_agree.reuse_enabled and pp_follower_early_release_enabled(exe.dist.pp_size)
     )
     local_pass = types.SimpleNamespace(
         context_requests=[], generation_requests=[], fitting_disagg_gen_init_requests=[]
@@ -308,11 +309,28 @@ def _run(
     fabric=None,
     fail_first_reserve=None,
     early_release=False,
+    lagged=True,
 ):
     monkeypatch.setattr(torch.cuda, "set_device", lambda device: None)
     monkeypatch.setattr(py_executor_module, "CUASSERT", lambda result: result)
     monkeypatch.setattr(py_executor_module, "cudart", MagicMock())
-    n = H.ring_slots(pp_size, ring_depth)
+    if lagged:
+        monkeypatch.setenv(H.PP_DISAGG_LAGGED_CONSENSUS_ENV, "1")
+    else:
+        # The stage agreement alone: the stock termination vote ring.
+        monkeypatch.delenv(H.PP_DISAGG_LAGGED_CONSENSUS_ENV, raising=False)
+    monkeypatch.setenv(PP_STAGE_AGREE_ENV, "1")
+    monkeypatch.delenv("TLLM_PP_ADOPT_LEADER_SCHEDULE", raising=False)
+    monkeypatch.delenv("TLLM_PP_SWA_STAGE_KEEP_QUOTA", raising=False)
+    if early_release:
+        monkeypatch.setenv(PP_FOLLOWER_EARLY_RELEASE_ENV, "1")
+    else:
+        monkeypatch.delenv(PP_FOLLOWER_EARLY_RELEASE_ENV, raising=False)
+    if ring_depth is None:
+        monkeypatch.delenv(PP_RING_DEPTH_ENV, raising=False)
+    else:
+        monkeypatch.setenv(PP_RING_DEPTH_ENV, str(ring_depth))
+    n = resolve_num_micro_batches(pp_size, False, H.MIN_ASYNC)
     world = H._World(pp_size)
     log = H._Log(pp_size)
     links = [H._Link() for _ in range(pp_size - 1)]
@@ -338,8 +356,6 @@ def _run(
         "transceiver": True,
         "seen": seen,
         "fail_first_reserve": fail_first_reserve or {},
-        "lagged": True,
-        "early_release": early_release,
     }
     executors = [_make(world, r, n, prompts, budget, gpus[r], log, cfg) for r in range(pp_size)]
     errors = []
@@ -384,12 +400,10 @@ def test_stage_agree_and_lagged_consensus_in_one_real_loop(
     )
     leader = executors[0]
     iterations = leader.iter_counter
-    # The agreement brings the adoption; its layout keeps all-SWA stage quotas.
+    # Knob implications: adoption and the all-SWA quota keep under STAGE_AGREE.
     assert all(e._pp_adopt_leader_chunks for e in executors)
-    assert pp_stage_agree_layout(
-        pp_size=pp_size, tp_size=1, cp_size=1, enable_attention_dp=False, disaggregated=True
-    )
-    # No PP / world collective at all with both agreements.
+    assert pp_swa_stage_keep_quota_enabled(pp_size)
+    # No PP / world collective at all with both knobs.
     assert all(not calls for calls in world.collectives.values()), world.collectives
     # Every message on every tag was received (stage reports, lagged reports and
     # decisions, schedules, relays).
@@ -554,7 +568,7 @@ def test_generation_first_requests_are_agreed_before_the_first_rank_admits_them(
 @pytest.mark.parametrize("early_release", [False, True])
 def test_follower_releases_before_its_checks_its_pass_and_the_adoption(monkeypatch, early_release):
     """Executor-level order on a follower, every iteration of the real loop: with
-    the follower early release it runs first, then the
+    ``TLLM_PP_FOLLOWER_EARLY_RELEASE=1`` the early release runs first, then the
     retry check, the follower's own pass, the adoption and the answer; without
     it the early release never runs."""
     events: Dict[int, List[str]] = {}
@@ -590,3 +604,95 @@ def test_follower_releases_before_its_checks_its_pass_and_the_adoption(monkeypat
         assert events[rank] == expected * iterations, (rank, events[rank][:12])
         assert executors[rank]._pp_follower_early_release is early_release
     assert "early" not in events[0]
+
+
+# --------------------------------------------------------------------------- KV round trip admission holds
+
+
+class _KvRoundTripHoldsAgreed:
+    """Stand-in KV round trip runtime on the first rank: holds request ``rid`` for ``iters`` iterations from the
+    first pass in which the stage agreement has proposed or confirmed it, as a KV round trip return hold of a
+    request whose chain is returning would."""
+
+    def __init__(self, rid, iters):
+        self.rid = rid
+        self.iters = iters
+        self.left = None
+        self.agreed_at_start = None
+        self.agreed_while_held = []
+
+    def ctx_step(self):
+        pass
+
+    def admission(self, waiting, agreed=None):
+        waiting = {req.py_request_id for req in waiting}
+        if self.rid not in waiting or agreed is None:
+            return frozenset()
+        if self.left is None:
+            if not agreed(self.rid):
+                return frozenset()
+            self.agreed_at_start = True
+            self.left = self.iters
+        if self.left == 0:
+            return frozenset()
+        self.left -= 1
+        self.agreed_while_held.append(agreed(self.rid))
+        return frozenset({self.rid})
+
+
+@pytest.mark.parametrize("pp_size,ring_depth", [(4, 8), (3, 5)])
+def test_kv_round_trip_hold_of_an_agreed_request_drops_it_on_every_stage(
+    monkeypatch, pp_size, ring_depth
+):
+    """A KV round trip admission hold of a first chunk the stage agreement has proposed or confirmed: the first
+    rank drops the agreement on every stage (each follower releases its reservation) instead of
+    forgetting it on the first rank only, then agrees it again once the hold ends. The run ends on
+    every rank, every first chunk is admitted at the common depth, nothing is undone."""
+    rid = 3
+    prompts = PROMPTS[:8]
+    fake = _KvRoundTripHoldsAgreed(rid, iters=6)
+    released = {}
+    make = _make
+
+    def make_with_kv_round_trip(world, rank, n, prompts_, budget, gpu, log, cfg):
+        exe = make(world, rank, n, prompts_, budget, gpu, log, cfg)
+        if rank == 0:
+            exe._kv_round_trip = fake
+        pool = exe._pool
+        original = pool.release_admission
+        trace = released.setdefault(rank, [])
+
+        def release_admission(req):
+            if pool.reserved.get(req.py_request_id) is not None:
+                trace.append(req.py_request_id)
+            return original(req)
+
+        pool.release_admission = release_admission
+        exe.scheduler.release_context_admission = release_admission
+        return exe
+
+    monkeypatch.setattr(sys.modules[__name__], "_make", make_with_kv_round_trip)
+    executors, world, log, n, seen = _run(
+        monkeypatch, pp_size=pp_size, ring_depth=ring_depth, prompts=prompts
+    )
+    leader = executors[0]
+    agreement = leader._pp_stage_agree
+    assert fake.agreed_at_start and fake.left == 0
+    # Agreed in the pass that starts the hold, dropped by that iteration's exchange, not agreed while
+    # held after it.
+    assert agreement.num_dropped_held == 1
+    assert fake.agreed_while_held == [True] + [False] * (fake.iters - 1)
+    # Every stage released the held request's reservation (no stale follower reservation).
+    for rank in range(pp_size):
+        assert rid in released[rank], (rank, released)
+    assert agreement.num_admitted == len(prompts)
+    assert agreement.num_undone == 0
+    for e in executors:
+        assert e._pool.reserved == {}
+        assert e._pool.num_reclaimed == 0
+        for r, p in enumerate(prompts):
+            assert e._pool.admitted_at[r] == _expected_depth(pp_size, r, p), (e.dist.rank, r)
+    for r in range(1, pp_size):
+        assert log.released[r] == log.released[0]
+        assert log.terminated[r] == log.terminated[0]
+    assert all(not calls for calls in world.collectives.values())

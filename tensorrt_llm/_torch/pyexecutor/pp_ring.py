@@ -11,14 +11,13 @@ jobs over ``pp_size`` stages. The default ``lag`` is ``pp_size``, one job per
 stage, which runs the pipeline at the pace of the slowest micro-batch in flight
 whenever micro-batch costs vary.
 
-A disaggregated server at ``pipeline_parallel_size > 1`` deepens the ring to
-``max(pp_size, DISAGG_RING_DEPTH)`` slots and keeps the synchronous relay:
-every non-last rank relays the micro-batch launched ``depth - 1`` iterations
-earlier instead of ``pp_size - 1``, so the first rank can run up to
-``depth - 1`` micro-batches ahead of the last stage. Every other executor
-(``pipeline_parallel_size == 1``, aggregated serving) keeps the default ring and
-offsets. The asynchronous relay (``TLLM_PP_ASYNC_BROADCAST_SAMPLE_STATE=1``)
-keeps its own window.
+``TLLM_PP_RING_DEPTH=N`` (``N >= pp_size``) deepens the ring to ``N`` slots and
+keeps the synchronous relay: every non-last rank relays the micro-batch launched
+``N - 1`` iterations earlier instead of ``pp_size - 1``, so the first rank can run
+up to ``N - 1`` micro-batches ahead of the last stage. Unset (or equal to
+``pp_size``), the ring and every offset are the default ones. The asynchronous
+relay (``TLLM_PP_ASYNC_BROADCAST_SAMPLE_STATE=1``) keeps its own window and
+ignores the knob.
 
 Capacity is not scaled with the ring: the capacity scheduler, the sequence-slot
 pool and the KV cache manager still admit ``max_batch_size * pp_size`` requests.
@@ -26,17 +25,41 @@ A deeper ring spreads them over more micro-batches; it pays when a micro-batch
 holds few requests (long context chunks), not when every micro-batch is full.
 """
 
+import os
+from typing import Mapping, Optional
+
 from tensorrt_llm.logger import logger
 
-#: Ring slots of a disaggregated pipeline-parallel server (at least ``pp_size``).
-DISAGG_RING_DEPTH = 8
+PP_RING_DEPTH_ENV = "TLLM_PP_RING_DEPTH"
+
+
+def requested_pp_ring_depth(environ: Optional[Mapping[str, str]] = None) -> Optional[int]:
+    """The ring depth ``TLLM_PP_RING_DEPTH`` asks for, or None when it is unset or empty.
+
+    Args:
+        environ: environment to read (default ``os.environ``).
+
+    Raises:
+        ValueError: the value is not a positive integer.
+    """
+    environ = os.environ if environ is None else environ
+    raw = environ.get(PP_RING_DEPTH_ENV, "").strip()
+    if not raw:
+        return None
+    try:
+        depth = int(raw)
+    except ValueError:
+        raise ValueError(f"{PP_RING_DEPTH_ENV}={raw!r} is not an integer") from None
+    if depth < 1:
+        raise ValueError(f"{PP_RING_DEPTH_ENV}={depth} must be a positive integer")
+    return depth
 
 
 def resolve_num_micro_batches(
     pp_size: int,
     async_relay: bool,
     min_async_micro_batches: int,
-    disaggregated: bool = False,
+    environ: Optional[Mapping[str, str]] = None,
 ) -> int:
     """Number of micro-batch slots of the PP ring.
 
@@ -44,24 +67,38 @@ def resolve_num_micro_batches(
         pp_size: pipeline-parallel size of the executor.
         async_relay: whether the sample-state relay runs on its background thread.
         min_async_micro_batches: the slot count the asynchronous relay needs.
-        disaggregated: whether the executor takes part in disaggregated serving.
+        environ: environment to read ``TLLM_PP_RING_DEPTH`` from (default ``os.environ``).
 
     Returns:
-        ``max(pp_size, min_async_micro_batches)`` with the asynchronous relay;
-        ``max(pp_size, DISAGG_RING_DEPTH)`` with the synchronous relay on a
-        disaggregated executor at ``pp_size > 1``; ``pp_size`` otherwise (the
-        default ring).
+        ``max(pp_size, min_async_micro_batches)`` with the asynchronous relay; the
+        requested depth with the synchronous relay when ``TLLM_PP_RING_DEPTH`` is set
+        and ``pp_size > 1``; ``pp_size`` otherwise (the default ring).
+
+    Raises:
+        ValueError: ``TLLM_PP_RING_DEPTH`` is set below ``pp_size`` on a PP executor.
     """
     if async_relay:
+        if pp_size > 1 and requested_pp_ring_depth(environ) is not None:
+            logger.warning(
+                f"{PP_RING_DEPTH_ENV} is ignored: the asynchronous sample-state relay "
+                f"keeps its own window of {max(pp_size, min_async_micro_batches)} "
+                "micro-batches."
+            )
         return max(pp_size, min_async_micro_batches)
-    if pp_size <= 1 or not disaggregated:
+    if pp_size <= 1:
         return pp_size
-    depth = max(pp_size, DISAGG_RING_DEPTH)
-    if depth != pp_size:
-        logger.info(
-            f"PP micro-batch ring of {depth} slots over {pp_size} stages (disaggregated "
-            "server); sample states are relayed synchronously."
+    depth = requested_pp_ring_depth(environ)
+    if depth is None or depth == pp_size:
+        return pp_size
+    if depth < pp_size:
+        raise ValueError(
+            f"{PP_RING_DEPTH_ENV}={depth} is smaller than pipeline_parallel_size={pp_size}; "
+            "the PP ring needs at least one micro-batch slot per stage."
         )
+    logger.info(
+        f"PP micro-batch ring of {depth} slots over {pp_size} stages "
+        f"({PP_RING_DEPTH_ENV}); sample states are relayed synchronously."
+    )
     return depth
 
 
@@ -70,7 +107,7 @@ def relay_lag(pp_size: int, num_micro_batches: int, async_relay: bool) -> int:
 
     The asynchronous relay keeps the stock lag of ``pp_size`` (its large slot count
     only absorbs the relay thread's delivery delay); the synchronous relay lags by
-    the ring depth (``resolve_num_micro_batches``).
+    the ring depth, which is ``pp_size`` unless ``TLLM_PP_RING_DEPTH`` deepened it.
 
     Args:
         pp_size: pipeline-parallel size.

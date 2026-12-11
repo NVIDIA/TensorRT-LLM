@@ -10,6 +10,14 @@ When the facts fit neither, ``route`` raises ``NoTarget`` stating every fact it
 read. In ``auto`` the engine then uses the built-in MuseSparkOpen implementation;
 in ``require`` it raises that error.
 
+A third layout has an opt-in target on sm107: attention data-parallel over 4, 8 or 16
+ranks with the experts expert-parallel over the same ranks (``_dep``), routed to
+``muse_spark_open_816b_a42b_nvfp4__sm_107__dep`` only when ``DEP_TARGET_ENV`` is ``1``.
+The variable is the one routing fact that is not the GPU, the model or the layout: without
+it a DEP layout gets ``NoTarget`` (the built-in model) exactly as before the target
+existed. That target serves a generation server's decode steps; it reads the TEP target's
+ops through its own seam (its ``_tep.py``).
+
 The checkpoint publishes ``MuseSparkForConditionalGeneration`` with
 ``model_type: muse_spark``; the config loader translates that layout into the
 flat ``MuseSparkOpenConfig`` and writes ``MuseSparkOpenOmniForCausalLM`` as its
@@ -52,6 +60,7 @@ checks when it is built.
 
 from __future__ import annotations
 
+import os
 from typing import Any, Optional, Tuple
 
 from ..._router_index import NoTarget
@@ -118,10 +127,16 @@ def _sm103_tep8_f11(m: Any) -> bool:
 def apply_deployment_defaults(
     pretrained_config: Any, mapping: Any, compute_capability: Tuple[int, int], facts: Any
 ) -> None:
-    """Before ``route``: the GB300 kernel switches this deployment runs unless its environment
-    sets them (``deployment_defaults``). Only for the configuration ``route`` serves on sm103."""
+    """Before ``route``: the kernel switches this deployment runs unless its environment sets them
+    (``deployment_defaults``). For the configurations ``route`` serves: TEP on sm103, and TEP or the
+    four-stage PP context server on sm107."""
     shape = tuple(getattr(pretrained_config, name, None) for name in _SHAPE_FIELDS)
-    if shape != _SHAPE or not _tep(mapping) or tuple(compute_capability) != _SM103:
+    if shape != _SHAPE:
+        return
+    cc = tuple(compute_capability)
+    if not (
+        (cc == _SM103 and _tep(mapping)) or (cc == _SM107 and (_tep(mapping) or _pp_ctx(mapping)))
+    ):
         return
     from . import deployment_defaults
 
@@ -145,6 +160,44 @@ def _pp_ctx(m: Any) -> bool:
         and m.cp_size == 1
         and not m.enable_attention_dp
     )
+
+
+#: The environment variable that opts a DEP layout into the DEP target (``_dep_routed``).
+DEP_TARGET_ENV = "MUSESPARK_OPEN_DEP_TARGET"
+
+#: The attention-DP / expert-parallel sizes the DEP target is written for: one node of four
+#: GPUs, or two or four nodes of one NVLink domain.
+_DEP_RANKS = (4, 8, 16)
+
+
+def _dep(m: Any) -> bool:
+    """Attention data-parallel over 4, 8 or 16 ranks (every rank runs all heads on its own
+    requests) with the experts expert-parallel over the same ranks, one expert slot window
+    per rank.
+
+    As with ``_tep``, the split decides which weights each rank loads and into which shapes
+    (every rank holds the whole attention and its window of expert slots), so it selects a
+    target. ``_tep`` and ``_pp_ctx`` require no attention data parallelism, so no mapping
+    satisfies two of the three.
+    """
+    return (
+        m.world_size == m.tp_size
+        and m.tp_size in _DEP_RANKS
+        and m.moe_ep_size == m.tp_size
+        and m.moe_tp_size == 1
+        and m.pp_size == 1
+        and m.cp_size == 1
+        and bool(m.enable_attention_dp)
+    )
+
+
+def _dep_routed() -> bool:
+    """Whether ``DEP_TARGET_ENV`` is exactly ``1``: the DEP target is opt-in.
+
+    Unset (or any other value), a DEP layout gets ``NoTarget`` and the built-in model, as it
+    did before the target existed.
+    """
+    return os.environ.get(DEP_TARGET_ENV, "").strip() == "1"
 
 
 def route(
@@ -180,6 +233,12 @@ def route(
         # isort: on
         # fmt: on
         return ModelingV2MuseSparkOpen816bA42bNvfp4Sm107Pp
+
+    # Muse-Spark-Open-816B-A42B on sm107, attention data-parallel and the experts
+    # expert-parallel over the same 4, 8 or 16 ranks, when DEP_TARGET_ENV opts in. The
+    # forced-acceptance policy is not applied: the target serves the built-in sampler.
+    if model and capability == _SM107 and _dep(mapping) and _dep_routed():
+        return _dep_target()
 
     # Muse-Spark-Open-816B-A42B on sm103 or sm107, tensor-parallel attention and
     # expert-parallel MoE over the same ranks.
@@ -228,3 +287,19 @@ def route(
         spec_config, 10 * int(major) + int(minor), mapping.tp_size
     )
     return ModelingV2MuseSparkOpen816bA42bNvfp4Sm107Tep
+
+
+def _dep_target():
+    """The DEP target's class, for ``route``.
+
+    Its own function, so the one-line import (the claims suite reads the routed targets off
+    ``from .<target>.modeling import <Class>`` lines; see the TEP imports in ``route``) sits at
+    the depth that fits the line limit.
+    """
+    # fmt: off
+    # isort: off
+    from .muse_spark_open_816b_a42b_nvfp4__sm_107__dep.modeling import ModelingV2MuseSparkOpen816bA42bNvfp4Sm107Dep
+    # isort: on
+    # fmt: on
+
+    return ModelingV2MuseSparkOpen816bA42bNvfp4Sm107Dep

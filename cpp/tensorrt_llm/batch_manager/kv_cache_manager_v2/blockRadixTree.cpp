@@ -434,6 +434,17 @@ void Block::replacePage(LifeCycleId lcIdx, CommittedPage* page)
     }
     page->block = this;
     storage.at(lcIdx) = page;
+    if (awayTag != 0 && lcIdx == awayLifeCycle && page->numTokensInBlock >= static_cast<int>(tokens.size()))
+    {
+        // The slot is filled again: the block is reusable as is and no return is due any more. The handle that
+        // marked it sees the cleared mark and skips the block in awayOrdinals() and land().
+        awayTag = 0;
+    }
+}
+
+bool Block::awaitsReturn() const
+{
+    return awayTag != 0 && pageCoverage(awayLifeCycle) < static_cast<int>(tokens.size());
 }
 
 void Block::adoptPagesFrom(Block& other)
@@ -494,11 +505,22 @@ std::vector<SharedPtr<Block>> Block::clearStaleBlocksAfterPageUnlink(
     }
 
     // Prune empty tail nodes up the chain.
-    // Save prev, key, and type before erasing, because the erase may destroy
-    // curr when its last shared_ptr is dropped.
     Block* curr
         = pruneStart && pruneStart->type() == NodeBase::Type::kBLOCK ? static_cast<Block*>(pruneStart) : nullptr;
-    while (curr && curr->next.empty()
+    auto pruned = pruneEmptyTail(curr);
+    detachedBlocks.insert(
+        detachedBlocks.end(), std::make_move_iterator(pruned.begin()), std::make_move_iterator(pruned.end()));
+    return detachedBlocks;
+}
+
+std::vector<SharedPtr<Block>> Block::pruneEmptyTail(Block* start)
+{
+    std::vector<SharedPtr<Block>> detachedBlocks;
+    // Save prev, key, and type before erasing, because the erase may destroy
+    // curr when its last shared_ptr is dropped. An away block keeps its node: its
+    // full-attention page is expected back (see ChainAwayHandle).
+    Block* curr = start;
+    while (curr && curr->next.empty() && !curr->isAway()
         && std::all_of(curr->storage.begin(), curr->storage.end(), [](auto p) { return p == nullptr; }))
     {
         NodeBase* prevNode = curr->prev;
@@ -1028,8 +1050,13 @@ namespace
 {
 //! The block's page coverage for `lcId`, or 0 when its page sits in a store slot the store tier's degrade fault mode
 //! holds unreadable (lost, unconfirmed or inside the breaker window): the match then stops before it, a miss.
-int readableCoverage(Block const& block, LifeCycleId lcId)
+int readableCoverage(Block const& block, LifeCycleId lcId, bool awayAsPresent = false)
 {
+    // An away block's full-attention slot is empty, or covers less than the block, until its page comes back.
+    if (awayAsPresent && block.awayLifeCycle == lcId && block.awaitsReturn())
+    {
+        return static_cast<int>(block.tokens.size());
+    }
     int const coverage = block.pageCoverage(lcId);
     if (coverage <= 0)
     {
@@ -1045,7 +1072,7 @@ int readableCoverage(Block const& block, LifeCycleId lcId)
 } // namespace
 
 std::vector<BlockRadixTree::MatchResult> BlockRadixTree::pruneMatch(
-    std::vector<MatchResult> matched, std::optional<LifeCycleId> ssmLcId) const
+    std::vector<MatchResult> matched, std::optional<LifeCycleId> ssmLcId, bool awayAsPresent) const
 {
     // All blocks except the last must be fully matched (mirrors Python: matched[:-1]).
     TLLM_CHECK_DEBUG(matched.size() <= 1
@@ -1094,6 +1121,8 @@ std::vector<BlockRadixTree::MatchResult> BlockRadixTree::pruneMatch(
         bool shortened = false;
         for (auto [lcId, attn] : attnLcs)
         {
+            // Only full-attention pages are ever away.
+            bool const awayFull = awayAsPresent && !attn->windowSize.has_value() && !attn->isSparse;
             auto const staleRange = attn->getStaleRange(numTok, mTokensPerBlock);
             int const staleBeg = staleRange.beg.value();
             int const staleEnd = staleRange.end.value();
@@ -1106,7 +1135,7 @@ std::vector<BlockRadixTree::MatchResult> BlockRadixTree::pruneMatch(
                     continue;
                 }
                 int const numMatched = matched[static_cast<size_t>(i)].numMatchedTokens;
-                int const coverage = readableCoverage(*matched[static_cast<size_t>(i)].block, lcId);
+                int const coverage = readableCoverage(*matched[static_cast<size_t>(i)].block, lcId, awayFull);
                 if (coverage >= numMatched)
                 {
                     continue;
@@ -1190,6 +1219,33 @@ BlockRadixTree::ReuseMatch BlockRadixTree::match(
     {
         result.blocks.push_back(match.block);
     }
+    return result;
+}
+
+BlockRadixTree::AwayMatch BlockRadixTree::matchAway(
+    ReuseScope const& reuseScope, TokenSpan tokens, bool knownNoDigest, bool enablePartialMatch, int backoff) const
+{
+    AwayMatch result;
+    auto rawMatched = matchTokenPath(reuseScope, tokens, knownNoDigest, enablePartialMatch);
+    for (auto const& entry : rawMatched)
+    {
+        // A marked block whose slot holds a covering page again is reusable, not away.
+        if (entry.block->awaitsReturn())
+        {
+            result.firstAwayOrdinal = entry.block->ordinal().value();
+            result.awayTag = entry.block->awayTag;
+            break;
+        }
+    }
+    if (backoff > 0)
+    {
+        backOffMatch(rawMatched, backoff);
+    }
+    auto const ssmLcId = mLifeCycles.ssmLifeCycleId();
+    result.realTokens = numMatchedTokens(pruneMatch(rawMatched, ssmLcId), mTokensPerBlock);
+    result.virtualTokens = result.firstAwayOrdinal < 0
+        ? result.realTokens
+        : numMatchedTokens(pruneMatch(std::move(rawMatched), ssmLcId, /*awayAsPresent=*/true), mTokensPerBlock);
     return result;
 }
 

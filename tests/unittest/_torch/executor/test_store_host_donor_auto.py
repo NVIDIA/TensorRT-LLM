@@ -823,3 +823,395 @@ def test_production_default_holds_the_first_lend(tmp_path, logs):
     donor.wait_startup()
     record = donor._auto_pass()
     assert record["reason"] == "slope_unknown" and donor._auto_lent == 0
+
+
+# -- opt-in safety knobs: frontend head, peak sizing, over-commit stop ----------------------------
+
+
+def test_frontend_host_is_head_only_with_its_knob(monkeypatch):
+    def route(master):
+        return "10.0.0.2"
+
+    def resolve(host):
+        return ["10.0.0.9"]
+
+    monkeypatch.setenv("SRT_FRONTEND_HOST", "node0278")
+    head, _ = shd.head_node_role(
+        "10.0.0.9:8700", hostname="node0278.cluster", route_to=route, resolve=resolve
+    )
+    assert head is False  # knob off: the master's location decides, as before
+    monkeypatch.setenv(shd.FRONTEND_HEAD_ENV, "1")
+    head, basis = shd.head_node_role(
+        "10.0.0.9:8700", hostname="node0278.cluster", route_to=route, resolve=resolve
+    )
+    assert head is True and "frontend" in basis
+    head, _ = shd.head_node_role(
+        "10.0.0.9:8700", hostname="node0279.cluster", route_to=route, resolve=resolve
+    )
+    assert head is False
+
+
+def _peak_case(tmp_path, monkeypatch, logs, peak):
+    if peak:
+        monkeypatch.setenv(shd.PEAK_SIZING_ENV, "1")
+    clock = FakeClock()
+    node = gen_node(tmp_path / ("peak" if peak else "plain"), usage=100 * GIB)
+    donor = donor_on(
+        node,
+        tmp_path / ("peak" if peak else "plain"),
+        clock,
+        local_size=1,
+        numa_nodes=(0,),
+        measured=shd.MeasuredAuto(min_segment=GIB),
+    )
+    node.grow(150 * GIB)  # a non-donor transient the sampler sees ...
+    donor._auto_sample()
+    node.grow(-150 * GIB)  # ... gone again by the lending pass
+    return donor._auto_pass()
+
+
+def test_peak_sizing_lends_against_the_high_water_mark(tmp_path, monkeypatch, logs):
+    plain = _peak_case(tmp_path, monkeypatch, logs, peak=False)
+    peak = _peak_case(tmp_path, monkeypatch, logs, peak=True)
+    assert plain["reason"] == "room" and peak["reason"] == "room"
+    assert peak["peak_usage_without_lends_gib"] >= 250
+    # 150 GiB less room: the lend still fits if the transient comes back.
+    assert plain["amount"] - peak["amount"] >= 149 * GIB
+
+
+def test_overcommit_stop_holds_every_later_lend(tmp_path, monkeypatch, logs):
+    monkeypatch.setenv(shd.OVERCOMMIT_STOP_ENV, "1")
+    clock = FakeClock()
+    node = gen_node(tmp_path, usage=1250 * GIB)  # > budget 1300.8 - buffer 144 / 2
+    donor = donor_on(node, tmp_path, clock, measured=shd.MeasuredAuto(min_segment=GIB))
+    first = donor._auto_pass()
+    assert first["reason"] == "overcommit_stop" and first["amount"] == 0
+    node.grow(-900 * GIB)  # even with room again, this donor lends no more
+    assert donor._auto_pass()["reason"] == "overcommit_stop"
+    assert any("AUTO_OVERCOMMIT" in msg for _, msg in logs)
+
+
+def test_safety_knobs_off_by_default(tmp_path, logs):
+    clock = FakeClock()
+    node = gen_node(tmp_path, usage=100 * GIB)
+    donor = donor_on(
+        node,
+        tmp_path,
+        clock,
+        local_size=1,
+        numa_nodes=(0,),
+        measured=shd.MeasuredAuto(min_segment=GIB),
+    )
+    record = donor._auto_pass()
+    assert "peak_usage_without_lends_gib" not in record and record["reason"] == "room"
+
+
+def test_usage_node_max_counts_memory_outside_the_donors_cgroup(tmp_path, monkeypatch, logs):
+    clock = FakeClock()
+    node = gen_node(tmp_path, usage=100 * GIB)
+    donor = donor_on(
+        node,
+        tmp_path,
+        clock,
+        local_size=1,
+        numa_nodes=(0,),
+        measured=shd.MeasuredAuto(min_segment=GIB),
+    )
+
+    def hide(extra):
+        # memory the node uses but the donor's cgroup does not show (other steps, the rootfs tmpfs)
+        free = node.memtotal - node.usage - 10 * GIB - extra
+        (node.root / "meminfo").write_text(
+            f"MemTotal: {node.memtotal // 1024} kB\nMemFree: {free // 1024} kB\nBuffers: 0 kB\n"
+            f"Cached: {10 * GIB // 1024} kB\nShmem: {GIB // 1024} kB\n"
+        )
+
+    hide(75 * GIB)
+    plain = donor._auto_pass()
+    assert plain["usage_source"] == "job_cgroup_nonfile"
+    monkeypatch.setenv(shd.USAGE_NODE_MAX_ENV, "1")
+    hide(75 * GIB)
+    seen = donor._auto_pass()
+    assert seen["usage_source"].startswith("node_meminfo_nonfile")
+    assert seen["usage"] - seen["usage_cgroup"] >= 74 * GIB
+
+
+# -- late lends into a busy master: opt-in mount retry, master probe, first-lend deadline ------
+
+
+def _busy_master_donor(tmp_path, clock, fails=0, probe=None):
+    """A ctx donor on one NUMA node whose late mounts fail ``fails`` times first (ret -1, as on an RPC timeout)."""
+    node = FakeNode(tmp_path / "node", limit=1400 * GIB, usage=500 * GIB)
+    donor = donor_on(
+        node,
+        tmp_path,
+        clock,
+        local_size=2,
+        numa_nodes=(0,),
+        measured=shd.MeasuredAuto(min_segment=GIB),
+        environ={"SLURM_JOB_END_TIME": str(int(clock() + 3600))},
+    )
+    store = donor._registrations[0].store
+    real = store.allocate_and_mount_segment
+    store.attempts = 0
+
+    def mount(size, protocol, location):
+        store.attempts += 1
+        if store.attempts <= fails:
+            return {"ret": -1, "allocated_size": 0, "segment_ids": []}
+        return real(size, protocol, location)
+
+    store.allocate_and_mount_segment = mount
+    if probe is not None:
+        store.is_exist = probe
+    return node, donor, store
+
+
+def _clear_mount_knobs(monkeypatch):
+    for name in (
+        shd.MOUNT_RETRY_ENV,
+        shd.MOUNT_BACKOFF_ENV,
+        shd.MASTER_PROBE_MS_ENV,
+        shd.FIRST_LEND_DEADLINE_ENV,
+    ):
+        monkeypatch.delenv(name, raising=False)
+
+
+def test_failed_mount_still_raises_without_the_knob(tmp_path, monkeypatch, logs):
+    _clear_mount_knobs(monkeypatch)
+    _, donor, store = _busy_master_donor(tmp_path, FakeClock(), fails=1)
+    with pytest.raises(RuntimeError, match="allocate_and_mount_segment failed"):
+        donor._auto_pass()
+    assert getattr(donor, "_auto_retry_after", None) is None
+
+
+def test_failed_mount_is_retried_after_a_backoff_and_then_lends(tmp_path, monkeypatch, logs):
+    _clear_mount_knobs(monkeypatch)
+    monkeypatch.setenv(shd.MOUNT_RETRY_ENV, "3")
+    monkeypatch.setenv(shd.MOUNT_BACKOFF_ENV, "45")
+    clock = FakeClock()
+    node, donor, store = _busy_master_donor(tmp_path, clock, fails=1)
+    first = donor._auto_pass()
+    assert first["reason"] == "mount_failed" and first["amount"] == 0 and donor._auto_lent == 0
+    assert "allocate_and_mount_segment failed" in first["mount_error"]
+    assert donor._auto_retry_after == 45
+    failed = records(logs, "AUTO_MOUNT_FAILED")
+    assert failed and failed[0]["failures"] == 1 and failed[0]["next"] == "retry in 45 s"
+    donor._auto_retry_after = None
+    _serve(node, donor, clock, 0.0, 5)  # later passes need a growth slope, as in production
+    again = donor._auto_pass()
+    assert again["reason"] == "room" and donor._auto_lent > 0 and store.attempts == 2
+
+
+def test_mount_retries_stop_after_n_failures_without_raising(tmp_path, monkeypatch, logs):
+    _clear_mount_knobs(monkeypatch)
+    monkeypatch.setenv(shd.MOUNT_RETRY_ENV, "2")
+    clock = FakeClock()
+    node, donor, store = _busy_master_donor(tmp_path, clock, fails=10)
+    assert donor._auto_pass()["reason"] == "mount_failed"
+    assert donor._auto_retry_after == 60  # default backoff
+    _serve(node, donor, clock, 0.0, 5)
+    assert donor._auto_pass()["reason"] == "mount_gave_up"
+    attempts = store.attempts
+    _serve(node, donor, clock, 0.0, 5)
+    later = donor._auto_pass()
+    assert (
+        later["reason"] == "mount_gave_up" and store.attempts == attempts and donor._auto_lent == 0
+    )
+
+
+def test_backoff_doubles_and_is_capped_by_the_topup_period(tmp_path, monkeypatch, logs):
+    _clear_mount_knobs(monkeypatch)
+    monkeypatch.setenv(shd.MOUNT_BACKOFF_ENV, "100")
+    _, donor, _ = _busy_master_donor(tmp_path, FakeClock())
+    assert [donor._auto_backoff(k) for k in (1, 2, 3, 4)] == [100, 200, 300, 300]  # top-up 300 s
+
+
+def test_busy_master_holds_the_lend(tmp_path, monkeypatch, logs):
+    _clear_mount_knobs(monkeypatch)
+    monkeypatch.setenv(shd.MASTER_PROBE_MS_ENV, "500")
+    clock = FakeClock()
+    answers = iter([RuntimeError("RPC_TIMEOUT"), -1, 0])
+
+    def probe(key):
+        assert key == shd.MASTER_PROBE_KEY
+        answer = next(answers)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    node, donor, store = _busy_master_donor(tmp_path, clock, probe=probe)
+    held = donor._auto_pass()
+    assert (
+        held["reason"] == "master_busy"
+        and held["master_probe"]["busy"]
+        and "RPC_TIMEOUT" in held["master_probe"]["error"]
+    )
+    assert store.attempts == 0 and donor._auto_retry_after == 60
+    _serve(node, donor, clock, 0.0, 5)
+    assert donor._auto_pass()["reason"] == "master_busy"  # an error status (-1)
+    _serve(node, donor, clock, 0.0, 5)
+    ok = donor._auto_pass()
+    assert ok["reason"] == "room" and not ok["master_probe"]["busy"] and store.attempts == 1
+
+
+def test_slow_master_probe_counts_as_busy(tmp_path, monkeypatch, logs):
+    _clear_mount_knobs(monkeypatch)
+    monkeypatch.setenv(shd.MASTER_PROBE_MS_ENV, "500")
+    _, donor, store = _busy_master_donor(tmp_path, FakeClock(), probe=lambda key: 0)
+    ticks = iter([10.0, 11.2])  # 1,200 ms > 500 ms
+    monkeypatch.setattr(shd.time, "monotonic", lambda: next(ticks))
+    busy = donor._auto_master_busy()
+    assert busy["busy"] and busy["ms"] == pytest.approx(1200.0)
+
+
+def test_first_lend_deadline_stops_a_held_donor(tmp_path, monkeypatch, logs):
+    _clear_mount_knobs(monkeypatch)
+    monkeypatch.setenv(shd.FIRST_LEND_DEADLINE_ENV, "600")
+    clock = FakeClock()
+    node = FakeNode(tmp_path / "node", limit=1400 * GIB, usage=600 * GIB)
+    donor = donor_on(
+        node,
+        tmp_path,
+        clock,
+        local_size=2,
+        numa_nodes=(0,),
+        first_needs_slope=True,
+        environ={"SLURM_JOB_END_TIME": str(int(clock() + 3600))},
+    )
+    assert donor._auto_pass()["reason"] == "slope_unknown"
+    _serve(node, donor, clock, 2.6, 5)  # growth guard holds (5 min)
+    assert donor._auto_pass()["reason"] == "growth_guard"
+    _serve(
+        node, donor, clock, 0.0, 6
+    )  # 11 min after the first pass: deadline passed, slope now flat
+    late = donor._auto_pass()
+    assert late["reason"] == "first_lend_deadline" and donor._auto_lent == 0
+    assert any("AUTO_SKIP" in msg for _, msg in logs)
+
+
+def test_first_lend_deadline_does_not_touch_a_donor_that_lent(tmp_path, monkeypatch, logs):
+    _clear_mount_knobs(monkeypatch)
+    monkeypatch.setenv(shd.FIRST_LEND_DEADLINE_ENV, "60")
+    clock = FakeClock()
+    node, donor = _ctx_donor(tmp_path, clock, usage=500 * GIB)
+    assert donor._auto_pass()["reason"] == "room"
+    clock.advance(3600)
+    node.grow(-20 * GIB)
+    _serve(node, donor, clock, 0.1, 5)
+    assert donor._auto_pass()["reason"] in ("room", "no_room", "growth_guard")
+
+
+def test_mount_safety_knobs_off_by_default(tmp_path, monkeypatch, logs):
+    _clear_mount_knobs(monkeypatch)
+    clock = FakeClock()
+    _, donor, store = _busy_master_donor(
+        tmp_path, clock, probe=lambda key: pytest.fail("probed with the knob off")
+    )
+    record = donor._auto_pass()
+    assert (
+        record["reason"] == "room" and "master_probe" not in record and "mount_error" not in record
+    )
+    assert (
+        getattr(donor, "_auto_retry_after", None) is None
+        and getattr(donor, "_auto_stop_reason", None) is None
+    )
+
+
+# -- segmented late lend (a page-cache burst): TRTLLM_STORE_HOST_DONOR_SEGMENT_GIB / _SEGMENT_PAUSE_S
+# --------
+
+
+def _segment_donor(tmp_path, clock, usage=300 * GIB, numa_nodes=(0,)):
+    node = FakeNode(tmp_path / "node", limit=1400 * GIB, usage=usage)
+    donor = donor_on(
+        node,
+        tmp_path,
+        clock,
+        local_size=2 if len(numa_nodes) == 1 else 1,
+        numa_nodes=numa_nodes,
+        measured=shd.MeasuredAuto(min_segment=GIB),
+        environ={"SLURM_JOB_END_TIME": str(int(clock() + 3600))},
+    )
+    return node, donor, donor._registrations[0].store
+
+
+def _all_mounts(donor):
+    seen, out = set(), []
+    for reg in donor._registrations:
+        st = reg.store
+        if id(st) in seen or not hasattr(st, "mounts"):
+            continue
+        seen.add(id(st))
+        out += st.mounts
+    return out
+
+
+def _clear_segment_knobs(monkeypatch):
+    for name in (
+        shd.SEGMENT_GIB_ENV,
+        shd.SEGMENT_PAUSE_ENV,
+        shd.MOUNT_RETRY_ENV,
+        shd.MASTER_PROBE_MS_ENV,
+        shd.FIRST_LEND_DEADLINE_ENV,
+    ):
+        monkeypatch.delenv(name, raising=False)
+
+
+def test_segment_knob_off_lends_the_full_room_in_one_mount(tmp_path, monkeypatch, logs):
+    _clear_segment_knobs(monkeypatch)
+    _, donor, store = _segment_donor(tmp_path, FakeClock())
+    first = donor._auto_pass()
+    assert first["reason"] == "room" and len(store.mounts) == 1 and store.mounts[0][0] > 256 * GIB
+    assert "segment_cap_gib" not in first and getattr(donor, "_auto_retry_after", None) is None
+
+
+def test_segments_are_capped_paused_and_re_measured(tmp_path, monkeypatch, logs):
+    _clear_segment_knobs(monkeypatch)
+    monkeypatch.setenv(shd.SEGMENT_GIB_ENV, "256")
+    monkeypatch.setenv(shd.SEGMENT_PAUSE_ENV, "45")
+    clock = FakeClock()
+    node, donor, store = _segment_donor(tmp_path, clock)
+    amounts = []
+    for _ in range(10):
+        rec = donor._auto_pass()
+        if rec["reason"] != "room":
+            break
+        amounts.append(rec["amount"])
+        assert rec["amount"] <= 256 * GIB and rec["segment_cap_gib"] == 256.0
+        retry = donor._auto_retry_after
+        donor._auto_retry_after = None
+        if retry is None:  # the last segment fit under the cap: back to the top-up period
+            break
+        assert retry == 45
+        _serve(
+            node, donor, clock, 0.0, 5
+        )  # the pause (+ enough samples for a growth slope), flat usage
+    mounts = _all_mounts(donor)
+    assert len(mounts) >= 2 and all(size <= 256 * GIB for size, _ in mounts)
+    assert amounts[:-1] == [256 * GIB] * (len(amounts) - 1)
+
+
+def test_later_segments_shrink_when_usage_grows(tmp_path, monkeypatch, logs):
+    _clear_segment_knobs(monkeypatch)
+    monkeypatch.setenv(shd.SEGMENT_GIB_ENV, "256")
+    clock = FakeClock()
+    node, donor, store = _segment_donor(tmp_path, clock)
+    first = donor._auto_pass()
+    assert first["amount"] == 256 * GIB
+    donor._auto_retry_after = None
+    node.grow(400 * GIB)  # memory taken by something else between segments
+    _serve(node, donor, clock, 0.0, 5)
+    second = donor._auto_pass()
+    assert second["amount"] < 256 * GIB or second["reason"] != "room"
+    assert node.usage <= 1400 * GIB
+
+
+def test_segment_cap_is_per_numa_share(tmp_path, monkeypatch, logs):
+    _clear_segment_knobs(monkeypatch)
+    monkeypatch.setenv(shd.SEGMENT_GIB_ENV, "100")
+    _, donor, store = _segment_donor(tmp_path, FakeClock(), usage=200 * GIB, numa_nodes=(0, 1))
+    rec = donor._auto_pass()
+    assert rec["segment_cap_gib"] == 200.0 and rec["amount"] <= 200 * GIB
+    mounts = _all_mounts(donor)
+    assert len(mounts) == 2 and all(size <= 100 * GIB for size, _ in mounts)

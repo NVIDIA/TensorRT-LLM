@@ -27,7 +27,8 @@ from blake3 import blake3
 from tensorrt_llm.llmapi.disagg_utils import (MetadataServerConfig,
                                               RouterConfig, ServerRole)
 from tensorrt_llm.logger import logger
-from tensorrt_llm.serve.conversation_id import get_request_routing_id
+from tensorrt_llm.serve.conversation_id import (get_request_conversation_id,
+                                                get_request_routing_id)
 from tensorrt_llm.serve.metadata_server import JsonDictionary
 from tensorrt_llm.serve.openai_protocol import ChatCompletionRequest
 # Shared tokenization / block-hashing utilities (single source of truth).
@@ -1559,6 +1560,122 @@ class _BlockHashTrie:
         return best_id, best_depth
 
 
+@dataclass(frozen=True)
+class ConversationSpillConfig:
+    """Cross-instance spill of a sticky routing unit (``router.spill``).
+
+    A routing unit (a conversation, or a parent session with its sub-agents)
+    stays on its home server unless the home is at least ``theta_s`` seconds of
+    estimated uncached prefill behind the least-backlogged server. Backlog is
+    the in-flight uncached-token estimate of a server divided by
+    ``ctx_tokens_per_s``.
+
+    Args:
+        theta_s: Minimum backlog gap, in seconds, between the home server and
+            the least-backlogged server before a unit moves.
+        min_dwell: Number of turns a unit must have dispatched on its current
+            home before it may move again.
+        hysteresis_s: The target's backlog after taking the request must stay
+            at least this many seconds below the home's backlog.
+        ctx_tokens_per_s: Prefill rate of one server, used to turn tokens into
+            seconds.
+        prefix_pull: Whether a server can pull a moved conversation's prefix
+            from its previous server. When true, a moved turn is charged its
+            new tokens only; when false, its whole prompt.
+        prefix_source: Whether a moved request carries the previous server as
+            its prefix source (``SchedulingParams.prefix_source``).
+    """
+
+    theta_s: float = 2.0
+    min_dwell: int = 2
+    hysteresis_s: float = 0.5
+    ctx_tokens_per_s: float = 66000.0
+    prefix_pull: bool = True
+    prefix_source: bool = True
+
+    def __post_init__(self):
+        if self.theta_s < 0 or self.hysteresis_s < 0:
+            raise ValueError("spill theta_s and hysteresis_s must be >= 0")
+        if self.min_dwell < 0:
+            raise ValueError("spill min_dwell must be >= 0")
+        if self.ctx_tokens_per_s <= 0:
+            raise ValueError("spill ctx_tokens_per_s must be > 0")
+
+
+@dataclass(frozen=True)
+class ConversationSizeClassConfig:
+    """Warm/cold size-class label of a context request (``router.size_class``).
+
+    A request is cold when its estimated new tokens (its content weight minus
+    the weight of its conversation's previous turn, or its whole weight for a
+    new or shortened conversation) reach ``theta_tokens`` and no earlier
+    request routed by this router shares its first ``c_min_tokens`` tokens.
+    Every other request is warm. The label sets the context leg's
+    ``priority``; the generation leg is not touched.
+    """
+
+    theta_tokens: int = 32768
+    c_min_tokens: int = 2048
+    warm_priority: float = 1.0
+    cold_priority: float = 0.0
+
+    def __post_init__(self):
+        if self.theta_tokens <= 0 or self.c_min_tokens <= 0:
+            raise ValueError(
+                "size_class theta_tokens and c_min_tokens must be > 0")
+        for value in (self.warm_priority, self.cold_priority):
+            if not 0.0 <= value <= 1.0:
+                raise ValueError("size_class priorities must be in [0, 1]")
+
+
+def _build_router_section(cls, value, name: str):
+    if value is None or isinstance(value, cls):
+        return value
+    if not isinstance(value, dict):
+        raise ValueError(f"router {name} must be a mapping, got {value!r}")
+    known = set(cls.__dataclass_fields__)
+    unknown = sorted(set(value) - known)
+    if unknown:
+        raise ValueError(f"router {name}: unknown keys {unknown}; "
+                         f"supported keys are {sorted(known)}")
+    return cls(**value)
+
+
+@dataclass
+class _ConversationOwner:
+    """Where a conversation's last turn was computed (advisory)."""
+    server: str
+    ctx_request_id: Optional[int]
+    num_tokens: int
+
+
+@dataclass
+class _RoutingUnitState:
+    dwell: int = 0
+    move_in_flight: Optional[object] = None
+
+
+_NO_ANCHOR_CHANGE = object()
+
+
+@dataclass
+class _BalancedPlacement:
+    """One in-flight balanced placement and the per-conversation state it replaced.
+
+    A placement that is released unsuccessfully (a failed context request, or
+    the coordinator re-placing the same request id) restores ``prev_owner`` and
+    ``prev_anchor``, so the conversation's owner and prefix anchor describe the
+    last turn that actually ran and a re-placement repeats the same decision.
+    """
+    server: str
+    routing_id: str
+    uncached_tokens: int
+    conversation_id: Optional[str] = None
+    owner: Optional[_ConversationOwner] = None
+    prev_owner: Optional[_ConversationOwner] = None
+    prev_anchor: object = _NO_ANCHOR_CHANGE
+
+
 class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
     """Router that provides session affinity for multi-turn conversations.
 
@@ -1582,6 +1699,17 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
             approximate length of a shared system prompt so that every
             request does not trivially prefix-match on the common
             preamble.
+        spill: Optional :class:`ConversationSpillConfig` (or its mapping).
+            When set, sticky requests are placed by token-weighted backlog
+            and a routing unit may move to a less-backlogged server.
+        size_class: Optional :class:`ConversationSizeClassConfig` (or its
+            mapping). When set, each context request gets a warm/cold
+            priority.
+
+    With neither ``spill`` nor ``size_class`` set the router behaves as
+    without them. With either set, requests that carry a conversation id are
+    placed by :meth:`_place_balanced`; requests without one keep the implicit
+    prefix-match path.
     """
 
     CHAR_PER_TOKEN = 5  # approximately 4 characters per token + 1 space
@@ -1597,9 +1725,18 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
                  hash_skip_count: int = 0,
                  max_sessions: int = 100000,
                  use_harmony: Optional[bool] = None,
+                 spill: Optional[dict] = None,
+                 size_class: Optional[dict] = None,
                  **kwargs):
         super().__init__(server_role, servers, metadata_server_cfg,
                          metadata_server, **kwargs)
+        self._spill: Optional[ConversationSpillConfig] = (_build_router_section(
+            ConversationSpillConfig, spill, "spill"))
+        self._size_class: Optional[ConversationSizeClassConfig] = (
+            _build_router_section(ConversationSizeClassConfig, size_class,
+                                  "size_class"))
+        self._balanced = (self._spill is not None
+                          or self._size_class is not None)
         self._init_load_balancing(servers)
         self._init_block_hashing(tokens_per_block, use_harmony=use_harmony)
 
@@ -1635,6 +1772,28 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
         # Coordinator-delegated path only: disagg req_id -> server, between
         # select and finish (id(request) can't cross the HTTP hop).
         self._coord_pending: dict = {}
+
+        # Balanced placement (spill / size_class) state.
+        # server -> estimated uncached tokens of its in-flight requests
+        self._backlog_tokens: dict[str, int] = {s: 0 for s in (servers or [])}
+        # placement handle (disagg req_id or id(request)) -> placement
+        self._balanced_pending: dict[object, _BalancedPlacement] = {}
+        # conversation_id -> server of its last turn, LRU-ordered
+        self._owners: OrderedDict[str, _ConversationOwner] = OrderedDict()
+        # routing id -> dwell / move-in-flight state, LRU-ordered
+        self._unit_state: OrderedDict[str, _RoutingUnitState] = OrderedDict()
+        # conversation_id -> prefix anchor, LRU-ordered; anchor -> refcount
+        self._anchor_of: OrderedDict[str, object] = OrderedDict()
+        self._anchor_refs: dict[object, int] = {}
+        self._balanced_stats: dict[str, int] = {
+            "placements": 0,
+            "new_units": 0,
+            "spills": 0,
+            "moved": 0,
+            "prefix_source": 0,
+            "prefix_source_no_endpoint": 0,
+            "cold": 0,
+        }
 
     # ── content-based load tracking ──
 
@@ -1695,6 +1854,7 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
                 server, set())
             if server not in self._server_content_load:
                 self._server_content_load[server] = 0
+            self._backlog_tokens.setdefault(server, 0)
 
         # Evict sessions pointing to removed servers
         removed_servers = set(old_servers) - set(new_servers)
@@ -1704,6 +1864,7 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
                 if entry is not None:
                     self._hash_trie.remove(conv_id, entry[1])
             self._server_content_load.pop(removed, None)
+            self._backlog_tokens.pop(removed, None)
 
         self._server_sessions = new_server_sessions
 
@@ -1845,16 +2006,276 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
         if server in self._server_sessions:
             self._server_sessions[server].discard(conv_id)
 
+    # ── balanced placement (spill / size_class) ──
+
+    @property
+    def emits_prefix_source(self) -> bool:
+        """Whether placements may return a ``prefix_source`` hint."""
+        return self._spill is not None and self._spill.prefix_source
+
+    def _size_class_anchor(self, request: OpenAIRequest,
+                           text: str) -> Optional[BlockHash]:
+        """Block hash that identifies the first ``c_min_tokens`` tokens.
+
+        Two requests share at least ``c_min_tokens`` tokens of prefix exactly
+        when their anchors are equal, because block hashes chain over the whole
+        prefix. Returns ``None`` for a request shorter than that.
+        """
+        token_ids = self._try_extract_token_ids(request)
+        if token_ids is not None:
+            sequence = token_ids[0]
+            skip = self._hash_skip_count
+            units = self._size_class.c_min_tokens
+        else:
+            sequence = text
+            skip = self._hash_skip_count * self.CHAR_PER_TOKEN
+            units = self._size_class.c_min_tokens * self.CHAR_PER_TOKEN
+        num_blocks = -(-units // self._tokens_per_block)
+        # The last element of a sequence is not part of any block key.
+        end = skip + num_blocks * self._tokens_per_block + 1
+        if len(sequence) < end:
+            return None
+        if token_ids is None:
+            sequence = self._text_to_int_sequences([sequence[skip:end]])[0]
+        else:
+            sequence = list(sequence[skip:end])
+        return self._compute_block_hashes([sequence])[0][num_blocks - 1]
+
+    def _balanced_routing_key(self, request: OpenAIRequest) -> dict:
+        """Routing key of a request that carries a conversation id."""
+        text = self._extract_text(request)
+        key = {
+            "rid": self._get_conversation_id(request),
+            "cid": get_request_conversation_id(request),
+            "w": max(len(text) // self.CHAR_PER_TOKEN, 1),
+        }
+        if self._size_class is not None:
+            key["a"] = self._size_class_anchor(request, text)
+        return key
+
+    def _lru_get(self, table: OrderedDict, key, default_factory=None):
+        value = table.get(key)
+        if value is None and default_factory is not None:
+            value = default_factory()
+            table[key] = value
+        if value is not None:
+            table.move_to_end(key)
+            while len(table) > self._max_sessions:
+                table.popitem(last=False)
+        return value
+
+    def _set_anchor(self, conv_id: str, anchor: Optional[BlockHash]) -> None:
+        old = self._anchor_of.pop(conv_id, None)
+        if old is not None:
+            self._release_anchor(old)
+        if anchor is None:
+            return
+        self._anchor_of[conv_id] = anchor
+        self._anchor_refs[anchor] = self._anchor_refs.get(anchor, 0) + 1
+        while len(self._anchor_of) > self._max_sessions:
+            _, evicted = self._anchor_of.popitem(last=False)
+            self._release_anchor(evicted)
+
+    def _release_anchor(self, anchor: BlockHash) -> None:
+        refs = self._anchor_refs.get(anchor, 0) - 1
+        if refs > 0:
+            self._anchor_refs[anchor] = refs
+        else:
+            self._anchor_refs.pop(anchor, None)
+
+    def _is_cold(self, weight: int, owner: Optional[_ConversationOwner],
+                 anchor: Optional[BlockHash]) -> bool:
+        """Size-class test; reads the anchor table before this request joins."""
+        if owner is not None and weight >= owner.num_tokens:
+            new_tokens = weight - owner.num_tokens
+        else:
+            new_tokens = weight
+        return (new_tokens >= self._size_class.theta_tokens
+                and anchor is not None and anchor not in self._anchor_refs)
+
+    def _backlog_s(self, server: str) -> float:
+        rate = (self._spill.ctx_tokens_per_s
+                if self._spill is not None else 1.0)
+        return self._backlog_tokens.get(server, 0) / rate
+
+    def _uncached_on(self, server: str, weight: int,
+                     owner: Optional[_ConversationOwner], cold: bool) -> int:
+        """Estimated tokens to prefill if the request runs on *server*."""
+        if cold or owner is None or weight < owner.num_tokens:
+            return weight
+        pull = self._spill is None or self._spill.prefix_pull
+        if owner.server == server or pull:
+            return max(weight - owner.num_tokens, 1)
+        return weight
+
+    def _select_min(self, candidates: list[str], cost) -> str:
+        """Lowest-cost server; round-robin breaks ties."""
+        costs = {s: cost(s) for s in candidates}
+        min_cost = min(costs.values())
+        tied = [s for s in candidates if costs[s] == min_cost]
+        server = tied[self._rr_counter % len(tied)]
+        self._rr_counter += 1
+        return server
+
+    def _owner_endpoint(self, server: str) -> Optional[str]:
+        params = self._server_info.get(server, {}).get("disaggregated_params",
+                                                       {})
+        endpoint = params.get("ctx_info_endpoint")
+        if isinstance(endpoint, list):
+            endpoint = endpoint[0] if endpoint else None
+        return endpoint
+
+    def _place_balanced(self, key: dict, exclude_server: Optional[str], handle,
+                        req_id: Optional[int]) -> tuple[str, dict]:
+        """Place one keyed request; the caller holds ``self._lock``."""
+        rid = key["rid"]
+        conv_id = key.get("cid") or rid
+        weight = int(key["w"])
+        candidates = [
+            s for s in self._servers
+            if s in self._server_state and s != exclude_server
+        ]
+        if not candidates:
+            raise ValueError(
+                f"No available servers after excluding {exclude_server}")
+        stats = self._balanced_stats
+        stats["placements"] += 1
+        owner = self._owners.get(conv_id)
+        cold = False
+        prev_anchor = _NO_ANCHOR_CHANGE
+        if self._size_class is not None:
+            anchor = key.get("a")
+            cold = self._is_cold(weight, owner, anchor)
+            prev_anchor = self._anchor_of.get(conv_id)
+            self._set_anchor(conv_id, anchor)
+            stats["cold"] += int(cold)
+
+        entry = self._session_table.get(rid)
+        home = entry[0] if entry is not None else None
+        unit = self._lru_get(self._unit_state, rid, _RoutingUnitState)
+        if home not in candidates:
+            if self._spill is not None:
+                server = self._select_min(
+                    candidates,
+                    lambda s: self._backlog_s(s) + self._uncached_on(
+                        s, weight, owner, cold) / self._spill.ctx_tokens_per_s)
+            else:
+                server = self._select_least_loaded(exclude_server)
+            self._update_session(rid, server, [])
+            unit.dwell = 1
+            unit.move_in_flight = None
+            stats["new_units"] += 1
+        else:
+            server = home
+            self._session_table.move_to_end(rid)
+            spill = self._spill
+            if (spill is not None and unit.dwell >= spill.min_dwell
+                    and unit.move_in_flight is None and len(candidates) > 1):
+                others = [s for s in candidates if s != home]
+                target = self._select_min(others, self._backlog_s)
+                home_s = self._backlog_s(home)
+                target_after = self._backlog_s(target) + self._uncached_on(
+                    target, weight, owner, cold) / spill.ctx_tokens_per_s
+                if (home_s - self._backlog_s(target) >= spill.theta_s
+                        and target_after <= home_s - spill.hysteresis_s):
+                    server = target
+                    self._update_session(rid, server, [])
+                    unit.dwell = 0
+                    unit.move_in_flight = handle
+                    stats["spills"] += 1
+            unit.dwell += 1
+
+        info = {"server_info": self._server_info.get(server, {})}
+        if self._size_class is not None:
+            info["ctx_priority"] = (self._size_class.cold_priority
+                                    if cold else self._size_class.warm_priority)
+        if owner is not None and owner.server != server:
+            stats["moved"] += 1
+            if self.emits_prefix_source and not cold:
+                endpoint = self._owner_endpoint(owner.server)
+                if endpoint is None:
+                    stats["prefix_source_no_endpoint"] += 1
+                else:
+                    info["prefix_source"] = {
+                        "owner_ctx_endpoint": endpoint,
+                        "owner_dp_rank": None,
+                        "owner_ctx_request_id": owner.ctx_request_id,
+                        "num_tokens": min(owner.num_tokens, weight),
+                    }
+                    stats["prefix_source"] += 1
+
+        uncached = self._uncached_on(server, weight, owner, cold)
+        new_owner = _ConversationOwner(server, req_id, weight)
+        self._owners[conv_id] = new_owner
+        self._owners.move_to_end(conv_id)
+        while len(self._owners) > self._max_sessions:
+            self._owners.popitem(last=False)
+        self._backlog_tokens[server] = (self._backlog_tokens.get(server, 0) +
+                                        uncached)
+        self._balanced_pending[handle] = _BalancedPlacement(
+            server,
+            rid,
+            uncached,
+            conversation_id=conv_id,
+            owner=new_owner,
+            prev_owner=owner,
+            prev_anchor=prev_anchor)
+        if stats["placements"] % PLACEMENT_STATS_INTERVAL == 0:
+            backlog = {s: round(self._backlog_s(s), 3) for s in self._servers}
+            logger.info(f"ConversationRouter[{self._server_role}]: {stats} "
+                        f"backlog_s={backlog}")
+        return server, info
+
+    def _release_balanced(self, handle, success: bool = True) -> Optional[str]:
+        """Release a balanced placement; the caller holds ``self._lock``.
+
+        An unsuccessful release (the context request failed, or the same
+        request is being placed again) also undoes the placement's owner,
+        anchor and dwell updates, unless a later turn of the conversation has
+        been placed since.
+        """
+        placement = self._balanced_pending.pop(handle, None)
+        if placement is None:
+            return None
+        server = placement.server
+        if server in self._backlog_tokens:
+            self._backlog_tokens[server] = max(
+                self._backlog_tokens[server] - placement.uncached_tokens, 0)
+        unit = self._unit_state.get(placement.routing_id)
+        if unit is not None and unit.move_in_flight == handle:
+            unit.move_in_flight = None
+        conv_id = placement.conversation_id
+        if (not success and conv_id is not None
+                and self._owners.get(conv_id) is placement.owner):
+            if placement.prev_owner is None:
+                self._owners.pop(conv_id, None)
+            else:
+                self._owners[conv_id] = placement.prev_owner
+            if placement.prev_anchor is not _NO_ANCHOR_CHANGE:
+                self._set_anchor(conv_id, placement.prev_anchor)
+            if unit is not None:
+                unit.dwell = max(unit.dwell - 1, 0)
+        return server
+
     # ── public interface ──
 
     async def get_next_server(self,
                               request: OpenAIRequest,
                               exclude_server: Optional[str] = None,
                               req_id: Optional[int] = None) -> tuple[str, dict]:
-        del req_id
         self._validate_servers_available()
 
         conv_id = self._get_conversation_id(request)
+
+        if self._balanced and conv_id:
+            key = self._balanced_routing_key(request)
+            async with self._lock:
+                server, info = self._place_balanced(key, exclude_server,
+                                                    id(request), req_id)
+                await self._register_request(server, request)
+                self._add_content_load(server, request, key["w"])
+            return server, info
+        del req_id
 
         # Explicit conversation_id: route by the session table alone and never
         # touch request content. Block hashes are consumed only by the implicit
@@ -1925,8 +2346,10 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
                              session: Optional[aiohttp.ClientSession] = None,
                              success: bool = True,
                              req_id: Optional[int] = None):
-        del session, success, req_id
+        del session, req_id
         async with self._lock:
+            if self._balanced:
+                self._release_balanced(id(request), success)
             server = await self._unregister_request(request)
             self._remove_content_load(server, request)
             loads = {s: self._get_content_load(s) for s in self._servers}
@@ -1939,13 +2362,24 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
     # are supported over the coordinator (no implicit content match).
 
     def routing_key(self, request: OpenAIRequest):
-        """The conversation_id (or None); no tokenization on the worker."""
-        return self._get_conversation_id(request)
+        """The conversation_id (or None); no tokenization on the worker.
+
+        With ``spill`` or ``size_class`` set, a request that carries a
+        conversation id is keyed by a dict of its routing id, conversation
+        id, estimated weight and (size_class) prefix anchor instead.
+        """
+        conv_id = self._get_conversation_id(request)
+        if self._balanced and conv_id:
+            return self._balanced_routing_key(request)
+        return conv_id
 
     async def get_next_server_by_key(self,
                                      routing_key,
                                      exclude_server=None,
                                      req_id=None):
+        if isinstance(routing_key, dict):
+            return await self._get_next_server_by_balanced_key(
+                routing_key, exclude_server, req_id)
         conv_id = routing_key
         self._validate_servers_available()
         async with self._lock:
@@ -1972,11 +2406,40 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
             "server_info": self._server_info.get(server, {})
         }, req_id
 
+    async def _get_next_server_by_balanced_key(self, routing_key: dict,
+                                               exclude_server, req_id):
+        if not self._balanced:
+            raise ValueError("ConversationRouter received a balanced routing "
+                             "key but has neither spill nor size_class set")
+        if req_id is None:
+            raise ValueError(
+                "Balanced conversation routing requires a request ID")
+        self._validate_servers_available()
+        async with self._lock:
+            handle = ("coord", req_id)
+            if handle in self._balanced_pending:
+                # Placing the same request id again without a finish in
+                # between: release the earlier placement as unsuccessful.
+                self._release_balanced(handle, success=False)
+                previous = self._coord_pending.pop(req_id, None)
+                if previous in self._server_content_load:
+                    self._server_content_load[previous] = max(
+                        0, self._server_content_load[previous] - 1)
+            server, info = self._place_balanced(routing_key, exclude_server,
+                                                handle, req_id)
+            # Same request-count load as the conversation_id key path.
+            self._server_content_load[server] = (
+                self._server_content_load.get(server, 0) + 1)
+            if req_id is not None:
+                self._coord_pending[req_id] = server
+        return server, info, req_id
+
     async def finish_request_by_id(self, req_id, success=True):
-        del success
         if req_id is None:
             return
         async with self._lock:
+            if self._balanced:
+                self._release_balanced(("coord", req_id), success)
             server = self._coord_pending.pop(req_id, None)
             if server and server in self._server_content_load:
                 self._server_content_load[server] = max(

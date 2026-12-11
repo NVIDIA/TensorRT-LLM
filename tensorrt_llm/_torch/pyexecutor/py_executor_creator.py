@@ -246,6 +246,9 @@ def _pin_dflash_auto_attention_backend(spec_config) -> None:
 # Muse Spark checkpoints: the open-format export and the flat in-tree config.
 _MUSESPARK_MODEL_TYPES = frozenset({"muse_spark", "musespark_open_omni"})
 
+ALLOW_MUSESPARK_VANILLA_DFLASH_DRAFTER_ENV_VAR = (
+    "TRTLLM_MUSESPARK_ALLOW_VANILLA_DFLASH_DRAFTER")
+
 
 def _is_musespark_checkpoint(checkpoint_dir: Optional[str]) -> bool:
     """Whether ``checkpoint_dir`` holds a Muse Spark checkpoint, by its config.json model_type."""
@@ -269,6 +272,11 @@ def _reject_musespark_vanilla_attention(attn_backend: str, spec_config,
     target and its drafter on TRTLLM attention, which the drafter's AUTO
     resolves to wherever TRTLLM can run.
 
+    Setting ``TRTLLM_MUSESPARK_ALLOW_VANILLA_DFLASH_DRAFTER=1`` admits a
+    VANILLA DFlash drafter, explicit or resolved from AUTO, with a warning
+    that those requests draft without their context. VANILLA target
+    attention is refused regardless.
+
     Args:
         attn_backend: The target's ``attn_backend``.
         spec_config: The speculative config, the drafter backend already
@@ -285,6 +293,16 @@ def _reject_musespark_vanilla_attention(attn_backend: str, spec_config,
             "attn_backend='TRTLLM'.")
     if (spec_config is None or not spec_config.spec_dec_mode.is_dflash()
             or spec_config.attention_backend != "VANILLA"):
+        return
+    if os.environ.get(ALLOW_MUSESPARK_VANILLA_DFLASH_DRAFTER_ENV_VAR,
+                      "0") == "1":
+        logger.warning_once(
+            f"{ALLOW_MUSESPARK_VANILLA_DFLASH_DRAFTER_ENV_VAR}=1: running a "
+            "VANILLA DFlash drafter on Muse Spark. The drafter keeps its "
+            "context K/V in a private arena that prefix-cache hits and "
+            "disaggregated context transfers do not reach, so those requests "
+            "draft without their context.",
+            key="musespark_vanilla_dflash_drafter")
         return
     if requested_drafter_backend == "AUTO":
         from ..speculative.dflash_attention import \
@@ -615,6 +633,12 @@ def _create_py_executor(
                        creation_metrics):
         llm_args, checkpoint_loader = _load_config_and_create_checkpoint_loader(
             llm_args, checkpoint_dir)
+
+    if os.environ.get("TLLM_KV_STORE_TIER", "").strip() not in ("", "0"):
+        # The opt-in Mooncake store tier refuses the remote host tier, a KV connector and pool
+        # rebalancing, before the model loads.
+        from .kv_cache.store_tier import refuse_conflicts
+        refuse_conflicts(llm_args)
 
     garbage_collection_gen0_threshold = llm_args.garbage_collection_gen0_threshold
     lora_config = llm_args.lora_config

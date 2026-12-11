@@ -1,5 +1,7 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 from dataclasses import dataclass
-from typing import List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 AgentHierarchy = List[Tuple[str, int]]
 
@@ -17,9 +19,16 @@ class SchedulingParams:
             Used by the batch scheduler for hierarchy-aware scheduling.
         subagent_affinity_id (str): Parent-session routing key supplied by the
             chat-completions server for conversation-aware attention-DP affinity.
+        prefix_source (Dict[str, Any]): Advisory hint, set by the disaggregated
+            orchestrator only on a context request it moved away from the
+            server that computed the conversation's previous turn. Keys:
+            ``owner_ctx_endpoint`` (str), ``owner_dp_rank`` (Optional[int]),
+            ``owner_ctx_request_id`` (Optional[int]) and ``num_tokens`` (int,
+            estimated prefix length held by that server).
     """
 
     attention_dp_rank: Optional[int] = None
     attention_dp_relax: bool = True
     agent_hierarchy: Optional[AgentHierarchy] = None
     subagent_affinity_id: Optional[str] = None
+    prefix_source: Optional[Dict[str, Any]] = None

@@ -138,6 +138,92 @@ def test_completed_send_releases_blocks_and_terminates_a_departed_request() -> N
     assert h.effects.staged_responses == []
 
 
+def test_failed_send_of_a_departed_request_only_releases_its_claim_by_default(monkeypatch) -> None:
+    """Default (TRTLLM_DISAGG_RELEASE_DEPARTED_FAILED_SEND unset): the release
+    path does not terminate a departed request whose send failed; it releases
+    the claim and leaves the request to the error path, as before the knob."""
+    monkeypatch.delenv(coordinator_module.RELEASE_DEPARTED_FAILED_SEND_ENV, raising=False)
+    h = _Harness()
+    req = _Request(1)
+    h.send(req)
+    h.transceiver.finish_send(req, outcome="error")
+
+    h.coordinator.reap_context_sends(0)
+
+    assert req.state == LlmRequestState.DISAGG_TRANS_ERROR
+    assert not h.in_transfer(req)
+    assert h.effects.terminated == []
+    assert h.effects.staged_responses == []
+
+
+def test_failed_send_of_a_departed_request_terminates_it_once(monkeypatch) -> None:
+    """With TRTLLM_DISAGG_RELEASE_DEPARTED_FAILED_SEND=1, a request already out
+    of active_requests (KV cache manager V2 or the PP>1 path) is terminated by a
+    failed send exactly once, keeps the error state and stages no response."""
+    monkeypatch.setenv(coordinator_module.RELEASE_DEPARTED_FAILED_SEND_ENV, "1")
+    h = _Harness()
+    req = _Request(1)
+    h.send(req)
+    h.transceiver.finish_send(req, outcome="error")
+
+    h.coordinator.reap_context_sends(0)
+
+    assert req.state == LlmRequestState.DISAGG_TRANS_ERROR
+    assert not h.in_transfer(req)
+    h.kv_cache_manager.unpin_blocks_by_id.assert_called_once_with(1)
+    assert h.effects.terminated == [req]
+    assert h.effects.staged_responses == []
+
+    h.coordinator.reap_context_sends(0)
+
+    assert h.effects.terminated == [req]
+
+
+def test_failed_send_of_a_departed_request_waits_for_the_connector_claim(monkeypatch) -> None:
+    """With TRTLLM_DISAGG_RELEASE_DEPARTED_FAILED_SEND=1 and the KV connector
+    still holding a claim, the failed departed request is terminated only when
+    the last owner releases, and only once."""
+    monkeypatch.setenv(coordinator_module.RELEASE_DEPARTED_FAILED_SEND_ENV, "1")
+    h = _Harness()
+    req = _Request(1)
+    h.send(req)
+    h.transfers.start_transfer(req)  # the connector's claim
+    h.transceiver.finish_send(req, outcome="error")
+
+    h.coordinator.reap_context_sends(0)
+
+    assert req.state == LlmRequestState.DISAGG_TRANS_ERROR
+    assert h.in_transfer(req)
+    assert h.effects.terminated == []
+
+    h.coordinator.release_transfer(req)  # the connector finishes
+
+    assert not h.in_transfer(req)
+    assert req.state == LlmRequestState.DISAGG_TRANS_ERROR
+    assert h.effects.terminated == [req]
+    assert h.effects.staged_responses == []
+
+
+@pytest.mark.parametrize("release_failed", ["0", "1"])
+def test_failed_send_after_early_termination_does_not_terminate_again(
+    monkeypatch, release_failed
+) -> None:
+    """Under partial reuse with PP=1 the response pass already terminated the
+    request; a late send failure only releases the claim (knob on or off)."""
+    monkeypatch.setenv(coordinator_module.RELEASE_DEPARTED_FAILED_SEND_ENV, release_failed)
+    h = _Harness(force_terminate_ctx_for_partial_reuse=True)
+    req = _Request(1)
+    h.send(req)
+    h.transceiver.finish_send(req, outcome="error")
+
+    h.coordinator.reap_context_sends(0)
+
+    assert req.state == LlmRequestState.DISAGG_TRANS_ERROR
+    assert not h.in_transfer(req)
+    assert h.effects.terminated == []
+    assert h.effects.staged_responses == []
+
+
 def test_fast_completion_of_an_active_request_stages_its_response_first() -> None:
     """A send that completes before the response pass ran: the response is
     created while the request is still TRANS_IN_PROGRESS (C++ createResult

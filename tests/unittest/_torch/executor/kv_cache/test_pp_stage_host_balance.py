@@ -93,6 +93,15 @@ def _tokens(shape, host):
     return (host + shape.other_bytes) / shape.full_token_cost
 
 
+@pytest.mark.parametrize(
+    "value,enabled",
+    [(None, False), ("", False), ("0", False), ("true", False), ("1", True), (" 1 ", True)],
+)
+def test_knob_reads_only_1_as_on(balance, value, enabled):
+    env = {} if value is None else {balance.STAGE_HOST_BALANCE_ENV: value}
+    assert balance.stage_host_balance_requested(env) is enabled
+
+
 def test_full_attention_cost_of_the_released_stages(balance):
     """Four full-attention layers per stage: 8,192 B per token over the full share."""
     for rank in range(3):

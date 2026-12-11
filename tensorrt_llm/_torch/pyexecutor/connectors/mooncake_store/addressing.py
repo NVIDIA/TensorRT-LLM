@@ -30,8 +30,11 @@ Given an `AllocationLookup`, registrations and transfer buffers are cut at
 those boundaries.
 """
 
+import os
 from bisect import bisect_right
 from typing import Callable, Dict, Iterable, List, Optional, Sequence, Tuple
+
+import numpy as np
 
 from ..kv_cache_layout import KvCacheLayout, KvCacheRegion
 
@@ -114,6 +117,10 @@ def split_at_cuts(start: int, size: int, cuts: Sequence[int]) -> List[Tuple[int,
     return pieces
 
 
+#: Pages whose buffers PageAddressing.buffers keeps (0 = off, the default). The memo is dropped whole when full.
+ADDR_MEMO_ENV = "TRTLLM_MOONCAKE_STORE_ADDR_MEMO"
+
+
 class PageAddressing:
     """Resolves `(layer group, page index)` to the byte ranges of that page."""
 
@@ -126,7 +133,15 @@ class PageAddressing:
                 it every range is left whole, which suffices for host staging.
         """
         self._layout = layout
+        # Opt-in (default off): remember each page's buffers (they are fixed for the life of the layout), so the save
+        # and load threads stop rebuilding them per page in Python (TRTLLM_MOONCAKE_STORE_ADDR_MEMO = max pages kept).
+        self._buffers_memo_max = int(os.environ.get(ADDR_MEMO_ENV, "0") or 0)
+        self._buffers_memo: Optional[
+            Dict[Tuple[int, int], Tuple[Tuple[int, ...], Tuple[int, ...]]]
+        ] = {} if self._buffers_memo_max > 0 else None
         self._regions: Dict[int, Tuple[KvCacheRegion, ...]] = {}
+        # Per group (bases, strides, sizes) as int64 arrays, built on first use by `region_arrays`.
+        self._region_arrays: Dict[int, Tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
         self._bytes_per_page: Dict[int, int] = {}
         self._num_slots: Dict[int, int] = {}
         for group in layout.groups:
@@ -214,6 +229,11 @@ class PageAddressing:
         Returns:
             Parallel lists of device addresses and byte counts.
         """
+        memo = self._buffers_memo
+        if memo is not None:
+            hit = memo.get((layer_group_id, page_index))
+            if hit is not None:
+                return list(hit[0]), list(hit[1])
         regions = self._regions[layer_group_id]
         num_slots = self._num_slots[layer_group_id]
         if not 0 <= page_index < num_slots:
@@ -228,7 +248,124 @@ class PageAddressing:
             for address, size in split_at_cuts(start, region.size, self._cuts):
                 addresses.append(address)
                 sizes.append(size)
+        if memo is not None:
+            if len(memo) >= self._buffers_memo_max:
+                memo.clear()
+            memo[(layer_group_id, page_index)] = (tuple(addresses), tuple(sizes))
         return addresses, sizes
+
+    @property
+    def has_cuts(self) -> bool:
+        """Whether any allocation boundary falls inside the pools, so `buffers` may split a region."""
+        return bool(self._cuts)
+
+    def region_arrays(self, layer_group_id: int) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """`(bases, strides, sizes)` of a group's regions, in region order, as int64 arrays (cached; do not modify).
+
+        Region `r` of page `i` starts at `bases[r] + strides[r] * i` and spans `sizes[r]` bytes, before any cut.
+        Raises KeyError for a group the layout does not have, as `buffers` does.
+        """
+        arrays = self._region_arrays.get(layer_group_id)
+        if arrays is None:
+            regions = self._regions[layer_group_id]
+            arrays = (
+                np.asarray([region.base for region in regions], dtype=np.int64),
+                np.asarray([region.stride for region in regions], dtype=np.int64),
+                np.asarray([region.size for region in regions], dtype=np.int64),
+            )
+            for array in arrays:
+                array.setflags(write=False)
+            self._region_arrays[layer_group_id] = arrays
+        return arrays
+
+    def _checked(
+        self, layer_group_ids: Sequence[int], page_indices: Sequence[int]
+    ) -> Tuple[np.ndarray, np.ndarray, List[int]]:
+        """Arrays of the inputs and the groups present (first-seen order), after the checks of `buffers`.
+
+        Raises what `[buffers(g, p) for g, p in zip(...)]` would raise first: the KeyError of an unknown group
+        or the IndexError of a page out of range, for the first such page in order.
+        """
+        groups = np.asarray(layer_group_ids, dtype=np.int64).reshape(-1)
+        pages = np.asarray(page_indices, dtype=np.int64).reshape(-1)
+        if groups.size != pages.size:
+            raise ValueError(f"{groups.size} layer group ids for {pages.size} page indices")
+        if groups.size == 0:
+            return groups, pages, []
+        first = int(groups[0])
+        if bool((groups == first).all()):
+            present = [first]
+        else:
+            unique, first_seen = np.unique(groups, return_index=True)
+            present = unique[np.argsort(first_seen, kind="stable")].tolist()
+        if len(present) == 1:
+            layer_group_id = present[0]
+            if layer_group_id in self._num_slots:
+                bad = (pages < 0) | (pages >= self._num_slots[layer_group_id])
+            else:
+                bad = np.ones(pages.shape, dtype=bool)
+        else:
+            bad = np.zeros(pages.shape, dtype=bool)
+            for layer_group_id in present:
+                in_group = groups == layer_group_id
+                if layer_group_id in self._num_slots:
+                    bad |= in_group & ((pages < 0) | (pages >= self._num_slots[layer_group_id]))
+                else:
+                    bad |= in_group
+        if bad.any():
+            first = int(np.flatnonzero(bad)[0])
+            self.buffers(int(groups[first]), int(pages[first]))  # raises the scalar path's error
+            raise AssertionError("unreachable: buffers accepted a page the bulk check refused")
+        return groups, pages, present
+
+    def check_pages(self, layer_group_ids: Sequence[int], page_indices: Sequence[int]) -> None:
+        """Raise what `buffers` would raise for the first page out of range (or of an unknown group), if any."""
+        self._checked(layer_group_ids, page_indices)
+
+    def buffers_many(
+        self, layer_group_ids: Sequence[int], page_indices: Sequence[int]
+    ) -> Tuple[List[List[int]], List[List[int]]]:
+        """`buffers` for many pages at once: `[buffers(g, p) for g, p in zip(...)]`, as two parallel lists.
+
+        The per-page region loop becomes a few numpy operations per layer group. The answers are identical,
+        including the error for the first bad page (raised before anything is computed). A page whose region
+        crosses an allocation cut takes the scalar path.
+        """
+        groups, pages, present = self._checked(layer_group_ids, page_indices)
+        count = int(pages.size)
+        if count == 0:
+            return [], []
+        cuts = np.asarray(self._cuts, dtype=np.int64)
+        addresses: List[Optional[List[int]]] = [None] * count
+        sizes: List[Optional[List[int]]] = [None] * count
+        for layer_group_id in present:
+            bases, strides, region_sizes = self.region_arrays(layer_group_id)
+            if len(present) == 1:
+                positions = None
+                group_pages = pages
+            else:
+                positions = np.flatnonzero(groups == layer_group_id)
+                group_pages = pages[positions]
+            # (pages, regions): the first byte of each region of each page.
+            starts = bases[None, :] + strides[None, :] * group_pages[:, None]
+            split_rows: List[int] = []
+            if cuts.size:
+                # split_at_cuts splits [start, start + size) when the first cut above `start` lies below its end.
+                above = np.searchsorted(cuts, starts, side="right")
+                split = (above < cuts.size) & (
+                    cuts[np.minimum(above, cuts.size - 1)] < starts + region_sizes[None, :]
+                )
+                split_rows = np.flatnonzero(split.any(axis=1)).tolist()
+            rows = starts.tolist()
+            widths = np.broadcast_to(region_sizes, starts.shape).tolist()
+            for row in split_rows:
+                rows[row], widths[row] = self.buffers(layer_group_id, int(group_pages[row]))
+            if positions is None:
+                return rows, widths
+            for position, row, width in zip(positions.tolist(), rows, widths):
+                addresses[position] = row
+                sizes[position] = width
+        return addresses, sizes  # type: ignore[return-value]
 
     def registration_ranges(self) -> List[Tuple[int, int]]:
         """Byte ranges to hand to `register_buffer`, one per allocation.

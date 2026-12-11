@@ -1,8 +1,9 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""CPU tests of the Muse Spark Open GB300 deployment defaults (``deployment_defaults``)."""
+"""CPU tests of the Muse Spark Open GB300 and Vera Rubin deployment defaults (``deployment_defaults``)."""
 
 import types
+from pathlib import Path
 
 import pytest
 
@@ -68,7 +69,7 @@ def test_profiles_by_layout():
     assert name == "tep8-gen-tep" and dd.F11_ENV not in switches
     assert "MUSESPARK_OPEN_LARGE_NORM_GATE" not in switches
     assert dd.profile(103, 8, "agg", 6)[1] == "tep8-agg-tep"
-    assert dd.profile(107, 8, "gen", 4) == ({}, "none")
+    assert dd.profile(107, 8, "gen", 5) == ({}, "none")
     assert dd.profile(103, 16, "gen", 4) == ({}, "none")
 
 
@@ -105,6 +106,122 @@ def test_apply_off():
 
 
 def test_apply_off_sm103():
+    # sm107 TP8 generation at an unmeasured max_batch_size (2, 3, 4, 6, 8, 16 and 32 are measured points).
     env = {}
-    assert dd.apply((10, 7), _mapping(8), _facts(4, 32, True), env) == {}
+    assert dd.apply((10, 7), _mapping(8), _facts(5, 40, True), env) == {}
     assert env == {}
+
+
+# ---- sm107 (Vera Rubin): the measured points, exact keys only ----
+
+_SM107_KEYS = [
+    ((8, 1, "agg", 1), "sm107-tep8-agg-b1"),
+    ((1, 4, "ctx", 64), "sm107-pp4-tep1-ctx-b64"),
+    ((4, 1, "gen", 96), "sm107-tep4-gen-b96"),
+    ((4, 1, "ctx", 32), "sm107-tep4-ctx-b32"),
+    ((8, 1, "gen", 2), "sm107-tep8-gen-b2"),
+    ((8, 1, "gen", 3), "sm107-tep8-gen-b3"),
+    ((8, 1, "gen", 4), "sm107-tep8-gen-b4"),
+    ((8, 1, "gen", 6), "sm107-tep8-gen-b6"),
+    ((8, 1, "gen", 8), "sm107-tep8-gen-b8"),
+    ((8, 1, "gen", 16), "sm107-tep8-gen-b16"),
+    ((8, 1, "gen", 32), "sm107-tep8-gen-b32"),
+]
+
+
+@pytest.mark.parametrize("key, name", _SM107_KEYS)
+def test_sm107_points_resolve_exactly(key, name):
+    tp, pp, role, mbs = key
+    switches, got = dd.profile(107, tp, role, mbs, pp)
+    assert got == name
+    assert switches == dict(dd.SM107_POINTS[key]) and switches
+    # Switches only: the role comes from infer_role, never from the table.
+    assert dd.ROLE_ENV not in switches
+
+
+@pytest.mark.parametrize(
+    "tp, pp, role, mbs",
+    [
+        (8, 1, "agg", 2),
+        (8, 1, "gen", 1),
+        (8, 1, "gen", 5),
+        (8, 1, "gen", 12),
+        (8, 1, "gen", 31),
+        (4, 1, "ctx", 64),
+        (4, 1, "gen", 32),
+        (4, 1, "agg", 32),
+        (1, 4, "ctx", 32),
+        (4, 2, "ctx", 64),
+        (8, 1, "ctx", 32),
+    ],
+)
+def test_sm107_other_deployments_get_nothing(tp, pp, role, mbs):
+    assert dd.profile(107, tp, role, mbs, pp) == ({}, "none")
+
+
+_V53_ON_AGENTX = (
+    Path(__file__).resolve().parents[6] / "examples/musespark_open/vr_sm107/v53_on_agentx"
+)
+
+#: The v5.3 profiles and the v53_on_agentx file each was built with (the point's =off knobs on this branch).
+_V53_FILES = [
+    ((4, 1, "ctx", 32), "ctx_tep4_mbs32.env"),
+    ((8, 1, "gen", 2), "gen_tep8_mbs2-3-4.env"),
+    ((8, 1, "gen", 3), "gen_tep8_mbs2-3-4.env"),
+    ((8, 1, "gen", 4), "gen_tep8_mbs2-3-4.env"),
+    ((8, 1, "gen", 8), "gen_tep8_mbs8.env"),
+    ((8, 1, "gen", 16), "gen_tep8_mbs16.env"),
+    ((8, 1, "gen", 32), "gen_tep8_mbs32.env"),
+]
+
+
+def _env_file(path):
+    out = {}
+    for line in path.read_text().splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.removeprefix("export ").split("=", 1)
+        out[key.strip()] = value.strip().strip("\"'")
+    return out
+
+
+@pytest.mark.parametrize("key, name", _V53_FILES)
+def test_sm107_v53_points_carry_their_v53_on_agentx_knobs(key, name):
+    """Every kernel switch of the point's v53_on_agentx file is in its profile, with the same value."""
+    path = _V53_ON_AGENTX / name
+    if not path.is_file():
+        pytest.skip(f"{path} is not in this checkout")
+    switches = {k: v for k, v in _env_file(path).items() if k.startswith("MUSESPARK_OPEN")}
+    assert switches
+    point = dd.SM107_POINTS[key]
+    assert {k: point.get(k) for k in switches} == switches
+
+
+def test_sm107_apply_sets_the_point_and_its_role():
+    env = {"MUSESPARK_OPEN_ALLREDUCE": "NCCL"}
+    mapping = types.SimpleNamespace(tp_size=8, pp_size=1)
+    applied = dd.apply((10, 7), mapping, _facts(16, 128, True), env)
+    point = dd.SM107_POINTS[(8, 1, "gen", 16)]
+    # The environment wins; everything else of the point is set, plus the inferred role.
+    assert env["MUSESPARK_OPEN_ALLREDUCE"] == "NCCL"
+    assert "MUSESPARK_OPEN_ALLREDUCE" not in applied
+    assert env[dd.ROLE_ENV] == "gen"
+    assert {k: env[k] for k in point if k != "MUSESPARK_OPEN_ALLREDUCE"} == {
+        k: v for k, v in point.items() if k != "MUSESPARK_OPEN_ALLREDUCE"
+    }
+
+
+def test_sm107_apply_reads_the_pipeline_stages():
+    env = {}
+    mapping = types.SimpleNamespace(tp_size=1, pp_size=4)
+    dd.apply((10, 7), mapping, _facts(64, 4096, True), env)
+    assert env[dd.ROLE_ENV] == "ctx"
+    assert all(env[k] == v for k, v in dd.SM107_POINTS[(1, 4, "ctx", 64)].items())
+
+
+def test_sm107_apply_can_be_turned_off():
+    env = {dd.ENABLE_ENV: "0"}
+    mapping = types.SimpleNamespace(tp_size=8, pp_size=1)
+    assert dd.apply((10, 7), mapping, _facts(1, 8192, False), env) == {}
+    assert set(env) == {dd.ENABLE_ENV}

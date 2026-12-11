@@ -42,6 +42,14 @@ TEP4_NARROW_GEMMS: Mapping[str, Sequence[Tuple[int, str]]] = {
 }
 #: ``tep8_wide64_splitk``: the TP8 33..64-row kernels by site.
 TEP8_WIDE64_KERNELS: Mapping[str, str] = {"qkv": "splitk:64,64,4,8"}
+#: ``tep8_publish_splitk``'s POOL_CARVEOUT_TILE: the pool slice's right-sized one-launch tactics
+#: (mma_m, mma_n, split_k, ab_stages) by name (``projection_publish.TEP8_POOL_CARVEOUT_TACTIC``,
+#: ``splitk_gemm``'s ``right_sized``).
+TEP8_POOL_CARVEOUT_TILES: Mapping[str, Tuple[int, int, int, int]] = {
+    "64x32s3": (64, 32, 4, 3),
+    "64x64s2": (64, 64, 4, 2),
+    "64x32s2": (64, 32, 4, 2),
+}
 #: ``tep8_drafter_wide_gemms``: the default SITES of its 65..MAX_ROWS-row one launch (the
 #: parameter's default; ``fixed_low_m_gemm.TEP8_DRAFTER_WIDE_SITES``).
 TEP8_DRAFTER_WIDE_SITES: Tuple[str, ...] = ("conv_coef", "qkv")
@@ -157,12 +165,23 @@ def apply(plan: "_dispatch.Plan") -> None:
     # add tactics to the built-in low-M race (the LM head's GEMM among its calls) that the
     # image's flashinfer kernel does not offer. Offered on every plan (the lever table's default).
     oversized = True
+    # POOL_CARVEOUT: the pool slice's right-sized one-launch tactic and its kernels' carveout (0: off).
+    pool_carveout = int(plan.param("tep8_publish_splitk", "POOL_CARVEOUT")) if publish_splitk else 0
+    pool_carveout_tile = (
+        str(plan.param("tep8_publish_splitk", "POOL_CARVEOUT_TILE")) if pool_carveout else ""
+    )
+    pool_carveout_tactic = TEP8_POOL_CARVEOUT_TILES[pool_carveout_tile] if pool_carveout else None
     settings = (
         # Dense GEMMs.
         (
             "ops.gemm.splitk_gemm",
-            dict(wide64=wide64, oversized_smem=oversized),
-            dict(wide64=False, oversized_smem=True),
+            dict(
+                wide64=wide64,
+                oversized_smem=oversized,
+                right_sized=(pool_carveout_tactic,) if pool_carveout_tactic else (),
+                carveout=pool_carveout or 100,
+            ),
+            dict(wide64=False, oversized_smem=True, right_sized=(), carveout=100),
         ),
         (
             "kernels.dense_gemms.dispatcher",
@@ -402,6 +421,39 @@ def apply(plan: "_dispatch.Plan") -> None:
                     if one_cluster
                     else 0
                 ),
+                cl8_tep8_fast=(
+                    bool(plan.param("swa_one_cluster_block", "TEP8_FAST")) if one_cluster else False
+                ),
+                cl8_tep8_row_split_max_requests=(
+                    plan.param("swa_one_cluster_block", "TEP8_ROW_SPLIT_MAX_REQUESTS")
+                    if one_cluster
+                    else 0
+                ),
+                cl8_tep8_early_dependents=(
+                    bool(plan.param("swa_one_cluster_block", "TEP8_EARLY_DEPENDENTS"))
+                    if one_cluster
+                    else False
+                ),
+                cl8_tep8_fast_one_request=(
+                    bool(plan.param("swa_one_cluster_block", "TEP8_FAST_ONE_REQUEST"))
+                    if one_cluster
+                    else False
+                ),
+                cl8_tep8_fast_max_requests=(
+                    plan.param("swa_one_cluster_block", "TEP8_FAST_MAX_REQUESTS")
+                    if one_cluster
+                    else 0
+                ),
+                cl8_tep8_fast_poststage=(
+                    bool(plan.param("swa_one_cluster_block", "TEP8_FAST_POSTSTAGE"))
+                    if one_cluster
+                    else False
+                ),
+                cl8_tep8_fast_two_cta=(
+                    bool(plan.param("swa_one_cluster_block", "TEP8_FAST_TWO_CTA"))
+                    if one_cluster
+                    else False
+                ),
                 prep_split=on("swa_prep_split"),
                 one2=on("swa_eight_requests"),
                 # swa_one_cluster_block's EXACT (fixed at 1), passed with the lever on: every CL8
@@ -419,6 +471,13 @@ def apply(plan: "_dispatch.Plan") -> None:
                 cl8_tep8_max_requests=8,
                 cl8_tep8_wide_min_requests=0,
                 cl8_tep8_two_cta_min_requests=0,
+                cl8_tep8_fast=False,
+                cl8_tep8_row_split_max_requests=0,
+                cl8_tep8_early_dependents=False,
+                cl8_tep8_fast_one_request=False,
+                cl8_tep8_fast_max_requests=0,
+                cl8_tep8_fast_poststage=False,
+                cl8_tep8_fast_two_cta=False,
                 prep_split=False,
                 one2=False,
             ),
@@ -526,12 +585,21 @@ def apply(plan: "_dispatch.Plan") -> None:
                 tep8_min_rows=plan.param("tep8_router_push", "MIN_ROWS") if push else 9,
                 tep8_route=push,
                 tep8_cl16_max_rows=plan.param("tep8_router_push", "CL16_MAX_ROWS") if push else 0,
+                tep8_cl16_min_rows=plan.param("tep8_router_push", "CL16_MIN_ROWS") if push else 1,
                 tep8_route_row_max=plan.param("tep8_router_push", "ROUTE_ROW_MAX") if push else 64,
                 tep8_route_rows_per_cta=(
                     plan.param("tep8_router_push", "ROUTE_ROWS_PER_CTA") if push else 1
                 ),
                 tep8_early_trigger=(
-                    bool(plan.param("tep8_router_push", "RB_CUDA")) if push else False
+                    bool(
+                        plan.param("tep8_router_push", "RB_CUDA")
+                        or plan.param("tep8_router_push", "EARLY_TRIGGER")
+                    )
+                    if push
+                    else False
+                ),
+                tep8_early_trigger_min_rows=(
+                    int(plan.param("tep8_router_push", "EARLY_TRIGGER_MIN_ROWS")) if push else 1
                 ),
                 tep8_max_rows=plan.param("tep8_router_push", "TEP8_MAX_ROWS") if push else 128,
                 tep8_route_wide_v2=bool(plan.param("tep8_router_push", "ROUTE_WIDE_V2"))
@@ -546,9 +614,11 @@ def apply(plan: "_dispatch.Plan") -> None:
                 tep8_min_rows=9,
                 tep8_route=False,
                 tep8_cl16_max_rows=0,
+                tep8_cl16_min_rows=1,
                 tep8_route_row_max=64,
                 tep8_route_rows_per_cta=1,
                 tep8_early_trigger=False,
+                tep8_early_trigger_min_rows=1,
                 tep8_max_rows=128,
                 tep8_route_wide_v2=False,
                 tep8_route_wide_v2_min_rows=129,
@@ -645,6 +715,9 @@ def apply(plan: "_dispatch.Plan") -> None:
                 direct_l2_prefetch=(
                     bool(plan.param("tep8_direct_hop", "L2_PREFETCH")) if direct else False
                 ),
+                entry_trigger=(
+                    bool(plan.param("tep8_direct_hop", "ENTRY_TRIGGER")) if direct else False
+                ),
                 early_launch=early,
                 multicast=early,
                 pad_rows=HOP_PAD_ROWS if early else (0, 1024),
@@ -660,6 +733,7 @@ def apply(plan: "_dispatch.Plan") -> None:
                 direct_min_rows=33,
                 direct_poll_first=False,
                 direct_l2_prefetch=False,
+                entry_trigger=False,
                 early_launch=False,
                 multicast=False,
                 pad_rows=(0, 1024),
@@ -691,6 +765,8 @@ def apply(plan: "_dispatch.Plan") -> None:
                     if publish_splitk
                     else 65
                 ),
+                tep8_publish_splitk_pool_carveout_tactic=pool_carveout_tactic,
+                tep8_publish_splitk_pool_carveout_tile=pool_carveout_tile,
                 tep8_pool_programmatic=on("tep8_pool_programmatic_fork"),
                 tep8_join_pdl=join,
                 join_cluster=join,
@@ -705,6 +781,8 @@ def apply(plan: "_dispatch.Plan") -> None:
                 tep8_publish_splitk_wide_pool_tile="64x16",
                 tep8_publish_splitk_wide_unpool_tile="64x32",
                 tep8_publish_splitk_wide_tile_min_rows=65,
+                tep8_publish_splitk_pool_carveout_tactic=None,
+                tep8_publish_splitk_pool_carveout_tile="",
                 tep8_pool_programmatic=False,
                 tep8_join_pdl=False,
                 join_cluster=False,

@@ -27,6 +27,10 @@ off this is flashinfer's kernel:
 * ``oversized_smem``: the device's oversized shared memory, where the driver reports it, for
   deeper pipelines.
 
+A fifth, off by default, is a lever's: ``right_sized`` (``tep8_publish_splitk``'s POOL_CARVEOUT),
+the listed tactics' launches request their own shared memory with a preferred carveout on their
+kernel, so their CTAs can start beside another kernel's resident CTAs (``carveout_after_launch``).
+
 CuTe DSL names a kernel after its class's module path and name, so this module's kernel is
 ``...__sm_107__tepopsgemmsplitk_gemmSplitKDenseGemmKernel...`` where flashinfer's was
 ``flashinfergemmkernelsdense_bf16_gemm_sm100_splitkSplitKDenseGemmKernel``. ``serve_flashinfer_path`` makes
@@ -79,6 +83,24 @@ _MAILBOX_V4 = True
 _OVERSIZED_SMEM = True
 _RS_SPLIT_K: Tuple[int, ...] = (8,)
 _WIDE64 = False
+#: ``configure``'s ``right_sized`` and ``carveout`` (``tep8_publish_splitk``'s POOL_CARVEOUT / POOL_CARVEOUT_TILE):
+#: the tactics whose launches request their own shared memory (``_right_sized_bytes``: the allocator's bytes and
+#: 1 KiB of base-alignment slack) instead of the opt-in, and the PREFERRED_SHARED_MEMORY_CARVEOUT (percent) their
+#: kernels get after their first launch (``carveout_after_launch``). CuTe DSL's runtime loads a kernel with a shared
+#: memory preference of its own and no carveout (-1), and a CTA of such a kernel does not start on an SM where another
+#: kernel's CTA is resident, whatever shared memory is left there; with carveout 100 set on the loaded kernel and a
+#: request that fits beside the resident CTA it does (a 98 KB pool CTA beside a 110 KB CTA on
+#: every SM). Launch placement only: the stage count changes no arithmetic
+#: and split_k fixes every element's bits, so the same bytes as the served tactic of the same split_k. The request
+#: is in ``producer_key`` (a right-sized tactic is a new key: the publication census certifies it before serving).
+#: Empty by default: every launch as before.
+_RIGHT_SIZED: frozenset = frozenset()
+_RIGHT_SIZED_CARVEOUT = 100
+#: ``carveout_after_launch``'s compiled kernels, ``{id: (compiled, carveouts read back)}`` (the object kept, so its id
+#: stays its own), its failed attempts by id (retried on later launches, 3 at most), and the tactics already logged.
+_CARVEOUT_SET: dict = {}
+_CARVEOUT_FAILED: dict = {}
+_CARVEOUT_ANNOUNCED: set = set()
 #: Whether ``_SMEM_CAPACITY_BYTES`` and ``_MAX_AB_STAGES`` follow ``_OVERSIZED_SMEM`` yet. The
 #: device is queried at the first validation, autotune list, producer key or path switch (or at
 #: ``configure``), never at import.
@@ -133,12 +155,101 @@ def _install_oversized_mode() -> None:
     _dsl_cuda.set_kernel_attribute = set_kernel_attribute
 
 
+def _check(result):
+    """The values of a cuda-python driver call's result tuple; raises on an error code."""
+    result = result if isinstance(result, tuple) else (result,)
+    if int(result[0]) != 0:
+        raise RuntimeError(f"CUDA driver error {result[0]}")
+    return result[1] if len(result) == 2 else result[1:]
+
+
+def _set_carveout_from_capture(compiled, args, carveout: int) -> list:
+    """Capture ``compiled(*args, stream)`` once on a side stream (relaxed mode: nothing executes, and a capture
+    in progress elsewhere is not disturbed), set ``carveout`` on the kernel each captured kernel node launches
+    (its CUkernel, else its CUfunction: CuTe DSL's runtime gives Python no handle), and return the carveouts read
+    back. The graph is destroyed."""
+    attr = _cuda.CUfunction_attribute.CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT
+    device = _check(_cuda.cuCtxGetDevice())
+    side = _torch.cuda.Stream()
+    handle = _cuda.CUstream(side.cuda_stream)
+    _check(
+        _cuda.cuStreamBeginCapture(handle, _cuda.CUstreamCaptureMode.CU_STREAM_CAPTURE_MODE_RELAXED)
+    )
+    try:
+        compiled(*args, handle)
+    finally:
+        graph = _check(_cuda.cuStreamEndCapture(handle))
+    reads = []
+    try:
+        count = _check(_cuda.cuGraphGetNodes(graph, 0))[1]
+        nodes = _check(_cuda.cuGraphGetNodes(graph, count))[0]
+        for node in nodes[:count]:
+            if (
+                _check(_cuda.cuGraphNodeGetType(node))
+                != _cuda.CUgraphNodeType.CU_GRAPH_NODE_TYPE_KERNEL
+            ):
+                continue
+            params = _check(_cuda.cuGraphKernelNodeGetParams(node))
+            kern = getattr(params, "kern", None)
+            kernel = _cuda.CUkernel(
+                int(kern) if kern is not None and int(kern) else int(params.func)
+            )
+            try:  # the CUkernel (a runtime-launched kernel's node names it as its function)
+                _check(_cuda.cuKernelSetAttribute(attr, int(carveout), kernel, device))
+                reads.append(int(_check(_cuda.cuKernelGetAttribute(attr, kernel, device))))
+            except RuntimeError:  # a context function
+                _check(_cuda.cuFuncSetAttribute(params.func, attr, int(carveout)))
+                reads.append(int(_check(_cuda.cuFuncGetAttribute(attr, params.func))))
+    finally:
+        _cuda.cuGraphDestroy(graph)
+    return reads
+
+
+def carveout_after_launch(tactic: "SplitKTactic", compiled, args) -> None:
+    """After a launch of ``compiled(*args, stream)`` at ``tactic``: for a ``right_sized`` tactic, once per compiled
+    kernel, the kernel CuTe DSL loaded gets ``_RIGHT_SIZED_CARVEOUT`` (``_set_carveout_from_capture``), before any
+    capture of it ends (so before its graph instantiates) and for every later launch; the first kernel of a tactic
+    logs its request and the carveout read back. A failure logs a WARNING and serves without the carveout (the same
+    bits, the placement as before). Nothing for any other tactic."""
+    if tactic not in _RIGHT_SIZED or id(compiled) in _CARVEOUT_SET:
+        return
+    if _CARVEOUT_FAILED.get(id(compiled), (None, 0))[1] >= 3:
+        return
+    try:
+        reads, error = _set_carveout_from_capture(compiled, args, _RIGHT_SIZED_CARVEOUT), None
+    except Exception as exc:  # noqa: BLE001 - placement only: serve without it
+        reads, error = [], exc
+    if error is None and reads:
+        _CARVEOUT_SET[id(compiled)] = (compiled, reads)
+        if tactic in _CARVEOUT_ANNOUNCED:
+            return
+        _CARVEOUT_ANNOUNCED.add(tactic)
+    else:
+        _CARVEOUT_FAILED[id(compiled)] = (
+            compiled,
+            _CARVEOUT_FAILED.get(id(compiled), (None, 0))[1] + 1,
+        )
+    print(
+        f"[musespark_open] splitk_gemm: right_sized {dataclasses.astuple(tactic)}: launches request "
+        f"{_right_sized_bytes(tactic)} B (opt-in {_OPTIN_SMEM_BYTES} B); "
+        + (
+            f"carveout {_RIGHT_SIZED_CARVEOUT} set on its kernel (read back {reads})"
+            if error is None and reads
+            else f"WARNING: the carveout is NOT set yet ({error!r} / {len(reads)} kernel nodes; attempt "
+            f"{_CARVEOUT_FAILED[id(compiled)][1]} of 3)"
+        ),
+        flush=True,
+    )
+
+
 def configure(
     *,
     mailbox_v4: bool = True,
     oversized_smem: bool = True,
     rs_split_k: Tuple[int, ...] = (8,),
     wide64: bool = False,
+    right_sized: Tuple[Tuple[int, int, int, int], ...] = (),
+    carveout: int = 100,
 ) -> None:
     """Set the kernel's optional changes; with all of them off this is flashinfer's kernel.
 
@@ -153,8 +264,31 @@ def configure(
         rs_split_k: the split-K sizes whose calls take the reduce-scatter epilogue (bitwise the
             same output); any size also lets split_k 8 validate. Empty: the epilogue is off.
         wide64: tactics with 64-wide kernel-N tiles and calls of up to 64 public rows.
+        right_sized: tactics (mma_m, mma_n, split_k, ab_stages) whose launches request their own
+            shared memory instead of the opt-in and whose kernels get ``carveout`` after their first
+            launch (``_RIGHT_SIZED``, ``carveout_after_launch``); the same bits. Empty: none.
+        carveout: that PREFERRED_SHARED_MEMORY_CARVEOUT, 0..100 percent.
+
+    Raises:
+        ValueError: for a ``right_sized`` tactic whose request would exceed the opt-in, or a
+            ``carveout`` outside 0..100; nothing is set then.
     """
     global _MAILBOX_V4, _OVERSIZED_SMEM, _RS_SPLIT_K, _WIDE64, _SMEM_RESOLVED
+    global _RIGHT_SIZED, _RIGHT_SIZED_CARVEOUT
+    sized = frozenset(SplitKTactic(*(int(f) for f in t)) for t in right_sized)
+    for tactic in sized:
+        if _right_sized_bytes(tactic) > _OPTIN_SMEM_BYTES:
+            raise ValueError(
+                f"splitk_gemm: right_sized {dataclasses.astuple(tactic)} would request "
+                f"{_right_sized_bytes(tactic)} B, above the opt-in {_OPTIN_SMEM_BYTES} B"
+            )
+    if not 0 <= int(carveout) <= 100:
+        raise ValueError(f"splitk_gemm: carveout {carveout} is outside 0..100")
+    if sized != _RIGHT_SIZED or int(carveout) != _RIGHT_SIZED_CARVEOUT:
+        # A kernel compiled under the previous setting would keep its request (and its carveout).
+        _get_compiled_splitk_kernel.cache_clear()
+    _RIGHT_SIZED = sized
+    _RIGHT_SIZED_CARVEOUT = int(carveout)
     _MAILBOX_V4 = bool(mailbox_v4)
     _RS_SPLIT_K = tuple(int(split_k) for split_k in rs_split_k)
     _WIDE64 = bool(wide64)
@@ -162,6 +296,7 @@ def configure(
     _SMEM_RESOLVED = False
     _resolve_smem_capacity()
     _RS_ANNOUNCED.clear()
+    _CARVEOUT_ANNOUNCED.clear()
 
 
 def _resolve_smem_capacity() -> None:
@@ -1227,6 +1362,31 @@ def _get_compiled_splitk_kernel(
 # ---- device code end
 
 
+def _right_sized_bytes(tactic: SplitKTactic) -> int:
+    """A ``right_sized`` tactic's launch request: the allocator's bytes (``_smem_bytes``) and 1 KiB of
+    slack for the 1 KiB alignment of the dynamic shared memory base, in whole KiB."""
+    return _align_up(_smem_bytes(tactic, tactic.ab_stages) + 1024, 1024)
+
+
+def _kernel_launch_smem(self) -> int:
+    """``SplitKDenseGemmKernel.launch_smem``: ``_right_sized_bytes`` for a ``right_sized`` tactic, else the
+    request the kernel's constructor set (the opt-in, or the oversized capacity a deeper tactic needs)."""
+    tactic = SplitKTactic(self.cta_m, self.cta_n, self.split_k, self.num_ab_stage)
+    if tactic in _RIGHT_SIZED:
+        return _right_sized_bytes(tactic)
+    return self._served_launch_smem
+
+
+def _set_kernel_launch_smem(self, value) -> None:
+    self._served_launch_smem = int(value)
+
+
+# The kernel's launch request through a property, so ``right_sized`` changes no line of the device code
+# (``producer_key`` fingerprints it): the constructor's assignment sets the served request, the launch
+# and ``producer_key`` read the request of this process's settings.
+SplitKDenseGemmKernel.launch_smem = property(_kernel_launch_smem, _set_kernel_launch_smem)
+
+
 def _validate_runtime_tensors(a, b, bias, out) -> tuple[int, int, int]:
     tensors = (a, b, out) + ((bias,) if bias is not None else ())
     if any(not isinstance(tensor, _torch.Tensor) for tensor in tensors):
@@ -1355,10 +1515,9 @@ def run_splitk_dense(
         **_launch_options(a.shape[0], tactic.split_k),
     )
     stream = _cuda.CUstream(_torch.cuda.current_stream(a.device).cuda_stream)
-    if has_bias:
-        compiled(*cute_tensors[:4], stream)
-    else:
-        compiled(*cute_tensors[:3], stream)
+    args = cute_tensors[:4] if has_bias else cute_tensors[:3]
+    compiled(*args, stream)
+    carveout_after_launch(tactic, compiled, args)
     return out
 
 
@@ -1399,6 +1558,7 @@ def run_splitk_dense_tiles(a, b, out, pdl: bool, tactic: SplitKTactic):
         **_launch_options(_WIDE64_MAX_M, tactic.split_k),
     )
     compiled(*cute_tensors[:3], _cuda.CUstream(_torch.cuda.current_stream(a.device).cuda_stream))
+    carveout_after_launch(tactic, compiled, cute_tensors[:3])
     return out
 
 

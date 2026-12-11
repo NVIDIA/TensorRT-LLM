@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Bounded queue of the pipeline-parallel request-payload sends.
+"""Bounded queue of the pipeline-parallel request-payload sends (``TRTLLM_PP_REQ_SEND_DEPTH``).
 
 With ``TRTLLM_PP_REQ_SEND_ASYNC=1`` every PP rank but the last forwards each new-request
 payload to the next PP rank with a non-blocking send. By default at most one such send is in
@@ -8,9 +8,9 @@ flight: before posting the next payload the rank waits on the previous send, whi
 complete before the next rank has posted the matching receive at the top of its own loop. Each
 arrival therefore couples a rank's loop to the downstream rank's loop top.
 
-A queue of depth ``N`` lets up to ``N`` request sends be in flight; the rank waits on the oldest
-one only when ``N`` are already outstanding. The executor uses ``DEFAULT_PP_REQ_SEND_DEPTH``
-(1), which is exactly the single-handle behaviour.
+``TRTLLM_PP_REQ_SEND_DEPTH=N`` lets up to ``N`` request sends be in flight; the rank waits on
+the oldest one only when ``N`` are already outstanding. ``N=1`` (the default) is exactly the
+behaviour without the knob.
 
 Correctness does not depend on the depth:
 
@@ -19,7 +19,7 @@ Correctness does not depend on the depth:
   first). One exception: with pickle protocol 5, ``pkl5`` sends an out-of-band buffer of at
   least ``MPI4PY_PICKLE_THRESHOLD`` bytes (0.25 MiB by default), such as a contiguous numpy
   array, straight from that object's memory, so an in-place change of such an array before its
-  send completes would reach the receiver. No request payload exposes such a buffer (the
+  send completes would reach the receiver. No request payload exposes such a buffer today (the
   C++ request pickles to lists and bytes, torch tensors pickle through bytes). The window is
   one request send at the default depth and ``N`` sends at depth ``N``.
 * The serialized buffers are owned by the request handle (``mpi4py`` keeps each one in the
@@ -40,9 +40,34 @@ import os
 from collections import deque
 from typing import Any, Deque, Mapping, Optional
 
+from tensorrt_llm.logger import logger
+
+PP_REQ_SEND_DEPTH_ENV = "TRTLLM_PP_REQ_SEND_DEPTH"
 PP_REQ_SEND_ASYNC_ENV = "TRTLLM_PP_REQ_SEND_ASYNC"
 DEFAULT_PP_REQ_SEND_DEPTH = 1
 LOG_PREFIX = "[pp_req_send_depth]"
+
+
+def requested_pp_req_send_depth(environ: Optional[Mapping[str, str]] = None) -> int:
+    """The request-send depth ``TRTLLM_PP_REQ_SEND_DEPTH`` asks for (1 when unset or empty).
+
+    Args:
+        environ: environment to read (default ``os.environ``).
+
+    Raises:
+        ValueError: the value is not a positive integer.
+    """
+    environ = os.environ if environ is None else environ
+    raw = environ.get(PP_REQ_SEND_DEPTH_ENV, "").strip()
+    if not raw:
+        return DEFAULT_PP_REQ_SEND_DEPTH
+    try:
+        depth = int(raw)
+    except ValueError:
+        raise ValueError(f"{PP_REQ_SEND_DEPTH_ENV}={raw!r} is not an integer") from None
+    if depth < 1:
+        raise ValueError(f"{PP_REQ_SEND_DEPTH_ENV}={depth} must be a positive integer")
+    return depth
 
 
 def pp_req_send_async_enabled(environ: Optional[Mapping[str, str]] = None) -> bool:
@@ -65,6 +90,27 @@ class PPRequestSendQueue:
         self.num_posted = 0
         self.num_waited = 0
         self.max_in_flight = 0
+
+    @classmethod
+    def from_env(
+        cls, rank: Optional[int] = None, environ: Optional[Mapping[str, str]] = None
+    ) -> "PPRequestSendQueue":
+        """Build the queue from ``TRTLLM_PP_REQ_SEND_DEPTH``; log once when it is above 1.
+
+        Args:
+            rank: global rank, for the log line.
+            environ: environment to read (default ``os.environ``).
+        """
+        queue = cls(requested_pp_req_send_depth(environ))
+        if queue.depth > DEFAULT_PP_REQ_SEND_DEPTH:
+            if pp_req_send_async_enabled(environ):
+                logger.info(f"{LOG_PREFIX} enabled depth={queue.depth} rank={rank}")
+            else:
+                logger.warning(
+                    f"{LOG_PREFIX} {PP_REQ_SEND_DEPTH_ENV}={queue.depth} has no effect on rank "
+                    f"{rank}: {PP_REQ_SEND_ASYNC_ENV} is not 1, so request sends are blocking."
+                )
+        return queue
 
     def __len__(self) -> int:
         return len(self._handles)
@@ -96,7 +142,7 @@ class PPRequestSendQueue:
         """Wait on every send still in flight, oldest first; returns how many it waited on.
 
         A no-op at depth 1, where the loop never waited on its last request send either: the
-        default teardown stays as it was.
+        knob-unset teardown stays as it was.
         """
         if self.depth <= DEFAULT_PP_REQ_SEND_DEPTH:
             return 0

@@ -45,15 +45,31 @@ kernel's ``exp_f16x2`` build: the softmax exponent two at a time in fp16
 (fp16 arguments and results before the E4M3 rounding of P, fp16 tile sums), so it is a numeric
 variant of its own.
 
+Fast build. ``MUSESPARK_OPEN_FMK_FAST=1`` (read once, at import; unset or ``0`` off) makes
+every call that leaves the option None run the ``kf`` kernel with pair-shared S buffers
+(``pair_s``: K=64 MMAs, P in TMEM, with the exponent build ``EXP_F16X2`` selects; it takes
+precedence over ``EARLY_QK`` for those calls, P in shared memory being a build of its own), with
+the kernel's lazy O rescale at the threshold ``FAST_LAZY_TAU`` (the softmax reference maximum
+moves only when a key tile raises the row maximum by more than that many log2 units, so O and the
+row sum are rescaled far less often; P reaches up to 2^(8 + tau) before its E4M3 rounding), and
+compiled at DSL optimisation level ``FAST_OPT_LEVEL`` instead of the build's default (2 for the
+``kf`` build, else 1; the same instructions on the same values in another schedule). It changes
+numerics: the K=64 MMA instruction depth orders the accumulation differently from the sm100 build
+of the same exponent, and the lazy rescale moves the rescale points. Off is the reference.
+
 ``kf`` build. ``MUSESPARK_OPEN_FMK_KF`` (read once, at import) selects the ``kf`` context FMHA build
-(the tensor-core FP8 MMAs from ``rubin_mma``; compiled at opt-level 2, the merge at 8 warps) against
-the sm100 build above (opt-level 1, the merge at 4 warps): order-only against each other (maxdiff
-<= 1e-3). ``1`` selects it, ``0`` the sm100 build; unset, the ``kf`` build unless ``EARLY_QK`` or
-``EXP_F16X2`` asks for a build of the sm100 kernel.
-``KF`` is read by the TEP library (``kernels/fmk_context_fmha``), which passes ``kf`` on every
-call; a call that leaves ``kf`` None runs the ``kf`` build only with one of its schedule options
-(``pair_s``, ``self_issue``, ``turn_groups``), else the sm100 build (other callers, e.g. the PP
-target's stage library, keep the build they ran).
+(the tensor-core FP8 MMAs at K=64 instruction depth, ``rubin_mma``; compiled at opt-level 2, the
+merge at 8 warps) against the sm100 K=32 build above (opt-level 1, the merge at 4 warps):
+order-only against each other (maxdiff <= 1e-3). ``1`` selects it, ``0`` the sm100 build; unset,
+the ``kf`` build unless ``EARLY_QK`` or ``EXP_F16X2`` asks for a build of the sm100 kernel. ``KF``
+selects nothing in this module: it is read by the TEP library (``kernels/fmk_context_fmha``),
+which passes the ``kf`` build's arguments on every call under ``KF`` (not under ``FAST``, whose
+calls leave the options None). A call that leaves ``kf`` None runs the ``kf`` build only with one
+of its schedule options (``pair_s``, ``self_issue``, ``turn_groups``) or under ``FAST``, else the
+sm100 build (other callers, e.g. the PP target's stage library, keep the build they ran).
+
+The kernel's other schedule options (``qk_first``, ``p_store_split``, ``poly_exp``) stay at their
+defaults unless a call passes them.
 """
 
 from __future__ import annotations
@@ -68,6 +84,7 @@ from typing import Optional, Sequence
 import numpy as np
 import torch
 
+from tensorrt_llm._torch.retired_env import check_retired_env
 from tensorrt_llm._utils import maybe_pin_memory
 
 #: Head width, tokens per page and query rows per instance the kernel is built for.
@@ -92,13 +109,63 @@ EXP_F16X2 = os.environ.get(EXP_F16X2_ENV, "").strip() == "1"
 #: The environment variable that selects the ``kf`` build (see the module docstring).
 KF_ENV = "MUSESPARK_OPEN_FMK_KF"
 _KF_RAW = os.environ.get(KF_ENV, "").strip()
-#: Whether calls run the ``kf`` build unless a call says otherwise.
+#: Whether the TEP library runs the ``kf`` build unless a call says otherwise (see the module
+#: docstring).
 KF = (_KF_RAW == "1") if _KF_RAW else not (EARLY_QK or EXP_F16X2)
+#: The environment variable of the fast build (see the module docstring).
+FAST_ENV = "MUSESPARK_OPEN_FMK_FAST"
+_FAST_RAW = os.environ.get(FAST_ENV, "").strip()
+if _FAST_RAW not in ("", "0", "1"):
+    raise ValueError(f"{FAST_ENV} must be 0 or 1, got {_FAST_RAW!r}")
+#: Whether calls that leave the options None run the fast build.
+FAST = _FAST_RAW == "1"
+#: The fast build's lazy rescale threshold (log2 units) and DSL optimisation level.
+FAST_LAZY_TAU = 0.75
+FAST_OPT_LEVEL = 3
+#: Retired switches of this build and what replaced them; a set one raises at import.
+RETIRED_ENVS = {
+    "MUSESPARK_OPEN_FMK_" + name: f"{FAST_ENV}=1 (the fast build: pair-shared S, lazy rescale, "
+    "its opt level; the other schedule options are per-call arguments)"
+    for name in (
+        "PAIR_S",
+        "LAZY_RESCALE",
+        "OPT_LEVEL",
+        "QK_FIRST",
+        "P_STORE_SPLIT",
+        "POLY_EXP",
+    )
+}
+check_retired_env(RETIRED_ENVS, context="context FMHA (fmk):")
+#: Whether calls that leave ``pair_s`` None run the pair-shared-S ``kf`` build.
+PAIR_S = FAST
+#: The lazy rescale threshold of calls that leave ``lazy_tau`` None (0.0: off).
+LAZY_TAU = FAST_LAZY_TAU if FAST else 0.0
+#: The optimisation level of calls that leave ``opt_level`` None (None: the build's default).
+OPT_LEVEL = FAST_OPT_LEVEL if FAST else None
+#: The QK-first order of ``p_smem`` calls unless a call says otherwise (0: off).
+QK_FIRST = 0
+#: TMEM P store pieces of calls that leave ``p_store_split`` None.
+P_STORE_SPLIT = 1
+#: Polynomial exponent words per 8 of calls that leave ``poly_exp`` None (0: off).
+POLY_EXP = 0
 
 
 def build_note() -> str:
     """The builds the knobs select, for install log lines."""
-    return f"early QK {'on' if EARLY_QK else 'off'}, fp16 exponent {'on' if EXP_F16X2 else 'off'}"
+    note = f"early QK {'on' if EARLY_QK else 'off'}, fp16 exponent {'on' if EXP_F16X2 else 'off'}"
+    if QK_FIRST:
+        note += f", QK first {QK_FIRST}"
+    if PAIR_S:
+        note += ", pair-shared S (kf) on"
+    if LAZY_TAU:
+        note += f", lazy rescale tau {LAZY_TAU:g}"
+    if OPT_LEVEL is not None:
+        note += f", opt-level {OPT_LEVEL}"
+    if P_STORE_SPLIT > 1:
+        note += f", P store split {P_STORE_SPLIT}"
+    if POLY_EXP:
+        note += f", polynomial exponent {POLY_EXP}/8"
+    return note
 
 
 @dataclass
@@ -312,6 +379,12 @@ def _compiled_kernel(
     p_smem: bool = False,
     exp_f16x2: bool = False,
     rubin_mma: bool = False,
+    qk_first: int = 0,
+    ablate_rescale: bool = False,
+    opt_level: Optional[int] = None,
+    lazy_tau: float = 0.0,
+    p_store_split: int = 1,
+    poly_exp: int = 0,
 ):
     """The compiled kernel of one build on one device (every size is a runtime argument)."""
     import cuda.bindings.driver as cuda
@@ -337,7 +410,14 @@ def _compiled_kernel(
         p_smem=p_smem,
         exp_f16x2=exp_f16x2,
         rubin_mma=rubin_mma,
+        qk_first=qk_first,
+        ablate_rescale=ablate_rescale,
+        lazy_tau=lazy_tau,
+        p_store_split=p_store_split,
+        poly_exp=poly_exp,
     )
+    if opt_level is None:
+        opt_level = 2 if rubin_mma else 1
     gmem = cute.AddressSpace.gmem
     ptrs = [
         make_ptr(cutlass.Float8E4M3FN, 16, gmem, assumed_align=16),  # q
@@ -361,9 +441,9 @@ def _compiled_kernel(
             *ptrs,
             *[cutlass.Int32(1)] * 7,
             stream,
-            # Opt-level 1: level 3 (the DSL default) measured slower on this kernel; the ``kf`` build
-            # (``rubin_mma``) runs at opt-level 2.
-            options=f"--enable-tvm-ffi --opt-level={2 if rubin_mma else 1}",
+            # The build's optimisation level: 1, or 2 for the ``kf`` build (``rubin_mma``), unless
+            # the call passes ``opt_level`` (``OPT_LEVEL`` under the fast build).
+            options=f"--enable-tvm-ffi --opt-level={opt_level}",
         )
 
 
@@ -493,10 +573,16 @@ def paged_context_fmha_fmk(
     s_stages: int = 1,
     turn_groups: int = 0,
     self_issue: bool = False,
-    pair_s: bool = False,
+    pair_s: Optional[bool] = None,
     p_smem: Optional[bool] = None,
     exp_f16x2: Optional[bool] = None,
     kf: Optional[bool] = None,
+    qk_first: Optional[int] = None,
+    ablate_rescale: bool = False,
+    opt_level: Optional[int] = None,
+    lazy_tau: Optional[float] = None,
+    p_store_split: Optional[int] = None,
+    poly_exp: Optional[int] = None,
 ) -> torch.Tensor:
     """Causal (bottom-right) attention of the packed new rows ``q`` over their paged contexts.
 
@@ -513,7 +599,14 @@ def paged_context_fmha_fmk(
     the build with the fp16 exponent (``EXP_F16X2`` when None; not with ``ablate_mufu``). ``kf``
     the ``kf`` build (``rubin_mma`` MMAs, opt-level 2, 8-warp merge; when None: on with ``pair_s``,
     ``self_issue`` or ``turn_groups`` > 1, else off). ``turn_groups`` / ``self_issue`` /
-    ``pair_s``: the ``kf`` kernel's schedule options (``context_fmha_fmk_kernel``). No host
+    ``pair_s``: the ``kf`` kernel's schedule options (``context_fmha_fmk_kernel``; ``pair_s`` None:
+    ``PAIR_S``, which also turns ``p_smem`` None into off and ``kf`` None into on). ``qk_first`` the
+    ``p_smem`` build's MMA order (``QK_FIRST`` when None; ignored without ``p_smem``).
+    ``ablate_rescale`` (diagnostic, wrong values) never rescales O. ``opt_level`` overrides the
+    compile optimisation level (None: ``OPT_LEVEL``, else 2 for the ``kf`` build, else 1).
+    ``lazy_tau`` the lazy O rescale threshold (None: ``LAZY_TAU``; 0 off), ``p_store_split`` the
+    TMEM P store pieces (None: ``P_STORE_SPLIT`` where P is in TMEM, else 1), ``poly_exp`` the
+    polynomial exponent words per 8 (None: ``POLY_EXP`` with ``exp_f16x2``, else 0). No host
     synchronisation: every input is read on the device, in stream order.
     """
     import cuda.bindings.driver as cuda
@@ -521,12 +614,27 @@ def paged_context_fmha_fmk(
     heads, kv_heads = q.shape[1], kv_pool.shape[1]
     dev = q.device
     assert stats is None or trace is None
+    pair_s_knob = pair_s is None and PAIR_S
+    pair_s = bool(PAIR_S if pair_s is None else pair_s)
     if p_smem is None:
-        p_smem = EARLY_QK and int(s_stages) == 1
+        p_smem = EARLY_QK and int(s_stages) == 1 and not pair_s_knob
     if exp_f16x2 is None:
         exp_f16x2 = EXP_F16X2 and not ablate_mufu
     if kf is None:
-        kf = bool(pair_s or self_issue or int(turn_groups) > 1) and not p_smem and not exp_f16x2
+        kf = pair_s_knob or (
+            bool(pair_s or self_issue or int(turn_groups) > 1) and not p_smem and not exp_f16x2
+        )
+    if qk_first is None:
+        qk_first = QK_FIRST
+    qk_first = int(qk_first) if p_smem else 0
+    if opt_level is None:
+        opt_level = OPT_LEVEL
+    if lazy_tau is None:
+        lazy_tau = 0.0 if ablate_rescale else LAZY_TAU
+    if p_store_split is None:
+        p_store_split = 1 if (p_smem or self_issue) else P_STORE_SPLIT
+    if poly_exp is None:
+        poly_exp = POLY_EXP if exp_f16x2 else 0
     compiled = _compiled_kernel(
         dev.index if dev.index is not None else torch.cuda.current_device(),
         heads,
@@ -544,6 +652,12 @@ def paged_context_fmha_fmk(
         bool(p_smem),
         bool(exp_f16x2),
         bool(kf),
+        qk_first,
+        bool(ablate_rescale),
+        None if opt_level is None else int(opt_level),
+        float(lazy_tau),
+        int(p_store_split),
+        int(poly_exp),
     )
     ws = workspace if workspace is not None else _WORKSPACE
     part_o, part_ml = ws.get(plan.num_slots, plan.num_inst, dev)
@@ -590,7 +704,7 @@ def paged_context_fmha_fmk(
             DH=HEAD_DIM,
             MT=M_TILE,
             WRITE_STATS=stats is not None,
-            # The ``kf`` build's merge ran at 8 warps, the sm100 build's at 4.
+            # The ``kf`` build's merge runs at 8 warps, the sm100 build's at 4.
             num_warps=8 if kf else 4,
         )
     return out

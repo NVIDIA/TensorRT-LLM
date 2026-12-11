@@ -1,10 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""The pipeline-parallel request-send queue (``pp_req_send_queue.py``).
+"""The pipeline-parallel request-send queue of ``TRTLLM_PP_REQ_SEND_DEPTH``.
 
-The queue tests drive ``PPRequestSendQueue`` directly. The broadcaster builds
-its queue at ``DEFAULT_PP_REQ_SEND_DEPTH``; the tests below also run deeper
-queues by handing the broadcaster one (``_use_depth``). The broadcaster tests run the real
+The queue tests drive ``PPRequestSendQueue`` directly. The broadcaster tests run the real
 ``RequestBroadcaster`` over an in-process stand-in for MPI whose ``isend_object`` pickles the
 payload when the send is posted (as ``pkl5`` does) and whose handle completes only once the peer
 has received the message (rendezvous, the strict case for coupling and deadlocks), while
@@ -21,11 +19,13 @@ from unittest.mock import Mock
 
 import pytest
 
+from tensorrt_llm._torch.pyexecutor import pp_req_send_queue as send_queue_module
 from tensorrt_llm._torch.pyexecutor import request_utils
 from tensorrt_llm._torch.pyexecutor.pp_req_send_queue import (
-    DEFAULT_PP_REQ_SEND_DEPTH,
     PP_REQ_SEND_ASYNC_ENV,
+    PP_REQ_SEND_DEPTH_ENV,
     PPRequestSendQueue,
+    requested_pp_req_send_depth,
 )
 from tensorrt_llm._torch.pyexecutor.request_utils import RequestBroadcaster
 
@@ -33,23 +33,57 @@ pytestmark = pytest.mark.cpu_only
 
 TIMEOUT_S = 30.0
 
-# --------------------------------------------------------------------------- depth
+# --------------------------------------------------------------------------- knob parsing
 
 
-def _use_depth(monkeypatch, depth):
-    """Broadcasters built from here on use a queue ``depth`` deep (None: the default)."""
-    depth = DEFAULT_PP_REQ_SEND_DEPTH if depth is None else depth
-    monkeypatch.setattr(request_utils, "PPRequestSendQueue", lambda: PPRequestSendQueue(depth))
+@pytest.mark.parametrize(
+    "environ, depth",
+    [({}, 1), ({PP_REQ_SEND_DEPTH_ENV: ""}, 1), ({PP_REQ_SEND_DEPTH_ENV: " "}, 1)]
+    + [({PP_REQ_SEND_DEPTH_ENV: str(n)}, n) for n in (1, 2, 4, 64)]
+    + [({PP_REQ_SEND_DEPTH_ENV: " 3 "}, 3)],
+)
+def test_requested_depth(environ, depth):
+    assert requested_pp_req_send_depth(environ) == depth
 
 
-def test_default_depth():
-    assert DEFAULT_PP_REQ_SEND_DEPTH == 1
-    assert PPRequestSendQueue().depth == DEFAULT_PP_REQ_SEND_DEPTH
+@pytest.mark.parametrize("raw", ["0", "-1", "two", "1.5"])
+def test_requested_depth_rejects_non_positive_integers(raw):
+    with pytest.raises(ValueError, match=PP_REQ_SEND_DEPTH_ENV):
+        requested_pp_req_send_depth({PP_REQ_SEND_DEPTH_ENV: raw})
 
 
 def test_queue_rejects_non_positive_depth():
     with pytest.raises(ValueError):
         PPRequestSendQueue(0)
+
+
+@pytest.fixture
+def mock_logger(monkeypatch):
+    logger = Mock()
+    monkeypatch.setattr(send_queue_module, "logger", logger)
+    return logger
+
+
+def test_from_env_logs_nothing_at_the_default_depth(mock_logger):
+    for environ in ({}, {PP_REQ_SEND_DEPTH_ENV: "1", PP_REQ_SEND_ASYNC_ENV: "1"}):
+        assert PPRequestSendQueue.from_env(rank=0, environ=environ).depth == 1
+    mock_logger.info.assert_not_called()
+    mock_logger.warning.assert_not_called()
+
+
+def test_from_env_logs_one_enabled_line(mock_logger):
+    environ = {PP_REQ_SEND_DEPTH_ENV: "4", PP_REQ_SEND_ASYNC_ENV: "1"}
+    assert PPRequestSendQueue.from_env(rank=2, environ=environ).depth == 4
+    mock_logger.info.assert_called_once_with("[pp_req_send_depth] enabled depth=4 rank=2")
+    mock_logger.warning.assert_not_called()
+
+
+def test_from_env_warns_when_sends_are_blocking(mock_logger):
+    environ = {PP_REQ_SEND_DEPTH_ENV: "4"}
+    assert PPRequestSendQueue.from_env(rank=1, environ=environ).depth == 4
+    mock_logger.info.assert_not_called()
+    mock_logger.warning.assert_called_once()
+    assert PP_REQ_SEND_ASYNC_ENV in mock_logger.warning.call_args.args[0]
 
 
 # --------------------------------------------------------------------------- queue semantics
@@ -153,7 +187,10 @@ def nvtx_log(monkeypatch):
 
 
 def _broadcaster(monkeypatch, dist, depth, async_send=True):
-    _use_depth(monkeypatch, depth)
+    if depth is None:
+        monkeypatch.delenv(PP_REQ_SEND_DEPTH_ENV, raising=False)
+    else:
+        monkeypatch.setenv(PP_REQ_SEND_DEPTH_ENV, str(depth))
     if async_send:
         monkeypatch.setenv(PP_REQ_SEND_ASYNC_ENV, "1")
     else:
@@ -330,7 +367,10 @@ def _run_ranks(targets):
 @pytest.mark.parametrize("pp_size", [2, 4])
 def test_every_rank_receives_every_payload_in_order(monkeypatch, depth, pp_size):
     """Rank 0 mutates each request list after posting it; later ranks see the posted snapshot."""
-    _use_depth(monkeypatch, depth)
+    if depth is None:
+        monkeypatch.delenv(PP_REQ_SEND_DEPTH_ENV, raising=False)
+    else:
+        monkeypatch.setenv(PP_REQ_SEND_DEPTH_ENV, str(depth))
     monkeypatch.setenv(PP_REQ_SEND_ASYNC_ENV, "1")
     wire = _Wire()
     num_iterations = 25
@@ -369,8 +409,8 @@ def test_every_rank_receives_every_payload_in_order(monkeypatch, depth, pp_size)
 
 @pytest.mark.parametrize("depth", [1, 2, 3])
 def test_first_rank_runs_ahead_of_a_stalled_next_rank_by_depth_payloads(monkeypatch, depth):
-    """The coupling a deeper queue removes: rank 0 posts ``depth`` payloads before it blocks."""
-    _use_depth(monkeypatch, depth)
+    """The coupling the knob removes: rank 0 posts ``depth`` payloads before it blocks."""
+    monkeypatch.setenv(PP_REQ_SEND_DEPTH_ENV, str(depth))
     monkeypatch.setenv(PP_REQ_SEND_ASYNC_ENV, "1")
     wire = _Wire()
     gate = threading.Event()

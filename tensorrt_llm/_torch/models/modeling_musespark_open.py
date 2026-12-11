@@ -83,10 +83,11 @@ applies). The first stage owns the embedding, the last stage the final norm and
 the LM head. A stage boundary carries the FP32 residual stream and the next
 layer's fused pre-QKV norm output, so a pipelined forward computes the same
 function as a one-stage one. It serves text only and without speculative
-decoding; see :func:`pipeline_parallel_refusal`. The one exception: a modeling
-target that serves a pipeline stage of a disaggregated context server and builds
-this model inside :func:`pp_dflash_context_server` may carry a DFlash drafter
-with ``attention_backend`` TRTLLM. The drafter then lives on the last stage only
+decoding; see :func:`pipeline_parallel_refusal`. The one exception is opt-in:
+with ``TRTLLM_PP_DFLASH_CONTEXT=1``, a modeling target that serves a pipeline
+stage of a disaggregated context server and builds this model inside
+:func:`pp_dflash_context_server` may carry a DFlash drafter with
+``attention_backend`` TRTLLM. The drafter then lives on the last stage only
 (see :func:`pipeline_parallel_dflash_context`).
 """
 
@@ -115,6 +116,7 @@ from ..attention.backends.interface import (
     RopeParams,
 )
 from ..attention.qk_norm_attention import QKNormRoPEAttention
+from ..disaggregation.pp_context_server import pp_dflash_context_allowed
 from ..disaggregation.pp_dflash_context import set_pp_dflash_context_server
 from ..distributed import AllReduce, AllReduceParams, allgather, reducescatter
 from ..distributed.communicator import pp_recv_tensors, pp_send_tensors
@@ -4062,10 +4064,10 @@ def pp_dflash_context_server() -> Iterator[None]:
     server wraps its call into the built-in constructor with this. By doing so
     it guarantees what the built-in stage cannot: that no stage runs a draft
     step, CUDA-graph warm-up included, and that the hidden states the drafter
-    reads reach the last stage. The constructor then admits a DFlash
-    ``speculative_config`` at ``pipeline_parallel_size > 1``
-    (:func:`pipeline_parallel_dflash_context`); without the marker it refuses
-    speculative decoding under pipeline parallelism.
+    reads reach the last stage. Under ``TRTLLM_PP_DFLASH_CONTEXT=1`` the
+    constructor then admits a DFlash ``speculative_config`` at
+    ``pipeline_parallel_size > 1`` (:func:`pipeline_parallel_dflash_context`);
+    without the marker the switch admits nothing.
 
     The marker covers only the code inside the ``with`` block, on the calling
     thread. Nested blocks are allowed; leaving one restores the enclosing state.
@@ -4098,6 +4100,8 @@ def pipeline_parallel_dflash_context(model_config: ModelConfig) -> bool:
 
     * ``pipeline_parallel_size > 1``;
     * the construction runs inside :func:`pp_dflash_context_server`;
+    * the PP context-server knobs allow it (``pp_context_server.pp_dflash_context_allowed``:
+      none set, or ``TRTLLM_PP_DFLASH_CONTEXT=1``);
     * the ``speculative_config`` is DFlash with ``attention_backend`` TRTLLM, whose
       drafter context lives in the target's paged KV cache, so a context server
       that writes it hands it to the generation server with the target KV.
@@ -4109,6 +4113,10 @@ def pipeline_parallel_dflash_context(model_config: ModelConfig) -> bool:
     if model_config.mapping.pp_size == 1:
         return False
     if not in_pp_dflash_context_server():
+        return False
+    if not pp_dflash_context_allowed():
+        # Explicit mode of the PP context-server knobs (pp_context_server.py)
+        # without TRTLLM_PP_DFLASH_CONTEXT=1.
         return False
     spec_config = getattr(model_config, "spec_config", None)
     return spec_config is not None and _is_dflash_trtllm(spec_config)
@@ -4177,7 +4185,7 @@ def pipeline_parallel_refusal(model_config: ModelConfig) -> Optional[str]:
       and the external drafters are refused with it, because none of them was
       run under pipeline parallelism with this model. The exception is a DFlash
       context server built by a target that carries the captures and never
-      drafts (:func:`pipeline_parallel_dflash_context`);
+      drafts (:func:`pipeline_parallel_dflash_context`); it is opt-in;
     * no context parallelism and no attention DP: the stage boundary carries
       the rows of one replicated forward;
     * at least one decoder layer per stage;

@@ -1735,7 +1735,7 @@ class TestExecutorLoopCleanup:
         return broadcaster
 
     def test_request_sends_drained_after_pp_waits_above_default_depth(self):
-        """A request-send queue deeper than one: the queued sends are awaited last."""
+        """TRTLLM_PP_REQ_SEND_DEPTH > 1: the queued request sends are awaited last."""
         stub = _CleanupStub()
         broadcaster = self._with_request_broadcaster(stub, depth=4)
         stub._executor_loop_cleanup()
@@ -1744,7 +1744,7 @@ class TestExecutorLoopCleanup:
         assert stub._events.index("wait_pp_0") < stub._events.index("drain_requests")
 
     def test_request_sends_not_drained_at_default_depth(self):
-        """Depth 1 (the default) keeps the old teardown."""
+        """Depth 1 (knob unset) keeps the old teardown."""
         stub = _CleanupStub()
         broadcaster = self._with_request_broadcaster(stub, depth=1)
         stub._executor_loop_cleanup()

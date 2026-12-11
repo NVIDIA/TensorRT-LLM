@@ -1500,15 +1500,18 @@ _SM107_TEP8_SINGLE_REQUEST_LEVERS = _dispatch.SM107_TEP8_ONLY
 #: capture-layer calls (over a windowed or a paged arena) as a multi-row cluster kernel that
 #: also writes the DFlash capture; and, on only by its knob, the pool GEMM of the
 #: 744..768-row decode steps on a pinned cuBLASLt algorithm; and, on only by its knob, the
+#: QKV / o_proj / unpool (/ pool) GEMMs of the 584..640- and 744..768-row decode steps on
+#: pinned cuBLASLt algorithms; and, on only by its knob, the
 #: NVFP4 expert calls of 512..1023 rows on one pinned TRTLLM-gen tactic; and, each on only
 #: by its knob,
 #: the DFlash worker's own page-table decode over a paged drafter context in one launch,
 #: the context-K/V fork over a paged drafter context on decode steps of 65..128 requests
 #: (forked behind the LM head's logits gather), the LM head of 65..96-request decode steps
 #: written into the owner ranks' pages and verified owner-sliced, the NVFP4 MoE layers of the
-#: 584..768-row decode steps as a row-owner island on a wide generation server, and the staged
-#: pool-group block-offset copy filling only the tail columns a row may not already hold as the
-#: bad-page word; and, each on only by its knob, on steps of five to eight requests the
+#: 584..768-row decode steps as a row-owner island on a wide generation server, the NVFP4
+#: expert calls' routing tables of 33..1024-row decode steps built beside the pool GEMM, and the
+#: staged pool-group block-offset copy filling only the tail columns a row may not already hold
+#: as the bad-page word; and, each on only by its knob, on steps of five to eight requests the
 #: sliding-window decode block and the half window's own expert placement.
 _SM107_TEP4_LEVERS = frozenset(
     {
@@ -1531,6 +1534,8 @@ _SM107_TEP4_LEVERS = frozenset(
         "l061_tile32_pin",
         "router_staged_epilogue",
         "pool_gemm_pin",
+        "dense_gemm_pin",
+        "drafter_gemm_pin",
         "expert_tactic_pin",
         "decode_qkv_mxfp8",
         "split_kv_deep_ring",
@@ -1547,9 +1552,12 @@ _SM107_TEP4_LEVERS = frozenset(
         "context_kv_fork_paged_wide",
         "lm_head_row_owner",
         "row_owner_moe",
+        "early_route_tables",
         "pool_group_tail_marks",
         "batch_swa_block",
         "batch_half_window_experts",
+        "ctx_gemm_pin",
+        "ctx_bf16_moe_tile",
     }
 )
 

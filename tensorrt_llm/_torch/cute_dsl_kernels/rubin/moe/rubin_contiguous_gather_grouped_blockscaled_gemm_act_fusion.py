@@ -42,10 +42,12 @@ from cutlass.utils.gemm.sm100 import (
 from ....utils import ActivationType, is_gated_activation
 
 try:
+    from . import mtile_handoff
     from .custom_pipeline import PipelineCpAsyncUmma
     from .inline_ptx import sm100_tcgen05_st_32x32b_x4, sm100_tma_gather4_load
     from .utils import TRTLLM_ENABLE_PDL
 except ImportError:
+    import mtile_handoff
     from custom_pipeline import PipelineCpAsyncUmma
     from inline_ptx import sm100_tcgen05_st_32x32b_x4, sm100_tma_gather4_load
     from utils import TRTLLM_ENABLE_PDL
@@ -204,8 +206,26 @@ class Sm107BlockScaledContiguousGatherGroupedGemmActFusionKernel:
         situ_beta: Optional[float] = None,
         situ_linear_beta: Optional[float] = None,
         trtllm_gen_gated_layout: bool = False,
+        early_launch_dependents: bool = False,
+        mtile_handoff: bool = False,
     ):
         self.a_path = a_path
+        # mtile_handoff: after every output tile's C and SFC stores complete, the
+        # epilogue adds 1 (release, gpu scope) to that M tile's ready counter at
+        # handoff_addr (mtile_handoff.py), so a PDL dependent that acquires the
+        # counter (the FC2 kernel's mtile_handoff) can read the M tile before
+        # this grid ends. Needs early_launch_dependents, a 1-CTA MMA and a
+        # (1, 1) cluster; the stores themselves are unchanged.
+        self.mtile_handoff = mtile_handoff
+        if mtile_handoff and not early_launch_dependents:
+            raise ValueError("mtile_handoff needs early_launch_dependents")
+        # early_launch_dependents: every CTA signals the programmatic launch of
+        # the dependent grid right after its own grid-dependency wait instead of
+        # at exit, so a PDL dependent (e.g. the FC2 kernel with use_pdl) can
+        # become resident on the SMs this persistent grid frees in its tail.
+        # The dependent must wait (griddepcontrol.wait) before it reads this
+        # kernel's output; the trigger changes no arithmetic.
+        self.early_launch_dependents = early_launch_dependents
         # trtllm_gen_gated_layout: B (and SFB) rows are in TRTLLM-gen's gated
         # FC1 layout (see _trtllm_gen_gated_split) instead of the granularity-64
         # [up, gate] interleave, alpha holds two values per group (the gate
@@ -753,6 +773,7 @@ class Sm107BlockScaledContiguousGatherGroupedGemmActFusionKernel:
         stream: cuda.CUstream,
         epilogue_op: cutlass.Constexpr = lambda x: x,
         c_sf_n_tile_offset: cutlass.Int64 = cutlass.Int64(0),
+        handoff_addr: cutlass.Int64 = cutlass.Int64(0),
     ):
         """Execute the contiguous grouped GEMM with gather operation and SwiGLU fusion.
 
@@ -1201,6 +1222,7 @@ class Sm107BlockScaledContiguousGatherGroupedGemmActFusionKernel:
             self.tile_sched_params,
             epilogue_op,
             c_sf_n_tile_offset,
+            handoff_addr,
         ).launch(
             grid=grid,
             block=[self.threads_per_cta, 1, 1],
@@ -1292,6 +1314,7 @@ class Sm107BlockScaledContiguousGatherGroupedGemmActFusionKernel:
         tile_sched_params: utils.PersistentTileSchedulerParams,
         epilogue_op: cutlass.Constexpr,
         c_sf_n_tile_offset: cutlass.Int64 = cutlass.Int64(0),
+        handoff_addr: cutlass.Int64 = cutlass.Int64(0),
     ):
         """
         GPU device kernel performing the Persistent batched GEMM computation.
@@ -1660,6 +1683,8 @@ class Sm107BlockScaledContiguousGatherGroupedGemmActFusionKernel:
         pipeline_init_wait(cluster_shape_mn=self.cluster_shape_mn)
 
         cute.arch.griddepcontrol_wait()
+        if cutlass.const_expr(self.early_launch_dependents):
+            cute.arch.griddepcontrol_launch_dependents()
 
         #
         # Specialized Schedule Warp
@@ -3300,6 +3325,10 @@ class Sm107BlockScaledContiguousGatherGroupedGemmActFusionKernel:
                         acc_pipeline.consumer_release(acc_consumer_state)
                     acc_consumer_state.advance()
 
+                if cutlass.const_expr(self.mtile_handoff):
+                    # After the accumulator release, so the MMA warp is not held.
+                    self._handoff_publish(warp_idx, handoff_addr, mma_tile_coord_mnl[0])
+
                 #
                 # Advance to next tile
                 #
@@ -3325,6 +3354,32 @@ class Sm107BlockScaledContiguousGatherGroupedGemmActFusionKernel:
             c_pipeline.producer_tail()
 
         cute.arch.griddepcontrol_launch_dependents()
+
+    @cute.jit
+    def _handoff_publish(
+        self,
+        warp_idx,
+        handoff_addr: cutlass.Int64,
+        m_tile,
+    ):
+        """Release M tile ``m_tile``'s finished tile to the FC2 kernel (``mtile_handoff``).
+
+        Epilogue warp 0 (the TMA-store issuer) waits for its bulk stores to complete (writes
+        performed, not only the smem reads) and orders them for the generic proxy; the
+        epilogue barrier then orders every epilogue thread's SFC stores before one elected
+        thread's gpu-scope fence + release add (a release after the barrier is cumulative over
+        the barrier, as in a cooperative-groups grid sync).
+        """
+        if warp_idx == self.epilog_warp_id[0]:
+            cute.arch.cp_async_bulk_wait_group(0, read=False)
+            mtile_handoff.fence_proxy_async_global()
+        self.epilog_sync_barrier.arrive_and_wait()
+        if warp_idx == self.epilog_warp_id[0]:
+            with cute.arch.elect_one():
+                mtile_handoff.fence_acq_rel_gpu()
+                mtile_handoff.red_add_release_gpu(
+                    mtile_handoff.ready_addr(handoff_addr, m_tile), cutlass.Int32(1)
+                )
 
     @cute.jit
     def _trtllm_gen_gated_split(self, tAccLo: cute.Tensor, tAccHi: cute.Tensor):
@@ -4242,6 +4297,7 @@ class Sm107BlockScaledContiguousGatherGroupedGemmActFusionKernel:
         epilogue_op: cutlass.Constexpr = lambda x: x,
         c_stride_m: cutlass.Int64 = cutlass.Int64(0),
         c_sf_n_tile_offset: cutlass.Int64 = cutlass.Int64(0),
+        handoff_addr: cutlass.Int64 = cutlass.Int64(0),
     ):
         scale_k = k // scaling_vector_size
         interm_size = n // 2 if self.is_gated else n
@@ -4323,6 +4379,7 @@ class Sm107BlockScaledContiguousGatherGroupedGemmActFusionKernel:
             stream=stream,
             epilogue_op=epilogue_op,
             c_sf_n_tile_offset=c_sf_n_tile_offset,
+            handoff_addr=handoff_addr,
         )
 
 

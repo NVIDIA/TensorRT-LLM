@@ -34,12 +34,17 @@ The Connector API is split into two parts:
 To implement a custom KV connector, you need to implement both the scheduler and worker-side interfaces.
 """
 
+import contextlib
 import copy
+import faulthandler
+import hashlib
 import os
 import pickle  # nosec B403 - only the leader's own MPI broadcast is unpickled
+import sys
+import threading
 import time
 from abc import ABC, abstractmethod
-from collections import defaultdict
+from collections import defaultdict, deque
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Callable, Dict, Iterable, List, Optional, Set, Tuple, TypeVar
 
@@ -92,6 +97,281 @@ CONTEXT_ONLY_AGG_ENV = "TRTLLM_KV_CONNECTOR_CONTEXT_ONLY_AGG"
 #: before. Only the metadata broadcasts use it; the builder hands the object over and no longer
 #: touches it (the metadata is built fresh every iteration).
 META_BCAST_KEEP_ROOT_ENV = "TRTLLM_KV_CONNECTOR_META_BCAST_KEEP_ROOT"
+
+#: ``1`` (off by default): `KvCacheConnectorManager.get_finished` agrees on finished saves/loads through a pipelined,
+#: fixed-size round instead of a blocking pickled ``mpi_allgather`` every iteration. Each call completes the round the
+#: previous call started (every rank started it then, so it has normally landed), extracts what every rank reported,
+#: and starts the next round with this rank's locally finished ids as one non-blocking ``Iallgather`` on a duplicated
+#: communicator. No round is started while nothing is registered (no new, pending or locally finished request): that
+#: set is the same on every rank (registrations are leader decisions, removals follow the gathered intersection), so
+#: every rank skips alike. Outcomes are unchanged; a finished save (or async load) is applied at most one call later
+#: (its pages are released one iteration later). TP only (attention DP has no allgather here).
+FINISHED_PIPELINED_ENV = "TRTLLM_KV_CONNECTOR_FINISHED_PIPELINED"
+# Diagnostic (default off): record the request id of every leader-run reservation, so the scheduler can log, per pass
+# and rank, which leader collectives it entered (scheduler_v2 SPF trace). Ranks that disagree there would hang.
+COLLECTIVE_TRACE_ENV = "TRTLLM_SCHED_COLLECTIVE_TRACE"
+_COLLECTIVE_TRACE = os.environ.get(COLLECTIVE_TRACE_ENV, "0") == "1"
+#: Seconds (off by default, 0), diagnosis: how long a host collective of the KV connector (the leader broadcast,
+#: the store lookup's allreduce, the lookup entry check) may take before this rank declares it stuck. A daemon thread
+#: watches the collective in progress; past the deadline it logs ``LOOKUP_COLLECTIVE_STUCK`` (the site, its context,
+#: and the last `COLLECTIVE_RING` lookups this rank entered as ``LOOKUP_COLLECTIVE_RING`` lines), dumps every thread's
+#: Python stack (faulthandler) and ends the process with exit code `COLLECTIVE_STUCK_EXIT`: a collective the ranks
+#: entered differently fails loudly at a named site instead of stalling the server in silence. No cost on the happy
+#: path beyond two attribute writes per collective.
+COLLECTIVE_TIMEOUT_ENV = "TRTLLM_MOONCAKE_STORE_COLLECTIVE_TIMEOUT_S"
+COLLECTIVE_STUCK_EXIT = 86
+COLLECTIVE_RING = 64
+
+
+class _CollectiveWatch:
+    """`COLLECTIVE_TIMEOUT_ENV`: the collective this rank is in, a ring of recent lookups, and the watchdog thread."""
+
+    def __init__(
+        self, timeout_s: float, exit_fn=os._exit, dump_fn=None, poll_s: Optional[float] = None
+    ) -> None:
+        self.timeout_s = float(timeout_s)
+        self.current = None  # (site, started, context)
+        self.ring = deque(maxlen=COLLECTIVE_RING)
+        self.rank = None
+        self.fired = False
+        self._exit = exit_fn
+        self._dump = (
+            dump_fn
+            if dump_fn is not None
+            else (lambda: faulthandler.dump_traceback(all_threads=True))
+        )
+        self._poll = poll_s if poll_s is not None else min(1.0, max(0.02, self.timeout_s / 4))
+        self._thread = None
+        self._lock = threading.Lock()
+
+    def note(self, **entry) -> None:
+        self.ring.append((time.monotonic(), entry))
+
+    @contextlib.contextmanager
+    def watch(self, site: str, **context):
+        if self.rank is None:
+            self.rank = mpi_rank()  # on the calling (executor) thread, never from the watchdog
+        if self._thread is None:
+            with self._lock:
+                if self._thread is None:
+                    self._thread = threading.Thread(
+                        target=self._loop, name="kv-collective-watch", daemon=True
+                    )
+                    self._thread.start()
+        previous = self.current
+        self.current = (site, time.monotonic(), context)
+        try:
+            yield
+        finally:
+            self.current = previous
+
+    def _loop(self) -> None:
+        while not self.fired:
+            time.sleep(self._poll)
+            current = self.current
+            if current is None:
+                continue
+            site, started, context = current
+            waited = time.monotonic() - started
+            if waited <= self.timeout_s:
+                continue
+            self.fired = True
+            now = time.monotonic()
+            logger.error(
+                f"LOOKUP_COLLECTIVE_STUCK rank={self.rank} site={site} waited_s={waited:.1f} "
+                f"timeout_s={self.timeout_s:g} context={context}"
+            )
+            for at, entry in list(self.ring):
+                logger.error(
+                    f"LOOKUP_COLLECTIVE_RING rank={self.rank} ago_s={now - at:.3f} {entry}"
+                )
+            for stream in (sys.stdout, sys.stderr):
+                try:
+                    stream.flush()
+                except Exception:  # noqa: BLE001 - best effort before the dump
+                    pass
+            self._dump()
+            self._exit(COLLECTIVE_STUCK_EXIT)
+
+
+_COLLECTIVE_TIMEOUT_S = float(os.environ.get(COLLECTIVE_TIMEOUT_ENV, "0") or 0)
+_COLLECTIVE_WATCH: Optional[_CollectiveWatch] = (
+    _CollectiveWatch(_COLLECTIVE_TIMEOUT_S) if _COLLECTIVE_TIMEOUT_S > 0 else None
+)
+
+
+def collective_watch(site: str, **context):
+    """`COLLECTIVE_TIMEOUT_ENV`: a context manager around one host collective (a no-op when off)."""
+    watch = _COLLECTIVE_WATCH
+    return contextlib.nullcontext() if watch is None else watch.watch(site, **context)
+
+
+#: ``1`` (off by default), exact: the per-iteration connector metadata travels from the leader in the scheduler
+#: metadata's own columnar wire format (its ``to_wire`` / ``from_wire``; the Mooncake store's packs every page into a
+#: few arrays) instead of as pickled objects. The leader keeps a shallow copy of what it built, as
+#: META_BCAST_KEEP_ROOT_ENV does; every other rank rebuilds an equal object. Metadata without ``to_wire`` travels as
+#: before.
+META_WIRE_ENV = "TRTLLM_KV_CONNECTOR_META_WIRE"
+_META_WIRE = os.environ.get(META_WIRE_ENV, "0") == "1"
+
+
+#: 0 (off, default), 1 (shadow) or 2 (on): the per-finished-request save flag (``request_finished``: does the request
+#: have saves in flight) without its leader broadcast. Every rank already binds every metadata the leader builds, and a
+#: metadata that knows which requests it saves (``saving_request_ids``) tells each rank whether a request has had any
+#: save emitted since its state was created, which is the leader's answer (Mooncake: ``emitted_saves``). Each rank keeps
+#: those request ids, drops one when the request finishes or is reset, and answers from them. 1: the broadcast stays and
+#: decides; a rank whose own answer differs logs ``SAVE_FLAG_SHADOW_MISMATCH`` (a ``SAVE_FLAG_SHADOW`` line every
+#: `SAVE_FLAG_REPORT_EVERY` finishes counts them). 2: no broadcast; the leader keeps its scheduler's answer, every other
+#: rank its own. Only once a metadata of such a type was bound (the same on every rank); before, the broadcast stays.
+LOCAL_SAVE_FLAG_ENV = "TRTLLM_KV_CONNECTOR_LOCAL_SAVE_FLAG"
+_LOCAL_SAVE_FLAG = int(os.environ.get(LOCAL_SAVE_FLAG_ENV, "0") or 0)
+SAVE_FLAG_REPORT_EVERY = 1000
+
+
+def _note_saving_requests(manager, metadata) -> None:
+    """`LOCAL_SAVE_FLAG_ENV`: remember the requests this bound metadata saves (every rank binds the same ones).
+
+    A module function, not a method: tests drive the manager's methods unbound on stand-in managers."""
+    if not _LOCAL_SAVE_FLAG:
+        return
+    saving = getattr(metadata, "saving_request_ids", None)
+    if saving is None:
+        return
+    if getattr(manager, "_saving_ids", None) is None:
+        manager._saving_ids = set()
+    manager._saving_ids.update(saving())
+
+
+def _save_flag_shadow(manager, req, leader: bool, local: bool) -> None:
+    """`LOCAL_SAVE_FLAG_ENV` shadow: compare this rank's own save flag with the broadcast one."""
+    counts = getattr(manager, "_save_flag_counts", None)
+    if counts is None:
+        counts = manager._save_flag_counts = [0, 0]
+    counts[0] += 1
+    if leader != local:
+        counts[1] += 1
+        logger.error(
+            f"SAVE_FLAG_SHADOW_MISMATCH rank={mpi_rank()} request={req.request_id} leader={int(leader)} "
+            f"local={int(local)}"
+        )
+    if counts[0] == 1 or counts[0] % SAVE_FLAG_REPORT_EVERY == 0 or leader != local:
+        logger.info(
+            f"SAVE_FLAG_SHADOW rank={mpi_rank()} compared={counts[0]} mismatches={counts[1]}"
+        )
+
+
+class _MetaWire:
+    """`META_WIRE_ENV`: a metadata object's wire form on the way through the leader broadcast."""
+
+    __slots__ = ("cls", "payload", "keep")
+
+    def __init__(self, cls, payload, keep=None) -> None:
+        self.cls, self.payload, self.keep = cls, payload, keep
+
+    def __getstate__(self):
+        return (self.cls, self.payload)  # never the leader's own object
+
+    def __setstate__(self, state) -> None:
+        self.cls, self.payload = state
+        self.keep = None
+
+    @staticmethod
+    def wrap(metadata):
+        to_wire = getattr(metadata, "to_wire", None)
+        return metadata if to_wire is None else _MetaWire(type(metadata), to_wire(), keep=metadata)
+
+    @staticmethod
+    def unwrap(received):
+        """The metadata: a shallow copy of the leader's own object on the leader, the decoded one elsewhere."""
+        if not isinstance(received, _MetaWire):
+            return received
+        if received.keep is not None:
+            return copy.copy(received.keep)
+        return received.cls.from_wire(received.payload)
+
+
+def collective_note(**entry) -> None:
+    """`COLLECTIVE_TIMEOUT_ENV`: remember one lookup this rank entered (the stuck report lists the last ones)."""
+    watch = _COLLECTIVE_WATCH
+    if watch is not None:
+        watch.note(**entry)
+
+
+TRACE_RESERVES: List[int] = []
+#: Ids per list (saving, loading) one rank reports per round; more are reported in later rounds (sorted, lowest first).
+FINISHED_PIPELINE_CAPACITY = 1024
+#: ``1`` (off by default), a gate for local lookup answers (a worker's ``local_lookup_answer``): the leader still
+#: broadcasts each lookup's answer and the followers answer from it, as without local answers, but each follower also
+#: derives its own and logs ``HOSTPATH_SHADOW_MISMATCH`` wherever the two differ. No effect without local answers.
+HOSTPATH_SHADOW_ENV = "TRTLLM_HOSTPATH_SHADOW"
+#: Package tag of the host-path changes in this file, printed once per rank (``HOSTPATH_PKG=...``) with the md5 of
+#: this file and of the connector worker's module, so a job can check which overlay it runs. Printed only when one of
+#: them is engaged (local lookup answers, the shadow gate, probe at enqueue, or from pae-v37 the KV knobs it reports:
+#: native SWA priority, token delta, its shadow, page delta; from pae-v38 the collective guards: the collective
+#: timeout and the lookup entry check): a stock run logs nothing new.
+HOSTPATH_PKG = "pae-v38"
+#: Lookups between two ``HOSTPATH_SHADOW`` count lines per rank.
+HOSTPATH_SHADOW_REPORT_EVERY = 1000
+
+
+def _file_md5(path: Optional[str]) -> str:
+    """The first 8 hex digits of a file's md5, or ``?`` when it cannot be read."""
+    if not path:
+        return "?"
+    try:
+        with open(path, "rb") as handle:
+            return hashlib.md5(handle.read(), usedforsecurity=False).hexdigest()[:8]
+    except OSError:
+        return "?"
+
+
+class _FinishedRound:
+    """One outstanding non-blocking allgather of (saving ids, loading ids) per rank.
+
+    Used with TRTLLM_KV_CONNECTOR_FINISHED_PIPELINED.
+    """
+
+    def __init__(self, comm, capacity: int = FINISHED_PIPELINE_CAPACITY):
+        import numpy as np
+
+        self._np = np
+        self._comm = comm
+        self._cap = capacity
+        self._words = 2 + 2 * capacity
+        self._send = np.zeros(self._words, dtype=np.int64)
+        self._recv = np.zeros((comm.Get_size(), self._words), dtype=np.int64)
+        self._req = None
+        self.rounds = 0
+        self.skipped = 0
+
+    @property
+    def outstanding(self) -> bool:
+        return self._req is not None
+
+    def start(self, saving: Iterable[int], loading: Iterable[int]) -> None:
+        assert self._req is None, "previous round not finished"
+        saving = sorted(saving)[: self._cap]
+        loading = sorted(loading)[: self._cap]
+        for rid in saving + loading:
+            if not 0 <= rid < 2**63:
+                raise ValueError(f"{FINISHED_PIPELINED_ENV}: request id {rid} does not fit int64")
+        buf = self._send
+        buf[:] = 0
+        buf[0], buf[1] = len(saving), len(loading)
+        buf[2 : 2 + len(saving)] = saving
+        buf[2 + self._cap : 2 + self._cap + len(loading)] = loading
+        self._req = self._comm.Iallgather(buf, self._recv)
+        self.rounds += 1
+
+    def finish(self) -> Tuple[Set[int], Set[int]]:
+        """Wait for the outstanding round; return the ids every rank reported (saving, loading)."""
+        self._req.Wait()
+        self._req = None
+        rows = self._recv
+        cap = self._cap
+        saving = [set(int(x) for x in row[2 : 2 + int(row[0])]) for row in rows]
+        loading = [set(int(x) for x in row[2 + cap : 2 + cap + int(row[1])]) for row in rows]
+        return set.intersection(*saving), set.intersection(*loading)
 
 
 def _broadcast_keep_root(obj, is_root: bool, root: int = 0):
@@ -718,31 +998,178 @@ class AsyncRequests:
         return set(self.loading.keys())
 
 
+#: Opt-in (default off): report a context request's tokens to the connector without re-reading its whole prompt
+#: on every chunk; see KvCacheConnectorSchedulerOutputRequest.update_and_build_data.
+TOKEN_DELTA_ENV = "TRTLLM_KV_CONNECTOR_TOKEN_DELTA"  # nosec B105
+_TOKEN_DELTA = os.environ.get(TOKEN_DELTA_ENV, "0") == "1"
+
+
+#: Opt-in (default off), exact: a context request's prompt tokens reach the connector scheduler as a read-only view of
+#: the executor's int32 prompt array (``py_prompt_tokens_i32``, kept by TRTLLM_CTX_TOKEN_ARRAY with
+#: TRTLLM_MOONCAKE_STORE_HASH_FROM_ARRAY) instead of ``get_tokens(0)`` converted to a Python list and copied twice more
+#: (slice, extend). When every context request is one chunk, build_scheduler_output materializes every new
+#: prompt (~100k tokens) as Python ints each step. Used only for a CONTEXT_INIT request whose array still holds every
+#: token of the request, and only when this rank's connector scheduler declares ``accepts_prompt_token_views`` (the
+#: Mooncake store's) or the rank has none (followers never read the tokens). ``list(view)`` is the list it replaces,
+#: element for element, and a view pickles as that list. A TOKEN_ARRAY line (first view, every TOKEN_ARRAY_REPORT_EVERY
+#: reports) counts views and fallbacks per process.
+TOKEN_ARRAY_ENV = "TRTLLM_KV_CONNECTOR_TOKEN_ARRAY"  # nosec B105
+_TOKEN_ARRAY = os.environ.get(TOKEN_ARRAY_ENV, "0") == "1"
+TOKEN_ARRAY_REPORT_EVERY = 1000
+_TOKEN_ARRAY_COUNTS = [0, 0]  # reports served from a view, reports that fell back to the list
+
+
+class PromptTokenView:
+    """TOKEN_ARRAY_ENV: tokens ``[start, end)`` of a request's int32 prompt array.
+
+    Read-only; elements are Python ints.
+    """
+
+    __slots__ = ("array", "start", "end")
+
+    def __init__(self, array, start: int, end: int) -> None:
+        if not 0 <= start <= end <= len(array):
+            raise ValueError(f"PromptTokenView [{start}, {end}) outside a {len(array)}-token array")
+        self.array, self.start, self.end = array, int(start), int(end)
+
+    def __len__(self) -> int:
+        return self.end - self.start
+
+    def __getitem__(self, index):
+        if isinstance(index, slice):
+            return self.tolist()[index]
+        n = self.end - self.start
+        if index < 0:
+            index += n
+        if not 0 <= index < n:
+            raise IndexError("PromptTokenView index out of range")
+        return int(self.array[self.start + index])
+
+    def __iter__(self):
+        return iter(self.tolist())
+
+    def __bool__(self) -> bool:
+        return self.end > self.start
+
+    def tolist(self) -> List[int]:
+        return self.array[self.start : self.end].tolist()
+
+    def __eq__(self, other) -> bool:
+        if isinstance(other, PromptTokenView):
+            other = other.tolist()
+        try:
+            return self.tolist() == list(other)
+        except TypeError:
+            return NotImplemented
+
+    def __ne__(self, other) -> bool:
+        equal = self.__eq__(other)
+        return equal if equal is NotImplemented else not equal
+
+    __hash__ = None
+
+    def __reduce__(self):
+        return (list, (self.tolist(),))  # crosses a process boundary as the list it stands for
+
+    def __repr__(self) -> str:
+        return f"PromptTokenView([{self.start}, {self.end}) of {len(self.array)})"
+
+
+def _prompt_token_view(req: LlmRequest) -> Optional[PromptTokenView]:
+    """TOKEN_ARRAY_ENV: the whole prompt as a view when the request is a context request whose int32 prompt array still
+    holds every token (nothing generated or appended), else None (the list path)."""
+    array = getattr(req, "py_prompt_tokens_i32", None)
+    if array is None or req.state != LlmRequestState.CONTEXT_INIT:
+        return None
+    if len(array) != int(req.get_num_tokens(0)):
+        return None
+    return PromptTokenView(array, 0, len(array))
+
+
+def _token_array_count(view: bool) -> None:
+    counts = _TOKEN_ARRAY_COUNTS
+    counts[0 if view else 1] += 1
+    total = counts[0] + counts[1]
+    if (view and counts[0] == 1) or total % TOKEN_ARRAY_REPORT_EVERY == 0:
+        logger.info(f"TOKEN_ARRAY views={counts[0]} fallbacks={counts[1]} pid={os.getpid()}")
+
+
+def _page_delta_mode() -> int:
+    """`kv_cache_manager_v2.PAGE_DELTA_ENV` (read there, so one knob drives the manager and this report)."""
+    from ..kv_cache import kv_cache_manager_v2
+
+    return kv_cache_manager_v2._PAGE_DELTA_MODE
+
+
 class KvCacheConnectorSchedulerOutputRequest:
     def __init__(self):
         self.block_ids = []
         self.block_ids_by_layer_group: List[List[int]] = []
+        # The tokens reported so far: a list, or (TOKEN_ARRAY_ENV) a PromptTokenView of the prompt array.
         self.tokens = []
+        # TOKEN_ARRAY_ENV, set by the output manager for the requests it creates.
+        self.prompt_token_views = False
 
     def update_and_build_data(self, req: LlmRequest, kv_cache_manager: "KVCacheManager"):
         from ..kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 
         is_v2 = isinstance(kv_cache_manager, KVCacheManagerV2)
-        tokens = req.get_tokens(0)
+        # TOKEN_ARRAY_ENV: the prompt as a view of the executor's int32 array, no Python list (None: the list path).
+        view = _prompt_token_view(req) if self.prompt_token_views else None
+        if self.prompt_token_views:
+            _token_array_count(view is not None)
+        if view is None and isinstance(self.tokens, PromptTokenView):
+            self.tokens = (
+                self.tokens.tolist()
+            )  # leaving the array path: the reported tokens become a list again
+        # Opt-in (TOKEN_DELTA_ENV): a context request's prompt does not change while it is prefilled, so once
+        # every token has been reported, later chunks skip converting the whole prompt to a Python list (an
+        # O(prompt) copy per request per step, the bulk of build_scheduler_output on long prompts). Same output.
+        num_tokens = req.get_num_tokens(0) if _TOKEN_DELTA else -1
+        if (
+            num_tokens >= 0
+            and num_tokens == len(self.tokens)
+            and req.state == LlmRequestState.CONTEXT_INIT
+        ):
+            tokens = None
+            logger.info_once(
+                f"KV connector: {TOKEN_DELTA_ENV}=1, context chunks after the first report no new prompt tokens "
+                "without re-reading the prompt",
+                key="kv_connector_token_delta",
+            )
+        elif view is not None:
+            tokens = view
+            num_tokens = len(view)
+        else:
+            tokens = req.get_tokens(0)
+            num_tokens = len(tokens)
 
         new_block_ids_by_layer_group: List[List[int]] = []
         if is_v2:
             # Block hashes and retention priorities have no V2 accessor yet, so
             # they are reported empty rather than guessed at.
             block_hashes = []
-            indices_by_group = kv_cache_manager.get_page_indices_by_layer_group(req)
-            while len(self.block_ids_by_layer_group) < len(indices_by_group):
-                self.block_ids_by_layer_group.append([])
-            for layer_group_id, indices in enumerate(indices_by_group):
-                seen = self.block_ids_by_layer_group[layer_group_id]
-                new_ids = indices[len(seen) :]
-                seen.extend(new_ids)
-                new_block_ids_by_layer_group.append(new_ids)
+            if _page_delta_mode() and hasattr(
+                kv_cache_manager, "get_page_indices_by_layer_group_from"
+            ):
+                # PAGE_DELTA_ENV: only the ordinals not reported yet, read from the published rows (same lists).
+                suffixes = kv_cache_manager.get_page_indices_by_layer_group_from(
+                    req, [len(seen) for seen in self.block_ids_by_layer_group]
+                )
+                while len(self.block_ids_by_layer_group) < len(suffixes):
+                    self.block_ids_by_layer_group.append([])
+                for layer_group_id, new_ids in enumerate(suffixes):
+                    self.block_ids_by_layer_group[layer_group_id].extend(new_ids)
+                    new_block_ids_by_layer_group.append(new_ids)
+            else:
+                indices_by_group = kv_cache_manager.get_page_indices_by_layer_group(req)
+                while len(self.block_ids_by_layer_group) < len(indices_by_group):
+                    self.block_ids_by_layer_group.append([])
+                for layer_group_id, indices in enumerate(indices_by_group):
+                    seen = self.block_ids_by_layer_group[layer_group_id]
+                    new_ids = indices[len(seen) :]
+                    seen.extend(new_ids)
+                    new_block_ids_by_layer_group.append(new_ids)
             # A page index is scoped to a layer group, so several groups cannot
             # be flattened into `new_block_ids`; with one group -- every
             # non-VSWA, non-hybrid model -- that group's indices are the flat
@@ -762,8 +1189,16 @@ class KvCacheConnectorSchedulerOutputRequest:
             new_block_ids = block_ids[len(self.block_ids) :]
             self.block_ids.extend(new_block_ids)
 
-        new_tokens = tokens[len(self.tokens) :]
-        self.tokens.extend(new_tokens)
+        if isinstance(tokens, PromptTokenView):
+            # The same tokens[len(reported):] and reported + those, as views of the one array.
+            new_tokens = PromptTokenView(tokens.array, len(self.tokens), tokens.end)
+            self.tokens = PromptTokenView(tokens.array, 0, tokens.end)
+        else:
+            new_tokens = [] if tokens is None else tokens[len(self.tokens) :]
+            if new_tokens:
+                if isinstance(self.tokens, PromptTokenView):
+                    self.tokens = self.tokens.tolist()
+                self.tokens.extend(new_tokens)
 
         if req.state in (
             LlmRequestState.CONTEXT_INIT,
@@ -772,7 +1207,7 @@ class KvCacheConnectorSchedulerOutputRequest:
             computed_position = req.context_current_position
             num_scheduled_tokens = min(req.context_remaining_length, req.context_chunk_size)
         else:
-            computed_position = len(tokens) - 1
+            computed_position = num_tokens - 1
             num_scheduled_tokens = 1 + get_draft_token_length(
                 req
             )  # Specdec with draft tokens is not supported yet.
@@ -817,7 +1252,9 @@ class KvCacheConnectorSchedulerOutputManager:
     def __init__(self, *, enable_attention_dp: bool = False, context_only: bool = False) -> None:
         self.enable_attention_dp = enable_attention_dp
         self.context_only = context_only
-        self.requests = defaultdict(KvCacheConnectorSchedulerOutputRequest)
+        self.requests = defaultdict(self._new_request)
+        # TOKEN_ARRAY_ENV: report context prompts as views of the int32 prompt array (set by the connector manager).
+        self.prompt_token_views = False
         self.external_loads = dict()
 
     def build_scheduler_output(
@@ -876,6 +1313,11 @@ class KvCacheConnectorSchedulerOutputManager:
 
     def record_new_matched_tokens(self, request: LlmRequest, num_new_matched_tokens: int):
         self.external_loads[request.request_id] = num_new_matched_tokens
+
+    def _new_request(self) -> KvCacheConnectorSchedulerOutputRequest:
+        request = KvCacheConnectorSchedulerOutputRequest()
+        request.prompt_token_views = self.prompt_token_views
+        return request
 
     def reset_request(self, request_id: int) -> None:
         """Drop the per-request deltas so a replay is reported as a new request.
@@ -944,6 +1386,20 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
         # Requests that have finished loading asynchronously.
         self.finished_async_loading_requests = dict()
 
+        # TRTLLM_KV_CONNECTOR_FINISHED_PIPELINED (off by default): see FINISHED_PIPELINED_ENV.
+        self._finished_round: Optional[_FinishedRound] = None
+        if os.environ.get(FINISHED_PIPELINED_ENV, "0") == "1" and not self.capacity_only:
+            if enable_attention_dp:
+                logger.warning(
+                    f"{FINISHED_PIPELINED_ENV}=1 ignored: attention DP has no get_finished allgather"
+                )
+            elif mpi_world_size() > 1:
+                self._finished_round = _FinishedRound(mpi_comm().Dup())
+                logger.info(
+                    f"[KV_CONNECTOR_FINISHED_PIPELINED] engaged on rank {mpi_rank()} (world {mpi_world_size()}): "
+                    "get_finished agrees through a pipelined non-blocking round; idle rounds are skipped"
+                )
+
         self._scheduler_output = None
         self._allocation_fence: Optional[AllocationFence] = None
         self._execution_stream: Optional[torch.cuda.Stream] = None
@@ -956,11 +1412,71 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
                 f"KV connector rank {mpi_rank()}: metadata broadcast keeps the leader's object "
                 f"({META_BCAST_KEEP_ROOT_ENV}=1)"
             )
+        # See HOSTPATH_SHADOW_ENV (off by default) and `_run_lookup_on_leader`.
+        self._hostpath_shadow = os.environ.get(HOSTPATH_SHADOW_ENV, "0") == "1"
+        self._lookup_shadow_counts = [0, 0]  # lookups compared, mismatches
+        worker_module = sys.modules.get(type(worker).__module__)
+        native_prio = int(os.environ.get("TRTLLM_KV_NATIVE_SWA_PRIORITY", "0") == "1")
+        kv_knobs = f"token_delta={int(_TOKEN_DELTA)} page_delta={_page_delta_mode()}"
+        entry_check = int(os.environ.get("TRTLLM_MOONCAKE_STORE_LOOKUP_ENTRY_CHECK", "0") == "1")
+        guards = (
+            f"coll_timeout_s={_COLLECTIVE_TIMEOUT_S:g} entry_check={entry_check} meta_wire={int(_META_WIRE)} "
+            f"save_flag={_LOCAL_SAVE_FLAG}"
+        )
+        if (
+            self._lookup_answer_is_local()
+            or self._hostpath_shadow
+            or self._probe_at_enqueue()
+            or native_prio
+            or kv_knobs != "token_delta=0 page_delta=0"
+            or guards != "coll_timeout_s=0 entry_check=0 meta_wire=0 save_flag=0"
+        ):
+            k_valid = (
+                int(getattr(worker, "probe_at_enqueue_k_valid", 0) or 0)
+                if self._probe_at_enqueue()
+                else 0
+            )
+            # The v3.2 / v3.3 knobs (``probe_start= key_budget= switch_us= max_chains= one_round= rewind=``, zeros when
+            # not armed), last.
+            settings = getattr(worker, "probe_at_enqueue_settings", None)
+            if not isinstance(settings, str) or not self._probe_at_enqueue():
+                settings = (
+                    "probe_start=0 key_budget=0 switch_us=0 max_chains=0 one_round=0 rewind=0"
+                )
+            logger.warning(
+                f"HOSTPATH_PKG={HOSTPATH_PKG} rank={mpi_rank()} conn_md5={_file_md5(__file__)} "
+                f"worker_md5={_file_md5(getattr(worker_module, '__file__', None))} "
+                f"local_lookup_answer={int(self._lookup_answer_is_local())} shadow={int(self._hostpath_shadow)} "
+                f"probe_at_enqueue={int(self._probe_at_enqueue())} k_valid={k_valid} {settings} "
+                f"fast_parse={int(getattr(worker, 'probe_fast_parse', False) is True)} "
+                f"gc_nvtx={int(getattr(worker, 'gc_nvtx', False) is True)} "
+                f"range_cpu={int(getattr(worker, 'range_cpu', False) is True)} "
+                f"load_vec={int(getattr(worker, 'load_vec', False) is True)} "
+                # The KV manager's TRTLLM_KV_NATIVE_SWA_PRIORITY (the same environment on every rank), then (pae-v37)
+                # TOKEN_DELTA_ENV and the KV manager's TRTLLM_KV_CONNECTOR_PAGE_DELTA mode, then
+                # (pae-v38) COLLECTIVE_TIMEOUT_ENV, the worker's TRTLLM_MOONCAKE_STORE_LOOKUP_ENTRY_CHECK and
+                # META_WIRE_ENV.
+                f"native_prio={native_prio} {kv_knobs} {guards}"
+            )
         self.scheduler_output_manager = KvCacheConnectorSchedulerOutputManager(
             enable_attention_dp=enable_attention_dp, context_only=context_only
         )
+        # TOKEN_ARRAY_ENV: only for a scheduler that takes views (the Mooncake store's), or none (a follower never reads
+        # the tokens it reports).
+        if _TOKEN_ARRAY:
+            self.scheduler_output_manager.prompt_token_views = self.scheduler is None or bool(
+                getattr(self.scheduler, "accepts_prompt_token_views", False)
+            )
+            logger.info(
+                f"KV connector rank {mpi_rank()}: {TOKEN_ARRAY_ENV}=1, context prompts reach the connector "
+                f"scheduler as "
+                f"int32 array views: {'on' if self.scheduler_output_manager.prompt_token_views else 'off'} "
+                f"(scheduler {type(self.scheduler).__name__ if self.scheduler is not None else 'none'})"
+            )
         self.prefix_reservations_enabled = False
         self._prefix_capability = None
+        # Whether the connector scheduler implements a store probe; None until configure_prefix_reservations.
+        self._probe_capability = None
         self._next_prefix_reservation_id = 1
         self._prefix_reservations: Dict[int, PrefixReservation] = {}
         self._prefix_requests: Dict[int, LlmRequest] = {}
@@ -1016,9 +1532,10 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
             if follower is not None:
                 follower()
             res = None
-        if keep_root and getattr(self, "_meta_bcast_keep_root", False):
-            return _broadcast_keep_root(res, is_root=self.scheduler is not None, root=0)
-        return mpi_broadcast(res, root=0)
+        with collective_watch("leader_bcast", fn=getattr(f, "__qualname__", "?")):
+            if keep_root and getattr(self, "_meta_bcast_keep_root", False):
+                return _broadcast_keep_root(res, is_root=self.scheduler is not None, root=0)
+            return mpi_broadcast(res, root=0)
 
     def _lookup_follower(
         self, request: LlmRequest, num_computed_tokens: int
@@ -1035,6 +1552,107 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
             return None
         return lambda: self.worker.follow_prefix_lookup(request, num_computed_tokens)
 
+    def _probe_at_enqueue(self) -> bool:
+        """Whether the worker probes prompts at enqueue (TRTLLM_MOONCAKE_STORE_PROBE_AT_ENQUEUE; TP only)."""
+        return (
+            not self.enable_attention_dp and getattr(self.worker, "probe_at_enqueue", False) is True
+        )
+
+    def enqueue_store_probes(self, items, iteration: int) -> None:
+        """Every TP rank, right after the request broadcast: hand the new request items to the worker's probes."""
+        if items and self._probe_at_enqueue():
+            self.worker.enqueue_store_probes(items, iteration)
+
+    def agree_store_probes(self, iteration: int) -> None:
+        """Every TP rank, before the scheduling pass: one agreement on every probe enqueued so far (collective)."""
+        if self._probe_at_enqueue():
+            self.worker.agree_store_probes(iteration)
+
+    def _lookup_answer_is_local(self) -> bool:
+        """Whether a store lookup's answer skips the leader broadcast (the worker's ``local_lookup_answer``).
+
+        Rank-symmetric: it reads only the environment and the configuration, which every TP rank shares, so every
+        rank enters or skips the broadcast alike. Never under attention DP, which broadcasts nothing here.
+        """
+        return (
+            not self.enable_attention_dp
+            and getattr(self.worker, "rank_local_lookup", False) is True
+            and getattr(self.worker, "local_lookup_answer", False) is True
+        )
+
+    def _run_lookup_on_leader(
+        self,
+        f: Callable[[], Tuple[int, bool]],
+        request: LlmRequest,
+        num_computed_tokens: int,
+        loads_async: bool,
+        kind: str,
+    ) -> Tuple[int, bool]:
+        """`_run_on_leader` for a store lookup: the leader's ``(tokens, asynchronous)`` offer on every rank.
+
+        With local lookup answers each follower returns ``(tokens, loads_async and tokens > 0)`` from its own share
+        of the collective lookup (``follow_prefix_lookup``), which is the leader's offer by construction, and no
+        rank enters the broadcast. ``loads_async`` is what the leader's scheduler answers for a nonempty offer of
+        this ``kind`` (a reservation follows the worker's ``lookup_loads_async``; a query is synchronous). Under
+        HOSTPATH_SHADOW_ENV the broadcast still runs, every follower answers from it, and a differing local answer
+        is logged as ``HOSTPATH_SHADOW_MISMATCH``.
+
+        With rank-local lookups every rank first runs the worker's ``agree_lookup_entry`` (a no-op unless its lookup
+        entry check is on, TRTLLM_MOONCAKE_STORE_LOOKUP_ENTRY_CHECK=1): one fixed-width agreement on this lookup's
+        inputs, before any rank-dependent early return. Where the ranks disagree every rank answers ``(0, False)``
+        alike (nothing offered, nothing entered), instead of some ranks entering the lookup's allreduce while others
+        returned before it.
+        """
+        collective_note(
+            site="lookup",
+            kind=kind,
+            request=getattr(request, "request_id", None),
+            computed=num_computed_tokens,
+        )
+        check = getattr(self.worker, "agree_lookup_entry", None)
+        if (
+            check is not None
+            and not getattr(self, "enable_attention_dp", False)
+            and getattr(self.worker, "rank_local_lookup", False) is True
+            and not check(request, num_computed_tokens, kind)
+        ):
+            return 0, False
+        if not self._lookup_answer_is_local():
+            return self._run_on_leader(f, self._lookup_follower(request, num_computed_tokens))
+        shadow = getattr(self, "_hostpath_shadow", False)
+        if self.scheduler is not None:
+            res = f()
+            if shadow:
+                with collective_watch("shadow_bcast", kind=kind):
+                    mpi_broadcast(res, root=0)
+            return res
+        tokens = int(self.worker.follow_prefix_lookup(request, num_computed_tokens) or 0)
+        local = (tokens, bool(loads_async and tokens > 0))
+        if not shadow:
+            return local
+        with collective_watch("shadow_bcast", kind=kind):
+            leader = mpi_broadcast(None, root=0)
+        counts = self._lookup_shadow_counts
+        counts[0] += 1
+        if tuple(leader) != local:
+            counts[1] += 1
+            logger.error(
+                f"HOSTPATH_SHADOW_MISMATCH rank={mpi_rank()} kind={kind} request={request.request_id} "
+                f"computed={num_computed_tokens} leader={tuple(leader)} local={local}"
+            )
+        if counts[0] % HOSTPATH_SHADOW_REPORT_EVERY == 0:
+            logger.warning(
+                f"HOSTPATH_SHADOW rank={mpi_rank()} lookups_compared={counts[0]} mismatches={counts[1]}"
+            )
+        return leader
+
+    def _scheduler_has_store_probe(self) -> bool:
+        """Whether the connector scheduler overrides the base probe (which always answers None). Leader only."""
+        method = getattr(type(self.scheduler), "probe_num_matched_tokens", None)
+        return (
+            method is not None and method is not KvCacheConnectorScheduler.probe_num_matched_tokens
+        )
+
     def configure_prefix_reservations(self, enabled: bool) -> None:
         """Enable reservations when both connector roles implement the protocol.
 
@@ -1045,6 +1663,10 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
         a role that reads it differently would strand the others. The probe
         carries capacity_only, which must agree for the same reason.
         """
+        if self._probe_capability is None:
+            # Collective like the capability probe below (every rank configures once). A scheduler that keeps the base
+            # probe always answers None, so probe_num_matched_tokens can answer for it on each rank without a broadcast.
+            self._probe_capability = bool(self._run_on_leader(self._scheduler_has_store_probe))
         if self._prefix_capability is None:
             scheduler_methods = self._run_on_leader(
                 lambda: [
@@ -1105,9 +1727,14 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
             raise RuntimeError("Cannot reserve a prefix while a load owns this allocation")
         reservation_id = self._next_prefix_reservation_id
         self._next_prefix_reservation_id += 1
-        count, is_async = self._run_on_leader(
+        if _COLLECTIVE_TRACE:
+            TRACE_RESERVES.append(request.request_id)
+        count, is_async = self._run_lookup_on_leader(
             lambda: self.scheduler.reserve_prefix(request, local_end, reservation_id),
-            self._lookup_follower(request, local_end),
+            request,
+            local_end,
+            loads_async=getattr(self.worker, "lookup_loads_async", True),
+            kind="reserve",
         )
         if not isinstance(count, int) or isinstance(count, bool) or count < 0:
             raise ValueError("A prefix reservation must return a nonnegative token count")
@@ -1263,12 +1890,19 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
                 rebuild = getattr(self.scheduler, "narrow_connector_meta", None) or getattr(
                     self.scheduler, "build_connector_meta", None
                 )
-                if getattr(self, "_meta_bcast_keep_root", False):
+                if _META_WIRE:
+                    metadata = _MetaWire.unwrap(
+                        self._run_on_leader(
+                            lambda: _MetaWire.wrap(rebuild(self._bound_scheduler_output))
+                        )
+                    )
+                elif getattr(self, "_meta_bcast_keep_root", False):
                     metadata = self._run_on_leader(
                         lambda: rebuild(self._bound_scheduler_output), keep_root=True
                     )
                 else:
                     metadata = self._run_on_leader(lambda: rebuild(self._bound_scheduler_output))
+                _note_saving_requests(self, metadata)
                 self.worker.bind_connector_meta(metadata)
 
     def defer_load_termination(self, request: LlmRequest) -> bool:
@@ -1313,9 +1947,12 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
             # every request.
             return 0, False
 
-        num_tokens, load_kv_async = self._run_on_leader(
+        num_tokens, load_kv_async = self._run_lookup_on_leader(
             lambda: self.scheduler.get_num_new_matched_tokens(request, num_computed_tokens),
-            self._lookup_follower(request, num_computed_tokens),
+            request,
+            num_computed_tokens,
+            loads_async=False,
+            kind="query",
         )
 
         if num_tokens == 0 and load_kv_async:
@@ -1337,6 +1974,14 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
         if self.enable_attention_dp and request.is_dummy_request:
             return None
         if self.capacity_only:
+            return None
+        if getattr(self, "_probe_capability", None) is False:
+            # The scheduler keeps the base probe, which answers None (Mooncake store on the v4 branch). Answer it here
+            # on every rank. The broadcast it replaces carried no information, yet it was a leader collective that the
+            # ranks had to enter for exactly the same requests, interleaved with reserve_prefix's collective lookup in
+            # the same order; when they did not, the ranks deadlocked (ctx ruler env, 11-22: two ranks in this
+            # broadcast,
+            # two in the reservation lookup's allreduce).
             return None
 
         def probe() -> Optional[int]:
@@ -1517,6 +2162,10 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
         # The connector's own per-request state is keyed to the allocation too.
         if self.scheduler is not None:
             self.scheduler.request_reset(request)
+        saving_ids = getattr(self, "_saving_ids", None)
+        if saving_ids is not None:
+            # LOCAL_SAVE_FLAG_ENV: the leader forgets the request's state (and whether it saved) here too.
+            saving_ids.discard(request.request_id)
 
     def should_add_sequence(self, request: LlmRequest) -> bool:
         req_id = request.request_id
@@ -1629,7 +2278,15 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
         if self._scheduler_output is None:
             return
 
-        if getattr(self, "_meta_bcast_keep_root", False):
+        if _META_WIRE:
+            metadata = _MetaWire.unwrap(
+                self._run_on_leader(
+                    lambda: _MetaWire.wrap(
+                        self.scheduler.build_connector_meta(self._scheduler_output)
+                    )
+                )
+            )
+        elif getattr(self, "_meta_bcast_keep_root", False):
             metadata = self._run_on_leader(
                 lambda: self.scheduler.build_connector_meta(self._scheduler_output), keep_root=True
             )
@@ -1652,6 +2309,7 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
             self.worker.bind_local_page_indices(self._local_page_indices)
         if getattr(self, "_local_page_lookup", None) is not None:
             self.worker.bind_local_page_lookup(self._local_page_lookup)
+        _note_saving_requests(self, metadata)
         self.worker.bind_connector_meta(metadata)
 
     def request_finished(
@@ -1690,16 +2348,29 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
         # list per layer group, empty lists included, so a request whose cache
         # was already released still reaches the form the connector implements
         # rather than the grouped default's "0 layer groups" refusal.
-        if cache_block_ids_by_layer_group:
-            saving_async = self._run_on_leader(
-                lambda: self.scheduler.request_finished_by_layer_group(
+        def leader_answer() -> bool:
+            if cache_block_ids_by_layer_group:
+                return self.scheduler.request_finished_by_layer_group(
                     req, cache_block_ids_by_layer_group
                 )
-            )
+            return self.scheduler.request_finished(req, cache_block_ids)
+
+        # LOCAL_SAVE_FLAG_ENV: this rank's own answer, once a metadata that lists its saves was bound (else None).
+        saving_ids = (
+            getattr(self, "_saving_ids", None)
+            if _LOCAL_SAVE_FLAG and not self.enable_attention_dp
+            else None
+        )
+        local = None
+        if saving_ids is not None:
+            local = req.request_id in saving_ids
+            saving_ids.discard(req.request_id)
+        if local is not None and _LOCAL_SAVE_FLAG >= 2:
+            saving_async = bool(leader_answer()) if self.scheduler is not None else local
         else:
-            saving_async = self._run_on_leader(
-                lambda: self.scheduler.request_finished(req, cache_block_ids)
-            )
+            saving_async = self._run_on_leader(leader_answer)
+            if local is not None:
+                _save_flag_shadow(self, req, bool(saving_async), local)
 
         # This is similar to take_scheduled_requests_pending_load.
         # We need to update the request's state to indicate that it's still being used, but isn't schedulable.
@@ -1743,6 +2414,9 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
             # allgather that runs once per iteration -- inter-token latency on
             # the generation server this role is for.
             return []
+
+        if getattr(self, "_finished_round", None) is not None:
+            return self._get_finished_pipelined()
 
         started_loading_req_ids = list(self.new_async_requests.loading_ids)
         finished_gen_req_ids = list(self.new_async_requests.saving_ids)
@@ -1789,6 +2463,13 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
         for req in all_finished.loading.values():
             self._finish_load(req, is_async=True)
 
+        self._poll_prefix_loads()
+
+        # Return the requests that have finished saving.
+        # The execution loop will call _terminate_request on these requests.
+        return list(all_finished.saving.values())
+
+    def _poll_prefix_loads(self) -> None:
         if self.prefix_reservations_enabled:
             finished = (
                 set(self.worker.get_finished_prefix_loads())
@@ -1803,8 +2484,51 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
                 # the next rank-zero request broadcast.
                 self.finish_prefix_loads(self.take_finished_prefix_loads())
 
-        # Return the requests that have finished saving.
-        # The execution loop will call _terminate_request on these requests.
+    def _has_registered_async_requests(self) -> bool:
+        """Any async save/load not yet agreed finished (the same set on every rank)."""
+        return any(
+            requests.saving or requests.loading
+            for requests in (
+                self.new_async_requests,
+                self.pending_async_requests,
+                self.local_finished_async_requests,
+            )
+        )
+
+    def _get_finished_pipelined(self) -> List[LlmRequest]:
+        """get_finished with the agreement as a pipelined round (TRTLLM_KV_CONNECTOR_FINISHED_PIPELINED)."""
+        started_loading_req_ids = list(self.new_async_requests.loading_ids)
+        finished_gen_req_ids = list(self.new_async_requests.saving_ids)
+        self.pending_async_requests.add_from(self.new_async_requests)
+        # Always called: the worker also flushes deferred saves here.
+        (finished_saving, finished_loading) = self.worker.get_finished(
+            finished_gen_req_ids, started_loading_req_ids
+        )
+        self.local_finished_async_requests.add_from(
+            self.pending_async_requests.extract_by_id(
+                set(finished_saving) & self.pending_async_requests.saving_ids,
+                set(finished_loading) & self.pending_async_requests.loading_ids,
+            )
+        )
+        round_ = self._finished_round
+        all_finished = AsyncRequests(dict(), dict())
+        if round_.outstanding:
+            # Started by the previous call on every rank. An id every rank reported is still in every rank's locally
+            # finished set (entries leave it only through this extraction).
+            agreed_saving, agreed_loading = round_.finish()
+            all_finished = self.local_finished_async_requests.extract_by_id(
+                agreed_saving, agreed_loading
+            )
+            for req in all_finished.loading.values():
+                self._finish_load(req, is_async=True)
+        if self._has_registered_async_requests():
+            round_.start(
+                self.local_finished_async_requests.saving_ids,
+                self.local_finished_async_requests.loading_ids,
+            )
+        else:
+            round_.skipped += 1
+        self._poll_prefix_loads()
         return list(all_finished.saving.values())
 
     def take_finished_prefix_loads(self) -> list[int]:
@@ -1838,6 +2562,9 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
 
     def shutdown(self) -> None:
         try:
+            round_ = getattr(self, "_finished_round", None)
+            if round_ is not None and round_.outstanding:
+                round_.finish()  # every rank started it, so it completes; do not leave it in flight
             self.worker.shutdown()
         finally:
             if self._prefix_completion_tracker is not None:

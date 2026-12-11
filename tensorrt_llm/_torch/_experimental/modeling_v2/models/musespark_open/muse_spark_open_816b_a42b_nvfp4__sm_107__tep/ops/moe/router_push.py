@@ -89,6 +89,7 @@ At TP8 (two trays of one NVLink domain):
 from __future__ import annotations
 
 import ctypes
+import os
 from typing import Dict, Optional, Tuple
 
 import torch
@@ -134,6 +135,10 @@ _TEP8_ROUTE = False
 #: publication at 64 rows (0.9 us slack, and 128 CL16 CTAs + the 128-CTA pool GEMM exceed the 212
 #: SMs), hence a band from the bottom.
 TEP8_CL16_MAX_ROWS = 0
+#: TP8 CL16 band floor (``configure``'s ``tep8_cl16_min_rows``, the lever's ``CL16_MIN_ROWS``): calls of fewer rows keep
+#: the CL 8 build (same bits). 1 (default): the band starts at the push's fewest rows. Why (max_batch_size 16,
+#: CL16_MAX_ROWS 64): CL16 cost +0.041 ms per step at 32 rows (bs4, both pairs, null 0.001), so 33 keeps bs4 on CL 8.
+TEP8_CL16_MIN_ROWS = 1
 TEP8_CL16_CLUSTER = 16
 #: TP8 v2 band (``configure``'s ``tep8_route_row_max``): routed calls of at most this many rows route
 #: per row in every CTA (v2), larger ones in the row-block leader (v1). The routed build is compiled
@@ -169,6 +174,17 @@ TEP8_ROUTE_ROWS_PER_CTA = 1
 #: the push ends at 64 rows (v2: each routing CTA triggers after its row) and at its end from 65 rows (v1:
 #: the leader triggers last).
 TEP8_EARLY_TRIGGER = False
+#: ``configure``'s ``tep8_early_trigger_min_rows`` (the lever's EARLY_TRIGGER_MIN_ROWS): the fewest rows of a routed call
+#: that runs the early-trigger build; fewer rows run a second routed build compiled without it (the served trigger,
+#: ``route_build_for``). 1 (default): every call. Same bits either way (the trigger moves launch timing only).
+#: Measured (ms/step): EARLY at 64 rows -0.075, at 48 rows +0.025.
+TEP8_EARLY_TRIGGER_MIN_ROWS = 1
+#: In-server bits gate (default off; eager arms only, never under capture): MUSESPARK_OPEN_PUSH_SHADOW=1 runs
+#: every routed call the CL16 band takes twice, the CL 8 routed build into scratch first and then the CL16 build into the
+#: call's outputs, and compares logits, selection and weights bit for bit (``[push_shadow]`` log lines with per-rank
+#: totals). Both runs use the exchange on every rank in the same order (rank-uniform: settings and the row count).
+_PUSH_SHADOW = os.environ.get("MUSESPARK_OPEN_PUSH_SHADOW", "0") == "1"
+_SHADOW_TOTALS = {"calls": 0, "rows": 0, "diff_elems": 0, "diff_calls": 0}
 
 
 def configure(
@@ -177,9 +193,11 @@ def configure(
     tep8_min_rows: int = 9,
     tep8_route: bool = False,
     tep8_cl16_max_rows: int = 0,
+    tep8_cl16_min_rows: int = 1,
     tep8_route_row_max: int = 64,
     tep8_route_rows_per_cta: int = 1,
     tep8_early_trigger: bool = False,
+    tep8_early_trigger_min_rows: int = 1,
     tep8_max_rows: int = 128,
     tep8_route_wide_v2: bool = False,
     tep8_route_wide_v2_min_rows: int = TEP8_V2_LIMIT + 1,
@@ -196,11 +214,14 @@ def configure(
         tep8_route: step A: the push also writes the routing method's selection and weights.
         tep8_cl16_max_rows: the push's calls of at most this many rows run the CL16 builds
             (``TEP8_CL16_MAX_ROWS``; 0, the default: none; at most ``ROUTE_ROW_MAX``).
+        tep8_cl16_min_rows: the band's fewest rows (``TEP8_CL16_MIN_ROWS``; 1, the default .. ``ROUTE_ROW_MAX``).
         tep8_route_row_max: the routed build's v2 band (``TEP8_ROUTE_ROW_MAX``):
             ``ROUTE_ROW_MAX`` (64, the default) .. ``TEP8_MAX_ROWS`` (128).
         tep8_route_rows_per_cta: v2's rows per CTA (``TEP8_ROUTE_ROWS_PER_CTA``): 1 (default) or 2.
         tep8_early_trigger: the routed builds trigger their PDL dependents right after the dependency
             wait (``TEP8_EARLY_TRIGGER``; off by default).
+        tep8_early_trigger_min_rows: with it, the fewest rows of a routed call that takes the early-trigger
+            build (``TEP8_EARLY_TRIGGER_MIN_ROWS``; 1, the default .. ``TEP8_WIDE_LIMIT``).
         tep8_max_rows: the most rows a TP8 call takes the push at (``TEP8_MAX_ROWS``): 128
             (default, the band served before) .. ``TEP8_WIDE_LIMIT`` (256, 17..32 requests; the gather
             buffer and every build are laid out for ``MAX_ROWS`` = 384). 129.. rows route in the
@@ -208,12 +229,23 @@ def configure(
             build cannot keep resident stays on the caller's op (``build_for``).
 
     Raises:
-        ValueError: if ``tep8_cl16_max_rows`` is outside 0..``ROUTE_ROW_MAX`` or
+        ValueError: if ``tep8_cl16_max_rows`` is outside 0..``ROUTE_ROW_MAX``, ``tep8_cl16_min_rows`` outside
+            1..``ROUTE_ROW_MAX``, or
             ``tep8_route_row_max`` outside ``ROUTE_ROW_MAX``..``TEP8_MAX_ROWS``, or
             ``tep8_route_rows_per_cta`` not 1 or 2 (nothing is set).
     """
-    global _TEP8_PUSH, TEP8_MIN_ROWS, _TEP8_ROUTE, TEP8_CL16_MAX_ROWS, TEP8_ROUTE_ROW_MAX
-    global TEP8_ROUTE_ROWS_PER_CTA, TEP8_EARLY_TRIGGER, TEP8_MAX_ROWS
+    global \
+        _TEP8_PUSH, \
+        TEP8_MIN_ROWS, \
+        _TEP8_ROUTE, \
+        TEP8_CL16_MAX_ROWS, \
+        TEP8_CL16_MIN_ROWS, \
+        TEP8_ROUTE_ROW_MAX
+    global TEP8_ROUTE_ROWS_PER_CTA, TEP8_EARLY_TRIGGER, TEP8_MAX_ROWS, TEP8_EARLY_TRIGGER_MIN_ROWS
+    if not 1 <= int(tep8_early_trigger_min_rows) <= TEP8_WIDE_LIMIT:
+        raise ValueError(
+            f"tep8_early_trigger_min_rows is 1..{TEP8_WIDE_LIMIT}, got {tep8_early_trigger_min_rows!r}"
+        )
     if not 128 <= int(tep8_max_rows) <= TEP8_WIDE_LIMIT:
         raise ValueError(f"tep8_max_rows is 128..{TEP8_WIDE_LIMIT}, got {tep8_max_rows!r}")
     if not TEP8_V2_LIMIT < int(tep8_route_wide_v2_min_rows) <= TEP8_WIDE_LIMIT:
@@ -226,6 +258,9 @@ def configure(
     cl16 = int(tep8_cl16_max_rows)
     if not 0 <= cl16 <= ROUTE_ROW_MAX:
         raise ValueError(f"tep8_cl16_max_rows is 0..{ROUTE_ROW_MAX}, got {tep8_cl16_max_rows!r}")
+    cl16_min = int(tep8_cl16_min_rows)
+    if not 1 <= cl16_min <= ROUTE_ROW_MAX:
+        raise ValueError(f"tep8_cl16_min_rows is 1..{ROUTE_ROW_MAX}, got {tep8_cl16_min_rows!r}")
     v2 = int(tep8_route_row_max)
     if not ROUTE_ROW_MAX <= v2 <= TEP8_V2_LIMIT:
         raise ValueError(
@@ -234,23 +269,26 @@ def configure(
     TEP8_ROUTE_ROW_MAX = v2
     TEP8_ROUTE_ROWS_PER_CTA = int(tep8_route_rows_per_cta)
     TEP8_EARLY_TRIGGER = bool(tep8_early_trigger)
+    TEP8_EARLY_TRIGGER_MIN_ROWS = int(tep8_early_trigger_min_rows)
     _TEP8_PUSH = bool(tep8_push)
     TEP8_MIN_ROWS = int(tep8_min_rows)
     _TEP8_ROUTE = bool(tep8_route)
     TEP8_CL16_MAX_ROWS = cl16
+    TEP8_CL16_MIN_ROWS = cl16_min
     TEP8_MAX_ROWS = int(tep8_max_rows)
     global TEP8_ROUTE_WIDE_V2, TEP8_ROUTE_WIDE_V2_MIN_ROWS
     TEP8_ROUTE_WIDE_V2 = bool(tep8_route_wide_v2)
     TEP8_ROUTE_WIDE_V2_MIN_ROWS = int(tep8_route_wide_v2_min_rows)
 
 
-def route_extra(world: int, cluster: int) -> Tuple[str, ...]:
+def route_extra(world: int, cluster: int, early: bool = True) -> Tuple[str, ...]:
     """The routed build's extra NVRTC options: ``-DROW_PAIRS=1`` for v2 in row pairs (TP8 at CL 8 only),
-    ``-DEARLY_TRIGGER=1`` for the early dependents trigger (TP8, any CL)."""
+    ``-DEARLY_TRIGGER=1`` for the early dependents trigger (TP8, any CL; ``early`` False: never, the
+    build of the calls below ``TEP8_EARLY_TRIGGER_MIN_ROWS``)."""
     extra: Tuple[str, ...] = ()
     if TEP8_ROUTE_ROWS_PER_CTA == 2 and world == 8 and cluster == 8:
         extra += ("-DROW_PAIRS=1",)
-    if TEP8_EARLY_TRIGGER and world == 8:
+    if early and TEP8_EARLY_TRIGGER and world == 8:
         extra += ("-DEARLY_TRIGGER=1",)
     return extra
 
@@ -258,7 +296,7 @@ def route_extra(world: int, cluster: int) -> Tuple[str, ...]:
 def cl16_takes(rows: int) -> bool:
     """Whether a TP8 push call of ``rows`` rows runs the CL16 builds (when they are built and keep the call's
     clusters resident; else the CL 8 build runs it, with the same bits). Rank-uniform: settings and the row count."""
-    return _TEP8_PUSH and 1 <= rows <= TEP8_CL16_MAX_ROWS
+    return _TEP8_PUSH and max(1, TEP8_CL16_MIN_ROWS) <= rows <= TEP8_CL16_MAX_ROWS
 
 
 BUFFERS = 2
@@ -1083,6 +1121,8 @@ class RouterPush:
         self.cluster = cluster
         #: step A's build (``ROUTE``), compiled at the first routed call (eager: the first call is never captured)
         self.route_kernel: Optional[Kernel] = None
+        #: EARLY_TRIGGER_MIN_ROWS > 1: the routed build without the early trigger, for the calls below the floor
+        self.route_late_kernel: Optional[Kernel] = None
         #: (ROUTE_WIDE_V2) the v2-only routed build for calls above TEP8_V2_LIMIT rows (compiled with route_build)
         self.route_wide_kernel: Optional[Kernel] = None
         #: the CL16 band's builds (``prepare_cl16``, at the transport's eager creation): plain and routed
@@ -1104,6 +1144,15 @@ class RouterPush:
                 route=True,
                 extra=route_extra(self.world, self.cluster),
             )
+            if TEP8_EARLY_TRIGGER and TEP8_EARLY_TRIGGER_MIN_ROWS > 1 and self.world == 8:
+                self.route_late_kernel = Kernel(
+                    self.device.index,
+                    self.world,
+                    self.cluster,
+                    self.kernel.tpl,
+                    route=True,
+                    extra=route_extra(self.world, self.cluster, early=False),
+                )
             if TEP8_ROUTE_WIDE_V2 and self.world == 8 and self.cluster == TEP8_CLUSTER:
                 self.route_wide_kernel = Kernel(
                     self.device.index,
@@ -1129,6 +1178,10 @@ class RouterPush:
             and self.route_wide_kernel is not None
         ):
             return self.route_wide_kernel
+        if rows < TEP8_EARLY_TRIGGER_MIN_ROWS and self.route_late_kernel is not None:
+            return (
+                self.route_late_kernel
+            )  # EARLY_TRIGGER_MIN_ROWS: the served trigger below the floor (same bits)
         return k
 
     def prepare_cl16(self, route: bool) -> Optional[str]:
@@ -1148,7 +1201,9 @@ class RouterPush:
                     TEP8_CL16_CLUSTER,
                     self.kernel.tpl,
                     route=True,
-                    extra=route_extra(self.world, TEP8_CL16_CLUSTER),
+                    extra=route_extra(
+                        self.world, TEP8_CL16_CLUSTER, early=TEP8_EARLY_TRIGGER_MIN_ROWS <= 1
+                    ),
                 )
                 if route
                 else None
@@ -1167,6 +1222,52 @@ class RouterPush:
             return None
         k = self.cl16_route_kernel if route else self.cl16_kernel
         return k if k is not None and k.fits(rows) else None
+
+    def _shadow_cl8(self, rows, x, weight, scale, out, pdl, bias, eps, sel, wts) -> None:
+        """MUSESPARK_OPEN_PUSH_SHADOW (eager): run the CL 8 routed build into scratch now; the caller's CL16 launch
+        follows on the same stream, and the comparison is queued after it (``_shadow_compare``)."""
+        k8 = self.route_build_for(rows)
+        lg8, sel8, w8 = torch.empty_like(out), torch.empty_like(sel), torch.empty_like(wts)
+        k8.launch(
+            rows,
+            x.data_ptr(),
+            weight.data_ptr(),
+            scale,
+            lg8.data_ptr(),
+            self.rbcnt.data_ptr(),
+            self.gather,
+            self.gather_mc,
+            self.rank,
+            torch.cuda.current_stream(x.device).cuda_stream,
+            pdl=pdl,
+            timing=0,
+            route=(bias.data_ptr(), float(eps), sel8.data_ptr(), w8.data_ptr()),
+        )
+        self._shadow_pending = (rows, lg8, sel8, w8, out, sel, wts, k8.cluster)
+
+    def _shadow_compare(self) -> None:
+        pend, self._shadow_pending = getattr(self, "_shadow_pending", None), None
+        if pend is None:
+            return
+        rows, lg8, sel8, w8, out, sel, wts, cl8 = pend
+        d = (
+            int((lg8.view(torch.int32) != out.view(torch.int32)).sum())
+            + int((sel8 != sel).sum())
+            + int((w8.view(torch.int32) != wts.view(torch.int32)).sum())
+        )
+        tot = _SHADOW_TOTALS
+        tot["calls"] += 1
+        tot["rows"] += rows
+        tot["diff_elems"] += d
+        tot["diff_calls"] += d > 0
+        if d or tot["calls"] <= 4 or tot["calls"] % 256 == 0:
+            from tensorrt_llm.logger import logger
+
+            logger.warning(
+                f"[push_shadow] rank {self.rank} call {tot['calls']} rows {rows} CL {cl8} vs CL {TEP8_CL16_CLUSTER} "
+                f"diff {d} | totals calls {tot['calls']} rows {tot['rows']} diff_elems {tot['diff_elems']} "
+                f"diff_calls {tot['diff_calls']}"
+            )
 
     @classmethod
     def from_mapping(
@@ -1227,12 +1328,15 @@ class RouterPush:
         rargs = None
         if route is not None:
             bias, eps, sel, wts = route
-            k = self.cl16_build(rows, route=True) or self.route_build_for(rows)
+            k16 = self.cl16_build(rows, route=True)
+            k = k16 or self.route_build_for(rows)
             if not k.fits(rows):
                 raise RuntimeError(
                     f"tp_router_push: the routed build does not keep {rows} rows resident"
                 )
             rargs = (bias.data_ptr(), float(eps), sel.data_ptr(), wts.data_ptr())
+            if _PUSH_SHADOW and k16 is not None and not torch.cuda.is_current_stream_capturing():
+                self._shadow_cl8(rows, x, weight, scale, out, pdl, bias, eps, sel, wts)
         else:
             k = (
                 self.cl16_build(rows, route=False) if tpl is None and timing is None else None
@@ -1260,6 +1364,8 @@ class RouterPush:
             timing=0 if timing is None else timing.data_ptr(),
             route=rargs,
         )
+        if _PUSH_SHADOW and route is not None:
+            self._shadow_compare()
         return out
 
 
@@ -1337,14 +1443,24 @@ def _push_for(mapping, x: torch.Tensor, weight: torch.Tensor) -> Optional[Router
                 "writes the routing "
                 f"method's top-8 selection and weights (bit for bit _full_routing_kernel, TORCH_ORDER off, up to 128 "
                 f"rows; per row in every cluster CTA up to {TEP8_ROUTE_ROW_MAX} rows, {TEP8_ROUTE_ROWS_PER_CTA} row(s) per CTA) into the routing memo; routed build {r.regs} regs, {r.local_bytes} B local, "
-                f"{r.max_clusters} resident clusters"
+                f"{r.max_clusters} resident clusters; dependents trigger "
+                + (
+                    f"early (after the wait) from {TEP8_EARLY_TRIGGER_MIN_ROWS} rows"
+                    + (
+                        " (a served-trigger build below)"
+                        if push.route_late_kernel is not None
+                        else ""
+                    )
+                    if TEP8_EARLY_TRIGGER
+                    else "served"
+                )
             )
         if TEP8_CL16_MAX_ROWS > 0:
             why = push.prepare_cl16(route=route_armed())
             if why is None:
                 c16 = push.cl16_route_kernel or push.cl16_kernel
                 logger.info(
-                    f"[musespark_open] tep{world} router push CL16: calls of {min_rows}..{TEP8_CL16_MAX_ROWS} rows run "
+                    f"[musespark_open] tep{world} router push CL16: calls of {max(min_rows, TEP8_CL16_MIN_ROWS)}..{TEP8_CL16_MAX_ROWS} rows run "
                     f"{TEP8_CL16_CLUSTER}-CTA clusters ({HIDDEN // TEP8_CL16_CLUSTER} of K per CTA; per-row routing in "
                     f"expert group 0's cluster); {'routed' if push.cl16_route_kernel else 'plain'} build {c16.regs} regs, "
                     f"{c16.local_bytes} B local, {c16.max_clusters} resident clusters"
@@ -1352,7 +1468,7 @@ def _push_for(mapping, x: torch.Tensor, weight: torch.Tensor) -> Optional[Router
             else:
                 logger.warning(
                     f"[musespark_open] tep{world} router push CL16 inactive ({why}): calls of "
-                    f"{min_rows}..{TEP8_CL16_MAX_ROWS} rows keep the CL {cluster} build"
+                    f"{max(min_rows, TEP8_CL16_MIN_ROWS)}..{TEP8_CL16_MAX_ROWS} rows keep the CL {cluster} build"
                 )
     return push
 

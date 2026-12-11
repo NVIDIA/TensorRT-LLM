@@ -40,19 +40,22 @@ pool without an HCA that can pin GPU pages.
 """
 
 import dataclasses
+import functools
+import hashlib
 import heapq
+import importlib
 import math
 import os
 import struct
 import threading
 import time
 import traceback
-from collections import OrderedDict, defaultdict
+from collections import OrderedDict, defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from operator import attrgetter
 from queue import Empty, Queue
-from typing import Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 import numpy as np
 import torch
@@ -62,14 +65,17 @@ from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
 from tensorrt_llm.logger import logger
 from tensorrt_llm.runtime.kv_cache_manager_v2 import AttnLifeCycle
 
-from ..kv_cache_connector import KvCacheConnectorWorker
+from ..kv_cache_connector import KvCacheConnectorWorker, collective_watch
 from ..kv_cache_layout import KvCacheLayout
 from .addressing import PageAddressing
 from .config import CONFIG_PATH_ENV, MooncakeStoreConnectorConfig, local_address, pool_config
 from .digest import PageDigestLog
 from .keys import BlockHashChain, KeyNamespace, chain_memo_stats
 from .ledger import record_segment
-from .metadata import (
+from .loadvec import LOAD_VEC_ENV, driver_path, load_vec_enabled, memcpy_batch_flat, plan_load_batch
+from .metadata import (  # noqa: F401  (LOCALIZE_COLUMNS_ENV: docs)
+    _LOCALIZE_COLUMNS,
+    LOCALIZE_COLUMNS_ENV,
     MooncakeStoreMetadata,
     PageTransfer,
     PrefixLoadTransfers,
@@ -80,8 +86,11 @@ from .save_retry import put_with_retries
 from .snapshot import SnapshotRing
 from .softpin import SOFTPIN_ENV, SoftPinStore, maybe_softpin_store
 from .staging import (
+    _HOST_TO_DEVICE,
     MAX_STAGING_BUFFER_BYTES,
     HostStagingPool,
+    _issue_2d,
+    _overlaps,
     batch_copy_mode,
     describe_batch_for_get,
     plan_slot_geometry,
@@ -157,6 +166,20 @@ PROBE_THREADS = 4
 #: save path refreshes the chain's head and rewrites what the pool evicted during the prefill. 0 turns it off. Read by
 #: the scheduler.
 RESAVE_MIN_TOKENS_ENV = "TRTLLM_MOONCAKE_STORE_RESAVE_MIN_TOKENS"
+#: Skip-reused re-offer (off by default; outputs EXACT: it only changes what is offered to the store again). A request
+#: re-offers blocks it did not compute: the prefix it took from the device cache when the store had nothing past it
+#: (its save list then starts at block 0), and, with `RESAVE_MIN_TOKENS_ENV`, the whole prompt at its last chunk (so
+#: the save path refreshes a chain head the pool may have aged out). Most of the pages offered per rank are often
+#: already stored. With this set to N seconds (0 / unset = off), a re-offer skips the blocks the leader listed for a
+#: save or a load within the last N s: their keys were written to, or read from, the pool moments ago. Blocks past what
+#: the request itself had listed
+#: (its new work) are always listed, and a block is "recent" only through a real save or load listing, never through a
+#: skipped re-offer, so a prefix served from the GPU for longer than N s is re-offered (refreshed) as before. Keep N at
+#: or below the master's KV lease (`--default_kv_lease_ttl`, e.g. 60 s). Cost of a wrong guess: a key the
+#: pool evicted within N s of its last listing is not rewritten at this turn's end, i.e. a later miss (perf only).
+SKIP_REUSED_REOFFER_ENV = "TRTLLM_MOONCAKE_STORE_SKIP_REUSED_REOFFER"
+#: Bound of the leader's recent-blocks map (block hashes, oldest dropped first); ~100 B per entry.
+SKIP_REUSED_REOFFER_CAP = 4_000_000
 
 #: Commit-swap guard (on by default; 0 restores the old hand-off, for A/B and repro runs only). When a pass completes a
 #: full block that KV cache manager V2's radix tree already holds (another request computed or loaded it), the commit
@@ -178,6 +201,7 @@ COMMIT_SWAP_GUARD_ENV = "TRTLLM_MOONCAKE_STORE_COMMIT_SWAP_GUARD"
 #: query and the full query's slots are used; differences are counted on the save statistics line.
 PGFIX_FAST_ENV = "TRTLLM_MOONCAKE_STORE_PGFIX_FAST"
 _BLOCK_ORDINAL = attrgetter("block_ordinal")
+_BLOCK_HASH = attrgetter("block_hash")
 _LAYER_GROUP = attrgetter("layer_group_id")
 _PAGE_INDEX = attrgetter("page_index")
 
@@ -188,6 +212,15 @@ _PAGE_INDEX = attrgetter("page_index")
 #: window found there, from max(its window start, sinks, floor) up to where the next kept window starts, plus its
 #: link. Full-attention pages are never removed. Read here and by the scheduler.
 WINDOW_KEEP_ENV = "TRTLLM_MOONCAKE_STORE_WINDOW_KEEP"
+#: SWA window anchors (off at 0, the default): also save the sliding-window pages a context chunk ends with, at chunk
+#: boundaries at least this many tokens apart (counted from the request's resume point or its previous anchor). A
+#: window is otherwise stored only where a prompt ends, so a later prompt that diverges inside an earlier one (a
+#: sibling subagent's shared system prompt, an edited history) finds full-attention pages with no window at their
+#: end and resumes at the last prompt end within reach, or recomputes everything. An anchor is an ordinary window at
+#: a chunk boundary: the same pages a prompt ending there would save, found by the same lookup (the rewind or the
+#: fallback), counted in the pool like any page, and retired by window retirement with the span it lies in (anchors
+#: below a chain's floor, like its first window, leave only through eviction). Read by the scheduler.
+WINDOW_ANCHOR_TOKENS_ENV = "TRTLLM_MOONCAKE_STORE_WINDOW_ANCHOR_TOKENS"
 #: Seconds to wait before removing a retired window (default 65). Removal is non-forced, so pages read or probed
 #: within the master's read lease (e.g. 60 s) stay; keep this above the lease.
 WINDOW_RETIRE_DELAY_ENV = "TRTLLM_MOONCAKE_STORE_WINDOW_RETIRE_DELAY_S"
@@ -201,6 +234,18 @@ WINDOW_LINK_MIN_TOKENS_ENV = "TRTLLM_MOONCAKE_STORE_WINDOW_LINK_MIN_TOKENS"
 # ([MCB] load), per synchronous in-pass load ([MCB] syncload), per save batch ([MCB] save) and per request
 # the time its KV stayed held by outstanding saves after it closed ([MCB] savehold).
 _MCB_DIAG = os.environ.get("TRTLLM_MCB_DIAG", "0") == "1"
+
+#: How LOAD_VEC batches have scattered so far ("batch", "2d", "loop", "per-page", "empty"), each logged once.
+_LOAD_VEC_MODES_LOGGED: Set[str] = set()
+_LOAD_VEC_MODES_LOCK = threading.Lock()
+
+
+def _log_load_vec_mode_once(rank: int, mode: str) -> None:
+    with _LOAD_VEC_MODES_LOCK:
+        if mode in _LOAD_VEC_MODES_LOGGED:
+            return
+        _LOAD_VEC_MODES_LOGGED.add(mode)
+    logger.info(f"mooncake-store rank {rank} {LOAD_VEC_ENV}: a load batch scattered via '{mode}'")
 
 
 #: Load after launch (off by default): an asynchronous load starts right after the executor has launched a forward,
@@ -233,9 +278,57 @@ STAGED_MAX_STRIDE = 256
 #: well below the master's KV lease (`batch_is_exist` grants the default KV lease, 5 s by default), which is what
 #: already keeps a confirmed page from eviction between a lookup and its load.
 LOOKUP_REUSE_MS_ENV = "TRTLLM_MOONCAKE_STORE_LOOKUP_REUSE_MS"
+#: Lookup prefetch (off by default; N > 0 turns it on, needs `LOOKUP_REUSE_MS_ENV` > 0): each scheduling pass hands
+#: the first N pending first-chunk context requests the pass did not admit to a background thread, which probes this
+#: rank's keys of their whole prompt (the same staged probe a lookup runs) and records the confirmed run in the lookup
+#: reuse cache. The admission-time lookup then finds it there, under the same TTL and the master's KV lease, and
+#: probes only what the prefetch did not confirm. It never answers a lookup by itself: the lookup still runs, with its
+#: collective agreement, so every rank decides as before.
+LOOKUP_PREFETCH_ENV = "TRTLLM_MOONCAKE_STORE_LOOKUP_PREFETCH"
+#: Opt-in (default off; rank-local lookups with sliding-window groups only): the admission lookup probes this rank's
+#: full-attention keys AND the window keys a full hit would need in ONE batch_is_exist round, and the ranks agree on
+#: both in ONE allreduce. When the agreed full-attention hit ends where the speculative window probe assumed (every
+#: candidate block hit: the common case), those window answers are used; otherwise the lookup probes the window
+#: blocks of the actual end as before. Exactness: every block of the offered prefix is still confirmed present in the
+#: store by every rank (nothing is skipped or assumed), and every branch is taken on agreed values, so the TP ranks
+#: stay in lockstep. Saves one probe round and one allreduce per full hit; costs extra window keys on a partial hit.
+LOOKUP_ONE_ROUND_ENV = "TRTLLM_MOONCAKE_STORE_LOOKUP_ONE_ROUND"
+#: Opt-in (default off), logging only: each rank adds its own store-probe wall time and its wait in the lookup's
+#: agreement allreduce (the time it spends waiting for the slowest rank) to its periodic lookups line, per lookup.
+LOOKUP_SKEW_STATS_ENV = "TRTLLM_MOONCAKE_STORE_LOOKUP_SKEW_STATS"
+#: Prefetched chains remembered.
+LOOKUP_PREFETCH_CHAINS = 64
+#: Window-group keys the prefetch remembers as present (positives only, TTL as the lookup reuse cache).
+LOOKUP_PREFETCH_WINDOW_KEYS = 1 << 20
 #: Runs remembered per first block, and first blocks remembered.
 LOOKUP_REUSE_RUNS_PER_START = 8
 LOOKUP_REUSE_STARTS = 4096
+#: Lease-bounded lookup reuse (off unless set; milliseconds). HARD DEPENDENCY: the Mooncake master's KV lease
+#: (`--default_kv_lease_ttl`, e.g. 60000; Mooncake's default is 5000), which `batch_is_exist` and
+#: `batch_get` grant to every key they find and which keeps a leased key from eviction and from non-forced removal.
+#: Set it to the master's value, never above. A reused confirmation is only as good as that lease, so with it set:
+#:   - lease-age guard at lookup: a run is reused only while its age + the loader's current backlog
+#:     + `LOOKUP_LEASE_MARGIN_S` stays below the lease (otherwise it is probed again, as without reuse);
+#:   - lease-age guard at load: a load whose worst-case confirmation age (`LOOKUP_REUSE_MS` + its queue wait + 1 s)
+#:     would reach the lease minus 1 s probes its keys again before reading them (re-granting the lease); a key gone by
+#:     then fails the load as any missing page does (fail-stop, never wrong tokens).
+#: Unset, `LOOKUP_REUSE_MS` above `REUSE_MS_UNLEASED_MAX` is clamped to it (sized for the 5 s default lease).
+LOOKUP_LEASE_MS_ENV = "TRTLLM_MOONCAKE_STORE_LOOKUP_LEASE_MS"
+#: Seconds (off by default, 0): a prefix load whose batch_get fails on a page that is still in the pool (the master
+#: answered too slowly, e.g. RPC_TIMEOUT while a segment mount waited behind an eviction pass) is retried
+#: with backoff for up to this long instead of failing the worker. After each failed batch_get the failed keys are
+#: probed again (batch_is_exist, which re-grants the master's KV lease, so a retried page cannot be evicted before the
+#: retry reads it). A key the probe reports absent is a definite miss and fails the load at once, as before; a probe
+#: that itself fails (master still busy) counts as "not yet known" and is retried until the deadline. Exact: a retried
+#: load reads the same pages a first-try load would have read, and nothing is reported loaded until every page landed.
+LOAD_RETRY_S_ENV = "TRTLLM_MOONCAKE_STORE_LOAD_RETRY_S"
+LOAD_RETRY_BACKOFF_S = (0.25, 0.5, 1.0, 2.0, 4.0)
+LOOKUP_LEASE_MARGIN_S = 5.0
+REUSE_MS_UNLEASED_MAX = 1000.0
+#: Runs remembered per prompt anchor (block 0's chain hash) for reuse from any start block.
+LOOKUP_REUSE_RUNS_PER_ANCHOR = 4
+#: Recent load durations the backlog estimate takes its maximum over.
+LOAD_BUSY_WINDOW = 32
 
 #: Stored from loads (off by default; 1 turns it on, needs `TRTLLM_MOONCAKE_STORE_LOCAL_STORED_SET=1`): a page this rank
 #: loaded from the pool goes into its local-stored set, so the save path's RESAVE re-listing of a loaded prefix skips
@@ -293,21 +386,61 @@ class _RunReuse:
         )
         self.reused_lookups = 0
         self.reused_blocks = 0
+        # Lookup prefetch (`LOOKUP_PREFETCH_ENV`): whole-prompt runs confirmed ahead of admission by the prefetch
+        # thread, indexed by every block hash of the run so a lookup starting at any block ordinal finds them.
+        # (groups, chain id) -> (chain hashes, run, confirmed at); (groups, block hash) -> (chain id, ordinal).
+        self._pf_chains: "OrderedDict[Tuple[Tuple[int, ...], int], Tuple[Tuple[bytes, ...], int, float]]" = OrderedDict()  # noqa: E501
+        self._pf_index: Dict[Tuple[Tuple[int, ...], bytes], Tuple[int, int]] = {}
+        self._pf_next = 0
+        self.prefetch_hits = 0
+        self.prefetch_blocks = 0
+        # Reuse from any start block: (groups, block 0's chain hash) -> [(start, end, hash at end - 1, confirmed at)],
+        # absolute block ordinals, so a lookup that starts past a partial device hit still finds a run an earlier
+        # lookup of the same prompt family confirmed from a lower start.
+        self._abs: "OrderedDict[Tuple[Tuple[int, ...], bytes], List[Tuple[int, int, bytes, float]]]" = OrderedDict()
+        # The executor thread and the prefetch thread both use this object.
+        self._lock = threading.Lock()
 
     @classmethod
     def from_env(cls) -> Optional["_RunReuse"]:
         ttl_ms = float(os.environ.get(LOOKUP_REUSE_MS_ENV, "0") or 0)
         return cls(ttl_ms / 1e3) if ttl_ms > 0 else None
 
-    def known(self, groups: Tuple[int, ...], block_hashes: Sequence[bytes]) -> Tuple[int, float]:
-        """The longest fresh run that is a prefix of ``block_hashes``, and when it was confirmed (0 and now if none)."""
+    def known(
+        self,
+        groups: Tuple[int, ...],
+        block_hashes: Sequence[bytes],
+        max_age: Optional[float] = None,
+        anchor: Optional[Tuple[bytes, int]] = None,
+    ) -> Tuple[int, float]:
+        """The longest fresh run that is a prefix of ``block_hashes``, and when it was confirmed (0 and now if none).
+
+        ``max_age`` (lease-age guard) lowers the TTL for this lookup; 0 or less reuses nothing. ``anchor`` is
+        (block 0's chain hash, ordinal of ``block_hashes[0]``): runs recorded under the same anchor from a lower or
+        equal start count too.
+        """
         now = self._clock()
         if not block_hashes:
             return 0, now
+        ttl = self._ttl if max_age is None else min(self._ttl, max_age)
+        if ttl <= 0:
+            return 0, now
+        with self._lock:
+            return self._known_locked(groups, block_hashes, now, ttl, anchor)
+
+    def _known_locked(
+        self,
+        groups: Tuple[int, ...],
+        block_hashes: Sequence[bytes],
+        now: float,
+        ttl: Optional[float] = None,
+        anchor: Optional[Tuple[bytes, int]] = None,
+    ) -> Tuple[int, float]:
+        ttl = self._ttl if ttl is None else ttl
         entries = self._runs.get((groups, block_hashes[0]))
         best, confirmed = 0, now
         if entries:
-            fresh = [entry for entry in entries if now - entry[2] <= self._ttl]
+            fresh = [entry for entry in entries if now - entry[2] <= ttl]
             for run, last, at in fresh:
                 if best < run <= len(block_hashes) and block_hashes[run - 1] == last:
                     best, confirmed = run, at
@@ -316,16 +449,119 @@ class _RunReuse:
                     entries[:] = fresh
                 else:
                     del self._runs[(groups, block_hashes[0])]
+        if anchor is not None:
+            first = anchor[1]
+            for start, end, last, at in self._abs.get((groups, anchor[0]), ()):
+                blocks = end - first
+                if (
+                    start <= first
+                    and best < blocks <= len(block_hashes)
+                    and now - at <= ttl
+                    # Same anchor and the same chain hash at the run's last block: the same tokens over [0, end).
+                    and block_hashes[blocks - 1] == last
+                ):
+                    best, confirmed = blocks, at
+        pf = self._prefetched_locked(groups, block_hashes, now, ttl)
+        if pf is not None and pf[0] > best:
+            best, confirmed = pf
+            self.prefetch_hits += 1
+            self.prefetch_blocks += best
         if best:
             self.reused_lookups += 1
             self.reused_blocks += best
         return best, confirmed
 
+    def _prefetched_locked(
+        self,
+        groups: Tuple[int, ...],
+        block_hashes: Sequence[bytes],
+        now: float,
+        ttl: Optional[float] = None,
+    ) -> Optional[Tuple[int, float]]:
+        """The fresh prefetched run covering ``block_hashes[0]``, as (blocks of ``block_hashes``, confirmed at)."""
+        where = self._pf_index.get((groups, block_hashes[0]))
+        if where is None:
+            return None
+        chain_id, ordinal = where
+        entry = self._pf_chains.get((groups, chain_id))
+        if entry is None:
+            return None
+        chain, run, at = entry
+        if now - at > (self._ttl if ttl is None else ttl) or run <= ordinal:
+            return None
+        blocks = min(run - ordinal, len(block_hashes))
+        # A chain hash names its block together with every block before it, so equal hashes at the
+        # last reused ordinal mean the same tokens over the whole span.
+        if chain[ordinal + blocks - 1] != block_hashes[blocks - 1]:
+            return None
+        return blocks, at
+
+    def record_prefetch(
+        self, groups: Tuple[int, ...], chain_hashes: Sequence[bytes], run: int, confirmed: float
+    ) -> None:
+        """Remember that blocks ``[0, run)`` of the chain were confirmed at ``confirmed`` (prefetch thread)."""
+        if run <= 0:
+            return
+        chain = tuple(chain_hashes[:run])
+        with self._lock:
+            chain_id = self._pf_next
+            self._pf_next += 1
+            self._pf_chains[(groups, chain_id)] = (chain, run, confirmed)
+            for ordinal, block_hash in enumerate(chain):
+                self._pf_index[(groups, block_hash)] = (chain_id, ordinal)
+            while len(self._pf_chains) > LOOKUP_PREFETCH_CHAINS:
+                (old_groups, old_id), (old_chain, _, _) = self._pf_chains.popitem(last=False)
+                for block_hash in old_chain:
+                    if self._pf_index.get((old_groups, block_hash), (None,))[0] == old_id:
+                        del self._pf_index[(old_groups, block_hash)]
+
     def record(
-        self, groups: Tuple[int, ...], block_hashes: Sequence[bytes], run: int, confirmed: float
+        self,
+        groups: Tuple[int, ...],
+        block_hashes: Sequence[bytes],
+        run: int,
+        confirmed: float,
+        anchor: Optional[Tuple[bytes, int]] = None,
     ) -> None:
         if run <= 0:
             return
+        with self._lock:
+            self._record_locked(groups, block_hashes, run, confirmed)
+            if anchor is not None:
+                self._record_abs_locked(
+                    groups, anchor, block_hashes[run - 1], anchor[1] + run, confirmed
+                )
+
+    def _record_abs_locked(
+        self,
+        groups: Tuple[int, ...],
+        anchor: Tuple[bytes, int],
+        last: bytes,
+        end: int,
+        confirmed: float,
+    ) -> None:
+        key = (groups, anchor[0])
+        entries = self._abs.get(key)
+        if entries is None:
+            entries = self._abs[key] = []
+        else:
+            self._abs.move_to_end(key)
+        start = anchor[1]
+        kept = []
+        for entry in entries:
+            # The same run end confirmed again from a start at or below the old one: the new entry covers it with
+            # a newer confirmation. One from a higher start says nothing about the blocks below it, so both stay.
+            if entry[1] == end and entry[2] == last and start <= entry[0]:
+                continue
+            kept.append(entry)
+        kept.append((start, end, last, confirmed))
+        entries[:] = kept[-LOOKUP_REUSE_RUNS_PER_ANCHOR:]
+        while len(self._abs) > LOOKUP_REUSE_STARTS:
+            self._abs.popitem(last=False)
+
+    def _record_locked(
+        self, groups: Tuple[int, ...], block_hashes: Sequence[bytes], run: int, confirmed: float
+    ) -> None:
         key = (groups, block_hashes[0])
         entries = self._runs.get(key)
         if entries is None:
@@ -351,8 +587,96 @@ class _RunReuse:
 #: shards computes. A rank whose probe fails contributes a miss, so the agreed hit never exceeds any rank's own.
 #: The leader still decides and broadcasts the offer; only the probing moves.
 RANK_LOCAL_LOOKUP_ENV = "TRTLLM_MOONCAKE_STORE_RANK_LOCAL_LOOKUP"
+#: Opt-in (default off; needs `RANK_LOCAL_LOOKUP_ENV`): a lookup's offer is not broadcast from the leader. Every rank
+#: joins the collective lookup and so already holds its agreed answer (`find_prefix_hit` / `count_prefix_hit` return
+#: the same value on every rank); `follow_prefix_lookup` returns the tokens the leader offers, and the connector
+#: manager answers each follower from it instead of waiting in the leader's broadcast. Exact: the same offer on every
+#: rank by construction. TRTLLM_HOSTPATH_SHADOW=1 keeps the broadcast too and logs HOSTPATH_SHADOW_MISMATCH where a
+#: follower's own answer differs.
+LOOKUP_LOCAL_ANSWER_ENV = "TRTLLM_MOONCAKE_STORE_LOOKUP_LOCAL_ANSWER"
+#: Opt-in (default off; needs `RANK_LOCAL_LOOKUP_ENV`, `LOOKUP_LOCAL_ANSWER_ENV`, `LOOKUP_REUSE_MS_ENV` and
+#: `LOOKUP_LEASE_MS_ENV`; tensor parallelism only), probe at enqueue, ORDER-ONLY: right after the
+#: request broadcast every rank hands the new prompts, in broadcast order, to background probes of this rank's keys
+#: (the full-attention leading run from block 0 and the window blocks a lookup ending there reads). Before each
+#: scheduling pass the ranks agree on every probe enqueued so far in ONE allreduce(MIN) (executor thread); a lookup of
+#: such a request within `PROBE_ENQ_K_VALID_ENV` iterations is then answered from the agreed values with no store
+#: probe and no collective, by the same window search a lookup runs; anything else falls back to the lookup as before.
+#: Every branch depends on agreed values and iteration counts only, so the ranks stay in lockstep. Order-only: the
+#: keys' leases start at enqueue, and an agreed hit can be shorter than a probe at scheduling time would find.
+PROBE_AT_ENQUEUE_ENV = "TRTLLM_MOONCAKE_STORE_PROBE_AT_ENQUEUE"
+#: Iterations an agreed probe stays usable (default 40). Startup asserts K_VALID x `PROBE_ENQ_P99_STEP_MS_ENV` below a
+#: third of the master's KV lease and at most `LOOKUP_REUSE_MS_ENV`, the age the loader's lease-age guard assumes.
+PROBE_ENQ_K_VALID_ENV = "TRTLLM_PROBE_ENQ_K_VALID"
+PROBE_ENQ_K_VALID_DEFAULT = 40
+#: The p99 executor step (ms) the K_VALID asserts assume (default 400).
+PROBE_ENQ_P99_STEP_MS_ENV = "TRTLLM_PROBE_ENQ_P99_STEP_MS"
+PROBE_ENQ_P99_STEP_MS_DEFAULT = 400.0
+#: Background probe threads (default 4): the probes of one pass's new requests run concurrently.
+PROBE_ENQ_WORKERS_ENV = "TRTLLM_PROBE_ENQ_WORKERS"
+PROBE_ENQ_WORKERS_DEFAULT = 4
+#: Debug (default off): every agreement also checks that all ranks took the same (request, decision, answer) list
+#: in the previous pass; a difference logs PROBE_ENQ_DIVERGENCE.
+PROBE_ENQ_CHECK_ENV = "TRTLLM_PROBE_ENQ_CHECK"
+#: Agreed probes kept (oldest dropped first; they expire after K_VALID iterations anyway).
+PROBE_ENQ_MAX_AGREED = 4096
+#: Hash chains kept for this rank's lookups to adopt (oldest dropped first); `PROBE_ENQ_MAX_CHAINS_ENV` overrides it.
+PROBE_ENQ_MAX_CHAINS = 128
+#: v3.2 knobs, each off by default (off = v3.1 exactly), printed on the PROBE_AT_ENQUEUE armed line and the
+#: HOSTPATH_PKG line so every A/B arm can pin them:
+#:   START (0/1): each rank starts its probe of a prompt at the end of the longest prompt with the same block-0 hash
+#:     it probed before (a multi-turn session's previous turn, which the device usually still holds) instead of block
+#:     0. The ranks agree on the largest start (one more allreduce slot); a lookup starting below it falls back
+#:     (`below_start`), so every answer stays the lookup's. Cuts the keys built (GIL) and probed per prompt.
+#:   KEY_BUDGET (0 = off): the probes one pass enqueues are capped at this many keys (prompt blocks x full-attention
+#:     namespaces, an upper bound), in activation order; a request that does not fit is not probed (its lookup runs
+#:     as before). The same on every rank (activation order and prompt lengths are). Bounds the agreement's wait.
+#:   SWITCH_US (0 = off): sets the interpreter's thread switch interval (`sys.setswitchinterval`, process-wide, default
+#:     5000 us) when probe at enqueue arms, so the executor thread waits less for the GIL behind a probe thread.
+#:   MAX_CHAINS (default `PROBE_ENQ_MAX_CHAINS`): enqueue hash chains kept for adoption.
+PROBE_ENQ_START_ENV = "TRTLLM_PROBE_ENQ_START"
+PROBE_ENQ_KEY_BUDGET_ENV = "TRTLLM_PROBE_ENQ_KEY_BUDGET"
+PROBE_ENQ_SWITCH_US_ENV = "TRTLLM_PROBE_ENQ_SWITCH_US"
+PROBE_ENQ_MAX_CHAINS_ENV = "TRTLLM_PROBE_ENQ_MAX_CHAINS"
+#: v3.3 knobs, off by default (off = v3.2 exactly), printed with the others:
+#:   ONE_ROUND (0/1/2): fewer store calls per probe. 1: the window keys a full hit reads ride on the first (sentinel)
+#:     call of the staged full-attention probe, so a full hit takes 2 calls instead of 3. 2: every full-attention key
+#:     and
+#:     those window keys in one call (chunked as any probe), no staging; a short run adds one call for its window.
+#:     The answer is the staged probe's either way (first incomplete block; window flags of the agreed run's blocks).
+#:   REWIND (0 = off, else F blocks): when this rank's main window probe leaves no candidate end with a complete window,
+#:     it also probes F blocks per window group below the main tail, so a lookup whose window search falls back to an
+#:     earlier end is answered from the agreement (exactly: only when every block its search reads was probed, else it
+#:     falls back as before). The ranks agree on whether every rank probed them (one more allreduce slot).
+PROBE_ENQ_ONE_ROUND_ENV = "TRTLLM_PROBE_ENQ_ONE_ROUND"
+PROBE_ENQ_REWIND_ENV = "TRTLLM_PROBE_ENQ_REWIND"
+#: Previous prompt ends kept per block-0 hash, and block-0 hashes kept, for `PROBE_ENQ_START_ENV`.
+PROBE_ENQ_STARTS_PER_ANCHOR = 4
+PROBE_ENQ_START_ANCHORS = 4096
+#: The probe-at-enqueue task this thread is running (its keys and store calls are counted on it), else unset.
+_PAE_THREAD = threading.local()
+#: Passes between two PROBE_ENQ summary lines per rank.
+PROBE_ENQ_REPORT_EVERY = 200
 #: Requests whose hash chain a follower rank keeps between lookups (the leader keeps its own in the request state).
 RANK_LOCAL_CHAIN_CACHE_SIZE = 1024
+#: ``1`` (off by default; rank-local lookups only), a guard: before each store lookup every rank joins ONE fixed-width
+#: allreduce(MIN) of its lookup inputs as (value, -value) pairs: request id, tokens matched on device, prompt tokens,
+#: the session-lease skip, a digest of the reuse scope, the entry point. The lookup's own collectives (and its early
+#: returns before them) depend on exactly these, so ranks that agree on them enter the same collectives. Where they
+#: disagree (min != max) every rank logs ``LOOKUP_ENTRY_DIVERGENCE`` and answers nothing alike, instead of some ranks
+#: waiting in an allreduce the others skipped. A ``LOOKUP_ENTRY_CHECK`` line every `LOOKUP_ENTRY_REPORT_EVERY`
+#: checks counts checks and divergences. Costs one small allreduce per lookup.
+LOOKUP_ENTRY_CHECK_ENV = "TRTLLM_MOONCAKE_STORE_LOOKUP_ENTRY_CHECK"
+
+
+def _prompt_token_count(request) -> int:
+    """The request's token count: ``get_num_tokens(0)`` (no copy) where the request has it, else its token list's."""
+    get_num_tokens = getattr(request, "get_num_tokens", None)
+    return int(get_num_tokens(0)) if get_num_tokens is not None else len(request.get_tokens(0))
+
+
+LOOKUP_ENTRY_REPORT_EVERY = 1000
+LOOKUP_ENTRY_FIELDS = ("request_id", "computed", "tokens", "lease_skip", "scope", "kind")
+_LOOKUP_ENTRY_KINDS = {"reserve": 1, "query": 2}
 
 
 class _LaunchGate:
@@ -705,8 +1029,420 @@ def _live_blocks(sinks: int, stale_end: int, lo: int, hi: int) -> List[int]:
     return [*range(lo, min(sinks, hi)), *range(max(lo, sinks, stale_end), hi)]
 
 
+#: Opt-in (default off), bitwise: a store probe's per-key answers become per-block completeness (`_blocks_complete`)
+#: without a generator per block, for 1 or 2 keys per block: the same booleans from the same comparisons in the same
+#: order (~20 instead of ~380 ns per block on x86). Used by every staged probe (lookups, probe at enqueue, prefetch).
+PROBE_FAST_PARSE_ENV = "TRTLLM_MOONCAKE_STORE_PROBE_FAST_PARSE"
+#: Opt-in (default off), diagnostic: every Python garbage collection in this process inside an NVTX range
+#: ``mc.gc<generation>``, and a ``MC_GC`` line every `GC_WATCH_PERIOD_S` (collections and pause ms per generation, the
+#: longest pause), from each rank's worker process. Installed once per process; costs a callback per collection.
+GC_NVTX_ENV = "TRTLLM_MC_GC_NVTX"
+GC_WATCH_PERIOD_S = 30.0
+
+
+def _blocks_complete(present: Sequence[Any], keys_per_block: int, fast: bool = False) -> List[bool]:
+    """Per run of ``keys_per_block`` consecutive answers, whether every answer is 1.
+
+    ``fast`` (`PROBE_FAST_PARSE_ENV`) takes a comprehension without a generator per block for 1 or 2 keys per block
+    (and a length that is a multiple of it): each comparison is made in the same order as ``all()`` makes it (the
+    second of a pair only when the first is true) and its truth value taken alike, so the result is the same list of
+    bools for every input. Anything else takes the original expression.
+    """
+    if fast and len(present) % keys_per_block == 0:
+        if keys_per_block == 1:
+            return [True if status == 1 else False for status in present]
+        if keys_per_block == 2:
+            return [
+                True if (a == 1 and b == 1) else False for a, b in zip(present[0::2], present[1::2])
+            ]
+    return [
+        all(status == 1 for status in present[index : index + keys_per_block])
+        for index in range(0, len(present), keys_per_block)
+    ]
+
+
+class _GcWatch:
+    """`GC_NVTX_ENV`: a `gc.callbacks` hook (NVTX range per collection) and the counters its summary line reads."""
+
+    def __init__(self, tag: str):
+        self.tag = tag
+        self._lock = threading.Lock()
+        self._started: Dict[int, float] = {}
+        self._reset()
+
+    def _reset(self) -> None:
+        self.count = [0, 0, 0]
+        self.pause_s = [0.0, 0.0, 0.0]
+        self.max_pause_s = 0.0
+        self.window_start = time.monotonic()
+
+    def __call__(self, phase: str, info: Dict[str, Any]) -> None:
+        # Never raise from a collection, never allocate much: counters only (the line is printed by its own thread).
+        try:
+            generation = min(2, max(0, int(info.get("generation", 0))))
+            if phase == "start":
+                torch.cuda.nvtx.range_push(f"mc.gc{generation}")
+                self._started[threading.get_ident()] = time.perf_counter()
+                return
+            started = self._started.pop(threading.get_ident(), None)
+            if started is None:
+                return  # a stop without this hook's start (installed mid-collection): nothing pushed
+            torch.cuda.nvtx.range_pop()
+            pause = time.perf_counter() - started
+            with self._lock:
+                self.count[generation] += 1
+                self.pause_s[generation] += pause
+                self.max_pause_s = max(self.max_pause_s, pause)
+        except Exception:  # noqa: BLE001 - a diagnostic must never break a collection
+            pass
+
+    def summary(self) -> str:
+        """The ``MC_GC`` line for the window since the last one, and a new window."""
+        with self._lock:
+            window = time.monotonic() - self.window_start
+            line = (
+                f"MC_GC {self.tag} window_s={window:.1f} n0={self.count[0]} n1={self.count[1]} n2={self.count[2]} "
+                f"ms0={self.pause_s[0] * 1e3:.2f} ms1={self.pause_s[1] * 1e3:.2f} ms2={self.pause_s[2] * 1e3:.2f} "
+                f"max_ms={self.max_pause_s * 1e3:.2f}"
+            )
+            self._reset()
+        return line
+
+
+_GC_WATCH: Optional[_GcWatch] = None
+_GC_WATCH_LOCK = threading.Lock()
+
+
+def _gc_watch_install(
+    tag: str, period_s: float = GC_WATCH_PERIOD_S, start_thread: bool = True
+) -> Optional[_GcWatch]:
+    """Install the `GC_NVTX_ENV` hook in this process once (the first worker built here); None if already installed."""
+    global _GC_WATCH
+    import gc
+
+    with _GC_WATCH_LOCK:
+        if _GC_WATCH is not None:
+            return None
+        watch = _GC_WATCH = _GcWatch(tag)
+        gc.callbacks.append(watch)
+    if start_thread:
+
+        def report() -> None:
+            while True:
+                time.sleep(period_s)
+                logger.info(watch.summary())
+
+        threading.Thread(target=report, name="mooncake-store-gc-watch", daemon=True).start()
+    logger.info(
+        f"{GC_NVTX_ENV}=1: {tag} GC collections in NVTX ranges mc.gc<n>, MC_GC line every {period_s:g} s"
+    )
+    return watch
+
+
+def _gc_watch_uninstall() -> None:
+    """Remove the hook (tests)."""
+    global _GC_WATCH
+    import gc
+
+    with _GC_WATCH_LOCK:
+        if _GC_WATCH is not None and _GC_WATCH in gc.callbacks:
+            gc.callbacks.remove(_GC_WATCH)
+        _GC_WATCH = None
+
+
+#: Opt-in (default off), diagnostic (v3.4d): wall time AND this thread's CPU time (`time.thread_time_ns`) per call of
+#: the
+#: executor's host ranges below, summed per `RANGE_CPU_PERIOD_S` window into one ``MC_RANGE`` line per worker process.
+#: Wall far above CPU means the range waited (GIL, a lock, a collective); CPU up means its own code ran slower (GC,
+#: allocator, cache). Installed once per process (class-level wrappers); stacks with `GC_NVTX_ENV` and the NVTX ranges.
+RANGE_CPU_ENV = "TRTLLM_MC_RANGE_CPU"
+RANGE_CPU_PERIOD_S = 30.0
+_PYEX = "tensorrt_llm._torch.pyexecutor"
+#: (module, class, method, label)
+RANGE_CPU_TARGETS = (
+    (f"{_PYEX}.resource_manager", "ResourceManager", "prepare_resources", "prepare_resources"),
+    (
+        f"{_PYEX}.kv_cache.kv_cache_manager_v2",
+        "KVCacheManagerV2",
+        "resize_context",
+        "kv_resize_context",
+    ),
+    (
+        f"{_PYEX}.kv_cache.kv_cache_manager_v2",
+        "KVCacheManagerV2",
+        "free_resources",
+        "kv_free_resources",
+    ),
+    (
+        f"{_PYEX}.connectors.kv_cache_connector",
+        "KvCacheConnectorManager",
+        "build_scheduler_output",
+        "build_sched_output",
+    ),
+    (
+        f"{_PYEX}.connectors.kv_cache_connector",
+        "KvCacheConnectorManager",
+        "reserve_prefix",
+        "reserve_prefix",
+    ),
+    (f"{_PYEX}.py_executor", "PyExecutor", "_schedule", "schedule"),
+    (f"{_PYEX}.py_executor", "PyExecutor", "_fetch_and_activate_new_requests", "fetch_activate"),
+    (
+        f"{_PYEX}.connectors.mooncake_store.worker",
+        "MooncakeStoreConnectorWorker",
+        "agree_store_probes",
+        "pae_agree",
+    ),
+)
+
+
+class _RangeClock:
+    """`RANGE_CPU_ENV`: per label, calls, wall ns and thread CPU ns of the wrapped methods, in the current window."""
+
+    def __init__(self, tag: str, labels: Sequence[str]):
+        self.tag = tag
+        self.labels = list(dict.fromkeys(labels))
+        self._lock = threading.Lock()
+        self._installed: List[Tuple[Any, str, Any]] = []
+        self._new_window()
+
+    def _new_window(self) -> None:
+        self.rows: Dict[str, List[int]] = {label: [0, 0, 0] for label in self.labels}
+        self.window_start = time.monotonic()
+
+    def wrap(self, fn, label: str):
+        clock = self
+        perf, cpu = time.perf_counter_ns, time.thread_time_ns
+
+        @functools.wraps(fn)
+        def timed(*args, **kwargs):
+            w0 = perf()
+            c0 = cpu()
+            try:
+                return fn(*args, **kwargs)
+            finally:
+                c1 = cpu()
+                w1 = perf()
+                row = clock.rows.get(label)
+                if row is not None:
+                    row[0] += 1
+                    row[1] += w1 - w0
+                    row[2] += c1 - c0
+
+        timed.__mc_range_cpu__ = True
+        return timed
+
+    def install(self, targets) -> int:
+        """Wrap every target that exists (class level, once); returns how many."""
+        wrapped = 0
+        for module_name, class_name, method, label in targets:
+            try:
+                cls = getattr(importlib.import_module(module_name), class_name)
+            except (ImportError, AttributeError):
+                continue
+            fn = cls.__dict__.get(method)
+            if (
+                fn is None
+                or getattr(fn, "__mc_range_cpu__", False)
+                or isinstance(fn, (staticmethod, classmethod))
+            ):
+                continue
+            setattr(cls, method, self.wrap(fn, label))
+            self._installed.append((cls, method, fn))
+            wrapped += 1
+        return wrapped
+
+    def uninstall(self) -> None:
+        for cls, method, fn in reversed(self._installed):
+            setattr(cls, method, fn)
+        self._installed.clear()
+
+    def summary(self) -> str:
+        """The ``MC_RANGE`` line for the window since the last one (ms totals per label), and a new window."""
+        with self._lock:
+            rows, window = self.rows, time.monotonic() - self.window_start
+            self._new_window()
+        parts = [
+            f"{label} n={row[0]} wall_ms={row[1] / 1e6:.2f} cpu_ms={row[2] / 1e6:.2f}"
+            for label, row in rows.items()
+        ]
+        return f"MC_RANGE {self.tag} window_s={window:.1f} | " + " | ".join(parts)
+
+
+_RANGE_CLOCK: Optional[_RangeClock] = None
+
+
+def _range_cpu_install(
+    tag: str,
+    period_s: float = RANGE_CPU_PERIOD_S,
+    start_thread: bool = True,
+    targets=RANGE_CPU_TARGETS,
+) -> Optional[_RangeClock]:
+    """Install the `RANGE_CPU_ENV` wrappers in this process once (the first worker built here); None if already."""
+    global _RANGE_CLOCK
+    with _GC_WATCH_LOCK:
+        if _RANGE_CLOCK is not None:
+            return None
+        clock = _RANGE_CLOCK = _RangeClock(tag, [t[3] for t in targets])
+        wrapped = clock.install(targets)
+    if start_thread:
+
+        def report() -> None:
+            while True:
+                time.sleep(period_s)
+                logger.info(clock.summary())
+
+        threading.Thread(target=report, name="mooncake-store-range-cpu", daemon=True).start()
+    logger.info(
+        f"{RANGE_CPU_ENV}=1: {tag} {wrapped} host ranges timed (wall and thread CPU), MC_RANGE every {period_s:g} s"
+    )
+    return clock
+
+
+def _range_cpu_uninstall() -> None:
+    """Undo the wrappers (tests)."""
+    global _RANGE_CLOCK
+    with _GC_WATCH_LOCK:
+        if _RANGE_CLOCK is not None:
+            _RANGE_CLOCK.uninstall()
+        _RANGE_CLOCK = None
+
+
+#: `nvtx_probe.NVTX_ENV`: with it, probe at enqueue also wraps its own work in NVTX ranges (see `_pae_nvtx_install`).
+PAE_NVTX_ENV = "TRTLLM_MC_NVTX"
+
+
+def _pae_nvtx_install(worker_cls, chain_cls, executor_cls=None) -> int:
+    """Wrap probe at enqueue's host work in NVTX ranges ``mc.<label>`` (class level, once; ``TRTLLM_MC_NVTX=1`` only).
+
+    Background threads: ``mc.pae_probe`` (one prompt's probe; its hashing is the part outside the nested
+    ``mc.probe_rpc``) and ``mc.chain_hash`` (any thread's prompt hashing). Executor thread: ``mc.pae_enqueue``,
+    ``mc.pae_agree`` (the wait for this pass's probes and the allreduce), ``mc.pae_answer``, ``mc.pae_adopt`` and
+    ``mc.ex_fetch_activate``. Returns how many methods it wrapped.
+    """
+
+    def wrap(fn, name):
+        @functools.wraps(fn)
+        def ranged(*args, **kwargs):
+            nvtx = torch.cuda.nvtx
+            nvtx.range_push(name)
+            try:
+                return fn(*args, **kwargs)
+            finally:
+                nvtx.range_pop()
+
+        ranged.__mc_nvtx__ = True
+        return ranged
+
+    targets = [
+        (worker_cls, "_pae_probe", "pae_probe"),
+        (worker_cls, "enqueue_store_probes", "pae_enqueue"),
+        (worker_cls, "agree_store_probes", "pae_agree"),
+        (worker_cls, "cached_prefix_hit", "pae_answer"),
+        (worker_cls, "take_enqueue_chain", "pae_adopt"),
+        (chain_cls, "extend", "chain_hash"),
+        (chain_cls, "extend_array", "chain_hash"),
+    ]
+    if executor_cls is not None:
+        targets.append((executor_cls, "_fetch_and_activate_new_requests", "ex_fetch_activate"))
+    wrapped = 0
+    for cls, method, label in targets:
+        fn = cls.__dict__.get(method)
+        if fn is None or getattr(fn, "__mc_nvtx__", False):
+            continue
+        setattr(cls, method, wrap(fn, f"mc.{label}"))
+        wrapped += 1
+    return wrapped
+
+
+class _EnqProbe:
+    """One request's probe at enqueue on this rank (filled by a background thread, read after `done`)."""
+
+    __slots__ = (
+        "request_id",
+        "request",
+        "iteration",
+        "future",
+        "ok",
+        "run",
+        "num_tokens",
+        "scope",
+        "window_blocks",
+        "flags",
+        "seconds",
+        "start",
+        "keys",
+        "calls",
+        "rounds",
+        "main_counts",
+        "band_low",
+    )
+
+    def __init__(self, request_id: int, request, iteration: int) -> None:
+        self.request_id = request_id
+        self.request = request
+        self.iteration = iteration
+        self.future = None
+        self.ok = 0
+        self.run = 0
+        self.num_tokens = 0
+        self.scope = None
+        #: Per window group, the blocks probed for a lookup ending at `run` (from block 0), in probe order.
+        self.window_blocks: Dict[int, List[int]] = {}
+        self.flags: List[int] = []
+        self.seconds = 0.0
+        #: First block this rank probed (`PROBE_ENQ_START_ENV`; 0 without it).
+        self.start = 0
+        #: Keys, `batch_is_exist` calls and probe rounds this probe issued (counted by its own thread only).
+        self.keys = 0
+        self.calls = 0
+        self.rounds = 0
+        #: `PROBE_ENQ_REWIND_ENV`: per window group, how many of `window_blocks` are the main probe's (the rest are the
+        #: band below it), and the band's lowest block; None when this rank probed no band.
+        self.main_counts: Dict[int, int] = {}
+        self.band_low: Optional[Dict[int, int]] = None
+
+
+class _EnqAgreed:
+    """The ranks' agreement on one probe at enqueue: identical on every rank."""
+
+    __slots__ = ("iteration", "run", "num_tokens", "scope", "present", "start", "band_low")
+
+    def __init__(
+        self,
+        iteration: int,
+        run: int,
+        num_tokens: int,
+        scope,
+        present: Dict[int, Dict[int, bool]],
+        start: int = 0,
+        band_low: Optional[Dict[int, int]] = None,
+    ):
+        self.iteration = iteration
+        self.run = run
+        self.num_tokens = num_tokens
+        self.scope = scope
+        #: Per window group: probed block -> held by every rank.
+        self.present = present
+        #: The largest first block any rank probed: nothing below it is known (`PROBE_ENQ_START_ENV`; else 0).
+        self.start = start
+        #: `PROBE_ENQ_REWIND_ENV`, when every rank probed the band: per window group, its lowest block (`present` then
+        #: holds every block from there to the run's end, and the sinks). None otherwise.
+        self.band_low = band_low
+
+
+class _EnqUnavailable(Exception):
+    """A lookup needs window blocks the agreed probe did not cover: answer it as before."""
+
+
 class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
     """Moves KV pages between this rank's GPU cache and the Mooncake pool."""
+
+    # Window-snapshot back-pressure counters (set again in __init__); class defaults so a worker built without
+    # __init__ (unit tests) counts from zero.
+    _snapshot_pages = 0
+    _snapshot_waits = 0
+    _snapshot_wait_seconds = 0.0
 
     def __init__(self, llm_args: TorchLlmArgs):
         super().__init__(llm_args)
@@ -737,6 +1473,12 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         self._snapshot_stream_on = os.environ.get(SNAPSHOT_STREAM_ENV, "0") == "1"
         self._snapshot_stream: Optional[torch.cuda.Stream] = None
         self._window_snapshot_dropped = 0
+        # Executor-thread back-pressure from the save thread: window pages snapshotted, and how often / how long
+        # `wait_for_save` waited for the save thread to free ring slots (reported with the save stats).
+        self._snapshot_pages = 0
+        self._snapshot_waits = 0
+        self._snapshot_wait_seconds = 0.0
+        self._snapshot_issue_seconds = 0.0
 
         # Checked before the segment is mounted, since the kernel answers an
         # unaffordable total by killing the process rather than by failing the
@@ -817,6 +1559,34 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         self._run_reuse: Optional[_RunReuse] = (
             _RunReuse.from_env() if self._config.role.loads else None
         )
+        # Lease-bounded lookup reuse (`LOOKUP_LEASE_MS_ENV`): the master's KV lease in seconds, or None.
+        lease_ms = float(os.environ.get(LOOKUP_LEASE_MS_ENV, "0") or 0)
+        self._lookup_lease_s: Optional[float] = lease_ms / 1e3 if lease_ms > 0 else None
+        if (
+            self._run_reuse is not None
+            and self._lookup_lease_s is None
+            and self._run_reuse._ttl * 1e3 > REUSE_MS_UNLEASED_MAX
+        ):
+            logger.warning(
+                f"mooncake-store: {LOOKUP_REUSE_MS_ENV}={self._run_reuse._ttl * 1e3:g} needs {LOOKUP_LEASE_MS_ENV} "
+                f"(the master's --default_kv_lease_ttl); clamped to {REUSE_MS_UNLEASED_MAX:g} ms"
+            )
+            self._run_reuse._ttl = REUSE_MS_UNLEASED_MAX / 1e3
+        if self._run_reuse is not None and self._lookup_lease_s is not None:
+            assert self._run_reuse._ttl + LOOKUP_LEASE_MARGIN_S < self._lookup_lease_s, (
+                f"{LOOKUP_REUSE_MS_ENV} must stay at least {LOOKUP_LEASE_MARGIN_S:g} s below {LOOKUP_LEASE_MS_ENV}"
+            )
+        # Lookup anchor (block 0's chain hash, ordinal of the candidates' first block, the candidates' first hash and
+        # length), set for the duration of one lookup by `find_prefix_hit` / `count_prefix_hit`.
+        self._lookup_anchor: Optional[Tuple[bytes, int, bytes, int]] = None
+        # Loader backlog for the lease-age guard: enqueue times of loads not yet picked up, and recent load durations.
+        self._load_pending_at: "deque[float]" = deque()
+        self._load_busy_recent: "deque[float]" = deque(maxlen=LOAD_BUSY_WINDOW)
+        self._lease_reprobes = 0
+        # Load retry on transient store errors (`LOAD_RETRY_S_ENV`), 0 = off; counters for the loader report.
+        self._load_retry_s = float(os.environ.get(LOAD_RETRY_S_ENV, "0") or 0)
+        self._load_retries = 0
+        self._load_retried_batches = 0
         # Keys and `batch_is_exist` rounds the lookup probes issued, read into the lookup statistics.
         self._probe_keys = 0
         self._probe_calls = 0
@@ -836,6 +1606,13 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         self._stored_from_loads = (
             os.environ.get(STORED_FROM_LOADS_ENV, "0") == "1" and self._local_stored is not None
         )
+        # Fix 2 (off by default): GIL-free staged loads on the loader threads; see `LOAD_VEC_ENV`.
+        self._load_vec = load_vec_enabled()
+        if self._load_vec:
+            logger.info(
+                f"mooncake-store worker rank {self._rank}: LOAD_VEC on ({LOAD_VEC_ENV}=1), loader threads plan "
+                f"batches with numpy and scatter via cuMemcpyBatchAsync: {driver_path()}"
+            )
         self._load_lock = threading.Lock()
         # Load after launch (off by default): loader threads start a load right after a forward launch.
         self._launch_gate: Optional[_LaunchGate] = (
@@ -853,6 +1630,16 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         self._remapped_pages = 0
         self._unresolved_save_pages = 0
         self._localize_seconds = 0.0
+        self._localize_col_entries = (
+            0  # LOCALIZE_COLUMNS_ENV: entries localized from the wire columns
+        )
+        if _LOCALIZE_COLUMNS:
+            meta_wire = os.environ.get("TRTLLM_KV_CONNECTOR_META_WIRE", "0") == "1"
+            logger.info(
+                f"mooncake-store worker rank {self._rank}: LOCALIZE_COLUMNS on ({LOCALIZE_COLUMNS_ENV}=1), localize "
+                f"reads the page columns the wire decode keeps (TRTLLM_KV_CONNECTOR_META_WIRE={int(meta_wire)}"
+                f"{'' if meta_wire else ': off, so nothing to read; localize reads the pages as before'})"
+            )
         # Commit-swap guard (see `COMMIT_SWAP_GUARD_ENV`): save lists held until the commit after their pass has run,
         # and what the re-check after that commit found.
         self._swap_guard = os.environ.get(COMMIT_SWAP_GUARD_ENV, "1") != "0"
@@ -897,6 +1684,67 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             # Elementwise MIN over the ranks; a communicator of its own is created at the first lookup, which every
             # rank reaches in the same order. Tests replace it.
             self._lookup_reducer = None
+        # Local lookup answers (off by default; `LOOKUP_LOCAL_ANSWER_ENV`): rank-local lookups only. Every input here
+        # is the same on every rank (environment and configuration), so every rank skips the broadcast alike.
+        self._local_lookup_answer = (
+            self._rank_local_lookup and os.environ.get(LOOKUP_LOCAL_ANSWER_ENV, "0") == "1"
+        )
+        # Whether a reserved prefix loads asynchronously: the leader's scheduler reads the same variable.
+        self._lookup_loads_async = os.environ.get(SYNC_LOAD_ENV, "0") != "1"
+        if os.environ.get(LOOKUP_LOCAL_ANSWER_ENV, "0") == "1":
+            logger.warning(
+                f"mooncake-store rank {self._rank}: lookup answers "
+                f"{'local, no leader broadcast' if self._local_lookup_answer else 'broadcast'} "
+                f"({LOOKUP_LOCAL_ANSWER_ENV}=1, rank_local_lookup={int(self._rank_local_lookup)})"
+            )
+        # Lookup entry check (off by default; `LOOKUP_ENTRY_CHECK_ENV`): rank-local lookups only, like the allreduce it
+        # guards. The environment is the same on every rank, so every rank joins the check alike.
+        self._entry_check = (
+            self._rank_local_lookup and os.environ.get(LOOKUP_ENTRY_CHECK_ENV, "0") == "1"
+        )
+        self._entry_check_counts = [0, 0]  # checks, divergences
+        if self._entry_check:
+            logger.warning(
+                f"mooncake-store rank {self._rank}: lookup entry check on ({LOOKUP_ENTRY_CHECK_ENV}=1)"
+            )
+        self._pae_setup(llm_args)
+        # Lookup prefetch (off by default; `LOOKUP_PREFETCH_ENV`): rank-local lookups with the reuse cache only.
+        self._prefetch_n = int(os.environ.get(LOOKUP_PREFETCH_ENV, "0") or 0)
+        if self._prefetch_n > 0 and not (self._rank_local_lookup and self._run_reuse is not None):
+            logger.warning(
+                f"mooncake-store: {LOOKUP_PREFETCH_ENV}={self._prefetch_n} needs {RANK_LOCAL_LOOKUP_ENV}=1 and "
+                f"{LOOKUP_REUSE_MS_ENV} > 0 on a loading role; prefetch stays off"
+            )
+            self._prefetch_n = 0
+        self._prefetch_queue: Optional[Queue] = None
+        self._prefetch_thread: Optional[threading.Thread] = None
+        self._prefetch_last: "OrderedDict[int, float]" = OrderedDict()
+        self._prefetch_stats = {
+            "queued": 0,
+            "dropped": 0,
+            "probed": 0,
+            "blocks": 0,
+            "seconds": 0.0,
+            "errors": 0,
+        }
+        # Window-group keys the prefetch found present, by key -> confirmed at (positives only; the same TTL as the
+        # lookup reuse cache). The admission-time window probe asks the store only for the keys not confirmed here.
+        self._pf_present: "OrderedDict[str, float]" = OrderedDict()
+        # The prefetch's hash chain per request id (scope, prompt tokens, chain), taken once by the admission lookup
+        # on this rank, which then skips the whole-prompt token copy and hashing. The prompt does not change while a
+        # request waits, so a chain built from it is the chain the lookup would build.
+        self._pf_req_chains: "OrderedDict[int, Tuple[Any, int, BlockHashChain]]" = OrderedDict()
+        self._pf_chains_taken = 0
+        self._pf_present_lock = threading.Lock()
+        self._pf_window_served = 0
+        self._skew_stats = os.environ.get(LOOKUP_SKEW_STATS_ENV, "0") == "1"
+        self._one_round = os.environ.get(LOOKUP_ONE_ROUND_ENV, "0") == "1"
+        self._skew = [
+            0.0,
+            0.0,
+            0,
+            0,
+        ]  # probe seconds, allreduce seconds, probes, allreduces (since the last report)
         # Window retirement (TRTLLM_MOONCAKE_STORE_WINDOW_KEEP, off at 0): removals waiting out the read lease,
         # owned by the save thread.
         self._window_keep = int(os.environ.get(WINDOW_KEEP_ENV, "0") or 0)
@@ -1113,12 +1961,16 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         wanted = list(dict.fromkeys(wanted))
         if not wanted:
             return saves, {}
+        self._snapshot_pages += len(wanted)
         slots = ring.try_reserve(len(wanted))
         if slots is None:
+            waited_from = time.perf_counter()
             slots = ring.reserve(
                 len(wanted),
                 alive=lambda: self._save_thread is not None and self._save_thread.is_alive(),
             )
+            self._snapshot_waits += 1
+            self._snapshot_wait_seconds += time.perf_counter() - waited_from
         if slots is None:
             self._window_snapshot_dropped += len(wanted)
             logger.warning(
@@ -1274,7 +2126,9 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         # `HalfOpenRange` is a tuple subclass, the bound one is not.
         return int(stale.beg), int(stale.end)
 
-    def count_prefix_hit(self, block_hashes: Sequence[bytes]) -> int:
+    def count_prefix_hit(
+        self, block_hashes: Sequence[bytes], anchor: Optional[bytes] = None, first_block: int = 0
+    ) -> int:
         """How many leading blocks of `block_hashes` are fully present.
 
         A block counts only when every layer group and every rank has its
@@ -1289,7 +2143,180 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         """
         if not block_hashes or self._addressing is None:
             return 0
-        return self._count_leading(block_hashes, tuple(self._peer_namespaces))
+        self._set_lookup_anchor(block_hashes, first_block, anchor)
+        try:
+            return self._count_leading(block_hashes, tuple(self._peer_namespaces))
+        finally:
+            self._lookup_anchor = None
+
+    @property
+    def lookup_prefetch_count(self) -> int:
+        """How many pending context requests a scheduling pass hands to `prefetch_lookups` (0 = off)."""
+        return self._prefetch_n
+
+    def prefetch_lookups(self, requests, limit: Optional[int] = None) -> None:
+        """Queue background probes of these pending requests' prompts (executor thread; `LOOKUP_PREFETCH_ENV`).
+
+        Rank-local and non-collective: each rank probes only its own keys and records the confirmed run in its
+        lookup reuse cache, where the request's admission-time lookup finds it. A request probed less than half a
+        TTL ago is skipped; a full queue drops the rest of the batch (the lookup then probes as usual).
+        """
+        if self._prefetch_n <= 0 or not requests:
+            return
+        if self._prefetch_thread is None:
+            self._prefetch_queue = Queue(maxsize=max(64, 4 * self._prefetch_n))
+            self._prefetch_thread = threading.Thread(
+                target=self._prefetch_loop,
+                name=f"mooncake-store-prefetch-{self._rank}",
+                daemon=True,
+            )
+            self._prefetch_thread.start()
+        reuse = self._run_reuse
+        now = reuse._clock()
+        refresh = reuse._ttl / 2
+        last = self._prefetch_last
+        for request in requests[: (self._prefetch_n if limit is None else limit)]:
+            request_id = request.request_id
+            at = last.get(request_id)
+            if at is not None and now - at < refresh:
+                continue
+            try:
+                self._prefetch_queue.put_nowait(request)
+            except Exception:  # queue.Full
+                self._prefetch_stats["dropped"] += 1
+                break
+            last[request_id] = now
+            last.move_to_end(request_id)
+            self._prefetch_stats["queued"] += 1
+        while len(last) > 4096:
+            last.popitem(last=False)
+
+    def _prefetch_loop(self) -> None:
+        while True:
+            request = self._prefetch_queue.get()
+            if request is None:
+                return
+            started = time.monotonic()
+            try:
+                blocks = self._prefetch_one(request)
+                self._prefetch_stats["probed"] += 1
+                self._prefetch_stats["blocks"] += blocks
+            except Exception as exc:  # noqa: BLE001 - a prefetch only ever saves a lookup work, never fails one
+                self._prefetch_stats["errors"] += 1
+                if self._prefetch_stats["errors"] <= 3:
+                    logger.warning(
+                        f"mooncake-store rank {self._rank} lookup prefetch failed (the lookup probes as usual): "
+                        f"{type(exc).__name__}: {exc}"
+                    )
+            self._prefetch_stats["seconds"] += time.monotonic() - started
+
+    def _prefetch_one(self, request) -> int:
+        """Probe this rank's full-attention keys of the request's whole prompt; record the confirmed run."""
+        from .scheduler import _reuse_scope  # the scheduler module imports this one
+
+        scope = _reuse_scope(request)
+        if scope is None:
+            return 0
+        full_groups = tuple(g for g in self._peer_namespaces if g not in self._life_cycles)
+        if not full_groups:
+            return 0
+        tokens = request.get_tokens(0)
+        tokens_per_block = self._lookup_tokens_per_block
+        # Up to the block before the one holding the last prompt token, as a lookup offers.
+        last_block = (len(tokens) - 1) // tokens_per_block
+        if last_block <= 0:
+            return 0
+        chain = BlockHashChain(tokens_per_block, scope=scope)
+        chain.extend(tokens)
+        with self._pf_present_lock:
+            self._pf_req_chains[request.request_id] = (scope, len(tokens), chain)
+            self._pf_req_chains.move_to_end(request.request_id)
+            while len(self._pf_req_chains) > 4 * LOOKUP_PREFETCH_CHAINS:
+                self._pf_req_chains.popitem(last=False)
+        hashes = chain.hashes[:last_block]
+        namespaces = [self._namespaces[layer_group_id] for layer_group_id in full_groups]
+        reuse = self._run_reuse
+        confirmed = reuse._clock()  # before the probe: no answer outlives the TTL
+        run = _leading_run_staged(len(hashes), 0, self._block_prober(namespaces, hashes))
+        if run:
+            reuse.record_prefetch(full_groups, hashes, run, confirmed)
+            if self._life_cycles:
+                self._prefetch_window_keys(hashes[:run], confirmed)
+        return int(run or 0)
+
+    def _prefetch_window_keys(self, hashes: Sequence[bytes], confirmed: float) -> None:
+        """Probe this rank's window-group keys over the prefetched run and remember the present ones."""
+        keys: List[str] = []
+        for layer_group_id in self._life_cycles:
+            keys.extend(_interleaved_keys((self._namespaces[layer_group_id],), hashes))
+        present = self._probe(keys) if keys else []
+        if not present:
+            return
+        with self._pf_present_lock:
+            cache = self._pf_present
+            for key, status in zip(keys, present):
+                if status == 1:
+                    cache[key] = confirmed
+                    cache.move_to_end(key)
+            while len(cache) > LOOKUP_PREFETCH_WINDOW_KEYS:
+                cache.popitem(last=False)
+
+    def take_prefetched_chain(
+        self, request_id: int, scope, num_tokens: int
+    ) -> Optional[BlockHashChain]:
+        """The prefetch's hash chain of this request when it covers exactly ``num_tokens`` tokens under ``scope``.
+
+        Taken once (the caller keeps it in its own per-request state). None when prefetch is off or has not
+        reached the request, so the caller hashes the prompt itself as before.
+        """
+        if self._prefetch_n <= 0:
+            return None
+        with self._pf_present_lock:
+            entry = self._pf_req_chains.pop(request_id, None)
+        if entry is None:
+            return None
+        chain_scope, chain_tokens, chain = entry
+        if chain_scope != scope or chain_tokens != num_tokens:
+            return None
+        self._pf_chains_taken += 1
+        return chain
+
+    def _probe_with_prefetched(self, keys: List[str]) -> Optional[List[int]]:
+        """`_probe`, answering 1 for keys the prefetch confirmed within the TTL and asking the store for the rest.
+
+        Positives only: a key the prefetch found absent, or confirmed longer ago than the TTL, is asked again, so the
+        answer never claims more than a probe now could, and the master's KV lease (granted by the prefetch's
+        batch_is_exist) still covers every key answered from here.
+        """
+        if self._prefetch_n <= 0 or not self._pf_present or not keys:
+            return self._probe(keys)
+        reuse = self._run_reuse
+        now, ttl = reuse._clock(), reuse._ttl
+        fresh = []
+        with self._pf_present_lock:
+            cache = self._pf_present
+            for key in keys:
+                at = cache.get(key)
+                fresh.append(at is not None and now - at <= ttl)
+        rest = [key for key, ok in zip(keys, fresh) if not ok]
+        answers = self._probe(rest) if rest else []
+        if answers is None:
+            return None
+        self._pf_window_served += len(keys) - len(rest)
+        it = iter(answers)
+        return [1 if ok else next(it) for ok in fresh]
+
+    def prefetch_summary(self) -> str:
+        st = self._prefetch_stats
+        reuse = self._run_reuse
+        hits = reuse.prefetch_hits if reuse is not None else 0
+        blocks = reuse.prefetch_blocks if reuse is not None else 0
+        return (
+            f"lookup prefetch: queued {st['queued']} dropped {st['dropped']} probed {st['probed']} "
+            f"({st['blocks']} blocks, {st['seconds'] * 1e3:.0f} ms) errors {st['errors']}; "
+            f"lookups served {hits} ({blocks} blocks), window keys served {self._pf_window_served}, "
+            f"chains handed over {self._pf_chains_taken}"
+        )
 
     @property
     def rank_local_lookup(self) -> bool:
@@ -1300,35 +2327,851 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         """
         return self._rank_local_lookup
 
-    def follow_prefix_lookup(self, request, num_computed_tokens: int) -> None:
+    @property
+    def local_lookup_answer(self) -> bool:
+        """Whether followers answer a lookup from their own share of it, with no leader broadcast.
+
+        See `LOOKUP_LOCAL_ANSWER_ENV`. True only with `rank_local_lookup`, and the same on every rank.
+        """
+        return getattr(self, "_local_lookup_answer", False)
+
+    @property
+    def lookup_loads_async(self) -> bool:
+        """Whether a reserved prefix loads asynchronously (the leader's scheduler answers the same)."""
+        return getattr(self, "_lookup_loads_async", True)
+
+    # ---- probe at enqueue (`PROBE_AT_ENQUEUE_ENV`) ----
+
+    def _pae_setup(self, llm_args) -> None:
+        """Arm probe at enqueue when asked for and possible; refuse a K_VALID the lease does not cover."""
+        # v3.3.1 knobs that do not need probe at enqueue (read on every worker, every rank).
+        self._probe_fast_parse = os.environ.get(PROBE_FAST_PARSE_ENV, "0") == "1"
+        self._gc_nvtx = os.environ.get(GC_NVTX_ENV, "0") == "1"
+        if self._gc_nvtx:
+            _gc_watch_install(f"rank={self._rank} pid={os.getpid()}")
+        self._range_cpu = os.environ.get(RANGE_CPU_ENV, "0") == "1"
+        if self._range_cpu:
+            _range_cpu_install(f"rank={self._rank} pid={os.getpid()}")
+        self._pae = False
+        self._pae_k: Optional[int] = None
+        if os.environ.get(PROBE_AT_ENQUEUE_ENV, "0") != "1":
+            return
+        pp = int(getattr(llm_args, "pipeline_parallel_size", 1) or 1)
+        if not (self._rank_local_lookup and self._local_lookup_answer and pp == 1):
+            logger.warning(
+                f"mooncake-store rank {self._rank}: {PROBE_AT_ENQUEUE_ENV}=1 needs {RANK_LOCAL_LOOKUP_ENV}=1, "
+                f"{LOOKUP_LOCAL_ANSWER_ENV}=1 and pipeline parallelism 1; probe at enqueue stays off"
+            )
+            return
+        k_valid = int(os.environ.get(PROBE_ENQ_K_VALID_ENV, "") or PROBE_ENQ_K_VALID_DEFAULT)
+        p99_ms = float(
+            os.environ.get(PROBE_ENQ_P99_STEP_MS_ENV, "") or PROBE_ENQ_P99_STEP_MS_DEFAULT
+        )
+        lease_ms = self._lookup_lease_s * 1e3 if self._lookup_lease_s is not None else None
+        reuse_ms = self._run_reuse._ttl * 1e3 if self._run_reuse is not None else None
+        horizon_ms = k_valid * p99_ms
+        if k_valid < 0 or lease_ms is None or reuse_ms is None:
+            raise ValueError(
+                f"{PROBE_AT_ENQUEUE_ENV}=1 needs {LOOKUP_LEASE_MS_ENV} and {LOOKUP_REUSE_MS_ENV} set and "
+                f"{PROBE_ENQ_K_VALID_ENV} >= 0 (got lease {lease_ms}, reuse {reuse_ms}, k_valid {k_valid})"
+            )
+        if not (horizon_ms < lease_ms / 3 and horizon_ms <= reuse_ms):
+            raise ValueError(
+                f"{PROBE_AT_ENQUEUE_ENV}: K_VALID {k_valid} x p99 step {p99_ms:g} ms = {horizon_ms:g} ms must stay "
+                f"below a third of the KV lease ({lease_ms:g} ms) and at most {LOOKUP_REUSE_MS_ENV} ({reuse_ms:g} ms)"
+            )
+        start = int(os.environ.get(PROBE_ENQ_START_ENV, "") or 0)
+        key_budget = int(os.environ.get(PROBE_ENQ_KEY_BUDGET_ENV, "") or 0)
+        switch_us = int(os.environ.get(PROBE_ENQ_SWITCH_US_ENV, "") or 0)
+        max_chains = int(os.environ.get(PROBE_ENQ_MAX_CHAINS_ENV, "") or PROBE_ENQ_MAX_CHAINS)
+        one_round = int(os.environ.get(PROBE_ENQ_ONE_ROUND_ENV, "") or 0)
+        rewind = int(os.environ.get(PROBE_ENQ_REWIND_ENV, "") or 0)
+        if one_round not in (0, 1, 2) or rewind < 0:
+            raise ValueError(
+                f"{PROBE_AT_ENQUEUE_ENV}: {PROBE_ENQ_ONE_ROUND_ENV} must be 0, 1 or 2 and {PROBE_ENQ_REWIND_ENV} >= 0 "
+                f"(got {one_round}, {rewind})"
+            )
+        self._pae_one_round = one_round
+        self._pae_rewind = rewind
+        if start not in (0, 1) or key_budget < 0 or switch_us < 0 or max_chains < 1:
+            raise ValueError(
+                f"{PROBE_AT_ENQUEUE_ENV}: {PROBE_ENQ_START_ENV} must be 0 or 1, {PROBE_ENQ_KEY_BUDGET_ENV} and "
+                f"{PROBE_ENQ_SWITCH_US_ENV} >= 0, {PROBE_ENQ_MAX_CHAINS_ENV} >= 1 (got {start}, {key_budget}, "
+                f"{switch_us}, {max_chains})"
+            )
+        self._pae_start = bool(start)
+        self._pae_key_budget = key_budget
+        self._pae_switch_us = switch_us
+        self._pae_max_chains = max_chains
+        #: `PROBE_ENQ_START_ENV`: block-0 hash -> [(prompt end in blocks, hash of the block before it)], newest last.
+        self._pae_ends: "OrderedDict[bytes, List[Tuple[int, bytes]]]" = OrderedDict()
+        if switch_us:
+            import sys
+
+            previous_us = sys.getswitchinterval() * 1e6
+            sys.setswitchinterval(switch_us / 1e6)
+            logger.warning(
+                f"mooncake-store rank {self._rank}: {PROBE_ENQ_SWITCH_US_ENV}={switch_us}: thread switch interval "
+                f"{previous_us:g} us -> {switch_us} us (process-wide)"
+            )
+        self._pae = True
+        self._pae_k_valid = k_valid
+        self._pae_horizon_s = horizon_ms / 1e3
+        self._pae_check = os.environ.get(PROBE_ENQ_CHECK_ENV, "0") == "1"
+        workers = int(os.environ.get(PROBE_ENQ_WORKERS_ENV, "") or PROBE_ENQ_WORKERS_DEFAULT)
+        self._pae_pool = ThreadPoolExecutor(
+            max_workers=max(1, workers), thread_name_prefix=f"mooncake-store-pae-{self._rank}"
+        )
+        self._pae_pending: List[_EnqProbe] = []
+        self._pae_agreed: "OrderedDict[int, _EnqAgreed]" = OrderedDict()
+        self._pae_chains: "OrderedDict[int, Tuple[Any, int, BlockHashChain]]" = OrderedDict()
+        self._pae_chains_lock = threading.Lock()
+        self._pae_served: "OrderedDict[int, None]" = OrderedDict()
+        self._pae_decisions: List[Tuple[int, str, int]] = []
+        self._pae_layout: Optional[Dict[int, int]] = None
+        self._pae_stats = defaultdict(float)
+        if os.environ.get(PAE_NVTX_ENV, "0") == "1":
+            import sys
+
+            executor_module = sys.modules.get("tensorrt_llm._torch.pyexecutor.py_executor")
+            wrapped = _pae_nvtx_install(
+                MooncakeStoreConnectorWorker,
+                BlockHashChain,
+                getattr(executor_module, "PyExecutor", None),
+            )
+            logger.info(
+                f"[mc-nvtx] probe at enqueue: {wrapped} methods wrapped in NVTX ranges ({PAE_NVTX_ENV}=1)"
+            )
+        logger.warning(
+            f"mooncake-store rank {self._rank}: PROBE_AT_ENQUEUE armed k_valid={k_valid} p99_step_ms={p99_ms:g} "
+            f"horizon_ms={horizon_ms:g} lease_ms={lease_ms:g} reuse_ms={reuse_ms:g} workers={max(1, workers)} "
+            f"check={int(self._pae_check)} {self.probe_at_enqueue_settings}"
+        )
+
+    @property
+    def probe_at_enqueue(self) -> bool:
+        """Whether probe at enqueue is armed on this rank (the same on every rank: environment and configuration)."""
+        return getattr(self, "_pae", False)
+
+    @property
+    def probe_at_enqueue_k_valid(self) -> int:
+        return getattr(self, "_pae_k_valid", 0) if self.probe_at_enqueue else 0
+
+    @property
+    def probe_fast_parse(self) -> bool:
+        return getattr(self, "_probe_fast_parse", False)
+
+    @property
+    def gc_nvtx(self) -> bool:
+        return getattr(self, "_gc_nvtx", False)
+
+    @property
+    def range_cpu(self) -> bool:
+        return getattr(self, "_range_cpu", False)
+
+    @property
+    def load_vec(self) -> bool:
+        return getattr(self, "_load_vec", False)
+
+    @property
+    def probe_at_enqueue_settings(self) -> str:
+        """The v3.2 / v3.3 knobs as ``probe_start=.. key_budget=.. switch_us=.. max_chains=.. one_round=.. rewind=..``
+        (all 0 when not armed)."""
+        if not self.probe_at_enqueue:
+            return "probe_start=0 key_budget=0 switch_us=0 max_chains=0 one_round=0 rewind=0"
+        return (
+            f"probe_start={int(self._pae_start)} key_budget={self._pae_key_budget} "
+            f"switch_us={self._pae_switch_us} max_chains={self._pae_max_chains} "
+            f"one_round={self._pae_one_round} rewind={self._pae_rewind}"
+        )
+
+    def enqueue_store_probes(self, requests, iteration: int) -> None:
+        """Executor thread, every TP rank, as requests enter the active set: start the probes of their prompts.
+
+        ``requests`` are the requests leaving the waiting queue this pass, in order (the same on every rank); the ones
+        that can need a lookup (a prompt of their own: not a child, not generation-only) become pending probes. Taken at
+        activation rather than at the broadcast, so a request that waits in the queue is probed when it is about to be
+        scheduled, inside the validity window, and a request admitted in the same pass finds its agreement.
+        """
+        if not self.probe_at_enqueue:
+            return
+        budget = self._pae_key_budget
+        spent = 0
+        for request in requests:
+            if getattr(request, "is_child", False) is True:
+                continue
+            if "GENERATION_ONLY" in str(getattr(request, "llm_request_type", "")):
+                continue
+            if budget:
+                # Upper bound of this prompt's keys from its length alone (the same on every rank; no prompt copy).
+                num_tokens = getattr(request, "py_prompt_len", None)
+                if num_tokens is None:
+                    num_tokens = request.get_num_tokens(0)
+                full_groups = sum(1 for g in self._peer_namespaces if g not in self._life_cycles)
+                keys = max(0, (int(num_tokens) - 1) // self._lookup_tokens_per_block) * full_groups
+                if spent + keys > budget:
+                    self._pae_stats["budget_skips"] += 1
+                    continue
+                spent += keys
+            entry = _EnqProbe(int(request.request_id), request, iteration)
+            self._pae_pending.append(entry)
+            entry.future = self._pae_pool.submit(self._pae_probe, entry)
+            self._pae_stats["enqueued"] += 1
+
+    def _pae_window_layout(self) -> Dict[int, int]:
+        """Per window group, the most blocks a lookup's main window probe can name (vector slots per request)."""
+        if self._pae_layout is None:
+            tokens_per_block = self._addressing.tokens_per_block
+            rewind_blocks = -(-self._lookup_rewind_tokens // tokens_per_block)
+            layout = {}
+            for layer_group_id in self._life_cycles:
+                sinks = self.sink_blocks(layer_group_id)
+                # The probed tail grows with the end until the window saturates, then keeps its length; stop after
+                # 256 ends without a new maximum. A wider probe than this (cannot happen) is never agreed on.
+                widest, since, end = 0, 0, 1
+                while since < 256:
+                    lowest = max(1, end - rewind_blocks)
+                    stale_end = self.stale_blocks(layer_group_id, lowest * tokens_per_block)[1]
+                    width = len(_live_blocks(sinks, stale_end, 0, end))
+                    if width > widest:
+                        widest, since = width, 0
+                    else:
+                        since += 1
+                    end += 1
+                    if end > (1 << 22):
+                        raise RuntimeError("probe at enqueue: no saturated window probe width")
+                # PROBE_ENQ_REWIND: the band below the main tail, at most F blocks.
+                layout[layer_group_id] = widest + self._pae_rewind
+            self._pae_layout = layout
+        return self._pae_layout
+
+    def _pae_window_flags(
+        self,
+        hashes: Sequence[bytes],
+        blocks: Dict[int, List[int]],
+        known: Dict[Tuple[int, int], int],
+    ) -> Optional[Dict[Tuple[int, int], int]]:
+        """(group, block) -> 1 if this rank's window page is stored, for ``blocks``; the ones not in ``known`` probed
+        in one call (group by group, block order: v3.1's call when ``known`` is empty). None if the probe failed."""
+        missing = {
+            layer_group_id: [
+                block for block in group_blocks if (layer_group_id, block) not in known
+            ]
+            for layer_group_id, group_blocks in blocks.items()
+        }
+        keys: List[str] = []
+        for layer_group_id, group_blocks in missing.items():
+            keys.extend(
+                _interleaved_keys(
+                    (self._namespaces[layer_group_id],), [hashes[b] for b in group_blocks]
+                )
+            )
+        present = self._probe(keys) if keys else []
+        if present is None:
+            return None
+        flags = iter(1 if status == 1 else 0 for status in present)
+        out: Dict[Tuple[int, int], int] = {}
+        for layer_group_id, group_blocks in blocks.items():
+            for block in group_blocks:
+                key = (layer_group_id, block)
+                out[key] = known[key] if key in known else next(flags)
+        return out
+
+    def _pae_one_round_run(
+        self,
+        namespaces: Sequence[KeyNamespace],
+        hashes: Sequence[bytes],
+        begin: int,
+        spec: Dict[Tuple[int, int], int],
+    ) -> Optional[int]:
+        """`PROBE_ENQ_ONE_ROUND_ENV`: the full-attention leading run from ``begin`` (as `_leading_run_staged`), with
+        the window keys a full hit reads riding on its first call; their answers land in ``spec``."""
+        n = len(hashes)
+        if begin >= n:
+            return n
+        spec_blocks = self._pae_main_blocks(n) if self._life_cycles else {}
+        spec_order = [(g, b) for g, group_blocks in spec_blocks.items() for b in group_blocks]
+        spec_keys: List[str] = []
+        for layer_group_id, group_blocks in spec_blocks.items():
+            spec_keys.extend(
+                _interleaved_keys(
+                    (self._namespaces[layer_group_id],), [hashes[b] for b in group_blocks]
+                )
+            )
+        pending = [spec_keys]
+        keys_per_block = len(namespaces)
+
+        def probe(blocks: List[int]) -> Optional[List[bool]]:
+            keys = _interleaved_keys(namespaces, [hashes[block] for block in blocks])
+            extra = pending.pop() if pending else []
+            present = self._probe(keys + extra)
+            if present is None:
+                return None
+            for key, status in zip(spec_order, present[len(keys) :]):
+                spec[key] = 1 if status == 1 else 0
+            present = present[: len(keys)]
+            return _blocks_complete(present, keys_per_block, self._probe_fast_parse)
+
+        if self._pae_one_round == 1:
+            return _leading_run_staged(n, begin, probe)
+        complete = probe(list(range(begin, n)))
+        if complete is None:
+            return None
+        return next((begin + i for i, ok in enumerate(complete) if not ok), n)
+
+    def _pae_window_complete_from_0(
+        self, blocks: Dict[int, List[int]], flag_of: Dict[Tuple[int, int], int], run: int
+    ) -> bool:
+        """Whether some candidate end of the main window search has a complete window on this rank, from block 0
+        (then every lookup's main search finds one and none falls back)."""
+        stored = {
+            g: {b for b in group_blocks if flag_of[(g, b)]} for g, group_blocks in blocks.items()
+        }
+        lowest = max(1, run - -(-self._lookup_rewind_tokens // self._addressing.tokens_per_block))
+        return any(
+            self._window_complete(stored, 0, candidate) for candidate in range(run, lowest - 1, -1)
+        )
+
+    def _pae_band_blocks(self, run: int) -> Tuple[Dict[int, List[int]], Dict[int, int]]:
+        """`PROBE_ENQ_REWIND_ENV`: per window group, the (at most F) blocks right below the main probe's tail for an
+        agreed run ending at ``run``, and the band's lowest block (with the sinks and the main tail, every block from
+        there to ``run`` is then probed)."""
+        tokens_per_block = self._addressing.tokens_per_block
+        lowest_end = max(1, run - -(-self._lookup_rewind_tokens // tokens_per_block))
+        band: Dict[int, List[int]] = {}
+        low: Dict[int, int] = {}
+        for layer_group_id in self._life_cycles:
+            sinks = self.sink_blocks(layer_group_id)
+            stale_end = self.stale_blocks(layer_group_id, lowest_end * tokens_per_block)[1]
+            tail_start = min(max(sinks, stale_end), run)
+            lo = max(min(sinks, run), tail_start - self._pae_rewind)
+            band[layer_group_id] = list(range(lo, tail_start))
+            low[layer_group_id] = lo
+        return band, low
+
+    def _pae_rewind_exact(
+        self, agreed: "_EnqAgreed", first_block: int, hit: PrefixHit, outcome: str
+    ) -> bool:
+        """After a window search that fell back below the main probe on agreed values: whether its answer is the
+        lookup's. Unprobed blocks were read as missing, so it is when every candidate end the search judged, from the
+        answer up (or every one, for a miss), reads only probed blocks, and the answer's stored run (its
+        ``window_present_from``) stops at a probed block or at ``first_block``."""
+        band_low = agreed.band_low
+        if band_low is None or outcome not in ("recovered", "window_miss"):
+            return False
+        lowest = first_block + (hit.blocks if outcome == "recovered" else 1)
+        history_length = lowest * self._addressing.tokens_per_block
+        for layer_group_id in self._life_cycles:
+            tail_from = max(
+                first_block,
+                self.sink_blocks(layer_group_id),
+                self.stale_blocks(layer_group_id, history_length)[1],
+            )
+            if tail_from < band_low.get(layer_group_id, 1 << 62):
+                return False
+        if outcome == "recovered":
+            for layer_group_id, present_from in hit.window_present_from.items():
+                if present_from > first_block and (present_from - 1) not in agreed.present.get(
+                    layer_group_id, {}
+                ):
+                    return False
+        return True
+
+    def _pae_main_blocks(self, end: int) -> Dict[int, List[int]]:
+        """The window blocks a lookup from block 0 whose agreed full-attention hit ends at ``end`` probes first."""
+        tokens_per_block = self._addressing.tokens_per_block
+        lowest_end = max(1, end - -(-self._lookup_rewind_tokens // tokens_per_block))
+        return {
+            layer_group_id: _live_blocks(
+                self.sink_blocks(layer_group_id),
+                self.stale_blocks(layer_group_id, lowest_end * tokens_per_block)[1],
+                0,
+                end,
+            )
+            for layer_group_id in self._life_cycles
+        }
+
+    def _pae_probe(self, entry: _EnqProbe) -> None:
+        """Background thread: this rank's probe of one enqueued prompt (never raises; a failure leaves ok = 0)."""
+        started = time.monotonic()
+        _PAE_THREAD.entry = entry  # `_probe` counts this probe's keys and store calls on it
+        try:
+            from .scheduler import _reuse_scope  # the scheduler module imports this one
+
+            scope = _reuse_scope(entry.request)
+            if scope is None or self._addressing is None:
+                return
+            # The request's int32 prompt array when the executor kept it (TRTLLM_CTX_TOKEN_ARRAY with HASH_FROM_ARRAY:
+            # no list conversion, the chain's array hashing); the keys are the same either way.
+            tokens = getattr(entry.request, "py_prompt_tokens_i32", None)
+            from_array = tokens is not None
+            if not from_array:
+                tokens = entry.request.get_tokens(0)
+            tokens_per_block = self._lookup_tokens_per_block
+            num_tokens = len(tokens)
+            last_block = (num_tokens - 1) // tokens_per_block
+            entry.num_tokens, entry.scope = num_tokens, scope
+            if last_block <= 0:
+                return
+            chain = BlockHashChain(tokens_per_block, scope=scope)
+            if from_array:
+                chain.extend_array(tokens)
+            else:
+                chain.extend(tokens)
+            # Kept for this rank's lookup of the request: the leader adopts it into its request state (for the saves
+            # too), a follower adopts it when the lookup falls back (no second hash); dropped once not needed.
+            with self._pae_chains_lock:
+                self._pae_chains[entry.request_id] = (scope, num_tokens, chain)
+                while len(self._pae_chains) > self._pae_max_chains:
+                    self._pae_chains.popitem(last=False)
+            hashes = chain.hashes[:last_block]
+            full_groups = tuple(g for g in self._peer_namespaces if g not in self._life_cycles)
+            if not full_groups:
+                return
+            start = self._pae_prompt_start(hashes) if self._pae_start else 0
+            namespaces = [self._namespaces[layer_group_id] for layer_group_id in full_groups]
+            # As `_leading_run`, with the lease-age guard, less the horizon the agreed answer may still be used over.
+            reuse = self._run_reuse
+            known = 0
+            if reuse is not None:
+                max_age = self._reuse_max_age()
+                max_age = (
+                    reuse._ttl if max_age is None else min(max_age, reuse._ttl)
+                ) - self._pae_horizon_s
+                if max_age > 0:
+                    known, _ = reuse.known(full_groups, hashes, max_age, (hashes[0], 0))
+            # With PROBE_ENQ_START, nothing below `start` is probed (or answered: see `cached_prefix_hit`).
+            begin = max(known, start)
+            spec: Dict[Tuple[int, int], int] = {}
+            if self._pae_one_round:
+                run = self._pae_one_round_run(namespaces, hashes, begin, spec)
+            else:
+                run = _leading_run_staged(
+                    len(hashes), begin, self._block_prober(namespaces, hashes)
+                )
+            if run is None:
+                return
+            entry.start = start
+            blocks = self._pae_main_blocks(run) if (self._life_cycles and run > 0) else {}
+            flag_of = self._pae_window_flags(hashes, blocks, spec)
+            if flag_of is None:
+                return
+            entry.main_counts = {
+                layer_group_id: len(group_blocks) for layer_group_id, group_blocks in blocks.items()
+            }
+            if (
+                self._pae_rewind
+                and blocks
+                and not self._pae_window_complete_from_0(blocks, flag_of, run)
+            ):
+                band, band_low = self._pae_band_blocks(run)
+                more = self._pae_window_flags(hashes, band, {**spec, **flag_of})
+                if more is None:
+                    return
+                flag_of.update(more)
+                blocks = {
+                    layer_group_id: blocks[layer_group_id] + band[layer_group_id]
+                    for layer_group_id in blocks
+                }
+                entry.band_low = band_low
+            entry.window_blocks = blocks
+            entry.flags = [
+                flag_of[(g, b)] for g, group_blocks in blocks.items() for b in group_blocks
+            ]
+            entry.run = int(run)
+            entry.ok = 1
+        except Exception as exc:  # noqa: BLE001 - a failed probe at enqueue only means the lookup runs as before
+            self._pae_stats["probe_errors"] += 1
+            if self._pae_stats["probe_errors"] <= 3:
+                logger.warning(
+                    f"mooncake-store rank {self._rank} probe at enqueue failed for request {entry.request_id} "
+                    f"(its lookup runs as before): {type(exc).__name__}: {exc}"
+                )
+        finally:
+            _PAE_THREAD.entry = None
+            entry.request = None  # nothing else of the request is needed once its prompt is hashed
+            entry.seconds = time.monotonic() - started
+
+    def _pae_prompt_start(self, hashes: Sequence[bytes]) -> int:
+        """`PROBE_ENQ_START_ENV`: where this rank starts probing ``hashes``, and record this prompt's end.
+
+        The end of the longest earlier prompt (in blocks) that ``hashes`` extends, among the last few probed with the
+        same block-0 hash, else 0. Only a heuristic of where the lookup will start (the device usually holds a session's
+        previous turn): any value is exact, since the ranks agree on the largest and nothing below it is answered.
+        """
+        if not hashes:
+            return 0
+        anchor, end = hashes[0], len(hashes)
+        start = 0
+        with self._pae_chains_lock:
+            ends = self._pae_ends.get(anchor)
+            if ends is None:
+                ends = self._pae_ends[anchor] = []
+                while len(self._pae_ends) > PROBE_ENQ_START_ANCHORS:
+                    self._pae_ends.popitem(last=False)
+            else:
+                self._pae_ends.move_to_end(anchor)
+            for previous_end, last_hash in ends:
+                if start < previous_end <= end and hashes[previous_end - 1] == last_hash:
+                    start = previous_end
+            ends[:] = [item for item in ends if item[0] != end][
+                -(PROBE_ENQ_STARTS_PER_ANCHOR - 1) :
+            ]
+            ends.append((end, hashes[end - 1]))
+        return start
+
+    @staticmethod
+    def _pae_hash(decisions: Sequence[Tuple[int, str, int]]) -> int:
+        """A 56-bit digest of a pass's (request, decision, tokens) list (fits an int64 allreduce slot)."""
+        import hashlib
+
+        digest = hashlib.blake2b(repr(list(decisions)).encode(), digest_size=7).digest()
+        return int.from_bytes(digest, "big")
+
+    def agree_store_probes(self, iteration: int) -> None:
+        """Executor thread, every TP rank, before the scheduling pass of ``iteration``: agree on all pending probes.
+
+        Waits for this rank's own probes of every request enqueued so far (the same ordered set on every rank), then
+        runs ONE allreduce(MIN) over [ok, run, -run, num_tokens, -num_tokens, window flags (fixed width)] per request.
+        A request's agreement is usable when every rank probed it (ok) with the same full-attention run and prompt.
+        """
+        if not self.probe_at_enqueue:
+            return
+        self._pae_k = iteration
+        stats = self._pae_stats
+        # Expiry is by iteration count only, so every rank drops the same entries.
+        agreed = self._pae_agreed
+        for request_id in [
+            rid for rid, a in agreed.items() if iteration - a.iteration > self._pae_k_valid
+        ]:
+            del agreed[request_id]
+            stats["expired"] += 1
+            with self._pae_chains_lock:
+                self._pae_chains.pop(request_id, None)
+        pending, self._pae_pending = self._pae_pending, []
+        decisions, self._pae_decisions = self._pae_decisions, []
+        if not pending and not self._pae_check:
+            return
+        waited = time.monotonic()
+        for entry in pending:
+            entry.future.result()
+        waited = time.monotonic() - waited
+        for entry in pending:  # their threads are done: the counts are final
+            stats["pae_keys"] += entry.keys
+            stats["pae_calls"] += entry.calls
+            stats["pae_rounds"] += entry.rounds
+        layout = self._pae_window_layout() if self._life_cycles else {}
+        width = sum(layout.values())
+        # PROBE_ENQ_START: one more slot, -start (its MIN is minus the largest start); PROBE_ENQ_REWIND: one more,
+        # whether this rank probed the band (its MIN: every rank did). Without them the v3.1 vector.
+        rewind = bool(self._pae_rewind)
+        head = 5 + int(self._pae_start) + int(rewind)
+        vector: List[int] = []
+        for entry in pending:
+            row = [entry.ok, entry.run, -entry.run, entry.num_tokens, -entry.num_tokens]
+            if self._pae_start:
+                row.append(-entry.start)
+            if rewind:
+                row.append(int(entry.band_low is not None))
+                stats["band_probes"] += int(entry.band_low is not None)
+            flags = [0] * width
+            if entry.ok:
+                offset = 0
+                index = 0
+                for layer_group_id, slots in layout.items():
+                    group_blocks = entry.window_blocks.get(layer_group_id, [])
+                    count = len(group_blocks)
+                    if count > slots:
+                        row[0] = (
+                            0  # cannot happen (the layout is the widest probe); never agree on it
+                        )
+                        break
+                    flags[offset : offset + count] = entry.flags[index : index + count]
+                    offset += slots
+                    index += count
+            vector.extend(row)
+            vector.extend(flags)
+        check = self._pae_hash(decisions) if self._pae_check else 0
+        if self._pae_check:
+            vector.extend([check, -check, len(pending), -len(pending)])
+        result = self._agree_min(vector) if vector else []
+        if self._pae_check:
+            tail = result[-4:]
+            if tail[0] != -tail[1] or tail[2] != -tail[3]:
+                stats["divergence"] += 1
+                logger.error(
+                    f"PROBE_ENQ_DIVERGENCE rank={self._rank} iteration={iteration} "
+                    f"previous-pass decisions differ across ranks (this rank: {len(decisions)} lookups)"
+                )
+        stride = head + width
+        for index, entry in enumerate(pending):
+            ok, run, neg_run, num_tokens, neg_tokens = result[index * stride : index * stride + 5]
+            start = -result[index * stride + 5] if self._pae_start else 0
+            has_band = rewind and result[index * stride + 5 + int(self._pae_start)] == 1
+            if (
+                ok != 1
+                or run != -neg_run
+                or num_tokens != -neg_tokens
+                or num_tokens != entry.num_tokens
+            ):
+                stats["not_agreed"] += 1
+                continue
+            flags = result[index * stride + head : (index + 1) * stride]
+            present: Dict[int, Dict[int, bool]] = {}
+            offset = 0
+            for layer_group_id, slots in layout.items():
+                group_blocks = entry.window_blocks.get(layer_group_id, [])
+                if rewind and not has_band:
+                    # Some rank probed no band: only the main blocks (the same on every rank) are agreed on.
+                    group_blocks = group_blocks[
+                        : entry.main_counts.get(layer_group_id, len(group_blocks))
+                    ]
+                present[layer_group_id] = {
+                    block: flags[offset + i] == 1 for i, block in enumerate(group_blocks)
+                }
+                offset += slots
+            band_low = dict(entry.band_low) if has_band else None
+            agreed[entry.request_id] = _EnqAgreed(
+                entry.iteration, run, num_tokens, entry.scope, present, start, band_low
+            )
+            agreed.move_to_end(entry.request_id)
+            stats["agreed"] += 1
+        while len(agreed) > PROBE_ENQ_MAX_AGREED:
+            agreed.popitem(last=False)
+        stats["passes"] += 1
+        stats["wait_s"] += waited
+        stats["wait_max_s"] = max(stats["wait_max_s"], waited)
+        stats["probe_s"] += sum(entry.seconds for entry in pending)
+        if int(stats["passes"]) % PROBE_ENQ_REPORT_EVERY == 0:
+            self._pae_report()
+
+    def _pae_report(self) -> None:
+        stats = self._pae_stats
+        passes = max(1.0, stats["passes"])
+        logger.info(
+            f"PROBE_ENQ rank={self._rank} passes={int(stats['passes'])} enqueued={int(stats['enqueued'])} "
+            f"agreed={int(stats['agreed'])} not_agreed={int(stats['not_agreed'])} expired={int(stats['expired'])} "
+            f"used={int(stats['used'])} used_miss={int(stats['used_miss'])} "
+            f"fallback={int(stats['fallback'])} (none {int(stats['fb_none'])}, expired {int(stats['fb_expired'])}, "
+            f"mismatch {int(stats['fb_mismatch'])}, past_run {int(stats['fb_past_run'])}, "
+            f"window {int(stats['fb_window'])}) probe_errors={int(stats['probe_errors'])} "
+            f"divergence={int(stats['divergence'])} PROBE_ENQ_WAIT mean_ms={stats['wait_s'] * 1e3 / passes:.2f} "
+            f"max_ms={stats['wait_max_s'] * 1e3:.2f} probe_ms_per_pass={stats['probe_s'] * 1e3 / passes:.2f} "
+            # v3.2 fields, after the v3.1 ones (parsers match up to probe_ms_per_pass): this rank's probe-at-enqueue
+            # threads only, run totals (keys built, batch_is_exist calls, probe rounds).
+            f"pae_keys={int(stats['pae_keys'])} pae_calls={int(stats['pae_calls'])} "
+            f"pae_rounds={int(stats['pae_rounds'])} fb_below_start={int(stats['fb_below_start'])} "
+            f"budget_skips={int(stats['budget_skips'])} "
+            # v3.3 (PROBE_ENQ_REWIND): requests whose probe covered the band, lookups it served, and lookups whose
+            # band answer depended on an unprobed block (counted in the window fallbacks too).
+            f"band_probes={int(stats['band_probes'])} rewind_served={int(stats['rewind_served'])} "
+            f"rewind_inexact={int(stats['rewind_inexact'])}"
+        )
+
+    def cached_prefix_hit(
+        self, request_id: int, first_block: int, num_tokens: int, scope
+    ) -> Optional[PrefixHit]:
+        """The lookup's answer from the agreed probe at enqueue, or None to look up as before (every rank alike).
+
+        Called by the leader's lookup and every follower's share at the same point, with the same arguments; every
+        branch reads agreed values and iteration counts only. Answers with the same window search a lookup runs, over
+        exactly the blocks that lookup would probe, so for an unchanged store the answer is the lookup's.
+        """
+        if not self.probe_at_enqueue or self._pae_k is None:
+            return None
+        stats = self._pae_stats
+        agreed = self._pae_agreed.get(request_id)
+        reason = None
+        hit: Optional[PrefixHit] = None
+        if agreed is None:
+            reason = "none"
+        elif self._pae_k - agreed.iteration > self._pae_k_valid:
+            reason = "expired"
+        elif agreed.num_tokens != num_tokens or agreed.scope != scope:
+            reason = "mismatch"
+        elif first_block < agreed.start:
+            # PROBE_ENQ_START: some rank did not probe below `start` (the device lost part of the previous turn).
+            reason = "below_start"
+        elif first_block == agreed.run:
+            # The agreed run from block 0 stops at this very block (the caller returned already when no candidate is
+            # left, so it is not the last): some rank misses it, so a lookup starting here finds no full-attention
+            # hit, exactly as the probe would. The common multi-turn case: the device holds the previous turn and the
+            # store holds the same prefix, both ending where the new turn starts.
+            hit = PrefixHit(0)
+            self._diag_last = ("fa_miss", 0, 0)
+        elif first_block > agreed.run:
+            # Past the first block some rank misses: what the store holds beyond it is unknown, so look it up.
+            reason = "past_run"
+        elif not self._life_cycles:
+            hit = PrefixHit(agreed.run - first_block)
+            self._diag_last = ("full", agreed.run - first_block, agreed.run - first_block)
+        else:
+            fell_back = []
+
+            def stored_for(blocks_by_group, phase, end):
+                if phase != "main":
+                    if agreed.band_low is None:
+                        raise _EnqUnavailable()
+                    # PROBE_ENQ_REWIND: an unprobed block reads as missing; `_pae_rewind_exact` then checks that the
+                    # answer did not depend on one.
+                    fell_back.append(phase)
+                    return {
+                        layer_group_id: {
+                            b
+                            for b in blocks
+                            if agreed.present.get(layer_group_id, {}).get(b, False)
+                        }
+                        for layer_group_id, blocks in blocks_by_group.items()
+                    }
+                stored: Dict[int, Set[int]] = {}
+                for layer_group_id, blocks in blocks_by_group.items():
+                    known = agreed.present.get(layer_group_id, {})
+                    if any(block not in known for block in blocks):
+                        raise _EnqUnavailable()
+                    stored[layer_group_id] = {block for block in blocks if known[block]}
+                return stored
+
+            try:
+                window_hit, outcome, fa_end = self._window_search(
+                    first_block, agreed.run - first_block, self._lookup_rewind_tokens, stored_for
+                )
+            except _EnqUnavailable:
+                reason = "window"
+            else:
+                if fell_back and not self._pae_rewind_exact(
+                    agreed, first_block, window_hit, outcome
+                ):
+                    stats["rewind_inexact"] += 1
+                    reason = "window"
+                    window_hit = None
+                elif fell_back:
+                    stats["rewind_served"] += 1
+            if reason is None and window_hit is not None:
+                if self._window_keep > 0:
+                    window_hit = dataclasses.replace(
+                        window_hit, full_blocks=max(window_hit.blocks, fa_end - first_block)
+                    )
+                self._diag_last = (outcome, int(fa_end - first_block), int(window_hit.blocks))
+                hit = window_hit
+        if hit is None:
+            stats["fallback"] += 1
+            stats["fb_" + reason] += 1
+            decision = (request_id, "fallback:" + reason, 0)
+        else:
+            stats["used" if hit.blocks else "used_miss"] += 1
+            decision = (request_id, "cached", int(hit.blocks))
+            if self._rank != 0:
+                # A follower answered without a chain; the leader took its own already (request state).
+                with self._pae_chains_lock:
+                    self._pae_chains.pop(request_id, None)
+            if hit.blocks:
+                self._pae_served[request_id] = None
+                self._pae_served.move_to_end(request_id)
+                while len(self._pae_served) > PROBE_ENQ_MAX_AGREED:
+                    self._pae_served.popitem(last=False)
+        if self._pae_check:
+            self._pae_decisions.append(decision)
+        return hit
+
+    def take_enqueue_chain(
+        self, request_id: int, scope, num_tokens: int
+    ) -> Optional[BlockHashChain]:
+        """The hash chain the probe at enqueue built for this prompt (taken once), or None."""
+        if not self.probe_at_enqueue:
+            return None
+        with self._pae_chains_lock:
+            entry = self._pae_chains.pop(request_id, None)
+        if entry is None:
+            return None
+        chain_scope, chain_tokens, chain = entry
+        if chain_scope != scope or chain_tokens != num_tokens:
+            return None
+        return chain
+
+    def _pae_note_stale(self, transfers: Sequence[RequestTransfers], why: str) -> None:
+        """Log PROBE_ENQ_STALE_FAIL before a fatal load error of a request whose lookup was served at enqueue."""
+        if not self.probe_at_enqueue:
+            return
+        served = [t.request_id for t in transfers if t.request_id in self._pae_served]
+        if served:
+            logger.error(f"PROBE_ENQ_STALE_FAIL rank={self._rank} requests={served} why={why}")
+
+    def follow_prefix_lookup(self, request, num_computed_tokens: int) -> int:
         """A non-leader rank's share of the leader's lookup, for `rank_local_lookup`.
 
         Mirrors `MooncakeStoreConnectorScheduler._lookup` up to the store probe, so this rank joins the probe's
-        allreduce exactly when the leader does and with the same candidate blocks. The answer is the leader's to
-        give: it arrives through the broadcast that follows, so nothing is returned here.
+        allreduce exactly when the leader does and with the same candidate blocks.
+
+        Returns:
+            The tokens the leader offers for this lookup: the agreed hit times the block size, which every rank
+            computes alike, or 0 where the leader's lookup ends without one. The broadcast that follows carries the
+            leader's own answer unless `local_lookup_answer` is on.
         """
         if not self._rank_local_lookup:
-            return
+            return 0
         # Imported here: the scheduler module imports this one.
-        from .scheduler import _reuse_scope
+        from .scheduler import _reuse_scope, lease_skip_lookup
+
+        if lease_skip_lookup(request):
+            # The leader skips this request's probe too (same rank-symmetric test), so there is no allreduce to join.
+            return 0
 
         scope = _reuse_scope(request)
         if scope is None:
-            return
-        tokens = request.get_tokens(0)
-        chain = self._follower_chain(request.request_id, scope, tokens)
+            return 0
+        if self.probe_at_enqueue:
+            # The leader's early returns, then its answer from the agreed probe at enqueue when there is one: no chain,
+            # no probe, no collective on this rank either.
+            num_tokens = int(request.get_num_tokens(0))
+            tokens_per_block = self._lookup_tokens_per_block
+            if num_computed_tokens % tokens_per_block:
+                return 0
+            first_block = num_computed_tokens // tokens_per_block
+            if (num_tokens - 1) // tokens_per_block <= first_block:
+                return 0
+            cached = self.cached_prefix_hit(request.request_id, first_block, num_tokens, scope)
+            if cached is not None:
+                return int(cached.blocks) * tokens_per_block
+        chain, num_tokens = None, None
+        if self._prefetch_n > 0 and request.request_id not in self._follower_chains:
+            num_tokens = int(request.get_num_tokens(0))
+            chain = self.take_prefetched_chain(request.request_id, scope, num_tokens)
+        if (
+            chain is None
+            and self.probe_at_enqueue
+            and request.request_id not in self._follower_chains
+        ):
+            # Probe at enqueue fell back: adopt the chain its probe built instead of hashing the prompt again.
+            num_tokens = int(request.get_num_tokens(0))
+            chain = self.take_enqueue_chain(request.request_id, scope, num_tokens)
+        if chain is not None:
+            self._follower_chains[request.request_id] = (scope, chain)
+            self._follower_chains.move_to_end(request.request_id)
+            while len(self._follower_chains) > RANK_LOCAL_CHAIN_CACHE_SIZE:
+                self._follower_chains.popitem(last=False)
+        else:
+            tokens = request.get_tokens(0)
+            num_tokens = len(tokens)
+            chain = self._follower_chain(request.request_id, scope, tokens)
         tokens_per_block = self._lookup_tokens_per_block
         if num_computed_tokens % tokens_per_block:
-            return
+            return 0
         first_block = num_computed_tokens // tokens_per_block
-        last_block = (len(tokens) - 1) // tokens_per_block
+        last_block = (num_tokens - 1) // tokens_per_block
         candidates = chain.hashes[first_block:last_block]
         if not candidates:
-            return
+            return 0
+        # The leader offers `hit blocks x tokens_per_block` (its `_lookup` and `reserve_prefix` /
+        # `get_num_new_matched_tokens`), from the same agreed hit this rank's collective share returns.
         if self.windowed_group_ids:
-            self.find_prefix_hit(candidates, first_block, self._lookup_rewind_tokens)
+            hit_blocks = self.find_prefix_hit(
+                candidates, first_block, self._lookup_rewind_tokens, anchor=chain.hashes[0]
+            ).blocks
         else:
-            self.count_prefix_hit(candidates)
+            hit_blocks = self.count_prefix_hit(
+                candidates, anchor=chain.hashes[0], first_block=first_block
+            )
+        return int(hit_blocks) * tokens_per_block
 
     def _follower_chain(self, request_id: int, scope, tokens: Sequence[int]) -> BlockHashChain:
         """The hash chain of `tokens`, kept per request across a follower's lookups, as the leader keeps its own."""
@@ -1350,15 +3193,90 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             chains.popitem(last=False)
         return chain
 
+    @property
+    def wants_lookup_anchor(self) -> bool:
+        """Whether lookups should pass the prompt's block 0 hash (lease-bounded lookup reuse needs the reuse cache)."""
+        return self._run_reuse is not None
+
+    def _set_lookup_anchor(
+        self, block_hashes: Sequence[bytes], first_block: int, anchor: Optional[bytes]
+    ) -> None:
+        """Remember this lookup's anchor: block 0's chain hash (``block_hashes[0]`` itself when it is block 0)."""
+        if not block_hashes or self._run_reuse is None:
+            self._lookup_anchor = None
+            return
+        if first_block == 0:
+            anchor = block_hashes[0]
+        self._lookup_anchor = (
+            None if anchor is None else (anchor, first_block, block_hashes[0], len(block_hashes))
+        )
+
     def _agree_min(self, values: List[int]) -> List[int]:
         """Elementwise minimum of `values` over every rank (collective)."""
         reducer = self._lookup_reducer
         if reducer is None:
             reducer = self._lookup_reducer = _mpi_min_reducer()
-        return reducer(values)
+        with collective_watch("lookup_allreduce", length=len(values)):
+            if not getattr(self, "_skew_stats", False):
+                return reducer(values)
+            started = time.monotonic()
+            try:
+                return reducer(values)
+            finally:
+                self._skew[1] += time.monotonic() - started
+                self._skew[3] += 1
+
+    def agree_lookup_entry(self, request, num_computed_tokens: int, kind: str) -> bool:
+        """`LOOKUP_ENTRY_CHECK_ENV`: whether every rank looks up the same thing (collective when the check is on).
+
+        Every rank calls this for every lookup, before any early return of the leader's ``_lookup`` or this rank's
+        ``follow_prefix_lookup``. True (and no collective) with the check off.
+        """
+        if not getattr(self, "_entry_check", False):
+            return True
+        from .scheduler import (  # the scheduler module imports this one
+            _reuse_scope,
+            lease_skip_lookup,
+        )
+
+        scope = _reuse_scope(request)
+        digest = int.from_bytes(
+            hashlib.blake2b(repr(scope).encode(), digest_size=7).digest(), "big"
+        )
+        local = [
+            int(request.request_id),
+            int(num_computed_tokens),
+            _prompt_token_count(request),
+            int(bool(lease_skip_lookup(request))),
+            digest,
+            _LOOKUP_ENTRY_KINDS.get(kind, 3),
+        ]
+        agreed = self._agree_min([x for value in local for x in (value, -value)])
+        lows, highs = agreed[0::2], [-x for x in agreed[1::2]]
+        counts = self._entry_check_counts
+        counts[0] += 1
+        same = lows == highs
+        if not same:
+            counts[1] += 1
+            differ = [
+                name for name, low, high in zip(LOOKUP_ENTRY_FIELDS, lows, highs) if low != high
+            ]
+            logger.error(
+                f"LOOKUP_ENTRY_DIVERGENCE rank={self._rank} kind={kind} request={local[0]} differ={differ} "
+                f"local={dict(zip(LOOKUP_ENTRY_FIELDS, local))} min={lows} max={highs}"
+            )
+        if counts[0] == 1 or counts[0] % LOOKUP_ENTRY_REPORT_EVERY == 0 or not same:
+            logger.info(
+                f"LOOKUP_ENTRY_CHECK rank={self._rank} checked={counts[0]} diverged={counts[1]}"
+            )
+        return same
 
     def find_prefix_hit(
-        self, block_hashes: Sequence[bytes], first_block: int, rewind_tokens: int = 0
+        self,
+        block_hashes: Sequence[bytes],
+        first_block: int,
+        rewind_tokens: int = 0,
+        anchor: Optional[bytes] = None,
     ) -> PrefixHit:
         """The longest stored prefix a request can resume from, windows included.
 
@@ -1389,7 +3307,13 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         started = time.monotonic()
         keys, calls = self._probe_keys, self._probe_calls
         reused = self._run_reuse.reused_blocks if self._run_reuse is not None else 0
-        hit, outcome, fa_end = self._find_prefix_hit(block_hashes, first_block, rewind_tokens)
+        self._set_lookup_anchor(block_hashes, first_block, anchor)
+        try:
+            hit, outcome, fa_end = self._find_prefix_hit(block_hashes, first_block, rewind_tokens)
+        finally:
+            self._lookup_anchor = None
+        # The last lookup's outcome, for the scheduler's `[MCLK]` line (TRTLLM_MC_LOOKUP_LOG; logging only).
+        self._diag_last = (outcome, int(fa_end - first_block), int(hit.blocks))
         if self._window_keep > 0:
             # Window retirement: tell the scheduler how far the store holds full attention (see `store_held`).
             hit = dataclasses.replace(hit, full_blocks=max(hit.blocks, fa_end - first_block))
@@ -1405,6 +3329,16 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 - reused,
             )
             if report:
+                if self._prefetch_n > 0:
+                    report = f"{report}; {self.prefetch_summary()}"
+                if getattr(self, "_skew_stats", False):
+                    probe_s, agree_s, probes, agrees = self._skew
+                    report = (
+                        f"{report}; rank {self._rank} probe wall {probe_s * 1e3 / max(1, probes):.1f} ms/probe "
+                        f"({probes} probes), allreduce wait {agree_s * 1e3 / max(1, agrees):.1f} ms/allreduce "
+                        f"({agrees})"
+                    )
+                    self._skew = [0.0, 0.0, 0, 0]
                 logger.info(f"mooncake-store rank {self._rank} lookups: {report}")
         return hit
 
@@ -1415,10 +3349,41 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         if not block_hashes or self._addressing is None:
             return PrefixHit(0), "fa_miss", first_block
         full_groups = tuple(g for g in self._peer_namespaces if g not in self._life_cycles)
-        hit = self._count_leading(block_hashes, full_groups) if full_groups else len(block_hashes)
+        pre = None
+        if (
+            getattr(self, "_one_round", False)
+            and self._rank_local_lookup
+            and self._life_cycles
+            and full_groups
+        ):
+            pre = self._one_round_probe(block_hashes, first_block, rewind_tokens, full_groups)
+            hit = pre[0]
+        else:
+            hit = (
+                self._count_leading(block_hashes, full_groups) if full_groups else len(block_hashes)
+            )
         if not self._life_cycles or hit == 0:
             return PrefixHit(hit), ("full" if hit else "fa_miss"), first_block + hit
 
+        def stored_for(
+            blocks_by_group: Dict[int, List[int]], phase: str, end: int
+        ) -> Optional[Dict[int, Set[int]]]:
+            if phase == "main" and pre is not None and pre[2] == end:
+                # One-round lookup: the agreed window answers already cover exactly these blocks.
+                return pre[1]
+            return self._probe_window_blocks(block_hashes, first_block, blocks_by_group)
+
+        return self._window_search(first_block, hit, rewind_tokens, stored_for)
+
+    def _window_search(
+        self, first_block: int, hit: int, rewind_tokens: int, stored_for
+    ) -> Tuple[PrefixHit, str, int]:
+        """The window part of `_find_prefix_hit`, after the agreed full-attention hit of ``hit`` blocks (> 0).
+
+        ``stored_for(blocks_by_group, phase, end)`` answers which of the given window-group blocks every rank holds
+        (None if the probe failed): ``phase`` is "main" for the blocks every candidate end reads, "fallback" for the
+        blocks below them. `_find_prefix_hit` probes the store; probe at enqueue answers from its agreed flags.
+        """
         tokens_per_block = self._addressing.tokens_per_block
         end = first_block + hit
         # The search for a stored prompt end goes back at most `rewind_tokens`;
@@ -1433,7 +3398,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             probed[layer_group_id] = _live_blocks(
                 self.sink_blocks(layer_group_id), stale_end, first_block, end
             )
-        stored = self._probe_window_blocks(block_hashes, first_block, probed)
+        stored = stored_for(probed, "main", end)
         if stored is None:
             return PrefixHit(0), "window_miss", end
 
@@ -1455,7 +3420,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             low = max(first_block, self.sink_blocks(layer_group_id))
             first_probed = next((b for b in blocks if b >= low), end)
             below[layer_group_id] = list(range(low, first_probed))
-        more = self._probe_window_blocks(block_hashes, first_block, below)
+        more = stored_for(below, "fallback", end)
         if more is None:
             return PrefixHit(0), "window_miss", end
         for layer_group_id, blocks in more.items():
@@ -1493,6 +3458,75 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                     end,
                 )
         return PrefixHit(0), "window_miss", end
+
+    def _one_round_probe(
+        self,
+        block_hashes: Sequence[bytes],
+        first_block: int,
+        rewind_tokens: int,
+        full_groups: Tuple[int, ...],
+    ) -> Tuple[int, Optional[Dict[int, Set[int]]], int]:
+        """`LOOKUP_ONE_ROUND_ENV`: (agreed full-attention hit, agreed window blocks for a full hit, that full end).
+
+        Collective, rank-local: every rank probes its own full-attention keys (from what the reuse cache confirmed)
+        and the window keys a hit of every candidate would read, in one probe, then one allreduce(MIN) of
+        [probe answered, leading run, window flags...]. The window answers are only meaningful when the agreed hit
+        is the full candidate range; the caller checks that. A failed probe on any rank yields a hit of 0.
+        """
+        tokens_per_block = self._addressing.tokens_per_block
+        n = len(block_hashes)
+        end_spec = first_block + n
+        lowest_spec = max(first_block + 1, end_spec - -(-rewind_tokens // tokens_per_block))
+        spec: Dict[int, List[int]] = {}
+        for layer_group_id in self._life_cycles:
+            _, stale_end = self.stale_blocks(layer_group_id, lowest_spec * tokens_per_block)
+            spec[layer_group_id] = _live_blocks(
+                self.sink_blocks(layer_group_id), stale_end, first_block, end_spec
+            )
+        groups = tuple(full_groups)
+        reuse = self._run_reuse
+        # The lease-age guard, as `_leading_run`: a confirmation older than the master's lease allows is probed again.
+        known, confirmed = (
+            reuse.known(groups, block_hashes, self._reuse_max_age())
+            if reuse is not None
+            else (0, 0.0)
+        )
+        fa_namespaces = [self._namespaces[layer_group_id] for layer_group_id in groups]
+        fa_keys = _interleaved_keys(fa_namespaces, block_hashes[known:]) if known < n else []
+        window_keys: List[str] = []
+        for layer_group_id, blocks in spec.items():
+            window_keys.extend(
+                _interleaved_keys(
+                    (self._namespaces[layer_group_id],),
+                    [block_hashes[block - first_block] for block in blocks],
+                )
+            )
+        present = self._probe(fa_keys + window_keys) if (fa_keys or window_keys) else []
+        flags = [0, 0] + [0] * len(window_keys)
+        if present is not None:
+            flags[0] = 1
+            fa_present = present[: len(fa_keys)]
+            first_miss = next(
+                (i for i, status in enumerate(fa_present) if status != 1), len(fa_present)
+            )
+            local = known + first_miss // max(1, len(fa_namespaces))
+            flags[1] = local
+            for index, status in enumerate(present[len(fa_keys) :]):
+                flags[2 + index] = 1 if status == 1 else 0
+            if reuse is not None and local > 0:
+                reuse.record(groups, block_hashes, local, confirmed)
+        agreed = self._agree_min(flags)
+        if agreed[0] != 1:
+            return 0, None, end_spec
+        stored: Dict[int, Set[int]] = {}
+        index = 2
+        for layer_group_id, blocks in spec.items():
+            stored[layer_group_id] = set()
+            for block in blocks:
+                if agreed[index] == 1:
+                    stored[layer_group_id].add(block)
+                index += 1
+        return int(agreed[1]), stored, end_spec
 
     def _probe_window_blocks(
         self, block_hashes: Sequence[bytes], first_block: int, blocks_by_group: Dict[int, List[int]]
@@ -1538,7 +3572,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                     [block_hashes[block - first_block] for block in blocks],
                 )
             )
-        present = self._probe(keys) if keys else []
+        present = self._probe_with_prefetched(keys) if keys else []
         # Slot 0 says whether the probe answered; then one flag per block, in `blocks_by_group` order.
         flags = [0] * (1 + len(keys))
         if present is not None:
@@ -1606,6 +3640,33 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         ]
         return self._leading_run(namespaces, group_ids, block_hashes)
 
+    def _reuse_max_age(self) -> Optional[float]:
+        """Lease-age guard at lookup: the oldest confirmation this lookup may reuse, or None without a lease knob.
+
+        lease - margin - (the oldest queued load's wait + (queued loads + 1) x the recent longest load): a reused
+        confirmation is then still under the master's lease when this lookup's load reads its pages, even if that
+        load waits behind every load queued now.
+        """
+        lease = self._lookup_lease_s
+        if lease is None:
+            return None
+        now = time.monotonic()
+        with self._load_lock:
+            pending = len(self._load_pending_at)
+            oldest = now - self._load_pending_at[0] if pending else 0.0
+            busy = max(self._load_busy_recent) if self._load_busy_recent else 0.0
+        return lease - LOOKUP_LEASE_MARGIN_S - (oldest + (pending + 1) * busy)
+
+    def _anchor_for(self, block_hashes: Sequence[bytes]) -> Optional[Tuple[bytes, int]]:
+        """(block 0's chain hash, ordinal of ``block_hashes[0]``) when ``block_hashes`` is this lookup's candidates."""
+        ctx = self._lookup_anchor
+        if ctx is None or not block_hashes:
+            return None
+        anchor, first_block, first_hash, length = ctx
+        if block_hashes[0] != first_hash or len(block_hashes) != length:
+            return None
+        return anchor, first_block
+
     def _leading_run(
         self,
         namespaces: Sequence[KeyNamespace],
@@ -1632,7 +3693,12 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
 
         # Staged lookup / lookup reuse: the same answer, the first block any rank or group misses, from fewer keys.
         groups = tuple(group_ids)
-        known, confirmed = reuse.known(groups, block_hashes) if reuse is not None else (0, 0.0)
+        anchor = self._anchor_for(block_hashes)
+        known, confirmed = (
+            reuse.known(groups, block_hashes, self._reuse_max_age(), anchor)
+            if reuse is not None
+            else (0, 0.0)
+        )
         if self._lookup_staged:
             run = _leading_run_staged(
                 len(block_hashes), known, self._block_prober(namespaces, block_hashes)
@@ -1642,7 +3708,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         if run is None:
             return 0
         if reuse is not None:
-            reuse.record(groups, block_hashes, run, confirmed)
+            reuse.record(groups, block_hashes, run, confirmed, anchor)
         return run
 
     def _block_prober(self, namespaces: Sequence[KeyNamespace], block_hashes: Sequence[bytes]):
@@ -1655,10 +3721,9 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             )
             if present is None:
                 return None
-            return [
-                all(status == 1 for status in present[index : index + keys_per_block])
-                for index in range(0, len(present), keys_per_block)
-            ]
+            return _blocks_complete(
+                present, keys_per_block, getattr(self, "_probe_fast_parse", False)
+            )
 
         return probe
 
@@ -1683,11 +3748,31 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         """
         self._probe_keys += len(keys)
         self._probe_calls += 1
+        pae_entry = getattr(_PAE_THREAD, "entry", None)
+        if pae_entry is not None:
+            # A probe-at-enqueue thread: counted on its own task (exact; `_probe_keys` also sees the executor's).
+            pae_entry.keys += len(keys)
+            pae_entry.rounds += 1
+        if getattr(self, "_skew_stats", False) and not threading.current_thread().name.startswith(
+            "mooncake-store-prefetch"
+        ):
+            started = time.monotonic()
+            try:
+                return self._probe_inner(keys)
+            finally:
+                self._skew[0] += time.monotonic() - started
+                self._skew[2] += 1
+        return self._probe_inner(keys)
+
+    def _probe_inner(self, keys: List[str]) -> Optional[List[int]]:
         chunk = self._probe_chunk
         if self._probe_pool is None or chunk <= 0 or len(keys) <= chunk:
             chunks = [keys]
         else:
             chunks = [keys[start : start + chunk] for start in range(0, len(keys), chunk)]
+        pae_entry = getattr(_PAE_THREAD, "entry", None)
+        if pae_entry is not None:
+            pae_entry.calls += len(chunks)
         try:
             if len(chunks) == 1:
                 answers = [self._store.batch_is_exist(chunks[0])]
@@ -1788,9 +3873,11 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 event = torch.cuda.Event()
                 event.record(handoff_stream)
                 ready.append(event)
-        self._load_queue.put(
-            (prefix_load.reservation_id, prefix_load.transfers, ready, time.monotonic())
-        )
+        queued_at = time.monotonic()
+        if self._lookup_lease_s is not None:
+            with self._load_lock:
+                self._load_pending_at.append(queued_at)
+        self._load_queue.put((prefix_load.reservation_id, prefix_load.transfers, ready, queued_at))
 
     def _handoff_streams(self, stream) -> List:
         """The streams a hand-off records its events on: `stream` and the execution stream, once each."""
@@ -1883,6 +3970,12 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
 
     # ---- PGFIX_FAST_ENV: slot lookups by block ordinal, in bulk ----
 
+    def _localize_cols_note(self) -> str:
+        """LOCALIZE_COLUMNS_ENV: the statistics line's note on entries localized from the wire columns ("" when off)."""
+        if not _LOCALIZE_COLUMNS:
+            return ""
+        return f" ({self._localize_col_entries} entries from wire columns)"
+
     def _pgfix_lookup_fn(self, resolve):
         """The KV cache manager's by-ordinal slot lookup when PGFIX_FAST_ENV is on and the full query is bound too."""
         if not getattr(self, "_pgfix_fast", 0) or resolve is None:
@@ -1948,7 +4041,18 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             pages = entry.pages
             if not pages:
                 return RequestTransfers(entry.request_id, [])
-            ordinals, groups, listed = self._page_columns(pages)
+            # LOCALIZE_COLUMNS_ENV: the columns the wire decode kept for exactly this page list, else read from the
+            # pages.
+            wire = getattr(entry, "_wire_cols", None) if _LOCALIZE_COLUMNS else None
+            if (
+                wire is not None
+                and getattr(entry, "_wire_pages", None) is pages
+                and len(wire[0]) == len(pages)
+            ):
+                ordinals, groups, listed = wire
+                self._localize_col_entries += 1
+            else:
+                ordinals, groups, listed = self._page_columns(pages)
             tagged = ordinals >= 0
             local = self._lookup_local_slots(lookup, entry.request_id, ordinals, groups, tagged)
             missing = tagged & (local < 0)
@@ -2105,6 +4209,10 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             if item is None:
                 return
             reservation_id, transfers, ready, queued_at = item
+            if self._lookup_lease_s is not None:
+                with self._load_lock:
+                    if self._load_pending_at:
+                        self._load_pending_at.popleft()
             gate_note = ""
             if self._launch_gate is not None:
                 _gate_t0 = time.monotonic()
@@ -2118,7 +4226,12 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                         stream.wait_event(event)
                     else:
                         event.synchronize()
-                loaded_bytes = self._load_pages([transfers], staging, handle)
+                loaded_bytes = self._load_pages(
+                    [transfers],
+                    staging,
+                    handle,
+                    reprobe=self._lease_expiring(time.monotonic() - queued_at),
+                )
             except Exception as exc:
                 # Thread boundary: the executor thread raises it on its next
                 # call, rather than leaving the request parked forever.
@@ -2139,6 +4252,9 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                     f"wait={began - queued_at:.4f} load={time.monotonic() - began:.4f} done={time.time():.3f} "
                     f"queued={self._load_queue.qsize()}{gate_note}"
                 )
+            if self._lookup_lease_s is not None:
+                with self._load_lock:
+                    self._load_busy_recent.append(time.monotonic() - began)
             report = stats.add(
                 len(transfers.pages), loaded_bytes, began - queued_at, time.monotonic() - began
             )
@@ -2146,10 +4262,98 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 logger.info(
                     f"mooncake-store rank {self._rank} loader {index}: {report}, "
                     f"{self._load_queue.qsize()} queued"
+                    + (
+                        f", lease re-probes {self._lease_reprobes}"
+                        if self._lookup_lease_s is not None
+                        else ""
+                    )
+                    + (
+                        f", load retries {self._load_retries} over {self._load_retried_batches} batches"
+                        if self._load_retry_s > 0
+                        else ""
+                    )
                 )
 
+    def _get_batch(self, batch_keys, target_addresses, target_sizes) -> Tuple[List, List[str]]:
+        """One batch_get, retried on transient failures under `LOAD_RETRY_S_ENV`. Returns (results, failed keys)."""
+        deadline = None
+        attempt = 0
+        while True:
+            try:
+                results = self._store.batch_get_into_multi_buffers(
+                    list(batch_keys), target_addresses, target_sizes
+                )
+            except (
+                Exception
+            ) as exc:  # a client-side RPC error surfaces as an exception on some paths
+                if self._load_retry_s <= 0:
+                    raise
+                results, error = [], exc
+            else:
+                error = None
+            failed = [
+                key
+                for key, result in zip(batch_keys, results)
+                if not isinstance(result, int) or result < 0
+            ]
+            if error is None and not failed and len(results) == len(batch_keys):
+                if attempt:
+                    logger.warning(
+                        f"mooncake-store rank {self._rank}: load batch of {len(batch_keys)} pages landed after "
+                        f"{attempt} retr{'y' if attempt == 1 else 'ies'} ({LOAD_RETRY_S_ENV})"
+                    )
+                return results, failed
+            if self._load_retry_s <= 0:
+                return results, failed
+            if error is not None or len(results) != len(batch_keys):
+                failed = list(batch_keys)
+            now = time.monotonic()
+            if deadline is None:
+                deadline = now + self._load_retry_s
+                self._load_retried_batches += 1
+            # A definite miss (the key is not in the pool) fails at once; the probe also re-grants the lease of the
+            # keys that are there. A failed probe (master still unresponsive) leaves it open until the deadline.
+            try:
+                present = self._store.batch_is_exist(list(failed))
+            except Exception:
+                present = None
+            if (
+                present is not None
+                and len(present) == len(failed)
+                and any(status == 0 for status in present)
+            ):
+                missing = [key for key, status in zip(failed, present) if status == 0]
+                raise RuntimeError(
+                    f"mooncake-store: {len(missing)} of {len(batch_keys)} pages are not in the pool at load time "
+                    f"(definite miss after a failed batch_get); the affected KV slots were already reported as "
+                    f"computed. First: {missing[:1]}"
+                )
+            if now >= deadline:
+                return results, failed
+            wait = LOAD_RETRY_BACKOFF_S[min(attempt, len(LOAD_RETRY_BACKOFF_S) - 1)]
+            if attempt == 0:
+                logger.warning(
+                    f"mooncake-store rank {self._rank}: batch_get failed for {len(failed)} of {len(batch_keys)} "
+                    f"pages ({'exception ' + type(error).__name__ if error is not None else 'error codes'}); the store "
+                    f"still holds them (probe {'ok' if present is not None else 'failed'}), retrying for up to "
+                    f"{self._load_retry_s:g} s ({LOAD_RETRY_S_ENV})"
+                )
+            attempt += 1
+            self._load_retries += 1
+            time.sleep(min(wait, max(0.0, deadline - now)))
+
+    def _lease_expiring(self, waited: float) -> bool:
+        """Lease-age guard at load: could a reused confirmation behind this load reach the master's lease?"""
+        if self._lookup_lease_s is None or self._run_reuse is None:
+            return False
+        return self._run_reuse._ttl + waited + 1.0 >= self._lookup_lease_s - 1.0
+
     def _load_pages(
-        self, transfers: Sequence[RequestTransfers], staging: Optional[HostStagingPool], handle: int
+        self,
+        transfers: Sequence[RequestTransfers],
+        staging: Optional[HostStagingPool],
+        handle: int,
+        reprobe: bool = False,
     ) -> int:
         """Fetch pages batch by batch and land them on the device before returning.
 
@@ -2159,9 +4363,30 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         Returns:
             The bytes loaded.
         """
+        if (
+            getattr(self, "_load_vec", False)
+            and staging is not None
+            and handle != 0
+            and self._page_digest is None
+        ):
+            loaded = self._load_pages_vec(transfers, staging, handle, reprobe)
+            if loaded is not None:
+                return loaded
         keys, addresses, sizes, total_pages = self._resolve(transfers)
         if not keys:
             return 0
+        if reprobe:
+            # Lease-age guard at load: ask again (re-granting the lease) before reading; a key gone by now fails the
+            # load as a missing page always does (fail-stop), never a silent wrong answer.
+            present = self._store.batch_is_exist(list(keys))
+            self._lease_reprobes += 1
+            gone = [key for key, status in zip(keys, present) if status != 1]
+            if gone or len(present) != len(keys):
+                self._pae_note_stale(transfers, "lease-age re-probe")
+                raise RuntimeError(
+                    f"mooncake-store: {len(gone)} of {len(keys)} pages left the pool before their load "
+                    f"(lease-age guard re-probe); first: {gone[:1]}"
+                )
 
         for batch in zip(
             _batched(keys, self._batch_size),
@@ -2173,18 +4398,12 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 target_addresses, target_sizes = list(batch_addresses), list(batch_sizes)
             else:
                 target_addresses, target_sizes = describe_batch_for_get(staging, batch_sizes)
-            results = self._store.batch_get_into_multi_buffers(
-                list(batch_keys), target_addresses, target_sizes
-            )
-            failed = [
-                key
-                for key, result in zip(batch_keys, results)
-                if not isinstance(result, int) or result < 0
-            ]
+            results, failed = self._get_batch(batch_keys, target_addresses, target_sizes)
             if failed or len(results) != len(batch_keys):
                 # The runtime already counted these tokens as computed, so a
                 # partial load would leave the forward pass reading
                 # uninitialized KV and silently producing wrong tokens.
+                self._pae_note_stale(transfers, "batch_get")
                 raise RuntimeError(
                     f"mooncake-store failed to load {len(failed) or len(batch_keys)} of "
                     f"{len(batch_keys)} pages; the affected KV slots were already "
@@ -2207,6 +4426,120 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 self._page_digest.loaded(entry.request_id, self._page_records(entry))
         logger.debug(f"mooncake-store rank {self._rank} loaded {total_pages} pages")
         return sum(sum(page_sizes) for page_sizes in sizes)
+
+    def _load_pages_vec(
+        self,
+        transfers: Sequence[RequestTransfers],
+        staging: HostStagingPool,
+        handle: int,
+        reprobe: bool,
+    ) -> Optional[int]:
+        """`_load_pages` with `LOAD_VEC_ENV` on, for a staged load on a stream of its own; None = use the old path.
+
+        The same keys in the same order, the same lease re-probe, the same batches and store calls, the same
+        failure check, the same bytes to the same device regions on the same stream, the same sync after every
+        batch, the same local-stored keys and the same return value: only how the host builds the descriptors
+        changes. The per-page Python of `_resolve`, `describe_batch_for_get` and `_plan_copies` becomes numpy per
+        layer group (`plan_load_batch`), and each batch is scattered by one `cuMemcpyBatchAsync` through ctypes,
+        which drops the GIL for the call (`memcpy_batch_flat`); cuda-python would marshal P x R Python ints under
+        it. Falls back per batch to `_issue_2d` when the driver call is unavailable, and to the old scatter when
+        two destinations overlap (only the per-page loop's order then decides the bytes).
+
+        Returns None, before any store call, when the old path has to run: no layout, an addressing with
+        allocation cuts, or a page the old path refuses (it raises its own error, at the page it always has).
+        """
+        addressing = self._addressing
+        if addressing is None or addressing.has_cuts:
+            return None
+        try:
+            keys, groups, indices = self._page_keys(transfers)
+            group_ids, page_ids, _ = addressing._checked(groups, indices)
+        except (KeyError, IndexError, AttributeError, TypeError, ValueError, OverflowError):
+            return None
+        if not keys:
+            return 0
+        if reprobe:
+            # Lease-age guard at load: ask again (re-granting the lease) before reading; a key gone by now fails the
+            # load as a missing page always does (fail-stop), never a silent wrong answer.
+            present = self._store.batch_is_exist(list(keys))
+            self._lease_reprobes += 1
+            gone = [key for key, status in zip(keys, present) if status != 1]
+            if gone or len(present) != len(keys):
+                self._pae_note_stale(
+                    transfers, "lease-age re-probe"
+                )  # as the old path (probe at enqueue, v3.5)
+                raise RuntimeError(
+                    f"mooncake-store: {len(gone)} of {len(keys)} pages left the pool before their load "
+                    f"(lease-age guard re-probe); first: {gone[:1]}"
+                )
+
+        slot_base = staging.slot_address(0)
+        slot_bytes = staging.slot_bytes
+        loaded = 0
+        for start in range(0, len(keys), self._batch_size):
+            stop = start + self._batch_size
+            batch_keys = keys[start:stop]
+            batch_groups = group_ids[start:stop]
+            batch_pages = page_ids[start:stop]
+            plan = plan_load_batch(
+                addressing, batch_groups, batch_pages, slot_base, slot_bytes, pool=staging
+            )
+            if plan is None:
+                # Not reached (no cuts, checked above); kept so a plan the flat arrays cannot describe still loads.
+                batch_addresses, batch_sizes = addressing.buffers_many(batch_groups, batch_pages)
+                target_addresses, target_sizes = describe_batch_for_get(staging, batch_sizes)
+            else:
+                target_addresses, target_sizes = plan.target_addresses, plan.target_sizes
+            results, failed = self._get_batch(batch_keys, target_addresses, target_sizes)
+            if failed or len(results) != len(batch_keys):
+                # The runtime already counted these tokens as computed, so a
+                # partial load would leave the forward pass reading
+                # uninitialized KV and silently producing wrong tokens.
+                self._pae_note_stale(
+                    transfers, "batch_get"
+                )  # as the old path (probe at enqueue, v3.5)
+                raise RuntimeError(
+                    f"mooncake-store failed to load {len(failed) or len(batch_keys)} of "
+                    f"{len(batch_keys)} pages; the affected KV slots were already "
+                    f"reported as computed. First failure: {failed[:1]}"
+                )
+            # Only reached once every page in the batch landed, so no slot
+            # holding a failed read is copied over a device page.
+            if plan is None:
+                unstage_batch_after_get(staging, batch_addresses, batch_sizes, handle)
+                loaded += sum(sum(page_sizes) for page_sizes in batch_sizes)
+                mode = "per-page"
+            else:
+                mode = self._scatter_planned(
+                    plan, addressing, batch_groups, batch_pages, staging, handle
+                )
+                loaded += plan.total_bytes
+            # The next batch reuses the slots and the forward pass reads
+            # these pages, so the scatter has to complete before either.
+            _sync_stream(handle)
+            _log_load_vec_mode_once(self._rank, mode)
+
+        if self._stored_from_loads:
+            # lkp L3: every page landed, so each key was in the pool just now; RESAVE need not ask again.
+            self._local_stored.add_many(keys)
+        logger.debug(f"mooncake-store rank {self._rank} loaded {len(keys)} pages")
+        return loaded
+
+    @staticmethod
+    def _scatter_planned(plan, addressing, batch_groups, batch_pages, staging, handle: int) -> str:
+        """Scatter a planned batch's filled slots to the device on `handle`; returns how it was issued."""
+        dst, src, size = plan.dst, plan.src, plan.size
+        if dst.size == 0:
+            return "empty"  # every region empty: nothing to move
+        if _overlaps(dst, size):
+            # The same device page twice in one batch: only the per-page loop's order decides which slot wins.
+            batch_addresses, batch_sizes = addressing.buffers_many(batch_groups, batch_pages)
+            unstage_batch_after_get(staging, batch_addresses, batch_sizes, handle)
+            return "loop"
+        if memcpy_batch_flat(dst, src, size, handle):
+            return "batch"
+        _issue_2d(dst, src, size, plan.position, _HOST_TO_DEVICE, handle)
+        return "2d"
 
     def wait_for_layer_load(self, layer_idx: int, stream: torch.cuda.Stream):
         """No-op: loads complete in `start_load_kv`.
@@ -2249,7 +4582,9 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         if self._window_snapshot is not None:
             # Queued on this stream ahead of the event, so the copies read the pages before any later
             # forward, commit or recycle can rewrite them.
+            issued_from = time.perf_counter()
             saves, overrides = self._snapshot_window_pages(saves, stream)
+            self._snapshot_issue_seconds += time.perf_counter() - issued_from
         event = torch.cuda.Event()
         event.record(stream)
 
@@ -2612,9 +4947,12 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 local_note += (
                     f", slots remapped from rank 0 {self._remapped_pages}, "
                     f"unresolved save pages {self._unresolved_save_pages}, "
-                    f"localize {self._localize_seconds * 1e3:.1f} ms total, "
+                    f"localize {self._localize_seconds * 1e3:.1f} ms total{self._localize_cols_note()}, "
                     f"commit swaps retargeted {self._swap_retargeted} dropped {self._swap_dropped} "
-                    f"of {self._swap_checked} checked, recheck {self._recheck_seconds * 1e3:.1f} ms total"
+                    f"of {self._swap_checked} checked, recheck {self._recheck_seconds * 1e3:.1f} ms total, "
+                    f"window snapshot {self._snapshot_pages} pages, executor waited for slots {self._snapshot_waits} "
+                    f"times {self._snapshot_wait_seconds * 1e3:.1f} ms total, executor in snapshot "
+                    f"{self._snapshot_issue_seconds * 1e3:.1f} ms total, dropped {self._window_snapshot_dropped}"
                 )
                 if self._pgfix_fast:
                     local_note += (
@@ -2783,6 +5121,38 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             records.append((keys[0], page.layer_group_id, ordinal, addresses[0], sizes[0]))
         return records
 
+    def _page_keys(
+        self, transfers: Sequence[RequestTransfers]
+    ) -> Tuple[List[str], List[int], List[int]]:
+        """Store keys, layer groups and page indices of every page in `transfers`, in order (`LOAD_VEC_ENV`).
+
+        The keys are the strings `_resolve` builds, made with one prefix per layer group instead of per page; an
+        unknown group raises `_resolve`'s KeyError.
+        """
+        hashes: List[bytes] = []
+        groups: List[int] = []
+        indices: List[int] = []
+        for entry in transfers:
+            pages = entry.pages
+            hashes.extend(map(_BLOCK_HASH, pages))
+            groups.extend(map(_LAYER_GROUP, pages))
+            indices.extend(map(_PAGE_INDEX, pages))
+        prefixes: Dict[int, str] = {}
+        for layer_group_id in dict.fromkeys(groups):
+            namespace = self._namespaces.get(layer_group_id)
+            if namespace is None:
+                raise KeyError(
+                    f"layer group {layer_group_id} is not in the registered "
+                    "layout; the scheduler and worker disagree about the model"
+                )
+            prefixes[layer_group_id] = f"{namespace.prefix}/"
+        if len(prefixes) == 1:
+            prefix = next(iter(prefixes.values()))
+            keys = [prefix + block_hash.hex() for block_hash in hashes]
+        else:
+            keys = [prefixes[group] + block_hash.hex() for group, block_hash in zip(groups, hashes)]
+        return keys, groups, indices
+
     def _resolve(
         self, transfers: Sequence[RequestTransfers]
     ) -> Tuple[List[str], List[List[int]], List[List[int]], int]:
@@ -2804,7 +5174,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 page_addresses, page_sizes = self._addressing.buffers(
                     page.layer_group_id, page.page_index
                 )
-                keys.append(namespace.key(page.block_hash))
+                keys.append(f"{namespace.prefix}/{page.block_hash.hex()}")
                 addresses.append(page_addresses)
                 sizes.append(page_sizes)
                 pages += 1
@@ -2812,6 +5182,10 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
 
     def shutdown(self) -> None:
         """Stop the save and load threads, then release what they used. Idempotent."""
+        if getattr(self, "_pae", False):
+            # Probes at enqueue only read the store; let a running one finish, drop the queued ones.
+            self._pae_pool.shutdown(wait=True, cancel_futures=True)
+            self._pae = False
         if self._deferred_saves and self._save_thread is not None:
             # Ahead of the sentinel, so the save thread retires these requests' outstanding counts.
             self._flush_deferred_saves(retarget=False)
@@ -2841,6 +5215,11 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 return
         self._save_thread = None
         self._load_threads = []
+        if getattr(self, "_prefetch_thread", None) is not None:
+            # The prefetch thread uses the probe pool and the store: stop it first.
+            self._prefetch_queue.put(None)
+            self._prefetch_thread.join(timeout=30)
+            self._prefetch_thread = None
         if self._probe_pool is not None:
             # Lookups run on the scheduler thread, which is done by now.
             self._probe_pool.shutdown(wait=True)

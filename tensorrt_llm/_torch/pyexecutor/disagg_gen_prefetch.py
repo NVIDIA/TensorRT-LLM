@@ -32,6 +32,12 @@ The extra requests need room in three pools, all widened by ``N``:
 
 ``N = 0`` leaves every pool and the admission cap unchanged.
 
+Under attention DP the setting is ignored unless ``TLLM_DISAGG_GEN_PREFETCH_ADP=1``.
+With it, ``N`` is per attention-DP rank: each pool above is per rank already,
+and the executor lets the ADP router place up to ``N`` generation-only requests
+on a rank beyond its ``max_num_active_requests`` while the scheduler still caps
+that rank's forward batch at ``max_batch_size``.
+
 Prefetch is turned off when ``TLLM_DISAGG_GEN_PRIORITIZE_FIRST_TOKEN=1``.
 That scheduler option orders generation-only requests that have not emitted
 their first token ahead of running decodes, so a prefetched request whose KV
@@ -52,10 +58,16 @@ DISAGG_GEN_PREFETCH_REQUESTS_ENV = "TRTLLM_DISAGG_GEN_PREFETCH_REQUESTS"
 DEFAULT_DISAGG_GEN_PREFETCH_REQUESTS = 1
 # Read with the same rule as ``scheduler_v2`` so both agree on whether it is on.
 PRIORITIZE_FIRST_TOKEN_ENV = "TLLM_DISAGG_GEN_PRIORITIZE_FIRST_TOKEN"  # nosec B105 - env var name, not a password
+# Opt-in: honour the prefetch seats under attention DP (per rank).
+PREFETCH_ADP_ENV = "TLLM_DISAGG_GEN_PREFETCH_ADP"
 
 
 def _prioritize_first_token_enabled() -> bool:
     return os.environ.get(PRIORITIZE_FIRST_TOKEN_ENV, "0") == "1"
+
+
+def _prefetch_adp_enabled() -> bool:
+    return os.environ.get(PREFETCH_ADP_ENV, "0") == "1"
 
 
 def _explicitly_requested() -> bool:
@@ -94,7 +106,7 @@ def resolve_disagg_gen_prefetch_requests(
 
     Prefetch is applied only where widening the sequence-slot pool is known
     to be safe: a disaggregated executor with KV cache manager V2, no
-    attention DP, no pipeline parallelism, no pool that is sized from
+    attention DP (unless ``TLLM_DISAGG_GEN_PREFETCH_ADP=1``), no pipeline parallelism, no pool that is sized from
     ``max_batch_size`` instead of the sequence-slot pool (hybrid linear
     attention, MRoPE delta cache), and a scheduler that never lets a request
     that has not started decoding go ahead of a running one
@@ -108,8 +120,8 @@ def resolve_disagg_gen_prefetch_requests(
     reasons = []
     if not is_disagg:
         reasons.append("no KV cache transceiver")
-    if enable_attention_dp:
-        reasons.append("attention DP")
+    if enable_attention_dp and not _prefetch_adp_enabled():
+        reasons.append(f"attention DP without {PREFETCH_ADP_ENV}=1")
     if has_pp:
         reasons.append("pipeline parallelism")
     if is_hybrid:

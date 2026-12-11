@@ -61,6 +61,17 @@ l0_gb300_musespark:
   - unittest/_torch/executor/kv_cache/test_kv_cache_v2_attention_op_tables.py
   - unittest/disaggregated/test_kv_transfer.py
   - unittest/disaggregated/test_bounce.py
+  # The GPU tests of the KV round trip (TRTLLM_KV_ROUND_TRIP): the return path engine (these skip only
+  # without a GPU and fail when the wheel lacks libtensorrt_llm_kv_round_trip_return.so), then the window and
+  # accounting soak tests on a real KVCacheManagerV2. The cpu_only KV round trip files, the host-built engine
+  # fault tests among them, are on l0_cpu_musespark.yml.
+  - unittest/disaggregated/kv_round_trip/test_return_path_gpu.py
+  - unittest/disaggregated/kv_round_trip/test_return_path_worker_gpu.py
+  - unittest/disaggregated/kv_round_trip/test_return_path_exit_gpu.py
+  - unittest/disaggregated/kv_round_trip/test_kv_round_trip_windows_gpu.py
+  - unittest/disaggregated/kv_round_trip/test_kv_round_trip_soak_gpu.py
+  # The hand-off on Qwen3-0.6B (one context and one generation GPU), KV round trip against a control arm.
+  - disaggregated/test_disaggregated.py::test_disaggregated_kv_round_trip[ctxtp1_gentp1]
   - unittest/disaggregated/test_openai_server_keep_alive.py
   - accuracy/test_disaggregated_serving.py::TestQwen3_8BDFlash::test_gsm8k_1p1d_unified_draft_kv
   # The Muse modeling_v2 composition over a TRTLLM drafter's paged context.

@@ -5114,11 +5114,18 @@ class TestMirrorAdmissionPreview:
 _INTERVAL_ENV = "TRTLLM_SCHED_PREFILL_DECODE_INTERVAL"
 _SPF_ENV = "TRTLLM_SCHED_SHORTEST_PREFILL_FIRST"
 _AGING_ENV = "TRTLLM_SCHED_SHORTEST_PREFILL_AGING_FACTOR"
+# Any of these (with _SPF_ENV) selects PassAgedShortestPrefillFirstOrder.
+_SPF_WAIT_ENV = "TRTLLM_SCHED_SPF_MAX_WAIT_PASSES"
+_SPF_AGE_ENV = "TRTLLM_SCHED_SPF_MAX_AGE_PASSES"
+_SPF_AGED_LEAD_ENV = "TRTLLM_SCHED_SPF_AGED_LEAD_EVERY"
+_SPF_FIRST_CHUNK_WAIT_ENV = "TRTLLM_SCHED_SPF_FIRST_CHUNK_MAX_WAIT_PASSES"
+_PASS_AGED_ENVS = (_SPF_WAIT_ENV, _SPF_AGE_ENV, _SPF_AGED_LEAD_ENV, _SPF_FIRST_CHUNK_WAIT_ENV)
+_KEEP_STARTED_ENV = "TRTLLM_PP_CTX_KEEP_STARTED"
 
 
 @pytest.fixture
 def admission_env(monkeypatch):
-    for name in (_INTERVAL_ENV, _SPF_ENV, _AGING_ENV):
+    for name in (_INTERVAL_ENV, _SPF_ENV, _AGING_ENV, _KEEP_STARTED_ENV, *_PASS_AGED_ENVS):
         monkeypatch.delenv(name, raising=False)
     return monkeypatch
 
@@ -6063,6 +6070,8 @@ def started_prefill_env(monkeypatch):
         _INTERVAL_ENV,
         _SPF_ENV,
         _AGING_ENV,
+        _KEEP_STARTED_ENV,
+        *_PASS_AGED_ENVS,
     ):
         monkeypatch.delenv(name, raising=False)
     return monkeypatch
@@ -6471,3 +6480,555 @@ class TestContextAdmissionLookahead:
         assert not sched._admission_lookahead.side_stream
         assert ("rejoin", 2) not in mgr.calls
         mgr.side_stream.assert_not_called()
+
+
+# ===========================================================================
+# Pass-aged shortest prefill first (TRTLLM_SCHED_SPF_MAX_WAIT_PASSES & co.)
+# ===========================================================================
+
+
+@pytest.fixture
+def pass_aged_env(admission_env):
+    """Shortest prefill first, when a test turns it on, is the pass-aged order.
+
+    ``TRTLLM_SCHED_SPF_MAX_WAIT_PASSES`` is set to that order's own default, 128,
+    so ``TRTLLM_SCHED_SHORTEST_PREFILL_FIRST=1`` alone selects it.
+    """
+    admission_env.setenv(_SPF_WAIT_ENV, "128")
+    return admission_env
+
+
+class TestShortestPrefillFirstOrderSelection:
+    def _order(self):
+        return make_scheduler(make_kv_cache_manager())._shortest_prefill_first
+
+    def test_spf_alone_selects_the_work_aged_order(self, admission_env):
+        from tensorrt_llm._torch.pyexecutor.scheduler.scheduler_v2 import ShortestPrefillFirstOrder
+
+        admission_env.setenv(_SPF_ENV, "1")
+        assert type(self._order()) is ShortestPrefillFirstOrder
+
+    @pytest.mark.parametrize("name", _PASS_AGED_ENVS)
+    def test_any_pass_aged_setting_selects_the_pass_aged_order(self, admission_env, name):
+        from tensorrt_llm._torch.pyexecutor.scheduler.scheduler_v2 import (
+            PassAgedShortestPrefillFirstOrder,
+        )
+
+        admission_env.setenv(_SPF_ENV, "1")
+        admission_env.setenv(name, "3")
+        assert type(self._order()) is PassAgedShortestPrefillFirstOrder
+
+    def test_delivery_recipe_settings(self, admission_env):
+        """SPF on with a 512-pass wait: the pass-aged order with those settings."""
+        from tensorrt_llm._torch.pyexecutor.scheduler.scheduler_v2 import (
+            PassAgedShortestPrefillFirstOrder,
+        )
+
+        admission_env.setenv(_SPF_ENV, "1")
+        admission_env.setenv(_SPF_WAIT_ENV, "512")
+        order = make_scheduler(make_kv_cache_manager(), max_num_tokens=8192)._shortest_prefill_first
+        assert type(order) is PassAgedShortestPrefillFirstOrder
+        assert (
+            order.max_wait_passes,
+            order.max_age_passes,
+            order.aged_lead_every,
+            order.first_chunk_max_wait_passes,
+            order.first_chunk_max_tokens,
+        ) == (512, 0, 1, 0, 8192)
+
+    def test_both_orders_requested_is_an_error(self, admission_env):
+        admission_env.setenv(_SPF_ENV, "1")
+        admission_env.setenv(_SPF_WAIT_ENV, "512")
+        admission_env.setenv(_AGING_ENV, "64")
+        with pytest.raises(ValueError, match="two"):
+            make_scheduler(make_kv_cache_manager())
+
+    @pytest.mark.parametrize("name", [*_PASS_AGED_ENVS, _AGING_ENV])
+    def test_settings_without_spf_select_nothing(self, admission_env, name):
+        admission_env.setenv(name, "3")
+        assert self._order() is None
+
+    def test_pass_aged_order_rejects_token_clock_features(self, admission_env):
+        admission_env.setenv(_SPF_ENV, "1")
+        admission_env.setenv(_SPF_WAIT_ENV, "512")
+        admission_env.setenv("TRTLLM_SCHED_PREFIX_SKIP_PRIORITIZE", "1")
+        with pytest.raises(ValueError, match="TRTLLM_SCHED_PREFIX_SKIP_PRIORITIZE"):
+            make_scheduler(make_kv_cache_manager())
+
+
+class TestPassAgedShortestPrefillFirstPolicy:
+    def test_arrival_order_without_opt_in(self, pass_aged_env):
+        mgr = _reuse_settling_manager({})
+        sched = make_scheduler(mgr, max_num_tokens=150)
+        out = sched.schedule_request([make_ctx_request(1, 1000), make_ctx_request(2, 100)], set())
+        # FCFS: the long prompt does not fit and ends admission.
+        assert ids(out.context_requests) == []
+        mgr.probe_context_reuse.assert_not_called()
+
+    def test_shortest_uncached_prompt_first(self, pass_aged_env):
+        pass_aged_env.setenv(_SPF_ENV, "1")
+        mgr = _reuse_settling_manager({})
+        sched = make_scheduler(mgr, max_num_tokens=150)
+        out = sched.schedule_request([make_ctx_request(1, 1000), make_ctx_request(2, 100)], set())
+        assert ids(out.context_requests) == [2]
+
+    def test_order_uses_the_reusable_prefix(self, pass_aged_env):
+        pass_aged_env.setenv(_SPF_ENV, "1")
+        # Request 2 has the longer prompt but only 50 uncached tokens.
+        mgr = _reuse_settling_manager({2: 950})
+        sched = make_scheduler(mgr, max_num_tokens=120)
+        out = sched.schedule_request([make_ctx_request(1, 100), make_ctx_request(2, 1000)], set())
+        assert ids(out.context_requests) == [2]
+        assert sched._shortest_prefill_first._uncached_estimate == {1: 100, 2: 50}
+
+    def test_ties_keep_arrival_order(self, pass_aged_env):
+        pass_aged_env.setenv(_SPF_ENV, "1")
+        sched = make_scheduler(_reuse_settling_manager({}), max_num_tokens=150)
+        out = sched.schedule_request([make_ctx_request(3, 100), make_ctx_request(1, 100)], set())
+        assert ids(out.context_requests) == [3]
+
+    def test_started_prefill_ranks_by_remaining_context(self, pass_aged_env):
+        pass_aged_env.setenv(_SPF_ENV, "1")
+        mgr = _reuse_settling_manager({})
+        sched = make_scheduler(mgr, max_num_tokens=200, ctx_chunk_config=(None, 64))
+        started = make_ctx_request(
+            1, context_remaining_length=300, prompt_len=5000, is_first_context_chunk=False
+        )
+        fresh = make_ctx_request(2, context_remaining_length=150)
+        out = sched.schedule_request([started, fresh], set())
+        assert ids(out.context_requests)[0] == 2
+        assert fresh.context_chunk_size == 150
+        # The started request is ranked by what it has left, without a probe.
+        assert [c.args[0].py_request_id for c in mgr.probe_context_reuse.call_args_list] == [2]
+
+    def test_probe_runs_once_per_request(self, pass_aged_env):
+        pass_aged_env.setenv(_SPF_ENV, "1")
+        mgr = _reuse_settling_manager({})
+        sched = make_scheduler(mgr, max_num_tokens=50)
+        waiting = [make_ctx_request(1, 300), make_ctx_request(2, 200)]
+        for _ in range(3):
+            assert ids(sched.schedule_request(waiting, set()).context_requests) == []
+        assert mgr.probe_context_reuse.call_count == 2
+        # Bookkeeping is dropped once a request is no longer pending.
+        sched.schedule_request([waiting[1]], set())
+        assert set(sched._shortest_prefill_first._waiting_since) == {2}
+
+    def test_aging_restores_arrival_order(self, pass_aged_env):
+        pass_aged_env.setenv(_SPF_ENV, "1")
+        pass_aged_env.setenv(_SPF_WAIT_ENV, "2")
+        sched = make_scheduler(_reuse_settling_manager({}), max_num_tokens=210)
+        long_ctx = make_ctx_request(1, 200)
+        admitted = []
+        for request_id in (2, 3, 4):
+            out = sched.schedule_request([long_ctx, make_ctx_request(request_id, 100)], set())
+            admitted.append(ids(out.context_requests))
+        # Shorter arrivals go first until the long request has waited 2 passes.
+        assert admitted == [[2], [3], [1]]
+
+    def test_prompt_that_keeps_progressing_does_not_age(self, pass_aged_env):
+        pass_aged_env.setenv(_SPF_ENV, "1")
+        pass_aged_env.setenv(_SPF_WAIT_ENV, "2")
+        mgr = _reuse_settling_manager({})
+        sched = make_scheduler(mgr, max_num_tokens=192, ctx_chunk_config=(None, 64))
+        long_ctx = make_ctx_request(1, context_remaining_length=5000, is_last_context_chunk=False)
+        for request_id in range(2, 8):
+            short = make_ctx_request(request_id, 64)
+            out = sched.schedule_request([long_ctx, short], set())
+            # The short arrival goes first; the long prompt takes the rest.
+            assert ids(out.context_requests) == [1, request_id]  # non-last chunks sort first
+            assert short.context_chunk_size == 64
+            assert long_ctx.context_chunk_size == 128
+            _admit_chunk(long_ctx)
+
+    def test_prompt_crowded_out_ages(self, pass_aged_env):
+        pass_aged_env.setenv(_SPF_ENV, "1")
+        pass_aged_env.setenv(_SPF_WAIT_ENV, "2")
+        mgr = _reuse_settling_manager({})
+        sched = make_scheduler(mgr, max_num_tokens=128, ctx_chunk_config=(None, 64))
+        long_ctx = make_ctx_request(1, context_remaining_length=5000, is_last_context_chunk=False)
+        admitted = []
+        for request_id in (2, 3, 4):
+            out = sched.schedule_request([long_ctx, make_ctx_request(request_id, 128)], set())
+            admitted.append(ids(out.context_requests))
+        # Shorter arrivals take the whole budget until request 1 has gone two
+        # passes without context tokens; then it goes first.
+        assert admitted == [[2], [3], [1]]
+
+    def test_aging_counts_passes_held_by_the_interval(self, pass_aged_env):
+        pass_aged_env.setenv(_SPF_ENV, "1")
+        pass_aged_env.setenv(_SPF_WAIT_ENV, "2")
+        pass_aged_env.setenv(_INTERVAL_ENV, "2")
+        sched = make_scheduler(_reuse_settling_manager({}), max_num_tokens=211)
+        gen = make_gen_request(0)
+        long_ctx = make_ctx_request(1, 200)
+        out = sched.schedule_request([gen, make_ctx_request(9, 100)], set())
+        assert ids(out.context_requests) == [9]
+        short = make_ctx_request(2, 100)
+        for _ in range(2):
+            out = sched.schedule_request([gen, long_ctx, short], set())
+            assert ids(out.context_requests) == []
+        out = sched.schedule_request([gen, long_ctx, short], set())
+        # Request 1 aged while it was held, so it now goes first.
+        assert ids(out.context_requests) == [1]
+
+
+class TestPassAgedShortestPrefillFirstBounds:
+    def test_aging_clock_runs_while_the_batch_is_full(self, pass_aged_env):
+        pass_aged_env.setenv(_SPF_ENV, "1")
+        pass_aged_env.setenv(_SPF_WAIT_ENV, "2")
+        sched = make_scheduler(
+            make_kv_cache_manager(),
+            max_batch_size=2,
+            max_num_tokens=128,
+            ctx_chunk_config=(None, 64),
+        )
+        long_ctx = make_ctx_request(1, context_remaining_length=5000, is_last_context_chunk=False)
+        gen_a, gen_b = make_gen_request(100), make_gen_request(101)
+        admitted = []
+        for request_id in (2, 3, 4):
+            out = sched.schedule_request([long_ctx, make_ctx_request(request_id, 128)], set())
+            admitted.append(ids(out.context_requests))
+            # Two decoding requests ahead of it fill the batch: the scheduler
+            # never reaches the long prompt, but it is still waiting.
+            out = sched.schedule_request([gen_a, gen_b, long_ctx], set())
+            assert ids(out.context_requests) == []
+        # Request 1 goes two passes without context tokens (one open, one
+        # full) after each admission, so it is aged on every open pass.
+        assert admitted == [[2], [1], [1]]
+
+    @pytest.mark.parametrize("spf", [False, True])
+    def test_newcomer_short_of_pages_does_not_preempt_started_prefill(self, pass_aged_env, spf):
+        if spf:
+            pass_aged_env.setenv(_SPF_ENV, "1")
+        mgr = make_kv_cache_manager(
+            resize_context_fn=lambda req, n: req.py_request_id != 2,
+            has_cache_tier_below_gpu=False,
+        )
+        sched = make_scheduler(mgr, max_num_tokens=1000)
+        started = make_ctx_request(1, 300, prompt_len=5000, is_first_context_chunk=False)
+        newcomer = make_ctx_request(2, 100)
+        out = sched.schedule_request([started, newcomer], set())
+        assert ids(out.context_requests) == [1]
+        assert ids(out.recompute_paused_requests) == []
+        mgr.preempt_request.assert_not_called()
+
+    def test_started_prefill_may_still_preempt_under_spf(self, pass_aged_env):
+        pass_aged_env.setenv(_SPF_ENV, "1")
+        mgr = make_kv_cache_manager(
+            resize_context_fn=lambda req, n: req.py_request_id != 1,
+            has_cache_tier_below_gpu=False,
+        )
+        sched = make_scheduler(mgr, max_num_tokens=1000)
+        started = make_ctx_request(1, 300, prompt_len=5000, is_first_context_chunk=False)
+        newer_started = make_ctx_request(2, 600, prompt_len=5000, is_first_context_chunk=False)
+        out = sched.schedule_request([started, newer_started], set())
+        # The protection applies to requests that have not started prefilling;
+        # between started requests the usual newest-first preemption holds.
+        assert ids(out.recompute_paused_requests) == [2]
+
+
+# ===========================================================================
+# Opt-in: started prefills go ahead of first chunks
+# ===========================================================================
+
+
+@pytest.fixture
+def keep_started_env(admission_env):
+    """As ``admission_env``; shortest prefill first, when on, is the pass-aged order.
+
+    ``TRTLLM_SCHED_SPF_MAX_WAIT_PASSES`` is set to that order's own default, 128,
+    so ``TRTLLM_SCHED_SHORTEST_PREFILL_FIRST=1`` alone selects it.
+    """
+    admission_env.setenv(_SPF_WAIT_ENV, "128")
+    return admission_env
+
+
+class TestKeepStartedPrefills:
+    def test_off_by_default(self, keep_started_env):
+        sched = make_scheduler(make_kv_cache_manager())
+        assert sched._keep_started_prefills is False
+
+    @pytest.mark.parametrize("value", ["0", "", "true", "2"])
+    def test_only_one_turns_it_on(self, keep_started_env, value):
+        keep_started_env.setenv(_KEEP_STARTED_ENV, value)
+        assert make_scheduler(make_kv_cache_manager())._keep_started_prefills is False
+        keep_started_env.setenv(_KEEP_STARTED_ENV, "1")
+        assert make_scheduler(make_kv_cache_manager())._keep_started_prefills is True
+
+    @pytest.mark.parametrize("spf", [False, True])
+    def test_unset_never_reorders(self, keep_started_env, spf):
+        """With the knob unset the reordering helper is never reached."""
+        if spf:
+            keep_started_env.setenv(_SPF_ENV, "1")
+        sched = make_scheduler(
+            _reuse_settling_manager({}), max_num_tokens=192, ctx_chunk_config=(None, 64)
+        )
+        with patch.object(
+            type(sched), "_started_prefills_first", side_effect=AssertionError("reordered")
+        ):
+            history = _crowded_long_prefill(sched, 6)
+        assert len(history) == 6
+
+    @pytest.mark.parametrize("spf", [False, True])
+    def test_unset_keeps_decisions(self, keep_started_env, spf):
+        """Unset and "0" give the same admissions and chunk sizes."""
+
+        def run():
+            sched = make_scheduler(
+                _reuse_settling_manager({}), max_num_tokens=192, ctx_chunk_config=(None, 64)
+            )
+            return _crowded_long_prefill(sched, 8)
+
+        if spf:
+            keep_started_env.setenv(_SPF_ENV, "1")
+        unset = run()
+        keep_started_env.setenv(_KEEP_STARTED_ENV, "0")
+        assert run() == unset
+        if spf:
+            # Shortest prefill first: every short arrival goes ahead and the
+            # long prompt only gets what is left of the budget.
+            assert all(chunk == 64 for _, chunk in unset)
+
+    def test_started_prefill_goes_ahead_of_shorter_first_chunk(self, keep_started_env):
+        keep_started_env.setenv(_SPF_ENV, "1")
+        keep_started_env.setenv(_KEEP_STARTED_ENV, "1")
+        mgr = _reuse_settling_manager({})
+        sched = make_scheduler(mgr, max_num_tokens=200, ctx_chunk_config=(None, 64))
+        started = _started(1, remaining=300, prompt_len=5000)
+        fresh = make_ctx_request(2, context_remaining_length=150)
+        out = sched.schedule_request([started, fresh], set())
+        # The started prompt takes the budget rounded to the chunk unit; the
+        # 8 tokens left are less than one unit, so the first chunk waits.
+        assert ids(out.context_requests) == [1]
+        assert started.context_chunk_size == 192
+
+    def test_crowded_long_prefill_runs_back_to_back(self, keep_started_env):
+        keep_started_env.setenv(_SPF_ENV, "1")
+        keep_started_env.setenv(_KEEP_STARTED_ENV, "1")
+        sched = make_scheduler(
+            _reuse_settling_manager({}), max_num_tokens=192, ctx_chunk_config=(None, 64)
+        )
+        history = _crowded_long_prefill(sched, 8)
+        # A full chunk on every pass; no short arrival is admitted meanwhile.
+        assert history == [([1], 192)] * 8
+
+    def test_first_chunks_get_the_budget_left_over(self, keep_started_env):
+        keep_started_env.setenv(_SPF_ENV, "1")
+        keep_started_env.setenv(_KEEP_STARTED_ENV, "1")
+        sched = make_scheduler(
+            _reuse_settling_manager({}), max_num_tokens=256, ctx_chunk_config=(None, 64)
+        )
+        finishing = _started(1, remaining=64, last=True)
+        shorter, longer = make_ctx_request(2, 128), make_ctx_request(3, 64)
+        out = sched.schedule_request([finishing, shorter, longer], set())
+        # The started prompt's last chunk first, then the first chunks in
+        # shortest-prefill-first order with what is left.
+        assert finishing.context_chunk_size == 64
+        assert longer.context_chunk_size == 64
+        assert shorter.context_chunk_size == 128
+        assert sorted(ids(out.context_requests)) == [1, 2, 3]
+
+    def test_starts_wait_while_a_prompt_is_mid_prefill(self, keep_started_env):
+        """New prompts start only once the started one leaves budget over."""
+        keep_started_env.setenv(_SPF_ENV, "1")
+        keep_started_env.setenv(_KEEP_STARTED_ENV, "1")
+        sched = make_scheduler(
+            _reuse_settling_manager({}), max_num_tokens=128, ctx_chunk_config=(None, 64)
+        )
+        long_ctx = _started(1, remaining=320)
+        waiting = [make_ctx_request(r, 64) for r in (2, 3, 4)]
+        admitted = []
+        for _ in range(4):
+            long_ctx.is_last_context_chunk = long_ctx.context_remaining_length <= 128
+            mid_prefill = [long_ctx] if long_ctx.context_remaining_length > 0 else []
+            out = sched.schedule_request(mid_prefill + waiting, set())
+            admitted.append(ids(out.context_requests))
+            if 1 in admitted[-1]:
+                _admit_chunk(long_ctx)
+            waiting = [r for r in waiting if r.py_request_id not in admitted[-1]]
+        # 320 tokens: 128, 128, then the last 64 and one waiting prompt; then
+        # the waiting prompts take the whole budget.
+        assert admitted[:2] == [[1], [1]]
+        assert sorted(admitted[2]) == [1, 2]
+        assert sorted(admitted[3]) == [3, 4]
+
+    def test_started_keep_their_order_and_others_their_positions(self, keep_started_env):
+        keep_started_env.setenv(_KEEP_STARTED_ENV, "1")
+        sched = make_scheduler(make_kv_cache_manager())
+        enc = make_encoder_request(9, encoder_output_len=4)
+        a, b = make_ctx_request(1, 100), make_ctx_request(2, 100)
+        s1, s2 = _started(3, 500), _started(4, 50)
+        ordered = sched._started_prefills_first([enc, a, s1, b, s2])
+        assert ids(ordered) == [9, 3, 4, 1, 2]
+        ordered = sched._started_prefills_first([a, enc, s2, b, s1])
+        assert ids(ordered) == [4, 9, 3, 1, 2]
+
+    @pytest.mark.parametrize("kinds", [[True, True], [False, False], []])
+    def test_nothing_to_reorder_returns_the_list(self, keep_started_env, kinds):
+        keep_started_env.setenv(_KEEP_STARTED_ENV, "1")
+        sched = make_scheduler(make_kv_cache_manager())
+        candidates = [
+            make_ctx_request(i, 100, is_first_context_chunk=first) for i, first in enumerate(kinds)
+        ]
+        assert sched._started_prefills_first(candidates) is candidates
+
+    def test_started_order_follows_shortest_prefill_first(self, keep_started_env):
+        keep_started_env.setenv(_SPF_ENV, "1")
+        keep_started_env.setenv(_KEEP_STARTED_ENV, "1")
+        sched = make_scheduler(
+            _reuse_settling_manager({}), max_num_tokens=128, ctx_chunk_config=(None, 64)
+        )
+        long_left, short_left = _started(1, remaining=4096), _started(2, remaining=640)
+        fresh = make_ctx_request(3, 64)
+        out = sched.schedule_request([long_left, short_left, fresh], set())
+        # Among started prompts the policy order stands: the one with less
+        # left first, taking the whole budget.
+        assert ids(out.context_requests) == [2]
+
+    @pytest.mark.parametrize("keep_started", [False, True])
+    def test_aged_first_chunk_waits_behind_a_started_prompt(self, keep_started_env, keep_started):
+        """Shortest-prefill-first aging moves a crowded-out first chunk ahead of a
+        started prompt; with the knob the started prompt runs to its last chunk first."""
+        keep_started_env.setenv(_SPF_ENV, "1")
+        keep_started_env.setenv(_SPF_WAIT_ENV, "2")
+        if keep_started:
+            keep_started_env.setenv(_KEEP_STARTED_ENV, "1")
+        sched = make_scheduler(
+            _reuse_settling_manager({}), max_num_tokens=128, ctx_chunk_config=(None, 64)
+        )
+        started = _started(1, remaining=640)
+        # More uncached tokens than the started prompt has left: last in policy
+        # order until it ages.
+        fresh = make_ctx_request(2, 8192)
+        admitted = []
+        for _ in range(6):
+            started.context_chunk_size = 0
+            started.is_last_context_chunk = started.context_remaining_length <= 128
+            mid_prefill = [started] if started.context_remaining_length > 0 else []
+            out = sched.schedule_request(mid_prefill + [fresh], set())
+            admitted.append(ids(out.context_requests))
+            if 2 in admitted[-1]:
+                break
+            _admit_chunk(started)
+        if keep_started:
+            assert admitted == [[1]] * 5 + [[2]]
+        else:
+            assert admitted == [[1], [1], [2]]
+
+    @pytest.mark.parametrize("keep_started", [False, True])
+    def test_max_age_bound_keeps_its_lead_over_started_prompts(
+        self, keep_started_env, keep_started
+    ):
+        """A first chunk aged by max_age_passes stays ahead of a newer started prompt."""
+        keep_started_env.setenv(_SPF_ENV, "1")
+        keep_started_env.setenv(_SPF_WAIT_ENV, "100")
+        keep_started_env.setenv(_SPF_AGE_ENV, "2")
+        if keep_started:
+            keep_started_env.setenv(_KEEP_STARTED_ENV, "1")
+        sched = make_scheduler(
+            _reuse_settling_manager({}), max_num_tokens=128, ctx_chunk_config=(None, 64)
+        )
+        # The long cold prompt arrived first; the shorter one starts ahead of it.
+        cold = make_ctx_request(2, 8192)
+        short = make_ctx_request(1, 640, is_last_context_chunk=False)
+        admitted = []
+        for _ in range(3):
+            short.context_chunk_size = 0
+            short.is_last_context_chunk = short.context_remaining_length <= 128
+            out = sched.schedule_request([cold, short], set())
+            admitted.append(ids(out.context_requests))
+            if 1 in admitted[-1]:
+                _admit_chunk(short)
+        # On the third pass both are aged by arrival and keep arrival order.
+        assert admitted == [[1], [1], [2]]
+        assert sched._shortest_prefill_first.bounded_leads() == {1, 2}
+
+    def test_first_chunk_bound_keeps_its_lead_over_started_prompts(self, keep_started_env):
+        """A one-step first chunk that waited first_chunk_max_wait_passes goes ahead of a
+        started prompt."""
+        keep_started_env.setenv(_SPF_ENV, "1")
+        keep_started_env.setenv(_SPF_WAIT_ENV, "100")
+        keep_started_env.setenv(_SPF_FIRST_CHUNK_WAIT_ENV, "2")
+        keep_started_env.setenv(_KEEP_STARTED_ENV, "1")
+        sched = make_scheduler(
+            _reuse_settling_manager({}), max_num_tokens=128, ctx_chunk_config=(None, 64)
+        )
+        started = _started(1, remaining=640)
+        fresh = make_ctx_request(2, 128)
+        admitted = []
+        for _ in range(3):
+            started.context_chunk_size = 0
+            started.is_last_context_chunk = started.context_remaining_length <= 128
+            out = sched.schedule_request([started, fresh], set())
+            admitted.append(ids(out.context_requests))
+            if 1 in admitted[-1]:
+                _admit_chunk(started)
+        assert admitted == [[1], [1], [2]]
+        assert sched._shortest_prefill_first.bounded_leads() == {2}
+
+    def test_leads_stay_in_front_of_started(self, keep_started_env):
+        keep_started_env.setenv(_KEEP_STARTED_ENV, "1")
+        sched = make_scheduler(make_kv_cache_manager())
+        enc = make_encoder_request(9, encoder_output_len=4)
+        a, b = make_ctx_request(1, 100), make_ctx_request(2, 100)
+        s1, s2 = _started(3, 500), _started(4, 50)
+        ordered = sched._started_prefills_first([enc, b, s2, a, s1], frozenset({2, 4}))
+        assert ids(ordered) == [9, 2, 4, 3, 1]
+
+    def test_reserved_first_chunk_waits_without_being_touched(self, keep_started_env):
+        """A stage-held first chunk that gets no budget is neither tried nor released."""
+        keep_started_env.setenv(_KEEP_STARTED_ENV, "1")
+        mgr = make_kv_cache_manager()
+        sched = make_scheduler(mgr, max_num_tokens=128, ctx_chunk_config=(None, 64))
+        started = _started(1, remaining=4096)
+        reserved = make_ctx_request(2, 64)
+        reserved.py_pp_reserved_depth = 0
+        out = sched.schedule_request([reserved, started], set())
+        assert ids(out.context_requests) == [1]
+        prepared = [c.args[0].py_request_id for c in mgr.prepare_context.call_args_list]
+        assert 2 not in prepared
+        mgr.suspend_request.assert_not_called()
+        mgr.free_resources.assert_not_called()
+
+    def test_first_chunk_short_of_pages_does_not_preempt_started(self, keep_started_env):
+        mgr = make_kv_cache_manager(
+            resize_context_fn=_out_of_pages_for(0), has_cache_tier_below_gpu=False
+        )
+        victim = _started(99, 100, last=True)
+        reqs = [make_ctx_request(0, 100), victim]
+
+        out = make_scheduler(mgr, max_num_tokens=1000).schedule_request(reqs, set())
+        assert ids(out.recompute_paused_requests) == [99]  # unset: the started prompt is preempted
+
+        keep_started_env.setenv(_KEEP_STARTED_ENV, "1")
+        mgr = make_kv_cache_manager(
+            resize_context_fn=_out_of_pages_for(0), has_cache_tier_below_gpu=False
+        )
+        out = make_scheduler(mgr, max_num_tokens=1000).schedule_request(reqs, set())
+        assert ids(out.context_requests) == [99]
+        assert ids(out.recompute_paused_requests) == []
+        mgr.preempt_request.assert_not_called()
+
+    def test_refused_started_prompt_is_protected_from_first_chunks(self, keep_started_env):
+        keep_started_env.setenv(_KEEP_STARTED_ENV, "1")
+        mgr = make_kv_cache_manager(
+            resize_context_fn=lambda req, n: False, has_cache_tier_below_gpu=False
+        )
+        sched = make_scheduler(mgr, max_num_tokens=1000)
+        started = _started(1, 100, last=True)
+        out = sched.schedule_request([started, make_ctx_request(2, 100)], set())
+        assert ids(out.context_requests) == []
+        assert ids(out.recompute_paused_requests) == []
+        mgr.preempt_request.assert_not_called()
+
+    def test_started_prompts_may_still_preempt_each_other(self, keep_started_env):
+        """No deadlock when every started prompt holds pages: the oldest gets them."""
+        keep_started_env.setenv(_KEEP_STARTED_ENV, "1")
+        mgr = make_kv_cache_manager(
+            resize_context_fn=_out_of_pages_for(1), has_cache_tier_below_gpu=False
+        )
+        sched = make_scheduler(mgr, max_num_tokens=1000)
+        oldest, newer = _started(1, 300, last=True), _started(2, 600, last=True)
+        out = sched.schedule_request([oldest, newer, make_ctx_request(3, 100)], set())
+        assert ids(out.recompute_paused_requests) == [2]
+        assert ids(out.context_requests) == []

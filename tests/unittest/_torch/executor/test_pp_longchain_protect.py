@@ -48,6 +48,7 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.longchain_protect import (
 from tensorrt_llm._torch.pyexecutor.kv_cache.subagent_idle_drop import (
     IDLE_S_ENV as SUBAGENT_IDLE_S_ENV,
 )
+from tensorrt_llm._torch.pyexecutor.pp_stage_agree import PP_STAGE_AGREE_ENV
 from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
 from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
 from tensorrt_llm._torch.pyexecutor.scheduler.scheduler import SerializableSchedulerOutput
@@ -526,8 +527,6 @@ def _maker_manager(**overrides) -> KVCacheManagerV2:
         block_reuse_policy=BlockReusePolicy.ALL_REUSABLE,
         _can_publish_block_reuse=True,
         is_draft=False,
-        # A disaggregated server, where the PP stage agreement runs.
-        is_disagg=True,
         _has_cp_helix=False,
         tokens_per_block=32,
         _swa_endpoint_rewind=512,
@@ -547,6 +546,7 @@ class TestMaker:
     @pytest.fixture
     def env(self, monkeypatch):
         monkeypatch.setenv(ISL_ENV, "256000")
+        monkeypatch.setenv(PP_STAGE_AGREE_ENV, "1")
         monkeypatch.delenv(SUBAGENT_IDLE_S_ENV, raising=False)
         return monkeypatch
 
@@ -633,5 +633,5 @@ class TestMaker:
         assert manager._make_longchain_protector() is None
 
     def test_ignored_without_stage_agreement(self, env) -> None:
-        """An aggregated server never runs the PP stage agreement."""
-        assert _maker_manager(is_disagg=False)._make_longchain_protector() is None
+        env.setenv(PP_STAGE_AGREE_ENV, "0")
+        assert _maker_manager()._make_longchain_protector() is None

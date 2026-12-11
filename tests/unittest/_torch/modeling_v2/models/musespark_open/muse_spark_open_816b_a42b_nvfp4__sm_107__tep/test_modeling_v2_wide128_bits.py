@@ -92,6 +92,14 @@ pins the tables); this file pins what the extended band computes, on one device,
   it once this test passes) and the gate refuses it while no entry names it, taking it once one does. Two trials per
   row count.
   The census property is per producer key (the device code and the launch options), not per peer: one GPU drives it.
+* W10c ``tep8_publish_splitk__POOL_CARVEOUT`` (+ ``__POOL_CARVEOUT_TILE`` 64x32s3 / 64x64s2 / 64x32s2): the pool slice's
+  right-sized one-launch tile at 97..256 rows (WIDE_TILE_MIN_ROWS 97, MAX_ROWS 256, WIDE_POOL_TILE 64x64 as served):
+  its producer key names its own request (``splitk_gemm._right_sized_bytes``, not the opt-in) and only its tactic's
+  (the served tiles' keys are unchanged); its kernel gets carveout 100 as CuTe DSL loads it (read back); the gate takes
+  it exactly when an entry names its key (``W10C_CENSUS_KEY``); and the W10 census on it: a concurrent poller sees
+  every slot element only as the sentinel or its final value and every element as the sentinel at least once, the
+  final slot equals bit for bit WIDE_POOL_TILE 64x64's one launch, the 33..64-row tactic on 64-row chunks and the
+  8-row cells, nothing past the slot written. Two trials per row count.
 * W11 ``tep8_wide64_splitk__WIDE_TILE`` / ``__WIDE_SPLIT_K`` (QKV at 65..128 rows) and ``tep8_publish_splitk__
   WIDE_UNPOOL_TILE``: each QKV one-launch candidate (64x64 / 64x128 / 128x128 at split_k 4, 128x128 / 128x64 at split_k
   8) compiles, equals bit for bit its split_k's 64-row launches (and at split_k 4 the 8-row cells), and is close to
@@ -3125,6 +3133,126 @@ def test_w10_census_every_slot_element_once_with_its_final_value(census, rows):
             )
             assert torch.equal(slot, chunks.view(torch.int16)), where
             assert bool((buf[rows:] == pp._SENTINEL_I16).all()), f"{where}: wrote past its slot"
+
+
+# --------------------------------------------------------------------------------------------------
+# W10c: the pool slice's right-sized one-launch tiles (tep8_publish_splitk__POOL_CARVEOUT) at 97..256 rows
+# --------------------------------------------------------------------------------------------------
+W10C_TILES = {"64x32s3": (64, 32, 4, 3), "64x64s2": (64, 64, 4, 2), "64x32s2": (64, 32, 4, 2)}
+W10C_ROWS = [97, 104, 128, 129, 160, 192, 200, 255, 256]
+
+
+@pytest.fixture(scope="module", params=list(W10C_TILES))
+def census_carveout(request):
+    # Module scope: one configure per tile (a right_sized change recompiles every split-K kernel).
+    sk = _module("ops.gemm.splitk_gemm")
+    pp = _module("ops.comm.projection_publish")
+    tactic = W10C_TILES[request.param]
+    sk.configure(wide64=True, right_sized=(tactic,), carveout=100)
+    pp.configure(
+        tep8_publish_splitk=True,
+        tep8_publish_splitk_max_rows=256,
+        tep8_publish_splitk_wide_pool_tile="64x64",
+        tep8_publish_splitk_wide_unpool_tile="64x64",
+        tep8_publish_splitk_wide_tile_min_rows=97,
+        tep8_publish_splitk_pool_carveout_tactic=tactic,
+        tep8_publish_splitk_pool_carveout_tile=request.param,
+    )
+    try:
+        with torch.no_grad():
+            yield sk, pp, request.param, tactic
+    finally:
+        pp.configure()
+        sk.configure()
+
+
+def test_w10c_key_names_the_request_and_the_gate_follows_the_census(census_carveout):
+    sk, pp, name, tactic = census_carveout
+    sms = torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
+    key = pp._splitk_site_key(sk, tactic, (pp.SPLITK_MAX_ROWS,))
+    request = sk._right_sized_bytes(sk.SplitKTactic(*tactic))
+    assert key is not None and key[1:] == (tuple(tactic), "owner", "v4", request, True), key
+    assert request <= sk._OPTIN_SMEM_BYTES, request
+    print(f"W10C_CENSUS_KEY pool {name} at {sms} SMs: {key}", flush=True)
+    # Only the named tactic is right-sized: every served tile keeps its key (and its certification).
+    for served in (
+        pp.SPLITK_WIDE_POOL_TILES["64x64"],
+        pp.TP8_PUBLISH_SPLITK_TACTICS[pp.POOL_SLICE],
+    ):
+        served_key = pp._splitk_site_key(sk, served, (pp.SPLITK_MAX_ROWS,))
+        assert served_key is not None and served_key[4] == "opt-in", served_key
+    certified = {
+        k for entry in pp.CERTIFIED_SPLITK_PRODUCERS_TP8 if entry[0] == sms for k in entry[1:]
+    }
+    assert pp._splitk_publisher() is not None
+    taken = tuple(pp._splitk_state.get("wide_pool") or ())
+    assert taken == (tuple(tactic) if key in certified else pp.SPLITK_WIDE_POOL_TILES["64x64"]), (
+        taken
+    )
+
+
+def test_w10c_kernel_gets_the_carveout(census_carveout):
+    sk, pp, name, tactic = census_carveout
+    k, n = pp.POOL_SLICE
+    g = torch.Generator(device="cuda").manual_seed(4242)
+    hidden, weight = _randn(g, 128, k), _randn(g, n, k, 0.02)
+    out = torch.empty(128, n, dtype=torch.bfloat16, device="cuda")
+    pp._run_splitk_wide(hidden, weight, out, sk.SplitKTactic(*tactic))
+    torch.cuda.synchronize()
+    # Its kernel (after this call's launch, or an earlier one with the same setting) reads back 100.
+    reads = [r for _, rs in sk._CARVEOUT_SET.values() for r in rs]
+    assert reads and set(reads) == {100}, (name, reads, sk._CARVEOUT_FAILED)
+    assert sk.SplitKTactic(*tactic) in sk._CARVEOUT_ANNOUNCED
+    # A served tactic's kernel never gets one.
+    count = len(sk._CARVEOUT_SET)
+    pp._run_splitk_wide(hidden, weight, out, sk.SplitKTactic(*pp.SPLITK_WIDE_POOL_TILES["64x64"]))
+    torch.cuda.synchronize()
+    assert len(sk._CARVEOUT_SET) == count
+
+
+@pytest.mark.parametrize("rows", W10C_ROWS)
+def test_w10c_census_every_slot_element_once_with_its_final_value(census_carveout, rows):
+    sk, pp, name, fields = census_carveout
+    disp = _module("kernels.dense_gemms.dispatcher")
+    k, n = pp.POOL_SLICE
+    tactic = sk.SplitKTactic(*fields)
+    wide = sk.SplitKTactic(*pp.SPLITK_WIDE_POOL_TILES["64x64"])
+    eight = sk.SplitKTactic(*disp.parse_kernel(disp.SM107_KERNELS["pool"][-1][1])[1])
+    served = sk.SplitKTactic(*pp.TP8_PUBLISH_SPLITK_TACTICS[(k, n)])
+    g = torch.Generator(device="cuda").manual_seed(2000 + rows)
+    for trial in range(2):
+        hidden = _randn(g, rows, k, 1.0 + trial)
+        if trial:
+            hidden[::7] = 0
+        weight = _randn(g, n, k, 0.02)
+        chunks = torch.empty(rows, n, dtype=torch.bfloat16, device="cuda")
+        cells = torch.empty(rows, n, dtype=torch.bfloat16, device="cuda")
+        one = torch.empty(rows, n, dtype=torch.bfloat16, device="cuda")
+        for row0 in range(0, rows, 64):
+            row1 = min(rows, row0 + 64)
+            sk.run_splitk_dense(
+                hidden[row0:row1], weight.t(), None, chunks[row0:row1], True, served
+            )
+        for row0 in range(0, rows, 8):
+            row1 = min(rows, row0 + 8)
+            sk.run_splitk_dense(hidden[row0:row1], weight.t(), None, cells[row0:row1], True, eight)
+        pp._run_splitk_wide(hidden, weight, one, wide)
+        torch.cuda.synchronize()
+        assert torch.equal(chunks.view(torch.int16), cells.view(torch.int16)), (name, rows, trial)
+        assert torch.equal(chunks.view(torch.int16), one.view(torch.int16)), (name, rows, trial)
+        buf = torch.full((rows + 8, n), pp._SENTINEL_I16, dtype=torch.int16, device="cuda")
+        slot = buf[:rows]
+        bad, early = _census_run(
+            pp,
+            lambda: pp._run_splitk_wide(hidden, weight, slot.view(torch.bfloat16), tactic),
+            slot,
+            chunks.view(torch.int16),
+        )
+        where = (name, rows, trial)
+        assert int(bad.sum()) == 0, f"{where}: {int((bad > 0).sum())} elements seen non-final"
+        assert bool((early > 0).all()), f"{where}: {int((early == 0).sum())} elements unobserved"
+        assert torch.equal(slot, chunks.view(torch.int16)), where
+        assert bool((buf[rows:] == pp._SENTINEL_I16).all()), f"{where}: wrote past its slot"
 
 
 # --------------------------------------------------------------------------------------------------

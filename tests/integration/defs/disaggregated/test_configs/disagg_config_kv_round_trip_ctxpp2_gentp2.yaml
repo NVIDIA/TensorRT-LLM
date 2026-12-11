@@ -1,0 +1,46 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# The KV hand-off move (TRTLLM_KV_ROUND_TRIP, test_disaggregated_kv_round_trip): KVCacheManagerV2 and the
+# Python cache transceiver on both servers, block reuse on the context server, the overlap scheduler
+# on the generation server (it announces the return early). Partial block reuse is off, so a turn
+# re-hits whole blocks only, the same in both arms.
+# A pipeline-parallel context server (PP2) and a tensor-parallel generation server (TP2).
+model: Qwen3/Qwen3-0.6B
+hostname: localhost
+backend: "pytorch"
+cuda_graph_config: null
+free_gpu_memory_fraction: 0.2
+context_servers:
+  num_instances: 1
+  max_batch_size: 1
+  max_num_tokens: 3000
+  max_seq_len: 4096
+  tensor_parallel_size: 1
+  pipeline_parallel_size: 2
+  kv_cache_config:
+    free_gpu_memory_fraction: 0.2
+    use_kv_cache_manager_v2: true
+    tokens_per_block: 32
+    enable_block_reuse: true
+    enable_partial_reuse: false
+  disable_overlap_scheduler: true
+  cache_transceiver_config:
+    backend: NIXL
+    transceiver_runtime: PYTHON
+generation_servers:
+  num_instances: 1
+  tensor_parallel_size: 2
+  pipeline_parallel_size: 1
+  max_batch_size: 256
+  max_num_tokens: 4096
+  max_seq_len: 4096
+  kv_cache_config:
+    free_gpu_memory_fraction: 0.2
+    use_kv_cache_manager_v2: true
+    tokens_per_block: 32
+    enable_partial_reuse: false
+  disable_overlap_scheduler: false
+  cache_transceiver_config:
+    backend: NIXL
+    transceiver_runtime: PYTHON

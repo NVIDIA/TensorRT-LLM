@@ -2,14 +2,20 @@
 # SPDX-License-Identifier: Apache-2.0
 """Install the DFlash drafter context on a pipeline stage of a context server.
 
-``install`` runs when the shell is constructed, on every stage, after the composition (with
-its ``dispatch.DrafterContext``) is agreed: it plans the capture route of the stage split
-(``route.capture_route``), checks the last stage's DFlash worker (``worker.refusal``), agrees
-the outcome over the stages, and only then builds the stage's ``carry.CaptureCarry`` and
-re-classes the last stage's worker, which reads the carry's drafter context window. It warns
-when the buffered PP ring cannot carry the enlarged context-step boundary (``ring_refusal``):
-such steps then go through NCCL. ``slim_last_stage`` reduces the last stage's drafter once its
-weights are loaded.
+``install`` runs when the shell is constructed, on every stage, after the composition (with its
+``dispatch.DrafterContext``) is agreed: it plans the capture route of the stage split
+(``route.capture_route``), checks the buffered PP ring against the enlarged context-step boundary
+(``ring_refusal``; refused, or only warned about where the ring does not refuse oversized messages:
+``BufferedPPComm.refuse_oversize``), checks the last stage's DFlash worker (``worker.refusal``),
+agrees the outcome over the stages, and only then builds the stage's ``carry.CaptureCarry`` and
+re-classes the last stage's worker, which reads the carry's drafter context window.
+``slim_last_stage`` reduces the last stage's drafter once its weights are loaded.
+
+Two opt-in switches, read here once per stage: ``TRTLLM_PP_DFLASH_PACKED_CARRY=1``
+(``carry.PACKED_CARRY_ENV``) changes the window steps' messages, so the stages agree on it
+after the install agreement (a stage that differs raises on every stage);
+``TRTLLM_PP_DFLASH_DIRECT_TAP=1`` (``tap.DIRECT_TAP_ENV``) changes no message and stays
+per stage.
 """
 
 from __future__ import annotations
@@ -23,6 +29,7 @@ from ... import stages as _stages
 from . import carry as _carry
 from . import route as _route
 from . import slim as _slim
+from . import tap as _tap
 from . import worker as _worker
 
 
@@ -80,7 +87,19 @@ def ring_refusal(route: _route.CaptureRoute, stage: int, max_rows: Optional[int]
         int(slot_bytes),
         edges,
         align=pp_buffered.TENSOR_ALIGN,
+        slot_env=pp_buffered.PP_P2P_BUFFERED_SLOT_MB_ENV,
     )
+
+
+def _ring_refuses_oversize() -> bool:
+    """Whether the buffered PP ring refuses a step boundary larger than its slots.
+
+    ``BufferedPPComm.refuse_oversize``: False in the automatic mode of the PP context-server
+    knobs (``disaggregation/pp_context_server.py``), where such steps go through NCCL.
+    """
+    from tensorrt_llm._torch.distributed import communicator
+
+    return bool(getattr(getattr(communicator, "_pp_comm", None), "refuse_oversize", True))
 
 
 def install(
@@ -91,8 +110,9 @@ def install(
     Every stage calls it at the same point. A refusal on any stage raises on every stage.
 
     Raises:
-        ValueError: when the stage split does not match the built stage, or the last
-            stage's worker is not a DFlash worker (on every stage alike).
+        ValueError: when the ring cannot carry the context steps, the stage split does not
+            match the built stage, or the last stage's worker is not a DFlash worker (on
+            every stage alike).
     """
     mapping = model_config.mapping
     stage = int(getattr(mapping, "pp_rank", 0) or 0)
@@ -107,6 +127,9 @@ def install(
                 f"{_dispatch.TAG} stage {stage} holds layers {list(built)}; the capture route of "
                 f"the split puts {list(route.stages[stage].layers)} on it"
             )
+        reason = ring_refusal(route, stage, _max_rows(model_config))
+        if reason is not None and _ring_refuses_oversize():
+            raise ValueError(f"{_dispatch.TAG} {reason}")
         if last:
             reason = _worker.refusal(getattr(shell.llm, "spec_worker", None))
             if reason is not None:
@@ -114,13 +137,33 @@ def install(
         return route
 
     route = _dispatch.agreed_install(mapping, check)
-    reason = ring_refusal(route, stage, _max_rows(model_config))
-    if reason is not None:
-        logger.warning(f"{_dispatch.TAG} {reason}")
-    carry = _carry.CaptureCarry(route, stage)
+    if not _ring_refuses_oversize():
+        # Automatic mode of the PP context-server knobs: such steps go through NCCL.
+        reason = ring_refusal(route, stage, _max_rows(model_config))
+        if reason is not None:
+            logger.warning(f"{_dispatch.TAG} {reason}")
+    packed = _carry.packed_carry_enabled()
+    agreed_packed(mapping, packed)
+    carry = _carry.CaptureCarry(route, stage, packed=packed, direct_tap=_tap.direct_tap_enabled())
     if last:
         _worker.install(shell.llm.spec_worker, carry)
     return carry
+
+
+def agreed_packed(mapping: Any, packed: bool) -> None:
+    """Agree ``TRTLLM_PP_DFLASH_PACKED_CARRY`` over the stages. Collective.
+
+    Raises:
+        ValueError: on every stage alike, when the stages do not all set it alike.
+    """
+    tag = f"{_carry.PACKED_CARRY_ENV}={'1' if packed else '0'}"
+    agreed = _dispatch.agreed_union(mapping, [tag])
+    if len(agreed) != 1:
+        raise ValueError(
+            f"{_dispatch.TAG} the stages disagree on the packed capture carry, which changes "
+            f"their messages: {'; '.join(agreed)}; set {_carry.PACKED_CARRY_ENV} alike on every "
+            "rank"
+        )
 
 
 def describe(
@@ -129,9 +172,8 @@ def describe(
     rows: Optional[int],
     carry: Optional[_carry.CaptureCarry] = None,
 ) -> str:
-    """One log line: this stage's captures and the largest boundary at ``rows`` tokens.
-
-    ``carry`` is accepted for the callers' convenience and adds nothing to the line."""
+    """One log line: this stage's captures, the largest boundary at ``rows`` tokens and, with
+    ``carry``, its opt-in switches."""
     info = route.stages[stage]
     own = list(route.layers_of(info.own))
     received = [layer for span in info.received for layer in route.layers_of(span)]
@@ -142,6 +184,11 @@ def describe(
         line += (
             f"; largest context-step boundary {edge} -> {edge + 1}: "
             f"{-(-size // (1 << 20))} MiB at {rows} tokens"
+        )
+    if carry is not None:
+        line += (
+            f"; packed carry {'on' if carry.packed else 'off'}, direct taps "
+            f"{'on' if carry.direct_tap else 'off'}"
         )
     return line
 

@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""The compact sample-state relay of SpecSampler host states (disaggregated PP server).
+"""The compact sample-state relay of SpecSampler host states (``TLLM_PP_COMPACT_SPEC_RELAY=1``).
 
 Codec checks of ``pp_spec_relay.py``: every value ``SpecSampler.update_requests``
 reads is equal for the full and the compact form (and ``update_requests`` itself
@@ -9,12 +9,10 @@ host states fall back to the full form, and an inconsistent receiver fails loudl
 
 Ring checks: the real ``PyExecutor._executor_loop_pp`` on pipeline-depth threads
 (``test_pp_ring_depth.py`` stand-ins) with an MPI stand-in whose ``isend`` is eager
-up to a byte limit and rendezvous above it, as a real transport is. With the
-compact relay (``PyExecutor._pp_compact_spec_relay``, on where a disaggregated
-server runs at ``pipeline_parallel_size > 1``), every relay message is compact
-and eager, non-last ranks forward the received wire unchanged, every rank reads
-the sender's rows, and nothing hangs; without it, the full store goes by
-rendezvous as before.
+up to a byte limit and rendezvous above it, as a real transport is. With the knob,
+every relay message is compact and eager, non-last ranks forward the received wire
+unchanged, every rank reads the sender's rows, and nothing hangs; without it, the
+full store goes by rendezvous as before.
 """
 
 import pickle
@@ -31,8 +29,11 @@ import torch
 from tensorrt_llm._torch.pyexecutor import pp_spec_relay
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequestState
 from tensorrt_llm._torch.pyexecutor.pp_ctx_diag import PPCtxDiag
+from tensorrt_llm._torch.pyexecutor.pp_ring import PP_RING_DEPTH_ENV
 from tensorrt_llm._torch.pyexecutor.pp_spec_relay import (
+    PP_COMPACT_SPEC_RELAY_ENV,
     WIRE_TAG,
+    compact_spec_relay_enabled,
     encode_compact_spec_relay,
     expand_compact_spec_relay,
     is_compact_spec_relay,
@@ -145,7 +146,21 @@ def _round_trip(host, requests):
     return wire, expand_compact_spec_relay(wire, requests)
 
 
-# --------------------------------------------------------------------------- wiring
+# --------------------------------------------------------------------------- knob
+
+
+@pytest.mark.parametrize(
+    "environ,expected",
+    [
+        ({}, False),
+        ({PP_COMPACT_SPEC_RELAY_ENV: "1"}, True),
+        ({PP_COMPACT_SPEC_RELAY_ENV: "0"}, False),
+        ({PP_COMPACT_SPEC_RELAY_ENV: ""}, False),
+        ({PP_COMPACT_SPEC_RELAY_ENV: " 1 "}, True),
+    ],
+)
+def test_knob(environ, expected):
+    assert compact_spec_relay_enabled(environ) is expected
 
 
 def test_executor_default_is_off():
@@ -496,7 +511,7 @@ def _assert_same_wire(first, second):
     assert first.verify_lens is None and second.verify_lens is None
 
 
-def _run_spec_ring(monkeypatch, compact_ranks, ring_depth, buffered, eager_limit, prompts, budget):
+def _run_spec_ring(monkeypatch, knob_ranks, ring_depth, buffered, eager_limit, prompts, budget):
     pp_size = 4
     worlds = []
 
@@ -510,7 +525,7 @@ def _run_spec_ring(monkeypatch, compact_ranks, ring_depth, buffered, eager_limit
     def make(world, rank, *args, **kwargs):
         exe = original(world, rank, *args, **kwargs)
         exe.__class__ = _SpecRelayExecutor
-        exe._pp_compact_spec_relay = rank in compact_ranks
+        exe._pp_compact_spec_relay = rank in knob_ranks
         for request in exe.active_requests:
             request.py_seq_slot = _slot(request.py_request_id)
             request.state = LlmRequestState.CONTEXT_INIT
@@ -518,6 +533,7 @@ def _run_spec_ring(monkeypatch, compact_ranks, ring_depth, buffered, eager_limit
 
     monkeypatch.setattr(ring, "_World", make_world)
     monkeypatch.setattr(sys.modules[ring.__name__], "_make_executor", make)
+    env = {} if ring_depth is None else {PP_RING_DEPTH_ENV: str(ring_depth)}
     rng = random.Random(len(prompts))
     costs = {}
 
@@ -527,7 +543,7 @@ def _run_spec_ring(monkeypatch, compact_ranks, ring_depth, buffered, eager_limit
         return costs[microbatch]
 
     executors, log, _, _ = ring._run_pipeline(
-        pp_size, ring_depth, prompts, budget, buffered, 2, cost, monkeypatch
+        pp_size, env, prompts, budget, buffered, 2, cost, monkeypatch
     )
     return executors, log, worlds[0]
 
@@ -535,19 +551,19 @@ def _run_spec_ring(monkeypatch, compact_ranks, ring_depth, buffered, eager_limit
 # The stand-in links' delivery threads (test_pp_ring_depth._Link) exit only after the
 # test returns, which pytest-threadleak reports racily; the PP loop itself joins.
 @pytest.mark.threadleak(enabled=False)
-@pytest.mark.parametrize("compact", ["off", "on", "last_rank_only", "others_only"])
+@pytest.mark.parametrize("knob", ["off", "on", "last_rank_only", "others_only"])
 @pytest.mark.parametrize("ring_depth", [None, 8])
 @pytest.mark.parametrize("buffered", [False, True])
-def test_real_loop_relays_compact_eager_rows(compact, ring_depth, buffered, monkeypatch):
-    compact_ranks = {
+def test_real_loop_relays_compact_eager_rows(knob, ring_depth, buffered, monkeypatch):
+    knob_ranks = {
         "off": set(),
         "on": {0, 1, 2, 3},
         "last_rank_only": {3},
         "others_only": {0, 1, 2},
-    }[compact]
+    }[knob]
     prompts = [64] * 6 + [200, 130, 64, 96, 64, 300]
     executors, log, world = _run_spec_ring(
-        monkeypatch, compact_ranks, ring_depth, buffered, EAGER_LIMIT, prompts, 256
+        monkeypatch, knob_ranks, ring_depth, buffered, EAGER_LIMIT, prompts, 256
     )
     num_microbatches = len(log.launched[0])
     for rank in range(4):
@@ -556,7 +572,7 @@ def test_real_loop_relays_compact_eager_rows(compact, ring_depth, buffered, monk
         assert log.relayed[rank] == list(range(num_microbatches)), rank
         assert executors[rank].active_requests == []
         assert executors[rank].unhandled_batch_counter == 0
-    compact_sent = 3 in compact_ranks
+    compact_sent = 3 in knob_ranks
     relays = world.relays
     # Last, first and second rank send one relay message per micro-batch.
     assert len(relays) == 3 * num_microbatches

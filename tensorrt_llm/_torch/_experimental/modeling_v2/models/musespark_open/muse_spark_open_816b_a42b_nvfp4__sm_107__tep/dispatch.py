@@ -891,6 +891,18 @@ FAST_PATHS: Tuple[FastPath, ...] = (
         "construct",
     ),
     FastPath(
+        "dense_gemm_pin",
+        "the QKV / o_proj / unpool / pool GEMMs of wide decode row bands on pinned cuBLASLt "
+        "algorithms",
+        "construct",
+    ),
+    FastPath(
+        "drafter_gemm_pin",
+        "the drafter GEMMs of the ROWS decode row counts on pinned cuBLASLt algorithms",
+        "draft",
+        ("drafter_fixed_gemms",),
+    ),
+    FastPath(
         "expert_tactic_pin",
         "the NVFP4 expert calls of 512..1023 rows on one pinned TRTLLM-gen tactic on every rank",
         "load",
@@ -902,6 +914,12 @@ FAST_PATHS: Tuple[FastPath, ...] = (
         "dispatch and Lamport row publication",
         "construct",
         ("multi_request_post_attention_hop", "router_gemm", "finalize_two_shot"),
+    ),
+    FastPath(
+        "early_route_tables",
+        "the NVFP4 expert call's weight cast and routing tables of MIN_ROWS..MAX_ROWS-row decode "
+        "steps built beside the pool GEMM; FC1 / FC2 on them through the prerouted op",
+        "load",
     ),
     FastPath(
         "decode_qkv_mxfp8",
@@ -953,6 +971,17 @@ FAST_PATHS: Tuple[FastPath, ...] = (
         "on a side stream, each chunk unpooled beside the next one's reduce-scatter",
         "construct",
         ("context_sequence_parallel",),
+    ),
+    FastPath(
+        "ctx_bf16_moe_tile",
+        "the BF16-expert MoE layers' TRTLLM-Gen tactic pinned to 128-token tiles on large context steps "
+        "(ops/bf16_moe_tile)",
+        "construct",
+    ),
+    FastPath(
+        "ctx_gemm_pin",
+        "the MoE pooler row chunk / unpooler GEMMs on pinned cuBLASLt algorithms (ops/cublaslt_pin)",
+        "construct",
     ),
     FastPath(
         "swa_blocks_per_program",
@@ -1177,8 +1206,11 @@ LEVER_NAMES: FrozenSet[str] = frozenset(
         "l061_tile32_pin",
         "router_staged_epilogue",
         "pool_gemm_pin",
+        "dense_gemm_pin",
+        "drafter_gemm_pin",
         "expert_tactic_pin",
         "row_owner_moe",
+        "early_route_tables",
         "decode_qkv_mxfp8",
         "split_kv_deep_ring",
         "context_prep_rows_vec",
@@ -1197,6 +1229,8 @@ LEVER_NAMES: FrozenSet[str] = frozenset(
         "swa_block_long_splits",
         "batch_swa_block",
         "batch_half_window_experts",
+        "ctx_gemm_pin",
+        "ctx_bf16_moe_tile",
     }
     | SM107_TEP8_ONLY
 )

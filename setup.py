@@ -180,11 +180,13 @@ else:
         'libs/libtensorrt_llm_mooncake_wrapper.so',
         'libs/ucx/**/*',
         'libs/libpg_utils.so',
+        'libs/libtensorrt_llm_kv_round_trip_return.so',
         'libs/libdecoder_attention_1.so',
         'libs/nvshmem/License.txt',
         'libs/nvshmem/nvshmem_bootstrap_uid.so.3',
         'libs/nvshmem/nvshmem_transport_ibgda.so.103',
         'bindings.*.so',
+        'mooncake_store_worker.*.so',
         'deep_ep/LICENSE',
         'deep_ep/*.py',
         'deep_ep_cpp_tllm.*.so',
@@ -247,6 +249,12 @@ package_data += [
     'muse_spark_open_816b_a42b_nvfp4__sm_107__tep/kernels/rs_sampler/*.cuh',
     '_torch/_experimental/modeling_v2/models/musespark_open/'
     'muse_spark_open_816b_a42b_nvfp4__sm_107__tep/kernels/lm_head_row_owner/*.cu',
+    '_torch/_experimental/modeling_v2/models/musespark_open/'
+    'muse_spark_open_816b_a42b_nvfp4__sm_107__dep/mk/common/*.cuh',
+    '_torch/_experimental/modeling_v2/models/musespark_open/'
+    'muse_spark_open_816b_a42b_nvfp4__sm_107__dep/mk/front/*.cuh',
+    '_torch/_experimental/modeling_v2/models/musespark_open/'
+    'muse_spark_open_816b_a42b_nvfp4__sm_107__dep/mk/glue/*.cu',
 ]
 
 

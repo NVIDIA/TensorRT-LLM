@@ -11,21 +11,22 @@ the other ranks (``PyExecutor._ring_broadcast_sample_state``). With
 of requests in the micro-batch. Readers only use the rows of the micro-batch's
 own requests.
 
-On a disaggregated server at ``pipeline_parallel_size > 1`` the last rank sends
-only those rows, as one flat int32 buffer (``encode_compact_spec_relay``). The
-message then stays small enough for the transport's eager protocol, so a
-non-last rank's send completes without waiting for the next rank to post its
-receive. Every rank decodes both formats (``expand_compact_spec_relay``), and
-non-last ranks forward the received object unchanged.
+``TLLM_PP_COMPACT_SPEC_RELAY=1`` makes the last rank send only those rows, as
+one flat int32 buffer (``encode_compact_spec_relay``). The message then stays
+small enough for the transport's eager protocol, so a non-last rank's send
+completes without waiting for the next rank to post its receive. Every rank
+decodes both formats, whatever its own setting (``expand_compact_spec_relay``),
+and non-last ranks forward the received object unchanged.
 
 The expanded host state has the sender's store shape. Each request's row sits at
 the sender's sequence slot, so every value ``SpecSampler.update_requests`` reads
 equals the value it reads from the full store. Rows of other slots are zero
-instead of stale; no reader uses them. Every other executor sends the full store.
+instead of stale; no reader uses them. Unset, the full store is sent as before.
 """
 
 import dataclasses
-from typing import Any, Optional, Sequence, Tuple
+import os
+from typing import Any, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 import torch
@@ -34,6 +35,8 @@ from tensorrt_llm.logger import logger
 
 from ..speculative.spec_sampler_base import SampleStateTensorsSpec
 from .llm_request import LlmRequestState
+
+PP_COMPACT_SPEC_RELAY_ENV = "TLLM_PP_COMPACT_SPEC_RELAY"
 
 # First element of a compact wire tuple; bump the version on any layout change.
 WIRE_TAG = "tllm.pp_spec_relay.v1"
@@ -52,6 +55,16 @@ _SPEC_FIELDS = frozenset(field.name for field in dataclasses.fields(SampleStateT
 _warned_reorder = False
 
 
+def compact_spec_relay_enabled(environ: Optional[Mapping[str, str]] = None) -> bool:
+    """Whether ``TLLM_PP_COMPACT_SPEC_RELAY=1`` is set.
+
+    Args:
+        environ: environment to read (default ``os.environ``).
+    """
+    environ = os.environ if environ is None else environ
+    return environ.get(PP_COMPACT_SPEC_RELAY_ENV, "0").strip() == "1"
+
+
 def is_compact_spec_relay(obj: Any) -> bool:
     """Whether ``obj`` is a compact wire made by ``encode_compact_spec_relay``."""
     return type(obj) is tuple and len(obj) == 7 and type(obj[0]) is str and obj[0] == WIRE_TAG
@@ -63,8 +76,8 @@ def relay_payload_bytes(wire: Any) -> int:
     A compact wire counts its rows buffer plus 8 bytes per request id; any other
     host state counts the bytes of its tensor fields. Pickle framing and the
     ``py_result`` diffs are left out, so both forms cost the same few microseconds
-    to measure (a pickle of the full store would cost the full form more per send
-    and bias a comparison run with the diagnostics on).
+    to measure (a pickle of the full store would cost the full form about 0.2 ms
+    more per send and bias an A/B run with the diagnostics on).
 
     Args:
         wire: the sample state a rank relays (compact wire or host state).

@@ -66,11 +66,13 @@ served before. It does not need
 ``mixed_step_gen_rows``; with ``fmk_context_fmha`` installed too, both share one workspace
 and one step plan.
 
-Kernel build. Every call and the warm-up run the build ``kernel_kwargs`` names: with
-``context_fmha_fmk.KF`` (``MUSESPARK_OPEN_FMK_KF``; on unless unset with an early-QK or fp16
-exponent knob) the pair-S build ``KERNEL_ID`` (``KERNEL_KWARGS``: FP8 MMAs,
-pair-shared S), else the sm100 build with the ``context_fmha_fmk`` knobs (early QK, fp16
-exponent). The two are order-only against each other.
+Kernel build. Every call and the warm-up run the build ``kernel_kwargs`` names: under
+``context_fmha_fmk.FAST`` (``MUSESPARK_OPEN_FMK_FAST=1``) none, so the op's fast-build defaults
+decide (pair-shared S, lazy rescale, its opt level); else with ``context_fmha_fmk.KF``
+(``MUSESPARK_OPEN_FMK_KF``; on unless unset with an early-QK or fp16 exponent knob) the pair-S
+build ``KERNEL_ID`` (``KERNEL_KWARGS``: FP8 MMAs, pair-shared S), else the sm100 build with the
+``context_fmha_fmk`` knobs (early QK, fp16 exponent). The pair-S and sm100 builds are order-only
+against each other.
 """
 
 from __future__ import annotations
@@ -114,9 +116,12 @@ _ENGAGEMENT = {"ran": 0, "declined": 0, "since": 0}
 
 
 def kernel_kwargs() -> dict:
-    """The build arguments of every call and the warm-up: ``KERNEL_KWARGS`` (the pair-S build, its
-    early-QK and fp16-exponent options off) under ``context_fmha_fmk.KF``, else none (the sm100
-    build with the ``context_fmha_fmk`` knobs)."""
+    """The build arguments of every call and the warm-up: none under ``context_fmha_fmk.FAST``
+    (the op's fast-build defaults), else ``KERNEL_KWARGS`` (the pair-S build, its early-QK and
+    fp16-exponent options off) under ``context_fmha_fmk.KF``, else none (the sm100 build with the
+    ``context_fmha_fmk`` knobs)."""
+    if _fmk.FAST:
+        return {}
     if _fmk.KF:
         return dict(KERNEL_KWARGS, p_smem=False, exp_f16x2=False, kf=True)
     return {}
@@ -124,6 +129,8 @@ def kernel_kwargs() -> dict:
 
 def kernel_id() -> str:
     """The build ``kernel_kwargs`` selects, for log lines."""
+    if _fmk.FAST:
+        return "fast"
     return KERNEL_ID if _fmk.KF else "sm100"
 
 

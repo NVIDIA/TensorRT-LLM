@@ -50,6 +50,7 @@ import test_pp_ring_depth as ring
 import torch
 
 from tensorrt_llm._torch.pyexecutor.llm_request import PyResult
+from tensorrt_llm._torch.pyexecutor.pp_ring import PP_RING_DEPTH_ENV
 from tensorrt_llm._torch.pyexecutor.pp_utils import PPCommTag
 from tensorrt_llm._torch.pyexecutor.sampler import TorchSampler, sampler_features
 from tensorrt_llm._torch.speculative import spec_sampler_base
@@ -232,7 +233,7 @@ def _run(monkeypatch, relay_rendezvous: bool, stage_cost_s, host_cost_s, num_pro
     prompts = [64] * num_prompts
     executors, log, _, n = ring._run_pipeline(
         PP_SIZE,
-        8,
+        {PP_RING_DEPTH_ENV: "8"},
         prompts,
         64,
         True,
@@ -268,7 +269,7 @@ FIRST_GATED_LAUNCH = 8
 
 
 def test_rendezvous_relay_gates_the_first_rank_on_the_second_stage(monkeypatch):
-    """The default path: the relay is rendezvous, everything else eager."""
+    """Today's T path: the relay is rendezvous, everything else eager."""
     launch_at, done_at = _run(monkeypatch, True, [0.001, 0.004, 0.001, 0.001], 0.0)
     gated = range(FIRST_GATED_LAUNCH, len(launch_at))
     assert all(_edge_held(launch_at, done_at, k) for k in gated), [

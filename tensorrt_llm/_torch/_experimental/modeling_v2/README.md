@@ -131,6 +131,14 @@ The targets, as `models/<family>/<target>`:
   context-step paths only (`TARGET_PATHS` in `modeling.py`), and runs the sm107 TEP target's ops
   at the stage's unsliced shapes through one seam (`_tep.py`), with that target's lever resolver
   and knob grammar.
+* `musespark_open/muse_spark_open_816b_a42b_nvfp4__sm_107__dep`: one rank of a MuseSparkOpen
+  816B-A42B NVFP4 generation server with attention data-parallel over 4, 8 or 16 GPUs and the
+  experts expert-parallel over the same ranks (DEP4 / DEP8 / DEP16) on Vera Rubin, on the
+  built-in model built under attention DP; routed only when `MUSESPARK_OPEN_DEP_TARGET=1`. Each
+  rank holds one window of expert slots per MoE layer, cut from the static expert placement
+  (`placement.py`, the built-in load balancer's table). It serves its own decode MoE sequence
+  over the one-sided all-to-all (`TARGET_PATHS` in `modeling.py`, each lever on only by its
+  knob), with the TEP target's lever resolver and knob grammar through one seam (`_tep.py`).
 * `qwen4_exp/qwen3_8_flash_next_nvfp4__sm_103__tp1`
 
 An entry, shared or owned, is one `OpWrapper` subclass: `__call__` is the op

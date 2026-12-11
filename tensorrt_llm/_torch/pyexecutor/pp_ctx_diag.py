@@ -1,13 +1,13 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Per-stage context-server diagnostics of a pipeline-parallel executor (log-only).
+"""Per-stage context-server diagnostics of a pipeline-parallel executor (opt-in, log-only).
 
-On a disaggregated server at ``pipeline_parallel_size > 1`` every pipeline rank
-counts, without a cap and without any device synchronization, what its context
-path does, and logs the cumulative counts as one INFO line every
-``DEFAULT_INTERVAL_S`` seconds and once more when the executor loop ends:
+``TRTLLM_PP_CTX_DIAG=1`` makes every pipeline rank count, without a cap and
+without any device synchronization, what its context path does, and log the
+cumulative counts as one INFO line every ``TRTLLM_PP_CTX_DIAG_INTERVAL_S``
+seconds (default 30) and once more when the executor loop ends:
 
-* **Stage agreement** (first rank, where the agreement runs,
+* **Stage agreement** (first rank, ``TLLM_PP_STAGE_AGREE=1``,
   ``pp_stage_agree.py``). Per proposal round that every follower answered: the
   follower stage(s) whose answer was the smallest when it is below the proposed
   depth, and the tokens the round lost; the first rank itself (stage 0) when
@@ -38,18 +38,20 @@ path does, and logs the cumulative counts as one INFO line every
   reports its holds).
 * **Interrupted prefills** (every rank): for each context chunk of a started
   prompt, the iterations since the prompt's previous chunk, bucketed as
-  1 / 2-64 / 65-2000 / 2001+ and split at ``DEFAULT_DEEP_TOKENS`` cached
-  tokens; a gap above ``DEFAULT_GAP_ITERS`` counts as interrupted.
+  1 / 2-64 / 65-2000 / 2001+ and split at ``TRTLLM_PP_CTX_DIAG_DEEP_TOKENS``
+  (default 131072) cached tokens; a gap above
+  ``TRTLLM_PP_CTX_DIAG_GAP_ITERS`` (default 1) counts as interrupted.
 * **Sample-state relay** (every rank): host time waiting in the pre-forward
   drain of the relay sends (``drain_wait_ms``, ``drain_wait_ms_max``), in the
   relay receive (``relay_recv_wait_ms``) and in the previous micro-batch's
   sampler-event synchronize (``sync_prev_ms``), each with its call count; the
-  relay messages this rank sent compact or full (``pp_spec_relay.py``) and the largest sample-state payload among them
+  relay messages this rank sent compact or full (``TLLM_PP_COMPACT_SPEC_RELAY``,
+  ``pp_spec_relay.py``) and the largest sample-state payload among them
   (``relay_bytes_max``: the compact rows plus 8 B per request id, or the full
   store's tensor bytes; pickle framing and ``py_result`` diffs excluded).
 
-* **Drafter context window guard host time** (every rank, with
-  ``guard_timing``, which the executor sets): the calls of the KV cache manager into
+* **Drafter context window guard host time** (every rank, only with
+  ``TRTLLM_PP_CTX_DIAG_GUARD=1`` as well): the calls of the KV cache manager into
   the reuse guard of a window-bounded drafter context
   (``draft_context_window.py``), per kind (``prefetch``: the store prefetch's
   uncounted claim limit; ``claim``: a reservation's or resume's claim limit;
@@ -57,13 +59,19 @@ path does, and logs the cumulative counts as one INFO line every
   guard's cumulative prefix hash count. Off, the guard calls are not timed and
   the line has no ``guard_*`` field.
 
-The module imports nothing from the package. On every other executor
-(``pipeline_parallel_size == 1`` included) nothing here is built and no line is
-logged.
+The module imports nothing from the package. Unset, nothing here is built and
+no line is logged.
 """
 
+import os
 import time
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+
+PP_CTX_DIAG_ENV = "TRTLLM_PP_CTX_DIAG"
+PP_CTX_DIAG_INTERVAL_ENV = "TRTLLM_PP_CTX_DIAG_INTERVAL_S"
+PP_CTX_DIAG_GAP_ENV = "TRTLLM_PP_CTX_DIAG_GAP_ITERS"
+PP_CTX_DIAG_DEEP_ENV = "TRTLLM_PP_CTX_DIAG_DEEP_TOKENS"
+PP_CTX_DIAG_GUARD_ENV = "TRTLLM_PP_CTX_DIAG_GUARD"
 
 DEFAULT_INTERVAL_S = 30.0
 DEFAULT_GAP_ITERS = 1
@@ -89,6 +97,59 @@ KINDS = (FIRST, STARTED)
 
 # Kinds of drafter context window guard calls (``PPCtxDiag.guard_call``).
 GUARD_CALL_KINDS = ("prefetch", "claim", "note")
+
+
+def pp_ctx_diag_enabled(environ: Optional[Mapping[str, str]] = None) -> bool:
+    """Whether ``TRTLLM_PP_CTX_DIAG=1`` is set.
+
+    Args:
+        environ: environment to read (default ``os.environ``).
+    """
+    environ = os.environ if environ is None else environ
+    return environ.get(PP_CTX_DIAG_ENV, "0").strip() == "1"
+
+
+def _read_number(environ: Mapping[str, str], name: str, default, kind: Callable, minimum):
+    """The value of ``name`` converted by ``kind``, or ``default`` when unset or empty.
+
+    Raises:
+        ValueError: the value does not convert, or is below ``minimum``.
+    """
+    raw = environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = kind(raw)
+    except ValueError:
+        raise ValueError(f"{name}={raw!r} is not a valid {kind.__name__}") from None
+    if value < minimum:
+        raise ValueError(f"{name}={value} must be at least {minimum}")
+    return value
+
+
+def requested_settings(environ: Optional[Mapping[str, str]] = None) -> Dict[str, Any]:
+    """The line interval, gap threshold and deep-prefix threshold the knobs ask for.
+
+    Args:
+        environ: environment to read (default ``os.environ``).
+
+    Returns:
+        Keyword arguments for ``PPCtxDiag``: ``interval_s``, ``gap_iters``,
+        ``deep_tokens`` and ``guard_timing``.
+
+    Raises:
+        ValueError: a set value is not a number, or is out of range.
+    """
+    environ = os.environ if environ is None else environ
+    interval_s = _read_number(environ, PP_CTX_DIAG_INTERVAL_ENV, DEFAULT_INTERVAL_S, float, 0.0)
+    if not interval_s > 0.0:
+        raise ValueError(f"{PP_CTX_DIAG_INTERVAL_ENV}={interval_s} must be positive")
+    return {
+        "interval_s": interval_s,
+        "gap_iters": _read_number(environ, PP_CTX_DIAG_GAP_ENV, DEFAULT_GAP_ITERS, int, 1),
+        "deep_tokens": _read_number(environ, PP_CTX_DIAG_DEEP_ENV, DEFAULT_DEEP_TOKENS, int, 1),
+        "guard_timing": environ.get(PP_CTX_DIAG_GUARD_ENV, "0").strip() == "1",
+    }
 
 
 def gap_bucket(gap: int) -> int:
@@ -118,7 +179,7 @@ def _per_bucket(values: Sequence[int]) -> str:
 
 
 class PPCtxDiag:
-    """One pipeline rank's cumulative context-path counters.
+    """One pipeline rank's cumulative context-path counters (``TRTLLM_PP_CTX_DIAG=1``).
 
     The stage agreement, the scheduler, the KV cache managers and the executor
     call the recording methods below; the executor calls

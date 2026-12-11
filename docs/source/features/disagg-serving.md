@@ -11,6 +11,7 @@
   - [trtllm-serve](#trtllm-serve)
   - [Multiple Instances](#multiple-instances)
   - [Coordinator and Worker Fleet](#coordinator-and-worker-fleet)
+- [KV Round Trip (experimental)](#kv-round-trip-experimental)
 - [Environment Variables](#environment-variables)
 - [Troubleshooting and FAQ](#troubleshooting-and-faq)
 
@@ -334,9 +335,111 @@ generation_servers:
 A fleet worker fails fast if its coordinator is unreachable: on startup it probes the coordinator's `/cluster_info` with bounded retry (up to `--server_start_timeout` seconds) and exits with an error rather than coming up and returning `Cluster is not ready` for every request.
 ```
 
+## KV Round Trip (experimental)
+
+With block reuse on, a context server keeps its copy of a prompt's KV cache after it sent it to the
+generation server, so that the next turn of the conversation can reuse it. That copy sits idle in the
+context server's pool while the request decodes. The KV round trip moves the prompt KV instead of copying
+it to the generation server, and moves it back to the context server when the request ends, so that one
+copy serves both the decode and the next turn's prefix reuse:
+
+1. Once the KV of a context-only request is sent, the context server gives the full-attention pages of
+   the request's chain back to its pool. Pages of shared prefixes, pages other requests hold and
+   sliding-window pages stay where they are.
+2. When the request ends, the generation server copies the prompt pages back into the context server's
+   pool over the NVLink fabric, with the copy engine, before it frees them.
+3. The context server installs the returned pages as committed, most recently used blocks, so the next
+   turn re-hits them as if they had never left. A request that arrives while its chain is away waits a
+   few iterations for the return, or computes the prefix again.
+
+The KV round trip is off by default and changes nothing when it is off.
+
+### Knobs
+
+| Variable | Values | Default | Meaning |
+|---|---|---|---|
+| `TRTLLM_KV_ROUND_TRIP` | `0` / `1` | `0` | Turns the KV round trip on. Set it on every context and generation server of the deployment. |
+| `TRTLLM_KV_ROUND_TRIP_VERIFY` | `off` / `sample` / `all` (`0` = `off`, `1` = `sample`) | `off` | Debug content check of the returns: the generation server hashes 4 sampled blocks (`sample`) or every block (`all`) of each return, and the context server hashes the landed bytes before it reuses them. A mismatch drops the return. It costs host and GPU time; use it to validate a deployment, not to serve. |
+
+`TRTLLM_KV_ROUND_TRIP` is parsed strictly: any other value raises at executor start. `TRTLLM_KV_ROUND_TRIP_VERIFY` is read
+only when `TRTLLM_KV_ROUND_TRIP=1`, and is then parsed strictly as well. With `TRTLLM_KV_ROUND_TRIP=1`, any other non-empty
+`TRTLLM_KV_ROUND_TRIP_*` variable also raises at start. Every other setting of the KV round trip is a constant.
+
+### Requirements and scope
+
+A server with `TRTLLM_KV_ROUND_TRIP=1` refuses to start (`ValueError` or `RuntimeError` at executor start)
+unless it has:
+
+- `kv_cache_config.use_kv_cache_manager_v2: true` and the Python cache transceiver
+  (`cache_transceiver_config.transceiver_runtime: PYTHON`);
+- the engine library `tensorrt_llm/libs/libtensorrt_llm_kv_round_trip_return.so` of the same build, and a loadable
+  libzmq. A `ReturnPathLoadError` at start means the library is missing, stale or from another build;
+- beam width 1, context parallelism 1, no KV cache connector, no KV pool rebalancing and
+  `TRTLLM_KV_DEFER_CLOSE` off;
+- with pipeline parallelism, `TLLM_PP_STAGE_AGREE=1` and `TLLM_PP_DISAGG_LAGGED_CONSENSUS=1`.
+
+A server learns that it is a context server only from its first context-only request. A context server
+with tensor parallelism larger than 1 (attention DP counts as 1), one whose cache pools cannot be exported
+over the NVLink fabric (MNNVL with IMEX, as on GB200 / GB300 NVL72 and Vera Rubin; checked at start, since
+only the context role needs it), or one whose return path does not come up, logs one ERROR line,
+reports `ctx_role_failed=1` on its summary line and serves its context requests with the KV round trip off. Its
+generation role is not affected.
+
+Scope:
+
+- Context servers: tensor parallelism 1, any pipeline parallelism. Generation servers: any layout whose
+  forward transfer covers every byte of the context pages; the context server checks this per layout and
+  logs it as a `[kv-round-trip-coverage]` line (`ok=1`).
+- Block reuse must be on on the context servers; without it nothing is ever moved.
+- Models with exactly one full-attention layer group, optionally with sliding-window groups. Models with
+  SSM layers or sparse attention are not supported.
+
+### Counters to check
+
+Each role prints a summary line every 30 s (only while its executor iterates):
+
+- `[kv-round-trip-ctx]`: `released_reqs` (chains moved), `landed` (returns installed), `partial` and `dropped`
+  (returns lost: the next turn computes again), `dropped_orphan` (returns that came back after the next
+  turn had already computed the prompt again, so nothing was installed; at most `away_miss_requests`),
+  `away_miss_requests`, `records` (chains still away),
+  `ctx_role_failed`, `transport_errors`, `ctx_in_doubt` and `ctx_failed` (copies whose outcome is
+  unknown or failed), and with VERIFY `verify_content_flows` and `verify_content_mismatch`.
+- `[kv-round-trip-gen]`: `answers_done`, `aborts`, `unexpected_quarantine`, `gen_copy_failures`, `gen_in_doubt`,
+  `gen_failed` and `gen_ack_while_pending`.
+
+Once idle (`records=0`), `landed + partial + dropped + dropped_orphan` equals `released_reqs`. On a
+healthy deployment `landed` is close to `released_reqs`, every context rank logged its `[kv-round-trip-coverage]`
+line with `ok=1` (never `no return coverage check`), and `ctx_role_failed`,
+`verify_content_mismatch`, `unexpected_quarantine`, `gen_ack_while_pending` and the in-doubt and failed
+counts are 0. A log line containing `returns drop` means a return role did not come up.
+
+With `TRTLLM_KV_ROUND_TRIP_VERIFY=all` the `[kv-round-trip-ctx]` line also accounts for every returned byte that was not
+hashed. `verify_content_uncovered_last_block` and `verify_content_last_block_flows` count returns whose last
+prompt block was landed unchecked, because the READY left early while a decode step could still write that
+block past the prompt; such a flow is not failed. On a whole-return check, `verify_content_uncovered`,
+`verify_content_partial` and `verify_content_unentered_flows` are 0, and the first flows that raise one are
+logged with their request id.
+
+### Lifetime guarantees
+
+| Bound | Value | Guarantee |
+|---|---|---|
+| Write window W | 4 s | The generation server issues no copy of a return later than W after it announced the return. A context server that does not answer within W gets the return aborted. |
+| Copy bound C | 30 s | A return copy still outstanding C after its issue ends the generation process, so no copy can land later. |
+| Reuse without proof | 120 s (W + C + 86 s margin) | A context page handed out for a return that no writer reported is reused only this long after the last announcement that named it. |
+| Peer liveness | 1 s heartbeat, dead after 10 s | A peer that stays silent, restarts or shuts down has its chains dropped as misses; the pages it may still write keep the bound above. |
+| Wait for a destination | 1.5 s | A return with no free context page to land in waits this long, then is dropped. |
+| Hold of the next turn | 16 iterations | A request whose chain is returning waits this long for it before it computes the prefix again. |
+| Away record | 900 s | Backstop: a chain away this long is given up. |
+
+On a graceful shutdown the generation server aborts its outstanding returns, waits for its copies (up to
+10 s) and tells the context servers, which drop that server's chains at once.
+
 ## Environment Variables
 
 TRT-LLM uses some environment variables to control the behavior of disaggregated service.
+
+* `TRTLLM_KV_ROUND_TRIP` and `TRTLLM_KV_ROUND_TRIP_VERIFY`: see [KV Round Trip](#kv-round-trip-experimental).
 
 * `TRTLLM_DISABLE_KV_CACHE_TRANSFER_OVERLAP`: If set to `1`, the generation worker will not overlap KV cache transfer with model inference. The default value is `0`.
 

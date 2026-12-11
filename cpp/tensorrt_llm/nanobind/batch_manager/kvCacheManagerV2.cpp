@@ -19,6 +19,7 @@
 
 #include "kv_cache_manager_v2/batch.h"
 #include "kv_cache_manager_v2/blockRadixTree.h"
+#include "kv_cache_manager_v2/chainAway.h"
 #include "kv_cache_manager_v2/coldPageCodec.h"
 #include "kv_cache_manager_v2/common.h"
 #include "kv_cache_manager_v2/config.h"
@@ -37,10 +38,12 @@
 #include "kv_cache_manager_v2/utils/optionalGilRelease.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <cstddef>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <nanobind/nanobind.h>
 #include <nanobind/ndarray.h>
 #include <nanobind/stl/function.h>
@@ -57,9 +60,11 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <type_traits>
 #include <unordered_set>
 #include <utility>
+#include <vector>
 
 namespace nb = nanobind;
 namespace kv = tensorrt_llm::batch_manager::kv_cache_manager_v2;
@@ -334,11 +339,120 @@ static nb::object castLifeCycle(kv::LifeCycle const& lifeCycle)
     return std::visit([](auto const& concreteLifeCycle) { return nb::cast(concreteLifeCycle); }, lifeCycle);
 }
 
+namespace
+{
+//! Native SWA-endpoint page priority (TRTLLM_KV_NATIVE_SWA_PRIORITY): the Python `_swa_endpoint_priority` /
+//! `priority_with_branch` closures of kv_cache_manager_v2.py, evaluated in C++ for every new page, without the GIL.
+//! The fields the Python cells carry (fork point, branch point, a session-lease retarget) are atomics the Python side
+//! sets through the bound object; a page reads them under the manager lock like the closure reads its cells.
+struct SwaEndpointPriorityState
+{
+    std::atomic<int64_t> promptLength;
+    int64_t tokensPerBlock;
+    int64_t rewindTokens;
+    std::atomic<bool> hasFork;
+    std::atomic<int64_t> forkPoint{0};    // the fork cell's value (0 = unset, as `fork_point[0]`)
+    std::atomic<bool> hasBranch;
+    std::atomic<int64_t> branchPoint{-1}; // -1 = None
+    //! Tests: every value a page got through the C++ callback, as (ordinal, window or -1, sink blocks, priority).
+    std::atomic<bool> traceOn{false};
+    std::mutex traceMutex;
+    std::vector<std::tuple<int64_t, int64_t, int64_t, int64_t>> trace;
+
+    void record(int64_t ordinal, std::optional<int64_t> window, int64_t sinks, kv::Priority value)
+    {
+        if (traceOn.load(std::memory_order_relaxed))
+        {
+            std::lock_guard<std::mutex> guard(traceMutex);
+            trace.emplace_back(ordinal, window.value_or(-1), sinks, static_cast<int64_t>(value));
+        }
+    }
+
+    SwaEndpointPriorityState(int64_t prompt, int64_t tpb, int64_t rewind, bool fork, bool branch)
+        : promptLength(prompt)
+        , tokensPerBlock(tpb)
+        , rewindTokens(rewind)
+        , hasFork(fork)
+        , hasBranch(branch)
+    {
+    }
+
+    //! `priority(ordinal, life_cycle)` [+ `priority_with_branch`]: 35 for a life cycle that is not a sliding-window
+    //! attention one, 70 for sink blocks and the endpoint (fork, branch) windows, else 0.
+    kv::Priority evaluate(int64_t ordinal, bool isAttn, std::optional<int64_t> windowSize, int64_t numSinkBlocks) const
+    {
+        if (!isAttn || !windowSize.has_value())
+        {
+            return 35;
+        }
+        int64_t const window = *windowSize;
+        int64_t const tpb = tokensPerBlock;
+        int64_t const prompt = promptLength.load(std::memory_order_relaxed);
+        int64_t const firstProtected = std::max<int64_t>(0, prompt - rewindTokens - window);
+        int64_t const blockStart = ordinal * tpb;
+        int64_t const blockEnd = blockStart + tpb;
+        kv::Priority value = 0;
+        if (ordinal < numSinkBlocks || (blockStart < prompt && blockEnd > firstProtected))
+        {
+            value = 70;
+        }
+        else if (hasFork.load(std::memory_order_relaxed))
+        {
+            int64_t const fork = forkPoint.load(std::memory_order_relaxed);
+            if (fork > 0 && blockStart < fork && blockEnd > std::max<int64_t>(0, fork - window - tpb))
+            {
+                value = 70;
+            }
+        }
+        if (value == 0 && hasBranch.load(std::memory_order_relaxed))
+        {
+            int64_t const point = branchPoint.load(std::memory_order_relaxed);
+            if (point >= 0 && blockStart < point && blockStart + tpb > point - window)
+            {
+                return 70;
+            }
+        }
+        return value;
+    }
+};
+
+//! The bound object (`SwaEndpointPriority`) shares its state with every priority callback made from it.
+struct SwaEndpointPriority
+{
+    std::shared_ptr<SwaEndpointPriorityState> state;
+};
+} // namespace
+
 static kv::KvCache::PriorityCb castPriorityCallback(kv::KvCacheManager const& manager, nb::object callback)
 {
     if (callback.is_none())
     {
         return {};
+    }
+    if (nb::isinstance<SwaEndpointPriority>(callback))
+    {
+        // Native policy: no Python call (and no GIL) per page. Same values as the Python closure.
+        std::shared_ptr<SwaEndpointPriorityState> state = nb::cast<SwaEndpointPriority const&>(callback).state;
+        kv::LifeCycleRegistry const* lifeCycles = &manager.lifeCycles();
+        return [state = std::move(state), lifeCycles](kv::BlockOrdinal ordinal, kv::LifeCycleId lifeCycleId)
+        {
+            kv::LifeCycle const& lifeCycle = lifeCycles->getLifeCycle(lifeCycleId);
+            if (auto const* attn = std::get_if<kv::AttnLifeCycle>(&lifeCycle))
+            {
+                std::optional<int64_t> window;
+                if (attn->windowSize.has_value())
+                {
+                    window = static_cast<int64_t>(*attn->windowSize);
+                }
+                kv::Priority const value
+                    = state->evaluate(static_cast<int64_t>(ordinal.value()), true, window, attn->numSinkBlocks);
+                state->record(static_cast<int64_t>(ordinal.value()), window, attn->numSinkBlocks, value);
+                return value;
+            }
+            kv::Priority const value = state->evaluate(static_cast<int64_t>(ordinal.value()), false, std::nullopt, 0);
+            state->record(static_cast<int64_t>(ordinal.value()), std::nullopt, -1, value);
+            return value;
+        };
     }
     if (!PyCallable_Check(callback.ptr()))
     {
@@ -1397,6 +1511,60 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
         .def_ro("slot_ids", &kv::ScratchDesc::slotIds)
         .def("__bool__", [](kv::ScratchDesc const& self) { return static_cast<bool>(self); });
 
+    nb::class_<SwaEndpointPriority>(m, "SwaEndpointPriority")
+        .def(
+            "__init__",
+            [](SwaEndpointPriority* self, int64_t promptLength, int64_t tokensPerBlock, int64_t rewindTokens,
+                bool hasFork, bool hasBranch)
+            {
+                new (self) SwaEndpointPriority{std::make_shared<SwaEndpointPriorityState>(
+                    promptLength, tokensPerBlock, rewindTokens, hasFork, hasBranch)};
+            },
+            nb::arg("prompt_length"), nb::arg("tokens_per_block"), nb::arg("rewind_tokens"),
+            nb::arg("has_fork") = false, nb::arg("has_branch") = false)
+        .def_prop_rw(
+            "fork_point", [](SwaEndpointPriority const& self) { return self.state->forkPoint.load(); },
+            [](SwaEndpointPriority& self, int64_t value) { self.state->forkPoint.store(value); })
+        .def_prop_rw(
+            "branch_point",
+            [](SwaEndpointPriority const& self) -> std::optional<int64_t>
+            {
+                int64_t const value = self.state->branchPoint.load();
+                return value < 0 ? std::nullopt : std::optional<int64_t>(value);
+            },
+            [](SwaEndpointPriority& self, int64_t value) { self.state->branchPoint.store(value < 0 ? -1 : value); })
+        .def_prop_ro("prompt_length", [](SwaEndpointPriority const& self) { return self.state->promptLength.load(); })
+        .def(
+            "retarget",
+            [](SwaEndpointPriority& self, int64_t promptLength)
+            {
+                // A session-lease takeover: the Python path swaps in `_swa_endpoint_priority(prompt_len, tpb, rewind)`,
+                // a closure with no fork and no branch cell.
+                self.state->hasFork.store(false);
+                self.state->hasBranch.store(false);
+                self.state->forkPoint.store(0);
+                self.state->branchPoint.store(-1);
+                self.state->promptLength.store(promptLength);
+            },
+            nb::arg("prompt_length"))
+        .def(
+            "evaluate",
+            [](SwaEndpointPriority const& self, int64_t ordinal, bool isAttn, std::optional<int64_t> windowSize,
+                int64_t numSinkBlocks) { return self.state->evaluate(ordinal, isAttn, windowSize, numSinkBlocks); },
+            nb::arg("ordinal"), nb::arg("is_attn"), nb::arg("window_size").none(), nb::arg("num_sink_blocks"),
+            "The priority a page of this ordinal gets in a life cycle like this one (tests).")
+        .def(
+            "set_trace", [](SwaEndpointPriority& self, bool on) { self.state->traceOn.store(on); }, nb::arg("on"),
+            "Tests: record every value the manager's callback returns.")
+        .def(
+            "trace",
+            [](SwaEndpointPriority const& self)
+            {
+                std::lock_guard<std::mutex> guard(self.state->traceMutex);
+                return self.state->trace;
+            },
+            "Tests: the recorded (ordinal, window or -1, sink blocks or -1, priority) tuples, in call order.");
+
     nb::class_<kv::AttnLifeCycle>(m, "AttnLifeCycle")
         .def(nb::init<std::optional<int>, int, bool>(), nb::arg("window_size").none(), nb::arg("num_sink_blocks"),
             nb::arg("is_sparse") = false)
@@ -1828,6 +1996,176 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
         .def_prop_ro("valid", &kv::ChainDemoteHandle::valid)
         .def_prop_ro("num_refs", &kv::ChainDemoteHandle::numRefs);
 
+    // ---- Hand-off move: ReturnDestination, ReturnSlotReserve, ChainAwayHandle ----------------------------
+    // Every method that takes the API lock is bound with the GIL released: KvCacheManager calls back into Python
+    // while holding that lock. Results are converted to Python after the guard, with the GIL held.
+    nb::class_<kv::ReturnDestination>(m, "ReturnDestination")
+        .def_prop_ro("level", [](kv::ReturnDestination const& self) { return static_cast<int>(self.level().value()); })
+        .def_prop_ro("ordinals", [](kv::ReturnDestination const& self) { return self.ordinals(); })
+        .def_prop_ro("num_slots", &kv::ReturnDestination::numSlots)
+        .def_prop_ro("from_reserve", &kv::ReturnDestination::fromReserve)
+        .def_prop_ro("base_page_indices", &kv::ReturnDestination::basePageIndices)
+        .def("all_ready", &kv::ReturnDestination::pagesReady, nb::call_guard<nb::gil_scoped_release>())
+        .def("num_pending_events", &kv::ReturnDestination::numPendingEvents, nb::call_guard<nb::gil_scoped_release>())
+        .def(
+            "wait_in_stream",
+            [](kv::ReturnDestination const& self, intptr_t stream)
+            { self.waitInStream(static_cast<kv::CudaStream>(stream)); },
+            nb::arg("cuda_stream"), nb::call_guard<nb::gil_scoped_release>())
+        .def(
+            "slot_addresses",
+            [](kv::ReturnDestination const& self, int poolIndex)
+            {
+                std::vector<kv::MemAddress> addresses;
+                {
+                    nb::gil_scoped_release release;
+                    addresses = self.slotAddresses(kv::PoolIndex{poolIndex});
+                }
+                return addresses;
+            },
+            nb::arg("pool_index") = 0,
+            "Address of buffer `pool_index` in each slot at the destination's level (takes the shared API lock).");
+
+    nb::class_<kv::ReturnSlotReserve>(m, "ReturnSlotReserve")
+        .def("refill", &kv::ReturnSlotReserve::refill, nb::call_guard<nb::gil_scoped_release>(),
+            "Top the reserve up to its target (may evict) or release free slots above it; returns the change.")
+        .def("take", &kv::ReturnSlotReserve::take, nb::arg("ordinals"), nb::arg("require_ready"),
+            nb::arg("prefer_runs") = false, nb::call_guard<nb::gil_scoped_release>(),
+            "One free slot per ordinal, or None when short. Never takes the API lock.")
+        .def("give_back", &kv::ReturnSlotReserve::giveBack, nb::arg("dest"), nb::call_guard<nb::gil_scoped_release>())
+        .def(
+            "quarantine", &kv::ReturnSlotReserve::quarantine, nb::arg("dest"), nb::call_guard<nb::gil_scoped_release>())
+        .def("stats",
+            [](kv::ReturnSlotReserve const& self)
+            {
+                kv::ReturnSlotReserveStats st;
+                {
+                    nb::gil_scoped_release release;
+                    st = self.stats();
+                }
+                nb::dict d;
+                d["target"] = st.target;
+                d["owned"] = st.owned;
+                d["free"] = st.free;
+                d["free_ready"] = st.freeReady;
+                d["granted"] = st.granted;
+                d["quarantined"] = st.quarantined;
+                d["takes"] = st.takes;
+                d["take_misses"] = st.takeMisses;
+                d["fed_by_away"] = st.fedByAway;
+                d["refilled"] = st.refilled;
+                d["released"] = st.released;
+                d["landed"] = st.landed;
+                d["given_back"] = st.givenBack;
+                d["dropped_unconsumed"] = st.droppedUnconsumed;
+                return d;
+            })
+        // The reserve mutex is a leaf held only for list operations; the GIL is released anyway while waiting.
+        .def_prop_ro("deficit",
+            [](kv::ReturnSlotReserve const& self)
+            {
+                nb::gil_scoped_release release;
+                return self.deficit();
+            })
+        .def_prop_rw("target", &kv::ReturnSlotReserve::target, &kv::ReturnSlotReserve::setTarget)
+        .def_prop_ro("life_cycle", [](kv::ReturnSlotReserve const& self) { return self.lifeCycle().value(); });
+
+    nb::enum_<kv::ChainAwayHandle::State>(m, "ChainAwayState")
+        .value("PLANNED", kv::ChainAwayHandle::State::kPlanned)
+        .value("AWAY", kv::ChainAwayHandle::State::kAway)
+        .value("LANDED", kv::ChainAwayHandle::State::kLanded)
+        .value("DROPPED", kv::ChainAwayHandle::State::kDropped)
+        .value("RELEASED", kv::ChainAwayHandle::State::kReleased);
+
+    nb::class_<kv::ChainAwayHandle>(m, "ChainAwayHandle")
+        .def(
+            "away",
+            [](kv::ChainAwayHandle& self, int minOrdinal, int endOrdinal, kv::ReturnSlotReserve* reserve,
+                bool relaxPartialLeaves)
+            {
+                kv::ChainAwayResult r;
+                {
+                    nb::gil_scoped_release release;
+                    r = self.away(minOrdinal, endOrdinal, reserve, relaxPartialLeaves);
+                }
+                nb::dict d;
+                d["plan_blocks"] = r.planBlocks;
+                d["first_away_ordinal"] = r.firstAwayOrdinal;
+                d["away_blocks"] = r.awayBlocks;
+                d["away_pages_by_level"] = nb::make_tuple(
+                    r.awayPagesByLevel[0], r.awayPagesByLevel[1], r.awayPagesByLevel[2], r.awayPagesByLevel[3]);
+                d["slots_to_reserve"] = r.slotsToReserve;
+                d["kept_shared_blocks"] = r.keptSharedBlocks;
+                d["kept_held_blocks"] = r.keptHeldBlocks;
+                d["kept_missing_blocks"] = r.keptMissingBlocks;
+                d["ignored_partial_leaf_siblings"] = r.ignoredPartialLeafSiblings;
+                return d;
+            },
+            nb::arg("min_ordinal") = 0, nb::arg("end_ordinal") = -1, nb::arg("reserve") = nb::none(),
+            nb::arg("relax_partial_leaves") = true,
+            "Release the FA pages of the chain's unshared, idle suffix restricted to [min_ordinal, end_ordinal).")
+        .def("away_ordinals", &kv::ChainAwayHandle::awayOrdinals, nb::call_guard<nb::gil_scoped_release>())
+        .def(
+            "prepare_return",
+            [](kv::ChainAwayHandle& self, int level, std::vector<int> const& ordinals)
+            { return self.prepareReturn(kv::CacheLevel{level}, ordinals); },
+            nb::arg("level"), nb::arg("ordinals"), nb::call_guard<nb::gil_scoped_release>())
+        .def(
+            "land",
+            [](kv::ChainAwayHandle& self, kv::ReturnDestination& dest, std::optional<intptr_t> copyStream,
+                int lastBlockValid, kv::ReturnSlotReserve* reserve)
+            {
+                kv::ChainLandResult r;
+                {
+                    nb::gil_scoped_release release;
+                    std::optional<kv::CudaStream> stream;
+                    if (copyStream.has_value())
+                    {
+                        stream = static_cast<kv::CudaStream>(*copyStream);
+                    }
+                    r = self.land(dest, stream, lastBlockValid, reserve);
+                }
+                nb::dict d;
+                d["landed"] = r.landed;
+                d["skipped_not_away"] = r.skippedNotAway;
+                d["skipped_orphan"] = r.skippedOrphan;
+                d["skipped_last_block"] = r.skippedLastBlock;
+                d["slots_back"] = r.slotsBack;
+                d["refreshed_pages"] = r.refreshedPages;
+                d["still_away"] = r.stillAway;
+                return d;
+            },
+            nb::arg("dest"), nb::arg("copy_stream") = nb::none(), nb::arg("last_block_valid") = -1,
+            nb::arg("reserve") = nb::none(), "Install the returned pages as most-recently-used; consumes dest.")
+        .def("abandon", &kv::ChainAwayHandle::abandon, nb::call_guard<nb::gil_scoped_release>())
+        .def(
+            "touch",
+            [](kv::ChainAwayHandle& self, int fromOrdinal, int endOrdinal)
+            {
+                kv::ChainTouchResult r;
+                {
+                    nb::gil_scoped_release release;
+                    r = self.touch(fromOrdinal, endOrdinal);
+                }
+                nb::dict d;
+                d["plan_blocks"] = r.planBlocks;
+                d["touched_pages"] = r.touchedPages;
+                d["refreshed_pages"] = r.refreshedPages;
+                return d;
+            },
+            nb::arg("from_ordinal") = 0, nb::arg("end_ordinal") = -1,
+            "Move the chain's FA pages in [from_ordinal, end_ordinal) and its windowed pages to the most-recently-used "
+            "end, as a land would, without landing anything.")
+        .def("plan_chain_demote", &kv::ChainAwayHandle::planChainDemote, nb::arg("from_block"),
+            nb::call_guard<nb::gil_scoped_release>())
+        .def("release", &kv::ChainAwayHandle::release, nb::call_guard<nb::gil_scoped_release>())
+        .def("away_token_count", &kv::ChainAwayHandle::awayTokenCount, nb::arg("ordinal"),
+            nb::call_guard<nb::gil_scoped_release>())
+        .def_prop_ro("state", &kv::ChainAwayHandle::state)
+        .def_prop_ro("tag", &kv::ChainAwayHandle::tag)
+        .def_prop_ro("num_blocks", &kv::ChainAwayHandle::numBlocks)
+        .def_prop_ro("first_away_ordinal", &kv::ChainAwayHandle::firstAwayOrdinal);
+
     nb::class_<kv::PageStorageSnapshot>(m, "PageStorageSnapshot")
         .def_prop_ro("version", &kv::PageStorageSnapshot::version)
         .def_prop_ro("row", &kv::PageStorageSnapshot::row)
@@ -2113,6 +2451,10 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             "plan_committed_chain_demote",
             [](kv::KvCache& self, int fromBlock) { return self.planCommittedChainDemote(fromBlock); },
             nb::arg("from_block"), nb::call_guard<nb::gil_scoped_release>())
+        .def(
+            "plan_committed_chain_away",
+            [](kv::KvCache& self, uint64_t tag) { return self.planCommittedChainAway(tag); }, nb::arg("tag"),
+            nb::call_guard<nb::gil_scoped_release>())
         .def(
             "get_aggregated_page_indices",
             [](kv::KvCache const& self, int layerGroupId, int beamIdx, bool validOnly) {
@@ -2732,6 +3074,36 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
                     });
             },
             nb::arg("reuse_scope") = nb::none(), nb::arg("input_tokens") = nb::none())
+        .def(
+            "probe_away",
+            [](std::shared_ptr<kv::KvCacheManager> self, nb::object reuseScopeObj, nb::object inputTokens)
+            {
+                kv::ReuseScope const reuseScope = castReuseScope(std::move(reuseScopeObj));
+                kv::BlockRadixTree::AwayMatch r;
+                if (!inputTokens.is_none())
+                {
+                    r = withTokens(inputTokens,
+                        [&](kv::TokenSpan view, bool knownNoDigest)
+                        {
+                            nb::gil_scoped_release release;
+                            return self->probeAway(reuseScope, view, knownNoDigest);
+                        });
+                }
+                return nb::make_tuple(r.realTokens, r.virtualTokens, r.firstAwayOrdinal, r.awayTag);
+            },
+            nb::arg("reuse_scope") = nb::none(), nb::arg("input_tokens") = nb::none(),
+            "(real_tokens, virtual_tokens, first_away_ordinal, away_tag): the reusable depth, the depth with away "
+            "blocks read as present, and the first away block on the token path.")
+        .def(
+            "create_return_slot_reserve",
+            // Taking the manager as a shared_ptr gives the Python-owned instance a live owner for the reserve's
+            // shared_from_this(), as create_kv_cache does; the reserve keeps the Python object alive.
+            [](std::shared_ptr<kv::KvCacheManager> self, kv::SlotCount targetSlots)
+            {
+                nb::gil_scoped_release release;
+                return self->createReturnSlotReserve(targetSlots);
+            },
+            nb::arg("target_slots"))
         .def("get_mem_pool_base_address", &kv::KvCacheManager::getMemPoolBaseAddress, nb::arg("layer_id"),
             nb::arg("data_role"), nb::arg("index_mode") = std::nullopt, nb::call_guard<nb::gil_scoped_release>())
         .def("get_page_stride", &kv::KvCacheManager::getPageStride, nb::arg("layer_id"), nb::arg("data_role"))

@@ -1,8 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """A non-first pipeline rank runs the context chunks the first rank scheduled
-(the leader-batch adoption, on with the PP stage agreement; without it the
-schedule carries no chunks and the follower keeps its own pass).
+(opt-in: ``TLLM_PP_ADOPT_LEADER_SCHEDULE=1``, implied by ``TLLM_PP_STAGE_AGREE=1``;
+unset, the schedule carries no chunks and the follower keeps its own pass).
 
 The first PP rank sends the schedule as request ids; every other rank re-runs
 its own scheduler pass, which sizes context chunks (and, with KV cache manager
@@ -255,9 +255,9 @@ def test_nonzero_pp_rank_adopts_the_leader_schedule_after_its_local_pass(
         ("_longchain_protect_on", True),
     ],
 )
-def test_schedule_fields_follow_the_features(attr, value):
+def test_schedule_fields_follow_the_knobs(attr, value):
     """The first rank attaches the pipeline-parallel fields to its schedule
-    message only when one of their features is on (a stage agreement included)."""
+    message only when one of their knobs is on (a stage agreement included)."""
     executor = object.__new__(PyExecutor)
     assert executor._pp_schedule_fields_on(None) is False
     assert executor._pp_schedule_fields_on(object()) is True

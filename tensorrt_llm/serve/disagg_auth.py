@@ -177,3 +177,76 @@ def validate_subagent_affinity(
     ):
         raise ValueError("Invalid internal subagent affinity authentication")
     return affinity_id
+
+
+PREFIX_SOURCE_HEADER = "x-trtllm-prefix-source"
+PREFIX_SOURCE_AUTH_HEADER = "x-trtllm-prefix-source-auth"
+_PREFIX_SOURCE_KEYS = frozenset(
+    ("owner_ctx_endpoint", "owner_dp_rank", "owner_ctx_request_id", "num_tokens")
+)
+
+
+def _encode_prefix_source(prefix_source: Mapping[str, Any]) -> str:
+    return json.dumps(dict(prefix_source), sort_keys=True, separators=(",", ":"))
+
+
+def _sign_prefix_source(key: str, request: UCompletionRequest, encoded: str) -> str:
+    params = request.disaggregated_params
+    payload = {
+        "purpose": PREFIX_SOURCE_HEADER,
+        "role": ServerRole.CONTEXT.name,
+        "model": request.model,
+        "conversation_id": get_request_conversation_id(request),
+        "disagg_request_id": None if params is None else params.disagg_request_id,
+        "prefix_source": encoded,
+    }
+    message = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    signature = hmac.new(key.encode("utf-8"), message, hashlib.sha256).hexdigest()
+    return f"{_SIGNATURE_PREFIX}{signature}"
+
+
+def build_prefix_source_headers(
+    key: Optional[str], request: UCompletionRequest, role: ServerRole
+) -> dict[str, str]:
+    """Sign the orchestrator's prefix-source hint for a context worker."""
+    params = getattr(request, "disaggregated_params", None)
+    prefix_source = None if params is None else getattr(params, "prefix_source", None)
+    if prefix_source is None or role != ServerRole.CONTEXT:
+        return {}
+    if not key:
+        raise ValueError("Prefix-source hint requires internal_request_auth_key")
+    encoded = _encode_prefix_source(prefix_source)
+    return {
+        PREFIX_SOURCE_HEADER: encoded,
+        PREFIX_SOURCE_AUTH_HEADER: _sign_prefix_source(key, request, encoded),
+    }
+
+
+def validate_prefix_source(
+    key: Optional[str],
+    request: UCompletionRequest,
+    role: Optional[ServerRole],
+    headers: Optional[Mapping[str, str]],
+) -> Optional[dict[str, Any]]:
+    """Authenticate and decode a context worker's prefix-source hint."""
+    if role is None and request.disaggregated_params is not None:
+        if request.disaggregated_params.request_type == "context_only":
+            role = ServerRole.CONTEXT
+    if headers is None or role != ServerRole.CONTEXT:
+        return None
+    lower_headers = {str(name).lower(): value for name, value in headers.items()}
+    encoded = lower_headers.get(PREFIX_SOURCE_HEADER)
+    if encoded is None:
+        return None
+    if not key:
+        raise ValueError("Prefix-source hint requires internal_request_auth_key")
+    expected = _sign_prefix_source(key, request, encoded)
+    provided = lower_headers.get(PREFIX_SOURCE_AUTH_HEADER)
+    if provided is None or not hmac.compare_digest(
+        provided.encode("utf-8"), expected.encode("utf-8")
+    ):
+        raise ValueError("Invalid prefix-source hint authentication")
+    prefix_source = json.loads(encoded)
+    if not isinstance(prefix_source, dict) or set(prefix_source) != _PREFIX_SOURCE_KEYS:
+        raise ValueError(f"Malformed prefix-source hint: {encoded!r}")
+    return prefix_source

@@ -28,21 +28,29 @@ Includes:
     - DefaultADPRouter: load-balanced min-heap routing
     - KVCacheAwareADPRouter: cache-aware routing that factors in
       prefix match length from the KV cache radix tree
+    - GenSeatADPRouter: opt-in late-binding router for a disaggregated
+      generation server that places a generation-only request on a rank only
+      when that rank's KV cache fit gate would admit it
 """
 
 from __future__ import annotations
 
+import hashlib
 import heapq
 import math
+import os
 import random
+import time
 from abc import ABC, abstractmethod
 from collections import OrderedDict, namedtuple
 from dataclasses import MISSING, astuple, dataclass, field, fields, replace
-from typing import TYPE_CHECKING, Dict, List, Optional, Set, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Set, Tuple
 
+from tensorrt_llm._torch.retired_env import check_retired_env
 from tensorrt_llm.logger import logger
 
 from ... import adp_groups
+from ..kv_cache.disagg_gen_fit_gate import DisaggGenFitGate
 from ..llm_request import LlmRequestState
 
 if TYPE_CHECKING:
@@ -212,6 +220,10 @@ class ADPRouter(ABC):
     """
 
     needs_prefix_matches: bool = False
+    #: Whether ``route_requests`` returns a third element, the requests it did
+    #: not place this iteration, which the executor puts back at the head of the
+    #: waiting queue.
+    defers_requests: bool = False
 
     def __init__(self, dist: Distributed, has_seq_slot_headroom: bool = False):
         self.dist = dist
@@ -225,6 +237,10 @@ class ADPRouter(ABC):
         kv_cache_manager=None,
         attention_dp_config=None,
         async_transfer_manager=None,
+        max_total_draft_tokens: int = 0,
+        seat_extra: int = 0,
+        generation_only_request_type=None,
+        enable_attention_dp: bool = True,
     ) -> "ADPRouter":
         """Factory method to create the appropriate ADP router.
 
@@ -237,12 +253,43 @@ class ADPRouter(ABC):
             async_transfer_manager: PyExecutor's AsyncTransferManager, used by
                 KVCacheAwareADPRouter to account for KV-transfer-in-progress
                 requests in per-rank load.  Ignored by DefaultADPRouter.
+            max_total_draft_tokens: Draft tokens per generation step; read by
+                GenSeatADPRouter to size a generation-init's KV demand.
+            seat_extra: Generation-only requests a rank may hold beyond its
+                regular cap (the ADP prefetch seats); read by GenSeatADPRouter.
+            generation_only_request_type: The ``RequestType`` value of a
+                generation-only request; read by GenSeatADPRouter.
+            enable_attention_dp: Whether the executor routes across attention-DP
+                ranks. GenSeatADPRouter is built only then; without attention DP
+                ``TLLM_ADP_GEN_ROUTER`` is ignored (no router routes there).
 
         Returns:
-            A KVCacheAwareADPRouter if config requests it and the
+            A GenSeatADPRouter when ``TLLM_ADP_GEN_ROUTER=late3``; else a
+            KVCacheAwareADPRouter if config requests it and the
             kv_cache_manager has block reuse enabled; DefaultADPRouter
             otherwise.
         """
+        gen_router_config = parse_gen_seat_router_config()
+        if gen_router_config is not None and not enable_attention_dp:
+            if dist.tp_rank == 0:
+                logger.warning(
+                    f"{GEN_ROUTER_ENV}={GEN_ROUTER_LATE3} ignored: attention DP is off on this "
+                    "executor"
+                )
+            gen_router_config = None
+        if gen_router_config is not None:
+            return GenSeatADPRouter(
+                dist=dist,
+                has_seq_slot_headroom=has_seq_slot_headroom,
+                fit_probe=KVCacheManagerV2FitProbe(
+                    kv_cache_manager,
+                    max_total_draft_tokens=max_total_draft_tokens,
+                    growth_tokens=gen_router_config.growth_tokens,
+                ),
+                config=gen_router_config,
+                seat_extra=seat_extra,
+                generation_only_request_type=generation_only_request_type,
+            )
         if (
             attention_dp_config is not None
             and attention_dp_config.kv_cache_routing_conversation_affinity
@@ -330,7 +377,7 @@ class ADPRouter(ABC):
         local_state.num_connector_transfers = num_connector_transfers
         local_state.connector_poll_failed = connector_poll_failed
         responses = self.dist.tp_allgather(local_state.serialize())
-        return [RankState.deserialize(data=resp) for resp in responses]
+        return [type(local_state).deserialize(data=resp) for resp in responses]
 
     @staticmethod
     def _assign_explicit_dp_ranks(
@@ -1113,3 +1160,1369 @@ class ConversationAwareADPRouter(ADPRouter):
         )
 
         return all_ranks_new_requests, expected_num_active_requests
+
+
+# ---------------------------------------------------------------------------
+# Late-binding KV-fit router for a disaggregated generation server
+# ---------------------------------------------------------------------------
+
+GEN_ROUTER_ENV = "TLLM_ADP_GEN_ROUTER"
+GEN_ROUTER_LATE3 = "late3"
+GEN_ROUTER_WINDOW_ENV = "TLLM_ADP_GEN_ROUTER_WINDOW"
+GEN_ROUTER_STARVE_ROUNDS_ENV = "TLLM_ADP_GEN_ROUTER_STARVE_ROUNDS"
+GEN_ROUTER_COST_A_ENV = "TLLM_ADP_GEN_ROUTER_COST_A_MS"
+GEN_ROUTER_COST_B_ENV = "TLLM_ADP_GEN_ROUTER_COST_B_MS_PER_MTOK"
+GEN_ROUTER_GROWTH_TOKENS_ENV = "TLLM_ADP_GEN_ROUTER_GROWTH_TOKENS"
+GEN_ROUTER_CHECK_ENV = "TLLM_ADP_GEN_ROUTER_CHECK"
+GEN_ROUTER_LOG_EVERY_ENV = "TLLM_ADP_GEN_ROUTER_LOG_EVERY"
+GEN_ROUTER_LOG_PREFIX = "[adp-gen-router]"
+# Opt-in best-fit placement of ``GenSeatADPRouter`` (unset: the cost key above).
+GEN_ROUTER_PLACE_ENV = "TLLM_ADP_GEN_ROUTER_PLACE"
+GEN_ROUTER_PLACE_BESTFIT = "bestfit"
+# Retired tuning switches of the best fit; ``bestfit`` fixes all of them. A set one raises
+# (``retired_env``).
+_GEN_ROUTER_BF_RETIRED_ENVS = {
+    "TLLM_ADP_GEN_ROUTER_" + name: f"{GEN_ROUTER_PLACE_ENV}={GEN_ROUTER_PLACE_BESTFIT} "
+    "(the best fit's options are fixed in code)"
+    for name in (
+        "BF_COUNT_MS",
+        "BF_KV_MS_PER_MTOK",
+        "BF_OWN_COUNT_MS",
+        "BF_ORDER",
+        "BF_HORIZONS",
+        "BF_TOKENS_PER_STEP",
+        "BF_REFILL",
+        "BF_SIZE_EWMA",
+        "BF_ATTN_COUNT_MS",
+        "BF_RANK_MS",
+        "BF_RANK_TIMER",
+        "BF_RANK_TIMER_EWMA",
+        "BF_RANK_TIMER_SLOPE",
+        "PLAN",
+        "PLAN_TOLERANCE",
+    )
+}
+# Tokens one request emits per decode step in the best fit's lifetime of a request.
+_GEN_ROUTER_BF_TOKENS_PER_STEP = 4.0
+# Largest live per-rank offset (ms) the timer feeds into the best-fit cost, either sign.
+_GEN_ROUTER_BF_RANK_TIMER_CLIP_MS = 2.0
+# Ranks with a timer sample needed before the live offsets are used.
+_GEN_ROUTER_BF_RANK_TIMER_MIN_RANKS = 4
+# Steps the timer's host-mapped ring holds (the router drains it every round).
+_GEN_ROUTER_BF_RANK_TIMER_RING = 256
+# Attribute that marks a MoE probe armed by a ``RankStepTimer``.
+_RANK_TIMER_PROBE_ATTR = "_gen_router_rank_step_timer"
+
+# Rounds after which a tracked request that was not popped again is forgotten.
+_GEN_ROUTER_FORGET_ROUNDS = 1024
+# Prompt lengths whose page demand is cached.
+_GEN_ROUTER_NEED_CACHE_SIZE = 4096
+# History length of the reference cache that prices one resident's decode growth.
+_GEN_ROUTER_GROWTH_REFERENCE_TOKENS = 1 << 17
+
+
+@dataclass(frozen=True)
+class GenSeatRouterConfig:
+    """Knobs of ``GenSeatADPRouter``; none of them changes a token, they only pick a rank.
+
+    Attributes:
+        window: Popped requests examined per routing round, in arrival order;
+            later ones go back to the waiting queue unexamined.
+        starve_rounds: Rounds a request may be passed by later requests before
+            one rank is reserved for it (no other new request goes there until
+            the request is placed).
+        cost_a_ms: Per-request term of a rank's predicted decode-step cost.
+        cost_b_ms_per_mtok: Per-million-KV-token term of that cost.
+        growth_tokens: Decode growth held back per decoding request, in tokens,
+            on top of the fit gate's own reserve. 0 holds back nothing extra.
+        check: Compare a hash of every routing decision across ranks on the
+            next round's rank-state allgather and raise on a mismatch.
+        log_every: Rounds between the router's counter lines on rank 0 (0: never).
+        place: ``""`` keeps the cost key above; ``"bestfit"`` selects the
+            best-fit placement (see ``GenSeatADPRouter``). The ``bf_*`` fields
+            are read only then; they are set in code, not by the environment.
+            ``bf_count_coef``, ``bf_kv_coef_per_mtok`` and ``bf_own_count_coef``
+            are the coefficients of the best fit's step-cost model, in the
+            units of the rank timer's step time, so the timer's offsets add to
+            the model's terms.
+        bf_count_coef: Model coefficient per request on the busiest rank (the
+            padded graph size every rank replays).
+        bf_kv_coef_per_mtok: Model coefficient per million KV tokens on the rank
+            with the most KV (the attention time every rank waits for).
+        bf_own_count_coef: Model coefficient per request of the chosen rank's
+            own cost, the tie-break when the maxima do not move.
+        bf_rank_timer: Live per-rank offsets (``RankStepTimer``): each rank times
+            its own pre-dispatch work on this many sampled decode layers and
+            publishes the EWMA of its per-step time and KV in the rank-state
+            allgather; every rank fits time against KV over the ranks with the
+            fixed slope ``bf_rank_timer_slope`` and uses each rank's residual
+            (clipped) as its offset. 0: no timer, no offsets.
+        bf_rank_timer_ewma: Weight of the newest step in those EWMAs.
+        bf_rank_timer_slope: Model slope of the timer's step time against KV
+            (per million KV tokens), equal to ``bf_kv_coef_per_mtok``. It is held
+            fixed: the router moves KV because of the offsets, so a fitted slope
+            would partly absorb the offset it is meant to find.
+    """
+
+    window: int = 32
+    starve_rounds: int = 256
+    cost_a_ms: float = 1.0
+    cost_b_ms_per_mtok: float = 3.597
+    growth_tokens: int = 1024
+    check: bool = False
+    log_every: int = 1000
+    # repr=False: the plain router's startup line lists only its own fields;
+    # the best-fit values get their own line.
+    place: str = field(default="", repr=False)
+    bf_count_coef: float = field(default=0.377, repr=False)
+    bf_kv_coef_per_mtok: float = field(default=2.347, repr=False)
+    bf_own_count_coef: float = field(default=1.0, repr=False)
+    bf_rank_timer: int = field(default=6, repr=False)
+    bf_rank_timer_ewma: float = field(default=0.05, repr=False)
+    bf_rank_timer_slope: float = field(default=2.347, repr=False)
+
+    @property
+    def bestfit(self) -> bool:
+        return self.place == GEN_ROUTER_PLACE_BESTFIT
+
+    def digest_fields(self) -> tuple:
+        """The values every rank must agree on, in a stable printable form."""
+        fields_ = (
+            self.window,
+            self.starve_rounds,
+            repr(self.cost_a_ms),
+            repr(self.cost_b_ms_per_mtok),
+            self.growth_tokens,
+        )
+        if not self.bestfit:
+            return fields_
+        return fields_ + (
+            self.place,
+            repr(self.bf_count_coef),
+            repr(self.bf_kv_coef_per_mtok),
+            repr(self.bf_own_count_coef),
+            self.bf_rank_timer,
+            repr(self.bf_rank_timer_ewma),
+            repr(self.bf_rank_timer_slope),
+        )
+
+
+def _env_int(env, name: str, default: int, minimum: int) -> int:
+    raw = env.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError as e:
+        raise ValueError(f"{name} must be an integer >= {minimum}, got {raw!r}") from e
+    if value < minimum:
+        raise ValueError(f"{name} must be an integer >= {minimum}, got {raw!r}")
+    return value
+
+
+def _env_float(env, name: str, default: float) -> float:
+    raw = env.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = float(raw)
+    except ValueError as e:
+        raise ValueError(f"{name} must be a finite number >= 0, got {raw!r}") from e
+    if not math.isfinite(value) or value < 0:
+        raise ValueError(f"{name} must be a finite number >= 0, got {raw!r}")
+    return value
+
+
+def parse_gen_seat_router_config(env=None) -> Optional[GenSeatRouterConfig]:
+    """Return the router config when ``TLLM_ADP_GEN_ROUTER=late3``, else None.
+
+    Raises:
+        ValueError: an unknown router name or an invalid knob value.
+    """
+    env = os.environ if env is None else env
+    name = env.get(GEN_ROUTER_ENV, "").strip()
+    if not name:
+        return None
+    if name != GEN_ROUTER_LATE3:
+        raise ValueError(f"{GEN_ROUTER_ENV} must be unset or {GEN_ROUTER_LATE3!r}, got {name!r}")
+    defaults = GenSeatRouterConfig()
+    place = env.get(GEN_ROUTER_PLACE_ENV, "").strip()
+    if place not in ("", GEN_ROUTER_PLACE_BESTFIT):
+        raise ValueError(
+            f"{GEN_ROUTER_PLACE_ENV} must be unset or {GEN_ROUTER_PLACE_BESTFIT!r}, got {place!r}"
+        )
+    check_retired_env(_GEN_ROUTER_BF_RETIRED_ENVS, env, context=GEN_ROUTER_LOG_PREFIX)
+    return GenSeatRouterConfig(
+        window=_env_int(env, GEN_ROUTER_WINDOW_ENV, defaults.window, 1),
+        starve_rounds=_env_int(env, GEN_ROUTER_STARVE_ROUNDS_ENV, defaults.starve_rounds, 1),
+        cost_a_ms=_env_float(env, GEN_ROUTER_COST_A_ENV, defaults.cost_a_ms),
+        cost_b_ms_per_mtok=_env_float(env, GEN_ROUTER_COST_B_ENV, defaults.cost_b_ms_per_mtok),
+        growth_tokens=_env_int(env, GEN_ROUTER_GROWTH_TOKENS_ENV, defaults.growth_tokens, 0),
+        check=_env_int(env, GEN_ROUTER_CHECK_ENV, 0, 0) > 0,
+        log_every=_env_int(env, GEN_ROUTER_LOG_EVERY_ENV, defaults.log_every, 0),
+        place=place,
+    )
+
+
+class KVCacheManagerV2FitProbe:
+    """Reads, never changes, what the generation-init fit gate of a KVCacheManagerV2 sees.
+
+    ``used`` and ``total`` are the GPU pages per pool group the fit gate
+    compares (``unavailable`` and ``total`` of the GPU-level storage
+    statistics). ``need`` is the core's own page count for a fresh cache
+    resized to the generation-init target with the largest draft length a
+    request can carry, so it is never below what the gate charges the request.
+    """
+
+    def __init__(self, kv_cache_manager, max_total_draft_tokens: int, growth_tokens: int):
+        gate = getattr(kv_cache_manager, "disagg_gen_fit_gate", None)
+        if gate is None:
+            raise ValueError(
+                f"{GEN_ROUTER_ENV}={GEN_ROUTER_LATE3} places a request only where the "
+                "generation-init fit gate admits it, so it needs that gate: set "
+                "TLLM_KV_DISAGG_GEN_FIT_GATE on this generation server (KV cache manager V2, "
+                "no pipeline parallelism)"
+            )
+        from tensorrt_llm.runtime.kv_cache_manager_v2 import (
+            GPU_LEVEL,
+            BatchDesc,
+            CacheLevel,
+            KVCacheDesc,
+            _introspection,
+        )
+
+        self._kvm = kv_cache_manager
+        self._gpu_level = CacheLevel(GPU_LEVEL)
+        self._batch_desc = BatchDesc
+        self._cache_desc = KVCacheDesc
+        self._introspection = _introspection
+        self.gate = gate
+        self.u_hi = gate.u_hi
+        self.extra_tokens = max(int(max_total_draft_tokens), 0) + int(
+            kv_cache_manager._kv_alloc_extra_tokens
+        )
+        self._need_cache: "OrderedDict[int, Tuple[int, ...]]" = OrderedDict()
+        self.num_pool_groups = len(self.used_total()[1])
+        ref = _GEN_ROUTER_GROWTH_REFERENCE_TOKENS
+        if growth_tokens > 0:
+            grown = self._slots(ref + growth_tokens, ref)
+            base = self._slots(ref, ref)
+            self.growth_per_resident = tuple(max(g - b, 0) for g, b in zip(grown, base))
+        else:
+            self.growth_per_resident = (0,) * self.num_pool_groups
+
+    def _slots(self, capacity: int, history: int) -> Tuple[int, ...]:
+        batch = self._batch_desc(
+            [self._cache_desc(capacity=capacity, history_length=history, prompt_length=history)]
+        )
+        return tuple(
+            int(s)
+            for s in self._introspection.compute_slots_for_batch(
+                self._kvm.impl, batch, self._kvm.tokens_per_block
+            )
+        )
+
+    def need(self, prompt_len: int) -> Tuple[int, ...]:
+        """GPU pages per pool group that a generation-init of ``prompt_len`` tokens takes."""
+        cached = self._need_cache.get(prompt_len)
+        if cached is not None:
+            self._need_cache.move_to_end(prompt_len)
+            return cached
+        pages = self._slots(prompt_len + self.extra_tokens, prompt_len)
+        self._need_cache[prompt_len] = pages
+        if len(self._need_cache) > _GEN_ROUTER_NEED_CACHE_SIZE:
+            self._need_cache.popitem(last=False)
+        return pages
+
+    def used_total(self) -> Tuple[List[int], List[int]]:
+        """Unavailable and total GPU pages per pool group, as the fit gate reads them."""
+        stats = self._kvm._get_storage_statistics(self._gpu_level)
+        return [int(s.unavailable) for s in stats], [int(s.total) for s in stats]
+
+    def is_active(self, request_id: int) -> bool:
+        return self._kvm.is_request_active(request_id)
+
+
+@dataclass
+class GenSeatTail:
+    """Per-rank KV state that ``GenSeatADPRouter`` appends to the ADP rank-state allgather.
+
+    Every value is reported by the rank that owns it, from one snapshot taken
+    right before the allgather, so every rank routes from the same numbers.
+    """
+
+    used: List[int] = field(default_factory=list)
+    total: List[int] = field(default_factory=list)
+    #: Pages of this rank's generation-inits that hold no cache yet, plus the
+    #: decode-growth reserve of its decoding requests.
+    promised: List[int] = field(default_factory=list)
+    residents_without_cache: int = 0
+    num_decoding: int = 0
+    num_in_transfer: int = 0
+    resident_kv_tokens: int = 0
+    #: Pending generation-inits the fit gate would refuse at this snapshot.
+    num_fit_refused_pending: int = 0
+    prev_decision_hash: int = 0
+    prev_gather_wait_us: int = 0
+    prev_host_loop_us: int = 0
+    #: Best-fit rank timer only: ``[pre-dispatch us, KV tokens]`` of this rank
+    #: (``GenSeatADPRouter._rank_timer_pair``). Empty otherwise, which keeps the
+    #: payload of the plain router unchanged.
+    profile: List[int] = field(default_factory=list)
+
+    _NUM_SCALARS = 8
+
+    def serialize(self) -> List[int]:
+        num_groups = len(self.total)
+        if not len(self.used) == len(self.promised) == num_groups:
+            raise ValueError("GenSeatTail pool-group lists differ in length")
+        return [
+            num_groups,
+            *self.used,
+            *self.total,
+            *self.promised,
+            self.residents_without_cache,
+            self.num_decoding,
+            self.num_in_transfer,
+            self.resident_kv_tokens,
+            self.num_fit_refused_pending,
+            self.prev_decision_hash,
+            self.prev_gather_wait_us,
+            self.prev_host_loop_us,
+            *self.profile,
+        ]
+
+    @classmethod
+    def deserialize(cls, data: List[int]) -> "GenSeatTail":
+        values = [int(v) for v in data]
+        if not values:
+            raise ValueError("GenSeatTail payload is empty")
+        g = values[0]
+        expected = 1 + 3 * g + cls._NUM_SCALARS
+        extra = len(values) - expected
+        if g < 0 or extra < 0 or extra % 2:
+            raise ValueError(
+                f"GenSeatTail payload has {len(values)} values, expected {expected} for "
+                f"{g} pool groups plus an even-length look-ahead profile"
+            )
+        scalars = values[1 + 3 * g : expected]
+        return cls(
+            used=values[1 : 1 + g],
+            total=values[1 + g : 1 + 2 * g],
+            promised=values[1 + 2 * g : 1 + 3 * g],
+            residents_without_cache=scalars[0],
+            num_decoding=scalars[1],
+            num_in_transfer=scalars[2],
+            resident_kv_tokens=scalars[3],
+            num_fit_refused_pending=scalars[4],
+            prev_decision_hash=scalars[5],
+            prev_gather_wait_us=scalars[6],
+            prev_host_loop_us=scalars[7],
+            profile=values[expected:],
+        )
+
+
+@dataclass
+class GenSeatRankState(RankState):
+    """``RankState`` followed by a ``GenSeatTail``: ``[prefix, iter_stats, tail]``."""
+
+    tail: GenSeatTail = field(default_factory=GenSeatTail)
+
+    def serialize(self) -> list[int]:
+        return [*super().serialize(), *self.tail.serialize()]
+
+    @classmethod
+    def deserialize(cls, data: list[int]) -> "GenSeatRankState":
+        values = list(data)
+        # RankState's own payload: 4 prefix ints, the iter stats, then the two
+        # KV-connector ints (num_connector_transfers, connector_poll_failed).
+        prefix_len = 4 + len(fields(RankIterStatsPayload)) + 2
+        if len(values) <= prefix_len:
+            raise ValueError(
+                f"GenSeatRankState payload has {len(values)} fields, expected more than "
+                f"{prefix_len}"
+            )
+        base = RankState.deserialize(values[:prefix_len])
+        return cls(
+            rank=base.rank,
+            num_active_requests=base.num_active_requests,
+            num_active_tokens=base.num_active_tokens,
+            num_retiring_requests=base.num_retiring_requests,
+            iter_stats=base.iter_stats,
+            num_connector_transfers=base.num_connector_transfers,
+            connector_poll_failed=base.connector_poll_failed,
+            tail=GenSeatTail.deserialize(values[prefix_len:]),
+        )
+
+
+_RANK_TIMER_SRC = r"""
+extern "C" __global__ void rank_timer_stamp(unsigned long long* slot) {
+  unsigned long long t;
+  asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+  *slot = t;
+}
+extern "C" __global__ void rank_timer_commit(const unsigned long long* cur, unsigned long long* ring,
+                                      unsigned long long* seq, int n, int depth) {
+  unsigned long long s = *seq + 1;
+  *seq = s;
+  unsigned long long* e = ring + (s % depth) * (n + 1);
+  e[0] = 0;
+  __threadfence_system();
+  for (int i = 0; i < n; ++i) e[1 + i] = cur[i];
+  __threadfence_system();
+  e[0] = s;
+}
+"""
+
+
+class RankStepTimer:
+    """Times this rank's own pre-dispatch work per decode step (``bf_rank_timer``).
+
+    A window runs from the end of one decoder layer's MoE call (its ``"unpool"``
+    phase boundary) to the next layer's dispatch (its ``"quant"`` boundary):
+    that layer's attention, norms and routing, with no cross-rank wait inside
+    (the combine before and the dispatch after hold the waits). At both ends a
+    one-thread kernel writes the device ``%globaltimer`` into a device buffer,
+    through the per-layer ``probe`` hook of the attention-DP target's MoE
+    config; after the last window a commit kernel copies the stamps into the
+    next entry of a ring in host-mapped memory and writes its sequence number
+    last. The kernels are launched on the layer's stream, so a CUDA-graph
+    capture records them and every replay writes a new ring entry; the host
+    drains the ring without synchronising (an entry is complete once its
+    sequence number is set), so the overlap scheduler's next step never races
+    the read. Windows are sampled over full-attention and sliding-window layers
+    in proportion and each kind's sum is scaled to all layers of its kind.
+    The kernels only read a clock and write their own buffers: no model tensor,
+    token or kernel of the step changes.
+    """
+
+    def __init__(self, num_windows: int, ring: int = _GEN_ROUTER_BF_RANK_TIMER_RING) -> None:
+        self.num_windows = int(num_windows)
+        self.depth = int(ring)
+        self.scales: List[float] = []
+        self._last_seq = 0
+        self._launch = None
+
+    @staticmethod
+    def _decode_layers(model) -> List[Any]:
+        """The decoder layers whose MoE carries the attention-DP target's config, in order."""
+        best: List[Any] = []
+        for module in model.modules():
+            layers = getattr(module, "layers", None)
+            if layers is None:
+                continue
+            try:
+                layers = list(layers)
+            except TypeError:
+                continue
+            found = [
+                layer
+                for layer in layers
+                if hasattr(getattr(getattr(layer, "feed_forward", None), "_dep", None), "probe")
+                and hasattr(getattr(layer, "self_attn", None), "is_sliding")
+            ]
+            if len(found) > len(best):
+                best = found
+        return best
+
+    @staticmethod
+    def _nvfp4(layer) -> bool:
+        experts = getattr(layer.feed_forward, "experts", None)
+        backend = getattr(experts, "backend", experts)
+        return bool(getattr(backend, "has_nvfp4", False))
+
+    def _build_kernels(self, device) -> None:
+        import ctypes
+
+        import numpy as np
+        import torch
+        from cuda.bindings import driver, nvrtc
+
+        def check(result):
+            err, *rest = result if isinstance(result, tuple) else (result,)
+            if int(err) != 0:
+                raise RuntimeError(f"{GEN_ROUTER_LOG_PREFIX} rank timer: CUDA call failed ({err})")
+            return rest[0] if len(rest) == 1 else rest
+
+        major, minor = torch.cuda.get_device_capability(device)
+        prog = check(
+            nvrtc.nvrtcCreateProgram(_RANK_TIMER_SRC.encode(), b"rank_timer.cu", 0, [], [])
+        )
+        opts = [f"--gpu-architecture=compute_{major}{minor}".encode()]
+        err = nvrtc.nvrtcCompileProgram(prog, len(opts), opts)[0]
+        if int(err) != 0:
+            size = check(nvrtc.nvrtcGetProgramLogSize(prog))
+            log = b" " * size
+            nvrtc.nvrtcGetProgramLog(prog, log)
+            raise RuntimeError(f"{GEN_ROUTER_LOG_PREFIX} rank timer: NVRTC failed: {log.decode()}")
+        size = check(nvrtc.nvrtcGetPTXSize(prog))
+        ptx = b" " * size
+        check(nvrtc.nvrtcGetPTX(prog, ptx))
+        image = np.char.array(ptx)
+        module = check(driver.cuModuleLoadData(image.ctypes.data))
+        stamp = check(driver.cuModuleGetFunction(module, b"rank_timer_stamp"))
+        commit = check(driver.cuModuleGetFunction(module, b"rank_timer_commit"))
+        self._module = module
+        ring_dev = check(driver.cuMemHostGetDevicePointer(self.ring.data_ptr(), 0))
+        cur = self.cur.data_ptr()
+        seq = self.seq.data_ptr()
+        n = 2 * len(self.scales)
+        p = ctypes.c_void_p
+        args_commit = (
+            (cur, int(ring_dev), seq, n, self.depth),
+            (p, p, p, ctypes.c_int, ctypes.c_int),
+        )
+
+        def launch(slot: Optional[int]) -> None:
+            stream = driver.CUstream(torch.cuda.current_stream(device).cuda_stream)
+            if slot is None:
+                fn, args = commit, args_commit
+            else:
+                fn, args = stamp, ((cur + 8 * slot,), (p,))
+            check(driver.cuLaunchKernel(fn, 1, 1, 1, 1, 1, 1, 0, stream, args, 0))
+
+        self._launch = launch
+
+    @staticmethod
+    def release(layers) -> int:
+        """Drop the probes an earlier ``RankStepTimer`` armed on ``layers``; returns how many.
+
+        The executor that sizes the KV cache and the final executor are built on the same
+        model, so the final executor's timer finds the first one's probes. The first
+        executor's CUDA graphs, the only other users of its buffers, are released before the
+        final executor captures its own. A probe set by anything else is left in place.
+        """
+        released = 0
+        for layer in layers:
+            moe = layer.feed_forward
+            probe = moe._dep.probe
+            if probe is not None and getattr(probe, _RANK_TIMER_PROBE_ATTR, False):
+                moe._dep = replace(moe._dep, probe=None)
+                released += 1
+        return released
+
+    def install(self, model) -> int:
+        """Arm the sampled windows on ``model``; returns how many were armed.
+
+        Probes of an earlier ``RankStepTimer`` on the same model are replaced (``release``).
+
+        Raises:
+            ValueError: no decoder layer carries the target's MoE config, or a probe that
+                is not a ``RankStepTimer``'s is already set.
+            RuntimeError: the timer kernels could not be built or loaded.
+        """
+        import torch
+
+        layers = self._decode_layers(model)
+        if not layers:
+            raise ValueError(
+                f"{GEN_ROUTER_LOG_PREFIX} rank timer: no decoder layer carries the attention-DP "
+                "target's MoE config"
+            )
+        self.release(layers)
+        if any(layer.feed_forward._dep.probe is not None for layer in layers):
+            raise ValueError(f"{GEN_ROUTER_LOG_PREFIX} rank timer: a MoE probe is already set")
+        # A window ends at layer i and starts at layer i - 1; both take the target's call.
+        ends = [
+            i
+            for i in range(1, len(layers))
+            if self._nvfp4(layers[i]) and self._nvfp4(layers[i - 1])
+        ]
+        chosen: List[Tuple[int, float]] = []
+        for sliding in (False, True):
+            members = [i for i in ends if bool(layers[i].self_attn.is_sliding) == sliding]
+            if not members:
+                continue
+            k = min(len(members), max(1, round(self.num_windows * len(members) / len(ends))))
+            picks = sorted({members[(j * len(members)) // k] for j in range(k)})
+            chosen += [(i, len(members) / len(picks)) for i in picks]
+        chosen.sort()
+        device = torch.device("cuda", torch.cuda.current_device())
+        n = 2 * len(chosen)
+        self.scales = [scale for _, scale in chosen]
+        self.cur = torch.zeros(n, dtype=torch.int64, device=device)
+        self.seq = torch.zeros(1, dtype=torch.int64, device=device)
+        from tensorrt_llm._utils import prefer_pinned
+
+        if not prefer_pinned():
+            raise RuntimeError(
+                f"{GEN_ROUTER_LOG_PREFIX} rank timer: the step ring is host-mapped memory, which "
+                "needs pinned host memory (unavailable under Confidential Compute)"
+            )
+        self.ring = torch.zeros(self.depth * (n + 1), dtype=torch.int64, pin_memory=prefer_pinned())
+        self._ring_np = self.ring.numpy()
+        self._build_kernels(device)
+        probes: Dict[int, Dict[str, Optional[int]]] = {}
+        for w, (i, _) in enumerate(chosen):
+            probes.setdefault(i - 1, {})["unpool"] = 2 * w
+            probes.setdefault(i, {})["quant"] = 2 * w + 1
+        last_end = chosen[-1][0] if chosen else None
+        launch = self._launch
+        for i, slots in probes.items():
+            moe = layers[i].feed_forward
+            commit_here = i == last_end
+
+            def probe(name, _slots=slots, _commit=commit_here):
+                slot = _slots.get(name)
+                if slot is None:
+                    return
+                launch(slot)
+                if _commit and name == "quant":
+                    launch(None)
+
+            setattr(probe, _RANK_TIMER_PROBE_ATTR, True)
+            moe._dep = replace(moe._dep, probe=probe)
+        return len(chosen)
+
+    def drain_ms(self) -> List[float]:
+        """Per-step pre-dispatch ms of every decode step committed since the last call, oldest first."""
+        ring = self._ring_np
+        n = 2 * len(self.scales)
+        width = n + 1
+        out: List[Tuple[int, float]] = []
+        for slot in range(self.depth):
+            e = slot * width
+            seq = int(ring[e])
+            if seq <= self._last_seq:
+                continue
+            stamps = ring[e + 1 : e + 1 + n].copy()
+            if int(ring[e]) != seq:
+                continue  # Overwritten while read; the next drain sees the newer entry.
+            total = 0.0
+            for w, scale in enumerate(self.scales):
+                total += scale * (int(stamps[2 * w + 1]) - int(stamps[2 * w])) / 1e6
+            out.append((seq, total))
+        out.sort()
+        if out:
+            self._last_seq = out[-1][0]
+        return [t for _, t in out if t > 0]
+
+
+def _prompt_len(req) -> int:
+    prompt_len = getattr(req, "prompt_len", None)
+    if isinstance(prompt_len, int):
+        return prompt_len
+    return int(getattr(req, "py_orig_prompt_len", 0))
+
+
+def _max_new_tokens(request) -> Optional[int]:
+    """Client-visible output budget of a request (``max_new_tokens`` / ``max_tokens``), or None."""
+    for name in ("py_max_new_tokens", "max_new_tokens", "max_tokens"):
+        value = getattr(request, name, None)
+        if isinstance(value, int) and value >= 0:
+            return value
+    return None
+
+
+def _resident_tokens(req) -> int:
+    """Prompt plus generated tokens of a live request, i.e. its KV footprint in tokens."""
+    get_num_tokens = getattr(req, "get_num_tokens", None)
+    if callable(get_num_tokens):
+        try:
+            return int(get_num_tokens(0))
+        except (TypeError, ValueError):
+            pass
+    return _prompt_len(req)
+
+
+class GenSeatADPRouter(ADPRouter):
+    """Late-binding, KV-fit-aware ADP router for a disaggregated generation server.
+
+    Enabled by ``TLLM_ADP_GEN_ROUTER=late3``. Each round, in arrival order over a
+    window of the popped requests, a request goes to a rank only when
+
+    * the rank holds fewer requests than its cap (``max_num_active_requests``;
+      a generation-only request may also take one of the ADP prefetch seats)
+      and has no started request without an active cache (the fit gate refuses
+      every generation-init there until that request has its pages back), and
+    * the rank's generation-init fit gate would admit it:
+      ``DisaggGenFitGate.decide(used + promised, need, total)`` with that gate's
+      ``U_hi``. ``used`` and ``total`` are the rank's GPU pages per pool group;
+      ``promised`` adds the pages of its generation-inits that hold no cache
+      yet, the decode-growth reserve of its decoding requests and the pages
+      placed there earlier in the round; ``need`` is the core's page count for
+      the request's generation-init.
+
+    Among the eligible ranks it takes the one that keeps the predicted lock-step
+    decode cost lowest, ``max_r(a * n_r + b * kv_r)`` after the placement (ties:
+    the lower cost of the chosen rank, then the lower rank id); a rank whose
+    regular slots are full (only a prefetch seat left) is taken only when no
+    eligible rank has a regular slot. A request that
+    fits nowhere is not placed: it goes back to the head of the waiting queue,
+    in its order, and is routed again next round; a later request may pass it.
+    After ``starve_rounds`` rounds of being passed, the rank with the most room
+    for it is reserved: no other new request goes there until it is placed.
+
+    A request the fit gate passes as oversize (it needs more than ``U_hi`` of a
+    pool group on its own) is placed like any other, as the gate lets it
+    through to its allocation; one that needs more pages than a pool group holds
+    therefore reaches the executor's existing terminal path instead of waiting
+    forever.
+
+    Every input of a decision is the allgathered rank state plus the popped
+    requests, which are identical on every rank, so every rank takes the same
+    decisions. ``TLLM_ADP_GEN_ROUTER_CHECK=1`` verifies it: each rank hashes its
+    decision and the knob values, and the next allgather compares the hashes.
+
+    With ``TLLM_ADP_GEN_ROUTER_PLACE=bestfit`` the choice among the eligible
+    ranks and the order in which the window is planned change (see
+    ``_BestFitRound``); eligibility, deferral, the starvation guard and the
+    bypass accounting (in arrival order) stay as above.
+
+    Routing only picks the rank that decodes a request; no token, KV value,
+    weight or precision changes.
+    """
+
+    defers_requests: bool = True
+    #: Set by the executor while a generation-only benchmark fills its batch: no
+    #: forward runs and no KV is freed until every request is resident, so a
+    #: request that fits nowhere is placed anyway, on the eligible-by-cap rank
+    #: where it comes closest to fitting, and the executor's existing
+    #: insufficient-KV check reports a real shortfall instead of a silent wait.
+    place_unfit: bool = False
+
+    def __init__(
+        self,
+        dist: "Distributed",
+        fit_probe,
+        config: GenSeatRouterConfig,
+        has_seq_slot_headroom: bool = False,
+        seat_extra: int = 0,
+        generation_only_request_type=None,
+    ):
+        super().__init__(dist, has_seq_slot_headroom=has_seq_slot_headroom)
+        self.config = config
+        self.probe = fit_probe
+        self.seat_extra = max(int(seat_extra), 0)
+        self.generation_only_request_type = generation_only_request_type
+        self._gate: DisaggGenFitGate = fit_probe.gate
+        self._cost_b_ms_per_token = config.cost_b_ms_per_mtok / 1e6
+        self._round = 0
+        # request id -> rounds it was passed by a later request while not placed.
+        self._bypassed: Dict[int, int] = {}
+        self._last_seen: Dict[int, int] = {}
+        # (request id, reserved rank) of the starvation guard, or None.
+        self._guard: Optional[Tuple[int, int]] = None
+        self._last_hash = 0
+        self._t_last_gather_end: Optional[float] = None
+        self._prev_gather_wait_us = 0
+        self._prev_host_loop_us = 0
+        self.stats = GenSeatRouterStats()
+        # Live per-rank offset (bf_rank_timer): this rank's timer and the EWMAs of its
+        # per-step pre-dispatch ms and of its KV tokens at those steps (None until a sample).
+        self.rank_timer: Optional[RankStepTimer] = None
+        self._rank_t_ms: Optional[float] = None
+        self._rank_t_kv: float = 0.0
+        # False until the first drain, which holds the warmup and graph-capture steps.
+        self._rank_t_primed = False
+        if dist.tp_rank == 0:
+            logger.info(
+                f"{GEN_ROUTER_LOG_PREFIX} enabled: {config} U_hi={fit_probe.u_hi:.4f} "
+                f"seat_extra={self.seat_extra} pool_groups={fit_probe.num_pool_groups} "
+                f"growth_pages_per_resident={list(fit_probe.growth_per_resident)}"
+            )
+            if config.bestfit:
+                logger.info(
+                    f"{GEN_ROUTER_LOG_PREFIX} placement bestfit: count_coef={config.bf_count_coef} "
+                    f"kv_coef_per_mtok={config.bf_kv_coef_per_mtok} "
+                    f"own_count_coef={config.bf_own_count_coef} order=joint "
+                    f"rank_timer={config.bf_rank_timer} "
+                    f"rank_timer_ewma={config.bf_rank_timer_ewma} "
+                    f"rank_timer_slope={config.bf_rank_timer_slope}"
+                )
+
+    # ---- rank state ----
+
+    def gather_all_rank_states(
+        self,
+        active_requests: list[LlmRequest],
+        new_requests: list[RequestQueueItem] | None = None,
+        iter_stats_payload: RankIterStatsPayload | None = None,
+        num_connector_transfers: int = 0,
+        connector_poll_failed: bool = False,
+    ) -> list[RankState]:
+        t_start = time.perf_counter()
+        if self._t_last_gather_end is not None:
+            self._prev_host_loop_us = int((t_start - self._t_last_gather_end) * 1e6)
+        states = super().gather_all_rank_states(
+            active_requests,
+            new_requests=new_requests,
+            iter_stats_payload=iter_stats_payload,
+            num_connector_transfers=num_connector_transfers,
+            connector_poll_failed=connector_poll_failed,
+        )
+        t_end = time.perf_counter()
+        self._prev_gather_wait_us = int((t_end - t_start) * 1e6)
+        self._t_last_gather_end = t_end
+        return states
+
+    def create_rank_state(
+        self,
+        active_requests: list[LlmRequest],
+        new_requests: list[RequestQueueItem],
+    ) -> RankState:
+        probe = self.probe
+        used, total = probe.used_total()
+        promised = [0] * len(total)
+        num_decoding = 0
+        num_in_transfer = 0
+        residents_without_cache = 0
+        resident_kv_tokens = 0
+        # KV the decode step attends: decoding requests only. The rank timer fits its step
+        # time against this; KV still in transfer is placed but not yet attended.
+        decoding_kv_tokens = 0
+        num_fit_refused_pending = 0
+        for req in active_requests:
+            if req.is_disagg_generation_init_state:
+                num_in_transfer += 1
+                resident_kv_tokens += _prompt_len(req)
+                if not probe.is_active(req.py_request_id):
+                    need = probe.need(_prompt_len(req))
+                    if not self._gate.decide(used, list(need), total).admit:
+                        num_fit_refused_pending += 1
+                    promised = [p + n for p, n in zip(promised, need)]
+                continue
+            if req.is_disagg_generation_transmission_in_progress:
+                num_in_transfer += 1
+                resident_kv_tokens += _prompt_len(req)
+                continue
+            if req.is_generation_in_progress_state and not req.is_generation_to_complete_state:
+                num_decoding += 1
+                decoding_kv_tokens += _resident_tokens(req)
+                if not probe.is_active(req.py_request_id):
+                    residents_without_cache += 1
+            resident_kv_tokens += _resident_tokens(req)
+        promised = [p + num_decoding * g for p, g in zip(promised, probe.growth_per_resident)]
+        if self.dist.has_cp_helix:
+            num_active_tokens = sum(req.total_input_len_cp for req in active_requests)
+        else:
+            num_active_tokens = sum(req.py_orig_prompt_len for req in active_requests)
+        return GenSeatRankState(
+            rank=self.dist.tp_rank,
+            num_active_requests=len(active_requests),
+            num_active_tokens=num_active_tokens,
+            tail=GenSeatTail(
+                used=list(used),
+                total=list(total),
+                promised=promised,
+                residents_without_cache=residents_without_cache,
+                num_decoding=num_decoding,
+                num_in_transfer=num_in_transfer,
+                resident_kv_tokens=resident_kv_tokens,
+                num_fit_refused_pending=num_fit_refused_pending,
+                prev_decision_hash=self._last_hash,
+                prev_gather_wait_us=self._prev_gather_wait_us,
+                prev_host_loop_us=self._prev_host_loop_us,
+                profile=self._rank_timer_pair(decoding_kv_tokens, num_decoding),
+            ),
+        )
+
+    def attach_model(self, model) -> None:
+        """Arm the live per-rank timer on ``model`` (``bf_rank_timer`` > 0); a no-op otherwise.
+
+        Called before the CUDA graphs are captured, so the timer's kernels are in them.
+        """
+        if not (self.config.bestfit and self.config.bf_rank_timer > 0):
+            return
+        timer = RankStepTimer(self.config.bf_rank_timer)
+        armed = timer.install(model)
+        self.rank_timer = timer
+        if self.dist.tp_rank == 0:
+            logger.info(
+                f"{GEN_ROUTER_LOG_PREFIX} placement bestfit rank timer: {armed} windows "
+                f"(scales {[round(x, 2) for x in timer.scales]}), "
+                f"ewma={self.config.bf_rank_timer_ewma} "
+                f"slope={self.config.bf_rank_timer_slope}"
+            )
+
+    def _rank_timer_pair(self, kv_tokens: int, num_decoding: int = 1) -> List[int]:
+        """``[pre-dispatch us, KV tokens]`` EWMAs of this rank's timed decode steps when
+        ``bf_rank_timer`` > 0 (``[0, 0]`` before the first sample), else ``[]``.
+        ``kv_tokens`` is the KV of the rank's decoding requests, the KV its decode step
+        attends (not the KV of requests still in transfer).
+
+        Steps drained before the first round (warmup and graph capture, at shapes the
+        running batch does not have) and steps of a rank with no decoding request (idle or
+        dummy steps, whose time says nothing about its KV) are dropped.
+        """
+        cfg = self.config
+        if not (cfg.bestfit and cfg.bf_rank_timer > 0):
+            return []
+        if self.rank_timer is not None:
+            w = cfg.bf_rank_timer_ewma
+            samples = self.rank_timer.drain_ms()
+            if not self._rank_t_primed or num_decoding <= 0:
+                samples = []
+            self._rank_t_primed = True
+            for t_ms in samples:
+                if self._rank_t_ms is None:
+                    self._rank_t_ms, self._rank_t_kv = t_ms, float(kv_tokens)
+                else:
+                    self._rank_t_ms += w * (t_ms - self._rank_t_ms)
+                    self._rank_t_kv += w * (kv_tokens - self._rank_t_kv)
+        if self._rank_t_ms is None:
+            return [0, 0]
+        return [max(int(round(self._rank_t_ms * 1000)), 1), int(round(self._rank_t_kv))]
+
+    # ---- routing ----
+
+    def _is_generation_only(self, req_item) -> bool:
+        request = req_item.request
+        if request is None or req_item.child_req_ids:
+            return False
+        return (
+            self.generation_only_request_type is not None
+            and getattr(request, "request_type", None) == self.generation_only_request_type
+        )
+
+    def _cost(self, num_requests: int, kv_tokens: int) -> float:
+        return self.config.cost_a_ms * num_requests + self._cost_b_ms_per_token * kv_tokens
+
+    def route_requests(
+        self,
+        all_rank_states: list[RankState],
+        new_requests: list[RequestQueueItem],
+        max_num_active_requests: int,
+    ) -> Tuple[Dict[int, List[RequestQueueItem]], int, List[RequestQueueItem]]:
+        """Place what fits; return ``(assignments, expected, deferred)``.
+
+        ``max_num_active_requests`` is the per-rank cap of a generation-only
+        request, the prefetch seats included; any other request stops
+        ``seat_extra`` lower. ``deferred`` keeps the order of ``new_requests``.
+        """
+        cfg = self.config
+        num_ranks = len(all_rank_states)
+        tails: List[GenSeatTail] = []
+        for expected_rank, state in enumerate(all_rank_states):
+            tail = getattr(state, "tail", None)
+            if tail is None or state.rank != expected_rank:
+                raise ValueError(
+                    f"{GEN_ROUTER_LOG_PREFIX} rank state {expected_rank} is missing its KV "
+                    f"state or is out of order (rank {state.rank})"
+                )
+            tails.append(tail)
+        if cfg.check and self._round > 0:
+            hashes = [t.prev_decision_hash for t in tails]
+            if any(h != hashes[0] for h in hashes):
+                raise RuntimeError(
+                    f"{GEN_ROUTER_LOG_PREFIX} ranks took different routing decisions in round "
+                    f"{self._round}: decision hashes per rank {hashes}"
+                )
+        self._round += 1
+        rnd = self._round
+
+        count = [s.num_active_requests for s in all_rank_states]
+        kv = [t.resident_kv_tokens for t in tails]
+        used = [[u + p for u, p in zip(t.used, t.promised)] for t in tails]
+        total = [list(t.total) for t in tails]
+        blocked = [t.residents_without_cache > 0 for t in tails]
+        regular_cap = max(max_num_active_requests - self.seat_extra, 0)
+        assignments: Dict[int, List[RequestQueueItem]] = {r: [] for r in range(num_ranks)}
+        placed = [False] * len(new_requests)
+        examined = min(len(new_requests), cfg.window)
+        prompt_lens: List[int] = [
+            _num_input_tokens(new_requests[i].request) for i in range(examined)
+        ]
+        needs: List[List[int]] = [list(self.probe.need(p)) for p in prompt_lens]
+        place_unfit = self.place_unfit
+        bestfit = _BestFitRound(cfg, tails, count, kv) if cfg.bestfit else None
+
+        guard = self._guard
+        if guard is not None and not any(new_requests[i].id == guard[0] for i in range(examined)):
+            guard = None
+
+        def eligible(need: List[int], cap: int, forbidden: Optional[int]) -> List[int]:
+            return [
+                r
+                for r in range(num_ranks)
+                if not blocked[r]
+                and count[r] < cap
+                and r != forbidden
+                and self._gate.decide(used[r], need, total[r]).admit
+            ]
+
+        def place(idx: int, r: int) -> None:
+            assignments[r].append(new_requests[idx])
+            count[r] += 1
+            kv[r] += prompt_lens[idx]
+            used[r] = [u + n for u, n in zip(used[r], needs[idx])]
+            placed[idx] = True
+
+        def place_closest_to_fit(idx: int, ranks: List[int]) -> None:
+            need = needs[idx]
+            r = min(ranks, key=lambda x: (self._gate.decide(used[x], need, total[x]).util_after, x))
+            place(idx, r)
+            self.stats.unfit_placed += 1
+
+        # Best fit: request index -> (eligible ranks, cap, forbidden rank), assigned jointly
+        # after the window is examined.
+        joint: Optional[Dict[int, tuple]] = {} if bestfit is not None else None
+        for idx in range(examined):
+            item = new_requests[idx]
+            self._last_seen[item.id] = rnd
+            need = needs[idx]
+            cap = max_num_active_requests if self._is_generation_only(item) else regular_cap
+            sp = getattr(item.request, "py_scheduling_params", None)
+            target = getattr(sp, "attention_dp_rank", None) if sp is not None else None
+            if target is not None:
+                relax = getattr(sp, "attention_dp_relax", None)
+                if 0 <= target < num_ranks and target in eligible(need, cap, None):
+                    place(idx, target)
+                    continue
+                if relax is not None and not relax:
+                    if place_unfit and 0 <= target < num_ranks and count[target] < cap:
+                        place_closest_to_fit(idx, [target])
+                    continue
+            forbidden = guard[1] if guard is not None and item.id != guard[0] else None
+            candidates = eligible(need, cap, forbidden)
+            if not candidates:
+                if place_unfit:
+                    under_cap = [r for r in range(num_ranks) if count[r] < cap and r != forbidden]
+                    if under_cap:
+                        place_closest_to_fit(idx, under_cap)
+                continue
+            if joint is not None:
+                joint[idx] = (set(candidates), cap, forbidden)
+                continue
+            # The largest current cost over every rank but r: the top cost, or the
+            # second one when r holds the top.
+            costs = [self._cost(count[r], kv[r]) for r in range(num_ranks)]
+            top_rank = max(range(num_ranks), key=costs.__getitem__)
+            top_cost = costs[top_rank]
+            second_cost = max((costs[x] for x in range(num_ranks) if x != top_rank), default=0.0)
+            best = None
+            for r in candidates:
+                own = self._cost(count[r] + 1, kv[r] + prompt_lens[idx])
+                others = second_cost if r == top_rank else top_cost
+                # A prefetch seat binds the request to that rank's next free decode
+                # slot, so a rank with a regular slot left always comes first.
+                key = (count[r] >= regular_cap, max(others, own), own, r)
+                if best is None or key < best:
+                    best = key
+            place(idx, best[3])
+
+        if joint:
+            self._place_jointly(
+                joint,
+                bestfit,
+                place,
+                place_closest_to_fit,
+                new_requests,
+                prompt_lens,
+                needs,
+                count,
+                used,
+                total,
+                regular_cap,
+                place_unfit,
+                num_ranks,
+            )
+
+        deferred = [item for idx, item in enumerate(new_requests) if not placed[idx]]
+
+        # Bypass accounting and the starvation guard.
+        last_placed = max((idx for idx, flag in enumerate(placed) if flag), default=-1)
+        for idx in range(examined):
+            req_id = new_requests[idx].id
+            if placed[idx]:
+                self._bypassed.pop(req_id, None)
+                self._last_seen.pop(req_id, None)
+                if guard is not None and guard[0] == req_id:
+                    guard = None
+            elif idx < last_placed:
+                self._bypassed[req_id] = self._bypassed.get(req_id, 0) + 1
+                self.stats.max_bypass = max(self.stats.max_bypass, self._bypassed[req_id])
+        if guard is None:
+            for idx in range(examined):
+                req_id = new_requests[idx].id
+                if placed[idx] or self._bypassed.get(req_id, 0) < cfg.starve_rounds:
+                    continue
+                need = needs[idx]
+                guard_rank = min(
+                    range(num_ranks),
+                    key=lambda r: (self._gate.decide(used[r], need, total[r]).util_after, r),
+                )
+                guard = (req_id, guard_rank)
+                self.stats.guard_activations += 1
+                break
+        self._guard = guard
+        if rnd % _GEN_ROUTER_FORGET_ROUNDS == 0:
+            stale = [k for k, v in self._last_seen.items() if rnd - v > _GEN_ROUTER_FORGET_ROUNDS]
+            for req_id in stale:
+                self._last_seen.pop(req_id, None)
+                self._bypassed.pop(req_id, None)
+
+        if cfg.check:
+            self._last_hash = self._decision_hash(rnd, assignments, deferred)
+
+        self.stats.observe(self, tails, assignments, deferred)
+        if cfg.log_every > 0 and rnd % cfg.log_every == 0 and self.dist.tp_rank == 0:
+            self.stats.log(rnd, tails)
+            if bestfit is not None and cfg.bf_rank_timer > 0:
+                logger.info(
+                    f"{GEN_ROUTER_LOG_PREFIX} rank timer round={rnd} "
+                    f"step_ms={[round(t.profile[-2] / 1000.0, 3) for t in tails]} "
+                    f"kv_m={[round(t.profile[-1] / 1e6, 3) for t in tails]} "
+                    f"offset_ms={[round(v, 3) for v in bestfit.rank_ms]}"
+                )
+        expected = max(count) if count else 0
+        return assignments, expected, deferred
+
+    def _place_jointly(
+        self,
+        pool,
+        bestfit,
+        place,
+        place_closest_to_fit,
+        new_requests,
+        prompt_lens,
+        needs,
+        count,
+        used,
+        total,
+        regular_cap,
+        place_unfit,
+        num_ranks,
+    ) -> None:
+        """Greedy joint assignment of the pooled requests (the best fit).
+
+        Each step scores every (request, eligible rank) pair with the
+        ``_BestFitRound`` cost after the placement and places the lowest key
+        ``(prefetch seat only, J, -prompt, own, arrival index, rank)``. A
+        placement only adds pages and a request to its rank, so eligibility only
+        shrinks, and only for that rank. In the benchmark fill, what is left
+        without a rank goes where it comes closest to fitting, in arrival order.
+        """
+        lives = {idx: bestfit.life_steps(new_requests[idx].request) for idx in pool}
+
+        def still_eligible(idx: int, r: int, cap: int) -> bool:
+            return count[r] < cap and self._gate.decide(used[r], needs[idx], total[r]).admit
+
+        # Requests with an explicit rank were placed in arrival order after some
+        # pooled requests were scored, so the pooled rank sets are re-checked first.
+        for idx, (ranks, cap, _forbidden) in pool.items():
+            for r in [x for x in ranks if not still_eligible(idx, x, cap)]:
+                ranks.discard(r)
+        while pool:
+            per_h = bestfit.prepare()
+            best = None
+            for idx, (ranks, _cap, _forbidden) in pool.items():
+                p = prompt_lens[idx]
+                for r in ranks:
+                    J, own = bestfit.score(per_h, r, p, lives[idx])
+                    key = (count[r] >= regular_cap, J, -p, own, idx, r)
+                    if best is None or key < best:
+                        best = key
+            if best is None:
+                break
+            idx, r = best[4], best[5]
+            del pool[idx]
+            place(idx, r)
+            for other, (ranks, cap, _forbidden) in pool.items():
+                if r in ranks and not still_eligible(other, r, cap):
+                    ranks.discard(r)
+        if place_unfit:
+            for idx in sorted(pool):
+                _ranks, cap, forbidden = pool[idx]
+                under_cap = [x for x in range(num_ranks) if count[x] < cap and x != forbidden]
+                if under_cap:
+                    place_closest_to_fit(idx, under_cap)
+
+    def _decision_hash(self, rnd: int, assignments, deferred) -> int:
+        payload = (
+            rnd,
+            tuple(tuple(item.id for item in assignments[r]) for r in sorted(assignments)),
+            tuple(item.id for item in deferred),
+            self.config.digest_fields(),
+            repr(self.probe.u_hi),
+            self.seat_extra,
+            self._guard,
+            self.place_unfit,
+        )
+        digest = hashlib.blake2b(repr(payload).encode(), digest_size=8).digest()
+        return int.from_bytes(digest, "little") & ((1 << 63) - 1)
+
+
+def rank_offsets(cfg: GenSeatRouterConfig, tails: List["GenSeatTail"]) -> List[float]:
+    """Per-rank offsets in ms of the best fit.
+
+    With ``bf_rank_timer``, each timed rank's residual of a linear fit of its
+    published pre-dispatch ms against its published KV over the timed ranks,
+    at the fixed slope ``bf_rank_timer_slope``, clipped to
+    +-``_GEN_ROUTER_BF_RANK_TIMER_CLIP_MS``. A rank without a sample gets 0;
+    fewer than ``_GEN_ROUTER_BF_RANK_TIMER_MIN_RANKS`` timed ranks give no
+    offsets. Every input is allgathered, so every rank computes the same
+    offsets.
+    """
+    num_ranks = len(tails)
+    offsets = [0.0] * num_ranks
+    if cfg.bf_rank_timer <= 0:
+        return offsets
+    pts = [(r, t.profile[-2] / 1000.0, t.profile[-1] / 1e6) for r, t in enumerate(tails)]
+    pts = [(r, ms, kv) for r, ms, kv in pts if ms > 0]
+    if len(pts) < _GEN_ROUTER_BF_RANK_TIMER_MIN_RANKS:
+        return offsets
+    n = len(pts)
+    mt = sum(ms for _, ms, _ in pts) / n
+    mk = sum(kv for _, _, kv in pts) / n
+    slope = cfg.bf_rank_timer_slope
+    clip = _GEN_ROUTER_BF_RANK_TIMER_CLIP_MS
+    for r, ms, kv in pts:
+        resid = ms - mt - slope * (kv - mk)
+        offsets[r] += min(max(resid, -clip), clip)
+    return offsets
+
+
+class _BestFitRound:
+    """The best-fit placement state of one routing round (``TLLM_ADP_GEN_ROUTER_PLACE=bestfit``).
+
+    It holds, per rank, the round's live requests and KV tokens (``count`` /
+    ``kv``, the router's own lists, updated by every placement) and the rank's
+    offset (``rank_offsets``). A request goes to the candidate rank that keeps
+
+        J = bf_count_coef * max_r n_r + kx * max_r (kv_r + d_r / kx)
+
+    lowest, with ``kx = bf_kv_coef_per_mtok / 1e6`` and ``d_r`` the rank's offset
+    in ms: the predicted lock-step step cost of the padded graph (busiest
+    rank's request count) and of the attention wait (the busiest rank's KV,
+    with a rank that runs slower than its KV predicts scored as if it held
+    more). Ties go to the lower own cost ``bf_own_count_coef * n_r + kx * (kv_r
+    + d_r / kx)`` after the placement (water-filling), then the lower rank id.
+    A rank whose regular slots are full is taken only when no candidate has a
+    regular slot. Every input is allgathered or popped, so every rank decides
+    the same.
+    """
+
+    def __init__(self, cfg: GenSeatRouterConfig, tails: List["GenSeatTail"], count, kv):
+        self.cfg = cfg
+        self.count = count
+        self.kv = kv
+        self.num_ranks = len(tails)
+        timer_len = 2 if cfg.bf_rank_timer > 0 else 0
+        for r, tail in enumerate(tails):
+            if len(tail.profile) != timer_len:
+                raise ValueError(
+                    f"{GEN_ROUTER_LOG_PREFIX} rank {r} published a profile of "
+                    f"{len(tail.profile)} values, expected {timer_len}"
+                    + (" (the rank timer)" if timer_len else "")
+                )
+        self.rank_ms = rank_offsets(cfg, tails)
+
+    def life_steps(self, request) -> float:
+        """Decode steps until ``request`` emits its whole output budget (inf when unknown)."""
+        budget = _max_new_tokens(request)
+        if budget is None:
+            return math.inf
+        return math.ceil(budget / _GEN_ROUTER_BF_TOKENS_PER_STEP)
+
+    def _rank_term(self, r: int, k: float) -> float:
+        """Per-rank attention-time score in KV tokens."""
+        kx = self.cfg.bf_kv_coef_per_mtok / 1e6
+        v = float(k)
+        extra = self.rank_ms[r]
+        if extra:
+            # A zero KV price leaves only the KV term (the offset has no unit to convert to).
+            v += extra / kx if kx > 0 else 0.0
+        return v
+
+    def prepare(self) -> tuple:
+        """The live lists, the busiest rank and the top two values of n and of the term."""
+        R = self.num_ranks
+        ns, ks = self.count, self.kv
+        u = [self._rank_term(x, ks[x]) for x in range(R)]
+        n_top = max(range(R), key=lambda x: (ns[x], -x))
+        n_second = max((ns[x] for x in range(R) if x != n_top), default=0)
+        u_top = max(range(R), key=lambda x: (u[x], -x))
+        u_second = max((u[x] for x in range(R) if x != u_top), default=-math.inf)
+        return ns, ks, n_top, ns[n_top], n_second, u, u_top, u_second
+
+    def score(self, prep: tuple, r: int, prompt_len: int, life: float) -> Tuple[float, float]:
+        """``(J, own)`` of placing a request of ``prompt_len`` tokens and ``life`` steps on rank ``r``."""
+        cfg = self.cfg
+        g = cfg.bf_count_coef
+        kx = cfg.bf_kv_coef_per_mtok / 1e6
+        og = cfg.bf_own_count_coef
+        ns, ks, n_top, n_max, n_second, u, u_top, u_second = prep
+        alive = life > 0
+        n_r = ns[r] + (1 if alive else 0)
+        k_r = ks[r] + (prompt_len if alive else 0)
+        u_r = self._rank_term(r, k_r)
+        J = 0.0
+        own = 0.0
+        J += g * max(n_r, n_second if r == n_top else n_max)
+        J += kx * (0.0 + max(u_r, u_second if r == u_top else u[u_top]))
+        own += og * n_r + kx * (0.0 + u_r)
+        return round(J, 9), round(own, 9)
+
+
+class GenSeatRouterStats:
+    """Counters of ``GenSeatADPRouter``; the same on every rank, logged by rank 0."""
+
+    def __init__(self) -> None:
+        self.max_bypass = 0
+        self.guard_activations = 0
+        self.unfit_placed = 0
+        self.reset()
+
+    def reset(self) -> None:
+        self.rounds = 0
+        self.placed = 0
+        self.deferred = 0
+        self.n_max_sum = 0.0
+        self.n_mean_sum = 0.0
+        self.kv_max_sum = 0.0
+        self.kv_mean_sum = 0.0
+        self.cost_max_sum = 0.0
+        self.cost_mean_sum = 0.0
+        self.promised_sum = 0
+        self.fit_refused_pending = 0
+        self.host_us_sum: List[int] = []
+        self.wait_us_sum: List[int] = []
+
+    def observe(self, router: "GenSeatADPRouter", tails, assignments, deferred) -> None:
+        self.rounds += 1
+        self.placed += sum(len(v) for v in assignments.values())
+        self.deferred += len(deferred)
+        self.promised_sum += sum(sum(t.promised) for t in tails)
+        self.fit_refused_pending += sum(t.num_fit_refused_pending for t in tails)
+        if len(self.host_us_sum) != len(tails):
+            self.host_us_sum = [0] * len(tails)
+            self.wait_us_sum = [0] * len(tails)
+        for r, t in enumerate(tails):
+            self.host_us_sum[r] += t.prev_host_loop_us
+            self.wait_us_sum[r] += t.prev_gather_wait_us
+        n = [t.num_decoding for t in tails]
+        if sum(n) > 0:
+            kv = [t.resident_kv_tokens for t in tails]
+            costs = [router._cost(a, b) for a, b in zip(n, kv)]
+            self.n_max_sum += max(n)
+            self.n_mean_sum += sum(n) / len(n)
+            self.kv_max_sum += max(kv)
+            self.kv_mean_sum += sum(kv) / len(kv)
+            self.cost_max_sum += max(costs)
+            self.cost_mean_sum += sum(costs) / len(costs)
+
+    @staticmethod
+    def _ratio(a: float, b: float) -> float:
+        return a / b if b > 0 else 0.0
+
+    def log(self, rnd: int, tails) -> None:
+        rounds = max(self.rounds, 1)
+        host_ms = [round(v / rounds / 1e3, 3) for v in self.host_us_sum]
+        wait_ms = [round(v / rounds / 1e3, 3) for v in self.wait_us_sum]
+        cost_tax = self._ratio(self.cost_max_sum, self.cost_mean_sum)
+        logger.info(
+            f"{GEN_ROUTER_LOG_PREFIX} round={rnd} rounds={self.rounds} placed={self.placed} "
+            f"deferred_item_rounds={self.deferred} "
+            f"n_max_over_mean={self._ratio(self.n_max_sum, self.n_mean_sum):.4f} "
+            f"kv_max_over_mean={self._ratio(self.kv_max_sum, self.kv_mean_sum):.4f} "
+            f"cost_tax={max(cost_tax - 1.0, 0.0):.4f} "
+            f"fit_refused_pending_rank_rounds={self.fit_refused_pending} "
+            f"promised_pages_mean={self.promised_sum / rounds:.1f} "
+            f"max_bypass={self.max_bypass} guard_activations={self.guard_activations} "
+            f"unfit_placed={self.unfit_placed} "
+            f"host_loop_ms_mean_per_rank={host_ms} gather_wait_ms_mean_per_rank={wait_ms} "
+            f"n_decoding={[t.num_decoding for t in tails]} "
+            f"n_in_transfer={[t.num_in_transfer for t in tails]}"
+        )
+        self.reset()

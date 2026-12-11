@@ -17,9 +17,13 @@
 #include "xqaDispatcher.h"
 #include "tensorrt_llm/common/config.h"
 #include "tensorrt_llm/common/cudaUtils.h"
+#include "tensorrt_llm/common/envUtils.h"
+#include "tensorrt_llm/common/logger.h"
 #include "tensorrt_llm/kernels/decoderMaskedMultiheadAttention/decoderXQARunnerUtils.h"
 #include "tensorrt_llm/kernels/sparseAttentionKernels.h"
 #include "tensorrt_llm/kernels/unfusedAttentionKernels.h"
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
 
 namespace
@@ -128,11 +132,38 @@ QKVPreprocessingParams<T, KVCacheBuffer> makeQKVPreprocessingParams(XQAParams co
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 
+int trtllmGenDecodeSmScale(int envSmScale, int batchSize, int numKvHeads, int multiProcessorCount,
+    int attentionWindowSize, int maxSeqLenKv, bool isSparseOrCross)
+{
+    if (envSmScale == 1 || isSparseOrCross || attentionWindowSize < maxSeqLenKv || batchSize <= 0 || numKvHeads <= 0
+        || multiProcessorCount <= 0)
+    {
+        return 1;
+    }
+    int smScale = envSmScale;
+    if (smScale < 0)
+    {
+        double const ctas = kTrtllmGenDecodeCtasPerSeq * static_cast<double>(batchSize) * std::sqrt(numKvHeads);
+        smScale = static_cast<int>(std::ceil(ctas / multiProcessorCount));
+    }
+    return std::clamp(smScale, 1, kTrtllmGenDecodeSmScaleMax);
+}
+
+size_t trtllmGenDecodeSplitScratchSize(int multiProcessorCount, int headSizeV)
+{
+    size_t const rowBytes = 2 * sizeof(float) + 2 * static_cast<size_t>(headSizeV);
+    return static_cast<size_t>(kTrtllmGenDecodeSmScaleMax) * static_cast<size_t>(multiProcessorCount)
+        * kTrtllmGenDecodeSplitRowsPerCta * rowBytes;
+}
+
+////////////////////////////////////////////////////////////////////////////////////////////////////
+
 XqaDispatcher::XqaDispatcher(XqaFixedParams fixedParams)
     : mFixedParams(fixedParams)
     , mQDataType(mFixedParams.inputDataType)
     , mUseTllmGen(tensorrt_llm::common::isSM100Family())
     , mMultiProcessorCount(getMultiProcessorCount())
+    , mDecodeSmScaleEnv(tensorrt_llm::common::getEnvTrtllmGenXqaDecodeSmScale())
 {
     if (mUseTllmGen)
     {
@@ -201,6 +232,12 @@ size_t XqaDispatcher::getWorkspaceSize(int max_num_tokens)
             + roundUp(workspaces[2], multi_block_workspace_alignment)
             + roundUp(workspaces[3], multi_block_workspace_alignment)
             + multi_block_workspace_alignment; // extra space reserved for alignment
+    }
+    if (mUseTllmGen && mDecodeSmScaleEnv != 1)
+    {
+        // The split partials are carved from the scratch, which is the tail of this workspace.
+        workspace_size = roundUp<size_t>(workspace_size, 128)
+            + trtllmGenDecodeSplitScratchSize(mMultiProcessorCount, mFixedParams.headSize);
     }
     return workspace_size;
 }
@@ -540,6 +577,27 @@ void XqaDispatcher::runImpl(
         tllmRunnerParams.firstSparseMaskOffsetsKvPtr = params.spec_bl_tree_first_sparse_mask_offset_kv;
         tllmRunnerParams.mSkipSoftmaxThresholdScaleFactor = params.skip_softmax_threshold_scale_factor;
         tllmRunnerParams.softmaxStatsPtr = params.softmax_stats;
+        if (params.multi_block_mode)
+        {
+            bool const isSparseOrCross = params.cross_attention || tllmRunnerParams.mUseBlockSparseAttention
+                || mFixedParams.useTllmGenSparseAttention;
+            int const smScale = trtllmGenDecodeSmScale(mDecodeSmScaleEnv, tllmRunnerParams.mBatchSize,
+                tllmRunnerParams.mNumHeadsKv, mMultiProcessorCount, tllmRunnerParams.mAttentionWindowSize,
+                tllmRunnerParams.mMaxSeqLenKv, isSparseOrCross);
+            if (smScale > 1)
+            {
+                tllmRunnerParams.mMultiProcessorCount = smScale * mMultiProcessorCount;
+                if (!mDecodeSmScaleLogged)
+                {
+                    mDecodeSmScaleLogged = true;
+                    TLLM_LOG_INFO(
+                        "trtllm-gen decode KV split: layer %d reports %d x %d SMs (batch %d, kv heads %d, max kv "
+                        "len %d).",
+                        params.layer_idx, smScale, mMultiProcessorCount, tllmRunnerParams.mBatchSize,
+                        tllmRunnerParams.mNumHeadsKv, tllmRunnerParams.mMaxSeqLenKv);
+                }
+            }
+        }
         mTllmGenFMHARunner->run(tllmRunnerParams);
     }
     else

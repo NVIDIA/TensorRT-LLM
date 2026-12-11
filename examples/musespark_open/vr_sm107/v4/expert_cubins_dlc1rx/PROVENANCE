@@ -1,0 +1,4 @@
+dlc1rx: the exk1c set (expert_cubins_exk1c: byte-identical tile-16 FC1 / FC2 and tile-8 FC2) with only the tile-8 FC1 replaced by a
+die-local variant: each CTA claims its own die's 256 KiB weight tiles first (only the tile -> CTA mapping changes, bitwise), with the
+reset-to-tag slot rule that keeps it correct under CUDA graphs. Meant for MUSESPARK_OPEN_DIE_LOCAL_EXPERTS=fc1 (die-alternating FC1
+stacks); with the stock stacks it is still bitwise (only the claim order changes). Gen role, max batch 4-6 classes only.

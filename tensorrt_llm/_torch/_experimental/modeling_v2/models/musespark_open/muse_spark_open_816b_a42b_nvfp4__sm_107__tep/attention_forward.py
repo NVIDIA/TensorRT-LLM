@@ -87,6 +87,14 @@ class _ElidingThop:
         folded = self._folded
         reason = folded.mismatch(args, kwargs) if not folded.consumed else "a second call"
         if reason is not None:
+            if getattr(folded, "_ad_no_qkv_out", False):
+                # MUSESPARK_OPEN_AD_FA_PREPFOLD: the no-qkv_out prep fold left qkv_out unwritten; the real
+                # preprocess would read it. Never fall back silently.
+                raise RuntimeError(
+                    "[musespark_open] ad_fa_prepfold: the generation preprocess does not match the prep fold "
+                    f"({reason}); "
+                    "its qkv_out is not written"
+                )
             if getattr(folded, "fallback", None) is None:
                 folded.fallback = reason
             logger.warning_once(

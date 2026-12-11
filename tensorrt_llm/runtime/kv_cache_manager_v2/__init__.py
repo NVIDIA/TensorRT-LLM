@@ -150,6 +150,10 @@ PageStorageSnapshot = _cpp.PageStorageSnapshot
 Batch = _cpp.Batch
 BatchDeviceArray = _cpp.BatchDeviceArray
 ChainDemoteHandle = _cpp.ChainDemoteHandle
+ChainAwayHandle = _cpp.ChainAwayHandle
+ChainAwayState = _cpp.ChainAwayState
+ReturnDestination = _cpp.ReturnDestination
+ReturnSlotReserve = _cpp.ReturnSlotReserve
 PlannedDropHandle = _cpp.PlannedDropHandle
 PoolDesc = _cpp.PoolDesc
 PoolGroupDesc = _cpp.PoolGroupDesc
@@ -250,6 +254,10 @@ __all__ = [
     "OutOfPagesError",
     "PageIndexConverter",
     "ChainDemoteHandle",
+    "ChainAwayHandle",
+    "ChainAwayState",
+    "ReturnDestination",
+    "ReturnSlotReserve",
     "PlannedDropHandle",
     "PoolGroupPeakBlockStats",
     "PageIndexMode",

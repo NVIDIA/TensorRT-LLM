@@ -67,6 +67,12 @@ class OpenAIDisaggregatedService(OpenAIService):
         # Opt-in: ask context workers to return prompt_token_ids as base64 int32.
         self._tokids_ctxbytes = config.gen_tokids_ctxbytes
         self._subagent_affinity_scope = config.subagent_affinity_scope
+        if getattr(self._ctx_router, "emits_prefix_source", False) is True and not getattr(
+            config, "internal_request_auth_key", None
+        ):
+            raise ValueError(
+                "ctx_router spill with prefix_source requires internal_request_auth_key"
+            )
 
         self._ctx_client = None
         self._gen_client = None
@@ -172,9 +178,10 @@ class OpenAIDisaggregatedService(OpenAIService):
                     hooks.on_ctx_dispatch(request)
                 ctx_req = self._get_ctx_request(request, disagg_request_id)
                 # ctx generator is empty
-                ctx_server, _ = await self._ctx_router.get_next_server(
+                ctx_server, ctx_route_info = await self._ctx_router.get_next_server(
                     ctx_req, exclude_server=gen_server, req_id=disagg_request_id
                 )
+                self._apply_ctx_route_info(ctx_req, ctx_route_info)
                 ctx_response = await self._ctx_client.send_request(
                     ctx_req, server=ctx_server, hooks=hooks, req_id=disagg_request_id
                 )
@@ -243,6 +250,24 @@ class OpenAIDisaggregatedService(OpenAIService):
             update["conversation_params"] = request.conversation_params.model_copy()
         ctx_request = request.model_copy(update=update)
         return ctx_request
+
+    @staticmethod
+    def _apply_ctx_route_info(ctx_req: UCompletionRequest, route_info: Optional[dict]) -> None:
+        """Apply the context router's per-request hints to the context leg only.
+
+        ``ctx_priority`` (size-class label) becomes the context request's
+        ``priority``; ``prefix_source`` (set on a request moved away from the
+        server of its conversation's previous turn) rides on its
+        ``disaggregated_params`` and is forwarded as a signed header.
+        """
+        if not isinstance(route_info, dict):
+            return
+        priority = route_info.get("ctx_priority")
+        if priority is not None:
+            ctx_req.priority = priority
+        prefix_source = route_info.get("prefix_source")
+        if prefix_source is not None and ctx_req.disaggregated_params is not None:
+            ctx_req.disaggregated_params.prefix_source = prefix_source
 
     def _strip_gen_subagent_affinity(self, gen_req: UCompletionRequest) -> None:
         """Keep generation parent affinity only for the "both" scope."""
@@ -431,6 +456,7 @@ class OpenAIDisaggregatedService(OpenAIService):
                 request, req_id=disagg_request_id
             )
             ctx_req = self._get_ctx_request(request, disagg_request_id)
+            self._apply_ctx_route_info(ctx_req, ctx_server_info)
         gen_req = self._get_gen_request(
             request,
             ctx_response=None,

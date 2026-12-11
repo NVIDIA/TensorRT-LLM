@@ -76,6 +76,11 @@ from cutlass.utils.gemm.sm100 import (
     transform_partitioned_tensor_layout,
 )
 
+try:
+    from . import mtile_handoff
+except ImportError:
+    import mtile_handoff
+
 # ============================================================================
 # Inline utility functions
 # ============================================================================
@@ -192,7 +197,37 @@ class Sm107BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
         store_permuted: bool = False,
         trtllm_gen_n_shuffle: bool = False,
         mma_k64: bool = False,
+        use_pdl: bool = False,
+        pdl_prefetch_k_tiles: int = 0,
+        mtile_handoff: bool = False,
     ):
+        # mtile_handoff: the FC1 kernel (its mtile_handoff) publishes every
+        # finished M tile on a ready counter (mtile_handoff.py). The TMA warp
+        # acquires the counter of each tile's M tile (handoff_ready FC1 tiles)
+        # before its first A / SFA load instead of one grid-dependency wait, and
+        # the epilogue writes C without waiting on FC1 (C is not touched by FC1;
+        # every grid before FC1 completed before FC1 triggered). The last of an
+        # M tile's handoff_fc2_n_tiles FC2 tiles to pass the wait resets both of
+        # its counters. All warps still execute griddepcontrol.wait before the
+        # grid exits, so this grid completes after FC1. The loads, MMAs and
+        # stores are unchanged.
+        self.mtile_handoff = mtile_handoff
+        if mtile_handoff and not store_permuted:
+            raise ValueError("mtile_handoff needs store_permuted")
+        # use_pdl: launch with programmatic stream serialization. The scheduler
+        # warp reads only the routing tensors (complete before the preceding
+        # kernel passed its own grid-dependency wait, which precedes its
+        # trigger); the TMA warp and the epilogue warps execute
+        # griddepcontrol.wait before they read A / SFA or write C. With a
+        # predecessor that triggers early (the FC1 kernel's
+        # early_launch_dependents), this grid's prologue overlaps the
+        # predecessor's tail. TRTLLM_ENABLE_PDL=0 still disables it.
+        # pdl_prefetch_k_tiles: with use_pdl, the TMA warp issues an L2 prefetch
+        # of B and SFB for the first that many k-tiles of its first tile before
+        # its grid-dependency wait (weights do not depend on the predecessor).
+        # Neither option changes the arithmetic.
+        self.use_pdl = use_pdl and os.environ.get("TRTLLM_ENABLE_PDL", "1") == "1"
+        self.pdl_prefetch_k_tiles = int(pdl_prefetch_k_tiles) if self.use_pdl else 0
         # store_permuted: the epilogue stores each valid permuted row
         # (alpha * acc, no token scale) to row ``permuted_row`` of C, which then
         # has one row per permuted row, instead of scatter-adding the
@@ -649,6 +684,9 @@ class Sm107BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
         permuted_idx_to_expanded_idx: cute.Tensor,
         token_final_scales: cute.Tensor,
         epilogue_op: cutlass.Constexpr = lambda x: x,
+        handoff_addr: cutlass.Int64 = cutlass.Int64(0),
+        handoff_ready: cutlass.Int32 = cutlass.Int32(0),
+        handoff_fc2_n_tiles: cutlass.Int32 = cutlass.Int32(0),
     ):
         """Execute the contiguous grouped GEMM with finalize fusion.
 
@@ -909,6 +947,9 @@ class Sm107BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
             self.epi_tile,
             self.tile_sched_params,
             epilogue_op,
+            handoff_addr,
+            handoff_ready,
+            handoff_fc2_n_tiles,
         ).launch(
             grid=grid,
             block=[self.threads_per_cta, 1, 1],
@@ -916,6 +957,7 @@ class Sm107BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
             smem=self.shared_storage.size_in_bytes(),
             stream=stream,
             min_blocks_per_mp=1,
+            use_pdl=self.use_pdl,
         )
         return
 
@@ -953,6 +995,9 @@ class Sm107BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
         epi_tile: cute.Tile,
         tile_sched_params: utils.PersistentTileSchedulerParams,
         epilogue_op: cutlass.Constexpr,
+        handoff_addr: cutlass.Int64 = cutlass.Int64(0),
+        handoff_ready: cutlass.Int32 = cutlass.Int32(0),
+        handoff_fc2_n_tiles: cutlass.Int32 = cutlass.Int32(0),
     ):
         """GPU device kernel for contiguous grouped GEMM with finalize fusion."""
         warp_idx = cute.arch.warp_idx()
@@ -1258,6 +1303,25 @@ class Sm107BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
             tile_info_pipeline.consumer_release(tile_info_consumer_state)
             tile_info_consumer_state.advance()
 
+            if cutlass.const_expr(self.use_pdl):
+                # B / SFB are weights: they can be prefetched to L2 while the
+                # predecessor that writes A / SFA is still running.
+                if cutlass.const_expr(self.pdl_prefetch_k_tiles > 0):
+                    if is_valid_tile:
+                        pf_n = tile_info[1]
+                        pf_sfb_n = pf_n
+                        if cutlass.const_expr(self.cta_tile_shape_mnk[1] == 64):
+                            pf_sfb_n = pf_n // 2
+                        pf_gB = tBgB[(None, pf_n, None, tile_info[2])]
+                        pf_gSFB = tBgSFB[(None, pf_sfb_n, None, tile_info[2])]
+                        for pf_k_tile in cutlass.range(
+                            0, min(self.pdl_prefetch_k_tiles, k_tile_cnt), unroll=1
+                        ):
+                            cute.prefetch(tma_atom_b, pf_gB[(None, pf_k_tile)])
+                            cute.prefetch(tma_atom_sfb, pf_gSFB[(None, pf_k_tile)])
+                if cutlass.const_expr(not self.mtile_handoff):
+                    cute.arch.griddepcontrol_wait()
+
             while is_valid_tile:
                 mma_tile_coord_mnl = (
                     tile_info[0] // cute.size(tiled_mma.thr_id.shape),
@@ -1268,6 +1332,25 @@ class Sm107BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
                 tAgA_slice = tAgA[(None, mma_tile_coord_mnl[0], None, 0)]
                 tBgB_slice = tBgB[(None, mma_tile_coord_mnl[1], None, mma_tile_coord_mnl[2])]
                 tAgSFA_slice = tAgSFA[(None, mma_tile_coord_mnl[0], None, 0)]
+
+                if cutlass.const_expr(self.mtile_handoff):
+                    # A / SFA of this M tile are FC1's output: wait for all of
+                    # its FC1 tiles, then make their writes visible to TMA.
+                    ho_ready = mtile_handoff.ready_addr(handoff_addr, mma_tile_coord_mnl[0])
+                    ho_seen = mtile_handoff.ld_acquire_gpu(ho_ready)
+                    while ho_seen < handoff_ready:
+                        mtile_handoff.nanosleep(32)
+                        ho_seen = mtile_handoff.ld_acquire_gpu(ho_ready)
+                    mtile_handoff.fence_proxy_async_global()
+                    with cute.arch.elect_one():
+                        ho_used = mtile_handoff.atom_add_relaxed_gpu(
+                            ho_ready + cutlass.Int64(4), cutlass.Int32(1)
+                        )
+                        if ho_used == handoff_fc2_n_tiles - 1:
+                            mtile_handoff.st_relaxed_gpu(ho_ready, cutlass.Int32(0))
+                            mtile_handoff.st_relaxed_gpu(
+                                ho_ready + cutlass.Int64(4), cutlass.Int32(0)
+                            )
 
                 slice_n = mma_tile_coord_mnl[1]
                 if cutlass.const_expr(self.cta_tile_shape_mnk[1] == 64):
@@ -1527,6 +1610,8 @@ class Sm107BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
         if warp_idx < self.mma_warp_id:
             tmem.allocate(self.num_tmem_alloc_cols)
             tmem.wait_for_alloc()
+            if cutlass.const_expr(self.use_pdl and not self.mtile_handoff):
+                cute.arch.griddepcontrol_wait()
 
             acc_tmem_ptr = tmem.retrieve_ptr(self.acc_dtype)
             tCtAcc_base = cute.make_tensor(acc_tmem_ptr, tCtAcc_fake.layout)
@@ -1727,6 +1812,10 @@ class Sm107BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
             tmem.relinquish_alloc_permit()
             self.epilog_sync_barrier.arrive_and_wait()
             tmem.free(acc_tmem_ptr)
+
+        if cutlass.const_expr(self.use_pdl and self.mtile_handoff):
+            # Complete only after FC1 (this grid's dependents wait on it).
+            cute.arch.griddepcontrol_wait()
 
     @cute.jit
     def _trtllm_gen_n_unshuffle(self, tAcc: cute.Tensor) -> cute.Tensor:
@@ -1938,6 +2027,9 @@ class Sm107BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
         stream: cuda.CUstream,
         epilogue_op: cutlass.Constexpr = lambda x: x,
         c_stride_row: cutlass.Int64 = cutlass.Int64(0),
+        handoff_addr: cutlass.Int64 = cutlass.Int64(0),
+        handoff_ready: cutlass.Int32 = cutlass.Int32(0),
+        handoff_fc2_n_tiles: cutlass.Int32 = cutlass.Int32(0),
     ):
         scale_k = k // scaling_vector_size
         num_tiles = m // tile_size
@@ -1997,6 +2089,9 @@ class Sm107BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
             permuted_idx_to_expanded_idx=permuted_idx_to_expanded_idx,
             token_final_scales=token_final_scales,
             epilogue_op=epilogue_op,
+            handoff_addr=handoff_addr,
+            handoff_ready=handoff_ready,
+            handoff_fc2_n_tiles=handoff_fc2_n_tiles,
         )
 
     @staticmethod

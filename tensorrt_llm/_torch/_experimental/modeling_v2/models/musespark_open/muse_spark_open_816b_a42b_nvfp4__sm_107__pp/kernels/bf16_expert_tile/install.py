@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""A fixed FlashInfer tactic for the BF16 expert calls of a stage's context steps.
+"""A fixed FlashInfer tactic for the BF16 expert calls of a stage's context steps (opt-in knob).
 
 Layers 0 and 61 keep the checkpoint's BF16 experts on the built-in FlashInfer TRTLLM-Gen BF16
 leaf (``prefill_cutedsl_experts`` keeps it for them). That leaf asks FlashInfer's own
@@ -8,24 +8,32 @@ leaf (``prefill_cutedsl_experts`` keeps it for them). That leaf asks FlashInfer'
 FlashInfer for this op, so every call takes the op's untuned fallback: of the token tiles it
 offers at 256 rows per expert (64 and 128) the launcher takes the first, 64.
 
-Every BF16 expert layer of the stage runs its calls of ``MIN_ROWS..MAX_ROWS`` rows (the context
-steps of at least 4096 tokens) at the fixed tactic ``PINNED_TACTIC`` -- token tile 128, config 0
--- on every stage alike, with no tuning and no per-rank timing. Every other call, and every
-other FlashInfer op, keeps the chooser it had. The pin acts in the forward's thread only, while
-the wrapped expert forward runs, so a CUDA graph captured around the call records the pinned
-kernels. If the pinned tactic is not among the op's valid tactics for a call's shape, that call
-keeps the op's own choice (logged once).
+With ``MUSESPARK_OPEN_PP_BF16_EXPERT_TILE=128`` every BF16 expert layer of the stage runs its
+calls of ``MIN_ROWS..MAX_ROWS`` rows (the context steps of at least 4096 tokens) at the fixed
+tactic ``PINNED_TACTIC`` -- token tile 128, config 0 -- on every stage alike, with no tuning
+and no per-rank timing. Every other call, and every other FlashInfer op, keeps the chooser it
+had. The pin acts in the forward's thread only, while the wrapped expert forward runs, so a
+CUDA graph captured around the call records the pinned kernels. If the pinned tactic is not
+among the op's valid tactics for a call's shape, that call keeps the op's own choice (logged
+once).
 
 Numerics: bitwise. Every FlashInfer BF16 MoE tactic at these shapes reduces each output
-element over the same K order in FP32 (BF16 in, BF16 weights, FP32 accumulate), so the pinned
-calls' rows equal the fallback's bit for bit.
+element over the same K order in FP32 (BF16 in, BF16 weights, FP32 accumulate); a sweep of
+all 361 tactics on the checkpoint's layer 0 / 61 experts gave rows bit-identical to the
+fallback's at 4096 and 8192 rows. ``MUSESPARK_OPEN_PP_BF16_EXPERT_TILE_CHECK=<n>`` re-checks
+it on the served call: the first ``n`` eager calls of each layer (never inside a CUDA graph
+capture) also run unpinned twice, and the per-(token, slot) rows of the three calls are
+compared bit for bit and logged.
+
+Unset (or ``off``), nothing is installed and the stage is the built-in one.
 """
 
 from __future__ import annotations
 
+import os
 import threading
 import types
-from typing import Any, List, Optional, Tuple
+from typing import Any, List, Optional, Sequence, Tuple
 
 import torch
 
@@ -34,15 +42,49 @@ from tensorrt_llm.logger import logger
 from ... import dispatch as _dispatch
 from ..._tep import module as _tep_module
 
+#: The knob: unset or ``off`` (the default) installs nothing; ``128`` pins token tile 128.
+ENV = "MUSESPARK_OPEN_PP_BF16_EXPERT_TILE"
+#: The in-situ bitwise check: the number of eager calls per layer to check (default 0).
+CHECK_ENV = "MUSESPARK_OPEN_PP_BF16_EXPERT_TILE_CHECK"
 #: The FlashInfer op whose tactic is pinned.
 OP = "flashinfer::trtllm_bf16_moe"
-#: The pinned ``[tile_N, config]`` of the FlashInfer launcher.
-PINNED_TACTIC = (128, 0)
+#: The tactics the knob accepts, by its value: ``[tile_N, config]`` of the FlashInfer launcher.
+TACTICS = {"128": (128, 0)}
 #: The rows of the calls the pin acts on: the context steps of 4096..8192 tokens.
 MIN_ROWS = 4096
 MAX_ROWS = 8192
 #: The experts of every MoE layer (the leaf must hold all of them on a stage).
 EXPERTS = 256
+
+
+def knob() -> Optional[Tuple[int, int]]:
+    """The pinned ``(tile_N, config)`` the environment asks for, or None when the knob is off.
+
+    Raises:
+        ValueError: for a value other than unset, ``off`` or a key of ``TACTICS``.
+    """
+    value = os.environ.get(ENV, "").strip().lower()
+    if value in ("", "off", "0"):
+        return None
+    if value not in TACTICS:
+        raise ValueError(
+            f"{_dispatch.TAG} {ENV}={value!r}: expected one of off, {', '.join(sorted(TACTICS))}"
+        )
+    return TACTICS[value]
+
+
+def check_calls() -> int:
+    """The eager calls per layer the in-situ bitwise check covers (``CHECK_ENV``, default 0)."""
+    value = os.environ.get(CHECK_ENV, "").strip()
+    if not value:
+        return 0
+    try:
+        count = int(value)
+    except ValueError as error:
+        raise ValueError(f"{_dispatch.TAG} {CHECK_ENV}={value!r} is not an integer") from error
+    if count < 0:
+        raise ValueError(f"{_dispatch.TAG} {CHECK_ENV}={value!r} is negative")
+    return count
 
 
 class _Pin(threading.local):
@@ -123,9 +165,102 @@ def refusal(moe) -> Optional[str]:
     return None
 
 
-def _wrap(moe, layer_idx: int, tactic: Tuple[int, int]) -> None:
+def _clone(result: Any) -> Any:
+    if isinstance(result, torch.Tensor):
+        return result.clone()
+    if isinstance(result, (list, tuple)):
+        return type(result)(_clone(item) for item in result)
+    return result
+
+
+def _bits(tensor: torch.Tensor) -> torch.Tensor:
+    if tensor.dtype in (torch.bfloat16, torch.float16):
+        return tensor.view(torch.int16)
+    if tensor.dtype == torch.float32:
+        return tensor.view(torch.int32)
+    return tensor
+
+
+#: The (token, slot) rows compared per chunk (bounds the check's transient memory).
+_CHUNK = 8192
+
+
+def _diff(ref: Any, other: Any) -> dict:
+    """Compare two calls' per-(token, slot) expert rows bit for bit, chunk by chunk.
+
+    A finalized call returns the output itself. An unfinalized one returns ``[gemm2_output,
+    expert_weights, expanded_idx_to_permuted_idx]``; its rows are gathered through the call's
+    own permutation (the padding of the permuted rows depends on the tile).
+    """
+    if isinstance(ref, torch.Tensor) or isinstance(other, torch.Tensor):
+        a, b = ref, other
+        if not (isinstance(a, torch.Tensor) and isinstance(b, torch.Tensor)) or a.shape != b.shape:
+            return {"comparable": False}
+        a, b = a.reshape(-1, a.shape[-1]), b.reshape(-1, b.shape[-1])
+        slots_a = slots_b = None
+        count = a.shape[0]
+    else:
+        slots_a = ref[-1].reshape(-1).to(torch.int64)
+        slots_b = other[-1].reshape(-1).to(torch.int64)
+        if slots_a.shape != slots_b.shape:
+            return {"comparable": False}
+        a, b = ref[0], other[0]
+        count = slots_a.numel()
+    out = {
+        "comparable": True,
+        "rows": count,
+        "differing": 0,
+        "max_abs": 0.0,
+        "elements": 0,
+        "finite": 0,
+        "nonzero": 0,
+        "slot_masks_equal": True,
+    }
+    for begin in range(0, count, _CHUNK):
+        end = min(begin + _CHUNK, count)
+        if slots_a is None:
+            ra, rb = a[begin:end], b[begin:end]
+        else:
+            ia, ib = slots_a[begin:end], slots_b[begin:end]
+            va, vb = ia >= 0, ib >= 0
+            if not torch.equal(va, vb):
+                out["slot_masks_equal"] = False
+                return out
+            ra, rb = a[ia[va]], b[ib[vb]]
+        out["differing"] += int((_bits(ra) != _bits(rb)).sum().item())
+        if ra.numel():
+            delta = (ra.float() - rb.float()).abs().nan_to_num(posinf=0.0, neginf=0.0)
+            out["max_abs"] = max(out["max_abs"], float(delta.max().item()))
+        out["elements"] += rb.numel()
+        out["finite"] += int(torch.isfinite(rb.float()).sum().item())
+        out["nonzero"] += int((rb != 0).sum().item())
+    if not isinstance(ref, torch.Tensor) and len(ref) >= 2 and isinstance(ref[1], torch.Tensor):
+        out["expert_weights_equal"] = bool(torch.equal(_bits(ref[1]), _bits(other[1])))
+    return out
+
+
+def _report(layer_idx: int, rows: int, repeat: dict, pinned: dict) -> None:
+    """Log whether the pinned call's rows equal the unpinned call's bit for bit."""
+    bitwise = bool(
+        pinned.get("comparable") and pinned.get("slot_masks_equal") and pinned["differing"] == 0
+    )
+    elements = max(int(pinned.get("elements", 0)), 1)
+    logger.info(
+        f"{_dispatch.TAG} bf16_expert_tile check layer {layer_idx}: rows {rows}, pinned vs "
+        f"built-in bitwise {bitwise} (differing elements {pinned.get('differing')} of "
+        f"{pinned.get('elements')}, max abs {pinned.get('max_abs')}, slot masks equal "
+        f"{pinned.get('slot_masks_equal')}, expert weights equal "
+        f"{pinned.get('expert_weights_equal')}); built-in vs built-in differing "
+        f"{repeat.get('differing')} (comparable {repeat.get('comparable')}); pinned rows "
+        f"finite {pinned.get('finite', 0) / elements:.6f}, nonzero "
+        f"{pinned.get('nonzero', 0) / elements:.6f}, (token, slot) rows {pinned.get('rows')}"
+    )
+
+
+def _wrap(moe, layer_idx: int, tactic: Tuple[int, int], checks: int) -> None:
     experts = moe.experts
     prior = experts.forward
+    remaining = [checks]
 
     def forward(self, x, router_logits, *args, **kwargs):
         if (
@@ -145,24 +280,48 @@ def _wrap(moe, layer_idx: int, tactic: Tuple[int, int]) -> None:
                 f"{_dispatch.TAG} bf16_expert_tile: layer {layer_idx} call of {rows} rows runs "
                 f"{OP} at tactic {list(tactic)} (capturing {capturing})"
             )
+        off = repeat = None
+        if remaining[0] > 0 and not capturing:
+            remaining[0] -= 1
+            off = _clone(prior(x, router_logits, *args, **kwargs))
+            repeat = _diff(off, prior(x, router_logits, *args, **kwargs))
         outer = _PIN.tactic
         _PIN.tactic = tactic
         try:
             result = prior(x, router_logits, *args, **kwargs)
         finally:
             _PIN.tactic = outer
+        if off is not None:
+            _report(layer_idx, rows, repeat, _diff(off, result))
+            del off
+            torch.cuda.empty_cache()
         return result
 
     experts.forward = types.MethodType(forward, experts)
 
 
 def install(text_model, mapping) -> List[int]:
-    """Pin the BF16 expert layers of the stage; returns the layer indices.
+    """Pin the BF16 expert layers of the stage when the knob is on; returns the layer indices.
 
-    Collective over the stages (``agreed_install``). A stage without a BF16 expert layer installs
-    nothing (stages 1 and 2 of the 62-layer split).
+    Collective over the stages: the knob's value and the check count must agree on every stage,
+    else every stage raises ValueError (the knob is a job-wide environment variable: set it on
+    every stage or on none). A stage without a BF16 expert layer installs nothing (stages 1 and
+    2 of the 62-layer split). Knob off: returns [] at once, with no collective and without
+    importing or touching FlashInfer.
     """
-    tactic = PINNED_TACTIC
+    tactic = knob()
+    if tactic is None:
+        return []
+    checks = check_calls()
+    local = (list(tactic), checks)
+    seen: Sequence[Any] = (
+        [local] if _dispatch.group_size(mapping) <= 1 else _dispatch._allgather(mapping, local)
+    )
+    if any(tuple(map(str, other)) != tuple(map(str, local)) for other in seen):
+        raise ValueError(
+            f"{_dispatch.TAG} bf16_expert_tile: the stages disagree on {ENV} / {CHECK_ENV}: "
+            f"{[list(other) for other in seen]}"
+        )
 
     def build():
         layers, skipped = [], {}
@@ -177,11 +336,12 @@ def install(text_model, mapping) -> List[int]:
 
     layers, skipped = _dispatch.agreed_install(mapping, build, (ValueError, ImportError))
     for layer in layers:
-        _wrap(layer.feed_forward, int(layer.layer_idx), tactic)
+        _wrap(layer.feed_forward, int(layer.layer_idx), tactic, checks)
     installed = [int(layer.layer_idx) for layer in layers]
     logger.info(
-        f"{_dispatch.TAG} bf16_expert_tile: {OP} pinned to tactic {list(tactic)} for the "
+        f"{_dispatch.TAG} bf16_expert_tile: {ENV} pins {OP} to tactic {list(tactic)} for the "
         f"{MIN_ROWS}..{MAX_ROWS}-row expert calls of layers {installed} on stage "
-        f"{text_model._pp_stage}; {len(skipped)} other layers keep their expert call"
+        f"{text_model._pp_stage} (in-situ check of {checks} eager calls per layer); "
+        f"{len(skipped)} other layers keep their expert call"
     )
     return installed

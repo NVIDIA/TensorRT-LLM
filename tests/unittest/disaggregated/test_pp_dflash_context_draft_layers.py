@@ -19,16 +19,16 @@ the drafter's five KV layers (global ids 62-66) on the last stage, so its stages
 ``layer_num_per_pp`` [15, 16, 16, 20]. The generation instance is TP4 and holds all 67 layers on
 every rank. The tests pin:
 
-* the switch (``pp_dflash_context.py``), which the model construction sets;
-* ``RankInfo``: construction and wire bytes do not depend on the switch, and
+* the ``TRTLLM_PP_DFLASH_CONTEXT`` reader;
+* ``RankInfo``: construction and wire bytes do not depend on the knob, and
   ``publish_instance_draft_layers`` changes only ``num_draft_layers``;
-* ``PeerRegistrar.validate_draft_layers``: the same outcomes and message on any server, and
-  the per-rank pairs of the PP4 -> TP4 layout before and after publishing;
+* ``PeerRegistrar.validate_draft_layers``: the same outcomes and message with the knob set or
+  not, and the per-rank pairs of the PP4 -> TP4 layout before and after publishing;
 * ``get_peer_overlap``, ``get_pool_mapping``, the view head geometry and the aux owner for the
   PP4 -> TP4 pair, from both ends;
 * the uneven PP fan-in bounce sizing (``pp_fanin_writer_block_bytes``) with the draft layers on
   the last stage, and why a per-stage split of the draft layers would mis-size it;
-* the transceiver's rank-info exchange on the context server and on any other;
+* the transceiver's rank-info exchange with the knob set and unset;
 * FP8 draft KV layers (``TRTLLM_DFLASH_FP8_DRAFT_KV``): the page-table views a draft coalescing
   group gives them (a pool of their own, head counts 8 / 2 next to the target's 16 / 4), the
   refusal of one pool shared with the target's FP8 layers, and the peer check that fails a pair
@@ -58,6 +58,7 @@ pytestmark = pytest.mark.cpu_only
 
 _ROOT = Path(__file__).resolve().parents[3]
 _PKG = "tensorrt_llm._torch.disaggregation"
+KNOB = "TRTLLM_PP_DFLASH_CONTEXT"
 
 
 # --------------------------------------------------------------------------
@@ -138,7 +139,7 @@ class _AutoStub(types.ModuleType):
 def _load_transceiver_with_stubbed_imports(trt: Path) -> types.ModuleType:
     """Load ``transceiver.py`` from its file, with most of its imports stubbed.
 
-    ``rank_info`` and the switch (``pp_dflash_context``) are the real modules.
+    ``rank_info`` and the opt-in switch (``pp_dflash_context``) are the real modules.
 
     Only ``KvCacheTransceiverV2._exchange_rank_info`` is exercised; it reaches the stubs only
     through the fakes the test passes in.
@@ -423,17 +424,19 @@ def _registrar(self_ri: RankInfo) -> PeerRegistrar:
 
 
 # --------------------------------------------------------------------------
-# The switch
+# The knob
 # --------------------------------------------------------------------------
-def _server(monkeypatch, enabled):
-    """What the model construction of a pipeline-parallel DFlash context server records."""
-    monkeypatch.setattr(_M["switch"], "_pp_dflash_context_server", bool(enabled))
-
-
-@pytest.mark.parametrize("enabled", [False, True])
-def test_switch_reader(monkeypatch, enabled):
-    _server(monkeypatch, enabled)
+@pytest.mark.parametrize(
+    ("value", "enabled"),
+    [(None, False), ("", False), ("0", False), ("1", True), (" 1\n", True), ("true", False)],
+)
+def test_knob_reader(monkeypatch, value, enabled):
+    if value is None:
+        monkeypatch.delenv(KNOB, raising=False)
+    else:
+        monkeypatch.setenv(KNOB, value)
     switch = _M["switch"]
+    assert switch.PP_DFLASH_CONTEXT_ENV == KNOB
     assert switch.pp_dflash_context_enabled() is enabled
     # The transceiver gates its publish on the one shared switch.
     assert _M["transceiver"].pp_dflash_context_enabled is switch.pp_dflash_context_enabled
@@ -524,11 +527,14 @@ def _expected_wire(manager, num_draft_layers) -> bytes:
     return msgpack.packb({key: values[key] for key in _WIRE_FIELDS})
 
 
-@pytest.mark.parametrize("server", [False, True], ids=["other", "pp-dflash-ctx"])
+@pytest.mark.parametrize("knob", [None, "1"], ids=["unset", "set"])
 @pytest.mark.parametrize("stage", range(4))
-def test_rank_info_construction_and_bytes_do_not_depend_on_the_switch(monkeypatch, server, stage):
-    """Each stage's RankInfo is built from its own manager alone, on any server."""
-    _server(monkeypatch, server)
+def test_rank_info_construction_and_bytes_do_not_depend_on_the_knob(monkeypatch, knob, stage):
+    """Each stage's RankInfo is built from its own manager alone, with or without the knob."""
+    if knob is None:
+        monkeypatch.delenv(KNOB, raising=False)
+    else:
+        monkeypatch.setenv(KNOB, knob)
     monkeypatch.setattr(rank_info_module, "build_page_table_from_manager", lambda _: None)
     draft = DRAFT_IDS if stage == 3 else []
     manager = _manager(
@@ -611,10 +617,10 @@ def _validation_outcome(local: int, peer: int):
 
 @pytest.mark.parametrize("local", [0, 1, 5])
 @pytest.mark.parametrize("peer", [0, 1, 5])
-def test_validate_draft_layers_matrix_does_not_depend_on_the_switch(monkeypatch, local, peer):
-    _server(monkeypatch, False)
+def test_validate_draft_layers_matrix_does_not_depend_on_the_knob(monkeypatch, local, peer):
+    monkeypatch.delenv(KNOB, raising=False)
     unset = _validation_outcome(local, peer)
-    _server(monkeypatch, True)
+    monkeypatch.setenv(KNOB, "1")
     assert _validation_outcome(local, peer) == unset
     if local == peer:
         assert unset is None
@@ -788,11 +794,14 @@ class _FakeDist:
         return values
 
 
-@pytest.mark.parametrize("server", [False, True], ids=["other", "pp-dflash-ctx"])
+@pytest.mark.parametrize("knob", [None, "1"], ids=["unset", "set"])
 @pytest.mark.parametrize("stage", range(4))
-def test_exchange_rank_info_publishes_only_on_the_server(monkeypatch, server, stage):
+def test_exchange_rank_info_publishes_only_under_the_knob(monkeypatch, knob, stage):
     transceiver = _M["transceiver"]
-    _server(monkeypatch, server)
+    if knob is None:
+        monkeypatch.delenv(KNOB, raising=False)
+    else:
+        monkeypatch.setenv(KNOB, knob)
     draft = DRAFT_IDS if stage == 3 else []
     ri = _ctx_rank_info(stage, published=False)
     ri.layer_num_per_pp = [len(_stage_target_layers(stage)) + len(draft)]
@@ -819,7 +828,7 @@ def test_exchange_rank_info_publishes_only_on_the_server(monkeypatch, server, st
     tc._exchange_rank_info()
 
     assert populated["layer_num_per_pp"] == CTX_LPP
-    if not server:
+    if knob is None:
         assert tc._dist.pp_allgather_calls == [len(_stage_target_layers(stage)) + len(draft)]
         assert ri.num_draft_layers == len(draft)
     else:

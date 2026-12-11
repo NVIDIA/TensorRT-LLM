@@ -1501,7 +1501,36 @@ def adopt_model(
         _tp_agreement.agreed_install(
             model.layers[0].mapping, lambda: mixed_step_gen_rows.install(model)
         )
-    if plan.enabled("fmk_context_fmha"):
+    # fmk_context_fmha's v5.3 params (SWA, PREP_APPEND, SHADOW, EX2_EMU, APPEND; all default 0)
+    # select the v5.3 library (kernels/fmk_context_fmha/attention_v53: its dual-MMA context FMHA build,
+    # ops/attention/context_fmha_fmk_v53); with all of them 0 the lever runs this target's library.
+    fmk_v53 = plan.enabled("fmk_context_fmha") and any(
+        int(plan.param("fmk_context_fmha", key))
+        for key in ("SWA", "PREP_APPEND", "SHADOW", "EX2_EMU", "APPEND")
+    )
+    if plan.enabled("fmk_context_fmha") and fmk_v53:
+        # As below, on the v5.3 library and its kernel.
+        from .kernels.fmk_context_fmha import attention_v53 as fmk_context_fmha_v53
+
+        try:
+            _tp_agreement.agreed_install(
+                model.layers[0].mapping,
+                lambda: fmk_context_fmha_v53.install(
+                    model,
+                    compute_capability,
+                    pure_context=bool(plan.param("fmk_context_fmha", "PURE_CONTEXT")),
+                    swa=bool(plan.param("fmk_context_fmha", "SWA")),
+                    prep_append=bool(plan.param("fmk_context_fmha", "PREP_APPEND")),
+                    shadow=int(plan.param("fmk_context_fmha", "SHADOW")),
+                    ex2_emu=int(plan.param("fmk_context_fmha", "EX2_EMU")),
+                    append=bool(plan.param("fmk_context_fmha", "APPEND")),
+                ),
+            )
+        except ValueError as refusal:
+            plan.installed("fmk_context_fmha", False, str(refusal))
+        else:
+            plan.installed("fmk_context_fmha", True)
+    elif plan.enabled("fmk_context_fmha"):
         # After mixed_step_gen_rows, whose context-phase library it replaces; agreed like
         # it. The installer checks every layer before it changes any, so a refusal leaves
         # the model on mixed_step_gen_rows' library.
@@ -1520,7 +1549,16 @@ def adopt_model(
             plan.installed("fmk_context_fmha", False, str(refusal))
         else:
             plan.installed("fmk_context_fmha", True)
-    if plan.enabled("fmk_pure_context_fmha"):
+    if plan.enabled("fmk_pure_context_fmha") and fmk_v53:
+        # The v5.3 library serves pure context steps itself (PURE_CONTEXT); this library
+        # would share no workspace or plan with it.
+        plan.installed(
+            "fmk_pure_context_fmha",
+            False,
+            "fmk_context_fmha runs the v5.3 library (a v5.3 param is set), which serves pure "
+            "context steps itself (PURE_CONTEXT)",
+        )
+    elif plan.enabled("fmk_pure_context_fmha"):
         # After fmk_context_fmha, whose workspace and step plan it shares when that is
         # installed; it needs only the thop fallback. Agreed like it; a refusal leaves the
         # pure context steps on the thop op.
@@ -1535,6 +1573,40 @@ def adopt_model(
             plan.installed("fmk_pure_context_fmha", False, str(refusal))
         else:
             plan.installed("fmk_pure_context_fmha", True)
+    if plan.enabled("ctx_bf16_moe_tile"):
+        from .ops import bf16_moe_tile
+
+        plan.installed(
+            "ctx_bf16_moe_tile",
+            bf16_moe_tile.install(min_tokens=int(plan.param("ctx_bf16_moe_tile", "MIN_TOKENS"))),
+        )
+    if plan.enabled("ctx_gemm_pin"):
+        # Every layer's replicated MoE pooler / unpooler: a pinned shape runs cuBLASLt's pinned
+        # algorithm (ops/cublaslt_pin), any other call the Linear as before.
+        from .ops import cublaslt_pin
+
+        pinned = 0
+        for layer in model.layers:
+            ff = getattr(layer, "feed_forward", None)
+            for name in ("pooler", "unpooler"):
+                module = getattr(ff, name, None)
+                if module is None or getattr(module, "_cublaslt_pinned", False):
+                    continue
+
+                def _forward(x, *args, _orig=module.forward, _m=module, **kw):
+                    if not args and not kw:
+                        y = cublaslt_pin.pinned_linear(x, _m.weight)
+                        if y is not None:
+                            return y
+                    return _orig(x, *args, **kw)
+
+                module.forward = _forward
+                module._cublaslt_pinned = True
+                pinned += 1
+        logger.info(
+            f"[musespark_open] ctx_gemm_pin: {pinned} pooler / unpooler projections pin {sorted(cublaslt_pin.PINS)}"
+        )
+        plan.installed("ctx_gemm_pin", True)
     layer_kwargs = {}
     if plan.enabled("projection_gathers"):
         # Imported only when planned: with no fast path the target imports
@@ -1599,6 +1671,22 @@ def adopt_model(
         pool_rows = tuple(plan.param("pool_gemm_pin", "ROWS"))
         _tp_agreement.agreed_install(
             model.layers[0].mapping, lambda: _pool_gemm_pin.install(model, pool_rows)
+        )
+    if plan.enabled("dense_gemm_pin"):
+        # The SITES dense projections of their pinned decode row bands on pinned cuBLASLt
+        # algorithms (same bits). After dense_gemms: its mixin goes in front of whatever class
+        # each site's Linear has. Its refusals (device, library version, an algorithm not
+        # listed or not runnable) are agreed over the TP group.
+        from .kernels.dense_gemm_pin import pin as _dense_gemm_pin
+
+        dense_sites = tuple(plan.param("dense_gemm_pin", "SITES"))
+        if "pool" in dense_sites and plan.enabled("pool_gemm_pin"):
+            raise ValueError(
+                "[musespark_open] dense_gemm_pin SITES pool and pool_gemm_pin both pin the "
+                "pool GEMM; set one of them"
+            )
+        _tp_agreement.agreed_install(
+            model.layers[0].mapping, lambda: _dense_gemm_pin.install(model, dense_sites)
         )
     # The capture layers whose boundary writes the DFlash capture (capture_fold): no
     # plain capture copy follows their boundary, so boundary_early_release converts

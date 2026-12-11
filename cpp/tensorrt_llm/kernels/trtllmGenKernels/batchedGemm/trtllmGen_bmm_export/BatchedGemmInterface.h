@@ -20,6 +20,12 @@
 #include <numeric>
 #include <optional>
 #include <unordered_map>
+#include <cctype>
+#include <cstdio>
+#include <cstdlib>
+#include <mutex>
+#include <string>
+#include <vector>
 
 #include "BatchedGemmOptions.h"
 #include "KernelParams.h"
@@ -616,6 +622,63 @@ public:
         // Get options from config and data.
         auto options = getOptionsFromConfigAndData(config, batchedGemmData);
 
+        // Cubin override (default off): TLLM_BMM_CUBIN_OVERRIDE_DIR=<dir> loads
+        // <dir>/<FunctionName, first letter upper-cased>.cubin instead of the embedded cubin when that file exists. An
+        // optional <same>.meta ("func <name>", "smem <bytes>", "threads <n>") names the cubin's function and launch
+        // shape when they differ from the embedded kernel's. KernelParams, grid and config selection are unchanged.
+        // Probes are cached per (dir, kernel); the module-cache key includes the override path.
+        std::string ovrPath, ovrFunc;
+        int32_t ovrSmem{-1}, ovrThreads{-1};
+        if (char const* ovrDir = std::getenv("TLLM_BMM_CUBIN_OVERRIDE_DIR"); ovrDir != nullptr && *ovrDir != 0)
+        {
+            struct Ovr
+            {
+                std::string path, func;
+                int32_t smem{-1}, threads{-1};
+            };
+
+            static std::mutex ovrMutex;
+            static std::unordered_map<std::string, Ovr> ovrCache;
+            std::string const key = std::string(ovrDir) + "|" + config.mFunctionName;
+            Ovr ovr;
+            {
+                std::lock_guard<std::mutex> lock(ovrMutex);
+                auto it = ovrCache.find(key);
+                if (it == ovrCache.end())
+                {
+                    std::string file = config.mFunctionName;
+                    file[0] = static_cast<char>(std::toupper(static_cast<unsigned char>(file[0])));
+                    std::string const base = std::string(ovrDir) + "/" + file;
+                    if (FILE* f = std::fopen((base + ".cubin").c_str(), "rb"))
+                    {
+                        std::fclose(f);
+                        ovr.path = base + ".cubin";
+                        if (FILE* m = std::fopen((base + ".meta").c_str(), "r"))
+                        {
+                            char k[64], v[512];
+                            while (std::fscanf(m, "%63s %511s", k, v) == 2)
+                            {
+                                std::string const kk{k};
+                                if (kk == "func")
+                                    ovr.func = v;
+                                else if (kk == "smem")
+                                    ovr.smem = std::atoi(v);
+                                else if (kk == "threads")
+                                    ovr.threads = std::atoi(v);
+                            }
+                            std::fclose(m);
+                        }
+                    }
+                    it = ovrCache.emplace(key, ovr).first;
+                }
+                ovr = it->second;
+            }
+            ovrPath = ovr.path;
+            ovrFunc = ovr.func;
+            ovrSmem = ovr.smem;
+            ovrThreads = ovr.threads;
+        }
+
         bool const batchM = options.mBatchMode == BatchedGemmOptions::BatchMode::BatchM;
         bool const useDeepSeekFp8
             = options.mUseDeepSeekFp8 && options.mDtypeA == tg::Dtype::E4m3 && options.mDtypeB == tg::Dtype::E4m3;
@@ -733,13 +796,37 @@ public:
             std::string const ctxName
                 = std::string(reinterpret_cast<char*>(&ctxId), sizeof(unsigned long long) / sizeof(char));
             std::string const funcName = std::string(batchedGemmConfig.mFunctionName);
-            auto const moduleKey = ctxName + funcName;
+            auto const moduleKey = ctxName + funcName + (ovrPath.empty() ? "" : "#" + ovrPath);
             auto module = moduleCacheRef.find(moduleKey);
 
             // Use cache if module is found, otherwise load and insert into cache
             if (module != moduleCacheRef.end())
             {
                 cuFunction = std::get<1>(module->second);
+            }
+            else if (!ovrPath.empty())
+            {
+                FILE* f = std::fopen(ovrPath.c_str(), "rb");
+                if (f == nullptr)
+                {
+                    return 3;
+                }
+                std::fseek(f, 0, SEEK_END);
+                long const size = std::ftell(f);
+                std::fseek(f, 0, SEEK_SET);
+                std::vector<char> image(static_cast<size_t>(size));
+                size_t const got = std::fread(image.data(), 1, image.size(), f);
+                std::fclose(f);
+                if (got != image.size() || cuModuleLoadData(&cuModule, image.data()) != CUDA_SUCCESS
+                    || cuModuleGetFunction(
+                           &cuFunction, cuModule, ovrFunc.empty() ? batchedGemmConfig.mFunctionName : ovrFunc.c_str())
+                        != CUDA_SUCCESS)
+                {
+                    return 3;
+                }
+                std::fprintf(stderr, "[bmm_override] loaded %s func=%s smem=%d threads=%d\n", ovrPath.c_str(),
+                    ovrFunc.empty() ? "(same)" : ovrFunc.c_str(), ovrSmem, ovrThreads);
+                moduleCacheRef.insert(std::make_pair(moduleKey, std::make_tuple(cuModule, cuFunction)));
             }
             else
             {
@@ -755,8 +842,8 @@ public:
         }
 
         // Prepare the grid/block.
-        dim3 block3{static_cast<uint32_t>(batchedGemmConfig.mNumThreadsPerCTA), static_cast<uint32_t>(1),
-            static_cast<uint32_t>(1)};
+        dim3 block3{static_cast<uint32_t>(ovrThreads > 0 ? ovrThreads : batchedGemmConfig.mNumThreadsPerCTA),
+            static_cast<uint32_t>(1), static_cast<uint32_t>(1)};
         dim3 grid3{(grid.size() > 0 ? static_cast<uint32_t>(grid[0]) : 1u),
             (grid.size() > 1 ? static_cast<uint32_t>(grid[1]) : 1u),
             (grid.size() > 2 ? static_cast<uint32_t>(grid[2]) : 1u)};
@@ -771,8 +858,9 @@ public:
             || batchedGemmConfig.mOptions.mFineGrainedConsumerA || batchedGemmConfig.mOptions.mFineGrainedConsumerB;
 
         // Run the kernel.
-        auto result = trtllm::gen::launchKernel((void*) &kernelParams, cudaStream, batchedGemmConfig.mSharedMemSize,
-            cuFunction, block3, grid3, cluster3, usePdl && pdlSafe);
+        auto result = trtllm::gen::launchKernel((void*) &kernelParams, cudaStream,
+            ovrSmem > 0 ? ovrSmem : batchedGemmConfig.mSharedMemSize, cuFunction, block3, grid3, cluster3,
+            usePdl && pdlSafe);
         if (result != CUDA_SUCCESS)
         {
             return result;

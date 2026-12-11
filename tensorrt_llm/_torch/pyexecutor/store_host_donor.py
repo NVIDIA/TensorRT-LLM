@@ -343,6 +343,17 @@ def head_node_role(
     node, the smaller donation.
     """
     hostname = socket.gethostname() if hostname is None else hostname
+    if os.environ.get(FRONTEND_HEAD_ENV, "0") == "1":
+        frontend = os.environ.get("SRT_FRONTEND_HOST", "").strip()
+        if frontend and {hostname, hostname.split(".", 1)[0]} & {
+            frontend,
+            frontend.split(".", 1)[0],
+        }:
+            return True, f"frontend host {frontend} ({FRONTEND_HEAD_ENV}=1)"
+        if not frontend:
+            logger.warning(
+                f"{LOG_TAG}: {FRONTEND_HEAD_ENV}=1 but SRT_FRONTEND_HOST is unset; head role by master only"
+            )
     if head_hosts:
         names = {hostname, hostname.split(".", 1)[0]}
         wanted = {h for h in head_hosts} | {h.split(".", 1)[0] for h in head_hosts}
@@ -453,6 +464,45 @@ MIN_SEGMENT_ENV = "TRTLLM_STORE_HOST_DONOR_MIN_SEGMENT_GIB"
 WAIT_TRAFFIC_ENV = "TRTLLM_STORE_HOST_DONOR_WAIT_TRAFFIC"
 FIRST_NEEDS_SLOPE_ENV = "TRTLLM_STORE_HOST_DONOR_FIRST_NEEDS_SLOPE"
 HEAD_HOSTS_ENV = "TRTLLM_STORE_HOST_DONOR_HEAD_HOSTS"
+#: Opt-in (default off): the node that runs the frontend (SRT_FRONTEND_HOST) is sized as a head node. The frontend
+#: and the client share that node with a generation worker, and the master's location alone does not say so.
+FRONTEND_HEAD_ENV = "TRTLLM_STORE_HOST_DONOR_FRONTEND_HEAD"
+#: Opt-in (default off): size every measured lend against the high-water mark of the node's usage without lends
+#: since sampling started, not the usage of the moment, so a non-donor transient that recurs after a lend
+#: (load, first traffic, a burst) still fits.
+PEAK_SIZING_ENV = "TRTLLM_STORE_HOST_DONOR_PEAK_SIZING"
+#: Opt-in (default off): once the node's usage passes budget - buffer / 2, this donor stops lending for the rest
+#: of the job and logs STORE_HOST_DONOR_AUTO_OVERCOMMIT.
+OVERCOMMIT_STOP_ENV = "TRTLLM_STORE_HOST_DONOR_OVERCOMMIT_STOP"
+#: Opt-in (default off): measure usage as max(the cgroup's nonfile usage, the node's /proc/meminfo nonfile usage).
+#: Inside a container the cgroup the donor finds is its own step's (namespaced root), which carries the job's limit but
+#: not what other steps and the enroot rootfs tmpfs charge to the job cgroup (the step's usage can read well below the
+#: job's, shared memory included). On an exclusive node /proc/meminfo sees all of it.
+USAGE_NODE_MAX_ENV = "TRTLLM_STORE_HOST_DONOR_USAGE_NODE_MAX"
+#: Late lends into a busy master (a large first mount sent during a long master eviction pass can queue every RPC
+#: behind it, so other clients' gets and mounts hit the RPC timeout). All opt-in, default off.
+#: N > 0: a measured lend whose mount fails (allocate_and_mount_segment != 0, an exception, an RPC timeout) is logged as
+#: STORE_HOST_DONOR_AUTO_MOUNT_FAILED and retried on a later pass after a backoff; after N failures this donor stops
+#: lending (reason mount_gave_up). Never fatal. Unset: a failed mount ends the lending thread, as before.
+MOUNT_RETRY_ENV = "TRTLLM_STORE_HOST_DONOR_MOUNT_RETRY"
+#: Seconds before the first retry (doubled per failure, capped at the top-up period); default 60.
+MOUNT_BACKOFF_ENV = "TRTLLM_STORE_HOST_DONOR_MOUNT_BACKOFF_S"
+#: T > 0 (milliseconds): right before a lend, time one cheap master RPC (an existence query of a key nobody writes) on
+#: the client the segment mounts on. Slower than T, or failing, means the master is busy (an eviction pass holds its
+#: lock): hold this pass (reason master_busy) and look again after the backoff instead of the top-up period.
+MASTER_PROBE_MS_ENV = "TRTLLM_STORE_HOST_DONOR_MASTER_PROBE_MS"
+#: D > 0 (seconds): when this donor has lent nothing D seconds after its first lending pass, it stops lending for the
+#: rest of the job (reason first_lend_deadline), so a first lend never lands under steady traffic into a filled pool.
+FIRST_LEND_DEADLINE_ENV = "TRTLLM_STORE_HOST_DONOR_FIRST_LEND_DEADLINE_S"
+#: S > 0 (GiB): segmented late lend. One lending pass mounts at most S GiB per NUMA share; the next pass comes after
+#: TRTLLM_STORE_HOST_DONOR_SEGMENT_PAUSE_S (default 30 s, so the page cache a mount stirs up is reclaimed first) and
+#: re-measures node usage from scratch (the usual room / buffer / growth-guard decision), so each later segment is sized
+#: against the memory left after the previous one. Softens the cgroup burst of a single large mount (which can briefly
+#: take the cgroup close to its limit) and shortens each master mount. Default off.
+SEGMENT_GIB_ENV = "TRTLLM_STORE_HOST_DONOR_SEGMENT_GIB"
+SEGMENT_PAUSE_ENV = "TRTLLM_STORE_HOST_DONOR_SEGMENT_PAUSE_S"
+#: The key the master probe asks about; never written.
+MASTER_PROBE_KEY = "__trtllm_store_host_donor_master_probe__"
 #: Node-local record of the GPUs and lent bytes of every measured donor on the node.
 REGISTRY_PATH = "/dev/shm/trtllm-store-host-donor-registry.json"  # nosec B108 - node-local
 #: Seconds between checks for a context server's first request.
@@ -512,6 +562,12 @@ def _env_number(
     if positive and value == 0:
         raise ValueError(f"{LOG_TAG}: {name} must be > 0")
     return value
+
+
+def _env_positive(name: str) -> Optional[float]:
+    """A positive number from the process environment, None when unset or 0 (the opt-in safety knobs)."""
+    value = _env_number(os.environ, name)
+    return value if value else None
 
 
 def _env_flag(environ: Mapping[str, str], name: str) -> Optional[bool]:
@@ -1658,6 +1714,14 @@ class StoreHostDonor:
         out["cgroup_limit"], out["cgroup_path"] = job.get("limit"), job.get("path")
         if job.get("limit") is not None:
             out["usage"], out["usage_source"] = job.get("nonfile"), "job_cgroup_nonfile"
+            if os.environ.get(USAGE_NODE_MAX_ENV, "0") == "1" and job.get("nonfile") is not None:
+                node_nonfile = node_used_nonfile(probes.meminfo_path)
+                out["usage_cgroup"], out["usage_node"] = job.get("nonfile"), node_nonfile
+                if node_nonfile is not None and node_nonfile > job["nonfile"]:
+                    out["usage"], out["usage_source"] = (
+                        node_nonfile,
+                        "node_meminfo_nonfile (> cgroup)",
+                    )
         else:
             out["usage"], out["usage_source"] = (
                 node_used_nonfile(probes.meminfo_path),
@@ -1671,6 +1735,8 @@ class StoreHostDonor:
         if node["usage"] is None:
             return
         self._auto_samples.append((self._probes.clock(), node["usage"] - node["lent_node"]))
+        if os.environ.get(PEAK_SIZING_ENV, "0") == "1":
+            self._auto_peak = max(getattr(self, "_auto_peak", 0), node["usage"] - node["lent_node"])
         horizon = self._probes.clock() - self.measured.slope_window_seconds
         while self._auto_samples and self._auto_samples[0][0] < horizon:
             self._auto_samples.popleft()
@@ -1701,6 +1767,18 @@ class StoreHostDonor:
             "numa_nodes": [s.numa_node for s in self.shares],
         }
         amount, reason = 0, "unknown"
+        stop = self._auto_safety_stop(now, first)
+        if stop is not None:
+            self._auto_passes += 1
+            record.update(
+                reason=stop,
+                amount=0,
+                amount_gib=0.0,
+                lent_unit=self._auto_lent,
+                lent_unit_gib=round(self._auto_lent / _GIB, 3),
+            )
+            logger.info(f"{LOG_TAG}_AUTO_HOLD {json.dumps(record, sort_keys=True, default=str)}")
+            return record
         with self._node_serialized():
             if self._probes.registry_path is None:
                 reason = "registry_unavailable"
@@ -1725,10 +1803,22 @@ class StoreHostDonor:
                         per_gpu = min(per_gpu, m.budget_per_gpu)
                     budget = int(per_gpu * active)
                     buffer = int(buffer_per_gpu * active)
+                    usage_now = node["usage"]
+                    base_now = usage_now - node["lent_node"]
+                    if os.environ.get(PEAK_SIZING_ENV, "0") == "1":
+                        self._auto_peak = max(getattr(self, "_auto_peak", 0), base_now)
+                        usage_for_room = max(usage_now, self._auto_peak + node["lent_node"])
+                        record["peak_usage_without_lends_gib"] = round(self._auto_peak / _GIB, 3)
+                    else:
+                        usage_for_room = usage_now
+                    overcommit = os.environ.get(OVERCOMMIT_STOP_ENV, "0") == "1" and (
+                        getattr(self, "_auto_overcommitted", False)
+                        or usage_now > budget - buffer // 2
+                    )
                     amount, reason, terms = measured_lend(
                         node_budget=budget,
                         node_buffer=buffer,
-                        usage=node["usage"],
+                        usage=usage_for_room,
                         lent_node=node["lent_node"],
                         lent_unit=self._auto_lent,
                         weight=self._auto_weight(),
@@ -1742,10 +1832,41 @@ class StoreHostDonor:
                     )
                     record.update(terms)
                     record.update(budget=budget, budget_per_gpu=int(per_gpu), buffer=buffer)
+                    if overcommit:
+                        if not getattr(self, "_auto_overcommitted", False):
+                            logger.warning(
+                                f"{LOG_TAG}_AUTO_OVERCOMMIT rank={self.rank} usage_gib={usage_now / _GIB:.1f} "
+                                f"budget_gib={budget / _GIB:.1f} buffer_gib={buffer / _GIB:.1f}: no further lending on "
+                                f"this donor ({OVERCOMMIT_STOP_ENV}=1)"
+                            )
+                        self._auto_overcommitted = True
+                        amount, reason = 0, "overcommit_stop"
+                    segment = _env_positive(SEGMENT_GIB_ENV)
+                    if amount > 0 and segment is not None:
+                        cap = (
+                            int(segment * _GIB) // m.granularity * m.granularity * len(self.shares)
+                        )
+                        record["segment_cap_gib"] = round(cap / _GIB, 3)
+                        if amount > cap:
+                            amount = cap
+                            # Lend the rest on later passes, each re-measured after the pause.
+                            self._auto_retry_after = _env_positive(SEGMENT_PAUSE_ENV) or 30.0
+                    if amount > 0 and _env_positive(MASTER_PROBE_MS_ENV) is not None:
+                        busy = self._auto_master_busy()
+                        record["master_probe"] = busy
+                        if busy["busy"]:
+                            amount, reason = 0, "master_busy"
+                            self._auto_retry_after = self._auto_backoff(0)
                     if amount > 0:
-                        amount, segments = self._auto_lend_locked(amount)
+                        if _env_positive(MOUNT_RETRY_ENV) is None:
+                            amount, segments = self._auto_lend_locked(amount)
+                        else:
+                            amount, segments, failure = self._auto_lend_guarded(amount)
+                            if failure is not None:
+                                record["mount_error"] = failure
+                                reason = self._auto_note_mount_failure(failure)
                         record["segments"] = segments
-                        if amount == 0:
+                        if amount == 0 and reason == "room":
                             reason = "numa_short"
         self._auto_passes += 1
         if first and not m.first_lend_needs_slope:
@@ -1765,6 +1886,89 @@ class StoreHostDonor:
         tag = "AUTO_LEND" if amount > 0 else "AUTO_HOLD"
         logger.info(f"{LOG_TAG}_{tag} {json.dumps(record, sort_keys=True, default=str)}")
         return record
+
+    # -- late lends into a busy master (opt-in; see MOUNT_RETRY_ENV) ---------------------------------------------
+
+    def _auto_backoff(self, failures: int) -> float:
+        base = _env_positive(MOUNT_BACKOFF_ENV) or 60.0
+        return min(base * (2 ** max(0, failures - 1)), self.measured.topup_seconds)
+
+    def _auto_safety_stop(self, now: float, first: bool) -> Optional[str]:
+        """Reason this donor no longer lends (a latch), or None. Only the opt-in knobs set it."""
+        if getattr(self, "_auto_stop_reason", None) is not None:
+            return self._auto_stop_reason
+        if first:
+            self._auto_first_pass_at = now
+        deadline = _env_positive(FIRST_LEND_DEADLINE_ENV)
+        if (
+            deadline is not None
+            and self._auto_lent == 0
+            and now - getattr(self, "_auto_first_pass_at", now) >= deadline
+        ):
+            self._auto_stop_reason = "first_lend_deadline"
+            logger.warning(
+                f"{LOG_TAG}_AUTO_SKIP rank={self.rank}: nothing lent {deadline:.0f} s after the first lending pass; "
+                f"no late lend for the rest of the job ({FIRST_LEND_DEADLINE_ENV})"
+            )
+            return self._auto_stop_reason
+        return None
+
+    def _auto_master_busy(self) -> Dict[str, Any]:
+        """Time one existence query on the client a late segment mounts on (MASTER_PROBE_MS_ENV)."""
+        limit_ms = _env_positive(MASTER_PROBE_MS_ENV)
+        base = self._late_base(self.shares[0].numa_node) if self.shares else None
+        store = base.store if base is not None else None
+        query = getattr(store, "is_exist", None)
+        if not callable(query):
+            return {"busy": False, "probe": "no_client"}
+        started = time.monotonic()
+        try:
+            status: Any = query(MASTER_PROBE_KEY)
+            error = None
+        except Exception as exc:  # noqa: BLE001 - a failing master counts as busy
+            status, error = None, f"{type(exc).__name__}: {exc}"
+        ms = (time.monotonic() - started) * 1000.0
+        failed = error is not None or (isinstance(status, int) and status < 0)
+        busy = failed or ms > limit_ms
+        out = {"busy": busy, "ms": round(ms, 1), "limit_ms": limit_ms, "status": str(status)}
+        if error is not None:
+            out["error"] = error
+        if busy:
+            logger.warning(
+                f"{LOG_TAG}_AUTO_MASTER_BUSY rank={self.rank} {json.dumps(out, sort_keys=True)}"
+            )
+        return out
+
+    def _auto_lend_guarded(self, amount: int) -> tuple:
+        """`_auto_lend_locked`, with a failed mount reported instead of raised (MOUNT_RETRY_ENV)."""
+        before = self._auto_lent
+        try:
+            lent, segments = self._auto_lend_locked(amount)
+            return lent, segments, None
+        except Exception as exc:  # noqa: BLE001 - reported; the worker keeps serving
+            # Segments mounted before the failing one stay registered and counted (see _auto_lend_locked).
+            return self._auto_lent - before, [], f"{type(exc).__name__}: {exc}"
+
+    def _auto_note_mount_failure(self, failure: str) -> str:
+        retries = int(_env_positive(MOUNT_RETRY_ENV) or 0)
+        self._auto_mount_failures = getattr(self, "_auto_mount_failures", 0) + 1
+        k = self._auto_mount_failures
+        gave_up = k >= retries
+        record = {
+            "rank": self.rank,
+            "failures": k,
+            "retries": retries,
+            "error": failure,
+            "lent_unit_gib": round(self._auto_lent / _GIB, 3),
+        }
+        if gave_up:
+            self._auto_stop_reason = "mount_gave_up"
+            record["next"] = "no further late lends"
+        else:
+            self._auto_retry_after = self._auto_backoff(k)
+            record["next"] = f"retry in {self._auto_retry_after:.0f} s"
+        logger.error(f"{LOG_TAG}_AUTO_MOUNT_FAILED {json.dumps(record, sort_keys=True)}")
+        return "mount_gave_up" if gave_up else "mount_failed"
 
     def _auto_lend_locked(self, amount: int) -> tuple:
         """Lend ``amount`` over the owned NUMA nodes, each cut to what it can
@@ -1844,7 +2048,11 @@ class StoreHostDonor:
                 now = clock()
                 if now >= next_pass:
                     self._auto_pass()
-                    next_pass = now + m.topup_seconds
+                    retry = getattr(self, "_auto_retry_after", None)
+                    self._auto_retry_after = None
+                    next_pass = now + (
+                        m.topup_seconds if retry is None else min(retry, m.topup_seconds)
+                    )
                     next_sample = clock()
                 if now >= next_sample:
                     self._auto_sample()

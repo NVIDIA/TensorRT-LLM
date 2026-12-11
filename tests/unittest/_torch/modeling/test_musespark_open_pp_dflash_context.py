@@ -14,14 +14,14 @@
 # limitations under the License.
 """A DFlash drafter on the pipeline stages of a MuseSparkOpen context server, on CPU.
 
-What the built-in decoder does inside ``pp_dflash_context_server()`` (the
-marker the pipelined context-server target sets): admit a DFlash
-``speculative_config`` with ``attention_backend`` TRTLLM at
-``pipeline_parallel_size > 1``, drop the drafter on every stage but the last
-before its weights exist, and skip its checkpoint there. Without the marker
-every refusal is the one the decoder gives on any other server;
-``_refusal_off_the_context_server`` below is a verbatim copy of that refusal
-logic, kept as the reference.
+What the built-in decoder does inside ``pp_dflash_context_server()`` when the PP
+context-server knobs allow it (none of them set, or ``TRTLLM_PP_DFLASH_CONTEXT=1``;
+see ``pp_context_server.pp_dflash_context_allowed``): admit a DFlash ``speculative_config`` with
+``attention_backend`` TRTLLM at ``pipeline_parallel_size > 1``, drop the
+drafter on every stage but the last before its weights exist, and skip its
+checkpoint there. With the switch set to anything but ``1``, or without the
+marker, every refusal is the one the decoder gives with the opt-in off; ``_refusal_before_the_switch`` below
+is a verbatim copy of that refusal logic, kept as the reference.
 
 Runs with or without a built package (``_musespark_open_cpu_import``). The
 drafters here are module trees of meta tensors in the released drafter's shapes,
@@ -30,6 +30,7 @@ so the 8.6 GiB of weights cost nothing.
 
 import inspect
 import os
+import sys
 import threading
 from types import SimpleNamespace
 
@@ -42,6 +43,10 @@ B, MU, Mapping = load()
 
 pytestmark = pytest.mark.cpu_only
 
+SWITCH = "TRTLLM_PP_DFLASH_CONTEXT"
+PP_CONTEXT_SERVER_KNOBS = sys.modules[
+    B.pp_dflash_context_allowed.__module__
+].PP_CONTEXT_SERVER_KNOBS
 OLD_SPEC_REFUSAL = (
     "speculative decoding is not supported; serve the stages without a speculative_config"
 )
@@ -55,8 +60,8 @@ HIDDEN, HEAD_DIM, Q_HEADS, KV_HEADS, INTER = 8192, 128, 64, 8, 28672
 DRAFT_LAYERS, CAPTURES, TAPS, GROUP, VOCAB, RANK = 5, 5, 2, 16, 202048, 256
 
 
-def _refusal_off_the_context_server(model_config):
-    """Reference copy of ``pipeline_parallel_refusal`` off the pipelined context server."""
+def _refusal_before_the_switch(model_config):
+    """Reference copy of ``pipeline_parallel_refusal`` with the opt-in context server off."""
     mapping = model_config.mapping
     if mapping.pp_size == 1:
         return None
@@ -128,13 +133,12 @@ def _refusal_config(
     )
 
 
-@pytest.fixture(autouse=True)
-def _no_recorded_server():
-    """The decoder records whether it built a pipelined DFlash context server
-    (``set_pp_dflash_context_server``); no test sees another test's record."""
-    B.set_pp_dflash_context_server(False)
-    yield
-    B.set_pp_dflash_context_server(False)
+def _set_switch(monkeypatch, value):
+    # Any other knob of the explicit mode would also turn the automatic mode off.
+    for knob in PP_CONTEXT_SERVER_KNOBS:
+        monkeypatch.delenv(knob, raising=False)
+    if value is not None:
+        monkeypatch.setenv(SWITCH, value)
 
 
 # --------------------------------------------------------------------------
@@ -170,9 +174,11 @@ def test_the_marker_does_not_leak_to_another_thread():
 # Refusal table
 # --------------------------------------------------------------------------
 @pytest.mark.parametrize("pp_size", [1, 4])
+@pytest.mark.parametrize("switch", [None, "0", "1", " 1 ", "true", "yes"])
 @pytest.mark.parametrize("marker", [False, True], ids=["no-marker", "marker"])
 @pytest.mark.parametrize("kind", SPEC_KINDS, ids=str)
-def test_refusal_table(pp_size, marker, kind):
+def test_refusal_table(monkeypatch, pp_size, switch, marker, kind):
+    _set_switch(monkeypatch, switch)
     config = _refusal_config(pp_size=pp_size, spec=_spec(kind))
     if marker:
         with B.pp_dflash_context_server():
@@ -181,11 +187,13 @@ def test_refusal_table(pp_size, marker, kind):
     else:
         refusal = B.pipeline_parallel_refusal(config)
         admitted = B.pipeline_parallel_dflash_context(config)
-    expected_admitted = pp_size > 1 and marker and kind == "DFLASH-TRTLLM"
+    # Unset: the automatic mode admits. Set: the explicit mode admits only "1".
+    switch_on = switch is None or switch.strip() == "1"
+    expected_admitted = pp_size > 1 and switch_on and marker and kind == "DFLASH-TRTLLM"
     assert admitted == expected_admitted
     if pp_size == 1 or kind is None or expected_admitted:
         assert refusal is None
-    elif marker:
+    elif switch_on and marker:
         assert refusal == (
             "a pipelined context server serves speculative decoding only with DFlash and "
             "attention_backend TRTLLM"
@@ -194,6 +202,7 @@ def test_refusal_table(pp_size, marker, kind):
         assert refusal == OLD_SPEC_REFUSAL
 
 
+@pytest.mark.parametrize("switch", [None, "0", "1"])
 @pytest.mark.parametrize("kind", SPEC_KINDS, ids=str)
 @pytest.mark.parametrize(
     "deployment",
@@ -208,10 +217,32 @@ def test_refusal_table(pp_size, marker, kind):
     ],
     ids=["pp1", "pp4", "cp2", "adp", "few-layers", "pp2-cp2-adp", "pp4-tp2"],
 )
-def test_without_the_marker_every_refusal_is_the_old_one(kind, deployment):
-    """Without the marker: the reference refusal, string for string."""
+def test_without_the_marker_every_refusal_is_the_old_one(monkeypatch, switch, kind, deployment):
+    """Without the marker, whatever the switch: the reference refusal, string for string."""
+    _set_switch(monkeypatch, switch)
     config = _refusal_config(spec=_spec(kind), **deployment)
-    assert B.pipeline_parallel_refusal(config) == _refusal_off_the_context_server(config)
+    assert B.pipeline_parallel_refusal(config) == _refusal_before_the_switch(config)
+
+
+@pytest.mark.parametrize("kind", SPEC_KINDS, ids=str)
+@pytest.mark.parametrize(
+    "deployment",
+    [
+        dict(pp_size=1),
+        dict(),
+        dict(cp_size=2),
+        dict(attention_dp=True),
+        dict(layers=3),
+        dict(tp_size=2),
+    ],
+    ids=["pp1", "pp4", "cp2", "adp", "few-layers", "pp4-tp2"],
+)
+@pytest.mark.parametrize("switch", ["0", "true"])
+def test_with_the_switch_set_off_the_marker_changes_nothing(monkeypatch, switch, kind, deployment):
+    _set_switch(monkeypatch, switch)
+    config = _refusal_config(spec=_spec(kind), **deployment)
+    with B.pp_dflash_context_server():
+        assert B.pipeline_parallel_refusal(config) == _refusal_before_the_switch(config)
 
 
 @pytest.mark.parametrize(
@@ -228,7 +259,8 @@ def test_without_the_marker_every_refusal_is_the_old_one(kind, deployment):
     ],
     ids=["cp2", "adp", "few-layers", "tp2"],
 )
-def test_an_admitted_drafter_keeps_the_other_refusals(deployment, expected):
+def test_an_admitted_drafter_keeps_the_other_refusals(monkeypatch, deployment, expected):
+    _set_switch(monkeypatch, "1")
     config = _refusal_config(spec=_spec("DFLASH-TRTLLM"), **deployment)
     with B.pp_dflash_context_server():
         assert B.pipeline_parallel_refusal(config) == expected
@@ -438,6 +470,7 @@ def test_the_released_drafter_holds_8_6_gib_of_weights():
 def test_a_context_server_keeps_the_drafter_on_the_last_stage_only(
     monkeypatch, light_decoder, rank
 ):
+    _set_switch(monkeypatch, "1")
     with B.pp_dflash_context_server():
         decoder = light_decoder.build(_decoder_config(rank))
     drafter = decoder.draft_model
@@ -508,6 +541,7 @@ def test_a_context_server_builds_the_drafter_without_pipeline_stages(
     With the stage's pipeline mapping that hook splits the drafter's layers by the
     target's ``pp_partition``, which cannot hold them, and raises.
     """
+    _set_switch(monkeypatch, "1")
     with B.pp_dflash_context_server():
         decoder = light_decoder.build(_decoder_config(rank))
     stage_mapping = decoder.model_config.mapping
@@ -526,13 +560,14 @@ def test_a_context_server_builds_the_drafter_without_pipeline_stages(
 
 
 @pytest.mark.parametrize(
-    "marker, rank, pp_size",
-    [(False, 0, 1), (True, 0, 1), (False, 0, 4)],
-    ids=["pp1", "pp1-marker", "pp4-no-spec"],
+    "switch, marker, rank, pp_size",
+    [(None, False, 0, 1), ("1", True, 0, 1), (None, False, 0, 4)],
+    ids=["pp1", "pp1-switch-marker", "pp4-no-spec"],
 )
 def test_every_other_decoder_builds_the_drafter_with_its_own_mapping(
-    light_decoder, marker, rank, pp_size
+    monkeypatch, light_decoder, switch, marker, rank, pp_size
 ):
+    _set_switch(monkeypatch, switch)
     kind = None if pp_size == 4 else "DFLASH-TRTLLM"
     config = _decoder_config(rank, kind, pp_size)
     if marker:
@@ -542,26 +577,43 @@ def test_every_other_decoder_builds_the_drafter_with_its_own_mapping(
         decoder = light_decoder.build(config)
     if kind is not None:
         assert light_decoder.built["drafter_mapping"] is config.mapping
+    _set_switch(monkeypatch, "1")
     with B.pp_dflash_context_server():
         assert decoder.external_drafter_mapping(config) is config.mapping
 
 
 @pytest.mark.parametrize("rank", [0, 3])
-def test_without_the_marker_the_constructor_refuses_as_before(light_decoder, rank):
+@pytest.mark.parametrize("switch", [None, "0", "1"])
+def test_without_the_marker_the_constructor_refuses_as_before(
+    monkeypatch, light_decoder, rank, switch
+):
+    _set_switch(monkeypatch, switch)
     with pytest.raises(ValueError) as error:
         light_decoder.build(_decoder_config(rank))
     assert str(error.value) == f"MuseSparkOpen pipeline parallelism: {OLD_SPEC_REFUSAL}"
 
 
+@pytest.mark.parametrize("kind", ["DFLASH-VANILLA", "DSPARK-TRTLLM", "SA-TRTLLM"])
+def test_with_the_switch_unset_the_marker_does_not_admit(monkeypatch, light_decoder, kind):
+    _set_switch(monkeypatch, None)
+    for spec_kind in (kind, "DFLASH-TRTLLM"):
+        with B.pp_dflash_context_server():
+            with pytest.raises(ValueError) as error:
+                light_decoder.build(_decoder_config(0, spec_kind))
+        assert str(error.value) == f"MuseSparkOpen pipeline parallelism: {OLD_SPEC_REFUSAL}"
+
+
 @pytest.mark.parametrize("kind", ["DFLASH-VANILLA", "DFLASH-AUTO", "DSPARK-TRTLLM", "SA-TRTLLM"])
 def test_a_context_server_refuses_every_other_speculative_config(monkeypatch, light_decoder, kind):
+    _set_switch(monkeypatch, "1")
     with B.pp_dflash_context_server():
         with pytest.raises(ValueError, match="only with DFlash and attention_backend TRTLLM"):
             light_decoder.build(_decoder_config(1, kind))
 
 
-def test_one_stage_with_the_marker_is_the_old_decoder(light_decoder):
+def test_one_stage_with_the_switch_and_marker_is_the_old_decoder(monkeypatch, light_decoder):
     """pp 1 is never a pipelined context server: the drafter stays and the generic hook is a no-op."""
+    _set_switch(monkeypatch, "1")
     with B.pp_dflash_context_server():
         decoder = light_decoder.build(_decoder_config(0, pp_size=1))
     assert not decoder._pp_dflash_context and not decoder._pp_stage_drafter_removed
@@ -569,12 +621,12 @@ def test_one_stage_with_the_marker_is_the_old_decoder(light_decoder):
 
 
 @pytest.mark.parametrize("rank", [0, 3])
-def test_the_server_is_decided_at_construction(light_decoder, rank):
-    """A stage built as a context server stays one after the marker is gone, and the
-    construction records it for the KV cache and executor setup."""
+def test_the_switch_is_read_at_construction(monkeypatch, light_decoder, rank):
+    """A stage built as a context server stays one after the switch and marker are gone."""
+    _set_switch(monkeypatch, "1")
     with B.pp_dflash_context_server():
         decoder = light_decoder.build(_decoder_config(rank))
-    assert B.set_pp_dflash_context_server.__globals__["pp_dflash_context_enabled"]() is True
+    _set_switch(monkeypatch, None)
     assert decoder._pp_dflash_context
     assert decoder._pp_stage_drafter_removed == (rank != 3)
 
@@ -661,6 +713,7 @@ def base_draft_load(monkeypatch):
 def test_a_stage_without_the_drafter_skips_the_released_checkpoint(
     monkeypatch, light_decoder, base_draft_load, rank
 ):
+    _set_switch(monkeypatch, "1")
     with B.pp_dflash_context_server():
         decoder = light_decoder.build(_decoder_config(rank))
     checkpoint = _released_drafter_checkpoint()
@@ -674,13 +727,14 @@ def test_a_stage_without_the_drafter_skips_the_released_checkpoint(
 
 
 @pytest.mark.parametrize(
-    "marker, rank, pp_size",
-    [(False, 0, 1), (True, 0, 1), (True, 3, 4), (False, 0, 4)],
-    ids=["pp1", "pp1-marker", "last-stage", "pp4-no-spec"],
+    "switch, marker, rank, pp_size",
+    [(None, False, 0, 1), ("1", True, 0, 1), ("1", True, 3, 4), (None, False, 0, 4)],
+    ids=["pp1", "pp1-switch-marker", "last-stage", "pp4-no-spec"],
 )
 def test_every_other_decoder_loads_the_drafter_as_before(
-    light_decoder, base_draft_load, marker, rank, pp_size
+    monkeypatch, light_decoder, base_draft_load, switch, marker, rank, pp_size
 ):
+    _set_switch(monkeypatch, switch)
     kind = None if (pp_size == 4 and rank == 0) else "DFLASH-TRTLLM"
     if marker:
         with B.pp_dflash_context_server():
@@ -726,6 +780,7 @@ def test_a_stage_without_the_drafter_reads_nothing_of_the_released_checkpoint(
 
     with open(os.path.join(_released_drafter_dir(), "model.safetensors.index.json")) as index:
         keys = json.load(index)["weight_map"]
+    _set_switch(monkeypatch, "1")
     with B.pp_dflash_context_server():
         decoder = light_decoder.build(_decoder_config(rank))
     checkpoint = _UntouchableCheckpoint.fromkeys(keys)

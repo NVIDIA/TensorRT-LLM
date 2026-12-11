@@ -16,6 +16,7 @@
  */
 
 #include "kv_cache_manager_v2/kvCacheManager.h"
+#include "kv_cache_manager_v2/chainAway.h"
 #include "kv_cache_manager_v2/common.h"
 #include "kv_cache_manager_v2/exceptions.h"
 #include "kv_cache_manager_v2/storage/config.h"
@@ -252,6 +253,32 @@ std::optional<BlockKey> KvCacheManager::probeFirstNewBlockKey(
     BlockKey const previousKey
         = blockIndex == 0 ? RootBlock::makeKey(reuseScope) : match.blocks[BlockOrdinal{blockIndex - 1}]->key;
     return Block::makeKey(previousKey, inputTokens.begin() + begin, static_cast<size_t>(blockSize), knownNoDigest);
+}
+
+BlockRadixTree::AwayMatch KvCacheManager::probeAway(
+    ReuseScope reuseScope, TokenSpan inputTokens, bool knownNoDigest) const
+{
+    KVCM2_REJECT_IF_POISONED();
+    // Shared: the traversal is read-only and the matched Block* never escape this call.
+    auto const apiLock = lockShared();
+    return mRadixTree->matchAway(
+        reuseScope, inputTokens, knownNoDigest, enablePartialMatch(), mConfig.reuseMatchBackoff);
+}
+
+std::shared_ptr<ReturnSlotReserve> KvCacheManager::createReturnSlotReserve(SlotCount targetSlots)
+{
+    KVCM2_REJECT_IF_POISONED();
+    auto const fullLc = moveableFullAttentionLifeCycle(mLifeCycles);
+    if (!fullLc.has_value())
+    {
+        return nullptr;
+    }
+    if (weak_from_this().expired())
+    {
+        // The reserve and its destinations keep the manager alive through shared_from_this().
+        throw LogicError("createReturnSlotReserve: the KvCacheManager must be owned by a std::shared_ptr");
+    }
+    return std::make_shared<ReturnSlotReserve>(*this, *fullLc, targetSlots);
 }
 
 // ---- Memory pool queries --------------------------------------------------

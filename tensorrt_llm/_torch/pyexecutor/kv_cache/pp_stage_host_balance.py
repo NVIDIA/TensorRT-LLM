@@ -12,7 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Per-stage host tier sizing for a pipeline-parallel DFlash context server.
+"""Opt-in per-stage host tier sizing for a pipeline-parallel DFlash context server.
 
 A prefix is reusable on a pipeline-parallel server only as deep as every stage
 still holds it, so the stage that holds the fewest full-attention tokens over
@@ -24,10 +24,9 @@ because every sliding-window page there also carries the draft KV. The full
 pages that the other stages hold beyond the last stage's count are then never
 reused.
 
-On a stage of a pipeline-parallel DFlash context server
-(``disaggregation.pp_dflash_context.pp_dflash_context_enabled``, so only at
-``pipeline_parallel_size > 1``) with an explicit ``host_cache_size``, the KV
-cache manager V2 resizes each rank's host tier so that
+``TRTLLM_PP_STAGE_HOST_BALANCE=1`` (default off), effective only on a server
+that also sets ``TRTLLM_PP_DFLASH_CONTEXT=1`` at ``pipeline_parallel_size > 1``
+with an explicit ``host_cache_size``, resizes each rank's host tier so that
 every stage holds the same number of full-attention tokens over its device,
 host, remote host and store tiers, while the host tiers of all ranks keep the
 configured total. All ranks must share one host for the total to stay a
@@ -38,15 +37,21 @@ This module imports nothing from the package, so it can be tested on its own.
 """
 
 import math
+import os
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Dict, List, Mapping, Optional, Sequence, Tuple
 
-#: Prefix of the balance's log lines.
-LOG_TAG = "[pp_stage_host_balance]"
+STAGE_HOST_BALANCE_ENV = "TRTLLM_PP_STAGE_HOST_BALANCE"
 
 # Host tier sizes are rounded down to whole 2 MiB huge pages, so the balanced
 # sizes never add up to more than the configured total.
 HOST_TIER_GRANULARITY = 2 << 20
+
+
+def stage_host_balance_requested(environ: Optional[Mapping[str, str]] = None) -> bool:
+    """Whether ``TRTLLM_PP_STAGE_HOST_BALANCE`` is ``"1"`` after stripping whitespace."""
+    env = os.environ if environ is None else environ
+    return env.get(STAGE_HOST_BALANCE_ENV, "0").strip() == "1"
 
 
 def full_attention_token_cost(

@@ -248,6 +248,17 @@ struct Block : NodeBase, EnableSharedFromThis<Block>
 
     TypedVec<LifeCycleId, CommittedPage*> storage;
 
+    // Tag of the ChainAwayHandle whose away() released this block's full-attention page (0 = none).
+    // Guarded by the exclusive API lock. A marked block counts as non-empty in the empty-tail prune,
+    // so the node stays in the tree until the handle lands, abandons or is destroyed.
+    // Invariant: while awayTag != 0, the page of `awayLifeCycle` does not cover the block's tokens.
+    // replacePage() keeps it: a page installed there that covers the block clears the mark, whoever
+    // installs it (a sibling commit, a re-attach adoption or the handle's own land).
+    uint64_t awayTag{0};
+
+    // The life cycle whose page away() released. Meaningful only while awayTag != 0.
+    LifeCycleId awayLifeCycle{0};
+
     // key is precomputed by the caller (for the pre-construction dedup lookup);
     // numLifeCycles is derived from prev. tokens is moved in as a plain vector.
     Block(BlockKey key, std::vector<TokenIdExt> tokens, NodeBase* prev);
@@ -287,6 +298,15 @@ struct Block : NodeBase, EnableSharedFromThis<Block>
 
     bool isOrphan() const noexcept;
 
+    [[nodiscard]] bool isAway() const noexcept
+    {
+        return awayTag != 0;
+    }
+
+    //! Marked away and the away life cycle's page still does not cover the block, so the handle's
+    //! return is due. Equal to isAway() while the invariant on awayTag holds.
+    [[nodiscard]] bool awaitsReturn() const;
+
     // Returns how many leading tokens match `otherTokens`.
     int partialMatchThisNode(TokenIdExt const* otherTokens, size_t count) const;
 
@@ -321,6 +341,7 @@ struct Block : NodeBase, EnableSharedFromThis<Block>
     // Install `page` in slot `lcIdx`, detaching whatever it supersedes. The superseded
     // page may outlive this call while a request still holds it, so unlinkPage() must
     // clear its back-pointer — releasePages() walks `storage` and would never see it.
+    // A page of the away life cycle that covers the block clears the away mark (see awayTag).
     // Mirrors Python's Block.replace_page().
     void replacePage(LifeCycleId lcIdx, CommittedPage* page);
 
@@ -332,6 +353,11 @@ struct Block : NodeBase, EnableSharedFromThis<Block>
     // Returns detached blocks that must stay alive until cleanup completes.
     static std::vector<SharedPtr<Block>> clearStaleBlocksAfterPageUnlink(
         Block& block, LifeCycleId lcIdx, LifeCycle const& lc);
+
+    // Detach empty, unmarked tail nodes up the chain starting at `start` (the prune walk of
+    // clearStaleBlocksAfterPageUnlink). Returns the detached blocks, which the caller keeps alive
+    // until it is done with any pointer into them.
+    static std::vector<SharedPtr<Block>> pruneEmptyTail(Block* start);
 
     // Reclaim every page held by this block: null each page's back-pointer and, for
     // DROPPABLE pages still scheduled for eviction, remove them from the eviction
@@ -445,6 +471,21 @@ public:
     ReuseMatch match(ReuseScope const& reuseScope, TokenSpan tokens, bool knownNoDigest = false,
         bool enablePartialMatch = false, int backoff = 0) const;
 
+    //! Result of matchAway(): the pruned depth as match() computes it, the depth with away blocks read
+    //! as present, and the first block on the raw token path that awaits a return (its ordinal and its
+    //! handle's tag).
+    struct AwayMatch
+    {
+        int realTokens = 0;
+        int virtualTokens = 0;
+        int firstAwayOrdinal = -1;
+        uint64_t awayTag = 0;
+    };
+
+    // One raw walk, pruned twice (plain and away-as-present). Caller holds the API lock.
+    AwayMatch matchAway(ReuseScope const& reuseScope, TokenSpan tokens, bool knownNoDigest = false,
+        bool enablePartialMatch = false, int backoff = 0) const;
+
     // Detach all cached blocks. ~Block() releases pages when the last owner drops a block.
     void clear();
 
@@ -488,7 +529,10 @@ private:
     // Shorten `matched` to the prefix that is actually reusable. Passing
     // std::nullopt for `ssmLcId` skips the recurrent-snapshot constraint and
     // yields the attention-only prefix (used for numReusableTokensBeforeHybridPruning).
-    std::vector<MatchResult> pruneMatch(std::vector<MatchResult> matched, std::optional<LifeCycleId> ssmLcId) const;
+    // awayAsPresent: read an away block's empty full-attention slot as covering the block's tokens
+    // (the depth a return of the away range would give); false uses the page coverage the slot has.
+    std::vector<MatchResult> pruneMatch(
+        std::vector<MatchResult> matched, std::optional<LifeCycleId> ssmLcId, bool awayAsPresent = false) const;
 
     // Erase any pending empty root blocks from mRoots.
     // Const-qualified: deferred cleanup is not a logical mutation.

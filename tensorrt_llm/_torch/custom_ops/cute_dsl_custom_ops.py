@@ -608,6 +608,31 @@ if IS_CUTLASS_DSL_AVAILABLE:
                 1, max_active // 2)
         return max_active
 
+    def _mtile_handoff_addr(counters, m, tile_size, mma_tiler,
+                            cluster_shape_mn):
+        """The ``handoff_addr`` operand of the Rubin FC1 / FC2 ``mtile_handoff`` kernels.
+
+        ``counters``: the caller's int32 buffer (two words per M tile of ``tile_size`` rows,
+        zero before the first FC1 / FC2 pair). The counters are indexed by the kernels' M tile,
+        so the tactic must use a 1-CTA MMA of ``tile_size`` rows in a (1, 1) cluster.
+        """
+        if counters is None:
+            raise ValueError("mtile_handoff: handoff_counters is not set")
+        if counters.dtype != torch.int32 or not counters.is_cuda:
+            raise ValueError(
+                "mtile_handoff: handoff_counters must be a CUDA int32 tensor")
+        if tuple(cluster_shape_mn) != (1, 1) or int(
+                mma_tiler[0]) != int(tile_size):
+            raise ValueError(
+                f"mtile_handoff needs a (1, 1) cluster and an M tile of {tile_size} rows, "
+                f"got cluster {cluster_shape_mn} and mma_tiler {mma_tiler}")
+        tiles = int(m) // int(tile_size)
+        if counters.numel() < 2 * tiles:
+            raise ValueError(
+                f"mtile_handoff: handoff_counters has {counters.numel()} words, "
+                f"{2 * tiles} needed for {tiles} M tiles")
+        return cutlass.Int64(counters.data_ptr())
+
     class CuteDSLNVFP4BlackwellRunner(TunableRunner):
         kernel_class = Sm100BlockScaledPersistentDenseGemmKernel
         kernel_cache = dict()
@@ -14800,12 +14825,24 @@ if IS_CUTLASS_DSL_AVAILABLE:
                     activation_type: ActivationType = ActivationType.Swiglu,
                     situ_beta: Optional[float] = None,
                     situ_linear_beta: Optional[float] = None,
-                    trtllm_gen_gated_layout: bool = False):
+                    trtllm_gen_gated_layout: bool = False,
+                    early_launch_dependents: bool = False,
+                    mtile_handoff: bool = False):
                 super().__init__()
                 # trtllm_gen_gated_layout: the weights are TRTLLM-gen's gated FC1
                 # tensors, alpha is [gate scales | output scales] (2 * L values)
                 # and the epilogue follows TRTLLM-gen's arithmetic.
                 self.trtllm_gen_gated_layout = trtllm_gen_gated_layout
+                # early_launch_dependents: the kernel triggers its PDL dependent
+                # right after its grid-dependency wait (see the kernel).
+                self.early_launch_dependents = early_launch_dependents
+                # mtile_handoff: the kernel publishes every finished M tile on
+                # the ready counters in ``handoff_counters`` (an int32 buffer
+                # the caller sets, zero before the first call and reset by the
+                # FC2 kernel that consumes them; see mtile_handoff.py). Only for
+                # a caller that always runs the matching FC2 kernel next.
+                self.mtile_handoff = mtile_handoff
+                self.handoff_counters: Optional[torch.Tensor] = None
                 self.num_experts = num_experts
                 self.top_k = top_k
                 self.num_local_experts = num_local_experts
@@ -14840,6 +14877,8 @@ if IS_CUTLASS_DSL_AVAILABLE:
                     self.situ_beta,
                     self.situ_linear_beta,
                     self.trtllm_gen_gated_layout,
+                    self.early_launch_dependents,
+                    self.mtile_handoff,
                 )
 
             def get_valid_tactics(
@@ -15145,7 +15184,13 @@ if IS_CUTLASS_DSL_AVAILABLE:
                              locality_domain_half_gemm, a_path,
                              int(self.activation_type), self.situ_beta,
                              self.situ_linear_beta, max_active_clusters,
-                             self.trtllm_gen_gated_layout)
+                             self.trtllm_gen_gated_layout,
+                             self.early_launch_dependents, self.mtile_handoff)
+                handoff_addr_val = cutlass.Int64(0)
+                if self.mtile_handoff:
+                    handoff_addr_val = _mtile_handoff_addr(
+                        self.handoff_counters, m, self.tile_size, mma_tiler,
+                        cluster_shape_mn)
                 if cache_key not in self.__class__.kernel_cache:
                     gemm = self.__class__.kernel_class(
                         sf_vec_size=self.scaling_vector_size,
@@ -15161,6 +15206,8 @@ if IS_CUTLASS_DSL_AVAILABLE:
                         situ_beta=self.situ_beta,
                         situ_linear_beta=self.situ_linear_beta,
                         trtllm_gen_gated_layout=self.trtllm_gen_gated_layout,
+                        early_launch_dependents=self.early_launch_dependents,
+                        mtile_handoff=self.mtile_handoff,
                     )
                     compiled_gemm = cute.compile(
                         gemm.wrapper,
@@ -15187,6 +15234,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
                         stream=stream,
                         c_stride_m=c_stride_m_val,
                         c_sf_n_tile_offset=c_sf_n_tile_offset_val,
+                        handoff_addr=handoff_addr_val,
                     )
                     self.__class__.kernel_cache[cache_key] = compiled_gemm
                 else:
@@ -15213,6 +15261,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
                     stream=stream,
                     c_stride_m=c_stride_m_val,
                     c_sf_n_tile_offset=c_sf_n_tile_offset_val,
+                    handoff_addr=handoff_addr_val,
                 )
                 return c, c_sf
 
@@ -16188,7 +16237,10 @@ if IS_CUTLASS_DSL_AVAILABLE:
                          scaling_vector_size: int = 16,
                          store_permuted: bool = False,
                          trtllm_gen_n_shuffle: bool = False,
-                         mma_k64: bool = False):
+                         mma_k64: bool = False,
+                         use_pdl: bool = False,
+                         pdl_prefetch_k_tiles: int = 0,
+                         mtile_handoff: bool = False):
                 super().__init__()
                 # store_permuted: C gets one row per permuted row (alpha * acc,
                 # no token scale, no scatter); see the kernel class.
@@ -16196,9 +16248,22 @@ if IS_CUTLASS_DSL_AVAILABLE:
                 # (shuffle_matrix_a row order); C columns come out in logical order.
                 # mma_k64: the 64-deep SM100-family MMA (fp32 accumulators
                 # equal to SM100-family NVFP4 GEMMs'); see the kernel class.
+                # use_pdl / pdl_prefetch_k_tiles: programmatic launch after the
+                # FC1 kernel and an L2 prefetch of the first weight k-tiles
+                # before the grid-dependency wait; see the kernel class.
                 self.store_permuted = store_permuted
                 self.trtllm_gen_n_shuffle = trtllm_gen_n_shuffle
                 self.mma_k64 = mma_k64
+                self.use_pdl = use_pdl
+                self.pdl_prefetch_k_tiles = int(pdl_prefetch_k_tiles)
+                # mtile_handoff: the TMA warp acquires each M tile's ready
+                # counter in ``handoff_counters`` (written by the FC1 kernel's
+                # mtile_handoff, ``handoff_fc1_n_tiles`` per M tile) instead of
+                # one grid-dependency wait, and resets the counters it consumed;
+                # see the kernel class and mtile_handoff.py.
+                self.mtile_handoff = mtile_handoff
+                self.handoff_counters: Optional[torch.Tensor] = None
+                self.handoff_fc1_n_tiles: int = 0
                 self.num_experts = num_experts
                 self.top_k = top_k
                 self.num_local_experts = num_local_experts
@@ -16231,6 +16296,9 @@ if IS_CUTLASS_DSL_AVAILABLE:
                     self.store_permuted,
                     self.trtllm_gen_n_shuffle,
                     self.mma_k64,
+                    self.use_pdl,
+                    self.pdl_prefetch_k_tiles,
+                    self.mtile_handoff,
                 )
 
             @staticmethod
@@ -16483,7 +16551,21 @@ if IS_CUTLASS_DSL_AVAILABLE:
                              cluster_shape_mn, raster_along_m,
                              locality_domain_half_gemm, max_active_clusters,
                              self.store_permuted, self.trtllm_gen_n_shuffle,
-                             self.mma_k64)
+                             self.mma_k64, self.use_pdl,
+                             self.pdl_prefetch_k_tiles, self.mtile_handoff)
+                handoff_addr_val = cutlass.Int64(0)
+                handoff_ready_val = cutlass.Int32(0)
+                handoff_fc2_n_tiles_val = cutlass.Int32(0)
+                if self.mtile_handoff:
+                    if self.handoff_fc1_n_tiles <= 0:
+                        raise ValueError(
+                            "mtile_handoff: handoff_fc1_n_tiles is not set")
+                    handoff_addr_val = _mtile_handoff_addr(
+                        self.handoff_counters, m, self.tile_size, mma_tiler,
+                        cluster_shape_mn)
+                    handoff_ready_val = cutlass.Int32(self.handoff_fc1_n_tiles)
+                    handoff_fc2_n_tiles_val = cutlass.Int32(
+                        (n + mma_tiler[1] - 1) // mma_tiler[1])
                 if cache_key not in self.__class__.kernel_cache:
                     gemm = self.__class__.kernel_class(
                         sf_vec_size=self.scaling_vector_size,
@@ -16495,6 +16577,9 @@ if IS_CUTLASS_DSL_AVAILABLE:
                         store_permuted=self.store_permuted,
                         trtllm_gen_n_shuffle=self.trtllm_gen_n_shuffle,
                         mma_k64=self.mma_k64,
+                        use_pdl=self.use_pdl,
+                        pdl_prefetch_k_tiles=self.pdl_prefetch_k_tiles,
+                        mtile_handoff=self.mtile_handoff,
                     )
                     compiled_gemm = cute.compile(
                         gemm.wrapper,
@@ -16520,6 +16605,9 @@ if IS_CUTLASS_DSL_AVAILABLE:
                         max_active_clusters=max_active_clusters,
                         stream=stream,
                         c_stride_row=c_stride_row_val,
+                        handoff_addr=handoff_addr_val,
+                        handoff_ready=handoff_ready_val,
+                        handoff_fc2_n_tiles=handoff_fc2_n_tiles_val,
                     )
                     self.__class__.kernel_cache[cache_key] = compiled_gemm
                 else:
@@ -16545,6 +16633,9 @@ if IS_CUTLASS_DSL_AVAILABLE:
                     self.top_k,
                     stream=stream,
                     c_stride_row=c_stride_row_val,
+                    handoff_addr=handoff_addr_val,
+                    handoff_ready=handoff_ready_val,
+                    handoff_fc2_n_tiles=handoff_fc2_n_tiles_val,
                 )
                 # c written via stride — no copy-back needed
                 return c

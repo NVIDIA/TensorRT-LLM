@@ -43,7 +43,7 @@ ROUTE = _load("_mso_pp_dflash_route_under_test", "kernels/dflash_context/route.p
 NUM_LAYERS, EVERY_N, PP = 62, 4, 4
 HIDDEN = 8192
 TARGET_LAYERS = (1, 16, 30, 44, 59)
-SPLIT_15_16_16_15 = (15, 16, 16, 15)
+DELIVERY = (15, 16, 16, 15)
 ROWS = 8192
 MIB = 1 << 20
 SERVED = STAGES.served_partitions(NUM_LAYERS, EVERY_N, PP)
@@ -61,11 +61,11 @@ def stage_of(partition, layer) -> int:
 
 def test_the_target_serves_64_splits_and_the_15_16_16_15_one():
     assert len(SERVED) == 64
-    assert SPLIT_15_16_16_15 in SERVED
+    assert DELIVERY in SERVED
 
 
 def test_15_16_16_15_split_route():
-    route = route_of(SPLIT_15_16_16_15)
+    route = route_of(DELIVERY)
     assert [s.layers for s in route.stages] == [(0, 15), (15, 31), (31, 47), (47, 62)]
     assert [route.layers_of(s.own) for s in route.stages] == [(1,), (16, 30), (44,), (59,)]
     assert [route.edge_layers(stage) for stage in range(3)] == [
@@ -82,7 +82,7 @@ def test_15_16_16_15_split_route():
 
 
 def test_15_16_16_15_split_bytes_per_edge_at_8192_tokens():
-    route = route_of(SPLIT_15_16_16_15)
+    route = route_of(DELIVERY)
     assert route.boundary_bytes(ROWS) == 384 * MIB
     assert [route.edge_bytes(stage, ROWS) // MIB for stage in range(3)] == [512, 768, 896]
     assert route.largest_edge(ROWS) == (2, 896 * MIB)
@@ -127,28 +127,28 @@ def test_route_table_over_the_served_splits():
     assert largest == {(2, 896 * MIB)}
 
 
-def test_captures_all_on_the_last_stage_keep_the_bare_boundary():
-    route = route_of(SPLIT_15_16_16_15, layers=(50, 59))
+def test_captures_all_on_the_last_stage_keep_todays_boundary():
+    route = route_of(DELIVERY, layers=(50, 59))
     assert [route.edge_bytes(stage, ROWS) // MIB for stage in range(3)] == [384, 384, 384]
     assert route.stages[3].own == (0, 2)
 
 
 def test_bad_target_layers():
-    ranges = STAGES.stage_ranges(NUM_LAYERS, PP, SPLIT_15_16_16_15)
+    ranges = STAGES.stage_ranges(NUM_LAYERS, PP, DELIVERY)
     with pytest.raises(ValueError, match="repeat"):
         ROUTE.capture_route((1, 1, 59), ranges, HIDDEN)
     with pytest.raises(ValueError, match="holds"):
         ROUTE.capture_route((1, 62), ranges, HIDDEN)
 
 
-def test_ring_refusal_names_the_size_it_needs():
-    route = route_of(SPLIT_15_16_16_15)
+def test_ring_refusal_names_the_slot_it_needs():
+    route = route_of(DELIVERY)
     assert ROUTE.ring_refusal(route, ROWS, 896 * MIB, edges=[0, 1, 2]) is None
     reason = ROUTE.ring_refusal(route, ROWS, 384 * MIB, edges=[1, 2])
-    assert "takes up to 896 MiB" in reason and "go through NCCL" in reason
+    assert "TLLM_PP_P2P_BUFFERED_SLOT_MB=896" in reason
     assert "2 -> 3" in reason and "[1, 16, 30, 44]" in reason
     # A stage checks the edges its ring carries only.
-    assert "takes up to 512 MiB" in ROUTE.ring_refusal(route, ROWS, 384 * MIB, [0])
+    assert "TLLM_PP_P2P_BUFFERED_SLOT_MB=512" in ROUTE.ring_refusal(route, ROWS, 384 * MIB, [0])
     assert ROUTE.ring_refusal(route, ROWS, 512 * MIB, [0]) is None
     # Fewer rows need a smaller slot.
     assert ROUTE.ring_refusal(route, 4096, 448 * MIB, [0, 1, 2]) is None

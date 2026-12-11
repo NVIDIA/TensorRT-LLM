@@ -3,6 +3,7 @@
 """Python extensions for executor requests."""
 
 import itertools
+import os
 from copy import copy, deepcopy
 from dataclasses import dataclass, field
 from enum import Enum, auto
@@ -12,6 +13,8 @@ from typing import (TYPE_CHECKING, Any, Dict, Hashable, List, Optional, Union,
 import torch
 
 import tensorrt_llm.bindings
+from tensorrt_llm._torch.pyexecutor.kv_cache.prefix_pull import \
+    prefix_pull_enabled
 from tensorrt_llm._torch.pyexecutor.kv_cache.subagent_idle_drop import \
     subagent_idle_drop_requested
 from tensorrt_llm._torch.shared_tensor import SharedTensorContainer
@@ -55,6 +58,16 @@ REQUEST_TYPE_MAPPING = {
 # Internal request id for the attention-DP padding dummy. Generated real
 # request ids do not use 0; disaggregated global ids use a separate high range.
 ATTENTION_DP_DUMMY_REQUEST_ID = 0
+
+# TRTLLM_DISAGG_GEN_ADMIT_FAST=1 (default off): a generation-only request
+# (disaggregated GEN admission) hands its prompt to the LlmRequest constructor
+# as an int32 array of the executor request's tokens (one memcpy), which the
+# constructor memcpy's. The default path reads ``input_token_ids`` (a new
+# Python list, one PyLong per token) and the constructor casts that list back
+# element by element; both are linear in the prompt length on the GIL-held
+# merge step of the owning rank. The tokens stored in the request are the same either way. Needs the
+# ``input_token_ids_array`` binding; without it the default path is taken.
+_DISAGG_GEN_ADMIT_FAST = os.environ.get("TRTLLM_DISAGG_GEN_ADMIT_FAST") == "1"
 
 
 class MultimodalEncoderRequestError(ValueError):
@@ -1519,6 +1532,69 @@ def is_multimodal_encoder_ready(request: LlmRequest) -> bool:
     return state is None or state.progress is MultimodalEncoderProgress.READY
 
 
+# Generation-only prompt tokens as the executor request's int32 array (default OFF).
+# A disaggregated generation server builds every generation-only request from its prompt tokens; the list getter
+# materializes O(ISL) Python ints under the GIL (milliseconds for a long prompt), the int32 array is one memcpy each
+# way. Opt-in: TRTLLM_DISAGG_GEN_TOKEN_ARRAY=1, and only where the binding has the accessor; the LlmRequest
+# holds the same tokens either way (its constructor memcpys a contiguous int32 array, else casts the sequence).
+_GEN_TOKEN_ARRAY_ENV = "TRTLLM_DISAGG_GEN_TOKEN_ARRAY"  # nosec B105
+_GEN_TOKEN_ARRAY: Optional[bool] = None
+
+
+def gen_token_array_enabled() -> bool:
+    """Whether generation-only requests take the int32 prompt-token path in this process (read once)."""
+    global _GEN_TOKEN_ARRAY
+    if _GEN_TOKEN_ARRAY is None:
+        _GEN_TOKEN_ARRAY = (os.environ.get(_GEN_TOKEN_ARRAY_ENV,
+                                           "0").strip().lower()
+                            in ("1", "true", "on", "yes")
+                            and hasattr(ExecutorRequest, "input_token_ids_np"))
+    return _GEN_TOKEN_ARRAY
+
+
+# The same int32 path for every other request type (context-only on a disaggregated context server, or context and
+# generation), opt-in: TRTLLM_CTX_TOKEN_ARRAY=1. A context server builds each new request from prompts of 0.1-1M tokens
+# (merge_requests, milliseconds per admission on the executor thread); the LlmRequest holds the same tokens either
+# way. Requested on a binding without the accessor: fail loudly at the first request.
+_CTX_TOKEN_ARRAY_ENV = "TRTLLM_CTX_TOKEN_ARRAY"  # nosec B105
+#: Keep the int32 prompt array on the LlmRequest for the Mooncake store's hash chain (see
+#: connectors/mooncake_store/scheduler.py HASH_FROM_ARRAY_ENV; default off).
+_HASH_FROM_ARRAY = os.environ.get("TRTLLM_MOONCAKE_STORE_HASH_FROM_ARRAY",
+                                  "0") == "1"
+_CTX_TOKEN_ARRAY: Optional[bool] = None
+
+
+def ctx_token_array_enabled() -> bool:
+    """Whether non-generation-only requests take the int32 prompt-token path in this process (read once)."""
+    global _CTX_TOKEN_ARRAY
+    if _CTX_TOKEN_ARRAY is None:
+        requested = os.environ.get(_CTX_TOKEN_ARRAY_ENV,
+                                   "0").strip().lower() in ("1", "true", "on",
+                                                            "yes")
+        if requested and not hasattr(ExecutorRequest, "input_token_ids_np"):
+            raise RuntimeError(
+                f"{_CTX_TOKEN_ARRAY_ENV}=1 needs ExecutorRequest.input_token_ids_np "
+                "(a binding that exposes the accessor)")
+        if requested:
+            from tensorrt_llm.logger import logger
+            logger.info(
+                f"[CTX_TOKEN_ARRAY] engaged: non-generation-only requests are built from the int32 "
+                "prompt array (input_token_ids_np)")
+        _CTX_TOKEN_ARRAY = requested
+    return _CTX_TOKEN_ARRAY
+
+
+def _gen_only_input_tokens(executor_request: ExecutorRequest):
+    """The executor request's prompt tokens for LlmRequest: the int32 array for a generation-only request when the
+    path is enabled (for any other request type with TRTLLM_CTX_TOKEN_ARRAY=1), else the list."""
+    if executor_request.request_type == tllm_executor.RequestType.REQUEST_TYPE_GENERATION_ONLY:
+        if gen_token_array_enabled():
+            return executor_request.input_token_ids_np
+    elif ctx_token_array_enabled():
+        return executor_request.input_token_ids_np
+    return executor_request.input_token_ids
+
+
 def executor_request_to_llm_request(
         req_id: int,
         executor_request: ExecutorRequest,
@@ -1528,7 +1604,14 @@ def executor_request_to_llm_request(
         position_ids: Optional[List] = None) -> LlmRequest:
     sampling_config = executor_request.sampling_config
 
-    input_tokens = input_token_ids if input_token_ids is not None else executor_request.input_token_ids
+    if input_token_ids is not None:
+        input_tokens = input_token_ids
+    elif (_DISAGG_GEN_ADMIT_FAST and executor_request.request_type
+          == tllm_executor.RequestType.REQUEST_TYPE_GENERATION_ONLY
+          and hasattr(executor_request, "input_token_ids_array")):
+        input_tokens = executor_request.input_token_ids_array()
+    else:
+        input_tokens = _gen_only_input_tokens(executor_request)
 
     llm_request_type = REQUEST_TYPE_MAPPING[executor_request.request_type]
     # Kept in its native list[list[int]] form, like py_bad_words. The
@@ -1577,8 +1660,8 @@ def executor_request_to_llm_request(
     agent_hierarchy = None
     # Opt-in (TLLM_KV_SUBAGENT_IDLE_DROP_S or TLLM_KV_SUBAGENT_PARENT_RESUME_DROP_S):
     # the parent-session id (SchedulingParams.subagent_affinity_id) of a child
-    # request, which only the idle drop's chain key reads; off leaves the
-    # request without the attribute.
+    # request, which the idle drop's chain key and the KV round trip family key read; off
+    # leaves the request without the attribute.
     track_subagent_affinity = subagent_idle_drop_requested()
     subagent_affinity_id = None
     if getattr(executor_request, "py_scheduling_params", None) is not None:
@@ -1706,9 +1789,25 @@ def executor_request_to_llm_request(
                                                  "py_conversation_params", None)
     if track_subagent_affinity:
         llm_request.py_subagent_affinity_id = subagent_affinity_id
+    if prefix_pull_enabled():
+        # Opt-in (TLLM_KV_PREFIX_PULL): the frontend's prefix-source hint
+        # (SchedulingParams.prefix_source) and, for a request the waiting queue
+        # parked, how its prefix import ended.
+        llm_request.py_prefix_source = getattr(
+            getattr(executor_request, "py_scheduling_params", None),
+            "prefix_source", None)
+        llm_request.py_prefix_pull_outcome = getattr(executor_request,
+                                                     "py_prefix_pull_outcome",
+                                                     None)
     if child_req_ids:
         for child_id in child_req_ids:
             llm_request.create_child_request(child_id)
+
+    if (_HASH_FROM_ARRAY and input_token_ids is None
+            and type(input_tokens).__name__ == "ndarray"):
+        # TRTLLM_MOONCAKE_STORE_HASH_FROM_ARRAY: the connector hashes the prompt from this int32 copy instead of
+        # converting `get_tokens(0)` to a list (only set when the int32 path built the request).
+        llm_request.py_prompt_tokens_i32 = input_tokens
 
     return llm_request
 

@@ -319,6 +319,15 @@ class DisaggregatedParams(OpenAIBaseModel):
     # worker read off the prompt it rendered. The generation worker only sees
     # prompt_token_ids, so it cannot resolve this for itself.
     resolved_thinking: Optional[bool] = None
+    # Orchestrator -> context worker: the server that computed this
+    # conversation's previous turn (see SchedulingParams.prefix_source).
+    # Server-private: forwarded as a signed header, never in the body.
+    prefix_source: Optional[Dict[str, Any]] = Field(
+        default=None,
+        exclude=True,
+        description=("Server-private prefix-source hint for a request the "
+                     "router moved to another context server; forwarded to "
+                     "the context worker as a signed header."))
 
 
 class ConversationParams(OpenAIBaseModel):

@@ -20,7 +20,7 @@ all 67 layers on every TP rank. Target layers are FP8 with 16 KV heads of 64, dr
 with 8 KV heads of 128, and the draft layers share the target's sliding window, so they live in
 the sliding layer group next to the target's sliding layers, in a pool of their own page size.
 
-On a pipeline-parallel DFlash context server every context rank publishes the instance-wide draft-layer
+With ``TRTLLM_PP_DFLASH_CONTEXT=1`` every context rank publishes the instance-wide draft-layer
 count, so the generation ranks accept the context instance, and every generation rank fans in
 from the four stages. After the transfer, each generation rank's pages of every layer, the draft
 layers included, must equal byte for byte its head slice of the context stage that holds the
@@ -47,7 +47,6 @@ import pytest
 import torch
 
 from tensorrt_llm import Mapping
-from tensorrt_llm._torch.disaggregation import pp_dflash_context
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
     KVCacheLayerOwner,
     KVCacheLayerSpec,
@@ -61,6 +60,7 @@ from tensorrt_llm.runtime.kv_cache_manager_v2 import PageIndexMode
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 
+KNOB = "TRTLLM_PP_DFLASH_CONTEXT"
 TARGET_LAYERS = 62
 DRAFT_LAYERS = 5
 DRAFT_IDS = list(range(TARGET_LAYERS, TARGET_LAYERS + DRAFT_LAYERS))
@@ -263,14 +263,6 @@ def _verify(
                     assert bool(actual.ne(0).all())
 
 
-def _request_draft_dtype(monkeypatch, draft_dtype) -> None:
-    """FP8 draft layers get a pool of their own only with the FP8 draft KV knob set."""
-    if draft_dtype == DataType.FP8:
-        monkeypatch.setenv("TRTLLM_DFLASH_FP8_DRAFT_KV", "1")
-    else:
-        monkeypatch.delenv("TRTLLM_DFLASH_FP8_DRAFT_KV", raising=False)
-
-
 @pytest.mark.cuda
 @pytest.mark.timeout(300)
 @pytest.mark.parametrize("draft_dtype", [DataType.BF16, DataType.FP8], ids=["bf16", "fp8"])
@@ -278,9 +270,7 @@ def _request_draft_dtype(monkeypatch, draft_dtype) -> None:
 def test_pp4_context_to_tp4_generation_draft_kv_transfer(
     monkeypatch, update_before_transfer, draft_dtype
 ):
-    # What the model construction of the context server records.
-    monkeypatch.setattr(pp_dflash_context, "_pp_dflash_context_server", True)
-    _request_draft_dtype(monkeypatch, draft_dtype)
+    monkeypatch.setenv(KNOB, "1")
     transfer_harness.run_kv_transfer_test(
         ctx_tp=1,
         ctx_pp=4,
@@ -302,8 +292,7 @@ def test_pp4_context_to_tp4_generation_draft_kv_transfer(
 def test_tp4_context_to_tp4_generation_draft_kv_transfer(
     monkeypatch, update_before_transfer, draft_dtype
 ):
-    monkeypatch.setattr(pp_dflash_context, "_pp_dflash_context_server", False)
-    _request_draft_dtype(monkeypatch, draft_dtype)
+    monkeypatch.delenv(KNOB, raising=False)
     transfer_harness.run_kv_transfer_test(
         ctx_tp=4,
         ctx_pp=1,

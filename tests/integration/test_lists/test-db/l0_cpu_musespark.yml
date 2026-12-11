@@ -28,14 +28,24 @@ l0_cpu_musespark:
   - unittest/_torch/speculative/hw_agnostic/test_musespark_rejects_vanilla.py
   - unittest/_torch/executor/kv_cache/test_dflash_unified_kv_gate.py
   - unittest/_torch/executor/kv_cache/test_kv_cache_v2_scheduler_prepare_ahead.py
+  - unittest/_torch/executor/kv_cache/test_kv_cache_v2_scheduler_spf_v53_order.py
   - unittest/llmapi/test_disagg_dflash_guard.py
   - unittest/disaggregated/test_disagg_draft_window.py
   - unittest/disaggregated/test_kv_transfer.py
   - unittest/disaggregated/test_peer.py
   - unittest/disaggregated/test_rank_info.py
+  # The FENCED answer of a context Sender with the KV round trip off to a KV round trip message.
+  - unittest/disaggregated/test_kv_round_trip_off_sender_fence.py
   - unittest/disaggregated/test_transfer_ownership_regressions.py
+  # The KV round trip (TRTLLM_KV_ROUND_TRIP): the cpu_only files of the directory (its GPU files are on
+  # l0_gb300_musespark.yml), and the cpu_only executor tests KV round trip builds on: the stage-balanced
+  # sliding-window placement of the PP context pools and the subagent idle drop with its chain
+  # reattach.
+  - unittest/disaggregated/kv_round_trip
+  - unittest/_torch/executor/kv_cache/test_pp_dflash_context_kv_placement.py
+  - unittest/_torch/executor/kv_cache/test_subagent_idle_drop.py
   - unittest/_torch/modules/dwdp/test_dwdp_mixed_layers.py
-  # The cpu_only tests of the pipeline-parallel and disaggregated context-server paths
+  # The cpu_only tests of the opt-in pipeline-parallel and disaggregated context-server paths
   # (stand-in PP ranks over the real scheduler, buffered PP P2P, the prompt_lens guard), listed
   # by file so that this stage runs them (l0_cpu.yml reaches them only through directory entries).
   - unittest/_torch/attention/test_prompt_lens_guard.py
@@ -46,6 +56,7 @@ l0_cpu_musespark:
   - unittest/_torch/executor/test_pp_adopt_admission_order.py
   - unittest/_torch/executor/test_pp_ctx_diag.py
   - unittest/_torch/executor/test_pp_ctx_diag_executor.py
+  - unittest/_torch/executor/test_pp_dead_gen_send_timeout_loop.py
   - unittest/_torch/executor/test_pp_disagg_lagged_consensus.py
   - unittest/_torch/executor/test_pp_follower_early_release.py
   - unittest/_torch/executor/test_pp_follower_page_pressure.py
@@ -57,3 +68,10 @@ l0_cpu_musespark:
   - unittest/_torch/executor/test_pp_stage_agree_lagged_loop.py
   - unittest/_torch/executor/test_pp_stage_agreement.py
   - unittest/_torch/executor/test_pp_subagent_idle_drop.py
+  # The opt-in DEP generation target (routing, compositions, expert placement, slot windows,
+  # decode MoE call selection) and the weight loader's slot lists under a static MoE load
+  # balancer, on the host.
+  - unittest/_torch/modeling_v2/models/musespark_open/muse_spark_open_816b_a42b_nvfp4__sm_107__dep/test_modeling_v2_dep.py
+  - unittest/_torch/modeling_v2/models/musespark_open/muse_spark_open_816b_a42b_nvfp4__sm_107__dep/test_dep_fast_paths_knob.py
+  - unittest/_torch/modeling_v2/models/musespark_open/muse_spark_open_816b_a42b_nvfp4__sm_107__dep/test_dep_mk_build.py
+  - unittest/_torch/modeling/test_musespark_open_expert_slots.py

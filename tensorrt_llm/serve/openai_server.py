@@ -90,7 +90,7 @@ from tensorrt_llm.serve.cluster_storage import create_cluster_storage_client
 from tensorrt_llm.serve.conversation_id import resolve_request_conversation_id
 from tensorrt_llm.serve.disagg_auth import (
     request_requires_internal_disagg_auth, validate_internal_disagg_request,
-    validate_subagent_affinity)
+    validate_prefix_source, validate_subagent_affinity)
 from tensorrt_llm.serve.disagg_auto_scaling import DisaggClusterWorker
 from tensorrt_llm.serve.encode_batcher import (EncodeBatcher, InputTooLongError,
                                                QueueFullError)
@@ -1019,12 +1019,14 @@ class OpenAIServer(_VideoRoutesMixin):
     def _get_scheduling_params(
             self, request: ChatCompletionRequest,
             raw_request: Optional[Request]) -> SchedulingParams:
-        return SchedulingParams(
-            agent_hierarchy=request.agent_hierarchy,
-            subagent_affinity_id=validate_subagent_affinity(
-                getattr(self, "_internal_disagg_auth_key", None), request,
-                getattr(self, "server_role", None),
-                None if raw_request is None else raw_request.headers))
+        auth_key = getattr(self, "_internal_disagg_auth_key", None)
+        server_role = getattr(self, "server_role", None)
+        headers = None if raw_request is None else raw_request.headers
+        return SchedulingParams(agent_hierarchy=request.agent_hierarchy,
+                                subagent_affinity_id=validate_subagent_affinity(
+                                    auth_key, request, server_role, headers),
+                                prefix_source=validate_prefix_source(
+                                    auth_key, request, server_role, headers))
 
     def _has_cache_transceiver_config(self) -> bool:
         cache_transceiver_config = getattr(

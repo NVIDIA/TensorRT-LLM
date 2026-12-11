@@ -15,7 +15,7 @@
 import copy
 import dataclasses
 import os
-from typing import Any, Dict, List, Optional, Sequence, Union
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import torch
 
@@ -47,6 +47,9 @@ from ..attention.backends import get_sparse_attn_kv_cache_manager
 from ..disaggregation.kv_cache_transceiver import (
     AttentionTypeCpp, create_kv_cache_transceiver,
     maybe_enable_fabric_memory_for_python_transceiver)
+from ..disaggregation.pp_dflash_context import (PP_DFLASH_CONTEXT_ENV,
+                                                PP_STAGE_KV_BALANCE_ENV,
+                                                pp_stage_kv_balance_enabled)
 from ..hostfunc import set_low_latency_dispatch
 from ..model_config import ModelConfig
 from ..models.modeling_multimodal_mixin import MultimodalModelMixin
@@ -783,10 +786,12 @@ def stage_kv_bytes_per_token(layer_specs: Sequence[KVCacheLayerSpec],
     )
 
 
-def draft_inclusive_pool_ratio(pool_ratio: Optional[Sequence[float]],
-                               layer_specs: Sequence[KVCacheLayerSpec],
-                               max_seq_len: int,
-                               tokens_per_block: int) -> Optional[List[float]]:
+def draft_inclusive_pool_ratio(
+        pool_ratio: Optional[Sequence[float]],
+        layer_specs: Sequence[KVCacheLayerSpec],
+        max_seq_len: int,
+        tokens_per_block: int,
+        reference_sliding_bytes: Optional[int] = None) -> Optional[List[float]]:
     """Rescale ``pool_ratio`` for draft layers that share target life cycles.
 
     ``pool_ratio`` gives each life cycle a byte share of every cache tier, in
@@ -802,9 +807,18 @@ def draft_inclusive_pool_ratio(pool_ratio: Optional[Sequence[float]],
     give the target layers alone, and each gives up the same fraction of its
     tokens to hold the draft bytes.
 
-    Returns ``None`` when nothing is to be rescaled: no ``pool_ratio``, no
-    draft bytes, a ``pool_ratio`` without exactly one entry per life cycle,
-    or a life cycle that holds draft layers only.
+    ``reference_sliding_bytes`` (``TRTLLM_PP_STAGE_KV_BALANCE=1``, see
+    ``min_stage_sliding_target_bytes``) replaces ``target`` in the ``g`` of
+    every sliding-window life cycle: the configured share then describes a
+    stage whose sliding-window target layers hold that many bytes per token,
+    and every stage keeps that stage's token split, whatever its own
+    sliding-window layer count. Full-attention life cycles keep their ``g``.
+
+    Returns ``None`` when nothing is to be rescaled: no ``pool_ratio``, a
+    ``pool_ratio`` without exactly one entry per life cycle, a life cycle that
+    holds draft layers only, or no draft bytes while every sliding-window life
+    cycle's target bytes already equal ``reference_sliding_bytes`` (or it is
+    unset).
     """
     if pool_ratio is None:
         return None
@@ -826,15 +840,92 @@ def draft_inclusive_pool_ratio(pool_ratio: Optional[Sequence[float]],
         return None
     if any(target == 0 for target in target_bytes.values()):
         return None
-    if not any(draft_bytes.values()):
+
+    def base_bytes(life_cycle: tuple, target: int) -> int:
+        if reference_sliding_bytes is None or life_cycle[0] is None:
+            return target
+        return reference_sliding_bytes
+
+    if not any(draft_bytes.values()) and all(
+            base_bytes(life_cycle, target) == target
+            for life_cycle, target in target_bytes.items()):
         return None
     weights = [
-        float(share) * (target + draft) / target
-        for share, target, draft in zip(pool_ratio, target_bytes.values(),
-                                        draft_bytes.values())
+        float(share) * (target + draft) / base_bytes(life_cycle, target)
+        for share, (life_cycle, target), draft in zip(
+            pool_ratio, target_bytes.items(), draft_bytes.values())
     ]
     total = sum(weights)
     return [weight / total for weight in weights]
+
+
+def pp_stage_layer_ids(
+        num_layers: int, pp_size: int,
+        pp_partition: Optional[Sequence[int]]) -> List[List[int]]:
+    """The global layer ids of every pipeline stage, in stage order.
+
+    Applies the rule of ``Mapping.pp_layers`` to each ``pp_rank`` in
+    ``0 .. pp_size - 1``: ``pp_partition`` when set, else an even split whose
+    first ``num_layers % pp_size`` stages get one extra layer.
+
+    Raises:
+        ValueError: ``pp_partition`` does not have ``pp_size`` entries or does
+            not add up to ``num_layers``.
+    """
+    if pp_partition is not None:
+        if len(pp_partition) != pp_size:
+            raise ValueError(f"{len(pp_partition)=} does not match {pp_size=}.")
+        if sum(pp_partition) != num_layers:
+            raise ValueError(
+                f"{sum(pp_partition)=} does not match {num_layers=}.")
+        sizes = [int(size) for size in pp_partition]
+    else:
+        base, extra = divmod(num_layers, pp_size)
+        sizes = [base + (1 if rank < extra else 0) for rank in range(pp_size)]
+    stages, start = [], 0
+    for size in sizes:
+        stages.append(list(range(start, start + size)))
+        start += size
+    return stages
+
+
+def min_stage_sliding_target_bytes(stage_layer_specs: Sequence[
+    Sequence[KVCacheLayerSpec]], max_seq_len: int,
+                                   tokens_per_block: int) -> Optional[int]:
+    """The smallest sliding-window target bytes per token over the stages.
+
+    ``stage_layer_specs`` holds every pipeline stage's target layer specs.
+    ``TRTLLM_PP_STAGE_KV_BALANCE=1`` scales each stage's sliding-window share
+    of ``pool_ratio`` to this reference (``draft_inclusive_pool_ratio``). Every
+    rank derives the stages from the same model config and mapping, so every
+    rank gets the same value.
+
+    Returns ``None`` when the reference does not apply: no stage, a stage
+    without a sliding-window target layer, or stages whose sliding-window
+    layers do not all form one and the same life cycle (window and sink
+    blocks).
+    """
+    if not stage_layer_specs:
+        return None
+    life_cycle = None
+    sliding = []
+    for specs in stage_layer_specs:
+        stage_bytes = 0
+        for layer in specs:
+            window = layer.sliding_window_size
+            if window is None or window >= max_seq_len:
+                continue
+            key = (int(window),
+                   ceil_div(layer.num_sink_tokens or 0, tokens_per_block))
+            if life_cycle is None:
+                life_cycle = key
+            elif key != life_cycle:
+                return None
+            stage_bytes += layer.bytes_per_token()
+        if stage_bytes == 0:
+            return None
+        sliding.append(stage_bytes)
+    return min(sliding)
 
 
 def _get_num_pool_groups_for_estimation(
@@ -2057,6 +2148,8 @@ class KvCacheCreator:
         estimating_kv_cache = estimating_kv_cache and not self._skip_est
         self._check_shared_draft_kv_request()
         self._check_fp8_draft_kv_request()
+        if pp_stage_kv_balance_enabled() and not estimating_kv_cache:
+            self._warn_pp_stage_swa_balance_ignored(kv_cache_config)
         unified_layer_specs = None
         if self._should_unify_dflash_kv_cache():
             unified_layer_specs = self._build_unified_dflash_layer_specs(
@@ -2315,8 +2408,8 @@ class KvCacheCreator:
     def _pp_dflash_context_placement(self) -> bool:
         """Whether all DFlash draft KV layers go on the last pipeline stage.
 
-        Only on a stage of a pipeline-parallel DFlash context server, as the
-        model construction decided (``pp_dflash_context_enabled``): a
+        Opt-in (``TRTLLM_PP_DFLASH_CONTEXT=1``, or as the model construction
+        decided, ``pp_dflash_context_enabled``; a context server only): a
         disaggregated worker at pipeline_parallel_size > 1 whose drafter is
         DFlash on the TRTLLM attention backend. Only the last stage runs the
         drafter, so it holds all draft layers (global ids ``num_hidden_layers
@@ -2365,27 +2458,140 @@ class KvCacheCreator:
         ``draft_inclusive_pool_ratio`` derives instead, on every cache tier.
         Other stages, the estimation pass (no ``pool_ratio``) and every run
         without the placement keep ``kv_cache_config`` as given.
+
+        With ``TRTLLM_PP_STAGE_KV_BALANCE=1`` the sliding-window share of
+        every stage is sized against the reference stage of
+        ``_pp_stage_swa_reference_bytes`` rather than against the stage's own
+        sliding-window target layers, so a stage with more sliding-window
+        layers than the reference stage also gets a larger share. Every stage
+        logs one line with its own and the reference bytes per token.
         """
         if not self._pp_dflash_context_placement():
             return kv_cache_config
-        pool_ratio = draft_inclusive_pool_ratio(kv_cache_config.pool_ratio,
-                                                layer_specs, self._max_seq_len,
-                                                self._tokens_per_block)
+        reference = None
+        if (kv_cache_config.pool_ratio is not None
+                and pp_stage_kv_balance_enabled()):
+            reference, reason = self._pp_stage_swa_reference_bytes(
+                kv_cache_config, layer_specs)
+            if reference is None:
+                logger.warning(
+                    f"{PP_STAGE_KV_BALANCE_ENV}=1 is ignored on pipeline "
+                    f"stage {self._mapping.pp_rank}: {reason}.")
+        pool_ratio = draft_inclusive_pool_ratio(
+            kv_cache_config.pool_ratio,
+            layer_specs,
+            self._max_seq_len,
+            self._tokens_per_block,
+            reference_sliding_bytes=reference)
+        if reference is not None:
+            stage = stage_kv_bytes_per_token(layer_specs, self._max_seq_len)
+            change = ("kept" if pool_ratio is None else
+                      f"-> {[round(share, 6) for share in pool_ratio]}")
+            logger.info(
+                f"{PP_STAGE_KV_BALANCE_ENV}=1: pipeline stage "
+                f"{self._mapping.pp_rank} of {self._mapping.pp_size}: "
+                f"pool_ratio {list(kv_cache_config.pool_ratio)} {change} so "
+                "every stage keeps the reference sliding-window token split "
+                f"(sliding target {stage.sliding_target} B/token, sliding "
+                f"draft {stage.sliding_draft} B/token, reference {reference} "
+                "B/token).")
         if pool_ratio is None:
             return kv_cache_config
-        logger.info(
-            f"{self._unified_drafter_name()} on pipeline stage "
-            f"{self._mapping.pp_rank}: pool_ratio "
-            f"{list(kv_cache_config.pool_ratio)} -> "
-            f"{[round(share, 6) for share in pool_ratio]} so the draft KV "
-            "layers keep the configured token split.")
+        if reference is None:
+            logger.info(
+                f"{self._unified_drafter_name()} on pipeline stage "
+                f"{self._mapping.pp_rank}: pool_ratio "
+                f"{list(kv_cache_config.pool_ratio)} -> "
+                f"{[round(share, 6) for share in pool_ratio]} so the draft KV "
+                "layers keep the configured token split.")
         return kv_cache_config.model_copy(update={"pool_ratio": pool_ratio})
+
+    def _pp_stage_swa_balance_ignored_reason(
+            self, kv_cache_config: KvCacheConfig) -> Optional[str]:
+        """Why ``TRTLLM_PP_STAGE_KV_BALANCE=1`` cannot change this stage's split, or None.
+
+        The balance rescales a configured ``pool_ratio`` inside the DFlash
+        last-stage placement only (``_pp_dflash_stage_kv_cache_config``);
+        without either it changes nothing.
+        """
+        if not pp_dflash_context_enabled():
+            return f"{PP_DFLASH_CONTEXT_ENV}=1 is not set"
+        if not self._pp_dflash_context_placement():
+            return ("the DFlash last-stage placement does not apply (it needs "
+                    "a disaggregated worker at pipeline_parallel_size > 1 "
+                    "with a DFlash drafter on the TRTLLM attention backend)")
+        if not self._should_unify_dflash_kv_cache():
+            return ("the DFlash draft KV layers do not share the target's KV "
+                    "cache manager")
+        if kv_cache_config.pool_ratio is None:
+            return "kv_cache_config.pool_ratio is not set"
+        return None
+
+    def _warn_pp_stage_swa_balance_ignored(
+            self, kv_cache_config: KvCacheConfig) -> None:
+        """Warn once per stage when ``TRTLLM_PP_STAGE_KV_BALANCE=1`` is set
+        but misses a precondition.
+
+        Called outside the estimation pass only: that pass legitimately runs
+        without a ``pool_ratio``.
+        """
+        if getattr(self, "_pp_stage_swa_balance_warned", False):
+            return
+        reason = self._pp_stage_swa_balance_ignored_reason(kv_cache_config)
+        if reason is None:
+            return
+        self._pp_stage_swa_balance_warned = True
+        logger.warning(
+            f"{PP_STAGE_KV_BALANCE_ENV}=1 is ignored on pipeline stage "
+            f"{self._mapping.pp_rank} of {self._mapping.pp_size}: {reason}.")
+
+    def _pp_stage_swa_reference_bytes(
+            self, kv_cache_config: KvCacheConfig,
+            layer_specs: Sequence[KVCacheLayerSpec]
+    ) -> Tuple[Optional[int], str]:
+        """The reference sliding-window bytes per token of every stage, or why not.
+
+        Builds the target layer specs of every pipeline stage with the
+        partition rule of ``Mapping.pp_layers`` and the windows this stage's
+        own specs come from, and returns ``min_stage_sliding_target_bytes`` of
+        them. The inputs are the model config, the KV cache config and the
+        mapping, which every rank shares, so every rank derives the same
+        reference, or every rank ``None``, without an exchange.
+
+        Returns ``(reference, "")``, or ``(None, reason)``.
+        """
+        num_layers = int(self._model_engine.model.model_config.
+                         pretrained_config.num_hidden_layers)
+        mapping = self._mapping
+        try:
+            stage_ids = pp_stage_layer_ids(num_layers, mapping.pp_size,
+                                           mapping.pp_partition)
+        except ValueError as error:
+            return None, str(error)
+        stages = [
+            self._unified_dflash_target_layer_specs(kv_cache_config, ids)
+            for ids in stage_ids
+        ]
+        own = [
+            layer for layer in layer_specs
+            if layer.owner is KVCacheLayerOwner.TARGET
+        ]
+        if own != stages[mapping.pp_rank]:
+            return None, ("this stage's target layer specs differ from the "
+                          "ones the partition rule gives it")
+        reference = min_stage_sliding_target_bytes(stages, self._max_seq_len,
+                                                   self._tokens_per_block)
+        if reference is None:
+            return None, ("not every stage has sliding-window target layers "
+                          "of one common life cycle")
+        return reference, ""
 
     def _pp_dflash_draft_window(
             self, kv_cache_config: KvCacheConfig) -> Optional[int]:
         """The drafter's attention window under the last-stage placement, or None.
 
-        Under the last-stage placement the context server writes only the drafter context
+        Under the last-stage placement (``TRTLLM_PP_DFLASH_CONTEXT=1``, see
+        ``_pp_dflash_context_placement``) the context server writes only the drafter context
         a generation server can read: the rows of this window below each prompt's end, plus
         the reuse rewind and one block (``KVCacheManagerV2.enable_draft_context_window``).
         None when a draft layer attends the whole sequence: then every row is read and written.
@@ -2555,20 +2761,19 @@ class KvCacheCreator:
                 roles.append(Role.VALUE_BLOCK_SCALE)
         return tuple(roles)
 
-    def _build_unified_dflash_layer_specs(
-            self,
-            kv_cache_config: KvCacheConfig) -> tuple[KVCacheLayerSpec, ...]:
-        """Build the rank-local target+DFlash storage layout used by cost and allocation."""
-        if not self._should_unify_dflash_kv_cache():
-            return ()
+    def _unified_dflash_target_layer_specs(
+            self, kv_cache_config: KvCacheConfig,
+            layer_ids: Sequence[int]) -> List[KVCacheLayerSpec]:
+        """Target KV layer specs of the global layers ``layer_ids``, in order.
 
+        ``_build_unified_dflash_layer_specs`` builds this rank's target layers
+        with it; ``_pp_stage_swa_reference_bytes`` builds every stage's.
+        """
         target_model_config = self._model_engine.model.model_config
-        target_config = target_model_config.pretrained_config
-        target_layers = int(target_config.num_hidden_layers)
-        target_local_ids = list(self._mapping.pp_layers(target_layers))
         target_heads, target_head_dim, target_dtype, target_k_only = (
             self._dflash_kv_layout(target_model_config,
                                    self._model_engine.dtype))
+        target_local_ids = list(layer_ids)
         target_window_config = kv_cache_config.max_attention_window
         if target_window_config is None:
             target_window_config = _derive_v2_layer_type_attention_windows(
@@ -2582,6 +2787,33 @@ class KvCacheCreator:
             self._max_seq_len,
             target_local_ids,
         )
+        return [
+            KVCacheLayerSpec(
+                global_layer_id=layer_id,
+                owner=KVCacheLayerOwner.TARGET,
+                dtype=target_dtype,
+                num_kv_heads=target_heads,
+                head_dim=target_head_dim,
+                buffer_roles=self._layer_spec_roles(target_dtype,
+                                                    k_only=target_k_only),
+                sliding_window_size=window,
+            ) for layer_id, window in zip(target_local_ids, target_windows)
+        ]
+
+    def _build_unified_dflash_layer_specs(
+            self,
+            kv_cache_config: KvCacheConfig) -> tuple[KVCacheLayerSpec, ...]:
+        """Build the rank-local target+DFlash storage layout used by cost and allocation."""
+        if not self._should_unify_dflash_kv_cache():
+            return ()
+
+        target_model_config = self._model_engine.model.model_config
+        target_layers = int(
+            target_model_config.pretrained_config.num_hidden_layers)
+        target_dtype = self._dflash_kv_layout(target_model_config,
+                                              self._model_engine.dtype)[2]
+        specs = self._unified_dflash_target_layer_specs(
+            kv_cache_config, self._mapping.pp_layers(target_layers))
 
         draft_model_config = self._get_draft_kv_model_config()
         draft_config = draft_model_config.pretrained_config
@@ -2600,18 +2832,6 @@ class KvCacheCreator:
             draft_local_ids,
         )
 
-        specs = [
-            KVCacheLayerSpec(
-                global_layer_id=layer_id,
-                owner=KVCacheLayerOwner.TARGET,
-                dtype=target_dtype,
-                num_kv_heads=target_heads,
-                head_dim=target_head_dim,
-                buffer_roles=self._layer_spec_roles(target_dtype,
-                                                    k_only=target_k_only),
-                sliding_window_size=window,
-            ) for layer_id, window in zip(target_local_ids, target_windows)
-        ]
         specs.extend(
             KVCacheLayerSpec(
                 global_layer_id=target_layers + layer_id,

@@ -73,7 +73,10 @@ from tensorrt_llm._torch.speculative import (
     restore_attn_metadata_after_draft_replay,
 )
 from tensorrt_llm._torch.speculative.block_verification import poll_block_verification_stats
-from tensorrt_llm._torch.speculative.interface import INVALID_PROMPT_LOOKAHEAD_TOKEN
+from tensorrt_llm._torch.speculative.interface import (
+    INVALID_PROMPT_LOOKAHEAD_TOKEN,
+    spec_skip_greedy_graphs,
+)
 from tensorrt_llm._torch.speculative.spec_sampler_base import SampleStateTensorsSpec
 from tensorrt_llm._torch.speculative.utils import get_static_draft_len, resolve_draft_len
 from tensorrt_llm._torch.utils import (
@@ -2039,7 +2042,15 @@ class DecoderRunner(ScheduledModelRunner):
             pinned_tier = sample_type or SampleType.FULL
             self.cuda_graph_runner.set_capture_sample_type(pinned_tier)
             try:
-                for bs, draft_len in graphs_to_capture:
+                # One pass per all-to-all layout with own-size attention-DP
+                # graphs (adp_own_graph.py); a single unpinned pass otherwise.
+                capture_shapes = [
+                    (layout, bs, draft_len)
+                    for layout in self.cuda_graph_runner.capture_adp_layouts()
+                    for bs, draft_len in graphs_to_capture
+                    if not layout or bs <= layout
+                ]
+                for layout, bs, draft_len in capture_shapes:
                     if bs > self._config.max_batch_size:
                         continue
 
@@ -2067,6 +2078,7 @@ class DecoderRunner(ScheduledModelRunner):
                                 f"Run generation-only CUDA graph {operation} ({label}) "
                                 f"for batch size={bs}, draft_len={draft_len}, "
                                 f"max_seq_len={max_seq_len}"
+                                + ("" if layout is None else f", all-to-all layout={layout}")
                             )
                             enable_spec_decode = draft_len > 0 or (
                                 self._config.spec_config is not None
@@ -2078,12 +2090,13 @@ class DecoderRunner(ScheduledModelRunner):
                                 enable_spec_decode=enable_spec_decode,
                                 runtime_draft_len=draft_len,
                             )
-                            self._forward_warmup(
-                                batch,
-                                resource_manager,
-                                enable_spec_decode=enable_spec_decode,
-                                runtime_draft_len=draft_len,
-                            )
+                            with self.cuda_graph_runner.capture_adp_layout(layout):
+                                self._forward_warmup(
+                                    batch,
+                                    resource_manager,
+                                    enable_spec_decode=enable_spec_decode,
+                                    runtime_draft_len=draft_len,
+                                )
                             torch.cuda.synchronize()
             finally:
                 self._force_lora_graph_for_capture = None
@@ -2137,7 +2150,11 @@ class DecoderRunner(ScheduledModelRunner):
             #
             # Dummy warmup requests carry no sampling params, so the greedy pass
             # needs no override while the advanced one has to force the flag.
-            _capture_variant("greedy")
+            # Under TRTLLM_SPEC_SKIP_GREEDY_GRAPHS every batch resolves to the
+            # advanced variant (SpecMetadata._scan_one_model_sampling), so the
+            # greedy graphs could never be replayed and are not captured.
+            if not spec_skip_greedy_graphs():
+                _capture_variant("greedy")
             _capture_variant("advanced sampling", force_non_greedy=True)
         else:
             # TorchSampler branch: FULL carries no sampling in the graph and is
@@ -4297,6 +4314,11 @@ class DecoderRunner(ScheduledModelRunner):
                 final_position_ids = self.position_ids_cuda[:virtual_num_tokens].unsqueeze(0)
 
         if self._config.enable_attention_dp:
+            # An own-size attention-DP graph runs on its all-to-all layout's
+            # counts (adp_own_graph.py); every other step keeps the gathered ones.
+            attn_all_rank_num_tokens = self.cuda_graph_runner.adp_all_rank_num_tokens(
+                attn_metadata, attn_all_rank_num_tokens, self.mapping.tp_rank
+            )
             attn_metadata.all_rank_num_tokens = attn_all_rank_num_tokens
 
         # Prepare inputs

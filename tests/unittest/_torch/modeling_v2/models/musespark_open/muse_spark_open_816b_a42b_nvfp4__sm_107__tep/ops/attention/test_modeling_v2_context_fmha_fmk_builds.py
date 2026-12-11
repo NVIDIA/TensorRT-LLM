@@ -5,6 +5,8 @@
 Host (any machine):
   - the op's environment knobs (``MUSESPARK_OPEN_FMK_EARLY_QK``, ``MUSESPARK_OPEN_FMK_EXP_F16X2``)
     are read once at import, only ``"1"`` turns a build on, and both default off;
+  - ``MUSESPARK_OPEN_FMK_FAST=1`` selects the fast build's defaults (pair-shared S, lazy rescale,
+    its opt level), other values and the switches it replaces raise at import;
   - the kernel object refuses the combinations it does not build.
 
 sm107:
@@ -78,6 +80,54 @@ def test_knobs_read_at_import(env, early, f16):
         [sys.executable, "-c", code], env=child_env, capture_output=True, text=True, check=True
     )
     assert out.stdout.split()[-2:] == [str(int(early)), str(int(f16))]
+
+
+def _import_defaults(env):
+    child_env = {
+        k: v for k, v in os.environ.items() if k != fmk.FAST_ENV and k not in fmk.RETIRED_ENVS
+    }
+    child_env.update(env)
+    code = textwrap.dedent(
+        f"""
+        import importlib
+        m = importlib.import_module({OP!r})
+        print(repr((m.PAIR_S, m.LAZY_TAU, m.OPT_LEVEL, m.QK_FIRST, m.P_STORE_SPLIT, m.POLY_EXP)))
+        """
+    )
+    return subprocess.run(
+        [sys.executable, "-c", code], env=child_env, capture_output=True, text=True
+    )
+
+
+@pytest.mark.parametrize(
+    "value, defaults",
+    [
+        ("", "(False, 0.0, None, 0, 1, 0)"),
+        ("0", "(False, 0.0, None, 0, 1, 0)"),
+        ("1", "(True, 0.75, 3, 0, 1, 0)"),
+    ],
+)
+def test_fast_knob_selects_the_fast_build_defaults(value, defaults):
+    out = _import_defaults({fmk.FAST_ENV: value})
+    assert out.returncode == 0, out.stderr
+    assert out.stdout.strip().splitlines()[-1] == defaults
+
+
+@pytest.mark.parametrize(
+    "env, error",
+    [
+        ({fmk.FAST_ENV: "yes"}, "ValueError: MUSESPARK_OPEN_FMK_FAST must be 0 or 1"),
+        (
+            {"MUSESPARK_OPEN_FMK_PAIR_S": "1"},
+            "RetiredEnvError: context FMHA (fmk): retired environment variables are set: "
+            "MUSESPARK_OPEN_FMK_PAIR_S is retired: use MUSESPARK_OPEN_FMK_FAST=1",
+        ),
+    ],
+)
+def test_fast_knob_refuses_other_values_and_retired_switches(env, error):
+    out = _import_defaults(env)
+    assert out.returncode != 0
+    assert error in out.stderr
 
 
 def test_kernel_refuses_unbuilt_combinations():

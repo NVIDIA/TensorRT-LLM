@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2020-2024, NVIDIA CORPORATION.  All rights reserved.
+ * Copyright (c) 2020-2026, NVIDIA CORPORATION.  All rights reserved.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -32,6 +32,26 @@ namespace kernels
 {
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
+
+// Full-attention decode KV splits of the trtllm-gen generation FMHA (opt-in, TRTLLM_GEN_XQA_DECODE_SM_SCALE).
+// The kernel splits each sequence's KV over at most smCount / (batch x kvHeads x ctasQ) CTAs. Once
+// batch x kvHeads reaches the SM count (an attention-DP rank keeps every KV head) each sequence gets one CTA, so
+// a launch lasts as long as one CTA streaming the longest context. Reporting k x the SM count gives every
+// sequence ~k x more KV splits, run in k waves.
+inline constexpr int kTrtllmGenDecodeSmScaleMax = 8;
+// "auto" picks ceil(kTrtllmGenDecodeCtasPerSeq x batch x sqrt(kvHeads) / smCount) CTAs' worth of SMs.
+inline constexpr int kTrtllmGenDecodeCtasPerSeq = 36;
+// The partial softmax stats (2 floats) and the 16-bit partial O of every row of every CTA are carved from the
+// XQA scratch; a generation CTA holds at most this many query rows.
+inline constexpr size_t kTrtllmGenDecodeSplitRowsPerCta = 256;
+
+// k for one trtllm-gen generation launch: 1 (the real SM count) unless the knob is set, the layer's window does
+// not bound the KV (full attention), and the launch is not sparse or cross attention.
+int trtllmGenDecodeSmScale(int envSmScale, int batchSize, int numKvHeads, int multiProcessorCount,
+    int attentionWindowSize, int maxSeqLenKv, bool isSparseOrCross);
+
+// Scratch bytes the split partials of kTrtllmGenDecodeSmScaleMax x multiProcessorCount CTAs need.
+size_t trtllmGenDecodeSplitScratchSize(int multiProcessorCount, int headSizeV);
 
 struct XqaFixedParams
 {
@@ -106,6 +126,10 @@ private:
     bool mUseTllmGen;
     // The multi-processor count.
     int mMultiProcessorCount;
+    // TRTLLM_GEN_XQA_DECODE_SM_SCALE as parsed by getEnvTrtllmGenXqaDecodeSmScale (1 = off, -1 = auto).
+    int mDecodeSmScaleEnv;
+    // Whether the first split decode launch has been logged.
+    bool mDecodeSmScaleLogged{false};
     // Runner for decoder XQA kernels (for SM <= 90)
     UniqPtrWNullCopy<DecoderXQARunner> mDecoderXqaRunner;
     // Runner for trtllm-gen XQA kernels (for SM == 100)

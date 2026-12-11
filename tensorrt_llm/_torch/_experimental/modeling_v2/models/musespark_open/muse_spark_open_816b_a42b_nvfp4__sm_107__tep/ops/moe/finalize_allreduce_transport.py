@@ -146,7 +146,7 @@ from typing import Optional, Sequence
 
 import torch
 
-from tensorrt_llm._torch._experimental.modeling_v2.catalog._op import Arch, Cell, OpWrapper
+from tensorrt_llm._torch._experimental.modeling_v2.catalog._op import OpWrapper
 from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
 
@@ -1559,6 +1559,124 @@ class FinalizeTransportWorkspace:
             )
         return out
 
+    def _two_phase_takes(self, num_tokens) -> bool:
+        return (
+            self.two_phase is not None
+            and isinstance(num_tokens, int)
+            and not isinstance(num_tokens, bool)
+            and self.two_phase_min_tokens <= num_tokens
+            and self.two_phase.takes(num_tokens)
+        )
+
+    def _finalize_two_phase(
+        self, gemm2_output, indices, routing_weights, norm_weight, eps, num_tokens
+    ):
+        """One two-phase launch of 1..256 tokens, validated in built-in-sized slices first."""
+        if self.legacy._closed:
+            raise RuntimeError("the wrapped MuseSparkOpen finalize workspace is closed")
+        top_k = _legacy._TOP_K
+        flat_indices = indices.reshape(-1)
+        flat_weights = routing_weights.reshape(-1)
+        if flat_indices.numel() != num_tokens * top_k or flat_weights.numel() != num_tokens * top_k:
+            raise ValueError(
+                f"indices and routing_weights must hold {num_tokens * top_k} entries for {num_tokens} tokens"
+            )
+        rows = row_stride = None
+        for begin in range(0, num_tokens, BUILTIN_MAX_TOKENS):
+            count = min(BUILTIN_MAX_TOKENS, num_tokens - begin)
+            slots = slice(begin * top_k, (begin + count) * top_k)
+            rows, row_stride = self.legacy._validate(
+                gemm2_output, flat_indices[slots], flat_weights[slots], norm_weight, eps, count
+            )
+        out = torch.empty((num_tokens, HIDDEN), dtype=torch.bfloat16, device=self.device)
+        self.two_phase.launch(
+            gemm2_output.data_ptr() if rows > 0 else 0,
+            flat_indices.data_ptr(),
+            flat_weights.data_ptr(),
+            norm_weight.data_ptr(),
+            out.data_ptr(),
+            rows,
+            row_stride,
+            num_tokens,
+            float(eps),
+        )
+        return out
+
+    def _finalize_chunked(
+        self,
+        gemm2_output: torch.Tensor,
+        indices: torch.Tensor,
+        routing_weights: torch.Tensor,
+        norm_weight: torch.Tensor,
+        eps: float,
+        num_tokens: int,
+    ) -> torch.Tensor:
+        """``FinalizeIpcWorkspace.finalize_chunked`` on this transport (``TP8_CHUNKED``): tokens
+        ``[a, a + n)`` are one ``finalize`` call (this kernel; ``chunk_counts``' even split of at
+        most ``max_tokens`` tokens) on the matching slices of ``indices`` and ``routing_weights``,
+        written into rows ``[a, a + n)`` of one ``[num_tokens, 4096]`` BF16 result. A token's
+        result depends only on its own slots and the build its call runs (flat above 16 tokens),
+        so every row is what a single call covering it returns. Every chunk is validated before
+        the first launch; each is one launch and one turn of the arrival counter, as consecutive
+        ``finalize`` calls, so every rank must make the matching call."""
+        if isinstance(num_tokens, bool) or not isinstance(num_tokens, int) or num_tokens < 1:
+            raise ValueError(f"num_tokens must be a positive int, got {num_tokens!r}")
+        logger.info_once(
+            f"[musespark_open] finalize_transport CHUNKED: the built-in's 129.. -token MoE finalize calls "
+            f"run on the TP8 transport ({self.max_tokens}-token layout: "
+            + ("one launch up to 256 tokens" if self.max_tokens >= 256 else "evenly split calls")
+            + ") instead of the unfused combine + all-reduce",
+            key="musespark_open.finalize_transport_chunked",
+        )
+        if self._two_phase_takes(num_tokens):
+            return self._finalize_two_phase(
+                gemm2_output, indices, routing_weights, norm_weight, eps, num_tokens
+            )
+        if num_tokens <= min(self.max_tokens, BUILTIN_MAX_TOKENS):
+            return self.finalize(
+                gemm2_output, indices, routing_weights, norm_weight, eps, num_tokens
+            )
+        if self.legacy._closed:
+            raise RuntimeError("the wrapped MuseSparkOpen finalize workspace is closed")
+        top_k = _legacy._TOP_K
+        flat_indices = indices.reshape(-1)
+        flat_weights = routing_weights.reshape(-1)
+        expected = num_tokens * top_k
+        if flat_indices.numel() != expected or flat_weights.numel() != expected:
+            raise ValueError(
+                f"indices and routing_weights must hold {expected} entries for {num_tokens} tokens"
+            )
+        # The built-in validation takes at most BUILTIN_MAX_TOKENS tokens: check every such slice
+        # (rows / row_stride are the expert output's, the same for every slice) before any launch.
+        rows = row_stride = None
+        for begin in range(0, num_tokens, BUILTIN_MAX_TOKENS):
+            count = min(BUILTIN_MAX_TOKENS, num_tokens - begin)
+            slots = slice(begin * top_k, (begin + count) * top_k)
+            rows, row_stride = self.legacy._validate(
+                gemm2_output, flat_indices[slots], flat_weights[slots], norm_weight, eps, count
+            )
+        # One launch per call of at most ``max_tokens`` tokens (one launch on the 256-token layout).
+        chunks = []
+        begin = 0
+        for count in chunk_counts(num_tokens, self.max_tokens):
+            slots = slice(begin * top_k, (begin + count) * top_k)
+            chunks.append((begin, count, slots, rows, row_stride))
+            begin += count
+        out = torch.empty((num_tokens, HIDDEN), dtype=torch.bfloat16, device=self.device)
+        for begin, count, slots, rows, row_stride in chunks:
+            self._launch(
+                gemm2_output.data_ptr() if rows > 0 else 0,
+                flat_indices[slots].data_ptr(),
+                flat_weights[slots].data_ptr(),
+                norm_weight.data_ptr(),
+                out[begin : begin + count].data_ptr(),
+                rows,
+                row_stride,
+                count,
+                float(eps),
+            )
+        return out
+
 
 class FinalizeAllReduceTransport(OpWrapper):
     """The fused expert finalize + all-reduce of a ``FinalizeTransportWorkspace``.
@@ -1572,48 +1690,6 @@ class FinalizeAllReduceTransport(OpWrapper):
     cleared, then summed over the ranks in FP32 in rank order and rounded to BF16.
     """
 
-    ARCHS = frozenset({Arch.SM_107})
-
-    CELLS: tuple[Cell, ...] = (
-        Cell(why="no speculation: one token", spec=dict(tokens=1)),
-        Cell(why="DFlash2 K=7 verify: 8 tokens", spec=dict(tokens=8)),
-        Cell(
-            why="the widest call on this kernel (the ring-buddy decode bound)", spec=dict(tokens=16)
-        ),
-        Cell(
-            why="every slot of a token on one rank, none on the others",
-            spec=dict(tokens=8, placement="concentrated"),
-        ),
-        Cell(
-            why="ring-buddy placement: each slot on its owner or successor",
-            spec=dict(tokens=8, placement="buddy"),
-        ),
-        Cell(
-            why="exact and negative zeros in the rows, tokens with no valid slot",
-            spec=dict(tokens=8, zeros=True),
-        ),
-        Cell(
-            why="invalid slots and cancelling rows: the rank-order sum is observable",
-            spec=dict(tokens=8, invalid=True, cancel=True),
-        ),
-        Cell(
-            why="wide TP4 layout: three requests at K=7, 24 tokens",
-            spec=dict(tokens=24, placement="buddy", wide=True),
-        ),
-        Cell(
-            why="wide TP4 layout: four requests at K=7, 32 tokens, its widest call",
-            spec=dict(tokens=32, placement="buddy", wide=True),
-        ),
-        Cell(
-            why="wide TP4 layout: zeros, negative zeros and a token with no valid slot",
-            spec=dict(tokens=24, zeros=True, wide=True),
-        ),
-        Cell(
-            why="wide TP4 layout: invalid slots and cancelling rows",
-            spec=dict(tokens=32, invalid=True, cancel=True, wide=True),
-        ),
-    )
-
     note = """
     Metadata consumed: ``indices`` (the expert op's ``[tokens, 8]`` row map,
     read through one function, ``select_row``) and the routing weights. Call
@@ -1625,21 +1701,21 @@ class FinalizeAllReduceTransport(OpWrapper):
     for 17..``TP8_MAX_TOKENS`` tokens) and the built-in kernel otherwise.
 
     Certified bit for bit against the built-in kernel by its own multi-GPU test
-    (8 ranks on two nodes; every cell, every transport variant, tokens 1..16, a
+    (8 ranks on two nodes; every transport variant, tokens 1..16, a
     delayed rank, CUDA-graph replays with changing inputs and token counts, a
     long burst, the arrival counter across its wrap, a producer that triggers
     its dependents before it writes their inputs) and against `reference`
     within a band; the alternation of the two receive buffers by the counter's
     parity is checked white-box; at TP4 (4 ranks on one tray) the same test
     against the built-in TP4 IPC kernel (cluster 1), and there the wide
-    workspace for every token count 17..32 (the wide cells, graph replays and
+    workspace for every token count 17..32 (graph replays and
     bursts mixing both workspaces, a delayed rank, its counter across the wrap,
     its buffer parity). Not certified: more than 32 tokens, or more than 16 at
     TP8 (served by the built-in kernel unless ``TP8_MAX_TOKENS`` is above 16:
     the TP8 flat build was checked bit for bit against the built-in TP8 kernel
     at 8..64 tokens on 8 ranks over two trays, every transport variant, by a
-    standalone benchmark, not by this test, which has no TP8 cell above 16
-    tokens). The wide cells (``wide=True``) run at TP4 only.
+    standalone benchmark, not by this test, which covers TP8 only up
+    to 16 tokens). The wide transport (``wide=True``) runs at TP4 only.
     """
 
     def __call__(

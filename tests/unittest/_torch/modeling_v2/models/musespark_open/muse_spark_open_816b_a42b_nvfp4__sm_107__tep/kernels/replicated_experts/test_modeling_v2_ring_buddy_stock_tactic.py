@@ -132,7 +132,16 @@ def _load() -> types.ModuleType:
     moe.ring_buddy_assign = assign
     ops.moe = moe
     dispatch = _module(f"{_PACKAGE}.dispatch")
-    package = _package(_PACKAGE, dispatch=dispatch, ops=ops)
+    # ring_buddy's die-local stacks (``from . import die_local``): off, as with its knob unset.
+    die_local = _module(
+        f"{_PACKAGE}.kernels.replicated_experts.die_local",
+        SHADOW=False,
+        NAMES=(),
+        enabled_for=lambda name: False,
+    )
+    replicated = _package(f"{_PACKAGE}.kernels.replicated_experts", die_local=die_local)
+    kernels = _package(f"{_PACKAGE}.kernels", replicated_experts=replicated)
+    package = _package(_PACKAGE, dispatch=dispatch, ops=ops, kernels=kernels)
     stubs = {
         "torch": _module(
             "torch",
@@ -153,6 +162,9 @@ def _load() -> types.ModuleType:
         moe.__name__: moe,
         prerouted.__name__: prerouted,
         assign.__name__: assign,
+        kernels.__name__: kernels,
+        replicated.__name__: replicated,
+        die_local.__name__: die_local,
     }
     saved = {name: sys.modules.get(name) for name in stubs}
     sys.modules.update(stubs)
@@ -293,6 +305,15 @@ def env(ring_buddy, monkeypatch):
             prepare_dummy_topk_and_hook=prepare_dummy_topk_and_hook,
         ),
     )
+    # _stock_tactic's lazy ``from ...ops.moe import decode_expert_tactics``: no pinned tactic, as with
+    # MUSESPARK_OPEN_TEP8_EXPERT_PIN unset.
+    tactics = _module(
+        f"{_PACKAGE}.ops.moe.decode_expert_tactics", tep8_pin_tactic=lambda *args, **kwargs: None
+    )
+    moe = _package(f"{_PACKAGE}.ops.moe", decode_expert_tactics=tactics)
+    ops = _package(f"{_PACKAGE}.ops", moe=moe)
+    for module in (_package(_PACKAGE, ops=ops), ops, moe, tactics):
+        monkeypatch.setitem(sys.modules, module.__name__, module)
     monkeypatch.setattr(ring_buddy, "_prerouted_ext", lambda tag="tep4": ext)
     monkeypatch.setattr(ring_buddy, "_prerouted_state", {})
     monkeypatch.setattr(ring_buddy, "logger", log)

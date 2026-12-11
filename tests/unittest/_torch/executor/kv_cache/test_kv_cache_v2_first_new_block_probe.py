@@ -76,7 +76,7 @@ def make_stub_manager(
     mgr.impl.probe_first_new_block_key.return_value = b"probed-block-key"
     mgr.impl.create_kv_cache.return_value = Mock(num_committed_tokens=0, beam_width=1)
     # Resume touches real CUDA state; the token marshalling is already done.
-    mgr._resume_and_restore = lambda req_id, kv_cache: True
+    mgr._resume_and_restore = lambda req_id, kv_cache, cuda_stream=None: True
     return mgr
 
 

@@ -151,7 +151,7 @@ def test_the_ceiling_knob():
 
 
 _PHASE_1 = """\
-        if not success and self._prepared_ahead:
+        if not success and getattr(self, "_prepared_ahead", None):
             # Caches prepared ahead of admission give their pages back before
             # any running request is evicted for them.
             self._release_prepared_ahead()

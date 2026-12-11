@@ -1225,7 +1225,7 @@ class TestNonBlockingStreams:
 
 
 # --------------------------------------------------------------------------- #
-# Exact per-writer layout for an uneven PP fan-in (the equal split refuses it)
+# Exact per-writer layout for an uneven PP fan-in (TRTLLM_KV_BOUNCE_PP_UNEVEN_FANIN)
 # --------------------------------------------------------------------------- #
 # A 62-layer model split 15/16/16/15 over 4 context PP stages, read by one generation rank. Each
 # stage holds 4 full-attention layers and 11/12/12/11 sliding-window layers, so the two layer
@@ -1556,12 +1556,16 @@ class TestPPFanInExactReserve:
             assert np.array_equal(mem[d : d + p.size], p), hex(d)
         assert t._recv_alloc.released  # settled after the scatter
 
-    def test_receiver_dispatch_publishes_exact_layout(self, monkeypatch):
+    @pytest.mark.parametrize("enabled", [False, True, None])
+    def test_receiver_dispatch_publishes_exact_layout(self, monkeypatch, enabled):
         """Receiver.dispatch_task with a 15/16/16/15 PP fan-in.
 
-        The equal split refuses it, so each stage gets its own base and capacity.
+        Off (knob set otherwise) keeps the per-fragment path and the legacy message; on (knob 1)
+        sends each stage its own base and capacity, and so does unset (None), since the equal
+        split refuses this fan-in.
         """
         tfr = pytest.importorskip("tensorrt_llm._torch.disaggregation.native.transfer")
+        monkeypatch.setattr(tfr, "KV_BOUNCE_PP_UNEVEN_FANIN", enabled)
         pt = _pp_page_table(8192)
         t = _make_transport(monkeypatch, block_bytes_per_group=btr.block_bytes_per_group(pt))
         overlap = SimpleNamespace(
@@ -1619,6 +1623,11 @@ class TestPPFanInExactReserve:
         rx.dispatch_task(task)
         assert [ep for ep, _ in sent] == ["ep0", "ep1", "ep2", "ep3"]
         infos = [tfr.RecvReqInfo.from_bytes(payload) for _, payload in sent]
+        if enabled is False:
+            assert t._recv_alloc.reserved_sizes == []  # uneven split refused, as before
+            assert all(i.bounce_dst_base is None and i.bounce_dst_capacity is None for i in infos)
+            assert len({payload for _, payload in sent}) == 1  # one shared legacy message
+            return
         sizes = [5 * 4 * 16384 + 2 * n * 16384 for n in (11, 12, 12, 11)]
         assert [i.bounce_dst_capacity for i in infos] == sizes
         assert [i.bounce_dst_base - 0x100000 for i in infos] == [sum(sizes[:k]) for k in range(4)]

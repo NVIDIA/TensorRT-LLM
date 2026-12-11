@@ -123,6 +123,17 @@ def install_loaded_features(
         _tp_agreement.agreed_install(
             mapping, owner_island.materialize, refusals=(RuntimeError, ValueError)
         )
+    if plan.enabled("early_route_tables"):
+        from .kernels.early_route_tables import route as _early_route_tables
+
+        # After the expert paths above: it hooks the layers' routing, MoE preparation and op
+        # backend, not their expert forwards. Its refusals (no table or prerouted op in this
+        # build, no NVFP4 64-expert window) are agreed over the TP group.
+        min_rows = plan.param("early_route_tables", "MIN_ROWS")
+        max_rows = plan.param("early_route_tables", "MAX_ROWS")
+        _tp_agreement.agreed_install(
+            mapping, lambda: _early_route_tables.install(text_model, min_rows, max_rows)
+        )
     if plan.enabled("prefill_cutedsl_experts"):
         from .kernels.prefill_cutedsl_experts import install as _prefill_cutedsl
 

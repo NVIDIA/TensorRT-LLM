@@ -271,3 +271,51 @@ def run_fixed(
         tune_max_num_tokens=tune_max_num_tokens,
     )
     return runner(inputs, tactic=tactic)
+
+
+#: The ``tep8_expert_pin`` knob (``MUSESPARK_OPEN_TEP8_EXPERT_PIN=1``; default off): the TEP8 prerouted
+#: two-window (64-expert) NVFP4 expert call pins the config a tactic sweep measured fastest at these decode
+#: row counts (every valid config bitwise to the served cubins; interleaved verify
+#: PASS at 24 / 48 / 64 / 72 / 128 / 160 / 192 rows), on the SAME token tile as the prerouted tables
+#: (``ring_buddy._prerouted_tile``). Other rows keep the stock config (autotuner cache or the runner default).
+TEP8_PIN_WINDOW = 64
+SM107_TEP8_PINS: Dict[int, Tuple[int, int]] = {
+    24: (8, 323),
+    48: (8, 279),
+    64: (8, 279),
+    72: (16, 202),
+    128: (16, 138),
+    160: (32, 234),
+    192: (32, 232),
+}
+
+
+def _tep8_pin_enabled() -> bool:
+    import os
+
+    return os.environ.get("MUSESPARK_OPEN_TEP8_EXPERT_PIN", "0").strip() == "1"
+
+
+def tep8_pin_tactic(
+    device: torch.device,
+    act_type: int,
+    top_k: int,
+    hidden: int,
+    intermediate: int,
+    window: int,
+    rows: int,
+    tile: int,
+) -> Optional[Tuple[int, int]]:
+    """The pinned ``(tile_n, config)`` of a TEP8 prerouted two-window call, or None (the stock config):
+    knob on, sm107, the SwiGLU expert, the 64-expert window, a listed row count whose pinned tile is
+    the tables tile, and a valid config of the calls shape."""
+    if not _tep8_pin_enabled() or act_type != 0 or window != TEP8_PIN_WINDOW:
+        return None
+    pin = SM107_TEP8_PINS.get(int(rows))
+    if pin is None or pin[0] != int(tile):
+        return None
+    if tuple(torch.cuda.get_device_capability(device)) != (10, 7):
+        return None
+    if tuple(pin) not in _valid(act_type, top_k, hidden, intermediate, window, rows):
+        return None
+    return tuple(pin)

@@ -90,6 +90,19 @@ def adopt_drafter(shell, plan: "_dispatch.Plan") -> None:
                 else {}
             ),
         )
+    if plan.enabled("drafter_gemm_pin"):
+        # The drafter GEMMs of the ROWS decode row counts on pinned cuBLASLt algorithms (same
+        # bits). After drafter_fixed_gemms: the pins attach to the methods and projections it
+        # installed. Its refusals (device, library version, algorithm not listed or not
+        # runnable) are agreed over the TP group.
+        from . import dispatch as _tp_agreement
+        from .kernels.drafter_gemm_pin import pin as _drafter_gemm_pin
+
+        pin_rows = tuple(plan.param("drafter_gemm_pin", "ROWS"))
+        _tp_agreement.agreed_install(
+            shell._mapping,
+            lambda: _drafter_gemm_pin.install(getattr(shell.llm, "draft_model", None), pin_rows),
+        )
     if plan.enabled("context_kv_fork"):
         # Derives from the class draft_head / fused_accept left the worker with;
         # verify_fold then composes on top of it.

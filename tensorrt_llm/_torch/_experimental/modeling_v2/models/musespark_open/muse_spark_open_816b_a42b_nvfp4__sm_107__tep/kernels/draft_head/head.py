@@ -388,7 +388,14 @@ class ShardDraftLogitsProcessor(nn.Module):
                 # The selector fork of the PDL chain (drafter_pdl_chain/chain.py): the
                 # selector's projection of these rows on a side stream, under the LM-head GEMM.
                 fork.launch(hidden_states)
-            out = lm_head.apply_linear(hidden_states, lm_head.bias)
+            out = None
+            pins = self.__dict__.get("_drafter_gemm_pins")
+            if pins is not None and lm_head is self.__dict__.get("_drafter_gemm_pin_head"):
+                # drafter_gemm_pin: the shard GEMM of a pinned row count on its pinned algorithm
+                # (F.linear's bits); every other call is the head's own GEMM.
+                out = pins.run(hidden_states, lm_head.weight)
+            if out is None:
+                out = lm_head.apply_linear(hidden_states, lm_head.bias)
             self.__dict__[SHARD_ATTR] = weakref.ref(out)
             return out
         return self.inner(hidden_states, lm_head, attn_metadata, return_context_logits)

@@ -551,6 +551,29 @@ def _refuse_dense_write_to_compact_store(spec_metadata, writer: str) -> None:
             "for this drafter")
 
 
+# Opt-in (default off): capture and replay only the advanced-sampling CUDA graph
+# variant of one-engine speculative decoding. Every batch takes the advanced
+# path; greedy rows keep sampling greedily through their sentinel params,
+# exactly as a greedy rank does when ``group_all_greedy_sample`` pulls it onto
+# that path. With traffic that is never all-greedy, the only batches that would
+# replay a greedy graph are padding-only ones (an attention-DP rank with no
+# request of its own); they replay the advanced graph, whose output is
+# discarded (its rows belong to the attention-DP dummy request, whose per-slot
+# sampling state is overwritten like a finished request's), and the greedy
+# graphs' capture time and memory are saved. Philox windows are taken on every
+# batch, greedy or not (``_populate_request_rng_state`` runs before the
+# all-greedy early return), so the random streams of real requests do not depend
+# on this knob. All-greedy batches (temperature 0) take the advanced path with
+# sentinel params instead of the argmax fast path; leave the knob off for runs
+# that need the argmax path's exact output.
+SPEC_SKIP_GREEDY_GRAPHS_ENV = "TRTLLM_SPEC_SKIP_GREEDY_GRAPHS"
+
+
+def spec_skip_greedy_graphs() -> bool:
+    """Whether the opt-in advanced-only graph variant is enabled."""
+    return os.environ.get(SPEC_SKIP_GREEDY_GRAPHS_ENV, "0") == "1"
+
+
 @dataclass
 class SpecMetadata:
     """
@@ -1469,6 +1492,8 @@ class SpecMetadata:
         # value rather than resurrect the local value.
         if self.group_all_greedy_sample is not None:
             self.is_all_greedy_sample = self.group_all_greedy_sample
+        if spec_skip_greedy_graphs():
+            self.is_all_greedy_sample = False
         return per_request_normalized, per_request_slot_ids
 
     @property

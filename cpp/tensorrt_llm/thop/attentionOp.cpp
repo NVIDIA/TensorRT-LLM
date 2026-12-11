@@ -18,6 +18,7 @@
 #include "tensorrt_llm/common/attentionOp.h"
 #include "tensorrt_llm/common/attentionWorkspace.h"
 #include "tensorrt_llm/common/dataType.h"
+#include "tensorrt_llm/common/envUtils.h"
 #include "tensorrt_llm/common/tllmDataType.h"
 #include "tensorrt_llm/kernels/flashMLA/flash_mla.h"
 #include "tensorrt_llm/kernels/gptKernels.h"
@@ -415,8 +416,13 @@ public:
         // Always reserve SemaphoreArray (for multi-block mode) as MMHA may enable multi-block mode when shared memory
         // is not enough.
         // The attention kernel might split the heads into multiple blocks, so we might need to reserve more semaphores.
-        // Use mMultiProcessorCount as the lower-bound to make sure we reserve enough semaphores.
-        op.reserveSemaphoreArray(std::max(op.mNumHeads * max_num_sequences, op.getMultiProcessorCount()));
+        // Use mMultiProcessorCount as the lower-bound to make sure we reserve enough semaphores. Split full-attention
+        // decode launches report up to kTrtllmGenDecodeSmScaleMax x the SM count (TRTLLM_GEN_XQA_DECODE_SM_SCALE).
+        int const reportedSmCount = op.getMultiProcessorCount()
+            * (tensorrt_llm::common::getEnvTrtllmGenXqaDecodeSmScale() == 1
+                    ? 1
+                    : tensorrt_llm::kernels::kTrtllmGenDecodeSmScaleMax);
+        op.reserveSemaphoreArray(std::max(op.mNumHeads * max_num_sequences, reportedSmCount));
     }
 
     int64_t getWorkspaceSize(AttentionOp const& op, int const num_tokens, int const max_attention_window_size,

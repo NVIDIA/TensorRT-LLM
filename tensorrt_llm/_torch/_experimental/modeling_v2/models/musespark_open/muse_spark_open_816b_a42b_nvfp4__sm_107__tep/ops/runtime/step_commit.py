@@ -166,6 +166,7 @@ def _step_commit_kernel_v2(desc_addr, BLOCK: tl.constexpr):
         a4 = tl.sum(tl.where(fields == 4, row, 0), axis=0)
         a5 = tl.sum(tl.where(fields == 5, row, 0), axis=0)
         a6 = tl.sum(tl.where(fields == 6, row, 0), axis=0)
+        a7 = tl.sum(tl.where(fields == 7, row, 0), axis=0)
         offs = first + tl.arange(0, BLOCK).to(tl.int64)
         mask = offs < count
         if kind == 0:
@@ -178,10 +179,10 @@ def _step_commit_kernel_v2(desc_addr, BLOCK: tl.constexpr):
             values = tl.zeros([BLOCK], dtype=tl.int32) + a5.to(tl.int32)
             tl.store(dst + offs * a6, values, mask=mask)
         else:
-            bad_page = tl.sum(tl.where(fields == 7, row, 0), axis=0).to(tl.int32)
             pages = tl.load(src + offs, mask=mask, cache_modifier=".cv")
             scaled = pages * a4.to(tl.int32)
             bad = pages == -1
+            bad_page = a7.to(tl.int32)
             tl.store(dst + offs, tl.where(bad, bad_page, scaled), mask=mask)
             dst_v = a6.to(tl.pointer_type(tl.int32))
             tl.store(dst_v + offs, tl.where(bad, bad_page, scaled + a5.to(tl.int32)), mask=mask)

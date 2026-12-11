@@ -1,18 +1,18 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Multi-GPU checks of the buffered PP transport (``pp_buffered.py``).
+"""Multi-GPU checks of the buffered PP transport (``TLLM_PP_P2P_BUFFERED=1``).
 
 Each test spawns ``world_size`` ranks (2 or 4 GPUs of one node), one PP stage per
 GPU, and drives ``pp_send_tensors`` / ``pp_recv_tensors`` exactly as a stage
 boundary does (an FP32 residual and its BF16 next-layer attention input):
 
 * ``test_staging_ring_delivers_every_message``: stamped payloads of varying rows
-  (1 .. 8192 at hidden 8192, i.e. up to 384 MiB) flow through the
+  (1 .. 8192 at hidden 8192, i.e. up to the full 384 MiB slot) flow through the
   pipeline with uneven per-stage compute between them; every stage checks every
   byte it receives, and the counters show every message took the staging ring.
 * ``test_captured_sends_fall_back_to_nccl_and_interleave``: a CUDA graph captures
   one boundary (NCCL on both ends) and is replayed between eager ring messages.
-* ``test_default_is_the_stock_communicator``: without the buffered request ``init_pp_comm``
+* ``test_default_is_the_stock_communicator``: without the knob ``init_pp_comm``
   builds ``PPCommNCCL``.
 
 Run directly for the overlap microbench (a measurement on the production
@@ -28,6 +28,7 @@ print one JSON line on rank 0 and exit non-zero when a check fails.
 
 import argparse
 import json
+import os
 import pickle
 import sys
 import time
@@ -54,11 +55,15 @@ def _setup(world_size: int, buffered: bool):
 
     rank = tensorrt_llm.mpi_rank()
     torch.cuda.set_device(rank % torch.cuda.device_count())
+    if buffered:
+        os.environ["TLLM_PP_P2P_BUFFERED"] = "1"
+    else:
+        os.environ.pop("TLLM_PP_P2P_BUFFERED", None)
     mapping = Mapping(
         world_size=world_size, rank=rank, gpus_per_node=world_size, pp_size=world_size
     )
     communicator._pp_comm = None
-    communicator.init_pp_comm(mapping, buffered=buffered)
+    communicator.init_pp_comm(mapping)
     return mapping, communicator
 
 

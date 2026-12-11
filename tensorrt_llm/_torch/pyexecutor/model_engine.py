@@ -264,10 +264,8 @@ class PyTorchModelEngine(ModelEngine):
         self.mapping = mapping
         from ._util import is_disagg_enabled
         if mapping.has_pp():
-            # A disaggregated server runs the buffered PP transport
-            # (distributed/pp_buffered.py); every other deployment keeps NCCL.
             init_pp_comm(mapping,
-                         buffered=is_disagg_enabled(
+                         disaggregated=is_disagg_enabled(
                              getattr(llm_args, "cache_transceiver_config",
                                      None)))
         from ._util import (compute_max_num_sequences, is_disagg_enabled,
@@ -1072,8 +1070,9 @@ class PyTorchModelEngine(ModelEngine):
         return is_multimodal(self.model, self.input_processor)
 
     def _check_pp_comm_capacity(self) -> None:
-        """Size check of the buffered PP transport against this model's largest
-        stage boundary; called only with that transport."""
+        """Size check of the buffered PP transport (TLLM_PP_P2P_BUFFERED=1, or the
+        automatic mode of disaggregation/pp_context_server.py) against this model's
+        largest stage boundary; called only with that transport."""
         config = getattr(self.model, "config", None)
         hidden_size = getattr(config, "hidden_size", None)
         if hidden_size is None:

@@ -39,6 +39,7 @@ namespace tensorrt_llm::batch_manager::kv_cache_manager_v2
 
 // Forward declarations.
 class Batch;
+class ChainAwayHandle;
 class KvCacheIntrospection;
 class KvCacheManager;
 class StorageManager;
@@ -527,6 +528,12 @@ public:
     // full-attention page. Must be called after stopCommitting(). Returns nullptr when the manager has a sparse or
     // SSM life cycle or no full-attention life cycle, when nothing is committed, or when nothing was collected.
     std::unique_ptr<ChainDemoteHandle> planCommittedChainDemote(int fromBlock);
+
+    // Plan moving this cache's committed chain away (see chainAway.h): weak references to the committed tree blocks
+    // [0, numCommittedBlocks) in ordinal order, stopping at the first missing or orphan block. `tag` (non-zero)
+    // marks the blocks the handle releases. Must be called after stopCommitting(). Returns nullptr when the model
+    // has no single movable full-attention life cycle (moveableFullAttentionLifeCycle) or nothing is committed.
+    std::unique_ptr<ChainAwayHandle> planCommittedChainAway(uint64_t tag);
 
     int historyLength() const noexcept
     {

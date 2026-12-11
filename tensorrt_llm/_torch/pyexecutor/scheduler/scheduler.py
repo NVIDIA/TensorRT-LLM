@@ -220,23 +220,23 @@ class ScheduledRequests:
     outputs are still missing). ``None`` when no items were scheduled."""
     leader_context_chunks: dict[int, tuple[int, int]] | None = None
     """On a pipeline-parallel rank that received this batch from a first rank
-    that runs the PP stage agreement (``pp_stage_agree.py``): request id ->
-    ``(context_current_position, context_chunk_size)`` of every context request,
-    as the first rank scheduled it. ``None`` otherwise, and on the rank that
-    scheduled the batch itself."""
+    that opted in (``TLLM_PP_ADOPT_LEADER_SCHEDULE=1`` or ``TLLM_PP_STAGE_AGREE=1``):
+    request id -> ``(context_current_position, context_chunk_size)`` of every
+    context request, as the first rank scheduled it. ``None`` otherwise, and on
+    the rank that scheduled the batch itself."""
     leader_first_context_chunks: set[int] | None = None
     """On a pipeline-parallel rank that received this batch from the first rank
-    with the PP stage agreement: ids of the context requests whose first chunk
+    with ``TLLM_PP_STAGE_AGREE=1``: ids of the context requests whose first chunk
     the first rank admitted in this batch, i.e. whose position is the prefix it
     reused. ``None`` otherwise."""
     leader_reuse_proposals: dict[int, int | None] | None = None
     """On a pipeline-parallel rank that received this batch from the first rank
-    with the PP stage agreement: request id -> reuse depth the first rank
+    with ``TLLM_PP_STAGE_AGREE=1``: request id -> reuse depth the first rank
     proposes for a waiting first chunk (None: drop this rank's reservation of
     it). ``None`` otherwise."""
     leader_context_admission_order: list[int] | None = None
     """On a pipeline-parallel rank that received this batch from a first rank
-    with the PP stage agreement: ids of the context requests in
+    with ``TLLM_PP_ADOPT_IN_ADMISSION_ORDER=1``: ids of the context requests in
     the order the first rank's scheduler pass allocated their chunks, which
     need not be the batch order. ``None`` otherwise."""
     leader_subagent_idle_drops: list[str] | None = None
@@ -418,30 +418,30 @@ class SerializableSchedulerOutput:
     """Request ids of recompute-paused requests."""
 
     # The six pipeline-parallel fields below are class-level defaults, not
-    # dataclass fields: an instance carries them only when the first rank runs
-    # one of their features (from_scheduler_result), so without them the
+    # dataclass fields: an instance carries them only when the first rank opted
+    # into one of their knobs (from_scheduler_result), so without the knobs the
     # pickled message is the one without these fields.
     context_chunks = None
     """Request id -> ``(context_current_position, context_chunk_size)`` of every
     scheduled context request. The request ids alone do not say how much of each
     prompt the step runs; a receiving rank sizes the chunk with its own scheduler
     pass, which need not reach the same result (``ScheduledRequests.leader_context_chunks``).
-    Recorded only with the PP stage agreement (``pp_stage_agree.py``); ``None``
-    otherwise, and the receiving ranks then size
+    Recorded only with ``TLLM_PP_ADOPT_LEADER_SCHEDULE=1`` or ``TLLM_PP_STAGE_AGREE=1``
+    (``pp_stage_agree.py``); ``None`` otherwise, and the receiving ranks then size
     every chunk with their own pass."""
     context_first_chunks = None
     """Ids of the scheduled context requests whose first chunk this step admits
-    (their position is the reused prefix). Recorded only with the PP stage
-    agreement (``pp_stage_agree.py``); ``None`` otherwise."""
+    (their position is the reused prefix). Recorded only with
+    ``TLLM_PP_STAGE_AGREE=1`` (``pp_stage_agree.py``); ``None`` otherwise."""
     reuse_proposals = None
     """Request id -> reuse depth the first rank proposes for a waiting first
     chunk, which every other rank claims and answers (None: drop the claim).
-    PP stage agreement only; ``None`` otherwise."""
+    ``TLLM_PP_STAGE_AGREE=1`` only; ``None`` otherwise."""
     context_admission_order = None
     """Ids of the scheduled context requests in the order the scheduler pass
     allocated their chunks (the batch lists them in another order). Recorded
-    only with the PP stage agreement (``pp_stage_agree.py``); ``None``
-    otherwise."""
+    only with ``TLLM_PP_ADOPT_IN_ADMISSION_ORDER=1`` (``pp_stage_agree.py``);
+    ``None`` otherwise."""
     subagent_idle_drops = None
     """Keys of the idle child chains the first rank demoted at this pass, which
     every other rank demotes at the same pass. ``TLLM_KV_SUBAGENT_IDLE_DROP_S``
@@ -480,9 +480,10 @@ class SerializableSchedulerOutput:
         """The schedule message of a scheduler pass.
 
         Args:
-            attach_pp_fields: the first rank sends the pipeline-parallel fields
-                (it runs the PP stage agreement, or ``TLLM_KV_SUBAGENT_IDLE_DROP_S``
-                or ``TLLM_KV_LONGCHAIN_PROTECT_ISL`` is on).
+            attach_pp_fields: the first rank opted into a knob that sends the
+                pipeline-parallel fields (``TLLM_PP_ADOPT_LEADER_SCHEDULE``,
+                ``TLLM_PP_STAGE_AGREE``, ``TLLM_PP_ADOPT_IN_ADMISSION_ORDER``,
+                ``TLLM_KV_SUBAGENT_IDLE_DROP_S``, ``TLLM_KV_LONGCHAIN_PROTECT_ISL``).
                 The message then carries all six of them, None where unused; a
                 field that is not None is attached in any case. Without either,
                 the message carries none of them.

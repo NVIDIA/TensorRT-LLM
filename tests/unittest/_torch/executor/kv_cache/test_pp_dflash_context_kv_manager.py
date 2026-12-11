@@ -14,7 +14,7 @@
 # limitations under the License.
 """KVCacheManagerV2 with the layouts of a pipeline-parallel DFlash context server, on one GPU.
 
-A four-stage pipeline-parallel DFlash context server splits a 62-layer
+With ``TRTLLM_PP_DFLASH_CONTEXT=1`` a four-stage context server splits a 62-layer
 target 15/16/16/15 and puts the drafter's 5 layers (global ids 62-66) on the
 last stage only. The four stages' managers are built here in one process, with
 the cross-rank collectives answered locally, and checked for:
@@ -23,7 +23,8 @@ the cross-rank collectives answered locally, and checked for:
   a generation step with the drafter's block, and freeing it;
 * the drafter's block width, generation headroom and block-table width being
   equal on every stage;
-* a one-stage manager with all 67 layers behaving alike on any server;
+* a one-stage manager with all 67 layers behaving alike with and without the
+  knob;
 * the pool snapshot a follower reports to the first rank for its admission
   back-pressure (``pp_admission.py``): its slots match the pools, its resume
   room agrees with the resume gate, its charge bounds what a context takes,
@@ -39,7 +40,6 @@ import pytest
 import torch
 from test_kvcm2_integration import _ContextRequest, _run_context, _try_run_context
 
-from tensorrt_llm._torch.disaggregation import pp_dflash_context
 from tensorrt_llm._torch.pyexecutor.kv_cache import kv_cache_manager_v2 as kv_cache_v2_module
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
     KVCacheLayerOwner,
@@ -54,6 +54,7 @@ from tensorrt_llm.bindings.internal.batch_manager import CacheType
 from tensorrt_llm.llmapi.llm_args import DFlashDecodingConfig, KvCacheConfig
 from tensorrt_llm.mapping import Mapping
 
+_KNOB = "TRTLLM_PP_DFLASH_CONTEXT"
 TARGET_LAYERS = 62
 DRAFT_LAYERS = 5
 PARTITION = [15, 16, 16, 15]
@@ -69,12 +70,6 @@ STAGE_QUOTA_BYTES = 512 << 20
 
 
 @pytest.fixture(autouse=True)
-def _server(monkeypatch, enabled: bool = True) -> None:
-    """What the model construction of a pipeline-parallel DFlash context server records
-    (``pp_dflash_context.set_pp_dflash_context_server``), undone after the test."""
-    monkeypatch.setattr(pp_dflash_context, "_pp_dflash_context_server", bool(enabled))
-
-
 def _cuda():
     if not torch.cuda.is_available():
         pytest.skip("requires CUDA")
@@ -208,7 +203,7 @@ def _assert_draft_pages_cover_the_block(manager: KVCacheManagerV2, request, prom
 
 
 def test_last_stage_manager_allocates_appends_and_frees(monkeypatch, stages_in_one_process):
-    _server(monkeypatch)
+    monkeypatch.setenv(_KNOB, "1")
     manager = _manager(_stage_specs(3), _stage_mapping(3))
     # The prompt puts the drafter's furthest write on the first position of a third page.
     prompt_len = 49
@@ -230,9 +225,12 @@ def test_last_stage_manager_allocates_appends_and_frees(monkeypatch, stages_in_o
         manager.shutdown()
 
 
-@pytest.mark.parametrize("server", [False, True])
-def test_block_width_and_block_tables_across_the_stages(monkeypatch, stages_in_one_process, server):
-    _server(monkeypatch, server)
+@pytest.mark.parametrize("knob", [None, "1"])
+def test_block_width_and_block_tables_across_the_stages(monkeypatch, stages_in_one_process, knob):
+    if knob is None:
+        monkeypatch.delenv(_KNOB, raising=False)
+    else:
+        monkeypatch.setenv(_KNOB, knob)
     # The stages run in one process, so the cross-stage token-capacity sync that
     # gives a pipeline's stages one max_seq_len is answered with each stage's own
     # value. A quota that fits MAX_SEQ_LEN on every stage keeps max_seq_len equal,
@@ -248,7 +246,7 @@ def test_block_width_and_block_tables_across_the_stages(monkeypatch, stages_in_o
         extras = [m._kv_alloc_extra_tokens for m in managers]
         headrooms = [m._generation_kv_capacity_headroom for m in managers]
         block_table_widths = [m.max_blocks_per_seq for m in managers]
-        if server:
+        if knob == "1":
             assert extras == [BLOCK_WIDTH] * 4
             assert len(set(headrooms)) == 1
             assert len(set(block_table_widths)) == 1
@@ -265,9 +263,12 @@ def test_block_width_and_block_tables_across_the_stages(monkeypatch, stages_in_o
             manager.shutdown()
 
 
-@pytest.mark.parametrize("server", [False, True])
-def test_single_stage_manager_with_all_67_layers(monkeypatch, server):
-    _server(monkeypatch, server)
+@pytest.mark.parametrize("knob", [None, "1"])
+def test_single_stage_manager_with_all_67_layers(monkeypatch, knob):
+    if knob is None:
+        monkeypatch.delenv(_KNOB, raising=False)
+    else:
+        monkeypatch.setenv(_KNOB, knob)
     manager = _manager(_all_specs(), Mapping())
     prompt_len = 49
     try:
@@ -296,7 +297,7 @@ def _context_request(request_id: int, prompt_len: int) -> _ContextRequest:
 def test_admission_snapshot_matches_the_pools_and_bounds_a_context(
     monkeypatch, stages_in_one_process
 ):
-    _server(monkeypatch)
+    monkeypatch.setenv(_KNOB, "1")
     manager = _manager(_stage_specs(3), _stage_mapping(3), STAGE_QUOTA_BYTES)
     ledger = PPAdmissionLedger(2, None)
     requests = []
@@ -361,7 +362,7 @@ def test_lagged_admission_never_fails_the_small_last_stage(
     and a slow generation side frees one finished context every ``PULL``
     iterations. With the ledger no follower ever fails; without it the last
     stage does."""
-    _server(monkeypatch)
+    monkeypatch.setenv(_KNOB, "1")
     lag, pull = 2, 3
     quotas = [4 * STAGE_QUOTA_BYTES] * 3 + [STAGE_QUOTA_BYTES]
     managers = [_manager(_stage_specs(r), _stage_mapping(r), quotas[r]) for r in range(4)]

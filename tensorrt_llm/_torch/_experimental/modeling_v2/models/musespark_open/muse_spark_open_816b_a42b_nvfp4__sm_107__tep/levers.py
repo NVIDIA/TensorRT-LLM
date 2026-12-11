@@ -590,6 +590,13 @@ class Resolving:
         #: The lever being decided and its parameters (``resolve`` sets it): its own
         #: ``Lever.excluded`` reads them through ``param``.
         self.pending: Optional[Tuple[str, Mapping[str, object]]] = None
+        #: The knob modes of the snapshot (``Knobs.modes``; ``resolve`` sets them): a rule that
+        #: reads what a knob says of a lever decided after it reads them through ``knob``.
+        self.knob_modes: Mapping[str, str] = {}
+
+    def knob(self, name: str) -> Optional[str]:
+        """What ``name``'s knob says (``on`` / ``off``), or None when it is unset or ``auto``."""
+        return self.knob_modes.get(name)
 
     def on(self, name: str) -> bool:
         """Whether ``name`` resolved on; False for a lever the composition does not serve.
@@ -1485,6 +1492,24 @@ _SWA_BLOCKS_PER_PROGRAM = in_band(
     _two_to_four_request_steps("sliding-window split programs over 2..4 key blocks"),
     stock=False,
 )
+
+
+def _stock_swa_decode_on_wide_generation(rule: RuleFn) -> RuleFn:
+    """``rule``, but off on a wide generation server (``_wide_generation_refusal``) whose
+    ``swa_one_cluster_block`` a knob turns off: that server's sliding-window decode steps then
+    keep the stock path, as on its measured configuration."""
+
+    def wrapped(d: Deployment, t: Resolving, p: Mapping[str, object]) -> Tuple[bool, str]:
+        if _wide_generation_refusal(d) is None and t.knob("swa_one_cluster_block") == OFF:
+            return False, (
+                f"{knob_name('swa_one_cluster_block')}=off on a wide generation server: its "
+                "sliding-window decode steps keep the stock path"
+            )
+        return rule(d, t, p)
+
+    return wrapped
+
+
 #: The low-latency rule of the disaggregated deployments' levers (``_at_most`` MAX_BATCH), as the
 #: levers stepping aside read it; ``_LL_GATED`` with the lever's own accuracy gate.
 _LL_DEFAULT_BAND = in_band(Band.DEFAULT, _at_most("MAX_BATCH"), stock=False)
@@ -1657,9 +1682,15 @@ LEVERS: Mapping[str, Lever] = types.MappingProxyType(
                 Param("VERIFY_GRID", 0, 0, 1),
             ),
         ),
+        # The 8-row verify head's logits all-gather over MULTIMEM (split_sampler.target_head): a copy of the
+        # built-in gather's bytes. On by default on the measured single-request configurations
+        # (agg TEP8 max_batch_size 1). Agg TEP8 bs1 engine arms: bitwise against the
+        # arm without it (tokens, acceptance, logits), step time -0.06 / -0.17 % (two pairs).
         "head_multimem_gather": Lever(
-            Kind.FLAGGED,
-            _flagged,
+            Kind.BITWISE,
+            in_band(
+                Band.AGGREGATED_SM107, _on_single_request("the 8-row verify head's MULTIMEM gather")
+            ),
             requires=("step_loop_on_execution_stream",),
             conflicts=("lm_head_inbox",),
         ),
@@ -1803,6 +1834,19 @@ LEVERS: Mapping[str, Lever] = types.MappingProxyType(
                 # only where the served tiles' grid spills into a second wave of 212 SMs); fewer
                 # rows keep the served tile, the same bits.
                 Param("WIDE_TILE_MIN_ROWS", 65, 65, 256, default_for=_tep8_gen_wide_winner(97, 65)),
+                # 0 (default): off. 1..100: the pool slice's one launch on those rows runs POOL_CARVEOUT_TILE as a
+                # right-sized kernel: its launch requests its own shared memory (64x32s3 ~98 KiB, 64x64s2 ~113,
+                # 64x32s2 ~74) instead of the opt-in 227 KiB, and its kernel gets this preferred shared-memory
+                # carveout (percent), so its CTAs start beside the router push's resident CTAs instead of waiting
+                # for free SMs (CuTe DSL sets none, and its CTAs then join no occupied SM). split_k 4: the same
+                # bits. Publishes only with a census-certified producer key, else WIDE_POOL_TILE.
+                Param("POOL_CARVEOUT", 0, 0, 100),
+                Param(
+                    "POOL_CARVEOUT_TILE",
+                    "64x32s3",
+                    choices=("64x32s3", "64x64s2", "64x32s2"),
+                    one=True,
+                ),
             ),
             gates=(_ll_gate(),),
         ),
@@ -1926,6 +1970,28 @@ LEVERS: Mapping[str, Lever] = types.MappingProxyType(
                 # (registers capped at 102, 100 KB SMEM; the same source, the same bits): more co-resident clusters,
                 # one wave at 12..16 requests (1 GPU: 11.8 vs 14.4 us at 12..16 requests).
                 Param("TEP8_TWO_CTA_MIN_REQUESTS", 0, 0, 16),
+                # TEP8 one-CTA CL8 steps launch swa_cl8f: swa_cl8's exact arithmetic restructured (pre-wait K/V
+                # staging, one token's q prep per CTA multicast over the cluster, split combine + one bulk copy per
+                # destination); BITWISE to swa_cl8 (out and the appended cache bytes). 1 GPU chain re-time vs
+                # swa_cl8: -0.9..-1.4 us per layer at 2..9 requests.
+                Param("TEP8_FAST", 0, 0, 1),
+                # Up to this many requests (0: none; needs TEP8_FAST) swa_cl8f runs two clusters per (request, KV
+                # head), four tokens each (the same partitions and bits; one wave to 5 requests).
+                Param("TEP8_ROW_SPLIT_MAX_REQUESTS", 0, 0, 5, values=(0, 2, 3, 4, 5)),
+                # swa_cl8f releases its PDL dependents (o_proj) at entry instead of after its dependency wait.
+                Param("TEP8_EARLY_DEPENDENTS", 0, 0, 1),
+                # TEP8 one-request steps run swa_cl8f (RS 2) instead of the split / combine kernels: ORDER-ONLY vs
+                # them (the exact CL8 arithmetic, as at 2+ requests); needs TEP8_FAST. Adoption: GSM8K-long + AL.
+                Param("TEP8_FAST_ONE_REQUEST", 0, 0, 1),
+                # swa_cl8f only for TEP8 CL8 steps of at most this many requests (0: no limit); larger ones keep
+                # swa_cl8.
+                Param("TEP8_FAST_MAX_REQUESTS", 0, 0, 16),
+                # swa_cl8f stages the cached K/V after its dependency wait (the same bits; for short predecessor
+                # windows).
+                Param("TEP8_FAST_POSTSTAGE", 0, 0, 1),
+                # Steps on the two-CTA build (TEP8_TWO_CTA_MIN_REQUESTS) launch swa_cl8f compiled for two CTAs per SM
+                # (needs TEP8_FAST; the same bits as the two-CTA swa_cl8).
+                Param("TEP8_FAST_TWO_CTA", 0, 0, 1),
                 # Every CL8 build is the exact variant (fixed at 1; the f16 build is not offered).
                 Param("EXACT", 1, 1, 1),
             ),
@@ -2027,6 +2093,10 @@ LEVERS: Mapping[str, Lever] = types.MappingProxyType(
                 # The most rows a push call runs 16-CTA clusters at (half the per-CTA K: same bits; 0 = none;
                 # at most step A v2's 64 rows).
                 Param("CL16_MAX_ROWS", 0, 0, 64),
+                # The fewest rows a push call runs the CL16 builds at (with CL16_MAX_ROWS: the band
+                # CL16_MIN_ROWS..CL16_MAX_ROWS; 1, the default: from the push's fewest rows). 33 keeps the
+                # 32-row calls (bs4) on CL 8, where CL16 measured +0.041 ms per step.
+                Param("CL16_MIN_ROWS", 1, 1, 64),
                 # The most rows step A routes per row in every CTA (v2; above: the row-block leader, v1).
                 # (128 on a TEP8 generation server of 9..16 requests, _wide128.)
                 Param("ROUTE_ROW_MAX", 64, 64, 128, default_for=_wide128(64)),
@@ -2035,6 +2105,15 @@ LEVERS: Mapping[str, Lever] = types.MappingProxyType(
                 # 1: the ring-buddy placement + prerouted tables after the push run as one CUDA CTA
                 # (ring_buddy_cuda.rb_tables) that the routed push triggers right after its dependency wait.
                 Param("RB_CUDA", 0, 0, 1),
+                # 1: the routed builds trigger their PDL dependent (the ring-buddy placement, Triton, whose first
+                # statement is griddepcontrol.wait under tep8_ring_buddy_pdl) right after the push's dependency
+                # wait instead of at the end, without RB_CUDA's CUDA tables (RB_CUDA 1 implies it). Launch timing
+                # only: the same bits.
+                Param("EARLY_TRIGGER", 0, 0, 1),
+                # With EARLY_TRIGGER (or RB_CUDA): the fewest rows of a routed call on the early-trigger build; fewer
+                # rows run a second routed build with the served trigger (same bits). 1 (default): every call.
+                # (EARLY -0.075 ms/step at 64 rows, +0.025 at 48.)
+                Param("EARLY_TRIGGER_MIN_ROWS", 1, 1, 256),
                 # The most rows a push call takes (128: the band served before; to 256, 17..32
                 # requests; v1 routing above ROUTE_ROW_MAX). The same logits / routing as at <= 128.
                 Param("TEP8_MAX_ROWS", 128, 128, 256),
@@ -2124,6 +2203,11 @@ LEVERS: Mapping[str, Lever] = types.MappingProxyType(
                 # weight tile into L2 at kernel entry, before the dependency wait (loads only;
                 # same bits). x82: -0.05..-0.14 ms at bs10..16, bs4 unchanged.
                 Param("L2_PREFETCH", 0, 0, 1),
+                # 1: every wide post-attention hop kernel (WideHop one- / two-shot, two-row,
+                # WideDirect) releases its programmatic dependents -- the router push and the 33..64-row pool GEMM
+                # (tep8_pool_programmatic_fork) -- right after its cluster setup instead of past its last transport
+                # access, so they stage their weights while the hop polls (launch order only; same bits).
+                Param("ENTRY_TRIGGER", 0, 0, 1),
             ),
         ),
         "tep8_publish_join": Lever(
@@ -2264,7 +2348,37 @@ LEVERS: Mapping[str, Lever] = types.MappingProxyType(
             # 1: also every pure context step (ctx-only / prefill steps): the default on sm107
             # TEP4 context servers (gated there, _CTX_TEP4_FMK_GATE); 0 elsewhere, where the
             # accuracy gate covers mixed steps only.
-            params=(Param("PURE_CONTEXT", 0, 0, 1, default_for=lambda d: int(_ctx_tep4(d))),),
+            params=(
+                Param("PURE_CONTEXT", 0, 0, 1, default_for=lambda d: int(_ctx_tep4(d))),
+                # All default off, not yet accuracy-gated:
+                # SWA 1 = the sliding-window layers' pure context steps on the fmk sliding-window
+                # build; PREP_APPEND 1 = ctx_prep_append folds the context preprocess (bitwise);
+                # SHADOW N = compare the first N folded / SWA calls with the built-in path (logs);
+                # EX2_EMU n = n of 16 score groups take the FMA-pipe exp2.
+                Param("SWA", 0, 0, 1),
+                Param("PREP_APPEND", 0, 0, 1),
+                Param("SHADOW", 0, 0, 1 << 20),
+                Param("EX2_EMU", 0, 0, 16),
+                # APPEND 1: Q quant + K / V append + scale words in the eager fmk call (ctx_append) instead of the
+                # built-in context preprocess (bitwise by construction; replaces PREP_APPEND, which declines under
+                # capture).
+                Param("APPEND", 0, 0, 1),
+            ),
+        ),
+        # The MoE pool row chunk (1024 x 8192 -> 4096) and the unpool (2048 x 4096 -> 8192) on a fixed cuBLASLt
+        # algorithm of the heuristic list (ops/cublaslt_pin); default off.
+        "ctx_gemm_pin": Lever(
+            Kind.NUMERIC,
+            _never(
+                "pinned cuBLASLt algorithms for the MoE pool / unpool: on by its knob only (ruler A/B pending)"
+            ),
+        ),
+        # The BF16-expert MoE (layers 0 / 61) on the
+        # 128-token TRTLLM-Gen tactic from MIN_TOKENS rows up (ops/bf16_moe_tile); bitwise; default off.
+        "ctx_bf16_moe_tile": Lever(
+            Kind.BITWISE,
+            _never("BF16-expert MoE 128-token tile pin: on by its knob only (ruler A/B pending)"),
+            params=(Param("MIN_TOKENS", 4096, 1, 1 << 20),),
         ),
         # Pure context steps of a disaggregated context server on the same multi-instance
         # context FMHA (its own install, its own gate); the pipeline stage target serves it at
@@ -2347,6 +2461,32 @@ LEVERS: Mapping[str, Lever] = types.MappingProxyType(
             ALWAYS,
             params=(Param("ROWS", ((744, 768),), 520, 768, ranges=True),),
         ),
+        # The DFlash 2 drafter's GEMMs of 65..96-request decode blocks (520..768 rows) on one
+        # pinned cuBLASLt algorithm per weight shape and row count, from the library's own
+        # heuristic lists: split-K 1 with the built-in pick's K step, so the same bits (bitwise
+        # against F.linear at every pinned row count in the sm107 census). ROWS: the row counts
+        # the pins may cover. On only by its knob.
+        "drafter_gemm_pin": Lever(
+            Kind.BITWISE,
+            NEVER,
+            params=(Param("ROWS", ((520, 768),), 520, 768, ranges=True),),
+        ),
+        # Writes the bytes of the built-in dense projections (cuBLAS's split-K-1 kernels share
+        # their K order; bitwise at every pinned row count on the checkpoint's weights). SITES:
+        # the projections whose 584..640- / 744..768-row decode calls run their pinned
+        # algorithm (``dense_gemm_pin.PINS`` holds each site's row bands); "pool" may not be
+        # on with ``pool_gemm_pin``. On only by its knob.
+        "dense_gemm_pin": Lever(
+            Kind.BITWISE,
+            NEVER,
+            params=(
+                Param(
+                    "SITES",
+                    ("qkv", "o_proj", "unpool"),
+                    choices=("qkv", "o_proj", "unpool", "pool"),
+                ),
+            ),
+        ),
         # Pins one TRTLLM-gen [TILE_N, CONFIG] for the NVFP4 expert calls of 512..1023 rows (the
         # AutoTuner's 512-row bucket) on every rank, in place of each rank's own profiled pick.
         # The tactics of these calls write the same expert rows.
@@ -2388,6 +2528,17 @@ LEVERS: Mapping[str, Lever] = types.MappingProxyType(
             params=(Param("ROWS", ((584, 768),), 520, 768, ranges=True),),
             conflicts=("router_staged_epilogue", "pool_gemm_pin"),
             excluded=_row_owner_excluded,
+        ),
+        # The NVFP4 expert call's FP32 -> BF16 weight cast and routing-table kernel of the
+        # MIN_ROWS..MAX_ROWS decode steps launched beside the pool GEMM (the stock op's routing
+        # kernel, as that op calls it), and FC1 / FC2 on those tables through the prerouted op
+        # at the stock tactic. Same kernels on the same inputs: bitwise. The hot replicas place
+        # their own expert ids on 33..512-row steps. On only by its knob.
+        "early_route_tables": Lever(
+            Kind.BITWISE,
+            NEVER,
+            params=(Param("MIN_ROWS", 33, 9, 8192), Param("MAX_ROWS", 1024, 9, 8192)),
+            conflicts=("hot_replicas",),
         ),
         # Integer words of the built-in decode, bitwise (block_table.py). On a generation
         # server whose drafter context is in the KV cache manager's pages, the worker's own
@@ -2454,14 +2605,18 @@ LEVERS: Mapping[str, Lever] = types.MappingProxyType(
             after=("context_fp8_dense",),
             excluded=_decode_qkv_excluded,
         ),
+        # On a wide generation server whose swa_one_cluster_block a knob turns off, off: its
+        # sliding-window decode keeps the stock path (``_stock_swa_decode_on_wide_generation``).
         "swa_blocks_per_program": Lever(
             Kind.BITWISE,
-            either(
-                _SWA_BLOCKS_PER_PROGRAM,
-                unless_rule(
-                    {"swa_one_cluster_block": _LL_GATED, "swa_eight_requests": _LL_GATED},
-                    unless_on(("swa_prep_split",)),
-                ),
+            _stock_swa_decode_on_wide_generation(
+                either(
+                    _SWA_BLOCKS_PER_PROGRAM,
+                    unless_rule(
+                        {"swa_one_cluster_block": _LL_GATED, "swa_eight_requests": _LL_GATED},
+                        unless_on(("swa_prep_split",)),
+                    ),
+                )
             ),
             after=("swa_prep_split",),
         ),
@@ -3115,6 +3270,7 @@ def _resolve_pass(
         )
     decisions: Dict[str, Decision] = {}
     t = Resolving(served, decisions)
+    t.knob_modes = types.MappingProxyType(dict(knobs.modes))
     for name in _order(served, depends_on, requires):
         lever = LEVERS.get(name)
         mode = knobs.modes.get(name)
@@ -3249,7 +3405,12 @@ def _decide(
     if name in needed:
         return Decision(name, True, "knob", "a lever turned on by its knob needs it", params)
     if lever is None:
-        raise RuntimeError(f"{name} is served but has no row in LEVERS")
+        # A lever of a target built on this resolver that has no row here (the pipeline
+        # stage's own levers): on wherever its composition serves it, off under
+        # ``__DEFAULT=off``.
+        if default == OFF:
+            return Decision(name, False, "stock", f"{DEFAULT_KNOB}=off", params)
+        return Decision(name, True, "default", "served (no row in LEVERS)", params)
     if default == OFF:
         if lever.stock is None:
             return Decision(name, False, "stock", f"{DEFAULT_KNOB}=off", params)

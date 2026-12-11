@@ -4,14 +4,13 @@
 
 The first PP rank schedules a micro-batch; every other rank runs its own
 ``KVCacheV2Scheduler`` pass, whose reuse claim matches that stage's own KV pool,
-and then adopts the first rank's chunks (``PyExecutor._pp_adopt_leader_schedule``).
-When the stages matched different prefixes
+and then adopts the first rank's chunks (``PyExecutor._pp_adopt_leader_schedule``,
+``TLLM_PP_ADOPT_LEADER_SCHEDULE=1``). When the stages matched different prefixes
 of the same prompt, adoption alone checks positions only when chunk sizes differ, so an equal-size chunk
 runs at another position on the follower: the KV of every later stage is wrong
-and nothing fails. The PP stage agreement (``pp_stage_agree.py``), which a
-disaggregated pipeline-parallel server runs, makes the stages agree on one
-depth that every stage can claim exactly, holds that claim on every stage
-until the chunk runs, and admits the chunk there.
+and nothing fails. ``TLLM_PP_STAGE_AGREE=1`` (``pp_stage_agree.py``) makes the
+stages agree on one depth that every stage can claim exactly, holds that claim
+on every stage until the chunk runs, and admits the chunk there.
 
 The scheduler, the reuse claim in ``KVCacheManagerV2`` (``prepare_context``,
 ``prepare_context_cache``, ``probe_context_reuse``), the schedule serialization
@@ -40,12 +39,15 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
     KVCacheManagerV2,
 )
 from tensorrt_llm._torch.pyexecutor.pp_stage_agree import (
-    DEFAULT_MAX_RESERVED,
-    SPF_MAX_WAIT_ITERATIONS,
     PPStageAgreement,
-    pp_stage_agree_layout,
+    pp_adopt_leader_schedule_enabled,
+    pp_follower_early_release_enabled,
+    pp_stage_agree_spf_order_enabled,
+    pp_swa_stage_keep_quota_enabled,
+    requested_max_reserved,
+    requested_spf_aged_slots,
+    requested_spf_max_wait_iterations,
     set_reserved_depth,
-    spf_aged_slots,
 )
 from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
 from tensorrt_llm._torch.pyexecutor.resource_manager import ResourceManagerType
@@ -82,6 +84,14 @@ def _request_states(monkeypatch):
     # compare like the real ones with or without the compiled bindings.
     monkeypatch.setattr(scheduler_v2_module, "LlmRequestState", _State)
     monkeypatch.setattr(kv_v2_module, "ReuseScope", lambda **kwargs: kwargs)
+    monkeypatch.delenv("TLLM_PP_STAGE_AGREE_MAX_RESERVED", raising=False)
+    for name in (
+        "TLLM_PP_STAGE_AGREE_SPF_ORDER",
+        "TLLM_PP_STAGE_AGREE_SPF_MAX_WAIT_ITERS",
+        "TLLM_PP_STAGE_AGREE_SPF_AGED_SLOTS",
+        "TRTLLM_SCHED_SPF_MAX_WAIT_PASSES",
+    ):
+        monkeypatch.delenv(name, raising=False)
 
 
 class _Request:
@@ -493,19 +503,17 @@ def _rank(pp_rank: int, pp_size: int, pool, prompt_len: int, mailbox: _Mailbox):
     executor.enable_kv_cache_reuse = True
     executor.enable_joint_kv_cache_reuse = False
     executor.kv_connector_manager = None
-    # A disaggregated server: the precondition of the stage agreement.
-    executor._pp_disaggregated = True
     executor.num_micro_batches = pp_size
     executor.pp_async_broadcast_sample_state = False
     executor._revert_ctx_alloc = lambda requests: None
     return executor
 
 
-def _make_ranks(pools, prompt_len: int, stage_agree: bool, monkeypatch, spf_order: bool = False):
-    """The stand-in ranks; with ``stage_agree`` each builds the agreement as the
-    executor does. The executor's first rank reserves shortest-uncached-first;
-    ``spf_order`` False keeps the agreement's arrival order instead, which the
-    tests below were written against."""
+def _make_ranks(pools, prompt_len: int, stage_agree: bool, monkeypatch):
+    if stage_agree:
+        monkeypatch.setenv("TLLM_PP_STAGE_AGREE", "1")
+    else:
+        monkeypatch.delenv("TLLM_PP_STAGE_AGREE", raising=False)
     monkeypatch.setenv("TRTLLM_SCHED_SHORTEST_PREFILL_FIRST", "1")
     mailbox = _Mailbox()
     ranks = [_rank(r, len(pools), pool, prompt_len, mailbox) for r, pool in enumerate(pools)]
@@ -513,14 +521,12 @@ def _make_ranks(pools, prompt_len: int, stage_agree: bool, monkeypatch, spf_orde
         for executor in ranks:
             executor._pp_stage_agree = executor._create_pp_stage_agreement()
             assert executor._pp_stage_agree is not None
-            if not spf_order:
-                executor._pp_stage_agree.uncached_estimate = None
     return ranks
 
 
 def _adopt_only_pp_iteration(ranks) -> Optional[SerializableSchedulerOutput]:
-    """One PP loop iteration's scheduling with the leader-batch adoption and
-    without the stage agreement: the first rank's pass, the schedule with its
+    """One PP loop iteration's scheduling with ``TLLM_PP_ADOPT_LEADER_SCHEDULE=1``
+    and without the stage agreement: the first rank's pass, the schedule with its
     chunks on the wire, each follower's pass and adoption."""
     leader, followers = ranks[0], ranks[1:]
     output = leader.scheduler.schedule_request(leader.active_requests, set())
@@ -543,7 +549,7 @@ def _adopt_only_pp_iteration(ranks) -> Optional[SerializableSchedulerOutput]:
 
 
 def _pp_iteration(ranks, between=None) -> SerializableSchedulerOutput:
-    """The same iteration with the stage agreement, in the loop's order.
+    """The same iteration with ``TLLM_PP_STAGE_AGREE=1``, in the loop's order.
 
     First rank: the agreement step (reports due, rounds, reservations, holds),
     its pass without the held requests, the admitted-depth check, the schedule
@@ -616,8 +622,8 @@ CASES = {
 
 @pytest.mark.parametrize("reusable", list(CASES.values()), ids=list(CASES))
 def test_adoption_alone_runs_another_prefix_on_the_follower_silently(reusable, monkeypatch):
-    """The bug, with the leader-batch adoption but without the stage
-    agreement: equal chunk sizes skip the position check."""
+    """The bug, with TLLM_PP_ADOPT_LEADER_SCHEDULE=1 but without
+    TLLM_PP_STAGE_AGREE=1: equal chunk sizes skip the position check."""
     ranks = _make_ranks(
         [_StagePool(d) for d in reusable], PROMPT_LEN, stage_agree=False, monkeypatch=monkeypatch
     )
@@ -884,7 +890,7 @@ def test_first_rank_takes_an_off_depth_admission_back_out_of_the_batch(monkeypat
 
 
 def test_stage_agreement_refuses_a_mid_prompt_chunk_at_another_position(monkeypatch):
-    """A non-first chunk at another position raises with the agreement even
+    """A non-first chunk at another position raises with the knob even
     though the sizes agree (adoption alone checks only when sizes differ)."""
     ranks = _make_ranks(
         [_StagePool(0), _StagePool(0)], PROMPT_LEN, stage_agree=True, monkeypatch=monkeypatch
@@ -937,71 +943,34 @@ def test_stage_agreement_keeps_context_requests_out_of_the_follower_pass(monkeyp
     assert [r.request_id for r in local] == [13]
 
 
-def test_agreement_is_skipped_on_configurations_it_does_not_cover():
-    """Where the agreement does not apply the executor runs the stock PP loop
-    (None) instead of refusing the deployment."""
+def test_knob_is_refused_on_configurations_it_does_not_cover(monkeypatch):
+    monkeypatch.setenv("TLLM_PP_STAGE_AGREE", "1")
     executor = _rank(1, 2, _StagePool(0), 100, _Mailbox())
-    assert executor._create_pp_stage_agreement() is not None
     executor._is_kv_manager_v2 = False
-    assert executor._create_pp_stage_agreement() is None
+    with pytest.raises(ValueError, match="KV cache manager V2"):
+        executor._create_pp_stage_agreement()
     executor._is_kv_manager_v2 = True
     executor.dist.tp_size = 2
-    assert executor._create_pp_stage_agreement() is None
+    with pytest.raises(ValueError, match="tensor_parallel_size"):
+        executor._create_pp_stage_agreement()
     executor.dist.tp_size = 1
-    executor.enable_attention_dp = True
-    assert executor._create_pp_stage_agreement() is None
-    executor.enable_attention_dp = False
     executor.kv_connector_manager = object()
-    assert executor._create_pp_stage_agreement() is None
+    with pytest.raises(ValueError, match="no KV cache connector"):
+        executor._create_pp_stage_agreement()
     executor.kv_connector_manager = None
-    executor._pp_disaggregated = False
-    assert executor._create_pp_stage_agreement() is None
-    executor._pp_disaggregated = True
     executor.dist.pp_size = 1
     assert executor._create_pp_stage_agreement() is None
 
 
-@pytest.mark.parametrize(
-    "layout, expected",
-    [
-        (
-            dict(pp_size=4, tp_size=1, cp_size=1, enable_attention_dp=False, disaggregated=True),
-            True,
-        ),
-        (
-            dict(pp_size=1, tp_size=1, cp_size=1, enable_attention_dp=False, disaggregated=True),
-            False,
-        ),
-        (
-            dict(pp_size=4, tp_size=1, cp_size=1, enable_attention_dp=False, disaggregated=False),
-            False,
-        ),
-        (
-            dict(pp_size=4, tp_size=2, cp_size=1, enable_attention_dp=False, disaggregated=True),
-            False,
-        ),
-        (
-            dict(pp_size=4, tp_size=1, cp_size=2, enable_attention_dp=False, disaggregated=True),
-            False,
-        ),
-        (
-            dict(pp_size=4, tp_size=1, cp_size=1, enable_attention_dp=True, disaggregated=True),
-            False,
-        ),
-    ],
-)
-def test_stage_agreement_layout(layout, expected):
-    """Only a disaggregated server at pp_size > 1 with tp == cp == 1 and no
-    attention DP has the agreement's layout; pp_size 1 never has it."""
-    assert pp_stage_agree_layout(**layout) is expected
-
-
-def test_max_reserved_default():
-    assert DEFAULT_MAX_RESERVED == 16
+def test_max_reserved_knob(monkeypatch):
+    assert requested_max_reserved({}) == 16
+    assert requested_max_reserved({"TLLM_PP_STAGE_AGREE_MAX_RESERVED": "4"}) == 4
+    with pytest.raises(ValueError, match="at least 1"):
+        requested_max_reserved({"TLLM_PP_STAGE_AGREE_MAX_RESERVED": "0"})
 
 
 def test_first_rank_reserves_at_most_max_reserved_first_chunks(monkeypatch):
-    monkeypatch.setattr(py_executor_module, "DEFAULT_MAX_RESERVED", 2)
+    monkeypatch.setenv("TLLM_PP_STAGE_AGREE_MAX_RESERVED", "2")
     ranks = _make_ranks(
         [_StagePool(0), _StagePool(0)], PROMPT_LEN, stage_agree=True, monkeypatch=monkeypatch
     )
@@ -1016,10 +985,9 @@ def test_first_rank_reserves_at_most_max_reserved_first_chunks(monkeypatch):
     assert ranks[0]._pp_stage_agree_held == {REQUEST_ID, 20, 21, 22}
 
 
-@pytest.mark.parametrize("pp_size, disaggregated", [(2, False), (1, True), (1, False)])
-def test_without_the_precondition_the_schedule_message_is_stock(pp_size, disaggregated):
-    executor = _rank(0, pp_size, _StagePool(0), 100, _Mailbox())
-    executor._pp_disaggregated = disaggregated
+def test_knob_unset_keeps_the_stock_schedule_message(monkeypatch):
+    monkeypatch.delenv("TLLM_PP_STAGE_AGREE", raising=False)
+    executor = _rank(0, 2, _StagePool(0), 100, _Mailbox())
     assert executor._create_pp_stage_agreement() is None
     request = _Request(REQUEST_ID, 100)
     scheduled = ScheduledRequests()
@@ -1575,12 +1543,12 @@ def _pinned_pools(num_stages: int):
 
 
 def test_adoption_alone_admits_one_of_two_prefixes_that_do_not_fit_together(monkeypatch):
-    """Control for the test below: without the stage agreement only the admitted request
+    """Control for the test below: without TLLM_PP_STAGE_AGREE only the admitted request
     holds its prefix; the other one's pages stay evictable."""
     ranks = _ranks_with_requests(_pinned_pools(2), _PINNED_PROMPTS, False, monkeypatch)
     wire = _adopt_only_pp_iteration(ranks)
     assert wire is not None and len(wire.context_chunks) == 1
-    # No agreement: the refused admission was released as before, nothing was
+    # Knob unset: the refused admission was released as before, nothing was
     # recorded for the stage agreement, and the deadlock check counts as stock.
     for executor in ranks:
         assert all(not hasattr(req, "py_pp_page_refused") for req in executor.active_requests)
@@ -1610,7 +1578,7 @@ def test_reservations_that_fill_the_last_tier_still_admit_a_first_chunk(pp_size,
 
 
 def test_adoption_alone_runs_both_prompts_that_do_not_fit_together(monkeypatch):
-    """Control: without the agreement the same pools run both prompts too."""
+    """Control: without the knob the same pools run both prompts too."""
     ranks = _ranks_with_requests(_pinned_pools(2), _PINNED_PROMPTS, False, monkeypatch)
     for _ in range(16):
         wire = _adopt_only_pp_iteration(ranks)
@@ -1621,36 +1589,49 @@ def test_adoption_alone_runs_both_prompts_that_do_not_fit_together(monkeypatch):
     assert all(not executor.active_requests for executor in ranks)
 
 
-class _Mapping:
-    def __init__(self, pp_size, tp_size=1, cp_size=1, enable_attention_dp=False):
-        self.pp_size = pp_size
-        self.tp_size = tp_size
-        self.cp_size = cp_size
-        self.enable_attention_dp = enable_attention_dp
+_ADOPT = "TLLM_PP_ADOPT_LEADER_SCHEDULE"
+_AGREE = "TLLM_PP_STAGE_AGREE"
+_KEEP = "TLLM_PP_SWA_STAGE_KEEP_QUOTA"
 
 
 @pytest.mark.parametrize(
-    "mapping, is_disagg, local_max_tokens, keeps",
+    "pp_size, environ, adopt, keep_quota",
     [
-        (_Mapping(4), True, float("inf"), True),
-        (_Mapping(4), False, float("inf"), False),
-        (_Mapping(4), True, 123456, False),
-        (_Mapping(4, tp_size=2), True, float("inf"), False),
-        (_Mapping(4, enable_attention_dp=True), True, float("inf"), False),
-        (_Mapping(1), True, float("inf"), False),
-        (_Mapping(1), False, float("inf"), False),
+        (4, {}, False, False),
+        (4, {_ADOPT: "0", _AGREE: "0", _KEEP: "0"}, False, False),
+        (4, {_ADOPT: "1"}, True, True),
+        (4, {_AGREE: "1"}, True, True),
+        (4, {_KEEP: "1"}, False, True),
+        (1, {_ADOPT: "1", _AGREE: "1", _KEEP: "1"}, False, False),
     ],
 )
-def test_all_swa_stage_keeps_its_quota_only_on_the_agreement_layout(
-    mapping, is_disagg, local_max_tokens, keeps
+def test_pp_shared_path_knobs_are_opt_in(pp_size, environ, adopt, keep_quota):
+    """Both shared-path changes are off unless asked for; the stage agreement
+    turns on the adoption it builds on, and adoption the all-SWA quota keep
+    without which an all-SWA stage cannot allocate the chunks it adopts."""
+    assert pp_adopt_leader_schedule_enabled(pp_size, environ) is adopt
+    assert pp_swa_stage_keep_quota_enabled(pp_size, environ) is keep_quota
+
+
+@pytest.mark.parametrize(
+    "pp_size, local_max_tokens, environ, keeps",
+    [
+        (4, float("inf"), {}, False),
+        (4, float("inf"), {_KEEP: "1"}, True),
+        (4, float("inf"), {_ADOPT: "1"}, True),
+        (4, float("inf"), {_AGREE: "1"}, True),
+        (4, 123456, {_KEEP: "1", _ADOPT: "1"}, False),
+        (1, float("inf"), {_KEEP: "1"}, False),
+    ],
+)
+def test_all_swa_stage_keeps_its_quota_only_when_opted_in(
+    pp_size, local_max_tokens, environ, keeps
 ):
-    """An all-SWA stage keeps its quota where the followers adopt the first rank's
-    batch (the agreement's layout), and is clamped everywhere else."""
-    assert kv_v2_module._keeps_all_swa_stage_quota(mapping, is_disagg, local_max_tokens) is keeps
+    assert kv_v2_module._keeps_all_swa_stage_quota(pp_size, local_max_tokens, environ) is keeps
 
 
 def test_executor_class_default_sends_no_chunks():
-    """An executor built without ``__init__`` schedules as without the agreement."""
+    """An executor built without ``__init__`` schedules as with the knob unset."""
     assert object.__new__(PyExecutor)._pp_adopt_leader_chunks is False
 
 
@@ -1886,7 +1867,7 @@ def test_a_reservation_refused_alone_is_tried_after_the_others(monkeypatch):
 
 def test_a_pool_that_admits_nothing_still_trips_the_deadlock_check(monkeypatch):
     """Request 7 alone never fits. Stock, the V2 scheduler's deadlock check stops
-    the server; with the agreement it does too (the reservation stays: giving back
+    the server; with the knob it does too (the reservation stays: giving back
     the only candidate cannot help), after the same number of stalled passes."""
     monkeypatch.setattr(scheduler_v2_module.KVCacheV2Scheduler, "_DEADLOCK_STALL_ITERS", 40)
     prompts = {7: PROMPT_LEN}
@@ -2079,21 +2060,23 @@ def test_rounds_converge_with_partial_reuse(
 # --------------------------------------------------------------------------- refused and supported configurations
 
 
-def test_agreement_is_skipped_with_a_mamba_hybrid_kv_cache_manager():
+def test_knob_is_refused_with_a_mamba_hybrid_kv_cache_manager(monkeypatch):
     """MambaHybridCacheManagerV2.update_context_resources has no context_ends, so
-    the stage agreement's commit would raise TypeError in the PP loop; such a
-    server runs without the agreement instead."""
+    the stage agreement's commit would raise TypeError in the PP loop; the knob
+    refuses the configuration at start-up instead."""
     from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import (
         MambaHybridCacheManagerV2,
     )
 
     assert MambaHybridCacheManagerV2._supports_pp_context_ends is False
+    monkeypatch.setenv("TLLM_PP_STAGE_AGREE", "1")
     executor = _rank(1, 2, _StagePool(0), 100, _Mailbox())
     executor.kv_cache_manager = object.__new__(MambaHybridCacheManagerV2)
-    assert executor._create_pp_stage_agreement() is None
+    with pytest.raises(ValueError, match="no mamba-hybrid KV cache manager"):
+        executor._create_pp_stage_agreement()
 
 
-def test_agreement_is_skipped_with_a_manager_that_cannot_stop_the_commit():
+def test_knob_is_refused_with_a_manager_that_cannot_stop_the_commit(monkeypatch):
     """Any other V2 manager whose update_context_resources takes no context_ends
     (e.g. a sparse-attention manager overriding it), target or paired draft."""
 
@@ -2103,12 +2086,15 @@ def test_agreement_is_skipped_with_a_manager_that_cannot_stop_the_commit():
         def update_context_resources(self, scheduled_batch):
             pass
 
+    monkeypatch.setenv("TLLM_PP_STAGE_AGREE", "1")
     executor = _rank(1, 2, _NoContextEnds(0), 100, _Mailbox())
-    assert executor._create_pp_stage_agreement() is None
+    with pytest.raises(ValueError, match="update_context_resources takes context_ends"):
+        executor._create_pp_stage_agreement()
     executor.kv_cache_manager = _StagePool(0)
     executor.enable_joint_kv_cache_reuse = True
     executor.draft_kv_cache_manager = _NoContextEnds(0)
-    assert executor._create_pp_stage_agreement() is None
+    with pytest.raises(ValueError, match=r"context_ends \(_NoContextEnds does not\)"):
+        executor._create_pp_stage_agreement()
     executor.draft_kv_cache_manager = _StagePool(0)
     assert executor._create_pp_stage_agreement() is not None
 
@@ -2166,7 +2152,7 @@ def test_try_commit_blocks_stops_on_the_old_test_without_commit_end():
         manager.try_commit_blocks(req, commit_end=commit_end)
         return cache
 
-    # unset path (stock): commit to the live cursor, stop iff remaining == 0
+    # unset path (aaba1de): commit to the live cursor, stop iff remaining == 0
     cache = run(position=96, remaining=0, committed=64)
     assert cache.commits == [(64, 96)] and cache.stopped
     cache = run(position=64, remaining=32, committed=64)
@@ -2182,7 +2168,7 @@ def test_try_commit_blocks_stops_on_the_old_test_without_commit_end():
 
 
 def test_per_conversation_reuse_registers_the_admitted_turn_on_every_stage(monkeypatch):
-    """PER_CONVERSATION is supported under the agreement. Two turns of one
+    """PER_CONVERSATION is supported under the knob. Two turns of one
     conversation wait at once and their held prefixes do not fit together, so
     one is given back. A reservation registers its turn as the conversation's
     current request (``ConversationManager.prepare_request``), a release clears
@@ -2358,7 +2344,7 @@ def test_the_pass_refusal_flag_keeps_every_refusal_of_the_pass(reserved_first, m
 
 @pytest.mark.parametrize("capacity", [1550, 1620])
 def test_adoption_alone_undoes_a_larger_local_chunk_before_adopting(capacity, monkeypatch):
-    """The leader-batch adoption alone: the follower's own pass sized
+    """TLLM_PP_ADOPT_LEADER_SCHEDULE=1 alone: the follower's own pass sized
     started request 9's chunk with the whole budget (8192) where the first rank
     gave it 7192 next to first chunk 7. The adoption only grows a cache, so the
     follower undoes its local growth before it adopts any chunk: 9 ends at the
@@ -2440,24 +2426,11 @@ def test_room_for_a_chunk_counts_every_attention_life_cycle_on_every_level(
     assert manager.has_room_for_context_tokens(MAX_NUM_TOKENS) is room
 
 
-def test_connector_reaches_the_agreement_when_the_executor_is_built(monkeypatch):
+def test_connector_refusal_fires_when_the_executor_is_built(monkeypatch):
     """``PyExecutor.__init__`` creates the stage agreement before it assigns
-    ``self.kv_connector_manager``; the connector it was given is what the
-    agreement's check sees (built through the real constructor, in its real
-    order, up to the agreement), and that check keeps a server with a
-    connector off the agreement."""
-
-    class _Stop(Exception):
-        pass
-
-    seen = []
-
-    def spy(self, kv_connector_manager=None):
-        seen.append((kv_connector_manager, self._pp_disaggregated))
-        raise _Stop
-
-    create_agreement = PyExecutor._create_pp_stage_agreement
-    monkeypatch.setattr(PyExecutor, "_create_pp_stage_agreement", spy)
+    ``self.kv_connector_manager``; the connector it was given still refuses the
+    knob (built through the real constructor, in its real order)."""
+    monkeypatch.setenv("TLLM_PP_STAGE_AGREE", "1")
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
     monkeypatch.setattr(torch.cuda, "Stream", MagicMock)
     monkeypatch.setattr(torch.cuda, "Event", MagicMock)
@@ -2478,9 +2451,8 @@ def test_connector_reaches_the_agreement_when_the_executor_is_built(monkeypatch)
     pool.enable_partial_reuse = False
     resource_manager = MagicMock()
     resource_manager.resource_managers = {ResourceManagerType.KV_CACHE_MANAGER: pool}
-    connector = MagicMock()
 
-    with pytest.raises(_Stop):
+    with pytest.raises(ValueError, match="no KV cache connector"):
         PyExecutor(
             resource_manager,
             MagicMock(),
@@ -2488,24 +2460,31 @@ def test_connector_reaches_the_agreement_when_the_executor_is_built(monkeypatch)
             MagicMock(),
             dist,
             8,
-            kv_connector_manager=connector,
+            kv_connector_manager=MagicMock(),
             start_worker=False,
         )
-    assert seen == [(connector, False)]
-    executor = _rank(1, 2, _StagePool(0), 100, _Mailbox())
-    assert create_agreement(executor) is not None
-    assert create_agreement(executor, connector) is None
 
 
 # --------------------------------------------------------------------------- follower early release
 
 
-def test_follower_early_release_follows_the_agreement_and_block_reuse():
-    """A follower releases early exactly where the agreement runs with block
-    reuse (``PyExecutor.__init__``): the early-release flag is the agreement's
-    ``reuse_enabled``."""
-    assert PPStageAgreement(1, 4, 1, True).reuse_enabled is True
-    assert PPStageAgreement(1, 4, 1, False).reuse_enabled is False
+_EARLY = "TLLM_PP_FOLLOWER_EARLY_RELEASE"
+
+
+@pytest.mark.parametrize(
+    "environ, pp_size, expected",
+    [
+        ({}, 4, False),
+        ({_EARLY: "1"}, 4, False),  # no stage agreement
+        ({_EARLY: "1", _AGREE: "0"}, 4, False),
+        ({_EARLY: "1", _ADOPT: "1"}, 4, False),  # adoption alone has no reservations
+        ({_EARLY: "1", _AGREE: "1"}, 4, True),
+        ({_EARLY: "0", _AGREE: "1"}, 4, False),
+        ({_EARLY: "1", _AGREE: "1"}, 1, False),
+    ],
+)
+def test_follower_early_release_knob(environ, pp_size, expected):
+    assert pp_follower_early_release_enabled(pp_size, environ) is expected
 
 
 class _Recorder:
@@ -2824,11 +2803,32 @@ def test_spf_order_relieve_keeps_the_first_of_the_order_and_gives_back_the_newes
     assert sorted(agreement._proposed) == [3, 4] and agreement.budget == 2
 
 
-def test_spf_order_defaults():
-    assert SPF_MAX_WAIT_ITERATIONS == 512
-    assert spf_aged_slots(16) == 4
-    assert spf_aged_slots(2) == 1
-    assert spf_aged_slots(1) == 1
+def test_spf_order_knobs():
+    assert not pp_stage_agree_spf_order_enabled({})
+    assert pp_stage_agree_spf_order_enabled({"TLLM_PP_STAGE_AGREE_SPF_ORDER": "1"})
+    assert not pp_stage_agree_spf_order_enabled({"TLLM_PP_STAGE_AGREE_SPF_ORDER": "0"})
+    assert requested_spf_max_wait_iterations({}) == 512
+    assert requested_spf_max_wait_iterations({"TRTLLM_SCHED_SPF_MAX_WAIT_PASSES": "128"}) == 128
+    assert (
+        requested_spf_max_wait_iterations(
+            {
+                "TRTLLM_SCHED_SPF_MAX_WAIT_PASSES": "128",
+                "TLLM_PP_STAGE_AGREE_SPF_MAX_WAIT_ITERS": "0",
+            }
+        )
+        == 0
+    )
+    with pytest.raises(ValueError, match="at least 0"):
+        requested_spf_max_wait_iterations({"TLLM_PP_STAGE_AGREE_SPF_MAX_WAIT_ITERS": "-1"})
+    with pytest.raises(ValueError, match="not an integer"):
+        requested_spf_max_wait_iterations({"TRTLLM_SCHED_SPF_MAX_WAIT_PASSES": "x"})
+    assert requested_spf_aged_slots(16, {}) == 4
+    assert requested_spf_aged_slots(2, {}) == 1
+    assert requested_spf_aged_slots(16, {"TLLM_PP_STAGE_AGREE_SPF_AGED_SLOTS": "7"}) == 7
+    with pytest.raises(ValueError, match="at least 1"):
+        requested_spf_aged_slots(16, {"TLLM_PP_STAGE_AGREE_SPF_AGED_SLOTS": "0"})
+    with pytest.raises(ValueError, match="not an integer"):
+        requested_spf_aged_slots(16, {"TLLM_PP_STAGE_AGREE_SPF_AGED_SLOTS": "1.5"})
     with pytest.raises(ValueError, match="aged_slots"):
         PPStageAgreement(0, 2, 1, True, aged_slots=0)
     with pytest.raises(ValueError, match="max_wait_iterations"):
@@ -2836,17 +2836,14 @@ def test_spf_order_defaults():
 
 
 @pytest.mark.parametrize("spf_order", [False, True])
-def test_executor_reserves_shortest_uncached_first(spf_order, monkeypatch):
+def test_executor_reserves_shortest_uncached_first_only_when_opted_in(spf_order, monkeypatch):
     """The real executor path: the first rank's estimate is its own probe
-    (prompt length minus the reusable prefix); followers never order. Without
-    the estimate the agreement reserves in arrival order."""
-    monkeypatch.setattr(py_executor_module, "DEFAULT_MAX_RESERVED", 2)
+    (prompt length minus the reusable prefix); followers never order."""
+    monkeypatch.setenv("TLLM_PP_STAGE_AGREE_MAX_RESERVED", "2")
+    if spf_order:
+        monkeypatch.setenv("TLLM_PP_STAGE_AGREE_SPF_ORDER", "1")
     ranks = _make_ranks(
-        [_StagePool(0), _StagePool(0)],
-        PROMPT_LEN,
-        stage_agree=True,
-        monkeypatch=monkeypatch,
-        spf_order=spf_order,
+        [_StagePool(0), _StagePool(0)], PROMPT_LEN, stage_agree=True, monkeypatch=monkeypatch
     )
     for executor in ranks:
         executor.active_requests += [
@@ -2869,17 +2866,25 @@ def test_executor_reserves_shortest_uncached_first(spf_order, monkeypatch):
 # --------------------------------------------------------------------------- started prefills first
 
 
-def test_warm_first_chunks_go_ahead_of_a_started_prompt(monkeypatch):
+@pytest.mark.parametrize("keep_started", [False, True])
+def test_started_prompt_runs_back_to_back_only_when_opted_in(keep_started, monkeypatch):
     """A long cold prompt is mid-prefill when warm prompts arrive whose uncached
     tail fills a whole chunk. Shortest prefill first puts each warm first chunk
-    ahead of the long prompt, which then gets no tokens while they run. Every
-    first chunk starts at its reserved depth."""
+    ahead of the long prompt, which then gets no tokens while they run. With
+    ``TRTLLM_PP_CTX_KEEP_STARTED=1`` the long prompt runs a chunk in every
+    iteration from its first chunk to its last, and the warm prompts run after
+    it. Either way every first chunk starts at its reserved depth."""
+    if keep_started:
+        monkeypatch.setenv("TRTLLM_PP_CTX_KEEP_STARTED", "1")
+    else:
+        monkeypatch.delenv("TRTLLM_PP_CTX_KEEP_STARTED", raising=False)
     long_id, long_len = 9, 16 * MAX_NUM_TOKENS
     warm = {rid: 24576 + MAX_NUM_TOKENS for rid in (11, 12, 13)}
     cores = {rid: _full_attention_core(768) for rid in warm}
     cores[long_id] = _full_attention_core(0)
     pools = [_CapacityPool(dict(cores), 10**9) for _ in range(2)]
     ranks = _ranks_with_requests(pools, {long_id: long_len}, True, monkeypatch)
+    assert all(r.scheduler._keep_started_prefills is keep_started for r in ranks)
 
     chunks = []
     arrived = False
@@ -2906,6 +2911,9 @@ def test_warm_first_chunks_go_ahead_of_a_started_prompt(monkeypatch):
     long_iterations = [i for i, c in enumerate(chunks) if long_id in c]
     assert len(long_iterations) == 16
     back_to_back = long_iterations == list(range(long_iterations[0], long_iterations[-1] + 1))
-    assert not back_to_back
+    assert back_to_back is keep_started
     warm_iterations = [i for i, c in enumerate(chunks) if set(c) & set(warm)]
-    assert min(warm_iterations) < long_iterations[-1]
+    if keep_started:
+        assert min(warm_iterations) > long_iterations[-1]
+    else:
+        assert min(warm_iterations) < long_iterations[-1]

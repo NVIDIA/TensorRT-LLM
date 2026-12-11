@@ -322,6 +322,37 @@ class BlockHashChain:
             self._hashes.append(parent)
         return self._hashes
 
+    def extend_array(self, tokens) -> Sequence[bytes]:
+        """`extend` from a 1-D integer numpy array of the token ids (TRTLLM_MOONCAKE_STORE_HASH_FROM_ARRAY).
+
+        The payload is the same fixed-width little-endian int64 encoding `extend` packs (each id widened from the
+        array's dtype), so the chain is identical to `extend(list(tokens))`. Only the new full blocks are converted.
+        """
+        import numpy as np
+
+        num_full_blocks = len(tokens) // self._tokens_per_block
+        if num_full_blocks < len(self._hashes):
+            raise ValueError(
+                f"token list shrank from {len(self._hashes)} to {num_full_blocks} "
+                "full blocks; a hash chain belongs to exactly one request"
+            )
+        first = len(self._hashes)
+        if first == num_full_blocks:
+            return self._hashes
+        start, end = first * self._tokens_per_block, num_full_blocks * self._tokens_per_block
+        memo = _CHAIN_MEMO
+        if memo is not None and first == 0 and num_full_blocks >= CHAIN_MEMO_MIN_BLOCKS:
+            return self._extend_packed_through_memo(
+                memo, np.asarray(tokens[:end], dtype="<i8").tobytes()
+            )
+        packed = np.asarray(tokens[start:end], dtype="<i8").tobytes()
+        step = 8 * self._tokens_per_block
+        parent = self._hashes[-1] if self._hashes else self._seed
+        for offset in range(0, len(packed), step):
+            parent = _digest(parent, packed[offset : offset + step])
+            self._hashes.append(parent)
+        return self._hashes
+
     def _extend_through_memo(
         self, memo: "_ChainMemo", tokens: Sequence[int], end: int
     ) -> Sequence[bytes]:
@@ -333,6 +364,9 @@ class BlockHashChain:
             packed = bytes(_pack_tokens_array(tokens[:end]))
         else:
             packed = struct.pack(f"<{end}q", *tokens[:end])
+        return self._extend_packed_through_memo(memo, packed)
+
+    def _extend_packed_through_memo(self, memo: "_ChainMemo", packed: bytes) -> Sequence[bytes]:
         step = 8 * self._tokens_per_block
         reused = memo.reuse(self._seed, step, packed)
         self._hashes.extend(reused)

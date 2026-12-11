@@ -26,6 +26,7 @@ from ..speculative.interface import SpecMetadata
 from ..speculative.spec_sampler_base import SampleStateTensorsSpec
 from ..speculative.utils import get_draft_kv_cache_manager
 from ..utils import make_weak_ref, piecewise_cuda_graph
+from . import adp_own_graph as _adp_own_graph
 from .llm_request import LlmRequest, get_draft_token_length
 from .resource_manager import (BaseResourceManager, ResourceManager,
                                ResourceManagerType)
@@ -75,6 +76,14 @@ class KeyType(NamedTuple):
     num_encoder_tokens: int = 0
     peft_cache_data_type: Optional[torch.dtype] = None
     use_lora_graph: bool = False
+    # Attention-DP own-size decode graphs (``adp_own_graph.py``): the batch size
+    # of the MoE all-to-all layout this graph was captured for; 0 when off.
+    adp_layout_batch_size: int = 0
+
+
+#: Attribute of an own-size graph's attention metadata holding its layout's
+#: per-rank token count (``adp_own_graph.py``); absent on every other metadata.
+ADP_LAYOUT_NUM_TOKENS_ATTR = "_adp_own_graph_layout_num_tokens"
 
 
 def _save_spec_decode_capture_state(
@@ -165,6 +174,11 @@ class CUDAGraphRunner:
     # stager already wrote into the static inputs for the next replay, or None
     # (the replay copies them).
     staged_static_inputs = None
+    # Own-size attention-DP decode graphs (adp_own_graph.py): off unless
+    # __init__ finds TLLM_ADP_OWN_GRAPH set.
+    adp_own_graph = False
+    adp_layouts: Tuple[int, ...] = ()
+    _capture_adp_layout: Optional[int] = None
 
     def __init__(self, config: CUDAGraphRunnerConfig):
         self.config = config
@@ -206,6 +220,99 @@ class CUDAGraphRunner:
         # CUDA graphs.  Use allow_capture() context manager during warmup.
         self._capture_allowed = False
         self.is_warmup_only = False
+
+        # Own-size attention-DP decode graphs (adp_own_graph.py), off unless
+        # TLLM_ADP_OWN_GRAPH is set.
+        mapping = config.mapping
+        self.adp_own_graph = bool(
+            self.enabled and config.enable_attention_dp and mapping is not None
+            and mapping.tp_size > 1 and not mapping.has_cp_helix()
+            and not config.is_encoder_decoder
+            and not config.enable_encoder_decoder_mixed_cuda_graph
+            and _adp_own_graph.enabled())
+        self.adp_layouts = []
+        self._capture_adp_layout = None
+        if self.adp_own_graph:
+            self.adp_layouts = _adp_own_graph.parse_layouts(
+                _adp_own_graph.layouts_value(), self.supported_batch_sizes)
+            logger.info(
+                f"{_adp_own_graph.KNOB}: attention-DP decode graphs sized by "
+                f"each rank's own batch; all-to-all layouts (batch sizes) "
+                f"{self.adp_layouts}")
+
+    def _adp_layout_num_tokens(self, layout_batch_size: int) -> int:
+        """Per-rank token count of an all-to-all layout (rank-independent)."""
+        token_per_request = (self.config.original_max_total_draft_tokens +
+                             1 if self.config.spec_config is not None else 1)
+        return layout_batch_size * self.max_beam_width * token_per_request
+
+    def _agreed_adp_layout(self, graph_batch_info) -> int:
+        """The step's all-to-all layout from the gathered padded sizes (0: none)."""
+        max_size = max(rank_info[1] for rank_info in graph_batch_info)
+        if self._capture_adp_layout is not None:
+            return (self._capture_adp_layout
+                    if max_size <= self._capture_adp_layout else 0)
+        return _adp_own_graph.layout_for(max_size, self.adp_layouts)
+
+    def capture_adp_layouts(self) -> List[Optional[int]]:
+        """Layouts the generation capture loop visits, largest first; ``[None]``
+        (one pass, no forced layout) when own-size graphs are off."""
+        if not self.adp_own_graph:
+            return [None]
+        return sorted(self.adp_layouts, reverse=True)
+
+    def _adp_own_replay_ready(self, batch: ScheduledRequests,
+                              local_sample_type: SampleType, *key_args:
+                              Any) -> bool:
+        """Whether this rank can replay an own-size graph for ``batch``, under
+        every layout the step may agree and either tier the group may force
+        (this rank's own or FULL).
+
+        Each check that ``maybe_get_cuda_graph`` makes after the eligibility
+        exchange is made here, before it, so its result travels in the
+        exchange: a rank that ran eagerly alone would run the all-to-all on its
+        real counts while the others replay on the layout's, and the ranks
+        would read each other's rows from different offsets. While capture is
+        allowed every rank captures the same keys, so only the key itself is
+        checked then. ``key_args`` are ``get_graph_key``'s arguments after the
+        batch, without the forced tier.
+        """
+        if self.config.use_mrope and any(
+                self._needs_mrope_delta_cache_update(request)
+                for request in batch.generation_requests):
+            return False
+        key = self.get_graph_key(batch, *key_args, local_sample_type)
+        if key is None:
+            return False
+        if self._capture_allowed:
+            return True
+        tiers = {local_sample_type, SampleType.FULL}
+        return all(
+            key._replace(sample_type=tier, adp_layout_batch_size=layout) in
+            self.graph_metadata for layout in self.adp_layouts
+            if layout >= batch.batch_size for tier in tiers)
+
+    @contextlib.contextmanager
+    def capture_adp_layout(self, layout: Optional[int]):
+        """Pin the all-to-all layout of the graphs captured inside."""
+        prior = self._capture_adp_layout
+        self._capture_adp_layout = layout
+        try:
+            yield
+        finally:
+            self._capture_adp_layout = prior
+
+    def adp_all_rank_num_tokens(self, attn_metadata: Any,
+                                gathered: Optional[List[int]],
+                                tp_rank: int) -> Optional[List[int]]:
+        """``all_rank_num_tokens`` for a step run on ``attn_metadata``: the layout
+        counts for an own-size graph's metadata, else ``gathered`` unchanged."""
+        layout_num_tokens = getattr(attn_metadata, ADP_LAYOUT_NUM_TOKENS_ATTR,
+                                    None)
+        if layout_num_tokens is None or gathered is None:
+            return gathered
+        return _adp_own_graph.layout_all_rank_num_tokens(
+            gathered, tp_rank, layout_num_tokens)
 
     def _create_shared_static_tensors(self):
         """Allocates static tensors sized for the largest possible batch."""
@@ -554,17 +661,38 @@ class CUDAGraphRunner:
         # see different batches (an idle one resolves FULL), so fall back to
         # FULL for the whole group unless every rank picked the same tier.
         forced_sample_type: Optional[SampleType] = None
+        adp_layout = 0
+        own_step = self.adp_own_graph
         if self.enabled and self.config.enable_attention_dp and self.config.mapping.tp_size > 1:
             local_sample_type = self._resolve_sample_type(
                 batch, promoted_context_request_ids)
+            # With own-size graphs a rank whose own batch has no captured size
+            # (e.g. a failed padding) must take the whole group eager: the
+            # equal-size check that does this by default no longer applies.
+            local_can_run = can_run_cuda_graph and (
+                not own_step or batch_size in self.supported_batch_sizes)
+            if own_step and local_can_run:
+                local_can_run = self._adp_own_replay_ready(
+                    batch, local_sample_type, new_tensors_device,
+                    spec_resource_manager, spec_metadata,
+                    promoted_context_request_ids, peft_cache_data_type,
+                    use_lora_graph)
             graph_batch_info = self._gather_adp_graph_batch_info(
-                batch, can_run_cuda_graph, local_sample_type)
+                batch, local_can_run, local_sample_type)
             all_can_run_cuda_graph = all(rank_info[0]
                                          for rank_info in graph_batch_info)
             all_batch_sizes_equal = all(rank_info[1] == graph_batch_info[0][1]
                                         for rank_info in graph_batch_info)
 
-            if not all_can_run_cuda_graph or not all_batch_sizes_equal:
+            if own_step:
+                # Each rank replays its own size; the ranks agree on the
+                # all-to-all layout instead of on the batch size.
+                if not all_can_run_cuda_graph:
+                    return None, None, None
+                adp_layout = self._agreed_adp_layout(graph_batch_info)
+                if adp_layout == 0:
+                    return None, None, None
+            elif not all_can_run_cuda_graph or not all_batch_sizes_equal:
                 return None, None, None
 
             forced_sample_type = (local_sample_type if all(
@@ -590,6 +718,8 @@ class CUDAGraphRunner:
                                  forced_sample_type)
         if key is None:
             return None, None, None
+        if adp_layout:
+            key = key._replace(adp_layout_batch_size=adp_layout)
         if is_mixed_encoder_decoder:
             key = self._get_compatible_mixed_encoder_decoder_key(key)
 
@@ -602,6 +732,13 @@ class CUDAGraphRunner:
         # workspace after older graph pointers have been fixed. Only shapes
         # captured by the two-pass startup warmup may replay.
         if not self._capture_allowed:
+            if adp_layout:
+                # _adp_own_replay_ready told the group this key is captured;
+                # going eager alone now would split the all-to-all layout.
+                raise RuntimeError(
+                    f"{_adp_own_graph.KNOB}: rank "
+                    f"{self.config.mapping.tp_rank} agreed to replay an "
+                    f"own-size graph but has no graph for {key}")
             return None, None, None
 
         if batch_size not in self.supported_batch_sizes:
@@ -621,6 +758,9 @@ class CUDAGraphRunner:
             )
             graph_attn_metadata.num_contexts = key.num_contexts
         assert graph_attn_metadata.is_cuda_graph
+        if key.adp_layout_batch_size:
+            setattr(graph_attn_metadata, ADP_LAYOUT_NUM_TOKENS_ATTR,
+                    self._adp_layout_num_tokens(key.adp_layout_batch_size))
 
         if enable_spec_decode:
             graph_spec_metadata = spec_metadata.create_cuda_graph_metadata(
@@ -987,7 +1127,9 @@ class CUDAGraphRunner:
                 batch, can_run_cuda_graph, SampleType.FULL)
             all_can_run_cuda_graph = all(rank_info[0]
                                          for rank_info in graph_batch_info)
-            if all_can_run_cuda_graph:
+            # Own-size graphs (adp_own_graph.py) pad each rank only to its own
+            # captured size.
+            if all_can_run_cuda_graph and not self.adp_own_graph:
                 new_batch_size = max(rank_info[1]
                                      for rank_info in graph_batch_info)
 

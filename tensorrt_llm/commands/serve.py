@@ -52,7 +52,8 @@ from tensorrt_llm.commands._config_overrides import (ConfigOverride,
                                                      parse_config_overrides)
 from tensorrt_llm.commands._serve_stability import stability_option
 from tensorrt_llm.commands.mooncake import (mooncake_donor, mooncake_master,
-                                            mooncake_pool_report)
+                                            mooncake_pool_report,
+                                            mooncake_provider)
 from tensorrt_llm.commands.utils import (collect_explicit_cli_keys,
                                          get_is_diffusion_only_model)
 from tensorrt_llm.executor.utils import MAX_NUM_FRONTENDS, LlmLauncherEnvs
@@ -2859,6 +2860,7 @@ main = DefaultGroup(
         # of what they collectively contributed to it.
         "mooncake_master": mooncake_master,
         "mooncake_donor": mooncake_donor,
+        "mooncake_provider": mooncake_provider,
         "mooncake_pool_report": mooncake_pool_report,
     })
 

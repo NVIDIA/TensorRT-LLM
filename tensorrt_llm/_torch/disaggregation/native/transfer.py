@@ -79,6 +79,7 @@ from tensorrt_llm._torch.disaggregation.native.retirement import (
 )
 from tensorrt_llm._torch.disaggregation.native.utils import get_local_ip
 from tensorrt_llm._torch.disaggregation.nixl.agent import NixlTransferAgent
+from tensorrt_llm._torch.disaggregation.pp_context_server import pp_uneven_fanin_setting
 from tensorrt_llm._torch.disaggregation.resource.kv_extractor import KVRegionExtractorV1
 from tensorrt_llm._torch.disaggregation.resource.page import CacheKind, KVCachePageTable, MapperKind
 from tensorrt_llm._torch.disaggregation.resource.utils import get_unique_pool_memory_descs
@@ -95,6 +96,13 @@ LlmRequestType = tensorrt_llm.bindings.internal.batch_manager.LlmRequestType
 
 # Number of worker threads for KV transfer queues (default: 1)
 KV_TRANSFER_NUM_THREADS = int(os.environ.get("TRTLLM_KV_TRANSFER_NUM_THREADS", "1"))
+
+# Coalesce a PP fan-in whose stages hold different layer counts (or layer groups with different
+# slot sizes) into one bounce region with an exact per-writer layout. Read once; only the
+# generation (receiver) side decides, the context side follows the request it gets. True / False
+# as TRTLLM_KV_BOUNCE_PP_UNEVEN_FANIN is set, None (unset) for the automatic rule
+# (pp_context_server.pp_uneven_fanin_setting).
+KV_BOUNCE_PP_UNEVEN_FANIN = pp_uneven_fanin_setting()
 
 # Keep standalone TxSession waits responsive to cancellation even when callers
 # do not configure a sender-future wait slice.
@@ -129,6 +137,8 @@ class RecvReqInfo:
     # Just-in-time grant (TRTLLM_KV_BOUNCE_JIT on the receiver): each writer asks the receiver for
     # its bounce slot (BOUNCE_GRANT_REQUEST) right before it gathers, instead of carrying a base here.
     bounce_jit: bool = False
+    # KV round trip (TRTLLM_KV_ROUND_TRIP=1 on the receiver): the return path the receiver can give the chain back on.
+    round_trip_return: Optional[str] = None
 
     def to_bytes(self) -> bytes:
         fields = {
@@ -150,6 +160,9 @@ class RecvReqInfo:
         # Only a just-in-time request carries the flag, so the message is unchanged otherwise.
         if self.bounce_jit:
             fields["bounce_jit"] = True
+        # Only a KV round trip receiver carries a return path, so the message is unchanged otherwise.
+        if self.round_trip_return is not None:
+            fields["round_trip_return"] = self.round_trip_return
         return msgpack.packb(fields)
 
     @classmethod
@@ -209,6 +222,26 @@ class MessageType:
     # per-thread DEALER to the receiver ROUTER, and the receiver's in-line reply.
     BOUNCE_GRANT_REQUEST = b"BOUNCE_GRANT_REQUEST"
     BOUNCE_GRANT = b"BOUNCE_GRANT"
+    # Cross-instance prefix pull (TLLM_KV_PREFIX_PULL, pyexecutor/kv_cache/prefix_pull.py): a
+    # reader's request to an owner's Sender ROUTER, and the owner's reply to the reader's Receiver
+    # ROUTER. Without an installed handler both stay unknown message types.
+    PREFIX_PULL = b"PREFIX_PULL"
+    PREFIX_DATA = b"PREFIX_DATA"
+    # Direct store (TRTLLM_KV_BOUNCE_DIRECT_STORE): a context writer asks the receiver ROUTER for
+    # the fabric handles of its cache pools on its per-thread DEALER, and the receiver replies.
+    DIRECT_STORE_POOLS_REQUEST = b"DIRECT_STORE_POOLS_REQUEST"
+    DIRECT_STORE_POOLS = b"DIRECT_STORE_POOLS"
+    # Direct store: a context sender's answer to a CANCEL_SESSION that names the receiver rank. It
+    # is sent once no fragment store of that request into that receiver can still run or start.
+    DIRECT_STORE_FENCED = b"DIRECT_STORE_FENCED"
+    # KV round trip (TRTLLM_KV_ROUND_TRIP=1): messages of the KV hand-off move, consumed by native/kv_round_trip. Types
+    # that start with KV_ROUND_TRIP_ and are not listed here belong to the configured return transport.
+    KV_ROUND_TRIP_RETURN_READY = b"KV_ROUND_TRIP_RETURN_READY"
+    KV_ROUND_TRIP_RETURN_ANSWER = b"KV_ROUND_TRIP_RETURN_ANSWER"
+    KV_ROUND_TRIP_RETURN_ABORT = b"KV_ROUND_TRIP_RETURN_ABORT"
+    KV_ROUND_TRIP_RETURN_FENCED = b"KV_ROUND_TRIP_RETURN_FENCED"
+    KV_ROUND_TRIP_RETURN_DROP = b"KV_ROUND_TRIP_RETURN_DROP"
+    KV_ROUND_TRIP_PREFIX = b"KV_ROUND_TRIP_"
 
 
 class PeerIncompatibleError(ValueError):
@@ -627,6 +660,15 @@ _GRANT_REPLY = struct.Struct("<QBqq")
 _JIT_REPLY_TIMEOUT_S = 0.1
 # Pause between grant requests while the receive region is full.
 _JIT_RETRY_SLEEP_S = 0.002
+# DIRECT_STORE_POOLS_REQUEST: nonce. DIRECT_STORE_POOLS: nonce, then the export payload (empty when
+# the receiver does not export).
+_DIRECT_STORE_NONCE = struct.Struct("<Q")
+# The receiver builds its export once (one handle probe over every pool); allow for that.
+_DIRECT_STORE_REPLY_TIMEOUT_S = 60.0
+# Direct store: how long a failed or cancelled receive keeps its destination pages while a context
+# sender has neither reported every fragment store nor answered the cancellation with
+# DIRECT_STORE_FENCED. Past it the sender is taken as gone and the pages are released.
+_DIRECT_STORE_FENCE_TIMEOUT_S = 120.0
 
 
 def _make_kv_result_msg(
@@ -941,12 +983,33 @@ class _SessionQuiescence:
     endpoint: Optional[str]
 
 
+@dataclass(frozen=True)
+class _DirectStoreFence:
+    """A FIFO marker behind every queued fragment store of one request into one receiver rank.
+
+    It rides the worker queue that ``Sender._enqueue`` picks for that (request, receiver rank), so a
+    worker reaches it only after every store queued before it has finished: a direct store waits for
+    its copy before returning. The session was cancelled before the marker was queued, so a store
+    queued after it finds the session cancelled and moves nothing.
+    """
+
+    unique_rid: int
+    peer_rank: int
+    endpoint: str
+
+
 class Sender(SenderBase):
+    # KV round trip (TRTLLM_KV_ROUND_TRIP=1): listener-thread handler of KV_ROUND_TRIP_* messages, set by
+    # native/kv_round_trip/runtime.py.
+    _round_trip_listener: Optional[Callable[[bytes, bytes, bytes], None]] = None
     # Time-to-live for orphaned RecvReqInfo entries (seconds).
     # In gen-first ADP broadcast, non-assigned DP ranks accumulate
     # RecvReqInfo that never gets consumed.  Entries older than this
     # are evicted during periodic sweeps.
     _STALE_REQ_INFO_TTL_S = 120.0
+
+    # Set by TransferWorker.set_prefix_pull_handlers; called on the listener thread.
+    _prefix_pull_handler: Optional[Callable[[bytes], None]] = None
 
     def __init__(
         self,
@@ -988,6 +1051,19 @@ class Sender(SenderBase):
 
             self._bounce_jit_wait_s = bounce_jit_wait_ms_from_env() / 1000.0
         self._jit_nonce = itertools.count(1)
+        # Opt-in direct store (TRTLLM_KV_BOUNCE_DIRECT_STORE): copy KV fragments straight into the
+        # receiver's cache pool over the fabric instead of through bounce regions.
+        self._direct_store = None
+        from .bounce.direct_store import direct_store_ctas_from_env, direct_store_from_env
+
+        if direct_store_from_env():
+            from .bounce.direct_store import DirectStoreWriter
+
+            self._direct_store = DirectStoreWriter(self._device_id, direct_store_ctas_from_env())
+            logger.info(
+                "[kv-bounce] direct store on (writer): KV fragments are stored straight into the "
+                f"receiver's cache pool with {direct_store_ctas_from_env()} programs"
+            )
         # Guards concurrent add() from the listener thread.
         self._loaded_remote_agents: set[str] = set()
         self._loaded_remote_agents_lock = threading.Lock()
@@ -1027,6 +1103,26 @@ class Sender(SenderBase):
                 self._peer_requests[unique_rid] = {}
                 self._peer_requests_timestamps[unique_rid] = time.monotonic()
             self._peer_requests[unique_rid][instance_rank] = req_info
+
+    def round_trip_peer_snapshot(self, unique_rid: int) -> list[tuple[RecvReqInfo, Optional[str]]]:
+        """KV round trip: every receiver's request info of ``unique_rid`` with the receiver's reply endpoint.
+
+        Taken while the send session is still registered (before it is retired).
+        """
+        with self._peer_requests_lock:
+            req_info_map = self._peer_requests.get(unique_rid)
+            req_infos = list(req_info_map.values()) if req_info_map else []
+        out = []
+        for req_info in req_infos:
+            try:
+                peer_ri = self._registrar.get_peer_rank_info(
+                    req_info.instance_name, req_info.instance_rank
+                )
+                endpoint = peer_ri.self_endpoint
+            except (KeyError, ValueError, AttributeError):
+                endpoint = None
+            out.append((req_info, endpoint))
+        return out
 
     def _is_req_ready(self, unique_rid: int, expected_count: int) -> bool:
         with self._peer_requests_lock:
@@ -1241,6 +1337,163 @@ class Sender(SenderBase):
             )
             return False
 
+    def _fetch_direct_store_pools(self, peer_endpoint: str) -> Optional[bytes]:
+        """Ask the receiver for its cache pools' export payload (direct store), on this thread's
+        DEALER. Returns None when it does not answer in time or exports nothing."""
+        nonce = next(self._jit_nonce)
+        dealer = self._get_or_connect_thread_dealer(peer_endpoint)
+        dealer.send([MessageType.DIRECT_STORE_POOLS_REQUEST, _DIRECT_STORE_NONCE.pack(nonce)])
+        deadline = time.monotonic() + _DIRECT_STORE_REPLY_TIMEOUT_S
+        while True:
+            remaining_ms = int((deadline - time.monotonic()) * 1000)
+            if remaining_ms <= 0 or not dealer.poll(remaining_ms):
+                return None
+            message = dealer.receive()
+            if len(message) != 3 or message[0] != MessageType.DIRECT_STORE_POOLS:
+                logger.warning(
+                    f"[kv-bounce] direct store: dropping unexpected reply {message[:1]!r}"
+                )
+                continue
+            if _DIRECT_STORE_NONCE.unpack(message[1])[0] != nonce:
+                continue
+            return bytes(message[2]) or None
+
+    def round_trip_peer_layer_group(
+        self, peer_instance: str, peer_rank: int, self_lg: int
+    ) -> Optional[tuple[int, bool]]:
+        """KV round trip: the generation rank's layer group that this rank's layer group ``self_lg`` maps to, and
+        whether that rank runs attention data parallelism; None when the peer is unknown."""
+        try:
+            peer_ri = self._registrar.get_peer_rank_info(peer_instance, peer_rank)
+        except KeyError:
+            return None
+        for (s_lg, _), (p_lg, _) in self._registrar.get_pool_mapping(peer_ri).items():
+            if s_lg == self_lg:
+                return int(p_lg), bool(getattr(peer_ri.attention, "enable_attention_dp", False))
+        return None
+
+    def round_trip_build_return_meta(
+        self,
+        peer_instance: str,
+        peer_rank: int,
+        fa_lg: int,
+        ctx_pages: np.ndarray,
+        gen_pages: np.ndarray,
+    ):
+        """KV round trip: the copy that returns one generation rank's share of a moved chain into context pages.
+
+        ``ctx_pages`` / ``gen_pages`` are page indices of the full-attention layer group ``fa_lg`` (this
+        rank's numbering) and of its peer group, aligned by block. The pairs are those of the forward
+        hand-off (same pool mapping, send ownership and mapper), run in reverse: source = generation
+        addresses, destination = context addresses.
+
+        Returns ``(src_ptrs, dst_ptrs, sizes, gen_device_id)``.
+
+        Raises:
+            ValueError: a page index is negative or the tables differ in length.
+        """
+        ctx_pages = np.asarray(ctx_pages, dtype=np.int64)
+        gen_pages = np.asarray(gen_pages, dtype=np.int64)
+        if ctx_pages.size != gen_pages.size:
+            raise ValueError(
+                f"KV round trip return: {ctx_pages.size} destination pages for {gen_pages.size} source pages"
+            )
+        if np.any(ctx_pages < 0) or np.any(gen_pages < 0):
+            raise ValueError("KV round trip return: a block has no page on one side")
+        peer_ri = self._registrar.get_peer_rank_info(peer_instance, peer_rank)
+        targets = self._registrar.get_peer_overlap(peer_ri, peer_ri.dp_rank)
+        extractor = self._registrar.self_extractor
+        peer_extractor = self._registrar.peer_extractor(
+            peer_ri.instance_name, peer_ri.instance_rank
+        )
+        from .kv_round_trip.inverse_map import collect_pairs
+
+        gen_parts: list[np.ndarray] = []
+        ctx_parts: list[np.ndarray] = []
+        size_specs: list[tuple[int, int]] = []
+        for (self_lg, self_pi), (peer_lg, peer_pi) in self._registrar.get_pool_mapping(
+            peer_ri
+        ).items():
+            if self_lg != fa_lg or not self._registrar.should_send_pool(
+                targets, peer_ri, self_lg, self_pi
+            ):
+                continue
+            mapper = self._registrar.get_kv_map(peer_ri, (self_lg, self_pi), (peer_lg, peer_pi))
+            collect_pairs(
+                mapper.map(
+                    extractor.extract(ctx_pages, self_lg, self_pi),
+                    peer_extractor.extract(gen_pages, peer_lg, peer_pi),
+                ),
+                ctx_parts,
+                gen_parts,
+                size_specs,
+            )
+        if gen_parts:
+            src = np.concatenate(gen_parts)
+            dst = np.concatenate(ctx_parts)
+            counts, values = zip(*size_specs)
+            sizes = np.repeat(np.array(values, dtype=np.int64), counts)
+        else:
+            src = dst = sizes = np.zeros(0, dtype=np.int64)
+        return src, dst, sizes, int(peer_ri.device_id)
+
+    def round_trip_fa_pool_layout(
+        self, fa_lg: int
+    ) -> list[tuple[int, int, int, list[tuple[int, int]]]]:
+        """KV round trip: the pools of layer group ``fa_lg``'s pool group (this rank's page table), each as
+        ``(base address of slot 0, slot stride, slot bytes, byte ranges of the slot the layer
+        group's views hold)``. Local-only roles are in no view, so their bytes are not listed."""
+        page_table = self._registrar.self_extractor.page_table
+        lg = page_table.layer_groups[int(fa_lg)]
+        pools = page_table.pool_groups[int(lg.pool_group_idx)].pools
+        held: list[list[tuple[int, int]]] = [[] for _ in pools]
+        for view in lg.pool_views:
+            for entry in view.buffer_entries:
+                offset = int(entry["offset"])
+                held[int(view.pool_idx)].append((offset, offset + int(entry["size"])))
+        return [
+            (int(pool.base_address), int(pool.slot_stride_bytes), int(pool.slot_bytes), held[i])
+            for i, pool in enumerate(pools)
+        ]
+
+    def round_trip_pool_ranges(self) -> list[tuple[int, int]]:
+        """KV round trip: ``(address, bytes)`` of this rank's cache pools (the ranges a return path exports or
+        reads from, the same set the forward direct store exports)."""
+        ri = self._registrar.self_rank_info
+        return [
+            (int(ptr), int(size))
+            for ptr, size, _dev, _name in get_unique_pool_memory_descs(ri.page_table, ri.device_id)
+        ]
+
+    def round_trip_reply(self, send_id: Optional[bytes], msg_type: bytes, payload: bytes) -> None:
+        """KV round trip: answer a request that reached this sender's listener, in line on its ROUTER (the
+        listener thread owns the socket, and the KV round trip handlers run on it)."""
+        if send_id is None:
+            return
+        self._messenger.send([msg_type, payload], recipient=send_id)
+
+    def round_trip_peer_pools(self, instance_name: str, instance_rank: int, endpoint: str):
+        """The direct-store fabric import of a generation rank's cache pools, importing it on
+        first use on the calling thread; None when direct store is off or the import failed."""
+        writer = getattr(self, "_direct_store", None)
+        if writer is None:
+            return None
+        return writer.peer_pools(
+            instance_name + str(instance_rank),
+            lambda: self._fetch_direct_store_pools(endpoint),
+        )
+
+    def _try_direct_store(self, write_meta: WriteMeta) -> bool:
+        """Store this writer's fragments straight into the receiver's pool. False means nothing was
+        moved and the flow takes the existing path."""
+        return self._direct_store.store(
+            write_meta.peer_name,
+            lambda: self._fetch_direct_store_pools(write_meta.peer_endpoint),
+            write_meta.src_ptrs,
+            write_meta.dst_ptrs,
+            write_meta.sizes,
+        )
+
     @staticmethod
     def _await_bounce_grant(dealer, nonce: int) -> Optional[tuple[int, int, int]]:
         """Wait one reply timeout for the grant that answers ``nonce``. Replies to an earlier
@@ -1347,6 +1600,9 @@ class Sender(SenderBase):
                     if not self._send_session_quiesced(write_meta):
                         task_queue.put(write_meta)
                         time.sleep(0.01)
+                    continue
+                if isinstance(write_meta, _DirectStoreFence):
+                    self._send_direct_store_fenced(write_meta)
                     continue
                 if isinstance(write_meta, tuple):
                     endpoint, message = write_meta
@@ -1549,19 +1805,54 @@ class Sender(SenderBase):
 
         from .bounce import build_send_request, encode_result_tail
 
+        agent_result = AgentResult.SUCCESS
+        send_slot_id = None
+        submitted_and_completed = False
+        # Direct store: no grant, no send slot and no agent write; the result carries no tail, so
+        # the receiver completes the slice as landed in place. Not used under physical ownership,
+        # whose accounting tracks agent submissions.
+        direct_stored = False
+        if (
+            getattr(self, "_direct_store", None) is not None
+            and not owned
+            and write_meta.meta_type == WriteMetaType.KV
+            and write_meta.src_ptrs.size > 0
+        ):
+            if timer:
+                timer.record_transfer_start(write_meta.peer_rank)
+            try:
+                direct_stored = self._try_direct_store(write_meta)
+            except Exception as e:
+                # A fault after the copy launched may have written part of the pages: fail the
+                # slice rather than retry it on another path.
+                logger.error(
+                    f"_deliver_kv_to_agent: direct store failed for {write_meta.unique_rid} "
+                    f"slice={write_meta.slice_id}: {e}"
+                )
+                task.fail(RuntimeError(f"direct store failed: {e}"))
+                self._get_result_dealer(write_meta.peer_endpoint, legacy_shared=True).send(
+                    _make_kv_result_msg(
+                        self._instance_rank,
+                        write_meta.unique_rid,
+                        write_meta.receiver_slice_id,
+                        True,  # is_last_slice — ensures receiver resolves its task future
+                        AgentResult.FAILED,
+                    )
+                )
+                return
+            submitted_and_completed = direct_stored
+
         # Just-in-time grant: ask the receiver for this writer's slot before any send-slot reserve
         # or gather, so a waiting writer holds nothing. Without a grant the flow goes per-fragment.
         if (
-            write_meta.bounce_jit
+            not direct_stored
+            and write_meta.bounce_jit
             and write_meta.src_ptrs.size > 0
             and getattr(self._bounce, "can_send", False)
         ):
             self._request_bounce_grant(write_meta)
 
-        agent_result = AgentResult.SUCCESS
-        send_slot_id = None
-        submitted_and_completed = False
-        if write_meta.src_ptrs.size > 0:
+        if write_meta.src_ptrs.size > 0 and not direct_stored:
             try:
                 request, send_slot_id = build_send_request(
                     self._bounce,
@@ -2080,10 +2371,47 @@ class Sender(SenderBase):
                         self._handle_cancel_session(msg)
                     except Exception as e:
                         logger.error(f"Sender: error handling CANCEL_SESSION: {e}")
+                case MessageType.PREFIX_PULL if self._prefix_pull_handler is not None:
+                    try:
+                        self._prefix_pull_handler(msg[1])
+                    except Exception as e:
+                        logger.error(f"Sender: error handling PREFIX_PULL: {e}")
+                case msg_type if self._round_trip_listener is not None and msg_type.startswith(
+                    MessageType.KV_ROUND_TRIP_PREFIX
+                ):
+                    try:
+                        self._round_trip_listener(
+                            msg_type, msg[1] if len(msg) > 1 else b"", send_id
+                        )
+                    except Exception as e:
+                        logger.error(f"Sender: error handling {msg_type!r}: {e}")
+                case (
+                    MessageType.KV_ROUND_TRIP_RETURN_READY
+                    | MessageType.KV_ROUND_TRIP_RETURN_DROP
+                    | MessageType.KV_ROUND_TRIP_RETURN_ABORT
+                ):
+                    try:
+                        self._round_trip_fence_unserved(msg[0], msg[1] if len(msg) > 1 else b"")
+                    except (ValueError, struct.error, zmq.ZMQError) as e:
+                        logger.error(
+                            f"Sender: error answering {msg[0]!r} without KV round trip: {e}"
+                        )
                 case _:
                     logger.error(f"Sender received unknown message type: {msg[0]}")
 
         self._messenger.start_listener(handle_message)
+
+    def _round_trip_fence_unserved(self, msg_type: bytes, payload: bytes) -> None:
+        """Listener thread, KV round trip off on this rank: a generation rank that tracks a request it received
+        from here waits for an answer to its READY, DROP or ABORT. This rank holds no record and no
+        copy of its pages, so it answers FENCED and the generation rank closes the cache at once."""
+        from .kv_round_trip.records import MSG_FENCED, unserved_fence
+
+        reply = unserved_fence(msg_type, payload, self._instance_rank)
+        if reply is None:
+            return
+        endpoint, fenced = reply
+        self._get_or_connect_dealer(endpoint).send([MSG_FENCED, fenced])
 
     def _register_peer_rank(self, _send_id: bytes, message: list[bytes]):
         if self._shutdown_requested:
@@ -2129,6 +2457,52 @@ class Sender(SenderBase):
         if self._enforce_physical_ownership and len(message) == 4:
             # Routing is carried by CANCEL itself, not by expiring REQUEST_DATA.
             self._queue_session_quiescence(unique_rid, message[2].decode(), int(message[3]))
+        elif getattr(self, "_direct_store", None) is not None and len(message) == 4:
+            self._queue_direct_store_fence(unique_rid, message[2].decode(), int(message[3]))
+
+    def _queue_direct_store_fence(
+        self, unique_rid: int, instance_name: str, instance_rank: int
+    ) -> None:
+        """Queue the direct-store fence for one receiver rank behind that rank's queued stores.
+
+        Called after the session was cancelled (or the cancellation parked for a session not yet
+        built), so no store of this request can start once the fence is reached.
+        """
+        try:
+            endpoint = self._registrar.get_peer_rank_info(
+                instance_name, instance_rank
+            ).self_endpoint
+        except Exception as e:
+            # A receiver that never registered was never written to; it waits out its deadline.
+            logger.warning(
+                f"[kv-bounce] direct store: no endpoint to fence rid={unique_rid} for "
+                f"{instance_name}{instance_rank}: {e}"
+            )
+            return
+        with self._sessions_lock:
+            if self._shutdown_requested:
+                return
+            # The same queue Sender._enqueue picks for this (request, receiver rank).
+            thread_idx = hash((unique_rid, instance_rank)) % self._num_threads
+            self._send_task_queues[thread_idx].put(
+                _DirectStoreFence(unique_rid, instance_rank, endpoint)
+            )
+
+    def _send_direct_store_fenced(self, marker: _DirectStoreFence) -> None:
+        """Tell the receiver that no store of this request into it can still run or start."""
+        try:
+            self._get_or_connect_thread_dealer(marker.endpoint).send(
+                [
+                    MessageType.DIRECT_STORE_FENCED,
+                    str(marker.unique_rid).encode("ascii"),
+                    self.endpoint.encode(),
+                ]
+            )
+        except Exception as e:
+            logger.warning(
+                f"[kv-bounce] direct store: failed to fence rid={marker.unique_rid} at "
+                f"{marker.endpoint}: {e}"
+            )
 
     def _queue_session_quiescence(
         self, unique_rid: int, instance_name: str, instance_rank: int
@@ -2414,6 +2788,15 @@ class Sender(SenderBase):
             q.put(None)
         for t in self._worker_threads:
             t.join(timeout=5)
+        if getattr(self, "_direct_store", None) is not None:
+            if any(t.is_alive() for t in self._worker_threads):
+                # A worker may still be inside a copy through the mappings; keep them mapped.
+                logger.warning(
+                    "[kv-bounce] direct store: a sender worker is still running at shutdown; "
+                    "the receivers' cache pools stay mapped"
+                )
+            else:
+                self._direct_store.close()
 
         # Snapshot under lock as defense in depth.
         with self._loaded_remote_agents_lock:
@@ -3095,6 +3478,14 @@ class KVRecvTask(_LogicalTask):
 
 
 class Receiver(ReceiverBase):
+    # Set by TransferWorker.set_prefix_pull_handlers; called on the listener thread.
+    _prefix_pull_handler: Optional[Callable[[bytes], None]] = None
+    # KV round trip (TRTLLM_KV_ROUND_TRIP=1), set by native/kv_round_trip/runtime.py: the listener-thread handler of
+    # KV_ROUND_TRIP_* messages, and the executor-thread hook that tracks a dispatched receive and returns the return
+    # path its request info carries (None: the receive does not opt in).
+    _round_trip_listener: Optional[Callable[[bytes, bytes, bytes], None]] = None
+    _round_trip_on_dispatch: Optional[Callable[..., Optional[str]]] = None
+
     def __init__(
         self,
         peer_registrar: PeerRegistrar,
@@ -3112,6 +3503,12 @@ class Receiver(ReceiverBase):
             from .bounce.config import bounce_jit_from_env
 
             self._bounce_jit = bounce_jit_from_env()
+        # Opt-in direct store (TRTLLM_KV_BOUNCE_DIRECT_STORE): export this worker's cache pools to
+        # the context writers on request, built once on the first request.
+        from .bounce.direct_store import direct_store_from_env
+
+        self._direct_store_export = direct_store_from_env()
+        self._direct_store_payload: Optional[bytes] = None
         # Internal component gate only. Production wiring is added after the
         # complete Phase 1 ownership path is available and qualified.
         self._enforce_physical_ownership = enforce_physical_ownership
@@ -3124,7 +3521,7 @@ class Receiver(ReceiverBase):
         # discipline as _sender_ep_instance_map).
         self._incompatible_peers: dict[str, str] = {}
         # Exact PP fan-in layout per (peer instance, dp rank): each writer's bytes per block and
-        # layer group (uneven PP fan-in, see dispatch_task). None caches "cannot compute".
+        # layer group (TRTLLM_KV_BOUNCE_PP_UNEVEN_FANIN). None caches "cannot compute".
         self._pp_fanin_writer_block_bytes_cache: dict[tuple, Optional[list[list[int]]]] = {}
 
         self._messenger = ZMQMessenger(mode="ROUTER")
@@ -3437,21 +3834,24 @@ class Receiver(ReceiverBase):
         # sender, the rest empty), so the fan-in equal split would overflow
         # into neighboring reservations; use the per-fragment path.
         cp_involved = self._registrar.self_rank_info.cp_size > 1 or peer_infos.cp_size > 1
-        # Exact layout for a PP fan-in whose stages hold different layer counts (or layer groups
-        # with different slot sizes), where the equal split is refused: each writer gets its own
-        # exact sub-region instead of an equal share. Only the generation (receiver) side
-        # decides; the context side follows the request it gets. A fan-in the equal split
-        # accepts keeps it.
+        # Exact layout for a PP fan-in (uneven layer split, or groups with different slot
+        # sizes): each writer gets its own exact sub-region instead of an equal share. With
+        # TRTLLM_KV_BOUNCE_PP_UNEVEN_FANIN=1 for every fan-in it covers; unset, only where the
+        # equal split is refused (a fan-in the equal split accepts keeps it); set otherwise, never.
         writer_block_bytes = None
         if (
-            task.expected_transfers > 1
+            KV_BOUNCE_PP_UNEVEN_FANIN is not False
+            and task.expected_transfers > 1
             and sender_dp_rank is not None
             and not cp_involved
             and topo_overlap.overlap_pp_size > 1
-            and not self._fanin_bounce_safe(
-                topo_overlap,
-                peer_infos,
-                self._registrar.self_extractor.page_table,
+            and (
+                KV_BOUNCE_PP_UNEVEN_FANIN
+                or not self._fanin_bounce_safe(
+                    topo_overlap,
+                    peer_infos,
+                    self._registrar.self_extractor.page_table,
+                )
             )
             and self._fanin_bounce_safe(
                 topo_overlap,
@@ -3525,6 +3925,14 @@ class Receiver(ReceiverBase):
                 "session may have been closed before dispatch"
             )
         sender_endpoints = {peer_infos.sender_endpoints[rank] for rank in peer_overlap.ranks}
+        if (
+            self._round_trip_on_dispatch is not None
+            and sender_dp_rank is not None
+            and not self._enforce_physical_ownership
+        ):
+            receiver_req.round_trip_return = self._round_trip_on_dispatch(
+                task, receiver_req, peer_infos, list(peer_overlap.ranks)
+            )
         # Fan-in: each sender gets its own sub-region base (writers must not overwrite); else serialize once.
         # A just-in-time request carries no base, so every writer gets the same message.
         fanin_bounce = bounced and task.expected_transfers > 1 and not use_jit
@@ -3697,7 +4105,8 @@ class Receiver(ReceiverBase):
     def send_cancel_to_senders(self, unique_rid: int, sender_endpoints: set[str]) -> set[str]:
         """Notify senders and return the endpoints whose cancel message was sent."""
         message = [MessageType.CANCEL_SESSION, str(unique_rid).encode("ascii")]
-        if self._enforce_physical_ownership:
+        # Naming this rank asks for a fence: the ownership quiescence, or the direct-store fence.
+        if self._enforce_physical_ownership or getattr(self, "_direct_store_export", False):
             rank_info = self._registrar.self_rank_info
             message.extend(
                 [rank_info.instance_name.encode(), str(rank_info.instance_rank).encode("ascii")]
@@ -3738,6 +4147,16 @@ class Receiver(ReceiverBase):
                         self._handle_cancel_session(msg)
                     except Exception as e:
                         logger.error(f"Receiver: error handling CANCEL_SESSION: {e}")
+                case MessageType.DIRECT_STORE_FENCED if self._direct_store_export:
+                    try:
+                        self._process_direct_store_fenced(msg)
+                    except Exception as e:
+                        logger.error(f"Receiver: error handling DIRECT_STORE_FENCED: {e}")
+                case MessageType.DIRECT_STORE_POOLS_REQUEST if self._direct_store_export:
+                    try:
+                        self._handle_direct_store_pools(send_id, msg)
+                    except Exception as e:
+                        logger.error(f"Receiver: error handling DIRECT_STORE_POOLS_REQUEST: {e}")
                 case MessageType.BOUNCE_GRANT_REQUEST if self._bounce_jit:
                     # Only a receiver that opted in (TRTLLM_KV_BOUNCE_JIT) answers grants;
                     # otherwise the request is an unknown message type, as without the knob.
@@ -3745,11 +4164,59 @@ class Receiver(ReceiverBase):
                         self._handle_bounce_grant(send_id, msg)
                     except Exception as e:
                         logger.error(f"Receiver: error handling BOUNCE_GRANT_REQUEST: {e}")
+                case MessageType.PREFIX_DATA if self._prefix_pull_handler is not None:
+                    try:
+                        self._prefix_pull_handler(msg[1])
+                    except Exception as e:
+                        logger.error(f"Receiver: error handling PREFIX_DATA: {e}")
+                case msg_type if self._round_trip_listener is not None and msg_type.startswith(
+                    MessageType.KV_ROUND_TRIP_PREFIX
+                ):
+                    try:
+                        self._round_trip_listener(
+                            msg_type, msg[1] if len(msg) > 1 else b"", send_id
+                        )
+                    except Exception as e:
+                        logger.error(f"Receiver: error handling {msg_type!r}: {e}")
                 case _:
                     logger.error(f"Receiver received unknown message type: {msg[0]}")
             return True
 
         self._messenger.start_listener(handle_message)
+
+    def _handle_direct_store_pools(self, send_id: bytes, message: list[bytes]) -> None:
+        """Answer a writer's request for this worker's cache pool export (direct store) in-line on
+        the ROUTER. A pool that cannot be exported answers an empty payload, so the writer keeps
+        the existing path."""
+        from .bounce.direct_store import export_pool_handles
+
+        (nonce,) = _DIRECT_STORE_NONCE.unpack(message[1])
+        if self._direct_store_payload is None:
+            ri = self._registrar.self_rank_info
+            ranges = [
+                (int(ptr), int(size))
+                for ptr, size, _dev, _name in get_unique_pool_memory_descs(
+                    ri.page_table, ri.device_id
+                )
+            ]
+            try:
+                CUASSERT(cudart.cudaSetDevice(ri.device_id))
+                self._direct_store_payload = export_pool_handles(ranges)
+                logger.info(
+                    f"[kv-bounce] direct store: exported {len(ranges)} cache pool range(s), "
+                    f"{len(self._direct_store_payload)} bytes"
+                )
+            except (RuntimeError, ValueError) as e:
+                logger.warning(f"[kv-bounce] direct store: cache pools not exported: {e}")
+                self._direct_store_payload = b""
+        self._messenger.send(
+            [
+                MessageType.DIRECT_STORE_POOLS,
+                _DIRECT_STORE_NONCE.pack(nonce),
+                self._direct_store_payload,
+            ],
+            recipient=send_id,
+        )
 
     def _handle_bounce_grant(self, send_id: bytes, message: list[bytes]) -> None:
         """Answer a writer's just-in-time grant request in-line on the ROUTER (this runs on the
@@ -3772,6 +4239,13 @@ class Receiver(ReceiverBase):
             [MessageType.BOUNCE_GRANT, _GRANT_REPLY.pack(nonce, verdict, base, capacity)],
             recipient=send_id,
         )
+
+    def _process_direct_store_fenced(self, message: list[bytes]) -> None:
+        """Hand a sender's direct-store fence to the matching live request."""
+        unique_rid, endpoint = int(message[1]), bytes(message[2]).decode()
+        session = self._get_session(unique_rid)
+        if session is not None:
+            session.note_direct_store_fenced(endpoint)
 
     def _process_session_quiesced(self, message: list[bytes]) -> None:
         """Dispatch no-future-access proof only to the matching live request."""
@@ -3910,6 +4384,18 @@ class RxSession(RxSessionBase):
         self._sender_endpoints: set[str] = set()
         self._cancelled_sender_endpoints: set[str] = set()
         self._cancel_notification_started = False
+        # Direct store (TRTLLM_KV_BOUNCE_DIRECT_STORE): senders may store into this request's pages
+        # with no receive stage of ours in between, so a failed or cancelled receive keeps its pages
+        # until every published writer has reported or every sender has fenced the request.
+        self._direct_store = not self._enforce_physical_ownership and bool(
+            getattr(receiver, "_direct_store_export", False)
+        )
+        self._ds_lock = threading.Lock()
+        self._ds_published_slices: set[int] = set()
+        self._ds_fence_asked: set[str] = set()
+        self._ds_fenced: set[str] = set()
+        self._ds_fence_deadline: Optional[float] = None
+        self._ds_deadline_logged = False
         # Serialize REQUEST_DATA publication with cancellation notification
         # without holding the session state lock across a potentially blocking
         # network send. The ordering is publication -> cancellation whenever
@@ -4084,6 +4570,9 @@ class RxSession(RxSessionBase):
         if not self._enforce_physical_ownership:
             with self.lock:
                 self._kv_tasks[slice_id].status = TaskStatus.TRANSFERRING
+            if getattr(self, "_direct_store", False):
+                with self._ds_lock:
+                    self._ds_published_slices.add(slice_id)
             return
         if writer_cohort is None:
             raise ValueError("ownership-mode publication requires an explicit writer cohort")
@@ -4484,7 +4973,10 @@ class RxSession(RxSessionBase):
 
     def resources_drained(self) -> bool:
         if not self._enforce_physical_ownership:
-            return not any(task.status == TaskStatus.TRANSFERRING for task in self._kv_tasks)
+            return (
+                not any(task.status == TaskStatus.TRANSFERRING for task in self._kv_tasks)
+                and not self.direct_store_release_pending()
+            )
         retirement = getattr(self, "_retirement", None)
         if retirement is not None and not retirement.can_retire():
             return False
@@ -4539,9 +5031,58 @@ class RxSession(RxSessionBase):
                 with self.lock:
                     self._cancel_notification_started = True
                 sender_endpoints = sender_endpoints - self._cancelled_sender_endpoints
+            if getattr(self, "_direct_store", False):
+                # Ask each sender once; the cancellation carries the request for its fence.
+                with self._ds_lock:
+                    sender_endpoints = set(sender_endpoints) - self._ds_fence_asked
+                if not sender_endpoints:
+                    return
             sent = self._receiver.send_cancel_to_senders(self.disagg_request_id, sender_endpoints)
             if self._enforce_physical_ownership and sent:
                 self._cancelled_sender_endpoints.update(sent)
+            if getattr(self, "_direct_store", False) and sent:
+                with self._ds_lock:
+                    self._ds_fence_asked.update(sent)
+                    if self._ds_fence_deadline is None:
+                        self._ds_fence_deadline = time.monotonic() + _DIRECT_STORE_FENCE_TIMEOUT_S
+
+    def note_direct_store_fenced(self, endpoint: str) -> None:
+        """Record a sender's fence: none of its stores into this request can still run or start."""
+        if getattr(self, "_direct_store", False):
+            with self._ds_lock:
+                self._ds_fenced.add(endpoint)
+
+    def direct_store_release_pending(self) -> bool:
+        """Whether a failed or cancelled receive must still keep its destination pages.
+
+        Only with direct store, where a sender stores into the pages with no receive stage of ours
+        in between. A sender reports a store only after its copy has finished, so a published piece
+        whose writers have all reported is no longer being written. Otherwise the pages stay until
+        every sender this request was published to has fenced it (or the fence deadline passes).
+        A receive that has not failed is never held here: it completes only once every writer has
+        reported.
+        """
+        if not getattr(self, "_direct_store", False) or not self.has_failed():
+            return False
+        with self._ds_lock:
+            published = set(self._ds_published_slices)
+            fenced = set(self._ds_fenced)
+            deadline = self._ds_fence_deadline
+        if not any(self._kv_tasks[i].reports_outstanding for i in published):
+            return False
+        targets = set(self._sender_endpoints)
+        if targets and targets <= fenced:
+            return False
+        if deadline is not None and time.monotonic() >= deadline:
+            if not self._ds_deadline_logged:
+                self._ds_deadline_logged = True
+                logger.error(
+                    f"[kv-bounce] direct store: RxSession {self.disagg_request_id} releases its "
+                    f"pages without a fence from {sorted(targets - fenced)} after "
+                    f"{_DIRECT_STORE_FENCE_TIMEOUT_S:.0f}s"
+                )
+            return False
+        return True
 
     def process_session_quiesced(self, peer_rank: int) -> None:
         """Settle missing pieces only after every published candidate fences writes."""
@@ -4865,7 +5406,9 @@ class TransferWorker:
         self._rank_info.sender_endpoints = endpoints
         self._rank_info.layer_num_per_pp = layer_num_per_pp
 
-    def create_tx_session(self, request: LlmRequest) -> TxSession:
+    def create_tx_session(self, request: LlmRequest, prompt_len: Optional[int] = None) -> TxSession:
+        """``prompt_len`` overrides the request's prompt length as the span the session sends
+        (a prefix export sends a block-aligned prefix of the request's tokens)."""
         params = request.py_disaggregated_params
         assert params is not None
         return TxSession(
@@ -4874,10 +5417,37 @@ class TransferWorker:
             sender=self._sender,
             aux_buffer=self._aux_buffer,
             timeout_s=self._config.tx_timeout_s,
-            prompt_len=request.prompt_len,
+            prompt_len=request.prompt_len if prompt_len is None else prompt_len,
             overall_timeout_s=self._config.tx_overall_timeout_s,
             retirement_watchdog=getattr(self, "_retirement_watchdog", None),
         )
+
+    # -- cross-instance prefix pull (TLLM_KV_PREFIX_PULL) --------------------------------------
+
+    def set_prefix_pull_handlers(
+        self,
+        on_pull: Optional[Callable[[bytes], None]],
+        on_data: Optional[Callable[[bytes], None]],
+    ) -> None:
+        """Route PREFIX_PULL (Sender listener) and PREFIX_DATA (Receiver listener) payloads."""
+        self._sender._prefix_pull_handler = on_pull
+        self._receiver._prefix_pull_handler = on_data
+
+    @property
+    def receiver_endpoint(self) -> str:
+        return self._receiver.endpoint
+
+    def resolve_peer_sender_endpoints(self, params: DisaggregatedParams) -> list[str]:
+        """Every sender endpoint of the instance behind ``params.ctx_info_endpoint``.
+
+        Executor thread only (same discipline as the receive path, which makes the same call):
+        the first call per peer fetches its rank info and registers this rank with its senders.
+        """
+        return list(self._receiver._get_sender_info(params).sender_endpoints)
+
+    def send_control_message(self, endpoint: str, frames: list[bytes]) -> None:
+        """Send one control message on the executor thread's DEALER to ``endpoint``."""
+        self._receiver._get_or_connect_dealer(endpoint).send(frames)
 
     def create_rx_session(self, request: LlmRequest) -> RxSession:
         params = request.py_disaggregated_params
@@ -5002,6 +5572,28 @@ class TransferWorker:
     @property
     def sender_endpoint(self) -> str:
         return self._sender.endpoint
+
+    def round_trip_attach(self, ctx_listener, gen_listener, on_dispatch) -> None:
+        """KV round trip (TRTLLM_KV_ROUND_TRIP=1): route KV_ROUND_TRIP_* messages to the KV round trip runtime and let
+        it track receives."""
+        self._sender._round_trip_listener = ctx_listener
+        self._receiver._round_trip_listener = gen_listener
+        self._receiver._round_trip_on_dispatch = on_dispatch
+
+    def round_trip_advertise(self, return_path: Optional[str]) -> None:
+        """KV round trip (TRTLLM_KV_ROUND_TRIP=1): name the return path this worker releases chains for in the rank
+        information it serves (None: it releases none), before it serves any; a generation worker tracks
+        a receive only from a context instance that names its own return path."""
+        assert self._rank_info is not None
+        self._rank_info.round_trip_return = return_path
+
+    def round_trip_peer_snapshot(self, unique_rid: int):
+        return self._sender.round_trip_peer_snapshot(unique_rid)
+
+    @property
+    def round_trip_sender(self):
+        """KV round trip: the sender, whose registrar and direct-store imports the return path reads."""
+        return self._sender
 
     @property
     def page_table(self):

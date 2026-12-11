@@ -76,6 +76,10 @@ class RankInfo:
     # generation worker checks it against a context peer's window, and it is
     # never sent.
     reuses_cached_blocks: bool = False
+    # KV round trip (TRTLLM_KV_ROUND_TRIP=1 on a context worker that may release chains): the return path a generation
+    # worker gives a moved chain back on. Sent only when set. ``from_bytes`` rejects fields it does not
+    # know, so with KV round trip on both roles must run builds that know this field.
+    round_trip_return: Optional[str] = None
 
     @property
     def tp_size_per_dp_group(self) -> int:
@@ -88,6 +92,8 @@ class RankInfo:
         data.pop("reuses_cached_blocks")
         if not data["draft_context_keep_tokens"]:
             data.pop("draft_context_keep_tokens")
+        if data["round_trip_return"] is None:
+            data.pop("round_trip_return")
         data["attention"] = self.attention.to_dict() if self.attention is not None else None
         data["aux_meta"] = self.aux_meta.to_dict() if self.aux_meta is not None else None
         data["page_table"] = self.page_table.to_dict() if self.page_table is not None else None

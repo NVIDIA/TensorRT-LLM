@@ -1,18 +1,22 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""The PP stage's fixed FlashInfer tile for the BF16 expert layers, on the host only.
+"""The PP stage's opt-in fixed FlashInfer tile for the BF16 expert layers, on the host only.
 
 ``kernels/bf16_expert_tile/install.py`` is loaded from its file into a stand-in package whose
 ``dispatch`` / ``_tep`` modules, ``tensorrt_llm.logger`` and ``flashinfer.autotuner`` are
 recorders. Claims checked here:
 
-* the pinned tactic is ``[128, 0]``;
+* the knob parses unset / ``off`` / ``0`` as off and ``128`` as tactic ``[128, 0]``, and refuses
+  anything else; the check count parses as a non-negative integer;
+* knob off, ``install`` returns ``[]`` with no collective and without touching FlashInfer;
 * the tuner's ``choose_one`` is wrapped once; outside a pinned forward, for another op, or for a
   tactic the op does not offer at the call's shape, the tuner's own choice is returned;
   inside a pinned forward the pinned ``[tile_N, config]`` is returned with the first runner;
 * the wrapped expert forward pins only 2-D BF16 calls of 4096..8192 rows, restores the outer
-  pin afterwards (also on an exception);
-* only the stage's BF16 leaf layers that hold all 256 experts from slot 0 are wrapped.
+  pin afterwards (also on an exception), and its in-situ check runs the unpinned call twice
+  on the first ``n`` eager calls and reports the rows bitwise;
+* only the stage's BF16 leaf layers that hold all 256 experts from slot 0 are wrapped;
+* stages that disagree on the knob or the check count raise.
 """
 
 from __future__ import annotations
@@ -153,8 +157,11 @@ def flashinfer_stub(monkeypatch):
 
 @pytest.fixture(autouse=True)
 def _clean(monkeypatch):
-    # The host-only run has no CUDA stream to capture.
+    monkeypatch.delenv(TILE.ENV, raising=False)
+    monkeypatch.delenv(TILE.CHECK_ENV, raising=False)
+    # The host-only run has no CUDA stream to capture and no cache to empty.
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
     DISPATCH.gathers.clear()
     DISPATCH.peers = None
     DISPATCH.layers = []
@@ -163,8 +170,40 @@ def _clean(monkeypatch):
     TILE._PIN.tactic = None
 
 
-def test_the_pinned_tactic():
-    assert TILE.PINNED_TACTIC == (128, 0)
+@pytest.mark.parametrize("value", [None, "", "off", "OFF", "0", " off "])
+def test_knob_off_values(monkeypatch, value):
+    if value is not None:
+        monkeypatch.setenv(TILE.ENV, value)
+    assert TILE.knob() is None
+
+
+def test_knob_128_and_refusals(monkeypatch):
+    monkeypatch.setenv(TILE.ENV, "128")
+    assert TILE.knob() == (128, 0)
+    for bad in ("64", "256", "on", "128,0"):
+        monkeypatch.setenv(TILE.ENV, bad)
+        with pytest.raises(ValueError, match=TILE.ENV):
+            TILE.knob()
+
+
+def test_check_count(monkeypatch):
+    assert TILE.check_calls() == 0
+    monkeypatch.setenv(TILE.CHECK_ENV, "3")
+    assert TILE.check_calls() == 3
+    for bad in ("-1", "x", "1.5"):
+        monkeypatch.setenv(TILE.CHECK_ENV, bad)
+        with pytest.raises(ValueError, match=TILE.CHECK_ENV):
+            TILE.check_calls()
+
+
+def test_install_off_is_a_no_op(monkeypatch):
+    monkeypatch.delitem(sys.modules, "flashinfer", raising=False)
+    monkeypatch.delitem(sys.modules, "flashinfer.autotuner", raising=False)
+    mapping = types.SimpleNamespace(pp_size=4)
+    assert TILE.install(types.SimpleNamespace(_pp_stage=0), mapping) == []
+    assert DISPATCH.gathers == []
+    assert "flashinfer" not in sys.modules
+    assert LOG.lines == []
 
 
 def test_chooser_routes_only_the_pinned_op(flashinfer_stub):
@@ -220,7 +259,7 @@ def _moe():
 )
 def test_wrapped_forward_pins_only_the_row_window(rows, dtype, pinned):
     moe = _moe()
-    TILE._wrap(moe, 0, (128, 0))
+    TILE._wrap(moe, 0, (128, 0), 0)
     x = torch.ones(rows, 2, dtype=dtype)
     out = moe.experts.forward(x, None)
     assert torch.equal(out, x * 2)
@@ -230,7 +269,7 @@ def test_wrapped_forward_pins_only_the_row_window(rows, dtype, pinned):
 
 def test_wrapped_forward_skips_3d_and_restores_on_error():
     moe = _moe()
-    TILE._wrap(moe, 61, (128, 0))
+    TILE._wrap(moe, 61, (128, 0), 0)
     moe.experts.forward(torch.ones(1, 4096, 2, dtype=torch.bfloat16), None)
     assert moe.experts.seen == [None]
     TILE._PIN.tactic = (64, 9)
@@ -238,6 +277,26 @@ def test_wrapped_forward_skips_3d_and_restores_on_error():
         moe.experts.forward(torch.ones(4097, 2, dtype=torch.bfloat16), None)
     assert moe.experts.seen[-1] == (128, 0)
     assert TILE._PIN.tactic == (64, 9)
+
+
+def test_in_situ_check_runs_the_first_n_eager_calls_unpinned_twice():
+    moe = _moe()
+    TILE._wrap(moe, 0, (128, 0), 1)
+    x = torch.ones(4096, 2, dtype=torch.bfloat16)
+    moe.experts.forward(x, None)
+    moe.experts.forward(x, None)
+    assert moe.experts.seen == [None, None, (128, 0), (128, 0)]
+    reports = [text for level, text in LOG.lines if "check layer 0" in text]
+    assert len(reports) == 1
+    assert "bitwise True" in reports[0] and "differing elements 0 of 8192" in reports[0]
+
+
+def test_diff_finds_a_differing_bit():
+    a = torch.zeros(4096, 2, dtype=torch.bfloat16)
+    b = a.clone()
+    b[7, 1] = 1.0
+    out = TILE._diff(a, b)
+    assert out["comparable"] and out["differing"] == 1 and out["max_abs"] == 1.0
 
 
 def _layer(index, fmt="bf16", slots=256, size=256, start=0, comm=None):
@@ -252,13 +311,23 @@ def _layer(index, fmt="bf16", slots=256, size=256, start=0, comm=None):
     return types.SimpleNamespace(layer_idx=index, feed_forward=moe)
 
 
-def test_install_pins_only_the_bf16_leaf_layers(flashinfer_stub):
+def test_install_pins_only_the_bf16_leaf_layers(monkeypatch, flashinfer_stub):
+    monkeypatch.setenv(TILE.ENV, "128")
     DISPATCH.layers = [
         _layer(0),
         _layer(1, fmt="nvfp4"),
         _layer(2, slots=64),
         _layer(3, comm=object()),
     ]
+    DISPATCH.peers = [[[128, 0], 0]] * 3
     text_model = types.SimpleNamespace(_pp_stage=0)
     assert TILE.install(text_model, types.SimpleNamespace(pp_size=4)) == [0]
+    assert DISPATCH.gathers == [([128, 0], 0)]
     assert flashinfer_stub.get()._musespark_open_pp_tile_pin is True
+
+
+def test_install_refuses_disagreeing_stages(monkeypatch, flashinfer_stub):
+    monkeypatch.setenv(TILE.ENV, "128")
+    DISPATCH.peers = [[[128, 0], 2]]
+    with pytest.raises(ValueError, match="disagree"):
+        TILE.install(types.SimpleNamespace(_pp_stage=0), types.SimpleNamespace(pp_size=2))

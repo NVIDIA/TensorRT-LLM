@@ -1,0 +1,3 @@
+exk1c: expert FC1 / FC2 cubins of the served TEP8 prerouted NVFP4 MoE cubin family (tile-8 FC1, tile-16 FC1, tile-16 FC2, tile-8 FC2
+for sm_107a), regenerated with trtllm-gen from the served configurations, with table reads through __ldcg, the B / SfB loaders reading
+their tables before the PDL wait, and griddepcontrol.wait at the top of the CLC work-id warp. Bitwise vs the embedded cubins.

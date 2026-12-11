@@ -173,12 +173,13 @@ def ring_refusal(
     slot_bytes: int,
     edges: Iterable[int],
     align: int = TENSOR_ALIGN,
+    slot_env: str = "TLLM_PP_P2P_BUFFERED_SLOT_MB",
 ) -> Optional[str]:
     """Why a buffered PP ring of ``slot_bytes`` slots cannot carry the context steps, or None.
 
     ``edges`` are the edges ``stage -> stage + 1`` the ring carries; ``rows`` the most
-    tokens of one step (``max_num_tokens``). A message larger than a slot leaves the ring
-    for NCCL; the reason names the slot size it would need.
+    tokens of one step (``max_num_tokens``). A message larger than a slot would leave the
+    ring for NCCL, so the deployment is refused instead, naming the slot size it needs.
     """
     worst = None
     for stage in sorted(set(int(edge) for edge in edges)):
@@ -193,6 +194,6 @@ def ring_refusal(
     return (
         f"the context step's stage boundary {stage} -> {stage + 1} carries the DFlash captures "
         f"of target layers {layers} and takes up to {need_mb} MiB at {rows} tokens, more than "
-        f"the {slot_bytes >> 20} MiB slot of the buffered PP transport, so such steps go "
-        "through NCCL (a lower max_num_tokens keeps them on the ring)"
+        f"the {slot_bytes >> 20} MiB slot of the buffered PP transport, so it would go through "
+        f"NCCL; set {slot_env}={need_mb} on every rank (or lower max_num_tokens)"
     )

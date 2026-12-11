@@ -16,10 +16,10 @@
 
 The counter arithmetic (binding stage and lost tokens of the stage agreement,
 reservation lowering and drops, suspend / evict / resume with pages per cache
-level, admission holds, gaps between the chunks of one prompt), the defaults,
-the line format, and ``PPStageAgreement`` driven through a lowering round with
-and without the counters: the same holds, proposals and summary either way, and
-nothing counted without them.
+level, admission holds, gaps between the chunks of one prompt), the knob, the
+line format, and ``PPStageAgreement`` driven through a lowering round with and
+without the counters: the same holds, proposals and summary either way, and
+nothing counted while the knob is unset.
 
 Both modules import nothing from the package, so they are loaded from their
 files when ``tensorrt_llm`` cannot be imported.
@@ -70,14 +70,48 @@ def _fields(line):
     return dict(token.split("=", 1) for token in line[len(D.LINE_TAG) + 1 :].split(" "))
 
 
-# --------------------------------------------------------------------------- defaults
+# --------------------------------------------------------------------------- knob
 
 
-def test_defaults():
-    assert (D.DEFAULT_INTERVAL_S, D.DEFAULT_GAP_ITERS, D.DEFAULT_DEEP_TOKENS) == (30.0, 1, 131072)
-    diag = _diag()
-    assert diag.guard_timing is False
-    assert _diag(guard_timing=True).guard_timing is True
+def test_knob_is_off_unless_set_to_one():
+    assert not D.pp_ctx_diag_enabled({})
+    assert not D.pp_ctx_diag_enabled({D.PP_CTX_DIAG_ENV: "0"})
+    assert not D.pp_ctx_diag_enabled({D.PP_CTX_DIAG_ENV: "true"})
+    assert D.pp_ctx_diag_enabled({D.PP_CTX_DIAG_ENV: " 1 "})
+
+
+def test_settings_defaults_and_overrides():
+    assert D.requested_settings({}) == {
+        "interval_s": 30.0,
+        "gap_iters": 1,
+        "deep_tokens": 131072,
+        "guard_timing": False,
+    }
+    assert D.requested_settings(
+        {
+            D.PP_CTX_DIAG_INTERVAL_ENV: "5.5",
+            D.PP_CTX_DIAG_GAP_ENV: "64",
+            D.PP_CTX_DIAG_DEEP_ENV: "65536",
+            D.PP_CTX_DIAG_GUARD_ENV: "1",
+        }
+    ) == {"interval_s": 5.5, "gap_iters": 64, "deep_tokens": 65536, "guard_timing": True}
+    assert D.requested_settings({D.PP_CTX_DIAG_GUARD_ENV: "0"})["guard_timing"] is False
+
+
+@pytest.mark.parametrize(
+    "name,value",
+    [
+        ("TRTLLM_PP_CTX_DIAG_INTERVAL_S", "0"),
+        ("TRTLLM_PP_CTX_DIAG_INTERVAL_S", "-1"),
+        ("TRTLLM_PP_CTX_DIAG_INTERVAL_S", "x"),
+        ("TRTLLM_PP_CTX_DIAG_GAP_ITERS", "0"),
+        ("TRTLLM_PP_CTX_DIAG_GAP_ITERS", "1.5"),
+        ("TRTLLM_PP_CTX_DIAG_DEEP_TOKENS", "0"),
+    ],
+)
+def test_bad_settings_raise(name, value):
+    with pytest.raises(ValueError, match=name):
+        D.requested_settings({name: value})
 
 
 @pytest.mark.parametrize(

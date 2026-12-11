@@ -42,6 +42,7 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.subagent_idle_drop import (
     PARENT_RESUME_S_ENV,
     SubagentIdleDropTracker,
 )
+from tensorrt_llm._torch.pyexecutor.pp_stage_agree import PP_STAGE_AGREE_ENV
 from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
 from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
 from tensorrt_llm._torch.pyexecutor.scheduler.scheduler import SerializableSchedulerOutput
@@ -445,8 +446,6 @@ def _maker_manager(**overrides) -> KVCacheManagerV2:
         block_reuse_policy=BlockReusePolicy.ALL_REUSABLE,
         _can_publish_block_reuse=True,
         is_draft=False,
-        # A disaggregated server, where the PP stage agreement runs.
-        is_disagg=True,
         _has_cp_helix=False,
         tokens_per_block=32,
         impl=SimpleNamespace(chain_demote_stats=lambda: (0, 0)),
@@ -464,6 +463,7 @@ class TestMaker:
     @pytest.fixture
     def env(self, monkeypatch):
         monkeypatch.setenv(IDLE_S_ENV, "240")
+        monkeypatch.setenv(PP_STAGE_AGREE_ENV, "1")
         return monkeypatch
 
     def test_off_when_unset(self, monkeypatch) -> None:
@@ -523,8 +523,8 @@ class TestMaker:
         assert manager._make_subagent_idle_drop_tracker() is None
 
     def test_ignored_without_stage_agreement(self, env) -> None:
-        """An aggregated server never runs the PP stage agreement."""
-        assert _maker_manager(is_disagg=False)._make_subagent_idle_drop_tracker() is None
+        env.setenv(PP_STAGE_AGREE_ENV, "0")
+        assert _maker_manager()._make_subagent_idle_drop_tracker() is None
 
     def test_parent_resume_alone_builds_with_the_fallback(self, env) -> None:
         env.delenv(IDLE_S_ENV, raising=False)

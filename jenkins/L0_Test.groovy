@@ -46,8 +46,122 @@ LLM_ROOT = "llm"
 
 ARTIFACT_PATH = env.artifactPath ? env.artifactPath : "sw-tensorrt-generic/llm-artifacts/${JOB_NAME}/${BUILD_NUMBER}"
 UPLOAD_PATH = env.uploadPath ? env.uploadPath : "sw-tensorrt-generic/llm-artifacts/${JOB_NAME}/${BUILD_NUMBER}"
-URM_ARTIFACTORY_BASE = "https://urm.nvidia.com/artifactory"
 ENABLE_UPLOAD_TEST_RESULTS = params.enableUploadTestResults != null ? params.enableUploadTestResults : true
+
+// The primary location a parent pipeline passed in globalVars, which this job uses instead of its
+// own controller's LLM_ARTIFACTS_PRIMARY. Empty when the job was started on its own.
+LLM_ARTIFACTS_PRIMARY_FROM_PARENT = ""
+
+// Build artifacts (build_info.txt, packaged builds, waive_list/) are published to the
+// primary location and read from it first; LLM_ARTIFACTS_PRIMARY ("aws", the default, or "urm")
+// selects it. Reads fall back to the other location only when a file is absent.
+def llmArtifactsPrimary()
+{
+    def primary = LLM_ARTIFACTS_PRIMARY_FROM_PARENT ?: env.LLM_ARTIFACTS_PRIMARY ?: "aws"
+    if (!(primary in ["aws", "urm"])) {
+        error("LLM_ARTIFACTS_PRIMARY must be 'aws' or 'urm', not '${primary}'")
+    }
+    return primary
+}
+
+// The locations of outputs under llm-artifacts/, from the shared library, which also maps legacy
+// paths to them (trtllm_utils.llmArtifacts*). repo serves reads, lists, and uploads; localRepo
+// is the local repository that deletes go to, since urm's virtual repository refuses them; and
+// credential is the identity that publishes to and deletes from the location.
+LLM_ARTIFACTS_LOCATIONS = trtllm_utils.llmArtifactsLocations()
+
+// Describes a failed Artifactory request. status is the HTTP status, or "000" when no response
+// arrived. A 401 or 403 names the credential that was sent, if any, and the permission that the
+// request needs ("read", "deploy", or "delete").
+def artifactoryFailureMessage(String location, String path, String status, boolean sentCredentials, String permission)
+{
+    def host = trtllm_utils.llmArtifactsHost(location)
+    if (status in ["401", "403"]) {
+        if (!sentCredentials) {
+            return "${host} rejected the anonymous request for ${path} (HTTP ${status})."
+        }
+        def credential = LLM_ARTIFACTS_LOCATIONS[location].credential
+        def localRepo = LLM_ARTIFACTS_LOCATIONS[location].localRepo
+        return "${host} rejected the credentials for ${path} (HTTP ${status}): the Artifactory " +
+            "access token in credential '${credential}' needs renewal or lacks ${permission} permission on ${localRepo}."
+    }
+    if (!status || status == "000") {
+        return "No response from ${host} for ${path}."
+    }
+    return "${host} answered HTTP status ${status} for ${path}."
+}
+
+// The upload target of a folder of this run's outputs, such as "test-results", on a location.
+def testResultsDirTarget(String location, String directory)
+{
+    if (location == "aws") {
+        return "${trtllm_utils.llmArtifactsRepoPath('aws', UPLOAD_PATH)}/${directory}/"
+    }
+    return "${UPLOAD_PATH}/${directory}/"
+}
+
+// The primary location of each stage attempt, by stageName + postTag. An attempt resolves it once,
+// when it starts, and writes and deletes all its outputs by it, so that a rollback while it runs
+// does not split them between the locations.
+ATTEMPT_PRIMARIES = [:]
+
+def attemptPrimary(String stageName, String postTag)
+{
+    def attempt = stageName + postTag
+    if (!ATTEMPT_PRIMARIES.containsKey(attempt)) {
+        ATTEMPT_PRIMARIES[attempt] = llmArtifactsPrimary()
+    }
+    return ATTEMPT_PRIMARIES[attempt]
+}
+
+def attemptTargets(String stageName, String postTag)
+{
+    return trtllm_utils.llmArtifactsTargets(attemptPrimary(stageName, postTag))
+}
+
+// The checkpoints of each stage attempt, by stageName + postTag: for each location that the
+// checkpoint branch tried to upload to, the hash of the content that the location last received,
+// or null until an upload there succeeds. The checkpoint branch sends a location only content it
+// lacks, and deleteProgressArtifact deletes the checkpoint on every location listed here.
+CHECKPOINT_UPLOADS = [:]
+
+// Slurm agent stage attempts, by stageName + postTag, whose final archive was uploaded. Their
+// dispatcher pod deletes their checkpoints once the agent's block returns, and only then, so that
+// an attempt that stopped before its final upload keeps its checkpoints as its only result.
+CHECKPOINT_DELETES_ON_DISPATCHER = [] as Set
+
+// Stage attempts, by stageName + postTag, whose tests run code from the wheel being checked: the
+// sanity tests of the "Run LLMAPI Test" step. No Artifactory credential may be in their container
+// once that code has run, so their checkpoint watcher gets none: it prepares its snapshots and
+// uploads no checkpoint, and the attempt's results reach Artifactory in its final archive alone.
+CHECKPOINT_NETRC_WITHHELD = [] as Set
+
+// Marks the current stage UNSTABLE and leaves the build result alone: an UNSTABLE test job counts
+// as infra-incomplete to the parent pipeline, so a lost replica or a failed read must not set it.
+def markStageUnstable(String reason)
+{
+    catchError(buildResult: 'SUCCESS', stageResult: 'UNSTABLE') {
+        error(reason)
+    }
+}
+
+// Uploads filePattern to a folder of this run's outputs, such as "test-results", on each of
+// targets (see trtllm_utils.uploadToTargets). Returns the locations that received the file.
+def uploadTestResult(String filePattern, String directory, List targets, boolean requiredFailureFails = true)
+{
+    return trtllm_utils.uploadToTargets(filePattern, "${UPLOAD_PATH}/${directory}/", targets, requiredFailureFails)
+}
+
+// "Setup Environment" stashes jenkins/scripts/fetch_build_artifact.sh from the run's commit under
+// this name, because test stages read build artifacts before they have a source tree.
+FETCH_BUILD_ARTIFACT_STASH = "fetch-build-artifact"
+
+// Exit codes of jenkins/scripts/fetch_build_artifact.sh that this pipeline acts on, by the
+// names the helper gives them. tests/unittest/scripts/test_fetch_build_artifact.py checks
+// that they match.
+FETCH_ABSENT = 2
+FETCH_TRANSFER_FAILED = 4
+FETCH_SECONDARY_FAILED = 5
 
 X86_64_TRIPLE = "x86_64-linux-gnu"
 AARCH64_TRIPLE = "aarch64-linux-gnu"
@@ -69,17 +183,21 @@ ARTIFACTORY_IMAGE_PULL_SECRET = "trtllm-artifactory"
 ARTIFACTORY_DOCKER_HOST = "artifactory.nvidia.com"
 // Read-only artifactory pull credentials
 ARTIFACTORY_CREDENTIALS_ID = "trtllm-artifactory-credentials"
+// Credential with which the read helper reads from artifactory.nvidia.com: the publishing
+// credential, the one the pipelines publish build artifacts and test results with and that
+// trtllm_utils.writeArtifactoryNetrc puts in the helper's netrc.
+LLM_ARTIFACTS_CREDENTIALS_ID = LLM_ARTIFACTS_LOCATIONS.aws.credential
 
 // DLFW torch image
 DLFW_IMAGE = "urm.nvidia.com/docker/nvidia/pytorch:26.09-py3"
 
 MODEL_EXPRESS_VERSION = "0.5.1"
 MODEL_EXPRESS_SERVER_IMAGE = "urm.nvidia.com/docker/nvidia/ai-dynamo/modelexpress-server:${MODEL_EXPRESS_VERSION}"
-MODEL_EXPRESS_REDIS_IMAGE = "urm.nvidia.com/docker/redis:7-alpine"
+MODEL_EXPRESS_REDIS_IMAGE = "artifactory.pdx.nvidia.com/docker-remote/redis:7-alpine"
 
 //Ubuntu base image
-UBUNTU_22_04_IMAGE = "urm.nvidia.com/docker/ubuntu:22.04"
-UBUNTU_24_04_IMAGE = "urm.nvidia.com/docker/ubuntu:24.04"
+UBUNTU_22_04_IMAGE = "artifactory.pdx.nvidia.com/docker-remote/ubuntu:22.04"
+UBUNTU_24_04_IMAGE = "artifactory.pdx.nvidia.com/docker-remote/ubuntu:24.04"
 
 POD_TIMEOUT_SECONDS_TEST = env.podTimeoutSeconds ? env.podTimeoutSeconds : "21600"
 POD_TIMEOUT_SECONDS_BUILD = env.podTimeoutSeconds ? env.podTimeoutSeconds : "43200"
@@ -213,10 +331,10 @@ SLURM_NON_TERMINAL_STATES = [
     "REQUEUED", "RESIZING", "SUSPENDED", "SIGNALING", "STOPPED",
 ]
 
-// How often the background shell watcher snapshots the in-progress
-// ${stageName}/ directory (containing the PeriodicJUnitXML reporter's
-// results.xml) up to Artifactory. 10 minutes balances Artifactory traffic
-// against staleness for multi-hour test stages.
+// How often the checkpoint branch of runWithCheckpoints snapshots the
+// in-progress ${stageName}/ directory (containing the PeriodicJUnitXML
+// reporter's results.xml) up to Artifactory. 10 minutes balances Artifactory
+// traffic against staleness for multi-hour test stages.
 PROGRESS_UPLOAD_INTERVAL_SEC = 600
 
 // Typed-exception hierarchy and FailureClassifier (PATTERN_CATALOG, classify(),
@@ -418,19 +536,16 @@ def uploadResults(def pipeline, SlurmCluster cluster, String clusterName, String
         }
 
         // Always re-tar the local stage directory and upload it directly, rather
-        // than trusting the last progress snapshot uploaded by
-        // progress_upload_snapshot.sh to still match it (the superseded-file
-        // rename above, or other post-snapshot writes, can leave it stale). Use
-        // --transform so tar contents carry the postTag filename without
-        // touching on-disk results*.xml files.
+        // than trusting the last checkpoint uploaded by the checkpoint branch to
+        // still match it (the superseded-file rename above, or other
+        // post-snapshot writes, can leave it stale). Use --transform so tar
+        // contents carry the postTag filename without touching on-disk
+        // results*.xml files.
         ensureStageResultNotUploaded("${stageName}${postTag}")
         def transformOpt = postTag ? "--transform 's|^\\(${stageName}/results[^/]*\\)\\.xml\$|\\1${postTag}.xml|'" : ""
         sh "tar -czvf results-${stageName}${postTag}.tar.gz ${transformOpt} ${stageName}/"
-        trtllm_utils.uploadArtifacts(
-            "results-${stageName}${postTag}.tar.gz",
-            "${UPLOAD_PATH}/test-results/"
-        )
-        deleteProgressArtifact(stageName, postTag)
+        uploadTestResult("results-${stageName}${postTag}.tar.gz", "test-results", attemptTargets(stageName, postTag))
+        deleteProgressArtifact(pipeline, stageName, postTag)
 
         // Pull this stage's per-process .cbtscov files as one archive into ${stageName}/cbts/; bounded and non-fatal.
         if (isCbtsStage(stageName)) {
@@ -917,15 +1032,17 @@ def cleanUpNodeResources(def pipeline, SlurmCluster cluster, String clusterName,
 // login node. If that pod dies mid-run (eviction, container error, agent
 // offline), the in-pod cleanup can no longer reach the controller, so the SLURM
 // job and any Jenkins agent node leak. State + reconciliation live in the shared
-// `resourceLedger` (trtllm-jenkins-shared-lib). Each SLURM stage registers two
+// `resourceLedger` (trtllm-jenkins-shared-lib). Each SLURM stage registers
 // sibling entries -- "<stage>/dispatcher-pod" (the pod spec, from the pod
-// wrapper) and "<stage>/slurm" (the per-attempt SLURM job / Jenkins node, from
-// the stage body) -- so freeing the job/node after a successful in-pod cleanup
-// (markReclaimed) never disturbs the pod spec a *later* attempt's off-pod
-// reconciliation needs. The ledger stores only serializable primitives (it
-// rejects anything else) so pipeline persistence is unaffected; the SlurmCluster
-// is rebuilt from clusterName at reconcile time. The functions below are thin
-// SLURM-specific adapters over that generic ledger.
+// wrapper) and one "<stage>/slurm/<job UID or node name>" per attempt (that
+// attempt's SLURM job / Jenkins node, from the stage body) -- so freeing the
+// job/node after a successful in-pod cleanup (markReclaimed) never disturbs the
+// pod spec a *later* attempt's off-pod reconciliation needs, and an attempt
+// whose cleanup failed stays registered beside the next one. The ledger stores
+// only serializable primitives (it rejects anything else) so pipeline
+// persistence is unaffected; the SlurmCluster is rebuilt from clusterName at
+// reconcile time. The functions below are thin SLURM-specific adapters over
+// that generic ledger.
 //
 // Shared-library contract used below (trtllm-jenkins-shared-lib), documented here
 // for equivalence with the pre-shared inlined finalizer this replaced:
@@ -947,8 +1064,9 @@ def cleanUpNodeResources(def pipeline, SlurmCluster cluster, String clusterName,
 
 // Register a live SLURM resource. The pod wrapper passes a podSpec (recorded
 // under "<stage>/dispatcher-pod"); the stage body passes the SLURM job / Jenkins
-// node identity (recorded under "<stage>/slurm"). Keyed separately so they are
-// reclaimed independently. Absent fields are skipped by the ledger.
+// node identity (recorded under "<stage>/slurm/<jobUID or nodeName>", one entry
+// per attempt). Keyed separately so they are reclaimed independently. Absent
+// fields are skipped by the ledger.
 void registerSlurmResource(String stageName, Map fields) {
     if (!stageName) {
         return
@@ -958,7 +1076,7 @@ void registerSlurmResource(String stageName, Map fields) {
             fields: [podSpec: fields.podSpec, containerName: fields.containerName],
             ownerBuildTag: env.BUILD_TAG)
     } else {
-        resourceLedger.register(id: "${stageName}/slurm",
+        resourceLedger.register(id: "${stageName}/slurm/${fields.jobUID ?: fields.nodeName}",
             type: fields.usedSbatch ? 'slurmJob' : 'slurmNode',
             fields: [clusterName: fields.clusterName, nodeName: fields.nodeName,
                      jobUID: fields.jobUID, slurmJobId: fields.slurmJobId, usedSbatch: fields.usedSbatch],
@@ -966,14 +1084,15 @@ void registerSlurmResource(String stageName, Map fields) {
     }
 }
 
-// Called once an attempt's resources are actually torn down: drop the per-attempt
-// SLURM job/node entry. The stage's dispatcher-pod entry is a separate id and is
-// left intact (a later attempt's off-pod reconciliation still needs its pod spec).
-void deregisterSlurmResource(String stageName) {
+// Called once an attempt's resources are actually torn down: drop that attempt's
+// SLURM job/node entry (`attempt` is its jobUID or nodeName). The stage's
+// dispatcher-pod entry is a separate id and is left intact (a later attempt's
+// off-pod reconciliation still needs its pod spec).
+void deregisterSlurmResource(String stageName, String attempt) {
     if (!stageName) {
         return
     }
-    resourceLedger.markReclaimed("${stageName}/slurm")
+    resourceLedger.markReclaimed("${stageName}/slurm/${attempt}")
 }
 
 // Reclaim one orphaned SLURM entry off the (dead) dispatcher pod: launch a fresh
@@ -997,7 +1116,7 @@ def reconcileSlurmResource(pipeline, def entry, def podSpecOverride = null) {
     if (!entry.jobUID && !entry.nodeName) {
         return true
     }
-    def podEntry = resourceLedger.get(((entry.id ?: "") as String).replaceFirst(/\/slurm$/, "/dispatcher-pod"))
+    def podEntry = resourceLedger.get(((entry.id ?: "") as String).replaceFirst(/\/slurm\/[^\/]+$/, "/dispatcher-pod"))
     def podSpec = podSpecOverride ?: podEntry?.podSpec
     def containerName = podEntry?.containerName ?: "trt-llm"
     def cluster = entry.clusterName ? SlurmConfig.clusterConfig[entry.clusterName] : null
@@ -1025,15 +1144,15 @@ def reconcileSlurmResource(pipeline, def entry, def podSpecOverride = null) {
     }
 }
 
-// Reconcile this stage's orphaned SLURM job/node off-pod (in-catch, on a detected
-// dispatcher-pod death). podSpecOverride is the failing attempt's pod spec so
-// reconciliation never depends on the sibling entry surviving.
+// Reconcile this stage's orphaned SLURM jobs/nodes off-pod, every attempt's (in-catch,
+// on a detected dispatcher-pod death). podSpecOverride is the failing attempt's pod
+// spec so reconciliation never depends on the sibling entry surviving.
 def finalizeOrphanedSlurmResource(pipeline, String stageName, def podSpecOverride = null) {
     if (!stageName) {
         return
     }
     resourceLedger.reconcile(pipeline,
-        { it.id == "${stageName}/slurm" },
+        { (it.id as String).startsWith("${stageName}/slurm/") },
         { p, entry -> reconcileSlurmResource(p, entry, podSpecOverride) })
 }
 
@@ -1529,6 +1648,11 @@ def runLLMTestlistWithAgent(pipeline, platform, testList, config=VANILLA_CONFIG,
     } finally {
         // Resource cleanup must run even if SLURM metadata capture is interrupted.
         try {
+            // Back on the dispatcher pod, where no test runs, delete the checkpoints of an attempt
+            // that uploaded its final archive on the agent.
+            if (CHECKPOINT_DELETES_ON_DISPATCHER.remove("${stageName}${postTag}".toString())) {
+                deleteProgressArtifact(pipeline, stageName, postTag)
+            }
             captureSlurmJobNodeList(pipeline, cluster, partition.clusterName, slurmJobID, placementContext, stageName)
         } finally {
             boolean cleanupFailed = false
@@ -1580,7 +1704,7 @@ def executeLLMTestOnSlurm(pipeline, platform, testList, config=VANILLA_CONFIG, p
 {
     runner {
         // TODO: refactor the finallyRunner to reuse within slurm or nonslurm job.
-        cacheErrorAndUploadResult(stageName, {
+        cacheErrorAndUploadResult(pipeline, stageName, {
             try {
                 runLLMTestlistOnPlatformImpl(pipeline, platform, testList, config, perfMode, stageName, splitId, splits, skipInstallWheel, cpver, postTag, useClusterDurations)
             } catch (InterruptedException e) {
@@ -1617,7 +1741,7 @@ def executeLLMTestOnSlurm(pipeline, platform, testList, config=VANILLA_CONFIG, p
             // Copy CPP test result
             sh "cp ${llmSrc}/cpp/build_backup/*.xml ${stageName} || true"
             sh "ls -al ${stageName}/"
-        }, false, postTag, true, retryContext)
+        }, false, postTag, true, retryContext, true)
     }
 }
 // End of Methods to run Slurm job with Jenkins Agent
@@ -1781,7 +1905,215 @@ def getMountListForSlurmTest(SlurmCluster cluster, boolean useSbatch = false)
     return mounts
 }
 
-// Which build of <tarName> this stage tests.
+// Returns the path of the read helper, jenkins/scripts/fetch_build_artifact.sh from the run's
+// commit, in the node's temporary directory, which workspace resets and package extraction leave
+// alone. Unstashes it there the first time.
+def readHelperPath(pipeline)
+{
+    def helperDir = "${pipeline.pwd(tmp: true)}/fetch-build-artifact"
+    def helper = "${helperDir}/fetch_build_artifact.sh"
+    if (!pipeline.fileExists(helper)) {
+        pipeline.dir(helperDir) {
+            pipeline.unstash(FETCH_BUILD_ARTIFACT_STASH)
+        }
+    }
+    return helper
+}
+
+// Reads one in-scope build artifact or test result with the read helper, which tries the primary
+// location first and the other one only when the file is absent there, and checks each download
+// against the SHA-1 that the serving location reports. The helper's netrc lives in the node's
+// temporary directory beside the helper, and is removed before this returns.
+//
+// "download" writes dest and returns null. "exists" writes nothing and returns "<url> <sha1>" of
+// the location that holds the file. Both fail the step at once on a final failure of the helper,
+// such as FETCH_ABSENT or a rejected credential, and on FETCH_TRANSFER_FAILED once the helper's
+// and llmExecStepWithRetry's retries are spent. "download-status" downloads like "download" but
+// returns the helper's final exit status instead of failing: 0 when dest is written, otherwise one
+// of the exit codes the helper names, and FETCH_TRANSFER_FAILED once the retries are spent.
+// "properties" writes the properties JSON to dest and returns the helper's exit status instead of
+// failing: 0 when found, otherwise one of the exit codes the helper names, such as FETCH_ABSENT
+// when neither location has properties for it.
+//
+// secondaryOptional, for "download-status" only, is for a file whose copy on the secondary
+// location is not required: when the primary lacks the file and the secondary cannot answer, the
+// helper's status is FETCH_SECONDARY_FAILED instead of a failure.
+def fetchBuildArtifact(pipeline, String artifactPath, String dest, String mode = "download", boolean secondaryOptional = false)
+{
+    if (!(mode in ["download", "download-status", "exists", "properties"])) {
+        pipeline.error("fetchBuildArtifact: unknown mode '${mode}'")
+    }
+    if (secondaryOptional && mode != "download-status") {
+        pipeline.error("fetchBuildArtifact: secondaryOptional needs mode 'download-status', not '${mode}'")
+    }
+    def primary = llmArtifactsPrimary()
+    def helper = readHelperPath(pipeline)
+    def helperOption = mode in ["exists", "properties"] ? " --${mode}" : ""
+    if (secondaryOptional) {
+        helperOption += " --secondary-optional"
+    }
+    def command = "bash '${helper}'${helperOption} '${artifactPath}'" + (mode == "exists" ? "" : " '${dest}'")
+    def netrcPath = "${pipeline.pwd(tmp: true)}/artifactory-netrc-${UUID.randomUUID().toString()}"
+    def statusPath = "${pipeline.pwd(tmp: true)}/fetch-status-${UUID.randomUUID().toString()}"
+    try {
+        trtllm_utils.writeArtifactoryNetrc(netrcPath)
+        return pipeline.withEnv([
+            "LLM_ARTIFACTS_PRIMARY=${primary}",
+            "ARTIFACTORY_NETRC=${netrcPath}",
+            "ARTIFACTORY_CREDENTIAL_ID=${LLM_ARTIFACTS_CREDENTIALS_ID}",
+        ]) {
+            if (mode == "properties") {
+                // The helper retries transient errors itself.
+                return pipeline.sh(label: "Fetch properties of ${artifactPath}", script: command, returnStatus: true)
+            }
+            // The helper retries transient errors itself, so only FETCH_TRANSFER_FAILED fails the
+            // script and lets llmExecStepWithRetry repeat it. Any other status is final: the script
+            // records it and succeeds, and the step fails on it below without a retry.
+            def script = "status=0; ${command} || status=\$?; " +
+                "if [ \"\$status\" -eq ${FETCH_TRANSFER_FAILED} ]; then exit \"\$status\"; fi; " +
+                "echo \"\$status\" > '${statusPath}'"
+            if (mode == "download-status") {
+                try {
+                    trtllm_utils.llmExecStepWithRetry(pipeline, label: "Fetch ${artifactPath}", script: script)
+                } catch (InterruptedException e) {
+                    throw e
+                } catch (Exception e) {
+                    return FETCH_TRANSFER_FAILED
+                }
+                return pipeline.readFile(statusPath).trim().toInteger()
+            }
+            def stdout = trtllm_utils.llmExecStepWithRetry(pipeline, label: "Fetch ${artifactPath}", script: script,
+                returnStdout: mode == "exists")
+            def status = pipeline.readFile(statusPath).trim()
+            if (status != "0") {
+                pipeline.error("fetch_build_artifact.sh could not read ${artifactPath} (exit status ${status}); " +
+                    "its message above says why.")
+            }
+            if (mode == "download") {
+                return null
+            }
+            def location = stdout.trim()
+            if (!(location ==~ /\S+ [0-9a-f]{40}/)) {
+                pipeline.error("fetchBuildArtifact: unexpected location '${location}' for ${artifactPath}")
+            }
+            return location
+        }
+    } finally {
+        pipeline.sh(label: "Remove Artifactory netrc", script: "rm -f '${netrcPath}' '${statusPath}'")
+    }
+}
+
+// Reads artifactPath to dest as fetchBuildArtifact does in "download" or "download-status" mode,
+// unless the caller hands over prefetched: the reads that it made earlier with
+// prefetchBuildArtifact, as a map from an artifact path to [status: the read helper's exit status,
+// file: the local copy when the status is 0]. With a map, nothing is read and no credential is
+// bound here: dest is copied from the map's file, and a path that the map lacks counts as
+// FETCH_ABSENT.
+def fetchOrUsePrefetched(pipeline, Map prefetched, String artifactPath, String dest, String mode = "download", boolean secondaryOptional = false)
+{
+    if (prefetched == null) {
+        return fetchBuildArtifact(pipeline, artifactPath, dest, mode, secondaryOptional)
+    }
+    if (!(mode in ["download", "download-status"])) {
+        pipeline.error("fetchOrUsePrefetched: unsupported mode '${mode}'")
+    }
+    def entry = prefetched[artifactPath.toString()]
+    def status = entry == null ? FETCH_ABSENT : entry.status
+    if (status == 0) {
+        pipeline.sh(label: "Use the earlier read of ${artifactPath}", script: "cp '${entry.file}' '${dest}'")
+    }
+    if (mode == "download-status") {
+        return status
+    }
+    if (status != 0) {
+        pipeline.error("${artifactPath} could not be read earlier in this step " +
+            "(fetch_build_artifact.sh exit status ${status}); its message above says why.")
+    }
+    return null
+}
+
+// Tells whether e, a FlowInterruptedException, is the expiry of the caller's own timeout step: one
+// of limitMinutes that the caller entered at startMs, a System.currentTimeMillis() value, or null
+// when it entered none. The expiry of a timeout step that encloses the caller's carries the same
+// cause, so the two are told apart by time: the caller's step cannot expire before its limit has
+// passed. From then on, an enclosing step that expires as well counts as the caller's; it still
+// fails the steps that run under it a minute after its own expiry.
+def ownTimeoutExpired(e, startMs, int limitMinutes)
+{
+    if (startMs == null || System.currentTimeMillis() - startMs < limitMinutes * 60000L) {
+        return false
+    }
+    return e.causes.any { it.class.simpleName == 'ExceededTimeout' }
+}
+
+// Reads artifactPath into dir with the read helper and records the outcome in prefetched, for
+// fetchOrUsePrefetched. A read that runs out of timeoutMinutes, when given, or that fails outside
+// the helper is recorded as FETCH_TRANSFER_FAILED. An abort propagates, and so does the expiry of
+// a timeout that encloses the read.
+def prefetchBuildArtifact(pipeline, Map prefetched, String artifactPath, String dir, boolean secondaryOptional = false, int timeoutMinutes = 0)
+{
+    def file = "${dir}/${prefetched.size()}-${artifactPath.tokenize('/').last()}"
+    def status = FETCH_TRANSFER_FAILED
+    // The time at which the read's timeout step is entered; a read without a limit enters none.
+    def startMs = null
+    try {
+        if (timeoutMinutes > 0) {
+            startMs = System.currentTimeMillis()
+            pipeline.timeout(time: timeoutMinutes, unit: 'MINUTES') {
+                status = fetchBuildArtifact(pipeline, artifactPath, file, "download-status", secondaryOptional)
+            }
+        } else {
+            status = fetchBuildArtifact(pipeline, artifactPath, file, "download-status", secondaryOptional)
+        }
+    } catch (org.jenkinsci.plugins.workflow.steps.FlowInterruptedException e) {
+        // Running out of timeoutMinutes is recorded like any failed read; user aborts, upstream
+        // pipeline interruptions and the expiry of an enclosing timeout must keep propagating.
+        if (!ownTimeoutExpired(e, startMs, timeoutMinutes)) {
+            throw e
+        }
+        pipeline.echo "Reading ${artifactPath} timed out after ${timeoutMinutes} min"
+    } catch (InterruptedException e) {
+        throw e
+    } catch (Exception e) {
+        pipeline.echo "Reading ${artifactPath} failed (${e.class.simpleName}: ${e.message})"
+    }
+    prefetched[artifactPath.toString()] = [status: status, file: file]
+    return status
+}
+
+// Makes the reads that runLLMTestlistOnPlatformImpl makes for stageName's tests besides the
+// package, so that a step can make them before code from a wheel runs on the node: the merged
+// waives, the CBTS test-db archive when CBTS narrowed the run, and the archives of the stage's
+// earlier attempts when postTag names a retry. Returns them for fetchOrUsePrefetched.
+def prefetchTestlistReads(pipeline, String stageName, String postTag, String dir)
+{
+    def prefetched = [:]
+    pipeline.sh "mkdir -p '${dir}'"
+    prefetchBuildArtifact(pipeline, prefetched, "${ARTIFACT_PATH}/waive_list/waives.txt", dir)
+    def cbts = testFilter[(CBTS_RESULT)]
+    if (cbts != null && cbts.test_db_dir_override && cbts.cbts_test_db_artifact_path) {
+        prefetchBuildArtifact(pipeline, prefetched, "${cbts.cbts_test_db_artifact_path}", dir, false, 10)
+    }
+    if (testFilter[(REUSE_TEST)] != false) {
+        priorAttemptTags(postTag).each { priorTag ->
+            prefetchBuildArtifact(pipeline, prefetched,
+                "${UPLOAD_PATH}/test-results/results-${stageName}${priorTag}.tar.gz", dir,
+                llmArtifactsPrimary() == "aws")
+        }
+    }
+    return prefetched
+}
+
+def cppTestArtifactPath(String config, String stageName)
+{
+    if (!stageName.contains("-CPP-") || config != VANILLA_CONFIG) {
+        return ""
+    }
+    return "${ARTIFACT_PATH}/cpp-tests-${BUILD_CONFIGS[config][TARNAME]}"
+}
+
+// Which build of <tarName> this stage tests, as the artifact path to read it
+// from with fetchBuildArtifact.
 //
 // Deterministic, not discovered. The pipeline already decided whether the build
 // published a BOLTed variant, so there is nothing to probe for: fetch
@@ -1794,35 +2126,45 @@ def getMountListForSlurmTest(SlurmCluster cluster, boolean useSbatch = false)
 // by name proves only that something is there; the property proves it is the
 // right something, which is what keeps the tested build and the released wheel
 // on one profile set. Absent property means an artifact predating the label:
-// reported and allowed rather than failed.
-def boltedTarUrl(String config, String tarName)
+// reported and allowed rather than failed, as is a property lookup that keeps
+// failing. A rejected credential fails the stage.
+def boltedTarArtifactPath(pipeline, String config, String tarName)
 {
-    def base = "${URM_ARTIFACTORY_BASE}/${ARTIFACT_PATH}"
     // Only the SBSA build is BOLTed, so only its tarball has a bolted- variant.
     // Asking for one on any other config would 404 the stage rather than fail
     // honestly, so the arch gate has to match the build's exactly.
     if (!BOLT_TEST_BOLTED_TARBALL || config != LINUX_AARCH64_CONFIG) {
-        return "${base}/${tarName}"
+        return "${ARTIFACT_PATH}/${tarName}"
     }
     if (BOLT_PINNED_REF) {
-        def propsUrl = "${URM_ARTIFACTORY_BASE}/api/storage/${ARTIFACT_PATH}/bolted-${tarName}?properties"
-        // -L: Artifactory redirects metadata reads, and without it curl returns
-        // the redirect rather than the document.
-        def got = sh(returnStdout: true, script: """
-            curl -fsSL --retry 3 --retry-all-errors --connect-timeout 30 '${propsUrl}' 2>/dev/null \\
-              | tr -d ' \\n' \\
-              | sed -n 's/.*"bolt\\.ref":\\["\\([^"]*\\)"\\].*/\\1/p' || true
-        """).trim()
+        def propsFile = "${pipeline.pwd(tmp: true)}/bolted-${tarName}.properties.json"
+        def propsStatus = fetchBuildArtifact(pipeline, "${ARTIFACT_PATH}/bolted-${tarName}", propsFile, "properties")
+        // FETCH_ABSENT: no properties on either location. FETCH_TRANSFER_FAILED: the lookup kept
+        // failing.
+        if (!(propsStatus in [0, FETCH_ABSENT, FETCH_TRANSFER_FAILED])) {
+            error("[BOLT] Could not read the properties of bolted-${tarName}: " +
+                  "fetch_build_artifact.sh exited ${propsStatus} (see its message above).")
+        }
+        def got = ""
+        if (propsStatus == 0) {
+            got = sh(returnStdout: true, script: """
+                tr -d ' \\n' < '${propsFile}' \\
+                  | sed -n 's/.*"bolt\\.ref":\\["\\([^"]*\\)"\\].*/\\1/p'
+                rm -f '${propsFile}'
+            """).trim()
+        }
         if (got && got != BOLT_PINNED_REF) {
             error("[BOLT] bolted-${tarName} carries bolt.ref=${got}, but this pipeline pinned ${BOLT_PINNED_REF}. " +
                   "Refusing to test a build optimized with a different profile bundle than the release artifacts use.")
         }
-        if (!got) {
+        if (propsStatus == FETCH_TRANSFER_FAILED) {
+            echo "[BOLT] the bolt.ref lookup for bolted-${tarName} failed (fetch_build_artifact.sh exited ${propsStatus}, see its message above); proceeding on pin ${BOLT_PINNED_REF}"
+        } else if (!got) {
             echo "[BOLT] bolted-${tarName} carries no bolt.ref (artifact predates the label); proceeding on pin ${BOLT_PINNED_REF}"
         }
     }
     echo "[BOLT] testing the BOLTed build: bolted-${tarName}"
-    return "${base}/bolted-${tarName}"
+    return "${ARTIFACT_PATH}/bolted-${tarName}"
 }
 
 def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG, perfMode=false, stageName="Undefined", splitId=1, splits=1, gpuCount=1, nodeCount=1, skipInstallWheel=false, cpver="cp312", String postTag="", boolean useClusterDurations=false, Map placementContext=null, Map retryContext=null)
@@ -1868,7 +2210,7 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
         ]) {
             CloudManager.withSlurmFrontendFailover(pipeline, partition.clusterName, cluster) { remote ->
             def tarName = BUILD_CONFIGS[config][TARNAME]
-            def llmTarfile = boltedTarUrl(config, tarName)
+            def llmTarArtifactPath = boltedTarArtifactPath(pipeline, config, tarName)
             def llmPath = sh (script: "realpath .", returnStdout: true).trim()
             def resourcePathNode = "/tmp"
             def llmSrcNode = "${resourcePathNode}/TensorRT-LLM/src"
@@ -1879,6 +2221,7 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
             def scriptInstallPathNode = "${jobWorkspace}/${jobUID}-slurm_install.sh"
             def scriptBashUtilsLocalPath = "${llmSrcLocal}/jenkins/scripts/bash_utils.sh"
             def scriptBashUtilsPathNode = "${jobWorkspace}/${jobUID}-bash_utils.sh"
+            def scriptFetchHelperPathNode = "${jobWorkspace}/${jobUID}-fetch_build_artifact.sh"
             def testListPathNode = "${jobWorkspace}/${testList}.txt"
             def waivesListPathNode = "${jobWorkspace}/waives.txt"
             def waivesListPathLocal = infraDryRun
@@ -1895,6 +2238,12 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
             def s3SecretKeyPathNode = "${jobWorkspace}/s3_secret_key"
             // Per-job enroot config (never shared ~/.config/enroot — that races across jobs).
             def enrootConfigDirNode = "${jobWorkspace}/enroot-config"
+            // Per-job netrc for the read helper that slurm_install.sh runs. It is not kept in
+            // enrootConfigDirNode, which the ENROOT srun prologue deletes before slurm_install.sh runs.
+            // The package's slurm_install.sh deletes it once every node of its step has finished
+            // downloading the package, before the tests start; a package whose slurm_install.sh has
+            // no remove_artifactory_netrc leaves it to cleanUpSlurmResources.
+            def artifactoryNetrcPathNode = "${jobWorkspace}/artifactory-netrc"
             def coverageConfigFile = "${jobWorkspace}/.coveragerc"
 
             stage("Initialize Test") {
@@ -1902,11 +2251,16 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                 // Create Job Workspace folder in Frontend Node
                 Utils.exec(pipeline, script: Utils.sshUserCmd(remote, "\"mkdir -p ${jobWorkspace}\""), numRetries: 3)
 
-                // Download and Unzip Tar File
+                // Download and Unzip Tar File. The node downloads it again itself, with the read
+                // helper. The URL that --exists resolves is for the older slurm_install.sh inside a
+                // package built before the helper existed, which downloads that URL instead.
+                def llmTarfileLocation = ""
                 timeout(time: 30, unit: 'MINUTES') {
-                    trtllm_utils.llmExecStepWithRetry(pipeline, script: "cd ${llmPath} && wget -nv -O '${BUILD_CONFIGS[config][TARNAME]}' '${llmTarfile}'")
+                    llmTarfileLocation = fetchBuildArtifact(pipeline, llmTarArtifactPath, null, "exists")
+                    fetchBuildArtifact(pipeline, llmTarArtifactPath, "${llmPath}/${tarName}")
                 }
                 sh "cd ${llmPath} && tar -zxf ${BUILD_CONFIGS[config][TARNAME]}"
+                def llmTarfile = llmTarfileLocation.tokenize(" ")[0]
 
                 Utils.exec(pipeline, script: "echo \"Script for Slurm srun job to submit: \" && cat ${scriptRunLocalPath}")
                 Utils.copyFileToRemoteHost(
@@ -1931,6 +2285,16 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                     remote,
                     scriptBashUtilsLocalPath,
                     scriptBashUtilsPathNode,
+                    true
+                )
+                // The read helper from the run's commit, which slurm_install.sh runs to download
+                // the packaged build.
+                def scriptFetchHelperLocalPath = readHelperPath(pipeline)
+                Utils.copyFileToRemoteHost(
+                    pipeline,
+                    remote,
+                    scriptFetchHelperLocalPath,
+                    scriptFetchHelperPathNode,
                     true
                 )
 
@@ -1966,7 +2330,7 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
 
                     // Add passed test list from previous pipeline run to the waives.txt
                     if (testFilter[(REUSE_TEST)] != false) {
-                        reusePassedTestResults(llmSrcLocal, stageName, waivesListPathLocal, postTag)
+                        reusePassedTestResults(pipeline, llmSrcLocal, stageName, waivesListPathLocal, postTag)
                     }
                 }
 
@@ -2018,6 +2382,31 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                             "${enrootConfigDirNode}/.credentials"
                         )
                     }
+                }
+
+                // Record this attempt's job before the token reaches its workspace, so that
+                // the off-pod cleanup removes the workspace even if this pod dies before the
+                // job is submitted. The registration after submission adds the job ID to the
+                // same entry; an earlier attempt's entry stays for its own cleanup.
+                registerSlurmResource(stageName, [clusterName: partition.clusterName, jobUID: jobUID, usedSbatch: true])
+                // Every job gets the helper's netrc: the read helper on the node contacts
+                // artifactory.nvidia.com whenever aws is the primary, wherever the package is.
+                // A frontend failover reruns this closure, which copies it again; when the submit
+                // script then reuses a job that has already downloaded, that copy stays until
+                // cleanUpSlurmResources. A job that the submit script resubmits, or that Slurm
+                // requeues, after the first run deleted it has no netrc, and its download fails.
+                def artifactoryNetrcPathLocal = "${pipeline.pwd(tmp: true)}/artifactory-netrc-${UUID.randomUUID().toString()}"
+                try {
+                    trtllm_utils.writeArtifactoryNetrc(artifactoryNetrcPathLocal)
+                    // scp -p keeps the netrc's 600 mode on the node.
+                    Utils.copyFileToRemoteHost(
+                        pipeline,
+                        remote,
+                        artifactoryNetrcPathLocal,
+                        artifactoryNetrcPathNode
+                    )
+                } finally {
+                    sh(label: "Remove Artifactory netrc", script: "rm -f '${artifactoryNetrcPathLocal}'")
                 }
 
                 // Generate .coveragerc: CBTS stages render coveragerc.template; all other stages get an empty rcfile (no coverage).
@@ -2252,6 +2641,10 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                     echo "Starting Slurm job \$SLURM_JOB_ID on \$SLURM_NODELIST"
                     export jobWorkspace=$jobWorkspace
                     export tarName=$tarName
+                    export llmTarArtifactPath=$llmTarArtifactPath
+                    export LLM_ARTIFACTS_PRIMARY=${llmArtifactsPrimary()}
+                    export ARTIFACTORY_NETRC=$artifactoryNetrcPathNode
+                    export ARTIFACTORY_CREDENTIAL_ID=$LLM_ARTIFACTS_CREDENTIALS_ID
                     export llmTarfile=$llmTarfile
                     export llmSrcNode=$llmSrcNode
                     export stageName=$stageName
@@ -2335,6 +2728,8 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                     scriptRunPathNode,
                     scriptInstallPathNode,
                     scriptBashUtilsPathNode,
+                    scriptFetchHelperPathNode,
+                    artifactoryNetrcPathNode,
                     scriptLaunchPathNode,
                     scriptSubmitPathNode,
                     scriptTrackPathNode,
@@ -2516,6 +2911,8 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                 // gone). Deregistered when cleanup actually runs.
                 registerSlurmResource(stageName, [clusterName: partition.clusterName, jobUID: jobUID, slurmJobId: slurmJobId, usedSbatch: true])
 
+                def fullOutputLink = trtllm_utils.llmArtifactsBrowseUrl(attemptPrimary(stageName, postTag),
+                    "${UPLOAD_PATH}/test-results/results-${stageName}${postTag}.tar.gz")
                 def scriptTrack = """#!/bin/bash
                     set -xEeuo pipefail
                     trap 'rc=\$?; echo "Error in file \${BASH_SOURCE[0]} on line \$LINENO: \$BASH_COMMAND (exit \$rc)"; exit \$rc' ERR
@@ -2609,7 +3006,7 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                     else
                         echo "Pytest failed in Slurm job \$jobId"
                         echo "Full test output (logs not shown above) is uploaded after stage teardown to:"
-                        echo "  https://urm.nvidia.com/artifactory/${UPLOAD_PATH}/test-results/results-${stageName}${postTag}.tar.gz"
+                        echo "  ${fullOutputLink}"
                     fi
                     echo "Status: \$STATUS | Exit_code \$EXIT_CODE"
                     exit 0
@@ -2631,15 +3028,9 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                 // -- it fails the closure over to another frontend and the submit guard
                 // reuses the still-active job -- so the monitor needs no same-frontend
                 // retries of its own.
-                // Track the Slurm job alongside a controller-side watcher
-                // that SSH-stats the remote results.xml and SCPs / uploads
-                // a progress tar whenever the file's mtime advances. Both
-                // run inside a single `sh` step (track in foreground, watcher
-                // as a background subshell) so Blue Ocean renders the stage
-                // as a single box instead of a nested parallel split.
-                def pytestDoneFile = "${WORKSPACE}/.pytest-done-${stageName}"
-                def progressTar = "results-${stageName}${postTag}-progress.tar.gz"
-                def progressUrl = "https://urm.nvidia.com/artifactory/${UPLOAD_PATH}/test-results/${progressTar}"
+                // The job is tracked in one step while the checkpoint branch, every
+                // PROGRESS_UPLOAD_INTERVAL_SEC, copies its results back when the remote
+                // results.xml's mtime has advanced and uploads them as a checkpoint.
                 def remoteWorkspaceTrk = "/home/svc_tensorrt/bloom/scripts/${jobUID}"
                 def trackCmd = Utils.sshUserCmd(remote, scriptTrackPathNode)
                 // Stat on the compute node via srun --overlap to bypass the login
@@ -2661,46 +3052,30 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                 def sshRefreshCacheCmd = Utils.sshUserCmd(remote, "\"ls '${remoteWorkspaceTrk}/' > /dev/null 2>&1; ls -la '${remoteWorkspaceTrk}/results.xml' > /dev/null 2>&1 || true\"")
                 def sshListPerfCmd = Utils.sshUserCmd(remote, "\"find '${remoteWorkspaceTrk}' -maxdepth 1 -type d \\( -name 'aggr*' -o -name 'disagg*' \\) -print 2>/dev/null || true\"")
                 def scpPerfTemplate = scpFromRemoteCmd(remote, "PERF_FOLDER_PLACEHOLDER", "${stageName}/")
-                sh "rm -f ${pytestDoneFile}"
-                withCredentials([usernamePassword(
-                        credentialsId: 'urm-artifactory-creds',
-                        usernameVariable: 'ART_USER',
-                        passwordVariable: 'ART_PASS')]) {
+                def checkpoint = [
+                    stageName: stageName,
+                    postTag: postTag,
+                    label: "sbatch checkpoint",
+                    finalLabel: "sbatch final snapshot",
+                    scriptsDir: "${llmSrcLocal}/jenkins/scripts",
+                    timeoutXmlScript: "${llmSrcLocal}/jenkins/scripts/generate_timeout_xml.py",
+                    snapshotRequires: "${WORKSPACE}/${stageName}/results.xml",
+                    finalSnapshotRequires: "${WORKSPACE}/${stageName}/results.xml",
+                    slurmCommands: [
+                        SLURM_SSH_STAT_CMD: sshStatCmd,
+                        SLURM_SSH_REFRESH_CACHE_CMD: sshRefreshCacheCmd,
+                        SLURM_SCP_XML_CMD: scpXmlCmd,
+                        SLURM_SCP_UNFINISHED_CMD: scpUnfinishedCmd,
+                        SLURM_SSH_LIST_PERF_CMD: sshListPerfCmd,
+                        SLURM_SCP_PERF_TEMPLATE: scpPerfTemplate,
+                    ],
+                    mtimeFile: "${WORKSPACE}/.progress-mtime-${stageName}${postTag}",
+                ]
+                // Once the job has ended: its last results, unfinished_test.txt, and
+                // perf folders.
+                checkpoint.finalCollect = {
                     sh """#!/bin/bash
                         set +e
-                        export STAGE_NAME='${stageName}'
-                        export PROGRESS_TAR='${progressTar}'
-                        export PROGRESS_URL='${progressUrl}'
-                        export TIMEOUT_XML_SCRIPT='${llmSrcLocal}/jenkins/scripts/generate_timeout_xml.py'
-                        export POST_TAG='${postTag}'
-                        # ---- background watcher: SSH-stat remote XML, SCP, tar, upload ----
-                        PROGRESS_DONE_FILE='${pytestDoneFile}' \\
-                        PROGRESS_INTERVAL=${PROGRESS_UPLOAD_INTERVAL_SEC} \\
-                        LABEL_PREFIX='sbatch checkpoint' \\
-                        SLURM_SSH_STAT_CMD='${sshStatCmd}' \\
-                        SLURM_SSH_REFRESH_CACHE_CMD='${sshRefreshCacheCmd}' \\
-                        SLURM_SCP_XML_CMD='${scpXmlCmd}' \\
-                        SLURM_SCP_UNFINISHED_CMD='${scpUnfinishedCmd}' \\
-                        SLURM_SSH_LIST_PERF_CMD='${sshListPerfCmd}' \\
-                        SLURM_SCP_PERF_TEMPLATE='${scpPerfTemplate}' \\
-                        bash '${llmSrcLocal}/jenkins/scripts/progress_upload_watcher.sh' &
-                        WATCHER_PID=\$!
-
-                        # ---- foreground track: retry up to 3 times on failure ----
-                        attempt=0
-                        rc=1
-                        while [ \$attempt -lt 3 ]; do
-                            ${trackCmd}
-                            rc=\$?
-                            [ \$rc -eq 0 ] && break
-                            attempt=\$((attempt+1))
-                            [ \$attempt -lt 3 ] && echo "Track failed (rc=\$rc), retry \$attempt/3" && sleep 30
-                        done
-
-                        touch '${pytestDoneFile}'
-                        wait \$WATCHER_PID 2>/dev/null || true
-
-                        # ---- immediate final snapshot ----
                         mkdir -p '${WORKSPACE}/${stageName}'
                         ${sshRefreshCacheCmd}
                         for _attempt in 1 2 3; do
@@ -2725,11 +3100,23 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                             done
                             [ "\$_perf_ok" -eq 0 ] && echo "[PROGRESS-UPLOAD] ${stageName}: scp perf \$perf_folder failed after 3 attempts"
                         done < <(eval '${sshListPerfCmd}' 2>/dev/null || true)
-                        if [ -f '${WORKSPACE}/${stageName}/results.xml' ]; then
-                            LABEL='sbatch final snapshot' FINAL_SNAPSHOT=1 \\
-                            bash '${llmSrcLocal}/jenkins/scripts/progress_upload_snapshot.sh' || true
-                        fi
-
+                        # The copies are best-effort, and each logs its own failure.
+                        exit 0
+                    """
+                }
+                runWithCheckpoints(pipeline, checkpoint) {
+                    sh """#!/bin/bash
+                        set +e
+                        # Retry the track up to 3 times on failure.
+                        attempt=0
+                        rc=1
+                        while [ \$attempt -lt 3 ]; do
+                            ${trackCmd}
+                            rc=\$?
+                            [ \$rc -eq 0 ] && break
+                            attempt=\$((attempt+1))
+                            [ \$attempt -lt 3 ] && echo "Track failed (rc=\$rc), retry \$attempt/3" && sleep 30
+                        done
                         exit \$rc
                     """
                 }
@@ -2807,7 +3194,6 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
             boolean suppressTestReporting = (caughtStageError != null && retryContext != null) &&
                 retryContextAllowsRetry(null, retryContext, caughtStageError, false)
             uploadResults(pipeline, cluster, partition.clusterName, jobUID, stageName, postTag, suppressTestReporting)
-            deleteProgressArtifact(stageName, postTag)
         } finally {
             // A stage failure (test/bring-up) or interruption already in flight; recorded
             // above as caughtStageError / stageIsInterrupted. If either is set, a throw from
@@ -3224,6 +3610,8 @@ def BOLT_PROFILE_REF = "bolt_profile_ref"
 def BOLT_PUBLISH_VARIANT = "bolt_publish_variant"
 @Field
 def BOLT_PROFILE_BRANCH = "bolt_profile_branch"
+@Field
+def LLM_ARTIFACTS_PRIMARY_KEY = "llm_artifacts_primary"
 // Hoisted out of globalVars into BINDING variables in launchTestJobs. globalVars
 // is not a parameter of runLLMTestlistWithSbatch or runLLMTestlistOnPlatformImpl,
 // so reading it inside them throws MissingPropertyException; Build.groovy handles
@@ -3245,6 +3633,9 @@ def globalVars = [
     (BOLT_PROFILE_REF): "",
     (BOLT_PUBLISH_VARIANT): false,
     (BOLT_PROFILE_BRANCH): "",
+    // Pre-declared so updateMapWithJson() populates it from the parent (see
+    // LLM_ARTIFACTS_PRIMARY_FROM_PARENT).
+    (LLM_ARTIFACTS_PRIMARY_KEY): "",
 ]
 
 class GlobalState {
@@ -3576,9 +3967,15 @@ def getHostNodeName() {
     ''', returnStdout: true).trim()
 }
 
-def cacheErrorAndUploadResult(stageName, taskRunner, finallyRunner, noResultIfSuccess=false, postTag="", boolean isFinalAttempt=true, Map retryContext=null)
+// deferCheckpointDelete leaves the delete of the attempt's checkpoints to the caller, which runs
+// it where no test runs: a Slurm agent stage deletes them from its dispatcher pod. Otherwise the
+// delete runs in the pod's jnlp container.
+def cacheErrorAndUploadResult(pipeline, stageName, taskRunner, finallyRunner, noResultIfSuccess=false, postTag="", boolean isFinalAttempt=true, Map retryContext=null, boolean deferCheckpointDelete=false)
 {
     checkStageName([stageName])
+    // Resolve the attempt's primary location as it starts; every write and delete of its outputs
+    // uses it.
+    attemptPrimary(stageName, postTag)
     def Boolean stageIsInterrupted = false
     def Boolean stageIsFailed = true
     Throwable caughtError = null
@@ -3675,11 +4072,14 @@ def cacheErrorAndUploadResult(stageName, taskRunner, finallyRunner, noResultIfSu
             // last uploaded snapshot stale.
             def transformOpt = postTag ? "--transform 's|^\\(${stageName}/results[^/]*\\)\\.xml\$|\\1${postTag}.xml|'" : ""
             sh "tar -czvf results-${stageName}${postTag}.tar.gz ${transformOpt} ${stageName}/"
-            trtllm_utils.uploadArtifacts(
-                "results-${stageName}${postTag}.tar.gz",
-                "${UPLOAD_PATH}/test-results/"
-            )
-            deleteProgressArtifact(stageName, postTag)
+            uploadTestResult("results-${stageName}${postTag}.tar.gz", "test-results", attemptTargets(stageName, postTag))
+            if (deferCheckpointDelete) {
+                CHECKPOINT_DELETES_ON_DISPATCHER.add("${stageName}${postTag}".toString())
+            } else {
+                // The jnlp container shares the pod's workspace with the tests but not its file
+                // system, so the delete's netrc stays out of their reach there.
+                deleteProgressArtifact(pipeline, stageName, postTag, "jnlp")
+            }
             if (!suppressTestReporting) {
                 junit(testResults: "${stageName}/results*.xml")
             }
@@ -3717,7 +4117,7 @@ def createKubernetesPodConfig(image, type, arch = "amd64", gpuCount = 1, perfMod
     case "agent":
         containerConfig = """
                   - name: alpine
-                    image: urm.nvidia.com/docker/alpine:latest
+                    image: artifactory.pdx.nvidia.com/docker-remote/alpine:latest
                     command: ['cat']
                     tty: true
                     resources:
@@ -4099,9 +4499,9 @@ def runLLMDocBuild(pipeline, config)
     def llmSrc = "${llmPath}/TensorRT-LLM/src"
 
     // Step 2: download TRT-LLM tarfile
-    def llmTarfile = "https://urm.nvidia.com/artifactory/${ARTIFACT_PATH}/${BUILD_CONFIGS[config][TARNAME]}"
-    trtllm_utils.llmExecStepWithRetry(pipeline, script: "cd ${llmPath} && wget -nv -O '${BUILD_CONFIGS[config][TARNAME]}' '${llmTarfile}'")
-    sh "cd ${llmPath} && tar -zxf ${BUILD_CONFIGS[config][TARNAME]}"
+    def tarName = BUILD_CONFIGS[config][TARNAME]
+    fetchBuildArtifact(pipeline, "${ARTIFACT_PATH}/${tarName}", "${llmPath}/${tarName}")
+    sh "cd ${llmPath} && tar -zxf ${tarName}"
     // install python package
     if (env.alternativeTRT) {
         sh "cd ${llmSrc} && sed -i 's#tensorrt~=.*\$#tensorrt#g' requirements.txt && cat requirements.txt"
@@ -4139,10 +4539,7 @@ def runLLMDocBuild(pipeline, config)
 
     echo "Upload built html."
     sh "tar -czvf doc-html-preview.tar.gz  ${LLM_ROOT}/docs/build/html"
-    trtllm_utils.uploadArtifacts(
-        "doc-html-preview.tar.gz",
-        "${UPLOAD_PATH}/test-results/"
-    )
+    uploadTestResult("doc-html-preview.tar.gz", "test-results", trtllm_utils.llmArtifactsTargets(llmArtifactsPrimary()))
 }
 
 def runLLMAgentFlowTest(pipeline, stageName)
@@ -4203,8 +4600,7 @@ def launchTestListCheck(pipeline)
             sh "nvidia-smi && nvidia-smi -q && nvidia-smi topo -m"
             // download TRT-LLM tarfile
             def tarName = BUILD_CONFIGS[VANILLA_CONFIG][TARNAME]
-            def llmTarfile = "https://urm.nvidia.com/artifactory/${ARTIFACT_PATH}/${tarName}"
-            trtllm_utils.llmExecStepWithRetry(pipeline, script: "pwd && wget -nv -O '${tarName}' '${llmTarfile}' && ls -alh")
+            fetchBuildArtifact(pipeline, "${ARTIFACT_PATH}/${tarName}", tarName)
             sh "tar -zxf ${tarName}"
             def llmPath = sh (script: "realpath .", returnStdout: true).trim()
             def llmSrc = "${llmPath}/TensorRT-LLM/src"
@@ -4405,7 +4801,7 @@ def getMakoArgsFromStageName(stageName, parseSysinfo=false) {
     return makoArgs
 }
 
-def renderTestDB(pipeline, testContext, llmSrc, stageName, preDefinedMakoOpts=null, String clusterName=null) {
+def renderTestDB(pipeline, testContext, llmSrc, stageName, preDefinedMakoOpts=null, String clusterName=null, Map prefetched=null) {
     def makoOpts = preDefinedMakoOpts
 
     if (!makoOpts) {
@@ -4442,24 +4838,58 @@ def renderTestDB(pipeline, testContext, llmSrc, stageName, preDefinedMakoOpts=nu
              "Test-db blocks conditioned on those properties (e.g. linux_distribution_name: ubuntu*) " +
              "will NOT be selected."
     }
-    sh "pip3 install --extra-index-url https://urm.nvidia.com/artifactory/api/pypi/sw-tensorrt-pypi/simple --ignore-installed trt-test-db==1.8.5+bc6df7"
-    // CBTS Layer 3: download the pre-built cbts_test_db/ tarball that the
-    // orchestrator uploaded to Artifactory (see getCbtsResult in
-    // L0_MergeRequest.groovy). This avoids re-running main.py locally and
+    // Artifacts built before ci_versions.properties existed (e.g. via reuse_build)
+    // lack the file; fall back to the version those artifacts were pinned to.
+    def ciVersionsPath = "${llmSrc}/jenkins/ci_versions.properties"
+    def ciVersions = fileExists(ciVersionsPath)
+        ? readProperties(file: ciVersionsPath)
+        : [TRT_TEST_DB_VERSION: "1.8.5+bc6df7"]
+    sh "pip3 install --extra-index-url https://artifactory.nvidia.com/artifactory/api/pypi/sw-tensorrt-llm-pypi-local/simple --ignore-installed trt-test-db==${ciVersions.TRT_TEST_DB_VERSION}"
+    // CBTS Layer 3: read the pre-built cbts_test_db/ tarball that the
+    // orchestrator published (see getCbtsResult in L0_MergeRequest.groovy)
+    // through the read helper, or take it from the reads that the caller made
+    // earlier (prefetched). This avoids re-running main.py locally and
     // avoids passing large PR-diff payloads as Jenkins parameters (env vars).
-    // If the download or extraction fails we swallow the error: the override
+    // If the read or the extraction fails or runs out of time, the override
     // directory will be absent below, the overrideYaml check will fail, and
-    // renderTestDB falls back to the source test-db.
+    // renderTestDB falls back to the source test-db. An abort propagates, and
+    // so does the expiry of a timeout that encloses the read.
     def cbts = testFilter[(CBTS_RESULT)]
     if (cbts != null && cbts.test_db_dir_override && cbts.cbts_test_db_artifact_path) {
+        // Always re-fetch: a reused workspace may hold a stale cbts_test_db/ shadowing this build's YAMLs.
+        def cbtsArchive = "${pipeline.pwd(tmp: true)}/cbts_test_db-${UUID.randomUUID().toString()}.tar.gz"
+        // The read's time limit, and the time at which its timeout step is entered.
+        def readMinutes = 10
+        def readStartMs = null
         try {
-            // Always re-fetch: a reused workspace may hold a stale cbts_test_db/ shadowing this build's YAMLs.
-            def artifactUrl = "${URM_ARTIFACTORY_BASE}/${cbts.cbts_test_db_artifact_path}"
-            trtllm_utils.llmExecStepWithRetry(pipeline, script: "wget -nv '${artifactUrl}' -O /tmp/cbts_test_db.tar.gz && tar xzf /tmp/cbts_test_db.tar.gz -C ${llmSrc}")
-            echo "CBTS Layer 3: extracted cbts_test_db from artifact"
+            def status = null
+            readStartMs = System.currentTimeMillis()
+            timeout(time: readMinutes, unit: 'MINUTES') {
+                status = fetchOrUsePrefetched(pipeline, prefetched, "${cbts.cbts_test_db_artifact_path}", cbtsArchive, "download-status")
+            }
+            if (status == 0) {
+                sh "tar xzf '${cbtsArchive}' -C ${llmSrc}"
+                echo "CBTS Layer 3: extracted cbts_test_db from artifact"
+            } else {
+                echo "CBTS Layer 3: artifact read failed (fetch_build_artifact.sh exited ${status}, " +
+                     "see its message above); falling back to source test-db"
+            }
+        } catch (org.jenkinsci.plugins.workflow.steps.FlowInterruptedException e) {
+            // Running out of the read's own time falls back like any failed read; user
+            // aborts, upstream pipeline interruptions and the expiry of an enclosing
+            // timeout must keep propagating.
+            if (ownTimeoutExpired(e, readStartMs, readMinutes)) {
+                echo "CBTS Layer 3: artifact read timed out after ${readMinutes} min; falling back to source test-db"
+            } else {
+                throw e
+            }
+        } catch (InterruptedException e) {
+            throw e
         } catch (Exception e) {
-            echo "CBTS Layer 3: artifact download failed " +
+            echo "CBTS Layer 3: artifact read failed " +
                  "(${e.class.simpleName}: ${e.message}); falling back to source test-db"
+        } finally {
+            sh "rm -f '${cbtsArchive}'"
         }
     }
     def testDBPath = "${llmSrc}/tests/integration/test_lists/test-db"
@@ -4651,42 +5081,20 @@ def rerunFailedTests(stageName, llmSrc, testCmdLine, resultFileName="results.xml
             "--periodic-junit-xmlpath ${xmlFile}",
             "--reruns ${times - 1}"
         ]
-        def rerunProgressTar = "results-${stageName}${postTag}-progress.tar.gz"
-        def rerunProgressUrl = "https://urm.nvidia.com/artifactory/${UPLOAD_PATH}/test-results/${rerunProgressTar}"
-        def rerunDoneFile = "${WORKSPACE}/.rerun${times}-done-${stageName}"
-        sh "rm -f ${rerunDoneFile}"
+        // The rerun's checkpoints replace the run's, under the same name.
+        def checkpoint = [
+            stageName: stageName,
+            postTag: postTag,
+            label: "rerun${times} checkpoint",
+            finalLabel: "rerun${times} final snapshot",
+            scriptsDir: "${llmSrc}/jenkins/scripts",
+            snapshotRequires: xmlFile,
+        ]
         try {
-            withCredentials([usernamePassword(
-                    credentialsId: 'urm-artifactory-creds',
-                    usernameVariable: 'ART_USER',
-                    passwordVariable: 'ART_PASS')]) {
+            runWithCheckpoints(pipeline, checkpoint) {
                 sh """
-                    set +e
-                    export STAGE_NAME='${stageName}'
-                    export PROGRESS_TAR='${rerunProgressTar}'
-                    export PROGRESS_URL='${rerunProgressUrl}'
-                    export POST_TAG='${postTag}'
-                    # ---- background watcher for rerun${times} ----
-                    PROGRESS_DONE_FILE='${rerunDoneFile}' \\
-                    PROGRESS_INTERVAL=${PROGRESS_UPLOAD_INTERVAL_SEC} \\
-                    LABEL_PREFIX='rerun${times} checkpoint' \\
-                    XML_PATH='${xmlFile}' \\
-                    bash '${llmSrc}/jenkins/scripts/progress_upload_watcher.sh' &
-                    WATCHER_PID=\$!
-
-                    # ---- foreground rerun ----
                     cd ${llmSrc}/tests/integration/defs && \\
                     ${newTestCmdLine.join(" ")}
-                    rc=\$?
-
-                    touch '${rerunDoneFile}'
-                    wait \$WATCHER_PID 2>/dev/null || true
-
-                    # ---- immediate final snapshot of rerun${times} ----
-                    LABEL='rerun${times} final snapshot' FINAL_SNAPSHOT=1 \\
-                    bash '${llmSrc}/jenkins/scripts/progress_upload_snapshot.sh' || true
-
-                    exit \$rc
                 """
             }
         } catch(InterruptedException e) {
@@ -4705,7 +5113,7 @@ def rerunFailedTests(stageName, llmSrc, testCmdLine, resultFileName="results.xml
     return isRerunFailed
 }
 
-def generateRerunReport(stageName, llmSrc) {
+def generateRerunReport(stageName, llmSrc, String postTag) {
     echo "Generating comprehensive rerun report for stage: ${stageName}"
 
     def rerunBaseDir = "${WORKSPACE}/${stageName}/rerun"
@@ -4827,13 +5235,15 @@ def generateRerunReport(stageName, llmSrc) {
         --deduplicate
     """
 
-    // Upload rerun report
+    // Upload rerun report to the attempt's primary location alone
     if (fileExists("${WORKSPACE}/${stageName}/rerun_results.html")) {
+        def primary = attemptPrimary(stageName, postTag)
         trtllm_utils.uploadArtifacts(
             "${WORKSPACE}/${stageName}/rerun_results.html",
-            "${UPLOAD_PATH}/rerun_reports/${stageName}_rerun_results.html"
+            "${testResultsDirTarget(primary, 'rerun_reports')}${stageName}_rerun_results.html",
+            primary
         )
-        echo "Test rerun report: https://urm.nvidia.com/artifactory/${UPLOAD_PATH}/rerun_reports/${stageName}_rerun_results.html"
+        echo "Test rerun report: ${trtllm_utils.llmArtifactsBrowseUrl(primary, "${UPLOAD_PATH}/rerun_reports/${stageName}_rerun_results.html")}"
     }
 
     // Remove isolation results since they are merged into results.xml
@@ -4842,10 +5252,9 @@ def generateRerunReport(stageName, llmSrc) {
     echo "Rerun report generation completed for stage: ${stageName}"
 }
 
-def mergeWaivesTxt(pipeline, llmSrc, stageName) {
-    def waivesTxt = "https://urm.nvidia.com/artifactory/${ARTIFACT_PATH}/waive_list/waives.txt"
+def mergeWaivesTxt(pipeline, llmSrc, stageName, Map prefetched=null) {
     try {
-        trtllm_utils.llmExecStepWithRetry(pipeline, script: "wget -nv ${waivesTxt}")
+        fetchOrUsePrefetched(pipeline, prefetched, "${ARTIFACT_PATH}/waive_list/waives.txt", "waives.txt")
         if (!fileExists("waives.txt")) {
             error "There is no merged waives.txt file, use the default waives.txt."
         }
@@ -4871,10 +5280,14 @@ def mergeWaivesTxt(pipeline, llmSrc, stageName) {
  *  2. Tarballs uploaded by earlier attempts of the *current* build, when
  *     the infra-failure retry loop has fired. The current run's attempt 1
  *     uploads its (partial) results before the retry kicks off; this
- *     function downloads them and extracts passes via test_rerun.py's
- *     extract_passed_tests mode. Closes the gap where a retry would
- *     otherwise re-run every test that already passed pre-failure.
+ *     function downloads them with the read helper and extracts passes via
+ *     test_rerun.py's extract_passed_tests mode. Closes the gap where a
+ *     retry would otherwise re-run every test that already passed
+ *     pre-failure. An attempt whose archive cannot be read or unpacked is
+ *     skipped and marks the stage unstable; the other attempts are still
+ *     reused.
  *
+ * @param pipeline    The pipeline script, for the read helper.
  * @param llmSrc      Local TRT-LLM source root.
  * @param stageName   Stage name; both the OpenSearch query key and the
  *                    Artifactory artifact prefix (`results-${stageName}*`).
@@ -4885,8 +5298,11 @@ def mergeWaivesTxt(pipeline, llmSrc, stageName) {
  *                    "-SubJob-RunTest-attempt-2" for a retried sub-job).
  *                    Used by priorAttemptTags() to enumerate earlier
  *                    attempts in this build.
+ * @param prefetched  The earlier attempts' tarballs as the caller read them
+ *                    before (see fetchOrUsePrefetched), or null to read them
+ *                    here.
  */
-def reusePassedTestResults(llmSrc, stageName, waivesTxt, String postTag = "") {
+def reusePassedTestResults(pipeline, llmSrc, stageName, waivesTxt, String postTag = "", Map prefetched = null) {
     try {
         def reusedTests = []
         def workDir = "${WORKSPACE}/${stageName}"
@@ -4915,36 +5331,50 @@ def reusePassedTestResults(llmSrc, stageName, waivesTxt, String postTag = "") {
             def priorXmls = []
             priorTags.each { priorTag ->
                 def tarName = "results-${stageName}${priorTag}.tar.gz"
-                def tarUrl = "https://urm.nvidia.com/artifactory/${UPLOAD_PATH}/test-results/${tarName}"
                 def priorDir = "${workDir}/prior${priorTag.replace('-', '_')}"
-                sh "mkdir -p ${priorDir}"
-                // Probe with HEAD so we can distinguish "this prior attempt never
-                // uploaded a tarball" (HTTP 404, expected when an attempt died
-                // before its finally block ran) from real errors (auth, 5xx,
-                // network). Only 404 is benign; anything else fails the build
-                // so silent skips don't mask a configuration regression.
-                def httpStatus = sh(returnStdout: true,
-                                    script: "curl -sS -o /dev/null -w '%{http_code}' --connect-timeout 10 --max-time 30 '${tarUrl}'").trim()
-                if (httpStatus == '404') {
-                    echo "Prior attempt artifact ${tarName} not present (HTTP 404); skipping"
-                    return
+                // FETCH_ABSENT is expected when an attempt died before its finally
+                // block uploaded a tarball. While aws is the primary, urm holds only
+                // a replica, so FETCH_SECONDARY_FAILED (aws lacks the tarball and urm
+                // could not answer) skips this attempt and marks nothing. Any other
+                // failure to read or unpack the tarball skips only this attempt and
+                // marks the stage unstable, so that it is visible without dropping
+                // the reuse found elsewhere.
+                def failure = null
+                try {
+                    sh "mkdir -p ${priorDir}"
+                    def status = fetchOrUsePrefetched(pipeline, prefetched, "${UPLOAD_PATH}/test-results/${tarName}",
+                        "${priorDir}/${tarName}", "download-status", llmArtifactsPrimary() == "aws")
+                    if (status == FETCH_ABSENT) {
+                        echo "Prior attempt artifact ${tarName} not present; skipping"
+                    } else if (status == FETCH_SECONDARY_FAILED) {
+                        echo "Prior attempt artifact ${tarName} is not on aws, and urm could not answer " +
+                            "(see the message of fetch_build_artifact.sh above); skipping"
+                    } else if (status != 0) {
+                        failure = "fetch_build_artifact.sh exited ${status}, see its message above"
+                    } else {
+                        sh "cd ${priorDir} && tar -xzf ${tarName}"
+                        // results.xml may live at ${stageName}/results.xml inside the
+                        // tar, or at the tar's root depending on how it was packaged.
+                        // Scan both. Also match superseded-results*.xml: a suppressed
+                        // intermediate attempt renames its result XMLs with that prefix
+                        // (so the build-level junit does not re-ingest the superseded
+                        // attempt), but its PASSED tests are still valid to reuse here --
+                        // extract_passed_tests only pulls the passing subset.
+                        def xmlFiles = sh(returnStdout: true,
+                                          script: "find ${priorDir} -maxdepth 4 \\( -name 'results*.xml' -o -name 'superseded-results*.xml' \\) 2>/dev/null | tr '\\n' ',' | sed 's/,\$//'").trim()
+                        if (xmlFiles) {
+                            priorXmls += xmlFiles.split(',') as List
+                        }
+                    }
+                } catch (InterruptedException e) {
+                    throw e
+                } catch (Exception e) {
+                    failure = e.toString()
                 }
-                if (httpStatus != '200') {
-                    error "Probing prior attempt artifact ${tarName} returned HTTP ${httpStatus} (expected 200 or 404)"
-                }
-                sh "cd ${priorDir} && wget -nv -nc '${tarUrl}'"
-                sh "cd ${priorDir} && tar -xzf ${tarName}"
-                // results.xml may live at ${stageName}/results.xml inside the
-                // tar, or at the tar's root depending on how it was packaged.
-                // Scan both. Also match superseded-results*.xml: a suppressed
-                // intermediate attempt renames its result XMLs with that prefix
-                // (so the build-level junit does not re-ingest the superseded
-                // attempt), but its PASSED tests are still valid to reuse here --
-                // extract_passed_tests only pulls the passing subset.
-                def xmlFiles = sh(returnStdout: true,
-                                  script: "find ${priorDir} -maxdepth 4 \\( -name 'results*.xml' -o -name 'superseded-results*.xml' \\) 2>/dev/null | tr '\\n' ',' | sed 's/,\$//'").trim()
-                if (xmlFiles) {
-                    priorXmls += xmlFiles.split(',') as List
+                if (failure != null) {
+                    echo "Reading ${tarName}, the archive of an earlier attempt, failed (${failure}); " +
+                        "its passed tests are not reused"
+                    markStageUnstable("Could not read ${tarName} to reuse its passed tests.")
                 }
             }
             if (!priorXmls.isEmpty()) {
@@ -4990,41 +5420,295 @@ REUSED_TESTS_EOF
     }
 }
 
-// Removes the in-progress checkpoint tarball uploaded by the inline
-// shell watcher in runLLMTestlistOnPlatformImpl / runLLMTestlistWithSbatch.
-// Called after final-result handling in both execution paths, including when
-// test execution failed. Progress checkpoints are not intentionally retained
-// based on the test outcome; interruption or upload failure may skip cleanup.
+// Runs tests() while a parallel branch keeps a checkpoint of ${WORKSPACE}/<stageName>/ on each of
+// the attempt's targets: every PROGRESS_UPLOAD_INTERVAL_SEC while the tests run, and once more when
+// they end. The branch prepares each checkpoint with credential-free scripts and uploads it from
+// the Jenkins agent's own process, so no Artifactory credential is bound where the tests run. A
+// failed checkpoint, on either location, is only logged.
 //
-// Build-scoped: ${UPLOAD_PATH} is per-build, so unswept progress tars are
-// garbage-collected with the rest of the build's artifacts anyway.
-def deleteProgressArtifact(stageName, postTag="") {
-    // UPLOAD_PATH points to the virtual repo `sw-tensorrt-generic`, which
-    // accepts GET/PUT but returns 404 on DELETE. Rewrite to the backing
-    // local repo so the delete actually lands.
-    def deletePath = UPLOAD_PATH.replaceFirst(/^sw-tensorrt-generic\//, 'sw-tensorrt-generic-local/')
-    def targetUrl = "https://urm.nvidia.com/artifactory/${deletePath}/test-results/results-${stageName}${postTag}-progress.tar.gz"
-    try {
-        withCredentials([usernamePassword(
-                credentialsId: 'urm-artifactory-creds',
-                usernameVariable: 'ART_USER',
-                passwordVariable: 'ART_PASS')]) {
-            def httpStatus = sh(
-                script: "curl -sSo /dev/null -w '%{http_code}' --retry 2 -X DELETE -u \"\$ART_USER:\$ART_PASS\" '${targetUrl}'",
-                returnStdout: true
-            ).trim()
-            if (httpStatus == '204' || httpStatus == '200') {
-                echo "[PROGRESS-UPLOAD] ${stageName}: deleted progress tar ${targetUrl}"
-            } else if (httpStatus == '404') {
-                echo "[PROGRESS-UPLOAD] ${stageName}: progress tar not found, skipping delete"
-            } else {
-                echo "[PROGRESS-UPLOAD] ${stageName}: delete returned HTTP ${httpStatus} (non-fatal)"
+// checkpoint holds stageName, postTag, label and finalLabel (for the log), scriptsDir
+// (jenkins/scripts of the stage's source tree), and optionally timeoutXmlScript (regenerates
+// results-timeout.xml for the final snapshot), snapshotRequires (a file without which no
+// checkpoint is taken while the tests run), and finalSnapshotRequires (the same for the final
+// snapshot). A Slurm batch stage adds slurmCommands (the SLURM_* variables of
+// progress_collect_slurm.sh), mtimeFile, and finalCollect, a closure that copies the last results
+// back before the final snapshot.
+def runWithCheckpoints(pipeline, Map checkpoint, Closure tests)
+{
+    def testsDone = false
+    // The first interruption that either branch sees. parallel reports one branch's ordinary failure
+    // ahead of the other branch's interruption, so the interruption is rethrown in its place.
+    def interruption = null
+    // The test branch creates this file when it ends, which ends the checkpoint branch's wait early.
+    def doneFile = "${pipeline.pwd(tmp: true)}/checkpoint-wait-${UUID.randomUUID().toString()}"
+    def branches = [:]
+    branches["Run tests"] = {
+        try {
+            tests()
+        } catch (InterruptedException e) {
+            interruption = interruption ?: e
+            throw e
+        } finally {
+            testsDone = true
+            try {
+                pipeline.sh(label: "End the checkpoint wait", script: "touch '${doneFile}'")
+            } catch (InterruptedException e) {
+                interruption = interruption ?: e
+                throw e
+            } catch (Exception e) {
+                pipeline.echo("[PROGRESS-UPLOAD] ${checkpoint.stageName}: could not end the checkpoint wait early: ${e}")
             }
+        }
+    }
+    branches["Upload checkpoints"] = {
+        // A failed wait is logged and tried again after a pause; the third failure in a row ends the
+        // branch.
+        def failedWaits = 0
+        try {
+            while (!testsDone && failedWaits < 3) {
+                def waited = true
+                try {
+                    // One step per interval: the shell waits, so the build's flow graph stays small.
+                    pipeline.sh(label: "Wait for the next checkpoint", script: """
+                        set +x
+                        end=\$(( \$(date +%s) + ${PROGRESS_UPLOAD_INTERVAL_SEC} ))
+                        while [ "\$(date +%s)" -lt "\$end" ] && [ ! -e '${doneFile}' ]; do
+                            sleep 5
+                        done
+                    """)
+                    failedWaits = 0
+                } catch (InterruptedException e) {
+                    throw e
+                } catch (Exception e) {
+                    waited = false
+                    failedWaits++
+                    pipeline.echo("[PROGRESS-UPLOAD] ${checkpoint.stageName}: waiting for the next checkpoint failed " +
+                        "(non-fatal, ${failedWaits} in a row): ${e}")
+                }
+                if (!testsDone && waited) {
+                    uploadCheckpoint(pipeline, checkpoint, false)
+                } else if (!testsDone && failedWaits < 3) {
+                    pipeline.sleep(time: 30, unit: 'SECONDS')
+                }
+            }
+        } catch (InterruptedException e) {
+            interruption = interruption ?: e
+            throw e
+        }
+        if (failedWaits >= 3) {
+            pipeline.echo("[PROGRESS-UPLOAD] ${checkpoint.stageName}: no more checkpoints until the tests end")
+        }
+    }
+    try {
+        pipeline.parallel(branches)
+    } catch (InterruptedException e) {
+        interruption = interruption ?: e
+        throw e
+    } catch (Exception e) {
+        if (interruption != null) {
+            throw interruption
+        }
+        throw e
+    } finally {
+        if (interruption == null) {
+            if (checkpoint.finalCollect) {
+                try {
+                    checkpoint.finalCollect()
+                } catch (InterruptedException e) {
+                    throw e
+                } catch (Exception e) {
+                    pipeline.echo("[PROGRESS-UPLOAD] ${checkpoint.stageName}: copying the last results back failed (non-fatal): ${e}")
+                }
+            }
+            uploadCheckpoint(pipeline, checkpoint, true)
+        }
+    }
+}
+
+// The file name of a stage attempt's checkpoint, in the workspace and in this run's test-results/.
+def checkpointFileName(String stageName, String postTag)
+{
+    return "results-${stageName}${postTag}-progress.tar.gz"
+}
+
+// Prepares a checkpoint with progress_snapshot.sh, after copying the latest results back for a
+// Slurm batch stage, and uploads it to each of the attempt's targets, in order, that has not
+// received its content yet. The hash file moves on to the new content once every target has it.
+// Every failure is logged, and none fails or marks the stage.
+def uploadCheckpoint(pipeline, Map checkpoint, boolean finalSnapshot)
+{
+    String stageName = checkpoint.stageName
+    String postTag = checkpoint.postTag
+    if ((stageName + postTag) in CHECKPOINT_NETRC_WITHHELD) {
+        return
+    }
+    String label = finalSnapshot ? checkpoint.finalLabel : checkpoint.label
+    def progressTar = checkpointFileName(stageName, postTag)
+    def progressTarPath = "${WORKSPACE}/${progressTar}"
+    def hashFile = "${progressTarPath}.last_hash"
+    try {
+        if (checkpoint.slurmCommands && !finalSnapshot) {
+            def collectEnv = checkpoint.slurmCommands.collect { name, command -> "${name}=${command}" }
+            collectEnv += ["STAGE_NAME=${stageName}", "PROGRESS_MTIME_FILE=${checkpoint.mtimeFile}"]
+            def collected = 0
+            pipeline.withEnv(collectEnv) {
+                collected = pipeline.sh(label: "Copy the latest results back", returnStatus: true,
+                    script: "bash '${checkpoint.scriptsDir}/progress_collect_slurm.sh'")
+            }
+            // 3 means the results have not changed: the snapshot still runs, so that a target that
+            // missed the last checkpoint receives it. After a failed copy the results may be partial,
+            // so this pass takes no checkpoint.
+            if (collected != 0 && collected != 3) {
+                pipeline.echo("[PROGRESS-UPLOAD] ${stageName}: ${label} skipped: copying the results back failed " +
+                    "(progress_collect_slurm.sh exited ${collected})")
+                return
+            }
+        }
+        def required = finalSnapshot ? checkpoint.finalSnapshotRequires : checkpoint.snapshotRequires
+        if (required && !pipeline.fileExists(required)) {
+            return
+        }
+        def prepared = 0
+        pipeline.withEnv([
+            "STAGE_NAME=${stageName}",
+            "PROGRESS_TAR=${progressTar}",
+            "PROGRESS_HASH_FILE=${hashFile}",
+            "LABEL=${label}",
+            "POST_TAG=${postTag}",
+            "FINAL_SNAPSHOT=${finalSnapshot ? '1' : ''}",
+            "TIMEOUT_XML_SCRIPT=${checkpoint.timeoutXmlScript ?: ''}",
+        ]) {
+            prepared = pipeline.sh(label: "Prepare the ${label}", returnStatus: true,
+                script: "bash '${checkpoint.scriptsDir}/progress_snapshot.sh'")
+        }
+        if (prepared == 3) {
+            // Unchanged since every target received it.
+            return
+        }
+        if (prepared != 0) {
+            pipeline.echo("[PROGRESS-UPLOAD] ${stageName}: ${label} not prepared (progress_snapshot.sh exited ${prepared})")
+            return
+        }
+        def hash = pipeline.readFile("${hashFile}.pending").trim()
+        def received = CHECKPOINT_UPLOADS[stageName + postTag]
+        if (received == null) {
+            received = [:]
+            CHECKPOINT_UPLOADS[stageName + postTag] = received
+        }
+        boolean everyTarget = true
+        for (target in attemptTargets(stageName, postTag)) {
+            def location = target.location
+            if (received[location] == hash) {
+                continue
+            }
+            if (!received.containsKey(location)) {
+                received[location] = null
+            }
+            try {
+                trtllm_utils.uploadArtifacts(progressTarPath, testResultsDirTarget(location, "test-results"), location)
+                received[location] = hash
+                pipeline.echo("[PROGRESS-UPLOAD] ${stageName}: ${label} uploaded to ${location}")
+            } catch (InterruptedException e) {
+                throw e
+            } catch (Exception e) {
+                everyTarget = false
+                pipeline.echo("[PROGRESS-UPLOAD] ${stageName}: ${label} upload to ${location} failed (non-fatal): ${e}")
+            }
+        }
+        if (everyTarget) {
+            pipeline.sh(label: "Record the checkpoint's content", script: "mv -f '${hashFile}.pending' '${hashFile}'")
         }
     } catch (InterruptedException e) {
         throw e
     } catch (Exception e) {
-        echo "[PROGRESS-UPLOAD] ${stageName}: progress tar delete failed (non-fatal): ${e.message}"
+        pipeline.echo("[PROGRESS-UPLOAD] ${stageName}: ${label} failed (non-fatal): ${e}")
+    }
+}
+
+// Sends one request with curl and returns its HTTP status, or "000" when no response arrived. curl
+// takes the credentials for the request's host from netrcPath, so no secret is on its command line.
+def artifactoryRequestStatus(pipeline, String method, String url, String netrcPath)
+{
+    def status = ""
+    pipeline.withEnv([
+        "ARTIFACTORY_REQUEST_METHOD=${method}",
+        "ARTIFACTORY_REQUEST_URL=${url}",
+        "ARTIFACTORY_REQUEST_NETRC=${netrcPath}",
+    ]) {
+        // -q must come first: it keeps curl from reading a curlrc, which could turn on output that
+        // shows the Authorization header.
+        status = pipeline.sh(label: "Artifactory ${method}", returnStdout: true, script: '''
+            set +x
+            curl -q -sS -o /dev/null -w '%{http_code}' --retry 2 --max-time 300 \
+                --netrc-file "$ARTIFACTORY_REQUEST_NETRC" --request "$ARTIFACTORY_REQUEST_METHOD" \
+                "$ARTIFACTORY_REQUEST_URL" || true
+        ''').trim()
+    }
+    return status
+}
+
+// Deletes the checkpoint of a stage attempt on each of the attempt's targets, whether or not the
+// checkpoint watcher reached that location, since the watcher keeps its record in the stage's
+// workspace; a location without the checkpoint answers 404. The attempt calls it once its final
+// archive is uploaded. It runs where no test runs: in the container named containerName (a pod
+// stage's jnlp container), or in the current one on a Slurm stage's dispatcher pod. Each location
+// has a netrc of its own, in a temporary directory of that container outside the workspace, which
+// a pod's test container mounts too, and its delete stands on its own: a failure for one location,
+// such as its credential not binding, leaves the other's delete to go ahead. A failed delete is
+// logged and never fails or marks the stage; a checkpoint left behind goes with the rest of the
+// build's outputs. A second call for the same attempt does nothing.
+def deleteProgressArtifact(pipeline, String stageName, String postTag, String containerName = "")
+{
+    def uploads = CHECKPOINT_UPLOADS.remove(stageName + postTag)
+    if (!uploads) {
+        return
+    }
+    def locations = uploads.keySet() as List
+    def checkpointPath = "${UPLOAD_PATH}/test-results/${checkpointFileName(stageName, postTag)}"
+    def deleteEverywhere = {
+        def netrcDir = ""
+        try {
+            netrcDir = pipeline.sh(label: "Create a directory for the Artifactory netrc", returnStdout: true,
+                script: "mktemp -d /tmp/checkpoint-delete.XXXXXX").trim()
+            for (location in locations) {
+                try {
+                    def netrcPath = "${netrcDir}/netrc-${location}"
+                    trtllm_utils.writeArtifactoryNetrc(netrcPath, location)
+                    def deletePath = trtllm_utils.llmArtifactsLocalRepoPath(location, checkpointPath)
+                    def status = artifactoryRequestStatus(pipeline, "DELETE",
+                        "${LLM_ARTIFACTS_LOCATIONS[location].root}/${deletePath}", netrcPath)
+                    if (status in ["200", "204"]) {
+                        echo "[PROGRESS-UPLOAD] ${stageName}: deleted the checkpoint on ${location}: ${deletePath}"
+                    } else if (status == "404") {
+                        echo "[PROGRESS-UPLOAD] ${stageName}: no checkpoint on ${location}"
+                    } else {
+                        echo "[PROGRESS-UPLOAD] ${stageName}: checkpoint delete on ${location} failed (non-fatal): " +
+                            artifactoryFailureMessage(location, deletePath, status, true, "delete")
+                    }
+                } catch (InterruptedException e) {
+                    throw e
+                } catch (Exception e) {
+                    echo "[PROGRESS-UPLOAD] ${stageName}: checkpoint delete on ${location} failed (non-fatal): ${e}"
+                }
+            }
+        } finally {
+            if (netrcDir) {
+                pipeline.sh(label: "Remove Artifactory netrc", script: "rm -rf '${netrcDir}'")
+            }
+        }
+    }
+    try {
+        if (containerName) {
+            pipeline.container(containerName) {
+                deleteEverywhere()
+            }
+        } else {
+            deleteEverywhere()
+        }
+    } catch (InterruptedException e) {
+        throw e
+    } catch (Exception e) {
+        echo "[PROGRESS-UPLOAD] ${stageName}: checkpoint delete failed (non-fatal): ${e}"
     }
 }
 
@@ -5052,7 +5736,7 @@ def deleteProgressArtifact(stageName, postTag="") {
  *
  * For nested cases we don't know how many inner attempts each prior outer
  * pod attempt completed, so we over-enumerate up to SLURM_INFRA_RETRY_MAX+1;
- * the HTTP probe in reusePassedTestResults handles 404 for absent tarballs.
+ * reusePassedTestResults skips the attempts whose tarball is absent.
  *
  * Examples (with default SLURM_INFRA_RETRY_MAX=2):
  *
@@ -5110,7 +5794,7 @@ def priorAttemptTags(String postTag) {
     return priors
 }
 
-def runLLMTestlistOnPlatformImpl(pipeline, platform, testList, config=VANILLA_CONFIG, perfMode=false, stageName="Undefined", splitId=1, splits=1, skipInstallWheel=false, cpver="cp312", String postTag="", boolean useClusterDurations=false)
+def runLLMTestlistOnPlatformImpl(pipeline, platform, testList, config=VANILLA_CONFIG, perfMode=false, stageName="Undefined", splitId=1, splits=1, skipInstallWheel=false, cpver="cp312", String postTag="", boolean useClusterDurations=false, String prefetchedPackage="", Map prefetchedReads=null)
 {
     // Step 1: create LLM_ROOT dir and clean up the workspace
     def llmRootConfig = "${LLM_ROOT}${config}"
@@ -5163,11 +5847,18 @@ def runLLMTestlistOnPlatformImpl(pipeline, platform, testList, config=VANILLA_CO
         sh "rm -rf results-${stageName}.tar.gz ${stageName}/*"
         // download TRT-LLM tarfile
         def tarName = BUILD_CONFIGS[config][TARNAME]
-        def llmTarfile = boltedTarUrl(config, tarName)
-        timeout(time: 30, unit: 'MINUTES') {
-            trtllm_utils.llmExecStepWithRetry(pipeline, script: "cd ${llmPath} && wget -nv -O '${tarName}' '${llmTarfile}'")
+        if (prefetchedPackage) {
+            // The caller read the package before code from a wheel ran on this node, while the
+            // read's credential could still be bound. Only a path passed in is used, so a package
+            // left behind in a reused workspace is never picked up.
+            sh "cd ${llmPath} && tar -zxf '${prefetchedPackage}'"
+        } else {
+            def llmTarArtifactPath = boltedTarArtifactPath(pipeline, config, tarName)
+            timeout(time: 30, unit: 'MINUTES') {
+                fetchBuildArtifact(pipeline, llmTarArtifactPath, "${llmPath}/${tarName}")
+            }
+            sh "cd ${llmPath} && tar -zxf ${tarName}"
         }
-        sh "cd ${llmPath} && tar -zxf ${tarName}"
 
         // install python package
         timeout(time: 45, unit: 'MINUTES') {
@@ -5295,7 +5986,7 @@ def runLLMTestlistOnPlatformImpl(pipeline, platform, testList, config=VANILLA_CO
             clusterDurationsArgs = ["--durations-path ${clusterDurationsPath}"]
         }
 
-        def testDBList = renderTestDB(pipeline, testList, llmSrc, stageName, null, clusterNameForDurations)
+        def testDBList = renderTestDB(pipeline, testList, llmSrc, stageName, null, clusterNameForDurations, prefetchedReads)
         def waivesFilePath = infraDryRun
             ? "${llmSrc}/infra_dry_run_waives.txt"
             : "${llmSrc}/tests/integration/test_lists/waives.txt"
@@ -5304,11 +5995,11 @@ def runLLMTestlistOnPlatformImpl(pipeline, platform, testList, config=VANILLA_CO
             sh ": > ${waivesFilePath}"
         } else {
             // Download and Merge waives.txt
-            mergeWaivesTxt(pipeline, llmSrc, stageName)
+            mergeWaivesTxt(pipeline, llmSrc, stageName, prefetchedReads)
 
             // Add passed test list from previous pipeline run to the waives.txt
             if (testFilter[(REUSE_TEST)] != false) {
-                reusePassedTestResults(llmSrc, stageName, waivesFilePath, postTag)
+                reusePassedTestResults(pipeline, llmSrc, stageName, waivesFilePath, postTag, prefetchedReads)
             }
         }
 
@@ -5392,56 +6083,25 @@ def runLLMTestlistOnPlatformImpl(pipeline, platform, testList, config=VANILLA_CO
             ]) {
                 sh "env | sort"
                 try {
-                    // Sentinel that the watcher polls to know pytest has exited
-                    // (success or failure). Lives outside ${stageName}/ so the
-                    // `rm -rf ${stageName}/` at pytest startup doesn't wipe it.
-                    def pytestDoneFile = "${WORKSPACE}/.pytest-done-${stageName}"
-                    def progressTar = "results-${stageName}${postTag}-progress.tar.gz"
-                    def progressUrl = "https://urm.nvidia.com/artifactory/${UPLOAD_PATH}/test-results/${progressTar}"
-                    sh "rm -f ${pytestDoneFile}"
                     try {
                         if (preprocessedLists.regularCount > 0) {
-                            // Run pytest in the foreground while a shell subshell
-                            // watcher periodically tars + uploads results.xml. The
-                            // watcher is a background subshell of the same `sh`
-                            // step (not a Groovy parallel branch) so Blue Ocean
-                            // renders the stage as a single box rather than a
-                            // nested parallel split.
-                            withCredentials([usernamePassword(
-                                    credentialsId: 'urm-artifactory-creds',
-                                    usernameVariable: 'ART_USER',
-                                    passwordVariable: 'ART_PASS')]) {
+                            // pytest runs in one step while the checkpoint branch
+                            // uploads its in-progress results.
+                            def checkpoint = [
+                                stageName: stageName,
+                                postTag: postTag,
+                                label: "checkpoint",
+                                finalLabel: "run1 final snapshot",
+                                scriptsDir: "${llmSrc}/jenkins/scripts",
+                                timeoutXmlScript: "${llmSrc}/jenkins/scripts/generate_timeout_xml.py",
+                                snapshotRequires: "${WORKSPACE}/${stageName}/results.xml",
+                                finalSnapshotRequires: "${WORKSPACE}/${stageName}/results.xml",
+                            ]
+                            runWithCheckpoints(pipeline, checkpoint) {
                                 sh """
-                                    set +e
-                                    export STAGE_NAME='${stageName}'
-                                    export PROGRESS_TAR='${progressTar}'
-                                    export PROGRESS_URL='${progressUrl}'
-                                    export TIMEOUT_XML_SCRIPT='${llmSrc}/jenkins/scripts/generate_timeout_xml.py'
-                                    export POST_TAG='${postTag}'
-                                    # ---- background watcher ----
-                                    PROGRESS_DONE_FILE='${pytestDoneFile}' \\
-                                    PROGRESS_INTERVAL=${PROGRESS_UPLOAD_INTERVAL_SEC} \\
-                                    LABEL_PREFIX='checkpoint' \\
-                                    XML_PATH='${WORKSPACE}/${stageName}/results.xml' \\
-                                    bash '${llmSrc}/jenkins/scripts/progress_upload_watcher.sh' &
-                                    WATCHER_PID=\$!
-
-                                    # ---- foreground pytest ----
                                     rm -rf '${stageName}/'
                                     cd '${llmSrc}/tests/integration/defs'
                                     ${pytestCommand.join(" ")}
-                                    rc=\$?
-
-                                    touch '${pytestDoneFile}'
-                                    wait \$WATCHER_PID 2>/dev/null || true
-
-                                    # ---- immediate final snapshot of run 1 ----
-                                    if [ -f '${WORKSPACE}/${stageName}/results.xml' ]; then
-                                        LABEL='run1 final snapshot' FINAL_SNAPSHOT=1 \\
-                                        bash '${llmSrc}/jenkins/scripts/progress_upload_snapshot.sh' || true
-                                    fi
-
-                                    exit \$rc
                                 """
                             }
                         } else {
@@ -5456,7 +6116,6 @@ def runLLMTestlistOnPlatformImpl(pipeline, platform, testList, config=VANILLA_CO
                                 echo '</testsuite>' >> ${stageName}/results.xml
                                 echo '</testsuites>' >> ${stageName}/results.xml
                             """
-                            sh "touch ${pytestDoneFile}"
                         }
                     } catch (InterruptedException e) {
                         throw e
@@ -5533,7 +6192,7 @@ def runLLMTestlistOnPlatformImpl(pipeline, platform, testList, config=VANILLA_CO
         // Generate comprehensive rerun report if any reruns occurred
         stage ("Generate Report") {
             timeout(time: 15, unit: 'MINUTES'){
-                generateRerunReport(stageName, llmSrc)
+                generateRerunReport(stageName, llmSrc, postTag)
             }
         }
 
@@ -5604,9 +6263,9 @@ def runLLMTestlistOnPlatformImpl(pipeline, platform, testList, config=VANILLA_CO
 // composed with an attempt tag by the helper) and `isFinalAttempt` (so this
 // function's `cacheErrorAndUploadResult` can suppress synthetic stage-fail XML
 // and junit() for intermediate retryable failures).
-def runLLMTestlistOnPlatform(pipeline, platform, testList, config=VANILLA_CONFIG, perfMode=false, stageName="Undefined", splitId=1, splits=1, skipInstallWheel=false, cpver="cp312", postTag="", boolean isFinalAttempt=true, Map retryContext=null, boolean useClusterDurations=false)
+def runLLMTestlistOnPlatform(pipeline, platform, testList, config=VANILLA_CONFIG, perfMode=false, stageName="Undefined", splitId=1, splits=1, skipInstallWheel=false, cpver="cp312", postTag="", boolean isFinalAttempt=true, Map retryContext=null, boolean useClusterDurations=false, String prefetchedPackage="", Map prefetchedReads=null)
 {
-    cacheErrorAndUploadResult(stageName, {
+    cacheErrorAndUploadResult(pipeline, stageName, {
         // PMIx builds a singleton ID, singleton.{hostname}.{pid}, that must fit a
         // 50-byte buffer; our 63-character pod names overflow it and every
         // MpiPoolSession spawn fails. PMIX_HOSTNAME replaces only the name PMIx
@@ -5619,7 +6278,7 @@ def runLLMTestlistOnPlatform(pipeline, platform, testList, config=VANILLA_CONFIG
             "PMIX_HOSTNAME=mpi-node0",
         ]
         withEnv(testEnv) {
-            runLLMTestlistOnPlatformImpl(pipeline, platform, testList, config, perfMode, stageName, splitId, splits, skipInstallWheel, cpver, postTag, useClusterDurations)
+            runLLMTestlistOnPlatformImpl(pipeline, platform, testList, config, perfMode, stageName, splitId, splits, skipInstallWheel, cpver, postTag, useClusterDurations, prefetchedPackage, prefetchedReads)
         }
     }, {
         if (testFilter[(DEBUG_MODE)]) {
@@ -5661,42 +6320,10 @@ def runLLMTestlistOnPlatform(pipeline, platform, testList, config=VANILLA_CONFIG
 }
 
 
-// Downloads the wheel at wheel_path under UPLOAD_PATH to a file on this node and checks it with
-// check_pip_install.py, which installs that file and downloads no wheel. The shared library
-// (trtllm-jenkins-shared-lib@main) publishes wheels to the primary location, artifactory.nvidia.com
-// ("aws") unless LLM_ARTIFACTS_PRIMARY says "urm", and aws needs a credential to read: an
-// unauthenticated wget of the urm URL gets HTTP 404. Port of the read side of main's #22195.
-def checkPipInstall(pipeline, wheel_path)
+// Checks the wheel in wheelFile, a file on this node: check_pip_install.py installs it and runs the
+// quickstart from it, and downloads no wheel.
+def checkPipInstall(pipeline, String wheelFile)
 {
-    def primary = env.LLM_ARTIFACTS_PRIMARY ?: "aws"
-    if (!(primary in ["aws", "urm"])) {
-        error("LLM_ARTIFACTS_PRIMARY must be 'aws' or 'urm', not '${primary}'")
-    }
-    def wheelUrl = trtllm_utils.llmArtifactsUrl(primary, "${UPLOAD_PATH}/${wheel_path}")
-    def readDir = "${pipeline.pwd(tmp: true)}/pip-install-wheel-${UUID.randomUUID().toString()}"
-    def wheelFile = "${readDir}/${wheel_path.tokenize('/').last()}"
-    def netrcPath = "${readDir}/artifactory-netrc"
-    pipeline.sh "mkdir -p '${readDir}'"
-    try {
-        def netrcOption = ""
-        if (primary == "aws") {
-            trtllm_utils.writeArtifactoryNetrc(netrcPath)
-            netrcOption = "--netrc-file '${netrcPath}'"
-        }
-        echo "Downloading ${wheelUrl} to ${wheelFile}"
-        // -q keeps curl from reading a curlrc. The header asks Artifactory to send the file itself
-        // rather than redirect to its CDN, which can reject the redirected download (HTTP 403).
-        trtllm_utils.llmExecStepWithRetry(pipeline, script: """
-            command -v curl >/dev/null 2>&1 || (apt-get update && apt-get install -y curl)
-            curl -q --fail --silent --show-error --location --connect-timeout 30 \
-                --speed-limit 1 --speed-time 300 ${netrcOption} \
-                -H 'X-JFrog-Download-Redirect-To: None' \
-                --output '${wheelFile}' '${wheelUrl}'
-            """)
-    } finally {
-        // No Artifactory credential stays on the node once code from the wheel runs.
-        pipeline.sh "rm -f '${netrcPath}'"
-    }
     trtllm_utils.llmExecStepWithRetry(pipeline, script: """
         cd ${LLM_ROOT}/tests/unittest && \
         python3 check_pip_install.py --wheel_path '${wheelFile}'
@@ -5716,9 +6343,12 @@ def pythonVersionFromCpver(cpver)
 }
 
 
-def runKitmakerWheelDryRun(pipeline, wheel_path, python_bin, publish_to)
+// Hands Kitmaker the wheel's direct address on primary, the location that holds the wheel's
+// required copy. The address carries no credential, query token, or signature: Kitmaker fetches
+// the public-version wheel itself, with its own identity on either location.
+def runKitmakerWheelDryRun(pipeline, wheel_path, python_bin, publish_to, String primary)
 {
-    def wheelUrl = "https://urm.nvidia.com/artifactory/${UPLOAD_PATH}/${wheel_path}"
+    def wheelUrl = trtllm_utils.llmArtifactsUrl(primary, "${UPLOAD_PATH}/${wheel_path}")
     def releaseScriptsDir = "release-scripts"
 
     echo "Running Kitmaker wheel dry run for ${wheelUrl} with publish target ${publish_to}"
@@ -5833,26 +6463,52 @@ def applyLatestBoltToWheel(pipeline, String wheel, String cpu_arch, String boltP
             fi
         """
         // Exit codes (apply_latest.sh): 3 = no promoted bundle for branch/triple,
-        // 2 = apply error, 0 = applied. Only 3 is worth trying the next branch for;
-        // an apply error means the bundle IS there and did not take, which retrying
-        // against a different branch would only paper over.
+        // 4 = the profile store could not be read, 2 = apply error, 0 = applied.
+        // Only 3 is worth trying the next branch for. An unreadable store says
+        // nothing about what is promoted, and an apply error means the bundle IS
+        // there and did not take, which retrying against a different branch would
+        // only paper over.
         def rc = 3
         def appliedFrom = null
-        for (b in branches) {
-            rc = sh(returnStatus: true, script: """
-                export PATH="\$PWD/.bolt-llvm/bin:\$PATH"
-                export BOLT_PROFILE_REF='${boltProfileRef}'
-                # Quoted: the branch comes from job env and the wheel name from a
-                # directory listing, so an unquoted expansion would let a shell
-                # metacharacter in either run before apply_latest.sh starts.
-                bash tensorrt_llm/scripts/bolt/internal/apply_latest.sh \
-                     '${b}' '${cpu_arch}' '${wheel}' '${wheel}.bolted'
-            """)
-            if (rc != 3) {
-                appliedFrom = b
-                break
+        // apply_latest.sh reads the bundle through the read helper, which takes the
+        // location and the credential from the environment. The script removes the
+        // netrc once it has a bundle and before it applies it
+        // (ARTIFACTORY_NETRC_REMOVE_AFTER_READ), so only the reads run while the
+        // credential is on the node; a branch without a bundle leaves the netrc for
+        // the next one. The unpacked LLVM release is not on PATH for the reads: the
+        // script adds it after the netrc is gone. The removal below is for every
+        // other end.
+        def netrcPath = "${pwd(tmp: true)}/artifactory-netrc-${UUID.randomUUID().toString()}"
+        try {
+            trtllm_utils.writeArtifactoryNetrc(netrcPath)
+            withEnv([
+                "LLM_ARTIFACTS_PRIMARY=${llmArtifactsPrimary()}",
+                "ARTIFACTORY_NETRC=${netrcPath}",
+                "ARTIFACTORY_NETRC_REMOVE_AFTER_READ=1",
+                "ARTIFACTORY_CREDENTIAL_ID=${LLM_ARTIFACTS_CREDENTIALS_ID}",
+            ]) {
+                for (b in branches) {
+                    rc = sh(returnStatus: true, script: """
+                        export BOLT_PROFILE_REF='${boltProfileRef}'
+                        # Quoted: the branch comes from job env and the wheel name from a
+                        # directory listing, so an unquoted expansion would let a shell
+                        # metacharacter in either run before apply_latest.sh starts.
+                        bash tensorrt_llm/scripts/bolt/internal/apply_latest.sh \
+                             '${b}' '${cpu_arch}' '${wheel}' '${wheel}.bolted'
+                    """)
+                    if (rc != 3) {
+                        appliedFrom = b
+                        break
+                    }
+                    echo "[bolt-wheel] no promoted bundle for ${b}/${cpu_arch}; trying next candidate branch"
+                }
             }
-            echo "[bolt-wheel] no promoted bundle for ${b}/${cpu_arch}; trying next candidate branch"
+        } finally {
+            sh(label: "Remove Artifactory netrc", script: "rm -f '${netrcPath}'")
+        }
+        if (rc == 4) {
+            error("[bolt-wheel] the BOLT profile store could not be read for ${appliedFrom}/${cpu_arch} " +
+                  "(apply_latest.sh's message above says why); refusing to upload an unoptimized release wheel")
         }
         if (rc == 3 && boltProfileRef) {
             error("[bolt-wheel] pinned BOLT bundle ${boltProfileRef} (${cpu_arch}) not found under any of " +
@@ -5886,6 +6542,11 @@ def runLLMBuild(
     boltProfileRef="",
     boltProfileBranch="")
 {
+    // One resolution for the whole call keeps its wheels, attribution reports, and dry-run address
+    // on one location if CI rolls back to urm while it runs.
+    def primary = llmArtifactsPrimary()
+    def targets = trtllm_utils.llmArtifactsTargets(primary)
+
     sh "pwd && ls -alh"
     sh "env | sort"
     sh "ccache -sv"
@@ -5955,9 +6616,10 @@ def runLLMBuild(
     def builtWheelUploadPath =
         is_dlfw ? "${rootWheelUploadPath}dlfw/" : rootWheelUploadPath
     echo "uploading ${wheelName} to ${builtWheelUploadPath}"
-    trtllm_utils.uploadArtifacts(
+    trtllm_utils.uploadToTargets(
         "tensorrt_llm/build/${wheelName}",
-        "${UPLOAD_PATH}/${builtWheelUploadPath}")
+        "${UPLOAD_PATH}/${builtWheelUploadPath}",
+        targets, true)
 
     def uploadedWheelPath = "${builtWheelUploadPath}${wheelName}"
     def wheelPath = uploadedWheelPath
@@ -5983,9 +6645,10 @@ def runLLMBuild(
         ).trim()
         def localWheelName = localWheelPath.tokenize('/').last()
         echo "uploading ${localWheelName} to ${rootWheelUploadPath}"
-        trtllm_utils.uploadArtifacts(
+        trtllm_utils.uploadToTargets(
             localWheelPath,
-            "${UPLOAD_PATH}/${rootWheelUploadPath}")
+            "${UPLOAD_PATH}/${rootWheelUploadPath}",
+            targets, true)
         wheelPath = "${rootWheelUploadPath}${localWheelName}"
     }
 
@@ -5996,7 +6659,7 @@ def runLLMBuild(
         echo "Skipping Kitmaker wheel dry run because releaseScriptRepo or releaseScriptCommit is not set"
     } else {
         def kitmakerPython = "tensorrt_llm/.venv-${pythonVersionFromCpver(cpver)}/bin/python3"
-        kitmakerDryRunMetadata = runKitmakerWheelDryRun(pipeline, uploadedWheelPath, kitmakerPython, KITMAKER_PUBLISH_TO)
+        kitmakerDryRunMetadata = runKitmakerWheelDryRun(pipeline, uploadedWheelPath, kitmakerPython, KITMAKER_PUBLISH_TO, primary)
     }
 
     if (reinstall_dependencies) {
@@ -6023,7 +6686,7 @@ def runLLMBuild(
     def wheelBase = wheelName.replace('.whl', '')
     for (f in ["missing_files.json", "import_payload.json", "file_mappings.json"]) {
         if (fileExists("${attrDir}/${f}")) {
-            trtllm_utils.uploadArtifacts("${attrDir}/${f}", "${UPLOAD_PATH}/${cpu_arch}/attribution/${wheel_path}${wheelBase}/")
+            trtllm_utils.uploadToTargets("${attrDir}/${f}", "${UPLOAD_PATH}/${cpu_arch}/attribution/${wheel_path}${wheelBase}/", targets, true)
         }
     }
     checkKitmakerWheelDryRun(pipeline, kitmakerDryRunMetadata)
@@ -6079,7 +6742,8 @@ def runPackageSanityCheck(pipeline, wheel_path, reinstall_dependencies=false, cp
 
     // TODO: The steps below drove the removed TensorRT engine flow (trtllm-build / examples/run.py).
     // When re-enabling this sanity check, use PyTorch backend test samples instead
-    // (e.g. examples/llm-api/quickstart_example.py).
+    // (e.g. examples/llm-api/quickstart_example.py), and read the wheel and the package with
+    // fetchBuildArtifact in place of the two wget calls above.
     // trtllm_utils.llmExecStepWithRetry(pipeline, script: "bash -c 'cd tensorrt_llm/examples/models/core/gpt && python3 ../../../generate_checkpoint_config.py --architecture GPTForCausalLM --dtype float16'")
     // trtllm_utils.llmExecStepWithRetry(pipeline, script: "bash -c 'cd tensorrt_llm/examples/models/core//gpt && trtllm-build --model_config config.json --log_level verbose'")
     // trtllm_utils.llmExecStepWithRetry(pipeline, script: "bash -c 'cd tensorrt_llm/examples/models/core/gpt && python3 ../../../run.py --max_output_len 4 --end_id -1'")
@@ -6988,7 +7652,7 @@ def launchTestJobs(pipeline, testFilter, globalVars)
         // pod-launch attempt; isFinalAttempt suppresses synthetic stage-fail XML
         // and junit() on intermediate retryable infra failures.
         stage("[${key}] Run") {
-            cacheErrorAndUploadResult("${key}", values[1], {}, true, attemptTag, isFinalAttempt, retryContext)
+            cacheErrorAndUploadResult(pipeline, "${key}", values[1], {}, true, attemptTag, isFinalAttempt, retryContext)
         }
     }]]}
 
@@ -7021,7 +7685,7 @@ def launchTestJobs(pipeline, testFilter, globalVars)
 
     agentFlowTestJobs = agentFlowTestConfigs.collectEntries{key, values -> [key, [values[0], { attemptTag, isFinalAttempt, retryContext = null ->
         stage("[${key}] Run") {
-            cacheErrorAndUploadResult("${key}", values[1], {}, false, attemptTag, isFinalAttempt, retryContext)
+            cacheErrorAndUploadResult(pipeline, "${key}", values[1], {}, false, attemptTag, isFinalAttempt, retryContext)
         }
     }]]}
 
@@ -7093,7 +7757,7 @@ def launchTestJobs(pipeline, testFilter, globalVars)
     }
 
     sanityCheckJobs = sanityCheckConfigs.collectEntries {key, values -> [toStageName(values[1], key), {
-        cacheErrorAndUploadResult(toStageName(values[1], key), {
+        cacheErrorAndUploadResult(pipeline, toStageName(values[1], key), {
             def cpu_arch = values[2]
             def gpu_type = values[1].toLowerCase()
             if (values[1] == "B200_PCIe") {
@@ -7193,8 +7857,36 @@ def launchTestJobs(pipeline, testFilter, globalVars)
                             // wheel under test is linked against that libtorch, and a mismatch fails
                             // the import with an undefined c10 symbol instead of a version error.
                             // Use internal mirror instead of https://download.pytorch.org/whl/cu132 for better network stability.
-                            trtllm_utils.llmExecStepWithRetry(pipeline, script: "pip3 install torch==2.14.0+cu132 torchvision==0.29.0+cu132 --extra-index-url https://urm.nvidia.com/artifactory/api/pypi/pytorch-cu128-remote/simple --extra-index-url https://download.pytorch.org/whl/cu132")
+                            trtllm_utils.llmExecStepWithRetry(pipeline, script: "pip3 install torch==2.14.0+cu132 torchvision==0.29.0+cu132 --extra-index-url https://artifactory.pdx.nvidia.com/artifactory/api/pypi/pytorch-cu128-remote/simple --extra-index-url https://download.pytorch.org/whl/cu132")
                         }
+
+                        // Read the wheel, the packaged build, and whatever else the sanity tests
+                        // read by name through the read helper before the wheel is installed. The
+                        // helper removes its netrc after each read, the tests take these files
+                        // instead of reading again, and their checkpoint upload is withheld
+                        // (CHECKPOINT_NETRC_WITHHELD), so no Artifactory credential is in this
+                        // container once code from the wheel runs. The node's temporary directory
+                        // is outside the checkout and outside the workspace that the sanity tests
+                        // clear.
+                        def config = VANILLA_CONFIG
+                        if (cpu_arch == AARCH64_TRIPLE) {
+                            config = LINUX_AARCH64_CONFIG
+                        }
+                        def readDir = "${pwd(tmp: true)}/llmapi-read-${UUID.randomUUID().toString()}"
+                        sh "mkdir -p '${readDir}/wheel' '${readDir}/package'"
+                        def wheelFile = "${readDir}/wheel/${wheelPath.tokenize('/').last()}"
+                        // A wheel of about 2 GiB takes about 11 minutes at 3 MB/s.
+                        timeout(time: 40, unit: 'MINUTES') {
+                            fetchBuildArtifact(pipeline, "${UPLOAD_PATH}/${wheelPath}", wheelFile)
+                        }
+                        def packageName = BUILD_CONFIGS[config][TARNAME]
+                        def packageFile = "${readDir}/package/${packageName}"
+                        def packageArtifactPath = boltedTarArtifactPath(pipeline, config, packageName)
+                        timeout(time: 30, unit: 'MINUTES') {
+                            fetchBuildArtifact(pipeline, packageArtifactPath, packageFile)
+                        }
+                        def sanityPostTag = "-SubJob-RunTest" + attemptTag
+                        def sanityReads = prefetchTestlistReads(pipeline, toStageName(values[1], key), sanityPostTag, "${readDir}/reads")
 
                         // A stock image, so nothing here went through Dockerfile.multi or
                         // install_base.sh: what a singleton MPI_Comm_spawn needs has to be
@@ -7223,7 +7915,7 @@ def launchTestJobs(pipeline, testFilter, globalVars)
                             sh "env | sort"
                             trtllm_utils.llmRetry(1, "checkPipInstall", {
                                 timeout(time: 30, unit: 'MINUTES') {
-                                    checkPipInstall(pipeline, wheelPath)
+                                    checkPipInstall(pipeline, wheelFile)
                                 }
                             })
                         }
@@ -7243,13 +7935,12 @@ def launchTestJobs(pipeline, testFilter, globalVars)
                         libEnv += ["LD_LIBRARY_PATH+trtllm_ucx=${trtllmLibsDir}/ucx"]
                         libEnv += ["LD_LIBRARY_PATH+trtllm_libs=${trtllmLibsDir}"]
 
-                        def config = VANILLA_CONFIG
-                        if (cpu_arch == AARCH64_TRIPLE) {
-                            config = LINUX_AARCH64_CONFIG
-                        }
+                        // The sanity tests run code from the wheel, so they upload no checkpoints. Their final archive goes through the Jenkins
+                        // Artifactory plugin, which keeps its credential in the agent process.
+                        CHECKPOINT_NETRC_WITHHELD << (toStageName(values[1], key) + sanityPostTag)
                         withEnv(libEnv) {
                             sh "env | sort"
-                            runLLMTestlistOnPlatform(pipeline, gpu_type, "l0_sanity_check", config, false, toStageName(values[1], key), 1, 1, true, cpver, "-SubJob-RunTest" + attemptTag, isFinalAttempt, retryContext)
+                            runLLMTestlistOnPlatform(pipeline, gpu_type, "l0_sanity_check", config, false, toStageName(values[1], key), 1, 1, true, cpver, sanityPostTag, isFinalAttempt, retryContext, false, packageFile, sanityReads)
                         }
                     })
                 }
@@ -7561,7 +8252,7 @@ pipeline {
         HF_HOME="${env.WORKSPACE_TMP}/.cache/huggingface"
         CCACHE_DIR="${CCACHE_DIR}"
         GITHUB_MIRROR="https://urm.nvidia.com/artifactory/github-go-remote"
-        PIP_INDEX_URL="https://urm.nvidia.com/artifactory/api/pypi/pypi-remote/simple"
+        PIP_INDEX_URL="https://artifactory.pdx.nvidia.com/artifactory/api/pypi/pypi-remote/simple"
         // force datasets to be offline mode, to prevent CI jobs are downloading HF dataset causing test failures
         HF_DATASETS_OFFLINE=1
         CMAKE_POLICY_VERSION_MINIMUM="3.5"
@@ -7582,6 +8273,16 @@ pipeline {
                     globalVars = trtllm_utils.updateMapWithJson(this, globalVars, env.globalVars, "globalVars")
                     globalVars = trtllm_utils.initializeCiBudget(this, globalVars, 24, 'HOURS', 'L0_Test')
                     globalVars[ACTION_INFO] = trtllm_utils.setupPipelineDescription(this, globalVars[ACTION_INFO])
+                    if (globalVars[LLM_ARTIFACTS_PRIMARY_KEY]) {
+                        LLM_ARTIFACTS_PRIMARY_FROM_PARENT = globalVars[LLM_ARTIFACTS_PRIMARY_KEY].toString()
+                        echo "Build artifacts: primary location ${llmArtifactsPrimary()}, passed by the parent pipeline"
+                    }
+                    // The read helper that fetchBuildArtifact unstashes on every node.
+                    def fetchHelperDir = "${pwd(tmp: true)}/fetch-build-artifact"
+                    trtllm_utils.checkoutFile(LLM_REPO, env.gitlabCommit, "jenkins/scripts/fetch_build_artifact.sh", fetchHelperDir)
+                    dir(fetchHelperDir) {
+                        stash(name: FETCH_BUILD_ARTIFACT_STASH, includes: "fetch_build_artifact.sh")
+                    }
                 }
             }
         }

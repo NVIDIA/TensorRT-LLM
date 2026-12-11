@@ -16,8 +16,9 @@
 import enum
 import os
 import time
+import zlib
 from collections import Counter
-from typing import Callable, Optional
+from typing import Callable, Dict, Optional
 
 from tensorrt_llm.llmapi.llm_args import CapacitySchedulerPolicy, ContextChunkingPolicy
 from tensorrt_llm.logger import logger
@@ -45,6 +46,8 @@ from .scheduler import (
 # asynchronous connector prefix loads without charging the token budget (_mcb_try_load_ahead).
 _MCB_DIAG = os.environ.get("TRTLLM_MCB_DIAG", "0") == "1"
 _MCB_LOAD_AHEAD = os.environ.get("TRTLLM_MCB_LOAD_AHEAD", "0") == "1"
+# Diagnostic (default off): log per pass the store probes and reservations this rank entered ([SPFTRACE]).
+_COLLECTIVE_TRACE = os.environ.get("TRTLLM_SCHED_COLLECTIVE_TRACE", "0") == "1"
 MCB_LAST_PASS = {"c": None}
 
 # ---- KVRG: out-of-pages context retry gate (M3.1 port, default off) ----------------------------
@@ -198,6 +201,21 @@ class BudgetTracker:
 
 #: ShortestPrefillFirstOrder's aging factor; read only with shortest prefill first on.
 _AGING_FACTOR_ENV = "TRTLLM_SCHED_SHORTEST_PREFILL_AGING_FACTOR"
+
+#: The settings of PassAgedShortestPrefillFirstOrder. With
+#: TRTLLM_SCHED_SHORTEST_PREFILL_FIRST=1, setting any of them selects that
+#: order instead of ShortestPrefillFirstOrder; see KVCacheV2Scheduler.__init__.
+_PASS_AGED_SPF_ENVS = (
+    "TRTLLM_SCHED_SPF_MAX_WAIT_PASSES",
+    "TRTLLM_SCHED_SPF_MAX_AGE_PASSES",
+    "TRTLLM_SCHED_SPF_AGED_LEAD_EVERY",
+    "TRTLLM_SCHED_SPF_FIRST_CHUNK_MAX_WAIT_PASSES",
+)
+
+# Opt-in (default off): context requests that have started prefilling are tried
+# ahead of every first chunk in phase 2, and a first chunk short of pages never
+# preempts one of them. See KVCacheV2Scheduler._admissible_pending_ctx.
+KEEP_STARTED_PREFILLS_ENV = "TRTLLM_PP_CTX_KEEP_STARTED"
 
 
 def _read_non_negative_int_env(name: str, default: int) -> int:
@@ -504,6 +522,10 @@ class ShortestPrefillFirstOrder:
         self._prioritized: set[int] = set()
         self._store_probe_counts = [0, 0, 0]  # probes, hits, store-only tokens
         self._store_probe_last_log = time.monotonic()
+        # TRTLLM_SCHED_COLLECTIVE_TRACE=1 (diagnostic): request ids this pass asked the store probe for,
+        # and the passes ``order`` accounted.
+        self._trace_probes: list[int] = []
+        self._pass = 0
 
     @property
     def aging_factor(self) -> int:
@@ -577,6 +599,8 @@ class ShortestPrefillFirstOrder:
         ):
             return None
         local_end = max(local_reusable or 0, req.context_current_position)
+        if _COLLECTIVE_TRACE:
+            self._trace_probes.append(req.py_request_id)
         offered = connector.probe_num_matched_tokens(req, local_end)
         counts = self._store_probe_counts
         counts[0] += 1
@@ -593,6 +617,24 @@ class ShortestPrefillFirstOrder:
                 f"store_tokens={counts[2]}"
             )
         return store_end
+
+    def _trace_pass(self) -> None:
+        """Log the store probes and reservations the pass that just ended entered on this rank (diagnostic).
+
+        Every TP rank must log the same counts and checksums for the same pass; the first pass where they differ is
+        where the ranks' leader collectives diverged.
+        """
+        from ..connectors import kv_cache_connector as _kvc
+
+        probes, reserves = self._trace_probes, _kvc.TRACE_RESERVES
+        if probes or reserves:
+            logger.info(
+                f"[SPFTRACE] pass={self._pass} probes={len(probes)} probe_crc={zlib.crc32(repr(probes).encode())} "
+                f"reserves={len(reserves)} reserve_crc={zlib.crc32(repr(reserves).encode())} "
+                f"probe_ids={probes[:6]} reserve_ids={reserves[:6]}"
+            )
+        self._trace_probes = []
+        del _kvc.TRACE_RESERVES[:]
 
     def order(
         self,
@@ -612,6 +654,9 @@ class ShortestPrefillFirstOrder:
         is and only the bookkeeping advances, which is all a pass that admits no
         context work needs.
         """
+        if _COLLECTIVE_TRACE:
+            self._trace_pass()
+            self._pass += 1
         waiting_ids = {
             r.py_request_id for r in active_requests if r.state_value == context_init_state_value
         }
@@ -666,6 +711,531 @@ class ShortestPrefillFirstOrder:
         if len(context_reqs) < 2:
             return list(context_reqs)
         return sorted(context_reqs, key=lambda req: self._key_of(req, kv_cache_manager))
+
+
+class PassAgedShortestPrefillFirstOrder:
+    """Order pending context requests by the prefill work they still need, aged by passes.
+
+    Selected instead of ``ShortestPrefillFirstOrder`` when
+    ``TRTLLM_SCHED_SHORTEST_PREFILL_FIRST=1`` comes with any of the settings in
+    ``_PASS_AGED_SPF_ENVS`` (``TRTLLM_SCHED_SPF_MAX_WAIT_PASSES`` and the
+    others below); see ``KVCacheV2Scheduler.__init__``.
+
+    A request's work is the part of its prompt that is not cached yet: the
+    remaining context of a request that has started prefilling, or, for one
+    that has not, its prompt length minus the reusable prefix the KV cache
+    manager reports. Cheap follow-up turns then reach their first token ahead
+    of a long cold prompt that arrived earlier, and the long prompt takes what
+    is left of the chunk budget.
+
+    Aging bounds the reordering: a request that has gone ``max_wait_passes``
+    scheduling passes without being given any context tokens moves ahead of
+    every request that has not, and aged requests keep arrival order among
+    themselves. A long prompt that keeps receiving what is left of the budget
+    therefore never ages, while one that shorter requests keep crowding out
+    does. Ties keep arrival order. The clock runs for every active request in
+    the context state, including passes in which the batch fills up before the
+    scheduler reaches it. With ``TRTLLM_PP_CTX_KEEP_STARTED=1`` the scheduler
+    then tries every started request ahead of every first chunk aged by this
+    waiting clock (``KVCacheV2Scheduler._started_prefills_first``); the
+    requests led by the two bounds below keep their lead (``bounded_leads``).
+
+    ``max_age_passes`` N > 0 adds a bound the waiting clock cannot give: a
+    request that reached the context state N or more passes ago counts as aged
+    too, however much leftover budget it has been given since. A long cold
+    prompt that shorter requests keep to a trickle of tokens therefore reaches
+    its first token at most N passes plus its own prefill after it arrived.
+    With ``aged_lead_every`` K > 1 such a request goes ahead only on every K-th
+    pass and takes what is left of the budget on the others, so shorter
+    requests keep most passes while it finishes.
+
+    ``first_chunk_max_wait_passes`` M > 0 bounds how long a prompt that fits
+    one context step waits for it. Under a long queue (a prefill-decode
+    interval holds every context step back for N passes) shortest-first keeps
+    serving the newest short prompts, and a mid-size prompt can wait many
+    context steps. With M the aged requests split into three tiers, each in
+    arrival order: first those aged by ``max_age_passes``, which keeps that
+    bound on the oldest prompts; then requests that have not started
+    prefilling, have waited M passes and whose uncached prompt fits
+    ``first_chunk_max_tokens`` (the step's token budget); then those aged by
+    ``max_wait_passes``. Without M every aged request shares one tier, as
+    before. Started prompts and longer cold ones keep the ``max_wait_passes``
+    and ``max_age_passes`` clocks, so a long prompt is not promoted into
+    taking the whole budget pass after pass. The M tier applies on every pass;
+    ``aged_lead_every`` paces only the ``max_age_passes`` lead. An M at or
+    above ``max_wait_passes`` only orders such first chunks ahead of the other
+    requests aged by waiting.
+
+    The reordering may try a request that has not started prefilling ahead of
+    one that has. The scheduler therefore never lets the former preempt the
+    latter for KV pages: arrival order would have scheduled, and protected,
+    the started request first.
+
+    The prefix probe is a radix walk over the prompt, so it runs at most once
+    per request and only when there is something to reorder.
+    """
+
+    def __init__(
+        self,
+        max_wait_passes: int,
+        max_age_passes: int = 0,
+        aged_lead_every: int = 1,
+        first_chunk_max_wait_passes: int = 0,
+        first_chunk_max_tokens: Optional[int] = None,
+    ):
+        self.max_wait_passes = max_wait_passes
+        self.max_age_passes = max_age_passes
+        self.aged_lead_every = max(aged_lead_every, 1)
+        self.first_chunk_max_wait_passes = first_chunk_max_wait_passes
+        self.first_chunk_max_tokens = first_chunk_max_tokens
+        self._pass = 0
+        self._waiting_since: dict[int, int] = {}
+        self._arrived_at: dict[int, int] = {}
+        self._uncached_estimate: dict[int, int] = {}
+        # TRTLLM_SCHED_COLLECTIVE_TRACE=1 (diagnostic): request ids this pass asked the store probe for.
+        self._trace_probes: list[int] = []
+        # Requests in the first-chunk tier of the current pass's order; how many
+        # of them were admitted since take_first_chunk_aged_admissions().
+        self._first_chunk_aged: set[int] = set()
+        # Requests the max_age_passes bound leads in the current pass's order.
+        self._age_led: set[int] = set()
+        self._first_chunk_aged_admissions = 0
+        self._first_chunk_aged_logged = False
+
+    def describe(self) -> str:
+        """The settings, for the scheduler's startup log."""
+        text = (
+            f"max_wait_passes={self.max_wait_passes}, "
+            f"max_age_passes={self.max_age_passes}, "
+            f"aged_lead_every={self.aged_lead_every}"
+        )
+        if self.first_chunk_max_wait_passes > 0:
+            text += (
+                f", first_chunk_max_wait_passes={self.first_chunk_max_wait_passes}, "
+                f"first_chunk_max_tokens={self.first_chunk_max_tokens}"
+            )
+        return text
+
+    def _uncached_tokens(self, req: LlmRequest, kv_cache_manager) -> int:
+        if not req.is_first_context_chunk:
+            return req.context_remaining_length
+        request_id = req.py_request_id
+        estimate = self._uncached_estimate.get(request_id)
+        if estimate is None:
+            reusable = kv_cache_manager.probe_context_reuse(req)
+            if reusable is None:
+                estimate = req.context_remaining_length
+            else:
+                estimate = max(req.prompt_len - reusable, 1)
+            self._uncached_estimate[request_id] = estimate
+        return estimate
+
+    def _trace_pass(self) -> None:
+        """Log the store probes and reservations the pass that just ended entered on this rank (diagnostic).
+
+        Every TP rank must log the same counts and checksums for the same pass; the first pass where they differ is
+        where the ranks' leader collectives diverged.
+        """
+        from ..connectors import kv_cache_connector as _kvc
+
+        probes, reserves = self._trace_probes, _kvc.TRACE_RESERVES
+        if probes or reserves:
+            logger.info(
+                f"[SPFTRACE] pass={self._pass} probes={len(probes)} probe_crc={zlib.crc32(repr(probes).encode())} "
+                f"reserves={len(reserves)} reserve_crc={zlib.crc32(repr(reserves).encode())} "
+                f"probe_ids={probes[:6]} reserve_ids={reserves[:6]}"
+            )
+        self._trace_probes = []
+        del _kvc.TRACE_RESERVES[:]
+
+    def order(
+        self,
+        pending_ctx: RequestList,
+        active_requests: RequestList,
+        context_init_state_value: int,
+        kv_cache_manager,
+        reorder: bool,
+    ) -> RequestList:
+        """Account one scheduling pass and return *pending_ctx* in admission order.
+
+        *pending_ctx* holds the requests this pass may try; *active_requests*
+        all active requests, whose context requests keep their waiting clocks
+        even when the pass does not reach them. Requests in other states
+        (encoder init) keep their relative order ahead of the context requests.
+        With ``reorder`` False the list is returned as is and only the waiting
+        bookkeeping advances, which is all a pass that admits no context work
+        needs.
+        """
+        if _COLLECTIVE_TRACE:
+            self._trace_pass()
+        self._pass += 1
+        if self._first_chunk_aged:
+            self._first_chunk_aged.clear()
+        if self._age_led:
+            self._age_led.clear()
+        waiting_ids = {
+            r.py_request_id for r in active_requests if r.state_value == context_init_state_value
+        }
+        for request_id in [rid for rid in self._waiting_since if rid not in waiting_ids]:
+            del self._waiting_since[request_id]
+            self._arrived_at.pop(request_id, None)
+            self._uncached_estimate.pop(request_id, None)
+        for request_id in waiting_ids:
+            self._waiting_since.setdefault(request_id, self._pass)
+            self._arrived_at.setdefault(request_id, self._pass)
+        context_reqs = [r for r in pending_ctx if r.state_value == context_init_state_value]
+        if not reorder or len(context_reqs) < 2:
+            return pending_ctx
+        age_leads = self.max_age_passes > 0 and self._pass % self.aged_lead_every == 0
+        first_chunk_wait = self.first_chunk_max_wait_passes
+
+        def admission_key(item):
+            arrival, req = item
+            request_id = req.py_request_id
+            if age_leads and self._pass - self._arrived_at[request_id] >= self.max_age_passes:
+                self._age_led.add(request_id)
+                return (0, 0, arrival)
+            waited = self._pass - self._waiting_since[request_id]
+            if (
+                first_chunk_wait > 0
+                and waited >= first_chunk_wait
+                and req.is_first_context_chunk
+                and (
+                    self.first_chunk_max_tokens is None
+                    or self._uncached_tokens(req, kv_cache_manager) <= self.first_chunk_max_tokens
+                )
+            ):
+                self._first_chunk_aged.add(request_id)
+                return (0, 1, arrival)
+            if waited >= self.max_wait_passes:
+                # Without the first-chunk tier, every aged request shares one.
+                return (0, 2 if first_chunk_wait > 0 else 0, arrival)
+            return (1, self._uncached_tokens(req, kv_cache_manager), arrival)
+
+        ordered = [req for _, req in sorted(enumerate(context_reqs), key=admission_key)]
+        others = [r for r in pending_ctx if r.state_value != context_init_state_value]
+        return others + ordered
+
+    def bounded_leads(self) -> frozenset[int]:
+        """Ids the current pass's order leads by ``max_age_passes`` or by the first-chunk tier.
+
+        These bound how long a prompt waits for its first token, so a later reordering keeps
+        them in front; the requests aged by ``max_wait_passes`` only are not among them.
+        """
+        return frozenset(self._age_led | self._first_chunk_aged)
+
+    def record_admitted(self, scheduled_ctx: RequestList) -> None:
+        """Restart the waiting clock of every request given context tokens this pass."""
+        for req in scheduled_ctx:
+            self._waiting_since[req.py_request_id] = self._pass
+        if self._first_chunk_aged:
+            admitted = [r for r in scheduled_ctx if r.py_request_id in self._first_chunk_aged]
+            if admitted and not self._first_chunk_aged_logged:
+                self._first_chunk_aged_logged = True
+                logger.info(
+                    "[V2Scheduler] shortest-prefill-first: first chunk of request "
+                    f"{admitted[0].py_request_id} admitted ahead of shorter prefills after "
+                    f"waiting {self.first_chunk_max_wait_passes} or more passes "
+                    f"(first_chunk_max_wait_passes={self.first_chunk_max_wait_passes}); later "
+                    "ones are counted in the prefill-decode interval summary, when that "
+                    "interval is set"
+                )
+            self._first_chunk_aged_admissions += len(admitted)
+
+    def take_first_chunk_aged_admissions(self) -> int:
+        """First chunks admitted from the first-chunk tier since the last call."""
+        count, self._first_chunk_aged_admissions = self._first_chunk_aged_admissions, 0
+        return count
+
+
+#: TRTLLM_SCHED_SPF_ORDER=v53_store_aged (opt-in, default unset): with
+#: TRTLLM_SCHED_SHORTEST_PREFILL_FIRST=1, the store-aged shortest-prefill-first order
+#: (V53StoreAgedShortestPrefillFirstOrder) instead of the two orders above, read from its own
+#: settings (TRTLLM_SCHED_SPF_MAX_WAIT_PASSES, _MAX_AGE_PASSES, _AGED_LEAD_EVERY,
+#: _FIRST_CHUNK_MAX_WAIT_PASSES, TLLM_CTX_SRPT_STORE_AWARE). Unset: no change.
+SPF_ORDER_ENV = "TRTLLM_SCHED_SPF_ORDER"
+SPF_ORDER_V53_STORE_AGED = "v53_store_aged"
+
+
+# The class below is a ShortestPrefillFirstOrder variant: store-aware and aged by scheduling passes.
+class V53StoreAgedShortestPrefillFirstOrder:
+    """Order pending context requests by the prefill work they still need.
+
+    A request's work is the part of its prompt that is not cached yet: the
+    remaining context of a request that has started prefilling, or, for one
+    that has not, its prompt length minus the reusable prefix the KV cache
+    manager reports. Cheap follow-up turns then reach their first token ahead
+    of a long cold prompt that arrived earlier, and the long prompt takes what
+    is left of the chunk budget.
+
+    Aging bounds the reordering: a request that has gone ``max_wait_passes``
+    scheduling passes without being given any context tokens moves ahead of
+    every request that has not, and aged requests keep arrival order among
+    themselves. A long prompt that keeps receiving what is left of the budget
+    therefore never ages, while one that shorter requests keep crowding out
+    does. Ties keep arrival order. The clock runs for every active request in
+    the context state, including passes in which the batch fills up before the
+    scheduler reaches it.
+
+    ``max_age_passes`` N > 0 adds a bound the waiting clock cannot give: a
+    request that reached the context state N or more passes ago counts as aged
+    too, however much leftover budget it has been given since. A long cold
+    prompt that shorter requests keep to a trickle of tokens therefore reaches
+    its first token at most N passes plus its own prefill after it arrived.
+    With ``aged_lead_every`` K > 1 such a request goes ahead only on every K-th
+    pass and takes what is left of the budget on the others, so shorter
+    requests keep most passes while it finishes.
+
+    ``first_chunk_max_wait_passes`` M > 0 bounds how long a prompt that fits
+    one context step waits for it. Under a long queue (a prefill-decode
+    interval holds every context step back for N passes) shortest-first keeps
+    serving the newest short prompts, and a mid-size prompt can wait many
+    context steps. With M the aged requests split into three tiers, each in
+    arrival order: first those aged by ``max_age_passes``, which keeps that
+    bound on the oldest prompts; then requests that have not started
+    prefilling, have waited M passes and whose uncached prompt fits
+    ``first_chunk_max_tokens`` (the step's token budget); then those aged by
+    ``max_wait_passes``. Without M every aged request shares one tier, as
+    before. Started prompts and longer cold ones keep the ``max_wait_passes``
+    and ``max_age_passes`` clocks, so a long prompt is not promoted into
+    taking the whole budget pass after pass. The M tier applies on every pass;
+    ``aged_lead_every`` paces only the ``max_age_passes`` lead. An M at or
+    above ``max_wait_passes`` only orders such first chunks ahead of the other
+    requests aged by waiting.
+
+    The reordering may try a request that has not started prefilling ahead of
+    one that has. The scheduler therefore never lets the former preempt the
+    latter for KV pages: arrival order would have scheduled, and protected,
+    the started request first.
+
+    The prefix probe is a radix walk over the prompt, so it runs at most once
+    per request and only when there is something to reorder.
+    """
+
+    def __init__(
+        self,
+        max_wait_passes: int,
+        store_aware: bool = True,
+        max_age_passes: int = 0,
+        aged_lead_every: int = 1,
+        first_chunk_max_wait_passes: int = 0,
+        first_chunk_max_tokens: Optional[int] = None,
+    ):
+        self.max_wait_passes = max_wait_passes
+        # Also count the prefix the KV connector's store (Mooncake) can supply, so
+        # a store hit is not ranked as a cold prompt.
+        # TLLM_CTX_SRPT_STORE_AWARE=0 ranks on the local cache only.
+        self.store_aware = store_aware
+        self.max_age_passes = max_age_passes
+        self.aged_lead_every = max(aged_lead_every, 1)
+        self.first_chunk_max_wait_passes = first_chunk_max_wait_passes
+        self.first_chunk_max_tokens = first_chunk_max_tokens
+        self._pass = 0
+        self._waiting_since: dict[int, int] = {}
+        self._arrived_at: dict[int, int] = {}
+        self._uncached_estimate: dict[int, int] = {}
+        self._store_probe_counts = [0, 0, 0]  # probes, hits, store-only tokens
+        # TRTLLM_SCHED_COLLECTIVE_TRACE=1 (diagnostic): request ids this pass asked the store probe for.
+        self._trace_probes: list[int] = []
+        self._store_probe_last_log = time.monotonic()
+        # Requests in the first-chunk tier of the current pass's order; how many
+        # of them were admitted since take_first_chunk_aged_admissions().
+        self._first_chunk_aged: set[int] = set()
+        self._first_chunk_aged_admissions = 0
+        self._first_chunk_aged_logged = False
+
+    def describe(self) -> str:
+        """The settings, for the scheduler's startup log."""
+        text = (
+            f"max_wait_passes={self.max_wait_passes}, "
+            f"store_aware={self.store_aware}, "
+            f"max_age_passes={self.max_age_passes}, "
+            f"aged_lead_every={self.aged_lead_every}"
+        )
+        if self.first_chunk_max_wait_passes > 0:
+            text += (
+                f", first_chunk_max_wait_passes={self.first_chunk_max_wait_passes}, "
+                f"first_chunk_max_tokens={self.first_chunk_max_tokens}"
+            )
+        return text
+
+    def _uncached_tokens(self, req: LlmRequest, kv_cache_manager) -> int:
+        if not req.is_first_context_chunk:
+            return req.context_remaining_length
+        if _MCB_LOAD_AHEAD and req.context_current_position > 0:
+            return req.context_remaining_length
+        request_id = req.py_request_id
+        estimate = self._uncached_estimate.get(request_id)
+        if estimate is None:
+            reusable = kv_cache_manager.probe_context_reuse(req)
+            if self.store_aware:
+                store_end = self._store_prefix_end(req, reusable, kv_cache_manager)
+                if store_end is not None and (reusable is None or store_end > reusable):
+                    reusable = store_end
+            if reusable is None:
+                estimate = req.context_remaining_length
+            else:
+                estimate = max(req.prompt_len - reusable, 1)
+            self._uncached_estimate[request_id] = estimate
+        return estimate
+
+    def _store_prefix_end(
+        self, req: LlmRequest, local_reusable: Optional[int], kv_cache_manager
+    ) -> Optional[int]:
+        """End of the prompt prefix the KV connector's store can supply *req*, or None.
+
+        Probed once per request (the estimate is cached), from the local depth.
+        The probe is side-effect free; without attention DP it is a leader
+        broadcast, which holds because every TP rank ranks the same pending
+        requests in the same order. Blocks stored later leave the rank
+        conservative, never ahead of what the allocation-time query will offer.
+        """
+        connector = getattr(kv_cache_manager, "kv_connector_manager", None)
+        may_serve = getattr(kv_cache_manager, "_connector_may_serve", None)
+        if (
+            connector is None
+            or may_serve is None
+            or getattr(req, "py_connector_allocation_reported", False)
+            or not may_serve(req)
+        ):
+            return None
+        local_end = max(local_reusable or 0, req.context_current_position)
+        if _COLLECTIVE_TRACE:
+            self._trace_probes.append(req.py_request_id)
+        offered = connector.probe_num_matched_tokens(req, local_end)
+        counts = self._store_probe_counts
+        counts[0] += 1
+        store_end = None
+        if offered:
+            store_end = min(local_end + offered, req.prompt_len - 1)
+            counts[1] += 1
+            counts[2] += store_end - local_end
+        now = time.monotonic()
+        if now - self._store_probe_last_log >= 60.0:
+            self._store_probe_last_log = now
+            logger.info(
+                f"ctx-srpt store probes: probed={counts[0]} with_hit={counts[1]} "
+                f"store_tokens={counts[2]}"
+            )
+        return store_end
+
+    def _trace_pass(self) -> None:
+        """Log the store probes and reservations the pass that just ended entered on this rank (diagnostic).
+
+        Every TP rank must log the same counts and checksums for the same pass; the first pass where they differ is
+        where the ranks' leader collectives diverged.
+        """
+        from ..connectors import kv_cache_connector as _kvc
+
+        probes, reserves = self._trace_probes, _kvc.TRACE_RESERVES
+        if probes or reserves:
+            logger.info(
+                f"[SPFTRACE] pass={self._pass} probes={len(probes)} probe_crc={zlib.crc32(repr(probes).encode())} "
+                f"reserves={len(reserves)} reserve_crc={zlib.crc32(repr(reserves).encode())} "
+                f"probe_ids={probes[:6]} reserve_ids={reserves[:6]}"
+            )
+        self._trace_probes = []
+        del _kvc.TRACE_RESERVES[:]
+
+    def order(
+        self,
+        pending_ctx: RequestList,
+        active_requests: RequestList,
+        context_init_state_value: int,
+        kv_cache_manager,
+        reorder: bool,
+    ) -> RequestList:
+        """Account one scheduling pass and return *pending_ctx* in admission order.
+
+        *pending_ctx* holds the requests this pass may try; *active_requests*
+        all active requests, whose context requests keep their waiting clocks
+        even when the pass does not reach them. Requests in other states
+        (encoder init) keep their relative order ahead of the context requests.
+        With ``reorder`` False the list is returned as is and only the waiting
+        bookkeeping advances, which is all a pass that admits no context work
+        needs.
+        """
+        if _COLLECTIVE_TRACE:
+            self._trace_pass()
+        self._pass += 1
+        if self._first_chunk_aged:
+            self._first_chunk_aged.clear()
+        waiting_ids = {
+            r.py_request_id for r in active_requests if r.state_value == context_init_state_value
+        }
+        for request_id in [rid for rid in self._waiting_since if rid not in waiting_ids]:
+            del self._waiting_since[request_id]
+            self._arrived_at.pop(request_id, None)
+            self._uncached_estimate.pop(request_id, None)
+        for request_id in waiting_ids:
+            self._waiting_since.setdefault(request_id, self._pass)
+            self._arrived_at.setdefault(request_id, self._pass)
+        context_reqs = [r for r in pending_ctx if r.state_value == context_init_state_value]
+        if not reorder or len(context_reqs) < 2:
+            return pending_ctx
+        age_leads = self.max_age_passes > 0 and self._pass % self.aged_lead_every == 0
+        first_chunk_wait = self.first_chunk_max_wait_passes
+
+        def admission_key(item):
+            arrival, req = item
+            request_id = req.py_request_id
+            if age_leads and self._pass - self._arrived_at[request_id] >= self.max_age_passes:
+                return (0, 0, arrival)
+            waited = self._pass - self._waiting_since[request_id]
+            if (
+                first_chunk_wait > 0
+                and waited >= first_chunk_wait
+                and req.is_first_context_chunk
+                and (
+                    self.first_chunk_max_tokens is None
+                    or self._uncached_tokens(req, kv_cache_manager) <= self.first_chunk_max_tokens
+                )
+            ):
+                self._first_chunk_aged.add(request_id)
+                return (0, 1, arrival)
+            if waited >= self.max_wait_passes:
+                # Without the first-chunk tier, every aged request shares one.
+                return (0, 2 if first_chunk_wait > 0 else 0, arrival)
+            return (1, self._uncached_tokens(req, kv_cache_manager), arrival)
+
+        ordered = [req for _, req in sorted(enumerate(context_reqs), key=admission_key)]
+        others = [r for r in pending_ctx if r.state_value != context_init_state_value]
+        return others + ordered
+
+    def record_admitted(self, scheduled_ctx: RequestList) -> None:
+        """Restart the waiting clock of every request given context tokens this pass."""
+        for req in scheduled_ctx:
+            self._waiting_since[req.py_request_id] = self._pass
+        if self._first_chunk_aged:
+            admitted = [r for r in scheduled_ctx if r.py_request_id in self._first_chunk_aged]
+            if admitted and not self._first_chunk_aged_logged:
+                self._first_chunk_aged_logged = True
+                logger.info(
+                    "[V2Scheduler] shortest-prefill-first: first chunk of request "
+                    f"{admitted[0].py_request_id} admitted ahead of shorter prefills after "
+                    f"waiting {self.first_chunk_max_wait_passes} or more passes "
+                    f"(first_chunk_max_wait_passes={self.first_chunk_max_wait_passes}); later "
+                    "ones are counted in the prefill-decode interval summary, when that "
+                    "interval is set"
+                )
+            self._first_chunk_aged_admissions += len(admitted)
+
+    def take_first_chunk_aged_admissions(self) -> int:
+        """First chunks admitted from the first-chunk tier since the last call."""
+        count, self._first_chunk_aged_admissions = self._first_chunk_aged_admissions, 0
+        return count
+
+    def prioritize(self, request_id: int) -> None:
+        """Order a not-yet-started request ahead of every request with a nonzero estimate.
+
+        Its uncached estimate becomes zero, so among requests that have not
+        aged it is tried first (ties keep arrival order).
+        """
+        self._uncached_estimate[request_id] = 0
+
+
+#: The orders aged by scheduling passes: ``record_admitted`` takes the scheduled requests.
+_PASS_AGED_ORDERS = (PassAgedShortestPrefillFirstOrder, V53StoreAgedShortestPrefillFirstOrder)
 
 
 class _LookaheadEntry:
@@ -782,6 +1352,10 @@ class KVCacheV2Scheduler(RequestScheduler):
 
     # Scheduling passes between two summaries of the prefill-decode interval.
     _CONTEXT_ADMISSION_LOG_PASSES = 4096
+
+    # Opt-in (TRTLLM_PP_CTX_KEEP_STARTED=1): started prefills go before first
+    # chunks and are not preempted by them. Off unless __init__ reads the knob.
+    _keep_started_prefills = False
     # Size above which the opt-in prefix-skip caches are pruned.
     _PREFIX_SKIP_STATE_MAX_ENTRIES = 4096
 
@@ -962,22 +1536,110 @@ class KVCacheV2Scheduler(RequestScheduler):
         self._prefill_decode_interval = PrefillDecodeInterval(interval) if interval > 0 else None
         self._ctx_page_backoff = ContextPageBackoff(interval) if interval > 0 else None
         self._shortest_prefill_first = None
-        if os.environ.get("TRTLLM_SCHED_SHORTEST_PREFILL_FIRST", "0") == "1":
-            self._shortest_prefill_first = ShortestPrefillFirstOrder(
-                _read_non_negative_int_env(
-                    _AGING_FACTOR_ENV, ShortestPrefillFirstOrder.DEFAULT_AGING_FACTOR
-                ),
-                store_aware=os.environ.get("TLLM_CTX_SRPT_STORE_AWARE", "1").strip() != "0",
+        # Two shortest-prefill-first orders. With any of _PASS_AGED_SPF_ENVS set,
+        # PassAgedShortestPrefillFirstOrder (aged by scheduling passes);
+        # otherwise ShortestPrefillFirstOrder (aged by admitted context tokens).
+        pass_aged_envs = [name for name in _PASS_AGED_SPF_ENVS if os.environ.get(name, "").strip()]
+        spf_order = os.environ.get(SPF_ORDER_ENV, "").strip()
+        if spf_order not in ("", SPF_ORDER_V53_STORE_AGED):
+            raise ValueError(
+                f"{SPF_ORDER_ENV} must be unset or {SPF_ORDER_V53_STORE_AGED}, got {spf_order!r}"
             )
-        elif os.environ.get(_AGING_FACTOR_ENV, "").strip():
+        if spf_order and os.environ.get("TRTLLM_SCHED_SHORTEST_PREFILL_FIRST", "0") == "1":
+            if os.environ.get(_AGING_FACTOR_ENV, "").strip():
+                raise ValueError(
+                    f"{_AGING_FACTOR_ENV} and {SPF_ORDER_ENV}={spf_order} select two different "
+                    "shortest-prefill-first orders; set only one of them"
+                )
+            # The store-aged order with its own settings and defaults.
+            self._shortest_prefill_first = V53StoreAgedShortestPrefillFirstOrder(
+                _read_non_negative_int_env("TRTLLM_SCHED_SPF_MAX_WAIT_PASSES", 128),
+                store_aware=os.environ.get("TLLM_CTX_SRPT_STORE_AWARE", "1").strip() != "0",
+                max_age_passes=_read_non_negative_int_env("TRTLLM_SCHED_SPF_MAX_AGE_PASSES", 0),
+                aged_lead_every=_read_non_negative_int_env("TRTLLM_SCHED_SPF_AGED_LEAD_EVERY", 1),
+                first_chunk_max_wait_passes=_read_non_negative_int_env(
+                    "TRTLLM_SCHED_SPF_FIRST_CHUNK_MAX_WAIT_PASSES", 0
+                ),
+                first_chunk_max_tokens=max_num_tokens,
+            )
+        elif os.environ.get("TRTLLM_SCHED_SHORTEST_PREFILL_FIRST", "0") == "1":
+            if pass_aged_envs:
+                if os.environ.get(_AGING_FACTOR_ENV, "").strip():
+                    raise ValueError(
+                        f"{_AGING_FACTOR_ENV} and {', '.join(pass_aged_envs)} select two "
+                        "different shortest-prefill-first orders; set only one of them"
+                    )
+                self._shortest_prefill_first = PassAgedShortestPrefillFirstOrder(
+                    _read_non_negative_int_env("TRTLLM_SCHED_SPF_MAX_WAIT_PASSES", 128),
+                    max_age_passes=_read_non_negative_int_env("TRTLLM_SCHED_SPF_MAX_AGE_PASSES", 0),
+                    aged_lead_every=_read_non_negative_int_env(
+                        "TRTLLM_SCHED_SPF_AGED_LEAD_EVERY", 1
+                    ),
+                    first_chunk_max_wait_passes=_read_non_negative_int_env(
+                        "TRTLLM_SCHED_SPF_FIRST_CHUNK_MAX_WAIT_PASSES", 0
+                    ),
+                    first_chunk_max_tokens=max_num_tokens,
+                )
+                if os.environ.get("TLLM_CTX_SRPT_STORE_AWARE", "").strip():
+                    logger.warning(
+                        "TLLM_CTX_SRPT_STORE_AWARE is ignored: the pass-aged "
+                        f"shortest-prefill-first order ({', '.join(pass_aged_envs)}) ranks on "
+                        "the local cache only"
+                    )
+            else:
+                self._shortest_prefill_first = ShortestPrefillFirstOrder(
+                    _read_non_negative_int_env(
+                        _AGING_FACTOR_ENV, ShortestPrefillFirstOrder.DEFAULT_AGING_FACTOR
+                    ),
+                    store_aware=os.environ.get("TLLM_CTX_SRPT_STORE_AWARE", "1").strip() != "0",
+                )
+        else:
+            if os.environ.get(_AGING_FACTOR_ENV, "").strip():
+                logger.warning(
+                    f"{_AGING_FACTOR_ENV} is ignored: it applies only with "
+                    "TRTLLM_SCHED_SHORTEST_PREFILL_FIRST=1"
+                )
+            if pass_aged_envs:
+                logger.warning(
+                    f"{', '.join(pass_aged_envs)} ignored: they apply only with "
+                    "TRTLLM_SCHED_SHORTEST_PREFILL_FIRST=1"
+                )
+            if spf_order:
+                logger.warning(
+                    f"{SPF_ORDER_ENV} is ignored: it applies only with "
+                    "TRTLLM_SCHED_SHORTEST_PREFILL_FIRST=1"
+                )
+        if os.environ.get("TRTLLM_SCHED_CTX_PAGE_BACKOFF_PASSES", "").strip():
             logger.warning(
-                f"{_AGING_FACTOR_ENV} is ignored: it applies only with "
-                "TRTLLM_SCHED_SHORTEST_PREFILL_FIRST=1"
+                "TRTLLM_SCHED_CTX_PAGE_BACKOFF_PASSES is ignored: the context page backoff "
+                "runs at TRTLLM_SCHED_PREFILL_DECODE_INTERVAL when that is set"
             )
         self._context_admission_stats: Counter = Counter()
+        # Opt-in (default off): finish started prefills before starting new
+        # ones; see _admissible_pending_ctx.
+        self._keep_started_prefills = os.environ.get(KEEP_STARTED_PREFILLS_ENV, "0").strip() == "1"
+        if self._keep_started_prefills:
+            logger.info(
+                "KVCacheV2Scheduler context admission: started prefills go ahead of "
+                f"first chunks ({KEEP_STARTED_PREFILLS_ENV}=1)"
+            )
         # Set by the context admission paths when the KV pool refused pages
         # during the current pass.
         self._ctx_page_refused = False
+        # Store lookup prefetch target: None until resolved, False when off (TRTLLM_MOONCAKE_STORE_LOOKUP_PREFETCH).
+        self._store_prefetch_worker = None
+        # Opt-in two-phase admission (TRTLLM_MOONCAKE_STORE_ADMIT_DEFER_PASSES, default 0 = off; needs the lookup
+        # prefetch): a first-chunk context request the store may serve is held for this many passes after it first
+        # becomes a candidate, while the prefetch thread runs its store lookup, then admitted with the cached result.
+        # Every decision reads scheduler state only (never whether a rank's prefetch finished), so TP ranks agree.
+        # A pass that would otherwise admit no context work defers nothing (no idle step for a deferral).
+        self._admit_defer_passes = _read_non_negative_int_env(
+            "TRTLLM_MOONCAKE_STORE_ADMIT_DEFER_PASSES", 0
+        )
+        self._admit_seen: Dict[int, int] = {}
+        self._admit_deferred: RequestList = []
+        self._admit_defer_counts = [0, 0, 0]  # deferred, bypassed passes, admitted after deferral
+        self._admit_defer_log_at = 0.0
         # Opt-in (default off) host-time accounting of context admission.
         self._admission_diag = None
         if os.environ.get("TRTLLM_SCHED_ADMISSION_DIAG", "0") == "1":
@@ -1093,6 +1755,44 @@ class KVCacheV2Scheduler(RequestScheduler):
                 "both set; context admission lookahead is used and prepare-ahead stays off"
             )
             self._prepare_ahead_passes = 0
+        if isinstance(self._shortest_prefill_first, V53StoreAgedShortestPrefillFirstOrder):
+            # These read ShortestPrefillFirstOrder's token clock and estimates.
+            incompatible = [
+                name
+                for name, on in (
+                    ("TRTLLM_SCHED_PREPARE_AHEAD_PASSES", bool(self._prepare_ahead_passes)),
+                    (
+                        "TRTLLM_SCHED_LOOKAHEAD_ADMIT_PASSES",
+                        self._admission_lookahead is not None,
+                    ),
+                )
+                if on
+            ]
+            if incompatible:
+                raise ValueError(
+                    f"{', '.join(incompatible)} need the shortest-prefill-first order aged by "
+                    f"admitted context tokens ({_AGING_FACTOR_ENV}); unset {SPF_ORDER_ENV}"
+                )
+        if isinstance(self._shortest_prefill_first, PassAgedShortestPrefillFirstOrder):
+            # These read ShortestPrefillFirstOrder's token clock and estimates.
+            incompatible = [
+                name
+                for name, on in (
+                    ("TRTLLM_SCHED_PREFIX_SKIP_PRIORITIZE", self._prefix_skip_prioritize),
+                    ("TRTLLM_SCHED_PREPARE_AHEAD_PASSES", bool(self._prepare_ahead_passes)),
+                    (
+                        "TRTLLM_SCHED_LOOKAHEAD_ADMIT_PASSES",
+                        self._admission_lookahead is not None,
+                    ),
+                )
+                if on
+            ]
+            if incompatible:
+                raise ValueError(
+                    f"{', '.join(incompatible)} need the shortest-prefill-first order aged by "
+                    f"admitted context tokens ({_AGING_FACTOR_ENV}); unset "
+                    f"{', '.join(n for n in _PASS_AGED_SPF_ENVS if os.environ.get(n, '').strip())}"
+                )
 
     def _resolve_ctx_request_chunk_cap(self, raw: str) -> Optional[int]:
         try:
@@ -1410,7 +2110,9 @@ class KVCacheV2Scheduler(RequestScheduler):
             protected = {r.py_request_id for r in scheduled_gen}
             protected.update(r.py_request_id for r in scheduled_ctx)
             protected.add(req.py_request_id)
-            if self._shortest_prefill_first is not None and req.is_first_context_chunk:
+            if (
+                self._shortest_prefill_first is not None or self._keep_started_prefills
+            ) and req.is_first_context_chunk:
                 protected.update(self._started_context_ids(requests_list))
             return self._try_preempt_for_pages(
                 requests_list, protected, inflight_request_ids, recompute_paused, preempted_ids
@@ -1470,7 +2172,12 @@ class KVCacheV2Scheduler(RequestScheduler):
         MCB_LAST_PASS["c"] = mcb
         if mcb is not None:
             mcb["cand"] = len(ctx_candidates)
+        deferred_ids = self._admission_deferrals(ctx_candidates)
         for _mcb_i, req in enumerate(ctx_candidates):
+            if deferred_ids and req.py_request_id in deferred_ids:
+                if mcb is not None:
+                    mcb["c_defer"] += 1
+                continue
             if budget.requests_full:
                 if mcb is not None:
                     mcb["c_req_full"] += len(ctx_candidates) - _mcb_i
@@ -1649,7 +2356,9 @@ class KVCacheV2Scheduler(RequestScheduler):
             self._forget_admitted_prefix_skip_state(scheduled_ctx, requests_list)
         if self._prefill_decode_interval is not None:
             self._record_context_admission(scheduled_ctx, has_generation, deferred_by_interval)
-        if self._shortest_prefill_first is not None:
+        if isinstance(self._shortest_prefill_first, _PASS_AGED_ORDERS):
+            self._shortest_prefill_first.record_admitted(scheduled_ctx)
+        elif self._shortest_prefill_first is not None:
             self._shortest_prefill_first.record_admitted(
                 sum(
                     req.context_chunk_size
@@ -1658,6 +2367,9 @@ class KVCacheV2Scheduler(RequestScheduler):
                     for req in scheduled_ctx
                 )
             )
+        self._prefetch_store_lookups(ctx_candidates, scheduled_ctx)
+        if self._admit_defer_passes > 0:
+            self._note_admitted_after_deferral(scheduled_ctx)
 
         self._detect_deadlock(
             active_requests,
@@ -1685,6 +2397,114 @@ class KVCacheV2Scheduler(RequestScheduler):
             has_chunking,
         )
 
+    def _prefetch_target(self):
+        """The store worker when the lookup prefetch is on, else None (resolved once)."""
+        worker = self._store_prefetch_worker
+        if worker is None:
+            connector = getattr(self.kv_cache_manager, "kv_connector_manager", None)
+            worker = getattr(connector, "worker", None)
+            count = getattr(worker, "lookup_prefetch_count", 0)
+            # A worker without an int count (no store worker, or a test double) has the prefetch off.
+            if worker is None or not isinstance(count, int) or count <= 0:
+                worker = False
+            self._store_prefetch_worker = worker
+        return worker or None
+
+    def _admission_deferrable(self, req: LlmRequest) -> bool:
+        may_serve = getattr(self.kv_cache_manager, "_connector_may_serve", None)
+        return bool(
+            req.state_value == self._context_init_state_value
+            and req.is_first_context_chunk
+            and not getattr(req, "py_connector_allocation_reported", False)
+            and (may_serve is None or may_serve(req))
+        )
+
+    def _admission_deferrals(self, ctx_candidates: RequestList) -> set:
+        """Request ids held back this pass by two-phase admission (empty when off or bypassed)."""
+        self._admit_deferred = []
+        if self._admit_defer_passes <= 0:
+            return set()
+        if self._prefetch_target() is None:
+            if self._admit_defer_counts[0] == 0 and self._admit_defer_counts[1] == 0:
+                logger.warning(
+                    "TRTLLM_MOONCAKE_STORE_ADMIT_DEFER_PASSES is set but the store lookup prefetch is off "
+                    "(TRTLLM_MOONCAKE_STORE_LOOKUP_PREFETCH); two-phase admission stays off"
+                )
+            self._admit_defer_passes = 0
+            return set()
+        seen = self._admit_seen
+        candidate_ids = {req.py_request_id for req in ctx_candidates}
+        for request_id in [k for k in seen if k not in candidate_ids]:
+            del seen[request_id]
+        hold, other_work = [], False
+        for req in ctx_candidates:
+            if not self._admission_deferrable(req):
+                other_work = True
+                continue
+            count = seen.get(req.py_request_id, 0)
+            seen[req.py_request_id] = count + 1
+            if count < self._admit_defer_passes:
+                hold.append(req)
+            else:
+                other_work = True
+        if not hold:
+            return set()
+        if not other_work:
+            # Nothing else could run this pass: admit now rather than leave the step empty.
+            self._admit_defer_counts[1] += 1
+            return set()
+        self._admit_defer_counts[0] += len(hold)
+        self._admit_deferred = hold
+        return {req.py_request_id for req in hold}
+
+    def _note_admitted_after_deferral(self, scheduled_ctx: RequestList) -> None:
+        seen = self._admit_seen
+        for req in scheduled_ctx:
+            if seen.pop(req.py_request_id, 0) > self._admit_defer_passes:
+                self._admit_defer_counts[2] += 1
+        now = time.monotonic()
+        if now - self._admit_defer_log_at >= 60.0:
+            self._admit_defer_log_at = now
+            deferred, bypassed, admitted = self._admit_defer_counts
+            logger.info(
+                f"[admit-defer] two-phase admission ({self._admit_defer_passes} pass): deferred {deferred}, "
+                f"bypassed passes {bypassed}, admitted after deferral {admitted}"
+            )
+
+    def _prefetch_store_lookups(
+        self, ctx_candidates: RequestList, scheduled_ctx: RequestList
+    ) -> None:
+        """Hand the next first-chunk candidates this pass did not admit to the store's lookup prefetch.
+
+        Opt-in (``TRTLLM_MOONCAKE_STORE_LOOKUP_PREFETCH``, read by the store worker; a no-op otherwise). Queuing only:
+        the probes run on the worker's prefetch thread, rank-local, and change no scheduling decision.
+        """
+        worker = self._prefetch_target()
+        if worker is None:
+            return
+        deferred = list(self._admit_deferred)
+        limit = worker.lookup_prefetch_count + len(deferred)
+        admitted = {req.py_request_id for req in scheduled_ctx}
+        may_serve = getattr(self.kv_cache_manager, "_connector_may_serve", None)
+        picked = list(deferred)
+        deferred_ids = {req.py_request_id for req in deferred}
+        for req in ctx_candidates:
+            if req.py_request_id in deferred_ids:
+                continue
+            if len(picked) >= limit:
+                break
+            if (
+                req.py_request_id in admitted
+                or req.state_value != self._context_init_state_value
+                or not req.is_first_context_chunk
+                or getattr(req, "py_connector_allocation_reported", False)
+                or (may_serve is not None and not may_serve(req))
+            ):
+                continue
+            picked.append(req)
+        if picked:
+            worker.prefetch_lookups(picked, limit=limit)
+
     # ---- Context admission policies ----
 
     def _admissible_pending_ctx(
@@ -1692,9 +2512,15 @@ class KVCacheV2Scheduler(RequestScheduler):
     ) -> tuple[RequestList, bool]:
         """Pending requests phase 2 may try this pass, in the order to try them.
 
-        Returns the candidates, in ShortestPrefillFirstOrder when it is on and in
-        arrival order otherwise, and whether the prefill-decode interval held
-        context requests back.
+        Returns the candidates, in the shortest-prefill-first order when it is on
+        and in arrival order otherwise, and whether the prefill-decode interval
+        held context requests back.
+
+        With ``TRTLLM_PP_CTX_KEEP_STARTED=1`` every context request that has
+        started prefilling is tried before any first chunk, in the order the
+        other policies left them (``_started_prefills_first``), except that the
+        requests ``PassAgedShortestPrefillFirstOrder`` leads by its
+        ``max_age_passes`` or first-chunk bound stay in front.
         """
         interval = self._prefill_decode_interval
         if interval is not None and interval.withdraw_if_not_run(
@@ -1711,12 +2537,51 @@ class KVCacheV2Scheduler(RequestScheduler):
                 self.kv_cache_manager,
                 reorder=not defer,
             )
+        if self._keep_started_prefills:
+            bounded_leads = getattr(self._shortest_prefill_first, "bounded_leads", None)
+            leads = bounded_leads() if bounded_leads is not None else frozenset()
+            candidates = self._started_prefills_first(candidates, leads)
         if not defer:
             return candidates, False
         held = [r for r in candidates if r.state_value == self._context_init_state_value]
         if not held:
             return candidates, False
         return [r for r in candidates if r.state_value != self._context_init_state_value], True
+
+    def _started_prefills_first(
+        self, candidates: RequestList, leads: frozenset[int] = frozenset()
+    ) -> RequestList:
+        """Order the context requests that have started prefilling before the first chunks.
+
+        ``TRTLLM_PP_CTX_KEEP_STARTED=1`` only. A started prompt then takes the
+        chunk token budget before any first chunk does, so its chunks run back
+        to back, and first chunks get what the started prompts leave over.
+        Shortest prefill first would otherwise put every waiting prompt with
+        fewer uncached tokens than a long prompt has left ahead of it: under a
+        long admission queue the long prompt's prefill then stops for many
+        passes while its pages stay held, and more prompts are mid-prefill at
+        once.
+
+        *leads* are the ids shortest prefill first put in front by its
+        ``max_age_passes`` or first-chunk bound
+        (``PassAgedShortestPrefillFirstOrder.bounded_leads``): those context
+        requests, started or not, stay ahead of the others in their order, so
+        the bound those knobs set on the wait for a first token still holds.
+
+        Only the context requests move, and only relative to each other: the
+        led ones keep their order, then the started ones keep theirs, then the
+        first chunks keep theirs, and every other request keeps its position in
+        *candidates*.
+        """
+        context_value = self._context_init_state_value
+        context = [r for r in candidates if r.state_value == context_value]
+        led = [r for r in context if r.py_request_id in leads]
+        rest = [r for r in context if r.py_request_id not in leads]
+        started = [r for r in rest if not r.is_first_context_chunk]
+        if not started or len(started) == len(rest):
+            return candidates
+        reordered = iter(led + started + [r for r in rest if r.is_first_context_chunk])
+        return [next(reordered) if r.state_value == context_value else r for r in candidates]
 
     def _record_context_admission(
         self, scheduled_ctx: RequestList, has_generation: bool, deferred: bool
@@ -1727,13 +2592,20 @@ class KVCacheV2Scheduler(RequestScheduler):
         stats["deferred"] += int(deferred)
         stats["context"] += int(bool(scheduled_ctx))
         if stats["passes"] >= self._CONTEXT_ADMISSION_LOG_PASSES:
+            spf = self._shortest_prefill_first
+            first_chunk_aged = ""
+            if isinstance(spf, _PASS_AGED_ORDERS) and spf.first_chunk_max_wait_passes > 0:
+                first_chunk_aged = (
+                    f", {spf.take_first_chunk_aged_admissions()} first chunks admitted ahead after waiting "
+                    f"{spf.first_chunk_max_wait_passes} passes"
+                )
             logger.info(
                 f"[V2Scheduler] prefill-decode interval "
                 f"{self._prefill_decode_interval.interval}: over {stats['passes']} passes, "
                 f"{stats['context']} admitted context work, "
                 f"{stats['deferred']} held pending context back, "
                 f"{stats['withdrawn']} admissions withdrawn because the executor did not "
-                "run them"
+                "run them" + first_chunk_aged
             )
             stats.clear()
 
@@ -3416,7 +4288,8 @@ class KVCacheV2Scheduler(RequestScheduler):
             return ScheduleAction.SKIP, 0, scheduled_beam_width, req_it_end
 
         success = self._try_allocate_generation(req)
-        if not success and self._prepared_ahead:
+        # getattr: both are opt-in; stand-ins built without __init__ have neither.
+        if not success and getattr(self, "_prepared_ahead", None):
             # Caches prepared ahead of admission give their pages back before
             # any running request is evicted for them.
             self._release_prepared_ahead()
@@ -3426,7 +4299,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         # back before any started request is evicted for them.
         if (
             not success
-            and self._admission_lookahead is not None
+            and getattr(self, "_admission_lookahead", None) is not None
             and self._release_lookahead_admissions(keep=self._lookahead_reached)
         ):
             success = self._try_allocate_generation(req)

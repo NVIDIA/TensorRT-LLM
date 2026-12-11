@@ -128,3 +128,6 @@ l0_gb300_multi_gpus:
   - accuracy/test_llm_api_pytorch.py::TestQwen3_8_Flash_Next::test_bf16_tep4_cutlass
   - accuracy/test_llm_api_pytorch.py::TestQwen3_8_Flash_Next::test_fp8_adp4_mtp3_prefix_cache
   - accuracy/test_disaggregated_serving.py::TestQwen3_8_Flash_Next::test_fp8_nixl_python[no_reuse]
+  - disaggregated/test_disaggregated.py::test_disaggregated_kv_round_trip[ctxtp1_gentp1]
+  - disaggregated/test_disaggregated.py::test_disaggregated_kv_round_trip[ctxpp2_gentp2]
+  - disaggregated/test_disaggregated.py::test_disaggregated_kv_round_trip[ctxpp2_gentp2_adp]

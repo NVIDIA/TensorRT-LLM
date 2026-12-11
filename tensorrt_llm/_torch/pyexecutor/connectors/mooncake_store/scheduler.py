@@ -32,6 +32,8 @@ longest full-attention hit. Full-attention groups are saved block by block.
 """
 
 import os
+import time
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 
@@ -40,7 +42,13 @@ from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
 from tensorrt_llm.logger import logger
 from tensorrt_llm.runtime.kv_cache_manager_v2 import BAD_PAGE_INDEX
 
-from ..kv_cache_connector import KvCacheConnectorScheduler, PrefixLoad, RequestData, SchedulerOutput
+from ..kv_cache_connector import (
+    KvCacheConnectorScheduler,
+    PrefixLoad,
+    PromptTokenView,
+    RequestData,
+    SchedulerOutput,
+)
 from .config import MooncakeStoreConnectorConfig
 from .keys import BlockHashChain, ReuseScope
 from .metadata import (
@@ -53,7 +61,10 @@ from .metadata import (
 from .validation import validate_llm_args
 from .worker import (
     RESAVE_MIN_TOKENS_ENV,
+    SKIP_REUSED_REOFFER_CAP,
+    SKIP_REUSED_REOFFER_ENV,
     SYNC_LOAD_ENV,
+    WINDOW_ANCHOR_TOKENS_ENV,
     WINDOW_KEEP_ENV,
     MooncakeStoreConnectorWorker,
     resolve_local_worker,
@@ -65,6 +76,93 @@ __all__ = ["MooncakeStoreConnectorScheduler"]
 #: the full-attention blocks first). A lookup that lands between the two then finds the previous prompt end intact
 #: instead of full-attention blocks with no window.
 WINDOW_FIRST_ENV = "TRTLLM_MOONCAKE_STORE_WINDOW_FIRST"
+
+#: ``1`` (off by default): a lookup builds the request's hash chain from the int32 prompt array the executor kept on
+#: the request (`py_prompt_tokens_i32`, set when TRTLLM_CTX_TOKEN_ARRAY built it) instead of `request.get_tokens(0)`,
+#: which converts the whole prompt to a Python list on every lookup attempt. The array is used only while its length
+#: equals the request's token count (the prompt, nothing appended); otherwise the list path runs. Keys are identical:
+#: the chain hashes the same little-endian int64 token ids either way.
+HASH_FROM_ARRAY_ENV = "TRTLLM_MOONCAKE_STORE_HASH_FROM_ARRAY"
+_HASH_FROM_ARRAY = os.environ.get(HASH_FROM_ARRAY_ENV, "0") == "1"
+#: Logging only (default off; the ctx ruler renders turn it on): one `[MCLK]` line per store lookup on the leader, with
+#: the outcome (full / rewound / recovered / window_miss / fa_miss, or why no lookup ran), the full-attention and usable
+#: hit
+#: in blocks, the device-side start and prompt fingerprints. Joined with the client trace, it attributes every miss to
+#: its
+#: cause (never seen, window, retirement, eviction, failed save), folded in for the
+#: lookup diagnostics.
+MC_LOOKUP_LOG_ENV = "TRTLLM_MC_LOOKUP_LOG"
+_MC_LOOKUP_LOG = os.environ.get(MC_LOOKUP_LOG_ENV, "0") == "1"
+_MC_LOOKUP_FP: Dict[int, str] = {}
+_MC_LOOKUP_CALLS: Dict[int, int] = {}
+
+
+def _mc_lookup_log(request, num_tokens, num_computed_tokens, outcome, hit=0, fa=0, tpb=0) -> None:
+    """One `[MCLK]` line (see `MC_LOOKUP_LOG_ENV`). Prompt fingerprints (crc32 of the first 64 / 1024 / 8192 token ids)
+    are computed once per request, to tell whether two requests share a prefix at the token level."""
+    import array
+    import zlib
+
+    rid = int(request.request_id)
+    fp = _MC_LOOKUP_FP.get(rid)
+    if fp is None:
+        try:
+            toks = request.get_tokens(0)
+            fp = "/".join(
+                "%08x" % (zlib.crc32(array.array("q", toks[:n]).tobytes()) & 0xFFFFFFFF)
+                for n in (64, 1024, 8192)
+            )
+        except Exception as exc:  # noqa: BLE001 - logging only
+            fp = f"err:{type(exc).__name__}"
+        if len(_MC_LOOKUP_FP) > 200000:
+            _MC_LOOKUP_FP.clear()
+        _MC_LOOKUP_FP[rid] = fp
+    if len(_MC_LOOKUP_CALLS) > 200000:
+        _MC_LOOKUP_CALLS.clear()
+    _MC_LOOKUP_CALLS[rid] = _MC_LOOKUP_CALLS.get(rid, 0) + 1
+    logger.info(
+        f"[MCLK] req={rid} call={_MC_LOOKUP_CALLS[rid]} n={num_tokens} gpu={num_computed_tokens} outcome={outcome} "
+        f"hit={hit} fa={fa} tpb={tpb} fp={fp}"
+    )
+
+
+_hash_from_array_logged = False
+
+
+def _prompt_array(request: LlmRequest):
+    """The request's int32 prompt array when it still describes every token of the request, else None."""
+    global _hash_from_array_logged
+    tokens = getattr(request, "py_prompt_tokens_i32", None)
+    if tokens is None:
+        if not _hash_from_array_logged:
+            _hash_from_array_logged = True
+            logger.warning(
+                f"[HASH_FROM_ARRAY] {HASH_FROM_ARRAY_ENV}=1 but a request carries no int32 prompt "
+                "(TRTLLM_CTX_TOKEN_ARRAY off?); using get_tokens(0)"
+            )
+        return None
+    if len(tokens) != int(request.get_num_tokens(0)):
+        return None
+    if not _hash_from_array_logged:
+        _hash_from_array_logged = True
+        logger.info("[HASH_FROM_ARRAY] engaged: hash chains are built from the int32 prompt array")
+    return tokens
+
+
+#: ``1`` (off by default), with the KV cache session lease (TRTLLM_KV_SESSION_LEASE + _CONNECTOR): a request that took
+#: over a leased cache (`py_lease_adopted_tokens`, set by the KV cache manager on every rank) gets no store offer past
+#: the leased depth. Its state and hash chain are still built (its saves need them); the store probe, its allreduce and
+#: the followers' chains are skipped. The tail is computed instead of loaded. Without the knob the store is still asked
+#: for the blocks past the lease, and the leader counts what it offers ("store blocks beyond the lease").
+LEASE_SKIP_LOOKUP_ENV = "TRTLLM_KV_SESSION_LEASE_SKIP_STORE_LOOKUP"
+
+
+def lease_skip_lookup(request) -> bool:
+    """Whether *request*'s store lookup is skipped (TRTLLM_KV_SESSION_LEASE_SKIP_STORE_LOOKUP); rank-symmetric."""
+    return (
+        getattr(request, "py_lease_adopted_tokens", None) is not None
+        and os.environ.get(LEASE_SKIP_LOOKUP_ENV, "0") == "1"
+    )
 
 
 def _multimodal_item_digests(request: LlmRequest) -> Optional[Tuple[bytes, ...]]:
@@ -150,6 +248,7 @@ class _RequestState:
         "resume_block",
         "resaved",
         "store_held",
+        "last_anchor_block",
     )
 
     def __init__(self, chain: BlockHashChain, request: LlmRequest, prompt_blocks: int):
@@ -184,9 +283,41 @@ class _RequestState:
         self.resaved = False
         #: Block range [lo, hi) whose full-attention pages the last lookup found in the store (window retirement only).
         self.store_held: Tuple[int, int] = (0, 0)
+        #: The block the request's last window anchor ended at (TRTLLM_MOONCAKE_STORE_WINDOW_ANCHOR_TOKENS), 0 for none.
+        self.last_anchor_block = 0
+
+
+def _absorb_new_tokens(state: "_RequestState", new_tokens) -> None:
+    """Append a step's reported tokens to ``state.tokens`` and grow the hash chain over them.
+
+    TRTLLM_KV_CONNECTOR_TOKEN_ARRAY: a PromptTokenView continuing the tokens held so far (the first report, or the
+    same array further on) keeps ``state.tokens`` a view of the int32 prompt array and grows the chain with
+    ``extend_array``, which gives the chain ``extend`` gives the same tokens as a list; anything else materializes the
+    list, as before. Only ``len(state.tokens)`` and the chain read the tokens.
+    """
+    held = state.tokens
+    if isinstance(new_tokens, PromptTokenView) and (
+        (not isinstance(held, PromptTokenView) and len(held) == 0 and new_tokens.start == 0)
+        or (
+            isinstance(held, PromptTokenView)
+            and held.array is new_tokens.array
+            and held.end == new_tokens.start
+        )
+    ):
+        state.tokens = PromptTokenView(new_tokens.array, 0, new_tokens.end)
+        state.chain.extend_array(new_tokens.array[: new_tokens.end])
+        return
+    if isinstance(held, PromptTokenView):
+        held = state.tokens = held.tolist()
+    held.extend(new_tokens)
+    state.chain.extend(held)
 
 
 class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
+    #: TRTLLM_KV_CONNECTOR_TOKEN_ARRAY: build_connector_meta takes the prompt as int32 array views
+    #: (`_absorb_new_tokens`).
+    accepts_prompt_token_views = True
+
     """Chooses which pages the Mooncake pool serves and which it receives."""
 
     def __init__(self, llm_args: TorchLlmArgs):
@@ -214,11 +345,41 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
         self._async_loads = os.environ.get(SYNC_LOAD_ENV, "0") != "1"
         self._window_first = os.environ.get(WINDOW_FIRST_ENV, "1") != "0"
         self._resave_min_tokens = int(os.environ.get(RESAVE_MIN_TOKENS_ENV, "0"))
+        # Skip-reused re-offer (off at 0): block hash -> when the leader last listed it for a save or a load.
+        self._reoffer_window = float(os.environ.get(SKIP_REUSED_REOFFER_ENV, "0") or 0)
+        self._recent_blocks: "OrderedDict[bytes, float]" = OrderedDict()
+        self._reoffer_stats = [
+            0,
+            0,
+            0,
+        ]  # save lists with a re-offer, re-offered blocks considered, skipped
+        self._now = time.monotonic  # tests replace it
+        if self._reoffer_window > 0:
+            active = self._config.role.saves
+            logger.info(
+                f"mooncake-store SKIP_REUSED_REOFFER {'on' if active else 'inactive'} "
+                f"({SKIP_REUSED_REOFFER_ENV}={self._reoffer_window:g}): "
+                + (
+                    f"re-offered blocks (a device-cache prefix, the prompt-end re-listing with "
+                    f"{RESAVE_MIN_TOKENS_ENV}={self._resave_min_tokens}) are skipped when listed for a save or a load "
+                    f"within {self._reoffer_window:g} s (cap {SKIP_REUSED_REOFFER_CAP} blocks)"
+                    if active
+                    else "not a saving role; nothing is skipped"
+                )
+            )
+            if not active:
+                self._reoffer_window = 0.0
         # The last build's output and metadata, for `narrow_connector_meta`.
         self._last_output: Optional[SchedulerOutput] = None
         self._last_meta: Optional[MooncakeStoreMetadata] = None
         # Window retirement (off at 0, the default): report each saved prompt end and where it resumed from.
         self._window_keep = int(os.environ.get(WINDOW_KEEP_ENV, "0") or 0)
+        # SWA window anchors (off at 0, the default): window pages at chunk boundaries this many tokens apart.
+        self._window_anchor_tokens = int(os.environ.get(WINDOW_ANCHOR_TOKENS_ENV, "0") or 0)
+        self._window_anchors = [
+            0,
+            0,
+        ]  # anchors saved, window pages they listed (reported every 1000 anchors)
         self._requests: Dict[int, _RequestState] = {}
         self._worker: Optional[MooncakeStoreConnectorWorker] = None
 
@@ -270,6 +431,8 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
             asynchronously, with the request parked outside the batch meanwhile.
         """
         found = self._lookup(request, num_computed_tokens)
+        if getattr(request, "py_lease_adopted_tokens", None) is not None:
+            self._note_lease_lookup(found)
         if found is None:
             return 0, False
         state, first_block, hit_blocks, window_present_from = found
@@ -277,6 +440,28 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
         end = start + hit_blocks * self._tokens_per_block
         state.reservations[reservation_id] = _Reservation(start, end, window_present_from)
         return end - start, self._async_loads
+
+    def _lease_counters(self) -> Dict[str, int]:
+        st = self.__dict__.get("_lease_stats")
+        if st is None:
+            st = self.__dict__["_lease_stats"] = dict.fromkeys(
+                ("lookups", "skipped", "offered", "blocks"), 0
+            )
+        return st
+
+    def _note_lease_lookup(self, found) -> None:
+        """Count a lease-adopted request's lookup and the store blocks offered past its leased depth (leader)."""
+        st = self._lease_counters()
+        st["lookups"] += 1
+        if found is not None:
+            st["offered"] += 1
+            st["blocks"] += int(found[2])
+        if st["lookups"] in (1, 10, 100) or st["lookups"] % 500 == 0:
+            logger.info(
+                f"[SESSION_LEASE] mooncake-store lookups of lease-adopted requests: {st['lookups']}, skipped "
+                f"{st['skipped']}; store blocks beyond the lease: offered to {st['offered']}, {st['blocks']} blocks "
+                f"in all ({st['blocks'] / max(st['lookups'], 1):.1f} per lookup)"
+            )
 
     def release_prefix_reservation(
         self, request: LlmRequest, reservation_id: int, start: int, end: int
@@ -318,8 +503,36 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
             # since `build_connector_meta` skips requests it has no state for.
             return None
 
-        tokens = request.get_tokens(0)
-        state = self._state_for(request, tokens, scope)
+        state = None
+        num_tokens = None
+        if request.request_id not in self._requests:
+            # Lookup prefetch (TRTLLM_MOONCAKE_STORE_LOOKUP_PREFETCH): adopt the chain the prefetch thread built from
+            # this prompt instead of copying the prompt out of the request and hashing it again.
+            take = getattr(self._require_worker(), "take_prefetched_chain", None)
+            if take is not None and getattr(self._require_worker(), "lookup_prefetch_count", 0) > 0:
+                num_tokens = int(request.get_num_tokens(0))
+                chain = take(request.request_id, scope, num_tokens)
+                if chain is not None:
+                    state = _RequestState(chain, request, num_tokens // self._tokens_per_block)
+                    self._requests[request.request_id] = state
+        if state is None and request.request_id not in self._requests:
+            # Probe at enqueue (TRTLLM_MOONCAKE_STORE_PROBE_AT_ENQUEUE): adopt the chain its probe built.
+            worker = self._require_worker()
+            if getattr(worker, "probe_at_enqueue", False):
+                num_tokens = int(request.get_num_tokens(0))
+                chain = worker.take_enqueue_chain(request.request_id, scope, num_tokens)
+                if chain is not None:
+                    state = _RequestState(chain, request, num_tokens // self._tokens_per_block)
+                    self._requests[request.request_id] = state
+        if state is None:
+            prompt = _prompt_array(request) if _HASH_FROM_ARRAY else None
+            if prompt is not None:
+                num_tokens = len(prompt)
+                state = self._state_for(request, prompt, scope, from_array=True)
+            else:
+                tokens = request.get_tokens(0)
+                num_tokens = len(tokens)
+                state = self._state_for(request, tokens, scope)
         state.load_first_block = 0
         state.load_blocks = 0
         state.window_present_from = {}
@@ -328,33 +541,83 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
         if not self._config.role.loads:
             return None
 
+        if lease_skip_lookup(request):
+            # Session lease takeover: the state above is kept for the saves; no offer past the leased depth.
+            self._lease_counters()["skipped"] += 1
+            if _MC_LOOKUP_LOG:
+                _mc_lookup_log(request, num_tokens, num_computed_tokens, "lease_skip")
+            return None
+
         # A partial local match means the boundary block is half computed on
         # device. Overwriting it with a stored page would discard tokens the
         # runtime already counted, so only whole-block offers are made.
         if num_computed_tokens % self._tokens_per_block:
+            if _MC_LOOKUP_LOG:
+                _mc_lookup_log(request, num_tokens, num_computed_tokens, "partial_block")
             return None
 
         first_block = num_computed_tokens // self._tokens_per_block
         # Stop one token short of the prompt: the runtime still has to run a
         # forward pass for this request, and it cannot do that with nothing left
         # to compute.
-        last_block = (len(tokens) - 1) // self._tokens_per_block
+        last_block = (num_tokens - 1) // self._tokens_per_block
         candidates = state.chain.hashes[first_block:last_block]
         if not candidates:
+            if _MC_LOOKUP_LOG:
+                _mc_lookup_log(request, num_tokens, num_computed_tokens, "no_candidates")
             return None
 
         window_present_from: Dict[int, int] = {}
+        # Lease-bounded lookup reuse: the prompt's block 0 hash lets the worker reuse a run confirmed from a lower
+        # start.
+        anchor = (
+            {"anchor": state.chain.hashes[0]}
+            if getattr(self._require_worker(), "wants_lookup_anchor", False)
+            else {}
+        )
+        worker = self._require_worker()
+        cached = (
+            worker.cached_prefix_hit(request.request_id, first_block, num_tokens, scope)
+            if getattr(worker, "probe_at_enqueue", False)
+            else None
+        )
         if self._windowed_groups():
-            hit = self._require_worker().find_prefix_hit(
-                candidates, first_block, self._window_rewind_tokens
+            # Probe at enqueue: the agreed answer when there is one (every rank decides alike), else the lookup.
+            hit = (
+                cached
+                if cached is not None
+                else worker.find_prefix_hit(
+                    candidates, first_block, self._window_rewind_tokens, **anchor
+                )
             )
             hit_blocks = hit.blocks
             window_present_from = dict(hit.window_present_from)
             if self._window_keep > 0:
                 full = max(hit_blocks, int(getattr(hit, "full_blocks", 0) or 0))
                 state.store_held = (first_block, first_block + full)
+        elif cached is not None:
+            hit_blocks = cached.blocks
         else:
-            hit_blocks = self._require_worker().count_prefix_hit(candidates)
+            hit_blocks = worker.count_prefix_hit(
+                candidates, **(dict(anchor, first_block=first_block) if anchor else {})
+            )
+        if _MC_LOOKUP_LOG:
+            last = (
+                getattr(self._require_worker(), "_diag_last", None)
+                if self._windowed_groups()
+                else None
+            )
+            if last is None:
+                last = ("count", hit_blocks, hit_blocks)
+            _mc_lookup_log(
+                request,
+                num_tokens,
+                num_computed_tokens,
+                last[0],
+                hit_blocks,
+                last[1],
+                self._tokens_per_block,
+            )
         if hit_blocks == 0:
             return None
 
@@ -421,8 +684,7 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
                 # have a hash chain.
                 continue
 
-            state.tokens.extend(request_data.new_tokens)
-            state.chain.extend(state.tokens)
+            _absorb_new_tokens(state, request_data.new_tokens)
             self._record_pages(state, request_data)
             if state.resume_block is None:
                 # The first chunk starts where the local cache and the store left off. Unlike
@@ -545,10 +807,12 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
                 )
         # The store already has what it supplies, so none of it is written back.
         state.saved_upto = max(state.saved_upto, end)
+        if self._reoffer_window > 0 and transfers.pages:
+            self._note_recent(state, self._full_blocks(transfers.pages))
         return PrefixLoadTransfers(load.reservation_id, load.is_async, transfers)
 
     def _state_for(
-        self, request: LlmRequest, tokens: List[int], scope: ReuseScope
+        self, request: LlmRequest, tokens: List[int], scope: ReuseScope, from_array: bool = False
     ) -> _RequestState:
         state = self._requests.get(request.request_id)
         if state is None:
@@ -561,7 +825,10 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
             self._requests[request.request_id] = state
         # The lookup runs before the request is scheduled, so the chain has to
         # be ready before any scheduler output exists.
-        state.chain.extend(tokens)
+        if from_array:
+            state.chain.extend_array(tokens)
+        else:
+            state.chain.extend(tokens)
         return state
 
     def _record_pages(self, state: _RequestState, request_data: RequestData) -> None:
@@ -581,6 +848,49 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
         return min(len(state.chain.hashes), min(len(indices) for indices in state.pages.values()))
 
     def _loads_for(self, state: _RequestState, request_data: RequestData) -> RequestTransfers:
+        transfers = self._loads_for_inner(state, request_data)
+        if self._reoffer_window > 0 and transfers.pages:
+            self._note_recent(state, self._full_blocks(transfers.pages))
+        return transfers
+
+    def _full_blocks(self, pages) -> set:
+        """Block ordinals of the full-attention pages (a sliding window's pages say nothing about the full chain)."""
+        windowed = self._windowed_groups()
+        return {page.block_ordinal for page in pages if page.layer_group_id not in windowed}
+
+    def _note_recent(self, state: _RequestState, blocks) -> None:
+        """SKIP_REUSED_REOFFER_ENV: these blocks were listed for a save or a load now."""
+        now = self._now()
+        recent = self._recent_blocks
+        hashes = state.chain.hashes
+        for block in blocks:
+            if block is None or not 0 <= block < len(hashes):
+                continue
+            key = hashes[block]
+            if key in recent:
+                recent.move_to_end(key)
+            recent[key] = now
+        horizon = now - self._reoffer_window
+        while recent:
+            oldest_key = next(iter(recent))
+            if recent[oldest_key] >= horizon and len(recent) <= SKIP_REUSED_REOFFER_CAP:
+                break
+            recent.popitem(last=False)
+
+    def _recently_listed(self, block_hash, now: float) -> bool:
+        listed = self._recent_blocks.get(block_hash)
+        return listed is not None and now - listed <= self._reoffer_window
+
+    def reoffer_summary(self) -> str:
+        relists, considered, skipped = self._reoffer_stats
+        return (
+            f"mooncake-store SKIP_REUSED_REOFFER: save lists with a re-offer {relists}, "
+            f"re-offered blocks considered {considered}, "
+            f"skipped {skipped} ({100.0 * skipped / max(1, considered):.1f} %), recent map {len(self._recent_blocks)} "
+            f"blocks, window {self._reoffer_window:g} s"
+        )
+
+    def _loads_for_inner(self, state: _RequestState, request_data: RequestData) -> RequestTransfers:
         transfers = RequestTransfers(request_data.request_id)
         if state.load_blocks:
             windowed = self._windowed_groups()
@@ -606,6 +916,7 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
             limit = min(limit, state.prompt_blocks)
         request = state.request
         chunk_size = getattr(request, "context_chunk_size", None)
+        completed = None
         if getattr(request, "is_context_init_state", False) and chunk_size is not None:
             # The cache allocates a little past the chunk (a drafter's extra KV tokens), so a page can exist for a
             # block only the next chunk computes. Save just the blocks this forward completes.
@@ -615,6 +926,10 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
         if save_window and self._window_first:
             self._append_window_pages(state, transfers, windowed)
         first = state.saved_upto
+        # SKIP_REUSED_REOFFER_ENV: blocks below `reoffer_end` are a re-offer, not this request's new work: the prefix
+        # it took from the device cache or the store (below `resume_block`; with no store hit `saved_upto` stays 0,
+        # so the first save lists that prefix again) and, at a re-listing, the blocks its earlier chunks listed.
+        reoffer_end = state.resume_block or 0
         if self._resave_min_tokens and not state.resaved and self._finishes_prompt(state):
             computed = len(state.tokens) - (state.resume_block or 0) * self._tokens_per_block
             if computed >= self._resave_min_tokens:
@@ -622,8 +937,15 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
                 # evict the head of the chain before the conversation's next turn arrives. Listing the whole prompt
                 # once more makes `_put` refresh what the pool still holds and rewrite what it evicted, from pages
                 # this request still holds.
+                reoffer_end = max(reoffer_end, first)
                 first = 0
                 state.resaved = True
+        skip_recent = self._reoffer_window > 0 and reoffer_end > first
+        if skip_recent:
+            now = self._now()
+            self._reoffer_stats[0] += 1
+            hashes = state.chain.hashes
+        listed_from = len(transfers.pages)
         held_lo, held_hi = state.store_held
         for block in range(first, limit):
             if held_lo <= block < held_hi:
@@ -633,13 +955,69 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
                 # such a block onto its existing page at commit, freeing the page this request computed while the
                 # save thread still has to read it.
                 continue
+            if skip_recent and block < reoffer_end:
+                self._reoffer_stats[1] += 1
+                if self._recently_listed(hashes[block], now):
+                    self._reoffer_stats[2] += 1
+                    continue
             self._append_pages(state, transfers, block, skip=windowed)
         state.saved_upto = max(state.saved_upto, limit)
+        if self._reoffer_window > 0 and len(transfers.pages) > listed_from:
+            self._note_recent(state, self._full_blocks(transfers.pages[listed_from:]))
+        if skip_recent and self._reoffer_stats[0] % 1000 == 0:
+            logger.info(self.reoffer_summary())
+        if (
+            self._window_anchor_tokens > 0
+            and windowed
+            and not save_window
+            and completed is not None
+        ):
+            self._maybe_anchor(state, transfers, windowed, completed, limit)
         if save_window:
             if not self._window_first:
                 self._append_window_pages(state, transfers, windowed)
             state.saved_window = True
         return transfers
+
+    def _maybe_anchor(
+        self,
+        state: _RequestState,
+        transfers: RequestTransfers,
+        windowed: Tuple[int, ...],
+        completed: int,
+        limit: int,
+    ) -> None:
+        """TRTLLM_MOONCAKE_STORE_WINDOW_ANCHOR_TOKENS: save the window this (non-final) chunk ends with.
+
+        Only at a block-aligned chunk end whose full-attention blocks are all stored or saved by now (``limit``), and
+        at least the anchor spacing past the request's resume point or its previous anchor.
+        """
+        tokens_per_block = self._tokens_per_block
+        if completed % tokens_per_block:
+            return
+        end_block = completed // tokens_per_block
+        if end_block > min(limit, len(state.chain.hashes)):
+            # Some of the chunk's full-attention blocks are not saved (prompt-blocks-only, unaddressable): no anchor.
+            return
+        since = max(state.last_anchor_block, state.resume_block or 0)
+        if (
+            end_block <= since
+            or (end_block - since) * tokens_per_block < self._window_anchor_tokens
+        ):
+            return
+        listed = self._append_window_pages(
+            state, transfers, windowed, end_block=end_block, history_tokens=completed
+        )
+        if not listed:
+            return
+        state.last_anchor_block = end_block
+        self._window_anchors[0] += 1
+        self._window_anchors[1] += listed
+        if self._window_anchors[0] % 1000 == 0:
+            logger.info(
+                f"mooncake-store window anchors: {self._window_anchors[0]} saved, "
+                f"{self._window_anchors[1]} window pages listed"
+            )
 
     def _retire_for(
         self, state: _RequestState, request_data: RequestData
@@ -684,8 +1062,13 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
         return bool(request.is_context_init_state and request.is_last_context_chunk)
 
     def _append_window_pages(
-        self, state: _RequestState, transfers: RequestTransfers, windowed: Tuple[int, ...]
-    ) -> None:
+        self,
+        state: _RequestState,
+        transfers: RequestTransfers,
+        windowed: Tuple[int, ...],
+        end_block: Optional[int] = None,
+        history_tokens: Optional[int] = None,
+    ) -> int:
         """Add the window pages a later turn resumes from: the ones this prompt ends with.
 
         Only the blocks the window still reads at the prompt's end. The commit
@@ -699,7 +1082,12 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
         tokens_per_block = self._tokens_per_block
         chunk_start = int(state.request.context_current_position)
         prompt_end = min(len(state.tokens) // tokens_per_block, len(state.chain.hashes))
+        if end_block is not None:
+            # A window anchor (TRTLLM_MOONCAKE_STORE_WINDOW_ANCHOR_TOKENS): the window a chunk ends with, at a block-
+            # aligned chunk end, as a prompt ending there would save it.
+            prompt_end = min(prompt_end, end_block)
         earliest_resume = prompt_end * tokens_per_block
+        listed = 0
         for layer_group_id in windowed:
             indices = state.pages.get(layer_group_id, [])
             sinks = worker.sink_blocks(layer_group_id)
@@ -711,7 +1099,9 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
             # (H + 1 - W) // tokens_per_block). That page may be recycled before
             # the save thread reads it, so it is not saved; such a prompt end then
             # resolves through the fallback at an earlier one.
-            _, released_from = worker.stale_blocks(layer_group_id, len(state.tokens))
+            _, released_from = worker.stale_blocks(
+                layer_group_id, len(state.tokens) if history_tokens is None else history_tokens
+            )
             first = max(needed_from, released_from, held_from, sinks)
             for block in (*range(min(sinks, prompt_end)), *range(first, prompt_end)):
                 page_index = indices[block] if block < len(indices) else BAD_PAGE_INDEX
@@ -720,6 +1110,8 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
                 transfers.pages.append(
                     PageTransfer(state.chain.hashes[block], layer_group_id, page_index, block)
                 )
+                listed += 1
+        return listed
 
     def _append_window_loads(
         self, state: _RequestState, transfers: RequestTransfers, windowed: Tuple[int, ...]

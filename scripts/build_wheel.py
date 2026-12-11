@@ -1013,6 +1013,9 @@ def main(*,
         "tensorrt_llm", "th_common", "bindings", "deep_ep", "deep_gemm",
         "pg_utils", "flash_mla"
     ]
+    if not on_windows:
+        targets.append("mooncake_store_worker")
+        targets.append("tensorrt_llm_kv_round_trip_return")
     build_nccl_extensions_enabled = has_sm90_or_newer(cuda_architectures)
     if build_nccl_extensions_enabled:
         targets.append("nccl_extensions_wheel")
@@ -1401,6 +1404,12 @@ def main(*,
             lib_dir / "libdecoder_attention_1.so")
         install_file(build_dir / "tensorrt_llm/runtime/utils/libpg_utils.so",
                      lib_dir / "libpg_utils.so")
+        # KV round trip return path engine, opened by
+        # tensorrt_llm/_torch/disaggregation/native/kv_round_trip/return_path_native.py.
+        install_file(
+            build_dir /
+            "tensorrt_llm/executor/cache_transmission/kv_round_trip_return/libtensorrt_llm_kv_round_trip_return.so",
+            lib_dir / "libtensorrt_llm_kv_round_trip_return.so")
 
     # deep_ep/deep_gemm are synced in place below (sync_tree removes stale
     # entries); deep_ep is deleted explicitly when this build does not
@@ -1427,6 +1436,10 @@ def main(*,
     binding_lib_dir = get_binding_lib("nanobind", "bindings")
     binding_lib_file_name = binding_lib_dir.name
     install_file(binding_lib_dir, pkg_dir)
+    if not on_windows:
+        install_file(
+            get_binding_lib("mooncake_store_worker", "mooncake_store_worker"),
+            pkg_dir)
 
     with (build_dir / "tensorrt_llm" / "deep_ep" /
           "cuda_architectures.txt").open() as f:

@@ -16,7 +16,8 @@
 
 The check runs on the rank once the drafter's AUTO is resolved, so an AUTO
 that lands on VANILLA is refused too, with the reason TRTLLM was unavailable.
-Other checkpoints keep every backend.
+Other checkpoints keep every backend. An opt-in environment variable admits the
+VANILLA drafter, with a warning, but never VANILLA target attention.
 """
 
 import json
@@ -24,11 +25,31 @@ from types import SimpleNamespace
 
 import pytest
 
-from tensorrt_llm._torch.pyexecutor.py_executor_creator import _reject_musespark_vanilla_attention
+from tensorrt_llm._torch.pyexecutor import py_executor_creator
+from tensorrt_llm._torch.pyexecutor.py_executor_creator import (
+    ALLOW_MUSESPARK_VANILLA_DFLASH_DRAFTER_ENV_VAR,
+    _reject_musespark_vanilla_attention,
+)
 from tensorrt_llm._torch.speculative import dflash_attention
 from tensorrt_llm.llmapi import DFlashDecodingConfig
 
 pytestmark = pytest.mark.cpu_only
+
+
+@pytest.fixture(autouse=True)
+def _escape_unset(monkeypatch):
+    monkeypatch.delenv(ALLOW_MUSESPARK_VANILLA_DFLASH_DRAFTER_ENV_VAR, raising=False)
+
+
+@pytest.fixture
+def warnings(monkeypatch):
+    seen = []
+    monkeypatch.setattr(
+        py_executor_creator.logger,
+        "warning_once",
+        lambda message, **kwargs: seen.append((message, kwargs)),
+    )
+    return seen
 
 
 @pytest.fixture(params=["muse_spark", "musespark_open_omni"])
@@ -86,3 +107,45 @@ def test_other_checkpoints_keep_vanilla(other_dir, tmp_path):
     missing = tmp_path / "no_config"
     missing.mkdir()
     _reject_musespark_vanilla_attention("VANILLA", _dflash("VANILLA"), str(missing), "VANILLA")
+
+
+def test_escape_set_to_anything_but_one_still_refuses(muse_dir, monkeypatch, warnings):
+    for value in ("0", "", "true"):
+        monkeypatch.setenv(ALLOW_MUSESPARK_VANILLA_DFLASH_DRAFTER_ENV_VAR, value)
+        with pytest.raises(ValueError, match="VANILLA DFlash drafter"):
+            _reject_musespark_vanilla_attention("TRTLLM", _dflash("VANILLA"), muse_dir, "VANILLA")
+    assert warnings == []
+
+
+@pytest.mark.parametrize("requested", ["VANILLA", "AUTO"])
+def test_escape_admits_a_vanilla_drafter_with_one_warning(
+    muse_dir, monkeypatch, warnings, requested
+):
+    monkeypatch.setenv(ALLOW_MUSESPARK_VANILLA_DFLASH_DRAFTER_ENV_VAR, "1")
+    monkeypatch.setattr(
+        dflash_attention, "dflash_trtllm_gen_unavailability_reason", lambda: "requires SM100"
+    )
+    _reject_musespark_vanilla_attention("TRTLLM", _dflash("VANILLA"), muse_dir, requested)
+    assert len(warnings) == 1
+    message, kwargs = warnings[0]
+    assert kwargs.get("key") == "musespark_vanilla_dflash_drafter"
+    assert ALLOW_MUSESPARK_VANILLA_DFLASH_DRAFTER_ENV_VAR in message
+    assert "private arena" in message
+    assert "prefix-cache hits" in message
+    assert "disaggregated context transfers" in message
+
+
+def test_escape_keeps_refusing_vanilla_target_attention(muse_dir, monkeypatch, warnings):
+    monkeypatch.setenv(ALLOW_MUSESPARK_VANILLA_DFLASH_DRAFTER_ENV_VAR, "1")
+    with pytest.raises(ValueError, match="VANILLA target attention"):
+        _reject_musespark_vanilla_attention("VANILLA", _dflash("VANILLA"), muse_dir, "VANILLA")
+    with pytest.raises(ValueError, match="VANILLA target attention"):
+        _reject_musespark_vanilla_attention("VANILLA", None, muse_dir, None)
+    assert warnings == []
+
+
+def test_escape_is_silent_for_paged_drafters(muse_dir, monkeypatch, warnings):
+    monkeypatch.setenv(ALLOW_MUSESPARK_VANILLA_DFLASH_DRAFTER_ENV_VAR, "1")
+    _reject_musespark_vanilla_attention("TRTLLM", _dflash("TRTLLM"), muse_dir, "TRTLLM")
+    _reject_musespark_vanilla_attention("TRTLLM", None, muse_dir, None)
+    assert warnings == []

@@ -94,7 +94,7 @@ class DisaggPPTerminationHandler:
 
 
 class LaggedDisaggPPTerminationHandler:
-    """Termination agreement of the lagged PP disagg consensus (no vote ring).
+    """Termination agreement of ``TLLM_PP_DISAGG_LAGGED_CONSENSUS=1`` (no vote ring).
 
     Same contract as ``DisaggPPTerminationHandler``: a request is freed on every
     PP rank in the same iteration, once every rank has queued it. The vote

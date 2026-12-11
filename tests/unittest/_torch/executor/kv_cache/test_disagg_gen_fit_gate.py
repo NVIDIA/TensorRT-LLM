@@ -165,7 +165,7 @@ def test_refusal_math_at_served_geometry():
     assert need[0] == 65 and need[1] == 4_688
     limit_full = math.floor(0.99 * FULL_PAGES)
 
-    # The default 0.95 gate would refuse this pool (util about 0.98 before the request); the fit
+    # Today's 0.95 gate would refuse this pool (util about 0.98 before the request); the fit
     # gate admits as long as the request itself fits under U_hi.
     used = [3_000, limit_full - need[1]]
     decision = gate.decide(used, need, total)
@@ -236,7 +236,7 @@ def test_decide_requires_matching_group_counts():
 
 def test_oversize_request_is_left_to_resume_gate():
     """A request needing more than U_hi of a group alone can never pass the fit check;
-    the gate lets it through to the resume gate and the allocation (the default behaviour) so a
+    the gate lets it through to the resume gate and the allocation (today's behaviour) so a
     FIFO-blocked pass cannot wait on it forever."""
     gate = DisaggGenFitGate(0.9, log_every_passes=0)
     decision = gate.decide([0, 0], [1, 95], [100, 100])
@@ -247,7 +247,7 @@ def test_oversize_request_is_left_to_resume_gate():
     assert gate.stats["fit_admitted"] == 0
     gate.note_admitted(4)
     assert gate.stats["fit_admitted"] == 1 and gate.stats["oversize_admitted"] == 1
-    # Oversize admissions do not move the utilization counters (they are the default path).
+    # Oversize admissions do not move the utilization counters (they are today's path).
     assert gate.max_util_after_admit == 0.0
 
 
@@ -615,7 +615,7 @@ def test_prepare_disagg_gen_init_refuses_before_creating_a_cache(gate_on):
         manager.prepare_context_cache.assert_not_called()
         assert gate.stats["fit_refused"] == 1
     else:
-        # Off: the default path, no pool statistics read.
+        # Off: today's path, no pool statistics read.
         manager.prepare_context_cache.assert_called_once_with(req)
         manager._get_storage_statistics.assert_not_called()
         manager._disagg_gen_init_page_demand.assert_not_called()

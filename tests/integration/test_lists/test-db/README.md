@@ -7,7 +7,7 @@ This folder contains test definition which is consumed by `trt-test-db` tool bas
 Install `trt-test-db` using the following command:
 
 ```bash
-pip3 install --extra-index-url https://urm.nvidia.com/artifactory/api/pypi/sw-tensorrt-pypi/simple --ignore-installed trt-test-db==1.8.5+bc6df7
+pip3 install --extra-index-url https://artifactory.nvidia.com/artifactory/api/pypi/sw-tensorrt-llm-pypi-local/simple --ignore-installed trt-test-db==1.8.5+bc6df7
 ```
 
 ## Test Definition

@@ -45,6 +45,12 @@ std::optional<int32_t> getEnvXqaBlocksPerSequence();
 // Whether use tileSizeKv64 for multiCtasKvMode of trtllm-gen kernels.
 bool getEnvUseTileSizeKv64ForTrtllmGen();
 
+// TRTLLM_GEN_XQA_DECODE_SM_SCALE: the factor k by which the SM count reported to the trtllm-gen generation
+// FMHA of the XQA dispatcher is multiplied for full-attention decode launches, so that each sequence's KV is
+// split over about k times more CTAs. Unset, empty, "0" or "1" keeps the real SM count (returns 1); "auto"
+// picks k per launch (returns -1); an integer k >= 2 fixes it (returns k).
+int getEnvTrtllmGenXqaDecodeSmScale();
+
 // Whether trtllm-gen context FMHA uses the static tile scheduler instead of the persistent one.
 bool getEnvUseStaticTileSchedulerForTrtllmGenContextFmha();
 

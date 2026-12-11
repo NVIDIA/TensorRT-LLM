@@ -54,7 +54,7 @@ _PACKAGE = "_mso_pp_dflash_under_test"
 
 NUM_LAYERS, HIDDEN, VOCAB = 62, 16, 32
 TARGET_LAYERS = (1, 16, 30, 44, 59)
-SPLIT_15_16_16_15 = [15, 16, 16, 15]
+DELIVERY = [15, 16, 16, 15]
 MAX_ROWS = 12
 DTYPE = torch.bfloat16
 
@@ -276,7 +276,9 @@ def _load():
         resolved_mode=lambda cls: _Mode.AUTO,
         resolved_facts=lambda cls: None,
     )
-    pp_buffered = _module("pp_buffered", TENSOR_ALIGN=256)
+    pp_buffered = _module(
+        "pp_buffered", TENSOR_ALIGN=256, PP_P2P_BUFFERED_SLOT_MB_ENV="TLLM_PP_P2P_BUFFERED_SLOT_MB"
+    )
     stubs = {
         "tensorrt_llm._torch._experimental.modeling_v2._router_index": router_index,
         "tensorrt_llm._torch.distributed": _module(
@@ -405,8 +407,13 @@ class _SpecMetadata:
         ]
 
 
+# The built-in metadata class ``tap.refusal`` compares with when a carry does not name one (a
+# carry ``install`` builds), so that the suite also runs with TRTLLM_PP_DFLASH_DIRECT_TAP=1.
+sys.modules["tensorrt_llm._torch.speculative.dflash"].DFlashSpecMetadata = _SpecMetadata
+
+
 class _Mapping:
-    def __init__(self, stage: int, pp_size: int = 4, partition=SPLIT_15_16_16_15) -> None:
+    def __init__(self, stage: int, pp_size: int = 4, partition=DELIVERY) -> None:
         self.pp_rank = stage
         self.pp_size = pp_size
         self.tp_size = 1
@@ -434,7 +441,7 @@ def _spec(decoding="DFlash", backend="TRTLLM", layers=TARGET_LAYERS, draft_len=7
     )
 
 
-def _config(stage=0, spec=None, partition=SPLIT_15_16_16_15, max_num_tokens=8192):
+def _config(stage=0, spec=None, partition=DELIVERY, max_num_tokens=8192):
     pretrained = types.SimpleNamespace(
         num_hidden_layers=NUM_LAYERS,
         every_n_layers_nope=4,
@@ -560,7 +567,7 @@ def test_deployment_arena():
 # --------------------------------------------------------------------------
 # The context-step stage forward over four stages
 # --------------------------------------------------------------------------
-def _core(stage: int, partition=SPLIT_15_16_16_15) -> _BuiltinModel:
+def _core(stage: int, partition=DELIVERY) -> _BuiltinModel:
     mapping = _Mapping(stage, partition=partition)
     ranges = _STAGES.stage_ranges(NUM_LAYERS, 4, partition)
     layers = nn.ModuleList(_StubLayer(i) for i in range(NUM_LAYERS))
@@ -569,12 +576,12 @@ def _core(stage: int, partition=SPLIT_15_16_16_15) -> _BuiltinModel:
     return _BuiltinModel(ranges[stage], layers, pretrained, mapping)
 
 
-def _route(partition=SPLIT_15_16_16_15, layers=TARGET_LAYERS):
+def _route(partition=DELIVERY, layers=TARGET_LAYERS):
     ranges = _STAGES.stage_ranges(NUM_LAYERS, 4, partition)
     return ROUTE.capture_route(layers, ranges, HIDDEN)
 
 
-def _run_chain(rows: int, partition=SPLIT_15_16_16_15, layers=TARGET_LAYERS, metadata=True):
+def _run_chain(rows: int, partition=DELIVERY, layers=TARGET_LAYERS, metadata=True):
     """The four stages of one context step, one after another; returns each stage's
     metadata and output and, per sending stage, the residual dumps of its own layers."""
     route = _route(partition, layers)
@@ -786,25 +793,17 @@ def test_a_refused_drafter_stage_is_logged_with_the_built_in_opt_in(monkeypatch)
     assert not [message for level, message in LOG.records if level == "error"]
 
 
-def test_shell_warns_of_a_ring_too_small(monkeypatch):
+def test_shell_refuses_a_ring_too_small(monkeypatch):
     """At hidden 16 and 8192 tokens the boundary into the last stage is 1.75 MiB: residual
-    512 KiB, attention input 256 KiB and four captures of 256 KiB. Such steps go through
-    NCCL; the shells are still built, with one warning."""
+    512 KiB, attention input 256 KiB and four captures of 256 KiB."""
     ring = types.SimpleNamespace(slot_bytes=1 << 20, send_on_ring=True, recv_on_ring=True)
     communicator = sys.modules["tensorrt_llm._torch.distributed.communicator"]
     monkeypatch.setattr(communicator, "pp_comm_buffered", lambda: True)
     monkeypatch.setattr(communicator, "_pp_comm", ring)
-
-    def ring_warnings():
-        return [m for level, m in LOG.records if level == "warning" and "go through NCCL" in m]
-
-    LOG.records.clear()
-    assert len(_shells(_spec(), monkeypatch)) == 4
-    assert ring_warnings() and "takes up to 2 MiB" in ring_warnings()[0]
+    with pytest.raises(ValueError, match="TLLM_PP_P2P_BUFFERED_SLOT_MB=2 "):
+        _shells(_spec(), monkeypatch)
     ring.slot_bytes = 2 << 20
-    LOG.records.clear()
     assert len(_shells(_spec(), monkeypatch)) == 4
-    assert not ring_warnings()
 
 
 def test_shell_refuses_a_last_stage_without_a_dflash_worker(monkeypatch):
@@ -1317,7 +1316,7 @@ def _window_carry(route, stage):
 def _run_window_chain(lengths, starts, keep_from, layers=TARGET_LAYERS):
     """The four stages of one context step with the step planned first on every stage (the
     shell's forward); returns the route, each stage's carry, metadata and own-layer dumps."""
-    route = _route(SPLIT_15_16_16_15, layers)
+    route = _route(DELIVERY, layers)
     TRANSPORT.queues.clear()
     TRANSPORT.sent.clear()
     rows = sum(lengths)
@@ -1823,3 +1822,371 @@ def test_window_write_takes_the_one_launch_store_unless_it_is_refused(monkeypatc
 def test_install_hands_the_carry_to_the_last_stage_worker(monkeypatch):
     shells = _shells(_spec(), monkeypatch)
     assert shells[3].llm.spec_worker._capture_carry is shells[3].llm.model._capture_carry
+
+
+# --------------------------------------------------------------------------
+# Opt-in: direct capture taps and the packed capture carry
+# --------------------------------------------------------------------------
+TAP = sys.modules[f"{_PACKAGE}.kernels.dflash_context.tap"]
+
+
+class _CountingSpecMetadata(_SpecMetadata):
+    """``_SpecMetadata`` whose class tap counts its calls (the built-in path)."""
+
+    calls = 0
+    residuals: list = []
+
+    def maybe_capture_hidden_states(self, layer_id, hidden_states, residual=None) -> None:
+        _CountingSpecMetadata.calls += 1
+        _CountingSpecMetadata.residuals.append(residual)
+        super().maybe_capture_hidden_states(layer_id, hidden_states, residual)
+
+
+def _option_carry(route, stage, *, window=False, sent_owned=None, **options):
+    carry = CARRY.CaptureCarry(
+        route,
+        stage,
+        send=TRANSPORT.send,
+        recv=TRANSPORT.recv,
+        raw_send=TRANSPORT.send if window else None,
+        raw_recv=TRANSPORT.recv if window else None,
+        eager_break=(lambda fn: fn) if window else None,
+        raw_send_owned=None
+        if sent_owned is None
+        else (lambda tensors, owned: (sent_owned.append(list(owned)), TRANSPORT.send(tensors))),
+        **options,
+    )
+    carry.tap_builtin = _CountingSpecMetadata
+    return carry
+
+
+def _run_option_chain(rows, meta_cls=_CountingSpecMetadata, **options):
+    """``_run_chain`` (every row, no window) with carries built with ``options``."""
+    route = _route()
+    TRANSPORT.queues.clear()
+    TRANSPORT.sent.clear()
+    input_ids = torch.arange(rows) % VOCAB
+    carries, metas = [], []
+    for stage in range(4):
+        TRANSPORT.stage = stage
+        carry = _option_carry(route, stage, **options)
+        meta = meta_cls(TARGET_LAYERS)
+        carry.forward_stage(_core(stage), None, input_ids, None, None, spec_metadata=meta)
+        carries.append(carry)
+        metas.append(meta)
+    return route, carries, metas
+
+
+def _run_option_window_chain(lengths, starts, keep_from, sent_owned=None, **options):
+    """``_run_window_chain`` with carries built with ``options``; returns the carries and
+    metadata, and each stage's message as the transport saw it."""
+    route = _route()
+    TRANSPORT.queues.clear()
+    TRANSPORT.sent.clear()
+    rows = sum(lengths)
+    input_ids = torch.arange(rows) % VOCAB
+    carries, metas = [], []
+    for stage in range(4):
+        TRANSPORT.stage = stage
+        carry = _option_carry(route, stage, window=True, sent_owned=sent_owned, **options)
+        meta = _window_meta(lengths, starts, keep_from)
+        meta.__class__ = _CountingSpecMetadata
+        carry.plan_step(_window_attn(lengths), meta)
+        carry.forward_stage(_core(stage), None, input_ids, None, None, spec_metadata=meta)
+        carries.append(carry)
+        metas.append(meta)
+    assert all(not queue for queue in TRANSPORT.queues.values()), "a message was not received"
+    sent = {stage: list(TRANSPORT.sent[stage]) for stage in range(3)}
+    return route, carries, metas, sent
+
+
+def _bits(tensor: torch.Tensor) -> torch.Tensor:
+    return tensor.contiguous().view(torch.int16)
+
+
+def test_switches_read_only_the_exact_value_one():
+    for env, read in (
+        (TAP.DIRECT_TAP_ENV, TAP.direct_tap_enabled),
+        (CARRY.PACKED_CARRY_ENV, CARRY.packed_carry_enabled),
+    ):
+        assert not read({})
+        assert not read({env: "0"}) and not read({env: "true"}) and not read({env: ""})
+        assert read({env: "1"}) and read({env: " 1 "})
+
+
+def test_direct_conversion_is_the_cast_and_copy_bit_for_bit():
+    """``copy_`` of FP32 into a BF16 column view stores what ``.to(bfloat16)`` then a copy store:
+    ties to even, subnormals, infinities, NaN, signed zero, and random values."""
+    special = torch.tensor(
+        [
+            0.0,
+            -0.0,
+            1.0,
+            -1.0,
+            1.00390625,
+            1.01171875,
+            3.0e-39,
+            -1.0e-40,
+            3.4e38,
+            float("inf"),
+            -float("inf"),
+            float("nan"),
+            65504.0,
+            1e-8,
+            -2.5e-3,
+        ],
+        dtype=torch.float32,
+    )
+    generator = torch.Generator().manual_seed(7)
+    values = torch.cat([special, torch.randn(4096, generator=generator) * 1e3])
+    rows = values.numel() // HIDDEN
+    source = values[: rows * HIDDEN].view(rows, HIDDEN)
+    reference = torch.zeros((rows + 2, 3 * HIDDEN), dtype=DTYPE)
+    reference[:rows, HIDDEN : 2 * HIDDEN].copy_(source.to(DTYPE).contiguous())
+    direct = torch.zeros_like(reference)
+    meta = types.SimpleNamespace(
+        captured_hidden_states=direct, _layer_to_idx={30: 1}, hidden_size=HIDDEN
+    )
+    TAP.direct_capture(meta, 30, source)
+    assert torch.equal(_bits(direct), _bits(reference))
+
+
+@pytest.mark.parametrize("rows", [1, 7, MAX_ROWS])
+def test_direct_taps_store_the_builtin_taps_bytes(rows):
+    _CountingSpecMetadata.calls = 0
+    _, _, builtin = _run_option_chain(rows)
+    builtin_calls = _CountingSpecMetadata.calls
+    assert builtin_calls > 0
+    builtin_sent = {stage: list(TRANSPORT.sent[stage]) for stage in range(3)}
+    _CountingSpecMetadata.calls = 0
+    LOG.records.clear()
+    _, carries, direct = _run_option_chain(rows, direct_tap=True)
+    # Every capture ran the direct tap; the class tap ran for no layer.
+    assert _CountingSpecMetadata.calls == 0
+    assert all(carry.tap_refusal is None for carry in carries)
+    # Each stage logs its decision once.
+    assert [message for _, message in LOG.records if "direct taps" in message] == [
+        f"DFlash captures on stage {stage}: direct taps run" for stage in range(4)
+    ]
+    for stage in range(4):
+        assert torch.equal(
+            _bits(direct[stage].captured_hidden_states),
+            _bits(builtin[stage].captured_hidden_states),
+        ), stage
+        # The instance tap is gone after the forward: the class method again.
+        assert "maybe_capture_hidden_states" not in vars(direct[stage])
+    # The direct taps change no message.
+    assert {stage: TRANSPORT.sent[stage] for stage in range(3)} == builtin_sent
+
+
+def test_direct_taps_keep_a_metadata_class_with_its_own_tap():
+    class _OwnTap(_CountingSpecMetadata):
+        def maybe_capture_hidden_states(self, layer_id, hidden_states, residual=None) -> None:
+            super().maybe_capture_hidden_states(layer_id, hidden_states, residual)
+
+    _CountingSpecMetadata.calls = 0
+    LOG.records.clear()
+    _, carries, metas = _run_option_chain(5, meta_cls=_OwnTap, direct_tap=True)
+    # The class tap runs after every layer of every stage, as the built-in layer calls it.
+    assert _CountingSpecMetadata.calls == NUM_LAYERS
+    assert all("has its own maybe_capture_hidden_states" in c.tap_refusal for c in carries)
+    # The refusal is not silent: each stage warns once, with the reason.
+    warnings = [message for level, message in LOG.records if level == "warning"]
+    assert len(warnings) == 4
+    assert all(
+        message.startswith(f"DFlash captures on stage {stage}: direct taps refused")
+        and "has its own maybe_capture_hidden_states" in message
+        for stage, message in enumerate(warnings)
+    )
+    _, _, builtin = _run_option_chain(5)
+    assert torch.equal(
+        _bits(metas[3].captured_hidden_states), _bits(builtin[3].captured_hidden_states)
+    )
+
+
+def test_direct_capture_hands_a_residual_or_an_oversized_call_to_the_class_tap():
+    meta = _CountingSpecMetadata(TARGET_LAYERS)
+    _CountingSpecMetadata.calls = 0
+    _CountingSpecMetadata.residuals = []
+    hidden = torch.randn(3, HIDDEN)
+    residual = torch.ones(3, HIDDEN)
+    TAP.direct_capture(meta, 16, hidden, residual=residual)
+    assert _CountingSpecMetadata.calls == 1 and _CountingSpecMetadata.residuals == [residual]
+    TAP.direct_capture(meta, 7, hidden)  # not a capture layer: nothing
+    assert _CountingSpecMetadata.calls == 1
+    with pytest.raises(AssertionError):
+        TAP.direct_capture(meta, 16, torch.randn(MAX_ROWS + 1, HIDDEN))
+    assert _CountingSpecMetadata.calls == 2
+
+
+def test_direct_taps_restore_an_instance_tap():
+    meta = _CountingSpecMetadata(TARGET_LAYERS)
+    own = lambda *args, **kwargs: None  # noqa: E731
+    meta.maybe_capture_hidden_states = own
+    with TAP.direct_taps(meta):
+        assert meta.maybe_capture_hidden_states is not own
+    assert meta.maybe_capture_hidden_states is own
+    with pytest.raises(RuntimeError):
+        with TAP.direct_taps(meta):
+            raise RuntimeError("layer failed")
+    assert meta.maybe_capture_hidden_states is own
+    assert TAP.refusal(None) == "no speculative metadata"
+
+
+@pytest.mark.parametrize("direct_tap", [False, True], ids=["builtin-taps", "direct-taps"])
+@pytest.mark.parametrize("floor", [0, 4, None], ids=["no-lead", "floor-4", "served-floor"])
+@pytest.mark.parametrize("seed", range(40))
+def test_packed_carry_hands_the_write_the_unpacked_captures(seed, floor, direct_tap, monkeypatch):
+    if floor is not None:
+        monkeypatch.setattr(WINDOW, "MIN_GEMM_ROWS", floor)
+    lengths, starts, keep_from = _schedules(seed)
+    rows = sum(lengths)
+    _, unpacked, unpacked_metas, _ = _run_option_window_chain(lengths, starts, keep_from)
+    expected = unpacked[3].window_capture(unpacked_metas[3].captured_hidden_states)
+    owned: list = []
+    route, carries, metas, sent = _run_option_window_chain(
+        lengths, starts, keep_from, sent_owned=owned, packed=True, direct_tap=direct_tap
+    )
+    plan = carries[0].plan
+    assert all(carry.plan == plan for carry in carries)
+    boundary = [((rows, HIDDEN), torch.float32), ((rows, HIDDEN), DTYPE)]
+    for stage in range(3):
+        layers = sum(end - first for first, end in route.stages[stage].sent)
+        packed = [((layers, plan.count, HIDDEN), DTYPE)] if plan.count and layers else []
+        assert sent[stage] == [boundary + packed], stage
+        assert owned[stage] == [False, False] + [True] * len(packed)
+    got = carries[3].window_capture(metas[3].captured_hidden_states)
+    assert got is not None and got[0] == expected[0] == plan
+    if not plan.count:
+        assert got[1] is None and expected[1] is None
+        return
+    assert torch.equal(_bits(got[1]), _bits(expected[1]))
+    assert carries[3]._held == []
+
+
+def test_packed_carry_without_kept_rows_sends_the_boundary_alone():
+    owned: list = []
+    _, carries, metas, sent = _run_option_window_chain(
+        [4, 2], [0, 10], [100, 100], sent_owned=owned, packed=True
+    )
+    assert [sent[stage] for stage in range(3)] == [
+        [[((6, HIDDEN), torch.float32), ((6, HIDDEN), DTYPE)]]
+    ] * 3
+    assert owned == [[False, False]] * 3
+    plan, captures = carries[3].window_capture(metas[3].captured_hidden_states)
+    assert plan.count == 0 and captures is None
+
+
+@pytest.mark.parametrize("partition", [[14, 16, 16, 16], [16, 16, 16, 14], [16, 15, 16, 15]])
+def test_packed_carry_on_other_splits(partition, monkeypatch):
+    monkeypatch.setattr(WINDOW, "MIN_GEMM_ROWS", 0)
+    lengths, starts, keep_from = [5, 4, 3], [0, 64, 7], [2, 0, 9]
+    route = _route(partition)
+    results = []
+    for packed in (False, True):
+        TRANSPORT.queues.clear()
+        TRANSPORT.sent.clear()
+        carries, metas = [], []
+        for stage in range(4):
+            TRANSPORT.stage = stage
+            carry = _option_carry(route, stage, window=True, packed=packed)
+            meta = _window_meta(lengths, starts, keep_from)
+            carry.plan_step(_window_attn(lengths), meta)
+            carry.forward_stage(
+                _core(stage, partition),
+                None,
+                torch.arange(sum(lengths)) % VOCAB,
+                None,
+                None,
+                spec_metadata=meta,
+            )
+            carries.append(carry)
+            metas.append(meta)
+        results.append(carries[3].window_capture(metas[3].captured_hidden_states)[1])
+    assert torch.equal(_bits(results[0]), _bits(results[1]))
+
+
+def test_packed_carry_unpacks_received_layers_in_any_capture_order():
+    route = _route()
+    carry = _option_carry(route, 3, window=True, packed=True)
+    rows = 3
+    packed = torch.arange(3 * rows * HIDDEN, dtype=torch.float32).view(3, rows, HIDDEN).to(DTYPE)
+    carry._held = [packed]
+    carry._recv_indices = (2, 0, 3)
+    captures = torch.zeros((rows, HIDDEN * len(TARGET_LAYERS)), dtype=DTYPE)
+    carry._unpack_received(captures)
+    for layer, index in enumerate((2, 0, 3)):
+        assert torch.equal(captures[:, index * HIDDEN : (index + 1) * HIDDEN], packed[layer])
+    assert torch.equal(captures[:, HIDDEN : 2 * HIDDEN], torch.zeros(rows, HIDDEN, dtype=DTYPE))
+
+
+def test_packed_carry_is_agreed_over_the_stages():
+    mapping = _Mapping(0)
+    _Distributed.group.world = 4
+    try:
+        _Distributed.group.others = None
+        INSTALL.agreed_packed(mapping, True)
+        INSTALL.agreed_packed(mapping, False)
+        _Distributed.group.others = lambda items: [item.replace("=1", "=0") for item in items]
+        with pytest.raises(ValueError, match="disagree on the packed capture carry"):
+            INSTALL.agreed_packed(mapping, True)
+    finally:
+        _Distributed.group.others = None
+
+
+def test_install_reads_the_switches(monkeypatch):
+    monkeypatch.setenv(CARRY.PACKED_CARRY_ENV, "1")
+    monkeypatch.setenv(TAP.DIRECT_TAP_ENV, "1")
+    shells = _shells(_spec(), monkeypatch)
+    carries = [shell.llm.model._capture_carry for shell in shells]
+    assert all(carry.packed and carry.direct_tap for carry in carries)
+    line = INSTALL.describe(carries[3].route, 3, 8192, carries[3])
+    assert line.endswith("packed carry on, direct taps on")
+    monkeypatch.delenv(CARRY.PACKED_CARRY_ENV)
+    monkeypatch.delenv(TAP.DIRECT_TAP_ENV)
+    shells = _shells(_spec(), monkeypatch)
+    carries = [shell.llm.model._capture_carry for shell in shells]
+    assert not any(carry.packed or carry.direct_tap for carry in carries)
+
+
+def test_packed_carry_sends_through_the_served_transport(monkeypatch):
+    """A carry built as ``install`` builds it (no transport functions) resolves the packed
+    send at its first window step: the buffered ring's ``send_tensors(..., owned=...)``, else
+    one stock ``pp_send`` per tensor."""
+    communicator = sys.modules["tensorrt_llm._torch.distributed.communicator"]
+    route = _route()
+    boundary = [torch.zeros(3, HIDDEN), torch.zeros(3, HIDDEN, dtype=DTYPE)]
+    packed = torch.zeros(1, 2, HIDDEN, dtype=DTYPE)
+
+    class _Ring:
+        def __init__(self) -> None:
+            self.sent: list = []
+
+        def send_tensors(self, tensors, dest=None, owned=None) -> None:
+            self.sent.append((list(tensors), None if owned is None else list(owned)))
+
+        def recv_tensors(self, tensors, src=None) -> None:
+            raise AssertionError("not received in this test")
+
+    ring = _Ring()
+    monkeypatch.setattr(communicator, "pp_comm_buffered", lambda: True)
+    monkeypatch.setattr(communicator, "_pp_comm", ring)
+    carry = CARRY.CaptureCarry(route, 0, packed=True, eager_break=lambda fn: fn)
+    carry._window_ops()
+    carry._raw_send_owned([*boundary, packed], [False, False, True])
+    assert len(ring.sent) == 1
+    tensors, owned = ring.sent[0]
+    assert all(a is b for a, b in zip(tensors, [*boundary, packed])) and owned == [
+        False,
+        False,
+        True,
+    ]
+
+    stock: list = []
+    monkeypatch.setattr(communicator, "pp_comm_buffered", lambda: False)
+    monkeypatch.setattr(communicator, "pp_send", stock.append, raising=False)
+    monkeypatch.setattr(communicator, "pp_recv", lambda tensor: None, raising=False)
+    carry = CARRY.CaptureCarry(route, 0, packed=True, eager_break=lambda fn: fn)
+    carry._window_ops()
+    carry._raw_send_owned([*boundary, packed], [False, False, True])
+    assert len(stock) == 3 and all(a is b for a, b in zip(stock, [*boundary, packed]))

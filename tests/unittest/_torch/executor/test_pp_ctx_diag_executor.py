@@ -12,14 +12,14 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""The per-stage context-path counters (``pp_ctx_diag.py``) wired into the executor.
+"""The per-stage context-path counters (``TRTLLM_PP_CTX_DIAG=1``) wired into the executor.
 
 Built on the stand-in ranks of ``test_pp_stage_agreement.py`` (real scheduler,
 real reuse claim and resume, real pickled schedule message, real adoption):
 the stage agreement on a PP3 pipeline of sliding-window stages lowers the depth
 twice before every stage confirms it, and the counters of every rank account
 for the binding stages, the reservations each rank lowered, the adoptions and
-the resumes. Off a disaggregated server nothing is built or attached.
+the resumes. Unset, nothing is built or attached.
 """
 
 import types
@@ -29,7 +29,7 @@ import pytest
 import test_pp_stage_agreement as base
 from test_pp_stage_agreement import _request_states  # noqa: F401  (autouse fixture)
 
-from tensorrt_llm._torch.pyexecutor.pp_ctx_diag import PPCtxDiag
+from tensorrt_llm._torch.pyexecutor.pp_ctx_diag import PP_CTX_DIAG_ENV, PPCtxDiag
 from tensorrt_llm._torch.pyexecutor.scheduler import scheduler_v2
 
 pytestmark = pytest.mark.cpu_only
@@ -37,17 +37,18 @@ pytestmark = pytest.mark.cpu_only
 
 def _ranks(monkeypatch, diag: bool):
     stages, common, _ = base.SWA_CASES["pp3_two_lowerings"]
+    if diag:
+        monkeypatch.setenv(PP_CTX_DIAG_ENV, "1")
+    else:
+        monkeypatch.delenv(PP_CTX_DIAG_ENV, raising=False)
     pools = base._swa_pools(stages)
     ranks = base._make_ranks(pools, base.PROMPT_LEN, stage_agree=True, monkeypatch=monkeypatch)
     for executor in ranks:
-        # The counters run on a disaggregated PP server (one with a KV cache
-        # transceiver); the stand-in ranks are one.
-        executor._pp_disaggregated = diag
         executor._pp_ctx_diag = executor._create_pp_ctx_diag()
     return ranks, pools, common
 
 
-def test_aggregated_server_builds_and_attaches_nothing(monkeypatch):
+def test_knob_unset_builds_and_attaches_nothing(monkeypatch):
     ranks, pools, common = _ranks(monkeypatch, diag=False)
     for executor, pool in zip(ranks, pools):
         assert executor._pp_ctx_diag is None

@@ -230,7 +230,7 @@ SERVED_AT = {
     "drafter_fc_early_fork": ({(107, 8)}, "lossless-bitwise", "LL"),
     "drafter_preamble_from_commit": ({(107, 8)}, "lossless-bitwise", "LL"),
     "head_sampler_coop_fold": ({(107, 4), (107, 8)}, "lossless-bitwise", "LL"),
-    "head_multimem_gather": ({(107, 8)}, "flagged", "LL"),
+    "head_multimem_gather": ({(107, 8)}, "lossless-bitwise", "LL"),
     "half_window_experts": ({(107, 4)}, "composition", "upstream"),
     "hot_replicas": ({(107, 4)}, "composition", "upstream"),
     "prefill_cutedsl_experts": ({(107, 4)}, "composition", "upstream"),
@@ -289,11 +289,14 @@ SERVED_AT = {
     "l061_tile32_pin": ({(107, 4)}, "lossless-numeric", "HC"),
     "router_staged_epilogue": ({(107, 4)}, "lossless-bitwise", "HC"),
     "pool_gemm_pin": ({(107, 4)}, "lossless-bitwise", "HC"),
+    "dense_gemm_pin": ({(107, 4)}, "lossless-bitwise", "HC"),
+    "drafter_gemm_pin": ({(107, 4)}, "lossless-bitwise", "HC"),
     "expert_tactic_pin": ({(107, 4)}, "lossless-bitwise", "HC"),
     "drafter_block_table_decode": ({(107, 4)}, "lossless-bitwise", "HC"),
     "context_kv_fork_paged_wide": ({(107, 4)}, "lossless-bitwise", "HC"),
     "lm_head_row_owner": ({(107, 4)}, "lossless-numeric", "HC"),
     "row_owner_moe": ({(107, 4)}, "lossless-bitwise", "HC"),
+    "early_route_tables": ({(107, 4)}, "lossless-bitwise", "HC"),
     "pool_group_tail_marks": ({(107, 4)}, "lossless-bitwise", "HC"),
     "decode_qkv_mxfp8": ({(107, 4)}, "lossy", "HC"),
     "split_kv_deep_ring": ({(107, 4)}, "lossless-bitwise", "HC"),
@@ -484,6 +487,7 @@ VR_YIELD_SINGLE = {
 #: max_batch_size 1): the lossless-bitwise levers that are on wherever they can run.
 VR_SINGLE = {
     "drafter_kv_fork_before_head",
+    "head_multimem_gather",
     "finalize_entry_trigger",
     "full_attention_fold_multi",
     "hop_entry_trigger",
@@ -2928,6 +2932,8 @@ _PUBLISH_NAMES = (
     "SPLITK_WIDE_UNPOOL_TILES",
     "SPLITK_WIDE_UNPOOL_TILE",
     "SPLITK_WIDE_TILE_MIN_ROWS",
+    "TEP8_POOL_CARVEOUT_TACTIC",
+    "TEP8_POOL_CARVEOUT_TILE",
     "UNPOOL_SLICE",
     "CERTIFIED_SPLITK_PRODUCERS_TP8",
 )
@@ -3827,6 +3833,74 @@ HOP_POOL_PARAMS = {
         97,
     ),
 }
+
+
+_CARVEOUT_MODULES = ("ops.gemm.splitk_gemm", "ops.comm.projection_publish")
+
+
+def test_pool_carveout_sets_only_the_right_sized_pool_tile():
+    """tep8_publish_splitk__POOL_CARVEOUT (default 0: off, both configure calls at their defaults):
+    POOL_CARVEOUT_TILE's tactic reaches splitk_gemm's right_sized (with the carveout) and
+    projection_publish's pool carveout tactic; nothing else moves."""
+    ll16 = _ll_on(16, VR_TEP8)
+    plain = table((107, 8), 16, "gen", "windowed", ll16)
+    assert plain.on("tep8_publish_splitk")
+    assert plain.param("tep8_publish_splitk", "POOL_CARVEOUT") == 0
+    before = _settings(plain)
+    sk, sk_defaults = before["ops.gemm.splitk_gemm"]
+    assert sk["right_sized"] == sk_defaults["right_sized"] == () and sk["carveout"] == 100
+    pp, pp_defaults = before["ops.comm.projection_publish"]
+    assert pp["tep8_publish_splitk_pool_carveout_tactic"] is None
+    assert pp_defaults["tep8_publish_splitk_pool_carveout_tactic"] is None
+    for tile, tactic, pct in (("64x32s3", (64, 32, 4, 3), 100), ("64x64s2", (64, 64, 4, 2), 80)):
+        set_ = knobs(
+            tep8_publish_splitk__POOL_CARVEOUT=pct, tep8_publish_splitk__POOL_CARVEOUT_TILE=tile
+        )
+        moved = table((107, 8), 16, "gen", "windowed", {**ll16, **set_})
+        assert moved.paths() == plain.paths()
+        assert rule_levers_on(moved) == rule_levers_on(plain)
+        calls = _settings(moved)
+        assert calls["ops.gemm.splitk_gemm"][0]["right_sized"] == (tactic,), tile
+        assert calls["ops.gemm.splitk_gemm"][0]["carveout"] == pct, tile
+        published = calls["ops.comm.projection_publish"][0]
+        assert published["tep8_publish_splitk_pool_carveout_tactic"] == tactic, tile
+        assert published["tep8_publish_splitk_pool_carveout_tile"] == tile, tile
+        assert {m: c for m, c in calls.items() if m not in _CARVEOUT_MODULES} == {
+            m: c for m, c in before.items() if m not in _CARVEOUT_MODULES
+        }
+
+
+def test_router_push_early_trigger_min_rows_reaches_configure():
+    """tep8_router_push__EARLY_TRIGGER_MIN_ROWS (default 1) reaches router_push's tep8_early_trigger_min_rows.
+
+    Nothing else moves.
+    """
+    ll16 = _ll_on(16, VR_TEP8)
+    base = {**ll16, **knobs(tep8_router_push__EARLY_TRIGGER=1)}
+    plain = table((107, 8), 16, "gen", "windowed", base)
+    assert plain.param("tep8_router_push", "EARLY_TRIGGER_MIN_ROWS") == 1
+    before = _settings(plain)
+    assert before["ops.moe.router_push"][0]["tep8_early_trigger_min_rows"] == 1
+    assert before["ops.moe.router_push"][1]["tep8_early_trigger_min_rows"] == 1
+    moved = table(
+        (107, 8),
+        16,
+        "gen",
+        "windowed",
+        {**base, **knobs(tep8_router_push__EARLY_TRIGGER_MIN_ROWS=57)},
+    )
+    calls = _settings(moved)
+    push = calls["ops.moe.router_push"][0]
+    assert push["tep8_early_trigger_min_rows"] == 57 and push["tep8_early_trigger"] is True
+    rest = {k: v for k, v in push.items() if k != "tep8_early_trigger_min_rows"}
+    assert rest == {
+        k: v
+        for k, v in before["ops.moe.router_push"][0].items()
+        if k != "tep8_early_trigger_min_rows"
+    }
+    assert {m: c for m, c in calls.items() if m != "ops.moe.router_push"} == {
+        m: c for m, c in before.items() if m != "ops.moe.router_push"
+    }
 
 
 def test_the_hop_pool_parameters_default_to_the_served_paths():
@@ -8898,6 +8972,30 @@ def test_the_pool_gemm_pin_is_on_by_default_and_off_by_its_knob():
         table((107, 8), 96, "gen", "windowed", knobs(pool_gemm_pin="on"))
 
 
+def test_the_drafter_gemm_pin_is_on_only_by_its_knob():
+    # Off by default on every sm107 TEP4 deployment and arena (opt-in: its row is NEVER).
+    name = "drafter_gemm_pin"
+    for role, mbs in (("gen", 96), ("gen", 8), ("agg", 48), ("agg", 96), ("ctx", 64)):
+        for arena in ("windowed", "paged"):
+            decision = table((107, 4), mbs, role, arena).decisions[name]
+            assert not decision.on and decision.source == "default", (role, mbs, arena)
+    for arena in ("windowed", "paged"):
+        forced = table((107, 4), 96, "gen", arena, knobs(**{name: "on"}))
+        decision = forced.decisions[name]
+        assert decision.on and decision.source == "knob"
+        # The default rows: the decode blocks of 65..96 requests.
+        assert decision.params == {"ROWS": ((520, 768),)}
+        # The knob adds the lever and changes nothing else.
+        assert forced.paths() == table((107, 4), 96, "gen", arena).paths() | {name}
+    assert DISPATCH.DEPENDS_ON[name] == ("drafter_fixed_gemms",)
+    tuned = table((107, 4), 96, "gen", "paged", knobs(**{name: "on", f"{name}__ROWS": "584-640"}))
+    assert tuned.decisions[name].params == {"ROWS": ((584, 640),)}
+    with pytest.raises(ValueError, match="520..768"):
+        table((107, 4), 96, "gen", "paged", knobs(**{name: "on", f"{name}__ROWS": "512-768"}))
+    with pytest.raises(ValueError, match=f"does not serve {name}"):
+        table((107, 8), 96, "gen", "paged", knobs(**{name: "on"}))
+
+
 @pytest.mark.parametrize(
     "name", ["drafter_block_table_decode", "context_kv_fork_paged_wide", "pool_group_tail_marks"]
 )
@@ -9051,6 +9149,99 @@ def test_the_expert_tactic_pin_is_on_by_default_and_off_by_its_knob():
         table((107, 8), 96, "gen", "windowed", knobs(expert_tactic_pin="on"))
 
 
+def test_the_early_route_tables_are_on_only_by_their_knob():
+    # Off by default on every sm107 TEP4 deployment (opt-in: its row is NEVER).
+    for role, mbs in (("gen", 96), ("gen", 8), ("agg", 48), ("agg", 96), ("ctx", 64)):
+        decision = table((107, 4), mbs, role, "windowed").decisions["early_route_tables"]
+        assert not decision.on and decision.source == "default", (role, mbs)
+    off = knobs(hot_replicas="off")
+    for arena in ("windowed", "paged"):
+        forced = table(
+            (107, 4), 96, "gen", arena, knobs(hot_replicas="off", early_route_tables="on")
+        )
+        decision = forced.decisions["early_route_tables"]
+        assert decision.on and decision.source == "knob"
+        # The default rows: the decode steps of 5..128 requests.
+        assert decision.params == {"MIN_ROWS": 33, "MAX_ROWS": 1024}
+        # The knob adds the lever and changes nothing else.
+        assert forced.paths() == table((107, 4), 96, "gen", arena, off).paths() | {
+            "early_route_tables"
+        }
+    assert DISPATCH.DEPENDS_ON["early_route_tables"] == ()
+    tuned = table(
+        (107, 4),
+        96,
+        "gen",
+        "paged",
+        knobs(
+            hot_replicas="off",
+            early_route_tables="on",
+            early_route_tables__MIN_ROWS="520",
+            early_route_tables__MAX_ROWS="768",
+        ),
+    )
+    assert tuned.decisions["early_route_tables"].params == {"MIN_ROWS": 520, "MAX_ROWS": 768}
+    with pytest.raises(ValueError, match="9..8192"):
+        table(
+            (107, 4),
+            96,
+            "gen",
+            "paged",
+            knobs(hot_replicas="off", early_route_tables="on", early_route_tables__MIN_ROWS="8"),
+        )
+    # The hot replicas place their own expert ids.
+    with pytest.raises(ValueError, match="cannot both be on"):
+        table((107, 4), 48, "agg", "windowed", knobs(hot_replicas="on", early_route_tables="on"))
+    # Composes with the other opt-in expert levers of the generation server.
+    stacked = table(
+        (107, 4),
+        96,
+        "gen",
+        "paged",
+        knobs(
+            hot_replicas="off",
+            early_route_tables="on",
+            expert_tactic_pin="on",
+            row_owner_moe="on",
+        ),
+    )
+    assert {"early_route_tables", "expert_tactic_pin", "row_owner_moe"} <= stacked.paths()
+    with pytest.raises(ValueError, match="does not serve early_route_tables"):
+        table((107, 8), 96, "gen", "windowed", knobs(early_route_tables="on"))
+
+
+def test_the_dense_gemm_pin_is_on_only_by_its_knob():
+    # Off by default on every sm107 TEP4 deployment (opt-in: its row is NEVER).
+    for role, mbs in (("gen", 96), ("gen", 8), ("agg", 48), ("agg", 96), ("ctx", 64)):
+        decision = table((107, 4), mbs, role, "windowed").decisions["dense_gemm_pin"]
+        assert not decision.on and decision.source == "default", (role, mbs)
+    forced = table((107, 4), 96, "gen", "paged", knobs(dense_gemm_pin="on"))
+    decision = forced.decisions["dense_gemm_pin"]
+    assert decision.on and decision.source == "knob"
+    # The default sites: the projections on the decode step's main stream.
+    assert decision.params == {"SITES": ("qkv", "o_proj", "unpool")}
+    assert forced.paths() == table((107, 4), 96, "gen", "paged").paths() | {"dense_gemm_pin"}
+    assert DISPATCH.DEPENDS_ON["dense_gemm_pin"] == ()
+    tuned = table(
+        (107, 4),
+        96,
+        "gen",
+        "paged",
+        knobs(dense_gemm_pin="on", dense_gemm_pin__SITES="pool,qkv"),
+    )
+    assert tuned.decisions["dense_gemm_pin"].params == {"SITES": ("qkv", "pool")}
+    with pytest.raises(ValueError, match="subset"):
+        table(
+            (107, 4),
+            96,
+            "gen",
+            "paged",
+            knobs(dense_gemm_pin="on", dense_gemm_pin__SITES="router"),
+        )
+    with pytest.raises(ValueError, match="does not serve dense_gemm_pin"):
+        table((107, 8), 96, "gen", "windowed", knobs(dense_gemm_pin="on"))
+
+
 # --------------------------------------------------------------------------
 # The lever table: one row per lever (its kind, when it is on by default); anywhere else opt-in
 # --------------------------------------------------------------------------
@@ -9186,3 +9377,48 @@ def test_a_wide_generation_server_keeps_the_low_latency_levers_off(arena):
     assert not any(
         "above the low-latency range" in decision.why for decision in tep8.decisions.values()
     )
+
+
+@pytest.mark.parametrize("arena", ["windowed", "paged"])
+def test_the_split_programs_keep_the_stock_swa_decode_when_the_one_cluster_block_is_knobbed_off(
+    arena,
+):
+    """On a wide generation server the 2..4-key-block split programs are on by default; with
+    swa_one_cluster_block turned off by its knob they stay off (the stock sliding-window decode),
+    and their own knob still turns them on."""
+    default = table((107, 4), 96, "gen", arena)
+    assert default.on("swa_blocks_per_program")
+    assert default.decisions["swa_blocks_per_program"].source == "default"
+    stock = table((107, 4), 96, "gen", arena, knobs(swa_one_cluster_block="off"))
+    decision = stock.decisions["swa_blocks_per_program"]
+    assert not decision.on and decision.source == "default"
+    assert "SWA_ONE_CLUSTER_BLOCK=off on a wide generation server" in decision.why
+    assert stock.paths() == default.paths() - {"swa_blocks_per_program"}
+    forced = table(
+        (107, 4), 96, "gen", arena, knobs(swa_one_cluster_block="off", swa_blocks_per_program="on")
+    )
+    assert forced.on("swa_blocks_per_program")
+    # Only a wide generation server: elsewhere the knob changes nothing for the split programs.
+    for role, mbs in (("gen", 16), ("gen", 48), ("agg", 4)):
+        assert table((107, 4), mbs, role, arena, knobs(swa_one_cluster_block="off")).on(
+            "swa_blocks_per_program"
+        ) == table((107, 4), mbs, role, arena).on("swa_blocks_per_program"), (role, mbs)
+
+
+def test_a_served_lever_without_a_row_is_on_unless_the_default_is_off():
+    """A target built on this resolver may serve a lever this table has no row for (the
+    pipeline stage's own levers): on wherever served, off under ``__DEFAULT=off``."""
+    deployment = LEVERS.Deployment(
+        sm=107,
+        tp=1,
+        max_batch_size=64,
+        max_num_tokens=4096,
+        role=LEVERS.Role.CTX,
+        role_source="hint",
+        arena=LEVERS.Arena.NONE,
+    )
+    served = {"a_stage_lever": ()}
+    on = LEVERS.resolve(deployment, served, {}, {}, served)
+    assert on.on("a_stage_lever") and on.decisions["a_stage_lever"].source == "default"
+    off = LEVERS.resolve(deployment, served, {}, ALL_OFF, served)
+    assert not off.on("a_stage_lever") and off.decisions["a_stage_lever"].source == "stock"

@@ -1346,37 +1346,51 @@ class PPCommTorch:
 
 _pp_comm = None
 
-# Whether _pp_comm is the buffered transport (pp_buffered.py), set by
-# init_pp_comm; the tensor-list ops and the capacity check use it.
+# Whether _pp_comm is the opt-in buffered transport (TLLM_PP_P2P_BUFFERED=1),
+# set by init_pp_comm; the tensor-list ops and the capacity check use it.
 _pp_comm_buffered = False
 
 
 def pp_comm_buffered() -> bool:
-    """Whether the PP communicator is the buffered transport (``pp_buffered.py``)."""
+    """Whether the PP communicator is the opt-in buffered transport."""
     return _pp_comm_buffered
 
 
-def init_pp_comm(mapping, buffered: bool = False):
+def init_pp_comm(mapping, disaggregated: bool = False):
     """Initialize PPComm once at startup.
 
     Args:
         mapping: the global mapping.
-        buffered: use the buffered transport (``pp_buffered.py``); the model
-            engine asks for it on a disaggregated server at
-            ``pipeline_parallel_size > 1``. Ignored without MPI.
+        disaggregated: whether the server takes part in disaggregated serving;
+            with the other inputs it decides whether the buffered transport runs
+            (``disaggregation/pp_context_server.py``).
     """
     global _pp_comm, _pp_comm_buffered
-    if buffered and mapping.pp_size > 1 and not mpi_disabled():
-        # Buffered transport: a copy-engine staging ring per same-node PP
-        # edge, NCCL for the rest; see pp_buffered.py. Otherwise the code
+    from ..disaggregation.pp_context_server import (pp_context_server_auto,
+                                                    pp_context_server_environ)
+    from .pp_buffered import init_buffered_pp_comm, pp_p2p_buffered_enabled
+    environ = pp_context_server_environ(pp_size=mapping.pp_size,
+                                        disaggregated=disaggregated,
+                                        tp_size=mapping.tp_size,
+                                        cp_size=mapping.cp_size,
+                                        enable_attention_dp=bool(
+                                            mapping.enable_attention_dp))
+    if pp_p2p_buffered_enabled(environ) and not mpi_disabled():
+        # Buffered transport (TLLM_PP_P2P_BUFFERED=1, or the automatic mode of
+        # a disaggregated PP server): a copy-engine staging ring per same-node
+        # PP edge, NCCL for the rest; see pp_buffered.py. Otherwise the code
         # below runs unchanged.
-        from .pp_buffered import init_buffered_pp_comm
-        _pp_comm = init_buffered_pp_comm(_pp_comm, mapping, PPCommNCCL,
-                                         PPCommNCCL)
+        _pp_comm = init_buffered_pp_comm(
+            _pp_comm,
+            mapping,
+            PPCommNCCL,
+            PPCommNCCL,
+            environ=environ,
+            refuse_oversize=not pp_context_server_auto(
+                pp_size=mapping.pp_size, disaggregated=disaggregated))
         _pp_comm_buffered = True
         init_helix_cp_comm(mapping)
         return
-    _pp_comm_buffered = False
     if mpi_disabled():
         _pp_comm = PPCommTorch(mapping)
     elif isinstance(_pp_comm, PPCommNCCL) and \
@@ -1421,8 +1435,9 @@ def check_pp_comm_capacity(max_rows: int, hidden_size: int,
                            activation_element_size: int) -> None:
     """Check the PP transport against the largest stage boundary of the model.
 
-    Only the buffered transport (``pp_buffered.py``) has a size limit; with
-    any other transport this does nothing.
+    Only the buffered transport (``TLLM_PP_P2P_BUFFERED=1``, or the automatic
+    mode of ``disaggregation/pp_context_server.py``) has a size limit; with any
+    other transport this does nothing.
     """
     if _pp_comm_buffered:
         _pp_comm.check_capacity(max_rows, hidden_size, activation_element_size)

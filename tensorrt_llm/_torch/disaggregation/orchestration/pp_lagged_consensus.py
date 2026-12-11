@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Pipeline-parallel disagg KV-send agreement without PP-group collectives.
+"""Pipeline-parallel disagg KV-send agreement without PP-group collectives (opt-in).
 
 A pipeline-parallel context (CTX) worker sends every request's KV from every
 stage: each stage writes its own layers to the generation worker. The Python
@@ -16,9 +16,9 @@ first rank wait until the last stage has synchronized micro-batch ``t - 1``,
 so a 4-stage pipeline launches a micro-batch every two stage times instead of
 one.
 
-Where it applies (``pp_disagg_lagged_consensus_applies``) one exchange per loop
-iteration, before scheduling, that never makes the first rank wait for a later
-stage replaces all of them:
+``TLLM_PP_DISAGG_LAGGED_CONSENSUS=1`` replaces all of them with one exchange per
+loop iteration, before scheduling, that never makes the first rank wait for a
+later stage:
 
 * Every follower stage sends the first rank a report: the waiting
   generation-first requests whose peer info it has, the outcome of each of its
@@ -49,28 +49,29 @@ a stage only when the decision naming it arrives, and the first rank names a
 request only while it still holds its own session (or termination entry), so
 no stage retires or frees a request twice.
 
-It applies to a disaggregated worker at ``pipeline_parallel_size > 1`` with
-``tensor_parallel_size == context_parallel_size == 1``, no attention DP, global
-rank equal to pipeline rank, the Python KV cache transceiver and no pipelined KV
-transfer. Everywhere else (``pipeline_parallel_size == 1`` included) none of
-this is constructed and the stock collectives run unchanged. A worker that also
-receives KV (a PP generation worker) keeps the stock receive-side collectives
-once it has received.
+Unset, none of this is constructed and the stock collectives run unchanged.
+The knob covers a pipeline-parallel CTX with ``tensor_parallel_size ==
+context_parallel_size == 1``, no attention DP and no pipelined KV transfer, and
+refuses other configurations. A worker that also receives KV (a PP generation
+worker) keeps the stock receive-side collectives once it has received.
 
-Coupling: this mirrors the lagged report channel of the PP stage agreement
+Coupling: this mirrors the lagged report channel of ``TLLM_PP_STAGE_AGREE``
 (``pyexecutor/pp_stage_agree.py``, same lag ``probe_lag``) and runs next to it
 in the PP loop. It uses its own message tags (``PP_DISAGG_REPORT_TAG``,
 ``PP_DISAGG_DECISION_TAG``) on the communicator ``PPCommTag`` uses, outside that
 enum's values.
 """
 
+import os
 from collections import deque
 from typing import Any, Callable, Deque, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 from tensorrt_llm.logger import logger
 
+PP_DISAGG_LAGGED_CONSENSUS_ENV = "TLLM_PP_DISAGG_LAGGED_CONSENSUS"
+
 # Message tags on the PP communicator. They must differ from every
-# ``pyexecutor.pp_utils.PPCommTag`` value (20000-20004 and 20100).
+# ``pyexecutor.pp_utils.PPCommTag`` value (20000-20004 and 20100 today).
 PP_DISAGG_REPORT_TAG = 20021
 PP_DISAGG_DECISION_TAG = 20022
 
@@ -84,6 +85,16 @@ SEND_PENDING = "pending"
 SendOutcome = Tuple[str, bool]
 
 
+def pp_disagg_lagged_consensus_requested(environ: Optional[Mapping[str, str]] = None) -> bool:
+    """Whether ``TLLM_PP_DISAGG_LAGGED_CONSENSUS=1`` is set.
+
+    Args:
+        environ: environment to read (default ``os.environ``).
+    """
+    environ = os.environ if environ is None else environ
+    return environ.get(PP_DISAGG_LAGGED_CONSENSUS_ENV, "0").strip() == "1"
+
+
 def pp_disagg_lagged_consensus_refusal(
     *, dist: Any, transceiver: Any, enable_attention_dp: bool
 ) -> Optional[List[str]]:
@@ -92,7 +103,9 @@ def pp_disagg_lagged_consensus_refusal(
     None when there is nothing to agree on: without pipeline parallelism or
     without a transceiver. Otherwise the list of unmet requirements, empty when
     the agreement applies. Every input is the same on every rank of one server,
-    so all ranks decide alike.
+    so all ranks decide alike. The executor's automatic mode
+    (``disaggregation/pp_context_server.py``) skips the agreement where this
+    names something.
 
     Args:
         dist: the executor's ``Distributed``.
@@ -114,34 +127,6 @@ def pp_disagg_lagged_consensus_refusal(
     else:
         missing.extend(item for item in refusal() if item not in missing)
     return missing
-
-
-def pp_disagg_lagged_consensus_applies(
-    *, dist: Any, transceiver: Any, enable_attention_dp: bool
-) -> bool:
-    """Whether a worker settles its KV sends with the lagged agreement.
-
-    True only for a pipeline-parallel disagg worker that meets every
-    requirement of ``pp_disagg_lagged_consensus_refusal``; a worker that does
-    not keeps the stock collectives (logged once at INFO).
-
-    Args:
-        dist: the executor's ``Distributed``.
-        transceiver: the executor's KV cache transceiver, or None.
-        enable_attention_dp: whether attention DP is on.
-    """
-    missing = pp_disagg_lagged_consensus_refusal(
-        dist=dist, transceiver=transceiver, enable_attention_dp=enable_attention_dp
-    )
-    if missing is None:
-        return False
-    if missing:
-        logger.info(
-            f"PP stage {dist.pp_rank}: KV sends keep the PP-group collectives; the lagged "
-            "agreement needs " + ", ".join(missing) + "."
-        )
-        return False
-    return True
 
 
 def decide_common(local: Iterable[int], followers: Sequence[Iterable[int]]) -> List[int]:
@@ -218,6 +203,10 @@ class PPDisaggLaggedConsensus:
             terminations need no agreement (no block reuse).
     """
 
+    # KV round trip (TRTLLM_KV_ROUND_TRIP=1): the runtime whose release ordinals ride the reports and decisions, or
+    # None.
+    kv_round_trip = None
+
     def __init__(
         self,
         dist: Any,
@@ -266,12 +255,17 @@ class PPDisaggLaggedConsensus:
         pending = (
             self._termination_handler.pending_ids() if self._termination_handler is not None else []
         )
-        return {
+        report = {
             "iteration": self.iteration,
             "ready": list(ready),
             "sends": dict(sends),
             "terminate": list(pending),
         }
+        kv_round_trip = self.kv_round_trip
+        if kv_round_trip is not None:
+            # KV round trip (TRTLLM_KV_ROUND_TRIP=1): a follower's released ordinals and terminal records.
+            report["kv_round_trip"] = kv_round_trip.pp_report()
+        return report
 
     def _accept(self, stage: int, report: Mapping[str, Any], expected_iteration: int) -> None:
         if report["iteration"] != expected_iteration:
@@ -281,6 +275,9 @@ class PPDisaggLaggedConsensus:
                 f"{expected_iteration}; the pipeline ranks are out of step."
             )
         self._latest[stage] = report
+        kv_round_trip = self.kv_round_trip
+        if kv_round_trip is not None:
+            kv_round_trip.pp_accept_report(stage, report.get("kv_round_trip"))
 
     def decide(self, local: Mapping[str, Any]) -> Dict[str, Any]:
         """The first rank's decision for this iteration.
@@ -298,6 +295,10 @@ class PPDisaggLaggedConsensus:
             "completed": [],
             "terminate": [],
         }
+        kv_round_trip = self.kv_round_trip
+        if kv_round_trip is not None:
+            # KV round trip: the first rank's release ordinals and fetches, applied by every follower.
+            decision["kv_round_trip"] = kv_round_trip.pp_decision()
         followers = [self._latest.get(stage) for stage in self.follower_stages]
         if any(report is None for report in followers):
             return decision
@@ -363,6 +364,9 @@ class PPDisaggLaggedConsensus:
         )
         # Release at this fixed point of the iteration on every rank.
         self._release_outcomes()
+        kv_round_trip = self.kv_round_trip
+        if kv_round_trip is not None and not self.is_first_rank:
+            kv_round_trip.pp_apply(decision.get("kv_round_trip"))
         if self._termination_handler is not None and decision["terminate"]:
             self.num_terminated += len(decision["terminate"])
             self._termination_handler.apply(decision["terminate"])
@@ -392,7 +396,7 @@ class PPDisaggLaggedConsensus:
     def summary(self) -> str:
         """One line on what the agreement settled."""
         return (
-            f"Lagged PP send agreement: {self.iteration} iteration(s); "
+            f"{PP_DISAGG_LAGGED_CONSENSUS_ENV}=1: {self.iteration} iteration(s); "
             f"promoted {self.num_promoted}, sends completed {self.num_completed}, "
             f"failed {self.num_failed}, cancelled {self.num_cancelled}; "
             f"terminated {self.num_terminated}."
@@ -407,11 +411,12 @@ def create_pp_disagg_lagged_consensus(
     enable_attention_dp: bool,
     release_outcomes: Callable[[], None],
     termination_handler: Optional[Any] = None,
+    environ: Optional[Mapping[str, str]] = None,
 ) -> Optional[PPDisaggLaggedConsensus]:
-    """The lagged PP disagg agreement, or None where it does not apply.
+    """The lagged PP disagg agreement of ``TLLM_PP_DISAGG_LAGGED_CONSENSUS=1``, or None.
 
-    None unless ``pp_disagg_lagged_consensus_applies``. Otherwise switches the
-    transceiver to lagged mode.
+    None when the knob is unset, without pipeline parallelism, or without a
+    transceiver. Otherwise switches the transceiver to lagged mode.
 
     Args:
         dist: the executor's ``Distributed``.
@@ -421,24 +426,37 @@ def create_pp_disagg_lagged_consensus(
         release_outcomes: see ``PPDisaggLaggedConsensus``.
         termination_handler: a ``LaggedDisaggPPTerminationHandler``, or None
             without block reuse.
+        environ: environment to read (default ``os.environ``).
 
     Raises:
-        TypeError: ``termination_handler`` is not a lagged termination handler.
+        ValueError: the knob is set on a configuration it does not cover.
     """
-    if not pp_disagg_lagged_consensus_applies(
-        dist=dist, transceiver=transceiver, enable_attention_dp=enable_attention_dp
-    ):
+    if not pp_disagg_lagged_consensus_requested(environ):
         return None
+    if dist.pp_size <= 1 or transceiver is None:
+        return None
+    missing = []
+    if dist.tp_size != 1 or dist.cp_size != 1:
+        missing.append("tensor_parallel_size == context_parallel_size == 1")
+    if enable_attention_dp:
+        missing.append("no attention DP")
+    if dist.rank != dist.pp_rank:
+        missing.append("global rank == pipeline rank")
+    if not callable(getattr(transceiver, "enable_pp_lagged_consensus", None)):
+        missing.append("the Python KV cache transceiver (transceiver_runtime: PYTHON)")
     if termination_handler is not None and not callable(
         getattr(termination_handler, "apply", None)
     ):
-        raise TypeError("the lagged PP disagg agreement needs the lagged PP termination handler")
+        missing.append("the lagged PP termination handler")
+    if missing:
+        raise ValueError(f"{PP_DISAGG_LAGGED_CONSENSUS_ENV}=1 requires " + ", ".join(missing) + ".")
+    # Raises on what only the transceiver can see (pipelined transfer).
     transceiver.enable_pp_lagged_consensus()
     consensus = PPDisaggLaggedConsensus(
         dist, transceiver, lag, release_outcomes, termination_handler
     )
     logger.info(
-        f"PP stage {dist.pp_rank} of {dist.pp_size} "
+        f"{PP_DISAGG_LAGGED_CONSENSUS_ENV}=1: PP stage {dist.pp_rank} of {dist.pp_size} "
         f"settles KV sends{' and terminations' if termination_handler is not None else ''} "
         f"without PP-group collectives (reports received {lag} iterations after "
         "they are sent)."

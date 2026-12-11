@@ -55,9 +55,9 @@ def install_loaded_features(
     ``prefill_cutedsl_experts`` first (it wraps the expert forwards), then the lossy
     ``context_fp8_dense`` (MXFP8 copies of the dense projections at the lever's
     ``MIN_ROWS`` / ``PROJECTIONS``). Each import happens only when its path is planned, and
-    each install is collective over the stages. Last, ``kernels/bf16_expert_tile`` (a fixed
-    FlashInfer tactic for the stage's BF16 expert layers; bitwise; not a lever of the plan).
-    Under ``NO_PATHS`` this installs nothing.
+    each install is collective over the stages. Under ``NO_PATHS`` this installs nothing.
+    Last, ``kernels/bf16_expert_tile`` when its opt-in knob is set (it is not a lever of the
+    plan; unset it installs nothing and runs no collective).
     """
     if plan.enabled("prefill_cutedsl_experts"):
         from .kernels.prefill_cutedsl_experts import install as _prefill_cutedsl
@@ -75,10 +75,9 @@ def install_loaded_features(
             projections=tuple(plan.param("context_fp8_dense", "PROJECTIONS")),
         )
         plan.installed("context_fp8_dense", True)
-    from .dispatch import NO_PATHS
-
-    if plan is NO_PATHS:
-        return
+    # Outside the lever table, opt-in and off by default: a fixed FlashInfer tactic for the
+    # stage's BF16 expert layers (``MUSESPARK_OPEN_PP_BF16_EXPERT_TILE``; bitwise). Off, it
+    # returns at once.
     from .kernels.bf16_expert_tile import install as _bf16_expert_tile
 
     _bf16_expert_tile.install(text_model, mapping)

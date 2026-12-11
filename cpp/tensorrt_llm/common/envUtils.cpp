@@ -16,6 +16,7 @@
  */
 
 #include "envUtils.h"
+#include "tensorrt_llm/common/assert.h"
 #include "tensorrt_llm/common/config.h"
 #include "tensorrt_llm/common/cudaUtils.h"
 #include "tensorrt_llm/common/logger.h"
@@ -23,6 +24,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdlib>
+#include <exception>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -160,6 +162,39 @@ std::optional<int> getEnvXqaBlocksPerSequence()
         return (val.has_value() && *val <= 0) ? std::nullopt : val;
     }();
     return xqaBlocksPerSeq;
+}
+
+int getEnvTrtllmGenXqaDecodeSmScale()
+{
+    static int const smScale = []()
+    {
+        char const* const env = std::getenv("TRTLLM_GEN_XQA_DECODE_SM_SCALE");
+        if (env == nullptr)
+        {
+            return 1;
+        }
+        std::string const value(env);
+        if (value.empty())
+        {
+            return 1;
+        }
+        if (value == "auto")
+        {
+            return -1;
+        }
+        int parsed = 0;
+        try
+        {
+            parsed = std::stoi(value);
+        }
+        catch (std::exception const&)
+        {
+            TLLM_THROW("TRTLLM_GEN_XQA_DECODE_SM_SCALE must be 'auto' or an integer, got '%s'.", value.c_str());
+        }
+        TLLM_CHECK_WITH_INFO(parsed >= 0, "TRTLLM_GEN_XQA_DECODE_SM_SCALE must not be negative, got %d.", parsed);
+        return parsed <= 1 ? 1 : parsed;
+    }();
+    return smScale;
 }
 
 // Tune the number of blocks per sequence for accuracy/performance purpose.

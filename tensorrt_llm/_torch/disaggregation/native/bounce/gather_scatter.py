@@ -109,6 +109,36 @@ if _HAVE_TRITON:
         tl.store(dst_i64 + i64, vals, mask=m2)
 
 
+if _HAVE_TRITON:
+
+    @triton.jit
+    def _capped_copy_kernel(
+        dst_ptrs_ptr,  # destination address per fragment
+        src_ptrs_ptr,  # source address per fragment
+        nvec_ptr,  # 128-bit element count per fragment
+        n_frags,  # number of fragments
+        NUM_PROGRAMS: tl.constexpr,  # grid size; each program strides over the fragments
+        BLOCK: tl.constexpr,  # elements copied per inner iteration
+    ):
+        # a fixed small grid: program p copies fragments p, p + NUM_PROGRAMS, ... whole, so the
+        # copy holds only NUM_PROGRAMS CTAs however many fragments there are
+        pid = tl.program_id(0)
+        lanes = tl.arange(0, BLOCK)
+        word = tl.arange(0, 2)[None, :]
+        for frag in range(pid, n_frags, NUM_PROGRAMS):
+            dst_addr = tl.load(dst_ptrs_ptr + frag)
+            src_addr = tl.load(src_ptrs_ptr + frag)
+            nvec = tl.load(nvec_ptr + frag)
+            src_i64 = src_addr.to(tl.uint64).to(tl.pointer_type(tl.int64))
+            dst_i64 = dst_addr.to(tl.uint64).to(tl.pointer_type(tl.int64))
+            for start in range(0, nvec, BLOCK):
+                vec = start + lanes
+                m2 = (vec < nvec)[:, None]
+                i64 = vec[:, None] * 2 + word
+                vals = tl.load(src_i64 + i64, mask=m2)
+                tl.store(dst_i64 + i64, vals, mask=m2)
+
+
 def _uniform_nelem(sizes: np.ndarray):
     """Return the element counts, the maximum, and whether every fragment is 16-byte aligned, which
     the 128-bit copy requires."""
@@ -268,3 +298,56 @@ def scatter_contiguous(
         sizes,
         stream,
     )
+
+
+# capped copy (direct store): 512 elements = 8 KiB per inner iteration on 2 warps, the receive
+# scatter's tuned shape
+_CAPPED_BLOCK = 512
+_CAPPED_NUM_WARPS = 2
+
+
+def copy_fragments_capped(
+    dst_addrs: np.ndarray,
+    src_addrs: np.ndarray,
+    sizes: np.ndarray,
+    stream,
+    *,
+    num_programs: int,
+) -> None:
+    """Copy each fragment verbatim with a fixed grid of ``num_programs`` programs, asynchronously on
+    the stream; the caller syncs. Unlike the batched copy there is no fallback: every fragment must
+    be 16-byte sized, and a missing Triton or GPU raises, because the caller has another path."""
+    if not _HAVE_TRITON or not torch.cuda.is_available():
+        raise RuntimeError("the capped fragment copy needs Triton and a GPU")
+    dst_addrs = np.asarray(dst_addrs, dtype=np.int64)
+    src_addrs = np.asarray(src_addrs, dtype=np.int64)
+    sizes = np.asarray(sizes, dtype=np.int64)
+    n = int(src_addrs.size)
+    if not (dst_addrs.size == n == sizes.size):
+        raise ValueError(f"fragment arrays differ in length: {dst_addrs.size}, {n}, {sizes.size}")
+    if n == 0:
+        return
+    nvec, _max_nvec, ok = _uniform_nelem(sizes)
+    if not ok:
+        raise ValueError("every fragment size must be a multiple of 16 bytes")
+    dev = torch.device("cuda", torch.cuda.current_device())
+    stream_handle = int(stream)
+    with torch.cuda.stream(torch.cuda.ExternalStream(stream_handle)):
+        pinned, devt = _get_meta_buffers(stream_handle, 3 * n, dev)
+    host = pinned.numpy()
+    host[:n] = dst_addrs
+    host[n : 2 * n] = src_addrs
+    host[2 * n : 3 * n] = nvec
+    grid = (max(1, min(int(num_programs), n)),)
+    # buffer reuse is safe: the caller syncs the stream between calls
+    with torch.cuda.stream(torch.cuda.ExternalStream(stream_handle)):
+        devt[: 3 * n].copy_(pinned[: 3 * n], non_blocking=True)
+        _capped_copy_kernel[grid](
+            devt[:n],
+            devt[n : 2 * n],
+            devt[2 * n : 3 * n],
+            n,
+            NUM_PROGRAMS=grid[0],
+            BLOCK=_CAPPED_BLOCK,
+            num_warps=_CAPPED_NUM_WARPS,
+        )

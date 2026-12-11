@@ -43,6 +43,8 @@
 namespace tensorrt_llm::batch_manager::kv_cache_manager_v2
 {
 
+class ReturnSlotReserve;
+
 // ---------------------------------------------------------------------------
 // ExpandedBuffer / AggregatedPageDesc — returned by getAggregatedPages().
 // ---------------------------------------------------------------------------
@@ -159,6 +161,15 @@ public:
     // Uses the same fresh, window-aware match as probeReuse without acquiring pages.
     std::optional<BlockKey> probeFirstNewBlockKey(
         ReuseScope reuseScope = {}, TokenSpan inputTokens = {}, bool knownNoDigest = false) const;
+
+    //! One shared-lock match walk that also reports the depth the walk would reach with away blocks (see
+    //! chainAway.h) read as present, and the first away block on the raw token path with its handle's tag.
+    BlockRadixTree::AwayMatch probeAway(
+        ReuseScope reuseScope = {}, TokenSpan inputTokens = {}, bool knownNoDigest = false) const;
+
+    //! A reserve of free GPU slots for returns of moved chains, for the single movable full-attention life cycle;
+    //! nullptr when the model has none (moveableFullAttentionLifeCycle). Destroy it before shutdown().
+    std::shared_ptr<ReturnSlotReserve> createReturnSlotReserve(SlotCount targetSlots);
 
     // ---- Memory pool queries -----------------------------------------------
 

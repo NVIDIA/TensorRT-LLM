@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Buffered pipeline-parallel point-to-point transport: a copy-engine staging ring.
+"""Buffered pipeline-parallel point-to-point transport: a copy-engine staging ring (opt-in).
 
 What it replaces. ``PPCommNCCL`` sends and receives the stage-boundary tensors over
 one world NCCL communicator: the send is issued on a side stream and the receive in
@@ -10,9 +10,7 @@ only when the next stage posts the matching receive. A stage therefore cannot ru
 ahead of its successor by even one micro-batch (blocking after service), and a
 pre-posted NCCL receive would spin on SMs for the whole compute period.
 
-What runs instead on a disaggregated server at ``pipeline_parallel_size > 1``
-(the model engine asks ``init_pp_comm`` for it there; every other deployment
-keeps ``PPCommNCCL``). Every rank owns ``slots``
+What runs instead with ``TLLM_PP_P2P_BUFFERED=1``. Every rank owns ``slots``
 staging slots of ``slot_bytes`` bytes for the edge from its previous stage, plus one
 ``full`` word, and one ``free`` word for the edge to its next stage; the allocation
 is shared with the neighbours by CUDA IPC. For the ``k``-th message on an edge
@@ -66,6 +64,7 @@ Requirement: the tensors of one ``pp_send_tensors`` / ``pp_recv_tensors`` call
 have the same shapes and dtypes on both ends (as for NCCL).
 """
 
+import os
 from collections import deque
 from dataclasses import dataclass
 from typing import Any, Callable, Deque, List, Optional, Sequence
@@ -75,14 +74,16 @@ import torch
 from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
 
+PP_P2P_BUFFERED_ENV = "TLLM_PP_P2P_BUFFERED"
+PP_P2P_BUFFERED_SLOTS_ENV = "TLLM_PP_P2P_BUFFERED_SLOTS"
+PP_P2P_BUFFERED_SLOT_MB_ENV = "TLLM_PP_P2P_BUFFERED_SLOT_MB"
+
 #: Staging slots per edge: two slots let one copy-engine transfer overlap the next
 #: micro-batch's compute.
 DEFAULT_SLOTS = 2
-#: MiB of one slot. An 8192-row FP32 residual plus its BF16 next-layer attention
-#: input at hidden 8192 (MuseSparkOpen's stage boundary) is 384 MiB; the slot also
-#: holds the DFlash captures a context server's stage boundary carries. A larger
-#: message goes through NCCL.
-DEFAULT_SLOT_MB = 896
+#: Bytes of one slot: an 8192-row FP32 residual plus its BF16 next-layer attention
+#: input at hidden 8192 (MuseSparkOpen's stage boundary) is 384 MiB.
+DEFAULT_SLOT_MB = 384
 #: Alignment of each tensor inside a slot and of the slot region.
 TENSOR_ALIGN = 256
 _REGION_ALIGN = 2 << 20
@@ -91,9 +92,31 @@ FLAG_LINE = 128
 _U32 = 0xFFFFFFFF
 
 
-def buffered_ring_config() -> tuple:
-    """``(slots, slot_bytes)`` of the staging ring."""
-    return DEFAULT_SLOTS, DEFAULT_SLOT_MB << 20
+def pp_p2p_buffered_enabled(environ: Optional[dict] = None) -> bool:
+    """Whether ``TLLM_PP_P2P_BUFFERED=1`` asks for the buffered transport."""
+    environ = os.environ if environ is None else environ
+    return environ.get(PP_P2P_BUFFERED_ENV, "0") == "1"
+
+
+def _positive_int_env(environ, name: str, default: int) -> int:
+    raw = environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        raise ValueError(f"{name}={raw!r} is not an integer") from None
+    if value < 1:
+        raise ValueError(f"{name}={value} must be a positive integer")
+    return value
+
+
+def buffered_ring_config(environ: Optional[dict] = None) -> tuple:
+    """``(slots, slot_bytes)`` from ``TLLM_PP_P2P_BUFFERED_SLOTS`` / ``..._SLOT_MB``."""
+    environ = os.environ if environ is None else environ
+    slots = _positive_int_env(environ, PP_P2P_BUFFERED_SLOTS_ENV, DEFAULT_SLOTS)
+    slot_mb = _positive_int_env(environ, PP_P2P_BUFFERED_SLOT_MB_ENV, DEFAULT_SLOT_MB)
+    return slots, slot_mb << 20
 
 
 def _align(value: int, alignment: int) -> int:
@@ -269,6 +292,12 @@ class BufferedPPComm:
             (``eager_on_graph`` by default).
     """
 
+    #: Whether ``check_capacity`` (and the PP DFlash context install) refuses slots smaller
+    #: than the largest stage boundary. ``init_buffered_pp_comm`` sets it False in the
+    #: automatic mode of ``disaggregation/pp_context_server.py``: there it only warns, and
+    #: such messages go through NCCL.
+    refuse_oversize = True
+
     def __init__(
         self,
         mapping: Mapping,
@@ -355,12 +384,14 @@ class BufferedPPComm:
                 + (f": {error!r}" if error is not None else "")
             )
         # A sender addresses its successor's slots with its own slot geometry, so every
-        # rank must use the same one.
+        # rank must use the same one (the knobs must be set alike on all ranks).
         geometries = {(entry[4], entry[5]) for entry in table}
         if len(geometries) != 1:
             raise RuntimeError(
                 "PP buffered P2P: the ranks disagree on the staging ring "
-                f"(slots, slot bytes): {sorted(geometries)}."
+                f"(slots, slot bytes): {sorted(geometries)}; set "
+                f"{PP_P2P_BUFFERED_SLOTS_ENV} / {PP_P2P_BUFFERED_SLOT_MB_ENV} "
+                "alike on every rank."
             )
         self._local_base = base
         self._local_full = layout.full_word(base)
@@ -404,11 +435,15 @@ class BufferedPPComm:
         return ((seq - 1) % self.slots) * self.slot_bytes
 
     def check_capacity(self, max_rows: int, hidden_size: int, activation_element_size: int) -> None:
-        """Warn when the slots cannot hold the largest stage boundary.
+        """Refuse a ring whose slots cannot hold the largest stage boundary.
 
-        Called once the model is known. A message larger than a slot goes
-        through NCCL (both ends decide alike), so with ``max_num_tokens`` above
-        what a slot holds the largest steps use the stock transport.
+        Called once the model is known. A message larger than a slot would go
+        through NCCL, so with ``max_num_tokens`` above what a slot holds the ring
+        would quietly carry nothing and the run would measure the stock transport.
+
+        Raises:
+            ValueError: the bound of ``boundary_bytes_bound`` exceeds the slot on a
+                rank that sends or receives on the staging ring.
         """
         if not (self.send_on_ring or self.recv_on_ring):
             return
@@ -416,11 +451,22 @@ class BufferedPPComm:
         if need <= self.slot_bytes:
             return
         need_mb = -(-need // (1 << 20))
-        logger.warning(
-            f"PP buffered P2P: a stage boundary of up to {max_rows} tokens x hidden "
-            f"{hidden_size} (FP32 residual + {activation_element_size}-byte activations) "
-            f"takes up to {need_mb} MiB, more than the {self.slot_bytes >> 20} MiB slot; "
-            "such messages go through NCCL."
+        if not self.refuse_oversize:
+            # Automatic mode (pp_context_server.py): such messages go through NCCL.
+            logger.warning(
+                f"PP buffered P2P: a stage boundary of up to {max_rows} tokens x hidden "
+                f"{hidden_size} (FP32 residual + {activation_element_size}-byte activations) "
+                f"takes up to {need_mb} MiB, more than the {self.slot_bytes >> 20} MiB slot; "
+                "such messages go through NCCL."
+            )
+            return
+        raise ValueError(
+            f"PP buffered P2P ({PP_P2P_BUFFERED_ENV}=1): a stage boundary of up to "
+            f"{max_rows} tokens x hidden {hidden_size} (FP32 residual + "
+            f"{activation_element_size}-byte activations) takes up to {need_mb} MiB, more "
+            f"than the {self.slot_bytes >> 20} MiB slot; those messages would silently go "
+            f"through NCCL. Set {PP_P2P_BUFFERED_SLOT_MB_ENV}={need_mb} (on every rank) or "
+            "lower max_num_tokens."
         )
 
     def _fits(self, tensors: Sequence[torch.Tensor]) -> bool:
@@ -430,7 +476,8 @@ class BufferedPPComm:
             self._warned_oversize = True
             logger.warning(
                 f"PP buffered P2P: a {packed_bytes(tensors)} B stage boundary exceeds the "
-                f"{self.slot_bytes} B slot; such messages go through NCCL."
+                f"{self.slot_bytes} B slot ({PP_P2P_BUFFERED_SLOT_MB_ENV}); such messages go "
+                "through NCCL."
             )
         return False
 
@@ -548,12 +595,16 @@ class BufferedPPComm:
 
 
 def init_buffered_pp_comm(
-    current, mapping: Mapping, make_fallback: Callable[[Mapping], Any], fallback_type: type
+    current,
+    mapping: Mapping,
+    make_fallback: Callable[[Mapping], Any],
+    fallback_type: type,
+    environ: Optional[dict] = None,
+    refuse_oversize: bool = True,
 ):
     """Build (or keep) the buffered PP communicator for ``mapping``.
 
-    Called by ``init_pp_comm`` on every rank when it is asked for the buffered
-    transport. A live
+    Called by ``init_pp_comm`` on every rank when ``TLLM_PP_P2P_BUFFERED=1``. A live
     buffered communicator on the same world size and the same PP edges is kept (its
     mapping refreshed) so that a second engine on reused workers does not allocate
     or rebind anything; a live ``PPCommNCCL`` becomes the fallback of a new one.
@@ -563,6 +614,8 @@ def init_buffered_pp_comm(
         mapping: the global mapping.
         make_fallback: builds a ``PPCommNCCL`` for ``mapping``.
         fallback_type: the ``PPCommNCCL`` class.
+        environ: environment to read the ring geometry from (default ``os.environ``).
+        refuse_oversize: see ``BufferedPPComm``; applied to a kept communicator too.
     """
     if isinstance(current, BufferedPPComm):
         if (
@@ -570,6 +623,7 @@ def init_buffered_pp_comm(
             and current.edge_ranks() == current.edge_ranks(mapping)
         ):
             current.mapping = mapping
+            current.refuse_oversize = bool(refuse_oversize)
             return current
         raise RuntimeError(
             "PP buffered P2P: a live buffered communicator cannot be rebound to a mapping "
@@ -580,5 +634,7 @@ def init_buffered_pp_comm(
         fallback = current
     else:
         fallback = make_fallback(mapping)
-    slots, slot_bytes = buffered_ring_config()
-    return BufferedPPComm(mapping, fallback, slots=slots, slot_bytes=slot_bytes)
+    slots, slot_bytes = buffered_ring_config(environ)
+    comm = BufferedPPComm(mapping, fallback, slots=slots, slot_bytes=slot_bytes)
+    comm.refuse_oversize = bool(refuse_oversize)
+    return comm

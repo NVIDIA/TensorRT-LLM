@@ -2121,8 +2121,10 @@ def test_draft_manager_keeps_shared_progress_across_context_and_generation() -> 
     manager.kv_cache_map = {request.py_request_id: kv_cache}
     observed_progress_views = []
 
-    def resume_and_restore(request_id, current_cache):
+    def resume_and_restore(request_id, current_cache, cuda_stream=None):
         assert (request_id, current_cache) == (request.py_request_id, kv_cache)
+        # No stream is given on these paths: the cache resumes onto the request's own stream.
+        assert cuda_stream is None
         observed_progress_views.append(request.use_draft_model)
         return True
 
@@ -3134,7 +3136,7 @@ def _make_admission_manager(
     manager._allocation_stream = None
     manager._on_allocation_stream = set()
     manager._allocation_ready = {}
-    manager._resume_and_restore = lambda _req_id, _kv_cache: True
+    manager._resume_and_restore = lambda _req_id, _kv_cache, cuda_stream=None: True
     kv_cache = SimpleNamespace(
         is_active=False,
         num_committed_tokens=7,

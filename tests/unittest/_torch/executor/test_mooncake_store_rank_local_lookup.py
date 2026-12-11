@@ -582,3 +582,43 @@ def test_manager_runs_the_follower_only_on_non_leaders_with_the_switch(monkeypat
     assert _manager(object(), on)._lookup_follower(request, 8) is None
     assert _manager(None, SimpleNamespace())._lookup_follower(request, 8) is None
     assert follows == [(request, 8)]
+
+
+# ---- one-round lookup (TRTLLM_MOONCAKE_STORE_LOOKUP_ONE_ROUND): same answer as the leader's all-shards probe ----
+
+
+@pytest.mark.parametrize("staged", [False, True])
+@pytest.mark.parametrize("reuse_ms", [0, 60000])
+@pytest.mark.parametrize("rewind_tokens", [0, TPB, 3 * TPB])
+def test_one_round_window_hit_matches_the_leaders_probe(
+    store_config,  # noqa: F811
+    fake_store,  # noqa: F811
+    monkeypatch,
+    staged,
+    reuse_ms,
+    rewind_tokens,  # noqa: F811
+):
+    monkeypatch.setenv(worker_module.LOOKUP_ONE_ROUND_ENV, "1")
+    monkeypatch.setenv(worker_module.LOOKUP_STAGED_ENV, "1" if staged else "0")
+    monkeypatch.setenv(worker_module.LOOKUP_REUSE_MS_ENV, str(reuse_ms))
+    rng = random.Random(f"one-round-{staged}-{reuse_ms}-{rewind_tokens}")
+    with make_ranks(fake_store, monkeypatch, make_window_layout(num_slots=64)) as workers:
+        assert all(w._one_round for w in workers)
+        outcomes = set()
+        for trial in range(60):
+            fake_store.objects.clear()
+            n = rng.randrange(1, 30)
+            hashes = hashes_of(n, salt=trial)
+            _fill_window(fake_store, workers, hashes, rng)
+            first_block = rng.choice([0, 0, rng.randrange(0, n)])
+            candidates = hashes[first_block:]
+            with leader_view(workers[0]) as leader:
+                leader._one_round = False  # the reference: today's all-shards probe
+                expected = leader.find_prefix_hit(candidates, first_block, rewind_tokens)
+                leader._one_round = True
+            agreed = on_all_ranks(
+                workers, lambda r, w: w.find_prefix_hit(candidates, first_block, rewind_tokens)
+            )
+            assert agreed == [expected] * WORLD, (trial, expected, agreed)
+            outcomes.add(expected.blocks > 0)
+        assert outcomes == {True, False}

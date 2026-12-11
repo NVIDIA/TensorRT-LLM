@@ -54,6 +54,7 @@ from tensorrt_llm._torch.disaggregation.native.transfer import (
     TransferWorkerConfig,
 )
 from tensorrt_llm._torch.disaggregation.orchestration.pp_lagged_consensus import (
+    PP_DISAGG_LAGGED_CONSENSUS_ENV,
     SEND_CANCELLED,
     SEND_COMPLETED,
     SEND_FAILED,
@@ -68,6 +69,7 @@ from tensorrt_llm._torch.disaggregation.resource.cache_reuse import (
 from tensorrt_llm._torch.disaggregation.resource.utils import get_pool_view_slot_bytes
 from tensorrt_llm._torch.distributed.communicator import Distributed
 from tensorrt_llm._torch.pyexecutor import hang_detector
+from tensorrt_llm._torch.pyexecutor.kv_cache import prefix_pull
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
     BlockReusePolicy,
     KVCacheManagerV2,
@@ -287,9 +289,12 @@ def _validate_fp4_mla_bridge_profile(
 
 
 class KvCacheTransceiverV2(KvCacheTransceiver):
-    # Lagged PP consensus (orchestration/pp_lagged_consensus.py): the PP-group
-    # consensus on sends is decided by the first rank from lagged reports and
-    # applied by pp_lagged_apply; off, the stock collectives run.
+    # KV round trip (TRTLLM_KV_ROUND_TRIP=1): the runtime of the KV hand-off move (native/kv_round_trip/runtime.py), or
+    # None.
+    kv_round_trip = None
+    # TLLM_PP_DISAGG_LAGGED_CONSENSUS=1 (orchestration/pp_lagged_consensus.py):
+    # the PP-group consensus on sends is decided by the first rank from lagged
+    # reports and applied by pp_lagged_apply; off, the stock collectives run.
     _pp_lagged_consensus: bool = False
     # Pipelined status round state (TRTLLM_DISAGG_GEN_STATUS_PIPELINED); class-level defaults keep a transceiver built
     # without __init__ on the blocking path.
@@ -435,6 +440,105 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         self._ever_had_send_session: bool = False
         self._ever_had_recv_session: bool = False
 
+        # Cross-instance prefix pull (TLLM_KV_PREFIX_PULL=1, set on context servers only); None
+        # when off, and then nothing below runs.
+        self._prefix_pull: Optional[prefix_pull.PrefixPullService] = None
+        if prefix_pull.prefix_pull_enabled():
+            self._prefix_pull = self._init_prefix_pull(prefix_pull.PrefixPullConfig.from_env())
+
+    def _init_prefix_pull(
+        self, config: "prefix_pull.PrefixPullConfig"
+    ) -> "prefix_pull.PrefixPullService":
+        """Build the prefix-pull service; collective (every rank's reply endpoint)."""
+        blockers = []
+        if not isinstance(self._kv_cache_manager, KVCacheManagerV2):
+            blockers.append("KVCacheManagerV2")
+        elif not self._kv_cache_manager.enable_block_reuse:
+            blockers.append("block reuse on")
+        if self._mapping.enable_attention_dp:
+            blockers.append("no attention DP (the rank-level pull is not built)")
+        if self._mapping.cp_size != 1:
+            blockers.append("context_parallel_size == 1")
+        if getattr(self, "_fp4_mla_bridge_enabled", False):
+            blockers.append("the FP4 MLA ownership bridge off")
+        if blockers:
+            raise ValueError(f"{prefix_pull.PREFIX_PULL_ENV}=1 requires " + ", ".join(blockers))
+        backend = prefix_pull.TransceiverPrefixPullBackend(self)
+        service = prefix_pull.PrefixPullService(backend, config)
+        self._transfer_worker.set_prefix_pull_handlers(
+            service.on_pull_message, service.on_data_message
+        )
+        prefix_pull.install_service(service)
+        logger.info(
+            f"prefix_pull: enabled on rank {self._dist.rank} (timeout {config.timeout_s:.3f} s, "
+            f"pin TTL {config.pin_ttl_s:.3f} s)"
+        )
+        return service
+
+    def _tick_prefix_pull(self) -> None:
+        """Advance prefix pulls; collective on every call (same program point on all ranks)."""
+        service = self._prefix_pull
+        assert service is not None
+        service.tick()
+        if self._dist.rank == 0:
+            service.maybe_log(logger.info)
+
+    def _px_publish_export(self, req: LlmRequest, session: TxSessionBase, num_tokens: int) -> None:
+        """Send the first ``num_tokens`` (block aligned) of an export claim's blocks."""
+        tpb = self._reuse_adapter.tokens_per_block
+        assert num_tokens % tpb == 0 and num_tokens > 0
+        num_blocks = num_tokens // tpb
+        whole = self._describe_local(req)
+        groups = []
+        for kind, block_ids in zip(whole.kind_per_layer_group, whole.block_ids_per_layer_groups):
+            if kind == CacheKind.STATE:
+                raise ValueError("prefix export does not support recurrent-state layer groups")
+            groups.append(self._positional_window(block_ids, num_blocks, 0))
+        chunk = Chunk(
+            block_ids_per_layer_groups=groups,
+            kind_per_layer_group=whole.kind_per_layer_group,
+            token_range=TokenRange(start=0, end=num_tokens),
+            is_last=True,
+        )
+        PeerPublish(session, req).publish(CacheExtent(name=get_unique_rid(req), local=chunk))
+
+    def _px_start_receive(self, req: LlmRequest) -> tuple[Optional[object], Optional[Exception]]:
+        """Publish an import destination to its owner; (session, error)."""
+        extent = self._create_cache_extent(req)
+        fetches = self._open_peer_source(req)
+        error = None
+        try:
+            fetches.fetch(extent, expected_write_bytes=self._chunk_num_bytes(extent.local))
+        except Exception as e:  # the session (if any) goes terminal; the import aborts
+            error = e
+        return self._legacy_session(fetches), error
+
+    def round_trip_attach(self, config, *, pp_stage_agree: bool = False):
+        """Build the KV round trip runtime (``TRTLLM_KV_ROUND_TRIP=1``) on this transceiver's transfer worker and KV
+        cache manager; called once by the executor after the PP lagged consensus and stage agreement are set up.
+        ``pp_stage_agree`` says whether the executor runs the PP stage agreement."""
+        from tensorrt_llm._torch.disaggregation.native.kv_round_trip.runtime import (
+            KvRoundTripRuntime,
+        )
+
+        m = self._mapping
+        tp_size = 1 if m.enable_attention_dp else m.tp_size
+        self.kv_round_trip = KvRoundTripRuntime(
+            config,
+            kv_cache_manager=self._kv_cache_manager,
+            transfer_worker=self._transfer_worker,
+            instance_name=self._instance_name,
+            instance_rank=m.rank,
+            pp_rank=m.pp_rank,
+            pp_size=m.pp_size,
+            tp_size=tp_size,
+            tp_allgather=self._dist.tp_allgather if tp_size > 1 else None,
+            gen_allgather=self._gen_allgather if self._gen_need_sync else None,
+            device_id=self._device_id,
+            pp_stage_agree=pp_stage_agree,
+        )
+        return self.kv_round_trip
+
     def _fail_unproven_transfer(self, event: QuiescenceFatalEvent) -> None:
         """Fail-stop while the watchdog retains this transceiver's resource roots.
 
@@ -554,6 +658,13 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
     def _shutdown_once(self) -> None:
         if getattr(self, "_shutdown_complete", False):
             return
+        if getattr(self, "_prefix_pull", None) is not None:
+            self._transfer_worker.set_prefix_pull_handlers(None, None)
+            if prefix_pull.get_service() is self._prefix_pull:
+                prefix_pull.install_service(None)
+            self._prefix_pull = None
+        if self.kv_round_trip is not None:
+            self.kv_round_trip.shutdown()
         # Preflight may refuse closure while DMA remains active. Start the
         # bounded drain before that refusal, not only in worker.shutdown().
         self._transfer_worker.request_shutdown()
@@ -990,16 +1101,26 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
             req.py_kv_send_session_retired = True
 
     @staticmethod
-    def _ownership_blocks_retirement(session: object) -> bool:
+    def _owned_resources_active(session: object) -> bool:
         """Whether an ownership-enabled session still holds physical resources."""
         if not getattr(session, "_enforce_physical_ownership", False):
             return False
         resources_drained = getattr(session, "resources_drained", None)
         return resources_drained is None or not resources_drained()
 
+    @staticmethod
+    def _ownership_blocks_retirement(session: object) -> bool:
+        """Whether a terminal session must keep its request's KV pages for now: an
+        ownership-enabled session with physical resources still active, or a direct-store
+        receive whose senders may still store into its pages."""
+        pending = getattr(session, "direct_store_release_pending", None)
+        if pending is not None and pending():
+            return True
+        return KvCacheTransceiverV2._owned_resources_active(session)
+
     def _close_session_or_raise(self, session: object, rid: int, outcome: str) -> None:
         """Close one terminal session or fail-stop instead of diverging locally."""
-        if self._ownership_blocks_retirement(session):
+        if self._owned_resources_active(session):
             raise RuntimeError(
                 f"refusing to retire {outcome} KV transfer rid={rid}: "
                 "physical resources remain active"
@@ -1283,6 +1404,8 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         if _tr is not None:
             _tr["extent_ms"] = (_t1 - _t0) * 1e3
             _tr["open_peer_ms"] = (time.perf_counter() - _t1) * 1e3
+        if self.kv_round_trip is not None:
+            self.kv_round_trip.gen_note_prompt(rid, req)
         # Claimed to be transferring only once there is something to transfer: a builder that
         # raises above leaves the request where it was, not in a state nothing advances.
         req.state = LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS
@@ -1313,6 +1436,8 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
     def check_context_transfer_status(
         self, at_least_request_num: Optional[int], mark_complete: bool = False
     ) -> CtxTransferStatus:
+        if getattr(self, "_prefix_pull", None) is not None:
+            self._tick_prefix_pull()
         if self._pp_lagged_consensus:
             return self._check_context_transfer_status_lagged(at_least_request_num, mark_complete)
         # A worker that never sends KV has nothing to reconcile here, so skip the consensus. Safe
@@ -1384,6 +1509,8 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
 
         for rid in completed:
             req = self._send_reqs[rid]
+            if self.kv_round_trip is not None:
+                self.kv_round_trip.ctx_send_completed(rid)
             self._retire_send_session(rid, outcome="completed")
             if mark_complete:
                 req.state = LlmRequestState.DISAGG_CONTEXT_COMPLETE
@@ -1401,13 +1528,14 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
             failed.extend(rid for rid in cancelled if rid not in failed)
         return CtxTransferStatus(completed, failed)
 
-    # -- lagged PP consensus (orchestration/pp_lagged_consensus.py) --
+    # -- TLLM_PP_DISAGG_LAGGED_CONSENSUS=1 (orchestration/pp_lagged_consensus.py) --
 
     def pp_lagged_consensus_refusal(self) -> List[str]:
         """What this transceiver lacks for the lagged PP consensus (empty: nothing).
 
-        Pipelined transfer and the FP4 MLA bridge rely on the stock per-call
-        consensus. Every input is the same on every rank of one server.
+        Pipelined transfer, the FP4 MLA bridge and the prefix pull rely on the
+        stock per-call consensus. Every input is the same on every rank of one
+        server.
         """
         missing = []
         if self._mapping.pp_size <= 1:
@@ -1420,21 +1548,25 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
             missing.append("enable_pipelined_transfer off")
         if getattr(self, "_fp4_mla_bridge_enabled", False):
             missing.append("the FP4 MLA ownership bridge off")
+        if getattr(self, "_prefix_pull", None) is not None:
+            # The prefix pull agrees through a per-call collective the lagged mode avoids.
+            missing.append(f"{prefix_pull.PREFIX_PULL_ENV} off")
         return missing
 
     def enable_pp_lagged_consensus(self) -> None:
         """Settle sends from the first rank's lagged decision instead of PP collectives.
 
         Called once at executor construction by
-        ``create_pp_disagg_lagged_consensus``, only where
-        ``pp_lagged_consensus_refusal`` is empty.
+        ``create_pp_disagg_lagged_consensus``, which has checked tp/cp/ADP.
 
         Raises:
             ValueError: ``pp_lagged_consensus_refusal`` names something.
         """
         missing = self.pp_lagged_consensus_refusal()
         if missing:
-            raise ValueError("the lagged PP consensus requires " + ", ".join(missing) + ".")
+            raise ValueError(
+                f"{PP_DISAGG_LAGGED_CONSENSUS_ENV}=1 requires " + ", ".join(missing) + "."
+            )
         self._pp_lagged_consensus = True
         self._pp_lagged_released: List[tuple[int, Optional[LlmRequest]]] = []
         self._pp_lagged_failed: List[int] = []
@@ -1499,6 +1631,8 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         for rid in completed:
             if rid in self._send_sessions:
                 req = self._send_reqs.get(rid)
+                if self.kv_round_trip is not None:
+                    self.kv_round_trip.ctx_send_completed(rid)
                 self._retire_send_session(rid, outcome="completed")
                 self._pp_lagged_released.append((rid, req))
         failed_here = [rid for rid in failed if rid in self._send_sessions]
@@ -1896,6 +2030,8 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
             # session is closed and dropped: commit_blocks_for_reuse runs
             # later (batch preparation) and gates reuse admission on it.
             req.py_kv_transfer_verified = rid in verified
+            if self.kv_round_trip is not None:
+                self.kv_round_trip.gen_receive_done(rid, rid in verified)
             # transfer_end already stamped at completion detection above.
             req.set_kv_cache_size(getattr(req, "py_kv_cache_xfer_bytes", 0))
             if self._need_aux_transfer(req):
@@ -1911,6 +2047,8 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
                 f"rids={failed} gen_need_sync={self._gen_need_sync}"
             )
         self._close_failed_sessions(self._recv_sessions, self._recv_reqs, failed)
+        if self.kv_round_trip is not None:
+            self.kv_round_trip.gen_step()
 
         return GenTransferStatus(completed, failed, cancelled_reqs)
 

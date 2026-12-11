@@ -153,6 +153,14 @@ def build(sched_path):
     shutil.copy(
         sched_path, os.path.join(root, "tensorrt_llm/_torch/pyexecutor/scheduler/scheduler_v2.py")
     )
+    # Host-only modules scheduler_v2 imports (stdlib and the logger): the repository's files go next
+    # to the stubs (sched_path may be a mutant outside the tree).
+    repo = os.path.abspath(os.path.join(os.path.dirname(__file__), *[".."] * 5))
+    pyexecutor = os.path.join(repo, "tensorrt_llm/_torch/pyexecutor")
+    for rel in ("kv_cache/disagg_gen_fit_gate.py", "pp_stage_agree.py"):
+        shutil.copy(
+            os.path.join(pyexecutor, rel), os.path.join(root, "tensorrt_llm/_torch/pyexecutor", rel)
+        )
     sys.path.insert(0, root)
     return root
 

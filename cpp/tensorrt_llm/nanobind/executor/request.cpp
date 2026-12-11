@@ -691,6 +691,28 @@ void initRequestBindings(nb::module_& m)
         nb::arg("cache_salt") = nb::none()
     ) // clang-format on
         .def_prop_ro("input_token_ids", &tle::Request::getInputTokenIds)
+        // input_token_ids as an int32 numpy array: one memcpy into a buffer the array owns (getInputTokenIds
+        // returns a copy, so there is nothing to alias), no per-token PyLong allocation, unlike input_token_ids.
+        // Feeds the int32 fast path of the LlmRequest constructor.
+        .def("input_token_ids_array",
+            [](tle::Request const& self)
+            {
+                auto* tokens = new tle::VecTokens(self.getInputTokenIds());
+                nb::capsule owner(tokens, [](void* p) noexcept { delete static_cast<tle::VecTokens*>(p); });
+                return nb::ndarray<nb::numpy, tle::TokenIdType, nb::ndim<1>, nb::c_contig>(
+                    tokens->data(), {tokens->size()}, owner);
+            })
+        .def_prop_ro(
+            "input_token_ids_np",
+            [](tle::Request const& self)
+            {
+                // Owned int32 copy (one memcpy) for LlmRequest(input_tokens=...): skips the list[int] round trip
+                // of input_token_ids.
+                auto* buf = new tle::VecTokens(self.getInputTokenIds());
+                nb::capsule owner(buf, [](void* p) noexcept { delete static_cast<tle::VecTokens*>(p); });
+                return nb::ndarray<nb::numpy, int32_t, nb::ndim<1>>(buf->data(), {buf->size()}, owner);
+            },
+            nb::rv_policy::take_ownership)
         .def_prop_ro("num_input_tokens", &tle::Request::getNumInputTokens)
         .def_prop_ro("max_tokens", &tle::Request::getMaxTokens)
         .def_prop_rw("streaming", &tle::Request::getStreaming, &tle::Request::setStreaming)

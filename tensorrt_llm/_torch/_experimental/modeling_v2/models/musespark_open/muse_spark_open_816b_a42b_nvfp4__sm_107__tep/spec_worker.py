@@ -719,8 +719,16 @@ class FixedTacticProjection(nn.Linear):
     ``_fixed_gemm_tactics`` (the drafter TP size's table) are set then.
     """
 
+    #: ``drafter_gemm_pin``: the pins its install attached, or None.
+    _drafter_gemm_pins = None
+
     def forward(self, input: torch.Tensor) -> torch.Tensor:
         if self.bias is None and input.dim() == 2:
+            pins = self._drafter_gemm_pins
+            if pins is not None:
+                out = pins.run(input, self.weight)
+                if out is not None:
+                    return out
             return _gemm(input, self.weight, self._fixed_gemm_pdl, self._fixed_gemm_tactics)
         return super().forward(input)
 
@@ -735,6 +743,9 @@ class FixedTacticLinearMethod(UnquantizedLinearMethod):
     window). Every other path (weights, bias, unlisted shapes, more than 32
     rows) is the built-in method's.
     """
+
+    #: ``drafter_gemm_pin``: the pins its install attached, or None.
+    _drafter_gemm_pins = None
 
     def __init__(self, enable_pdl: bool, tactics: Optional[dict] = None) -> None:
         super().__init__()
@@ -759,6 +770,13 @@ class FixedTacticLinearMethod(UnquantizedLinearMethod):
                 tactic = self.tactic_for(x.shape[0], x.shape[1], module.weight.shape[0])
                 if tactic is not None:
                     out = fixed_low_m_gemm(x, module.weight, tactic, self.enable_pdl)
+                    return out.view(*input.shape[:-1], module.weight.shape[0])
+            pins = self._drafter_gemm_pins
+            # The pins match the built-in F.linear only; a module on the CuTe DSL BF16 GEMM
+            # keeps its own kernel.
+            if pins is not None and not getattr(module, "use_cute_dsl_bf16_gemm", False):
+                out = pins.run(x, module.weight)
+                if out is not None:
                     return out.view(*input.shape[:-1], module.weight.shape[0])
         return super().apply(module, input, bias)
 

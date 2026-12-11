@@ -51,17 +51,44 @@ graph captured with it raises on a replayed step without a plan instead of sendi
 other end does not expect; a graph captured without it carries the whole step, and the last stage
 then writes the whole drafter context (``window_capture`` returns None), which is never short of
 a window.
+
+**Packed carry (opt-in, ``TRTLLM_PP_DFLASH_PACKED_CARRY=1``, agreed over the stages).** A window
+step's message carries the captures as one layer-major tensor ``[layers, carried rows, hidden]``
+in capture order instead of one ``[carried rows, n * hidden]`` tensor per group: a receiving
+stage allocates it once at its own sent width, receives the incoming layers into its prefix,
+gathers its own layers' carried rows into the rest (``index_select`` into each layer's rows),
+and sends it as the caller-owned tensor of the buffered ring (``send_tensors(..., owned=...)``,
+no compute-stream clone); the last stage copies the received layers into their capture columns
+in one copy (``window_capture``). The same rows of the same captures reach the drafter context
+write, so the write's input is bit for bit the unpacked one's; a step that carries no row sends
+the boundary alone, as without it.
+
+**Direct taps (opt-in, ``TRTLLM_PP_DFLASH_DIRECT_TAP=1``, per stage).** The layers of the
+carried stage forward run with ``tap.direct_taps``: each capture layer stores its BF16
+conversion straight into its capture columns (``tap.direct_capture``) instead of a cast into a
+fresh tensor and a 2-D device copy; the bytes are the built-in tap's.
 """
 
 from __future__ import annotations
 
 import contextlib
-from typing import Any, Callable, Iterator, List, Optional, Sequence, Tuple
+import os
+from typing import Any, Callable, Iterator, List, Mapping, Optional, Sequence, Tuple
 
 import torch
 
+from . import tap as _tap
 from .route import CaptureRoute, Span, StageRoute
 from .window import WindowPlan, step_plan
+
+#: The opt-in switch of the packed carry (``"1"``); every stage must set it alike.
+PACKED_CARRY_ENV = "TRTLLM_PP_DFLASH_PACKED_CARRY"
+
+
+def packed_carry_enabled(environ: Optional[Mapping[str, str]] = None) -> bool:
+    """Whether ``TRTLLM_PP_DFLASH_PACKED_CARRY`` is ``"1"`` (whitespace-stripped)."""
+    env = os.environ if environ is None else environ
+    return env.get(PACKED_CARRY_ENV, "0").strip() == "1"
 
 
 def _capturing() -> bool:
@@ -88,6 +115,27 @@ def _raw_transport() -> Tuple[
             communicator.pp_recv(tensor)
 
     return send, recv
+
+
+def _owned_transport() -> Callable[[List[torch.Tensor], Sequence[bool]], None]:
+    """The PP transport's send of one message whose tensors the caller may hand over: the
+    buffered ring's ``send_tensors(..., owned=...)``, else ``_raw_transport``'s send, which
+    takes every tensor as it is."""
+    from tensorrt_llm._torch.distributed import communicator
+
+    if communicator.pp_comm_buffered():
+        ring = communicator._pp_comm
+
+        def send_ring(tensors: List[torch.Tensor], owned: Sequence[bool]) -> None:
+            ring.send_tensors(tensors, owned=owned)
+
+        return send_ring
+    send, _ = _raw_transport()
+
+    def send_plain(tensors: List[torch.Tensor], owned: Sequence[bool]) -> None:
+        send(tensors)
+
+    return send_plain
 
 
 class _Staging:
@@ -162,6 +210,10 @@ class CaptureCarry:
     ``raw_send`` / ``raw_recv`` carry one message outside any graph break (``_raw_transport``
     when None) and ``eager_break`` makes a call an eager break of a breakable prefill graph
     (``eager_on_graph`` when None); all three are resolved at the first window step.
+    ``packed`` carries a window step's captures as one layer-major tensor, which
+    ``raw_send_owned`` sends as caller-owned (``_owned_transport`` when None; with only
+    ``raw_send`` given, ``raw_send``). ``direct_tap`` runs the stage's layers with
+    ``tap.direct_taps`` where ``tap.refusal`` allows it.
     """
 
     def __init__(
@@ -173,14 +225,34 @@ class CaptureCarry:
         raw_send: Optional[Callable[[List[torch.Tensor]], None]] = None,
         raw_recv: Optional[Callable[[List[torch.Tensor]], None]] = None,
         eager_break: Optional[Callable[[Callable], Callable]] = None,
+        *,
+        packed: bool = False,
+        direct_tap: bool = False,
+        raw_send_owned: Optional[Callable[[List[torch.Tensor], Sequence[bool]], None]] = None,
     ) -> None:
         self.route = route
         self.stage = route.stages[stage]
         self.last = stage == route.pp_size - 1
         self.first = stage == 0
         self.active = False
+        self.packed = bool(packed)
+        self.direct_tap = bool(direct_tap)
+        #: The built-in metadata class ``tap.refusal`` compares with (imported when None).
+        self.tap_builtin: Optional[type] = None
+        #: Why the last carried forward kept the built-in taps (None: direct, or not asked).
+        self.tap_refusal: Optional[str] = None
+        #: Whether the direct-tap decision of a carried forward was logged (once per stage).
+        self._tap_logged = False
+        #: Capture indices of the received layers, in message order; their count, the
+        #: stage's own and sent layer counts (the packed tensor's layers).
+        self._recv_indices: Tuple[int, ...] = tuple(
+            index for first, end in self.stage.received for index in range(first, end)
+        )
+        self._own_layers = self.stage.own[1] - self.stage.own[0]
+        self._sent_layers = sum(end - first for first, end in self.stage.sent)
         self._raw_send = raw_send
         self._raw_recv = raw_recv
+        self._raw_send_owned = raw_send_owned
         self._eager_break = eager_break
         self._send_window: Optional[Callable[[List[torch.Tensor]], None]] = None
         self._recv_window: Optional[Callable[[List[torch.Tensor]], None]] = None
@@ -221,6 +293,16 @@ class CaptureCarry:
     def _window_ops(self) -> None:
         if self._send_window is not None:
             return
+        if self.packed and self._raw_send_owned is None:
+            if self._raw_send is not None:
+                send_given = self._raw_send
+
+                def send_owned(tensors: List[torch.Tensor], owned: Sequence[bool]) -> None:
+                    send_given(tensors)
+
+                self._raw_send_owned = send_owned
+            else:
+                self._raw_send_owned = _owned_transport()
         if self._raw_send is None or self._raw_recv is None:
             send, recv = _raw_transport()
             self._raw_send = self._raw_send or send
@@ -243,6 +325,9 @@ class CaptureCarry:
     def _recv_kept(self, boundary: List[torch.Tensor]) -> None:
         """Receive the boundary and the kept rows of every received group (eager)."""
         plan = self._step_plan()
+        if self.packed:
+            self._recv_packed(boundary, plan)
+            return
         groups = []
         if plan.count:
             device = boundary[0].device
@@ -258,6 +343,52 @@ class CaptureCarry:
         self._held = groups
         self._held_plan = plan
 
+    def _recv_packed(self, boundary: List[torch.Tensor], plan: WindowPlan) -> None:
+        """Receive the boundary and the packed received layers (eager): into the prefix of a
+        tensor of the stage's sent layers, or of the received layers on the last stage."""
+        received = len(self._recv_indices)
+        packed = None
+        if plan.count and received:
+            layers = received if self.last else self._sent_layers
+            packed = torch.empty(
+                (layers, plan.count, self.route.hidden),
+                dtype=self._group_dtype,
+                device=boundary[0].device,
+            )
+            self._raw_recv([*boundary, packed[:received]])
+        else:
+            self._raw_recv(list(boundary))
+        self._held = [] if packed is None else [packed]
+        self._held_plan = plan
+
+    def _send_packed(
+        self, plan: WindowPlan, boundary: List[torch.Tensor], own: List[torch.Tensor]
+    ) -> None:
+        """Send the boundary and the packed sent layers (eager): the received prefix, then the
+        carried rows of each own layer gathered into its layer, handed over to the transport."""
+        message, owned = list(boundary), [False] * len(boundary)
+        if plan.count and self._sent_layers:
+            hidden = self.route.hidden
+            if self._held:
+                packed = self._held[0]
+            else:
+                packed = torch.empty(
+                    (self._sent_layers, plan.count, hidden),
+                    dtype=self._group_dtype,
+                    device=boundary[0].device,
+                )
+            if own:
+                index = self._rows(boundary[0].device)
+                group = own[0]
+                start = len(self._recv_indices)
+                for layer in range(self._own_layers):
+                    columns = group[:, layer * hidden : (layer + 1) * hidden]
+                    torch.index_select(columns, 0, index, out=packed[start + layer])
+            message.append(packed)
+            owned.append(True)
+        self._raw_send_owned(message, owned)
+        self._held = []
+
     def _send_kept(self, tensors: List[torch.Tensor]) -> None:
         """Send the boundary, the held groups and the kept rows of the own group (eager).
 
@@ -267,6 +398,9 @@ class CaptureCarry:
         if not self.first and self._held_plan is not plan:
             raise RuntimeError("the captures held on this stage were received for another step")
         boundary, own = tensors[:2], tensors[2:]
+        if self.packed:
+            self._send_packed(plan, list(boundary), list(own))
+            return
         groups = []
         if plan.count:
             groups = [*self._held, *(self._kept_rows(group) for group in own)]
@@ -299,14 +433,58 @@ class CaptureCarry:
         hidden = self.route.hidden
         width = hidden * len(self.route.capture_layers)
         captures = torch.empty((plan.count, width), dtype=buffer.dtype, device=buffer.device)
-        for group, (first, end) in zip(self._held, self.stage.received):
-            captures[:, first * hidden : end * hidden].copy_(group)
+        if self.packed:
+            self._unpack_received(captures)
+        else:
+            for group, (first, end) in zip(self._held, self.stage.received):
+                captures[:, first * hidden : end * hidden].copy_(group)
         if self.stage.taps:
             first, end = self.stage.own
             columns = buffer[:, first * hidden : end * hidden]
             captures[:, first * hidden : end * hidden].copy_(self._kept_rows(columns))
         self._held = []
         return plan, captures
+
+    def _unpack_received(self, captures: torch.Tensor) -> None:
+        """Copy the packed received layers into their capture columns of ``captures``: one
+        copy when they are the leading capture indices in order, else one per layer."""
+        if not self._held:
+            return
+        packed = self._held[0]
+        hidden = self.route.hidden
+        order = self._recv_indices
+        if order == tuple(range(len(order))):
+            rows = captures.shape[0]
+            layers = len(self.route.capture_layers)
+            captures.view(rows, layers, hidden)[:, : len(order)].copy_(packed.transpose(0, 1))
+            return
+        for layer, index in enumerate(order):
+            captures[:, index * hidden : (index + 1) * hidden].copy_(packed[layer])
+
+    def _taps(self, spec_metadata: Any):
+        """The context the stage's layers run in: ``tap.direct_taps`` with ``direct_tap`` where
+        ``tap.refusal`` allows it (the reason kept in ``tap_refusal`` otherwise)."""
+        if not self.direct_tap or spec_metadata is None:
+            return contextlib.nullcontext()
+        self.tap_refusal = _tap.refusal(spec_metadata, self.tap_builtin)
+        self._log_taps()
+        if self.tap_refusal is not None:
+            return contextlib.nullcontext()
+        return _tap.direct_taps(spec_metadata)
+
+    def _log_taps(self) -> None:
+        """Log, once per stage, whether the direct taps run: the boot line (``install.describe``)
+        reports only the switch, and ``tap.refusal`` decides at the first carried forward."""
+        if self._tap_logged:
+            return
+        self._tap_logged = True
+        from tensorrt_llm.logger import logger
+
+        where = f"DFlash captures on stage {self.stage.stage}"
+        if self.tap_refusal is None:
+            logger.info(f"{where}: direct taps run")
+        else:
+            logger.warning(f"{where}: direct taps refused, built-in taps run ({self.tap_refusal})")
 
     def _note_capture(self, window: bool) -> None:
         if not _capturing():
@@ -381,7 +559,7 @@ class CaptureCarry:
                 self._recv_window([hidden_states, precomputed_attn_input])
             else:
                 self._recv([hidden_states, precomputed_attn_input, *received])
-        with staging.own_taps(spec_metadata, self.route, self.stage):
+        with staging.own_taps(spec_metadata, self.route, self.stage), self._taps(spec_metadata):
             for index in range(first, end):
                 next_norm = (
                     core.layers[index + 1].pre_qkv_proj_norm

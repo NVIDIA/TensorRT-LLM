@@ -62,7 +62,7 @@ struct Row {
   int kind;
   int count;
   int a5;          // GATHER: add; FILL: value; BLOCKS: kv offset
-  int bad;         // BLOCKS: the word of a BAD_PAGE_INDEX page (descriptor field 7)
+  int bad;         // BLOCKS: the word of a BAD_PAGE_INDEX page (a7); 0 otherwise
 };
 struct Table {
   int n;

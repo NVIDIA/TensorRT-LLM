@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""The buffered PP transport's protocol (``pp_buffered.py``), on a device simulator.
+"""The buffered PP transport's protocol (``TLLM_PP_P2P_BUFFERED=1``), on a device simulator.
 
 ``BufferedPPComm`` reaches the device only through its ``ops`` object. These tests
 give it a simulator: every rank's streams are FIFO queues of operations (copies,
@@ -28,6 +28,7 @@ from tensorrt_llm._torch.distributed.pp_buffered import (
     buffered_ring_config,
     init_buffered_pp_comm,
     packed_bytes,
+    pp_p2p_buffered_enabled,
 )
 from tensorrt_llm.mapping import Mapping
 
@@ -463,8 +464,16 @@ def test_a_failed_allocation_fails_every_rank():
     assert "could not allocate" in str(info.value)
 
 
-def test_ring_config():
-    assert buffered_ring_config() == (2, 896 << 20)
+def test_knobs():
+    assert not pp_p2p_buffered_enabled({})
+    assert not pp_p2p_buffered_enabled({"TLLM_PP_P2P_BUFFERED": "0"})
+    assert pp_p2p_buffered_enabled({"TLLM_PP_P2P_BUFFERED": "1"})
+    assert buffered_ring_config({}) == (2, 384 << 20)
+    assert buffered_ring_config(
+        {"TLLM_PP_P2P_BUFFERED_SLOTS": "3", "TLLM_PP_P2P_BUFFERED_SLOT_MB": "512"}
+    ) == (3, 512 << 20)
+    with pytest.raises(ValueError):
+        buffered_ring_config({"TLLM_PP_P2P_BUFFERED_SLOTS": "0"})
 
 
 def test_init_keeps_a_live_communicator_with_the_same_edges(monkeypatch):
@@ -499,7 +508,7 @@ def test_init_keeps_a_live_communicator_with_the_same_edges(monkeypatch):
 # --------------------------------------------------------------------------- dispatch
 
 
-def test_pp_tensor_ops_keep_the_stock_path_without_the_buffered_transport(monkeypatch):
+def test_pp_tensor_ops_keep_the_stock_path_without_the_knob(monkeypatch):
     from tensorrt_llm._torch.distributed import communicator
 
     # Even a communicator that has the message methods is driven tensor by
@@ -515,7 +524,7 @@ def test_pp_tensor_ops_keep_the_stock_path_without_the_buffered_transport(monkey
     assert stock.send_message.call_count == stock.recv_message.call_count == 0
 
 
-def test_pp_tensor_ops_send_one_message_with_the_buffered_transport(monkeypatch):
+def test_pp_tensor_ops_send_one_message_with_the_knob(monkeypatch):
     from tensorrt_llm._torch.distributed import communicator
 
     buffered = MagicMock(spec=["send_message", "recv_message", "send", "recv", "mapping"])
@@ -528,14 +537,10 @@ def test_pp_tensor_ops_send_one_message_with_the_buffered_transport(monkeypatch)
     assert buffered.send.call_count == buffered.recv.call_count == 0
 
 
-@pytest.mark.parametrize("buffered, pp_size", [(False, 2), (True, 1)])
-def test_init_pp_comm_without_the_buffered_request_builds_the_stock_communicator(
-    buffered, pp_size, monkeypatch
-):
-    """An aggregated server (no buffered request) and a one-stage mapping keep the
-    stock communicator."""
+def test_init_pp_comm_without_the_knob_builds_the_stock_communicator(monkeypatch):
     from tensorrt_llm._torch.distributed import communicator
 
+    monkeypatch.delenv("TLLM_PP_P2P_BUFFERED", raising=False)
     monkeypatch.setattr(communicator, "mpi_disabled", lambda: False)
     monkeypatch.setattr(communicator, "init_helix_cp_comm", lambda mapping: None)
     monkeypatch.setattr(communicator, "_pp_comm", None)
@@ -551,15 +556,16 @@ def test_init_pp_comm_without_the_buffered_request_builds_the_stock_communicator
         "init_buffered_pp_comm",
         MagicMock(side_effect=AssertionError("buffered path taken")),
     )
-    mapping = Mapping(world_size=pp_size, rank=0, gpus_per_node=2, pp_size=pp_size)
-    communicator.init_pp_comm(mapping, buffered=buffered)
+    mapping = Mapping(world_size=2, rank=0, gpus_per_node=2, pp_size=2)
+    communicator.init_pp_comm(mapping)
     assert type(communicator._pp_comm) is _Stock
     assert communicator.pp_comm_buffered() is False
 
 
-def test_init_pp_comm_buffered_request_builds_the_buffered_communicator(monkeypatch):
+def test_init_pp_comm_with_the_knob_builds_the_buffered_communicator(monkeypatch):
     from tensorrt_llm._torch.distributed import communicator
 
+    monkeypatch.setenv("TLLM_PP_P2P_BUFFERED", "1")
     monkeypatch.setattr(communicator, "mpi_disabled", lambda: False)
     monkeypatch.setattr(communicator, "init_helix_cp_comm", lambda mapping: None)
     monkeypatch.setattr(communicator, "_pp_comm", None)
@@ -567,13 +573,13 @@ def test_init_pp_comm_buffered_request_builds_the_buffered_communicator(monkeypa
     sentinel = object()
     calls = []
 
-    def fake_init(current, mapping, make_fallback, fallback_type):
+    def fake_init(current, mapping, make_fallback, fallback_type, **kwargs):
         calls.append((current, mapping, make_fallback, fallback_type))
         return sentinel
 
     monkeypatch.setattr(pp_buffered, "init_buffered_pp_comm", fake_init)
     mapping = Mapping(world_size=2, rank=0, gpus_per_node=2, pp_size=2)
-    communicator.init_pp_comm(mapping, buffered=True)
+    communicator.init_pp_comm(mapping)
     assert communicator._pp_comm is sentinel
     assert communicator.pp_comm_buffered() is True
     assert calls[0][2] is communicator.PPCommNCCL
@@ -657,7 +663,7 @@ def test_ranks_with_different_slot_geometry_are_refused():
     original = BufferedPPComm.__init__
 
     def init(self, mapping, fallback, slots=2, slot_bytes=4096, **kwargs):
-        # Rank 1 was built with another slot count.
+        # Rank 1 was started with another TLLM_PP_P2P_BUFFERED_SLOTS.
         original(
             self,
             mapping,
@@ -678,11 +684,10 @@ def test_ranks_with_different_slot_geometry_are_refused():
 
 
 def test_boundary_bound_is_the_model_boundary_at_the_default_slot():
-    # 8192 rows of an FP32 residual + BF16 activations at hidden 8192 fill
-    # 384 MiB exactly; one more row does not fit. The default slot holds more.
-    assert boundary_bytes_bound(8192, 8192, 2) == 384 << 20
-    assert boundary_bytes_bound(8193, 8192, 2) > 384 << 20
-    assert pp_buffered.DEFAULT_SLOT_MB << 20 > 384 << 20
+    # 8192 rows of an FP32 residual + BF16 activations at hidden 8192 fill the
+    # default 384 MiB slot exactly; one more row does not fit.
+    assert boundary_bytes_bound(8192, 8192, 2) == pp_buffered.DEFAULT_SLOT_MB << 20
+    assert boundary_bytes_bound(8193, 8192, 2) > pp_buffered.DEFAULT_SLOT_MB << 20
     rows = [
         torch.empty(8192, 8192, dtype=torch.float32, device="meta"),
         torch.empty(8192, 8192, dtype=torch.bfloat16, device="meta"),
@@ -691,11 +696,9 @@ def test_boundary_bound_is_the_model_boundary_at_the_default_slot():
 
 
 @pytest.mark.parametrize("gpus_per_node", [4, 1], ids=["same_node", "cross_node"])
-def test_a_slot_smaller_than_the_largest_boundary_warns(gpus_per_node, monkeypatch):
-    """With max_num_tokens above what a slot holds the largest messages fall back
-    to NCCL; the check warns at init on a rank with an edge on the ring."""
-    warnings = []
-    monkeypatch.setattr(pp_buffered.logger, "warning", warnings.append)
+def test_a_slot_smaller_than_the_largest_boundary_is_refused(gpus_per_node):
+    """With max_num_tokens above what a slot holds the ring would
+    carry nothing (every message falls back to NCCL); refuse it at init instead."""
     hidden, slot_bytes = 64, 64 * 1024
     comms, _ = _build(4, gpus_per_node, 2, slot_bytes, _Device())
     fits = slot_bytes // (hidden * 6)
@@ -706,9 +709,8 @@ def test_a_slot_smaller_than_the_largest_boundary_warns(gpus_per_node, monkeypat
             # No edge on the ring: NCCL carries every message anyway.
             comm.check_capacity(fits + 1, hidden, 2)
             continue
-        before = len(warnings)
-        comm.check_capacity(fits + 1, hidden, 2)
-        assert len(warnings) == before + 1 and "go through NCCL" in warnings[-1]
+        with pytest.raises(ValueError, match="TLLM_PP_P2P_BUFFERED_SLOT_MB=1 "):
+            comm.check_capacity(fits + 1, hidden, 2)
 
 
 def test_capacity_check_is_a_no_op_without_the_buffered_transport(monkeypatch):

@@ -1036,6 +1036,11 @@ moe_model_arch_list = [
     # Llama4ForConditionalGeneration.
     'Qwen3VLMoeForConditionalGeneration',
     'Qwen3_5MoeForConditionalGeneration',
+    # The config loader writes this name for the Muse Spark Open checkpoint; the
+    # omni wrapper builds the text model from a deepcopy of model_config, as the
+    # VLM wrappers above do. Its loader reads each rank's slot list
+    # (musespark_open_weight_mapper._local_expert_ids).
+    'MuseSparkOpenOmniForCausalLM',
 ]
 
 

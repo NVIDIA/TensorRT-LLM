@@ -17,13 +17,13 @@
 Under pipeline parallelism the first rank schedules every micro-batch against its
 own KV pools, and every other stage must allocate the same context chunks
 (``PyExecutor._pp_adopt_leader_schedule``). On a DFlash context server
-(``disaggregation/pp_dflash_context.py``) the last stage also holds the drafter's KV
+(``TRTLLM_PP_DFLASH_CONTEXT=1``) the last stage also holds the drafter's KV
 layers, so its pools fill well before the first rank's. A follower that cannot
 allocate a chunk the first rank already ran cannot skip it -- the earlier
 stages have computed its hidden states -- so the first rank holds a new prompt
 back until every stage has room for it.
 
-With the PP stage agreement every follower sends the first rank a report
+With ``TLLM_PP_STAGE_AGREE=1`` every follower sends the first rank a report
 each iteration (``pp_stage_agree.py``); here the report also carries a snapshot
 of the follower's KV pools (:class:`StageSnapshot`). The first rank keeps a
 ledger (:class:`PPAdmissionLedger`):

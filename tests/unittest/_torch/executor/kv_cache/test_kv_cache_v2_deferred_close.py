@@ -403,6 +403,7 @@ def _terminate_stub(kv_cache_manager, *, armed=True):
         free_resources=kv_cache_manager.free_resources
     )
     executor._prefetched_request_ids = set()
+    executor._store_prefetched = {}
     executor._disagg_coordinator = Mock()
     executor.gather_all_responses = False
     executor.dist = types.SimpleNamespace(rank=1)

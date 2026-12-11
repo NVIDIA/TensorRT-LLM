@@ -318,6 +318,12 @@ def get_test_config(test_desc, example_dir, test_root):
         f"{test_configs_root}/disagg_config_overlap_transceiver_runtime_python.yaml",
         "overlap_transceiver_runtime_python_bounce":
         f"{test_configs_root}/disagg_config_overlap_transceiver_runtime_python_bounce.yaml",
+        "round_trip_ctxtp1_gentp1":
+        f"{test_configs_root}/disagg_config_kv_round_trip_ctxtp1_gentp1.yaml",
+        "round_trip_ctxpp2_gentp2":
+        f"{test_configs_root}/disagg_config_kv_round_trip_ctxpp2_gentp2.yaml",
+        "round_trip_ctxpp2_gentp2_adp":
+        f"{test_configs_root}/disagg_config_kv_round_trip_ctxpp2_gentp2_adp.yaml",
         "tool_calls":
         f"{test_configs_root}/disagg_config_overlap.yaml",
         "perf_metrics":
@@ -1028,6 +1034,16 @@ def setup_disagg_cluster(
     return config, ctx_workers, gen_workers, disagg_server, server_port, work_dir
 
 
+def _read_worker_logs(workers):
+    """The log text of every worker that logs to a file."""
+    logs = []
+    for w in workers:
+        if w.log_path and os.path.exists(w.log_path):
+            with open(w.log_path, 'r', errors='replace') as f:
+                logs.append(f.read())
+    return logs
+
+
 def run_disaggregated_test(example_dir,
                            test_desc,
                            num_iters=5,
@@ -1044,12 +1060,17 @@ def run_disaggregated_test(example_dir,
                            gen_env=None,
                            share_gpu=False,
                            server_start_timeout=300,
-                           assert_ctx_log_contains=None):
+                           assert_ctx_log_contains=None,
+                           post_log_check=None):
     """Run disaggregated test using service discovery instead of MPI.
 
     If assert_ctx_log_contains or assert_gen_log_contains is set, worker logs are captured and,
     after the client tests, at least one worker of each specified role must log its substring
     (used to prove an intended code path actually engaged instead of silently falling back).
+
+    If post_log_check is set, worker logs are captured too, and after the client tests (and the
+    marker checks) it is called as post_log_check(ctx_logs, gen_logs), each a list with the log
+    text of every worker of that role, while the workers still run.
     """
     if mpi_disabled():
         pytest.skip(
@@ -1068,7 +1089,8 @@ def run_disaggregated_test(example_dir,
     config_file = get_test_config(test_desc, example_dir,
                                   os.path.dirname(__file__))
     assert_worker_logs = (assert_ctx_log_contains is not None
-                          or assert_gen_log_contains is not None)
+                          or assert_gen_log_contains is not None
+                          or post_log_check is not None)
     config, ctx_workers, gen_workers, disagg_server, server_port, work_dir = \
         setup_disagg_cluster(config_file, model_name=model_path, env=run_env, cwd=cwd,
                              server_start_timeout=server_start_timeout,
@@ -1121,15 +1143,14 @@ def run_disaggregated_test(example_dir,
                 continue
             # Fail loudly if the marker is absent: the code path the test means to
             # exercise never ran and something else silently took its place.
-            logs = []
-            for w in workers:
-                if w.log_path and os.path.exists(w.log_path):
-                    with open(w.log_path, 'r', errors='replace') as f:
-                        logs.append(f.read())
+            logs = _read_worker_logs(workers)
             assert any(marker in log for log in logs), (
                 f"expected marker {marker!r} in a {role}-worker log, "
                 f"but none of {len(logs)} log(s) contained it "
                 f"(the intended code path did not engage)")
+        if post_log_check is not None:
+            post_log_check(_read_worker_logs(ctx_workers),
+                           _read_worker_logs(gen_workers))
         success = True
     finally:
         terminate(*ctx_workers, *gen_workers, disagg_server)
@@ -1530,6 +1551,307 @@ def test_disaggregated_overlap_transceiver_runtime_python_bounce(
         cwd=llm_venv.get_working_directory(),
         ctx_env={"TLLM_LOG_LEVEL_BY_MODULE": "debug:executor"},
         assert_ctx_log_contains="bounce path engaged for write")
+
+
+# The KV round trip (TRTLLM_KV_ROUND_TRIP) run end to end: a context server releases the prompt KV it
+# sent, the generation server returns those pages when the request ends, and the next turn of the
+# conversation re-hits them. Each case runs a control arm (KV round trip off) and a KV round trip arm on the same client
+# load and requires the same text and the same cached tokens on every turn, plus the KV round trip summary
+# counters of both roles.
+KV_ROUND_TRIP_TOKENS_PER_BLOCK = 32  # kv_cache_config.tokens_per_block of the disagg_config_kv_round_trip_* files
+KV_ROUND_TRIP_CONVERSATIONS = 8
+KV_ROUND_TRIP_TURNS = 4
+KV_ROUND_TRIP_MAX_TOKENS = 48
+KV_ROUND_TRIP_FIRST_PROMPT_TOKENS = 1100
+KV_ROUND_TRIP_TURN_PAUSE_S = 0.5
+# KvRoundTripConfig.log_s: period of the [kv-round-trip-ctx] / [kv-round-trip-gen] summary lines, printed by an executor iteration.
+KV_ROUND_TRIP_LOG_PERIOD_S = 30
+KV_ROUND_TRIP_MODEL_NAME = "Qwen3/Qwen3-0.6B"
+_KV_ROUND_TRIP_FIELD = re.compile(r"(\w+)=(\S+)")
+
+
+def _round_trip_first_prompt(tokenizer, conv: int) -> list[int]:
+    """Distinct text of at least KV_ROUND_TRIP_FIRST_PROMPT_TOKENS tokens for conversation ``conv``."""
+    colors = ["red", "green", "blue", "amber", "violet", "white", "black"]
+    things = ["lantern", "river", "engine", "garden", "ladder", "window"]
+    cities = ["Oslo", "Lima", "Hanoi", "Accra", "Quito", "Perth", "Cork"]
+    sentences, ids, j = [], [], 0
+    while len(ids) < KV_ROUND_TRIP_FIRST_PROMPT_TOKENS:
+        for _ in range(32):
+            sentences.append(
+                f"Record {conv}.{j}: the {colors[(conv + j) % len(colors)]} "
+                f"{things[(conv * 3 + j) % len(things)]} number {j * 7 + conv} "
+                f"was seen in {cities[(conv + 2 * j) % len(cities)]}.")
+            j += 1
+        ids = tokenizer.encode(" ".join(sentences), add_special_tokens=False)
+    return ids[:KV_ROUND_TRIP_FIRST_PROMPT_TOKENS]
+
+
+def _round_trip_question(tokenizer, conv: int, turn: int) -> list[int]:
+    return tokenizer.encode(
+        f"\nQuestion {turn}: what does record {conv}.{turn} say? Answer:",
+        add_special_tokens=False)
+
+
+async def _round_trip_complete(session, server_url: str, prompt: list[int],
+                               max_tokens: int) -> tuple[str, dict[str, Any]]:
+    payload = {
+        "model": KV_ROUND_TRIP_MODEL_NAME,
+        "prompt": prompt,
+        "max_tokens": max_tokens,
+        "temperature": 0.0,
+        "ignore_eos": True,
+    }
+    async with session.post(f"{server_url}/v1/completions",
+                            json=payload,
+                            timeout=aiohttp.ClientTimeout(total=300)) as resp:
+        assert resp.status == 200, \
+            f"completion failed with {resp.status}: {await resp.text()}"
+        body = await resp.json()
+    usage = body["usage"]
+    assert usage["completion_tokens"] == max_tokens, usage
+    return body["choices"][0]["text"], usage
+
+
+async def _round_trip_conversation(
+        session, server_url: str, tokenizer, conv: int,
+        pause_s: float) -> list[tuple[str, int, int]]:
+    """``(text, prompt tokens, cached tokens)`` of each turn of one conversation.
+
+    Turn k+1's prompt is turn k's prompt token ids, then the token ids of turn k's answer and a new
+    question, so turn k's prompt is an exact token prefix of turn k+1's.
+    """
+    prompt = _round_trip_first_prompt(tokenizer, conv) + _round_trip_question(
+        tokenizer, conv, 0)
+    turns = []
+    for turn in range(KV_ROUND_TRIP_TURNS):
+        text, usage = await _round_trip_complete(session, server_url, prompt,
+                                                 KV_ROUND_TRIP_MAX_TOKENS)
+        details = usage.get("prompt_tokens_details") or {}
+        turns.append((text, usage["prompt_tokens"],
+                      int(details.get("cached_tokens", 0) or 0)))
+        prompt = (prompt + tokenizer.encode(text, add_special_tokens=False) +
+                  _round_trip_question(tokenizer, conv, turn + 1))
+        if pause_s:
+            await asyncio.sleep(pause_s)
+    return turns
+
+
+def _round_trip_client(model_path: str, results: dict[str, Any],
+                       wait_for_summary: bool):
+    """The client of test_disaggregated_kv_round_trip, storing what it saw in ``results``.
+
+    The gated pass sends the conversations one at a time with a pause between turns: every arm
+    then runs the same batches (greedy outputs comparable bit for bit), and a turn arrives after
+    the return of the previous turn landed. The ungated pass then sends 8 other conversations at
+    once with no pause (only errors and counters are checked). With ``wait_for_summary`` the
+    client then waits for the KV round trip summary lines, which an executor iteration prints at most once
+    per period: a short request once the returns are back makes the context server land them,
+    and another one a period later makes both roles print their counters.
+    """
+    from transformers import AutoTokenizer
+    tokenizer = AutoTokenizer.from_pretrained(model_path)
+
+    def post_client_test(server_url: str):
+
+        async def run():
+            async with aiohttp.ClientSession() as session:
+                gated = []
+                for conv in range(KV_ROUND_TRIP_CONVERSATIONS):
+                    gated.append(await _round_trip_conversation(
+                        session, server_url, tokenizer, conv,
+                        KV_ROUND_TRIP_TURN_PAUSE_S))
+                await asyncio.gather(*(_round_trip_conversation(
+                    session, server_url, tokenizer, 100 +
+                    conv, 0.0) for conv in range(KV_ROUND_TRIP_CONVERSATIONS)))
+                if wait_for_summary:
+                    # More than one token: the disaggregated frontend reads a one-element token
+                    # list as a batch of one prompt and forwards a bare int.
+                    tickle = tokenizer.encode("Hello, how are you?",
+                                              add_special_tokens=False)
+                    await asyncio.sleep(3)
+                    await _round_trip_complete(session, server_url, tickle, 2)
+                    await asyncio.sleep(KV_ROUND_TRIP_LOG_PERIOD_S + 2)
+                    await _round_trip_complete(session, server_url, tickle, 2)
+                    await asyncio.sleep(2)
+                return gated
+
+        results["gated"] = asyncio.run(run())
+
+    return post_client_test
+
+
+def _round_trip_last_summaries(logs: list[str],
+                               tag: str) -> dict[Any, dict[str, str]]:
+    """The fields of the last ``tag`` (``kv-round-trip-ctx`` / ``kv-round-trip-gen``) summary line of every rank.
+
+    Keyed by the log's index in ``logs`` and the line's ``rank`` and ``pp`` fields, so that two
+    server instances never share a key.
+    """
+    last = {}
+    for index, log in enumerate(logs):
+        for line in log.splitlines():
+            pos = line.find(f"[{tag}] ")
+            if pos < 0:
+                continue
+            fields = dict(_KV_ROUND_TRIP_FIELD.findall(line[pos:]))
+            if "it" in fields:  # a summary line, not another line of that role
+                last[(index, fields.get("rank"), fields.get("pp"))] = fields
+    return last
+
+
+def _round_trip_coverage_ok_ranks(logs: list[str]) -> set[tuple[int, str, str]]:
+    """The context ranks that logged a ``[kv-round-trip-coverage] ... ok=1`` line, keyed as in _round_trip_last_summaries."""
+    ranks = set()
+    for index, log in enumerate(logs):
+        for line in log.splitlines():
+            pos = line.find("[kv-round-trip-coverage] rank=")
+            if pos < 0:
+                continue
+            fields = dict(_KV_ROUND_TRIP_FIELD.findall(line[pos:]))
+            if fields.get("ok") == "1":
+                ranks.add((index, fields.get("rank"), fields.get("pp")))
+    return ranks
+
+
+def _round_trip_counts(fields: dict[str, str]) -> dict[str, int]:
+    return {k: int(v) for k, v in fields.items() if v.lstrip("-").isdigit()}
+
+
+def _round_trip_check_logs(released_min: int):
+    """post_log_check of the KV round trip arm."""
+
+    def check(ctx_logs: list[str], gen_logs: list[str]):
+        ctx_text = "\n".join(ctx_logs)
+        gen_text = "\n".join(gen_logs)
+        assert "returns drop" not in ctx_text + gen_text, \
+            "a KV round trip return role did not come up"
+        assert "[kv-round-trip-return] context role up" in ctx_text
+        assert "[kv-round-trip-return] generation role up" in gen_text
+        assert "context role refused" not in ctx_text
+        assert "no return coverage check" not in ctx_text, \
+            "a context rank released without checking the return covers its slots"
+        assert not any("[kv-round-trip-coverage]" in line and ": check failed:" in line
+                       for line in ctx_text.splitlines()), \
+            "the return coverage check failed on a context rank"
+        assert " ok=0 " not in ctx_text, \
+            "a return does not cover every byte of the released slots"
+        covered = _round_trip_coverage_ok_ranks(ctx_logs)
+        ctx_lines = _round_trip_last_summaries(ctx_logs, "kv-round-trip-ctx")
+        gen_lines = _round_trip_last_summaries(gen_logs, "kv-round-trip-gen")
+        assert ctx_lines, "no [kv-round-trip-ctx] summary line in the context logs"
+        assert gen_lines, "no [kv-round-trip-gen] summary line in the generation logs"
+        for rank, fields in ctx_lines.items():
+            print(f"[kv-round-trip-ctx] {rank}: {fields}")
+            assert rank in covered, \
+                (rank, "no [kv-round-trip-coverage] ... ok=1 line of this rank", covered)
+            n = _round_trip_counts(fields)
+            released = n["released_reqs"]
+            assert released >= released_min, (rank, released, released_min)
+            # Every released chain ended: it landed, or it came back after the next turn ran its
+            # prefill again while the chain was away (an away miss), so nothing was installed.
+            orphan = n["dropped_orphan"]
+            assert n["landed"] + orphan == released, (rank, fields)
+            assert orphan <= n["away_miss_requests"], (rank, fields)
+            for key in ("partial", "dropped", "ctx_role_failed",
+                        "transport_errors", "records", "ctx_in_doubt",
+                        "ctx_failed", "verify_content_mismatch",
+                        "verify_content_errors"):
+                assert n.get(key) == 0, (rank, key, fields)
+            assert n.get("verify_content_flows", 0) > 0, \
+                (rank, "the content check (TRTLLM_KV_ROUND_TRIP_VERIFY) never ran", fields)
+        for rank, fields in gen_lines.items():
+            print(f"[kv-round-trip-gen] {rank}: {fields}")
+            n = _round_trip_counts(fields)
+            assert n["answers_done"] > 0, (rank, fields)
+            for key in ("aborts", "unexpected_quarantine", "gen_copy_failures",
+                        "gen_in_doubt", "gen_failed", "gen_ack_while_pending",
+                        "answers_dropped", "closed_unanswered",
+                        "drops_ctx_gone", "drops_pages_moved",
+                        "drops_unverified", "drops_no_peer"):
+                assert n.get(key) == 0, (rank, key, fields)
+
+    return check
+
+
+def _round_trip_check_control_logs(ctx_logs: list[str], gen_logs: list[str]):
+    """post_log_check of the control arm: without TRTLLM_KV_ROUND_TRIP nothing of KV round trip runs."""
+    for log in ctx_logs + gen_logs:
+        assert "[kv-round-trip" not in log, "KV round trip logged on the control arm"
+
+
+@pytest.mark.skip_device_not_contain(["GB200", "GB300", "VR"])
+@pytest.mark.parametrize("layout", [
+    pytest.param("ctxtp1_gentp1", marks=pytest.mark.skip_less_device(2)),
+    pytest.param("ctxpp2_gentp2", marks=pytest.mark.skip_less_device(4)),
+    pytest.param("ctxpp2_gentp2_adp", marks=pytest.mark.skip_less_device(4)),
+])
+def test_disaggregated_kv_round_trip(disaggregated_test_root, llm_venv,
+                                     disaggregated_example_root, layout):
+    """KV round trip (TRTLLM_KV_ROUND_TRIP=1, TRTLLM_KV_ROUND_TRIP_VERIFY=all) against a control arm on a multi-turn load.
+
+    The returns go over the NVLink fabric (MNNVL), hence GB200 / GB300 / VR only. Every turn must give
+    the same text and the same cached tokens in both arms, and from the second turn on the cached
+    tokens must cover the previous turn's whole prompt blocks (the returned pages were re-hit).
+    The KV round trip arm's summary counters must show the releases landed, nothing dropped, failed or in
+    doubt, the content check ran without a mismatch, and no record left once idle.
+    """
+    qwen_model_root = os.path.join(llm_models_root(), "Qwen3", "Qwen3-0.6B")
+    assert os.path.exists(
+        qwen_model_root
+    ), f"{qwen_model_root} does not exist under NFS LLM_MODELS_ROOT dir"
+    setup_model_symlink(llm_venv, qwen_model_root, "Qwen3/Qwen3-0.6B")
+
+    env = llm_venv._new_env.copy()
+    env["UCX_TLS"] = get_ucx_tls()
+    env["TLLM_LOG_LEVEL"] = "INFO"
+    if layout.startswith("ctxpp"):
+        # What KV round trip requires of a pipeline-parallel context server, set in both arms so that the
+        # arms differ only in KV round trip.
+        env["TLLM_PP_STAGE_AGREE"] = "1"
+        env["TLLM_PP_DISAGG_LAGGED_CONSENSUS"] = "1"
+    round_trip_env = {
+        "TRTLLM_KV_ROUND_TRIP": "1",
+        "TRTLLM_KV_ROUND_TRIP_VERIFY": "all"
+    }
+    turns = KV_ROUND_TRIP_CONVERSATIONS * KV_ROUND_TRIP_TURNS
+
+    arms = {}
+    for arm in ("control", "kv_round_trip"):
+        results = {}
+        run_disaggregated_test(
+            disaggregated_example_root,
+            f"round_trip_{layout}",
+            num_iters=0,
+            env=env,
+            model_path=qwen_model_root,
+            cwd=llm_venv.get_working_directory(),
+            ctx_env=round_trip_env if arm == "kv_round_trip" else None,
+            gen_env=round_trip_env if arm == "kv_round_trip" else None,
+            post_client_test=_round_trip_client(
+                qwen_model_root,
+                results,
+                wait_for_summary=arm == "kv_round_trip"),
+            post_log_check=(_round_trip_check_logs(
+                released_min=-(-9 * turns // 10)) if arm == "kv_round_trip" else
+                            _round_trip_check_control_logs))
+        arms[arm] = results["gated"]
+
+    for conv, (ctl, kv_round_trip) in enumerate(
+            zip(arms["control"], arms["kv_round_trip"])):
+        for turn, ((ctl_text, ctl_prompt, ctl_cached),
+                   (round_trip_text, round_trip_prompt,
+                    round_trip_cached)) in enumerate(zip(ctl, kv_round_trip)):
+            where = f"conversation {conv} turn {turn}"
+            assert round_trip_text == ctl_text, f"{where}: text differs from the control"
+            assert round_trip_prompt == ctl_prompt, where
+            assert round_trip_cached == ctl_cached, \
+                f"{where}: cached tokens {round_trip_cached} != control {ctl_cached}"
+            if turn > 0:
+                prev_prompt = ctl[turn - 1][1]
+                floor = prev_prompt // KV_ROUND_TRIP_TOKENS_PER_BLOCK * KV_ROUND_TRIP_TOKENS_PER_BLOCK
+                assert round_trip_cached >= floor, \
+                    f"{where}: cached tokens {round_trip_cached} < previous prompt blocks {floor}"
 
 
 def test_disaggregated_perf_metrics(disaggregated_test_root, llm_venv,

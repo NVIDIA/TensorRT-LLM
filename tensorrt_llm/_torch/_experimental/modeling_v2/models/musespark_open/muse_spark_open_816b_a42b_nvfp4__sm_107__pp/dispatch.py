@@ -25,7 +25,7 @@ the composition, not a lever: no knob turns it off, and the drafter arena is
 
 The lever table is the TEP target's resolver (``levers.resolve``) over this target's
 registry: the same knob grammar (``MUSESPARK_OPEN_LEVER_<LEVER>``), the same rules for the
-levers both targets serve (``levers.LEVERS``), and every TEP fast path name known to the
+levers both targets serve (``levers.RULES``), and every TEP fast path name known to the
 grammar, so a TEP-only lever knob set ``on`` raises ("does not serve") and ``off`` or
 ``auto`` warns. The drafter arena is ``levers.Arena.NONE`` without a drafter and
 ``levers.Arena.PAGED`` with one. Structural rules (``structural_rules``) leave out what a
@@ -162,24 +162,6 @@ def known_levers() -> Mapping[str, Tuple[str, ...]]:
     other TEP fast path name, served nowhere here."""
     tep_names = sorted(_tep_module("dispatch").FAST_PATH_NAMES - FAST_PATH_NAMES)
     return {**DEPENDS_ON, **{name: () for name in tep_names}}
-
-
-def stage_snapshot(snapshot: Mapping[str, str], served: Iterable[str]) -> Dict[str, str]:
-    """``snapshot`` with a knob for each served lever of this target that has no row in the TEP
-    target's table (``levers.LEVERS``).
-
-    Such a lever is on wherever the stage serves it, and off under
-    ``MUSESPARK_OPEN_LEVER__DEFAULT=off``; its own knob, when set, wins.
-    """
-    value = (
-        _levers.OFF
-        if snapshot.get(_levers.DEFAULT_KNOB, "").strip().lower() == _levers.OFF
-        else _levers.ON
-    )
-    resolved = dict(snapshot)
-    for name in sorted(set(served) - set(_levers.LEVERS)):
-        resolved.setdefault(_levers.knob_name(name), value)
-    return resolved
 
 
 @dataclasses.dataclass(frozen=True)
@@ -841,7 +823,7 @@ def table_for(
         deployment,
         served,
         structural_rules(served, deployment),
-        stage_snapshot(dict(knobs or {}), served),
+        dict(knobs or {}),
         known_levers(),
     )
 
@@ -972,7 +954,7 @@ def compose(
             deployment,
             served.served,
             structural_rules(served.served, deployment),
-            stage_snapshot(snapshot, served.served),
+            snapshot,
             known_levers(),
         )
     except ValueError as error:

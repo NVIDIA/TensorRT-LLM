@@ -58,7 +58,7 @@ blocks below it; marks are a union of bits, so the filter ends up with the same 
 """
 
 import os
-from typing import Any, Dict, Mapping, Optional, Sequence
+from typing import Any, Dict, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -86,6 +86,29 @@ def draft_context_held_keys_enabled(environ: Optional[Mapping[str, str]] = None)
     """
     environ = os.environ if environ is None else environ
     return environ.get(HELD_KEYS_ENV, "0").strip() == "1"
+
+
+def unvouched_import_blocks(
+    local_tokens: int,
+    import_tokens: int,
+    prompt_tokens: int,
+    read_tokens: int,
+    tokens_per_block: int,
+) -> Tuple[int, int]:
+    """The blocks of an imported prefix whose draft rows nobody vouched for, ``[first, end)``.
+
+    An importer holds its own pages below ``local_tokens`` (its marks cover them) and receives
+    the blocks up to ``import_tokens`` from a source whose export claim was capped by the
+    source's guard over the importing prompt's drafter window ``[prompt_tokens - read_tokens,
+    prompt_tokens)``: the received blocks inside that window are vouched for, the ones below it
+    are not. The block holding ``local_tokens`` counts as received (a sender skips only whole
+    cached blocks).
+    """
+    tpb = int(tokens_per_block)
+    first = max(0, int(local_tokens)) // tpb
+    window_first = max(0, int(prompt_tokens) - int(read_tokens)) // tpb
+    end = min(int(import_tokens) // tpb, window_first)
+    return first, max(first, end)
 
 
 _MASK64 = np.uint64((1 << 64) - 1)
@@ -347,6 +370,22 @@ class DraftContextWindowGuard:
             held.epoch = self._epoch
         if add_end > first:
             self._marks.add(self._parent_keys(tokens, first, add_end, seed, held))
+
+    def mark_blocks(self, tokens: Sequence[int], first: int, end: int, seed: int) -> int:
+        """Mark blocks ``[first, end)`` of ``tokens`` as partly unwritten, whoever wrote them.
+
+        For pages this cache did not compute (a cross-instance prefix import): no note of this
+        guard covers their draft rows, so every block whose rows the source did not vouch for is
+        marked. A mark only ever caps a later claim. Returns the number of blocks marked.
+        """
+        first = max(0, int(first))
+        end = int(end)
+        if end <= first:
+            return 0
+        keys = self._parent_keys(tokens, first, end, seed)
+        self._marks.add(keys)
+        self.stats["marked_blocks"] += len(keys)
+        return len(keys)
 
     def _maybe_log(self) -> None:
         if self._log_every > 0 and self.stats["claims"] % self._log_every == 0:

@@ -43,7 +43,7 @@ _PP = (
     "muse_spark_open_816b_a42b_nvfp4__sm_107__pp"
 )
 NUM_LAYERS = 62
-SPLIT_15_16_16_15 = [15, 16, 16, 15]
+DELIVERY = [15, 16, 16, 15]
 TARGET_LAYERS = (1, 16, 30, 44, 59)
 DTYPE = torch.bfloat16
 
@@ -106,7 +106,7 @@ class _Layer(nn.Module):
 
 
 class _Stage(nn.Module):
-    def __init__(self, stage: int, hidden: int, vocab: int, partition=SPLIT_15_16_16_15) -> None:
+    def __init__(self, stage: int, hidden: int, vocab: int, partition=DELIVERY) -> None:
         super().__init__()
         stages = _modules()[0]
         ranges = stages.stage_ranges(NUM_LAYERS, 4, partition)
@@ -178,7 +178,7 @@ def _owner(route, layer: int) -> int:
     return next(s.stage for s in route.stages if layer in route.layers_of(s.own))
 
 
-def _run_chain_one_gpu(layers, hidden, rows, max_rows, vocab=97, partition=SPLIT_15_16_16_15):
+def _run_chain_one_gpu(layers, hidden, rows, max_rows, vocab=97, partition=DELIVERY):
     stages, route_mod, carry_mod, _, _ = _modules()
     route = route_mod.capture_route(layers, stages.stage_ranges(NUM_LAYERS, 4, partition), hidden)
     queue = _Queue()
@@ -225,14 +225,12 @@ def _pp4_main(buffered: bool) -> None:
     comm = MPI.COMM_WORLD
     rank = comm.Get_rank()
     torch.cuda.set_device(rank)
-    mapping = Mapping(
-        world_size=4, rank=rank, gpus_per_node=4, pp_size=4, pp_partition=SPLIT_15_16_16_15
-    )
-    init_pp_comm(mapping, buffered=buffered)
+    mapping = Mapping(world_size=4, rank=rank, gpus_per_node=4, pp_size=4, pp_partition=DELIVERY)
+    init_pp_comm(mapping)
     stages, route_mod, carry_mod, _, _ = _modules()
     hidden, max_rows, vocab = 8192, 8192, 97
     route = route_mod.capture_route(
-        TARGET_LAYERS, stages.stage_ranges(NUM_LAYERS, 4, SPLIT_15_16_16_15), hidden
+        TARGET_LAYERS, stages.stage_ranges(NUM_LAYERS, 4, DELIVERY), hidden
     )
     core = _Stage(rank, hidden, vocab).cuda()
     meta = _metadata(TARGET_LAYERS, hidden, max_rows)
@@ -275,6 +273,8 @@ def _pp4_main(buffered: bool) -> None:
 @pytest.mark.parametrize("buffered", [False, True], ids=["nccl", "buffered_ring"])
 def test_capture_integrity_pp4(buffered):
     env = dict(os.environ)
+    env["TLLM_PP_P2P_BUFFERED"] = "1" if buffered else "0"
+    env["TLLM_PP_P2P_BUFFERED_SLOT_MB"] = "896"
     result = subprocess.run(
         [
             "mpirun",
@@ -448,9 +448,7 @@ def _run_window_chain_one_gpu(layers, hidden, lengths, starts, keep_from, max_ro
     """The four stages of one context step over a queue, each planned first (the shell's
     forward); returns the last stage's carry and metadata."""
     stages, route_mod, carry_mod, _, _ = _modules()
-    route = route_mod.capture_route(
-        layers, stages.stage_ranges(NUM_LAYERS, 4, SPLIT_15_16_16_15), hidden
-    )
+    route = route_mod.capture_route(layers, stages.stage_ranges(NUM_LAYERS, 4, DELIVERY), hidden)
     queue = _Queue()
     rows = sum(lengths)
     input_ids = (torch.arange(rows, device="cuda") * 7) % vocab
@@ -605,7 +603,7 @@ def test_window_breaks_read_the_replayed_steps_plan(floor, carried, monkeypatch)
     stages, route_mod, carry_mod, _, _ = _modules()
     hidden, rows, stage, vocab = 256, 64, 1, 97
     route = route_mod.capture_route(
-        TARGET_LAYERS, stages.stage_ranges(NUM_LAYERS, 4, SPLIT_15_16_16_15), hidden
+        TARGET_LAYERS, stages.stage_ranges(NUM_LAYERS, 4, DELIVERY), hidden
     )
     core = _Stage(stage, hidden, vocab).cuda()
     sent = []
@@ -679,14 +677,12 @@ def _pp4_window_main(buffered: bool) -> None:
     comm = MPI.COMM_WORLD
     rank = comm.Get_rank()
     torch.cuda.set_device(rank)
-    mapping = Mapping(
-        world_size=4, rank=rank, gpus_per_node=4, pp_size=4, pp_partition=SPLIT_15_16_16_15
-    )
-    init_pp_comm(mapping, buffered=buffered)
+    mapping = Mapping(world_size=4, rank=rank, gpus_per_node=4, pp_size=4, pp_partition=DELIVERY)
+    init_pp_comm(mapping)
     stages, route_mod, carry_mod, _, _ = _modules()
     hidden, max_rows, vocab, keep = 8192, 8192, 97, 2592
     route = route_mod.capture_route(
-        TARGET_LAYERS, stages.stage_ranges(NUM_LAYERS, 4, SPLIT_15_16_16_15), hidden
+        TARGET_LAYERS, stages.stage_ranges(NUM_LAYERS, 4, DELIVERY), hidden
     )
     core = _Stage(rank, hidden, vocab).cuda()
     carry = carry_mod.CaptureCarry(route, rank)
@@ -745,6 +741,8 @@ def _pp4_window_main(buffered: bool) -> None:
 @pytest.mark.parametrize("buffered", [False, True], ids=["nccl", "buffered_ring"])
 def test_window_capture_integrity_pp4(buffered):
     env = dict(os.environ)
+    env["TLLM_PP_P2P_BUFFERED"] = "1" if buffered else "0"
+    env["TLLM_PP_P2P_BUFFERED_SLOT_MB"] = "896"
     result = subprocess.run(
         [
             "mpirun",

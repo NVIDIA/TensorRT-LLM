@@ -81,7 +81,7 @@ MIN_U_HI = 0.5
 DEFAULT_LOG_EVERY_PASSES = 2048
 LOG_PREFIX = "[disagg-gen-fit-gate]"
 # Admissions that end above this utilization are counted: it is the default
-# max_util_for_resume, so the counter shows how much the gate admits beyond the default gate.
+# max_util_for_resume, so the counter shows how much the gate admits beyond today's gate.
 REPORT_UTIL = 0.95
 # Bound on the request ids remembered for the once-per-request never-admissible warning.
 MAX_WARNED_REQUESTS = 4096

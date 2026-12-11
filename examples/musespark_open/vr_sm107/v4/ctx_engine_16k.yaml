@@ -1,0 +1,19 @@
+# ctx (TEP4 prefill) server config fields: 16k prefill chunk with breakable captures to 16384 in 512-token steps,
+# at free_gpu_memory_fraction 0.75 (0.8 runs out of memory on the first disaggregated forward at 16k).
+max_num_tokens: 16384
+prefill_cuda_graph_backend: breakable
+prefill_capture_num_tokens: [1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 768, 1024, 1280, 1536, 1792, 2048, 2304, 2560, 2816, 3072, 3584, 4096, 4608, 5120, 5632, 6144, 6656, 7168, 7680, 8192, 8704, 9216, 9728,
+  10240, 10752, 11264, 11776, 12288, 12800, 13312, 13824, 14336, 14848, 15360, 15872, 16384]
+kv_cache_config:
+  use_kv_cache_manager_v2: true
+  block_reuse_config: {policy: all_reusable, swa_endpoint_rewind_tokens: 1024}
+  dtype: fp8
+  enable_block_reuse: true
+  enable_partial_reuse: true
+  free_gpu_memory_fraction: 0.75
+  host_cache_size: 0
+  tokens_per_block: 32
+  pool_ratio: [0.25, 0.75]
+  iteration_stats_interval: 10
+store_host_donor: {late_size_per_node: auto}
+kv_connector_config: {connector: mooncake-store, context_only: true}

@@ -265,6 +265,10 @@ def test_docs_stage_matches_jenkins_stage_key() -> None:
     assert f'"{DOCS_STAGE}": [docBuildSpec, {{' in groovy
 
 
+# Archive URLs as the read helper's --exists reports them for a build's coverage pair.
+_ARCHIVE_URLS = [f"https://artifacts.invalid/{name}" for name in artifact.ARCH_TARBALL_NAMES]
+
+
 class CoverageArtifactTest(unittest.TestCase):
     def test_patch_apply_status_detects_clean_and_conflicting_diffs(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -336,7 +340,7 @@ class CoverageArtifactTest(unittest.TestCase):
     def test_accepts_artifact_collected_at_pr_base(self) -> None:
         with (
             mock.patch.object(artifact, "latest_build_number", return_value=7),
-            mock.patch.object(artifact, "_exists", return_value=True),
+            mock.patch.object(artifact, "_coverage_archive_urls", return_value=_ARCHIVE_URLS),
             mock.patch.object(artifact, "build_commit", return_value="pr-base"),
             mock.patch.object(artifact, "drift", return_value=(0, "identical")),
             mock.patch.object(artifact, "compare_distance", return_value=4),
@@ -350,7 +354,7 @@ class CoverageArtifactTest(unittest.TestCase):
 
     def test_select_build_resolves_explicit_pinned_build(self) -> None:
         with (
-            mock.patch.object(artifact, "_exists", return_value=True),
+            mock.patch.object(artifact, "_coverage_archive_urls", return_value=_ARCHIVE_URLS),
             mock.patch.object(artifact, "build_commit", return_value="coverage-commit"),
             mock.patch.object(artifact, "drift", return_value=(3, "behind")),
             mock.patch.object(artifact, "compare_distance", return_value=7),
@@ -366,7 +370,7 @@ class CoverageArtifactTest(unittest.TestCase):
 
     def test_select_build_rejects_changed_pinned_commit(self) -> None:
         with (
-            mock.patch.object(artifact, "_exists", return_value=True),
+            mock.patch.object(artifact, "_coverage_archive_urls", return_value=_ARCHIVE_URLS),
             mock.patch.object(artifact, "build_commit", return_value="replacement-commit"),
             mock.patch.object(artifact, "drift") as drift,
         ):
@@ -389,7 +393,9 @@ class CoverageArtifactTest(unittest.TestCase):
             "coverage_db_commit": commit,
         }
         with (
-            mock.patch.object(artifact, "_get", return_value=(200, json.dumps(pin).encode())),
+            mock.patch.object(
+                artifact, "_fetch_build_artifact", return_value=json.dumps(pin).encode()
+            ),
             mock.patch.object(artifact, "select_tarball") as select_latest,
         ):
             plan = artifact.resolve_pin(
@@ -415,7 +421,7 @@ class CoverageArtifactTest(unittest.TestCase):
         selection = {"build": 42, "commit": commit}
         with (
             tempfile.TemporaryDirectory() as temp_dir,
-            mock.patch.object(artifact, "_get", return_value=(404, None)),
+            mock.patch.object(artifact, "_fetch_build_artifact", return_value=None),
             mock.patch.object(artifact, "select_tarball", return_value=selection),
         ):
             pin_path = Path(temp_dir) / artifact.PIN_NAME
@@ -437,9 +443,13 @@ class CoverageArtifactTest(unittest.TestCase):
         )
 
     def test_resolve_pin_declines_invalid_or_unavailable_pin(self) -> None:
-        with mock.patch.object(artifact, "_get", return_value=(200, b"{}")):
+        with mock.patch.object(artifact, "_fetch_build_artifact", return_value=b"{}"):
             invalid = artifact.resolve_pin("unused.json", "18802", "b" * 40, "pr-base")
-        with mock.patch.object(artifact, "_get", return_value=(None, None)):
+        with mock.patch.object(
+            artifact,
+            "_fetch_build_artifact",
+            side_effect=artifact.ArtifactTransferError("transfer failed"),
+        ):
             unavailable = artifact.resolve_pin("unused.json", "18802", "b" * 40, "pr-base")
 
         self.assertEqual(invalid["status"], "declined")
@@ -563,7 +573,7 @@ class CoverageArtifactTest(unittest.TestCase):
                 outcomes={"GH200-PyTorch-1/test_sbsa.py::test_two": "passed"},
                 expected_workers={"GH200-PyTorch-1/test_sbsa.py::test_two": 0},
             )
-            urls = artifact.tarball_urls(42)
+            urls = list(_ARCHIVE_URLS)
             selection = {
                 "url": urls[0],
                 "urls": urls,
@@ -575,8 +585,8 @@ class CoverageArtifactTest(unittest.TestCase):
                 "drift_status": "ahead",
             }
 
-            def download(url: str, destination: Path) -> Path:
-                return destination / url.rsplit("/", 1)[-1]
+            def download(build: int, name: str, destination: Path) -> Path:
+                return destination / name
 
             def extract(tarball: Path, destination: Path) -> bool:
                 source = x86_db if "x86_64" in tarball.name else sbsa_db
@@ -587,7 +597,7 @@ class CoverageArtifactTest(unittest.TestCase):
                 mock.patch.object(artifact, "merge_base", return_value="pr-base"),
                 mock.patch.object(artifact, "select_tarball", return_value=selection) as select,
                 mock.patch.object(artifact, "_patch_apply_status", return_value="clean") as apply,
-                mock.patch.object(artifact, "download", side_effect=download),
+                mock.patch.object(artifact, "_download_coverage_archive", side_effect=download),
                 mock.patch.object(artifact, "extract", side_effect=extract),
             ):
                 ready = artifact.prepare(str(output_dir), "pr-head", ["tensorrt_llm/source.py"])

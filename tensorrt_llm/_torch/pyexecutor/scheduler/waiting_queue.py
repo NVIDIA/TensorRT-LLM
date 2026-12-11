@@ -24,6 +24,7 @@ from tensorrt_llm.llmapi.llm_args import WaitingQueuePolicy
 from tensorrt_llm.logger import logger
 
 from ..executor_request_queue import RequestQueueItem
+from ..kv_cache.prefix_pull import HoldUntilImportedQueue, prefix_pull_enabled
 
 
 class WaitingQueue(ABC):
@@ -275,8 +276,13 @@ def create_waiting_queue(
         A WaitingQueue instance.
     """
     if policy == WaitingQueuePolicy.FCFS:
-        return FCFSWaitingQueue()
+        queue = FCFSWaitingQueue()
     elif policy == WaitingQueuePolicy.PRIORITY:
-        return PriorityWaitingQueue()
+        queue = PriorityWaitingQueue()
     else:
         raise ValueError(f"Unsupported waiting queue policy: {policy}")
+    if prefix_pull_enabled():
+        # Opt-in (TLLM_KV_PREFIX_PULL=1): requests carrying a prefix-source hint wait off the
+        # queue while their prefix is pulled from the instance that owns it.
+        return HoldUntilImportedQueue(queue)
+    return queue

@@ -1,0 +1,5 @@
+dlc2: expert_cubins_dlc1rx (the exk1c set with the die-local tile-8 FC1) with also the tile-8 FC2 replaced by a die-local variant:
+the exk1c tile-8 FC2 (sm_107a) with die-local claiming (reset-to-tag slot rule) and the work-id warpgroup's setmaxnreg raised from 24
+to 48 registers for the claim (spill-free). Bitwise vs the stock cubins (op-level bit checks, real-input replay, multi-rank shadow
+comparison, graph-mode token identity). Tile-16 FC1 / FC2 = exk1c (unchanged). Meant for MUSESPARK_OPEN_DIE_LOCAL_EXPERTS=fc12
+(die-alternating FC1 and FC2 stacks): gen role, max batch <= 4 only (tile-8 steps only).

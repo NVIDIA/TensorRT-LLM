@@ -281,7 +281,11 @@ class DisaggCoordinatorService(DisaggCoordinator):
 
     @staticmethod
     def _compact_route_info(info: dict) -> dict:
-        compact = {key: info[key] for key in ("match_length", "num_tokens") if key in info}
+        compact = {
+            key: info[key]
+            for key in ("match_length", "num_tokens", "ctx_priority", "prefix_source")
+            if key in info
+        }
         disaggregated_params = info.get("server_info", {}).get("disaggregated_params")
         if disaggregated_params is not None:
             compact["server_info"] = {"disaggregated_params": disaggregated_params}

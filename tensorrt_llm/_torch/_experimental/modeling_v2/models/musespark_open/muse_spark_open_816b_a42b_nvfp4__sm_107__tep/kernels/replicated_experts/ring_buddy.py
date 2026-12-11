@@ -113,6 +113,7 @@ from ...ops.moe.ring_buddy_assign import (
     block_of,
     ring_buddy_assign,
 )
+from . import die_local as _die_local
 
 #: Decode rows the stacked path serves; larger calls keep the built-in path.
 MAX_ROWS = 16
@@ -259,6 +260,21 @@ def _stock_tactic(
     cached = _prerouted_state.get(("tactic", key))
     if cached is not None:
         return cached
+    from ...ops.moe import decode_expert_tactics as _decode_tactics
+
+    pin = _decode_tactics.tep8_pin_tactic(
+        x.fp4_tensor.device,
+        act_type,
+        TOP_K,
+        2 * x.fp4_tensor.shape[1],
+        intermediate,
+        window,
+        x.fp4_tensor.shape[0],
+        _prerouted_tile(x.fp4_tensor.shape[0]),
+    )
+    if pin is not None:  # the tep8_expert_pin knob (decode_expert_tactics.SM107_TEP8_PINS)
+        _prerouted_state[("tactic", key)] = pin
+        return pin
     runner = FP4BlockScaleMoERunner(
         EXPERTS,
         TOP_K,
@@ -398,35 +414,42 @@ def _tep8_prerouted_call(
     if dummy is None:
         dummy = torch.zeros(TEP8_PREROUTED_MAX_ROWS * TOP_K, dtype=torch.int32, device=device)
         _prerouted_state[("tep8_indexes", device)] = dummy
-    outputs = ext.moe(
-        x.fp4_tensor,
-        x_sf,
-        stacks["w3_w1_weight"],
-        stacks["w3_w1_weight_scale"].view(torch.float8_e4m3fn),
-        stacks["w2_weight"],
-        stacks["w2_weight_scale"].view(torch.float8_e4m3fn),
-        stacks["fc31_scale_c"],
-        stacks["fc31_alpha"],
-        stacks["fc2_alpha"],
-        local_ids,
-        weights_bf16,
-        meta["e2p"],
-        meta["p2t"],
-        meta["c2b"],
-        meta["c2m"],
-        meta["nnc"],
-        meta["tnp"],
-        dummy,
-        EXPERTS,
-        TOP_K,
-        intermediate,
-        0,
-        window,
-        tactic[0],
-        tactic[1],
-        act_type,
-        False,
-    )
+
+    def run():
+        return ext.moe(
+            x.fp4_tensor,
+            x_sf,
+            stacks["w3_w1_weight"],
+            stacks["w3_w1_weight_scale"].view(torch.float8_e4m3fn),
+            stacks["w2_weight"],
+            stacks["w2_weight_scale"].view(torch.float8_e4m3fn),
+            stacks["fc31_scale_c"],
+            stacks["fc31_alpha"],
+            stacks["fc2_alpha"],
+            local_ids,
+            weights_bf16,
+            meta["e2p"],
+            meta["p2t"],
+            meta["c2b"],
+            meta["c2m"],
+            meta["nnc"],
+            meta["tnp"],
+            dummy,
+            EXPERTS,
+            TOP_K,
+            intermediate,
+            0,
+            window,
+            tactic[0],
+            tactic[1],
+            act_type,
+            False,
+        )
+
+    outputs = run()
+    if _die_local.SHADOW:
+        # Debug (eager): the same call on the stock cubins (override unset), computed rows compared bitwise.
+        _die_local.shadow_compare(run, outputs, meta["e2p"])
     _x1_join(device)
     return outputs
 
@@ -625,6 +648,16 @@ class _State:
         return placement
 
 
+def _stack_empty(name: str, shape, own: torch.Tensor) -> torch.Tensor:
+    """The stack's storage: die-alternating 2 MiB chunks for the MUSESPARK_OPEN_DIE_LOCAL_EXPERTS tensors (same bytes,
+    layout and strides; only the chunks' physical die changes), else the caching allocator."""
+    if _die_local.enabled_for(name):
+        stack = _die_local.empty(shape, own.dtype, own.device)
+        if stack is not None:
+            return stack
+    return torch.empty(shape, dtype=own.dtype, device=own.device)
+
+
 def _replicate(
     moe, kind: str, mapping: Mapping, windows: int = 2, half: bool = False
 ) -> Dict[str, torch.Tensor]:
@@ -649,7 +682,7 @@ def _replicate(
         block = own.shape[0]
         if half:
             upper = block // 2
-            stack = torch.empty((block + upper, *own.shape[1:]), dtype=own.dtype, device=own.device)
+            stack = _stack_empty(name, (block + upper, *own.shape[1:]), own)
             stack[:block].copy_(own)
             predecessor = _predecessor_block(own[upper:], mapping)
             stack[block:].copy_(predecessor)
@@ -657,7 +690,7 @@ def _replicate(
             param.data = stack[:block]
             stacks[name] = stack
             continue
-        stack = torch.empty((windows * block, *own.shape[1:]), dtype=own.dtype, device=own.device)
+        stack = _stack_empty(name, (windows * block, *own.shape[1:]), own)
         stack[:block].copy_(own)
         for back in range(1, windows):
             predecessor = _window_block(own, mapping, back)
@@ -1478,6 +1511,12 @@ def install(
         f"communicator buffers); built-in path kept for layers {sorted(skipped)}: "
         f"{sorted(set(skipped.values()))}"
     )
+    if _die_local.NAMES:
+        logger.info(
+            f"[musespark_open] die_local_experts: {_die_local.describe()}; free after install "
+            f"{torch.cuda.mem_get_info()[0] / 2**30:.2f} GiB, torch reserved "
+            f"{torch.cuda.memory_reserved() / 2**30:.2f} GiB"
+        )
     if _TEP8_PREROUTED and ranks == 8 and windows >= 2 and balance and _prerouted.available():
         wide_tiles = (
             f", {2 * _PREROUTED_TILE}-token tiles at 65..{min(128, _TEP8_PREROUTED_ROWS[-1])} rows"

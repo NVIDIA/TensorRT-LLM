@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Pipeline stages agree on the reused prefix of every context chunk.
+"""Pipeline stages agree on the reused prefix of every context chunk (opt-in).
 
 Under pipeline parallelism the first rank schedules each micro-batch and the
 other ranks run it. With block reuse each stage owns a different KV pool -- its
@@ -11,9 +11,7 @@ runs its layers on hidden states that the previous stage computed for other
 tokens, at other RoPE positions and KV slots: the KV it writes, and that of
 every later stage, is silently wrong.
 
-On a disaggregated server at ``pipeline_parallel_size > 1`` whose layout the agreement
-covers (``pp_stage_agree_layout``; the executor adds its own checks) every stage claims
-the same prefix, exactly:
+``TLLM_PP_STAGE_AGREE=1`` makes every stage claim the same prefix, exactly:
 
 * **Exact depths.** A reuse claim capped at a depth ``m`` does not always return
   ``m``. The KV core prunes a match to the largest endpoint ``<= m`` at which
@@ -78,61 +76,94 @@ the same prefix, exactly:
   is compared with the first rank's.
 * Context blocks are committed up to the end of the chunk being handled, not
   the live cursor, which under PP is ahead of it.
-* **Followers release first.** The first rank applies a lowered or
+* **Followers release first (opt-in).** The first rank applies a lowered or
   dropped reservation in ``step``, before its scheduler pass; a follower applies
   the same proposal only after it adopted that pass's batch. Without a cache
   tier below the GPU a held prefix counts as used, so for that one iteration a
   follower holds pages the first rank no longer held when it admitted the
   batch, and the KV core's resume gate (``max_util_for_resume``) can refuse a
-  reserved first chunk the first rank resumed. With block reuse a follower
-  therefore applies the releasing part of the message -- drops, and proposals
-  below the depth it holds -- before it adopts the batch (``pre_release``); no
-  such proposal is for a request in that batch. Its answers are unchanged
-  (``answer_proposals`` does not claim them again).
-* **Shortest-uncached-first reservations.** In arrival order, the first rank
-  would hold every waiting first chunk without a confirmed reservation out of
-  its scheduler pass, so the scheduler's shortest-prefill-first order would
-  only ever see the ``max_reserved`` oldest first chunks. Under a long
-  admission queue a warm follow-up turn would then wait behind cold prompts
-  until its prefix is evicted. With block reuse the first rank therefore
-  reserves the waiting first chunks with the fewest uncached tokens first (one
-  prefix probe per request, memoized and refreshed by the reservation's own
-  claim). A first chunk that has waited ``SPF_MAX_WAIT_ITERATIONS`` iterations
-  is aged and goes ahead of the others in arrival order, but at most
-  ``spf_aged_slots`` aged ones hold a reservation at a time, so a queue that
-  waits longer than the aging bound does not fall back to arrival order. Only
-  the order of new reservations changes; the protocol, the followers and the
-  give-back under pressure (which keeps the first reservation of that order) do
-  not.
+  reserved first chunk the first rank resumed. With
+  ``TLLM_PP_FOLLOWER_EARLY_RELEASE=1`` a follower applies the releasing part of
+  the message -- drops, and proposals below the depth it holds -- before it
+  adopts the batch (``pre_release``); no such proposal is for a request in that
+  batch. Its answers are unchanged (``answer_proposals`` does not claim them
+  again).
+* **Shortest-uncached-first reservations (opt-in).** The first rank makes new
+  reservations in arrival order, and holds every waiting first chunk without a
+  confirmed reservation out of its scheduler pass, so the scheduler's
+  shortest-prefill-first order only ever sees the ``max_reserved`` oldest
+  first chunks. Under a long admission queue a warm follow-up turn then waits
+  behind cold prompts until its prefix is evicted. With
+  ``TLLM_PP_STAGE_AGREE_SPF_ORDER=1`` the first rank instead reserves the
+  waiting first chunks with the fewest uncached tokens first (one prefix probe
+  per request, memoized and refreshed by the reservation's own claim). A first
+  chunk that has waited ``TLLM_PP_STAGE_AGREE_SPF_MAX_WAIT_ITERS`` iterations is
+  aged and goes ahead of the others in arrival order, but at most
+  ``TLLM_PP_STAGE_AGREE_SPF_AGED_SLOTS`` aged ones hold a reservation at a time,
+  so a queue that waits longer than the aging bound does not fall back to
+  arrival order. Only the order of new reservations changes; the protocol, the
+  followers and the give-back under pressure (which keeps the first reservation
+  of that order) do not.
 
-Elsewhere (``pipeline_parallel_size == 1``, aggregated serving, or a layout the
-agreement does not cover) none of this runs and the PP loop is unchanged.
+Unset, none of this runs and the PP loop is unchanged.
 """
 
+import os
 from collections import deque
 from typing import Any, Callable, Deque, Dict, Iterable, List, Mapping, Optional, Set, Tuple
 
-# Where the agreement is on, the first PP rank also sends each context request's
-# position and chunk size with its schedule, and every other rank runs exactly
-# the first rank's batch (``PyExecutor._pp_adopt_leader_schedule``): it adopts
-# those chunks and, with KV cache manager V2, allocates generation steps its own
-# pass skipped and undoes what its pass allocated outside the batch. It also
-# sends the order in which its scheduler pass allocated the context chunks, and
-# the other ranks adopt the chunks in that order rather than in the batch order:
-# the batch order puts non-last chunks before last chunks
-# (``KVCacheV2Scheduler._sort_requests``), so a follower could otherwise grow a
-# started prompt before it resumes a reserved first chunk that the first rank
-# resumed first, and a KV cache resume is refused above a pool utilization
-# (``max_util_for_resume``) rather than when it does not fit.
-#
-# On the same layout, a pipeline stage whose own layers are all sliding-window
-# keeps its quota in the KV cache manager V2 cross-rank capacity sync instead of
-# being clamped to its fixed cost (``KVCacheManagerV2``), as an all-SWA stage
-# clamped to its fixed cost cannot allocate the chunks it adopts.
+PP_STAGE_AGREE_ENV = "TLLM_PP_STAGE_AGREE"
+PP_STAGE_AGREE_MAX_RESERVED_ENV = "TLLM_PP_STAGE_AGREE_MAX_RESERVED"
 
-# Iterations a first chunk waits before it is aged in the shortest-uncached-first
-# reservation order (goes ahead in arrival order).
-SPF_MAX_WAIT_ITERATIONS = 512
+# Opt-in: the first PP rank sends each context request's position and chunk
+# size with its schedule, and every other rank runs exactly the first rank's
+# batch (``PyExecutor._pp_adopt_leader_schedule``): it adopts those chunks and,
+# with KV cache manager V2, allocates generation steps its own pass skipped and
+# undoes what its pass allocated outside the batch. Only the scheduling ranks
+# read it (rank 0, or every first-stage rank under attention DP); the other
+# ranks act on what the schedule carries. ``TLLM_PP_STAGE_AGREE=1`` builds on
+# it and turns it on.
+PP_ADOPT_LEADER_SCHEDULE_ENV = "TLLM_PP_ADOPT_LEADER_SCHEDULE"
+
+# Opt-in: a pipeline stage whose own layers are all sliding-window keeps its
+# quota in the KV cache manager V2 cross-rank capacity sync instead of being
+# clamped to its fixed cost (``KVCacheManagerV2``). Only all-SWA stages read
+# it. Adoption of the first rank's batch (either knob above) turns it on, as an
+# all-SWA stage clamped to its fixed cost cannot allocate the chunks it adopts.
+PP_SWA_STAGE_KEEP_QUOTA_ENV = "TLLM_PP_SWA_STAGE_KEEP_QUOTA"
+
+# Opt-in: the first PP rank also sends the order in which its scheduler pass
+# allocated the context chunks of the batch, and the other ranks adopt the
+# chunks in that order (``PyExecutor._pp_adopt_leader_schedule``) rather than in
+# the batch order. The batch order puts non-last chunks before last chunks
+# (``KVCacheV2Scheduler._sort_requests``), so without it a follower can grow a
+# started prompt before it resumes a reserved first chunk that the first rank
+# resumed first. A KV cache resume is refused above a pool utilization
+# (``max_util_for_resume``) rather than when it does not fit, so that order
+# matters. Only takes effect where the first rank sends its chunks
+# (``pp_adopt_leader_schedule_enabled``).
+PP_ADOPT_IN_ADMISSION_ORDER_ENV = "TLLM_PP_ADOPT_IN_ADMISSION_ORDER"
+
+# Opt-in: a follower applies the drops and the lowered depths of the schedule
+# message's reuse proposals before it adopts that message's batch
+# (``PPStageAgreement.pre_release``), as the first rank applied them before its
+# scheduler pass, rather than after the adoption (``answer_proposals``). Only
+# takes effect with ``TLLM_PP_STAGE_AGREE=1`` on a non-first PP rank.
+PP_FOLLOWER_EARLY_RELEASE_ENV = "TLLM_PP_FOLLOWER_EARLY_RELEASE"
+
+# Opt-in: the first rank makes new reservations shortest-uncached-first rather
+# than in arrival order (``PPStageAgreement._reservation_order``). Only the first
+# rank reads it, and only with block reuse and ``TLLM_PP_STAGE_AGREE=1``.
+PP_STAGE_AGREE_SPF_ORDER_ENV = "TLLM_PP_STAGE_AGREE_SPF_ORDER"
+# Iterations a first chunk waits before it is aged (goes ahead in arrival
+# order). Unset: ``TRTLLM_SCHED_SPF_MAX_WAIT_PASSES``, else
+# ``DEFAULT_SPF_MAX_WAIT_ITERATIONS``.
+PP_STAGE_AGREE_SPF_MAX_WAIT_ENV = "TLLM_PP_STAGE_AGREE_SPF_MAX_WAIT_ITERS"
+SCHED_SPF_MAX_WAIT_PASSES_ENV = "TRTLLM_SCHED_SPF_MAX_WAIT_PASSES"
+DEFAULT_SPF_MAX_WAIT_ITERATIONS = 512
+# At most this many aged first chunks hold a reservation at a time. Unset:
+# a quarter of ``max_reserved``, at least 1.
+PP_STAGE_AGREE_SPF_AGED_SLOTS_ENV = "TLLM_PP_STAGE_AGREE_SPF_AGED_SLOTS"
 
 # Default bound on the first chunks the first rank has proposed or confirmed but
 # not admitted yet. Each holds its matched prefix pages on every stage (never
@@ -160,46 +191,184 @@ REUSE_CAP_ATTR = "py_pp_reuse_cap"
 RESERVED_DEPTH_ATTR = "py_pp_reserved_depth"
 
 
-def pp_stage_agree_layout(
-    *,
-    pp_size: int,
-    tp_size: int,
-    cp_size: int,
-    enable_attention_dp: bool,
-    disaggregated: bool,
-) -> bool:
-    """Whether a deployment has the layout the stage agreement covers.
+def pp_stage_agree_requested(environ: Optional[Mapping[str, str]] = None) -> bool:
+    """Whether ``TLLM_PP_STAGE_AGREE=1`` is set.
 
-    True for a disaggregated server (one with a KV cache transceiver) at
-    ``pipeline_parallel_size > 1`` with ``tensor_parallel_size ==
-    context_parallel_size == 1`` and no attention DP. The executor adds the
-    checks only it can make (KV cache manager V2, no KV cache connector, a KV
-    cache manager that stops its context commit at the handled chunk) and runs
-    without the agreement where one fails. False whenever ``pp_size == 1``.
+    Args:
+        environ: environment to read (default ``os.environ``).
+    """
+    environ = os.environ if environ is None else environ
+    return environ.get(PP_STAGE_AGREE_ENV, "0").strip() == "1"
+
+
+def pp_adopt_leader_schedule_enabled(
+    pp_size: int, environ: Optional[Mapping[str, str]] = None
+) -> bool:
+    """Whether the non-first PP ranks run the first rank's batch.
+
+    On with ``pp_size > 1`` and ``TLLM_PP_ADOPT_LEADER_SCHEDULE=1`` or
+    ``TLLM_PP_STAGE_AGREE=1``.
 
     Args:
         pp_size: pipeline-parallel size.
-        tp_size: tensor-parallel size.
-        cp_size: context-parallel size.
-        enable_attention_dp: whether attention DP is on.
-        disaggregated: whether the server takes part in disaggregated serving.
+        environ: environment to read (default ``os.environ``).
     """
-    return (
-        pp_size > 1
-        and tp_size == 1
-        and cp_size == 1
-        and not enable_attention_dp
-        and bool(disaggregated)
+    environ = os.environ if environ is None else environ
+    return pp_size > 1 and (
+        environ.get(PP_ADOPT_LEADER_SCHEDULE_ENV, "0").strip() == "1"
+        or pp_stage_agree_requested(environ)
     )
 
 
-def spf_aged_slots(max_reserved: int) -> int:
-    """Reservations aged first chunks may hold at a time: a quarter of ``max_reserved``, at least 1.
+def pp_swa_stage_keep_quota_enabled(
+    pp_size: int, environ: Optional[Mapping[str, str]] = None
+) -> bool:
+    """Whether an all-sliding-window pipeline stage keeps its KV quota.
+
+    On with ``pp_size > 1`` and ``TLLM_PP_SWA_STAGE_KEEP_QUOTA=1``, or whenever
+    ``pp_adopt_leader_schedule_enabled`` is.
+
+    Args:
+        pp_size: pipeline-parallel size.
+        environ: environment to read (default ``os.environ``).
+    """
+    environ = os.environ if environ is None else environ
+    return pp_size > 1 and (
+        environ.get(PP_SWA_STAGE_KEEP_QUOTA_ENV, "0").strip() == "1"
+        or pp_adopt_leader_schedule_enabled(pp_size, environ)
+    )
+
+
+def pp_adopt_in_admission_order_enabled(
+    pp_size: int, environ: Optional[Mapping[str, str]] = None
+) -> bool:
+    """Whether the non-first PP ranks adopt the first rank's chunks in its allocation order.
+
+    On with ``TLLM_PP_ADOPT_IN_ADMISSION_ORDER=1`` whenever
+    ``pp_adopt_leader_schedule_enabled`` is.
+
+    Args:
+        pp_size: pipeline-parallel size.
+        environ: environment to read (default ``os.environ``).
+    """
+    environ = os.environ if environ is None else environ
+    return pp_adopt_leader_schedule_enabled(pp_size, environ) and (
+        environ.get(PP_ADOPT_IN_ADMISSION_ORDER_ENV, "0").strip() == "1"
+    )
+
+
+def pp_follower_early_release_requested(environ: Optional[Mapping[str, str]] = None) -> bool:
+    """Whether ``TLLM_PP_FOLLOWER_EARLY_RELEASE=1`` is set (whether or not it takes effect)."""
+    environ = os.environ if environ is None else environ
+    return environ.get(PP_FOLLOWER_EARLY_RELEASE_ENV, "0").strip() == "1"
+
+
+def pp_follower_early_release_enabled(
+    pp_size: int, environ: Optional[Mapping[str, str]] = None
+) -> bool:
+    """Whether PP followers apply released reservations before adopting the batch.
+
+    On with ``TLLM_PP_FOLLOWER_EARLY_RELEASE=1`` when ``pp_size > 1`` and
+    ``TLLM_PP_STAGE_AGREE=1``; the executor applies it on the non-first ranks
+    only, and only with block reuse (``PPStageAgreement.reuse_enabled``).
+
+    Args:
+        pp_size: pipeline-parallel size.
+        environ: environment to read (default ``os.environ``).
+    """
+    environ = os.environ if environ is None else environ
+    return (
+        pp_size > 1
+        and pp_stage_agree_requested(environ)
+        and pp_follower_early_release_requested(environ)
+    )
+
+
+def requested_max_reserved(environ: Optional[Mapping[str, str]] = None) -> int:
+    """``TLLM_PP_STAGE_AGREE_MAX_RESERVED``, or ``DEFAULT_MAX_RESERVED`` when unset.
+
+    Args:
+        environ: environment to read (default ``os.environ``).
+
+    Raises:
+        ValueError: the value is not a positive integer.
+    """
+    environ = os.environ if environ is None else environ
+    raw = environ.get(PP_STAGE_AGREE_MAX_RESERVED_ENV, "").strip()
+    if not raw:
+        return DEFAULT_MAX_RESERVED
+    try:
+        value = int(raw)
+    except ValueError:
+        raise ValueError(f"{PP_STAGE_AGREE_MAX_RESERVED_ENV}={raw!r} is not an integer") from None
+    if value < 1:
+        raise ValueError(f"{PP_STAGE_AGREE_MAX_RESERVED_ENV}={value} must be at least 1")
+    return value
+
+
+def _read_int_env(environ: Mapping[str, str], name: str, minimum: int) -> Optional[int]:
+    """The integer value of ``name``, or None when unset or empty.
+
+    Raises:
+        ValueError: the value is not an integer, or is below ``minimum``.
+    """
+    raw = environ.get(name, "").strip()
+    if not raw:
+        return None
+    try:
+        value = int(raw)
+    except ValueError:
+        raise ValueError(f"{name}={raw!r} is not an integer") from None
+    if value < minimum:
+        raise ValueError(f"{name}={value} must be at least {minimum}")
+    return value
+
+
+def pp_stage_agree_spf_order_enabled(environ: Optional[Mapping[str, str]] = None) -> bool:
+    """Whether ``TLLM_PP_STAGE_AGREE_SPF_ORDER=1`` is set.
+
+    Args:
+        environ: environment to read (default ``os.environ``).
+    """
+    environ = os.environ if environ is None else environ
+    return environ.get(PP_STAGE_AGREE_SPF_ORDER_ENV, "0").strip() == "1"
+
+
+def requested_spf_max_wait_iterations(environ: Optional[Mapping[str, str]] = None) -> int:
+    """Iterations before a waiting first chunk is aged in the reservation order.
+
+    ``TLLM_PP_STAGE_AGREE_SPF_MAX_WAIT_ITERS``, else the scheduler's
+    ``TRTLLM_SCHED_SPF_MAX_WAIT_PASSES``, else ``DEFAULT_SPF_MAX_WAIT_ITERATIONS``.
+
+    Args:
+        environ: environment to read (default ``os.environ``).
+
+    Raises:
+        ValueError: a set value is not a non-negative integer.
+    """
+    environ = os.environ if environ is None else environ
+    for name in (PP_STAGE_AGREE_SPF_MAX_WAIT_ENV, SCHED_SPF_MAX_WAIT_PASSES_ENV):
+        value = _read_int_env(environ, name, 0)
+        if value is not None:
+            return value
+    return DEFAULT_SPF_MAX_WAIT_ITERATIONS
+
+
+def requested_spf_aged_slots(max_reserved: int, environ: Optional[Mapping[str, str]] = None) -> int:
+    """Reservations aged first chunks may hold at a time.
+
+    ``TLLM_PP_STAGE_AGREE_SPF_AGED_SLOTS``, else ``max(1, max_reserved // 4)``.
 
     Args:
         max_reserved: the bound on outstanding reservations.
+        environ: environment to read (default ``os.environ``).
+
+    Raises:
+        ValueError: a set value is not a positive integer.
     """
-    return max(1, max_reserved // 4)
+    environ = os.environ if environ is None else environ
+    value = _read_int_env(environ, PP_STAGE_AGREE_SPF_AGED_SLOTS_ENV, 1)
+    return max(1, max_reserved // 4) if value is None else value
 
 
 def reuse_cap(req: Any) -> Optional[int]:
@@ -279,7 +448,7 @@ class PPStageAgreement:
         reuse_enabled: whether block reuse is on; without it every stage starts
             every prompt at position 0 and no report is exchanged.
         max_reserved: bound on proposed or confirmed, unadmitted first chunks.
-        uncached_estimate: first rank, with block reuse: the
+        uncached_estimate: first rank, ``TLLM_PP_STAGE_AGREE_SPF_ORDER=1``: the
             uncached tokens of a waiting first chunk (prompt length minus this
             rank's reusable prefix, at least 1). With it, new reservations go
             shortest-uncached-first (``_reservation_order``); None keeps the
@@ -287,7 +456,7 @@ class PPStageAgreement:
         max_wait_iterations: iterations a first chunk waits before it is aged
             (only with ``uncached_estimate``).
         aged_slots: reservations aged first chunks may hold at a time (only with
-            ``uncached_estimate``; default ``spf_aged_slots(max_reserved)``).
+            ``uncached_estimate``; default ``max(1, max_reserved // 4)``).
     """
 
     def __init__(
@@ -298,7 +467,7 @@ class PPStageAgreement:
         reuse_enabled: bool,
         max_reserved: int = DEFAULT_MAX_RESERVED,
         uncached_estimate: Optional[Callable[[Any], int]] = None,
-        max_wait_iterations: int = SPF_MAX_WAIT_ITERATIONS,
+        max_wait_iterations: int = DEFAULT_SPF_MAX_WAIT_ITERATIONS,
         aged_slots: Optional[int] = None,
     ):
         if pp_size < 2:
@@ -363,7 +532,7 @@ class PPStageAgreement:
         self._answers_out: Dict[int, Answer] = {}
         self._declined_out: List[int] = []
         self.num_declined = 0
-        # Followers, with block reuse (``pre_release``): the
+        # Followers, TLLM_PP_FOLLOWER_EARLY_RELEASE=1 (``pre_release``): the
         # proposals of the current message already applied before the
         # adoption (request id -> depth claimed, or None for a drop), and
         # counters for the summary.
@@ -386,25 +555,27 @@ class PPStageAgreement:
         self.num_extra_rounds = 0
         self.num_undone = 0
         self.num_retries = 0
+        # First rank: agreed requests dropped because another gate held them (``drop_held``).
+        self.num_dropped_held = 0
         self._num_logged = 0
-        # Per-stage counters of the context path (pp_ctx_diag.py), set by the
-        # executor; None leaves every step as it is.
+        # Opt-in per-stage counters (TRTLLM_PP_CTX_DIAG=1, pp_ctx_diag.py), set
+        # by the executor; None leaves every step as it is.
         self.diag: Optional[Any] = None
-        # First rank, with block reuse: the uncached-token
+        # First rank, TLLM_PP_STAGE_AGREE_SPF_ORDER=1: the uncached-token
         # estimate, the aging bound and the aged share of the reservations; per
         # waiting first chunk, the iteration it was first seen waiting and its
         # memoized uncached tokens; counters for the summary.
         self.uncached_estimate = uncached_estimate
         self.max_wait_iterations = max_wait_iterations
-        self.aged_slots = spf_aged_slots(max_reserved) if aged_slots is None else aged_slots
+        self.aged_slots = max(1, max_reserved // 4) if aged_slots is None else aged_slots
         self._first_seen: Dict[int, int] = {}
         self._uncached: Dict[int, int] = {}
         self.num_out_of_order = 0
         self.num_aged_reserved = 0
         self.num_probes = 0
-        # First rank, opt-in, set by the caller: whether a waiting first chunk should wait; such
-        # chunks are reserved after the others (aged ones and the refused-alone tail keep their
-        # places).
+        # First rank, opt-in (TLLM_KV_STORE_TIER_ADMIT_RESIDENT=1, store_admit_gate.py), set by
+        # the executor: whether a waiting first chunk still waits for store reads; such chunks are
+        # reserved after the others (aged ones and the refused-alone tail keep their places).
         # None leaves the order as it is.
         self.deprioritize: Optional[Callable[[int], bool]] = None
         self.num_deprioritized = 0
@@ -531,6 +702,31 @@ class PPStageAgreement:
         drop theirs (a proposal for it later in the same message replaces this)."""
         self._forget(request_id)
         self._outgoing[request_id] = None
+
+    def holds(self, request_id: int) -> bool:
+        """First rank: whether a reuse depth is proposed or confirmed for a request."""
+        return request_id in self._proposed or request_id in self._confirmed
+
+    def drop_held(self, request_ids: Iterable[int]) -> List[int]:
+        """First rank, before ``step``: end the agreement of requests held out of it.
+
+        A waiting first chunk that another admission gate holds for several
+        iterations (a KV round trip return hold) is left out of ``step``'s
+        waiting list. ``step`` would forget its proposal or confirmed depth
+        without telling the followers, who would keep their reservations. Each
+        held request that is proposed or confirmed is dropped instead: the next
+        schedule message carries None for it and every follower releases its
+        reservation; it is agreed again from scratch once it is no longer held.
+
+        Returns:
+            The request ids dropped; the caller releases this rank's reservation
+            of each.
+        """
+        dropped = [r for r in request_ids if self.holds(r)]
+        for request_id in dropped:
+            self._drop(request_id)
+        self.num_dropped_held += len(dropped)
+        return dropped
 
     def step(
         self,
@@ -744,8 +940,9 @@ class PPStageAgreement:
         first, and the bound lowered to what is kept; no new reservation is made
         until the bound allows it, and every pass without pressure raises the
         bound by one, up to ``max_reserved``. The one always kept is the first
-        reserved request of this step's order: the oldest, or with an
-        ``uncached_estimate`` the first of ``_reservation_order`` (an aged one, else the fewest uncached tokens);
+        reserved request of this step's order: the oldest, or with
+        ``TLLM_PP_STAGE_AGREE_SPF_ORDER=1`` the first of
+        ``_reservation_order`` (an aged one, else the fewest uncached tokens);
         the others are given back newest-started first either way. When the
         only reservation was
         itself refused pages in a stalled pass, it is given back as well, the
@@ -844,7 +1041,7 @@ class PPStageAgreement:
     ) -> Dict[int, Tuple[int, Optional[int]]]:
         """A follower applies the releasing part of a schedule message before adopting its batch.
 
-        With block reuse, on every follower. The first rank applied these in
+        ``TLLM_PP_FOLLOWER_EARLY_RELEASE=1``. The first rank applied these in
         ``step`` (or gave the reservations back after its pass), so it held none
         of the released pages when its pass admitted the batch. For each
         proposal, drops first: a drop (``None``) of a reservation this rank
@@ -852,7 +1049,7 @@ class PPStageAgreement:
         at that depth (``reserve`` drops the deeper hold first), so the agreed
         prefix stays pinned. Anything else -- a new claim, the same or a deeper
         depth -- is left to ``answer_proposals`` after the adoption, as without
-        ``pre_release``. Every such proposal is for a request outside the message's
+        the knob. Every such proposal is for a request outside the message's
         batch: the first rank holds a request out of its pass until it is
         confirmed, and takes one off the confirmed depth out of the batch; a
         request of ``in_batch`` is skipped all the same and counted.
@@ -939,7 +1136,7 @@ class PPStageAgreement:
         Proposals ``pre_release`` already applied for this message are not
         claimed again: a drop is skipped, a lowered depth answers the depth
         claimed then (claimed once more if that claim failed, the one attempt
-        an answer makes without ``pre_release``).
+        an answer makes without the knob).
         """
         pre, self._pre_applied = self._pre_applied, {}
         items = sorted((proposals or {}).items(), key=lambda item: item[1] is not None)

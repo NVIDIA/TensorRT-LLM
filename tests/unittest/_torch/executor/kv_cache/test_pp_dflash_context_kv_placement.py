@@ -14,8 +14,7 @@
 # limitations under the License.
 """DFlash draft KV placement on a pipeline-parallel context server, on the host only.
 
-A stage of a pipeline-parallel DFlash context server (the model construction records it,
-``pp_dflash_context.set_pp_dflash_context_server``) lets a disaggregated context server at
+``TRTLLM_PP_DFLASH_CONTEXT=1`` lets a disaggregated context server at
 pipeline_parallel_size > 1 share one KV cache manager between the target and a
 TRTLLM DFlash drafter, with every draft layer on the last stage. The tests pin:
 
@@ -25,11 +24,16 @@ TRTLLM DFlash drafter, with every draft layer on the last stage. The tests pin:
 * the draft window check over the full draft list on every stage;
 * the drafter block width and generation headroom, equal on every stage;
 * the per-stage KV bytes per token by kind;
-* on any other server: the default blocker strings, layer specs and widths;
+* with the knob unset: the default blocker strings, layer specs and widths;
 * the drafter context a context server keeps (window, reuse rewind and one block) covers
   every row the generation server's drafter reads, from the attention-window rules both
   derive from the drafter config (``config_utils.py`` and ``modeling_dflash.py``, executed
   from their files);
+* the stage-balanced sliding-window split (``TRTLLM_PP_STAGE_KV_BALANCE=1``): every stage's
+  sliding-window share sized for the stage with the fewest sliding-window target bytes per
+  token, the same reference on every rank (also when the ranks size their caches out of
+  step), the fallback of every rank together, the unbalanced ratios with the knob off, and the
+  per-stage host tiers on top of the balanced ratios;
 * FP8 draft KV (``TRTLLM_DFLASH_FP8_DRAFT_KV=1``): the draft layer specs in FP8 and nothing
   else changed, the stage's bytes per token and rescaled ``pool_ratio``, the draft buffers'
   own coalescing group, and the refusal wherever the draft layers do not share an FP8
@@ -47,7 +51,10 @@ import enum
 import importlib.abc
 import importlib.machinery
 import importlib.util
+import random
 import sys
+import threading
+import time
 import types
 from dataclasses import replace
 from pathlib import Path
@@ -59,9 +66,11 @@ import torch
 pytestmark = pytest.mark.cpu_only
 
 _ROOT = Path(__file__).resolve().parents[5]
+_KNOB = "TRTLLM_PP_DFLASH_CONTEXT"
 _FP8_KNOB = "TRTLLM_DFLASH_FP8_DRAFT_KV"
 _SHARED_DRAFT_KV_ENV = "TRTLLM_DISAGG_SHARED_DRAFT_KV"
-_BALANCE_TAG = "[pp_stage_host_balance]"
+_BALANCE_KNOB = "TRTLLM_PP_STAGE_HOST_BALANCE"
+_SWA_KNOB = "TRTLLM_PP_STAGE_KV_BALANCE"
 _STUBBED_ROOTS = ("tensorrt_llm", "triton", "nvtx")
 _UTIL = "tensorrt_llm._torch.pyexecutor._util"
 _KVM = "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2"
@@ -296,9 +305,13 @@ def loaded():
     try:
         _install_stubs(logger)
         mapping = _exec_file(_MAPPING, "tensorrt_llm/mapping.py")
-        # Pure Python (no torch): the KV layout reads the attention-group TP size from it.
+        _exec_file("tensorrt_llm._torch.retired_env", "tensorrt_llm/_torch/retired_env.py")
         _exec_file("tensorrt_llm._torch.adp_groups", "tensorrt_llm/_torch/adp_groups.py")
         switch = _exec_file(_SWITCH, "tensorrt_llm/_torch/disaggregation/pp_dflash_context.py")
+        _exec_file(
+            "tensorrt_llm._torch.disaggregation.pp_context_server",
+            "tensorrt_llm/_torch/disaggregation/pp_context_server.py",
+        )
         balance = _exec_file(
             _BALANCE, "tensorrt_llm/_torch/pyexecutor/kv_cache/pp_stage_host_balance.py"
         )
@@ -316,19 +329,13 @@ def loaded():
 
 
 @pytest.fixture(autouse=True)
-def _shared_draft_kv_requested(loaded, monkeypatch):
+def _shared_draft_kv_requested(monkeypatch):
     # A context server with the shared draft KV sets it; the layout rules below assume it.
     monkeypatch.setenv(_SHARED_DRAFT_KV_ENV, "1")
+    monkeypatch.delenv(_KNOB, raising=False)
+    monkeypatch.delenv(_BALANCE_KNOB, raising=False)
     monkeypatch.delenv(_FP8_KNOB, raising=False)
-    # No model construction recorded a pipeline-parallel DFlash context server yet.
-    loaded.switch.set_pp_dflash_context_server(False)
-    yield
-    loaded.switch.set_pp_dflash_context_server(False)
-
-
-def _server(loaded, enabled: bool = True) -> None:
-    """Record what the model construction of a pipeline-parallel DFlash context server records."""
-    loaded.switch.set_pp_dflash_context_server(enabled)
+    monkeypatch.delenv(_SWA_KNOB, raising=False)
 
 
 # --------------------------------------------------------------------------
@@ -483,24 +490,32 @@ def _stage_target_ids(rank):
 
 
 # --------------------------------------------------------------------------
-# The switch
+# The knob
 # --------------------------------------------------------------------------
-@pytest.mark.parametrize("enabled", [False, True])
-def test_switch_is_what_the_model_construction_recorded(loaded, enabled):
-    assert loaded.switch.pp_dflash_context_enabled() is False
-    _server(loaded, enabled)
+@pytest.mark.parametrize(
+    "value,enabled",
+    [(None, False), ("", False), ("0", False), ("1", True), (" 1 ", True), ("true", False)],
+)
+def test_knob_reads_only_1_as_on(loaded, monkeypatch, value, enabled):
+    if value is None:
+        monkeypatch.delenv(_KNOB, raising=False)
+    else:
+        monkeypatch.setenv(_KNOB, value)
+    assert loaded.switch.PP_DFLASH_CONTEXT_ENV == _KNOB
     # The KV cache manager and the KV cache creator read the one shared switch.
     assert loaded.kvm.pp_dflash_context_enabled is loaded.switch.pp_dflash_context_enabled
     assert loaded.util.pp_dflash_context_enabled is loaded.switch.pp_dflash_context_enabled
     assert loaded.kvm.pp_dflash_context_enabled() is enabled
+    assert loaded.kvm.pp_dflash_context_enabled({_KNOB: "1"}) is True
+    assert loaded.kvm.pp_dflash_context_enabled({}) is False
 
 
 # --------------------------------------------------------------------------
-# Placement on a pipeline-parallel DFlash context server
+# Placement under the knob
 # --------------------------------------------------------------------------
 @pytest.mark.parametrize("rank", range(4))
 def test_last_stage_holds_every_draft_layer(loaded, monkeypatch, rank):
-    _server(loaded)
+    monkeypatch.setenv(_KNOB, "1")
     creator = _creator(loaded, rank=rank)
 
     assert creator._pp_dflash_context_placement()
@@ -515,7 +530,7 @@ def test_last_stage_holds_every_draft_layer(loaded, monkeypatch, rank):
 
 def test_stage_layer_ranges_stay_contiguous(loaded, monkeypatch):
     """The cache transceiver treats stage p as global layers [sum(lpp[:p]), sum(lpp[:p+1]))."""
-    _server(loaded)
+    monkeypatch.setenv(_KNOB, "1")
     per_stage = [
         [spec.global_layer_id for spec in _specs(_creator(loaded, rank=rank))] for rank in range(4)
     ]
@@ -530,7 +545,7 @@ def test_stage_layer_ranges_stay_contiguous(loaded, monkeypatch):
 
 def test_default_partition_places_draft_layers_on_the_last_stage(loaded, monkeypatch):
     """Without pp_partition the 5 draft layers would split 2/1/1/1; the placement keeps them whole."""
-    _server(loaded)
+    monkeypatch.setenv(_KNOB, "1")
     draft_per_stage = []
     for rank in range(4):
         specs = _specs(_creator(loaded, rank=rank, partition=None))
@@ -539,7 +554,7 @@ def test_default_partition_places_draft_layers_on_the_last_stage(loaded, monkeyp
 
 
 def test_draft_window_check_covers_every_draft_layer_on_every_stage(loaded, monkeypatch):
-    _server(loaded)
+    monkeypatch.setenv(_KNOB, "1")
     mixed = [WINDOW, WINDOW, 4096, WINDOW, WINDOW]
     reasons = {
         _creator(loaded, rank=rank, draft_windows=mixed)._dflash_unify_blocker()
@@ -573,12 +588,12 @@ def _blockers(loaded, *, is_disagg, backend, dflash):
 def test_pipeline_parallel_blocker_lifts_only_for_the_placement(
     loaded, monkeypatch, is_disagg, backend, dflash, expected
 ):
-    _server(loaded)
+    monkeypatch.setenv(_KNOB, "1")
     assert _blockers(loaded, is_disagg=is_disagg, backend=backend, dflash=dflash) == [expected] * 4
 
 
-def test_context_parallel_still_blocks_on_the_server(loaded, monkeypatch):
-    _server(loaded)
+def test_context_parallel_still_blocks_under_the_knob(loaded, monkeypatch):
+    monkeypatch.setenv(_KNOB, "1")
     creator = _creator(loaded)
     creator._mapping = SimpleNamespace(
         pp_size=4,
@@ -592,8 +607,9 @@ def test_context_parallel_still_blocks_on_the_server(loaded, monkeypatch):
 
 
 # --------------------------------------------------------------------------
-# Any other server: the default behavior
+# Knob unset: the default behavior
 # --------------------------------------------------------------------------
+@pytest.mark.parametrize("knob", [None, "0", "true"])
 @pytest.mark.parametrize(
     "is_disagg,backend,dflash,expected",
     [
@@ -603,11 +619,15 @@ def test_context_parallel_still_blocks_on_the_server(loaded, monkeypatch):
         (True, "VANILLA", True, "the drafter attention_backend is VANILLA, not TRTLLM"),
     ],
 )
-def test_other_server_pipeline_parallel_blocker(loaded, is_disagg, backend, dflash, expected):
+def test_knob_unset_pipeline_parallel_blocker(
+    loaded, monkeypatch, knob, is_disagg, backend, dflash, expected
+):
+    if knob is not None:
+        monkeypatch.setenv(_KNOB, knob)
     assert _blockers(loaded, is_disagg=is_disagg, backend=backend, dflash=dflash) == [expected] * 4
 
 
-def test_other_server_keeps_the_pp_refusal_and_its_message(loaded):
+def test_knob_unset_keeps_the_pp_refusal_and_its_message(loaded):
     for rank in range(4):
         creator = _creator(loaded, rank=rank)
         assert not creator._should_unify_dflash_kv_cache()
@@ -621,10 +641,11 @@ def test_other_server_keeps_the_pp_refusal_and_its_message(loaded):
         )
 
 
-@pytest.mark.parametrize("server", [False, True])
-def test_single_stage_layout_on_any_server(loaded, server):
-    """A single stage lays out target and draft layers alike on any server."""
-    _server(loaded, server)
+@pytest.mark.parametrize("knob", [None, "1"])
+def test_knob_unset_single_stage_layout(loaded, monkeypatch, knob):
+    """A single stage lays out target and draft layers alike with the knob set or unset."""
+    if knob is not None:
+        monkeypatch.setenv(_KNOB, knob)
     creator = _creator(loaded, pp_size=1, rank=0, partition=None)
 
     assert creator._dflash_unify_blocker() is None
@@ -634,7 +655,7 @@ def test_single_stage_layout_on_any_server(loaded, server):
     )
 
 
-def test_single_stage_with_a_partition_still_raises_in_the_window_check(loaded):
+def test_knob_unset_single_stage_with_a_partition_still_raises_in_the_window_check(loaded):
     """pp_layers(5) against a 62-layer partition raises."""
     creator = _creator(loaded, pp_size=1, rank=0, partition=[TARGET_LAYERS])
     with pytest.raises(ValueError, match="does not match num_layers=5"):
@@ -680,13 +701,13 @@ _POSITION_EXTRA = MAX_DRAFT_LEN - 1
 
 
 def test_placement_specs_match_the_hand_built_stage_specs(loaded, monkeypatch):
-    _server(loaded)
+    monkeypatch.setenv(_KNOB, "1")
     for rank in range(4):
         assert _specs(_creator(loaded, rank=rank)) == _hand_built_stage_specs(loaded, rank)
 
 
 def test_block_width_and_headroom_are_equal_on_every_stage(loaded, monkeypatch):
-    _server(loaded)
+    monkeypatch.setenv(_KNOB, "1")
     kvm = loaded.kvm
     spec_config = _spec_config()
     widths, extras, capacities = [], [], []
@@ -705,8 +726,11 @@ def test_block_width_and_headroom_are_equal_on_every_stage(loaded, monkeypatch):
     assert capacities == [(MAX_DRAFT_LEN, _BLOCK_WIDTH + MAX_DRAFT_LEN + 1)] * 4
 
 
-def test_other_server_block_width_only_where_the_draft_layers_are(loaded):
-    """On any other server only the stage holding draft layers charges the block (no mapping)."""
+@pytest.mark.parametrize("knob", [None, "0"])
+def test_knob_unset_block_width_only_where_the_draft_layers_are(loaded, monkeypatch, knob):
+    """With the knob unset only the stage holding draft layers charges the block (no mapping)."""
+    if knob is not None:
+        monkeypatch.setenv(_KNOB, knob)
     kvm = loaded.kvm
     spec_config = _spec_config()
     widths, extras, capacities = [], [], []
@@ -724,16 +748,17 @@ def test_other_server_block_width_only_where_the_draft_layers_are(loaded):
     ]
 
 
-@pytest.mark.parametrize("server", [False, True])
-def test_block_width_needs_a_shared_layout_and_pipeline_parallelism(loaded, server):
+@pytest.mark.parametrize("knob", [None, "1"])
+def test_block_width_needs_a_shared_layout_and_pipeline_parallelism(loaded, monkeypatch, knob):
     kvm = loaded.kvm
-    _server(loaded, server)
+    if knob is not None:
+        monkeypatch.setenv(_KNOB, knob)
     spec_config = _spec_config()
     target_only = _hand_built_stage_specs(loaded, 0)
     pp1 = _mapping(loaded, pp_size=1, rank=0)
     pp4 = _mapping(loaded, pp_size=4, rank=0, partition=PARTITION)
 
-    # No explicit layout: no shared drafter, whatever the server.
+    # No explicit layout: no shared drafter, whatever the knob.
     assert kvm._get_shared_draft_block_width(spec_config, None, pp4) == 0
     # A single stage holds its own draft layers or none at all.
     assert kvm._get_shared_draft_block_width(spec_config, target_only, pp1) == 0
@@ -741,12 +766,12 @@ def test_block_width_needs_a_shared_layout_and_pipeline_parallelism(loaded, serv
     # A non-DFlash drafter never charges it.
     dspark = _spec_config(dflash=False)
     assert kvm._get_shared_draft_block_width(dspark, target_only, pp4) == 0
-    expected = _BLOCK_WIDTH if server else 0
+    expected = _BLOCK_WIDTH if knob == "1" else 0
     assert kvm._get_shared_draft_block_width(spec_config, target_only, pp4) == expected
 
 
-def test_block_width_ignores_the_mapping_on_any_other_server(loaded):
-    """Off a pipeline-parallel DFlash context server the mapping argument is never read."""
+def test_block_width_ignores_the_mapping_while_the_knob_is_off(loaded):
+    """With the knob unset the mapping argument is never read."""
     kvm = loaded.kvm
     spec_config = _spec_config()
     unreadable = object()
@@ -782,7 +807,7 @@ def test_stage_kv_bytes_per_token(loaded):
 
 
 def test_stage_layout_log_line(loaded, monkeypatch):
-    _server(loaded)
+    monkeypatch.setenv(_KNOB, "1")
     creator = _creator(loaded, rank=3)
     loaded.logger.records.clear()
 
@@ -913,7 +938,7 @@ def test_draft_stage_pool_ratio_leaves_unmatched_layouts_alone(loaded):
 
 
 def test_draft_stage_config_rescales_only_the_last_stage(loaded, monkeypatch):
-    _server(loaded)
+    monkeypatch.setenv(_KNOB, "1")
     util = loaded.util
     for rank in range(4):
         creator = _stage_creator(loaded, rank)
@@ -945,15 +970,18 @@ def test_draft_stage_config_rescales_only_the_last_stage(loaded, monkeypatch):
 
 def test_draft_stage_config_keeps_an_unset_pool_ratio(loaded, monkeypatch):
     """The estimation pass runs with no pool_ratio; its config is passed through."""
-    _server(loaded)
+    monkeypatch.setenv(_KNOB, "1")
     creator = _stage_creator(loaded, 3)
     config = _Config(None)
     assert creator._pp_dflash_stage_kv_cache_config(config, _specs(creator)) is config
     assert config.copies == []
 
 
-def test_other_server_keeps_the_configured_pool_ratio(loaded):
+@pytest.mark.parametrize("knob", [None, "0"])
+def test_knob_unset_keeps_the_configured_pool_ratio(loaded, monkeypatch, knob):
     """Without the placement the config object itself is used, on every stage."""
+    if knob is not None:
+        monkeypatch.setenv(_KNOB, knob)
     for rank in range(4):
         creator = _stage_creator(loaded, rank)
         config = _Config(list(POOL_RATIO))
@@ -965,7 +993,7 @@ def test_other_server_keeps_the_configured_pool_ratio(loaded):
 
 
 # --------------------------------------------------------------------------
-# Per-stage host tier sizing (pp_stage_host_balance.py)
+# Per-stage host tier sizing (TRTLLM_PP_STAGE_HOST_BALANCE)
 # --------------------------------------------------------------------------
 _GIB = 1 << 30
 _HOST = 279 * _GIB
@@ -984,17 +1012,28 @@ def _applies(loaded, config, mapping, *, is_draft=False, is_estimating=False):
     )
 
 
-def test_host_balance_needs_the_pipeline_parallel_placement(loaded):
-    """Off a pipeline-parallel DFlash context server the host tier keeps its size, silently."""
+@pytest.mark.parametrize("knob", [None, "0", "true"])
+def test_host_balance_is_off_unless_requested(loaded, monkeypatch, knob):
+    monkeypatch.setenv(_KNOB, "1")
+    if knob is not None:
+        monkeypatch.setenv(_BALANCE_KNOB, knob)
     loaded.logger.records.clear()
     assert not _applies(loaded, _host_config(_HOST), _mapping(loaded, pp_size=4, rank=3))
     assert loaded.logger.records == []
-    _server(loaded)
+
+
+def test_host_balance_needs_the_pipeline_parallel_placement(loaded, monkeypatch):
+    monkeypatch.setenv(_BALANCE_KNOB, "1")
+    loaded.logger.records.clear()
+    assert not _applies(loaded, _host_config(_HOST), _mapping(loaded, pp_size=4, rank=3))
+    assert [level for level, _ in loaded.logger.records] == ["warning"]
+    monkeypatch.setenv(_KNOB, "1")
     assert not _applies(loaded, _host_config(_HOST), _mapping(loaded, pp_size=1, rank=0))
 
 
-def test_host_balance_applies_only_to_the_target_manager_with_a_host_tier(loaded):
-    _server(loaded)
+def test_host_balance_applies_only_to_the_target_manager_with_a_host_tier(loaded, monkeypatch):
+    monkeypatch.setenv(_KNOB, "1")
+    monkeypatch.setenv(_BALANCE_KNOB, "1")
     mapping = _mapping(loaded, pp_size=4, rank=3)
     assert _applies(loaded, _host_config(_HOST), mapping)
     assert not _applies(loaded, _host_config(_HOST), mapping, is_draft=True)
@@ -1045,7 +1084,7 @@ def _stage_manager(loaded, rank, pool_ratio="draft-inclusive"):
     return manager, _host_config(_HOST, pool_ratio)
 
 
-def _balanced_quotas(loaded, monkeypatch, stages, remote_quota=_REMOTE):
+def _balanced_quotas(loaded, monkeypatch, stages, remote_quota=_REMOTE, store_quota=0):
     kvm = loaded.kvm
     method = kvm.KVCacheManagerV2._pp_stage_balanced_host_quota
 
@@ -1058,6 +1097,7 @@ def _balanced_quotas(loaded, monkeypatch, stages, remote_quota=_REMOTE):
             device_quota=_DEVICE[rank],
             host_quota=_HOST,
             remote_quota=remote_quota,
+            store_quota=store_quota,
         )
 
     sent = []
@@ -1073,7 +1113,7 @@ def _balanced_quotas(loaded, monkeypatch, stages, remote_quota=_REMOTE):
 
 def test_balanced_host_tiers_compose_with_the_draft_stage_pool_ratio(loaded, monkeypatch):
     """Every stage ends with the same full-attention tokens over device, host and remote tiers."""
-    _server(loaded)
+    monkeypatch.setenv(_KNOB, "1")
     stages = [_stage_manager(loaded, rank) for rank in range(4)]
     quotas, sent = _balanced_quotas(loaded, monkeypatch, stages)
 
@@ -1094,10 +1134,28 @@ def test_balanced_host_tiers_compose_with_the_draft_stage_pool_ratio(loaded, mon
 
     infos = [message for level, message in loaded.logger.records if level == "info"]
     # Rank 0 lists the plan of every rank; every rank names its own stage.
-    assert sum(message.startswith(f"{_BALANCE_TAG} rank ") for message in infos) == 4
+    assert sum(message.startswith(f"{_BALANCE_KNOB}=1: rank ") for message in infos) == 4
     assert [message.split(" host tier")[0] for message in infos if "pipeline stage" in message] == [
-        f"{_BALANCE_TAG} pipeline stage {rank}" for rank in range(4)
+        f"{_BALANCE_KNOB}=1: pipeline stage {rank}" for rank in range(4)
     ]
+
+
+def test_balanced_host_tiers_count_the_store_level(loaded, monkeypatch):
+    """With a store level (no remote host tier) every stage ends with the same full-attention
+    tokens over device, host and store tiers."""
+    monkeypatch.setenv(_KNOB, "1")
+    stages = [_stage_manager(loaded, rank) for rank in range(4)]
+    store = 600 * _GIB
+    quotas, sent = _balanced_quotas(loaded, monkeypatch, stages, remote_quota=0, store_quota=store)
+    assert [entry[2:] for entry in sent] == [(_HOST, _DEVICE[r] + store) for r in range(4)]
+
+    shares = [config.pool_ratio[1] for _, config in stages]
+    granularity = loaded.balance.HOST_TIER_GRANULARITY
+    tokens = [(quota + _DEVICE[r] + store) * shares[r] / _FULL for r, quota in enumerate(quotas)]
+    assert max(tokens) - min(tokens) <= granularity / _FULL
+    # Leaving the store level out would size the host tiers as without it.
+    without, _ = _balanced_quotas(loaded, monkeypatch, stages, remote_quota=0)
+    assert quotas != without
 
 
 def test_prefetch_sizes_itself_by_the_claim_caps(loaded, monkeypatch):
@@ -1169,7 +1227,7 @@ def test_prefetch_sizes_itself_by_the_claim_caps(loaded, monkeypatch):
 
 def test_balanced_host_tiers_fall_back_together(loaded, monkeypatch):
     """A stage that cannot describe its tiers keeps every rank at the configured size."""
-    _server(loaded)
+    monkeypatch.setenv(_KNOB, "1")
     stages = [_stage_manager(loaded, rank) for rank in range(4)]
     stages[1] = _stage_manager(loaded, 1, pool_ratio=None)
     quotas, sent = _balanced_quotas(loaded, monkeypatch, stages)
@@ -1180,7 +1238,7 @@ def test_balanced_host_tiers_fall_back_together(loaded, monkeypatch):
 
 def test_equal_stages_keep_the_configured_host_tier(loaded, monkeypatch):
     """One full-attention share and one device quota on every stage: nothing moves."""
-    _server(loaded)
+    monkeypatch.setenv(_KNOB, "1")
     stages = [_stage_manager(loaded, rank, pool_ratio=POOL_RATIO) for rank in range(4)]
     monkeypatch.setattr(sys.modules[__name__], "_DEVICE", [_DEVICE[0]] * 4)
     quotas, _ = _balanced_quotas(loaded, monkeypatch, stages)
@@ -1302,14 +1360,14 @@ _FP8_LOG = (
 
 
 def _fp8_specs(loaded, monkeypatch, rank):
-    _server(loaded)
+    monkeypatch.setenv(_KNOB, "1")
     monkeypatch.setenv(_FP8_KNOB, "1")
     return _specs(_stage_creator(loaded, rank))
 
 
 @pytest.mark.parametrize("knob", [None, "0", "true"])
 def test_fp8_knob_unset_keeps_bf16_draft_layers(loaded, monkeypatch, knob):
-    _server(loaded)
+    monkeypatch.setenv(_KNOB, "1")
     if knob is not None:
         monkeypatch.setenv(_FP8_KNOB, knob)
     loaded.logger.records.clear()
@@ -1392,17 +1450,10 @@ def test_fp8_draft_buffers_have_their_own_coalescing_group(loaded, monkeypatch):
             else:
                 assert group == 0
                 assert kvm._coalescing_group_kwargs(group) == {}
-    # The default layout passes no group to the bindings.
+    # Today's layout passes no group to the bindings.
     assert {
         kvm._layer_buffer_coalescing_group(spec, role)
         for spec in bf16
-        for role in spec.buffer_roles
-    } == {0}
-    # Without the knob, FP8 draft layer specs get no group of their own either.
-    monkeypatch.delenv(_FP8_KNOB)
-    assert {
-        kvm._layer_buffer_coalescing_group(spec, role)
-        for spec in specs
         for role in spec.buffer_roles
     } == {0}
     # The FP8 draft K/V buffer is exactly the size of the target's FP8 one: without its own
@@ -1441,7 +1492,7 @@ def test_coalescing_group_needs_the_binding_field(loaded, monkeypatch):
 
 
 def test_fp8_knob_refuses_a_non_fp8_target(loaded, monkeypatch):
-    _server(loaded)
+    monkeypatch.setenv(_KNOB, "1")
     monkeypatch.setenv(_FP8_KNOB, "1")
     creator = _stage_creator(loaded, 3)
     target = creator._model_engine.model.model_config
@@ -1492,3 +1543,542 @@ def test_fp8_knob_passes_on_every_stage_of_the_placement(loaded, monkeypatch):
         creator = _stage_creator(loaded, rank)
         assert creator._should_unify_dflash_kv_cache()
         creator._check_fp8_draft_kv_request()
+
+
+# --------------------------------------------------------------------------
+# Stage-balanced sliding-window split (TRTLLM_PP_STAGE_KV_BALANCE)
+# --------------------------------------------------------------------------
+# A PP4 layer split; stages 0 / 3 hold 11 sliding-window target layers, 1 / 2 hold 12.
+_SWA_POOL_RATIO = [0.135, 0.865]
+_SWA_LAYER = 2 * 16 * 64
+_STAGE_SLIDING_TARGET = [11 * _SWA_LAYER, 12 * _SWA_LAYER, 12 * _SWA_LAYER, 11 * _SWA_LAYER]
+_SLIDING_DRAFT = 20480
+
+
+class _SwaConfig(_Config):
+    """``_Config`` with the window pattern every stage's target layer specs come from."""
+
+    def __init__(self, pool_ratio, max_attention_window=None):
+        super().__init__(pool_ratio)
+        self.max_attention_window = (
+            _target_window_pattern() if max_attention_window is None else max_attention_window
+        )
+
+    def model_copy(self, update):
+        copy = _SwaConfig(update.get("pool_ratio", self.pool_ratio), self.max_attention_window)
+        self.copies.append(copy)
+        return copy
+
+
+def _swa_creator(loaded, rank, pool_ratio=_SWA_POOL_RATIO, partition=PARTITION, pattern=None):
+    """One stage's creator, its config and its layer specs (built from that config)."""
+    creator = _creator(loaded, rank=rank, partition=partition)
+    creator._tokens_per_block = TOKENS_PER_BLOCK
+    config = _SwaConfig(None if pool_ratio is None else list(pool_ratio), pattern)
+    creator._kv_cache_config = config
+    return creator, config, creator._build_unified_dflash_layer_specs(config)
+
+
+def _swa_stage_config(loaded, rank, **kwargs):
+    creator, config, specs = _swa_creator(loaded, rank, **kwargs)
+    return creator, config, specs, creator._pp_dflash_stage_kv_cache_config(config, specs)
+
+
+def _fallback_pattern():
+    """Stage 2's sliding-window target layers use another window than the other stages'."""
+    stage2 = set(_stage_target_ids(2))
+    return [
+        MAX_SEQ_LEN if layer % 4 == 1 else (WINDOW // 2 if layer in stage2 else WINDOW)
+        for layer in range(TARGET_LAYERS)
+    ]
+
+
+def _swa_tokens_per_full_token(ratio, rank):
+    """Sliding-window tokens per full-attention token of one stage's split."""
+    sliding = _STAGE_SLIDING_TARGET[rank] + (_SLIDING_DRAFT if rank == 3 else 0)
+    return (ratio[0] / sliding) / (ratio[1] / _FULL)
+
+
+def test_swa_balance_knob_reads_only_1_as_on(loaded):
+    switch = loaded.switch
+    assert switch.PP_STAGE_KV_BALANCE_ENV == _SWA_KNOB
+    for value, enabled in (
+        (None, False),
+        ("", False),
+        ("0", False),
+        ("true", False),
+        (" 1 ", True),
+    ):
+        env = {} if value is None else {_SWA_KNOB: value}
+        assert switch.pp_stage_kv_balance_enabled(env) is enabled
+
+
+@pytest.mark.parametrize(
+    "name", ["TLLM_PP_FOLLOWER_KEEP_DEVICE_QUOTA", "TRTLLM_PP_STAGE_SWA_BALANCE"]
+)
+def test_the_switches_the_balance_knob_replaces_raise(loaded, name):
+    switch = loaded.switch
+    with pytest.raises(ValueError, match=f"{name} is retired: use {_SWA_KNOB}=1"):
+        switch.pp_stage_kv_balance_enabled({_SWA_KNOB: "1", name: "1"})
+    assert switch.pp_stage_kv_balance_enabled({name: ""}) is False
+
+
+def test_swa_balance_gives_every_stage_the_reference_token_split(loaded, monkeypatch):
+    """11 / 12 / 12 / 11 sliding-window layers and the draft on stage 3."""
+    monkeypatch.setenv(_KNOB, "1")
+    monkeypatch.setenv(_SWA_KNOB, "1")
+    util = loaded.util
+    ratios = []
+    for rank in range(4):
+        loaded.logger.records.clear()
+        _, config, specs, stage_config = _swa_stage_config(loaded, rank)
+        assert config.pool_ratio == _SWA_POOL_RATIO
+        if rank == 0:
+            assert stage_config is config and config.copies == []
+        else:
+            assert config.copies == [stage_config]
+        ratios.append(list(stage_config.pool_ratio))
+        stage = util.stage_kv_bytes_per_token(specs, MAX_SEQ_LEN)
+        change = (
+            "kept" if rank == 0 else f"-> {[round(share, 6) for share in stage_config.pool_ratio]}"
+        )
+        assert loaded.logger.records == [
+            (
+                "info",
+                f"{_SWA_KNOB}=1: pipeline stage {rank} of 4: pool_ratio {_SWA_POOL_RATIO} "
+                f"{change} so every stage keeps the reference sliding-window token split "
+                f"(sliding target {stage.sliding_target} B/token, sliding draft "
+                f"{stage.sliding_draft} B/token, reference 22528 B/token).",
+            )
+        ]
+    assert ratios[0] == _SWA_POOL_RATIO
+    assert ratios[1] == ratios[2]
+    assert ratios[1] == pytest.approx([0.14549, 0.85451], abs=5e-6)
+    assert ratios[3] == pytest.approx([0.229555, 0.770445], abs=5e-7)
+    # The draft stage gets exactly the unbalanced draft-inclusive ratio: its own target is the reference.
+    assert ratios[3] == util.draft_inclusive_pool_ratio(
+        _SWA_POOL_RATIO, _hand_built_stage_specs(loaded, 3), MAX_SEQ_LEN, TOKENS_PER_BLOCK
+    )
+    # Every stage keeps the reference stage's sliding-window tokens per full token.
+    split = [_swa_tokens_per_full_token(ratio, rank) for rank, ratio in enumerate(ratios)]
+    assert split == pytest.approx([split[0]] * 4, rel=1e-12)
+    # Unbalanced, the 12-layer stages keep 11/12 of it.
+    unbalanced = _swa_tokens_per_full_token(_SWA_POOL_RATIO, 1)
+    assert unbalanced / split[0] == pytest.approx(11 / 12)
+
+
+@pytest.mark.parametrize("swa_knob", [None, "0", "true"])
+def test_swa_balance_off_keeps_the_unbalanced_ratio_on_every_stage(loaded, monkeypatch, swa_knob):
+    """knob unset or not 1: the same config objects, ratios and log lines as before."""
+    monkeypatch.setenv(_KNOB, "1")
+    if swa_knob is not None:
+        monkeypatch.setenv(_SWA_KNOB, swa_knob)
+    util = loaded.util
+    for rank in range(4):
+        loaded.logger.records.clear()
+        _, config, specs, stage_config = _swa_stage_config(loaded, rank)
+        unbalanced = util.draft_inclusive_pool_ratio(
+            _SWA_POOL_RATIO, specs, MAX_SEQ_LEN, TOKENS_PER_BLOCK
+        )
+        assert unbalanced == util.draft_inclusive_pool_ratio(
+            _SWA_POOL_RATIO, specs, MAX_SEQ_LEN, TOKENS_PER_BLOCK, reference_sliding_bytes=None
+        )
+        if rank < 3:
+            assert unbalanced is None
+            assert stage_config is config and config.copies == []
+            assert loaded.logger.records == []
+        else:
+            assert stage_config.pool_ratio == unbalanced
+            assert loaded.logger.records == [
+                (
+                    "info",
+                    f"DFlash on pipeline stage 3: pool_ratio {_SWA_POOL_RATIO} -> "
+                    f"{[round(share, 6) for share in unbalanced]} so the draft KV layers keep the "
+                    "configured token split.",
+                )
+            ]
+
+
+def test_swa_balance_needs_the_pipeline_parallel_placement(loaded, monkeypatch):
+    monkeypatch.setenv(_SWA_KNOB, "1")
+    for rank in range(4):
+        creator = _stage_creator(loaded, rank)
+        config = _SwaConfig(list(_SWA_POOL_RATIO))
+        loaded.logger.records.clear()
+        stage_config = creator._pp_dflash_stage_kv_cache_config(
+            config, _hand_built_stage_specs(loaded, rank)
+        )
+        assert stage_config is config
+        assert config.copies == [] and loaded.logger.records == []
+
+
+def test_swa_balance_reference_scales_only_sliding_life_cycles(loaded):
+    """A full-attention-first layout: the full share keeps its weight, the sliding share is
+    scaled by its bytes against the reference, without draft bytes too."""
+    kvm, util = loaded.kvm, loaded.util
+
+    def spec(layer_id, window):
+        return kvm.KVCacheLayerSpec(
+            global_layer_id=layer_id,
+            owner=kvm.KVCacheLayerOwner.TARGET,
+            dtype=DataType.FP8,
+            num_kv_heads=16,
+            head_dim=64,
+            buffer_roles=(kvm.Role.KEY, kvm.Role.VALUE),
+            sliding_window_size=window,
+        )
+
+    specs = (spec(0, None), spec(1, WINDOW), spec(2, WINDOW), spec(3, WINDOW))
+    args = (MAX_SEQ_LEN, TOKENS_PER_BLOCK)
+    ratio = util.draft_inclusive_pool_ratio(
+        [0.8, 0.2], specs, *args, reference_sliding_bytes=2 * _SWA_LAYER
+    )
+    weights = [0.8, 0.2 * 3 / 2]
+    assert ratio == pytest.approx([weight / sum(weights) for weight in weights])
+    # The reference equal to the stage's own bytes and no draft bytes: nothing to rescale.
+    assert (
+        util.draft_inclusive_pool_ratio(
+            [0.8, 0.2], specs, *args, reference_sliding_bytes=3 * _SWA_LAYER
+        )
+        is None
+    )
+
+
+def test_swa_balance_leaves_unmatched_ratios_alone_on_every_stage(loaded, monkeypatch):
+    """no pool_ratio (the estimation pass) or a ratio of the wrong length: every stage
+    keeps its config."""
+    monkeypatch.setenv(_KNOB, "1")
+    monkeypatch.setenv(_SWA_KNOB, "1")
+    for rank in range(4):
+        loaded.logger.records.clear()
+        _, config, _, stage_config = _swa_stage_config(loaded, rank, pool_ratio=None)
+        assert stage_config is config and config.copies == []
+        assert loaded.logger.records == []
+        _, config, _, stage_config = _swa_stage_config(loaded, rank, pool_ratio=[1.0])
+        assert stage_config is config and config.copies == []
+        assert [level for level, _ in loaded.logger.records] == ["info"]
+        assert "pool_ratio [1.0] kept " in loaded.logger.records[0][1]
+
+
+def test_swa_balance_falls_back_together_without_a_common_window(loaded, monkeypatch):
+    """stage 2's sliding-window layers use another window: no reference on any rank, a
+    warning on every rank, and the unbalanced result."""
+    monkeypatch.setenv(_KNOB, "1")
+    monkeypatch.setenv(_SWA_KNOB, "1")
+    for rank in range(4):
+        loaded.logger.records.clear()
+        creator, config, specs, stage_config = _swa_stage_config(
+            loaded, rank, pattern=_fallback_pattern()
+        )
+        reference, reason = creator._pp_stage_swa_reference_bytes(config, specs)
+        assert reference is None and "one common life cycle" in reason
+        assert loaded.logger.records[0] == (
+            "warning",
+            f"{_SWA_KNOB}=1 is ignored on pipeline stage {rank}: {reason}.",
+        )
+        unbalanced = loaded.util.draft_inclusive_pool_ratio(
+            _SWA_POOL_RATIO, specs, MAX_SEQ_LEN, TOKENS_PER_BLOCK
+        )
+        if unbalanced is None:
+            assert stage_config is config
+        else:
+            assert stage_config.pool_ratio == unbalanced
+
+
+def test_swa_balance_falls_back_together_with_a_stage_without_sliding_layers(loaded, monkeypatch):
+    """a partition that leaves stage 0 a single full-attention layer."""
+    monkeypatch.setenv(_KNOB, "1")
+    monkeypatch.setenv(_SWA_KNOB, "1")
+    pattern = [MAX_SEQ_LEN] + [WINDOW] * (TARGET_LAYERS - 1)
+    for rank in range(4):
+        loaded.logger.records.clear()
+        creator, config, specs = _swa_creator(
+            loaded, rank, partition=[1, 20, 21, 20], pattern=pattern
+        )
+        reference, reason = creator._pp_stage_swa_reference_bytes(config, specs)
+        assert reference is None and "sliding-window" in reason
+        creator._pp_dflash_stage_kv_cache_config(config, specs)
+        assert loaded.logger.records[0][0] == "warning"
+
+
+def test_stage_layer_ids_follow_the_mapping_rule(loaded):
+    """the partition rule of Mapping.pp_layers, with and without pp_partition."""
+    util = loaded.util
+    for pp_size, partition in (
+        (4, PARTITION),
+        (4, None),
+        (3, None),
+        (4, [14, 16, 16, 16]),
+        (1, None),
+    ):
+        assert util.pp_stage_layer_ids(TARGET_LAYERS, pp_size, partition) == [
+            _mapping(loaded, pp_size=pp_size, rank=rank, partition=partition).pp_layers(
+                TARGET_LAYERS
+            )
+            for rank in range(pp_size)
+        ]
+    with pytest.raises(ValueError, match="does not match"):
+        util.pp_stage_layer_ids(TARGET_LAYERS, 4, [15, 16, 16])
+    with pytest.raises(ValueError, match="does not match"):
+        util.pp_stage_layer_ids(TARGET_LAYERS, 4, [15, 16, 16, 16])
+
+
+@pytest.mark.parametrize(
+    "partition,expected",
+    [
+        (PARTITION, 11 * _SWA_LAYER),
+        # Even split 16 / 16 / 15 / 15: 12 / 12 / 11 / 11 sliding-window layers.
+        (None, 11 * _SWA_LAYER),
+        # Stage 0 holds layers 0-13: four full-attention, ten sliding-window layers.
+        ([14, 16, 16, 16], 10 * _SWA_LAYER),
+    ],
+)
+def test_min_stage_sliding_target_bytes(loaded, monkeypatch, partition, expected):
+    """every rank derives the same reference, with and without pp_partition."""
+    monkeypatch.setenv(_KNOB, "1")
+    util = loaded.util
+    references = set()
+    for rank in range(4):
+        creator, config, specs = _swa_creator(loaded, rank, partition=partition)
+        reference, reason = creator._pp_stage_swa_reference_bytes(config, specs)
+        assert reason == ""
+        references.add(reference)
+        stages = [
+            creator._unified_dflash_target_layer_specs(config, ids)
+            for ids in util.pp_stage_layer_ids(TARGET_LAYERS, 4, partition)
+        ]
+        assert stages[rank] == [spec for spec in specs if str(spec.owner) == "target"]
+        assert (
+            util.min_stage_sliding_target_bytes(stages, MAX_SEQ_LEN, TOKENS_PER_BLOCK) == reference
+        )
+    assert references == {expected}
+
+
+def test_min_stage_sliding_target_bytes_declines_unmatched_stages(loaded):
+    util, kvm = loaded.util, loaded.kvm
+
+    def spec(layer_id, window, sinks=None):
+        return kvm.KVCacheLayerSpec(
+            global_layer_id=layer_id,
+            owner=kvm.KVCacheLayerOwner.TARGET,
+            dtype=DataType.FP8,
+            num_kv_heads=16,
+            head_dim=64,
+            buffer_roles=(kvm.Role.KEY, kvm.Role.VALUE),
+            sliding_window_size=window,
+            num_sink_tokens=sinks,
+        )
+
+    args = (MAX_SEQ_LEN, TOKENS_PER_BLOCK)
+    assert util.min_stage_sliding_target_bytes([], *args) is None
+    assert util.min_stage_sliding_target_bytes([[spec(0, WINDOW)], [spec(1, None)]], *args) is None
+    assert (
+        util.min_stage_sliding_target_bytes([[spec(0, WINDOW)], [spec(1, WINDOW // 2)]], *args)
+        is None
+    )
+    assert (
+        util.min_stage_sliding_target_bytes([[spec(0, WINDOW)], [spec(1, WINDOW, 64)]], *args)
+        is None
+    )
+    # A window at max_seq_len is full attention, not a sliding-window layer.
+    stages = [[spec(0, WINDOW), spec(1, MAX_SEQ_LEN)], [spec(2, WINDOW), spec(3, WINDOW)]]
+    assert util.min_stage_sliding_target_bytes(stages, *args) == _SWA_LAYER
+
+
+def test_swa_balance_declines_a_stage_whose_specs_differ_from_the_rule(loaded, monkeypatch):
+    monkeypatch.setenv(_KNOB, "1")
+    creator, config, specs = _swa_creator(loaded, 1)
+    reference, reason = creator._pp_stage_swa_reference_bytes(config, specs[1:])
+    assert reference is None and "partition rule" in reason
+    creator._mapping.pp_partition = [15, 16, 16, 16]
+    reference, reason = creator._pp_stage_swa_reference_bytes(config, specs)
+    assert reference is None and "does not match" in reason
+
+
+def _host_plan(loaded, monkeypatch, ratios):
+    """Host balance on per-stage ratios: (common full-attention tokens, sliding tokens)."""
+    granularity = loaded.balance.HOST_TIER_GRANULARITY
+    stages = [_stage_manager(loaded, rank, pool_ratio=ratios[rank]) for rank in range(4)]
+    quotas, sent = _balanced_quotas(loaded, monkeypatch, stages)
+    assert all(entry is not None for entry in sent)
+    assert all(quota % granularity == 0 for quota in quotas)
+    assert 4 * _HOST - 4 * granularity <= sum(quotas) <= 4 * _HOST
+    totals = [quota + _DEVICE[rank] + _REMOTE for rank, quota in enumerate(quotas)]
+    full = [total * ratios[rank][1] / _FULL for rank, total in enumerate(totals)]
+    assert max(full) - min(full) <= granularity / _FULL
+    sliding = [
+        total
+        * ratios[rank][0]
+        / (_STAGE_SLIDING_TARGET[rank] + (_SLIDING_DRAFT if rank == 3 else 0))
+        for rank, total in enumerate(totals)
+    ]
+    return min(full), sliding
+
+
+def test_balanced_host_tiers_compose_with_the_swa_balanced_ratios(loaded, monkeypatch):
+    """the host balance on the balanced ratios: equal full-attention tokens, the host
+    total kept, about 0.6 % fewer full-attention tokens than on the unbalanced ratios, and every
+    stage's sliding-window tokens within 1.3 % of the largest (unbalanced: 8.3 % on stages 1 / 2)."""
+    monkeypatch.setenv(_KNOB, "1")
+    monkeypatch.setenv(_SWA_KNOB, "1")
+    balanced = [list(_swa_stage_config(loaded, rank)[3].pool_ratio) for rank in range(4)]
+    monkeypatch.delenv(_SWA_KNOB)
+    unbalanced = [list(_swa_stage_config(loaded, rank)[3].pool_ratio) for rank in range(4)]
+    assert unbalanced[:3] == [_SWA_POOL_RATIO] * 3 and unbalanced[3] == balanced[3]
+
+    full_unbalanced, sliding_unbalanced = _host_plan(loaded, monkeypatch, unbalanced)
+    full_balanced, sliding_balanced = _host_plan(loaded, monkeypatch, balanced)
+    assert full_balanced / full_unbalanced == pytest.approx(0.994, abs=0.002)
+    assert min(sliding_unbalanced) / max(sliding_unbalanced) == pytest.approx(11 / 12, abs=0.01)
+    assert min(sliding_balanced) / max(sliding_balanced) > 0.987
+    assert min(sliding_balanced) > min(sliding_unbalanced)
+
+
+@pytest.mark.parametrize("case", ["balanced", "fallback"])
+def test_swa_balance_ranks_out_of_step_agree_without_an_exchange(loaded, monkeypatch, case):
+    """Four ranks size their caches in threads, each after its own delay (a lagging rank),
+    then meet in the host balance's all-gather, a real barrier: a rank that skipped it or
+    entered it twice would leave the others waiting. Over three rounds every rank enters the
+    collective once per round, every rank derives the same reference (or every rank falls
+    back), and the gathered shapes give one plan with equal full-attention tokens."""
+    monkeypatch.setenv(_KNOB, "1")
+    monkeypatch.setenv(_SWA_KNOB, "1")
+    pattern = _fallback_pattern() if case == "fallback" else None
+    kvm = loaded.kvm
+    method = kvm.KVCacheManagerV2._pp_stage_balanced_host_quota
+    granularity = loaded.balance.HOST_TIER_GRANULARITY
+    # Every rank's creator and specs are built up front; the sizing and the collective below
+    # run concurrently.
+    creators = [_swa_creator(loaded, rank, pattern=pattern) for rank in range(4)]
+    barrier = threading.Barrier(4, timeout=30)
+    gathered = [None] * 4
+    calls = [0] * 4
+
+    class _RankGather:
+        def __init__(self, rank):
+            self.rank = rank
+
+        def allgather(self, obj):
+            calls[self.rank] += 1
+            gathered[self.rank] = obj
+            barrier.wait()
+            shapes = list(gathered)
+            barrier.wait()
+            return shapes
+
+    class _Distributed:
+        @staticmethod
+        def get(mapping):
+            return _RankGather(mapping.pp_rank)
+
+    monkeypatch.setattr(kvm, "Distributed", _Distributed)
+    rng = random.Random(7)
+    for _ in range(3):
+        results, references, errors = [None] * 4, [None] * 4, []
+
+        def run(rank, delay, results=results, references=references, errors=errors):
+            try:
+                time.sleep(delay)
+                creator, config, specs = creators[rank]
+                references[rank] = creator._pp_stage_swa_reference_bytes(config, specs)[0]
+                ratio = creator._pp_dflash_stage_kv_cache_config(config, specs).pool_ratio
+                manager, host_config = _stage_manager(loaded, rank, pool_ratio=ratio)
+                quota = method(
+                    manager,
+                    host_config,
+                    _mapping(loaded, pp_size=4, rank=rank),
+                    device_quota=_DEVICE[rank],
+                    host_quota=_HOST,
+                    remote_quota=_REMOTE,
+                    store_quota=0,
+                )
+                results[rank] = (list(ratio), quota)
+            except BaseException as error:  # noqa: BLE001
+                errors.append((rank, error))
+                barrier.abort()
+
+        threads = [
+            threading.Thread(target=run, args=(rank, rng.uniform(0.0, 0.05)), daemon=True)
+            for rank in range(4)
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(60)
+        assert not any(thread.is_alive() for thread in threads), "a rank hung in the all-gather"
+        assert not errors, errors
+        assert len(set(references)) == 1
+        if case == "balanced":
+            assert references[0] == 11 * _SWA_LAYER
+            assert results[1][0] == pytest.approx([0.14549, 0.85451], abs=5e-6)
+        else:
+            assert references[0] is None
+            assert results[1][0] == _SWA_POOL_RATIO
+        assert results[1][0] == results[2][0]
+        quotas = [quota for _, quota in results]
+        assert 4 * _HOST - 4 * granularity <= sum(quotas) <= 4 * _HOST
+        full = [
+            (quota + _DEVICE[rank] + _REMOTE) * results[rank][0][1] / _FULL
+            for rank, quota in enumerate(quotas)
+        ]
+        assert max(full) - min(full) <= granularity / _FULL
+    assert calls == [3] * 4
+
+
+# --------------------------------------------------------------------------
+# TRTLLM_PP_STAGE_KV_BALANCE=1 without its preconditions
+# --------------------------------------------------------------------------
+
+
+def _warnings(loaded):
+    return [message for level, message in loaded.logger.records if level == "warning"]
+
+
+def test_swa_balance_without_the_placement_knob_warns_once(loaded, monkeypatch):
+    monkeypatch.delenv(_KNOB, raising=False)
+    monkeypatch.setenv(_SWA_KNOB, "1")
+    creator = _stage_creator(loaded, 1)
+    loaded.logger.records.clear()
+    creator._warn_pp_stage_swa_balance_ignored(_Config(list(POOL_RATIO)))
+    creator._warn_pp_stage_swa_balance_ignored(_Config(list(POOL_RATIO)))
+    assert _warnings(loaded) == [
+        f"{_SWA_KNOB}=1 is ignored on pipeline stage 1 of 4: {_KNOB}=1 is not set."
+    ]
+
+
+def test_swa_balance_without_a_pool_ratio_warns(loaded, monkeypatch):
+    monkeypatch.setenv(_KNOB, "1")
+    monkeypatch.setenv(_SWA_KNOB, "1")
+    creator = _stage_creator(loaded, 2)
+    creator._should_unify_dflash_kv_cache = lambda: True
+    loaded.logger.records.clear()
+    creator._warn_pp_stage_swa_balance_ignored(_Config(None))
+    assert _warnings(loaded) == [
+        f"{_SWA_KNOB}=1 is ignored on pipeline stage 2 of 4: kv_cache_config.pool_ratio is not set."
+    ]
+
+
+def test_swa_balance_without_a_shared_draft_manager_warns(loaded, monkeypatch):
+    monkeypatch.setenv(_KNOB, "1")
+    monkeypatch.setenv(_SWA_KNOB, "1")
+    creator = _stage_creator(loaded, 0)
+    creator._should_unify_dflash_kv_cache = lambda: False
+    reason = creator._pp_stage_swa_balance_ignored_reason(_Config(list(POOL_RATIO)))
+    assert "do not share" in reason
+
+
+def test_swa_balance_without_the_dflash_placement_warns(loaded, monkeypatch):
+    monkeypatch.setenv(_KNOB, "1")
+    creator = _creator(loaded, rank=0, is_disagg=False)
+    reason = creator._pp_stage_swa_balance_ignored_reason(_Config(list(POOL_RATIO)))
+    assert "placement does not apply" in reason
+
+
+def test_swa_balance_with_its_preconditions_does_not_warn(loaded, monkeypatch):
+    monkeypatch.setenv(_KNOB, "1")
+    monkeypatch.setenv(_SWA_KNOB, "1")
+    creator = _stage_creator(loaded, 3)
+    creator._should_unify_dflash_kv_cache = lambda: True
+    loaded.logger.records.clear()
+    creator._warn_pp_stage_swa_balance_ignored(_Config(list(POOL_RATIO)))
+    assert _warnings(loaded) == []

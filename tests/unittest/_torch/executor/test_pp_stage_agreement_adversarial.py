@@ -7,7 +7,7 @@ real reuse claim, real pickled schedule message, stand-in KV cores):
 
 * randomized workloads with tiny last tiers, many concurrent first chunks,
   arrivals over time, PP2 / PP3 / PP4 and report lags up to the ring-8 one,
-  with a stock oracle (the leader-batch adoption alone): whatever
+  with a stock oracle (``TLLM_PP_ADOPT_LEADER_SCHEDULE=1`` alone): whatever
   stock runs to the end, the agreement runs to the end too, every first chunk
   from its own reservation, with exactly one report per follower and iteration;
 * the same with every follower evicting all its unheld pages every iteration
@@ -187,7 +187,7 @@ def test_random_tight_pools_run_what_stock_runs(pp_size, micro, seed, evict, mon
         assert position <= blocks[rid] * TPB
     print(
         f"pp{pp_size} micro{micro} seed{seed} evict={evict}: {num_requests} requests, "
-        f"stock {stock} it, agreement {iterations[0]} it; {agreement.summary()}"
+        f"stock {stock} it, knob {iterations[0]} it; {agreement.summary()}"
     )
 
 
@@ -281,9 +281,9 @@ def test_every_stage_logs_the_pages_a_reservation_pins(max_logged, monkeypatch):
 
 
 def test_one_reservation_avoids_the_heavier_follower_crash(monkeypatch):
-    """A cap of one reservation pins one prefix per stage, which a stage that
-    fits one prompt can always hold."""
-    monkeypatch.setattr(base.py_executor_module, "DEFAULT_MAX_RESERVED", 1)
+    """Mitigation available today: TLLM_PP_STAGE_AGREE_MAX_RESERVED=1 pins one
+    prefix per stage, which a stage that fits one prompt can always hold."""
+    monkeypatch.setenv("TLLM_PP_STAGE_AGREE_MAX_RESERVED", "1")
     pools = _tight_pools("swa-full")
     ranks = base._ranks_with_requests(pools, dict(_TIGHT_PROMPTS), True, monkeypatch)
     assert ranks[0]._pp_stage_agree.max_reserved == 1
@@ -311,7 +311,7 @@ def test_a_follower_keeps_its_own_larger_chunk_allocation_control(capacity, monk
 
 @pytest.mark.parametrize("capacity", [2080, 2112])
 def test_a_follower_keeps_its_own_larger_chunk_allocation(capacity, monkeypatch):
-    """Equal stages: under the stage agreement the follower's own pass used to
+    """Equal stages: with TLLM_PP_STAGE_AGREE=1 the follower's own pass used to
     size request 9's chunk with the whole budget and keep that allocation, and
     ran out of pages where rank 0 did not (2080). Its pass now schedules no
     context request: every stage allocates exactly rank 0's chunks."""
@@ -363,13 +363,12 @@ def test_a_started_prompt_next_to_one_large_waiting_first_chunk(micro, monkeypat
     proposed again and pins its prefix for another agreement round. Not a
     deadlock; a slowdown that grows with the report lag."""
     stock_9, stock_all = _started_vs_waiting(False, micro, monkeypatch)
-    agreed_9, agreed_all = _started_vs_waiting(True, micro, monkeypatch)
+    knob_9, knob_all = _started_vs_waiting(True, micro, monkeypatch)
     print(
-        f"micro={micro}: stock 9 done {stock_9}, all {stock_all}; "
-        f"agreement 9 done {agreed_9}, all {agreed_all}"
+        f"micro={micro}: stock 9 done {stock_9}, all {stock_all}; knob 9 done {knob_9}, all {knob_all}"
     )
-    # The agreement costs a few extra iterations here, more at the deeper report lag.
-    assert agreed_all <= 2 * stock_all
+    # The knob costs a few extra iterations here, more at the deeper report lag.
+    assert knob_all <= 2 * stock_all
 
 
 # --------------------------------------------------------------------------- mutation gaps
@@ -502,7 +501,7 @@ def test_random_tight_pools_early_release_reports_what_the_answer_alone_reports(
     pp_size, micro, seed, evict, monkeypatch
 ):
     """The tight-pool workloads above, run with and without
-    the follower early release: drops (give-backs under pressure) and
+    ``TLLM_PP_FOLLOWER_EARLY_RELEASE=1``: drops (give-backs under pressure) and
     lowered depths (followers evicting during the lag) applied before the
     adoption leave every follower report, every first-chunk position and the
     iteration count unchanged (these pools have no resume gate)."""
@@ -584,7 +583,7 @@ def test_early_release_drop_and_lowering_in_one_message_then_a_stale_message():
 
 def test_early_release_of_a_request_cancelled_before_the_answer():
     """A request lowered before the adoption and cancelled before the answer is
-    answered as gone, as without the agreement; its reservation is not touched again."""
+    answered as gone, as without the knob; its reservation is not touched again."""
     from tensorrt_llm._torch.pyexecutor.pp_stage_agree import PPStageAgreement, set_reserved_depth
 
     follower = PPStageAgreement(1, 2, 1, True)

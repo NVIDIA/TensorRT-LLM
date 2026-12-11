@@ -99,6 +99,9 @@ _STAT_NAMES = (
     "anchor0",
     "parent_marks",
     "parent_drops",
+    "reattached",
+    "reattach_demoted",
+    "reattach_untracked",
 )
 
 
@@ -570,6 +573,52 @@ class SubagentIdleDropTracker:
                 self._tombstones.popitem(last=False)
         self.log_stats()
 
+    def reattach(self, key: str, handle: ChainHandle) -> str:
+        """Cover the pages of a chain that came back in new pages (every stage that landed it).
+
+        A KV hand-off move (KV round trip) releases a committed chain's full-attention pages while its request decodes
+        on another server and installs the returned bytes in new pages, so the references the chain's handle
+        took at the commit no longer reach them. ``handle`` plans the landed pages; it is absorbed into the
+        tracked chain without changing the chain's place in ``_chains`` or its commit time, so every stage
+        keeps the same order. A chain demoted while its pages were away (a tombstone) is demoted now; a
+        chain that is not tracked any more (capped or cleared) only releases ``handle``.
+
+        Returns ``"absorbed"``, ``"demoted"``, ``"untracked"`` or ``"error"``.
+        """
+        chain = self._chains.get(key)
+        if chain is not None:
+            try:
+                chain.handle.absorb(handle)
+            except self._errors as e:
+                self._warn_once("absorb", f"ChainDemoteHandle.absorb failed: {e!r}")
+                self.stats["plan_errors"] += 1
+                self._release(handle)
+                return "error"
+            num_refs = self._num_refs(chain.handle)
+            self._total_refs += num_refs - chain.num_refs
+            chain.num_refs = num_refs
+            self.stats["reattached"] += 1
+            return "absorbed"
+        if key in self._tombstones:
+            try:
+                result = handle.demote()
+            except self._errors as e:
+                self._warn_once("demote", f"ChainDemoteHandle.demote failed: {e!r}")
+                self.stats["drop_errors"] += 1
+                self._release(handle)
+                return "error"
+            _plan_blocks, blocks, pages, gpu_pages, kept_shared, kept_held = result
+            self.stats["reattach_demoted"] += 1
+            self.stats["blocks"] += blocks
+            self.stats["pages"] += pages
+            self.stats["gpu_pages"] += gpu_pages
+            self.stats["kept_shared"] += kept_shared
+            self.stats["kept_held"] += kept_held
+            return "demoted"
+        self._release(handle)
+        self.stats["reattach_untracked"] += 1
+        return "untracked"
+
     def clear(self) -> None:
         """Log, then release every handle without demoting.
 
@@ -616,6 +665,12 @@ class SubagentIdleDropTracker:
                 f" parent_resume_s={self.parent_resume_s:g} parent_marks={s['parent_marks']} "
                 f"parent_drops={s['parent_drops']} resumed={len(self._resumed)}"
                 if self.parent_resume_on
+                else ""
+            )
+            + (
+                f" reattached={s['reattached']} reattach_demoted={s['reattach_demoted']} "
+                f"reattach_untracked={s['reattach_untracked']}"
+                if s["reattached"] or s["reattach_demoted"] or s["reattach_untracked"]
                 else ""
             )
         )

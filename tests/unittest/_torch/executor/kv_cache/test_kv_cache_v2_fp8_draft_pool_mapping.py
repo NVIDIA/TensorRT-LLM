@@ -31,13 +31,11 @@ For the layouts of a TP4 rank and of the last stage of a PP4 context server it c
   allocator's for slots 0-3, whatever the pool order and however far apart the pools lie;
 * the FP8 mapping, pointers and tables are the BF16 ones but for the draft page stride;
 * with BF16 draft layers or no draft layers, the result is the one without the FP8 rule;
-* without the rule, one pointer per life cycle overflows int32 or misaddresses draft pages;
-* with the knob unset, FP8 draft buffers take the coalescing group they had without the rule
-  (0) and share the target's pool by size, with one table per life cycle.
+* without the rule, one pointer per life cycle overflows int32 or misaddresses draft pages.
 
-``kv_cache_manager_v2.py`` and ``dflash_kv_storage.py`` (the knob) are executed from their files
-with every other ``tensorrt_llm`` module stubbed, so the tests run without the compiled bindings.
-The stubs are in ``sys.modules`` only while this module's tests run.
+``kv_cache_manager_v2.py`` is executed from its file with every other ``tensorrt_llm`` module
+stubbed, so the tests run without the compiled bindings. The stubs are in ``sys.modules`` only
+while this module's tests run.
 """
 
 from __future__ import annotations
@@ -60,9 +58,6 @@ pytestmark = pytest.mark.cpu_only
 _ROOT = Path(__file__).resolve().parents[5]
 _KVM_FILE = "tensorrt_llm/_torch/pyexecutor/kv_cache/kv_cache_manager_v2.py"
 _KVM = "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2"
-_STORAGE_FILE = "tensorrt_llm/_torch/speculative/dflash_kv_storage.py"
-_STORAGE = "tensorrt_llm._torch.speculative.dflash_kv_storage"
-_FP8_KNOB = "TRTLLM_DFLASH_FP8_DRAFT_KV"
 _STUBBED_ROOTS = ("tensorrt_llm", "triton", "nvtx")
 
 TOKENS_PER_BLOCK = 32
@@ -209,11 +204,6 @@ def _install_stubs() -> None:
         typed_range=range,
     )
     _module("tensorrt_llm._torch.pyexecutor.resource_manager", DataType=DataType)
-    # The real knob reader: the coalescing group of FP8 draft layers depends on it.
-    spec = importlib.util.spec_from_file_location(_STORAGE, _ROOT / _STORAGE_FILE)
-    storage = importlib.util.module_from_spec(spec)
-    sys.modules[_STORAGE] = storage
-    spec.loader.exec_module(storage)
 
 
 @pytest.fixture(scope="module")
@@ -238,12 +228,6 @@ def kvm():
         for name in [name for name in sys.modules if name.split(".")[0] in _STUBBED_ROOTS]:
             del sys.modules[name]
         sys.modules.update(saved)
-
-
-@pytest.fixture(autouse=True)
-def _fp8_draft_kv_requested(monkeypatch):
-    # The FP8 draft layer specs exist only under the knob; the tests below assume it.
-    monkeypatch.setenv(_FP8_KNOB, "1")
 
 
 # --------------------------------------------------------------------------
@@ -561,58 +545,3 @@ def test_one_pointer_per_life_cycle_cannot_address_the_fp8_draft_pool(kvm, monke
     assert _op_address(kvm, manager, draft, key, 0) == manager.impl.address(draft, key, 0)
     for slot in range(1, SLOTS):
         assert _op_address(kvm, manager, draft, key, slot) != manager.impl.address(draft, key, slot)
-
-
-def _group_without_fp8_rule(kvm, spec, role) -> int:
-    """The coalescing group of explicit layer specs before the FP8 draft rule: NVFP4 only."""
-    if spec.dtype != DataType.NVFP4:
-        return 0
-    if role in (kvm.Role.KEY_BLOCK_SCALE, kvm.Role.VALUE_BLOCK_SCALE):
-        return kvm.NVFP4_SCALE_COALESCING_GROUP
-    return kvm.NVFP4_DATA_COALESCING_GROUP
-
-
-@pytest.mark.parametrize("knob", [None, "0", "true"], ids=["unset", "0", "true"])
-@pytest.mark.parametrize("layout", _DRAFT_LAYOUTS)
-def test_knob_off_fp8_draft_layers_keep_the_grouping_without_the_rule(
-    kvm, monkeypatch, layout, knob
-):
-    """Without ``TRTLLM_DFLASH_FP8_DRAFT_KV=1`` FP8 draft layers get no group of their own."""
-    if knob is None:
-        monkeypatch.delenv(_FP8_KNOB, raising=False)
-    else:
-        monkeypatch.setenv(_FP8_KNOB, knob)
-    specs = _specs(kvm, layout, DataType.FP8)
-    nvfp4 = kvm.KVCacheLayerSpec(
-        global_layer_id=TARGET_LAYERS + len(DRAFT_IDS),
-        owner=kvm.KVCacheLayerOwner.DRAFT,
-        dtype=DataType.NVFP4,
-        num_kv_heads=2,
-        head_dim=128,
-        buffer_roles=(
-            kvm.Role.KEY,
-            kvm.Role.VALUE,
-            kvm.Role.KEY_BLOCK_SCALE,
-            kvm.Role.VALUE_BLOCK_SCALE,
-        ),
-        sliding_window_size=WINDOW,
-    )
-    for spec in specs + [nvfp4]:
-        for role in spec.buffer_roles:
-            assert kvm._layer_buffer_coalescing_group(spec, role) == _group_without_fp8_rule(
-                kvm, spec, role
-            ), (spec.global_layer_id, role)
-
-    manager = _manager(kvm, layout, DataType.FP8, gap=FAR)
-    assert not manager._has_fp8_draft_pool()
-    draft = manager.num_local_layers - 1
-    target_sliding = next(
-        i for i, s in enumerate(manager.layer_specs) if not _is_full(s.global_layer_id)
-    )
-    # Same-size FP8 buffers of one life cycle coalesce into one pool, one table per life cycle.
-    key = kvm.Role.KEY
-    assert manager.impl.pool_of(draft, key) is manager.impl.pool_of(target_sliding, key)
-    assert manager._attention_op_pool_groups is None
-    assert not manager._use_per_layer_page_tables
-    assert manager.num_attention_op_pools == manager.num_pools == 2
-    _check_addresses(kvm, manager)

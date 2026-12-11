@@ -53,7 +53,7 @@ def _env_int_gate(name: str, default: int) -> int:
     return value
 
 
-# Opt-in creation mode for the sender's gather stream (default 0 keeps the blocking stream).
+# Opt-in creation mode for the sender's gather stream (default 0 keeps today's blocking stream).
 # A blocking stream implicitly waits on the legacy default stream, so a gather can queue behind a
 # whole forward step; a non-blocking stream does not. The gather's KV inputs are already complete
 # when a send starts (see VmmBounceTransport._new_stream), so no ordering is lost.
@@ -93,7 +93,7 @@ def send_stream_mode_from_env() -> int:
     return value
 
 
-# Opt-in role scope for the bounce regions (default "both" keeps the two regions). A context
+# Opt-in role scope for the bounce regions (default "both" keeps today's two regions). A context
 # (prefill) worker only sends KV and a generation (decode) worker only receives it, so one of the two
 # regions is never used; scoping the transport to its role gives the used region the whole budget.
 # - "both" or unset: one send and one receive region (legacy)

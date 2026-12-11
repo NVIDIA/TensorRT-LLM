@@ -69,6 +69,11 @@ def attach_ctx_usage(request: LlmRequest, response) -> None:
         response.result.ctx_usage = disagg_params.ctx_usage
 
 
+#: Opt-in (default off): terminate a request that already left the active list when its
+#: context send fails (see DisaggTransferCoordinator.release_transfer).
+RELEASE_DEPARTED_FAILED_SEND_ENV = "TRTLLM_DISAGG_RELEASE_DEPARTED_FAILED_SEND"
+
+
 class DisaggTransferCoordinator:
     """Disagg transfer entry points used by every executor loop variant.
 
@@ -82,6 +87,11 @@ class DisaggTransferCoordinator:
     # Class-level default, so a coordinator assembled without ``__init__``
     # keeps the blocking receive fence.
     _defer_unready_gen_receives = False
+    # TRTLLM_DISAGG_RELEASE_DEPARTED_FAILED_SEND=1 (default off): the last
+    # release of a request that already left the active list terminates it when
+    # its send failed too, not only when it completed. Class-level default, so a
+    # coordinator assembled without ``__init__`` keeps the default.
+    _release_departed_failed_send = False
 
     def __init__(
         self,
@@ -108,6 +118,9 @@ class DisaggTransferCoordinator:
         self._registry = registry
         self._enable_attention_dp = enable_attention_dp
         self._force_terminate_ctx_for_partial_reuse = force_terminate_ctx_for_partial_reuse
+        self._release_departed_failed_send = (
+            os.environ.get(RELEASE_DEPARTED_FAILED_SEND_ENV, "0").strip() == "1"
+        )
         # Transfer-window budget; None or a disabled controller means no window.
         self._admission_controller = admission_controller
         self._is_kv_manager_v2 = is_kv_manager_v2
@@ -686,7 +699,10 @@ class DisaggTransferCoordinator:
         active gets its response created here (the transfer completed before
         the response pass could run) and staged for the rank-synchronized
         flush; a failed transfer only releases its claim so the synchronized
-        error path can respond once every owner is done.
+        error path can respond once every owner is done. A request that has
+        already left the active list is terminated by its last release once its
+        transfer completed; with TRTLLM_DISAGG_RELEASE_DEPARTED_FAILED_SEND=1 also
+        when it failed.
         """
         transfer_failed = request.state == LlmRequestState.DISAGG_TRANS_ERROR
         if self._registry.contains(request):
@@ -710,10 +726,12 @@ class DisaggTransferCoordinator:
                 self._effects.terminate_request(request)
             return
         if self._transfers.end_transfer(request):
-            if transfer_failed:
+            if transfer_failed and not self._release_departed_failed_send:
                 return
             # Skip if the PP=1 early path already terminated this request;
-            # under PP>1 that path is off, so terminate here on completion.
+            # under PP>1 that path is off, so terminate here on completion
+            # (and, with the knob on, on failure: the request keeps its error
+            # state and stages no response).
             if not self._force_terminate_ctx_for_partial_reuse:
                 self._effects.terminate_request(request)
 

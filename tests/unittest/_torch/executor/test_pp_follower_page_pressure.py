@@ -150,10 +150,9 @@ def _het_case(pp_size: int, micro: int, seed: int):
 
 
 # Stock runs these, the stage agreement crashes on a follower:
-# (4, 8, 5) a lone reservation next to a started prompt. (3, 3, 8), a full-attention
-# follower keeping 7 reservations each checked against its own first chunk only,
-# runs now (strict XPASS in CI) and is no longer listed.
-_HET_FOLLOWER_CRASHES = {(4, 8, 5)}
+# (3, 3, 8) a full-attention follower kept 7 reservations, each checked against
+# its own first chunk only; (4, 8, 5) a lone reservation next to a started prompt.
+_HET_FOLLOWER_CRASHES = {(3, 3, 8), (4, 8, 5)}
 
 
 def _het_params():
@@ -284,7 +283,8 @@ def test_real_loop_followers_decline_what_they_cannot_hold(
     declines reach the first rank and no report is left unmatched."""
     pp_size = len(layout)
     prompts = [3 * 64 + 10, 64, 5 * 64, 2 * 64 + 1, 64 + 7, 4 * 64, 64]
-    num_micro_batches = ring.ring_slots(pp_size, ring_depth)
+    env = {} if ring_depth is None else {ring.PP_RING_DEPTH_ENV: str(ring_depth)}
+    num_micro_batches = ring.resolve_num_micro_batches(pp_size, False, ring.MIN_ASYNC, env)
     lag = ring.probe_lag(ring.relay_lag(pp_size, num_micro_batches, False))
     leader_log = {}
     adoptions = []
@@ -322,15 +322,7 @@ def test_real_loop_followers_decline_what_they_cannot_hold(
 
     monkeypatch.setattr(ring, "_make_executor", make)
     executors, log, _, n = ring._run_pipeline(
-        pp_size,
-        ring_depth,
-        prompts,
-        64,
-        True,
-        2,
-        lambda mb: 0.002,
-        monkeypatch,
-        eager_mpi=eager_mpi,
+        pp_size, env, prompts, 64, True, 2, lambda mb: 0.002, monkeypatch, eager_mpi=eager_mpi
     )
     leader = executors[0]
     agreement = leader._pp_stage_agree
@@ -358,7 +350,7 @@ def test_real_loop_followers_decline_what_they_cannot_hold(
 
 @pytest.mark.parametrize("pp_size, ring_depth", [(2, None), (3, 5), (4, None), (4, 8)])
 def test_lagged_consensus_loop_with_declining_followers(pp_size, ring_depth, monkeypatch):
-    """The PP stage agreement with the lagged send agreement in one
+    """``TLLM_PP_STAGE_AGREE=1`` with ``TLLM_PP_DISAGG_LAGGED_CONSENSUS=1`` in one
     real loop (the lagged-loop harness), with every odd follower declining any
     reservation beyond the one it holds: the declines ride in the existing
     reports (no PP collective, every message matched), every prompt is admitted

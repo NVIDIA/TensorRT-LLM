@@ -97,7 +97,7 @@ struct HostCacheTierConfig
 //! accounting and all policies; an IO table (storeLevelIo.h), attached after construction, moves the bytes.
 struct StoreTierConfig
 {
-    std::string label{"store"}; //!< Names the level in logs and stats.
+    std::string label{"store"}; //!< Names the level in logs and stats ("mooncake" from Python).
     size_t stagingBytes = 0;    //!< Page staging ring for G<->S; 0 = the default (64 MiB, at least 3 cold pages).
 };
 

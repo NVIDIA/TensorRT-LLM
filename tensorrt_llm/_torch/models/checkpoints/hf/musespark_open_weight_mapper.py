@@ -33,10 +33,11 @@ expert range and the rank's attention shard are ever materialized.
 
 import os
 import re
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import torch
 
+from tensorrt_llm._utils import prefer_pinned
 from tensorrt_llm.logger import logger
 
 from ...modeling_musespark_open import (
@@ -328,11 +329,36 @@ def interleave_rope_rows(tensor: torch.Tensor, head_dim: int) -> torch.Tensor:
     return torch.stack((halves[:, 0], halves[:, 1]), dim=2).reshape(tensor.shape)
 
 
+#: TRTLLM_LOAD_COPY_SLICES=1 (default off): every tensor read from a lazy (mmapped) checkpoint slice is copied into a
+#: fresh, process-owned buffer before anything else touches it. Without it, each rank's checkpoint pages turn into
+#: anonymous private copies inside the MAP_PRIVATE shard mappings that stay
+#: resident until the lazy handles close at the end of the load (a large per-node load transient). The copies are
+#: byte-identical and freed with the layer; the mapping's pages are only read.
+_COPY_SLICES_ENV = "TRTLLM_LOAD_COPY_SLICES"
+
+
+def _owned(tensor: torch.Tensor) -> torch.Tensor:
+    """TRTLLM_LOAD_COPY_SLICES: 1 = clone into pageable memory; pinned = copy into pinned (page-locked) memory, so the
+    following host-to-device copy is a plain DMA (torch's host allocator caches and reuses the blocks per size)."""
+    mode = os.environ.get(_COPY_SLICES_ENV)
+    if (
+        mode not in ("1", "pinned")
+        or not isinstance(tensor, torch.Tensor)
+        or tensor.device.type != "cpu"
+    ):
+        return tensor
+    if mode == "pinned" and torch.cuda.is_available():
+        out = torch.empty(tensor.shape, dtype=tensor.dtype, pin_memory=prefer_pinned())
+        out.copy_(tensor)
+        return out
+    return tensor.clone(memory_format=torch.contiguous_format)
+
+
 def _materialize(weights, key: str, accounting: WeightAccounting) -> torch.Tensor:
     """Read one lazy slice in full and mark it consumed."""
     accounting.consumed.add(key)
     value = weights[key]
-    return value[:] if hasattr(value, "get_shape") else value
+    return _owned(value[:]) if hasattr(value, "get_shape") else value
 
 
 def _slice_experts(
@@ -351,8 +377,33 @@ def _slice_experts(
     accounting.consumed.add(key)
     value = weights[key]
     if expert_ids is None:
-        return value[expert_start:expert_end]
-    return torch.stack([value[e : e + 1][0] for e in expert_ids])
+        return _owned(value[expert_start:expert_end])
+    return torch.stack([_owned(value[e : e + 1][0]) for e in expert_ids])
+
+
+def _expert_runs(expert_ids: Sequence[int]) -> List[Tuple[int, int]]:
+    """``[start, end)`` runs of consecutive ids covering the sorted ``expert_ids``."""
+    runs: List[Tuple[int, int]] = []
+    for expert_id in expert_ids:
+        if runs and runs[-1][1] == expert_id:
+            runs[-1] = (runs[-1][0], expert_id + 1)
+        else:
+            runs.append((expert_id, expert_id + 1))
+    return runs
+
+
+def _gather_experts(
+    weights, key: str, expert_ids: Sequence[int], accounting: WeightAccounting
+) -> torch.Tensor:
+    """Read only the experts ``expert_ids`` out of a stacked expert tensor, in that order.
+
+    Row ``i`` of the result is expert ``expert_ids[i]``. Each run of consecutive ids is one
+    slice read, so a contiguous list reads exactly what ``_slice_experts`` reads.
+    """
+    accounting.consumed.add(key)
+    value = weights[key]
+    parts = [value[start:end] for start, end in _expert_runs(expert_ids)]
+    return parts[0] if len(parts) == 1 else torch.cat(parts, dim=0)
 
 
 def _load_linear(module, weight: torch.Tensor) -> None:
@@ -382,6 +433,52 @@ def _local_expert_range(experts_module, num_experts: int) -> Tuple[int, int]:
     return int(min(expert_ids)), int(max(expert_ids)) + 1
 
 
+def _local_expert_ids(experts_module) -> Optional[List[int]]:
+    """The experts this rank's slots hold, sorted and unique, under a MoE load balancer.
+
+    With a load balancer (``moe_config.load_balancer``) a rank's slots hold the experts its
+    placement assigns (``initial_local_expert_ids``, one per slot, in slot order): any set of
+    ids, a hot expert's copy included, so the ``[min, max]`` range can span most of the layer.
+    The loader then reads exactly these experts; the MoE method places each into its slots
+    by id. A dynamic balancer (``layer_updates_per_iter > 0``) also has the MoE method read
+    the experts it shares through host memory (``get_load_expert_ids``), so those are added.
+    None without a load balancer: the rank's experts are its contiguous range
+    (``_local_expert_range``).
+    """
+    balancer = getattr(experts_module, "layer_load_balancer", None)
+    if balancer is None:
+        return None
+    local = getattr(experts_module, "initial_local_expert_ids", None) or ()
+    expert_ids = {int(expert_id) for expert_id in local}
+    need_shared = getattr(balancer, "need_load_shared_weights", None)
+    if need_shared is not None and need_shared():
+        expert_ids.update(int(expert_id) for expert_id in balancer.get_load_expert_ids())
+    if not expert_ids:
+        return None
+    return sorted(expert_ids)
+
+
+def _require_attention_dp_for_balancer(moe, layer_idx: int) -> None:
+    """Refuse a MoE load balancer on a layer that is not attention data-parallel.
+
+    The tensor-parallel targets (``modeling_v2`` ``musespark_open`` TEP) place every expert
+    by contiguous block in their own fast paths and never read the balancer's slot table, so
+    a non-contiguous table would run the wrong experts there.
+
+    Raises:
+        ValueError: when the layer has a load balancer and its mapping has no attention DP.
+    """
+    if getattr(moe.experts, "layer_load_balancer", None) is None:
+        return
+    if not getattr(getattr(moe, "mapping", None), "enable_attention_dp", False):
+        raise ValueError(
+            f"MuseSparkOpen: layer {layer_idx} has a MoE load balancer "
+            "(moe_config.load_balancer) without attention data parallelism; for MuseSparkOpen "
+            "the balancer is supported only with enable_attention_dp (the built-in DEP model "
+            "or the modeling_v2 DEP target)"
+        )
+
+
 def build_expert_weights(
     weights,
     prefix: str,
@@ -391,27 +488,29 @@ def build_expert_weights(
     intermediate_size: int,
     is_quantized: bool,
     accounting: WeightAccounting,
-    expert_ids: Optional[List[int]] = None,
+    expert_ids: Optional[Sequence[int]] = None,
 ) -> Dict[str, Any]:
     """Explode this layer's stacked expert tensors into per-expert entries.
-
-    ``expert_ids`` (static expert placement) replaces ``[expert_start, expert_end)``
-    with that list of experts.
 
     Checkpoint layout: ``w13_weight[e]`` holds the gate rows in ``[0:I)`` and
     the up rows in ``[I:2I)`` (packed FP4 halves the last dim). The global
     scales are per half: ``w13_weight_scale_2[e, 0]`` is gate, ``[e, 1]`` is
     up. Dropping, swapping or maxing those two columns silently rescales the
     up projection, so they are threaded through separately.
+
+    ``expert_ids`` reads exactly those experts instead of ``[expert_start, expert_end)``:
+    sorted and unique under a MoE load balancer (``_local_expert_ids``), or a static
+    placement's list in slot order (``_placed_expert_ids``).
     """
     entries: Dict[str, Any] = {}
-    local_ids = list(range(expert_start, expert_end)) if expert_ids is None else list(expert_ids)
-    w13 = _slice_experts(
-        weights, f"{prefix}.w13_weight", expert_start, expert_end, accounting, expert_ids
-    )
-    w2 = _slice_experts(
-        weights, f"{prefix}.w2_weight", expert_start, expert_end, accounting, expert_ids
-    )
+    if expert_ids is None:
+        local_ids = range(expert_start, expert_end)
+        w13 = _slice_experts(weights, f"{prefix}.w13_weight", expert_start, expert_end, accounting)
+        w2 = _slice_experts(weights, f"{prefix}.w2_weight", expert_start, expert_end, accounting)
+    else:
+        local_ids = expert_ids
+        w13 = _gather_experts(weights, f"{prefix}.w13_weight", expert_ids, accounting)
+        w2 = _gather_experts(weights, f"{prefix}.w2_weight", expert_ids, accounting)
     for local_idx, expert_id in enumerate(local_ids):
         entries[f"{expert_id}.w1.weight"] = w13[local_idx, :intermediate_size]
         entries[f"{expert_id}.w3.weight"] = w13[local_idx, intermediate_size:]
@@ -420,12 +519,16 @@ def build_expert_weights(
     if not is_quantized:
         return entries
 
-    w13_scale = _slice_experts(
-        weights, f"{prefix}.w13_weight_scale", expert_start, expert_end, accounting, expert_ids
-    )
-    w2_scale = _slice_experts(
-        weights, f"{prefix}.w2_weight_scale", expert_start, expert_end, accounting, expert_ids
-    )
+    if expert_ids is None:
+        w13_scale = _slice_experts(
+            weights, f"{prefix}.w13_weight_scale", expert_start, expert_end, accounting
+        )
+        w2_scale = _slice_experts(
+            weights, f"{prefix}.w2_weight_scale", expert_start, expert_end, accounting
+        )
+    else:
+        w13_scale = _gather_experts(weights, f"{prefix}.w13_weight_scale", expert_ids, accounting)
+        w2_scale = _gather_experts(weights, f"{prefix}.w2_weight_scale", expert_ids, accounting)
     for local_idx, expert_id in enumerate(local_ids):
         entries[f"{expert_id}.w1.weight_scale"] = w13_scale[local_idx, :intermediate_size]
         entries[f"{expert_id}.w3.weight_scale"] = w13_scale[local_idx, intermediate_size:]
@@ -520,6 +623,7 @@ def build_nvfp4_expert_weights_from_bf16(
     fc1_amax: float,
     fc2_amax: float,
     accounting: WeightAccounting,
+    expert_ids: Optional[Sequence[int]] = None,
 ) -> Dict[str, Any]:
     """The entries :func:`build_expert_weights` yields for a quantized layer, from BF16 experts.
 
@@ -531,11 +635,19 @@ def build_nvfp4_expert_weights_from_bf16(
     expert gets the same activation scales, ``fc1_amax / 2688`` for both FC1
     halves and ``fc2_amax / 2688`` for FC2, so the layer-level maxima the MoE
     method takes are those two values on every rank.
+
+    ``expert_ids`` as in :func:`build_expert_weights`.
     """
     entries: Dict[str, Any] = {}
-    w13 = _slice_experts(weights, f"{prefix}.w13_weight", expert_start, expert_end, accounting)
-    w2 = _slice_experts(weights, f"{prefix}.w2_weight", expert_start, expert_end, accounting)
-    for local_idx, expert_id in enumerate(range(expert_start, expert_end)):
+    if expert_ids is None:
+        local_ids = range(expert_start, expert_end)
+        w13 = _slice_experts(weights, f"{prefix}.w13_weight", expert_start, expert_end, accounting)
+        w2 = _slice_experts(weights, f"{prefix}.w2_weight", expert_start, expert_end, accounting)
+    else:
+        local_ids = expert_ids
+        w13 = _gather_experts(weights, f"{prefix}.w13_weight", expert_ids, accounting)
+        w2 = _gather_experts(weights, f"{prefix}.w2_weight", expert_ids, accounting)
+    for local_idx, expert_id in enumerate(local_ids):
         for name, weight in (
             ("w1", w13[local_idx, :intermediate_size]),
             ("w3", w13[local_idx, intermediate_size:]),
@@ -643,8 +755,15 @@ def load_layer(
 
     experts_prefix = f"{ffn_prefix}.experts"
     is_quantized = f"{experts_prefix}.w13_weight_scale" in weights
+    _require_attention_dp_for_balancer(moe, layer_idx)
     expert_start, expert_end = _local_expert_range(moe.experts, config.num_experts)
-    placed_ids = _placed_expert_ids(moe.experts)
+    # Under a MoE load balancer the rank's slots name its experts (``_local_expert_ids``).
+    # Without one, a static placement (``musespark_open_expert_placement``) may still give
+    # the rank a non-contiguous list (``_placed_expert_ids``, NVFP4 expert layers only).
+    expert_ids = _local_expert_ids(moe.experts)
+    placed_ids = None if expert_ids is not None else _placed_expert_ids(moe.experts)
+    if placed_ids is not None:
+        expert_ids = placed_ids
     experts_backend = getattr(moe.experts, "backend", moe.experts)
     if placed_ids is not None and not is_quantized:
         raise ValueError(
@@ -659,9 +778,14 @@ def load_layer(
             )
         fc1_amax = pre_expert_norm_amax(moe.pre_expert_norm.weight, config.expert_hidden_size)
         fc2_amax = excluded_layer_fc2_amax(layer_idx)
+        local = (
+            f"[{expert_start}, {expert_end})"
+            if expert_ids is None
+            else f"{len(expert_ids)} placed experts"
+        )
         logger.info(
             f"MuseSparkOpen: quantizing layer {layer_idx} experts "
-            f"[{expert_start}, {expert_end}) to NVFP4 at load "
+            f"{local} to NVFP4 at load "
             f"(FC1 amax bound {fc1_amax:.6g}, FC2 amax {fc2_amax:.6g})"
         )
         expert_weights = build_nvfp4_expert_weights_from_bf16(
@@ -674,6 +798,7 @@ def load_layer(
             fc1_amax,
             fc2_amax,
             accounting,
+            expert_ids=expert_ids,
         )
         # Fast paths tuned from served routing of the checkpoint's quantized layers
         # (hot_replicas' census) have no data for this layer.
@@ -688,7 +813,7 @@ def load_layer(
             config.intermediate_size,
             is_quantized,
             accounting,
-            expert_ids=placed_ids,
+            expert_ids=expert_ids,
         )
     moe.experts.load_weights([expert_weights])
     expert_weights.clear()
@@ -903,6 +1028,117 @@ def _load_pipeline_stage(
         accounting.ignored_other_stage.update(keys)
 
 
+# Load-time host memory diagnostics (measurement only; all default off):
+#   TRTLLM_LOAD_MEMLOG=1            log RssAnon, node AnonPages and torch's pinned-host allocator stats after each layer
+#   TRTLLM_LOAD_GC_PER_LAYER=1      gc.collect() after each layer
+#   TRTLLM_LOAD_HOST_EMPTY_PER_LAYER=1  release torch's cached pinned-host blocks after each layer
+#   TRTLLM_LOAD_MEMLOG_TENSORS=N    after layer N, log the live CPU tensors >= 64 MiB and their holders
+def _load_tensor_census(layer_idx: int) -> None:
+    """Live CPU tensors >= 64 MiB after layer ``layer_idx`` and who holds them (two referrer hops; diagnostics only)."""
+    import gc
+    from collections import Counter
+
+    gc.collect()
+    big = [
+        o
+        for o in gc.get_objects()
+        if isinstance(o, torch.Tensor)
+        and o.device.type == "cpu"
+        and o.numel() * o.element_size() >= (64 << 20)
+    ]
+    total = sum(t.untyped_storage().nbytes() for t in big)
+    holders = Counter()
+    for t in big[:400]:
+        for r in gc.get_referrers(t):
+            if r is big:
+                continue
+            name = type(r).__name__
+            if isinstance(r, dict):
+                owners = [
+                    type(o).__name__
+                    for o in gc.get_referrers(r)
+                    if o is not big and hasattr(o, "__dict__") and getattr(o, "__dict__", None) is r
+                ]
+                keys = [k for k, v in r.items() if v is t][:1]
+                name = f"dict{keys}@{owners[:1]}"
+            elif isinstance(r, (list, tuple)):
+                outer = [type(o).__name__ for o in gc.get_referrers(r) if o is not big][:2]
+                name = f"{name}@{outer}"
+            holders[name] += t.untyped_storage().nbytes()
+    shapes = Counter((str(t.dtype), tuple(t.shape)) for t in big)
+    anon = Counter()
+    try:
+        name = "?"
+        with open("/proc/self/smaps") as f:
+            for line in f:
+                parts = line.split()
+                if parts and "-" in parts[0] and len(parts) >= 5 and ":" in parts[3]:
+                    name = parts[5] if len(parts) > 5 else "[anon]"
+                    if name.endswith(".safetensors"):
+                        name = "*.safetensors"
+                elif parts and parts[0] == "Anonymous:":
+                    anon[name] += int(parts[1]) * 1024
+    except OSError:
+        pass
+    logger.info(
+        f"LOADMEM_SMAPS layer={layer_idx} anonymous_by_mapping="
+        f"{[(k, round(v / (1 << 30), 2)) for k, v in anon.most_common(8)]}"
+    )
+    logger.info(
+        f"LOADMEM_CENSUS layer={layer_idx} cpu_tensors_ge_64MiB={len(big)} storage_gib={total / (1 << 30):.2f} "
+        f"top_holders={[(k, round(v / (1 << 30), 2)) for k, v in holders.most_common(8)]} "
+        f"top_shapes={shapes.most_common(6)}"
+    )
+
+
+def _load_memory_hooks(layer_idx: int) -> None:
+    env = os.environ
+    if env.get("TRTLLM_LOAD_GC_PER_LAYER") == "1":
+        import gc
+
+        gc.collect()
+    if env.get("TRTLLM_LOAD_HOST_EMPTY_PER_LAYER") == "1":
+        empty = getattr(torch._C, "_host_emptyCache", None)
+        if callable(empty):
+            empty()
+    census = env.get("TRTLLM_LOAD_MEMLOG_TENSORS")
+    if census is not None and census.strip().isdigit() and int(census) == layer_idx:
+        _load_tensor_census(layer_idx)
+    if env.get("TRTLLM_LOAD_MEMLOG") != "1":
+        return
+
+    def _kb(path, key):
+        try:
+            with open(path) as f:
+                for line in f:
+                    if line.startswith(key):
+                        return int(line.split()[1])
+        except OSError:
+            return -1
+        return -1
+
+    host = {}
+    stats = getattr(torch.cuda, "host_memory_stats", None)
+    if callable(stats):
+        try:
+            st = stats()
+            host = {
+                k: st[k]
+                for k in (
+                    "allocated_bytes.current",
+                    "reserved_bytes.current",
+                    "allocations.current",
+                )
+                if k in st
+            }
+        except Exception as exc:  # noqa: BLE001 - diagnostics only
+            host = {"error": str(exc)}
+    logger.info(
+        f"LOADMEM layer={layer_idx} rss_anon_gib={_kb('/proc/self/status', 'RssAnon:') / 1048576:.2f} "
+        f"node_anon_gib={_kb('/proc/meminfo', 'AnonPages:') / 1048576:.2f} host_alloc={host}"
+    )
+
+
 def load_musespark_open_weights(
     model, weights, accounting=None, open_format: Optional[bool] = None
 ) -> Dict[str, int]:
@@ -937,6 +1173,7 @@ def load_musespark_open_weights(
 
         for layer_idx, layer in enumerate(model.model.layers):
             load_layer(model, layer, layer_idx, weights, accounting, open_format=open_format)
+            _load_memory_hooks(layer_idx)
 
     unexpected = _unaccounted_keys(weights, accounting)
     if unexpected:

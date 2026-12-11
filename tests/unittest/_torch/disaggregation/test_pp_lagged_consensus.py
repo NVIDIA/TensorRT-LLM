@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Decision logic of the lagged PP disagg send agreement (``pp_lagged_consensus.py``).
+"""Decision logic of ``TLLM_PP_DISAGG_LAGGED_CONSENSUS=1`` (``pp_lagged_consensus.py``).
 
 The rule is checked against the stock collective passes it replaces
 (``_find_consensus_request_ids`` + ``_consensus_outcome``), the agreement object
@@ -21,6 +21,7 @@ import pytest
 from tensorrt_llm._torch.disaggregation.base.transfer import SessionStatus, WaitResult
 from tensorrt_llm._torch.disaggregation.orchestration.pp_lagged_consensus import (
     PP_DISAGG_DECISION_TAG,
+    PP_DISAGG_LAGGED_CONSENSUS_ENV,
     PP_DISAGG_REPORT_TAG,
     SEND_CANCELLED,
     SEND_COMPLETED,
@@ -30,7 +31,7 @@ from tensorrt_llm._torch.disaggregation.orchestration.pp_lagged_consensus import
     create_pp_disagg_lagged_consensus,
     decide_common,
     decide_outcomes,
-    pp_disagg_lagged_consensus_applies,
+    pp_disagg_lagged_consensus_requested,
 )
 from tensorrt_llm._torch.disaggregation.orchestration.pp_termination import (
     LaggedDisaggPPTerminationHandler,
@@ -43,6 +44,16 @@ from tensorrt_llm._torch.pyexecutor.pp_utils import PPCommTag
 from tensorrt_llm.bindings import LlmRequestState
 
 TIMEOUT_S = 30.0
+
+# --------------------------------------------------------------------------- knob
+
+
+def test_knob_is_off_unless_set_to_one():
+    assert not pp_disagg_lagged_consensus_requested({})
+    assert not pp_disagg_lagged_consensus_requested({PP_DISAGG_LAGGED_CONSENSUS_ENV: "0"})
+    assert not pp_disagg_lagged_consensus_requested({PP_DISAGG_LAGGED_CONSENSUS_ENV: "true"})
+    assert pp_disagg_lagged_consensus_requested({PP_DISAGG_LAGGED_CONSENSUS_ENV: "1"})
+    assert pp_disagg_lagged_consensus_requested({PP_DISAGG_LAGGED_CONSENSUS_ENV: " 1 "})
 
 
 def test_message_tags_are_outside_the_pp_tags():
@@ -326,12 +337,8 @@ def test_lag_and_pp_size_are_checked():
 
 
 class _EnablingTransceiver:
-    def __init__(self, refusal=()):
+    def __init__(self):
         self.enabled = False
-        self.refusal = list(refusal)
-
-    def pp_lagged_consensus_refusal(self):
-        return list(self.refusal)
 
     def enable_pp_lagged_consensus(self):
         self.enabled = True
@@ -341,7 +348,7 @@ def _dist(pp=4, tp=1, cp=1, rank=0):
     return SimpleNamespace(pp_size=pp, tp_size=tp, cp_size=cp, rank=rank, pp_rank=rank)
 
 
-def _create(dist=None, transceiver="default", adp=False, handler=None):
+def _create(env, dist=None, transceiver="default", adp=False, handler=None):
     transceiver = _EnablingTransceiver() if transceiver == "default" else transceiver
     return create_pp_disagg_lagged_consensus(
         dist=dist or _dist(),
@@ -350,51 +357,33 @@ def _create(dist=None, transceiver="default", adp=False, handler=None):
         enable_attention_dp=adp,
         release_outcomes=lambda: None,
         termination_handler=handler,
+        environ=env,
     )
 
 
-def test_factory_builds_only_on_a_pp_disagg_worker():
-    assert _create(dist=_dist(pp=1)) is None
-    assert _create(transceiver=None) is None
+def test_factory_is_inert_unless_requested_on_a_pp_disagg_worker():
+    on = {PP_DISAGG_LAGGED_CONSENSUS_ENV: "1"}
+    assert _create({}) is None
+    assert _create(on, dist=_dist(pp=1)) is None
+    assert _create(on, transceiver=None) is None
     transceiver = _EnablingTransceiver()
-    agreement = _create(transceiver=transceiver, handler=LaggedDisaggPPTerminationHandler(id))
+    agreement = _create(on, transceiver=transceiver, handler=LaggedDisaggPPTerminationHandler(id))
     assert isinstance(agreement, PPDisaggLaggedConsensus) and transceiver.enabled
 
 
 @pytest.mark.parametrize(
-    "kwargs",
+    "kwargs,match",
     [
-        {"dist": _dist(tp=2)},
-        {"dist": _dist(cp=2)},
-        {"adp": True},
-        {"transceiver": object()},
-        {"transceiver": _EnablingTransceiver(refusal=["enable_pipelined_transfer off"])},
+        ({"dist": _dist(tp=2)}, "tensor_parallel_size"),
+        ({"dist": _dist(cp=2)}, "context_parallel_size"),
+        ({"adp": True}, "attention DP"),
+        ({"transceiver": object()}, "Python KV cache transceiver"),
+        ({"handler": object()}, "lagged PP termination handler"),
     ],
 )
-def test_factory_skips_uncovered_configurations(kwargs):
-    """A configuration the agreement does not cover keeps the stock collectives
-    (no agreement, the transceiver left as it is) instead of being refused."""
-    assert _create(**kwargs) is None
-    transceiver = kwargs.get("transceiver")
-    if isinstance(transceiver, _EnablingTransceiver):
-        assert not transceiver.enabled
-
-
-def test_applies_matches_the_factory():
-    assert pp_disagg_lagged_consensus_applies(
-        dist=_dist(), transceiver=_EnablingTransceiver(), enable_attention_dp=False
-    )
-    assert not pp_disagg_lagged_consensus_applies(
-        dist=_dist(pp=1), transceiver=_EnablingTransceiver(), enable_attention_dp=False
-    )
-    assert not pp_disagg_lagged_consensus_applies(
-        dist=_dist(), transceiver=None, enable_attention_dp=False
-    )
-
-
-def test_factory_refuses_a_stock_termination_handler():
-    with pytest.raises(TypeError, match="lagged PP termination handler"):
-        _create(handler=object())
+def test_factory_refuses_uncovered_configurations(kwargs, match):
+    with pytest.raises(ValueError, match=match):
+        _create({PP_DISAGG_LAGGED_CONSENSUS_ENV: "1"}, **kwargs)
 
 
 # --------------------------------------------------------------------------- transceiver lagged mode
@@ -491,10 +480,6 @@ def _lagged_transceiver(sessions=None, wait=None, ready=(), pipelined=False, pp=
 
 
 def test_transceiver_refuses_pipelined_transfer():
-    assert _lagged_transceiver().pp_lagged_consensus_refusal() == []
-    assert _lagged_transceiver(pipelined=True).pp_lagged_consensus_refusal() == [
-        "enable_pipelined_transfer off"
-    ]
     with pytest.raises(ValueError, match="enable_pipelined_transfer"):
         _lagged_transceiver(pipelined=True).enable_pp_lagged_consensus()
     with pytest.raises(ValueError, match="pipeline_parallel_size"):
@@ -566,7 +551,7 @@ def test_lagged_mode_enters_no_collective_on_a_ctx():
 
 
 def test_stock_mode_still_runs_the_pp_collectives():
-    """Without the lagged agreement: the same calls reach the stock collectives (unchanged path)."""
+    """Knob unset: the same calls reach the stock collectives (unchanged path)."""
     t = _lagged_transceiver(
         {1: _Session(1, status=SessionStatus.TRANSFERRED, result=WaitResult.COMPLETED)}
     )

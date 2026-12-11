@@ -698,6 +698,81 @@ std::vector<torch::Tensor> run_fp4_block_scale_moe_prerouted(torch::Tensor const
     return {gemm2_output, topk_weights, expanded_idx_to_permuted_idx};
 }
 
+// The routing kernel of run_fp4_block_scale_moe_runner for pre-routed ids (E2m1 activations, no routing logits, no
+// routing bias), statement for statement, without FC13 / FC2: the same tables, allocated as that op allocates them
+// for num_tokens = topk_ids.size(0) rows at tile tile_tokens_dim, written by the same Routing::Runner::run call.
+// Returns {expanded_idx_to_permuted_idx, permuted_idx_to_token_idx, cta_idx_xy_to_batch_idx, cta_idx_xy_to_mn_limit,
+// num_non_exiting_ctas, total_num_padded_tokens, expert_indexes}, the routing tables run_fp4_block_scale_moe_prerouted
+// takes, so a caller can build the tables of an expert call before its activations exist.
+std::vector<torch::Tensor> run_fp4_block_scale_moe_route(torch::Tensor const& topk_ids,
+    torch::Tensor const& topk_weights, int64_t const num_experts, int64_t const top_k,
+    std::optional<int64_t> const n_group, std::optional<int64_t> const topk_group, int64_t const local_expert_offset,
+    int64_t const local_num_experts, std::optional<double> const routed_scaling_factor, int64_t const tile_tokens_dim,
+    int64_t const routing_method_type)
+{
+    TORCH_CHECK(tensorrt_llm::common::isSM100Family(), "Only SM100f is supported by FP4 block scale MOE");
+    TORCH_CHECK(tile_tokens_dim == 8 || tile_tokens_dim == 16 || tile_tokens_dim == 32 || tile_tokens_dim == 64
+            || tile_tokens_dim == 128 || tile_tokens_dim == 256,
+        "tile_tokens_dim must be 8, 16, 32, 64, 128, 256");
+    TORCH_CHECK(topk_ids.scalar_type() == at::ScalarType::Int, "topk_ids must be int");
+    TORCH_CHECK(topk_weights.scalar_type() == at::ScalarType::BFloat16, "topk_weights must be bfloat16.");
+    TORCH_CHECK(topk_ids.dim() == 2, "topk_ids must be 2D.");
+    TORCH_CHECK(topk_ids.sizes()[1] == top_k, "topk_ids dim1 must match top_k.");
+    TORCH_CHECK(topk_weights.sizes() == topk_ids.sizes(), "topk_weights must have topk_ids' shape.");
+    TORCH_CHECK(
+        topk_ids.is_contiguous() && topk_weights.is_contiguous(), "topk_ids and topk_weights must be contiguous");
+    TORCH_CHECK(topk_ids.device() == topk_weights.device(), "topk_ids and topk_weights must be on the same device");
+    TORCH_CHECK(num_experts > top_k, "num_experts must be greater than top_k");
+    TORCH_CHECK(num_experts <= 2048, "num_experts must be less than or equal to 2048");
+    TORCH_CHECK(local_expert_offset >= 0 && local_expert_offset + local_num_experts <= num_experts,
+        "the local expert window must lie inside num_experts");
+
+    // As run_fp4_block_scale_moe_runner sets up its routing for pre-routed ids at dtype E2m1.
+    auto const num_tokens = static_cast<int32_t>(topk_ids.sizes()[0]);
+    auto const routing_device = topk_ids.device();
+    at::Tensor num_tokens_per_expert
+        = at::detail::empty_cuda({num_experts}, at::ScalarType::Int, routing_device, std::nullopt);
+    int32_t max_num_padded_tokens
+        = tensorrt_llm::kernels::trtllmGenFp8BlockScaleMoe::Routing::getMaxPermutedPaddedCount(
+            num_tokens, top_k, local_num_experts, tile_tokens_dim);
+    at::Tensor total_num_padded_tokens
+        = at::empty({}, at::TensorOptions().device(routing_device).dtype(at::ScalarType::Int));
+    at::Tensor expanded_idx_to_permuted_idx
+        = at::detail::empty_cuda({num_tokens, top_k}, at::ScalarType::Int, routing_device, std::nullopt);
+    at::Tensor permuted_idx_to_token_idx = at::detail::empty_cuda(
+        {tensorrt_llm::kernels::trtllmGenFp8BlockScaleMoe::Routing::getRouteMapAllocCount(max_num_padded_tokens)},
+        at::ScalarType::Int, routing_device, std::nullopt);
+    at::Tensor expert_indexes
+        = at::detail::empty_cuda({num_tokens, top_k}, at::ScalarType::Int, routing_device, std::nullopt);
+    int64_t const size_of_expert_count_histogram = std::max(num_experts * 2, int64_t(256 * 2));
+    at::Tensor expert_count_histogram
+        = at::detail::empty_cuda({size_of_expert_count_histogram}, at::ScalarType::Int, routing_device, std::nullopt);
+    int32_t max_num_ctas = tensorrt_llm::kernels::trtllmGenFp8BlockScaleMoe::Routing::getMaxNumCtasInBatchDim(
+        num_tokens, top_k, local_num_experts, tile_tokens_dim);
+    at::Tensor cta_idx_xy_to_batch_idx
+        = at::detail::empty_cuda({max_num_ctas}, at::ScalarType::Int, routing_device, std::nullopt);
+    at::Tensor cta_idx_xy_to_mn_limit
+        = at::detail::empty_cuda({max_num_ctas}, at::ScalarType::Int, routing_device, std::nullopt);
+    at::Tensor num_non_exiting_ctas
+        = at::empty({}, at::TensorOptions().device(routing_device).dtype(at::ScalarType::Int));
+
+    tensorrt_llm::kernels::trtllmGenFp8BlockScaleMoe::Routing::Runner routing_runner(tile_tokens_dim);
+    auto const& stream = at::cuda::getCurrentCUDAStream(topk_ids.get_device());
+    routing_runner.run(nullptr, nullptr, num_tokens, num_experts, top_k,
+        /* num_fused_shared_expert */ 0, n_group.value_or(0), topk_group.value_or(0), local_expert_offset,
+        local_num_experts, routed_scaling_factor.value_or(1.0), expert_indexes.data_ptr<int>(),
+        expert_count_histogram.data_ptr<int>(), total_num_padded_tokens.data_ptr<int>(),
+        expanded_idx_to_permuted_idx.data_ptr<int>(), nullptr, /*permuted_idx_to_expanded_idx.data_ptr<int>(),*/
+        permuted_idx_to_token_idx.data_ptr<int>(), topk_weights.data_ptr(), static_cast<int32_t*>(topk_ids.data_ptr()),
+        num_tokens_per_expert.data_ptr<int>(), cta_idx_xy_to_batch_idx.data_ptr<int>(),
+        cta_idx_xy_to_mn_limit.data_ptr<int>(), num_non_exiting_ctas.data_ptr<int>(), btg::Dtype::E2m1,
+        false /* use_routing_scales_on_input */, false /* use_deep_seek_fp8 */,
+        static_cast<RoutingMethodType>(routing_method_type), stream, btg::Dtype::Bfloat16, btg::Dtype::Bfloat16);
+
+    return {expanded_idx_to_permuted_idx, permuted_idx_to_token_idx, cta_idx_xy_to_batch_idx, cta_idx_xy_to_mn_limit,
+        num_non_exiting_ctas, total_num_padded_tokens, expert_indexes};
+}
+
 // Wrapped the TRTLLM-Gen kernel runner in a Torch custom class to allow
 // use with the torch workflow autotuner class.
 class FP4BlockScaleMoeRunner : public torch::CustomClassHolder
@@ -1060,6 +1135,15 @@ std::vector<torch::Tensor> fp4BlockScaleMoePrerouted(torch::Tensor const& hidden
         num_experts, top_k, intermediate_size, local_expert_offset, local_num_experts, {tile_tokens_dim, config});
 }
 
+std::vector<torch::Tensor> fp4BlockScaleMoeRoute(torch::Tensor const& topk_ids, torch::Tensor const& topk_weights,
+    int64_t num_experts, int64_t top_k, std::optional<int64_t> n_group, std::optional<int64_t> topk_group,
+    int64_t local_expert_offset, int64_t local_num_experts, std::optional<double> routed_scaling_factor,
+    int64_t tile_tokens_dim, int64_t routing_method_type)
+{
+    return run_fp4_block_scale_moe_route(topk_ids, topk_weights, num_experts, top_k, n_group, topk_group,
+        local_expert_offset, local_num_experts, routed_scaling_factor, tile_tokens_dim, routing_method_type);
+}
+
 int64_t fp4BlockScaleMoeDefaultConfig(int64_t tile_tokens_dim, int64_t top_k, int64_t hidden_size,
     int64_t intermediate_size, int64_t local_num_experts, int64_t num_tokens, int64_t act_type)
 {
@@ -1115,6 +1199,13 @@ TORCH_LIBRARY_FRAGMENT(trtllm, m)
         "Tensor expert_indexes, int num_experts, int top_k, int intermediate_size, int local_expert_offset, "
         "int local_num_experts, int tile_tokens_dim, int config, int act_type) -> Tensor[]",
         &tensorrt_llm::torch_ext::fp4BlockScaleMoePrerouted);
+    // The routing tables fp4_block_scale_moe_prerouted takes, written by the stock op's routing kernel for pre-routed
+    // ids (run_fp4_block_scale_moe_route) at tile tile_tokens_dim.
+    m.def(
+        "fp4_block_scale_moe_route(Tensor topk_ids, Tensor topk_weights, int num_experts, int top_k, int? n_group, "
+        "int? topk_group, int local_expert_offset, int local_num_experts, float? routed_scaling_factor, "
+        "int tile_tokens_dim, int routing_method_type) -> Tensor[]",
+        &tensorrt_llm::torch_ext::fp4BlockScaleMoeRoute);
     m.def(
         "fp4_block_scale_moe_default_config(int tile_tokens_dim, int top_k, int hidden_size, int intermediate_size, "
         "int local_num_experts, int num_tokens, int act_type) -> int",
