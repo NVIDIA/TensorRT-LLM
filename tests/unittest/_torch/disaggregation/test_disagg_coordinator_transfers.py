@@ -1678,6 +1678,62 @@ def test_a_send_reaped_after_the_scheduler_runs_the_next_pass_at_once(
         assert (waits, sleeps) == paced
 
 
+@pytest.mark.parametrize("on_progress", [False, True], ids=["fixed_sleep", "progress_park"])
+@pytest.mark.parametrize("freed", [False, True], ids=["nothing_freed", "one_request_freed"])
+def test_a_request_freed_after_the_scheduler_runs_the_next_pass_at_once(
+    monkeypatch, on_progress, freed
+) -> None:
+    """Request 1's last token was in flight, so it still held its KV when the scheduler ran,
+    and gen-init request 2 did not fit; its receive starts only once it is scheduled, and nothing
+    rings for that. The same pass then terminates request 1, whose free goes through
+    forget_request, so this pass does not pace: the next one may fit request 2. The pass after it,
+    with nothing freed, paces again; a pass that freed nothing paces as before. Fail-before: the
+    pass parked, on one rank until some unrelated ring, with request 2 waiting."""
+    h, waits, sleeps = _paced_harness(monkeypatch, kv_transfer_timeout_ms=None)
+    h.coordinator._paces_on_progress = on_progress
+    paced = ([None], []) if on_progress else ([], [0.001])
+    finished = _Request(1, is_context_only_request=False)
+    waiter = _Request(2, is_context_only_request=False, is_disagg_generation_init_state=True)
+    h.active.extend([finished, waiter])
+
+    h.coordinator.handle_errors_synced()
+    if freed:
+        h.active.remove(finished)
+        h.coordinator.forget_request(finished)
+    h.coordinator.pace_idle()
+
+    assert (waits, sleeps) == (([], []) if freed else paced)
+    if freed:
+        h.coordinator.handle_errors_synced()
+        h.coordinator.pace_idle()
+        assert (waits, sleeps) == paced
+
+
+@pytest.mark.parametrize("freed", [False, True], ids=["nothing_freed", "one_request_freed"])
+def test_a_request_freed_in_the_pass_ends_the_groups_pace_at_once(monkeypatch, freed) -> None:
+    """In a pace group, a rank that freed a request's KV in this pass ends the group's pace at
+    once, as a single rank's does not start: the KV may fit a request its scheduler could not.
+    Fail-before: the group parked."""
+    monkeypatch.setattr(
+        type(coordinator_module.TRANSFER_PROGRESS), "started", property(lambda _: True)
+    )
+    h = _Harness(world_size=2)
+    group = SimpleNamespace(leader=False, pace=Mock(), relay_failed=False)
+    h.coordinator.set_pace_group(group)
+    finished = _Request(1, is_context_only_request=False)
+    h.active.extend(
+        [finished, _Request(2, is_context_only_request=False, is_disagg_generation_init_state=True)]
+    )
+    h.coordinator._pace_verdict = True  # this pass's vote lets the group park
+
+    if freed:
+        h.active.remove(finished)
+        h.coordinator.forget_request(finished)
+    h.coordinator.pace_idle()
+
+    assert group.pace.call_args.args[2] == (0.0 if freed else None)
+
+
 @pytest.mark.parametrize("peer", ["waiting", "ready"])
 def test_paced_wait_follows_a_sends_peer(monkeypatch, peer) -> None:
     """A send still waiting for its peer is exempt until the peer-wait cap; once

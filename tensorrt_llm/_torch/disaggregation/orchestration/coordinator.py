@@ -179,7 +179,8 @@ class DisaggTransferCoordinator:
     _pace_verdict = False
     _pace_epoch = 0
     _pace_world_rings: Optional[int] = None
-    # Whether this pass ended a transfer's last claim (_end_transfer), freeing its KV.
+    # Whether this pass freed KV: a transfer's last claim (_end_transfer), a request's resources
+    # (forget_request) or a deferred close (note_kv_released).
     _released_kv = False
     # Since take_gen_receive_counters: most deferred receives pending at once, and the wait (s).
     _max_deferred_gen_receives = 0
@@ -1551,6 +1552,14 @@ class DisaggTransferCoordinator:
                 continue
             self.request_cancellation(request, failed=failed)
 
+    def note_kv_released(self) -> None:
+        """Note KV this pass freed outside a request's own release (a deferred close).
+
+        ``pace_idle`` then runs the next pass at once, as after ``forget_request``:
+        the KV may fit a request the scheduler, which ran first, could not fit.
+        """
+        self._released_kv = True
+
     def _end_transfer(self, request: LlmRequest) -> bool:
         """End one transfer claim on ``request``; True when it was the last.
 
@@ -2017,7 +2026,13 @@ class DisaggTransferCoordinator:
         return pending
 
     def forget_request(self, request: LlmRequest) -> None:
-        """Drop request bookkeeping; retain shared outcome latches until the last alias is freed."""
+        """Drop request bookkeeping; retain shared outcome latches until the last alias is freed.
+
+        The executor calls it as it frees the request's resources, its KV among
+        them, so ``pace_idle`` runs the next pass at once: that KV may fit a
+        request the scheduler, which ran earlier in the pass, could not fit.
+        """
+        self._released_kv = True
         request_id = request.py_request_id
         if self._transfer_outcomes is not None:
             transfer_id = get_unique_rid(request)
@@ -2184,11 +2199,12 @@ class DisaggTransferCoordinator:
         state that work left behind. A queued request that the next pass
         fetches is work the loop can do now, so on a single-rank world there is
         no sleep then; the queue is checked last, only while a transfer is
-        pending. So is a transfer this pass released: its KV may fit a request
-        that the scheduler, which ran before the reap, could not fit. On more
-        ranks the next pass starts with a collective, which
-        would wait for the ranks still sleeping, so the sleep stays. The checks
-        are rank-local; the sleep only paces and never gates a collective.
+        pending. So is KV this pass freed (a transfer's last claim, a finished
+        request's resources or a deferred close): it may fit a request that
+        the scheduler, which ran first, could not fit. On more ranks the next
+        pass starts with a collective, which would wait for the ranks still
+        sleeping, so the sleep stays. The checks are rank-local; the sleep
+        only paces and never gates a collective.
         Logically cancelled receives remain pending while their published
         accesses or unpublished CUDA fences drain.
 
@@ -2385,12 +2401,11 @@ class DisaggTransferCoordinator:
         ``PaceGroup`` bounds; then it sends go. A rank whose pending work
         became one that only polling advances since the vote, that holds
         requests the next fetch takes (those behind a control request that
-        fired after the vote ring nothing), or that released a transfer in
-        this pass (its KV may fit a request the scheduler could not), ends the
-        park at once. Otherwise
-        each rank keeps the fixed pacing: a 1 ms sleep while a transfer is
-        pending here. Only the leader's gate decides, so only the leader counts
-        rings.
+        fired after the vote ring nothing), or that freed KV in this pass (it
+        may fit a request the scheduler could not), ends the park at once.
+        Otherwise each rank keeps the fixed pacing: a 1 ms sleep while a
+        transfer is pending here. Only the leader's gate decides, so only the
+        leader counts rings.
         """
         quiet = self._progress_quiet_paces
         paced = _PACE_IDLE_SECONDS
@@ -2642,6 +2657,9 @@ class NoopDisaggCoordinator(DisaggTransferCoordinator):
         return set()
 
     def forget_request(self, request: LlmRequest) -> None:
+        return None
+
+    def note_kv_released(self) -> None:
         return None
 
     def pace_idle(self) -> None:
