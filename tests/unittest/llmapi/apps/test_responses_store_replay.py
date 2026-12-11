@@ -21,6 +21,7 @@ from unittest.mock import AsyncMock, Mock, patch
 import pytest
 from openai.types.responses import ResponseFunctionToolCall
 
+from tensorrt_llm.llmapi.llm_args import CacheTransceiverConfig
 from tensorrt_llm.serve.openai_protocol import DisaggregatedParams, ResponsesRequest
 from tensorrt_llm.serve.responses_utils import (
     ConversationHistoryStore,
@@ -267,7 +268,11 @@ def _server_up_to_preprocess(monkeypatch):
     server.tool_parser = None
     server.metrics_collector = None
     server.generator = SimpleNamespace(
-        args=SimpleNamespace(reasoning_parser=None, num_postprocess_workers=0)
+        args=SimpleNamespace(
+            reasoning_parser=None,
+            num_postprocess_workers=0,
+            cache_transceiver_config=CacheTransceiverConfig(backend="DEFAULT"),
+        )
     )
     server.conversation_store = ConversationHistoryStore()
     asyncio.run(
