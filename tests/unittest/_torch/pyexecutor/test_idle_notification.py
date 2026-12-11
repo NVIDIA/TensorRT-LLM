@@ -2790,6 +2790,37 @@ def test_auto_selection_uses_capabilities_without_force(monkeypatch, scenario) -
     socket_factory.assert_not_called()
 
 
+def test_a_communicator_smaller_than_the_executors_world_reaches_the_vote(monkeypatch) -> None:
+    """The rank/world check records a communicator that does not match the executor's world as
+    this rank's failure, and the setup's collectives still run, so that every rank reaches the
+    vote and keeps the existing wait. The wake tiers are the communicator's, one per its rank:
+    this rank takes its own by its place there, never by an executor rank the communicator does
+    not have. Fail-before: the executor's rank 1 indexed the communicator's one tier, and the
+    IndexError left the setup before the vote."""
+    from tensorrt_llm._torch.pyexecutor import idle_notification_runtime as runtime
+
+    executor, comm, _ = _fake_mpi_world(
+        monkeypatch, 1, [["auto", "auto"], ["auto", "auto"]], lambda value: [(None, False), value]
+    )
+    comm.Get_size.return_value = 1
+    comm.Get_rank.return_value = 0
+    select = Mock(
+        side_effect=lambda comm_, rank, eligible: (
+            [runtime.WakeTier.REMOTE] * comm_.Get_size(),
+            None,
+        )
+    )
+    monkeypatch.setattr(runtime, "_select_wake_tiers", select)
+    assert runtime.prepare_idle_notification(executor) is None
+    assert select.call_args.args[1:] == (0,)
+    assert select.call_args.kwargs == {"eligible": False}
+    assert comm.allgather.call_args_list[-1].args[0] == (
+        "MPI rank/world or thread capability unavailable",
+        False,
+    )
+    comm.Dup.assert_not_called()
+
+
 def _followers_line(info) -> str:
     """The last remote-followers summary that ``info`` (a patched ``logger.info``) logged.
 

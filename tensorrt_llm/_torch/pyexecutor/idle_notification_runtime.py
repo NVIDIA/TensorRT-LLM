@@ -1211,7 +1211,8 @@ def _select_wake_tiers(
 ) -> tuple[list[WakeTier], NodeWakeGroup | None]:
     """Choose every rank's wake tier; all ranks must call this together.
 
-    Followers that share rank 0's node and attach to its node wake group get
+    ``rank`` is this rank's place in ``comm``, and the tiers are ``comm``'s, by
+    rank. Followers that share rank 0's node and attach to its node wake group get
     ``WakeTier.NODE``; every other rank gets ``WakeTier.REMOTE``. Rank 0
     unlinks the segment once its node's followers have tried to attach. If it
     cannot, it closes the group, and every follower gets ``WakeTier.REMOTE``
@@ -2588,16 +2589,21 @@ def prepare_idle_notification(executor: PyExecutor) -> IdleNotificationRuntime |
             or MPI.Query_thread() < MPI.THREAD_MULTIPLE
         ):
             failure = "MPI rank/world or thread capability unavailable"
+    # The tiers are the communicator's, one per its rank: each rank takes its own by its place in
+    # it, which is the executor's rank unless the check above found otherwise.
+    member = comm.Get_rank()
     try:
-        tiers, node_group = _select_wake_tiers(comm, executor.dist.rank, eligible=failure is None)
+        tiers, node_group = _select_wake_tiers(comm, member, eligible=failure is None)
     except _NodeSplitUnavailable as error:
-        # A runtime without the split refuses it on every rank, but MPI in error
-        # may refuse it on some ranks only, while the others still wait in the
-        # split and would never reach the vote below. So the refused ranks first
-        # meet, for at most _SPLIT_MEET_S. Where every rank refused, all arrive:
-        # every follower counts as remote, and the reason fails this rank in the
-        # vote, so every rank keeps the existing wait. Otherwise this rank raises
-        # the refusal after the bound, as it did at once before setup caught it.
+        # A runtime without the split refuses it on every rank. MPI in error may
+        # refuse it on some ranks only: the others then still wait in the split,
+        # or have completed it and gone on to their next collective on comm,
+        # which a refused rank's barrier does not match, and none of them reaches
+        # the vote below. So the refused ranks first meet, for at most
+        # _SPLIT_MEET_S. Where every rank refused, all arrive: every follower
+        # counts as remote, and the reason fails this rank in the vote, so every
+        # rank keeps the existing wait. Otherwise this rank raises the refusal
+        # after the bound, as it did at once before setup caught it.
         unmet = _meet(comm, time.monotonic() + _SPLIT_MEET_S)
         if unmet is not None:
             _UNMET_MEETINGS.append(unmet)
@@ -2609,7 +2615,7 @@ def prepare_idle_notification(executor: PyExecutor) -> IdleNotificationRuntime |
             raise
         tiers, node_group = [WakeTier.REMOTE] * comm.Get_size(), None
         failure = failure or str(error)
-    socket_follower = executor.dist.rank != 0 and tiers[executor.dist.rank] is WakeTier.REMOTE
+    socket_follower = member != 0 and tiers[member] is WakeTier.REMOTE
     rdma_devices = None
     if failure is None:
         try:
