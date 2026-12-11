@@ -438,13 +438,7 @@ A fleet worker fails fast if its coordinator is unreachable: on startup it probe
 
 ### Switching warm worker topologies
 
-Set `enable_warm_switching: true` in the disaggregated frontend YAML. After the coordinator management listener is available, start one supervisor for the entire worker fleet. For a listener on port 7999, run:
-
-```bash
-python -m tensorrt_llm.commands.standby_launch --coordinator http://127.0.0.1:7999 --topology topology.yaml
-```
-
-The supervisor reads the YAML, reports the topology to the coordinator and launches all declared members. The coordinator persists the declaration in etcd and publishes the active routes. The [four-worker walkthrough](warm-worker-switching.md) includes the complete topology, commands for switching a GPU between context and generation, and checks for the worker pair that served each request.
+Enable `enable_warm_switching: true` in the frontend YAML to use the existing [explicit-placement launcher](../../../examples/disaggregated/standby/README.md). The [grouped fleet design](warm-worker-switching.md) describes the proposed single-supervisor configuration, including one TEP8 prefill job switching to two TEP4 decode replicas within the same group.
 
 ### DeepSeek-V4.1 DSpark context KV
 

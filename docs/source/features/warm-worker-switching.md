@@ -3,11 +3,54 @@
 
 # Switch between warm disaggregated workers
 
+## Proposed fleet configuration
+
+One supervisor manages the full list of groups in [fleet.yaml](../../../examples/disaggregated/standby/fleet.yaml). Each group owns a physical allocation. Its `primary` names the profile that initially serves, and its `group` list contains the profiles that can replace one another on that allocation. This grouped interface is a design proposal. For the commands supported on the feature branch today, see the [explicit-placement walkthrough](#current-explicit-placement-interface).
+
+```yaml
+instances:
+  - name: elastic
+    primary: prefill
+    group:
+      - name: prefill
+        role: context
+        replicas: 1
+        nodes_num: 2
+        gpu_num: 8
+        gpu_per_node: 4
+        config: ./prefill-tep8.yaml
+      - name: decode
+        role: generation
+        replicas: 2
+        nodes_num: 1
+        gpu_num: 4
+        gpu_per_node: 4
+        config: ./decode-tep4.yaml
+```
+
+Each resource count applies to **one replica**. The prefill profile runs one eight-rank job across two nodes with four GPUs each. The decode profile runs two independent four-rank jobs, each on one node. Both profiles cover the same eight GPUs. A switch affects every replica of the selected profile. Other groups keep their own allocations and routes.
+
+The supervisor chooses the hosts, GPU IDs, and worker endpoints within the scheduler allocation, retains the assignments, and reports them to the coordinator. A worker config path resolves relative to the fleet file. The two decode replicas use the same ordinary [decode worker config](../../../examples/disaggregated/standby/decode-tep4.yaml). The [prefill worker config](../../../examples/disaggregated/standby/prefill-tep8.yaml) sets the parallelism for its eight ranks. Replace the example etcd endpoint and disk path for your deployment.
+
+## Proposed commands
+
+```bash
+trtllm-supervisor "$MODEL" --config fleet.yaml
+trtllm-supervisor switch --group elastic --to decode
+trtllm-supervisor switch --group elastic --to prefill
+```
+
+At startup, the supervisor warms and parks both decode replicas before starting prefill. Switching to decode drains and parks prefill, checks current free HBM on the retained allocation, and wakes both decode replicas. The coordinator publishes both decode routes after both replicas are ready. The reverse switch waits for both decode replicas to park before waking prefill.
+
+This example contains one switching group. For uninterrupted disaggregated inference, list the other groups that supply context and generation in the same fleet file. An always-serving group uses the same structure with one profile.
+
+## Current explicit-placement interface
+
 Use warm switching when two serving configurations need the same GPUs at different times. Each configuration runs in its own worker process or MPI job, with its own role, parallelism, endpoint and serving YAML. A switch parks the current workers, releases their configured GPU allocations, wakes the replacement workers and publishes their routes. The processes stay alive across the switch.
 
 One supervisor launches and monitors every worker in the deployment YAML. This walkthrough switches one GPU from context (prefill) to generation (decode) and back. The public endpoint stays the same. To compare two decode parallelism configurations instead, use two generation templates. A group can also replace one multi-GPU job with several smaller jobs. List every member on each side and give simultaneously active members disjoint GPU UUIDs.
 
-## Set up a fleet and a shared GPU
+### Set up a fleet and a shared GPU
 
 This example needs one host with three GPUs, persistent etcd on port 2379, and a checkpoint that fits on one GPU. The supervisor starts two fixed workers to keep both roles available and two warm workers that share GPU 2. For the frontend and service discovery setup, see [coordinator and worker fleet](disagg-serving.md#coordinator-and-worker-fleet).
 
@@ -47,7 +90,7 @@ generation_servers:
 
 The supervisor reads one deployment YAML for all managed groups. It reports the `groups` and optional `policy` sections to the coordinator over the signed management API. The coordinator stores the declaration in the cluster's etcd namespace and uses it to recover after a restart. Repeating the same declaration is safe. A conflicting declaration in the same namespace is rejected. The worker commands and host allocation settings under `launch` stay on the supervisor. Warm switching defaults to disabled.
 
-## Declare all four workers in one topology
+### Declare all four workers in one topology
 
 Save the following as `topology.yaml`. The costs are illustrative. Use `nvidia-smi -L` to replace `GPU-CTX`, `GPU-GEN` and `GPU-SHARED` throughout with the physical UUIDs of GPUs 0, 1 and 2. Each fixed worker is the sole primary of its own group. The `shared` group has two members and starts with `prefill` active. Measure each profile's peak additional HBM at cold start and at wake, its residual HBM after parking, and its host memory and disk requirements before using the reports. All memory values are bytes. Calibrate one profile at a time on the target GPUs with the production model and KV limits. For each UUID, record free HBM before cold start, the minimum during initialization and graph capture, free HBM after parking, and the minimum while waking. The first drop gives the cold cost. The drop from parked to the wake minimum gives the wake cost. Allow a reserve for run-to-run variation.
 
@@ -140,7 +183,7 @@ sleep_config:
 
 Here a parked worker keeps its process and backs the selected model allocations on local disk. `kv_cache: NONE` releases the local KV pages and discards their contents. If prefix reuse must survive a prefill switch, arrange and verify a separate KV retention path before parking the worker. Include any additional allocation tags your model needs, such as draft weights. See [sleep and wakeup](sleep-wakeup.md) for tag semantics.
 
-## Start all managed instances
+### Start all managed instances
 
 Start the frontend in one terminal. Once its management listener is available on port 7999, run the supervisor command from the deployment directory in a second terminal. Keep the supervisor in the foreground under your process manager.
 
@@ -179,7 +222,7 @@ asyncio.run(main())
 
 Once startup completes, `instances` contains both worker IDs, `active` is `["prefill"]`, and `routes.prefill` is `"open"`.
 
-## Switch to decode and back
+### Switch to decode and back
 
 The switch command samples target GPU capacity after the source parks. For this single-GPU example, save the following inventory as `allocation.json`, using the same physical UUID as in `topology.yaml`.
 
@@ -225,7 +268,7 @@ jq -r '[.disagg_request_id, .ctx_server, .gen_server] | @tsv' \
 
 Use the group's `command_timings` to measure the Wake RPC and `committed_at` to identify route publication. Measure time to the first token separately at the streaming client, and correlate that request with the recorded worker pair.
 
-## Recover an interrupted operation
+### Recover an interrupted operation
 
 One supervisor owns the foreground launchers for the whole deployment. Sending it `SIGTERM` stops its children. An unexpected child exit also stops the other launchers and surfaces the failing group and member. For the local `trtllm-serve` example, after every descendant exits and the coordinator acknowledges teardown, rerun the same supervisor command to start a fresh set of workers. An interrupted switch or a remote launcher with outstanding ranks requires reconciliation first.
 

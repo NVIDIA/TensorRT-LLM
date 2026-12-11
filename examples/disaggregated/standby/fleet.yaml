@@ -1,0 +1,22 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Proposed fleet configuration for one eight-GPU switching group.
+instances:
+  - name: elastic
+    primary: prefill
+    group:
+      - name: prefill
+        role: context
+        replicas: 1
+        nodes_num: 2
+        gpu_num: 8
+        gpu_per_node: 4
+        config: ./prefill-tep8.yaml
+      - name: decode
+        role: generation
+        replicas: 2
+        nodes_num: 1
+        gpu_num: 4
+        gpu_per_node: 4
+        config: ./decode-tep4.yaml
