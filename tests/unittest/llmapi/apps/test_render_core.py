@@ -1114,6 +1114,26 @@ class TestControlTokensAsText:
             ids(add_special_tokens=True, truncate_prompt_tokens=None)
         assert ids(add_special_tokens=False, truncate_prompt_tokens=1) == [2]
 
+    def test_an_added_token_inside_a_template_word_is_not_a_control_token(self) -> None:
+        # The constant '/no_think' makes neither an added 'no' (a decision label, say) nor '_think'
+        # a control token. '<think>' is one, so is '<x>' between letters, and so is a whole 'end'.
+        from tokenizers import Tokenizer, pre_tokenizers
+        from tokenizers.models import WordLevel
+        from transformers import PreTrainedTokenizerFast
+
+        from tensorrt_llm.serve.render.control_tokens import control_tokens
+
+        backend = Tokenizer(WordLevel(vocab={"[UNK]": 0}, unk_token="[UNK]"))
+        backend.pre_tokenizer = pre_tokenizers.WhitespaceSplit()
+        tokenizer = PreTrainedTokenizerFast(tokenizer_object=backend)
+        tokenizer.add_tokens(["no", "_think", "<think>", "<x>", "end"])
+        template = (
+            "{% for m in messages %}{{ m.content | replace('/no_think', '') }}{% endfor %}"
+            "<think></think>a<x>b{{ 'end' }}"
+        )
+
+        assert set(control_tokens(tokenizer, template).ids) == {"<think>", "<x>", "end"}
+
     def test_a_slow_tokenizer_harmony_or_media_is_encoded_as_usual(self, tokenizer) -> None:
         # Only a fast tokenizer's backend can encode text without matching added tokens; Harmony
         # renders through its own encoding; a prompt with media gets its ids from the multimodal

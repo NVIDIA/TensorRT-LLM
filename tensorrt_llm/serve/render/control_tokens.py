@@ -20,12 +20,13 @@ user message can open a turn of its own. Here such spellings are wrapped in priv
 markers before rendering; the marked spans are then encoded as plain text and the rest of
 the prompt, with the template's own control tokens, as usual.
 
-The marking and the encoding match ``apply_chat_template(..., sanitize_control_tokens=True)``
-of transformers 5.20 (huggingface/transformers#47386), except that dict keys are marked too: a
-tool's parameter names and a tool call's argument names are inputs as much as the values are,
-and the templates print them. This module can delegate to transformers once the pin reaches a
-release that marks keys as well. It needs only the standard library, ``jinja2`` and a Hugging
-Face fast tokenizer.
+The marking and the encoding follow ``apply_chat_template(..., sanitize_control_tokens=True)``
+of transformers 5.20 (huggingface/transformers#47386), with differences, among them: dict keys
+are marked too, since a tool's parameter names and a tool call's argument names are inputs as
+much as the values are and the templates print them; and an added token that is not special
+counts only where the template spells it whole, not inside a longer word (see
+:func:`_spelled_whole`). This module can delegate to transformers once a release behaves the
+same. It needs only the standard library, ``jinja2`` and a Hugging Face fast tokenizer.
 """
 
 from __future__ import annotations
@@ -75,6 +76,21 @@ def _template_literals(chat_template: str) -> str:
         node.value for node in ast.find_all(jinja2.nodes.Const) if isinstance(node.value, str)
     )
     return "\0".join(literals)
+
+
+def _spelled_whole(literals: str, text: str) -> bool:
+    """Whether ``literals`` contain ``text`` other than inside a longer word.
+
+    An added token that starts or ends with a word character must not continue a word there:
+    the constant ``'/no_think'`` does not make an added ``no`` part of the template. A template
+    that prints such a token inside a word would still get it from the tokenizer, which matches
+    added tokens inside words; no template seen so far does.
+    """
+    if text not in literals:
+        return False
+    start = r"(?<!\w)" if re.match(r"\w", text[0]) else ""
+    end = r"(?!\w)" if re.match(r"\w", text[-1]) else ""
+    return re.search(start + re.escape(text) + end, literals) is not None
 
 
 def _trie_pattern(node: Dict[str, Any]) -> str:
@@ -157,7 +173,8 @@ class ControlTokens:
     """The control tokens of a tokenizer under one chat template.
 
     They are the tokenizer's special tokens, plus its other added tokens that the template's
-    text or string constants contain. Tokens that are only whitespace are left out.
+    text or string constants contain, not inside a longer word. Tokens that are only whitespace
+    are left out.
     """
 
     # Any control token.
@@ -191,7 +208,7 @@ def control_tokens(tokenizer: Any, chat_template: str) -> Optional[ControlTokens
     special = []
     for token_id, token in tokenizer.added_tokens_decoder.items():
         text = token.content
-        if not text or text.isspace() or not (token.special or text in literals):
+        if not text or text.isspace() or not (token.special or _spelled_whole(literals, text)):
             continue
         ids[text] = token_id
         if token.special:
