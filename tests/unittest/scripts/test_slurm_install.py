@@ -225,6 +225,7 @@ def _run_slurm_install(
     *,
     cpp_bundle: bool = False,
     fat: bool = False,
+    populate_fat_dir: bool = True,
 ) -> _Run:
     """Run slurm_install.sh as a node of a Slurm job does, up to extracting the downloaded package.
 
@@ -279,6 +280,10 @@ def _run_slurm_install(
 
     resource_dir = tmp_path / "resource"
     resource_dir.mkdir()
+    fat_dir = tmp_path / "opt-trtllm-fat"
+    if fat and populate_fat_dir:
+        (fat_dir / "TensorRT-LLM" / "src").mkdir(parents=True)
+        (fat_dir / "trtllm_installed.txt").write_text(f"{ARTIFACT_PATH}\n", encoding="utf-8")
     cpp_artifact_path = ARTIFACT_PATH.rsplit("/", 1)[0] + "/cpp-tests-TensorRT-LLM.tar.gz"
     fetch_log = tmp_path / "fetch_calls.jsonl"
     env = {
@@ -298,6 +303,7 @@ def _run_slurm_install(
             "pytestCommand": "pytest",
             "cppTestTarArtifactPath": cpp_artifact_path if cpp_bundle else "",
             "SKIP_INSTALL": "1" if fat else "0",
+            "FAT_SQSH_DIR": str(fat_dir),
             "TEST_CPP_BUNDLE": "1" if cpp_bundle else "0",
             "TEST_RESOURCE_DIR": str(resource_dir),
             "INSTALL_STUB_LOG": str(tmp_path / "install_args.txt"),
@@ -371,8 +377,22 @@ def test_slurm_install_cpp_bundle_uses_existing_credentials(tmp_path: Path, fat:
     ]
     assert not run.netrc_at_extraction
     assert not run.netrc.exists()
-    if not fat:
+    if fat:
+        linked = run.archive.parent / "TensorRT-LLM"
+        assert linked.is_symlink()
+        assert linked.resolve() == (tmp_path / "opt-trtllm-fat" / "TensorRT-LLM").resolve()
+    else:
         assert "requirements-grpc-smg.txt" in (tmp_path / "install_args.txt").read_text()
+
+
+def test_slurm_install_fat_sqsh_falls_back_when_prebaked_tree_missing(tmp_path: Path) -> None:
+    run = _run_slurm_install(tmp_path, [0], fat=True, populate_fat_dir=False)
+    assert run.returncode == 42, run.output
+    assert "falling back to full install" in run.stdout
+    assert len(run.fetch_calls) == 1
+    assert run.fetch_calls[0]["args"][0] == ARTIFACT_PATH
+    assert not run.netrc_at_extraction
+    assert not run.netrc.exists()
 
 
 def test_slurm_install_missing_cpp_bundle_fails(tmp_path: Path) -> None:
@@ -1674,3 +1694,142 @@ def test_fat_build_inline_forwards_pip_index_url_to_enroot_start(
         assert start_args[start_args.index("--env") + 1] == "PIP_INDEX_URL"
     else:
         assert "--env" not in start_args
+
+
+def test_slurm_run_canonicalizes_fat_sqsh_symlink_rootdir(tmp_path: Path) -> None:
+    """When fat_sqsh links resourcePathNode/TensorRT-LLM, slurm_run.sh canonicalizes --rootdir."""
+    slurm_run = REPO_ROOT / "jenkins" / "scripts" / "slurm_run.sh"
+    real_src = tmp_path / "opt-trtllm-fat" / "TensorRT-LLM" / "src"
+    (real_src / "tensorrt_llm" / "llmapi").mkdir(parents=True)
+    (real_src / "tensorrt_llm" / "llmapi" / "trtllm-llmapi-launch").write_text("#!/bin/bash\n")
+    (real_src / "tests" / "integration" / "defs").mkdir(parents=True)
+    (real_src / "jenkins" / "scripts").mkdir(parents=True)
+    (real_src / "jenkins" / "scripts" / "slurm_env_setup.sh").write_text(
+        "slurm_setup_runtime_env() { export LD_LIBRARY_PATH=/tmp/lib; }\n"
+    )
+    (real_src / "jenkins" / "scripts" / "run_tests.py").write_text("import sys; sys.exit(0)\n")
+    (real_src / "tests" / "test_common").mkdir(parents=True)
+    (real_src / "tests" / "test_common" / "s3_output.py").write_text("import sys; sys.exit(0)\n")
+
+    resource_dir = tmp_path / "resource"
+    resource_dir.mkdir()
+    (resource_dir / "TensorRT-LLM").symlink_to(real_src.parent)
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    run_copy = workspace / f"{JOB_PREFIX}slurm_run.sh"
+    shutil.copy(slurm_run, run_copy)
+    (workspace / f"{JOB_PREFIX}slurm_install.sh").write_text("slurm_install_setup() { :; }\n")
+    (workspace / ".coveragerc").write_text("")
+    test_list = workspace / "l0_a100.txt"
+    test_list.write_text("")
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    capture_log = tmp_path / "run_tests_argv.json"
+    _write_executable(bin_dir / "pip3", f'#!/bin/bash\necho "Location: {tmp_path}/site"\n')
+    _write_executable(
+        bin_dir / "python3",
+        f"#!{sys.executable}\n"
+        "import json, os, sys\n"
+        'if sys.argv[1].endswith("run_tests.py"):\n'
+        '    with open(os.environ["TEST_CAPTURE_LOG"], "w", encoding="utf-8") as fp:\n'
+        '        json.dump({"argv": sys.argv[1:], "cwd": os.getcwd()}, fp)\n'
+        "sys.exit(0)\n",
+    )
+
+    symlink_src = str(resource_dir / "TensorRT-LLM" / "src")
+    env = {k: v for k, v in os.environ.items() if k != "BASH_ENV" and not k.startswith("SLURM_")}
+    env.update(
+        {
+            "PATH": os.pathsep.join((str(bin_dir), env.get("PATH", os.defpath))),
+            "HOME": str(tmp_path),
+            "SLURM_PROCID": "0",
+            "SLURM_JOB_NUM_NODES": "1",
+            "SLURM_NTASKS": "1",
+            "resourcePathNode": str(resource_dir),
+            "jobWorkspace": str(workspace),
+            "stageName": "DGX_A100-PyTorch-1",
+            "useRunTests": "true",
+            "testListPathNode": str(test_list),
+            "testSplits": "1",
+            "testGroup": "1",
+            "coverageConfigFile": str(workspace / ".coveragerc"),
+            "pytestCommand": (
+                f"LLM_ROOT={symlink_src} pytest --rootdir {symlink_src}/tests/integration/defs"
+            ),
+            "TEST_CAPTURE_LOG": str(capture_log),
+        }
+    )
+    proc = subprocess.run(
+        ["bash", str(run_copy)], env=env, capture_output=True, text=True, timeout=60
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    captured = json.loads(capture_log.read_text(encoding="utf-8"))
+    real_src_str = str(real_src.resolve())
+    assert captured["cwd"] == f"{real_src_str}/tests/integration/defs"
+    argv = captured["argv"]
+    assert argv[argv.index("--working-dir") + 1] == f"{real_src_str}/tests/integration/defs"
+    base_cmd = argv[argv.index("--pytest-base-cmd") + 1]
+    assert f"--rootdir {real_src_str}/tests/integration/defs" in base_cmd
+    assert f"LLM_ROOT={real_src_str}" in base_cmd
+    assert symlink_src not in base_cmd
+
+
+@pytest.mark.parametrize(
+    ("num_nodes", "net_devices", "expect_override"),
+    (
+        ("1", "mlx5_1:1,mlx5_2:1", True),
+        ("2", "mlx5_1:1,mlx5_2:1", False),
+        ("1", "ens300np0", False),
+    ),
+    ids=("single-node-ib", "multi-node-ib", "single-node-eth"),
+)
+def test_slurm_env_setup_overrides_single_node_ib_ucx(
+    tmp_path: Path, num_nodes: str, net_devices: str, expect_override: bool
+) -> None:
+    site_dir = tmp_path / "site"
+    (site_dir / "tensorrt_llm" / "libs").mkdir(parents=True)
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    _write_executable(bin_dir / "pip3", f'#!/bin/bash\necho "Location: {site_dir}"\n')
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.startswith(("UCX_", "SLURM_")) and k != "LD_LIBRARY_PATH"
+    }
+    env.update(
+        {
+            "PATH": os.pathsep.join((str(bin_dir), env.get("PATH", os.defpath))),
+            "SLURM_JOB_NUM_NODES": num_nodes,
+            "UCX_TLS": "all",
+            "UCX_NET_DEVICES": net_devices,
+            "UCX_IB_TRAFFIC_CLASS": "41",
+        }
+    )
+    env_setup = REPO_ROOT / "jenkins" / "scripts" / "slurm_env_setup.sh"
+    proc = subprocess.run(
+        [
+            "bash",
+            "-euo",
+            "pipefail",
+            "-c",
+            f'source "{env_setup}" && slurm_setup_runtime_env >/dev/null '
+            '&& printf "UCX_TLS=%s\\nUCX_NET_DEVICES=%s\\nUCX_IB_TRAFFIC_CLASS=%s\\n" '
+            '"${UCX_TLS:-}" "${UCX_NET_DEVICES:-}" "${UCX_IB_TRAFFIC_CLASS:-}"',
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert proc.returncode == 0, proc.stderr
+    vals = dict(line.split("=", 1) for line in proc.stdout.strip().splitlines())
+    if expect_override:
+        assert vals["UCX_TLS"] == "sm,self,cuda_copy,cuda_ipc,tcp"
+        assert vals["UCX_NET_DEVICES"] == "lo"
+        assert vals["UCX_IB_TRAFFIC_CLASS"] == ""
+    else:
+        assert vals["UCX_TLS"] == "all"
+        assert vals["UCX_NET_DEVICES"] == net_devices
+        assert vals["UCX_IB_TRAFFIC_CLASS"] == "41"
