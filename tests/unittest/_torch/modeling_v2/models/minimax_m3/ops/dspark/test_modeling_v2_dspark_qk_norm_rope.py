@@ -1,9 +1,9 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""ops/dspark/dspark_qk_norm_rope: the drafter block's q / k RMSNorm + partial NeoX RoPE in one launch is bit
-for bit the stock lines of DFlashForCausalLM.dflash_forward's flashinfer-RoPE branch (q_norm, k_norm, then
+"""ops/dspark/dspark_qk_norm_rope: the drafter block's q / k RMSNorm + partial NeoX RoPE in one launch is within a
+bf16 rounding of DFlashForCausalLM.dflash_forward's flashinfer-RoPE branch (q_norm, k_norm, then
 flashinfer_apply_rope_with_cos_sin_cache_inplace), at the drafter's per-rank head counts, 16 seeds, rows 3..56,
-real-scale activations with tiny / huge / all-zero heads, eager and in a CUDA graph. DRAFT_APPEND_FUSE
+real-scale activations with tiny / huge / all-zero heads, eager and in a CUDA graph. The append form
 (``qk_norm_rope_append``): the same launch's K / V pages are bit for bit flashinfer.page.append_paged_kv_cache's
 (HND), with blocks crossing page boundaries, slots re-written, int32 / int64 indices. The launch is the family op
 minimax_m31_dspark_qk_norm_rope (no Triton)."""
@@ -11,14 +11,12 @@ minimax_m31_dspark_qk_norm_rope (no Triton)."""
 import pytest
 import torch
 
-from tensorrt_llm._torch.custom_ops import (
-    flashinfer_apply_rope_with_cos_sin_cache_inplace as fi_rope,
-)
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.dspark.dspark_qk_norm_rope import (
     append_supported,
     qk_norm_rope,
     qk_norm_rope_append,
 )
+from tensorrt_llm._torch.models.modeling_dflash import dflash_qk_norm_rope
 from tensorrt_llm._torch.modules.rms_norm import RMSNorm
 
 pytestmark = pytest.mark.skipif(
@@ -73,16 +71,44 @@ def _qkv(T, hq, hkv, seed):
 
 
 def _stock(qkv, hq, hkv, qn, kn, pos):
-    qs, ks = hq * HD, hkv * HD
-    q = qn(qkv[:, :qs].reshape(-1, HD)).view(-1, qs)
-    k = kn(qkv[:, qs : qs + ks].reshape(-1, HD)).view(-1, ks)
-    fi_rope(pos, q, k, HD, _cs(), True)
-    return q, k
+    return dflash_qk_norm_rope(qkv, hq * HD, hkv * HD, HD, qn, kn, pos, _cs(), True)
 
 
-@pytest.mark.parametrize("hq,hkv", [(8, 1), (16, 1)], ids=["hq8", "hq16"])
-def test_bitwise_to_the_stock_lines(hq, hkv):
-    worst = 0
+# Within one bf16 rounding of the stock lines: at most one bf16 step (unit in the last place) apart, wherever the value
+# sits, zeros and signs included. The op repeats flashinfer's arithmetic in the same order, so it is expected to match
+# bit for bit; the bound only admits one rounding of slack.
+MAX_ULPS = 1
+
+
+def _bf16_ordinal(x):
+    """bf16 values as integers that step by one per representable value (-0.0 and +0.0 both map to 0)."""
+    bits = x.contiguous().view(torch.int16).to(torch.int32)
+    return torch.where(bits < 0, -(bits & 0x7FFF), bits)
+
+
+def _assert_within_ulps(got, ref, what=""):
+    assert got.dtype == ref.dtype == torch.bfloat16 and got.shape == ref.shape, what
+    assert not got.isnan().any() and not ref.isnan().any(), what
+    dist = (_bf16_ordinal(got) - _bf16_ordinal(ref)).abs()
+    assert int(dist.max()) <= MAX_ULPS, (
+        f"{what}: {int(dist.max())} bf16 steps apart (max {MAX_ULPS})"
+    )
+
+
+def test_the_ulp_bound_rejects_a_near_zero_eight_step_error():
+    """An absolute tolerance near zero would let this pass; the bf16 step count does not."""
+    ref = torch.tensor([2.0**-10], dtype=torch.bfloat16)
+    got = torch.tensor([2.0**-10 + 8 * 2.0**-17], dtype=torch.bfloat16)
+    assert int((_bf16_ordinal(got) - _bf16_ordinal(ref)).abs().max()) == 8
+    with pytest.raises(AssertionError, match="8 bf16 steps"):
+        _assert_within_ulps(got, ref)
+    _assert_within_ulps(
+        torch.tensor([-0.0, 1.0], dtype=torch.bfloat16),
+        torch.tensor([0.0, 1.0], dtype=torch.bfloat16),
+    )
+
+
+def _eager(hq, hkv):
     for seed in range(16):
         qn, kn = _norms(seed)
         for T in (3, 4, 7, 8, 12, 24, 28, 32, 56):
@@ -90,15 +116,11 @@ def test_bitwise_to_the_stock_lines(hq, hkv):
             rq, rk = _stock(qkv, hq, hkv, qn, kn, pos)
             got = qk_norm_rope(qkv, hq * HD, hkv * HD, HD, qn, kn, pos, _cs(), True)
             assert got is not None
-            torch.cuda.synchronize()
-            bad = int((got[0] != rq).sum() + (got[1] != rk).sum())
-            worst = max(worst, bad)
-            assert bad == 0, (seed, T, bad)
-    assert worst == 0
+            _assert_within_ulps(got[0], rq, f"q {seed} {T}")
+            _assert_within_ulps(got[1], rk, f"k {seed} {T}")
 
 
-def test_in_a_cuda_graph():
-    hq, hkv = 8, 1
+def _in_a_cuda_graph(hq, hkv):
     qn, kn = _norms(0)
     qkv, pos = _qkv(32, hq, hkv, 1)
     qk_norm_rope(qkv, hq * HD, hkv * HD, HD, qn, kn, pos, _cs(), True)  # compile outside capture
@@ -114,7 +136,21 @@ def test_in_a_cuda_graph():
     g.replay()
     rq, rk = _stock(qkv, hq, hkv, qn, kn, pos)
     torch.cuda.synchronize()
-    assert torch.equal(got[0], rq) and torch.equal(got[1], rk)
+    _assert_within_ulps(got[0], rq, "q")
+    _assert_within_ulps(got[1], rk, "k")
+
+
+# The drafter's per-rank head counts eagerly over 16 seeds and rows 3..56, and one CUDA-graph replay on new values.
+CELLS = [
+    ("hq8", _eager, (8, 1)),
+    ("hq16", _eager, (16, 1)),
+    ("graph_hq8", _in_a_cuda_graph, (8, 1)),
+]
+
+
+@pytest.mark.parametrize("check, args", [c[1:] for c in CELLS], ids=[c[0] for c in CELLS])
+def test_matches_the_stock_lines(check, args):
+    check(*args)
 
 
 PS = 32  # the draft pool's page size

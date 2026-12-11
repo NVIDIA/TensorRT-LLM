@@ -42,6 +42,21 @@ _GENERATION_CONFIG_SAMPLING_FIELDS = frozenset(
         "top_p",
     }
 )
+# The request-supplied fields recorded on SamplingParams: those the generation
+# config can fill in, plus fields an external serving engine request carries.
+_RECORDED_REQUEST_FIELDS = _GENERATION_CONFIG_SAMPLING_FIELDS | frozenset(
+    {
+        "beam_search_diversity_rate",
+        "frequency_penalty",
+        "logprobs_mode",
+        "presence_penalty",
+        "prompt_ignore_length",
+        "seed",
+        "top_p_decay",
+        "top_p_min",
+        "top_p_reset_ids",
+    }
+)
 
 
 def validate_thinking_token_budget(value: Optional[Union[int, float, bool]]) -> Optional[int]:
@@ -386,6 +401,15 @@ class SamplingParams:
     # request-provided. Serving adapters set this to preserve which fields were
     # explicitly present before they materialize their protocol defaults.
     _request_provided_fields: Optional[frozenset[str]] = field(default=None, init=False, repr=False)
+    # Token ids appended to stop_token_ids from model config/generation_config EOS
+    # defaults during _setup(), so transports with capability-gated stop sequences
+    # can distinguish model-default extra EOS tokens from user-supplied stop_token_ids.
+    _model_eos_stop_token_ids: frozenset[int] = field(
+        default_factory=frozenset, init=False, repr=False
+    )
+    # Whether return_perf_metrics was enabled only by LLM.args.return_perf_metrics
+    # (rather than requested explicitly on this SamplingParams instance).
+    _return_perf_metrics_from_llm_args: bool = field(default=False, init=False, repr=False)
 
     def __post_init__(self):
         if self.pad_id is None:
@@ -494,8 +518,8 @@ class SamplingParams:
             raise ValueError("logprobs_simple_format is not supported with beam search")
 
     def _set_request_provided_fields(self, field_names: Iterable[str]) -> None:
-        """Record sampler fields explicitly supplied by a serving request."""
-        self._request_provided_fields = frozenset(field_names) & _GENERATION_CONFIG_SAMPLING_FIELDS
+        """Record which sampler fields a serving request explicitly supplied."""
+        self._request_provided_fields = frozenset(field_names) & _RECORDED_REQUEST_FIELDS
 
     def _apply_generation_config_defaults(self, generation_config: Mapping[str, Any]) -> None:
         """Apply compatible model defaults without overriding request values."""
@@ -667,9 +691,15 @@ class SamplingParams:
     def _add_stop_token_ids(self, token_ids) -> None:
         """Append the ids that are neither end_id nor stop tokens yet, to a copy of the list."""
         stop_token_ids = list(self.stop_token_ids or [])
+        added_model_eos: list[int] = []
         for token_id in token_ids:
             if token_id != self.end_id and token_id not in stop_token_ids:
                 stop_token_ids.append(token_id)
+                added_model_eos.append(int(token_id))
+        if added_model_eos:
+            self._model_eos_stop_token_ids = self._model_eos_stop_token_ids | frozenset(
+                added_model_eos
+            )
         self.stop_token_ids = stop_token_ids or None
 
     def _setup_word_ids(self, tokenizer, add_special_tokens: bool = False) -> None:
@@ -775,10 +805,14 @@ class SamplingParams:
 
         config_kwargs["return_log_probs"] = self.logprobs is not None
         if self.prompt_logprobs is not None and not self.return_context_logits:
-            logger.info(
+            # Once per process: the serve route sets prompt_logprobs on every
+            # echoed completion request with logprobs (lm-eval sends tens of
+            # thousands).
+            logger.info_once(
                 "Since prompt_logprobs is requested but return_context_logits is False, "
                 "internally enabling context logits for prompt logprobs computation. "
-                "context logits will be dropped after computation as the user didn't explicitly request them."
+                "context logits will be dropped after computation as the user didn't explicitly request them.",
+                key="prompt_logprobs_internal_context_logits",
             )
             # The context-output flag requests per-position predictions.
             # Python workers carry prompt-logprob options separately to

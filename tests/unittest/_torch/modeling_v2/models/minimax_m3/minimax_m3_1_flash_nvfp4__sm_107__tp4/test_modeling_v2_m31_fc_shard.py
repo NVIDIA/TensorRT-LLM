@@ -177,6 +177,26 @@ def test_a_non_applicable_fc_keeps_the_stock_path() -> None:
     assert shard is None and "do not apply" in why
 
 
+def test_an_fc_without_a_weight_still_joins_the_agreement(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A refused fc with no weight still issues the agreement all-gather, on the current device."""
+    if not torch.cuda.is_available():
+        pytest.skip("the agreement all-gather runs on a CUDA device")
+    monkeypatch.setattr(m31_fc_shard, "fc_shard_op", lambda: object())
+    monkeypatch.setattr(m31_fc_shard, "fc_cfg_check_op", lambda: object())
+    gathered = []
+
+    def fake_allgather(t: torch.Tensor, mapping: SimpleNamespace, dim: int) -> torch.Tensor:
+        gathered.append(t.clone())
+        return torch.cat([t] * TP, dim=dim)
+
+    monkeypatch.setattr(m31_fc_shard, "allgather", fake_allgather)
+    shard = m31_fc_shard.FcShard.build(torch.nn.Module(), _mapping(0))
+    assert shard is None
+    assert len(gathered) == 1
+    assert gathered[0].device == torch.device("cuda", torch.cuda.current_device())
+    assert gathered[0].tolist() == [0]
+
+
 def _probe(value: float) -> torch.Tensor:
     return torch.full((1, 2), value)
 

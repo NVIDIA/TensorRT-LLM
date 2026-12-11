@@ -72,6 +72,9 @@ def _bare_proxy():
     proxy = GenerationExecutorProxy.__new__(GenerationExecutorProxy)
     # Keeps the __del__ -> shutdown() path a no-op at GC time.
     proxy.workers_started = False
+    proxy.doing_shutdown = False
+    proxy._thinking_requests = {}
+    proxy._thinking_lock = threading.Lock()
     return proxy
 
 
@@ -90,6 +93,8 @@ def _pre_shutdown(proxy):
 def test_batching_is_opt_in(monkeypatch):
     monkeypatch.delenv("TRTLLM_PROXY_BATCH_REQUESTS", raising=False)
     assert _create_request_sender(_RecordingQueue(), queue.Queue()) is None
+    strict_sender = _create_request_sender(_RecordingQueue(), queue.Queue(), "strict")
+    assert strict_sender is not None and strict_sender._batch_limit == 1
     monkeypatch.setenv("TRTLLM_PROXY_BATCH_REQUESTS", "1")
     assert isinstance(_create_request_sender(_RecordingQueue(), queue.Queue()), _RequestSender)
 
@@ -203,7 +208,12 @@ def test_pre_shutdown_flushes_batched_requests_before_the_sentinel():
     assert not shutdown.is_alive()
     proxy.workers_started = False
     # The sender thread wrote everything, the sentinel included.
-    assert request_queue.messages == [_payloads("first"), _payloads("queued"), None]
+    first, queued, sentinel = request_queue.messages
+    assert [[pickle.loads(m) for m in batch] for batch in (first, queued)] == [
+        ["first"],
+        ["queued"],
+    ]
+    assert sentinel is None
     assert request_queue.writer != shutdown.ident
 
 
@@ -643,6 +653,10 @@ def test_proxy_decode_suppresses_perf_metrics_when_disabled_but_anchors_time_bre
     assert tb["ctx_gpu_sample_time"] == pytest.approx(0.2)
 
 
+def _fail_frontend_postproc_startup(_proxy: GenerationExecutorProxy, _config: object) -> None:
+    raise ValueError("frontend postprocessing startup failed")
+
+
 def test_proxy_early_shutdown_cleans_ipc_dir_and_wire_session_state(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -653,10 +667,13 @@ def test_proxy_early_shutdown_cleans_ipc_dir_and_wire_session_state(
     from tensorrt_llm.executor.utils import PostprocWorkerConfig
     from tensorrt_llm.llmapi.engine_client import zmq_wire
 
-    # 1. Partially initialized proxy (strict mode + postproc workers raises in __init__).
+    # 1. Fail frontend postprocessing startup after wire state is initialized.
     monkeypatch.setenv("TLLM_ENGINE_PROTO_MODE", "strict")
+    monkeypatch.setattr(
+        GenerationExecutorProxy, "_configure_frontend_postproc", _fail_frontend_postproc_startup
+    )
     proxy = GenerationExecutorProxy.__new__(GenerationExecutorProxy)
-    with pytest.raises(ValueError, match="strict"):
+    with pytest.raises(ValueError, match="frontend postprocessing startup failed"):
         GenerationExecutorProxy.__init__(
             proxy,
             worker_kwargs={},
@@ -926,9 +943,12 @@ def test_proxy_init_early_failure_gc_finalizes_without_unraisable_exception(
         orig_shutdown(self)
 
     monkeypatch.setattr(GenerationExecutorProxy, "shutdown", _spy_shutdown)
+    monkeypatch.setattr(
+        GenerationExecutorProxy, "_configure_frontend_postproc", _fail_frontend_postproc_startup
+    )
 
     def _construct_and_fail() -> None:
-        with pytest.raises(ValueError, match="strict"):
+        with pytest.raises(ValueError, match="frontend postprocessing startup failed"):
             GenerationExecutorProxy(
                 worker_kwargs={},
                 postproc_worker_config=PostprocWorkerConfig(num_postprocess_workers=1),
