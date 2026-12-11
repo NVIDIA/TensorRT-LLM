@@ -21,11 +21,11 @@ draft stages are loaded by the engine's draft-model loader).
 
 import torch
 
-from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.flash_nvfp4__sm_103__dep2.ops.moe.cute_dsl_moe_nvfp4 import (
-    cute_dsl_moe_layout,
-)
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.engram.engram_table.table import (
     table_share_key,
+)
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.moe.cute_dsl_moe_nvfp4 import (
+    cute_dsl_moe_layout,
 )
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.moe.nvfp4_fc1_scale_fold import (
     fc1_global_scale,
