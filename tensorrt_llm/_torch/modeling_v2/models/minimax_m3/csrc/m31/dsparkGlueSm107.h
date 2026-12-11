@@ -66,6 +66,28 @@ cudaError_t invokeDsparkAdvancePar(int64_t const* slots, int64_t const* rows, vo
     int64_t* out, int64_t* rebase, int64_t n, int64_t width, int64_t tablesStride, int64_t readStride, int64_t maxCtx,
     int64_t dummySlot, int64_t page, int64_t blockSize, bool enablePdl, cudaStream_t stream);
 
+//! DSPARK_GLUE_CPP (ADV_ONE): invokeDsparkAdvance's outputs in one launch with the copy of invokeDsparkAdvancePar,
+//! grid (n, max(ceil(width / 512), 1)), 128 threads x 4 columns per CTA. Every CTA of request r computes the rebase
+//! from ctxLen[slot] as it was before the launch; the last CTA of r to arrive (atomic count in arrive[r]) stores the
+//! advanced ctxLen[slot] and resets arrive[r] to 0. arrive: int32 [>= n], all zero on entry (left zero on exit).
+//! Same values as invokeDsparkAdvance (a pure index copy). enablePdl: launched with programmatic stream
+//! serialization; griddepcontrol.wait (then launch_dependents) before the first dependent read. Graph-safe.
+cudaError_t invokeDsparkAdvanceOne(int64_t const* slots, int64_t const* rows, void const* nacc, bool naccIs64,
+    int64_t* ctxLen, int64_t const* counts, int64_t const* basePages, int32_t const* tables, int32_t* readView,
+    int64_t* out, int32_t* arrive, int64_t n, int64_t width, int64_t tablesStride, int64_t readStride, int64_t maxCtx,
+    int64_t dummySlot, int64_t page, int64_t blockSize, bool enablePdl, cudaStream_t stream);
+
+//! ADV_IDX: invokeDsparkAdvanceOne plus, in the same launch, invokeDsparkIndices' outputs for these n requests with
+//! numCtx = out and batchIdx = rows: seqlens / batchOut / after / lastLen [n], indptr [n + 1], append / qflat
+//! [n * qblock] (int32), qpos read at r * q0 + j * q1 (int32 or int64). Every value is the two launches' own; the
+//! first CTA of each request writes them (its first qblock threads the append / query positions).
+cudaError_t invokeDsparkAdvanceOneIdx(int64_t const* slots, int64_t const* rows, void const* nacc, bool naccIs64,
+    int64_t* ctxLen, int64_t const* counts, int64_t const* basePages, int32_t const* tables, int32_t* readView,
+    int64_t* out, int32_t* arrive, int64_t n, int64_t width, int64_t tablesStride, int64_t readStride, int64_t maxCtx,
+    int64_t dummySlot, int64_t page, int64_t blockSize, void const* qpos, bool qposIs64, int64_t q0, int64_t q1,
+    int32_t* seqlens, int32_t* batchOut, int32_t* after, int32_t* indptr, int32_t* lastLen, int32_t* append,
+    int32_t* qflat, int32_t qblock, int32_t pagesPerSlot, int32_t pageSize, bool enablePdl, cudaStream_t stream);
+
 //! DSPARK_GLUE_CPP: the DSpark / DFlash drafter block's q / k RMSNorm + partial NeoX RoPE in one launch (head_dim 128),
 //! bit for bit the Triton _qk_norm_rope_kernel it replaces (ops/dspark/dspark_qk_norm_rope.py, itself bit for
 //! bit flashinfer RMSNorm x2 + apply_rope_with_cos_sin_cache), with the optional paged HND K / V append
@@ -80,11 +102,14 @@ cudaError_t invokeDsparkAdvancePar(int64_t const* slots, int64_t const* rows, vo
 //! cachePageStride) at page kvi[kvp[bidx[t]] + apos[t] / ps], slot apos[t] % ps; idx64 bit j = the j-th index tensor
 //! (bidx, apos, kvi, kvp) is int64, else int32. Vector loads when every operand is aligned for them, else the same
 //! kernel's scalar-load instantiation (same bits). half must be a multiple of 4 in [4, 64]. T <= 0: nothing launched.
+//! DRAFT_KV_FP8: cacheFp8 = the cache holds FP8 E4M3 (1 byte per element, cachePageStride in elements): K / V are
+//! written as cvt.rn.satfinite.e4m3(float(bf16 value)) (scale 1.0); qFp8Out (nullable, [T, HQ * 128] bytes) also gets
+//! the q outputs rounded the same way. The bf16 qOut / kOut are written either way.
 cudaError_t invokeDsparkQkNormRope(__nv_bfloat16 const* qkv, int64_t qkvStride, int32_t const* pos, float const* cs,
     int64_t csStride, __nv_bfloat16 const* wq, __nv_bfloat16 const* wk, __nv_bfloat16* qOut, __nv_bfloat16* kOut,
-    float epsQ, float epsK, __nv_bfloat16* cache, int64_t cachePageStride, void const* bidx, void const* apos,
-    void const* kvi, void const* kvp, int32_t idx64, int64_t vCol, int32_t T, int32_t HQ, int32_t HKV, int32_t half,
-    int32_t ps, bool store, bool enablePdl, cudaStream_t stream);
+    float epsQ, float epsK, void* cache, int64_t cachePageStride, void const* bidx, void const* apos, void const* kvi,
+    void const* kvp, int32_t idx64, int64_t vCol, int32_t T, int32_t HQ, int32_t HKV, int32_t half, int32_t ps,
+    bool store, bool enablePdl, cudaStream_t stream, bool cacheFp8 = false, uint8_t* qFp8Out = nullptr);
 
 } // namespace minimaxM31
 } // namespace kernels

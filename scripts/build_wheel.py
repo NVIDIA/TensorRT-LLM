@@ -908,6 +908,43 @@ def install_modeling_v2_libs(mv2_build_dir: Path, lib_dir: Path,
             stale.unlink()
 
 
+# The MiniMax-M3.1 SM107 sparse-prefill modules (the family's csrc/msa_aot) are
+# prebuilt only: the MSA package's prefill_bf16x/jit.py loads them from
+# tensorrt_llm/libs/msa_fmha_sm100/prefill_bf16x and has no run-time build.
+MSA_PREFILL_BF16X_MODULES = tuple(
+    f"_fmha_sm100_prefill_attention_bf16x_e4m3x_{variant}shift0_fp16_107a.so"
+    for variant in ("", "persist_", "fp8p_", "fp8p_persist_"))
+
+
+def install_msa_prebuilt_modules(build_dir: Path, lib_dir: Path) -> None:
+    """Install the MSA modules built ahead of time (libs/msa_fmha_sm100).
+
+    A build that targets SM107 (msa_prefill_bf16x_prebuilt.txt, written at
+    configure time, reads ON) must carry every sparse-prefill module: a missing
+    one raises instead of shipping a wheel whose context path silently loses it.
+    """
+    msa_out = build_dir / "tensorrt_llm/modeling_v2/minimax_m3/msa_aot/msa_fmha_sm100"
+    marker = build_dir / "msa_prefill_bf16x_prebuilt.txt"
+    required = marker.is_file() and marker.read_text().strip() == "ON"
+    if required:
+        missing = [
+            name for name in MSA_PREFILL_BF16X_MODULES
+            if not (msa_out / "prefill_bf16x" / name).is_file()
+        ]
+        if missing:
+            raise FileNotFoundError(
+                "This build targets SM107 but the MiniMax-M3.1 sparse-prefill "
+                f"modules {missing} are missing from {msa_out / 'prefill_bf16x'}."
+            )
+    target = lib_dir / "msa_fmha_sm100"
+    if target.exists():
+        rmtree(target)
+    if msa_out.is_dir():
+        copytree(msa_out, target)
+        print(
+            f"Installed the MSA prebuilt modules from {msa_out} into {target}")
+
+
 def install_visual_gen_libs(vg_build_dir: Path, lib_dir: Path,
                             install_file) -> None:
     """Install every VisualGen library selected by this configure and its scope manifest."""
@@ -1464,6 +1501,7 @@ def main(*,
                      lib_dir / "libth_common.so")
         install_modeling_v2_libs(build_dir / "tensorrt_llm/modeling_v2",
                                  lib_dir, install_file)
+        install_msa_prebuilt_modules(build_dir, lib_dir)
         if os.path.exists(
                 build_dir /
                 "tensorrt_llm/executor/cache_transmission/ucx_utils/libtensorrt_llm_ucx_wrapper.so"

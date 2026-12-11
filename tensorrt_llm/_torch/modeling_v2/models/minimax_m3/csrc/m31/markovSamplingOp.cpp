@@ -23,6 +23,10 @@
 #include <c10/cuda/CUDAGuard.h>
 #include <torch/extension.h>
 
+#include <algorithm>
+#include <cstdlib>
+#include <vector>
+
 TRTLLM_MV2_NAMESPACE_BEGIN
 
 namespace torch_ext
@@ -89,7 +93,7 @@ void minimaxM31MarkovDraw(torch::Tensor const& logits, torch::Tensor& biased, to
     torch::Tensor& keys, torch::Tensor& indices, torch::Tensor& runMax, torch::Tensor& runSum, int64_t pos,
     int64_t numPos, int64_t offsetStep, int64_t paddingSlot, int64_t vocab, int64_t numChunks,
     std::optional<torch::Tensor> arrivals, std::optional<torch::Tensor> tokens, std::optional<torch::Tensor> w1,
-    std::optional<torch::Tensor> emb, bool pdl)
+    std::optional<torch::Tensor> emb, bool pdl, std::optional<torch::Tensor> packed)
 {
     checkChunks(vocab, numChunks, "minimax_m31_markov_draw");
     TORCH_CHECK(logits.scalar_type() == at::kBFloat16 || logits.scalar_type() == at::kFloat,
@@ -112,6 +116,11 @@ void minimaxM31MarkovDraw(torch::Tensor const& logits, torch::Tensor& biased, to
                 && w1->scalar_type() == bias.scalar_type() && emb->scalar_type() == bias.scalar_type()
                 && w1->stride(1) == 1 && emb->is_contiguous()),
         "minimax_m31_markov_draw: int32 arrivals / tokens; w1 / emb of the bias dtype");
+    TORCH_CHECK(!packed.has_value()
+            || (fused && packed->scalar_type() == at::kLong && packed->is_contiguous()
+                && packed->numel() >= logits.size(0) && packed->device() == logits.device()),
+        "minimax_m31_markov_draw: packed (the packed pick's winner words) needs the fused pick and a contiguous "
+        "int64 [>= gens] on the logits' device");
     mk::MarkovDrawArgs a{};
     a.logits = logits.data_ptr();
     a.logitsBf16 = logits.scalar_type() == at::kBFloat16;
@@ -141,6 +150,10 @@ void minimaxM31MarkovDraw(torch::Tensor const& logits, torch::Tensor& biased, to
         a.w1Stride = w1->stride(0);
         a.emb = emb->data_ptr();
         a.rank = w1->size(1);
+        if (packed.has_value())
+        {
+            a.packed = reinterpret_cast<unsigned long long*>(packed->data_ptr<int64_t>());
+        }
     }
     a.pdl = pdl;
     at::cuda::CUDAGuard const guard(logits.device());
@@ -190,7 +203,8 @@ TRTLLM_MV2_LIBRARY_FRAGMENT(m)
         "minimax_m31_markov_draw(Tensor logits, Tensor(a!) biased, Tensor bias, Tensor temps, Tensor seeds, Tensor "
         "offsets, Tensor slots, Tensor(b!) keys, Tensor(c!) indices, Tensor(d!) run_max, Tensor(e!) run_sum, int pos, "
         "int num_pos, int offset_step, int padding_slot, int vocab, int num_chunks, Tensor(f!)? arrivals=None, "
-        "Tensor(g!)? tokens=None, Tensor? w1=None, Tensor(h!)? emb=None, bool pdl=False) -> ()");
+        "Tensor(g!)? tokens=None, Tensor? w1=None, Tensor(h!)? emb=None, bool pdl=False, Tensor(i!)? packed=None) -> "
+        "()");
     m.def(
         "minimax_m31_markov_proposal(Tensor biased, Tensor temps, Tensor run_max, Tensor run_sum, Tensor slots, "
         "Tensor(a!) probs, int vocab, int num_chunks, int num_pos, bool pdl=False) -> ()");

@@ -5,6 +5,7 @@
 
 import dataclasses
 import os
+import pickle  # nosec B403
 import time
 from collections.abc import Iterator
 from typing import TYPE_CHECKING, Optional, cast
@@ -17,7 +18,8 @@ if TYPE_CHECKING:
 import numpy as np
 
 from tensorrt_llm._utils import nvtx_range
-from tensorrt_llm.bindings.executor import Request
+from tensorrt_llm.bindings.executor import Request, RequestType
+from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import CpType
 
 from ..distributed import Distributed
@@ -506,6 +508,43 @@ class RequestBroadcaster:
             # Every rank fails here at startup, rather than rank 0 alone mid-broadcast.
             _check_prompt_splice()
         self.prompts_to_owners = prompts_to_owners
+        # Slim broadcast (bcast_slim): the payload exchange of an executor
+        # where every rank agreed to it, and whether this rank (rank 0)
+        # broadcasts headers.
+        self.slim = None
+        self._slim_root = False
+
+    def enable_slim(self, exchange) -> None:
+        """Arm the slim broadcast (every rank, once all ranks agreed): rank 0
+        broadcasts routing headers, every rank delivers their payloads after
+        routing."""
+        self.slim = exchange
+        self._slim_root = self.dist.rank == 0
+
+    def _root_payload(self, new_requests: list["RequestQueueItem"]) -> list["RequestQueueItem"]:
+        """Rank 0: the queue items to broadcast; routing headers in place of
+        generation-only requests in slim mode."""
+        if self._slim_root and new_requests:
+            try:
+                items, _ = self.slim.make_headers(
+                    new_requests, RequestType.REQUEST_TYPE_GENERATION_ONLY
+                )
+                return items
+            except (
+                pickle.PicklingError,
+                AttributeError,
+                TypeError,
+                ValueError,
+                RuntimeError,
+            ) as exc:
+                # The full broadcast then succeeds or fails as it would
+                # without the slim mode.
+                self.slim.num_fallbacks += 1
+                logger.warning(
+                    f"BCAST_SLIM: broadcasting full requests this iteration "
+                    f"({type(exc).__name__}: {exc})"
+                )
+        return new_requests
 
     def broadcast(
         self,
@@ -545,7 +584,7 @@ class RequestBroadcaster:
 
         if self.dist.rank == 0:
             # Preserve the original envelopes on rank 0.
-            self._broadcast_requests(new_requests)
+            self._broadcast_requests(self._root_payload(new_requests))
         else:
             with self.hang_detector.pause():
                 new_requests = self._broadcast_requests(new_requests)

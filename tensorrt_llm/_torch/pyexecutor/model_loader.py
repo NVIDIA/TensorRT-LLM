@@ -278,10 +278,13 @@ def validate_and_set_kv_cache_quant(model_config: ModelConfig,
                              and not pyt_kv_cache_dtype.startswith("mixed_"))
     if (effective_kv_cache_quant in (QuantAlgo.NVFP4, QuantAlgo.NVFP4.value)
             and not supports_fp4_mla_attention(model_config)
-            and not getattr(getattr(model_config, "modeling_v2_target", None),
-                            "supports_nvfp4_kv_cache", False)
-            and not uses_minimax_m3_msa and not uses_dsa_nvfp4_latent
-            and torch.cuda.is_available() and get_sm_version() == 107):
+            # MiniMax-M3 sparse attention decodes NVFP4 KV with its own kernels.
+            and getattr(model_config.sparse_attention_config, "algorithm",
+                        None) != "minimax_m3" and
+            not getattr(getattr(model_config, "modeling_v2_target", None),
+                        "supports_nvfp4_kv_cache", False) and
+            not uses_minimax_m3_msa and not uses_dsa_nvfp4_latent and
+            torch.cuda.is_available() and get_sm_version() == 107):
         if pyt_kv_cache_dtype.startswith("mixed_"):
             raise ValueError(
                 f'kv_cache_config.dtype="{pyt_kv_cache_dtype}" keeps the history '

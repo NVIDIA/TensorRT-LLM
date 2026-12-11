@@ -34,6 +34,7 @@
 # Row r belongs to request r // (K+1) at block offset r % (K+1); it is accepted when that offset < num_accepted.
 # Masked rows still write (zeros) at their clamped column, as the stock fixed-size write does.
 
+import functools
 from typing import Dict, Optional, Sequence, Tuple, Union
 
 import torch
@@ -49,6 +50,17 @@ from tensorrt_llm._torch.modeling_v2.models.minimax_m3.native import family_ops
 _CPP_OFF = m31_disabled("DSPARK_CTX_STORE_CPP")
 _OP = "minimax_m31_dspark_ctx_store"
 _logged: set = set()
+
+
+def context_kv_gemm(draft_model, projected, weight, bias):
+    """precompute_context_kv's fused K/V GEMM: the drafter's ``_context_kv_gemm`` output when it takes the call
+    (modeling_dflash.context_kv_gemm), else ``F.linear``."""
+    hook = getattr(draft_model, "_context_kv_gemm", None)
+    if hook is not None:
+        out = hook(projected)
+        if out is not None:
+            return out
+    return F.linear(projected, weight, bias)
 
 
 def _cpp_op():
@@ -90,6 +102,18 @@ def fold_k_norm_weight(enabled: bool = True) -> bool:
     return _fold_w[0]
 
 
+_norm_in_store = [False]  # K_NORM_FOLD (see fold_k_norm_in_store)
+
+
+def fold_k_norm_in_store(enabled: bool = True) -> bool:
+    """Run the K contiguous copy + k_norm (torch F.rms_norm, no weight) inside the store kernel (two launches fewer
+    per call) when the build's op takes ``k_norm_eps`` and head_dim is 128: the kernel reads the raw K slot of the GEMM
+    output and reproduces F.rms_norm's reduction order (bitwise). Off by default; process-wide; returns whether it is
+    on."""
+    _norm_in_store[0] = bool(enabled) and _op_has_arg(_OP, "k_norm_eps")
+    return _norm_in_store[0]
+
+
 # Per-layer cache lists (the bound draft pool) -> their int64 address array, built once outside capture.
 _PTR_ARRAYS: Dict[Tuple[int, ...], torch.Tensor] = {}
 
@@ -125,10 +149,11 @@ def _rotary_dim(draft_model, hd: int) -> int:
     return rot
 
 
-def ctx_store_supported(draft_model, kv_buf) -> bool:
+def ctx_store_supported(draft_model, kv_buf, allow_fp8: bool = False) -> bool:
     """Whether this drafter's context store is one the kernel reproduces: GQA K and V into a bf16 HND paged cache,
     stacked per-layer k_norm, NeoX RoPE over the leading rotary dims (whole or partial head) from the fp32 cos/sin
-    cache, head_dim a power of two."""
+    cache, head_dim a power of two. ``allow_fp8``: an FP8 E4M3 cache too (DRAFT_KV_FP8; the kernel rounds each bf16
+    value at the store), for callers that pass the op's cache_fp8 flag."""
     first = kv_buf if isinstance(kv_buf, torch.Tensor) else kv_buf[0]
     layer_shape = first.shape[1:] if isinstance(kv_buf, torch.Tensor) else first.shape
     hd = getattr(draft_model, "_head_dim", 0)
@@ -139,7 +164,7 @@ def ctx_store_supported(draft_model, kv_buf) -> bool:
         and getattr(draft_model, "_num_kv_heads", 0) >= 1
         and hd >= 16
         and hd & (hd - 1) == 0
-        and first.dtype == torch.bfloat16
+        and (first.dtype == torch.bfloat16 or (allow_fp8 and first.dtype == torch.float8_e4m3fn))
         and len(layer_shape) == 5
         and layer_shape[1] == 2
         and layer_shape[2] == draft_model._num_kv_heads
@@ -149,6 +174,34 @@ def ctx_store_supported(draft_model, kv_buf) -> bool:
         )
         and _rotary_dim(draft_model, hd) > 0
         and _cpp_op() is not None
+    )
+
+
+_FP8_STORE_LOGGED = []
+
+
+@functools.lru_cache(maxsize=None)
+def _op_has_arg(op_name: str, arg: str) -> bool:
+    """Whether this build's ``<op_name>`` schema has ``arg`` (an older build keeps the stock path for FP8)."""
+    op = getattr(family_ops(), op_name, None)
+    if op is None:
+        return False
+    try:
+        return any(a.name == arg for a in op.default._schema.arguments)
+    except (AttributeError, RuntimeError):
+        return False
+
+
+def _log_fp8_store() -> None:
+    """DRAFT_KV_FP8 engagement of the fused store: one line per process (host side)."""
+    if _FP8_STORE_LOGGED or torch.cuda.is_current_stream_capturing():
+        return
+    _FP8_STORE_LOGGED.append(True)
+    from tensorrt_llm.logger import logger
+
+    rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
+    logger.info(
+        f"[DRAFT_KV_FP8] taken on rank {rank}: fused drafter ctx store writes the FP8 E4M3 pool"
     )
 
 
@@ -172,8 +225,13 @@ def fused_ctx_store(
     ``request_rows`` / ``num_accepted`` are per request, ``positions`` / ``cols`` per row. With ``cols`` None the kernel
     derives each row's column from its position as the stock path does: clamped to the request's pages on a bound pool
     (``capacity_counts``: pages per block-table row, int64) or to ``max_col`` on the private arena."""
-    if not ctx_store_supported(draft_model, kv_buf):
+    if not ctx_store_supported(draft_model, kv_buf, allow_fp8=True):
         return False
+    first0 = kv_buf if isinstance(kv_buf, torch.Tensor) else kv_buf[0]
+    if first0.dtype == torch.float8_e4m3fn and not _op_has_arg(_OP, "cache_fp8"):
+        return (
+            False  # DRAFT_KV_FP8 on a build whose op predates the FP8 store: the stock path writes
+        )
     if cols is None and (
         (capacity_counts is None) == (max_col is None)
         or (capacity_counts is not None and capacity_counts.dtype != torch.int64)
@@ -203,7 +261,7 @@ def fused_ctx_store(
         projected = ph.to(weight.dtype)
     elif projected.dtype != weight.dtype:
         projected = projected.to(weight.dtype)
-    kv_flat = F.linear(projected, weight, draft_model._fused_kv_bias)
+    kv_flat = context_kv_gemm(draft_model, projected, weight, draft_model._fused_kv_bias)
     n = kv_flat.shape[0]
     if n == 0:
         return True
@@ -212,21 +270,36 @@ def fused_ctx_store(
         draft_model._num_kv_heads,
         draft_model._head_dim,
     )
-    # precompute_context_kv's k_norm, unchanged: contiguous K, F.rms_norm, the stacked weight multiply.
-    k = kv_flat.view(n, num_layers, 2, nkv, hd)[:, :, 0].contiguous()
-    k = F.rms_norm(k, (hd,), eps=draft_model._k_norm_eps)
+    # precompute_context_kv's k_norm, unchanged: contiguous K, F.rms_norm, the stacked weight multiply (K_NORM_FOLD:
+    # the copy and the norm run in the store kernel, bit for bit, on bf16 K of head_dim 128). The in-kernel norm never
+    # reads ``k``, so it also needs the in-kernel weight multiply: without the weight fold the stock path runs.
     w = draft_model._k_norm_stacked
-    fold = (
+    fold_w = (
         _fold_w[0]
-        and k.dtype == torch.bfloat16
         and w.dtype == torch.bfloat16
         and w.is_contiguous()
         and w.numel() == num_layers * hd
-        and w.device == k.device
+        and w.device == kv_flat.device
     )
+    norm_in_store = (
+        _norm_in_store[0]
+        and fold_w
+        and hd == 128
+        and kv_flat.dtype == torch.bfloat16
+        and kv_flat.stride(-1) == 1
+    )
+    if norm_in_store:
+        k = kv_flat
+    else:
+        k = kv_flat.view(n, num_layers, 2, nkv, hd)[:, :, 0].contiguous()
+        k = F.rms_norm(k, (hd,), eps=draft_model._k_norm_eps)
+    fold = fold_w and k.dtype == torch.bfloat16
     if not fold:
         k = k * w.view(1, num_layers, 1, hd)
     first = kv_buf if isinstance(kv_buf, torch.Tensor) else kv_buf[0]
+    cache_fp8 = first.dtype == torch.float8_e4m3fn
+    if cache_fp8:
+        _log_fp8_store()
     cos_sin = draft_model._get_cos_sin_cache()
     positions = positions.contiguous()
     family_ops().minimax_m31_dspark_ctx_store(
@@ -252,5 +325,9 @@ def fused_ctx_store(
         cols is None,
         capacity_counts is not None,
         fold,
+        *(
+            (True,) if cache_fp8 else ()
+        ),  # cache_fp8: passed only for an FP8 pool (the bf16 call is unchanged)
+        **({"k_norm_eps": float(draft_model._k_norm_eps)} if norm_in_store else {}),
     )
     return True

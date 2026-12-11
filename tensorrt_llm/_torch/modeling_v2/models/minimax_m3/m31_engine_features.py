@@ -27,6 +27,12 @@ M31_ENGINE_FEATURES = dict(
     ctx_srpt_aging=True,
     ctx_oop_retry_gate=True,
     kv_cache_gil_fast_path=True,
+    # The sampler's top-p renorm in FlashInfer's deterministic mode: every rank that samples on its own gets
+    # bit-identical probabilities, which the fused verify override needs.
+    top_p_renorm_deterministic=True,
+    # ADP-ONE: the attention-DP host exchanges folded into fewer collectives per step (engaged only on attention DP,
+    # when every rank requests it).
+    adp_one=True,
 )
 
 #: The disaggregated generation workers' features (the TP2, TP4 and TP8 targets): the windowed draft pool's sizing and

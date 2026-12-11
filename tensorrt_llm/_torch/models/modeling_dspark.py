@@ -5724,7 +5724,7 @@ class MLADSparkForCausalLM(_DSparkHeadMixin, DFlashForCausalLM):
             c_rope,
             # .t() WITHOUT .contiguous(): the kernel wants (max_blocks, B) with dim 0
             # stride-1. contiguous() gives stride (B, 1) and it raises "Expected
-            # strides[leading_dim] == 1, but got B" for B > 1 (probe job 3005553).
+            # strides[leading_dim] == 1, but got B" for B > 1.
             fixup.page_tables_i32.t(),
             fixup.seq_lens_i32,
             out.permute(2, 3, 1, 0),

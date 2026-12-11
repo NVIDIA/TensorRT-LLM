@@ -71,6 +71,15 @@ struct DsparkCtxStoreParams
     bool colFromPos;
     bool bound; // colFromPos on a bound pool (else the private arena's maxCol)
     bool foldW;
+    // DRAFT_KV_FP8: the cache holds FP8 E4M3 (1 byte per element; cacheStrideLayer still in elements). Each stored
+    // value is the bf16 result above rounded cvt.rn.satfinite.e4m3 (scale 1.0).
+    bool cacheFp8;
+    // K_NORM_FOLD (headDim 128): kIn is not read; k = bf16_rn(f32(K) * rstd), K = the kv GEMM's K slot of the row
+    // (kv[r, (l * 2) * NKV + h]) and rstd its torch F.rms_norm one (sum of squares in the vendored quack kernel's
+    // order: 16 threads x 8 contiguous values, then an xor butterfly 8, 4, 2, 1; rsqrt.approx(sum / 128 + kNormEps)):
+    // the stock K contiguous copy + F.rms_norm, bit for bit, in this launch.
+    bool normK;
+    float kNormEps;
 };
 
 //! One warp per (row, layer, kv head), PDL-aware (griddepcontrol.wait at entry, dependents released right after it).

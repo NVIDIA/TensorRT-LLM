@@ -148,3 +148,59 @@ def test_a_cuda_graph_replays_the_served_bytes():
         ("input", "residual", "q", "sf", "replicas"), (wx, wr, wq, wsf, wrep), (sx, sr, q, sf, rep)
     ):
         assert _same(want, got), name
+
+
+@pytest.mark.parametrize("rows", ROWS)
+def test_the_late_trigger_writes_the_same_bytes(rows):
+    """``late_trigger`` releases the PDL dependents after the last store: the early release's bytes, eager and
+    replayed from a CUDA graph."""
+    gen = torch.Generator(device="cuda").manual_seed(970 + rows)
+    w = _weight(gen)
+    x, r = _rows(rows, gen)
+    outs = []
+    for late in (False, True):
+        xx, rr = x.clone(), r.clone()
+        q, sf, _ = _bufs(rows, "mxfp8")
+        native.add_rmsnorm_mxfp8(xx, rr, w, EPS, q, sf, enable_pdl=True, late_trigger=late)
+        outs.append((xx, rr, q.clone(), sf.clone()))
+    xx, rr = x.clone(), r.clone()
+    q, sf, _ = _bufs(rows, "mxfp8")
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        native.add_rmsnorm_mxfp8(xx, rr, w, EPS, q, sf, enable_pdl=True, late_trigger=True)
+    xx.copy_(x)
+    rr.copy_(r)
+    graph.replay()
+    torch.cuda.synchronize()
+    outs.append((xx, rr, q, sf))
+    for got in outs[1:]:
+        for name, want, have in zip(("input", "residual", "q", "sf"), outs[0], got):
+            assert _same(want, have), name
+
+
+@pytest.mark.parametrize("rows", PLAIN_ROWS)
+@pytest.mark.parametrize("pdl", [True, False])
+def test_rmsnorm_mxfp8_is_flashinfer_rmsnorm_then_quantize(rows, pdl):
+    """The residual-less form writes FlashInfer's rmsnorm rows and mxfp8_quantize(rows, True)'s bytes, leaves its input
+    untouched, eager and replayed from a CUDA graph (late trigger)."""
+    gen = torch.Generator(device="cuda").manual_seed(4100 + rows)
+    w = _weight(gen)
+    x, _ = _rows(rows, gen)
+    assert native.takes_plain(x, w)
+    y = torch.ops.trtllm.flashinfer_rmsnorm(x, w, EPS)
+    q_ref, sf_ref = torch.ops.trtllm.mxfp8_quantize(y, True)
+    x0 = x.clone()
+    out = torch.empty_like(x)
+    q, sf, _ = _bufs(rows, "mxfp8")
+    native.rmsnorm_mxfp8(x, w, EPS, out, q, sf, enable_pdl=pdl)
+    torch.cuda.synchronize()
+    n = sf_ref.numel()
+    assert _same(out, y) and _same(q, q_ref) and _same(sf[:n], sf_ref.flatten()) and _same(x, x0)
+    out2 = torch.zeros_like(x)
+    q2, sf2, _ = _bufs(rows, "mxfp8")
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        native.rmsnorm_mxfp8(x, w, EPS, out2, q2, sf2, enable_pdl=pdl, late_trigger=True)
+    graph.replay()
+    torch.cuda.synchronize()
+    assert _same(out2, y) and _same(q2, q_ref) and _same(sf2[:n], sf_ref.flatten())

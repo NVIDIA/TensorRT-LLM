@@ -146,6 +146,34 @@ def test_norm_form_matches_stock(num_rows, case, enable_pdl):
     assert torch.equal(_bits(shared), _bits(expected_out))
 
 
+@pytest.mark.parametrize("num_rows", (1, 33, 80, 128))
+def test_norm_form_capture_stores_the_new_residual_and_changes_nothing_else(num_rows):
+    # DEP_TAIL_CAPTURE: the drafter's capture value (hidden_states + residual in BF16) is the new residual; the norm
+    # form stores it into the layer's column slice and writes no other byte of the buffer.
+    import tensorrt_llm._torch.custom_ops  # noqa: F401
+    from tensorrt_llm._torch.modeling_v2.models.minimax_m3.kernels.megamoe.megamoe_topk_reduce_tail import (  # noqa: E501
+        megamoe_topk_reduce_add_rmsnorm,
+    )
+
+    if not _norm_matches():
+        pytest.skip("FlashInfer does not run FusedAddRMSNormKernel with one CTA per row here")
+    plane, scores, shared, residual, weight = _inputs(num_rows, 4, 6144, "wide_range", num_rows)
+    expected_out = _stock_moe(plane, scores, shared)
+    expected_residual = residual.clone()
+    torch.ops.trtllm.flashinfer_fused_add_rmsnorm(expected_out, expected_residual, weight, EPS)
+    buffer = torch.full((num_rows + 5, 3 * 6144), -7.0, dtype=torch.bfloat16, device="cuda")
+    before = buffer.clone()
+    megamoe_topk_reduce_add_rmsnorm(
+        plane, scores, shared, residual, weight, EPS, enable_pdl=True, capture=(buffer, 6144)
+    )
+    torch.cuda.synchronize()
+    assert torch.equal(_bits(residual), _bits(expected_residual))
+    assert torch.equal(_bits(shared), _bits(expected_out))
+    assert torch.equal(_bits(buffer[:num_rows, 6144:12288]), _bits(expected_residual))
+    buffer[:num_rows, 6144:12288] = -7.0
+    assert torch.equal(_bits(buffer), _bits(before))
+
+
 # Widest first, so each narrower step's last scale tile still holds the previous step's rows.
 MXFP8_ROWS = (448, 192, 129, 88, 64, 8, 3, 1)
 

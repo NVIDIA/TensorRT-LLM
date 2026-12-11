@@ -202,6 +202,7 @@ class DecoderMetadata:
         self.spec_metadata.skip_greedy_rng_upload = self.runtime_hooks.skip_greedy_rng_upload
         self.spec_metadata.pack_rng_uploads = self.runtime_hooks.pack_spec_rng_uploads
         self.spec_metadata.skip_verify_row_gather = self.runtime_hooks.skip_verify_row_gather
+        self.spec_metadata.batch_map_changed_only = self.runtime_hooks.spec_batch_map_changed_only
         self.spec_metadata.tail_bookkeep = self.runtime_hooks.spec_tail_bookkeep
         # Per-model opt-ins: set on this model's metadata and spec worker, never process-wide.
         self.spec_metadata.context_onehot_index_fill = self.runtime_hooks.context_onehot_index_fill
@@ -211,6 +212,10 @@ class DecoderMetadata:
             )
             if enable is not None:
                 enable()
+        if self.runtime_hooks.spec_batch_map_changed_only:
+            logger.info(
+                "[M3 host] drafter batch_indices / batch_to_slot uploaded only when changed"
+            )
         if self.runtime_hooks.pack_spec_rng_uploads:
             logger.info(
                 "Sampled-step Philox uploads: written by the steady MTP stager on its steps, "

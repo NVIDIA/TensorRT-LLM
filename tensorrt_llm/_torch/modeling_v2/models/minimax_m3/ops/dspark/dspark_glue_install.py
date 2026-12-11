@@ -18,7 +18,8 @@
 #
 # The TP targets' prebuild set (the lean glue, the full-slot arena, the fused drafter glue: ctx K / V store, drafter
 # inputs, ctx advance (+ ADV_PAR), block-table refresh (+ its grid form), forward indices; the q / k norm + RoPE (+ the
-# K / V append form) and the draft KV-length rewind), installed through the in-tree DFlashWorker hooks. Every hook keeps
+# K / V append form), the draft KV-length rewind and the next step's input tokens (where the worker takes them),
+# installed through the in-tree DFlashWorker hooks. Every hook keeps
 # the stock lines for any layout its op does not reproduce, and every op here is CUDA C++ (or the existing CuTe DSL
 # rewind): without the op the catalog wrapper returns None and the stock torch lines run, never Triton. Each item is
 # bitwise to the stock lines, except the lean glue at draft lengths above 3 on the TP targets (see S10_MAX_DRAFT_LEN),
@@ -35,6 +36,8 @@ import os
 from typing import Callable, Dict, Optional
 
 import torch
+
+from tensorrt_llm.logger import logger
 
 from . import strict_accept as _strict_accept
 from .dspark_block_tables import enable_parallel_refresh, refresh_block_tables
@@ -56,6 +59,25 @@ def _env_disabled(item: str) -> bool:
     return os.environ.get(f"TRTLLM_M31_DISABLE_{item}", "").strip().lower() in _SET
 
 
+def replicated_embedding_rows(embed_tokens, mask_token_id, trained_mask_embedding):
+    """(table, mask row) of ``replicated_embedding_inputs`` for the embedding it takes, else None."""
+    from tensorrt_llm._torch.modules.embedding import Embedding
+
+    if (
+        type(embed_tokens) is not Embedding
+        or getattr(embed_tokens, "tp_size", 1) != 1
+        or getattr(embed_tokens, "padding_size", 0) != 0
+    ):
+        return None
+    table = embed_tokens.weight
+    if table.dim() != 2:
+        return None
+    mask_row = (
+        trained_mask_embedding if trained_mask_embedding is not None else table[int(mask_token_id)]
+    )
+    return table, mask_row
+
+
 def replicated_embedding_inputs(
     embed_tokens,
     accepted,
@@ -71,20 +93,10 @@ def replicated_embedding_inputs(
     """The fused drafter inputs for the in-tree ``Embedding`` when it is an exact gather of a replicated table: one rank
     (tp_size 1, the attention-DP form) and no padding. Its forward then masks an id outside [0, vocab) to +0, as the op
     does. None for any other embedding (a TP target passes its own wrapper): the stock path runs."""
-    from tensorrt_llm._torch.modules.embedding import Embedding
-
-    if (
-        type(embed_tokens) is not Embedding
-        or getattr(embed_tokens, "tp_size", 1) != 1
-        or getattr(embed_tokens, "padding_size", 0) != 0
-    ):
+    rows = replicated_embedding_rows(embed_tokens, mask_token_id, trained_mask_embedding)
+    if rows is None:
         return None
-    table = embed_tokens.weight
-    if table.dim() != 2:
-        return None
-    mask_row = (
-        trained_mask_embedding if trained_mask_embedding is not None else table[int(mask_token_id)]
-    )
+    table, mask_row = rows
     return _drafter_inputs(
         accepted,
         num_accepted,
@@ -113,6 +125,40 @@ class KvRewind:
         if not _strict_accept.is_compiled_kv_rewind(num_accepted, kv_lens):
             return None
         return _strict_accept.spec_kv_rewind(num_accepted, kv_lens, self.buf, nc, n)
+
+
+class NextNewTokens:
+    """The DFlash hook: the next step's input tokens (each request's last accepted token, then its drafts)
+    in one launch, or None (the stock index + concat) for operands or a variant it does not take."""
+
+    def __init__(self, device: torch.device, draft_len: int, prewait: bool = False):
+        self.prewait = bool(prewait)
+        _strict_accept.precompile_next_new_tokens(draft_len, device, prewait=self.prewait)
+        self.taken = set()
+
+    def __call__(self, accepted, num_accepted, batch_idx, next_draft):
+        if (
+            next_draft.dim() != 2
+            or accepted.dim() != 2
+            or next_draft.shape[0] != batch_idx.shape[0]
+            or not _strict_accept.supports_next_new_tokens(
+                accepted, num_accepted, batch_idx, next_draft
+            )
+            or not _strict_accept.is_compiled_next_new_tokens(
+                accepted, num_accepted, batch_idx, next_draft, self.prewait
+            )
+        ):
+            return None
+        key = tuple(next_draft.shape)
+        if key not in self.taken:
+            self.taken.add(key)
+            logger.info(
+                f"next-step input tokens taken: in one launch {key} "
+                f"(pre-wait {'on' if self.prewait else 'off'})"
+            )
+        return _strict_accept.spec_next_new_tokens(
+            accepted, num_accepted, batch_idx, next_draft, prewait=self.prewait
+        )
 
 
 def install_dspark_glue(
@@ -149,7 +195,9 @@ def install_dspark_glue(
     on["S10C_D"] = spec_worker.enable_fused_ctx_advance(
         pick(
             "DRAFTER_CTX_ADVANCE_FUSED",
-            functools.partial(advance_ctx_and_read_view, parallel=not disabled("ADV_PAR")),
+            functools.partial(
+                advance_ctx_and_read_view, parallel=not disabled("ADV_PAR"), one_launch=True
+            ),
         )
     )
     on["S10C_B"] = spec_worker.enable_fused_block_refresh(
@@ -176,6 +224,20 @@ def install_dspark_glue(
     ):
         rewind = KvRewind(device)
     on["N3A_KV"] = spec_worker.enable_fused_kv_rewind(rewind)
+    nnt = None
+    if (
+        device is not None
+        and int(draft_len) > 0
+        and hasattr(spec_worker, "enable_fused_next_new_tokens")
+        and not disabled("STRICT_ACCEPT_FUSED")
+    ):
+        # The hook runs after the step's drafter forward, so the verify's outputs (accepted tokens, their counts, the
+        # batch indices) are final when the kernel starts: the pre-wait form (bitwise the same copies) is safe.
+        nnt = NextNewTokens(device, int(draft_len), prewait=True)
+    on["N3A_NNT"] = bool(
+        hasattr(spec_worker, "enable_fused_next_new_tokens")
+        and spec_worker.enable_fused_next_new_tokens(nnt)
+    )
     return on
 
 

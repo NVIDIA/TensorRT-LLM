@@ -188,17 +188,18 @@ struct RowWorkspace
     unsigned pad2[2];
 };
 
-// Arrive at sync `si` and wait until all G CTAs of the row have arrived. The counter is never reset: each CTA adds
-// kThreads / G (G divides kThreads), so every launch adds exactly kThreads per sync it runs whatever its G (a row's
-// CTAs all take the same branch) and the counter is a multiple of kThreads between launches; the target is the next
-// one.
+// Arrive at sync `si` and wait until all G CTAs of the row have arrived. The counter is never reset: CTA c adds
+// kThreads / G, plus 1 when c < kThreads % G (any G in 1 .. kThreads), so every launch adds exactly kThreads per sync
+// it runs whatever its G (a row's CTAs all take the same branch) and the counter is a multiple of kThreads between
+// launches; the target is the next one (every CTA reads its old value below it, since the last add completes it).
 __device__ __forceinline__ void allArrive(RowWorkspace* w, int G, int si)
 {
     __threadfence();
     __syncthreads();
     if (threadIdx.x == 0)
     {
-        unsigned long long const step = static_cast<unsigned long long>(kThreads / G);
+        unsigned long long const step
+            = static_cast<unsigned long long>(kThreads / G + (static_cast<int>(blockIdx.x) < kThreads % G ? 1 : 0));
         unsigned long long const old = atomicAdd(&w->arrive[si], step);
         unsigned long long const target = (old / kThreads + 1) * kThreads;
         cuda::atomic_ref<unsigned long long, cuda::thread_scope_device> ref(w->arrive[si]);
@@ -454,7 +455,7 @@ __device__ __noinline__ void listPath(RowWorkspace* w, int par, int nL, unsigned
     }
 }
 
-template <bool kPdl, bool kCandList, bool kList, int kCopies, bool kChainPf>
+template <bool kPdl, bool kCandList, bool kList, int kCopies, bool kChainPf, bool kPf1>
 __global__ void __launch_bounds__(kThreads, 1)
     toppRenormDetV3Kernel(float const* __restrict__ probs, float* __restrict__ out, float const* topP, int d,
         RowWorkspace* ws, int* keptOut, float keepAllFrom, ToppRowStore const rs)
@@ -540,11 +541,23 @@ __global__ void __launch_bounds__(kThreads, 1)
         int const psb = pass == 0 ? 0 : fa::calcStartBit<float>(pass - 1);
         // Warp-uniform trip count: every lane runs the same iterations (masked), so the warp collectives are
         // full-warp.
+        // kPf1: the next iteration's float4 is loaded before this one's binning (two loads in flight per
+        // thread); the same values in the same order.
+        float4 vNext = (kPf1 && start4 < n4) ? in4[start4] : make_float4(0.f, 0.f, 0.f, 0.f);
         for (int j0 = start4 - lane; j0 < n4; j0 += stride4)
         {
             int const j = j0 + lane;
             bool const valid = j < n4;
-            float4 v = valid ? in4[j] : make_float4(0.f, 0.f, 0.f, 0.f);
+            float4 v;
+            if constexpr (kPf1)
+            {
+                v = vNext;
+                vNext = j + stride4 < n4 ? in4[j + stride4] : make_float4(0.f, 0.f, 0.f, 0.f);
+            }
+            else
+            {
+                v = valid ? in4[j] : make_float4(0.f, 0.f, 0.f, 0.f);
+            }
             float const e[4] = {v.x, v.y, v.z, v.w};
 #pragma unroll
             for (int k = 0; k < 4; ++k)
@@ -750,8 +763,10 @@ __global__ void __launch_bounds__(kThreads, 1)
     // Apply: the threshold, FlashInfer's per-thread chain sums (spread over the G CTAs), the cub block sum, then the
     // renorm write.
     float const thr = keepAll ? -INFINITY : fa::twiddleOut<float>(kbits, false);
-    int const cpc = kThreads / G; // chains per CTA
-    int const c0 = cta * cpc;
+    // Chains per CTA: CTA c owns chains [c x kThreads / G, (c + 1) x kThreads / G) (uneven when G does not divide
+    // kThreads); a chain's sum is the same ascending-k fp32 adds whichever CTA owns it.
+    int const c0 = cta * kThreads / G;
+    int const cpc = (cta + 1) * kThreads / G - c0;
     int const kTile = (kSmemBytes / 4) / cpc;
     int const kTotal = (d + kThreads - 1) / kThreads;
     float* stage = reinterpret_cast<float*>(smem);
@@ -929,11 +944,11 @@ bool chainPrefetchOn(bool allowed)
     return sm107[device % 64];
 }
 
-template <bool kPdl, bool kCandList, bool kList, int kCopies, bool kChainPf>
+template <bool kPdl, bool kCandList, bool kList, int kCopies, bool kChainPf, bool kPf1>
 cudaError_t launchV3Kernel(cudaLaunchConfig_t& cfg, float const* probs, float* out, float const* topP, int d,
     toppv3::RowWorkspace* ws, int* keptOut, float keepAllFrom, ToppRowStore const& rs)
 {
-    auto* kernel = toppv3::toppRenormDetV3Kernel<kPdl, kCandList, kList, kCopies, kChainPf>;
+    auto* kernel = toppv3::toppRenormDetV3Kernel<kPdl, kCandList, kList, kCopies, kChainPf, kPf1>;
     static cudaError_t const attrErr = cudaFuncSetAttribute(
         kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(toppv3::dynSmemBytes<kCopies>()));
     if (attrErr != cudaSuccess)
@@ -948,10 +963,11 @@ template <bool kPdl, bool kCandList, bool kList, int kCopies>
 cudaError_t launchV3(cudaLaunchConfig_t& cfg, float const* probs, float* out, float const* topP, int d,
     toppv3::RowWorkspace* ws, int* keptOut, float keepAllFrom, ToppRowStore const& rs, bool chainPf)
 {
-    return chainPrefetchOn(chainPf)
-        ? launchV3Kernel<kPdl, kCandList, kList, kCopies, true>(cfg, probs, out, topP, d, ws, keptOut, keepAllFrom, rs)
-        : launchV3Kernel<kPdl, kCandList, kList, kCopies, false>(
-            cfg, probs, out, topP, d, ws, keptOut, keepAllFrom, rs);
+    // With the chain prefetch the radix passes also load one float4 ahead (kPf1): the same values in the same order.
+    return chainPrefetchOn(chainPf) ? launchV3Kernel<kPdl, kCandList, kList, kCopies, true, true>(
+               cfg, probs, out, topP, d, ws, keptOut, keepAllFrom, rs)
+                                    : launchV3Kernel<kPdl, kCandList, kList, kCopies, false, false>(
+                                        cfg, probs, out, topP, d, ws, keptOut, keepAllFrom, rs);
 }
 
 template <bool kPdl, bool kCandList>
@@ -985,7 +1001,7 @@ cudaError_t invokeToppRenormDetV3Impl(float const* probs, float* out, float cons
     {
         return cudaSuccess;
     }
-    if (ctasPerRow < 1 || ctasPerRow > kThreads || kThreads % ctasPerRow != 0 || d % 4 != 0)
+    if (ctasPerRow < 1 || ctasPerRow > kThreads || d % 4 != 0)
     {
         return cudaErrorInvalidValue;
     }

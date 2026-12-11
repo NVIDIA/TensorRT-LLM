@@ -35,7 +35,7 @@ from ..llm_request import (
     get_draft_token_length,
     rewind_context_after_cache_drop,
 )
-from . import ctx_decoder_batch
+from . import adp_decode_defer, ctx_decoder_batch
 from .prefix_wait_planner import PrefixWaitPlanner
 from .scheduler import (
     RemoteTailPhase,
@@ -265,6 +265,8 @@ class KVCacheV2Scheduler(RequestScheduler):
     _lockstep_remote_managers: tuple = ()
 
     _ctx_decoder_held = False
+    # A failed context prepare preempts on a context worker (set in __init__).
+    _ctx_prepare_preempt = False
     # Holds since take_decision_counters (see RequestScheduler.take_decision_counters).
     _num_gen_init_cap_holds = 0
     _num_gen_init_transfer_budget_holds = 0
@@ -371,6 +373,12 @@ class KVCacheV2Scheduler(RequestScheduler):
             and not enable_recompute_pause
             and not (isinstance(pp_size, int) and pp_size > 1)
         )
+        # A context-only request whose prepare_context fails for want of pages (a first chunk
+        # that cannot claim its prefix, or a started one that cannot resume) takes the same
+        # escape as a failed resize: preempt_for_pages, context-only victim. Without it a
+        # context worker whose slots all wait in prepare never preempts and holds its pages
+        # forever.
+        self._ctx_prepare_preempt = self._ctx_only_preempt
         # Context request ids scheduled in the last two passes. The overlap
         # executor schedules a pass while the previous pass's batch may still run
         # on the GPU (a batch that cannot queue under attention DP does not run
@@ -565,6 +573,14 @@ class KVCacheV2Scheduler(RequestScheduler):
         self._store_probes: dict[int, Optional[int]] = {}
         # The local depth each store probe was measured from, which the lease touch re-probes from.
         self._store_probe_local_end: dict[int, int] = {}
+        # Early admission: a first chunk whose prefix the KV connector loads asynchronously is
+        # parked as soon as its pages are allocated (KVCacheManagerV2.
+        # park_for_async_connector_load) and charged no batch slot, token budget or prefix
+        # contribution, so the pass keeps filling the step with work that is ready to compute.
+        # The parked request keeps its pages and re-enters when its load lands. Whether it
+        # applies is resolved on the first context pass (None until then), once the connector's
+        # mode is final; see _resolve_early_admission.
+        self._early_admission: Optional[bool] = None
         # Lease renewal for the stored prefixes of waiting first-chunk requests (opt-in: the
         # constructor argument; TLLM_STORE_LEASE_TOUCH=1 / 0 turns it on / off either way).
         self._lease_touch: Optional[_StoreLeaseTouch] = (
@@ -631,6 +647,12 @@ class KVCacheV2Scheduler(RequestScheduler):
 
         # Registered by PyExecutor; see set_async_transfer_manager.
         self._async_transfer_manager = None
+        # Resident decode seats (resident_decode.ResidentDecodePolicy); see
+        # set_resident_decode_policy.
+        self._resident_decode = None
+        # Generation requests held out of this pass by the attention-DP decode
+        # deferral (adp_decode_defer); set per schedule_request.
+        self._decode_hold_ids: frozenset = frozenset()
         self._retiring_gen_receives_probe: Callable[[], bool] = lambda: False
         # Registered by PyExecutor; see set_disagg_transfer_admission_controller.
         self._disagg_transfer_controller = None
@@ -651,6 +673,14 @@ class KVCacheV2Scheduler(RequestScheduler):
         self._ctx_decoder_held = False
         self._oop_gate_enabled = _env_switch("TRTLLM_CTX_OOP_RETRY_GATE", bool(ctx_oop_retry_gate))
         self._oop_gate_init()
+
+    def set_resident_decode_policy(self, policy) -> None:
+        """Cap generation requests per step and order them by the policy's seats.
+
+        Generation requests beyond ``policy.forward_cap`` stay resident (KV and
+        sequence slot kept) and are not scheduled this step.
+        """
+        self._resident_decode = policy
 
     def _resolve_ctx_request_chunk_cap(self, raw: str) -> Optional[int]:
         try:
@@ -905,20 +935,45 @@ class KVCacheV2Scheduler(RequestScheduler):
             self._advance_ctx_srpt_clock(active_requests)
         if self._ctx_only_preempt:
             self._track_launched_context(active_requests)
+        resident_candidates = None
+        if self._resident_decode is not None:
+            active_requests, resident_candidates = self._resident_decode_order(
+                active_requests, inflight_request_ids
+            )
+        decode_defer = adp_decode_defer.active_policy()
+        if decode_defer is not None:
+            self._decode_hold_ids = frozenset(
+                decode_defer.select(
+                    [
+                        req
+                        for req in active_requests
+                        if self._is_generation_candidate(req, inflight_request_ids)
+                        and getattr(req, "is_attention_dp_dummy", False) is not True
+                    ],
+                    live_ids={req.py_request_id for req in active_requests},
+                )
+            )
         # Main scheduling loop
-        (
-            scheduled_encoder,
-            scheduled_ctx,
-            scheduled_gen,
-            evicted,
-            recompute_paused,
-            disagg_candidates,
-            has_chunking,
-        ) = self._schedule_loop(
-            active_requests, inflight_request_ids, transfer_held_requests=held_requests
-        )
+        try:
+            (
+                scheduled_encoder,
+                scheduled_ctx,
+                scheduled_gen,
+                evicted,
+                recompute_paused,
+                disagg_candidates,
+                has_chunking,
+            ) = self._schedule_loop(
+                active_requests, inflight_request_ids, transfer_held_requests=held_requests
+            )
+        finally:
+            self._decode_hold_ids = frozenset()
         # One that failed in this pass, e.g. in an eviction WRITE that the C++ retried past it, before the batch runs.
         self._raise_if_lockstep_remote_level_failed()
+        if resident_candidates is not None:
+            self._resident_decode.finish_pass(
+                resident_candidates, {r.py_request_id for r in scheduled_gen}
+            )
         if self._ctx_only_preempt:
             self._ctx_scheduled_prev = self._ctx_scheduled_last
             self._ctx_scheduled_last = frozenset(r.py_request_id for r in scheduled_ctx)
@@ -1037,6 +1092,41 @@ class KVCacheV2Scheduler(RequestScheduler):
                 # Keep transfer admission and terminal PEFT accounting alive.
                 eligible.append(req)
         return eligible
+
+    # ---- Resident decode seats ----
+
+    def _is_generation_candidate(self, req: LlmRequest, inflight_request_ids: set[int]) -> bool:
+        """Whether phase 1 would try to schedule ``req`` as a generation step."""
+        if req.request_id in inflight_request_ids:
+            return False
+        state = req.state_value
+        if state in (
+            self._disagg_gen_init_state_value,
+            self._context_init_state_value,
+            self._encoder_init_state_value,
+        ):
+            return False
+        return self._no_schedule_until_state_value <= state < self._no_schedule_after_state_value
+
+    def _resident_decode_order(
+        self, active_requests: RequestList, inflight_request_ids: set[int]
+    ) -> tuple[RequestList, RequestList]:
+        """Reorder the generation candidates in place of their own list positions.
+
+        Every other request keeps its position, so context, transfer and
+        completion handling see the same order as without the policy.
+        """
+        requests = list(active_requests)
+        positions = [
+            i
+            for i, req in enumerate(requests)
+            if self._is_generation_candidate(req, inflight_request_ids)
+        ]
+        candidates = [requests[i] for i in positions]
+        ordered = self._resident_decode.order(candidates, (req.py_request_id for req in requests))
+        for i, req in zip(positions, ordered):
+            requests[i] = req
+        return requests, ordered
 
     # ---- Main scheduling loop ----
 
@@ -1253,6 +1343,23 @@ class KVCacheV2Scheduler(RequestScheduler):
                     self._clear_request_runtime_state(req)
                     req_it += 1
                     continue
+                if (
+                    self._resident_decode is not None
+                    and len(scheduled_gen) >= self._resident_decode.forward_cap
+                ):
+                    # Resident beyond the forward cap: keeps its KV and slot and
+                    # resumes from its host tokens when it runs again.
+                    if getattr(req, "py_batch_idx", None) is not None:
+                        self._clear_request_runtime_state(req)
+                    req_it += 1
+                    continue
+                if self._decode_hold_ids and req.py_request_id in self._decode_hold_ids:
+                    # Held out of this step by the decode deferral: the same
+                    # resident path, it runs on a later step from its host tokens.
+                    if getattr(req, "py_batch_idx", None) is not None:
+                        self._clear_request_runtime_state(req)
+                    req_it += 1
+                    continue
                 peft_pages = budget.peft_pages_needed(req)
                 if peft_pages is None:
                     break
@@ -1342,6 +1449,10 @@ class KVCacheV2Scheduler(RequestScheduler):
         )
         if self._oop_gate_track:
             self._oop_gate_begin_phase2(pending_ctx)
+        early_admission = self._early_admission
+        if early_admission is None and pending_ctx:
+            early_admission = self._resolve_early_admission()
+        num_parked = 0
         # A deferral behind an in-flight contributor leaves nothing on any of
         # the scheduled lists, so the deadlock detector below would read the
         # iteration as a stall even though the contributor is running. Deferring
@@ -1560,6 +1671,16 @@ class KVCacheV2Scheduler(RequestScheduler):
                             eligible_left += 1
                         ctx_requests.append(req)
                         continue
+                    if (
+                        early_admission
+                        and remote_mode is None
+                        and self._early_parks_after_store_probe(req)
+                        and self.kv_cache_manager.park_for_async_connector_load(req)
+                    ):
+                        # Pages (and completion headroom) stay held; no slot, tokens or prefix
+                        # contribution is spent, so the scan goes on for work ready to compute.
+                        num_parked += 1
+                        continue
                     has_chunking = has_chunking or chunking_flag
                     scheduled_ctx.append(req)
                     if self._prefix_wait_planner is not None:
@@ -1604,6 +1725,7 @@ class KVCacheV2Scheduler(RequestScheduler):
             or evicted
             or recompute_paused
             or deferred_behind_contributor
+            or num_parked
             # A decoder-batching hold defers a request by one pass on purpose.
             or self._ctx_decoder_held
         )
@@ -2474,14 +2596,24 @@ class KVCacheV2Scheduler(RequestScheduler):
     def _preempt_for_resume(
         self, req: LlmRequest, preempt_for_pages: Callable[[LlmRequest], bool]
     ) -> bool:
-        """Free GPU pages for a suspended mid-prefill request that could not resume.
+        """Free GPU pages for a context request whose prepare_context failed.
 
         Under helix, bringing a suspended request's pages back can fail once
         newer requests have taken the GPU pages, for example after its pages
         moved to a tier below GPU. Like a failed resize, give up a newer
         started request so the older one is not left waiting behind it.
+
+        On a context worker (see _ctx_prepare_preempt) a context-only request
+        whose prepare fails, first chunk or not, preempts too: otherwise every
+        slot can wait in prepare while the started requests keep their pages.
         """
+        if self._ctx_prepare_preempt and self._is_ctx_prepare_preempt_request(req):
+            return preempt_for_pages(req)
         return self.has_cp_helix and not req.is_first_context_chunk and preempt_for_pages(req)
+
+    def _is_ctx_prepare_preempt_request(self, req: LlmRequest) -> bool:
+        """Whether a prepare failure of *req* may preempt (context-only requests only)."""
+        return getattr(req, "is_context_only_request", False) is True
 
     def _try_schedule_context_chunked(
         self,
@@ -2515,8 +2647,8 @@ class KVCacheV2Scheduler(RequestScheduler):
             logger.debug(f"prepare_context failed for chunked context request {req.py_request_id}")
             if self._preempt_for_resume(req, preempt_for_pages):
                 return ScheduleAction.STOP, 0, False
-            # A first chunk never preempts here (_preempt_for_resume needs a started
-            # request), so the retry gate replays this failure as a plain SKIP.
+            # Off a context worker a first chunk never preempts here (_preempt_for_resume
+            # needs a started request), so the retry gate replays this failure as a plain SKIP.
             self._oop_gate_fail_kind = "prepare"
             self._oop_gate_fail_chunk = 0
             return ScheduleAction.SKIP, 0, False
@@ -4090,9 +4222,17 @@ class KVCacheV2Scheduler(RequestScheduler):
             reason = "guard"
         if reason is not None:
             return None
-        if kind_rec == "alloc" and preempt_for_pages(req):
-            # An attempt reaches the out-of-pages branch and preempts the same victim; it ends
-            # the pass and the next pass attempts for real.
+        if (
+            kind_rec == "alloc"
+            or (
+                kind_rec == "prepare"
+                and self._ctx_prepare_preempt
+                and self._is_ctx_prepare_preempt_request(req)
+            )
+        ) and preempt_for_pages(req):
+            # An attempt reaches the out-of-pages (or, on a context worker, the failed prepare)
+            # branch and preempts the same victim; it ends the pass and the next pass attempts
+            # for real.
             self._oop_gate_sig_cache = None
             del self._oop_gate_fail[rid]
             return ScheduleAction.STOP

@@ -181,8 +181,7 @@ def _pop_bool_config_option(config: dict[str, Any], key: str) -> bool:
 
 
 def is_non_default_or_required(param_name, value, explicit_cli_keys):
-    """
-    Check if a parameter should be explicitly included in llm_args.
+    """Check if a parameter should be explicitly included in llm_args.
 
     Returns True if parameter is either:
     1. Always required (core params that must be present), OR
@@ -2927,7 +2926,6 @@ def disaggregated(
     report_addr: Optional[str],
 ):
     """Running server in disaggregated mode"""
-
     set_usage_context(_telemetry_config.UsageContext.DISAGGREGATED.value)
     logger.set_level(log_level)
     set_prometheus_multiproc_dir()
@@ -3568,7 +3566,6 @@ def _shared_draft_kv_default(server_configs, blocker: Optional[str]) -> str:
 def disaggregated_mpi_worker(config_file: Optional[str], log_level: str,
                              telemetry: bool):
     """Launching disaggregated MPI worker"""
-
     _command_telemetry.apply_disaggregated_telemetry_config(
         config_file,
         telemetry=telemetry,

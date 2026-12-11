@@ -328,8 +328,9 @@ def test_validate_and_set_kv_cache_quant_sm107_downgrade_propagates_to_quant_con
 ) -> None:
     """The SM107 NVFP4->FP8 decision must reach per-layer QuantConfigs too,
     otherwise a mixed-precision checkpoint and the KV pool (sized from the
-    global config) disagree. MiniMax-M3 MSA keeps NVFP4, which its hybrid
-    cache serves on SM107; every other configuration falls back to FP8."""
+    global config) disagree. MiniMax-M3 sparse attention (MSA or triton) keeps
+    NVFP4, which its hybrid cache serves on SM107; every other configuration
+    falls back to FP8."""
     _mock_sm107(monkeypatch)
     model_config = _make_mixed_precision_model_config()
     if implementation is not None:
@@ -341,7 +342,9 @@ def test_validate_and_set_kv_cache_quant_sm107_downgrade_propagates_to_quant_con
         for layer_quant_config in model_config.quant_config_dict.values():
             layer_quant_config.kv_cache_quant_algo = QuantAlgo.NVFP4
     validate_and_set_kv_cache_quant(model_config, requested_dtype)
-    expected = QuantAlgo.NVFP4 if implementation == "msa" else QuantAlgo.FP8
+    # MiniMax-M3 keeps NVFP4 KV on SM107 for either sparse-attention implementation (NVFP4 KV is mandatory for
+    # M3.1); a configuration without MiniMax-M3 sparse attention still falls back to FP8.
+    expected = QuantAlgo.NVFP4 if implementation in ("msa", "triton") else QuantAlgo.FP8
     assert model_config.quant_config.kv_cache_quant_algo == expected
     for layer_quant_config in model_config.quant_config_dict.values():
         assert layer_quant_config.kv_cache_quant_algo == expected

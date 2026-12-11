@@ -16,6 +16,9 @@ l0_cpu:
   tests:
   - unittest/_torch/sampler
   - unittest/_torch/modeling_v2/models/minimax_m3/test_collective_launcher_cleanup.py
+  # MiniMax-M3.1-Flash: engine opt-ins and the small-M MXFP8 GEMM plan.
+  - unittest/_torch/modeling_v2/models/minimax_m3/test_m31_engine_opt_ins.py
+  - unittest/_torch/modeling_v2/models/minimax_m3/ops/gemm/test_m31_mxfp8_small_m.py
   # MiniMax-M3.1-Flash Rubin tp2ctx target: its device-free (cpu_only) tests.
   - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_1_flash_nvfp4__sm_107__tp2ctx
   - disaggregated/test_aiperf_gate.py::test_fires_on_error_storm

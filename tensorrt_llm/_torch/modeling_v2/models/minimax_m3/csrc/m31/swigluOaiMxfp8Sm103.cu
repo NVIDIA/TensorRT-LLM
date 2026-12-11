@@ -161,6 +161,123 @@ __global__ void swigluOaiMxfp8RowsKernel(uint4 const* __restrict__ x, uint64_t* 
 #endif
 }
 
+//! SWIGLU_MXFP8_WIDE: the pipelined form for half widths past one CTA of 8-column threads (d > 8192, e.g. the dense
+//! MLP at d 12288). A CTA of colThreads / kIters threads covers a row in kIters column chunks: thread t owns the
+//! 8-column chunks t, t + blockDim.x, ..., so each chunk is the colIdx of the one-row kernel and runs the rows form's
+//! statements with that colIdx. blockDim.x is a multiple of 4 and so is every chunk boundary, so the 4 lanes of one
+//! K32 scale are the same 4 lanes of a warp as in the one-row kernel (lanes 4k..4k+3, all in or all out of a chunk).
+//! Rows are visited CTA c: c, c + gridDim.x, ..., the loads of the next kRows rows issued before the current rows'
+//! math. Only which thread computes a chunk changes: every output byte is the one-row
+//! kernel's at that row and chunk.
+template <bool kWriteH, int kRows, int kIters>
+__global__ void swigluOaiMxfp8WideKernel(uint4 const* __restrict__ x, uint64_t* __restrict__ qOut, uint32_t* sfOut,
+    uint4* __restrict__ hOut, int rows, int d)
+{
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+    static constexpr int kThreadsPerSf = 32 / tensorrt_llm::kernels::CVT_ELTS_PER_THREAD;
+    int const colThreads = d / tensorrt_llm::kernels::CVT_ELTS_PER_THREAD;
+    int const stride = gridDim.x;
+    int const step = stride * kRows;
+    std::optional<int> const batchIdx = 0;
+    std::optional<int> const numRows = rows;
+
+    cudaGridDependencySynchronize();
+
+    uint4 gate[kRows][kIters] = {};
+    uint4 up[kRows][kIters] = {};
+    auto load = [&](int base, uint4(&g)[kRows][kIters], uint4(&u)[kRows][kIters])
+    {
+#pragma unroll
+        for (int i = 0; i < kRows; ++i)
+        {
+            int const row = base + i * stride;
+            if (row < rows)
+            {
+                int64_t const xRow = static_cast<int64_t>(row) * 2 * colThreads;
+#pragma unroll
+                for (int j = 0; j < kIters; ++j)
+                {
+                    int const col = threadIdx.x + j * blockDim.x;
+                    g[i][j] = x[xRow + col];
+                    u[i][j] = x[xRow + colThreads + col];
+                }
+            }
+        }
+    };
+    load(blockIdx.x, gate, up);
+    for (int base = blockIdx.x; base < rows; base += step)
+    {
+        uint4 nextGate[kRows][kIters] = {};
+        uint4 nextUp[kRows][kIters] = {};
+        if (base + step < rows)
+        {
+            load(base + step, nextGate, nextUp);
+        }
+#pragma unroll
+        for (int i = 0; i < kRows; ++i)
+        {
+            int const row = base + i * stride;
+            if (row >= rows)
+            {
+                break;
+            }
+#pragma unroll
+            for (int j = 0; j < kIters; ++j)
+            {
+                // swigluOaiMxfp8RowsKernel's statements for one row at colIdx.
+                int const colIdx = static_cast<int>(threadIdx.x + j * blockDim.x);
+                uint4 h;
+                h.x = swigluOaiBf16x2(gate[i][j].x, up[i][j].x);
+                h.y = swigluOaiBf16x2(gate[i][j].y, up[i][j].y);
+                h.z = swigluOaiBf16x2(gate[i][j].z, up[i][j].z);
+                h.w = swigluOaiBf16x2(gate[i][j].w, up[i][j].w);
+                int64_t const outIdx = static_cast<int64_t>(row) * colThreads + colIdx;
+                if constexpr (kWriteH)
+                {
+                    hOut[outIdx] = h;
+                }
+                tensorrt_llm::kernels::PackedVec<__nv_bfloat16> quantIn;
+                *reinterpret_cast<uint4*>(&quantIn) = h;
+                auto sf = tensorrt_llm::kernels::cvt_quant_get_sf_out_offset<uint32_t, kThreadsPerSf>(
+                    batchIdx, row, colIdx, numRows, d / 32, sfOut, QuantizationSFLayout::SWIZZLED);
+                qOut[outIdx] = tensorrt_llm::kernels::cvt_warp_fp16_to_mxfp8<__nv_bfloat16, 32>(quantIn, sf);
+            }
+        }
+#pragma unroll
+        for (int i = 0; i < kRows; ++i)
+        {
+#pragma unroll
+            for (int j = 0; j < kIters; ++j)
+            {
+                gate[i][j] = nextGate[i][j];
+                up[i][j] = nextUp[i][j];
+            }
+        }
+    }
+    int const paddedRows = (rows + 127) / 128 * 128;
+    for (int padRow = rows + blockIdx.x; padRow < paddedRows; padRow += gridDim.x)
+    {
+#pragma unroll
+        for (int j = 0; j < kIters; ++j)
+        {
+            auto sf = tensorrt_llm::kernels::cvt_quant_get_sf_out_offset<uint32_t, kThreadsPerSf>(batchIdx, padRow,
+                static_cast<int>(threadIdx.x + j * blockDim.x), numRows, d / 32, sfOut, QuantizationSFLayout::SWIZZLED);
+            tensorrt_llm::kernels::cvt_store_replicated_sf<1>(sf, 0x00);
+        }
+    }
+    __threadfence();
+    __syncthreads();
+    cudaTriggerProgrammaticLaunchCompletion();
+#endif
+}
+
+//! SWIGLU_MXFP8_WIDE limits: the widest half width taken, and the column chunks per thread tried in order (the first
+//! of 2, 3, 4, 6 that leaves a whole number of warps of at most kSwigluWideMaxThreads threads).
+constexpr int64_t kSwigluWideMaxD = 32768;
+constexpr int kSwigluWideMaxThreads = 1024;
+//! Rows per batch by default (one batch in flight while the next loads; two exceed the register file at 512+ threads).
+constexpr int kSwigluWideRows = 1;
+
 //! The rows form engages from this many rows (below it the one-row launch already has every row in flight).
 constexpr int64_t kSwigluRowsMinRows = 1024;
 
@@ -285,18 +402,100 @@ cudaError_t dispatchSwigluRows(int kRows, cudaLaunchConfig_t const& cfg, uint4 c
     }
 }
 
+//! The chunks per thread for `colThreads` 8-column chunks: the first of 2, 3, 4, 6 that divides colThreads into whole
+//! warps of at most kSwigluWideMaxThreads threads; 0 when none does.
+int swigluWideIters(int colThreads)
+{
+    for (int const it : {2, 3, 4, 6})
+    {
+        if (colThreads % it == 0 && (colThreads / it) % 32 == 0 && colThreads / it <= kSwigluWideMaxThreads)
+        {
+            return it;
+        }
+    }
+    return 0;
+}
+
+template <bool kWriteH, int kIters>
+cudaError_t launchSwigluWide(
+    cudaLaunchConfig_t cfg, uint4 const* x, uint64_t* qOut, uint32_t* sfOut, uint4* hOut, int rows, int d, int mpc)
+{
+    auto kernel = &swigluOaiMxfp8WideKernel<kWriteH, kSwigluWideRows, kIters>;
+    int ctas = 0;
+    bool fresh = false;
+    cudaError_t const e = swigluRowsResidentCtas(
+        reinterpret_cast<void const*>(kernel), static_cast<int>(cfg.blockDim.x), &ctas, &fresh);
+    if (e != cudaSuccess)
+    {
+        return e;
+    }
+    if (ctas < 1)
+    {
+        return cudaErrorLaunchOutOfResources;
+    }
+    int64_t const paddedRows = (int64_t{rows} + 127) / 128 * 128;
+    cfg.gridDim = dim3(static_cast<unsigned>(std::max<int64_t>(1, std::min<int64_t>(paddedRows, int64_t{mpc} * ctas))));
+    if (fresh)
+    {
+        TLLM_LOG_INFO("invokeSwigluOaiMxfp8: SWIGLU_MXFP8_WIDE kIters=%d at d %d (h %s): %d threads, %d CTAs/SM",
+            kIters, d, kWriteH ? "written" : "elided", static_cast<int>(cfg.blockDim.x), ctas);
+    }
+    return cudaLaunchKernelEx(&cfg, kernel, x, qOut, sfOut, hOut, rows, d);
+}
+
+template <bool kWriteH>
+cudaError_t dispatchSwigluWideIters(int iters, cudaLaunchConfig_t const& cfg, uint4 const* x, uint64_t* qOut,
+    uint32_t* sfOut, uint4* hOut, int rows, int d, int mpc)
+{
+    switch (iters)
+    {
+    case 2: return launchSwigluWide<kWriteH, 2>(cfg, x, qOut, sfOut, hOut, rows, d, mpc);
+    case 3: return launchSwigluWide<kWriteH, 3>(cfg, x, qOut, sfOut, hOut, rows, d, mpc);
+    case 4: return launchSwigluWide<kWriteH, 4>(cfg, x, qOut, sfOut, hOut, rows, d, mpc);
+    case 6: return launchSwigluWide<kWriteH, 6>(cfg, x, qOut, sfOut, hOut, rows, d, mpc);
+    default: return cudaErrorInvalidValue;
+    }
+}
+
+//! SWIGLU_MXFP8_WIDE (d > 8192) at every row count: blockDim = colThreads / kIters.
+cudaError_t invokeSwigluWide(
+    cudaLaunchConfig_t cfg, uint4 const* x, uint64_t* qOut, uint32_t* sfOut, uint4* hOut, int rows, int d, int mpc)
+{
+    int const colThreads = d / tensorrt_llm::kernels::CVT_ELTS_PER_THREAD;
+    int const iters = swigluWideIters(colThreads);
+    if (iters == 0)
+    {
+        return cudaErrorInvalidValue;
+    }
+    cfg.blockDim = dim3(static_cast<unsigned>(colThreads / iters));
+    return hOut != nullptr ? dispatchSwigluWideIters<true>(iters, cfg, x, qOut, sfOut, hOut, rows, d, mpc)
+                           : dispatchSwigluWideIters<false>(iters, cfg, x, qOut, sfOut, hOut, rows, d, mpc);
+}
+
 } // namespace
 
 cudaError_t invokeSwigluOaiMxfp8(uint4 const* x, uint64_t* qOut, uint32_t* sfOut, uint4* hOut, int64_t rows, int64_t d,
     int multiProcessorCount, bool pdl, cudaStream_t stream, bool rowsForm, int kRows)
 {
-    if (d % 256 != 0 || d > 8192 || rows > (int64_t{1} << 30))
+    if (d % 256 != 0 || d > kSwigluWideMaxD || rows > (int64_t{1} << 30))
     {
         return cudaErrorInvalidValue;
     }
     if (rows == 0)
     {
         return cudaSuccess;
+    }
+    if (d > 8192)
+    {
+        cudaLaunchConfig_t cfg{};
+        cfg.stream = stream;
+        cudaLaunchAttribute attr[1];
+        attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+        attr[0].val.programmaticStreamSerializationAllowed = pdl ? 1 : 0;
+        cfg.attrs = attr;
+        cfg.numAttrs = 1;
+        return invokeSwigluWide(
+            cfg, x, qOut, sfOut, hOut, static_cast<int>(rows), static_cast<int>(d), multiProcessorCount);
     }
     int const threads = static_cast<int>(d / tensorrt_llm::kernels::CVT_ELTS_PER_THREAD);
     int64_t const paddedRows = (rows + 127) / 128 * 128;

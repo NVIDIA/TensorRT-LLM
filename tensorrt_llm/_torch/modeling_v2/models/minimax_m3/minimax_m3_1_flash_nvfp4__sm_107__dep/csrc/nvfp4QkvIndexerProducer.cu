@@ -462,6 +462,232 @@ __global__ void minimaxM3Nvfp4QKVIndexerNormRopeKVInsertKernel(__nv_bfloat16 con
     *reinterpret_cast<uint16_t*>(kvDataCache + dataOffset) = packedFp4;
 }
 
+// PRODUCER_L16: the NVFP4 horizontal producer above with 16 lanes per head slot (two slots per warp, 128-thread
+// CTAs), for decode-sized steps where the 32-lane map needs more than one wave. Lane j of a slot holds the 32-lane
+// map's lanes j and j + 16 (sets 0 and 1, four values each), and every value goes through the same operations in the
+// same order: each set's sum of squares is the 32-lane lane's partial, the butterfly's 16-level adds the two sets'
+// partials (the same two operands), its 8 / 4 / 2 / 1 levels are the same shuffles within the half warp; RoPE
+// (dims < 64 = set 0) pairs lane j with j ^ 8 as before; the SF16 groups stay 4 adjacent lanes. q / index-q bytes
+// and every cache byte equal the 32-lane kernel's. The norm weight is read before the programmatic-dependent-launch
+// wait (a launch constant); the step's data after it, as before.
+template <int kIdxkMode>
+__global__ void __launch_bounds__(128) minimaxM3Nvfp4QKVIndexerNormRopeKVInsertL16Kernel(
+    __nv_bfloat16 const* packedInput, __nv_fp8_e4m3* qOutput, __nv_fp8_e4m3* indexQOutput, uint8_t* kvDataCache,
+    uint8_t* kvScaleCache, __nv_fp8_e4m3* indexKCache, int const* outCacheLoc, float const* kvQuantScale,
+    int64_t dataPageStride, int64_t dataPlaneStride, int64_t dataHeadStride, int64_t dataTokenStride,
+    int64_t scalePageStride, int64_t scalePlaneStride, int64_t scaleHeadStride, int64_t indexPageStride,
+    int64_t indexTokenStride, int64_t numPages, int numTokens, int numHeadsQ, int numHeadsKV, int numHeadsIndex,
+    float eps, __nv_bfloat16 const* qWeight, __nv_bfloat16 const* kWeight, __nv_bfloat16 const* indexQWeight,
+    __nv_bfloat16 const* indexKWeight, float const* rotaryCosSin, int const* positionIds, bool earlyTrigger)
+{
+    constexpr int kLanes = 16;
+    constexpr int kSets = 32 / kLanes;
+    int const laneId = threadIdx.x % 32;
+    int const j = laneId & (kLanes - 1);
+    int const group = laneId / kLanes;
+    unsigned const halfMask = 0xffffu << (group * kLanes);
+    int const totalHeads = numHeadsQ + 2 * numHeadsKV + numHeadsIndex + 1;
+    int const task = (blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32) * kSets + group;
+    int const tokenIdx = task / totalHeads;
+    int const localHead = task % totalHeads;
+    if (tokenIdx >= numTokens)
+    {
+        return;
+    }
+
+    int const kBegin = numHeadsQ;
+    int const vBegin = kBegin + numHeadsKV;
+    int const indexQBegin = vBegin + numHeadsKV;
+    int const indexKHead = indexQBegin + numHeadsIndex;
+    bool const isQ = localHead < kBegin;
+    bool const isK = localHead >= kBegin && localHead < vBegin;
+    bool const isV = localHead >= vBegin && localHead < indexQBegin;
+    bool const isIndexQ = localHead >= indexQBegin && localHead < indexKHead;
+    bool const isIndexK = localHead == indexKHead;
+
+    constexpr int kVecSize = kMinimaxM3ElemsPerThread * sizeof(__nv_bfloat16) / 4;
+    using VecT = typename tensorrt_llm::common::packed_as<uint, kVecSize>::type;
+    VecT weightRaw[kSets];
+    if (!isV)
+    {
+        auto const* normWeight = isQ ? qWeight : (isK ? kWeight : (isIndexQ ? indexQWeight : indexKWeight));
+#pragma unroll
+        for (int r = 0; r < kSets; ++r)
+        {
+            weightRaw[r] = *reinterpret_cast<VecT const*>(normWeight + (j + kLanes * r) * kMinimaxM3ElemsPerThread);
+        }
+    }
+    // The K / V quantization scale is a launch constant as well (the RoPE table row depends on this step's
+    // position ids, so it is read after the wait).
+    float const secondLevelScale = (isK || isV) ? kvQuantScale[isV ? 2 : 1] : 1.0F;
+#if (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
+    cudaGridDependencySynchronize();
+    if (earlyTrigger)
+    {
+        cudaTriggerProgrammaticLaunchCompletion();
+    }
+#endif
+    int64_t const inputBase = (static_cast<int64_t>(tokenIdx) * totalHeads + localHead) * kMinimaxM3HeadDim;
+    VecT packed[kSets];
+#pragma unroll
+    for (int r = 0; r < kSets; ++r)
+    {
+        packed[r]
+            = *reinterpret_cast<VecT const*>(packedInput + inputBase + (j + kLanes * r) * kMinimaxM3ElemsPerThread);
+    }
+    int const positionId = isV ? 0 : positionIds[tokenIdx];
+    int const slot = (isK || isV || isIndexK) ? outCacheLoc[tokenIdx] : 0;
+
+    float elements[kSets][kMinimaxM3ElemsPerThread];
+    float sumSquares[kSets];
+#pragma unroll
+    for (int r = 0; r < kSets; ++r)
+    {
+        sumSquares[r] = 0.0F;
+#pragma unroll
+        for (int pair = 0; pair < kVecSize; ++pair)
+        {
+            float2 const values = __bfloat1622float2(
+                *reinterpret_cast<__nv_bfloat162 const*>(reinterpret_cast<uint const*>(&packed[r]) + pair));
+            elements[r][2 * pair] = values.x;
+            elements[r][2 * pair + 1] = values.y;
+            if (!isV)
+            {
+                sumSquares[r] += values.x * values.x + values.y * values.y;
+            }
+        }
+    }
+
+    if (!isV)
+    {
+        // warpReduceSum's butterfly: level 16 adds the partials of lanes j and j + 16 (here both sets of this lane),
+        // levels 8..1 are the same shuffles within the half warp.
+        float sum = sumSquares[0] + sumSquares[1];
+#pragma unroll
+        for (int mask = 8; mask > 0; mask >>= 1)
+        {
+            sum = sum + __shfl_xor_sync(halfMask, sum, mask, 32);
+        }
+        float const rmsReciprocal = rsqrtf(sum / static_cast<float>(kMinimaxM3HeadDim) + eps);
+#pragma unroll
+        for (int r = 0; r < kSets; ++r)
+        {
+#pragma unroll
+            for (int i = 0; i < kMinimaxM3ElemsPerThread; ++i)
+            {
+                __nv_bfloat16 const w = reinterpret_cast<__nv_bfloat16 const*>(&weightRaw[r])[i];
+                elements[r][i] *= rmsReciprocal * (1.0F + __bfloat162float(w));
+            }
+        }
+
+        __syncwarp(halfMask);
+        constexpr int kPairOffset = (kMinimaxM3RotaryDim / 2) / kMinimaxM3ElemsPerThread;
+        int64_t const ropeRow = static_cast<int64_t>(positionId) * kMinimaxM3RotaryDim;
+        // Set 0 holds dims 4j..4j+3 < 64; set 1 (dims >= 64) is not rotated.
+#pragma unroll
+        for (int i = 0; i < kMinimaxM3ElemsPerThread; ++i)
+        {
+            int const dim = j * kMinimaxM3ElemsPerThread + i;
+            float paired = __shfl_xor_sync(halfMask, elements[0][i], kPairOffset, 32);
+            bool const firstHalf = dim < kMinimaxM3RotaryDim / 2;
+            if (firstHalf)
+            {
+                paired = -paired;
+            }
+            int const coefficient = firstHalf ? dim : dim - kMinimaxM3RotaryDim / 2;
+            float const cosine = rotaryCosSin[ropeRow + coefficient];
+            float const sine = rotaryCosSin[ropeRow + kMinimaxM3RotaryDim / 2 + coefficient];
+            // The 32-lane kernel's e * cos + paired * sin as nvcc contracts it there, spelled out.
+            elements[0][i] = __fmaf_rn(paired, sine, __fmul_rn(elements[0][i], cosine));
+        }
+        __syncwarp(halfMask);
+    }
+
+    if (isQ)
+    {
+        int64_t const outputBase = (static_cast<int64_t>(tokenIdx) * numHeadsQ + localHead) * kMinimaxM3HeadDim;
+#pragma unroll
+        for (int r = 0; r < kSets; ++r)
+        {
+            storeFp8HeadElements64<kMinimaxM3ElemsPerThread>(
+                qOutput, outputBase + (j + kLanes * r) * kMinimaxM3ElemsPerThread, elements[r]);
+        }
+        return;
+    }
+    if (isIndexQ)
+    {
+        int64_t const outputBase
+            = (static_cast<int64_t>(tokenIdx) * numHeadsIndex + (localHead - indexQBegin)) * kMinimaxM3HeadDim;
+#pragma unroll
+        for (int r = 0; r < kSets; ++r)
+        {
+            storeFp8HeadElements64<kMinimaxM3ElemsPerThread>(
+                indexQOutput, outputBase + (j + kLanes * r) * kMinimaxM3ElemsPerThread, elements[r]);
+        }
+        return;
+    }
+
+    if (slot < 0)
+    {
+        return;
+    }
+    int const page = slot / kMinimaxM3PageSize;
+    if (page >= numPages)
+    {
+        return;
+    }
+    int const withinPage = slot & (kMinimaxM3PageSize - 1);
+    if (isIndexK)
+    {
+#pragma unroll
+        for (int r = 0; r < kSets; ++r)
+        {
+            int const lane32 = j + kLanes * r;
+            if constexpr (kIdxkMode == kMinimaxM3IndexKFp8Sink)
+            {
+                int64_t const outputOffset = static_cast<int64_t>(page) * indexPageStride
+                    + static_cast<int64_t>(withinPage) * indexTokenStride + lane32 * kMinimaxM3ElemsPerThread;
+                storeFp8HeadElements64<kMinimaxM3ElemsPerThread>(indexKCache, outputOffset, elements[r]);
+            }
+            else if constexpr (kIdxkMode == kMinimaxM3IndexKNvfp4Pages)
+            {
+                float rounded[kMinimaxM3ElemsPerThread];
+                minimaxM31::idxkNvfp4RoundToBf16(elements[r], rounded);
+                uint8_t* pageBase
+                    = reinterpret_cast<uint8_t*>(indexKCache) + static_cast<int64_t>(page) * indexPageStride;
+                minimaxM31::idxkNvfp4QuantStore(rounded, lane32, pageBase, withinPage, halfMask);
+            }
+            else
+            {
+                storeMinimaxM3IndexKDirect<kIdxkMode>(
+                    indexKCache, page, withinPage, indexPageStride, indexTokenStride, lane32, elements[r]);
+            }
+        }
+        return;
+    }
+
+    int const head = isK ? localHead - kBegin : localHead - vBegin;
+    int const plane = isV ? 1 : 0;
+#pragma unroll
+    for (int r = 0; r < kSets; ++r)
+    {
+        int const lane32 = j + kLanes * r;
+        int const scaleColumn = lane32 / 4;
+        int64_t const scaleWithinPage = isV
+            ? static_cast<int64_t>(withinPage / 4) * 32 + static_cast<int64_t>(scaleColumn) * 4 + withinPage % 4
+            : static_cast<int64_t>(withinPage) * 8 + scaleColumn;
+        int64_t const scaleOffset = static_cast<int64_t>(page) * scalePageStride
+            + static_cast<int64_t>(plane) * scalePlaneStride + static_cast<int64_t>(head) * scaleHeadStride
+            + scaleWithinPage;
+        uint8_t* scaleOut = lane32 % 4 == 0 ? kvScaleCache + scaleOffset : nullptr;
+        uint16_t const packedFp4 = quantizeMinimaxM3Fp4x4(elements[r], secondLevelScale, scaleOut);
+        int64_t const dataOffset = static_cast<int64_t>(page) * dataPageStride
+            + static_cast<int64_t>(plane) * dataPlaneStride + static_cast<int64_t>(head) * dataHeadStride
+            + static_cast<int64_t>(withinPage) * dataTokenStride + lane32 * 2;
+        *reinterpret_cast<uint16_t*>(kvDataCache + dataOffset) = packedFp4;
+    }
+}
+
 } // namespace
 
 void launchMinimaxM3Nvfp4QKVIndexerNormRopeKVInsert(void const* packed_input, void* q_output, void* index_q_output,
@@ -483,13 +709,27 @@ void launchMinimaxM3Nvfp4QKVIndexerNormRopeKVInsert(void const* packed_input, vo
     TLLM_CHECK_WITH_INFO(
         num_heads_index == num_heads_kv, "MiniMax-M3 NVFP4 horizontal producer requires index heads to equal KV heads");
 
-    constexpr int kBlockSize = 256;
-    constexpr int kWarpsPerBlock = kBlockSize / 32;
+    TLLM_CHECK_WITH_INFO(index_k_mode == kMinimaxM3IndexKFp8Sink || index_k_mode == kMinimaxM3IndexKNvfp4Pages
+            || index_k_mode == kMinimaxM3IndexKBf16Tap,
+        "MiniMax-M3 NVFP4 horizontal producer: unknown index_k_mode %d", index_k_mode);
     int const slotsPerToken = num_heads_q + 2 * num_heads_kv + num_heads_index + 1;
-    int const totalWarps = num_tokens * slotsPerToken;
-    int const gridSize = tensorrt_llm::common::divUp(totalWarps, kWarpsPerBlock);
+    // PRODUCER_L16 (exact): decode-sized steps of up to kL16MaxRows rows run the 16-lane twin in 128-thread CTAs (half
+    // the threads per slot; faster at every size from 24 to 256 rows).
+    constexpr int kL16MaxRows = 256;
+    bool const useL16 = num_tokens > 0 && num_tokens <= kL16MaxRows;
+    int const blockSize = useL16 ? 128 : 256;
+    int const slotsPerBlock = useL16 ? (128 / 32) * 2 : 256 / 32;
+    int const gridSize = tensorrt_llm::common::divUp(num_tokens * slotsPerToken, slotsPerBlock);
     auto kernel = minimaxM3Nvfp4QKVIndexerNormRopeKVInsertKernel<kMinimaxM3IndexKFp8Sink>;
-    if (index_k_mode == kMinimaxM3IndexKNvfp4Pages)
+    if (useL16)
+    {
+        kernel = index_k_mode == kMinimaxM3IndexKNvfp4Pages
+            ? minimaxM3Nvfp4QKVIndexerNormRopeKVInsertL16Kernel<kMinimaxM3IndexKNvfp4Pages>
+            : (index_k_mode == kMinimaxM3IndexKBf16Tap
+                    ? minimaxM3Nvfp4QKVIndexerNormRopeKVInsertL16Kernel<kMinimaxM3IndexKBf16Tap>
+                    : minimaxM3Nvfp4QKVIndexerNormRopeKVInsertL16Kernel<kMinimaxM3IndexKFp8Sink>);
+    }
+    else if (index_k_mode == kMinimaxM3IndexKNvfp4Pages)
     {
         kernel = minimaxM3Nvfp4QKVIndexerNormRopeKVInsertKernel<kMinimaxM3IndexKNvfp4Pages>;
     }
@@ -497,14 +737,9 @@ void launchMinimaxM3Nvfp4QKVIndexerNormRopeKVInsert(void const* packed_input, vo
     {
         kernel = minimaxM3Nvfp4QKVIndexerNormRopeKVInsertKernel<kMinimaxM3IndexKBf16Tap>;
     }
-    else
-    {
-        TLLM_CHECK_WITH_INFO(index_k_mode == kMinimaxM3IndexKFp8Sink,
-            "MiniMax-M3 NVFP4 horizontal producer: unknown index_k_mode %d", index_k_mode);
-    }
     cudaLaunchConfig_t config{};
     config.gridDim = gridSize;
-    config.blockDim = kBlockSize;
+    config.blockDim = blockSize;
     config.dynamicSmemBytes = 0;
     config.stream = stream;
     cudaLaunchAttribute attrs[1];

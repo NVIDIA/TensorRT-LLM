@@ -20,6 +20,7 @@
 #include "tensorrt_llm/modeling_v2/common/namespace.h"
 
 #include <cstddef>
+#include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
 TRTLLM_MV2_NAMESPACE_BEGIN
@@ -61,6 +62,20 @@ constexpr int kSoftmaxMcSliceSize = 8192;
 //! shapes where FlashInfer itself takes Path A); 1 <= writeCtas <= 65535.
 cudaError_t invokeSoftmaxMc(float const* logits, float* out, float const* temperatureArr, float temperatureVal,
     int rows, int d, int writeCtas, void* partials, cudaStream_t stream);
+
+//! invokeSoftmaxMc on BF16 logits [rows, d] with row stride ld elements (ld >= d, ld % 4 == 0, 8-byte aligned rows):
+//! each value is widened to fp32 exactly on load and then takes the fp32 path's arithmetic, so out is bitwise
+//! invokeSoftmaxMc(logits.float()) (the fp32 kernels' same instructions on the same values). Same partials contract.
+cudaError_t invokeSoftmaxMcBf16(__nv_bfloat16 const* logits, size_t ld, float* out, float const* temperatureArr,
+    float temperatureVal, int rows, int d, int writeCtas, void* partials, cudaStream_t stream);
+
+//! SOFTMAX_MAPK: invokeSoftmaxMc / invokeSoftmaxMcBf16 with the Map step running mapSlicesPerCta (1, 2, 4 or 8) of a
+//! row's slices per CTA (one K-vector cub BlockReduce per step instead of K scalar ones, K loads in flight); every
+//! partial, so the output, is bitwise the mapSlicesPerCta = 1 launch's. Other values return cudaErrorInvalidValue.
+cudaError_t invokeSoftmaxMcK(float const* logits, float* out, float const* temperatureArr, float temperatureVal,
+    int rows, int d, int writeCtas, int mapSlicesPerCta, void* partials, cudaStream_t stream);
+cudaError_t invokeSoftmaxMcBf16K(__nv_bfloat16 const* logits, size_t ld, float* out, float const* temperatureArr,
+    float temperatureVal, int rows, int d, int writeCtas, int mapSlicesPerCta, void* partials, cudaStream_t stream);
 
 //! Bytes of invokeSoftmaxMc's partials workspace for rows x d.
 size_t softmaxMcPartialsBytes(int rows, int d);

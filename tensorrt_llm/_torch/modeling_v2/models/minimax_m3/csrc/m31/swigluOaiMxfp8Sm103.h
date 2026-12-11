@@ -34,8 +34,12 @@ namespace minimaxM31
 //! mxfp8_quantize(h, swizzled = true) (quantize_with_block_size<FP16_TO_MXFP8, bf16, 32, UE8M0>: E4M3 [rows, d] and
 //! UE8M0 K32 scales in the swizzled 128x4 layout, the scale rows that pad the row count to a multiple of 128 zeroed).
 //! x bf16 [rows, 2d] contiguous; qOut [rows, d] E4M3 (as uint64 x 8); sfOut pad128(rows) * d / 32 bytes; hOut (the bf16
-//! activation, [rows, d]) is optional (nullptr skips it). d must be a multiple of 256 and at most 8192. With `pdl` the
+//! activation, [rows, d]) is optional (nullptr skips it). d must be a multiple of 256 and at most 32768. With `pdl` the
 //! grid waits on its dependency and reports completion after its last store (as quantize_with_block_size).
+//!
+//! SWIGLU_MXFP8_WIDE (d > 8192, every row count): a CTA covers a row in 2-6 column chunks per thread (d / 8 / chunks
+//! threads, at most 1024), one row per batch with the next row's loads in flight; the same per-element math, so the
+//! same bytes.
 //!
 //! SWIGLU_MXFP8_ROWS (default on, from 1024 rows): each CTA keeps kRows rows in flight (all 2 * kRows 16-byte loads
 //! issued before the first row's math; kRows 4) on a grid of

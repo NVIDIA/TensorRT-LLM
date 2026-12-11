@@ -1,0 +1,30 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""DEP_IDXK_PRODUCER_NVFP4: on an NVFP4 index-K layer (``indexer_kv_dtype="nvfp4"``) the built-in horizontal producer
+(both main-KV kernels, FP8 and NVFP4) quantizes the index-K straight into the layer's NVFP4 index-K pages: each
+element rounded to bf16, then the m31idxk writer's recipe, so the pages equal ``nvfp4_index_k.write`` on those bf16
+rows. The E4M3 store into the cache manager's FP8 sink and the writer's pack from it (``write_from_sink``, a non-PDL
+launch per layer) are skipped.
+
+The index-only producer, and pages the producer cannot write in place, keep the sink and its pack; an FP8 index-K
+layer is unchanged. The take is logged once per main-KV dtype at the first forward that takes it
+(``[M3.1 DEP] IDXK_PRODUCER_NVFP4 taken: ...``).
+"""
+
+from __future__ import annotations
+
+from . import idxk_nvfp4 as _ikn
+
+OWNER = "M3.1 DEP"
+
+
+def install() -> bool:
+    """Switch the horizontal producer to writing NVFP4 index-K pages itself; returns whether it now does.
+    Process-wide, so call it before the first forward."""
+    _ikn.set_index_k_producer_nvfp4(True)
+    return _ikn.index_k_producer_nvfp4()
+
+
+def status(installed: bool) -> str:
+    """The item's state for the rank's engagement line."""
+    return "on" if installed else "not installed"

@@ -38,6 +38,7 @@ add_modeling_v2_shared(
 # without FMA contraction.
 set_source_files_properties(
   m31/chainSpecSamplingMcFiSm107.cu
+  m31/fusedVerifySm107.cu
   m31/toppRenormDetSm103.cu
   m31/toppRenormDetV3Sm103.cu
   m31/softmaxMcSm103.cu
@@ -46,6 +47,13 @@ set_source_files_properties(
   PROPERTIES COMPILE_OPTIONS "--use_fast_math")
 set_source_files_properties(m31/markovSamplingSm107.cu
                             PROPERTIES COMPILE_OPTIONS "-fmad=false")
+# The DEP target's fiMsaSm107/: the FlashInfer-generated NVFP4 MSA decode
+# programs (tcgen05) keep the flags FlashInfer compiles them with;
+# fiMsaDecodeSm107.cu launches them.
+set_source_files_properties(
+  ${CMAKE_CURRENT_SOURCE_DIR}/../minimax_m3_1_flash_nvfp4__sm_107__dep/csrc/fiMsaSm107/fiMsaDecodeS1Bf16pSm107.cu
+  ${CMAKE_CURRENT_SOURCE_DIR}/../minimax_m3_1_flash_nvfp4__sm_107__dep/csrc/fiMsaSm107/fiMsaDecodeS2Bf16pSm107.cu
+  PROPERTIES COMPILE_OPTIONS "--use_fast_math")
 
 add_modeling_v2_target(
   minimax_m3 minimax_m3_1_flash_nvfp4__sm_107__tp2
@@ -65,7 +73,7 @@ add_modeling_v2_target(
 add_modeling_v2_target(
   minimax_m3 minimax_m3_1_flash_nvfp4__sm_107__dep
   ARCHS 100f 107a
-  SOURCES *.cu *.cpp
+  SOURCES *.cu *.cpp fiMsaSm107/*.cu
   REQUIRES MULTI_DEVICE)
 add_modeling_v2_target(
   minimax_m3 minimax_m3_1_flash_nvfp4__sm_107__dep2ctx
@@ -100,7 +108,9 @@ add_modeling_v2_target(
   REQUIRES MULTI_DEVICE)
 
 # msa_aot/: the opt-in ahead-of-time build of the MSA kernels the MiniMax-M3.1
-# targets call (BUILD_MSA_AOT, off by default: they compile at run time).
-if(BUILD_MSA_AOT)
+# targets call (BUILD_MSA_AOT, off by default: they compile at run time), and
+# the prebuilt-only SM107 sparse-prefill modules, built whenever the build
+# targets SM107 (MSA_PREFILL_BF16X_PREBUILT, cpp/CMakeLists.txt).
+if(BUILD_MSA_AOT OR MSA_PREFILL_BF16X_PREBUILT)
   add_subdirectory(msa_aot)
 endif()

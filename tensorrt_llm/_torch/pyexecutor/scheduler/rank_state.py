@@ -5,7 +5,7 @@
 
 from __future__ import annotations
 
-from dataclasses import MISSING, dataclass, field, fields, replace
+from dataclasses import MISSING, Field, dataclass, field, fields, replace
 from typing import ClassVar, NamedTuple
 
 from ..kv_cache_stats import ConversationActivityStats
@@ -27,6 +27,20 @@ class RankTransferOutcomes(NamedTuple):
         ):
             raise ValueError("Transfer outcome counters must be nonnegative integers")
         return cls(*(int(value) for value in values))
+
+
+# Attention DP deserializes one RankState per DP rank on every pass, and
+# dataclasses.fields() builds a new tuple on each call. A dataclass's fields are
+# fixed once it is defined, so they are read once per class.
+_FIELDS_CACHE: dict[type, tuple[Field, ...]] = {}
+
+
+def _dataclass_fields(cls: type) -> tuple[Field, ...]:
+    """``dataclasses.fields(cls)``, read once per class."""
+    cached = _FIELDS_CACHE.get(cls)
+    if cached is None:
+        cached = _FIELDS_CACHE[cls] = fields(cls)
+    return cached
 
 
 class RankKvCacheStats(NamedTuple):
@@ -361,14 +375,28 @@ class RankState:
     num_generation_requests: int = 0
     num_connector_transfers: int = 0
     connector_poll_failed: bool = False
+    # Decode work for the decode deferral plan (adp_decode_defer): requests in
+    # generation, their prompt tokens, how many of them the rank holds in its next
+    # pass if asked, and the fewest prompt tokens among those. On the wire only
+    # with include_decode_work.
+    num_decode_requests: int = 0
+    num_decode_tokens: int = 0
+    num_decode_holdable: int = 0
+    num_decode_hold_tokens: int = 0
 
     def copy_iter_stats_from(self, iter_stats_payload: RankIterStatsPayload | None) -> None:
         if iter_stats_payload is not None:
             self.iter_stats = replace(iter_stats_payload)
 
-    def serialize(self, include_kv_cache_load: bool = False) -> list[int | float]:
-        """Serialize to a flat list for allgather transport."""
-        return [
+    def serialize(
+        self, include_kv_cache_load: bool = False, include_decode_work: bool = False
+    ) -> list[int | float]:
+        """Serialize to a flat list for allgather transport.
+
+        ``include_decode_work`` appends the four decode-work counters; the
+        receiver must deserialize with the same flag.
+        """
+        values = [
             self.rank,
             self.num_active_requests,
             self.num_active_tokens,
@@ -380,11 +408,42 @@ class RankState:
             self.num_connector_transfers,
             int(self.connector_poll_failed),
         ]
+        if include_decode_work:
+            values.extend(
+                [
+                    self.num_decode_requests,
+                    self.num_decode_tokens,
+                    self.num_decode_holdable,
+                    self.num_decode_hold_tokens,
+                ]
+            )
+        return values
 
     @classmethod
-    def deserialize(cls, data: list[int | float]) -> RankState:
-        """Deserialize from a flat list received via allgather."""
+    def deserialize(cls, data: list[int | float], include_decode_work: bool = False) -> RankState:
+        """Deserialize from a flat list received via allgather.
+
+        With ``include_decode_work`` the last four values are the decode-work
+        counters (see ``serialize``).
+        """
         values = list(data)
+        decode_work = (0, 0, 0, 0)
+        if include_decode_work:
+            if len(values) < 5:
+                raise ValueError("RankState payload is missing the decode-work counters")
+            decode_work = tuple(values[-4:])
+            values = values[:-4]
+        state = cls._deserialize_base(values)
+        (
+            state.num_decode_requests,
+            state.num_decode_tokens,
+            state.num_decode_holdable,
+            state.num_decode_hold_tokens,
+        ) = decode_work
+        return state
+
+    @classmethod
+    def _deserialize_base(cls, values: list[int | float]) -> RankState:
         prefix_field_count = 5
         if not values:
             raise ValueError("RankState payload is missing required field rank")
@@ -415,7 +474,7 @@ class RankState:
         rank_values = values[:prefix_field_count]
         # Only a legacy payload misses prefix fields; fields() is slow per call.
         missing_fields = (
-            fields(cls)[len(rank_values) : prefix_field_count]
+            _dataclass_fields(cls)[len(rank_values) : prefix_field_count]
             if len(rank_values) < prefix_field_count
             else ()
         )

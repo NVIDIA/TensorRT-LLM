@@ -59,6 +59,20 @@ struct DflashMergeParams
 //! store. Requires head_dim 128 and blk <= 16.
 cudaError_t invokeDflashMergeLaterKeys(DflashMergeParams const& params, bool pdl, cudaStream_t stream);
 
+//! The MXFP8 form of the merged rows, for the o_proj GEMM after the merge (DRAFT_MERGE_MXFP8).
+struct DflashMergeMxfp8Out
+{
+    uint32_t* q;       // E4M3 rows [B * blk, Hq * 128] as words (4 codes each), row-major
+    uint32_t* sfWords; // UE8M0 scales of the rows in the 128x4-swizzled layout of mxfp8_quantize(x, True), as words
+};
+
+//! invokeDflashMergeLaterKeys, and every row's MXFP8 form (out must be [B * blk, Hq * 128] row-major: outHead 128,
+//! outRow Hq * 128): bit for bit trtllm::mxfp8_quantize(out, True) of the merged BF16 rows, the rows without a later
+//! key included, and the scale words of the rows padding B * blk to a multiple of 128 zeroed. Head h of a row is one
+//! scale word (its four K32 blocks): warp (r, h) writes it after an 8-lane amax per block.
+cudaError_t invokeDflashMergeLaterKeysMxfp8(
+    DflashMergeParams const& params, DflashMergeMxfp8Out const& mx, bool pdl, cudaStream_t stream);
+
 } // namespace minimaxM31
 } // namespace kernels
 

@@ -2414,6 +2414,7 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
             and self.max_beam_width == 1
             and scheduled_requests.num_context_requests == 0
             and len(generation_requests) <= rows_cuda.shape[0]
+            and model_outputs.get("d2t") is None
             and all(
                 not request.is_dummy and get_draft_token_length(request) == 0
                 for request in generation_requests

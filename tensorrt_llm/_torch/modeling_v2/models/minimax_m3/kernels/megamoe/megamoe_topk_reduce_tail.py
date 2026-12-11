@@ -47,16 +47,43 @@ plane rows of a vector are in flight together. With PDL, the kernels read the pl
 the shared-expert output and the residual only after ``griddepcontrol.wait``, and release their
 dependents right after it: a dependent reads the outputs only after its own wait, which returns
 once this grid has completed.
+
+Given a capture buffer, the norm form also stores the new residual ``bf16(h)`` into a column slice
+of it: a speculative-decoding hidden-state capture of ``moe + residual`` in BF16 is that same value.
+
+Given an :class:`EpochTailWait` (the launch ran the MegaMoE epoch tail, which does not wait for the
+peers), one thread of every CTA also waits, after ``griddepcontrol.wait``, until every peer published
+its arrival for the launch, before any thread reads the plane; a launch with no rows still runs one
+CTA that only waits, since the next launch on the workspace relies on that wait.
+
+Given ``fenceless=True`` (the plane holds a fenceless-combine launch's words, see
+``megamoe_fenceless_combine``), each thread polls its plane vectors before the wait instead,
+decodes them into the same registers after it and clears them; everything else is unchanged.
 """
 
+import dataclasses
 import functools
-from typing import Optional
+from typing import Optional, Tuple
 
 import cutlass
 import cutlass.cute as cute
 import torch
 from cutlass import Float32, Int32, Int64
 
+from tensorrt_llm._torch.moe.kernels.cutedsl_megamoe.helpers.dsl_helpers import spin_wait
+
+from .fork.cutedsl_megamoe.helpers.kernel_stamps import read_globaltimer
+from .fork.cutedsl_megamoe.helpers.ptx_helpers import exit as cta_exit
+from .fork.cutedsl_megamoe.helpers.ptx_helpers import (
+    ld_relaxed_sys_v2_b64,
+    nanosleep,
+    st_relaxed_sys_v2_b64,
+)
+from .fork.megamoe_fenceless_combine import (
+    COMBINE_POLL_BOUND_NS,
+    COMBINE_POLL_SLEEP_NS,
+    COMBINE_WORD_XOR,
+)
 from .mxfp8_rows import (
     check_mxfp8_rows,
     mxfp8_fakes,
@@ -67,8 +94,8 @@ from .mxfp8_rows import (
 
 _VEC = 8  # BF16 elements per 16-byte vector
 # Above this many rows the shared-add form caps its CTA at _PREFILL_MAX_THREADS threads: with one H / 8-thread CTA
-# per row, too few CTAs stay resident per SM to keep the plane loads in flight (H = 6144, K = 4;
-# up to 1024 rows the geometry is unchanged).
+# per row, too few CTAs stay resident per SM to keep the plane loads in flight (H = 6144, K = 4: 46 us vs 63 us
+# at 8192 rows; up to 1024 rows the geometry is unchanged).
 _PREFILL_MIN_ROWS = 1025
 _PREFILL_MAX_THREADS = 384
 
@@ -93,10 +120,42 @@ def _num_threads(hidden_size: int, min_threads: int, max_threads: int = 1024) ->
     return 0
 
 
-class _TopkReduceSharedAdd:
-    """Weighted top-k reduce of the plane plus the shared-expert output, per 8-element vector."""
+@dataclasses.dataclass(frozen=True)
+class EpochTailWait:
+    """What the reduce of a MegaMoE epoch-tail launch waits on (``megamoe_epoch_tail_words``).
 
-    def __init__(self, hidden_size: int, num_topk: int, num_threads: int):
+    ``parity`` is the int32 ``[1]`` launch parity word, which the launch flipped before it completed;
+    ``arrivals`` the int32 ``[2]`` arrival counters, one per parity, at which every one of the
+    ``world_size`` ranks (this one included) adds one per launch.
+    """
+
+    parity: torch.Tensor
+    arrivals: torch.Tensor
+    world_size: int
+
+    def __post_init__(self) -> None:
+        for name, tensor, numel in (("parity", self.parity, 1), ("arrivals", self.arrivals, 2)):
+            if tensor.dtype != torch.int32 or tensor.numel() != numel or not tensor.is_contiguous():
+                raise ValueError(f"{name} must be a contiguous int32 tensor of {numel}")
+        if self.arrivals.data_ptr() % 8 != 0 or self.world_size < 2:
+            raise ValueError("arrivals must be 8-byte aligned and world_size at least 2")
+
+
+class _TopkReduceSharedAdd:
+    """Weighted top-k reduce of the plane plus the shared-expert output, per 8-element vector.
+
+    ``arrival_target`` (> 0) compiles the epoch tail's arrival wait (``_wait_arrivals``) in; ``fenceless`` the
+    fenceless-combine poll before the waits (``_poll_plane``) and the decode after them (``_settle_plane``).
+    """
+
+    def __init__(
+        self,
+        hidden_size: int,
+        num_topk: int,
+        num_threads: int,
+        arrival_target: int = 0,
+        fenceless: bool = False,
+    ):
         num_vectors = hidden_size // _VEC
         if hidden_size % _VEC != 0 or num_threads % 32 != 0 or num_vectors % num_threads != 0:
             raise ValueError(
@@ -109,6 +168,98 @@ class _TopkReduceSharedAdd:
         self.num_topk = num_topk
         self.num_threads = num_threads
         self.vectors_per_thread = num_vectors // num_threads
+        self.arrival_target = int(arrival_target)
+        self.fenceless = fenceless
+
+    @cute.jit
+    def _wait_arrivals(self, mParity: cute.Tensor, mArrivals: cute.Tensor, tidx) -> None:
+        """Epoch tail: thread 0 waits until the launch's arrival counter holds every rank's arrival (acquire,
+        system scope), then the CTA barrier orders that before every thread's plane load. The MegaMoE launch
+        flipped the parity word before it completed, so the launch's counter is the other one."""
+        if tidx == Int32(0):
+            launch_parity = (mParity[0] & Int32(1)) ^ Int32(1)
+            spin_wait(
+                mArrivals.iterator + launch_parity,
+                lambda value: value == Int32(self.arrival_target),
+                scope="sys",
+            )
+        cute.arch.barrier()
+
+    @cute.jit
+    def _poll_plane(self, mPlane, mScores, row, tidx, words):
+        """Fenceless combine, before the wait: load this thread's plane vectors as words and reload the zero ones until
+        none is left or the poll bound passes, then clear every vector whose two words arrived (each word is written
+        once a launch, so its value is final; the next launch's words follow this grid). A route whose score reads
+        zero here is left for after the wait (the read is only a hint: :meth:`_settle_plane` reloads and clears every
+        vector with a word still zero once the launch is complete)."""
+        num_topk: cutlass.Constexpr[int] = self.num_topk
+        num_threads: cutlass.Constexpr[int] = self.num_threads
+        vectors_per_thread: cutlass.Constexpr[int] = self.vectors_per_thread
+        hint = cute.make_rmem_tensor((num_topk,), Float32)
+        cute.autovec_copy(mScores[row, None], hint)
+        base = Int64(mPlane.iterator.toint())
+        row_base = Int64(row) * Int64(num_topk * self.H)
+        missing = cutlass.Boolean(False)
+        for i in cutlass.range_constexpr(vectors_per_thread):
+            v = tidx + i * num_threads
+            for k in cutlass.range_constexpr(num_topk):
+                words[0, k, i] = Int64(0)
+                words[1, k, i] = Int64(0)
+                if hint[k] != Float32(0.0):
+                    address = base + (
+                        row_base + Int64(k * self.H) + Int64(v) * Int64(_VEC)
+                    ) * Int64(2)
+                    words[0, k, i], words[1, k, i] = ld_relaxed_sys_v2_b64(address)
+                    missing = missing | (words[0, k, i] == Int64(0)) | (words[1, k, i] == Int64(0))
+        start = read_globaltimer()
+        while missing:
+            nanosleep(COMBINE_POLL_SLEEP_NS)
+            missing = cutlass.Boolean(False)
+            for i in cutlass.range_constexpr(vectors_per_thread):
+                v = tidx + i * num_threads
+                for k in cutlass.range_constexpr(num_topk):
+                    if hint[k] != Float32(0.0):
+                        if (words[0, k, i] == Int64(0)) | (words[1, k, i] == Int64(0)):
+                            address = base + (
+                                row_base + Int64(k * self.H) + Int64(v) * Int64(_VEC)
+                            ) * Int64(2)
+                            words[0, k, i], words[1, k, i] = ld_relaxed_sys_v2_b64(address)
+                            missing = (
+                                missing
+                                | (words[0, k, i] == Int64(0))
+                                | (words[1, k, i] == Int64(0))
+                            )
+            if read_globaltimer() - start > Int64(COMBINE_POLL_BOUND_NS):
+                missing = cutlass.Boolean(False)
+        for i in cutlass.range_constexpr(vectors_per_thread):
+            v = tidx + i * num_threads
+            for k in cutlass.range_constexpr(num_topk):
+                if (words[0, k, i] != Int64(0)) & (words[1, k, i] != Int64(0)):
+                    address = base + (
+                        row_base + Int64(k * self.H) + Int64(v) * Int64(_VEC)
+                    ) * Int64(2)
+                    st_relaxed_sys_v2_b64(address, Int64(0), Int64(0))
+
+    @cute.jit
+    def _settle_plane(self, mPlane, row, tidx, words, terms):
+        """Fenceless combine, after the wait (every word is final): reload and clear the vectors with a word still zero
+        (the others were cleared before the wait), and decode every vector into ``terms``."""
+        num_topk: cutlass.Constexpr[int] = self.num_topk
+        num_threads: cutlass.Constexpr[int] = self.num_threads
+        vectors_per_thread: cutlass.Constexpr[int] = self.vectors_per_thread
+        word_xor = Int64(COMBINE_WORD_XOR)
+        base = Int64(mPlane.iterator.toint())
+        row_base = Int64(row) * Int64(num_topk * self.H)
+        terms_words = cute.recast_tensor(terms, cutlass.Int64)
+        for i in cutlass.range_constexpr(vectors_per_thread):
+            v = tidx + i * num_threads
+            for k in cutlass.range_constexpr(num_topk):
+                address = base + (row_base + Int64(k * self.H) + Int64(v) * Int64(_VEC)) * Int64(2)
+                if (words[0, k, i] == Int64(0)) | (words[1, k, i] == Int64(0)):
+                    words[0, k, i], words[1, k, i] = ld_relaxed_sys_v2_b64(address)
+                    st_relaxed_sys_v2_b64(address, Int64(0), Int64(0))
+                terms_words[0, k, i] = words[0, k, i] ^ word_xor
+                terms_words[1, k, i] = words[1, k, i] ^ word_xor
 
     @cute.jit
     def _load_row(self, mPlane, mScores, mShared, row, tidx, terms, score_reg, shared_vec):
@@ -124,9 +275,10 @@ class _TopkReduceSharedAdd:
         cute.autovec_copy(mScores[row, None], score_reg)
         for i in cutlass.range_constexpr(vectors_per_thread):
             v = tidx + i * num_threads
-            plane_vec = gPlane[(None, None), (0, v)]
-            for k in cutlass.range_constexpr(num_topk):
-                cute.copy(bf16_atom, _aligned(plane_vec[k, None], vec_bytes), terms[None, k, i])
+            if cutlass.const_expr(not self.fenceless):
+                plane_vec = gPlane[(None, None), (0, v)]
+                for k in cutlass.range_constexpr(num_topk):
+                    cute.copy(bf16_atom, _aligned(plane_vec[k, None], vec_bytes), terms[None, k, i])
             cute.copy(bf16_atom, _aligned(gShared[(None,), v], vec_bytes), shared_vec[None, i])
 
     @cute.jit
@@ -186,6 +338,9 @@ class TopkReduceSharedAddKernel(_TopkReduceSharedAdd):
         mScores: cute.Tensor,
         mShared: cute.Tensor,
         enable_pdl: cutlass.Constexpr[bool],
+        mParity: Optional[cute.Tensor] = None,
+        mArrivals: Optional[cute.Tensor] = None,
+        num_rows: Optional[Int32] = None,
     ):
         tidx, _, _ = cute.arch.thread_idx()
         row, _, _ = cute.arch.block_idx()
@@ -198,11 +353,22 @@ class TopkReduceSharedAddKernel(_TopkReduceSharedAdd):
         vec_bytes = _VEC * cutlass.BFloat16.width // 8
         gShared = cute.zipped_divide(mShared[row, None], (_VEC,))
 
+        terms = cute.make_rmem_tensor((_VEC, num_topk, vectors_per_thread), cutlass.BFloat16)
+        words = cute.make_rmem_tensor((2, num_topk, vectors_per_thread), cutlass.Int64)
+        if cutlass.const_expr(self.fenceless):
+            self._poll_plane(mPlane, mScores, row, tidx, words)
+
         if cutlass.const_expr(enable_pdl):
             cute.arch.griddepcontrol_wait()
             cute.arch.griddepcontrol_launch_dependents()
+        if cutlass.const_expr(self.arrival_target > 0):
+            self._wait_arrivals(mParity, mArrivals, tidx)
+            # A launch with no rows runs one CTA that only waits.
+            if row >= num_rows:
+                cta_exit()
 
-        terms = cute.make_rmem_tensor((_VEC, num_topk, vectors_per_thread), cutlass.BFloat16)
+        if cutlass.const_expr(self.fenceless):
+            self._settle_plane(mPlane, row, tidx, words, terms)
         score_reg = cute.make_rmem_tensor((num_topk,), Float32)
         shared_vec = cute.make_rmem_tensor((_VEC, vectors_per_thread), cutlass.BFloat16)
         self._load_row(mPlane, mScores, mShared, row, tidx, terms, score_reg, shared_vec)
@@ -214,6 +380,31 @@ class TopkReduceSharedAddKernel(_TopkReduceSharedAdd):
             cute.copy(bf16_atom, moe, _aligned(gShared[(None,), v], vec_bytes))
 
 
+class TopkReduceSharedAddAfterArrivalsKernel(TopkReduceSharedAddKernel):
+    """:class:`TopkReduceSharedAddKernel` with the epoch tail's arrival wait (``arrival_target`` > 0): its launcher
+    also takes the parity word, the arrival counters and the live row count, ``M`` CTAs at least one."""
+
+    @cute.jit
+    def __call__(
+        self,
+        mPlane: cute.Tensor,
+        mScores: cute.Tensor,
+        mShared: cute.Tensor,
+        M: Int64,
+        enable_pdl: cutlass.Constexpr[bool],
+        stream,
+        mParity: cute.Tensor,
+        mArrivals: cute.Tensor,
+        num_rows: Int32,
+    ):
+        self.kernel(mPlane, mScores, mShared, enable_pdl, mParity, mArrivals, num_rows).launch(
+            grid=[M, 1, 1],
+            block=[self.num_threads, 1, 1],
+            stream=stream,
+            use_pdl=enable_pdl,
+        )
+
+
 class TopkReduceAddRMSNormKernel(_TopkReduceSharedAdd):
     """Weighted top-k reduce, shared add and residual add + RMSNorm of BF16 token rows.
 
@@ -223,18 +414,29 @@ class TopkReduceAddRMSNormKernel(_TopkReduceSharedAdd):
         num_threads: Threads per CTA; H / 8 must be a multiple of it.
         emit_mxfp8: Also write the normalized rows' MXFP8 form into the q / sf arguments (H a multiple of 128);
             without it the kernel never touches them.
+        capture: Also store the new residual rows into the capture argument at its column offset (in vectors).
     """
 
-    def __init__(self, hidden_size: int, num_topk: int, num_threads: int, emit_mxfp8: bool = False):
+    def __init__(
+        self,
+        hidden_size: int,
+        num_topk: int,
+        num_threads: int,
+        emit_mxfp8: bool = False,
+        capture: bool = False,
+        arrival_target: int = 0,
+        fenceless: bool = False,
+    ):
         from flashinfer.norm.kernels.fused_add_rmsnorm import FusedAddRMSNormKernel
         from flashinfer.norm.utils import row_reduce_sum_multirow
 
-        super().__init__(hidden_size, num_topk, num_threads)
+        super().__init__(hidden_size, num_topk, num_threads, arrival_target, fenceless)
         if emit_mxfp8 and hidden_size % 128 != 0:
             raise ValueError(
                 f"MXFP8 rows need a hidden size that is a multiple of 128, got {hidden_size}"
             )
         self.emit_mxfp8 = emit_mxfp8
+        self.capture = capture
         self._row_reduce_sum_multirow = row_reduce_sum_multirow
         reference = FusedAddRMSNormKernel(cutlass.BFloat16, hidden_size, weight_bias=0.0)
         if reference.cluster_n != 1 or reference.vec_size != _VEC:
@@ -266,13 +468,26 @@ class TopkReduceAddRMSNormKernel(_TopkReduceSharedAdd):
         mW: cute.Tensor,
         mQ: cute.Tensor,
         mSF: cute.Tensor,
+        mCapture: cute.Tensor,
+        capture_vec: Int32,
         M: Int64,
         eps: Float32,
         enable_pdl: cutlass.Constexpr[bool],
         stream,
     ):
         self.kernel(
-            mPlane, mScores, mShared, mResidual, mW, mQ, mSF, Int32(M), eps, enable_pdl
+            mPlane,
+            mScores,
+            mShared,
+            mResidual,
+            mW,
+            mQ,
+            mSF,
+            mCapture,
+            capture_vec,
+            Int32(M),
+            eps,
+            enable_pdl,
         ).launch(
             grid=[M, 1, 1],
             block=[self.num_threads, 1, 1],
@@ -291,9 +506,13 @@ class TopkReduceAddRMSNormKernel(_TopkReduceSharedAdd):
         mW: cute.Tensor,
         mQ: cute.Tensor,
         mSF: cute.Tensor,
+        mCapture: cute.Tensor,
+        capture_vec: Int32,
         num_rows: Int32,
         eps: Float32,
         enable_pdl: cutlass.Constexpr[bool],
+        mParity: Optional[cute.Tensor] = None,
+        mArrivals: Optional[cute.Tensor] = None,
     ):
         row_reduce_sum_multirow = self._row_reduce_sum_multirow
         tidx, _, _ = cute.arch.thread_idx()
@@ -308,6 +527,7 @@ class TopkReduceAddRMSNormKernel(_TopkReduceSharedAdd):
         ref_warps_per_row: cutlass.Constexpr[int] = self.ref_warps_per_row
         ref_vec_blocks: cutlass.Constexpr[int] = self.ref_vec_blocks
         weight_bias = self.weight_bias
+        capture: cutlass.Constexpr[bool] = self.capture
 
         smem = cutlass.utils.SmemAllocator()
         sH = smem.allocate_tensor(Float32, cute.make_layout((H,)), byte_alignment=16)
@@ -332,11 +552,19 @@ class TopkReduceAddRMSNormKernel(_TopkReduceSharedAdd):
             v = tidx + i * num_threads
             cute.copy(bf16_atom, _aligned(gW[(None,), v], vec_bytes), w_vec[None, i])
 
+        terms = cute.make_rmem_tensor((_VEC, num_topk, vectors_per_thread), cutlass.BFloat16)
+        words = cute.make_rmem_tensor((2, num_topk, vectors_per_thread), cutlass.Int64)
+        if cutlass.const_expr(self.fenceless):
+            self._poll_plane(mPlane, mScores, row, tidx, words)
+
         if cutlass.const_expr(enable_pdl):
             cute.arch.griddepcontrol_wait()
             cute.arch.griddepcontrol_launch_dependents()
+        if cutlass.const_expr(self.arrival_target > 0):
+            self._wait_arrivals(mParity, mArrivals, tidx)
 
-        terms = cute.make_rmem_tensor((_VEC, num_topk, vectors_per_thread), cutlass.BFloat16)
+        if cutlass.const_expr(self.fenceless):
+            self._settle_plane(mPlane, row, tidx, words, terms)
         score_reg = cute.make_rmem_tensor((num_topk,), Float32)
         shared_vec = cute.make_rmem_tensor((_VEC, vectors_per_thread), cutlass.BFloat16)
         self._load_row(mPlane, mScores, mShared, row, tidx, terms, score_reg, shared_vec)
@@ -346,6 +574,8 @@ class TopkReduceAddRMSNormKernel(_TopkReduceSharedAdd):
             cute.copy(bf16_atom, _aligned(gResidual[(None,), v], vec_bytes), residual_vec[None, i])
 
         h_vec = cute.make_rmem_tensor((_VEC, vectors_per_thread), Float32)
+        if cutlass.const_expr(capture):
+            gCapture = cute.zipped_divide(mCapture[row, None], (_VEC,))
         for i in cutlass.range_constexpr(vectors_per_thread):
             v = tidx + i * num_threads
             moe = cute.make_rmem_tensor((_VEC,), cutlass.BFloat16)
@@ -356,6 +586,12 @@ class TopkReduceAddRMSNormKernel(_TopkReduceSharedAdd):
             residual_out = cute.make_rmem_tensor((_VEC,), cutlass.BFloat16)
             residual_out.store(h.to(cutlass.BFloat16))
             cute.copy(bf16_atom, residual_out, _aligned(gResidual[(None,), v], vec_bytes))
+            if cutlass.const_expr(capture):
+                cute.copy(
+                    bf16_atom,
+                    residual_out,
+                    _aligned(gCapture[(None,), v + capture_vec], vec_bytes),
+                )
             cute.autovec_copy(h_vec[None, i], vH[(None,), v])
 
         cute.arch.barrier()
@@ -396,6 +632,53 @@ class TopkReduceAddRMSNormKernel(_TopkReduceSharedAdd):
 
         if cutlass.const_expr(emit_mxfp8):
             zero_mxfp8_pad_rows(mSF, row, num_rows, tidx, num_threads, num_k_tiles)
+
+
+class TopkReduceAddRMSNormAfterArrivalsKernel(TopkReduceAddRMSNormKernel):
+    """:class:`TopkReduceAddRMSNormKernel` with the epoch tail's arrival wait (``arrival_target`` > 0): its launcher
+    also takes the parity word and the arrival counters."""
+
+    @cute.jit
+    def __call__(
+        self,
+        mPlane: cute.Tensor,
+        mScores: cute.Tensor,
+        mShared: cute.Tensor,
+        mResidual: cute.Tensor,
+        mW: cute.Tensor,
+        mQ: cute.Tensor,
+        mSF: cute.Tensor,
+        mCapture: cute.Tensor,
+        capture_vec: Int32,
+        M: Int64,
+        eps: Float32,
+        enable_pdl: cutlass.Constexpr[bool],
+        stream,
+        mParity: cute.Tensor,
+        mArrivals: cute.Tensor,
+    ):
+        self.kernel(
+            mPlane,
+            mScores,
+            mShared,
+            mResidual,
+            mW,
+            mQ,
+            mSF,
+            mCapture,
+            capture_vec,
+            Int32(M),
+            eps,
+            enable_pdl,
+            mParity,
+            mArrivals,
+        ).launch(
+            grid=[M, 1, 1],
+            block=[self.num_threads, 1, 1],
+            smem=self._smem_size_in_bytes(),
+            stream=stream,
+            use_pdl=enable_pdl,
+        )
 
 
 def megamoe_topk_reduce_add_rmsnorm_matches_flashinfer(
@@ -439,16 +722,32 @@ def _fake_inputs(hidden_size: int, num_topk: int):
     return sym_m, plane, scores, rows
 
 
+def _fake_epoch_words():
+    """The parity word and the arrival counters of an epoch-tail launch (``EpochTailWait``)."""
+    parity = cute.runtime.make_fake_compact_tensor(Int32, (1,), assumed_align=4)
+    arrivals = cute.runtime.make_fake_compact_tensor(Int32, (2,), assumed_align=8)
+    return parity, arrivals
+
+
 @functools.cache
 def _compile_topk_reduce_shared_add(
-    hidden_size: int, num_topk: int, enable_pdl: bool, max_threads: int = 1024
+    hidden_size: int,
+    num_topk: int,
+    enable_pdl: bool,
+    max_threads: int = 1024,
+    arrival_target: int = 0,
+    fenceless: bool = False,
 ):
     num_threads = _num_threads(hidden_size, 32, max_threads)
     if num_threads == 0:
         raise ValueError(f"hidden size {hidden_size} does not tile into 8-element vectors")
-    kernel_obj = TopkReduceSharedAddKernel(hidden_size, num_topk, num_threads)
+    kernel_cls = (
+        TopkReduceSharedAddAfterArrivalsKernel if arrival_target > 0 else TopkReduceSharedAddKernel
+    )
+    kernel_obj = kernel_cls(hidden_size, num_topk, num_threads, arrival_target, fenceless)
     _, plane_fake, scores_fake, shared_fake = _fake_inputs(hidden_size, num_topk)
     stream_fake = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
+    epoch_fakes = (*_fake_epoch_words(), Int32(1)) if arrival_target > 0 else ()
     return cute.compile(
         kernel_obj,
         plane_fake,
@@ -457,19 +756,33 @@ def _compile_topk_reduce_shared_add(
         Int64(1),
         enable_pdl,
         stream_fake,
+        *epoch_fakes,
         options="--enable-tvm-ffi",
     )
 
 
 @functools.cache
 def _compile_topk_reduce_add_rmsnorm(
-    hidden_size: int, num_topk: int, enable_pdl: bool, emit_mxfp8: bool = False
+    hidden_size: int,
+    num_topk: int,
+    enable_pdl: bool,
+    emit_mxfp8: bool = False,
+    capture: bool = False,
+    arrival_target: int = 0,
+    fenceless: bool = False,
 ):
     from flashinfer.norm.kernels.fused_add_rmsnorm import FusedAddRMSNormKernel
 
     reference = FusedAddRMSNormKernel(cutlass.BFloat16, hidden_size, weight_bias=0.0)
     num_threads = _num_threads(hidden_size, reference.threads_per_row)
-    kernel_obj = TopkReduceAddRMSNormKernel(hidden_size, num_topk, num_threads, emit_mxfp8)
+    kernel_cls = (
+        TopkReduceAddRMSNormAfterArrivalsKernel
+        if arrival_target > 0
+        else TopkReduceAddRMSNormKernel
+    )
+    kernel_obj = kernel_cls(
+        hidden_size, num_topk, num_threads, emit_mxfp8, capture, arrival_target, fenceless
+    )
     sym_m, plane_fake, scores_fake, shared_fake = _fake_inputs(hidden_size, num_topk)
     residual_fake = cute.runtime.make_fake_compact_tensor(
         cutlass.BFloat16, (sym_m, hidden_size), stride_order=(1, 0), assumed_align=16
@@ -479,6 +792,10 @@ def _compile_topk_reduce_add_rmsnorm(
     )
     # Own row count: without the epilogue the kernel takes a one-row placeholder.
     q_fake, sf_fake = mxfp8_fakes(hidden_size, cute.sym_int())
+    # Own shape: without the capture option the kernel takes a one-row placeholder.
+    capture_fake = cute.runtime.make_fake_compact_tensor(
+        cutlass.BFloat16, (cute.sym_int(), cute.sym_int()), stride_order=(1, 0), assumed_align=16
+    )
     stream_fake = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
     # Same compile options as FlashInfer's norm kernels.
     return cute.compile(
@@ -490,10 +807,13 @@ def _compile_topk_reduce_add_rmsnorm(
         w_fake,
         q_fake,
         sf_fake,
+        capture_fake,
+        Int32(0),
         Int64(1),
         Float32(1e-6),
         enable_pdl,
         stream_fake,
+        *(_fake_epoch_words() if arrival_target > 0 else ()),
         options="--enable-tvm-ffi",
     )
 
@@ -527,6 +847,8 @@ def megamoe_topk_reduce_shared_add(
     shared: torch.Tensor,
     *,
     enable_pdl: bool,
+    epoch: Optional[EpochTailWait] = None,
+    fenceless: bool = False,
 ) -> None:
     """Weighted top-k reduce of the plane plus the shared-expert output, into ``shared``.
 
@@ -538,14 +860,44 @@ def megamoe_topk_reduce_shared_add(
         scores: Top-k scores [M, K], FP32, contiguous, in the plane's slot order.
         shared: Shared-expert output [M, H], BF16, contiguous. Receives the sum.
         enable_pdl: Launch with programmatic dependent launch.
+        epoch: The launch ran the MegaMoE epoch tail: wait for every rank's arrival before reading the
+            plane (with no rows, launch one CTA that only waits).
+        fenceless: The plane holds a fenceless-combine launch's words (``megamoe_fenceless_combine``): poll them
+            before the wait, decode them and clear them. Same results.
     """
     _check_rows(plane, scores, shared)
     num_rows, num_topk, hidden_size = plane.shape
+    if epoch is not None:
+        _reduce_shared_add_after_arrivals(plane, scores, shared, enable_pdl, epoch, fenceless)
+        return
     if num_rows == 0:
         return
     max_threads = _PREFILL_MAX_THREADS if num_rows >= _PREFILL_MIN_ROWS else 1024
-    kernel = _compile_topk_reduce_shared_add(hidden_size, num_topk, enable_pdl, max_threads)
+    kernel = _compile_topk_reduce_shared_add(
+        hidden_size, num_topk, enable_pdl, max_threads, fenceless=bool(fenceless)
+    )
     kernel(plane, scores, shared, num_rows)
+
+
+def _reduce_shared_add_after_arrivals(
+    plane: torch.Tensor,
+    scores: torch.Tensor,
+    shared: torch.Tensor,
+    enable_pdl: bool,
+    epoch: EpochTailWait,
+    fenceless: bool = False,
+) -> None:
+    """The shared-add form with the epoch tail's arrival wait; with no rows, one CTA that only waits (it polls no
+    combine words: its placeholder plane holds none)."""
+    num_rows, num_topk, hidden_size = plane.shape
+    if num_rows == 0:
+        plane, scores, shared = _no_reduce_rows(num_topk, hidden_size, shared.device)
+        fenceless = False
+    max_threads = _PREFILL_MAX_THREADS if num_rows >= _PREFILL_MIN_ROWS else 1024
+    kernel = _compile_topk_reduce_shared_add(
+        hidden_size, num_topk, enable_pdl, max_threads, epoch.world_size, bool(fenceless)
+    )
+    kernel(plane, scores, shared, max(num_rows, 1), epoch.parity, epoch.arrivals, num_rows)
 
 
 def megamoe_topk_reduce_add_rmsnorm(
@@ -559,6 +911,9 @@ def megamoe_topk_reduce_add_rmsnorm(
     enable_pdl: bool,
     q: Optional[torch.Tensor] = None,
     sf: Optional[torch.Tensor] = None,
+    capture: Optional[Tuple[torch.Tensor, int]] = None,
+    epoch: Optional[EpochTailWait] = None,
+    fenceless: bool = False,
 ) -> None:
     """Weighted top-k reduce, shared add, residual add and RMSNorm, in place.
 
@@ -579,6 +934,12 @@ def megamoe_topk_reduce_add_rmsnorm(
         q: E4M3 [M, H], contiguous, or None. Receives the normalized rows' MXFP8 form.
         sf: UINT8, at least ``mxfp8_rows.scale_bytes(M, H)``, given with ``q``. Receives the
             swizzled UE8M0 scales.
+        capture: (buffer, column): also store the new residual rows into ``buffer[:M, column:column + H]``;
+            ``buffer`` is BF16 [>= M, W], contiguous and 16-byte aligned, with W and ``column`` multiples
+            of 8.
+        epoch: The launch ran the MegaMoE epoch tail: wait for every rank's arrival before reading the
+            plane (with no rows, launch one CTA that only waits).
+        fenceless: The plane holds a fenceless-combine launch's words (see ``megamoe_topk_reduce_shared_add``).
     """
     if (q is None) != (sf is None):
         raise ValueError("q and sf go together")
@@ -598,14 +959,76 @@ def megamoe_topk_reduce_add_rmsnorm(
     if q is not None:
         check_mxfp8_rows(q, sf, num_rows, hidden_size)
     if num_rows == 0:
+        if epoch is not None:
+            _reduce_shared_add_after_arrivals(plane, scores, shared, enable_pdl, epoch)
         return
+    capture_rows, capture_vec = _capture_args(capture, num_rows, hidden_size, shared.device)
     emit_mxfp8 = q is not None
     if emit_mxfp8:
         q_words = q.view(torch.int64)
     else:
         q_words, sf = _no_mxfp8_rows(hidden_size, shared.device)
-    kernel = _compile_topk_reduce_add_rmsnorm(hidden_size, num_topk, enable_pdl, emit_mxfp8)
-    kernel(plane, scores, shared, residual, weight, q_words, sf, num_rows, eps)
+    kernel = _compile_topk_reduce_add_rmsnorm(
+        hidden_size,
+        num_topk,
+        enable_pdl,
+        emit_mxfp8,
+        capture is not None,
+        0 if epoch is None else epoch.world_size,
+        bool(fenceless),
+    )
+    kernel(
+        plane,
+        scores,
+        shared,
+        residual,
+        weight,
+        q_words,
+        sf,
+        capture_rows,
+        capture_vec,
+        num_rows,
+        eps,
+        *(() if epoch is None else (epoch.parity, epoch.arrivals)),
+    )
+
+
+def _capture_args(capture, num_rows: int, hidden_size: int, device: torch.device):
+    """The capture buffer and its column offset in 8-element vectors, or a placeholder and 0."""
+    if capture is None:
+        return _no_capture_rows(device), 0
+    buffer, column = capture
+    if (
+        buffer.dtype != torch.bfloat16
+        or buffer.dim() != 2
+        or not buffer.is_contiguous()
+        or buffer.data_ptr() % 16 != 0
+        or buffer.shape[0] < num_rows
+        or buffer.shape[1] % _VEC != 0
+        or column % _VEC != 0
+        or not 0 <= column <= buffer.shape[1] - hidden_size
+    ):
+        raise ValueError(
+            f"capture buffer {tuple(buffer.shape)} {buffer.dtype} at column {column} does not take "
+            f"{num_rows} rows of {hidden_size}"
+        )
+    return buffer, column // _VEC
+
+
+@functools.cache
+def _no_capture_rows(device: torch.device) -> torch.Tensor:
+    """The one-row placeholder for the capture argument of a kernel compiled without it."""
+    return torch.empty((1, _VEC), dtype=torch.bfloat16, device=device)
+
+
+@functools.cache
+def _no_reduce_rows(num_topk: int, hidden_size: int, device: torch.device):
+    """One-row placeholders for the shared-add form's wait-only launch (no rows to reduce)."""
+    return (
+        torch.empty((1, num_topk, hidden_size), dtype=torch.bfloat16, device=device),
+        torch.empty((1, num_topk), dtype=torch.float32, device=device),
+        torch.empty((1, hidden_size), dtype=torch.bfloat16, device=device),
+    )
 
 
 @functools.cache
@@ -618,7 +1041,10 @@ def _no_mxfp8_rows(hidden_size: int, device: torch.device):
 
 
 __all__ = [
+    "EpochTailWait",
+    "TopkReduceAddRMSNormAfterArrivalsKernel",
     "TopkReduceAddRMSNormKernel",
+    "TopkReduceSharedAddAfterArrivalsKernel",
     "TopkReduceSharedAddKernel",
     "megamoe_topk_reduce_add_rmsnorm",
     "megamoe_topk_reduce_add_rmsnorm_matches_flashinfer",

@@ -138,13 +138,13 @@ def draw_block(worker, draft_model, gen_logits, inputs, spec_metadata, num_conte
     if sample is None:
         _not_taken(_STATE.get("why", "markov_sampling unavailable"))
         return None
-    # The chain indexes the full Markov table; verification reads full-vocab q.
-    gen_logits = worker.maybe_gather_sharded_draft_logits(gen_logits, spec_metadata)
     temperatures = spec_metadata.request_temperatures[num_contexts:batch_size]
     slots = spec_metadata.batch_slot_ids[num_contexts:batch_size]
     anchors = inputs["first_prev_tokens"]
     w1, w2 = draft_model.markov_w1, draft_model.markov_w2
     draft_probs = spec_metadata.draft_probs
+    # The chain indexes the full Markov table; verification reads full-vocab q.
+    gen_logits = worker.maybe_gather_sharded_draft_logits(gen_logits, spec_metadata)
     reason = block_outside_contract(gen_logits, anchors, w1, w2, temperatures, slots, draft_probs)
     if reason is not None:
         _not_taken(reason)
@@ -182,6 +182,36 @@ def draw_block(worker, draft_model, gen_logits, inputs, spec_metadata, num_conte
     return tokens, vocab
 
 
+def prestart_block(worker, draft_model, inputs, spec_metadata, num_contexts, batch_size) -> None:
+    """The DFlash pre-draft hook (``markov_sampling.prestart``): fork the anchor pick and position
+    0's Markov GEMM beside the drafter when this block will be drawn by ``draw_block`` on full-vocab logits."""
+    if (
+        block_sampler() is None
+        or getattr(worker, "guided_decoder", None) is not None
+        or not getattr(worker, "_samples_block_ancestrally", lambda *a: False)(
+            draft_model, spec_metadata
+        )
+    ):
+        return
+    w1 = getattr(draft_model, "markov_w1", None)
+    w2 = getattr(draft_model, "markov_w2", None)
+    anchors = inputs.get("first_prev_tokens") if isinstance(inputs, dict) else None
+    if w1 is None or w2 is None or anchors is None:
+        return
+    markov_sampling.prestart(anchors, w1, w2)
+
+
+def install_pos0_early() -> bool:
+    """Install the DFlash pre-draft hooks of the early position 0 (``markov_sampling.prestart``) when the block sampler
+    is built."""
+    from tensorrt_llm._torch.speculative import dflash
+
+    if block_sampler() is None:
+        return False
+    dflash.DFLASH_PREDRAFT_HOOK[0] = (prestart_block, markov_sampling.join_early)
+    return True
+
+
 def engagement(enabled: Optional[bool] = None) -> str:
     """The log line's state: what the override does in this process (``enabled``: the target's switch, default the
     installed one)."""
@@ -209,7 +239,7 @@ def install(tag: str, switch: str, enabled: bool) -> bool:
     installed = bool(enabled) and block_sampler() is not None
     if installed:
         dspark.set_ancestral_block_override(draw_block)
-    elif getattr(dspark, "_ANCESTRAL_BLOCK_OVERRIDE", None) is draw_block:
+    elif dspark._ANCESTRAL_BLOCK_OVERRIDE is draw_block:
         # An earlier install in this process stops serving; another owner's override stays.
         dspark.set_ancestral_block_override(None)
     log_engagement()

@@ -1554,6 +1554,14 @@ class MTPForCausalLM(nn.Module):
                                            self._quantization_named_modules())
 
 
+def _get_requested_draft_moe_backend(model_config: ModelConfig,
+                                     spec_config: object) -> str:
+    """Return the draft MoE backend request, preserving target inheritance."""
+    requested_backend = getattr(spec_config, "moe_backend", None)
+    return (model_config.moe_backend
+            if requested_backend is None else requested_backend)
+
+
 def _draft_moe_selection(
     model_config: ModelConfig,
     spec_config: object,
@@ -2291,6 +2299,20 @@ class SpecDecOneEngineForCausalLM(DecoderModelForCausalLM[TModel, TConfig],
                 and getattr(self.draft_model, "shares_target_kv_cache", False)):
             self.draft_model.load_weights_from_target_model(self)
 
+    def _verify_hidden_states(self, hidden_states: torch.Tensor,
+                              attn_metadata: AttentionMetadata,
+                              spec_metadata: SpecMetadata) -> torch.Tensor:
+        """The rows of ``hidden_states`` the logits processor scores for the
+        speculative worker: ``hidden_states[spec_metadata.gather_ids]``. A
+        model may return the same rows without the copy."""
+        gather_ids = spec_metadata.gather_ids
+        if (spec_metadata.skip_verify_row_gather
+                and attn_metadata.num_contexts == 0
+                and gather_ids.shape[0] == hidden_states.shape[0]):
+            # A generation-only step gathers every row in order.
+            return hidden_states
+        return hidden_states[gather_ids]
+
     def cache_derived_state(self) -> None:
         super().cache_derived_state()
         if self.spec_worker is not None:
@@ -2336,17 +2358,13 @@ class SpecDecOneEngineForCausalLM(DecoderModelForCausalLM[TModel, TConfig],
     def _verify_logits(
             self, hidden_states: torch.Tensor, attn_metadata: AttentionMetadata,
             spec_metadata: SpecMetadata) -> Tuple[torch.Tensor, bool]:
-        """The target logits the worker verifies (or a ``[rows, 0]`` sentinel when target tokens
-        were computed in a fused argmax/Gumbel epilogue), and whether they are this rank's
-        vocabulary columns."""
-        gather_ids = spec_metadata.gather_ids
-        if (spec_metadata.skip_verify_row_gather
-                and attn_metadata.num_contexts == 0
-                and gather_ids.shape[0] == hidden_states.shape[0]):
-            # A generation-only step gathers every row in order.
-            rows = hidden_states
-        else:
-            rows = hidden_states[gather_ids]
+        """The target logits the worker verifies, and whether they are this rank's vocabulary
+        columns, which the worker samples without the head's gather."""
+        verify_rows = getattr(self, "_verify_hidden_states", None)
+        rows = (verify_rows(hidden_states, attn_metadata, spec_metadata)
+                if verify_rows is not None else
+                SpecDecOneEngineForCausalLM._verify_hidden_states(
+                    self, hidden_states, attn_metadata, spec_metadata))
         worker = self.spec_worker
         assert worker is not None
         vocab_sharded = worker.takes_vocab_sharded_target_logits(

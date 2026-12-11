@@ -62,13 +62,22 @@ constexpr int kCbnqReservedSmemPerCta = 1024;
 
 // CBNQ_P2 (K5 U3): where the hidden size splits into whole 32-chunk warps per half (hidden % 512 == 0, hidden / 16
 // <= 384 threads), the thread limit holds the one-chunk kernel to one CTA per SM (sm_107: 1024 threads per SM) and the
-// device holds two P2 CTAs per SM, the launch runs ctxBoundaryNormQuantP2Kernel
+// device holds two P2 CTAs per SM, the launch runs ctxBoundaryNormQuantPnKernel<2>
 // (ctxBoundaryNormQuantP2Sm107.cuh): hidden / 16 threads x two 8-element chunks, so two rows' serial chains overlap on
 // an sm_107 SM, which one 768-thread CTA cannot do; every output bit for bit the one-chunk kernel's. Its ring is
 // kCbnqP2DefaultStages = 3 deep (2 x 76 KB per SM at hidden 6144; the K5 MB chose 3 over 4 stages);
 // else the L6 / previous launch below. The maximum shared-memory carveout is always set for it.
 // The DEP2CTX_TOPK_FOLD kernel is not a P2 flavor (its 72 KB stages leave one per CTA).
 constexpr int kCbnqP2DefaultStages = 3;
+
+// CBNQ_PN: where the P2 launch is taken, the hidden size splits into whole warps per chunk (hidden % (256 x
+// kCbnqPnChunks) == 0) and at least three CTAs fit an SM, the launch runs the P2 kernel at kCbnqPnChunks = 3 chunks
+// per thread (ctxBoundaryNormQuantPnKernel: 256 threads at hidden 6144, a kCbnqPnStages = 2 deep ring each), so three
+// rows' serial chains overlap per SM; every output bit for bit the one-chunk kernel's. Microbenchmark (16K rows,
+// hidden 6144): -1.4 % with the BF16 norm written, -9 % without it; never slower than P2 on the four boundary flavors
+// at 8K / 16K rows (4 chunks were slower on some). Else P2.
+constexpr int kCbnqPnChunks = 3;
+constexpr int kCbnqPnStages = 2;
 
 struct CbnqLaunchChoice
 {
@@ -273,6 +282,8 @@ cudaError_t runFlavor(CtxBoundaryNormQuantParams const& p, bool carveout, bool e
     return cudaLaunchKernelEx(&config, kernel, makeArgs(p));
 }
 
+cudaError_t checkFlavor(CtxBoundaryNormQuantParams const& p);
+
 template <int kStages>
 cudaError_t dispatchFlavor(
     CtxBoundaryNormQuantParams const& p, bool c, bool pdl, cudaStream_t st, bool go, int* cps, int* g, int* sm)
@@ -289,10 +300,16 @@ cudaError_t dispatchFlavor(
         }
         return runFlavor<kStages, false, true, false, false, false>(p, c, pdl, st, go, cps, g, sm);
     }
-    if (p.qOut == nullptr || p.sfOut == nullptr
-        || (fp4 && (p.fp4SfOut == nullptr || p.fp4GlobalScale == nullptr || p.fp4SfStride % 16 != 0)))
+    if (checkFlavor(p) != cudaSuccess)
     {
         return cudaErrorInvalidValue;
+    }
+    if (p.qOut == nullptr)
+    {
+        // A MegaMoE stage boundary without the MXFP8 copy: the shared expert runs inside the MegaMoE launch (B18),
+        // so nothing reads it.
+        return norm ? runFlavor<kStages, true, true, false, false, true>(p, c, pdl, st, go, cps, g, sm)
+                    : runFlavor<kStages, true, false, false, true, true>(p, c, pdl, st, go, cps, g, sm);
     }
     switch ((norm ? 4 : 0) | (f32 ? 2 : 0) | (fp4 ? 1 : 0))
     {
@@ -311,11 +328,12 @@ cudaError_t dispatchFlavor(
 //! Sets `*declined` (and launches nothing) when the device does not hold kCbnqP2MinBlocks of these CTAs per SM (or
 //! the ring does not fit the per-block opt-in); the caller then takes another form. The occupancy is cached per
 //! (instantiation, device, hidden) as in runFlavor.
-template <int kStages, bool kAdd, bool kNorm, bool kMx, bool kF32, bool kFp4>
+//! kChunks > 2 (CBNQ_PN): the same at hidden / (8 x kChunks) threads, declined below three resident CTAs per SM.
+template <int kChunks, int kStages, bool kAdd, bool kNorm, bool kMx, bool kF32, bool kFp4>
 cudaError_t runFlavorP2(CtxBoundaryNormQuantParams const& p, bool enablePdl, cudaStream_t stream, bool launch,
     int* ctasPerSm, int* gridOut, int* smemOut, bool* declined)
 {
-    auto kernel = &ctxBoundaryNormQuantP2Kernel<kStages, kAdd, kNorm, kMx, kF32, kFp4>;
+    auto kernel = &ctxBoundaryNormQuantPnKernel<kChunks, kStages, kAdd, kNorm, kMx, kF32, kFp4>;
     static int sHidden[kMaxDevices] = {};
     static int sCtas[kMaxDevices] = {};
     int device = 0;
@@ -331,7 +349,7 @@ cudaError_t runFlavorP2(CtxBoundaryNormQuantParams const& p, bool enablePdl, cud
     {
         return cudaErrorNotSupported;
     }
-    int const block = p.hidden / (kCbnqP2Chunks * kCbnqPacked);
+    int const block = p.hidden / (kChunks * kCbnqPacked);
     int const smem = cbnqSmemBytes(kStages, kAdd, p.hidden);
     if (smem + kCbnqStaticSmemBound > smemMax)
     {
@@ -353,7 +371,7 @@ cudaError_t runFlavorP2(CtxBoundaryNormQuantParams const& p, bool enablePdl, cud
         sCtas[device] = ctas;
         sHidden[device] = p.hidden;
     }
-    if (ctas < kCbnqP2MinBlocks)
+    if (ctas < (kChunks == kCbnqP2Chunks ? kCbnqP2MinBlocks : kCbnqP2MinBlocks + 1))
     {
         *declined = true;
         return cudaSuccess;
@@ -389,7 +407,7 @@ cudaError_t runFlavorP2(CtxBoundaryNormQuantParams const& p, bool enablePdl, cud
 }
 
 //! dispatchFlavor's flavor table for the P2 kernel (the caller ran checkFlavor, dispatchFlavor's argument checks).
-template <int kStages>
+template <int kStages, int kChunks = kCbnqP2Chunks>
 cudaError_t dispatchFlavorP2(
     CtxBoundaryNormQuantParams const& p, bool pdl, cudaStream_t st, bool go, int* cps, int* g, int* sm, bool* d)
 {
@@ -398,18 +416,24 @@ cudaError_t dispatchFlavorP2(
     bool const fp4 = p.fp4Out != nullptr;
     if (p.residual == nullptr)
     {
-        return runFlavorP2<kStages, false, true, false, false, false>(p, pdl, st, go, cps, g, sm, d);
+        return runFlavorP2<kChunks, kStages, false, true, false, false, false>(p, pdl, st, go, cps, g, sm, d);
+    }
+    if (p.qOut == nullptr)
+    {
+        // The stage boundary without the MXFP8 copy (see dispatchFlavor).
+        return norm ? runFlavorP2<kChunks, kStages, true, true, false, false, true>(p, pdl, st, go, cps, g, sm, d)
+                    : runFlavorP2<kChunks, kStages, true, false, false, true, true>(p, pdl, st, go, cps, g, sm, d);
     }
     switch ((norm ? 4 : 0) | (f32 ? 2 : 0) | (fp4 ? 1 : 0))
     {
-    case 0: return runFlavorP2<kStages, true, false, true, false, false>(p, pdl, st, go, cps, g, sm, d);
-    case 1: return runFlavorP2<kStages, true, false, true, false, true>(p, pdl, st, go, cps, g, sm, d);
-    case 2: return runFlavorP2<kStages, true, false, true, true, false>(p, pdl, st, go, cps, g, sm, d);
-    case 3: return runFlavorP2<kStages, true, false, true, true, true>(p, pdl, st, go, cps, g, sm, d);
-    case 4: return runFlavorP2<kStages, true, true, true, false, false>(p, pdl, st, go, cps, g, sm, d);
-    case 5: return runFlavorP2<kStages, true, true, true, false, true>(p, pdl, st, go, cps, g, sm, d);
-    case 6: return runFlavorP2<kStages, true, true, true, true, false>(p, pdl, st, go, cps, g, sm, d);
-    default: return runFlavorP2<kStages, true, true, true, true, true>(p, pdl, st, go, cps, g, sm, d);
+    case 0: return runFlavorP2<kChunks, kStages, true, false, true, false, false>(p, pdl, st, go, cps, g, sm, d);
+    case 1: return runFlavorP2<kChunks, kStages, true, false, true, false, true>(p, pdl, st, go, cps, g, sm, d);
+    case 2: return runFlavorP2<kChunks, kStages, true, false, true, true, false>(p, pdl, st, go, cps, g, sm, d);
+    case 3: return runFlavorP2<kChunks, kStages, true, false, true, true, true>(p, pdl, st, go, cps, g, sm, d);
+    case 4: return runFlavorP2<kChunks, kStages, true, true, true, false, false>(p, pdl, st, go, cps, g, sm, d);
+    case 5: return runFlavorP2<kChunks, kStages, true, true, true, false, true>(p, pdl, st, go, cps, g, sm, d);
+    case 6: return runFlavorP2<kChunks, kStages, true, true, true, true, false>(p, pdl, st, go, cps, g, sm, d);
+    default: return runFlavorP2<kChunks, kStages, true, true, true, true, true>(p, pdl, st, go, cps, g, sm, d);
     }
 }
 
@@ -423,8 +447,13 @@ cudaError_t checkFlavor(CtxBoundaryNormQuantParams const& p)
     {
         return !norm || p.qOut != nullptr || f32 || fp4 ? cudaErrorInvalidValue : cudaSuccess;
     }
-    if (p.qOut == nullptr || p.sfOut == nullptr
+    if ((p.qOut == nullptr) != (p.sfOut == nullptr)
         || (fp4 && (p.fp4SfOut == nullptr || p.fp4GlobalScale == nullptr || p.fp4SfStride % 16 != 0)))
+    {
+        return cudaErrorInvalidValue;
+    }
+    // Without the MXFP8 copy: a MegaMoE stage boundary (NVFP4 rows) writing exactly one of the BF16 norm / FP32 copy.
+    if (p.qOut == nullptr && (!fp4 || norm == f32))
     {
         return cudaErrorInvalidValue;
     }
@@ -459,6 +488,24 @@ cudaError_t dispatch(CtxBoundaryNormQuantParams const& p, CbnqLaunchChoice choic
         if (ce != cudaSuccess)
         {
             return ce;
+        }
+        if (p.hidden % (256 * kCbnqPnChunks) == 0)
+        {
+            bool declined = false;
+            cudaError_t const pe = dispatchFlavorP2<kCbnqPnStages, kCbnqPnChunks>(
+                p, enablePdl, stream, launch, ctasPerSm, grid, smem, &declined);
+            if (!declined)
+            {
+                if (chunks != nullptr)
+                {
+                    *chunks = kCbnqPnChunks;
+                }
+                if (stagesOut != nullptr)
+                {
+                    *stagesOut = kCbnqPnStages;
+                }
+                return pe;
+            }
         }
         for (int const s : {choice.p2Stages, kCbnqStages})
         {

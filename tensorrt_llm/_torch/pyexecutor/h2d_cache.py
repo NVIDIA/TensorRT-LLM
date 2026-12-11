@@ -38,10 +38,11 @@ from . import step_inputs
 class H2DSkipCache:
     """One engine's host shadows of its skip-routed destinations (see the module docstring).
 
-    ``changed_span``: a packed copy into a 2-D view with contiguous rows whose shadow covers the same rows (same
-    first element and row stride) uploads, per row, only the span from its first to its last changed column, plus any
-    columns the shadow does not cover. A page table that gained one page then stages a few bytes instead of every
-    padded row, so the pack still fits the decode graph's prologue window.
+    ``changed_span`` (``RuntimeHooks.h2d_changed_span``): a packed copy into a 2-D view with contiguous rows whose
+    shadow covers the same rows (same first element and row stride) uploads, per row, only the span from its first to
+    its last changed column, plus any columns the shadow does not cover. A page table that gained one page then stages
+    a few bytes instead of every padded row, so the pack still fits the decode graph's prologue window. The span is
+    sound under the same invariant as the skip itself: the shadow describes the device bytes outside the span.
     """
 
     # A changed-span upload is used only while it moves at most this fraction of the view's bytes.

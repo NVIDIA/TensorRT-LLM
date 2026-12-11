@@ -35,9 +35,11 @@ Includes:
 
 from __future__ import annotations
 
+import functools
 import heapq
 import math
 import random
+import struct
 from abc import ABC, abstractmethod
 from collections import OrderedDict, namedtuple
 from types import MappingProxyType
@@ -48,7 +50,14 @@ from tensorrt_llm.logger import logger
 
 from ..llm_request import LlmRequestState
 from ..request_utils import can_process_attention_dp_request, get_from_waiting_queue
-from .rank_state import RankIterStatsPayload, RankState
+from . import adp_decode_defer
+from .rank_state import (
+    RankIterStatsPayload,
+    RankKvCacheStats,
+    RankSchedulingCounters,
+    RankSpecDecodingStats,
+    RankState,
+)
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.distributed.communicator import Distributed
@@ -65,6 +74,128 @@ KV_BALANCE_WINDOW = 32
 # A request passed over in this many admitting rounds while in that window is
 # admitted next (under PRIORITY, a request pushed out of the window starts over).
 KV_BALANCE_MAX_SKIPPED_ROUNDS = 64
+# Step-cost admission score for KV-balanced admission: the KV tokens that cost a
+# decode step as much as one more request on a rank.
+# A lockstep generation step pads every rank to the largest request count, so one
+# request more on the busiest rank costs about as much as 300K KV tokens of
+# attention there (MiniMax-M3.1 generation step at 64-80 rows per rank). Replays
+# of served arrivals put the best value between 220K (8 ranks) and 400K (32
+# ranks); 300K is within a few percent of the best at both.
+ADMISSION_SCORE_DEFAULT_TOKENS = 300000
+
+
+# The rank-state exchange runs every iteration on every attention-DP rank. Its
+# payload is a flat list of ints whose length is fixed by configuration, so on a
+# communicator with native int64 collectives it can be one int64 all-gather
+# instead of a pickled one (a length all-gather, a byte all-gather and
+# 2 x tp_size pickle passes). Exact: every rank receives the same integers.
+# Every rank must use the same form, so the router stays on the pickled exchange
+# until the executor's startup agreement turns the int64 form on for all ranks
+# (set_int64_rank_state_exchange).
+
+
+# With iteration stats on, the rank-state payload also carries the iteration's
+# KV, speculative-decoding and scheduling snapshots: floats among the ints, and a
+# width that differs between ranks and iterations. That payload used to need the
+# pickled all-gather on every iteration. On the int64 exchange it travels as one
+# typed int64 row instead: [length, float bitmask words, values as int64 (a
+# float as its IEEE-754 bit pattern), zero padding] up to the widest payload the
+# configuration can produce, plus a valid flag. Exact: every rank decodes the
+# same ints and the bit-identical floats the pickled exchange would deliver; a
+# payload that does not fit (or holds another type) makes every rank repeat the
+# step pickled.
+_TYPED_MASK_BITS = 62
+_INT64_MIN = -(1 << 63)
+_INT64_MAX = (1 << 63) - 1
+
+
+def _typed_int64_row(values: List[int | float], width: int) -> Tuple[List[int], bool]:
+    """Encode ``values`` into a typed int64 row of ``1 + ceil(width / 62) + width`` ints.
+
+    Returns ``(row, ok)``; ``ok`` is False (and the row all zeros) when the
+    payload is longer than ``width`` or holds a value that is neither an
+    integer nor a float, or an integer outside int64.
+    """
+    num_masks = -(-width // _TYPED_MASK_BITS)
+    row_width = 1 + num_masks + width
+    if len(values) > width:
+        return [0] * row_width, False
+    masks = [0] * num_masks
+    encoded = [0] * width
+    for i, value in enumerate(values):
+        if isinstance(value, float):
+            encoded[i] = struct.unpack("<q", struct.pack("<d", value))[0]
+            masks[i // _TYPED_MASK_BITS] |= 1 << (i % _TYPED_MASK_BITS)
+        elif hasattr(value, "__index__"):
+            v = int(value)
+            if not _INT64_MIN <= v <= _INT64_MAX:
+                return [0] * row_width, False
+            encoded[i] = v
+        else:
+            return [0] * row_width, False
+    return [len(values), *masks, *encoded], True
+
+
+def _typed_int64_values(row: List[int], width: int) -> List[int | float]:
+    """Decode a row made by ``_typed_int64_row`` with the same ``width``."""
+    num_masks = -(-width // _TYPED_MASK_BITS)
+    n = int(row[0])
+    masks = row[1 : 1 + num_masks]
+    encoded = row[1 + num_masks : 1 + num_masks + n]
+    out: List[int | float] = []
+    for i, v in enumerate(encoded):
+        if (int(masks[i // _TYPED_MASK_BITS]) >> (i % _TYPED_MASK_BITS)) & 1:
+            out.append(struct.unpack("<d", struct.pack("<q", int(v)))[0])
+        else:
+            out.append(int(v))
+    return out
+
+
+@functools.lru_cache(maxsize=8)
+def _max_rank_state_width(include_kv_cache_load: bool, include_decode_work: bool) -> int:
+    """Width of the largest rank-state payload this configuration can serialize:
+    every snapshot present and the queued counters on the wire."""
+    stats = RankIterStatsPayload(
+        has_iter_stats=1,
+        kv_cache_stats=RankKvCacheStats(*([0] * RankKvCacheStats.wire_size())),
+        cross_kv_cache_stats=RankKvCacheStats(*([0] * RankKvCacheStats.wire_size())),
+        specdec_stats=RankSpecDecodingStats(*([0] * RankSpecDecodingStats.wire_size())),
+        scheduling_counters=RankSchedulingCounters(),
+        num_queued_context_requests=1,
+        has_pending_work=True,
+    )
+    return len(
+        RankState(rank=0, iter_stats=stats).serialize(
+            include_kv_cache_load, include_decode_work=include_decode_work
+        )
+    )
+
+
+def _int64_payload(values: List[int]) -> Tuple[List[int], List[object]]:
+    """``values`` as plain ints for the int64 exchange, and the values that are
+    not integers (each sent as 0)."""
+    out = []
+    invalid = []
+    for value in values:
+        if isinstance(value, float) or not hasattr(value, "__index__"):
+            invalid.append(value)
+            out.append(0)
+        else:
+            out.append(int(value))
+    return out, invalid
+
+
+# Context-work placement remembers each conversation's last prompt length (see
+# DefaultADPRouter.enable_context_work_routing); this many conversations at most.
+CTX_WORK_MAX_CONVERSATIONS = 1 << 16
+
+
+def _is_context_only_request(req_item) -> bool:
+    """Context-only (disaggregated prefill) request without child requests."""
+    request = req_item.request
+    if request is None or req_item.child_req_ids:
+        return False
+    return request.request_type == RequestType.REQUEST_TYPE_CONTEXT_ONLY
 
 
 def _prompt_trimmed_prefix(request) -> int:
@@ -125,6 +256,7 @@ def plan_kv_balanced_admission(
     max_requests_per_rank: int,
     max_new_requests: int,
     candidate_groups: Optional[List[int]] = None,
+    request_cost_tokens: Optional[int] = None,
 ) -> List[Tuple[int, int]]:
     """Plan which candidates to admit and on which rank.
 
@@ -147,6 +279,14 @@ def plan_kv_balanced_admission(
         max_new_requests: Upper bound on the number of admissions.
         candidate_groups: Admission group of each candidate (see
             ``WaitingQueue.admission_groups``); ``None`` is one group.
+        request_cost_tokens: When set, whole-group candidates go to the rank
+            that minimizes the predicted step cost after admission instead of
+            best fit: ``T * max(count) + max(kv) + max(T * count + kv)`` over
+            ranks, where ``T`` is this value (KV tokens that cost a step as much
+            as one request), then the smallest sum of squared per-rank costs.
+            The score prices request counts itself, so it replaces the count
+            cap above; ``max_requests_per_rank`` still binds. Integer
+            arithmetic, so all ranks plan the same placement.
 
     Returns:
         ``(candidate_index, rank)`` pairs in admission order.
@@ -183,6 +323,23 @@ def plan_kv_balanced_admission(
     def least_loaded_rank() -> int:
         return min(open_ranks(), key=lambda r: (count_rise(r), loads[r], counts[r], r))
 
+    def score_rank(tokens: int) -> int:
+        cost_tokens = request_cost_tokens
+        rank_costs = [cost_tokens * counts[r] + loads[r] for r in range(num_ranks)]
+        # Rank-independent terms, once per candidate (linear in ranks, not quadratic).
+        top_count, top_load, top_cost = max(counts), max(loads), max(rank_costs)
+        sum_squares = sum(c * c for c in rank_costs)
+
+        def key(rank: int) -> Tuple[int, int, int]:
+            max_count = max(top_count, counts[rank] + 1)
+            max_load = max(top_load, loads[rank] + tokens)
+            new_cost = rank_costs[rank] + cost_tokens + tokens
+            max_cost = max(top_cost, new_cost)
+            spread = sum_squares - rank_costs[rank] ** 2 + new_cost**2
+            return cost_tokens * max_count + max_load + max_cost, spread, rank
+
+        return min(open_ranks(), key=key)
+
     def admit(idx: int, rank: int) -> None:
         plan.append((idx, rank))
         loads[rank] += candidate_tokens[idx]
@@ -204,7 +361,13 @@ def plan_kv_balanced_admission(
     # not bind their placement.
     window_admitted = len(whole) == len(candidate_tokens)
     for idx in sorted(whole, key=lambda i: (-candidate_tokens[i], i)):
-        admit(idx, best_fit_rank(candidate_tokens[idx]) if window_admitted else least_loaded_rank())
+        if request_cost_tokens:
+            rank = score_rank(candidate_tokens[idx])
+        elif window_admitted:
+            rank = best_fit_rank(candidate_tokens[idx])
+        else:
+            rank = least_loaded_rank()
+        admit(idx, rank)
 
     if partial and budget:
         avg_candidate_tokens = sum(candidate_tokens[i] for i in partial) / len(partial)
@@ -222,6 +385,22 @@ def plan_kv_balanced_admission(
             admit(idx, rank)
             partial.remove(idx)
     return plan
+
+
+def decode_requests(active_requests) -> list:
+    """The rank's requests in generation (attention-DP padding dummies excluded)."""
+    return [
+        req
+        for req in active_requests
+        if req.state == LlmRequestState.GENERATION_IN_PROGRESS
+        and getattr(req, "is_attention_dp_dummy", False) is not True
+    ]
+
+
+def decode_work(active_requests) -> Tuple[int, int]:
+    """Requests in generation and their prompt tokens: the rank's decode work this step."""
+    reqs = decode_requests(active_requests)
+    return len(reqs), sum(int(req.py_orig_prompt_len) for req in reqs)
 
 
 def is_retiring_request(request) -> bool:
@@ -264,6 +443,8 @@ class ADPRouter(ABC):
     def __init__(self, dist: Distributed, has_seq_slot_headroom: bool = False):
         self.dist = dist
         self.exclude_retiring_requests = has_seq_slot_headroom
+        # Decode deferral (adp_decode_defer), armed by generation-worker routers.
+        self.decode_defer: Optional[adp_decode_defer.DecodeDeferPolicy] = None
 
     def admission_rank(self, req_item: RequestQueueItem) -> Optional[int]:
         """The only rank a waiting request may be admitted on, or ``None`` for any.
@@ -388,9 +569,10 @@ class ADPRouter(ABC):
         num_connector_transfers: int = 0,
         connector_poll_failed: bool = False,
         include_kv_cache_load: bool = False,
+        extra_flags: list[int] | None = None,
         num_pending_new_requests: int = 0,
         iter_stats_enabled: bool = False,
-    ) -> list[RankState]:
+    ) -> list[RankState] | tuple[list[RankState], list[list[int]]]:
         """Build local RankState, allgather across DP ranks, return all states.
 
         Under helix CP, each state's ``num_active_requests`` and
@@ -412,6 +594,9 @@ class ADPRouter(ABC):
                 all owners must then enter the executor's error vote.
             include_kv_cache_load: Whether the KV-cache load telemetry fields are
                 part of the serialized payload.
+            extra_flags: Fixed-length ints appended to this rank's payload
+                (every rank passes the same length). When given, returns
+                ``(states, extra_rows)`` with each rank's ints in rank order.
             num_pending_new_requests: Snapshot of this rank's not-yet-fetched
                 request count to piggyback on this allgather. Only rank 0
                 feeds the request queue, so callers pass a non-zero value
@@ -429,17 +614,12 @@ class ADPRouter(ABC):
             num_connector_transfers,
             connector_poll_failed,
         )
-        serialized = local_state.serialize(include_kv_cache_load)
-        if iter_stats_enabled:
-            # The iteration payload carries a float hit rate and a KV snapshot
-            # that only some ranks hold, so its width and types differ between
-            # ranks; only the object gather carries that.
-            return [RankState.deserialize(data=resp) for resp in self.dist.tp_allgather(serialized)]
-        # Without iteration stats the serialized RankState is a fixed-size flat
-        # int list: one int64 gather instead of an object allgather's size
-        # exchange plus pickling, on the per-iteration hot path.
-        responses = self.dist.tp_allgather_int64(serialized)
-        return [RankState.deserialize(data=resp.tolist()) for resp in responses]
+        states, extra_rows = self._exchange_rank_states(
+            local_state, include_kv_cache_load, extra_flags or [], iter_stats_enabled
+        )
+        if extra_flags is not None:
+            return states, extra_rows
+        return states
 
     def gather_all_rank_states_with_extras(
         self,
@@ -463,11 +643,18 @@ class ADPRouter(ABC):
         local_state = self._build_local_rank_state(
             active_requests, None, iter_stats_payload, num_pending_new_requests
         )
-        state_ints = local_state.serialize(include_kv_cache_load)
+        include_decode_work = self.decode_defer is not None
+        state_ints = local_state.serialize(
+            include_kv_cache_load, include_decode_work=include_decode_work
+        )
         width = len(state_ints)
         rows = self.dist.allgather_ints([*state_ints, *extra_ints])
-        states = [RankState.deserialize(data=row[:width]) for row in rows]
+        states = [
+            RankState.deserialize(data=row[:width], include_decode_work=include_decode_work)
+            for row in rows
+        ]
         extras = [list(row[width:]) for row in rows]
+        self._plan_decode_defer(states)
         return states, extras
 
     def _build_local_rank_state(
@@ -496,7 +683,65 @@ class ADPRouter(ABC):
         local_state.connector_poll_failed = connector_poll_failed
         if self.dist.has_cp_helix:
             self._use_max_load_across_cp(local_state)
+        defer = self.decode_defer
+        if defer is not None:
+            decoding = decode_requests(active_requests_for_overlap)
+            local_state.num_decode_requests = len(decoding)
+            local_state.num_decode_tokens = sum(int(req.py_orig_prompt_len) for req in decoding)
+            (
+                local_state.num_decode_holdable,
+                local_state.num_decode_hold_tokens,
+            ) = defer.prepare(decoding)
         return local_state
+
+    def _exchange_rank_states(
+        self,
+        local_state: RankState,
+        include_kv_cache_load: bool,
+        extra_flags: list[int],
+        iter_stats_enabled: bool = False,
+    ) -> tuple[list[RankState], list[list[int]]]:
+        """All-gather ``local_state`` (plus ``extra_flags``) and return every rank's state and extra ints."""
+        defer = self.decode_defer
+        payload = local_state.serialize(
+            include_kv_cache_load, include_decode_work=defer is not None
+        )
+        num_extra = len(extra_flags)
+        if num_extra:
+            payload = [*payload, *extra_flags]
+        if iter_stats_enabled:
+            # The iteration payload carries a float hit rate and a KV snapshot
+            # that only some ranks hold, so its width and types differ between
+            # ranks: the typed int64 row carries it on the int64 exchange,
+            # otherwise only the object gather does.
+            if self.uses_int64_rank_state_exchange():
+                width = num_extra + _max_rank_state_width(include_kv_cache_load, defer is not None)
+                responses = self._allgather_typed_rank_payloads(payload, width)
+            else:
+                responses = self.dist.tp_allgather(payload)
+        else:
+            responses = self._allgather_rank_payloads(payload)
+        if num_extra:
+            extra_rows = [list(resp[-num_extra:]) for resp in responses]
+            responses = [resp[:-num_extra] for resp in responses]
+        else:
+            extra_rows = [[] for _ in responses]
+        states = [
+            RankState.deserialize(data=resp, include_decode_work=defer is not None)
+            for resp in responses
+        ]
+        self._plan_decode_defer(states)
+        return states, extra_rows
+
+    def _plan_decode_defer(self, states: list[RankState]) -> None:
+        defer = self.decode_defer
+        if defer is not None:
+            defer.plan(
+                [s.num_decode_requests for s in states],
+                [s.num_decode_tokens for s in states],
+                [s.num_decode_holdable for s in states],
+                [s.num_decode_hold_tokens for s in states],
+            )
 
     def gather_iter_stats(self, iter_stats_payload: RankIterStatsPayload | None) -> list[RankState]:
         """Allgather only this rank's pending iteration stats across DP ranks.
@@ -514,6 +759,78 @@ class ADPRouter(ABC):
         local_state.copy_iter_stats_from(iter_stats_payload)
         responses = self.dist.tp_allgather(local_state.serialize())
         return [RankState.deserialize(data=resp) for resp in responses]
+
+    def wants_int64_rank_state_exchange(self) -> bool:
+        """Whether this rank can take the int64 rank-state exchange: its
+        communicator has native int64 collectives."""
+        return bool(getattr(type(self.dist), "native_int64_collectives", False))
+
+    def set_int64_rank_state_exchange(self, enabled: bool) -> None:
+        """Use the int64 rank-state exchange from now on (or the pickled one).
+
+        Every rank must call this with the same value at the same point of its
+        exchange sequence; the executor's startup agreement does.
+        """
+        self._int64_rank_state = bool(enabled)
+
+    def uses_int64_rank_state_exchange(self) -> bool:
+        """Whether the rank-state exchange is one native int64 all-gather."""
+        return getattr(self, "_int64_rank_state", False)
+
+    def rank_state_payload_width(self, include_kv_cache_load: bool, num_extra: int = 0) -> int:
+        """Ints each rank sends on the rank-state exchange with this configuration
+        and ``num_extra`` extra flags (the int64 form adds one validity flag)."""
+        local_state = RankState(rank=0)
+        return num_extra + len(
+            local_state.serialize(
+                include_kv_cache_load, include_decode_work=self.decode_defer is not None
+            )
+        )
+
+    def _allgather_rank_payloads(self, payload: List[int]) -> List[List[int]]:
+        """All-gather each rank's flat rank-state payload (see ``set_int64_rank_state_exchange``).
+
+        On the int64 exchange each rank appends whether its payload is all
+        integers. When any rank's payload is not, every rank repeats the
+        exchange pickled, so all ranks enter the same collectives and receive
+        what the pickled exchange carries.
+        """
+        if not self.uses_int64_rank_state_exchange():
+            # Main's exchange: the fixed-size flat int list as one int64 all-gather.
+            return [resp.tolist() for resp in self.dist.tp_allgather_int64(payload)]
+        values, invalid = _int64_payload(payload)
+        rows = self.dist.tp_allgather_int64([*values, int(not invalid)]).tolist()
+        invalid_ranks = [rank for rank, row in enumerate(rows) if not row[-1]]
+        if not invalid_ranks:
+            return [row[:-1] for row in rows]
+        logger.warning(
+            f"Rank-state payload of rank(s) {invalid_ranks} is not all integers"
+            f"{f' (this rank: {invalid[:4]!r})' if invalid else ''}; "
+            "this step exchanges it pickled on every rank"
+        )
+        return self.dist.tp_allgather(payload)
+
+    def _allgather_typed_rank_payloads(
+        self, payload: List[int | float], width: int
+    ) -> List[List[int | float]]:
+        """All-gather variable-width int/float rank-state payloads as typed int64
+        rows (see ``_typed_int64_row``).
+
+        When any rank's payload does not fit the row, every rank repeats the
+        exchange pickled, so all ranks enter the same collectives and receive
+        what the pickled exchange carries.
+        """
+        row, ok = _typed_int64_row(payload, width)
+        rows = self.dist.tp_allgather_int64([*row, int(ok)]).tolist()
+        invalid_ranks = [rank for rank, r in enumerate(rows) if not r[-1]]
+        if not invalid_ranks:
+            return [_typed_int64_values(r[:-1], width) for r in rows]
+        logger.warning(
+            f"Rank-state payload of rank(s) {invalid_ranks} does not fit the typed "
+            f"int64 row ({len(payload)} values, width {width}); this step exchanges "
+            "it pickled on every rank"
+        )
+        return self.dist.tp_allgather(payload)
 
     def _use_max_load_across_cp(self, local_state: RankState) -> None:
         """Replace this DP rank's request and token counts with their CP-group maximum.
@@ -669,7 +986,15 @@ class DefaultADPRouter(ADPRouter):
     ``pop_requests`` plans admission and placement together
     (``plan_kv_balanced_admission``, ordered by ``WaitingQueue.admission_groups``)
     and returns the planned ranks, which ``route_requests`` follows. A single
-    rank, warmup and the benchmark fill phase admit in queue order.
+    rank, warmup and the benchmark fill phase admit in queue order. Placement
+    follows the predicted step cost (see ``plan_kv_balanced_admission``) with
+    ``ADMISSION_SCORE_DEFAULT_TOKENS``.
+
+    With context-work placement (``enable_context_work_routing``), context-only
+    requests go to the rank with the fewest context tokens still to compute.
+
+    A model may replace the admission window and planner through
+    ``RuntimeHooks.kv_balanced_admission_planner``.
     """
 
     def __init__(
@@ -680,6 +1005,12 @@ class DefaultADPRouter(ADPRouter):
         kv_balanced_admission_planner=None,
     ):
         super().__init__(dist, has_seq_slot_headroom=has_seq_slot_headroom)
+        # Context-work placement (off until enable_context_work_routing).
+        self._ctx_work_route = False
+        # Conversation id -> prompt length of its last routed request.
+        self._ctx_conv_prompt: "OrderedDict[str, int]" = OrderedDict()
+        # Request id -> its context tokens to compute, estimated when routed.
+        self._ctx_work_estimates: Dict[int, int] = {}
         self.kv_balanced_admission = kv_balanced_admission
         # A model's RuntimeHooks.kv_balanced_admission_planner; None: the window
         # and plan_kv_balanced_admission below.
@@ -689,15 +1020,111 @@ class DefaultADPRouter(ADPRouter):
                 "Attention DP: KV-balanced admission uses the model's planner "
                 f"{type(kv_balanced_admission_planner).__name__}"
             )
+        # Request-equivalent KV tokens of the step-cost admission score, or None.
+        self.admission_score_tokens = (
+            ADMISSION_SCORE_DEFAULT_TOKENS if kv_balanced_admission else None
+        )
+        if self.admission_score_tokens:
+            logger.info(
+                f"KV-balanced admission uses the step-cost score "
+                f"({self.admission_score_tokens} KV tokens per request)"
+            )
+        if kv_balanced_admission:
+            # A generation worker: hold requests of the most expensive rank out
+            # of a step when that shortens the step enough (adp_decode_defer).
+            pp_size = getattr(dist, "pp_size", 1)
+            self.decode_defer = adp_decode_defer.DecodeDeferPolicy.for_rank(
+                rank=dist.tp_rank,
+                world=dist.tp_size,
+                pipeline_parallel=isinstance(pp_size, int) and pp_size > 1,
+            )
+            adp_decode_defer.set_active_policy(self.decode_defer)
         # Request id -> admitting rounds it was passed over in the window.
         self._kv_balance_skipped_rounds: Dict[int, int] = {}
+
+    def enable_context_work_routing(self) -> None:
+        """Place context-only requests by the context tokens each rank still computes.
+
+        With attention DP a context step lasts as long as its busiest rank. A
+        rank's prompt lengths and request count say little about the work left
+        on it when most of each prompt comes from a prefix cache: one rank can
+        hold a long uncached prompt for many steps while the other drains its
+        short ones and runs part-empty. In this mode every rank reports, as its
+        ``num_active_tokens``, the context tokens its requests have left to
+        compute, and each new context-only request (largest first) goes to the
+        rank with the fewest, as long as the rank is under
+        ``max_num_active_requests``. A request's work is its prompt length
+        minus the prompt length of its conversation's previous request (that
+        prefix is expected to be cached), or its whole prompt for a new
+        conversation; once it runs, its remaining context length bounds it.
+        Every rank routes the same requests from the same gathered states and
+        updates the same conversation memory, so all ranks agree on the
+        placement. Placement only: no request's tokens or results change.
+        """
+        self._ctx_work_route = True
+
+    def _pending_context_tokens(self, active_requests: list[LlmRequest]) -> int:
+        """Context tokens this rank's requests have left to compute (estimate)."""
+        estimates = self._ctx_work_estimates
+        live: Dict[int, int] = {}
+        pending = 0
+        for req in active_requests:
+            if req.is_dummy:
+                continue
+            remaining = req.context_remaining_length
+            if remaining <= 0:
+                continue
+            estimate = estimates.get(req.py_request_id)
+            if estimate is not None:
+                live[req.py_request_id] = estimate
+                remaining = min(remaining, estimate)
+            pending += remaining
+        self._ctx_work_estimates = live
+        return pending
+
+    def _estimate_context_work(self, req_item: RequestQueueItem) -> int:
+        """Context tokens ``req_item`` is expected to compute; records its conversation's prompt length."""
+        tokens = _item_num_input_tokens(req_item)
+        conv_id = ConversationAwareADPRouter._conversation_id(req_item)
+        if conv_id is None:
+            return tokens
+        previous = self._ctx_conv_prompt.pop(conv_id, None)
+        self._ctx_conv_prompt[conv_id] = tokens
+        while len(self._ctx_conv_prompt) > CTX_WORK_MAX_CONVERSATIONS:
+            self._ctx_conv_prompt.popitem(last=False)
+        if previous is not None and previous <= tokens:
+            return max(1, tokens - previous)
+        return tokens
+
+    def _route_by_context_work(
+        self,
+        requests: List[RequestQueueItem],
+        all_ranks_new_requests: Dict[int, List[RequestQueueItem]],
+        all_ranks_num_active_requests: List[int],
+        all_ranks_pending_tokens: List[int],
+        max_num_active_requests: int,
+    ) -> None:
+        """Place ``requests`` (context-only) by pending context tokens; mutates the accumulators."""
+        work = list(all_ranks_pending_tokens)
+        counts = all_ranks_num_active_requests
+        estimated = [(self._estimate_context_work(item), item) for item in requests]
+        estimated.sort(key=lambda pair: -pair[0])
+        for tokens, item in estimated:
+            ranks = [r for r in range(len(counts)) if counts[r] < max_num_active_requests]
+            rank = min(ranks or range(len(counts)), key=lambda r: (work[r], counts[r], r))
+            all_ranks_new_requests[rank].append(item)
+            work[rank] += tokens
+            counts[rank] += 1
+            self._ctx_work_estimates[item.id] = tokens
 
     def create_rank_state(
         self,
         active_requests: list[LlmRequest],
         new_requests: list[RequestQueueItem],
     ) -> RankState:
-        if self.dist.has_cp_helix:
+        if self._ctx_work_route:
+            num_active_tokens = self._pending_context_tokens(active_requests)
+        elif self.dist.has_cp_helix:
             num_active_tokens = sum(req.total_input_len_cp for req in active_requests)
         else:
             num_active_tokens = sum(req.py_orig_prompt_len for req in active_requests)
@@ -739,6 +1166,10 @@ class DefaultADPRouter(ADPRouter):
             )
 
         skipped_rounds = self._kv_balance_skipped_rounds
+        # The step-cost score applies only to the engine's own planner.
+        plan_kwargs = (
+            {} if planner is not None else {"request_cost_tokens": self.admission_score_tokens}
+        )
         plan = (planner.plan if planner is not None else plan_kv_balanced_admission)(
             candidate_tokens=[_item_num_input_tokens(item) for item in window],
             candidate_forced=[
@@ -749,6 +1180,7 @@ class DefaultADPRouter(ADPRouter):
             max_requests_per_rank=max_num_active_requests,
             max_new_requests=max_new_requests,
             candidate_groups=waiting_queue.admission_groups(window),
+            **plan_kwargs,
         )
         chosen = [window[idx] for idx in sorted(idx for idx, _ in plan)]
         placement = {window[idx].id: rank for idx, rank in plan}
@@ -807,6 +1239,23 @@ class DefaultADPRouter(ADPRouter):
             all_ranks_num_active_requests,
             max_num_active_requests,
         )
+
+        if (
+            self._ctx_work_route
+            and remaining_unscheduled
+            and all(_is_context_only_request(item) for item in remaining_unscheduled)
+        ):
+            self._route_by_context_work(
+                remaining_unscheduled,
+                all_ranks_new_requests,
+                all_ranks_num_active_requests,
+                all_ranks_num_active_tokens,
+                max_num_active_requests,
+            )
+            expected_num_active_requests = self._expected_num_active_requests(
+                all_ranks_num_active_requests, 0, tp_size, hard_cap=max_num_active_requests
+            )
+            return all_ranks_new_requests, expected_num_active_requests
 
         num_new_requests_all_ranks = len(remaining_unscheduled)
         # Cap at max_num_active_requests so the per-rank target never
@@ -1569,6 +2018,7 @@ class ConversationAwareADPRouter(ADPRouter):
         max_num_active_requests: int,
         placement: Optional[Dict[int, int]] = None,
     ) -> Tuple[Dict[int, List[RequestQueueItem]], int]:
+        # placement is unused: this router's pop_requests plans no ranks.
         tp_size = len(all_rank_states)
         all_ranks_new_requests: Dict[int, List[RequestQueueItem]] = {
             s.rank: [] for s in all_rank_states

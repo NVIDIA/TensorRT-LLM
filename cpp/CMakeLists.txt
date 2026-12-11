@@ -297,6 +297,22 @@ include_directories(${CMAKE_BINARY_DIR}/_deps/nanobind-src/include)
 FetchContent_MakeAvailable(cutlass cxxopts flashmla json msa xgrammar)
 # The MiniMax-M3.1 MSA index scorer and sparse prefill (Python packages).
 FetchContent_MakeAvailable(msa_vllm)
+# The MiniMax-M3.1 SM107 sparse-prefill modules are prebuilt only (the MSA
+# package's persistent and FP8-partials forwards have no run-time build): they
+# build whenever this build targets SM107, against the SM107 MMA atoms of the
+# CUTLASS fetched above (4.8 or newer). See the family's csrc/msa_aot.
+set(MSA_PREFILL_BF16X_PREBUILT OFF)
+foreach(_msa_arch IN LISTS CMAKE_CUDA_ARCHITECTURES_ORIG)
+  if(_msa_arch MATCHES "^107")
+    set(MSA_PREFILL_BF16X_PREBUILT ON)
+  endif()
+endforeach()
+if(MSA_PREFILL_BF16X_PREBUILT)
+  set(cutlass_msa_SOURCE_DIR ${cutlass_SOURCE_DIR})
+endif()
+# build_wheel.py requires the modules when this reads ON.
+file(WRITE ${CMAKE_BINARY_DIR}/msa_prefill_bf16x_prebuilt.txt
+     "${MSA_PREFILL_BF16X_PREBUILT}")
 
 # cppzmq (header-only) is the bounce v2 control-plane dependency AND the UCX
 # bootstrap dependency. Make it available whenever NIXL (-> bounce) or UCX is

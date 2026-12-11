@@ -85,6 +85,7 @@ from .resource_manager import ResourceManager, ResourceManagerType
 from .runtime_hooks import apply_prefill_capture_hooks, runtime_hooks_of
 from .sampler import SampleStateTensors
 from .scheduler import ScheduledRequests
+from .scheduler.resident_decode import resolve_forward_cap
 
 
 def _language_model_flag(model: torch.nn.Module, name: str) -> bool:
@@ -317,6 +318,10 @@ class ModelEngine:
                 self.moe_load_balancer = moe_load_balancer
         else:
             self.model = model
+        if runtime_hooks_of(self.model).top_p_renorm_deterministic:
+            from .sampler.ops.flashinfer import set_top_p_renorm_deterministic
+
+            set_top_p_renorm_deterministic(True)
         self.spec_decode_fast_paths = _spec_decode_fast_paths(self.model)
         self.spec_samples_sharded_temperature = _spec_samples_sharded_temperature(self.model)
 
@@ -473,6 +478,21 @@ class ModelEngine:
         self._cuda_graph_batch_sizes = plan.batch_sizes
         self.max_cuda_graph_batch_size = plan.max_batch_size
         self._prefill_cuda_graph_num_tokens = plan.prefill_num_tokens
+        from ._util import is_disagg_enabled
+
+        # Resident decode seats: generation requests per forward step, below
+        # max_batch_size (0: every admitted request steps; see
+        # scheduler/resident_decode.py).
+        self.decode_forward_cap = resolve_forward_cap(
+            armed=runtime_hooks_of(self.model).resident_decode_seats,
+            is_disagg=is_disagg_enabled(getattr(self.llm_args, "cache_transceiver_config", None)),
+            enable_attention_dp=self.mapping.enable_attention_dp,
+            has_pp=self.mapping.has_pp(),
+            kv_cache_manager_is_v2=self._kv_cache_manager_is_v2,
+            max_batch_size=self.batch_size,
+            max_cuda_graph_batch_size=self.max_cuda_graph_batch_size,
+            warn=self.mapping.rank == 0,
+        )
         # On the breakable backend a model may add buckets or cap the list; the one list then feeds both the
         # piecewise backend and the runners.
         self._prefill_cuda_graph_num_tokens, _, _ = apply_prefill_capture_hooks(
@@ -539,6 +559,9 @@ class ModelEngine:
         self._warmup_timer = _WarmupTimer(self.mapping.rank)
 
         self._runner = self._initialize_runner(runner_cls)
+        # The warmup's pure-generation batch follows the forward cap: a
+        # resident-seat worker never steps more generation requests than that.
+        self._runner.decode_forward_cap = self.decode_forward_cap
 
         layer_quant_mode = self.model.model_config.quant_config.layer_quant_mode
         if layer_quant_mode.has_fp4_kv_cache():
@@ -1374,3 +1397,8 @@ class ModelEngine:
         """
         if self._runner is not None:
             self._runner.wait_for_input_copy()
+
+    def input_copy_pending(self) -> bool:
+        """Whether the input copy that ``wait_for_input_copy`` waits for is
+        known to be still running (non-blocking query)."""
+        return self._runner is not None and self._runner.input_copy_pending()

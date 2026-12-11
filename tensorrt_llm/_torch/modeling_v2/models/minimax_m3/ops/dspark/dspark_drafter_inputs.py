@@ -40,6 +40,7 @@ from .dspark_ctx_advance import _GLUE_CPP_OFF, _glue_log
 
 _OP = "minimax_m31_dspark_drafter_inputs"
 _OP_REFRESH = "minimax_m31_dspark_drafter_inputs_refresh"
+_OP_BOOKKEEP = "minimax_m31_dspark_drafter_inputs_bookkeep"
 
 
 def _op(name: str):
@@ -177,5 +178,104 @@ def drafter_inputs(
         qpos,
         cpos,
         noise,
+    )
+    return bonus, qpos, cpos, noise
+
+
+def bookkeep_op():
+    """The one-launch inputs + bookkeeping op when this build carries it (and the glue C++ is not killed), else None."""
+    return _op(_OP_BOOKKEEP)
+
+
+def drafter_inputs_bookkeep(
+    accepted: torch.Tensor,
+    num_accepted: torch.Tensor,
+    slots: torch.Tensor,
+    ctx_len: torch.Tensor,
+    max_ctx: int,
+    table: torch.Tensor,
+    mask_row: torch.Tensor,
+    block_size: int,
+    tokens_per_request: int,
+    stored: torch.Tensor,
+    position_ids: torch.Tensor,
+    num_ctx_tokens: int,
+    target_tokens_per_request: int,
+    refresh_max_ctx: int,
+    kv_lens: Optional[torch.Tensor] = None,
+    rewind: Optional[torch.Tensor] = None,
+    seq_lens: Optional[torch.Tensor] = None,
+    seq_value: int = 0,
+) -> Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]]:
+    """drafter_inputs' four outputs with the step bookkeeping before them in the same launch: the stored-context
+    length refresh of ``ctx_len`` (``ops/spec_bookkeep.ctx_len_refresh``: ``position_ids`` at ``num_ctx_tokens +
+    target_tokens_per_request * r``, clamped to ``refresh_max_ctx``, for the last request naming each stored slot),
+    applied before the inputs read it; with ``kv_lens`` (the generation rows) and ``rewind``, ``rewind[:n] = 1 -
+    num_accepted`` and ``kv_lens[:n] += 1``; with ``seq_lens``, ``seq_lens[:n] = seq_value``. None, with nothing
+    written, for operands it does not take or without the op."""
+    op = bookkeep_op()
+    n = num_accepted.shape[0]
+    ints = (torch.int32, torch.int64)
+    if not (
+        op is not None
+        and n >= 1
+        and _inputs_supported(
+            accepted, num_accepted, slots, ctx_len, table, mask_row, block_size, tokens_per_request
+        )
+        and stored.dtype == torch.bool
+        and stored.is_contiguous()
+        and stored.numel() == ctx_len.numel() >= 1
+        and position_ids.dim() == 1
+        and position_ids.is_contiguous()
+        and position_ids.dtype in ints
+        and int(num_ctx_tokens) >= 0
+        and int(target_tokens_per_request) >= 1
+        and position_ids.numel() > int(num_ctx_tokens) + int(target_tokens_per_request) * (n - 1)
+        and (kv_lens is None) == (rewind is None)
+        and (
+            kv_lens is None
+            or (
+                kv_lens.dim() == 1
+                and kv_lens.dtype in ints
+                and (kv_lens.stride(0) == 1 or kv_lens.numel() == 1)
+                and kv_lens.numel() >= n
+                and rewind.dtype == num_accepted.dtype
+                and rewind.is_contiguous()
+                and rewind.numel() >= n
+            )
+        )
+        and (
+            seq_lens is None
+            or (
+                seq_lens.dim() == 1
+                and seq_lens.dtype in ints
+                and (seq_lens.stride(0) == 1 or seq_lens.numel() == 1)
+                and seq_lens.numel() >= n
+            )
+        )
+    ):
+        return None
+    bonus, qpos, cpos, noise = _outputs(n, block_size, tokens_per_request, table)
+    op(
+        accepted,
+        num_accepted.contiguous(),
+        slots.to(torch.int64).contiguous(),
+        ctx_len,
+        int(max_ctx),
+        table,
+        mask_row,
+        bonus,
+        qpos,
+        cpos,
+        noise,
+        stored,
+        position_ids,
+        int(num_ctx_tokens),
+        int(target_tokens_per_request),
+        int(refresh_max_ctx),
+        kv_lens,
+        rewind,
+        seq_lens,
+        int(seq_value),
     )
     return bonus, qpos, cpos, noise

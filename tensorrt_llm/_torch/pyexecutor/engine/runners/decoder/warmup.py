@@ -309,6 +309,11 @@ class DecoderWarmup:
     shapes, pre-populates the memory pool and captures the CUDA graphs.
     """
 
+    # Generation requests per forward step on a resident-seat worker (0: max_batch_size); set by the engine.
+    decode_forward_cap = 0
+    # Whether this warmup already preloaded the model's tactic pins (RuntimeHooks.install_tactic_pins).
+    _tactic_pins_installed = False
+
     def __init__(
         self,
         *,
@@ -417,6 +422,9 @@ class DecoderWarmup:
             // (1 + self._config.max_draft_loop_tokens)
             // self._config.max_beam_width,
         )
+        if self.decode_forward_cap > 0:
+            # Resident decode seats: no step runs more generation requests.
+            max_batch_size = min(max_batch_size, self.decode_forward_cap)
 
         warmup_requests_configs = [(curr_max_num_tokens, 0)]  # max_num_tokens, pure context
         if not is_context_only_kv_cache(kv_cache_manager):
@@ -2136,8 +2144,11 @@ class DecoderWarmup:
         params = sparse_config.to_sparse_metadata_params(
             pretrained_config=self.model.model_config.pretrained_config
         )
+        # NVFP4 index-K pages are scored through their gathered E4M3 copy.
         index_dtype = (
-            torch.float8_e4m3fn if kv_cache_manager.indexer_kv_dtype == "fp8" else torch.bfloat16
+            torch.float8_e4m3fn
+            if kv_cache_manager.indexer_kv_dtype in ("fp8", "nvfp4")
+            else torch.bfloat16
         )
         with torch.inference_mode():
             prewarm_split_proxy_variants(

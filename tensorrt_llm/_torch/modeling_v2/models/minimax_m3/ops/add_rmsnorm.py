@@ -104,6 +104,42 @@ def takes(input: torch.Tensor, residual: torch.Tensor, weight: torch.Tensor) -> 
     )
 
 
+_PLAIN_OPS: list = []
+
+
+def rmsnorm_mxfp8_op():
+    """``mv2_minimax_m3::minimax_m31_rmsnorm_mxfp8`` (the residual-less form) when this build carries it, else None
+    (looked up once)."""
+    if not _PLAIN_OPS:
+        _PLAIN_OPS.append(getattr(family_ops(), "minimax_m31_rmsnorm_mxfp8", None))
+    return _PLAIN_OPS[0]
+
+
+def takes_plain(input: torch.Tensor, weight: torch.Tensor) -> bool:
+    """Whether ``rmsnorm_mxfp8`` serves the plain RMSNorm of these operands (the checks of ``takes`` without a
+    residual)."""
+    if rmsnorm_mxfp8_op() is None or is_torch_compiling():
+        return False
+    if input.dim() != 2 or input.shape[1] != HIDDEN or input.shape[0] > 65535:
+        return False
+    if weight.shape != (HIDDEN,) or not input.is_cuda or not _sm107(input.device):
+        return False
+    return all(
+        t.dtype == torch.bfloat16 and t.is_contiguous() and t.data_ptr() % 16 == 0
+        for t in (input, weight)
+    )
+
+
+def rmsnorm_mxfp8(
+    input, weight, eps, out, q, sf, *, enable_pdl: bool, late_trigger: bool = False
+) -> None:
+    """``out = FlashInfer rmsnorm(input, weight, eps)`` and ``(q, sf) = trtllm::mxfp8_quantize(out,
+    True)``, bit for bit, in one launch (input is only read). Callers check ``takes_plain`` first."""
+    rmsnorm_mxfp8_op()(
+        input, weight, eps, out, q, sf, enable_pdl, 1 if (late_trigger and enable_pdl) else 0
+    )
+
+
 def _cute():
     from ..kernels.megamoe import add_rmsnorm_mxfp8 as cute
 
@@ -111,12 +147,26 @@ def _cute():
 
 
 def add_rmsnorm_mxfp8(
-    input, residual, weight, eps, q, sf, *, enable_pdl: bool, prefetch=None
+    input,
+    residual,
+    weight,
+    eps,
+    q,
+    sf,
+    *,
+    enable_pdl: bool,
+    prefetch=None,
+    late_trigger: bool = False,
 ) -> None:
     """``kernels.megamoe.add_rmsnorm_mxfp8``, bit for bit; ``prefetch`` (``l2pf_ranges``' value, or None) warms L2
-    for the consumer GEMM on the op's path (the CuTe DSL fallback ignores it)."""
+    for the consumer GEMM on the op's path (the CuTe DSL fallback ignores it); ``late_trigger`` releases the PDL
+    dependents after the last store instead of right after the wait, where the op takes it (same outputs)."""
     if takes(input, residual, weight):
-        if prefetch:
+        if late_trigger and enable_pdl:
+            ranges = [arg for t, nbytes in (prefetch or ()) for arg in (t, nbytes)]
+            ranges += [None, 0] * (2 - len(prefetch or ()))
+            add_rmsnorm_op()(input, residual, weight, eps, q, sf, None, enable_pdl, *ranges, 1)
+        elif prefetch:
             ranges = [arg for t, nbytes in prefetch for arg in (t, nbytes)]
             ranges += [None, 0] * (2 - len(prefetch))
             add_rmsnorm_op()(input, residual, weight, eps, q, sf, None, enable_pdl, *ranges)

@@ -304,9 +304,11 @@ def test_own_t_replays_in_a_cuda_graph():
 
 def test_the_hook_hands_o_proj_the_mxfp8_quantize_of_own_ts_rows(monkeypatch):
     """From the widest step down: the rows are bitwise OWN-T's without the hand-off, and the hand-off it publishes is
-    bitwise trtllm::mxfp8_quantize of them (the E4M3 rows and the step's own scale bytes)."""
+    bitwise trtllm::mxfp8_quantize of them (the E4M3 rows and the step's own scale bytes). OWN-T's route is taken at
+    every width here: DEP_MSA_FI's row window and the OWN-T request floor route those widths elsewhere in serving."""
     monkeypatch.setattr(lc2_decode, "DEP_OWNT", True)
-    monkeypatch.setattr(merge_mxfp8, "DEP_MERGE_MXFP8", True)
+    monkeypatch.setattr(lc2_decode, "msa_fi_op", lambda: None)
+    monkeypatch.setattr(lc2_decode, "OWNT_MIN_REQUESTS", 1)
     monkeypatch.setattr(merge_mxfp8, "_BUFFERS", {})
     merge_mxfp8.reserve(torch.device("cuda", torch.cuda.current_device()))
     for reqs in (56, 33, 16, 11, 4, 1):

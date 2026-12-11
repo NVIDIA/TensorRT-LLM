@@ -25,7 +25,11 @@
 # next_new_tokens, for request b (D next draft tokens):
 #   out[b, 0]        = accepted[batch_idx[b], num_accepted[b] - 1]
 #   out[b, 1 + j]    = next_draft[b, j]                                     j = 0 .. D - 1
-# which is `concat([accepted[batch_idx, num_accepted - 1].unsqueeze(1), next_draft], 1)`.
+# which is `concat([accepted[batch_idx, num_accepted - 1].unsqueeze(1), next_draft], 1)`. With ``prewait`` the
+# dependent loads of out[b, 0] (batch_idx[b], num_accepted[b], then accepted[row, col]) are issued before the
+# griddepcontrol wait and only next_draft's loads and the stores follow it: the caller guarantees that accepted,
+# num_accepted and batch_idx are final when the kernel starts (the verify's outputs, written before the step's drafter
+# forward); next_draft (the drafter's output) is read after the wait.
 #
 # kv_rewind, for generation request b (rows nc .. nc + n of the batch), after the forced-acceptance override:
 #   rewind[b]           = 1 - num_accepted[nc + b]
@@ -100,19 +104,35 @@ def next_new_tokens_kernel(
     draft_stride: cutlass.Int64,
     n_req: cutlass.Int32,
     draft_len: cutlass.Constexpr[int],
+    prewait: cutlass.Constexpr[bool],
 ):
     tidx, _, _ = cute.arch.thread_idx()
     prims.griddepcontrol(prims.GridDepAction.LAUNCH_DEPENDENTS)
-    prims.griddepcontrol(prims.GridDepAction.WAIT)
-    if tidx < n_req:
+    if cutlass.const_expr(prewait):
         k1 = draft_len + 1
-        row = cutlass.Int64(batch_idx[tidx])
-        col = cutlass.Int64(num_accepted[tidx]) - cutlass.Int64(1)
-        out[tidx * k1] = out.element_type(accepted[row * accepted_stride + col])
-        for j in cutlass.range_constexpr(draft_len):
-            out[tidx * k1 + 1 + j] = out.element_type(
-                next_draft[cutlass.Int64(tidx) * draft_stride + j]
-            )
+        first = out.element_type(0)
+        if tidx < n_req:
+            row = cutlass.Int64(batch_idx[tidx])
+            col = cutlass.Int64(num_accepted[tidx]) - cutlass.Int64(1)
+            first = out.element_type(accepted[row * accepted_stride + col])
+        prims.griddepcontrol(prims.GridDepAction.WAIT)
+        if tidx < n_req:
+            out[tidx * k1] = first
+            for j in cutlass.range_constexpr(draft_len):
+                out[tidx * k1 + 1 + j] = out.element_type(
+                    next_draft[cutlass.Int64(tidx) * draft_stride + j]
+                )
+    else:
+        prims.griddepcontrol(prims.GridDepAction.WAIT)
+        if tidx < n_req:
+            k1 = draft_len + 1
+            row = cutlass.Int64(batch_idx[tidx])
+            col = cutlass.Int64(num_accepted[tidx]) - cutlass.Int64(1)
+            out[tidx * k1] = out.element_type(accepted[row * accepted_stride + col])
+            for j in cutlass.range_constexpr(draft_len):
+                out[tidx * k1 + 1 + j] = out.element_type(
+                    next_draft[cutlass.Int64(tidx) * draft_stride + j]
+                )
 
 
 @cute.jit
@@ -127,6 +147,7 @@ def next_new_tokens(
     n_req: cutlass.Int32,
     draft_len: cutlass.Constexpr[int],
     use_pdl: cutlass.Constexpr[bool],
+    prewait: cutlass.Constexpr[bool],
     stream: cuda_driver.CUstream,
 ) -> None:
     next_new_tokens_kernel(
@@ -139,6 +160,7 @@ def next_new_tokens(
         draft_stride,
         n_req,
         draft_len,
+        prewait,
     ).launch(grid=[1, 1, 1], block=[MAX_REQUESTS, 1, 1], stream=stream, use_pdl=use_pdl)
 
 

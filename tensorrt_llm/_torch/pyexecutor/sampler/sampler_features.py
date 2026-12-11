@@ -53,6 +53,8 @@ from tensorrt_llm._utils import (
 from tensorrt_llm.bindings.executor import FinishReason
 from tensorrt_llm.sampling_params import EmbeddingBias
 
+from ..event_pool import pooled_event
+from ..event_pool import wait_stream as pooled_wait_stream
 from ..llm_request import LlmRequest
 from .ops.vanilla import Fusions
 from .sampler_common import DEFAULT_BEAM_IDX
@@ -747,7 +749,7 @@ class _SideStreamCopier:
         if not self._tasks:
             self.event = None
             return None
-        self._side_stream.wait_stream(current_cuda_stream())
+        pooled_wait_stream(self._side_stream, current_cuda_stream())
         with self._side_stream_ctx:
             for dst, src in self._tasks:
                 # Prevent the caching allocator from giving this memory back to the main
@@ -755,7 +757,7 @@ class _SideStreamCopier:
                 src.record_stream(self._side_stream)
                 dst.copy_(src, non_blocking=True)
         self._tasks.clear()
-        event = torch.cuda.Event()
+        event = pooled_event()
         event.record(self._side_stream)
         self.event = event
         return event
@@ -841,7 +843,7 @@ class AsyncWorkerMixin:
 
             # Record an event on the main thread/stream that we will
             # synchronize with on the worker thread/stream
-            copy_ready = torch.cuda.Event()
+            copy_ready = pooled_event()
             copy_ready.record()
 
             # Submit the copy to the async worker thread

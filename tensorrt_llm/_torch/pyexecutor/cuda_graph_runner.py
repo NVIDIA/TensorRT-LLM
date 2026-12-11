@@ -4,6 +4,7 @@
 import bisect
 import contextlib
 import os
+import zlib
 from dataclasses import dataclass, field
 from typing import (TYPE_CHECKING, Any, Callable, Dict, Iterator, List,
                     NamedTuple, Optional, Sequence, Tuple, TypeAlias)
@@ -36,6 +37,7 @@ from ..speculative.utils import get_draft_kv_cache_manager
 from ..utils import decode_stream_priority, make_weak_ref, piecewise_cuda_graph
 from . import device_copy, step_inputs
 from .device_copy import CopySite
+from .event_pool import pooled_event
 from .llm_request import LlmRequest, get_draft_token_length
 from .replay_inputs import stage_replay_inputs
 from .resource_manager import (BaseResourceManager, NoFreeSlotsError,
@@ -136,6 +138,22 @@ class ADPShapeAgreement:
         return (self.iteration == int(iteration)
                 and self.batch_identity == id(batch)
                 and batch.batch_size == expected_size)
+
+
+@dataclass
+class _AdpOnePadding:
+    """This rank's attention-DP padding awaiting the folded exchange (ADP-ONE).
+
+    ``guess_batch_size`` is ``max(batch_size, hint)``: the size the padding
+    exchange agrees if the largest rank kept the previous exchange's size.
+    ``applied`` dummy rows were appended for it.
+    """
+    batch_size: int
+    can_run_cuda_graph: bool
+    runtime_draft_len: int
+    guess_batch_size: int
+    applied: int
+    resource_manager: Any
 
 
 class KeyType(NamedTuple):
@@ -402,6 +420,14 @@ class CUDAGraphRunner:
     # Set for a capture pass whose shapes were all warmed by the warmup-only
     # pass: capture() then starts without an eager forward.
     skip_capture_warmup: bool = False
+    # ADP-ONE (enable_adp_one): the padding and graph-shape agreement in one
+    # exchange whenever the padded size repeats. Whether this runner can fold
+    # them, whether it is on, the largest batch size the last folded exchange
+    # saw (the same on every rank) and the padding awaiting that exchange.
+    _supports_adp_one = True
+    _adp_one = False
+    _adp_one_hint = 0
+    _adp_one_pending: Optional[_AdpOnePadding] = None
 
     def __init__(self, config: CUDAGraphRunnerConfig):
         self.config = config
@@ -595,6 +621,20 @@ class CUDAGraphRunner:
         ``take_sampling_modes``. So does ``replay_tokens`` (every rank passes
         one or none), appended to each rank's tuple.
         """
+        payload = self._adp_graph_batch_payload(batch, can_run_cuda_graph,
+                                                sample_type, sampling_mode,
+                                                variants, replay_tokens)
+        gathered = self.config.dist.tp_allgather_int64(payload)
+        return self._parse_adp_graph_batch_rows(gathered, batch, sampling_mode,
+                                                replay_tokens)
+
+    def _adp_graph_batch_payload(self, batch: ScheduledRequests,
+                                 can_run_cuda_graph: bool,
+                                 sample_type: SampleType,
+                                 sampling_mode: Optional[int],
+                                 variants: Optional[Sequence[Optional[int]]],
+                                 replay_tokens: Optional[int]) -> List[int]:
+        """This rank's row of ``_gather_adp_graph_batch_info``."""
         payload = [
             bool(can_run_cuda_graph), batch.batch_size, sample_type.value
         ]
@@ -606,7 +646,15 @@ class CUDAGraphRunner:
             payload.append(sampling_mode)
         if replay_tokens is not None:
             payload.append(replay_tokens)
-        gathered = self.config.dist.tp_allgather_int64(payload)
+        return payload
+
+    def _parse_adp_graph_batch_rows(self, gathered: Any,
+                                    batch: ScheduledRequests,
+                                    sampling_mode: Optional[int],
+                                    replay_tokens: Optional[int]):
+        """Per-rank tuples of ``_gather_adp_graph_batch_info`` from the
+        gathered ``_adp_graph_batch_payload`` rows."""
+        num_variants = len(self.graph_variants)
         flags = gathered[:, 0].astype(bool).tolist()
         sizes = gathered[:, 1].tolist()
         tiers = gathered[:, 2].tolist()
@@ -1018,13 +1066,20 @@ class CUDAGraphRunner:
         replay_key: Optional[KeyType] = None,
         local_graph_shape: Optional[Tuple[SampleType, Tuple[Optional[int],
                                                             ...]]] = None,
-    ) -> Tuple[bool, Optional[SampleType], Optional[Tuple[Optional[int], ...]]]:
+        adp_one: Optional[_AdpOnePadding] = None,
+    ) -> Optional[Tuple[bool, Optional[SampleType], Optional[Tuple[
+            Optional[int], ...]]]]:
         """Agree on graph eligibility, rows, sampling tier and graph variants
         across ADP ranks.
 
         The agreed value of a variant is the largest one among the ranks', so
         every rank replays the same graph family and its own rows are covered
         (``GraphVariant``); the variants are None without the agreement.
+
+        With ``adp_one`` (this rank's padding guess), the padding agreement
+        rides the same exchange (``_adp_one_exchange``); returns None when
+        some rank's guess differs from the stock padding, so the caller
+        re-pads through the stock padding exchange and agrees again.
         """
         if not (self.enabled and self.config.enable_attention_dp
                 and self.config.mapping.tp_size > 1):
@@ -1042,12 +1097,21 @@ class CUDAGraphRunner:
         if self.config.skip_adp_count_gather:
             replay_tokens = (0 if replay_key is None else
                              self._get_num_tokens_for_key(replay_key))
-        graph_batch_info = self._gather_adp_graph_batch_info(
-            batch,
-            can_run_cuda_graph,
-            local_sample_type,
-            variants=local_variants,
-            replay_tokens=replay_tokens)
+        if adp_one is None:
+            graph_batch_info = self._gather_adp_graph_batch_info(
+                batch,
+                can_run_cuda_graph,
+                local_sample_type,
+                variants=local_variants,
+                replay_tokens=replay_tokens)
+        else:
+            graph_batch_info = self._adp_one_exchange(adp_one, batch,
+                                                      can_run_cuda_graph,
+                                                      local_sample_type,
+                                                      local_variants,
+                                                      replay_tokens)
+            if graph_batch_info is None:
+                return None
         all_can_graph = all(rank_info[0] for rank_info in graph_batch_info)
         all_batch_sizes_equal = all(rank_info[1] == graph_batch_info[0][1]
                                     for rank_info in graph_batch_info)
@@ -1141,39 +1205,24 @@ class CUDAGraphRunner:
         # graph-owned NCCL windows eligible for reuse.
         self.clear(release_nccl_window_owners=False)
 
-    def maybe_get_cuda_graph(
+    def _local_graph_view(
         self,
         batch: ScheduledRequests,
-        enable_spec_decode: bool,
         attn_metadata: Any,
-        spec_metadata: Optional[SpecMetadata] = None,
-        draft_tokens_cuda: Optional[torch.Tensor] = None,
-        new_tensors_device: Optional[SampleStateTensors] = None,
-        spec_resource_manager: Optional[BaseResourceManager] = None,
-        promoted_context_request_ids: frozenset[int] = frozenset(),
-        peft_cache_data_type: Optional[torch.dtype] = None,
-        use_lora_graph: bool = False,
-    ) -> Tuple[Optional[Any], Optional[Any], Optional[KeyType]]:
-        """
-        Determines if the current batch can be run with a CUDA graph.
-
-        Returns a tuple containing:
-        - The attn_metadata for the graph, if applicable.
-        - The spec_metadata for the graph, if applicable.
-        - The key for the graph, if applicable.
-
-        ``promoted_context_request_ids`` is execution-view metadata. It does
-        not change request state or type and is used only to build a graph key
-        consistent with the final-context token that will be executed.
-        """
-        self._adp_replay_key = None
-        # disable when doing statistic
-        if ExpertStatistic.should_record():
-            return None, None, None
-
+        spec_metadata: Optional[SpecMetadata],
+        new_tensors_device: Optional[SampleStateTensors],
+        spec_resource_manager: Optional[BaseResourceManager],
+        promoted_context_request_ids: frozenset[int],
+        peft_cache_data_type: Optional[torch.dtype],
+        use_lora_graph: bool,
+    ) -> Tuple[bool, bool, int, Optional[Tuple[SampleType, Tuple[
+            Optional[int], ...]]], Optional[KeyType]]:
+        """This rank's graph-shape values of ``batch``: whether it is a mixed
+        encoder-decoder batch, graph eligibility, batch size, (tier, graph
+        variants) and the captured graph it offers to replay."""
         is_mixed_encoder_decoder = self._is_mixed_encoder_decoder_batch(batch)
         # A batch of an uncaptured sampling variant runs eagerly; under attention
-        # DP the agreement below then takes every rank's step eager with it.
+        # DP the agreement then takes every rank's step eager with it.
         can_run_cuda_graph = (
             self._can_run_cuda_graph_batch(batch) and
             (spec_metadata is None or self.config.sampling_variants is None or
@@ -1206,9 +1255,74 @@ class CUDAGraphRunner:
                 new_tensors_device, spec_resource_manager, spec_metadata,
                 promoted_context_request_ids, peft_cache_data_type,
                 use_lora_graph, local_graph_shape)
-        shapes_agree, forced_sample_type, forced_variants = self._agree_graph_shape(
-            batch, can_run_cuda_graph, promoted_context_request_ids,
-            new_tensors_device, replay_key, local_graph_shape)
+        return (is_mixed_encoder_decoder, can_run_cuda_graph, batch_size,
+                local_graph_shape, replay_key)
+
+    def maybe_get_cuda_graph(
+        self,
+        batch: ScheduledRequests,
+        enable_spec_decode: bool,
+        attn_metadata: Any,
+        spec_metadata: Optional[SpecMetadata] = None,
+        draft_tokens_cuda: Optional[torch.Tensor] = None,
+        new_tensors_device: Optional[SampleStateTensors] = None,
+        spec_resource_manager: Optional[BaseResourceManager] = None,
+        promoted_context_request_ids: frozenset[int] = frozenset(),
+        peft_cache_data_type: Optional[torch.dtype] = None,
+        use_lora_graph: bool = False,
+        on_repad: Optional[Callable[[ScheduledRequests], None]] = None,
+    ) -> Tuple[Optional[Any], Optional[Any], Optional[KeyType]]:
+        """
+        Determines if the current batch can be run with a CUDA graph.
+
+        Returns a tuple containing:
+        - The attn_metadata for the graph, if applicable.
+        - The spec_metadata for the graph, if applicable.
+        - The key for the graph, if applicable.
+
+        ``promoted_context_request_ids`` is execution-view metadata. It does
+        not change request state or type and is used only to build a graph key
+        consistent with the final-context token that will be executed.
+
+        ``on_repad`` is called with ``batch`` when ADP-ONE re-pads it here
+        (see ``enable_adp_one``), for state the caller derived from the
+        padding.
+        """
+        self._adp_replay_key = None
+        adp_one = self._take_adp_one_pending()
+        # disable when doing statistic
+        if ExpertStatistic.should_record():
+            return None, None, None
+
+        (is_mixed_encoder_decoder, can_run_cuda_graph, batch_size,
+         local_graph_shape, replay_key) = self._local_graph_view(
+             batch, attn_metadata, spec_metadata, new_tensors_device,
+             spec_resource_manager, promoted_context_request_ids,
+             peft_cache_data_type, use_lora_graph)
+        agreement = self._agree_graph_shape(batch,
+                                            can_run_cuda_graph,
+                                            promoted_context_request_ids,
+                                            new_tensors_device,
+                                            replay_key,
+                                            local_graph_shape,
+                                            adp_one=adp_one)
+        if agreement is None:
+            # Some rank guessed another padded size: every rank re-pads
+            # through the stock padding exchange and agrees again.
+            assert adp_one is not None
+            self._adp_one_repad(adp_one, batch)
+            if on_repad is not None:
+                on_repad(batch)
+            (is_mixed_encoder_decoder, can_run_cuda_graph, batch_size,
+             local_graph_shape, replay_key) = self._local_graph_view(
+                 batch, attn_metadata, spec_metadata, new_tensors_device,
+                 spec_resource_manager, promoted_context_request_ids,
+                 peft_cache_data_type, use_lora_graph)
+            agreement = self._agree_graph_shape(batch, can_run_cuda_graph,
+                                                promoted_context_request_ids,
+                                                new_tensors_device, replay_key,
+                                                local_graph_shape)
+        shapes_agree, forced_sample_type, forced_variants = agreement
         if not shapes_agree:
             return None, None, None
         if self._adp_replay_key is not None:
@@ -1483,6 +1597,9 @@ class CUDAGraphRunner:
                                  step_inputs.capture_prologue())
                 if prologue_pack is not None:
                     self._step_input_prologue_keys[key] = prologue_pack
+                else:
+                    # A recapture of the key without the prologue.
+                    self._step_input_prologue_keys.pop(key, None)
                 prologue_copier = (None if self._pre_replay_hooks else
                                    device_copy.capture_prologue())
                 if prologue_copier is not None:
@@ -1858,11 +1975,14 @@ class CUDAGraphRunner:
                           batch: ScheduledRequests,
                           resource_manager: ResourceManager,
                           runtime_draft_len: int,
-                          sampling_mode: Optional[int] = None) -> int:
+                          sampling_mode: Optional[int] = None,
+                          adp_one: bool = False) -> int:
         """Pads ``batch.generation_requests`` up to a captured graph size.
 
         Returns the number of appended dummy rows; the caller strips exactly
-        that many entries off the *end* of the list afterwards.
+        that many entries off the *end* of the list afterwards (with
+        ``adp_one``, ``maybe_get_cuda_graph`` may re-pad: ``pad_batch`` reads
+        the final count from the pending record).
 
         Dummy rows are deliberately tail-only.  Inserting a dummy at the front
         would mis-associate every real request with another request's output,
@@ -1881,11 +2001,23 @@ class CUDAGraphRunner:
         padding, so it does not belong here.
         """
         can_run_cuda_graph = self._can_run_cuda_graph_batch(batch)
-        batch_size = batch.batch_size
         self._sampling_modes = None
+        self._adp_one_pending = None
+        if adp_one and sampling_mode is None and self._adp_one_engaged():
+            return self._pad_for_adp_one(batch, can_run_cuda_graph,
+                                         resource_manager, runtime_draft_len)
         new_batch_size = self._get_padding_batch_size(batch, can_run_cuda_graph,
                                                       sampling_mode)
 
+        return self._apply_padding(batch, new_batch_size, can_run_cuda_graph,
+                                   resource_manager, runtime_draft_len)
+
+    def _apply_padding(self, batch: ScheduledRequests, new_batch_size: int,
+                       can_run_cuda_graph: bool,
+                       resource_manager: ResourceManager,
+                       runtime_draft_len: int) -> int:
+        """Append dummy rows up to the graph size of ``new_batch_size``; returns their count."""
+        batch_size = batch.batch_size
         if (not self.enabled or not self.padding_enabled
                 or not can_run_cuda_graph
                 or new_batch_size > self.max_supported_batch_size):
@@ -1958,6 +2090,141 @@ class CUDAGraphRunner:
                                  padding_size: int) -> int:
         batch.generation_requests.extend([padding_dummy_request] * padding_size)
         return padding_size
+
+    # -- ADP-ONE ---------------------------------------------------------------
+
+    def enable_adp_one(self) -> None:
+        """Agree the attention-DP padding inside the graph-shape exchange.
+
+        Every attention-DP decode step makes two host exchanges before the
+        forward: the padding exchange (each rank's graph eligibility and batch
+        size, to pad every rank to the largest) and, on the padded batch, the
+        graph-shape exchange (eligibility, size, tier, graph variants, replay
+        rows). With this, ``pad_batch(adp_one=True)`` pads
+        without exchanging, to the size the padding exchange would pick if
+        the largest rank's batch size were the previous folded exchange's (or
+        this rank's, if larger), and ``maybe_get_cuda_graph`` sends that guess
+        with the graph-shape values in one exchange. When every rank's guess
+        pads to the size the padding exchange would have picked, the padding
+        is the stock padding and the graph decision is the stock one: one
+        exchange. Otherwise every rank undoes its padding and runs both stock
+        exchanges. Both outcomes are decided from the gathered rows, so every
+        rank enters the same collectives; the padding, graph key and counts
+        are always the stock ones. A step whose padding exchange would carry
+        a sampling mode, or whose padding rows the executor already stashed
+        (``set_adp_graph_batch_hint``), keeps the stock exchanges. The
+        executor calls this on every rank or on none.
+        """
+        if not self._supports_adp_one:
+            logger.warning_once(
+                "ADP-ONE is not available in this CUDA graph runner; keeping "
+                "the stock padding and graph-shape exchanges.",
+                key="adp_one_unavailable")
+            return
+        self._adp_one = True
+        self._adp_one_hint = 0
+
+    def adp_one_digest(self) -> int:
+        """Checksum of the graph sizes, draft-length mapping and padding
+        switches; equal on every attention-DP rank of one configuration."""
+        draft_len_mapping = self.dynamic_draft_len_mapping or {}
+        values = (
+            bool(self.enabled),
+            bool(self.padding_enabled),
+            int(self.max_supported_batch_size),
+            [int(size) for size in self.supported_batch_sizes],
+            sorted((int(size), int(draft_len))
+                   for size, draft_len in draft_len_mapping.items()),
+        )
+        return zlib.crc32(repr(values).encode())
+
+    def _adp_one_engaged(self) -> bool:
+        """Whether ``pad_batch(adp_one=True)`` guesses this step's padding;
+        the same on every attention-DP rank."""
+        return (self._adp_one and self._supports_adp_one and self.enabled
+                and self.config.enable_attention_dp
+                and self.config.mapping.tp_size > 1
+                and not self._capture_allowed and not self.is_encoder_decoder
+                and self._adp_graph_batch_hint is None
+                and not ExpertStatistic.should_record())
+
+    def _padding_target(self, new_batch_size: int,
+                        runtime_draft_len: int) -> int:
+        """The graph size ``_apply_padding`` pads to for ``new_batch_size``;
+        -1 when it would not pad because the size is above every graph."""
+        if new_batch_size > self.max_supported_batch_size:
+            return -1
+        return self._round_up_batch_size_with_draft_len(new_batch_size,
+                                                        runtime_draft_len)
+
+    def _pad_for_adp_one(self, batch: ScheduledRequests,
+                         can_run_cuda_graph: bool,
+                         resource_manager: ResourceManager,
+                         runtime_draft_len: int) -> int:
+        """Pad to this rank's guess of the agreed size; no exchange."""
+        batch_size = batch.batch_size
+        guess = max(batch_size, self._adp_one_hint)
+        applied = self._apply_padding(batch, guess, can_run_cuda_graph,
+                                      resource_manager, runtime_draft_len)
+        self._adp_one_pending = _AdpOnePadding(
+            batch_size=batch_size,
+            can_run_cuda_graph=bool(can_run_cuda_graph),
+            runtime_draft_len=int(runtime_draft_len),
+            guess_batch_size=guess,
+            applied=applied,
+            resource_manager=resource_manager)
+        return applied
+
+    def _take_adp_one_pending(self) -> Optional[_AdpOnePadding]:
+        pending, self._adp_one_pending = self._adp_one_pending, None
+        return pending
+
+    def _adp_one_exchange(self, pending: _AdpOnePadding,
+                          batch: ScheduledRequests, can_run_cuda_graph: bool,
+                          sample_type: SampleType,
+                          variants: Sequence[Optional[int]],
+                          replay_tokens: Optional[int]):
+        """The folded exchange: each rank's pre-padding eligibility, batch
+        size, draft length and guess, then the ``_adp_graph_batch_payload`` of
+        its padded batch. Returns the graph-shape rows (as
+        ``_gather_adp_graph_batch_info``) when every rank padded as the
+        padding exchange would have, else None."""
+        prefix = [
+            int(pending.can_run_cuda_graph),
+            pending.batch_size,
+            pending.runtime_draft_len,
+            pending.guess_batch_size,
+        ]
+        payload = self._adp_graph_batch_payload(batch, can_run_cuda_graph,
+                                                sample_type, None, variants,
+                                                replay_tokens)
+        gathered = self.config.dist.tp_allgather_int64([*prefix, *payload])
+        sizes = gathered[:, 1].tolist()
+        self._adp_one_hint = max(sizes)
+        draft_lens = gathered[:, 2].tolist()
+        agreed = bool(gathered[:, 0].all()) and all(draft_len == draft_lens[0]
+                                                    for draft_len in draft_lens)
+        if agreed:
+            # Every rank evaluates every rank's guess with the same
+            # configuration-wide graph sizes (adp_one_digest), so all decide
+            # alike.
+            target = self._padding_target(max(sizes), draft_lens[0])
+            agreed = all(
+                self._padding_target(guess, draft_lens[0]) == target
+                for guess in gathered[:, 3].tolist())
+        if not agreed:
+            return None
+        return self._parse_adp_graph_batch_rows(gathered[:, len(prefix):],
+                                                batch, None, replay_tokens)
+
+    def _adp_one_repad(self, pending: _AdpOnePadding,
+                       batch: ScheduledRequests) -> None:
+        """Undo the guessed padding and pad through the stock padding exchange."""
+        if pending.applied:
+            del batch.generation_requests[-pending.applied:]
+        pending.applied = self._get_padded_batch(batch,
+                                                 pending.resource_manager,
+                                                 pending.runtime_draft_len)
 
     def _padding_dummy_cache(self, variant: int) -> Dict[int, LlmRequest]:
         if variant != 0:
@@ -2325,17 +2592,30 @@ class CUDAGraphRunner:
                   scheduled_requests: ScheduledRequests,
                   resource_manager: ResourceManager,
                   runtime_draft_len: int = 0,
-                  sampling_mode: Optional[int] = None):
+                  sampling_mode: Optional[int] = None,
+                  adp_one: bool = False):
         """Context manager to pad a batch to a graph-compatible size.
 
         ``sampling_mode``: this rank's value for ``take_sampling_modes`` (every rank passes one or none).
+        ``adp_one``: the caller looks the graph up with ``maybe_get_cuda_graph``
+        on the padded batch with nothing in between that exchanges or depends
+        on the padding except what its ``on_repad`` refreshes; the padding may
+        then be agreed in that lookup's exchange (see ``enable_adp_one``).
         """
         padding_size = self._get_padded_batch(scheduled_requests,
                                               resource_manager,
-                                              runtime_draft_len, sampling_mode)
+                                              runtime_draft_len,
+                                              sampling_mode,
+                                              adp_one=adp_one)
+        pending = self._adp_one_pending
         try:
             yield scheduled_requests
         finally:
+            if pending is not None:
+                # The lookup may have re-padded the batch.
+                padding_size = pending.applied
+                if self._adp_one_pending is pending:
+                    self._adp_one_pending = None
             if padding_size > 0:
                 scheduled_requests.generation_requests = scheduled_requests.generation_requests[:
                                                                                                 -padding_size]
@@ -2390,6 +2670,8 @@ class DSparkCUDAGraphRunner(CUDAGraphRunner):
     """Ragged verification graph policy for confidence-enabled DSpark."""
 
     _agreement_carries_replay_key = False
+    # The policy's shape agreement replaces the padding exchange instead.
+    _supports_adp_one = False
 
     def __init__(self, config: CUDAGraphRunnerConfig) -> None:
         super().__init__(config)
@@ -2414,8 +2696,11 @@ class DSparkCUDAGraphRunner(CUDAGraphRunner):
                   scheduled_requests: ScheduledRequests,
                   resource_manager: ResourceManager,
                   runtime_draft_len: int = 0,
-                  sampling_mode: Optional[int] = None):
-        """Consume the shape vote once, including an exceptional forward exit."""
+                  sampling_mode: Optional[int] = None,
+                  adp_one: bool = False):
+        """Consume the shape vote once, including an exceptional forward exit.
+
+        ``adp_one`` has no effect: this runner does not support ADP-ONE."""
         try:
             with super().pad_batch(scheduled_requests, resource_manager,
                                    runtime_draft_len,
@@ -3908,7 +4193,7 @@ class EncoderCUDAGraphRunner:
                 stored_meta["attn_metadata"]._seq_lens, non_blocking=True)
 
         self.graphs[key].replay()
-        self._staging_retirement_event = torch.cuda.Event()
+        self._staging_retirement_event = pooled_event()
         self._staging_retirement_event.record(torch.cuda.current_stream())
 
         return self.graph_outputs[key]

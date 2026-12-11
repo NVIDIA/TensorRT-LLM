@@ -66,7 +66,7 @@ from tensorrt_llm._torch.disaggregation.lifecycle.retirement import (
     RetirementDeadline,
     RetirementWatchdog,
 )
-from tensorrt_llm._torch.disaggregation.native import fabric_writer
+from tensorrt_llm._torch.disaggregation.native import fabric_writer, xfer_retry
 from tensorrt_llm._torch.disaggregation.native.auxiliary import (
     AuxBuffer,
     build_aux_transfer_layout,
@@ -859,6 +859,9 @@ class Sender(SenderBase):
     _RETIRED_SESSION_TTL_S = 600.0
     # Fabric batch writer (native/fabric_writer.py); None = transfer agent only.
     _fabric = None
+    # The receivers' transfer timeout (TransferWorkerConfig.rx_timeout_s), which bounds how long a
+    # destination stays retained and so the window of a transfer-agent re-post; None when unknown.
+    _xfer_retry_receiver_timeout_s: Optional[float] = None
 
     def __init__(
         self,
@@ -947,6 +950,9 @@ class Sender(SenderBase):
         )
         # Copy-engine writes into peers' imported KV pools (None = transfer agent only).
         self._fabric = fabric_writer.FabricWriter.create(agent, self._device_id)
+        # Bounded re-post of transient transfer-agent failures (non-ownership path only).
+        self._xfer_retry_policy = xfer_retry.RetryPolicy()
+        xfer_retry.init_map_reserve(self._device_id)
         # Idents of the send workers inside a fabric job, its wait or its transfer-agent fallback.
         self._fabric_job_threads: Set[int] = set()
         self._num_threads = KV_TRANSFER_NUM_THREADS
@@ -1920,6 +1926,7 @@ class Sender(SenderBase):
                     task._native_inflight += 1
             try:
                 for index, member in enumerate(requests):
+                    started_at = time.monotonic()
                     try:
                         status = self._agent.submit_transfer_requests(member)
                     except RuntimeError as error:
@@ -1935,7 +1942,8 @@ class Sender(SenderBase):
                     if index == 0 and on_submitted is not None:
                         with disagg_diagnostics.suppress_diagnostic_errors():
                             on_submitted()
-                    if not status.wait():
+                    retry_index = 0
+                    while not status.wait():
                         detail = getattr(status, "last_status_str", lambda: None)()
                         # The drain ACK may take a transfer timeout; the caller retains
                         # the status for _poll_in_doubt_transfers instead of blocking here.
@@ -1945,7 +1953,38 @@ class Sender(SenderBase):
                             and not status.wait_for_bounce_scatter_drain(0)
                         ):
                             raise _DestinationDrainUnproven(detail, status)
-                        return False, detail
+                        # The destination pages stay owned by this request until a result is
+                        # sent, so re-posting the same write is exact.
+                        # A re-post must land while the receiver still retains the pages.
+                        policy = (
+                            getattr(self, "_xfer_retry_policy", None) or xfer_retry.RetryPolicy()
+                        )
+                        if not xfer_retry.prepare_retry(
+                            policy,
+                            retry_index,
+                            detail,
+                            status,
+                            started_at,
+                            lambda: not task.is_done,
+                            f"unique_rid={getattr(task, '_unique_rid', '?')} "
+                            f"peer_rank={peer_rank} "
+                            f"remote={getattr(member, 'remote_name', '?')} member={index}",
+                            deadline=xfer_retry.retry_deadline(
+                                policy,
+                                started_at,
+                                receiver_timeout_s=self._xfer_retry_receiver_timeout_s,
+                                session_deadline=getattr(session, "_deadline_monotonic_s", None),
+                            ),
+                        ):
+                            return False, detail
+                        retry_index += 1
+                        status = self._agent.submit_transfer_requests(member)
+                    if retry_index:
+                        xfer_retry.note_recovered(
+                            retry_index,
+                            f"unique_rid={getattr(task, '_unique_rid', '?')} "
+                            f"peer_rank={peer_rank} member={index}",
+                        )
                 return True, None
             finally:
                 with task.lock:
@@ -6936,6 +6975,7 @@ class TransferWorker:
                 retirement_watchdog=self._retirement_watchdog,
                 context_first_ownership=self._config.context_first_ownership,
             )
+            self._sender._xfer_retry_receiver_timeout_s = self._config.rx_timeout_s
             self._receiver = Receiver(
                 self._peer_registrar,
                 self._agent,

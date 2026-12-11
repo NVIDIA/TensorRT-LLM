@@ -372,8 +372,17 @@ class DecoderCudaGraphs:
         resource_manager: ResourceManager,
         runtime_draft_len: int,
         sampling_mode: int | None = None,
+        adp_one: bool = False,
     ) -> contextlib.AbstractContextManager[ScheduledRequests]:
-        """Pad ``scheduled_requests`` with dummy rows up to a captured batch size."""
+        """Pad ``scheduled_requests`` with dummy rows up to a captured batch size.
+
+        ``adp_one``: the padding may be agreed in ``select``'s exchange
+        (``CUDAGraphRunner.pad_batch``).
+        """
+        if adp_one:
+            return self.cuda_graph_runner.pad_batch(
+                scheduled_requests, resource_manager, runtime_draft_len, sampling_mode, adp_one
+            )
         return self.cuda_graph_runner.pad_batch(
             scheduled_requests, resource_manager, runtime_draft_len, sampling_mode
         )
@@ -390,8 +399,13 @@ class DecoderCudaGraphs:
         new_tensors_device: SampleStateTensors | None,
         spec_resource_manager: BaseResourceManager | None,
         promoted_context_request_ids: frozenset[int],
+        on_repad: Callable[[ScheduledRequests], None] | None = None,
     ) -> GraphSelection:
-        """Pick the graph for ``padded_requests``; the key is None to run eagerly."""
+        """Pick the graph for ``padded_requests``; the key is None to run eagerly.
+
+        ``on_repad`` is called when the lookup re-pads ``padded_requests``
+        (``CUDAGraphRunner.maybe_get_cuda_graph``).
+        """
         peft_cache_data_type = None
         if self._lora.cuda_graph_manager is not None:
             peft_cache_manager = resource_manager.get_resource_manager(
@@ -411,6 +425,7 @@ class DecoderCudaGraphs:
             promoted_context_request_ids=promoted_context_request_ids,
             peft_cache_data_type=peft_cache_data_type,
             use_lora_graph=use_lora_graph,
+            on_repad=on_repad,
         )
         return GraphSelection(key, graph_attn_metadata, graph_spec_metadata, use_lora_graph)
 

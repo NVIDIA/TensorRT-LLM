@@ -61,8 +61,11 @@ void minimaxM31DsparkCtxStore(torch::Tensor const& kv, torch::Tensor const& k, t
     torch::Tensor const& requestRows, torch::Tensor const& cols, torch::Tensor const& counts, int64_t maxCol,
     torch::Tensor const& blockTable, torch::Tensor& cache, int64_t cacheStrideLayer, int64_t tokensPerRequest,
     int64_t numLayers, int64_t numKvHeads, int64_t headDim, int64_t pageSize, bool ptrList, bool colFromPos, bool bound,
-    bool foldW)
+    bool foldW, bool cacheFp8, double kNormEps)
 {
+    // K_NORM_FOLD: k_norm_eps >= 0 normalizes the raw K slot of kv in the launch (k is not read; head_dim 128).
+    bool const normK = kNormEps >= 0.0;
+    TORCH_CHECK(!normK || headDim == 128, "minimax_m31_dspark_ctx_store: k_norm_eps needs head_dim 128");
     TORCH_CHECK(kv.is_cuda() && kv.scalar_type() == torch::kBFloat16 && kv.dim() == 2 && kv.stride(1) == 1,
         "minimax_m31_dspark_ctx_store: kv must be a bf16 [n, L * 2 * NKV * HD] CUDA tensor with unit column stride");
     auto const dev = kv.device();
@@ -74,8 +77,9 @@ void minimaxM31DsparkCtxStore(torch::Tensor const& kv, torch::Tensor const& k, t
         "minimax_m31_dspark_ctx_store: invalid sizes");
     TORCH_CHECK(kv.size(1) >= numLayers * 2 * numKvHeads * headDim,
         "minimax_m31_dspark_ctx_store: kv is narrower than L * 2 * NKV * HD");
-    TORCH_CHECK(k.device() == dev && k.scalar_type() == torch::kBFloat16 && k.is_contiguous()
-            && k.numel() == n * numLayers * numKvHeads * headDim,
+    TORCH_CHECK(normK
+            || (k.device() == dev && k.scalar_type() == torch::kBFloat16 && k.is_contiguous()
+                && k.numel() == n * numLayers * numKvHeads * headDim),
         "minimax_m31_dspark_ctx_store: k must be a contiguous bf16 [n, L, NKV, HD] tensor on kv's device");
     if (foldW)
     {
@@ -106,7 +110,8 @@ void minimaxM31DsparkCtxStore(torch::Tensor const& kv, torch::Tensor const& k, t
     }
     else
     {
-        TORCH_CHECK(cache.device() == dev && cache.scalar_type() == torch::kBFloat16 && cache.dim() == 6
+        TORCH_CHECK(cache.device() == dev
+                && cache.scalar_type() == (cacheFp8 ? torch::kFloat8_e4m3fn : torch::kBFloat16) && cache.dim() == 6
                 && cache.is_contiguous() && cache.size(0) == numLayers && cache.size(2) == 2
                 && cache.size(3) == numKvHeads && cache.size(4) == pageSize && cache.size(5) == headDim
                 && cacheStrideLayer == cache.stride(0),
@@ -148,6 +153,9 @@ void minimaxM31DsparkCtxStore(torch::Tensor const& kv, torch::Tensor const& k, t
     p.colFromPos = colFromPos;
     p.bound = bound && colFromPos;
     p.foldW = foldW;
+    p.cacheFp8 = cacheFp8;
+    p.normK = normK;
+    p.kNormEps = normK ? static_cast<float>(kNormEps) : 0.0f;
     at::cuda::CUDAGuard const guard(dev);
     TRTLLM_MV2_NS::kernels::minimaxM31::invokeDsparkCtxStore(p, at::cuda::getCurrentCUDAStream(dev.index()));
 }
@@ -162,7 +170,8 @@ TRTLLM_MV2_LIBRARY_FRAGMENT(m)
         "minimax_m31_dspark_ctx_store(Tensor kv, Tensor k, Tensor w, Tensor cos_sin, Tensor positions, "
         "Tensor num_accepted, Tensor request_rows, Tensor cols, Tensor counts, int max_col, Tensor block_table, "
         "Tensor(a!) cache, int cache_stride_layer, int tokens_per_request, int num_layers, int num_kv_heads, "
-        "int head_dim, int page_size, bool ptr_list, bool col_from_pos, bool bound, bool fold_w) -> ()");
+        "int head_dim, int page_size, bool ptr_list, bool col_from_pos, bool bound, bool fold_w, "
+        "bool cache_fp8=False, float k_norm_eps=-1.0) -> ()");
 }
 
 TRTLLM_MV2_LIBRARY_IMPL(CUDA, m)
