@@ -34,11 +34,15 @@ _FOUR_RANK_LAYOUTS = {
     (4, True, 2, 2),
     (4, True, 4, 1),
 }
-_MULTI_NODE_BF16_TP8_LAYOUTS = {
+_MULTI_NODE_BF16_LAYOUTS = {
     (8, False, 1, 8),
     (8, False, 2, 4),
     (8, False, 4, 2),
     (8, False, 8, 1),
+    (8, True, 1, 8),
+    (8, True, 2, 4),
+    (8, True, 4, 2),
+    (8, True, 8, 1),
 }
 _QUANTIZED_LAYOUTS = _FOUR_RANK_LAYOUTS | {
     (1, False, 1, 1),
@@ -140,13 +144,12 @@ def route(model_config: Any, llm_args: Any, compute_capability: tuple[int, int])
         raise NoTarget(
             "The text decoder requires FP32 recurrent state without stochastic rounding."
         )
-    # MV2-EXCEPTION(routing): cross-node 8-rank BF16 TP8 uses NCCL/NCCL_SYMMETRIC in
+    # MV2-EXCEPTION(routing): cross-node 8-rank BF16 TP8/DP8 uses NCCL/NCCL_SYMMETRIC in
     # ShortcutDecoder; cross-tray MNNVL all-reduce is deferred to a perf follow-up.
-    multi_node_bf16_tp8 = (
+    multi_node_bf16_8gpu = (
         mapping.is_multi_node()
         and compute_capability in ((10, 0), (10, 3))
         and quant is None
-        and not mapping.enable_attention_dp
         and mapping.pp_size == 1
         and mapping.tp_size == 8
         and mapping.world_size == 8
@@ -157,11 +160,11 @@ def route(model_config: Any, llm_args: Any, compute_capability: tuple[int, int])
         or mapping.moe_tp_size * mapping.moe_ep_size != mapping.world_size
         or mapping.enable_lm_head_tp_in_adp
         or mapping.dwdp_enabled
-        or (mapping.is_multi_node() and not multi_node_bf16_tp8)
+        or (mapping.is_multi_node() and not multi_node_bf16_8gpu)
     ):
         raise NoTarget(
             "The text decoder requires single-node attention TP or DP with MoE TP/EP "
-            "(or multi-node eight-rank BF16 PP1 x TP8)."
+            "(or multi-node eight-rank BF16 PP1)."
         )
     if not mapping.enable_attention_dp and mapping.tp_size > 1:
         for raw in (
@@ -256,7 +259,7 @@ def route(model_config: Any, llm_args: Any, compute_capability: tuple[int, int])
             raise NoTarget(str(error)) from error
     if quant is None:
         allowed_bf16_layouts = (
-            _MULTI_NODE_BF16_TP8_LAYOUTS if multi_node_bf16_tp8 else _FOUR_RANK_LAYOUTS
+            _MULTI_NODE_BF16_LAYOUTS if multi_node_bf16_8gpu else _FOUR_RANK_LAYOUTS
         )
         if layout not in allowed_bf16_layouts:
             raise NoTarget(f"Unsupported BF16 text decoder mapping: {layout}.")
