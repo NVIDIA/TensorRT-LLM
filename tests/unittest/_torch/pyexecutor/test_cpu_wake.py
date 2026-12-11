@@ -299,13 +299,15 @@ def test_futex_wake_holds_the_gil_and_futex_wait_releases_it(monkeypatch) -> Non
 
     monkeypatch.setattr(cpu_wake, "_syscall", recording)
     group = NodeWakeGroup.create(impl="python")
-    follower = NodeWakeGroup.attach(group.name, group.nonce, impl="python")
+    follower = None
     try:
+        follower = NodeWakeGroup.attach(group.name, group.nonce, impl="python")
         group.publish(5)
         with pytest.raises(TimeoutError):
             follower.wait(5, timeout=0.01)
     finally:
-        follower.close()
+        if follower is not None:
+            follower.close()
         group.close()
     assert held == {cpu_wake._FUTEX_WAKE: True, cpu_wake._FUTEX_WAIT: False}
 
@@ -664,8 +666,10 @@ def test_the_native_helper_is_used_when_it_loads(monkeypatch) -> None:
         monkeypatch.setenv("TLLM_NODE_WAKE_IMPL", "python")
         assert cpu_wake.node_wake_impl() == "native"
         group = NodeWakeGroup.create()
-        assert group.impl == "native"
-        group.close()
+        try:
+            assert group.impl == "native"
+        finally:
+            group.close()
     finally:
         monkeypatch.undo()
         cpu_wake.node_wake_impl.cache_clear()
