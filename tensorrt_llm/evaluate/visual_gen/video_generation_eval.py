@@ -23,7 +23,7 @@ class VideoGenerationEval:
     )
     @click.option(
         "--evaluator",
-        type=click.Choice(["lpips"]),
+        type=click.Choice(["lpips", "psnr", "ssim"]),
         default="lpips",
         show_default=True,
         help="Video scoring metric.",

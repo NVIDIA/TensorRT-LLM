@@ -59,6 +59,8 @@ def load(core, weights: dict) -> None:
                 getattr(layer, f"hc_{n}_{part}").data.copy_(weights[p + f"hc_{n}_{part}"])
         layer.moe.gate_weight.data.copy_(weights[p + "ffn.gate.weight"])
         layer.moe.gate_bias.data.copy_(weights[p + "ffn.gate.bias"])
+        if layer.moe.gate_bias_vl is not None:
+            layer.moe.gate_bias_vl.data.copy_(weights[p + "ffn.gate.bias_vl"])
         # shared expert: stock's 128x128-requantized FP8 with per-row 1x32 scales, this rank's rows of the intermediate
         # width (w1 then w3 rows into `w13`; w2 by columns)
         load_shared_expert(

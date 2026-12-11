@@ -182,10 +182,10 @@ def test_documented_stage_examples_are_live(stage_query):
 
 def test_unknown_stage_reports_a_diagnostic(stage_query):
     """An unresolvable stage name must not be silently swallowed."""
-    bogus = 'A100X-Triton-Post-Merge-1'
+    bogus = 'DGX_A100-Triton-Post-Merge-1'
     assert bogus not in stage_query.stage_to_yaml
-    assert 'A100X-PyTorch-Post-Merge-1' in stage_query.suggest_stages(bogus), \
-        f"Expected the live A100X stage to be suggested for '{bogus}'"
+    assert 'DGX_A100-PyTorch-Post-Merge-1' in stage_query.suggest_stages(bogus), \
+        f"Expected the live DGX_A100 stage to be suggested for '{bogus}'"
 
     script = os.path.join(SCRIPTS_DIR, 'test_to_stage_mapping.py')
     proc = subprocess.run([sys.executable, script, '--stages', bogus],
