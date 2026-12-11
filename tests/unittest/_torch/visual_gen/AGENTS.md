@@ -18,3 +18,14 @@ Skips are only for genuine environment gating a run legitimately can't satisfy:
 platform (`sys.platform`), hardware capability (CUDA / SM / arch), GPU count, and
 per-test config/workload preconditions. When a condition couples such a gate with a
 disallowed one, keep the gate as a skip and fail only on the resource half.
+
+## CI test-db registration (batch vs. separate)
+
+Several VisualGen unit-test directories are registered as directory-level batches in `tests/integration/test_lists/test-db/l0_cpu.yml` (`unittest/_torch/visual_gen/`, `multi_gpu`, `sparse_attention`, `modeling_v2/models/minimax_h3`, `unittest/evaluate/visual_gen/`) and `l0_b200.yml` (`modeling_v2/catalog/quantization`, `sparse_attention/{vsa,sol}`, `modeling_v2/models/minimax_h3/{components,ops,h3_pipeline/ops,kernels}`). Under `-m cpu_only`, `pytest_ignore_collect` skips files without `pytest.mark.cpu_only` before import.
+
+- **Default (let the directory batch collect it):** Place a new test under an already-batched directory with `@pytest.mark.cpu_only` (for CPU) or without it (for GPU) and do not add a duplicate single-file entry.
+- **Keep separate (add `--ignore=<path>` to the parent directory batch and register a standalone entry) when any of the following holds:**
+  - **Slow or subprocess-spawning files:** tests that launch child processes or dominate shard wall time (e.g., `test_executor_lifecycle.py`, `test_session_executor.py`, `multi_gpu/test_worker_pool.py`, `components/test_trtllm_attention.py`, `components/test_dense_attention.py`).
+  - **Process-global side effects:** files that mutate `os.environ` at import time (such as `TLLM_DISABLE_MPI`) or retain CUDA/process state across modules.
+  - **CBTS single-file narrowing or partial selectors:** files mapped individually by `jenkins/scripts/cbts/cbts/rules/visual_gen.py` (catalog attention/GEMM, multi-GPU-only files, `test_dependencies.py`, `test_native_cmake.py`) or `file.py::test_name` selectors.
+  - **Per-entry options:** tests requiring `ISOLATION` or a custom `TIMEOUT (...)`.

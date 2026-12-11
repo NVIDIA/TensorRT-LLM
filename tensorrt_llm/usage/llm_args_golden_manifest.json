@@ -165,6 +165,11 @@
     {
       "capture_policy": "bool",
       "kind": "value",
+      "path": "cache_transceiver_config.enable_nixl_numa_affinity"
+    },
+    {
+      "capture_policy": "bool",
+      "kind": "value",
       "path": "cache_transceiver_config.enable_pipelined_transfer"
     },
     {
@@ -191,6 +196,16 @@
       "capture_policy": "int|none",
       "kind": "value",
       "path": "cache_transceiver_config.max_tokens_in_buffer"
+    },
+    {
+      "capture_policy": "int|none",
+      "kind": "value",
+      "path": "cache_transceiver_config.nixl_num_workers"
+    },
+    {
+      "capture_policy": "int|none",
+      "kind": "value",
+      "path": "cache_transceiver_config.nixl_progress_thread_delay_us"
     },
     {
       "allowed_values": [
@@ -1085,6 +1100,11 @@
       "path": "kv_connector_config.connector"
     },
     {
+      "capture_policy": "bool",
+      "kind": "value",
+      "path": "kv_connector_config.context_only"
+    },
+    {
       "capture_policy": "float",
       "kind": "value",
       "path": "kv_connector_config.control_grace_sec"
@@ -1865,6 +1885,11 @@
     {
       "capture_policy": "bool",
       "kind": "value",
+      "path": "sparse_attention_config.enable_mxfp8_splitk"
+    },
+    {
+      "capture_policy": "bool",
+      "kind": "value",
       "path": "sparse_attention_config.fuse_qkv_index_projection"
     },
     {
@@ -1913,7 +1938,8 @@
     {
       "allowed_values": [
         "bf16",
-        "fp8"
+        "fp8",
+        "nvfp4"
       ],
       "capture_policy": "literal",
       "kind": "categorical",

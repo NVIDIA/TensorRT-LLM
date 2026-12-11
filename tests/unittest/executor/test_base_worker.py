@@ -26,7 +26,7 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import \
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
 from tensorrt_llm._torch.pyexecutor.request_inputs import ExecutorRequest
 from tensorrt_llm._utils import mpi_comm, mpi_rank, mpi_world_size
-from tensorrt_llm.bindings.executor import FinishReason
+from tensorrt_llm.bindings.executor import FinishReason, RequestType
 from tensorrt_llm.bindings.internal.batch_manager import LlmRequestType
 from tensorrt_llm.executor.mpi_session import MpiPoolSession
 from tensorrt_llm.inputs.multimodal import MultimodalParams
@@ -1722,3 +1722,118 @@ def test_leader_sends_packed_finals_after_the_rest_of_a_drain(
     order = [getattr(response, "client_ids", response) for response in batch]
     assert order == [chunk, [1], [2]]
     assert not worker._results
+
+
+def _make_disagg_worker(
+    kv_cache_transceiver: object | None = None,
+) -> tuple[BaseWorker, ExecutorRequestQueue]:
+    queue = ExecutorRequestQueue(SimpleNamespace(rank=0), 8, False, 0)
+    worker = object.__new__(BaseWorker)
+    worker.rank = 0
+    worker.doing_shutdown = True
+    worker.proxy_holds_results = False
+    worker.postproc_queues = None
+    worker.postproc_config = SimpleNamespace(enabled=False)
+    worker._lora_manager = None
+    worker.mapping = Mapping()
+    worker.max_seq_len = 128
+    worker._results = {}
+    worker._client_id_to_request_id = {}
+    worker._last_client_id = 0
+    worker.start = lambda: None
+    worker._handle_background_error = MethodType(lambda self: None, worker)
+    worker._get_logprob_params = lambda req: None
+    worker.engine = SimpleNamespace(
+        is_generation_model=True,
+        kv_cache_transceiver=kv_cache_transceiver,
+        enqueue_request=queue.enqueue_request,
+    )
+    return worker, queue
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("request_type", ["generation_only", "context_only"])
+def test_submit_rejects_disaggregated_request_type_without_transceiver(
+        request_type: str) -> None:
+    from tensorrt_llm.disaggregated_params import DisaggregatedParams
+
+    worker, queue = _make_disagg_worker(kv_cache_transceiver=None)
+    rejected = GenerationRequest(
+        prompt_token_ids=[1, 2],
+        sampling_params=SamplingParams(max_tokens=4, end_id=2),
+        disaggregated_params=DisaggregatedParams(request_type=request_type),
+    )
+    with pytest.raises(RequestError, match="kv_cache_transceiver is disabled"):
+        worker.submit(rejected)
+
+    assert worker._results == {}
+    assert worker._client_id_to_request_id == {}
+    assert queue.get_request_queue_size() == 0
+
+    plain = GenerationRequest(
+        prompt_token_ids=[1, 2],
+        sampling_params=SamplingParams(max_tokens=4, end_id=2),
+    )
+    ctrl = GenerationRequest(
+        prompt_token_ids=[1, 2],
+        sampling_params=SamplingParams(max_tokens=4, end_id=2),
+        disaggregated_params=DisaggregatedParams(
+            request_type="context_and_generation"),
+    )
+    assert worker.submit(plain) is not None
+    assert worker.submit(ctrl) is not None
+    assert queue.get_request_queue_size() == 2
+    plain_item = queue.request_queue.get_nowait()
+    ctrl_item = queue.request_queue.get_nowait()
+    assert (plain_item.request.request_type ==
+            RequestType.REQUEST_TYPE_CONTEXT_AND_GENERATION)
+    assert (ctrl_item.request.request_type ==
+            RequestType.REQUEST_TYPE_CONTEXT_AND_GENERATION)
+
+
+@pytest.mark.cpu_only
+def test_enqueue_wraps_invalid_disaggregated_params_as_request_error() -> None:
+    from tensorrt_llm.disaggregated_params import DisaggregatedParams
+
+    worker, queue = _make_disagg_worker(kv_cache_transceiver=object())
+
+    missing_type = GenerationRequest(
+        prompt_token_ids=[1, 2],
+        sampling_params=SamplingParams(max_tokens=4, end_id=2),
+        disaggregated_params=DisaggregatedParams(request_type=None),
+    )
+    with pytest.raises(RequestError, match="Unknown request type"):
+        worker.submit(missing_type)
+
+    missing_ctx_id = GenerationRequest(
+        prompt_token_ids=[1, 2],
+        sampling_params=SamplingParams(max_tokens=4, end_id=2),
+        disaggregated_params=DisaggregatedParams(
+            request_type="generation_only"),
+    )
+    with pytest.raises(RequestError, match="ContextPhaseParams"):
+        worker.submit(missing_ctx_id)
+
+    assert worker._results == {}
+    assert queue.get_request_queue_size() == 0
+
+    valid_ctx = GenerationRequest(
+        prompt_token_ids=[1, 2],
+        sampling_params=SamplingParams(max_tokens=4, end_id=2),
+        disaggregated_params=DisaggregatedParams(request_type="context_only"),
+    )
+    valid_gen = GenerationRequest(
+        prompt_token_ids=[1, 2],
+        sampling_params=SamplingParams(max_tokens=4, end_id=2),
+        disaggregated_params=DisaggregatedParams(request_type="generation_only",
+                                                 ctx_request_id=7),
+    )
+    assert worker.submit(valid_ctx) is not None
+    assert worker.submit(valid_gen) is not None
+    assert queue.get_request_queue_size() == 2
+    ctx_item = queue.request_queue.get_nowait()
+    gen_item = queue.request_queue.get_nowait()
+    assert ctx_item.request.request_type == RequestType.REQUEST_TYPE_CONTEXT_ONLY
+    assert gen_item.request.request_type == RequestType.REQUEST_TYPE_GENERATION_ONLY
+    assert gen_item.request.context_phase_params is not None
+    assert gen_item.request.context_phase_params.req_id == 7

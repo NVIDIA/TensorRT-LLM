@@ -19,6 +19,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from tensorrt_llm.llmapi.llm_args import CacheTransceiverConfig
 from tensorrt_llm.serve import serving_extensions
 from tensorrt_llm.serve.serving_extensions import (
     ServingExtension,
@@ -37,6 +38,8 @@ pytestmark = pytest.mark.cpu_only
         ("kimi_k3", "template"),
         ("kimi_k31", "prefer_grammar"),
         ("nemotron_h", "grammar"),
+        ("nemotron4", "grammar"),
+        ("nemotron4_text", "grammar"),
         ("mistral_large_4", "native"),
         ("qwen3", None),
         ("qwen3_next", None),
@@ -89,6 +92,49 @@ class TestRequiredToolChoiceDispatch:
 
 
 class TestStructuredOutputDispatch:
+    @pytest.mark.parametrize("parser", ["nemotron-v3", "nano-v3"])
+    @pytest.mark.parametrize("thinking", [False, True, None])
+    def test_nemotron_prefilled_reasoning_boundary(self, parser, thinking):
+        import xgrammar
+
+        from tensorrt_llm.serve.openai_protocol import (
+            ResponseFormat,
+            _response_format_text_config_to_guided_decoding_params,
+            _response_format_to_guided_decoding_params,
+        )
+
+        kwargs = None if thinking is None else {"enable_thinking": thinking}
+        params = _response_format_to_guided_decoding_params(
+            ResponseFormat(type="regex", regex="answer"),
+            reasoning_parser=parser,
+            chat_template_kwargs=kwargs,
+        )
+        assert params is not None
+        if thinking is False:
+            assert params.regex == "answer" and params.structural_tag is None
+        else:
+            assert params.structural_tag is not None
+            tokenizer = xgrammar.TokenizerInfo(
+                [bytes([i]) for i in range(256)] + [b"<EOS>"], stop_token_ids=[256]
+            )
+            grammar = xgrammar.GrammarCompiler(tokenizer).compile_structural_tag(
+                params.structural_tag
+            )
+            matcher = xgrammar.GrammarMatcher(grammar)
+            prefix = "" if thinking is True else "<think>"
+            assert matcher.accept_string(f"{prefix}thought</think>answer") and matcher.accept_token(
+                256
+            )
+            matcher.reset()
+            assert not matcher.accept_string(f"{prefix}thought</think>other")
+            if thinking is None:
+                resp_params = _response_format_text_config_to_guided_decoding_params(
+                    SimpleNamespace(type="json_schema", schema_={"type": "object"}),
+                    reasoning_parser=parser,
+                )
+                assert resp_params is not None and resp_params.structural_tag is not None
+                assert '"begin":"<think>"' in resp_params.structural_tag
+
     def test_registered_parser_returns_bound_hook(self, scratch_extension) -> None:
         hook = structured_output_format_for(scratch_extension.parser_key)
         content = {"type": "json_schema", "json_schema": {"type": "object"}}
@@ -620,6 +666,7 @@ class TestOpenAIChatIntegration:
         server.tool_parser = "qwen3_coder"
         server.generator.args.reasoning_parser = "nemotron-v3"
         server.generator.args.guided_decoding_backend = "xgrammar"
+        server.generator.args.cache_transceiver_config = CacheTransceiverConfig(backend="DEFAULT")
 
         async def render_prompt(**kwargs):
             thinking = rendered.get("thinking", True)
@@ -805,6 +852,57 @@ class TestOpenAIChatIntegration:
         assert server._create_chat_response.call_args.args[
             1
         ].postproc_args.tool_parser_grammar_constrained
+
+    @pytest.mark.parametrize("required_chat_client", ["nemotron_h"], indirect=True)
+    def test_nemotron_structured_output_rebuilds_from_resolved_thinking(self, required_chat_client):
+        client, server, rendered = required_chat_client
+        base = {
+            "model": "test-model",
+            "messages": [{"role": "user", "content": "Return JSON."}],
+            "response_format": {"type": "json_object"},
+            "max_tokens": 64,
+        }
+
+        # Prompt ends in <think></think> with no kwargs: aggregated and disagg stay raw JSON.
+        rendered["thinking"] = False
+        response = client.post("/v1/chat/completions", json=base)
+        assert response.status_code == 200, response.text
+        guided = rendered["generation"]["sampling_params"].guided_decoding
+        assert guided.json_object is True and guided.structural_tag is None
+
+        response = client.post(
+            "/v1/chat/completions",
+            json={**base, "disaggregated_params": {"request_type": "context_only"}},
+        )
+        assert response.status_code == 200, response.text
+        resolved = server._create_chat_response.call_args.args[
+            1
+        ].postproc_args.chat_template_kwargs["thinking"]
+        assert resolved is False
+        response = client.post(
+            "/v1/chat/completions",
+            json={
+                **base,
+                "prompt_token_ids": [1],
+                "disaggregated_params": {
+                    "request_type": "generation_only",
+                    "resolved_thinking": resolved,
+                },
+            },
+        )
+        assert response.status_code == 200, response.text
+        guided = rendered["generation"]["sampling_params"].guided_decoding
+        assert guided.json_object is True and guided.structural_tag is None
+
+        # Conflicting enable_thinking=False when prompt opens <think>: rebuilds prefilled wrapper.
+        rendered["thinking"] = True
+        response = client.post(
+            "/v1/chat/completions",
+            json={**base, "chat_template_kwargs": {"enable_thinking": False}},
+        )
+        assert response.status_code == 200, response.text
+        guided = rendered["generation"]["sampling_params"].guided_decoding
+        assert guided.structural_tag is not None and '"begin":""' in guided.structural_tag
 
     @pytest.mark.parametrize(
         "change",

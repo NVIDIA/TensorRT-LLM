@@ -1674,6 +1674,7 @@ def _receive_save_connector(executor: PyExecutor, *, capacity_only: bool) -> Sim
         capacity_only=capacity_only,
         release_unstarted_prefix_loads=Mock(),
         defer_load_termination=Mock(return_value=False),
+        has_pending_load=Mock(return_value=False),
         has_outstanding_save=Mock(return_value=False),
         request_finished=Mock(return_value=False),
     )
@@ -3886,6 +3887,7 @@ def test_latched_timeout_wins_before_first_user_cancel_vote(
             capacity_only=True,
             release_unstarted_prefix_loads=Mock(),
             defer_load_termination=Mock(return_value=False),
+            has_pending_load=Mock(return_value=False),
         )
     request.py_kv_transfer_timed_out = True
     _abort(executor, request)
