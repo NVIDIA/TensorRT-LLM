@@ -2392,6 +2392,52 @@ class TestFastPathVideoWithExtractedAudio:
         metadata = proc.get_mm_item_metadata(ids, extra["multimodal_data"])
         assert proc.find_mm_item_positions(ids, refs, metadata, item_run_cu_offsets=counts)
 
+    @pytest.mark.parametrize("with_audio", [False, True])
+    def test_evs_video_ends_at_the_closing_token_the_processor_wrote(self, with_audio):
+        proc = _make_fast_path_audio_processor(video_target_num_patches=4)
+        proc.video_pruning_rate = 0.5
+        tokens = {
+            proc.img_context_token: 20,
+            proc.img_start_token: 500,
+            proc.img_end_token: 501,
+            proc._sound_context_token: 30,
+            proc._sound_start: 200,
+            proc._sound_end: 201,
+        }
+
+        def encode(text, **kwargs):
+            ids = [tokens.get(part, 100) for part in re.findall(r"<[^>]+>|[^<]+", text)]
+            return torch.tensor([ids]) if kwargs.get("return_tensors") == "pt" else ids
+
+        proc.tokenizer.encode.side_effect = encode
+        audio = self._audio_data() if with_audio else None
+        video = VideoData([Image.new("RGB", (64, 64))] * 2, self._video_metadata(), audio=audio)
+        media = {"multi_modal_data": {"video": [video]}}
+        process = create_input_processor_with_hash(proc)
+        ids, extra = process({"prompt_token_ids": [21], **media}, None)
+        ordinary = extra["multimodal_input"]
+        # The ordinary layout: two framed parts, the sound in the last one.
+        assert ordinary.multimodal_item_run_cu_offsets == [0, 2]
+        last = ordinary.multimodal_run_positions[-1] + ordinary.multimodal_run_lengths[-1]
+        assert last == len(ids) and ids[-1] == (201 if with_audio else 501)
+        # A framing token typed directly after the video is text: the item
+        # still ends at the closing token that the processor wrote.
+        for typed in ([501], [500], [201, 501]):
+            typed_ids, typed_extra = process({"prompt_token_ids": [21, *typed], **media}, None)
+            assert typed_ids == [*ids, *typed]
+            assert typed_extra["multimodal_input"] == ordinary
+        # An embedding slot after the reported end is not text.
+        with pytest.raises(ValueError, match="cannot place"):
+            process({"prompt_token_ids": [21, 20], **media}, None)
+        # The text path reports the same end for its one framed part.
+        video = VideoData(video.frames, self._video_metadata(1), audio=audio)
+        media = {"multi_modal_data": {"video": [video]}}
+        ids, extra = process({"prompt": "<video>", **media}, None)
+        typed_ids, typed_extra = process({"prompt": "<video></img>", **media}, None)
+        assert typed_ids == [*ids, 501]
+        assert typed_extra["multimodal_input"] == extra["multimodal_input"]
+        assert extra["multimodal_input"].multimodal_item_run_cu_offsets == [0, 1]
+
 
 class TestNemotronEpdEvs:
     @staticmethod
@@ -2489,6 +2535,22 @@ class TestNemotronEpdEvs:
             mm_hashes=[[0] * 8],
         )
         assert params.multimodal_input.multimodal_run_lengths == [4, 3]
+
+    def test_handoff_ends_the_video_at_its_closing_token(self) -> None:
+        layouts = []
+        # The second prompt types a closing token directly after the video.
+        for tokens in ([101, 600, 102], [101, 600, 501, 102]):
+            _, params = self._processor([[2, 1]]).build_disagg_prefill_multimodal_inputs(
+                {
+                    "prompt_token_ids": tokens,
+                    "multi_modal_data": {"video": [[Image.new("RGB", (32, 32))] * 3]},
+                },
+                [{"tensor_size": [3, 2], "metadata": {"retained_token_counts": [2, 1]}}],
+                mm_hashes=[[0] * 8],
+            )
+            layouts.append(params.multimodal_input)
+        assert layouts[0] == layouts[1]
+        assert layouts[1].multimodal_run_lengths == [4, 3]
 
     @pytest.mark.parametrize("item_counts", [None, [3], [-1, 4], [2, 2], [True, 2], [1.0, 2]])
     def test_handoff_rejects_invalid_retained_counts(

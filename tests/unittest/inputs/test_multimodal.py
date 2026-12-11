@@ -1462,6 +1462,30 @@ _AUDIO = ("audio", 0)
             {"item_run_cu_offsets": [0, 2]},
             [(_IMAGE, [(0, 1), (2, 3)])],
         ),
+        # With the token count of each run from the producer, a run ends after
+        # that count. A framing token directly after it is text. An embedding
+        # slot there, or a run shorter than its count, is not placed.
+        (
+            [8, 7, 9, 1, 8, 9, 9],
+            [_IMAGE],
+            [1],
+            {"item_run_cu_offsets": [0, 2], "run_lengths": [3, 2]},
+            [(_IMAGE, [(0, 3), (4, 2)])],
+        ),
+        (
+            [8, 7, 9, 1, 8, 9, 7],
+            [_IMAGE],
+            None,
+            {"item_run_cu_offsets": [0, 2], "run_lengths": [3, 2]},
+            None,
+        ),
+        (
+            [8, 7, 9, 1, 8],
+            [_IMAGE],
+            [1],
+            {"item_run_cu_offsets": [0, 2], "run_lengths": [3, 2]},
+            None,
+        ),
         ([1, 7, 7, 8, 7, 9, 2], [_IMAGE], [3], {}, [(_IMAGE, [(1, 5)])]),
         (
             [0, 8, 7, 7, 8, 7, 0, 7, 8, 7, 7],
@@ -1535,6 +1559,7 @@ def test_item_spans_from_expanded_prompt(ids, refs, counts, options, expected):
         metadata,
         ordered=options.get("ordered", True),
         item_run_cu_offsets=options.get("item_run_cu_offsets"),
+        run_lengths=options.get("run_lengths"),
     )
     if expected is None:
         assert result is None

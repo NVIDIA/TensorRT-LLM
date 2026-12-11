@@ -423,6 +423,7 @@ class BaseMultimodalInputProcessor(ABC):
         ordered: bool = True,
         embeddings_only: bool = False,
         item_run_cu_offsets: Sequence[int] | None = None,
+        run_lengths: Sequence[int] | None = None,
         prompt_masks: _PromptMasks | None = None,
     ) -> tuple[tuple[tuple[str, int], ...], MultimodalItemSpans] | None:
         """Map every media slot to one item or return None for ambiguous ownership.
@@ -438,6 +439,10 @@ class BaseMultimodalInputProcessor(ABC):
             ordered: Whether item_refs are already in prompt order.
             embeddings_only: Restrict runs to slots filled by embeddings.
             item_run_cu_offsets: Cumulative run counts from the processor, starting at zero.
+            run_lengths: Token count of each of those runs, as the processor emitted it.
+                A run starts where its multimodal tokens start and ends after that
+                count. A framing token directly after it, such as one typed into
+                the text, stays text.
             prompt_masks: CPU token IDs and masks already computed for this prompt.
         """
         if not item_refs or len(set(item_refs)) != len(item_refs):
@@ -530,6 +535,18 @@ class BaseMultimodalInputProcessor(ABC):
                         or any(a >= b for a, b in zip(offsets, offsets[1:]))):
                     return None
                 cuts = [int(gaps[n - 1]) for n in offsets[1:-1]]
+                if run_lengths is not None:
+                    # A run ends where its producer ended it. What follows
+                    # directly is text and holds no embedding slot.
+                    runs = np.split(group_pos, gaps)
+                    if len(run_lengths) != len(runs) or any(
+                            not 0 < size <= run.size or embed[run[size:]].any()
+                            for size, run in zip(run_lengths, runs)):
+                        return None
+                    group_pos = np.concatenate(
+                        [run[:size] for size, run in zip(run_lengths, runs)])
+                    ends = list(accumulate(run_lengths))
+                    cuts = [ends[n - 1] for n in offsets[1:-1]]
             elif len(refs) > 1:
                 if expected:
                     counts = [expected[ref] for ref in refs]
@@ -636,9 +653,11 @@ class BaseMultimodalInputProcessor(ABC):
         # Check the token type once on the tensor instead of on each token.
         if ids.is_floating_point() or ids.is_complex():
             raise TypeError("prompt_token_ids must contain only integers")
-        if framing and sum(lengths) != positions.size:
-            # A framing token outside the bounds is in no item run, and the
-            # special offsets index the tokens of the item runs.
+        if sum(lengths) != positions.size and (framing
+                                               or run_lengths is not None):
+            # A framing token outside the bounds or after a reported run end
+            # is in no item run, and the special offsets index the tokens of
+            # the item runs.
             positions = np.concatenate([chunk for _, _, chunk, _ in items])
         return refs, MultimodalItemSpans(
             multimodal_positions=[starts[i] for i in offsets[:-1]],
@@ -1030,7 +1049,8 @@ class BaseMultimodalInputProcessor(ABC):
             metadata,
             ordered=False,
             item_run_cu_offsets=extra_processed_inputs.get(
-                "multimodal_item_run_cu_offsets"))
+                "multimodal_item_run_cu_offsets"),
+            run_lengths=extra_processed_inputs.get("multimodal_run_lengths"))
         if spans is None:
             raise ValueError(
                 "Cannot locate every multimodal item in the expanded placeholder prompt"
@@ -2122,6 +2142,7 @@ def create_input_processor_with_hash(
             metadata.validate()
             processed[MULTIMODAL_ENCODER_ITEM_METADATA_KEY] = metadata
         item_run_cu_offsets = extra.pop("multimodal_item_run_cu_offsets", None)
+        run_lengths = extra.pop("multimodal_run_lengths", None)
         if not identify:
             return prompt_ids, extra
         spans = None
@@ -2132,6 +2153,7 @@ def create_input_processor_with_hash(
                 metadata,
                 ordered=bool(manifest or metadata),
                 item_run_cu_offsets=item_run_cu_offsets,
+                run_lengths=run_lengths,
                 prompt_masks=masks)
         if spans is None:
             raise ValueError(

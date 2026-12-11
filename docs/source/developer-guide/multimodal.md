@@ -178,9 +178,10 @@ processor includes ends with `<so_end>`. With EVS only the first framed part
 of a video (a frame, or a group of `video_temporal_patch_size` frames) holds
 embedding slots in the prompt, so Nemotron-H then declares no video bounds
 and gives the number of framed parts that it wrote for each video as run
-counts. A framing token that stands apart from those parts is then one run
-too many, and the request is not placed; one typed directly after a video is
-still a part of its last run. Step3.7-VL declares `<patch_start>` and
+counts, with the token count of each part. A framing token that stands apart
+from those parts is then one run too many, and the request is not placed; one
+typed directly after a video comes after the end of its last run and stays
+text. Step3.7-VL declares `<patch_start>` and
 `<im_start>` as the openings of an image, whose patch blocks are optional,
 and `<im_end>` as its closing. The Hugging Face Mistral processor declares an
 image without an opening that closes with `[IMG_END]`. MiniMax M3 VL declares
