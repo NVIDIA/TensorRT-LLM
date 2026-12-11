@@ -414,13 +414,8 @@ def _zmq_queue_limits() -> dict[int, int]:
 
     from tensorrt_llm.executor.ipc import ZeroMqQueue
 
-    # ZeroMqQueue's own encoding, on a queue that opens no socket: a frame's length does not
-    # depend on the key's value.
-    encoding = ZeroMqQueue.__new__(ZeroMqQueue)
-    encoding.use_hmac_encryption = True
-    encoding.hmac_key = b"\0"
     largest = max(
-        len(encoding._prepare_data(frame))
+        ZeroMqQueue.encoded_size(frame)
         for frame in (_ZMQ_HELLO, (2**64 - 1, True, NODE_NOTICE_MAX_COUNT))
     )
     return {zmq.RCVHWM: 1, zmq.MAXMSGSIZE: largest}
