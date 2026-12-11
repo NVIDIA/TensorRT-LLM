@@ -118,12 +118,19 @@ enum class BounceFailReason : std::uint8_t
 
 [[nodiscard]] char const* toString(BounceFailReason reason);
 
-/// A bounce request's single result: the terminal state plus, on kFAILURE, its cause. The future
-/// is the ONE source of truth — no side channel to keep in sync.
+struct BounceDrain
+{
+    std::promise<bool> completion;
+    std::shared_future<bool> result{completion.get_future().share()};
+};
+
+/// Transfer outcome and, on failure, any remaining destination-drain evidence.
 struct BounceResult
 {
     TransferState state{TransferState::kFAILURE};
     BounceFailReason reason{BounceFailReason::kNone};
+    bool remoteDrained{false};
+    std::shared_ptr<BounceDrain> remoteDrain{};
 };
 
 /// Shared dependencies used by both roles. Holds the injected channel/agent/arena/exec (borrowed,
@@ -207,6 +214,20 @@ public:
         return !mScattering.empty();
     }
 
+    /// Order every later scatter on `stream` (BounceConfig::scatterOnOrderStream): the copy is
+    /// enqueued on that stream, so it runs strictly between the work queued there before and after
+    /// it. nullptr restores the private copy streams. Returns false (and changes nothing) when the
+    /// knob is off or the stream belongs to another device. When it returns, no worker can still
+    /// enqueue on the previously set stream, so the caller may then begin a stream capture on it.
+    /// Thread-safe.
+    bool setOrderStream(cudaStream_t stream);
+
+    /// Scatters that ran on the order stream (tests).
+    [[nodiscard]] std::uint64_t orderedScatterCount() const noexcept
+    {
+        return mOrderedScatters.load(std::memory_order_relaxed);
+    }
+
 private:
     struct ScatterJob
     {
@@ -224,6 +245,7 @@ private:
     {
         std::string key;
         std::uint64_t offset{}; // receiver arena region offset freed once scattered
+        bool destinationDrained{true};
     };
 
     /// The set of incoming regions currently scattering — the `busy` set passed to the scheduler's
@@ -235,11 +257,24 @@ private:
     void reclaimAndFlagDeferred(
         std::function<std::vector<Grant>(std::unordered_set<std::uint64_t> const&, std::vector<std::uint64_t>&)> const&
             reclaim);
+    void acknowledgeDrained(std::string const& key);
     void scatterWorkerLoop();
+    /// Launch a prepared scatter plan (worker thread). Enqueues on the order stream when one is set,
+    /// the knob is on and the stream is not capturing, then records ctx->event there (`eventRecorded`);
+    /// otherwise launches on ctx->stream. `launchStream` reports the stream used. On a failure after
+    /// work may have been enqueued on the order stream, that stream is drained before returning so
+    /// the caller can release the region and plan buffers. With `orderUnavailable`, a scatter that finds
+    /// no usable order stream launches nothing: it sets `*orderUnavailable` and returns cudaErrorNotReady
+    /// so the caller can take the copy engines instead of a kernel on ctx->stream.
+    [[nodiscard]] cudaError_t launchScatter(
+        ExecCtx* ctx, std::size_t n, cudaStream_t& launchStream, bool& eventRecorded, bool* orderUnavailable = nullptr);
     /// Exception recovery for one scatter job (worker thread): release a still-held exec context,
     /// NACK unless an ACK or NACK was already attempted, and push the ScatterDone unless already pushed.
-    void recoverScatterJob(
-        ScatterJob const& job, ExecCtx* ctx, bool acked, bool nackSent, bool donePushed, char const* what);
+    void recoverScatterJob(ScatterJob const& job, ExecCtx* ctx, cudaStream_t launchStream, bool eventRecorded,
+        bool acked, bool nackSent, bool donePushed, bool destinationDrained, char const* what);
+    /// Waits for a launched scatter: on ctx->event when it was recorded on the order stream, else on
+    /// `launchStream`.
+    [[nodiscard]] static cudaError_t waitScatter(ExecCtx* ctx, cudaStream_t launchStream, bool eventRecorded);
 
     BounceContext& mCtx;
     std::vector<std::thread> mWorkers;
@@ -259,9 +294,24 @@ private:
     // from re-granting an incoming region a worker is still reading; the orphaned flag decides whether
     // drainScatterDone frees the region via freeOrphanRegion (flow already gone) or onScatterDone
     // (normal completion).
-    std::unordered_map<std::uint64_t, bool> mScattering;
+    struct ActiveScatter
+    {
+        std::string key;
+        bool orphaned{false};
+    };
+
+    std::unordered_map<std::uint64_t, ActiveScatter> mScattering;
+    std::unordered_map<std::string, std::pair<std::string, std::uint64_t>> mDrainAcks;
+    bool mScatterDrainUnproven{false};
 
     std::chrono::steady_clock::time_point mNextSweep{}; // checkTimeouts() throttle (IO-thread-only)
+    // Order stream for scatters (setOrderStream). mOrderMu is held across the capture check, the
+    // launch and the event record, so clearing the stream waits for any enqueue in progress.
+    std::mutex mOrderMu;
+    cudaStream_t mOrderStream{nullptr};
+    std::atomic<bool> mWarnedCaptureFallback{false};
+    std::atomic<std::uint64_t> mOrderedScatters{0};
+    std::atomic<bool> mWarnedCopyEngineFallback{false};
 };
 
 /// Sender role ([S]): submit() announces a WRITE via WANT; GRANT -> gather into a local arena region
@@ -283,6 +333,7 @@ public:
 
     void onGrant(std::string const& peer, BounceMsgHeader const& h, std::string const& blob);
     void onAck(std::string const& peer, BounceMsgHeader const& h);
+    void onDrainAck(std::string const& peer, BounceMsgHeader const& h);
     /// The receiver reported it cannot complete a chunk/request: fail the request now (kPeerNack)
     /// instead of waiting out requestTimeoutMs. Unknown / wrong-peer NACKs are dropped like ACKs.
     void onNack(std::string const& peer, BounceMsgHeader const& h);
@@ -465,6 +516,14 @@ private:
     // drainOrphanLocal() sends the cancel once the flow's last in-flight write reaches terminal.
     // rid -> peer. IO-thread-only.
     std::unordered_map<std::uint64_t, std::string> mPendingCancel;
+
+    struct PendingDrain
+    {
+        std::string peer;
+        std::weak_ptr<BounceDrain> drain;
+    };
+
+    std::unordered_map<std::uint64_t, PendingDrain> mAwaitingDrain;
 };
 
 /// The thin reactor: owns the shared context, the sender + receiver, and the IO thread. Routes each
@@ -529,6 +588,17 @@ public:
     [[nodiscard]] std::size_t maxChunkSizeBytes() const
     {
         return mCtx.cfg.maxChunkSizeBytes;
+    }
+
+    /// Enqueue receive scatters on `stream` (see BounceReceiver::setOrderStream). Thread-safe.
+    bool setScatterOrderStream(cudaStream_t stream)
+    {
+        return mReceiver.setOrderStream(stream);
+    }
+
+    [[nodiscard]] std::uint64_t orderedScatterCount() const noexcept
+    {
+        return mReceiver.orderedScatterCount();
     }
 
     /// Stop threads, fail any in-flight requests, and join. Idempotent.

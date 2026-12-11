@@ -14,11 +14,16 @@
 # limitations under the License.
 """Unit tests for MetricsCollector and process_req_perf_metrics."""
 
+from collections.abc import Iterator
+from types import SimpleNamespace
 from typing import Dict
 
 import pytest
 from prometheus_client import REGISTRY
 
+from tensorrt_llm._torch.pyexecutor.iteration_stats import IterationStatsRecord
+from tensorrt_llm._torch.pyexecutor.kv_cache_stats import KVCacheV2IterationStatsReport
+from tensorrt_llm.bindings.executor import IterationStats
 from tensorrt_llm.logger import logger
 from tensorrt_llm.metrics.collector import MAX_SPEC_DECODE_POSITION_LABELS, MetricsCollector
 from tensorrt_llm.metrics.enums import MetricNames, RequestEventTiming
@@ -28,18 +33,17 @@ pytestmark = pytest.mark.cpu_only
 
 
 @pytest.fixture(autouse=True)
-def clean_registry():
+def clean_registry() -> Iterator[None]:
     """Unregister all custom collectors between tests to avoid duplicate metric errors."""
-    collectors_to_remove = []
-    for collector in REGISTRY._names_to_collectors.values():
-        if hasattr(collector, "_name") and collector._name.startswith("trtllm_"):
-            collectors_to_remove.append(collector)
-    for collector in set(collectors_to_remove):
-        try:
-            REGISTRY.unregister(collector)
-        except Exception:
-            pass
+
+    def clear() -> None:
+        for metric in tuple(REGISTRY._collector_to_names):
+            if getattr(metric, "_name", "").startswith("trtllm_"):
+                REGISTRY.unregister(metric)
+
+    clear()
     yield
+    clear()
 
 
 @pytest.fixture
@@ -92,7 +96,8 @@ SAMPLE_ITERATION_STATS = {
     "specDecodingStats": {
         "numDraftTokens": 20,
         "numAcceptedTokens": 15,
-        "acceptanceLength": 3.75,
+        "numRequestsWithDraftTokens": 4,
+        "acceptanceLength": 4.75,
         "draftOverhead": 1.2,
     },
 }
@@ -124,6 +129,40 @@ class TestIterationStatsTopLevel:
     def test_iteration_latency_ms_to_seconds(self, collector):
         collector.log_iteration_stats(SAMPLE_ITERATION_STATS)
         assert _get_gauge_value(collector, "iteration_latency_seconds") == pytest.approx(0.0155)
+
+    def test_encoder_samples_preserve_calls_and_convert_units(self, collector):
+        collector.log_iteration_stats({"multimodalEncoderStats": {"gpuTimesMS": [2.0, 4.0]}})
+        collector.log_iteration_stats({})
+        labels = collector.labels
+        assert (
+            REGISTRY.get_sample_value("trtllm_multimodal_encoder_gpu_time_seconds_count", labels)
+            == 2
+        )
+        assert REGISTRY.get_sample_value(
+            "trtllm_multimodal_encoder_gpu_time_seconds_sum", labels
+        ) == pytest.approx(0.006)
+
+    def test_input_processing_separates_stages_and_worker_queue(self, collector):
+        collector.log_input_processing("media_load", 0.25)
+        collector.log_input_processing("processor", 0.04)
+        collector.log_input_processing("processor_queue", 0.1)
+        for stage, elapsed in (("media_load", 0.25), ("processor", 0.04)):
+            assert REGISTRY.get_sample_value(
+                "trtllm_input_processing_seconds_sum", {**collector.labels, "stage": stage}
+            ) == pytest.approx(elapsed)
+        assert REGISTRY.get_sample_value(
+            "trtllm_input_processing_queue_seconds_sum", collector.labels
+        ) == pytest.approx(0.1)
+
+    def test_media_processing_is_labeled_per_item(self, collector):
+        collector.log_input_processing("download", 0.1, "image")
+        collector.log_input_processing("decode", 0.02, "image")
+        collector.log_input_processing("decode", 0.03, "image")
+        labels = {**collector.labels, "stage": "decode", "modality": "image"}
+        assert REGISTRY.get_sample_value("trtllm_media_processing_seconds_count", labels) == 2
+        assert REGISTRY.get_sample_value(
+            "trtllm_media_processing_seconds_sum", labels
+        ) == pytest.approx(0.05)
 
     def test_memory_usage(self, collector):
         collector.log_iteration_stats(SAMPLE_ITERATION_STATS)
@@ -158,6 +197,62 @@ class TestKVCacheStats:
     def test_kv_cache_hit_rate(self, collector):
         collector.log_iteration_stats(SAMPLE_ITERATION_STATS)
         assert _get_gauge_value(collector, "kv_cache_hit_rate", dp_rank=0) == pytest.approx(0.85)
+
+
+class TestRequestTransferMetrics:
+    @pytest.mark.parametrize("request_type", ["generation_only", "context_only"])
+    def test_transfer_perf_metrics_count_once_across_candidates(
+        self, collector, scrape, request_type
+    ):
+        from tensorrt_llm.disaggregated_params import DisaggregatedParams
+        from tensorrt_llm.llmapi.engine_client.result import GenerationResultBase
+        from tensorrt_llm.sampling_params import SamplingParams
+
+        result = GenerationResultBase(id=1, sampling_params=SamplingParams())
+        result._disaggregated_params = DisaggregatedParams(request_type=request_type)
+        result.prompt_token_ids = [1, 2]
+        output = SimpleNamespace(
+            finish_reason="end_id",
+            token_ids=[3, 4],
+            request_perf_metrics=None,
+            prompt_logprobs=None,
+            length=2,
+            cumulative_logprob=None,
+            logprobs=None,
+        )
+        stats = {
+            RequestEventTiming.KV_CACHE_TRANSFER_START: 10.0,
+            RequestEventTiming.KV_CACHE_TRANSFER_END: 10.003,
+            RequestEventTiming.KV_CACHE_SIZE: 2048,
+            RequestEventTiming.KV_CACHE_TRANSFER_LOCAL_SIZE: 1024,
+        }
+        for sequence_index in [0, 1]:
+            result.record_stats(output, stats, sequence_index)
+        for candidate in result.candidate_metrics:
+            collector.log_request_metrics_dict(candidate)
+        if request_type == "context_only":
+            assert not scrape("kv_cache_transfer_duration_seconds_count")
+            assert not scrape("kv_cache_transfer_bytes_total")
+            return
+        assert _get_counter_value(collector, "kv_cache_transfer_bytes") == 1024
+        assert _get_histogram_count(collector, "histogram_kv_cache_transfer_duration") == 1
+        assert _get_histogram_sum(
+            collector, "histogram_kv_cache_transfer_duration"
+        ) == pytest.approx(0.003)
+        buckets = "kv_cache_transfer_duration_seconds_bucket"
+        assert scrape(buckets, le="0.0025") == [0]
+        assert scrape(buckets, le="0.005") == [1]
+        assert scrape(buckets, le="600.0") == [1]
+        assert MetricNames.KV_CACHE_TRANSFER_BYTES not in result.candidate_metrics[1]
+        assert MetricNames.KV_CACHE_TRANSFER_TIME not in result.candidate_metrics[1]
+        invalid = process_req_perf_metrics(
+            {
+                RequestEventTiming.KV_CACHE_TRANSFER_START: 2.0,
+                RequestEventTiming.KV_CACHE_TRANSFER_END: 1.0,
+            },
+            2,
+        )
+        assert MetricNames.KV_CACHE_TRANSFER_TIME not in invalid
 
 
 class TestAttentionDpIterationMetrics:
@@ -308,6 +403,7 @@ class TestAttentionDpIterationMetrics:
     def test_rank0_owned_fields_are_not_overwritten_or_counted_twice(
         self, collector: MetricsCollector
     ) -> None:
+        """Update shared gauges and counters from rank 0 only."""
         collector.log_iteration_stats({**SAMPLE_ITERATION_STATS, "attentionDpRank": 0})
         collector.log_iteration_stats(
             {
@@ -317,6 +413,12 @@ class TestAttentionDpIterationMetrics:
                 "gpuMemUsage": 123,
                 "numActiveRequests": 99,
                 "iterLatencyMS": 999,
+                "specDecodingStats": {
+                    "numDraftTokens": 8,
+                    "numAcceptedTokens": 0,
+                    "numRequestsWithDraftTokens": 2,
+                    "acceptanceLength": 1.0,
+                },
             }
         )
         expected = {
@@ -331,7 +433,7 @@ class TestAttentionDpIterationMetrics:
             "max_batch_size_runtime": 32,
             "max_num_tokens_runtime": 8192,
             "avg_decoded_tokens_per_iter": 4.5,
-            "spec_decode_acceptance_length": 3.75,
+            "spec_decode_acceptance_length": 4.75,
             "spec_decode_draft_overhead": 1.2,
         }
         for metric, value in expected.items():
@@ -339,6 +441,7 @@ class TestAttentionDpIterationMetrics:
         assert _get_counter_value(collector, "counter_num_requests_completed") == 2
         assert _get_counter_value(collector, "counter_spec_decode_num_draft_tokens") == 20
         assert _get_counter_value(collector, "counter_spec_decode_num_accepted_tokens") == 15
+        assert _get_counter_value(collector, "counter_spec_decode_num_drafts") == 4
 
     def test_iteration_deltas_and_zero_cache_tiers_are_ranked(
         self, collector: MetricsCollector
@@ -379,6 +482,22 @@ class TestAttentionDpIterationMetrics:
                     "cache_tier": "connector",
                 },
             )
+
+    def test_alignment_forfeit_counters_are_ranked(self, collector: MetricsCollector) -> None:
+        for rank, served, recomputed in [(0, 44, 0), (1, 20, 24), (1, 0, 4)]:
+            collector.log_iteration_stats(
+                {
+                    "attentionDpRank": rank,
+                    "iterAlignmentForfeitedConnectorTokens": served,
+                    "iterAlignmentForfeitedRecomputedTokens": recomputed,
+                }
+            )
+        served_counter = "kv_cache_alignment_forfeited_connector_tokens_total"
+        recomputed_counter = "kv_cache_alignment_forfeited_recomputed_tokens_total"
+        assert _get_counter_value(collector, served_counter, 0) == 44
+        assert _get_counter_value(collector, recomputed_counter, 0) == 0
+        assert _get_counter_value(collector, served_counter, 1) == 20
+        assert _get_counter_value(collector, recomputed_counter, 1) == 28
 
     def test_request_and_config_labels_remain_independent(
         self, collector: MetricsCollector
@@ -431,18 +550,140 @@ class TestInflightBatchingStats:
 class TestSpecDecodingStats:
     """Test speculative decoding stats are correctly exposed."""
 
+    _COUNTER_NAMES = (
+        "trtllm_spec_decode_num_draft_tokens_total",
+        "trtllm_spec_decode_num_accepted_tokens_total",
+        "trtllm_spec_decode_num_drafts_total",
+    )
+
+    def test_verification_rounds_support_aggregate_acceptance_length(
+        self, collector: MetricsCollector
+    ) -> None:
+        """Accumulate rounds to compute a round-weighted acceptance length."""
+        assert (
+            REGISTRY.get_sample_value("trtllm_spec_decode_num_drafts_total", collector.labels)
+            is None
+        )
+        for accepted, rounds in ((3, 2), (8, 4)):
+            collector.log_iteration_stats(
+                {
+                    "specDecodingStats": {
+                        "numAcceptedTokens": accepted,
+                        "numRequestsWithDraftTokens": rounds,
+                    }
+                }
+            )
+        collector.log_iteration_stats({"specDecodingStats": {"numRequestsWithDraftTokens": 0}})
+        collector.log_iteration_stats({"specDecodingStats": {"numDraftTokens": 0}})
+
+        rounds = _get_counter_value(collector, "counter_spec_decode_num_drafts")
+        accepted = _get_counter_value(collector, "counter_spec_decode_num_accepted_tokens")
+        assert rounds == 6
+        assert 1 + accepted / rounds == pytest.approx(1 + 11 / 6)
+
+    @pytest.mark.parametrize(
+        "spec_stats",
+        [{}, {"numRequestsWithDraftTokens": 0}, {"numDraftTokens": 0}],
+        ids=["empty", "zero-rounds", "zero-draft-tokens"],
+    )
+    def test_zero_spec_report_initializes_counters(
+        self, collector: MetricsCollector, spec_stats: dict[str, int]
+    ) -> None:
+        """Expose all three zero series on the first speculative report."""
+        collector.log_iteration_stats({"specDecodingStats": spec_stats})
+
+        for metric_name in self._COUNTER_NAMES:
+            assert REGISTRY.get_sample_value(metric_name, collector.labels) == 0
+
+    def test_rank1_stats_do_not_initialize_counters(self, collector: MetricsCollector) -> None:
+        """Wait for a rank-0 report before creating speculative counter series."""
+        collector.log_iteration_stats({**SAMPLE_ITERATION_STATS, "attentionDpRank": 1})
+
+        for metric_name in self._COUNTER_NAMES:
+            assert REGISTRY.get_sample_value(metric_name, collector.labels) is None
+
+    def test_rejected_drafts_expose_zero_acceptance(self, collector: MetricsCollector) -> None:
+        """Expose zero accepted tokens so all-rejected rounds have length one."""
+        for metric_name in self._COUNTER_NAMES:
+            assert REGISTRY.get_sample_value(metric_name, collector.labels) is None
+
+        collector.log_iteration_stats(
+            {
+                "specDecodingStats": {
+                    "numDraftTokens": 8,
+                    "numAcceptedTokens": 0,
+                    "numRequestsWithDraftTokens": 2,
+                }
+            }
+        )
+
+        accepted = REGISTRY.get_sample_value(
+            "trtllm_spec_decode_num_accepted_tokens_total", collector.labels
+        )
+        rounds = REGISTRY.get_sample_value("trtllm_spec_decode_num_drafts_total", collector.labels)
+        assert accepted == 0
+        assert rounds == 2
+        assert 1 + accepted / rounds == 1
+
     def test_spec_decoding_metrics(self, collector):
         collector.log_iteration_stats(SAMPLE_ITERATION_STATS)
 
         assert _get_counter_value(collector, "counter_spec_decode_num_draft_tokens") == 20
         assert _get_counter_value(collector, "counter_spec_decode_num_accepted_tokens") == 15
-        assert _get_gauge_value(collector, "spec_decode_acceptance_length") == pytest.approx(3.75)
+        assert _get_gauge_value(collector, "spec_decode_acceptance_length") == pytest.approx(4.75)
         assert _get_gauge_value(collector, "spec_decode_draft_overhead") == pytest.approx(1.2)
 
-    def test_missing_spec_decoding_stats(self, collector):
-        """No error when specDecodingStats is absent."""
+    @pytest.mark.parametrize("include_none", [False, True], ids=["absent", "null"])
+    def test_missing_spec_decoding_stats(
+        self, collector: MetricsCollector, include_none: bool
+    ) -> None:
+        """Keep speculative counter series absent without a speculative report."""
         stats = {k: v for k, v in SAMPLE_ITERATION_STATS.items() if k != "specDecodingStats"}
+        if include_none:
+            stats["specDecodingStats"] = None
         collector.log_iteration_stats(stats)
+
+        for metric_name in self._COUNTER_NAMES:
+            assert REGISTRY.get_sample_value(metric_name, collector.labels) is None
+
+
+class TestSharedPrefixAttnStats:
+    """Cumulative shared-prefix attention counters become per-rank Prometheus increments."""
+
+    NAMES = {
+        "requestSteps": "trtllm_shared_prefix_attn_request_steps_total",
+        "shareableRequestSteps": "trtllm_shared_prefix_attn_shareable_request_steps_total",
+        "sharedRequestSteps": "trtllm_shared_prefix_attn_shared_request_steps_total",
+    }
+
+    def _values(self, collector, rank="0"):
+        labels = {**collector.labels, "dp_rank": rank}
+        return {key: REGISTRY.get_sample_value(name, labels) for key, name in self.NAMES.items()}
+
+    def test_counts_increase_per_rank(self, collector):
+        records = [
+            (0, {"requestSteps": 10, "shareableRequestSteps": 8, "sharedRequestSteps": 6}),
+            (1, {"requestSteps": 7, "shareableRequestSteps": 7, "sharedRequestSteps": 7}),
+            # A record was missed in between: the totals are still exact.
+            (0, {"requestSteps": 30, "shareableRequestSteps": 20, "sharedRequestSteps": 15}),
+            # The engine restarted its counts: new baseline, no increment.
+            (0, {"requestSteps": 4, "shareableRequestSteps": 4, "sharedRequestSteps": 4}),
+            (0, {"requestSteps": 9, "shareableRequestSteps": 6, "sharedRequestSteps": 5}),
+        ]
+        for rank, record in records:
+            collector.log_iteration_stats(
+                {"attentionDpRank": rank, "sharedPrefixAttnStats": record}
+            )
+        assert self._values(collector, "0") == {
+            "requestSteps": 35.0,
+            "shareableRequestSteps": 22.0,
+            "sharedRequestSteps": 16.0,
+        }
+        assert self._values(collector, "1") == {
+            "requestSteps": 7.0,
+            "shareableRequestSteps": 7.0,
+            "sharedRequestSteps": 7.0,
+        }
 
 
 class TestPartialStats:
@@ -623,7 +864,7 @@ class TestPerRequestTokenCounters:
 
         GENERATION_TOKENS accumulates per candidate.
 
-        This simulates what record_stats in executor/result.py produces:
+        This simulates what record_stats in llmapi/engine_client/result.py produces:
         candidate 0 emits both PROMPT_TOKENS and GENERATION_TOKENS,
         candidates 1+ emit only GENERATION_TOKENS (prompt is shared).
         """
@@ -871,6 +1112,81 @@ class TestProcessReqPerfMetrics:
 
     def test_empty_stats_returns_empty(self):
         assert process_req_perf_metrics(None, output_length=10) == {}
+
+
+class TestCollectedRequestRecords:
+    @pytest.mark.parametrize("exposure", ["http", "openengine"])
+    def test_completed_request_record_is_collected_once_and_exposed_directly(
+        self, collector, exposure
+    ):
+        import asyncio
+        from types import SimpleNamespace
+        from unittest.mock import Mock, patch
+
+        from tensorrt_llm.llmapi.engine_client.result import GenerationResultBase
+        from tensorrt_llm.metrics.perf import PerfMetricsCollector, PerfMetricsRecord
+        from tensorrt_llm.sampling_params import SamplingParams
+
+        result = GenerationResultBase(id=1, sampling_params=SamplingParams())
+        result.finished = True
+        result.prompt_token_ids = [1, 2]
+        result.per_pos_drafted = [4, 2]
+        result.per_pos_accepted = [3, 1]
+        output = SimpleNamespace(
+            finish_reason="end_id",
+            token_ids=[3, 4],
+            request_perf_metrics=None,
+            prompt_logprobs=None,
+            length=2,
+            cumulative_logprob=None,
+            logprobs=None,
+        )
+        stats = {
+            RequestEventTiming.ARRIVAL_TIME: 10.0,
+            RequestEventTiming.FIRST_TOKEN_TIME: 11.0,
+            RequestEventTiming.LAST_TOKEN_TIME: 12.0,
+        }
+        with (
+            patch.object(
+                PerfMetricsCollector, "collect_request", wraps=PerfMetricsCollector.collect_request
+            ) as collect,
+            patch.object(
+                PerfMetricsRecord, "request_metrics", side_effect=AssertionError("unexpected thaw")
+            ),
+        ):
+            result.record_stats(output, stats)
+            result.per_pos_accepted[0] = 99
+            result.per_pos_drafted[0] = 99
+            assert result.candidate_metrics[0][MetricNames.SPEC_DEC_ACCEPTED_PER_POS] == [3, 1]
+            assert result.candidate_metrics[0][MetricNames.SPEC_DEC_DRAFTED_PER_POS] == [4, 2]
+            # Compatibility dictionaries stay mutable without changing the collected observation.
+            result.candidate_metrics[0][MetricNames.E2E] = 999
+            result.candidate_metrics[0][MetricNames.SPEC_DEC_ACCEPTED_PER_POS][0] = 999
+            if exposure == "http":
+                from tensorrt_llm.serve.openai_server import OpenAIServer
+
+                server = SimpleNamespace(
+                    metrics_collector=collector,
+                    _collect_perf_metrics=False,
+                    _iteration_stats_collector_task=None,
+                )
+                asyncio.run(OpenAIServer._extract_metrics(server, result, None))
+            else:
+                from tensorrt_llm.grpc.openengine.metrics import OpenEngineMetrics
+
+                metrics = SimpleNamespace(
+                    collector=collector, _collect_requests=True, _record_error=Mock()
+                )
+                OpenEngineMetrics.record_result(metrics, result)
+                metrics._record_error.assert_not_called()
+            assert collect.call_count == 1
+        assert _get_counter_value(collector, "counter_generation_tokens") == 2
+        assert _get_counter_value(collector, "counter_prompt_tokens") == 2
+        assert _get_histogram_count(collector, "histogram_e2e_time_request") == 1
+        assert _get_histogram_sum(collector, "histogram_e2e_time_request") == 2.0
+        assert result.candidate_metric_records[0].per_req[
+            MetricNames.SPEC_DEC_ACCEPTED_PER_POS
+        ] == (3, 1)
 
 
 class TestCustomHistogramBuckets:
@@ -1669,3 +1985,156 @@ class TestRequestErrorCounter:
         collector.log_request_error()
         labels = {**collector.labels, "http_code": ""}
         assert _counter_value_with_labels(collector.counter_request_error, labels) == 1
+
+
+@pytest.fixture
+def scrape(collector):
+    def read(name: str, **labels):
+        return [
+            sample.value
+            for family in REGISTRY.collect()
+            for sample in family.samples
+            if sample.name == "trtllm_" + name
+            and all(sample.labels.get(key) == str(value) for key, value in labels.items())
+        ]
+
+    return read
+
+
+def test_iteration_record_exports_rank_owned_timings_and_transfer_outcomes(collector, scrape):
+    for rank, outcomes in ((1, (1, 0, 2)), (0, (2, 1, 0)), (0, (2, 1, 0)), (0, (5, 2, 1))):
+        collector.log_iteration_stats(
+            IterationStatsRecord(
+                IterationStats(),
+                attention_dp_rank=rank,
+                host_step_time_ms=4.0,
+                gpu_forward_time_ms=2.0,
+                prev_device_step_time_ms=3.0,
+                scheduler_mode="overlap",
+            ).to_dict()
+        )
+        collector.log_iteration_stats(
+            {
+                "attentionDpRank": rank,
+                "kvTransferOutcomes": dict(zip(("success", "error", "timeout"), outcomes)),
+            }
+        )
+    collector.log_iteration_stats(
+        {
+            "isQueueSnapshot": True,
+            "schedulerMode": "overlap",
+            "hostStepTimeMS": 0.0,
+            "prevDeviceStepTimeMS": 0.0,
+            "gpuForwardTimeMS": 0.0,
+        }
+    )
+    assert scrape("host_step_time_seconds", scheduler_mode="overlap") == [0.004]
+    assert scrape("prev_device_step_time_seconds", scheduler_mode="overlap") == [0.003]
+    assert scrape("gpu_forward_duration_seconds_sum", scheduler_mode="overlap") == [0.006]
+    assert scrape("host_step_duration_seconds_count", scheduler_mode="overlap") == [3]
+    assert scrape("kv_cache_transfer_requests_total", dp_rank=0, outcome="success") == [5]
+    assert scrape("kv_cache_transfer_requests_total", dp_rank=1, outcome="timeout") == [2]
+
+
+def test_storage_report_exports_capacity_and_cumulative_movement(collector, scrape, mocker):
+    report = KVCacheV2IterationStatsReport(
+        {},
+        {},
+        cache_level_tiers=["gpu", "host"],
+        num_conversations=7,
+        storage_stats=[
+            {
+                "cacheLevel": 1,
+                "poolGroupId": 2,
+                "slotSize": (32, 32),
+                "totalNumBlocks": 10,
+                "freeNumBlocks": 2,
+                "evictableNumBlocks": 3,
+                "restoredBlocks": 4,
+                "evictedBlocks": 0,
+            }
+        ],
+    )
+    record = IterationStatsRecord(IterationStats(), kv_iteration_stats=report, attention_dp_rank=3)
+    collector.log_iteration_stats(record.to_dict())
+    blocks = mocker.spy(collector.kv_cache_tier_moved_blocks, "labels")
+    moved_bytes = mocker.spy(collector.kv_cache_tier_moved_bytes, "labels")
+    collector.log_iteration_stats(record.to_dict())
+    blocks.assert_not_called()
+    moved_bytes.assert_not_called()
+    for restored in (6, 1, 2):
+        report.storage_stats[0]["restoredBlocks"] = restored
+        collector.log_iteration_stats(record.to_dict())
+    labels = dict(dp_rank=3, cache_level=1, cache_tier="host", pool_group=2)
+    assert scrape("kv_cache_tier_blocks", **labels, state="unavailable") == [5]
+    assert scrape("kv_cache_tier_bytes", **labels, state="evictable") == [192]
+    assert scrape("kv_cache_tier_moved_blocks_total", **labels, operation="restore") == [7]
+    assert scrape("kv_cache_tier_moved_bytes_total", **labels, operation="restore") == [448]
+    assert scrape("kv_cache_tier_moved_blocks_total", **labels, operation="evict") == [0]
+    assert not scrape("kv_cache_tier_blocks", dp_rank=0)
+    assert scrape("kv_cache_num_conversations", dp_rank=3) == [7]
+
+
+def _conversation_request(conversation_id="session", *, lora=None, salt=None):
+    return SimpleNamespace(
+        py_conversation_params=SimpleNamespace(conversation_id=conversation_id)
+        if conversation_id is not None
+        else None,
+        is_dummy_request=False,
+        lora_task_id=lora,
+        cache_salt=salt,
+    )
+
+
+def test_worker_conversations_export_namespace_refresh_and_idle_expiry(collector, scrape):
+    from tensorrt_llm._torch.pyexecutor.conversation_activity import ConversationActivityTracker
+
+    manager = ConversationActivityTracker(now=0.0, max_entries=3)
+    for request in (
+        _conversation_request(" session "),
+        _conversation_request(),
+        _conversation_request(lora=1),
+        _conversation_request(salt="other"),
+        _conversation_request(None),
+    ):
+        manager.observe_admission(request, 1.0)
+    manager.observe_admission(_conversation_request(), 500.0)
+    for now, short, long, complete in (
+        (600.0, 3, 3, 0),
+        (601.0, 1, 3, 0),
+        (1100.0, 0, 3, 0),
+        (3600.0, 0, 3, 1),
+        (4100.0, 0, 0, 1),
+    ):
+        collector.log_iteration_stats(
+            {"attentionDpRank": 3, "conversationActivity": manager.snapshot_activity(now).to_dict()}
+        )
+        assert scrape("conversation_unique_seen", dp_rank=3, window="10m") == [short]
+        assert scrape("conversation_unique_seen", dp_rank=3, window="1h") == [long]
+        assert scrape("conversation_unique_seen_complete", dp_rank=3, window="1h") == [complete]
+    assert not scrape("conversation_unique_seen", dp_rank=0)
+
+
+@pytest.mark.parametrize("limit", ["entries", "identity_bytes"])
+def test_worker_conversation_overflow_preserves_refresh_and_recovers(collector, scrape, limit):
+    from tensorrt_llm._torch.pyexecutor.conversation_activity import ConversationActivityTracker
+
+    limits = {"max_entries": 1} if limit == "entries" else {"max_identity_bytes": 1024}
+    manager = ConversationActivityTracker(now=0.0, **limits)
+    request = _conversation_request()
+    manager.observe_admission(request, 1.0)
+    rejected = _conversation_request("other" if limit == "entries" else "x" * 2048)
+    manager.observe_admission(rejected, 10.0)
+    manager.observe_admission(request, 11.0)
+    for now, count, complete in ((600.0, 1, 0), (610.0, 1, 1), (611.0, 0, 1)):
+        row = {
+            "attentionDpRank": 2,
+            "conversationActivity": manager.snapshot_activity(now).to_dict(),
+        }
+        collector.log_iteration_stats(row)
+        collector.log_iteration_stats(row)
+        assert scrape("conversation_unique_seen", dp_rank=2, window="10m") == [count]
+        assert scrape("conversation_unique_seen_complete", dp_rank=2, window="10m") == [complete]
+        assert scrape(
+            "conversation_tracking_overflow_total", dp_rank=2, window="10m", reason=limit
+        ) == [1]

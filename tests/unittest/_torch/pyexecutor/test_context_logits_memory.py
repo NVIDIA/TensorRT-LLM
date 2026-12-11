@@ -10,8 +10,9 @@ import torch
 
 from tensorrt_llm._torch.modules.context_logits import ContextLogitsWorkspace, context_logits_heads
 from tensorrt_llm._torch.pyexecutor.context_logits_plan import ContextLogitsPlan
+from tensorrt_llm._torch.pyexecutor.engine.runners.interface import PreparedInputs
 from tensorrt_llm._torch.pyexecutor.llm_request import PyResult
-from tensorrt_llm.executor.result import compute_prompt_logprobs
+from tensorrt_llm.llmapi.engine_client.result import compute_prompt_logprobs
 
 
 def make_head(
@@ -47,6 +48,7 @@ def make_request(
         py_prompt_logprobs=k,
         py_prompt_logprobs_simple_format=simple,
         is_last_context_chunk=True,
+        is_dummy=False,
         get_tokens=lambda beam: tokens,
         py_result=PyResult(
             prompt_len=length, max_new_tokens=2, return_context_logits=full or k is not None
@@ -239,7 +241,6 @@ def test_prompt_logprobs_survive_batch_dependent_projection_switch(
             logits,
             1,
             [0, 1 if handled else end - start],
-            True,
             context_logits_handled=handled,
         )
     assert projected_rows == ([32, 22, 1] if legacy_first else [32, 5, 1])
@@ -320,12 +321,14 @@ def test_decoder_keeps_graph_replay_unless_bounded_projection_is_active(
         context_requests=[request], num_context_requests=1, all_requests=lambda: [request]
     )
     if promoted_final_context:
-        graph_batch = SimpleNamespace(context_requests=[], generation_requests=[request])
+        graph_batch = SimpleNamespace(
+            context_requests=[], generation_requests=[request], all_requests=lambda: [request]
+        )
         promoted_ids = frozenset({17})
     else:
         graph_batch, promoted_ids = batch, frozenset()
     key = object()
-    metadata = SimpleNamespace()
+    metadata = SimpleNamespace(num_contexts=1, seq_lens=torch.ones(1, dtype=torch.int32))
     outputs = {"logits": object()}
     replay = Mock(return_value=outputs)
     forward = Mock(return_value=outputs)
@@ -334,9 +337,9 @@ def test_decoder_keeps_graph_replay_unless_bounded_projection_is_active(
         return replay() if graph_key is not None else run_model(inputs)
 
     graphs = SimpleNamespace(
-        attention_dp_execution_batch=lambda value: value,
+        attention_dp_execution_batch=lambda value, *args: value,
         promote_final_contexts=lambda *args, **kwargs: (graph_batch, promoted_ids),
-        pad_batch=lambda *args: nullcontext(graph_batch),
+        pad_batch=lambda *args, **kwargs: nullcontext(graph_batch),
         select=Mock(
             return_value=SimpleNamespace(
                 key=key, use_lora_graph=False, attn_metadata=metadata, spec_metadata=None
@@ -346,18 +349,19 @@ def test_decoder_keeps_graph_replay_unless_bounded_projection_is_active(
         run=Mock(side_effect=run),
     )
     inputs = SimpleNamespace(
-        prepare_inputs=Mock(
-            return_value=SimpleNamespace(kwargs={}, runtime_draft_len=0, static_inputs_staged=0)
-        ),
+        prepare_inputs=Mock(return_value=PreparedInputs(kwargs={})),
         record_promoted_iter_states=Mock(),
         record_input_copy=Mock(),
         _dspark_device_budget=None,
     )
     bypass = Mock(side_effect=lambda **kwargs: nullcontext())
+    live_row_word = Mock()
     runner = SimpleNamespace(
         _model=model,
         _mapping=mapping,
         runtime_hooks=SimpleNamespace(pack_step_inputs=False),
+        _copier=None,
+        _step_pack=None,
         _context_logits_heads=context_logits_heads(model, mapping, is_spec_decode=False),
         _config=SimpleNamespace(is_spec_decode=False, spec_config=None, use_mrope=False),
         _graphs=graphs,
@@ -374,6 +378,7 @@ def test_decoder_keeps_graph_replay_unless_bounded_projection_is_active(
         forward_pass_callable=None,
         _execute_logit_post_processors=Mock(),
         _restore_attention_dp_semantic_outputs=lambda batch, values: values,
+        _live_row_word=live_row_word,
     )
     forward_inputs = SimpleNamespace(
         batch=batch,

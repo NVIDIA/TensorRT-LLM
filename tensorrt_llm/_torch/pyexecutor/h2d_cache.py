@@ -14,11 +14,12 @@ Each engine that armed ``RuntimeHooks.skip_unchanged_h2d`` owns one cache and ma
 cache travels in the context rather than as an argument.
 
 Route a copy through it only for a destination that no other code writes (no device kernel, no other copy path, no other
-engine, no graph replay): the shadow describes the device contents only under that invariant. CUDA graph metadata
-buffers do not satisfy it: every graph key's metadata takes them from one pool, which hands the same block to each key
-that asks for the same name, and a captured graph's device writes into a block run again at each of its replays. Those
-destinations use ``copy_h2d_pool_shared`` / ``fill_tail_pool_shared``, which never skip. A write through a different
-view of the same buffer replaces the shadow, so overlapping views never skip on stale state.
+engine, no graph replay), or whose other writer calls ``forget``: the shadow describes the device contents only under
+that invariant. CUDA graph metadata buffers do not satisfy it: every graph key's metadata takes them from one pool,
+which hands the same block to each key that asks for the same name, and a captured graph's device writes into a block
+run again at each of its replays. Those destinations use ``copy_h2d_pool_shared`` / ``fill_tail_pool_shared``, which
+never skip. A write through a different view of the same buffer replaces the shadow, so overlapping views never skip on
+stale state.
 """
 
 from __future__ import annotations
@@ -183,6 +184,13 @@ def copy_h2d_if_changed(dst: torch.Tensor, src: torch.Tensor, pack: bool = False
     return cache.copy(dst, src, pack)
 
 
+def forget(dst: torch.Tensor) -> None:
+    """Tell the active cache that a device kernel wrote ``dst``: its next copy is issued."""
+    cache = _active.get()
+    if cache is not None:
+        cache.forget(dst)
+
+
 def fill_tail_if_changed(buf: torch.Tensor, start: int, value: int) -> None:
     """``buf[start:].fill_(value)`` unless the active cache's last tail fill of ``buf`` was the same.
 
@@ -203,12 +211,16 @@ def copy_h2d_pool_shared(dst: torch.Tensor, src: torch.Tensor, pack: bool = Fals
 
     Every graph key's metadata takes its buffers from one pool, which hands the same block to each key that asks
     for the same buffer name, and the captured graphs write some of those blocks on the device at every replay. The
-    host shadow therefore does not describe the device contents, so such a copy is never skipped. ``pack``: as for
-    ``copy_h2d_if_changed``, the copy may join the open ``step_inputs`` pack when a cache is active.
+    host shadow therefore does not describe the device contents, so such a copy is never skipped. With ``pack=True``,
+    the copy may join the open pack with an active cache. Without a cache, only an open pack that issues after input
+    preparation can take the copy.
     """
     cache = _active.get()
     if cache is None:
-        dst.copy_(src, non_blocking=True)
+        if pack:
+            step_inputs.copy_metadata_(dst, src)
+        else:
+            dst.copy_(src, non_blocking=True)
         return True
     if SKIP_POOL_SHARED_UPLOADS:
         return cache.copy(dst, src, pack)

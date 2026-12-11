@@ -3,8 +3,6 @@
 
 import logging
 import os
-import threading
-import time
 import uuid
 from dataclasses import dataclass, field
 from enum import IntEnum
@@ -16,8 +14,18 @@ from mpi4py.util import pkl5
 from pydantic import (ConfigDict, Field, TypeAdapter, ValidationError,
                       model_validator)
 
+from .. import disaggregated_params as _disaggregated_params
 from .._utils import global_mpi_rank, global_mpi_size
 from .utils import StrictBaseModel
+
+# Legacy imports of the request ID helpers share the same generator state.
+DISAGG_COUNTER_BITS = _disaggregated_params.DISAGG_COUNTER_BITS
+DISAGG_NODE_ID_BITS = _disaggregated_params.DISAGG_NODE_ID_BITS
+DISAGG_PROCESS_ID_BITS = _disaggregated_params.DISAGG_PROCESS_ID_BITS
+DISAGG_TIMESTAMP_BITS = _disaggregated_params.DISAGG_TIMESTAMP_BITS
+MIN_GLOBAL_ID = _disaggregated_params.MIN_GLOBAL_ID
+get_global_disagg_request_id = _disaggregated_params.get_global_disagg_request_id
+get_local_request_id = _disaggregated_params.get_local_request_id
 
 __all__ = [
     'InternalRequestAuthKey',
@@ -119,6 +127,7 @@ class ServerRole(IntEnum):
     MM_ENCODER = 2
     VISUAL_GEN = 3
     EMBEDDING = 4
+    RERANK = 5
 
 
 @dataclass
@@ -218,6 +227,33 @@ class DisaggClusterConfig:
                 "require an etcd:// cluster_uri")
 
 
+# The output-length predictors (serve/output_length_predictor.py implements them).
+OutputLengthPredictorName = Literal["ridge", "ridge_gbm"]
+
+
+class OutputLengthPredictionConfig(StrictBaseModel):
+    """Generation priority from an online prediction of each request's output length.
+
+    After the context phase the orchestrator predicts the reply's length from the
+    conversation's earlier replies (``conversation_params.conversation_id``) and the
+    prompt length, never from ``max_tokens``, and sets the generation request's
+    ``priority`` (higher for shorter replies). The predictor learns online in the
+    coordinator. Generation servers order by it with
+    ``scheduler_config.waiting_queue_policy: priority``. Requires
+    ``schedule_style: context_first``; a request served without a context
+    phase (conditional disaggregation) gets the prior's priority.
+    """
+
+    predictor: OutputLengthPredictorName = Field(
+        default="ridge",
+        description=(
+            "'ridge': a ridge regression on the request's history features, "
+            "refit every 120 s. 'ridge_gbm': also a gradient-boosted tree "
+            "ensemble refit every 300 s in a separate process, which needs "
+            "numpy and scikit-learn in the server's Python environment "
+            "(checked at startup)."))
+
+
 @dataclass
 class DisaggServerConfig():
     server_configs: List[CtxGenServerConfig]
@@ -270,6 +306,8 @@ class DisaggServerConfig():
     # servers when they expose per-frontend affinity ports: context requests
     # with a conversation id go to the port of one frontend.
     ctx_frontend_affinity: Optional[Tuple[int, int]] = None
+    # Generation priority from the predicted output length; None: off.
+    output_length_prediction: Optional[OutputLengthPredictionConfig] = None
 
 
 class MetadataServerConfig(StrictBaseModel):
@@ -408,6 +446,7 @@ def extract_disagg_cfg(
         internal_request_auth_key: Optional[str] = None,
         conversation_affinity_header_for_subagents: Optional[str] = None,
         subagent_affinity_scope: Literal['context', 'both'] = 'context',
+        output_length_prediction: Optional[OutputLengthPredictionConfig] = None,
         **kwargs: Any) -> DisaggServerConfig:
     context_servers = context_servers or {}
     generation_servers = generation_servers or {}
@@ -448,6 +487,21 @@ def extract_disagg_cfg(
     gen_router_config = extract_router_config(generation_servers)
     ctx_router_config.server_role = ServerRole.CONTEXT
     gen_router_config.server_role = ServerRole.GENERATION
+    if ctx_router_config.args.get("max_queue_wait_s") is not None:
+        raise ValueError(
+            "context_servers.router.max_queue_wait_s is a generation router "
+            "option (pooled generation dispatch); remove it, or set it on "
+            "generation_servers.router together with max_requests_per_server")
+    if (gen_router_config.args.get("max_queue_wait_s") is not None
+            and gen_router_config.args.get("max_requests_per_server") is None):
+        raise ValueError("generation_servers.router.max_queue_wait_s needs "
+                         "max_requests_per_server")
+    if gen_router_config.args.get("max_requests_per_server") is not None:
+        # The pooled generation router fails a request that waits for a seat past
+        # the context servers' KV transfer timeout. This is the fallback until the
+        # context servers report their own value in /server_info.
+        gen_router_config.args["kv_transfer_timeout_ms"] = (
+            _ctx_kv_transfer_timeout_ms(context_servers))
     if disagg_cluster:
         disagg_cluster_config = extract_disagg_cluster_config(disagg_cluster)
     else:
@@ -503,8 +557,26 @@ def extract_disagg_cfg(
             f"{subagent_affinity_scope!r}")
     config.subagent_affinity_scope = subagent_affinity_scope
     config.ctx_frontend_affinity = ctx_frontend_affinity
+    if output_length_prediction is not None:
+        config.output_length_prediction = (
+            OutputLengthPredictionConfig.model_validate(
+                output_length_prediction))
+        check_output_length_prediction_schedule(config)
     _warn_if_subagent_affinity_inactive(config)
     return config
+
+
+def check_output_length_prediction_schedule(config: DisaggServerConfig) -> None:
+    """Refuse output_length_prediction with schedule_style generation_first.
+
+    Runs again in OpenAIDisaggregatedService, after the CLI / env override of schedule_style.
+    """
+    if (config.output_length_prediction is not None
+            and config.schedule_style == "generation_first"):
+        # The prediction needs the context phase's prompt length; a
+        # generation_first request reaches its generation server without it.
+        raise ValueError("output_length_prediction requires schedule_style "
+                         "'context_first'")
 
 
 def _warn_if_subagent_affinity_inactive(config: DisaggServerConfig) -> None:
@@ -542,6 +614,19 @@ def _warn_if_subagent_affinity_inactive(config: DisaggServerConfig) -> None:
             "the 'conversation' router on the "
             f"{', '.join(non_conversation)} fleet(s), but they use a different "
             "router type; sub-agent instance affinity will be inactive there.")
+
+
+def _ctx_kv_transfer_timeout_ms(context_servers: dict) -> Optional[int]:
+    """``context_servers.cache_transceiver_config.kv_transfer_timeout_ms``, else its default.
+
+    The pooled generation router prefers the value the context servers report in
+    ``/server_info`` (their own ``--config``); this one applies until they do.
+    """
+    cfg = context_servers.get("cache_transceiver_config") or {}
+    if "kv_transfer_timeout_ms" in cfg:
+        return cfg["kv_transfer_timeout_ms"]
+    from .llm_args import CacheTransceiverConfig
+    return CacheTransceiverConfig.model_fields["kv_transfer_timeout_ms"].default
 
 
 def extract_ctx_gen_cfgs(type: Literal['ctx', 'gen'],
@@ -590,12 +675,22 @@ def extract_ctx_gen_cfgs(type: Literal['ctx', 'gen'],
 def extract_router_config(server_cfg: dict) -> RouterConfig:
 
     args = server_cfg.pop("router", {})
-    router_type = args.pop("type", RouterConfig.type)
+    # create_router matches the type case-insensitively.
+    router_type = args.pop("type", RouterConfig.type).lower()
 
-    if router_type == "kv_cache_aware" and "model_path" not in args:
-        model_path = server_cfg.get("model")
-        if model_path is not None:
-            args["model_path"] = model_path
+    if router_type == "kv_cache_aware":
+        # The cache-aware router loads the servers' tokenizer and prompt renderer
+        # the way they do: from their model, at its revision, in their checkpoint
+        # format.
+        server_args = {
+            "model_path": server_cfg.get("model"),
+            "revision": server_cfg.get("revision",
+                                       server_cfg.get("hf_revision")),
+            "checkpoint_format": server_cfg.get("checkpoint_format"),
+        }
+        for key, value in server_args.items():
+            if value is not None:
+                args.setdefault(key, value)
 
     # add fields that are not specific to router
     extract_keys = [
@@ -649,6 +744,9 @@ def extract_disagg_cluster_config(
     Use the default value of DisaggClusterConfig and MinimalInstances if the corresponding fields are not provided.
     If cluster_uri is provided, it will override the cluster_uri in the cluster_config_dict.
     """
+    # Never write into the caller's mapping (it is nested in the user's YAML);
+    # replace minimal_instances on this copy only.
+    cluster_config_dict = dict(cluster_config_dict)
 
     def update_dataclass(obj, data_dict: Dict[str, Any]):
         for key, value in data_dict.items():
@@ -722,68 +820,6 @@ def parse_metadata_server_config_file(
     with open(metadata_server_config_file, 'r') as file:
         config = yaml.safe_load(file)
         return MetadataServerConfig(**config)
-
-
-# Snowflake global disagg request id, 64-bit / positive int64 (MSB reserved 0):
-#   [ 0 (1) | timestamp_ms (39) | node_id (8) | process_id (6) | counter (10) ]
-# The (node_id, process_id) pair identifies a fleet worker process, so co-located
-# workers never emit the same id in the same millisecond. See docs/source/
-# advanced/disaggregated-service.md for the full disagg-request-id design.
-DISAGG_TIMESTAMP_BITS = 39
-DISAGG_NODE_ID_BITS = 8
-DISAGG_PROCESS_ID_BITS = 6
-DISAGG_COUNTER_BITS = 10
-
-# Local ids [0, MIN_GLOBAL_ID) and global disagg ids [MIN_GLOBAL_ID, 2^63) are
-# disjoint by construction so they never collide. Power of two (masked in
-# get_local_request_id).
-MIN_GLOBAL_ID = 1 << 40
-
-# Consider GIL being removed in the future, use a lock to protect the counter
-_global_disagg_request_id_lock = threading.Lock()
-_global_disagg_request_id_counter = 0
-
-
-def get_global_disagg_request_id(node_id: int, process_id: int = 0) -> int:
-    """A snowflake global disagg request id (does not guarantee monotonicity).
-
-    Layout: 0(1) | timestamp_ms(39) | node_id(8) | process_id(6) | counter(10).
-    node_id identifies the node, process_id the fleet worker process on it -- the
-    pair makes the id unique across co-located workers without any coordination.
-    """
-    global _global_disagg_request_id_lock
-    global _global_disagg_request_id_counter
-
-    NODE_ID_SPACE = 1 << DISAGG_NODE_ID_BITS
-    PROCESS_ID_SPACE = 1 << DISAGG_PROCESS_ID_BITS
-    COUNTER_MASK = (1 << DISAGG_COUNTER_BITS) - 1
-    TIMESTAMP_MASK = (1 << DISAGG_TIMESTAMP_BITS) - 1
-    MAX_INT64 = (1 << 63) - 1
-
-    if node_id not in range(0, NODE_ID_SPACE):
-        raise ValueError(f"node_id must be in range [0, {NODE_ID_SPACE})")
-    if process_id not in range(0, PROCESS_ID_SPACE):
-        raise ValueError(f"process_id must be in range [0, {PROCESS_ID_SPACE})")
-
-    timestamp_ms = int(time.monotonic() * 1000) & TIMESTAMP_MASK
-    with _global_disagg_request_id_lock:
-        counter = _global_disagg_request_id_counter & COUNTER_MASK
-        _global_disagg_request_id_counter += 1
-
-    global_id = (
-        (timestamp_ms <<
-         (DISAGG_NODE_ID_BITS + DISAGG_PROCESS_ID_BITS + DISAGG_COUNTER_BITS))
-        | (node_id << (DISAGG_PROCESS_ID_BITS + DISAGG_COUNTER_BITS))
-        | (process_id << DISAGG_COUNTER_BITS)
-        | counter)
-    # Rotate into [MIN_GLOBAL_ID, MAX_INT64); [0, MIN_GLOBAL_ID) is local-id space.
-    global_id_int64 = global_id % (MAX_INT64 - MIN_GLOBAL_ID) + MIN_GLOBAL_ID
-    return global_id_int64
-
-
-def get_local_request_id(last_id: int) -> int:
-    """ increment the last_id by 1 and mod by MIN_GLOBAL_ID """
-    return (last_id + 1) & (MIN_GLOBAL_ID - 1)
 
 
 def disagg_process_id_space() -> int:

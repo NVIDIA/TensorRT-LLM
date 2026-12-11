@@ -66,8 +66,15 @@ class PeerRegistrar:
         CacheKind.STATE: MambaPolicy,
     }
 
-    def __init__(self, self_rank_info: RankInfo, self_extractor: KVRegionExtractorV1):
+    def __init__(
+        self,
+        self_rank_info: RankInfo,
+        self_extractor: KVRegionExtractorV1,
+        *,
+        requires_embedded_dspark_kv_match: bool = False,
+    ) -> None:
         self._ri = self_rank_info
+        self._requires_embedded_dspark_kv_match = requires_embedded_dspark_kv_match
         self._policies: Dict[CacheKind, Union[AttentionPolicy, MambaPolicy]] = {}
         self._peer_ri_cache: Dict[str, RankInfo] = {}
         self._kv_map_cache: Dict[
@@ -186,20 +193,43 @@ class PeerRegistrar:
             # The layer-count tolerance in _check_peer_compatible would transfer
             # only the target layers and leave the drafter's prompt KV unset on
             # the receiver.
-            raise ValueError(
+            mismatch = (
                 "PeerRegistrar: unified draft KV layer count differs "
-                f"(local={self._ri.num_draft_layers}, peer={peer_ri.num_draft_layers}); "
-                "both peers must use the same speculative decoding KV cache layout; "
-                "set TRTLLM_DISAGG_SHARED_DRAFT_KV identically on both workers, or "
-                "the 'auto' setting resolved differently on the two workers; "
-                "check the shared-draft-KV decision logged at startup."
+                f"(local={self._ri.num_draft_layers}, peer={peer_ri.num_draft_layers}). "
             )
-        # Draft layers carry the target's KV heads per rank, so they move with
-        # the target's head mapping only when both sides shard heads alike. A
-        # K-only (MLA) cache keeps the whole latent on every rank.
+            if self._requires_embedded_dspark_kv_match:
+                raise ValueError(
+                    mismatch
+                    + "DeepSeek-V4.1 keeps embedded DSpark KV in the target's KV cache manager. "
+                    "Enable the same DSpark configuration on both workers or disable it on both. "
+                    "Run the same TensorRT-LLM release on every worker."
+                )
+            raise ValueError(
+                mismatch + "Both peers must use the same speculative decoding KV cache layout: "
+                "give both workers the same speculative_config and set "
+                "TRTLLM_DISAGG_SHARED_DRAFT_KV identically on both "
+                "(TRTLLM_DISAGG_SHARED_DRAFT_KV=0 on every worker keeps a separate draft "
+                "KV cache); if the 'auto' setting resolved differently on the two "
+                "workers, check the shared-draft-KV decision logged at startup."
+            )
+        if self._ri.num_draft_layers and self._ri.draft_kv_dtype != peer_ri.draft_kv_dtype:
+            # The drafter declares its pool dtype (draft_kv_dtype); bytes of
+            # one dtype read as another are garbage, not a transfer error.
+            raise ValueError(
+                "PeerRegistrar: unified draft KV dtype differs "
+                f"(local={self._ri.draft_kv_dtype}, peer={peer_ri.draft_kv_dtype}); "
+                "both peers must load the same drafter."
+            )
+        # Appended draft layers carry the target's KV heads per rank, so they
+        # move with the target's head mapping only when both sides shard heads
+        # alike. A K-only (MLA) cache keeps the whole latent on every rank, and
+        # a manager hosting draft layers reshards them by their own views.
         if (
             self._ri.num_draft_layers
             and not (self._ri.attention.is_mla and peer_ri.attention.is_mla)
+            and not (
+                self._ri.draft_layers_reshard_across_tp and peer_ri.draft_layers_reshard_across_tp
+            )
             and self._ri.tp_size_per_dp_group != peer_ri.tp_size_per_dp_group
         ):
             raise ValueError(

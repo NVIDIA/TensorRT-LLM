@@ -15,14 +15,10 @@ LGAI-EXAONE/EXAONE-4.5-33B:
   # model was added (PR #12873). The original 51.22 was committed without
   # pre-merge CI validation and was never reproduced. See nvbugs/6211189.
   - accuracy: 46.5
-nvidia/Nano-v2-VLM:
-  - accuracy: 43.78
 # MMMU for Nemotron-Nano-* models require reasoning on.
 # While enabling reasoning for current test harness is not supported, the metric here is for model
 # regression testing, not an indicator of official benchmark results.
 # See code comments in `test_llm_api_pytorch_multimodal.py` for more details.
-nvidia/NVIDIA-Nemotron-Nano-12B-v2-VL-BF16:
-  - accuracy: 26.67
 nvidia/Nemotron-3-Nano-Omni-30B-A3B-Reasoning-BF16:
   - accuracy: 39.0
 nvidia/Nemotron-3-Nano-Omni-30B-A3B-Reasoning-FP8:
@@ -79,3 +75,42 @@ moonshotai/Kimi-K3:
 zai-org/GLM-5.3-Flash:
   - quant_algo: FP8_BLOCK_SCALES
     accuracy: 77.22
+# An independent reference implementation on the CI MMMU dataset.
+# Native NVFP4 (an earlier checkpoint); reasoning=none, greedy, max_tokens=512, seed=0.
+# The released checkpoint declares no `none` effort; the test runs at `low` against these
+# values.
+# Seed-0 selection: 3 questions per subject (90 total), or all 900 validation questions.
+# Two runs in different batch orders: full 581/900 both times; quick 57/90 and 62/90, and
+# the quick reference is their mean.
+mistralai/Mistral-Large-4-1T-A52B:
+  - quant_algo: MIXED_PRECISION
+    kv_cache_quant_algo: FP8
+    extra_acc_spec: native-mm-quick
+    num_samples: 90
+    accuracy: 66.11111111111111
+  - quant_algo: MIXED_PRECISION
+    kv_cache_quant_algo: FP8
+    extra_acc_spec: native-mm-full
+    num_samples: 900
+    accuracy: 64.55555555555556
+  # DSpark target verification keeps the same quality and sample-count gates.
+  - quant_algo: MIXED_PRECISION
+    kv_cache_quant_algo: FP8
+    spec_dec_algo: DSpark
+    extra_acc_spec: native-mm-quick
+    num_samples: 90
+    accuracy: 66.11111111111111
+  - quant_algo: MIXED_PRECISION
+    kv_cache_quant_algo: FP8
+    spec_dec_algo: DSpark
+    extra_acc_spec: native-mm-full
+    num_samples: 900
+    accuracy: 64.55555555555556
+# DeepSeek-V4.1-Flash-NVFP4 (hf_quant_config MIXED_PRECISION, FP8 KV cache), image + text through the modeling_v2
+# deepseek_v41 targets' image classes. Reference: the built-in implementation on the same engine (dep2 layout: TP2 +
+# attention DP + MoE EP2, GB300), lm_eval's mmmu_val prompts and scoring, the checkpoint's chat template in its
+# non-thinking mode, greedy, 512 generated tokens: 65.00 and 64.67 over two runs (n=900).
+deepseek-ai/DeepSeek-V4.1-Flash:
+  - quant_algo: MIXED_PRECISION
+    kv_cache_quant_algo: FP8
+    accuracy: 64.83

@@ -329,6 +329,7 @@ include = [
     "tensorrt_llm/commands/bench.py",
     "tensorrt_llm/commands/eval.py",
     "tensorrt_llm/commands/serve.py",
+    "tensorrt_llm/commands/serve_cli/_net.py",
     "tensorrt_llm/evaluate/__init__.py",
     "tensorrt_llm/evaluate/cnn_dailymail.py",
     "tensorrt_llm/evaluate/interface.py",
@@ -340,21 +341,16 @@ include = [
     "tensorrt_llm/evaluate/mmlu.py",
     "tensorrt_llm/executor/__init__.py",
     "tensorrt_llm/executor/base_worker.py",
-    "tensorrt_llm/executor/executor.py",
     "tensorrt_llm/executor/ipc.py",
-    "tensorrt_llm/executor/postproc_worker.py",
-    "tensorrt_llm/executor/proxy.py",
-    "tensorrt_llm/executor/ray/executor.py",
+    "tensorrt_llm/executor/mpi_session.py",
     "tensorrt_llm/executor/ray/gpu_worker.py",
     "tensorrt_llm/executor/ray/stub.py",
     "tensorrt_llm/executor/ray/utils.py",
     "tensorrt_llm/executor/request.py",
-    "tensorrt_llm/executor/result.py",
     "tensorrt_llm/executor/rpc/__init__.py",
     "tensorrt_llm/executor/rpc/rpc_client.py",
     "tensorrt_llm/executor/rpc/rpc_common.py",
     "tensorrt_llm/executor/rpc/rpc_server.py",
-    "tensorrt_llm/executor/rpc_proxy.py",
     "tensorrt_llm/executor/rpc_worker.py",
     "tensorrt_llm/executor/utils.py",
     "tensorrt_llm/executor/worker.py",
@@ -367,6 +363,12 @@ include = [
     "tensorrt_llm/inputs/utils.py",
     "tensorrt_llm/llmapi/__init__.py",
     "tensorrt_llm/llmapi/disagg_utils.py",
+    "tensorrt_llm/llmapi/engine_client/executor.py",
+    "tensorrt_llm/llmapi/engine_client/postproc_worker.py",
+    "tensorrt_llm/llmapi/engine_client/proxy.py",
+    "tensorrt_llm/llmapi/engine_client/ray_executor.py",
+    "tensorrt_llm/llmapi/engine_client/result.py",
+    "tensorrt_llm/llmapi/engine_client/rpc_proxy.py",
     "tensorrt_llm/llmapi/kv_cache_type.py",
     "tensorrt_llm/llmapi/llm.py",
     "tensorrt_llm/llmapi/llm_args.py",
@@ -374,7 +376,6 @@ include = [
     "tensorrt_llm/llmapi/mgmn_leader_node.py",
     "tensorrt_llm/llmapi/mgmn_worker_node.py",
     "tensorrt_llm/llmapi/mm_encoder.py",
-    "tensorrt_llm/llmapi/mpi_session.py",
     "tensorrt_llm/llmapi/reasoning_parser.py",
     "tensorrt_llm/llmapi/serialization.py",
     "tensorrt_llm/llmapi/tokenizer.py",
@@ -426,11 +427,14 @@ include = [
     "tensorrt_llm/scaffolding/worker.py",
     "tensorrt_llm/scheduling_params.py",
     "tensorrt_llm/serve/__init__.py",
+    "tensorrt_llm/serve/_base/msgspec_route.py",
     "tensorrt_llm/serve/chat_utils.py",
     "tensorrt_llm/serve/cluster_storage.py",
     "tensorrt_llm/serve/disagg_auto_scaling.py",
     "tensorrt_llm/serve/harmony_adapter.py",
     "tensorrt_llm/serve/metadata_server.py",
+    "tensorrt_llm/serve/middleware/arrival_time.py",
+    "tensorrt_llm/serve/middleware/user_middleware.py",
     "tensorrt_llm/serve/openai_disagg_server.py",
     "tensorrt_llm/serve/openai_protocol.py",
     "tensorrt_llm/serve/openai_server.py",
@@ -507,13 +511,11 @@ include = [
     "tests/integration/defs/test_e2e.py",
     "tests/integration/defs/test_fmha.py",
     "tests/integration/defs/test_list_parser.py",
-    "tests/integration/defs/test_list_validation.py",
     "tests/integration/defs/test_sanity.py",
     "tests/integration/defs/test_unittests.py",
     "tests/integration/defs/triton_server/__init__.py",
     "tests/integration/defs/triton_server/common.py",
     "tests/integration/defs/triton_server/conftest.py",
-    "tests/integration/defs/triton_server/test_list_parser.py",
     "tests/integration/defs/triton_server/trt_test_alternative.py",
     "tests/integration/defs/trt_test_alternative.py",
     "tests/integration/defs/utils/__init__.py",
@@ -532,6 +534,7 @@ include = [
     "tests/unittest/_torch/attention/test_vanilla_attention.py",
     "tests/unittest/_torch/compilation/test_add_norm.py",
     "tests/unittest/_torch/debugger/test_debugger_addon.py",
+    "tests/unittest/_torch/disaggregation/test_cache_transceiver_comm.py",
     "tests/unittest/_torch/helpers.py",
     "tests/unittest/_torch/kernels/parallel/deep_gemm_tests.py",
     "tests/unittest/_torch/kernels/parallel/test_dsv3_fused_a_gemm.py",
@@ -611,7 +614,6 @@ include = [
     "tests/unittest/_torch/ray_orchestrator/multi_gpu/test_executor.py",
     "tests/unittest/_torch/ray_orchestrator/multi_gpu/test_mapping.py",
     "tests/unittest/_torch/ray_orchestrator/multi_gpu/test_ops.py",
-    "tests/unittest/_torch/ray_orchestrator/single_gpu/test_cache_transceiver_comm.py",
     "tests/unittest/_torch/sampler/test_beam_search.py",
     "tests/unittest/_torch/sampler/test_best_of_n.py",
     "tests/unittest/_torch/speculative/test_eagle3.py",
@@ -745,6 +747,8 @@ include = [
 #   F401 (unused imports) → autoflake
 #   F841 (unused variables) → autoflake
 select = [
+    "TID251",
+
     # Bug detection (pyflakes) — NOT covered by autoflake
     "F402",   # import shadowed by loop var
     "F403",   # import star used
@@ -793,3 +797,6 @@ max-line-length = 120  # For comments and docstrings
 
 [lint.pydocstyle]
 convention = "google"
+
+[lint.flake8-tidy-imports.banned-api]
+"tests".msg = "Import test helpers through __extra_import_path__ (tests/test_common/magic_import.py)"

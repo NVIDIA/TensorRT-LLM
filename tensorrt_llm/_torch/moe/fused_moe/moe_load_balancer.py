@@ -7,7 +7,7 @@ import threading
 from abc import ABC, abstractmethod
 from contextlib import AbstractContextManager, nullcontext
 from multiprocessing import resource_tracker, shared_memory
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Callable, Dict, List, Optional, Tuple
 
 import numpy as np
 import torch
@@ -22,6 +22,11 @@ from tensorrt_llm._torch.utils import EventType
 from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
 
+if TYPE_CHECKING:
+    from tensorrt_llm._torch.model_config import ModelConfig
+
+    from .moe_warmup_placement import WarmupPlacementController
+
 
 def _tensor_to_weight(t: torch.Tensor) -> _tbr.MoeWeight:
     """
@@ -30,7 +35,16 @@ def _tensor_to_weight(t: torch.Tensor) -> _tbr.MoeWeight:
     Args:
         t: The tensor to convert
     """
-    assert t.dim() <= 2, "t.dim() should be less than or equal to 2"
+    if t.dim() > 2:
+        # MoeWeight is a 2D (height, width, pitch) cudaMemcpy2D descriptor, so a
+        # higher-rank weight -- e.g. a TRTLLM-Gen BlockMajorK expert weight,
+        # [K / blockK, Mn, blockK] -- is described by its leading dims collapsed,
+        # which covers the same bytes. Contiguity makes that flatten a view; a
+        # copy would leave weight_ptr dangling once this function returns.
+        assert t.is_contiguous(), (
+            f"a {t.dim()}D weight must be contiguous to be described by a "
+            f"single pitch, shape={tuple(t.shape)}, strides={t.stride()}")
+        t = t.flatten(0, -2)
     shape = [1, 1]
     pitch = 1
     elt_size = torch.tensor([], dtype=t.dtype).element_size()
@@ -126,8 +140,6 @@ class HostMoeTensorSharer:
             expert_id: The ID of the expert
             name: The name of the weight
         """
-        assert len(tensor_shape
-                   ) <= 2, "tensor_shape dim must be less than or equal to 2"
         assert 0 <= expert_id < self.expert_count
         assert expert_id < self.expert_start or expert_id >= self.expert_end
         if name not in self.name_info:
@@ -149,8 +161,6 @@ class HostMoeTensorSharer:
             name: The name of the weight
             t: The weight tensor
         """
-        assert len(
-            t.shape) <= 2, "tensor_shape dim must be less than or equal to 2"
         assert t.is_contiguous() == True, "t.is_contiguous() must be True"
         assert (expert_id, name) not in self.shared_tensors.keys()
         assert self.expert_start <= expert_id < self.expert_end
@@ -280,7 +290,10 @@ class HostMoeTensorSharer:
 
     def pre_shutdown_cleanup(self):
         """
-        Clean up the resources before C++ shutdown and barrier
+        Close this rank's mappings of the shared host weights.
+
+        Call after the C++ load balancer has shut down, so no weight update
+        still reads them, and before the barrier that lets the owner unlink them.
         """
         for shm in self.imported_shms:
             shm.close()
@@ -354,9 +367,14 @@ class SingleLayerMoeLoadBalancer:
                 key: torch.cuda.Event()
                 for key in [EventType.Main, EventType.MoeBalancer]
             }
+            # Recorded on the auxiliary stream after the statistic allreduce of
+            # update_statistic_with_local_ids; see
+            # wait_for_statistic_allreduce.
+            self.statistic_allreduce_event = torch.cuda.Event()
         else:
             self.aux_stream = None
             self.event_dict = None
+            self.statistic_allreduce_event = None
 
         self.statistic_flag_tensor = None
         self.local_statistic_tensor = None
@@ -695,8 +713,29 @@ class SingleLayerMoeLoadBalancer:
             if do_multi_stream():
                 with torch.cuda.stream(self.aux_stream):
                     _update_statistic()
+                    self.statistic_allreduce_event.record()
             else:
                 _update_statistic()
+
+    def wait_for_statistic_allreduce(self) -> None:
+        """Order the current stream after this layer's statistic allreduce.
+
+        Under multi-stream, update_statistic_with_local_ids runs the EP-wide
+        allreduce on the auxiliary stream, overlapped with what the current
+        stream does next. A MoE kernel that waits for the other ranks inside
+        the kernel (fused communication) must not run alongside it: which of
+        the two becomes resident first can differ from rank to rank, in eager
+        forwards and in CUDA graph replays alike, and a rank whose MoE kernel
+        holds the SMs its allreduce needs blocks every rank. The scheduler
+        issues the wait right before run_moe, so routing overlaps the
+        allreduce, and quantization too where the scheduler quantizes (not
+        under DeepGEMM's fused prepare, which quantizes inside run_moe). A
+        backend that takes MoERunContext.before_launch (CuteDSL) issues it
+        after its staging, so its quantization and staging overlap it as well.
+        Without multi-stream the allreduce already ran on the current stream.
+        """
+        if self.updates_enabled and do_multi_stream():
+            self.statistic_allreduce_event.wait()
 
     def update_statistic_with_global_ids(self,
                                          gathered_raw_expert_ids: torch.Tensor,
@@ -752,7 +791,9 @@ class SingleLayerMoeLoadBalancer:
 
     def py_pre_shutdown_cleanup(self):
         """
-        Clean up the resources before C++ shutdown and barrier
+        Close this rank's mappings of the shared host weights.
+
+        Call after the C++ shutdown and before the barrier.
         """
         if self.updates_enabled:
             self.host_tensor_sharer.pre_shutdown_cleanup()
@@ -881,11 +922,13 @@ class MoeLoadBalancer(BaseMoeLoadBalancer):
     This class can be used as a context manager to manage the lifecycle of a MoeLoadBalancer.
     """
 
-    def __init__(self,
-                 ep_rank: int,
-                 ep_size: int,
-                 layer_updates_per_iter: int,
-                 shared_memory_base_name: Optional[str] = None):
+    def __init__(
+            self,
+            ep_rank: int,
+            ep_size: int,
+            layer_updates_per_iter: int,
+            shared_memory_base_name: Optional[str] = None,
+            warmup_placement: Optional["WarmupPlacementController"] = None):
         """
         Initialize a MoeLoadBalancer instance.
 
@@ -894,7 +937,14 @@ class MoeLoadBalancer(BaseMoeLoadBalancer):
             ep_size: The total number of processes in expert parallelism
             layer_updates_per_iter: The number of layers to update per iteration
             shared_memory_base_name: Shared memory base name, will use 'moe_shared' if None
+            warmup_placement: Optional ``WarmupPlacementController`` that re-places the experts
+                of the static layers during warmup, then freezes (needs static routing).
         """
+        if warmup_placement is not None and layer_updates_per_iter > 0:
+            raise ValueError(
+                "warmup placement keeps the layers static; it needs layer_updates_per_iter == 0"
+            )
+        self.warmup_placement = warmup_placement
         self.is_shutdown = True
         self.ep_rank = ep_rank
         self.ep_size = ep_size
@@ -1008,6 +1058,8 @@ class MoeLoadBalancer(BaseMoeLoadBalancer):
         for single_layer_load_balancer in self.single_layer_load_balancers:
             single_layer_load_balancer.py_finalize_model()
         self.load_balancer_impl.finalize_model()
+        if self.warmup_placement is not None:
+            self.warmup_placement.finalize()
         torch.cuda.empty_cache()
 
     def set_warm_up_iter_count(self, iter_count: int):
@@ -1060,9 +1112,11 @@ class MoeLoadBalancer(BaseMoeLoadBalancer):
         local_safe = bool(local_safe and not self.in_iter)
         if not all(self.shared_mpi_comm.allgather(local_safe)):
             return False
+        # Stop the C++ weight-update threads first. They read the host weights
+        # that the cleanup below closes.
+        self.load_balancer_impl.shutdown()
         for single_layer_load_balancer in self.single_layer_load_balancers:
             single_layer_load_balancer.py_pre_shutdown_cleanup()
-        self.load_balancer_impl.shutdown()
         # use this sync to make sure all the shm resources can be cleaned up
         self.shared_mpi_comm.barrier()
         for single_layer_load_balancer in self.single_layer_load_balancers:
@@ -1085,13 +1139,18 @@ moe_model_arch_list = [
     'DeepseekV3ForCausalLM',
     'DeepseekV32ForCausalLM',
     'DeepseekV4ForCausalLM',
+    'DeepseekV41ForCausalLM',
+    'DeepseekV41ForConditionalGeneration',
     'GlmMoeDsaForCausalLM',
     'GptOssForCausalLM',
     'KimiK25ForConditionalGeneration',
+    'KimiK3ForConditionalGeneration',
+    'KimiLinearForCausalLM',
     'MixtralForCausalLM',
     'Llama4ForConditionalGeneration',
     'NemotronHForCausalLM',
     'NemotronH_Omni_Reasoning_V3',
+    'NemotronShortcutForCausalLM',
     'Qwen2MoeForCausalLM',
     'Qwen3MoeForCausalLM',
     'Qwen3_5MoeForCausalLM',
@@ -1106,6 +1165,45 @@ moe_model_arch_list = [
     'Qwen3VLMoeForConditionalGeneration',
     'Qwen3_5MoeForConditionalGeneration',
 ]
+
+#: The EPLB modes ``moe_load_balancer_mode`` reports.
+MOE_LOAD_BALANCER_MODES = frozenset({"static", "online", "per_layer_dynamic"})
+
+
+def moe_load_balancer_mode(model_config,
+                           mapping: Optional[Mapping]) -> Optional[str]:
+    """Return the EPLB mode the engine runs this model with, or None.
+
+    ``maybe_create_moe_load_balancer`` creates a balancer exactly when this
+    returns a mode, so code that decides before the model is built, such as
+    the modeling_v2 resolver, agrees with the loader on whether EPLB runs.
+
+    Args:
+        model_config: The model's ``ModelConfig``. Its ``moe_load_balancer``
+            and the first of ``pretrained_config.architectures`` are read.
+        mapping: The mapping the model is built with.
+
+    Returns:
+        ``"static"`` for standard EPLB that keeps its initial placement
+        (``layer_updates_per_iter == 0``), ``"online"`` for standard EPLB
+        that updates layers, ``"per_layer_dynamic"`` for per-layer dynamic
+        EPLB, and None when no balancer is created: no ``moe_load_balancer``
+        config, an architecture outside ``moe_model_arch_list``, a single EP
+        rank, or smart routing (``moe_cluster_size > 1``).
+    """
+    config = model_config.moe_load_balancer
+    if config is None or mapping is None:
+        return None
+    architectures = getattr(model_config.pretrained_config, "architectures",
+                            None) or [None]
+    if architectures[0] not in moe_model_arch_list:
+        return None
+    if mapping.moe_ep_size <= 1 or mapping.moe_cluster_size > 1:
+        return None
+    mode = getattr(config, "mode", "standard")
+    if mode == "standard":
+        return "online" if config.layer_updates_per_iter > 0 else "static"
+    return mode
 
 
 def maybe_create_moe_load_balancer(
@@ -1133,9 +1231,25 @@ def maybe_create_moe_load_balancer(
             raise ValueError(
                 "per-layer dynamic EPLB is incompatible with smart routing "
                 "(moe_cluster_size > 1)")
+    if getattr(config, "warmup_placement", None) is not None:
+        if not in_supported_model_arch:
+            raise ValueError(
+                f"warmup placement does not support model architecture {model_arch!r}"
+            )
+        if not using_ep:
+            raise ValueError(
+                "warmup placement requires expert parallelism (moe_ep_size > 1)"
+            )
+        if using_smart_router:
+            raise ValueError(
+                "warmup placement is incompatible with smart routing (moe_cluster_size > 1)"
+            )
+        if mapping.world_size != ep_size:
+            raise ValueError(
+                "warmup placement requires pure expert parallelism: "
+                f"world size {mapping.world_size} != moe_ep_size {ep_size}")
 
-    if (in_supported_model_arch and using_ep and not using_smart_router
-            and config is not None):
+    if moe_load_balancer_mode(model_config, mapping) is not None:
         config.setup(ep_rank=ep_rank, ep_size=ep_size)
         if mode == "per_layer_dynamic":
             from .per_layer_dynamic_eplb import PerLayerDynamicMoeLoadBalancer
@@ -1148,9 +1262,11 @@ def maybe_create_moe_load_balancer(
             )
             logger.info(
                 "Created per-layer dynamic MoE LoadBalancer, num_slots=%s, "
-                "auxiliary_sms=%s...",
+                "auxiliary_sms=%s, planner=%s, helper_slot_mode=%s...",
                 config.num_slots,
                 getattr(config, "auxiliary_sms", 4),
+                getattr(config, "planner", "halo_q"),
+                getattr(config, "helper_slot_mode", "per_layer_resident"),
             )
         elif mode == "standard":
             if config.layer_updates_per_iter > 0:
@@ -1159,17 +1275,48 @@ def maybe_create_moe_load_balancer(
                 # assert cpu_arch == 'aarch64', "online load balancer only support aarch64, e.g. GB200 now, x86 coming soon."
                 pass
 
+            warmup_placement = _create_warmup_placement(model_config, ep_rank,
+                                                        ep_size)
             moe_load_balancer = MoeLoadBalancer(
                 ep_rank=ep_rank,
                 ep_size=ep_size,
-                layer_updates_per_iter=config.layer_updates_per_iter)
+                layer_updates_per_iter=config.layer_updates_per_iter,
+                warmup_placement=warmup_placement)
             logger.info(
-                "Created standard MoE LoadBalancer, layer_updates_per_iter=%s...",
+                "Created standard MoE LoadBalancer, layer_updates_per_iter=%s, "
+                "warmup placement %s...",
                 config.layer_updates_per_iter,
+                "on" if warmup_placement is not None else "off",
             )
         else:
             raise ValueError(f"Unknown MoE load-balancer mode: {mode!r}")
     return moe_load_balancer
+
+
+def _create_warmup_placement(
+        model_config: "ModelConfig", ep_rank: int,
+        ep_size: int) -> Optional["WarmupPlacementController"]:
+    """The controller of ``moe_load_balancer.warmup_placement``, or None when unset."""
+    from .moe_warmup_placement import (OnlineDriftConfig,
+                                       WarmupPlacementController,
+                                       register_controller)
+    settings = model_config.moe_load_balancer.warmup_placement
+    if settings is None:
+        return None
+    # MoE layers past the target's decoder layers are draft (MTP) layers.
+    text_config = getattr(model_config.pretrained_config, "text_config", None)
+    if text_config is None:
+        text_config = model_config.pretrained_config
+    num_layers = getattr(text_config, "num_hidden_layers", None)
+    drift_config = OnlineDriftConfig(step_ema=settings.step_ema,
+                                     drift_alpha=settings.drift_alpha)
+    controller = WarmupPlacementController(settings,
+                                           ep_rank=ep_rank,
+                                           ep_size=ep_size,
+                                           num_target_layers=num_layers,
+                                           drift_config=drift_config)
+    register_controller(controller)
+    return controller
 
 
 class MoeLoadBalancerIterContext:

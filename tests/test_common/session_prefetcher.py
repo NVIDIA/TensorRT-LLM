@@ -66,8 +66,8 @@ from test_common._session_utils import _isinstance_transparent_shim, _spawn_snap
 # test_patch_targets_cover_all_library_construction_sites keeps this list
 # honest against new construction sites appearing in the library.
 _PATCH_TARGETS = (
-    "tensorrt_llm.executor.proxy",
-    "tensorrt_llm.executor.rpc_proxy",
+    "tensorrt_llm.llmapi.engine_client.rpc_proxy",
+    "tensorrt_llm.llmapi.engine_client.proxy",
     "tensorrt_llm.llmapi.llm",
 )
 
@@ -120,7 +120,7 @@ def _shadow_build_wait_timeout() -> float:
     ``mpi_session`` before it can construct a pool, so the live lower-level
     setting is present by the time ``take()`` waits on that build.
     """
-    mpi_session = sys.modules.get("tensorrt_llm.llmapi.mpi_session")
+    mpi_session = sys.modules.get("tensorrt_llm.executor.mpi_session")
     timeout_fn = getattr(mpi_session, "_identity_barrier_timeout", None)
     identity_timeout = timeout_fn() if timeout_fn is not None else _fallback_identity_timeout()
     return identity_timeout + _SHADOW_BUILD_FINISH_GRACE
@@ -306,7 +306,7 @@ def _prefetched_workers_alive(session: object) -> bool:
     identities = getattr(session, "_worker_identities", ())
     if len(identities) != getattr(session, "n_workers", None):
         return False
-    mpi_session = sys.modules.get("tensorrt_llm.llmapi.mpi_session")
+    mpi_session = sys.modules.get("tensorrt_llm.executor.mpi_session")
     process_start_time = getattr(mpi_session, "_process_start_time", None)
     if process_start_time is None:
         return False
@@ -336,7 +336,7 @@ def _reap_dead_pool(session: object) -> None:
         # what actually reclaims the survivors' GPU memory, and it must run
         # whatever abandon() did. Surface it instead of passing silently.
         _log(f"[session-prefetch] WARNING: abandon() failed on a part-dead pool: {exc!r}")
-    mpi_session = sys.modules.get("tensorrt_llm.llmapi.mpi_session")
+    mpi_session = sys.modules.get("tensorrt_llm.executor.mpi_session")
     process_start_time = getattr(mpi_session, "_process_start_time", None)
     if process_start_time is None:
         return
@@ -437,7 +437,7 @@ class SessionPrefetcher:
         except Exception as e:  # warming must never break the tests
             _log(f"[session-prefetch] page-cache warm failed (harmless): {e}")
 
-    def schedule_shadow(self, spec: int, env_overlay=None) -> None:
+    def schedule_shadow(self, spec: int) -> None:
         """Start building a spare ``spec``-worker pool in the background.
 
         Heuristic: the next test most likely needs a pool of the same size as
@@ -445,12 +445,6 @@ class SessionPrefetcher:
         synchronous miss to preserve allocation-wide single-flight. This can
         add latency when the size prediction is wrong, but avoids two MPI
         bootstraps contending on the same allocation.
-
-        ``env_overlay``: extra env vars to freeze into the WORKERS at spawn
-        (session_reuse restocks shadows with its worker-side weight cache
-        on). Passed through the library's worker-env channel, so the parent
-        process environment — and therefore the take()-time snapshot
-        comparison — is never touched.
         """
         if not self.enabled or spec < 1:
             return
@@ -461,24 +455,24 @@ class SessionPrefetcher:
             self._build_timed_out = False
             self._thread = threading.Thread(
                 target=self._build,
-                args=(spec, self._build_gen, env_overlay),
+                args=(spec, self._build_gen),
                 daemon=True,
                 name="session-prefetch-build",
             )
             self._thread.start()
 
-    def _build(self, spec: int, gen: int, env_overlay=None) -> None:
+    def _build(self, spec: int, gen: int) -> None:
         try:
             from tensorrt_llm._utils import mpi_disabled
 
             if mpi_disabled():
                 return
-            from tensorrt_llm.llmapi.mpi_session import MpiPoolSession
+            from tensorrt_llm.executor.mpi_session import MpiPoolSession
 
             snapshot = _spawn_snapshot()  # workers freeze env+sys.path at spawn
             # wait_shutdown: see _make_factory — every pool this layer hands
             # out blocks its shutdown on actual worker exit.
-            session = MpiPoolSession(n_workers=spec, wait_shutdown=True, env_overrides=env_overlay)
+            session = MpiPoolSession(n_workers=spec, wait_shutdown=True)
             if any(session.submit_sync(_worker_import_report_cuda)):
                 _log(
                     "[session-prefetch] note: tensorrt_llm import initialized an idle "
@@ -643,7 +637,7 @@ class SessionPrefetcher:
         pending = [n for n in _PATCH_TARGETS if n in sys.modules and n not in self._patched]
         if not pending:
             return
-        from tensorrt_llm.llmapi.mpi_session import MpiPoolSession as real_cls
+        from tensorrt_llm.executor.mpi_session import MpiPoolSession as real_cls
 
         factory = self._make_factory(real_cls)
         for name in pending:

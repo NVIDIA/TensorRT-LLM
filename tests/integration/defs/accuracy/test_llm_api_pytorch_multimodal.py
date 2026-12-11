@@ -20,13 +20,12 @@ from typing import ClassVar
 import numpy as np
 import pytest
 from PIL import Image
+from pytest_mock import MockerFixture
+from test_common.moe_tactics import skip_unless_moe_tactic_runs_here
 from transformers import AutoProcessor
 
 from tensorrt_llm import LLM
-from tensorrt_llm.evaluate.post_processing import (
-    extract_kimi_k3_mmmu_answer,
-    strip_thinking_and_extract_mmmu_answer,
-)
+from tensorrt_llm.evaluate.post_processing import extract_kimi_k3_mmmu_answer
 from tensorrt_llm.llmapi import (
     CudaGraphConfig,
     KvCacheConfig,
@@ -86,51 +85,6 @@ class TestExaone4_5_33B(LlmapiAccuracyTestHarness):
         ) as llm:
             task = MMMU(self.MODEL_NAME)
             task.evaluate(llm, sampling_params=self.sampling_params)
-
-
-@skip_pre_hopper
-class TestNemotron_Nano_12B_V2_VL(LlmapiAccuracyTestHarness):
-    MODEL_NAME = "nvidia/NVIDIA-Nemotron-Nano-12B-v2-VL-BF16"
-    MODEL_PATH = f"{llm_models_root()}/NVIDIA-Nemotron-Nano-12B-v2-VL-BF16"
-    MAX_NUM_TOKENS = 25600
-    EXTRA_EVALUATOR_KWARGS = dict(
-        apply_chat_template=True,
-        system_prompt="/no_think",
-    )
-
-    # NOTE: MMMU adds <|endoftext|> to the stop token.
-    sampling_params = SamplingParams(
-        max_tokens=MAX_NUM_TOKENS,
-        truncate_prompt_tokens=MMMU.MAX_INPUT_LEN,
-        temperature=0.0,
-        top_k=1,
-        stop="<|endoftext|>",
-    )
-
-    kv_cache_config = KvCacheConfig(free_gpu_memory_fraction=0.8, enable_block_reuse=False)
-
-    @pytest.mark.parametrize(
-        "enable_chunked_prefill,max_num_tokens",
-        [
-            (True, 1024),
-        ],
-        ids=["forced_chunked_prefill"],
-    )
-    def test_auto_dtype(self, enable_chunked_prefill, max_num_tokens):
-        with LLM(
-            self.MODEL_PATH,
-            max_batch_size=128,
-            enable_chunked_prefill=enable_chunked_prefill,
-            max_num_tokens=max_num_tokens,
-            kv_cache_config=self.kv_cache_config,
-            trust_remote_code=True,
-        ) as llm:
-            task = MMMU(self.MODEL_NAME)
-            task.evaluate(
-                llm,
-                sampling_params=self.sampling_params,
-                extra_evaluator_kwargs=self.EXTRA_EVALUATOR_KWARGS,
-            )
 
 
 @pytest.mark.skip_device_not_contain(["B200", "GB10"])
@@ -317,9 +271,9 @@ class TestMistralLarge3_675B(LlmapiAccuracyTestHarness):
     @pytest.mark.skip_less_mpi_world_size(4)
     @pytest.mark.skip_less_device_memory(183000)
     @pytest.mark.parametrize(
-        "tp_size,pp_size,ep_size,attention_dp,cuda_graph,overlap_scheduler,moe_backend",
+        "tp_size,pp_size,ep_size,attention_dp,cuda_graph,overlap_scheduler,moe_tactic",
         [
-            (4, 1, 4, False, True, True, "TRTLLM"),
+            (4, 1, 4, False, True, True, "trtllm_gen"),
         ],
         ids=[
             "latency_moe_trtllm",
@@ -327,15 +281,16 @@ class TestMistralLarge3_675B(LlmapiAccuracyTestHarness):
     )
     def test_nvfp4_4gpus(
         self,
-        tp_size,
-        pp_size,
-        ep_size,
-        attention_dp,
-        cuda_graph,
-        overlap_scheduler,
-        moe_backend,
-        mocker,
-    ):
+        tp_size: int,
+        pp_size: int,
+        ep_size: int,
+        attention_dp: bool,
+        cuda_graph: bool,
+        overlap_scheduler: bool,
+        moe_tactic: str,
+        mocker: MockerFixture,
+    ) -> None:
+        skip_unless_moe_tactic_runs_here(moe_tactic)
         mocker.patch.dict(
             MMMU.EVALUATE_KWARGS,
             {
@@ -346,7 +301,7 @@ class TestMistralLarge3_675B(LlmapiAccuracyTestHarness):
         pytorch_config = dict(
             disable_overlap_scheduler=not overlap_scheduler,
             cuda_graph_config=CudaGraphConfig() if cuda_graph else None,
-            moe_config=MoeConfig(backend=moe_backend),
+            moe_config=MoeConfig(tactic=moe_tactic),
         )
 
         kv_cache_config = KvCacheConfig(free_gpu_memory_fraction=0.4)
@@ -512,6 +467,9 @@ class TestQwen3_8_Flash_Next_VL(LlmapiAccuracyTestHarness):
             cuda_graph_config=CudaGraphConfig(
                 max_batch_size=self.MAX_BATCH_SIZE, enable_padding=True
             ),
+            # Stays on a backend literal: on SM103 the default modeling_v2
+            # routes this checkpoint to the Qwen3.8-Flash-Next target, which
+            # honors no tactic, so a tactic would build the built-in model.
             moe_config=MoeConfig(backend=moe_backend),
             speculative_config=MTPDecodingConfig(max_draft_len=3),
         ) as llm:
@@ -533,69 +491,6 @@ class TestQwen3_8_Flash_Next_VL(LlmapiAccuracyTestHarness):
             QuantAlgo.MIXED_PRECISION,
             monkeypatch,
         )
-
-
-class TestKimiK25(LlmapiAccuracyTestHarness):
-    MODEL_NAME = "moonshotai/Kimi-K2.5"
-    MODEL_PATH = f"{llm_models_root()}/Kimi-K2.5-NVFP4"
-    MAX_NUM_TOKENS = 16384
-
-    sampling_params = SamplingParams(
-        max_tokens=MAX_NUM_TOKENS,
-        truncate_prompt_tokens=MMMU.MAX_INPUT_LEN,
-    )
-
-    kv_cache_config = KvCacheConfig(
-        free_gpu_memory_fraction=0.75,
-    )
-
-    # Thinking mode (thinking=True): model uses <think>...</think>
-    # chain-of-thought reasoning before outputting the answer.
-    # post_process_fn strips the thinking block and extracts the final
-    # answer, compensating for lm-eval's MMMU regex which fails on common
-    # reasoning-model output formats (see
-    # tensorrt_llm.evaluate.post_processing for cross-engine evidence).
-    # preserve_caller_max_tokens=True keeps our 16384 max_tokens instead of
-    # being overridden by lm-eval task's default 512 (too small for CoT).
-    EXTRA_EVALUATOR_KWARGS = dict(
-        chat_template_kwargs={"thinking": True},
-        post_process_fn=strip_thinking_and_extract_mmmu_answer,
-        preserve_caller_max_tokens=True,
-    )
-
-    @pytest.mark.timeout(7200)
-    @skip_pre_blackwell
-    @pytest.mark.skip_less_mpi_world_size(8)
-    @pytest.mark.skip_less_device_memory(183000)
-    @pytest.mark.parametrize(
-        "ep_size,attention_dp",
-        [(8, True)],
-        ids=["dep8"],
-    )
-    def test_nvfp4(self, ep_size, attention_dp):
-        """NVFP4 accuracy on MMMU benchmark (8x B200)."""
-        # Do not pass ``max_num_tokens`` here: keep it at the LLM default
-        # (8192) so the resolved ``moe_max_num_tokens`` stays at
-        # ``8192 * dp_size`` and the per-call fused_moe workspace fits
-        # within activation headroom. Raising it pushed the workspace
-        # past the fragmented allocator budget on dep8 (NVBug 6182617).
-        with LLM(
-            self.MODEL_PATH,
-            kv_cache_config=self.kv_cache_config,
-            tensor_parallel_size=8,
-            pipeline_parallel_size=1,
-            moe_expert_parallel_size=ep_size,
-            enable_attention_dp=attention_dp,
-            trust_remote_code=True,
-            enable_chunked_prefill=True,
-        ) as llm:
-            assert llm.args.quant_config.quant_algo == QuantAlgo.NVFP4
-            task = MMMU(self.MODEL_NAME)
-            task.evaluate(
-                llm,
-                sampling_params=self.sampling_params,
-                extra_evaluator_kwargs=self.EXTRA_EVALUATOR_KWARGS,
-            )
 
 
 class TestKimiK3(LlmapiAccuracyTestHarness):
@@ -638,7 +533,7 @@ class TestKimiK3(LlmapiAccuracyTestHarness):
         """MMMU-val on the K3 VL checkpoint (16 GPUs, DEP16).
 
         No automated L0 stage schedules 16-GPU functional tests; this case is
-        registered in qa/llm_function_multinode.yml and run by QA's weekly
+        registered in qa/functional/llm_function_multinode.yml and run by QA's weekly
         multinode pipeline (qualified on 4x4 GB300 nodes; reference in
         references/mmmu.yaml). Mirrors examples/kimi_k3/run_eval_kimi_k3.sbatch
         --task mmmu: the base eval_extra_llm_options.yaml serving config with

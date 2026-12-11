@@ -35,9 +35,9 @@ from ..activation import (
     MoEActivation,
     MoEActivationSupport,
 )
-from ..impl_base import MoEImplBase, apply_moe_impl_construction_state
+from ..impl_base import MoEImplBase, apply_moe_impl_construction_state, moe_tune_max_num_tokens
 from ..impl_contract import MoERunContext, require_comm_plan
-from ..impl_environment import collect_moe_environment
+from ..impl_environment import MoEEnvFlag, collect_moe_environment
 from ..quantization import MoEWeightLoadingMode
 from ..routing import BaseMoeRoutingMethod
 from .eligibility import SmSupport
@@ -96,6 +96,7 @@ class CutlassFusedMoEBase(MoEImplBase):
       weight method can load a gpt-oss / MiniMax SwiGLU shape.
     * ``requires_oss_cutlass_build`` / ``uses_dynamic_fc2_scale`` -- whether its
       format, or its dynamic FC2 scale, needs the open-source CUTLASS kernels.
+    * ``opt_in_flag`` -- the environment flag that admits an opt-in leaf.
     * ``can_implement`` and ``_get_quant_method``.
     """
 
@@ -112,6 +113,10 @@ class CutlassFusedMoEBase(MoEImplBase):
     #: Whether ``run_moe`` issues ``torch.ops.trtllm.fused_moe``; only such a
     #: leaf is bound by the open-source CUTLASS build (its gate and all-to-all).
     issues_fused_moe_op: bool = True
+    #: The flag a deployment sets to ``1`` to admit this leaf, or None for a leaf
+    #: that needs none. Its ``can_implement`` checks it, and ``find_cutlass_leaf``
+    #: returns the leaf only when it is set.
+    opt_in_flag: MoEEnvFlag | None = None
 
     FUSED_MOE_OP_FLAGS: FusedMoeOpFlags = FusedMoeOpFlags()
     #: Round ``hidden_size`` and ``intermediate_size_per_partition`` up to a
@@ -211,16 +216,8 @@ class CutlassFusedMoEBase(MoEImplBase):
         # moe_max_num_tokens is set in ModelConfig.__post_init__ if not specified
         # The default value is max_num_tokens * dp_size
         self.moe_max_num_tokens = model_config.moe_max_num_tokens
-        default_moe_max_num_tokens = model_config.max_num_tokens * model_config.mapping.dp_size
-
-        # The profiler converges on the same best tactic when the number of tokens is large enough.
-        # To avoid long profiling time, the max number of tokens used in the profiling is capped to
-        # around 16k tokens per expert, which is well into the compute bound domain.
-        self.tune_max_num_tokens = min(
-            self.moe_max_num_tokens,
-            16384 * self.num_slots // routing_method.get_experts_per_token(),
-            # A forward can never present more tokens than this.
-            default_moe_max_num_tokens,
+        self.tune_max_num_tokens = moe_tune_max_num_tokens(
+            model_config, self.num_slots, routing_method.get_experts_per_token()
         )
 
         # If True, the router weight will be multiplied on the input rather than at the end of FC2

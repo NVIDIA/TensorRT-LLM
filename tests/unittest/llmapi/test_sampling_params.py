@@ -18,12 +18,13 @@ import json
 import pickle
 from dataclasses import fields
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, Optional
 
 import pytest
 import torch
+from transformers import LlamaConfig
 
-from tensorrt_llm.llmapi.llm import BaseLLM
+from tensorrt_llm.llmapi.llm import BaseLLM, _read_config_eos_token_id
 from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
 from tensorrt_llm.llmapi.thinking_budget import (
     ThinkingBudgetLogitsProcessor,
@@ -215,6 +216,37 @@ def test_chat_top_logprobs_request_limit():
         )
 
 
+@pytest.mark.parametrize(
+    ("request_fields", "accepted"),
+    [
+        ({"top_logprobs": 0}, True),
+        ({"logprobs": False, "top_logprobs": 0}, True),
+        ({"logprobs": True, "top_logprobs": 0}, True),
+        ({"logprobs": True, "top_logprobs": 2}, True),
+        ({"top_logprobs": 2}, False),
+        ({"logprobs": False, "top_logprobs": 2}, False),
+    ],
+)
+def test_chat_top_logprobs_requires_logprobs_only_when_positive(request_fields, accepted):
+    def build():
+        return ChatCompletionRequest(
+            model="test", messages=[{"role": "user", "content": "hi"}], **request_fields
+        )
+
+    if accepted:
+        build()
+    else:
+        with pytest.raises(ValueError, match="logprobs must be true when using top_logprobs"):
+            build()
+
+
+def test_chat_request_with_default_logprobs_fields_round_trips():
+    request = ChatCompletionRequest(model="test", messages=[{"role": "user", "content": "hi"}])
+
+    # `top_logprobs` defaults to 0 while `logprobs` is False; sending the dump back must validate.
+    assert ChatCompletionRequest.model_validate(request.model_dump()).top_logprobs == 0
+
+
 def test_chat_template_request_override_respects_runtime_policy():
     request = ChatCompletionRequest(
         model="test",
@@ -303,6 +335,32 @@ def test_sampling_params_rejects_out_of_range(field, value):
 )
 def test_sampling_params_accepts_in_range_values(field, value):
     assert getattr(SamplingParams(**{field: value}), field) == value
+
+
+@pytest.mark.parametrize("stop", ["", [""], ["a", ""]])
+def test_sampling_params_rejects_empty_stop_string(stop):
+    with pytest.raises(ValueError, match="stop must not contain an empty string"):
+        SamplingParams(stop=stop)
+
+
+@pytest.mark.parametrize("stop", [None, [], "a", ["a"], ["a", "b"], [" "]])
+def test_sampling_params_accepts_non_empty_stop_strings(stop):
+    assert SamplingParams(stop=stop).stop == stop
+
+
+@pytest.mark.parametrize(
+    "request_cls, base",
+    [
+        (CompletionRequest, {"prompt": "hi"}),
+        (ChatCompletionRequest, {"messages": [{"role": "user", "content": "hi"}]}),
+    ],
+)
+@pytest.mark.parametrize("stop", ["", [""]])
+def test_serve_requests_reject_empty_stop_string(request_cls, base, stop):
+    request = request_cls(model="test", stop=stop, **base)
+
+    with pytest.raises(ValueError, match="stop must not contain an empty string"):
+        request.to_sampling_params(backend="pytorch")
 
 
 @pytest.mark.parametrize(
@@ -568,11 +626,12 @@ class _WordTokenizer:
 
 
 def _prepare_sampling_params(
-    sampling_params: SamplingParams, tokenizer, generation_config=None
+    sampling_params: SamplingParams, tokenizer, generation_config=None, config_eos_token_id=None
 ) -> SamplingParams:
     llm = _TestLLM()
     llm._tokenizer = tokenizer
     llm._hf_model_config = None
+    llm._config_eos_token_id = config_eos_token_id
     llm._generation_config = generation_config
     llm._generation_config_explicit_values = {}
     return llm._prepare_sampling_params(sampling_params)
@@ -610,10 +669,10 @@ def test_prepare_sampling_params_explicit_end_id_tokenizes_bad_words_only():
     assert sampling_params._get_stop_words() == []
 
 
-@pytest.mark.parametrize(
-    "words", [{"stop": "STOP"}, {"stop": ""}, {"bad": "BAD"}, {"bad": ""}, {"bad": ["BAD"]}]
-)
+@pytest.mark.parametrize("words", [{"stop": "STOP"}, {"bad": "BAD"}, {"bad": ""}, {"bad": ["BAD"]}])
 def test_prepare_sampling_params_explicit_end_id_strings_without_tokenizer_are_rejected(words):
+    # An empty stop string is rejected by SamplingParams itself; see
+    # test_sampling_params_rejects_empty_stop_string.
     with pytest.raises(ValueError, match="tokenizer is required"):
         _prepare_sampling_params(SamplingParams(end_id=7, **words), None)
 
@@ -634,3 +693,132 @@ def test_prepare_sampling_params_generation_config_eos_only_for_default_end_id(e
     else:
         assert sampling_params.end_id == -1
         assert sampling_params.stop_token_ids is None
+
+
+def _tokenizer_with_eos(eos_token_id: Optional[int]) -> _WordTokenizer:
+    tokenizer = _WordTokenizer()
+    tokenizer.eos_token_id = eos_token_id
+    return tokenizer
+
+
+@pytest.mark.parametrize(
+    "tokenizer_eos, config_eos, generation_eos, end_id, stop_token_ids",
+    [
+        (2, 200006, None, 2, None),
+        (None, 200006, None, 200006, None),
+        (None, [7, 7, 8, 9], None, 7, [8, 9]),
+        (None, 7, [9, 10], None, [9, 10]),
+        (None, None, None, None, None),
+    ],
+    ids=[
+        "tokenizer_first",
+        "config",
+        "list_without_a_repeated_end_id",
+        "generation_config_instead",
+        "none",
+    ],
+)
+def test_prepare_sampling_params_resolves_the_end_of_generation(
+    tokenizer_eos, config_eos, generation_eos, end_id, stop_token_ids
+):
+    """Without an EOS in the tokenizer, config.json names it, unless generation_config does.
+
+    Multi-part chat formats may have no single terminator: the tokenizer then declares no EOS,
+    and a checkpoint without generation_config.json names it only in config.json. A list's first
+    entry becomes end_id, the others stop tokens; Hugging Face reads the model config only for a
+    checkpoint without generation_config.json.
+    """
+    generation_config = (
+        None if generation_eos is None else SimpleNamespace(eos_token_id=generation_eos)
+    )
+    params = _prepare_sampling_params(
+        SamplingParams(), _tokenizer_with_eos(tokenizer_eos), generation_config, config_eos
+    )
+    assert params.end_id == end_id
+    assert params.pad_id == end_id
+    assert params.stop_token_ids == stop_token_ids
+
+
+@pytest.mark.parametrize(
+    "config_eos, generation_config, expected",
+    [
+        ([7, 8, 9, 9], None, [8, 42, 9]),
+        (None, SimpleNamespace(eos_token_id=[9, 42, 10]), [8, 42, 9, 10]),
+    ],
+    ids=["config", "generation_config"],
+)
+def test_prepare_sampling_params_appends_eos_ids_to_a_copy_of_the_requests_stop_tokens(
+    config_eos, generation_config, expected
+):
+    """The request's stop tokens stay first, and the list the request passed is not changed."""
+    request_stop_token_ids = [8, 42]
+    params = _prepare_sampling_params(
+        SamplingParams(stop_token_ids=request_stop_token_ids),
+        _tokenizer_with_eos(None),
+        generation_config,
+        config_eos,
+    )
+    assert params.stop_token_ids == expected
+    assert params._get_stop_words()[-len(expected) :] == [[i] for i in expected]
+    assert request_stop_token_ids == [8, 42]
+
+
+@pytest.mark.parametrize(
+    "generation_config, ignore_eos, warned",
+    [(None, False, True), (SimpleNamespace(eos_token_id=[9]), False, False), (None, True, False)],
+    ids=["nothing_ends_generation", "generation_config_stop_tokens", "ignore_eos"],
+)
+def test_prepare_sampling_params_warns_only_when_nothing_ends_generation(
+    monkeypatch, generation_config, ignore_eos, warned
+):
+    import tensorrt_llm.sampling_params as sampling_params_module
+
+    keys = []
+    monkeypatch.setattr(
+        sampling_params_module.logger, "warning_once", lambda *msg, key: keys.append(key)
+    )
+    _prepare_sampling_params(
+        SamplingParams(ignore_eos=ignore_eos), _tokenizer_with_eos(None), generation_config
+    )
+    assert keys == (["sampling_params_no_eos"] if warned else [])
+
+
+def test_prepare_sampling_params_explicit_end_id_is_not_overridden():
+    params = _prepare_sampling_params(SamplingParams(end_id=42), _tokenizer_with_eos(2), None, 7)
+    assert params.end_id == 42
+
+
+@pytest.mark.parametrize(
+    "config, hf_model_config, expected",
+    [
+        ({"eos_token_id": 7, "text_config": {"eos_token_id": 8}}, None, 7),
+        ({"text_config": {"eos_token_id": [200006, 200010]}}, None, [200006, 200010]),
+        ({"eos_token_id": [5, 300000, 6], "vocab_size": 1000}, None, [5, 6]),
+        ({"eos_token_id": 300000, "vocab_size": 1000}, None, None),
+        ({"eos_token_id": 5, "llm_config": {"vocab_size": 4}}, None, None),
+        ({"eos_token_id": 5, "vocab_size": 1000}, SimpleNamespace(vocab_size=4), None),
+        ({"model_type": "llama", "vocab_size": 128256}, LlamaConfig(), None),
+        ({"eos_token_id": True}, None, None),
+    ],
+    ids=[
+        "top_level_before_text_config",
+        "text_config_list",
+        "list_inside_the_vocabulary",
+        "id_outside_the_vocabulary",
+        "llm_config_vocabulary",
+        "loaded_config_vocabulary",
+        "class_default_not_taken",
+        "not_an_id",
+    ],
+)
+def test_read_config_eos_token_id(tmp_path, config, hf_model_config, expected):
+    """The EOS config.json names, read from the file, within the vocabulary."""
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    assert _read_config_eos_token_id(tmp_path, hf_model_config) == expected
+
+
+def test_read_config_eos_token_id_without_a_config_file(tmp_path):
+    assert _read_config_eos_token_id(tmp_path, None) is None
+    assert _read_config_eos_token_id(None, None) is None
+    (tmp_path / "config.json").write_text("{not json")
+    assert _read_config_eos_token_id(tmp_path, None) is None
