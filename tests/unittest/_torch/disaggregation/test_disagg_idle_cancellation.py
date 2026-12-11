@@ -365,6 +365,60 @@ def test_worker_abort_settles_context_waiting_from_previous_pass(
     _assert_released_once(executor, cancelled)
 
 
+def _park_two_context_requests(executor: PyExecutor) -> tuple[LlmRequest, LlmRequest]:
+    """Park two generation-first context requests in the real wait set, without the bridge."""
+    cancelled, healthy = _request(1, context=True), _request(2, context=True)
+    for request in (cancelled, healthy):
+        request.state = LlmRequestState.CONTEXT_INIT
+    executor.active_requests = [cancelled, healthy]
+    transceiver = executor.kv_cache_transceiver
+    transceiver._fp4_mla_bridge_enabled = False
+    transceiver._ctx_need_tp_sync = False
+    transceiver._ctx_need_pp_sync = False
+    transceiver._transfer_worker = SimpleNamespace(
+        has_all_peer_req_infos_for_send=Mock(return_value=False)
+    )
+    executor.disagg.prepare_context_schedulable([cancelled, healthy])
+    assert transceiver._wait_reqs == {1: cancelled, 2: healthy}
+    return cancelled, healthy
+
+
+def test_post_batch_cancellation_releases_a_parked_request_from_the_wait_set(
+    executor: PyExecutor,
+) -> None:
+    """The cancelled request leaves the transceiver's wait set; its sibling keeps waiting."""
+    cancelled, healthy = _park_two_context_requests(executor)
+    _abort(executor, cancelled)
+
+    executor._handle_canceled_requests()
+
+    assert cancelled.is_finished_due_to_cancellation
+    assert executor.kv_cache_transceiver._wait_reqs == {2: healthy}
+    assert executor.canceled_req_ids == []
+    assert healthy.state == LlmRequestState.DISAGG_CONTEXT_WAIT_SCHEDULER
+
+
+def test_cancel_parked_context_requests_retires_through_kv_connector(
+    executor: PyExecutor,
+) -> None:
+    """The parked-request sweep gives a KV connector its finish call while retiring."""
+    cancelled, healthy = _park_two_context_requests(executor)
+    _abort(executor, cancelled)
+    connector = Mock(capacity_only=False)
+    connector.defer_load_termination.return_value = False
+    executor.kv_connector_manager = connector
+    executor._start_connector_async_save = Mock()
+
+    executor._cancel_parked_context_requests()
+
+    connector.defer_load_termination.assert_called_once_with(cancelled)
+    executor._start_connector_async_save.assert_called_once_with(cancelled)
+    assert not healthy.is_finished
+    assert executor.kv_cache_transceiver._wait_reqs == {2: healthy}
+    assert executor.canceled_req_ids == []
+    _assert_released_once(executor, cancelled)
+
+
 def test_cancellation_beats_late_transfer_readiness(executor: PyExecutor) -> None:
     """Late receive completion cannot schedule an already cancelled request."""
     request = _request(1)

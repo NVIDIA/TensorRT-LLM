@@ -4012,6 +4012,37 @@ def test_send_session_records_when_every_peer_rank_asked(monkeypatch) -> None:
     assert (session.receiver_ready, session.peer_ready_time) == (True, 53.0)
 
 
+@pytest.mark.cpu_only
+def test_request_data_from_an_unregistered_peer_is_not_kept() -> None:
+    """The executor's readiness poll looks every asking peer up."""
+    rid = 115
+    sender = object.__new__(transfer_mod.Sender)
+    sender._peer_requests_lock = threading.Lock()
+    sender._peer_requests, sender._peer_requests_timestamps = {}, {}
+    sender._sessions = {}
+    registered = {}
+    sender._registrar = SimpleNamespace(
+        get_peer_rank_info=lambda name, rank: registered[(name, rank)],
+        get_peer_overlap=Mock(return_value=SimpleNamespace(ranks=[0])),
+    )
+    info = transfer_mod.RecvReqInfo(
+        sender_req_id=rid,
+        instance_name="gen",
+        instance_rank=0,
+        block_ids_per_layer_groups=[],
+        unique_rid=rid,
+    )
+
+    with pytest.raises(ValueError, match="not registered"):
+        sender._save_peer_req_info(info)
+    assert sender._get_req_info(rid) is None
+    assert not sender.has_all_peer_req_infos(rid)
+
+    registered[("gen", 0)] = SimpleNamespace(dp_rank=0)
+    sender._save_peer_req_info(info)
+    assert sender.has_all_peer_req_infos(rid)
+
+
 class _ReadinessOrderSession(SimpleNamespace):
     """Send session stub that fails if it is marked ready before it has a ready time."""
 
@@ -5390,11 +5421,20 @@ def test_registration_raced_by_agent_recovery_publishes_the_new_descriptor(monke
     receiver = _make_owned_receiver()
     receiver._recovery_sender = lambda: sender
     receiver._registrar = Mock(self_rank_info=rank_info)
+    receiver._registrar.compute_peer_overlap.return_value = SimpleNamespace(ranks=[0, 1])
     receiver._incompatible_peers = {}
     receiver._sender_ep_instance_map = {}
+    receiver._dealers = {}
     receiver._rank_info_auth_key = None
     receiver._rank_info_timeout_s = 60.0
-    sender_info = SimpleNamespace(sender_endpoints=["ctx0", "ctx1"], page_table=None)
+    sender_info = SimpleNamespace(
+        sender_endpoints=["ctx0", "ctx1"],
+        page_table=None,
+        tp_size=2,
+        pp_size=1,
+        cp_size=1,
+        dp_size=1,
+    )
     registrations = {"ctx0": [], "ctx1": []}
 
     def recover():
@@ -5417,6 +5457,7 @@ def test_registration_raced_by_agent_recovery_publishes_the_new_descriptor(monke
     monkeypatch.setattr(transfer_mod, "ZMQMessenger", Mock(return_value=messenger))
     monkeypatch.setattr(transfer_mod.RankInfo, "from_bytes", Mock(return_value=sender_info))
     monkeypatch.setattr(transfer_mod, "validate_protocol_version", Mock())
+    monkeypatch.setattr(transfer_mod, "validate_rank_info_layout", Mock())
     monkeypatch.setattr(transfer_mod.MambaPolicy, "validate_peer_compatible", Mock())
     monkeypatch.setattr(transfer_mod.AttentionPolicy, "validate_peer_compatible", Mock())
     params = DisaggregatedParams(ctx_info_endpoint="ctx-info")
