@@ -13,7 +13,6 @@ import cutlass.utils as utils
 import cutlass.utils.blackwell_helpers as sm100_utils
 import cutlass.utils.blockscaled_layout as blockscaled_utils
 import torch
-from cutlass._mlir import ir as _mlir_ir
 from cutlass._mlir.dialects import llvm
 from cutlass.cute.nvgpu import OperandMajorMode, cpasync, tcgen05
 from cutlass.cute.nvgpu.tcgen05 import CtaGroup, OperandSource
@@ -42,9 +41,9 @@ _COMPILED: dict = {}
 
 @dsl_user_op
 def _load_four_f32(gaddr: cutlass.Int64, *, loc=None, ip=None):
-    st = _mlir_ir.Type.parse("!llvm.struct<(f32, f32, f32, f32)>")
     r = llvm.inline_asm(
-        st,
+        # The native MLIR extension re-exports StructType at runtime.
+        llvm.StructType.get_literal([T.f32()] * 4),  # pyrefly: ignore [missing-attribute]
         [cutlass.Int64(gaddr).ir_value(loc=loc, ip=ip)],
         "ld.global.nc.v4.f32 {$0, $1, $2, $3}, [$4];",
         "=f,=f,=f,=f,l",
@@ -86,11 +85,11 @@ def _rope_bf16x2(
 def _load_rope(
     rope: cute.Tensor,
     positions: cute.Tensor,
-    cos_sin: cute.Tensor,
+    cos_sin_ptr: cute.Pointer,
     row: cutlass.Int32,
 ):
     pos = cutlass.Int64(positions[row])
-    row_addr = cutlass.Int64(cos_sin.iterator.toint()) + pos * cutlass.Int64(256)
+    row_addr = cutlass.Int64(cos_sin_ptr.toint()) + pos * cutlass.Int64(256)
     for chunk in cutlass.range_constexpr(16):
         v0, v1, v2, v3 = _load_four_f32(row_addr + cutlass.Int64(chunk) * cutlass.Int64(16))
         rope[chunk, 0] = v0
@@ -142,7 +141,7 @@ class _QbTmemAKernel:
         tma_c: cute.CopyAtom,
         mC: cute.Tensor,
         positions: cute.Tensor,
-        cos_sin: cute.Tensor,
+        cos_sin_ptr: cute.Pointer,
         m_rows: cutlass.Int32,
         alpha: cute.Tensor,
         base_work: cutlass.Int32,
@@ -520,7 +519,7 @@ class _QbTmemAKernel:
             )
             rope = cute.make_rmem_tensor((16, 4), cutlass.Float32)
 
-            alpha_value = alpha[0].to(cutlass.BFloat16)
+            alpha_value = cutlass.Float32(alpha[0]).to(cutlass.BFloat16)
             acc_st = cutlass.Int32(0)
             acc_full_ph = cutlass.Int32(0)
             c_idx = cutlass.Int32(0)
@@ -533,7 +532,7 @@ class _QbTmemAKernel:
                 m_tile = (w // _N_TILES) * _CLUSTER_M + cta_rank_in_cluster
                 row = m_tile * 128 + tidx
                 if row < m_rows:
-                    _load_rope(rope, positions, cos_sin, row)
+                    _load_rope(rope, positions, cos_sin_ptr, row)
 
                 for ni in range(n_count):
                     nt = n_begin + ni
@@ -591,7 +590,6 @@ class _QbTmemAKernel:
     def launch_wrapper(
         self,
         m: cutlass.Int32,
-        cos_sin_rows: cutlass.Int32,
         pA: cute.Pointer,
         pB: cute.Pointer,
         pSFA: cute.Pointer,
@@ -615,9 +613,6 @@ class _QbTmemAKernel:
         mSFB = cute.make_tensor(pSFB, blockscaled_utils.tile_atom_to_shape_SF((n, k, 1), 32))
         mC = cute.make_tensor(pC, cute.make_layout((m, n), stride=(n, 1)))
         pos_tensor = cute.make_tensor(pPos, cute.make_layout((m,)))
-        cos_sin_tensor = cute.make_tensor(
-            pCosSin, cute.make_layout((cos_sin_rows, 64), stride=(64, 1))
-        )
 
         mma_tmem = sm100_utils.make_blockscaled_trivial_tiled_mma(
             fp8,
@@ -702,7 +697,7 @@ class _QbTmemAKernel:
             tma_c,
             tma_mC,
             pos_tensor,
-            cos_sin_tensor,
+            pCosSin,
             m,
             alpha,
             base_work,
@@ -743,7 +738,6 @@ def run_qb_tmem_a_sm103(
     if clusters is None:
         return False
     base_work, rem_work = divmod(m_tiles // _CLUSTER_M * _N_TILES, clusters)
-    shape = (m, cos_sin.numel() // 64)
     grid = (clusters * _CLUSTER_M, base_work, rem_work)
     tensors = (activation, weight, activation_scale, weight_scale, quant_q, positions, cos_sin)
     key = (device, positions.dtype)
@@ -767,12 +761,12 @@ def run_qb_tmem_a_sm103(
         ]
         _COMPILED[key] = cute.compile(
             _QbTmemAKernel().launch_wrapper,
-            *(cutlass.Int32(value) for value in shape),
+            cutlass.Int32(m),
             *pointers,
             cute.runtime.from_dlpack(alpha),
             *(cutlass.Int32(value) for value in grid),
             cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
             options="--opt-level 2 --enable-tvm-ffi",
         )
-    _COMPILED[key](*shape, *(t.data_ptr() for t in tensors), alpha, *grid)
+    _COMPILED[key](m, *(t.data_ptr() for t in tensors), alpha, *grid)
     return True
