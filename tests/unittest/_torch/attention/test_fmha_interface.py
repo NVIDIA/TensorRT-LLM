@@ -13,11 +13,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import gc
-import weakref
 from contextlib import nullcontext
-from types import MethodType, SimpleNamespace
-from typing import Optional, cast
+from types import MethodType
+from typing import cast
 from unittest.mock import Mock, patch
 
 import pytest
@@ -27,7 +25,7 @@ from fmha_test_utils import FakeAttention, native_batch, native_forward_args
 from tensorrt_llm._torch.attention.backends.fmha import phased
 from tensorrt_llm._torch.attention.backends.fmha.fallback import NATIVE_FMHA_LIBS, FallbackFmha
 from tensorrt_llm._torch.attention.backends.fmha.interface import Fmha, FmhaPhase
-from tensorrt_llm._torch.attention.backends.fmha.phased import FmhaParams, PhasedFmha
+from tensorrt_llm._torch.attention.backends.fmha.phased import PhasedFmha
 from tensorrt_llm._torch.attention.backends.fmha.registry import FMHA_LIBS
 from tensorrt_llm._torch.attention.backends.interface import (
     AttentionForwardArgs,
@@ -507,97 +505,3 @@ def test_context_params_skips_host_sum_for_fused_qkv(
     else:
         host_sum.assert_not_called()
         assert params.key_input is None and params.value_input is None
-
-
-@pytest.mark.cpu_only
-def test_phased_fmha_prepare_workspace_watermark() -> None:
-    """Workspace watermark skips redundant prepare_workspace calls without pinning reclaimed buffers."""
-
-    class _WatermarkedFmha(PhasedFmha):
-        REQUIRES_PAGED_KV = False
-        NEEDS_BLOCK_EXTENT = False
-
-        def __init__(self, attn: TrtllmAttention) -> None:
-            super().__init__(attn)
-            self.prepare_calls = 0
-
-        def _workspace_prepare_key(
-            self,
-            q: torch.Tensor,
-            k: Optional[torch.Tensor],
-            v: Optional[torch.Tensor],
-            metadata: TrtllmAttentionMetadata,
-            forward_args: AttentionForwardArgs,
-        ) -> Optional[tuple]:
-            return (q.dtype, metadata.max_num_requests)
-
-        def prepare_workspace(
-            self,
-            q: torch.Tensor,
-            k: Optional[torch.Tensor],
-            v: Optional[torch.Tensor],
-            metadata: TrtllmAttentionMetadata,
-            forward_args: AttentionForwardArgs,
-            workspace: torch.Tensor,
-        ) -> None:
-            self.prepare_calls += 1
-            if workspace.numel() < 128:
-                workspace.resize_((128,))
-
-        def run_context(self, params: FmhaParams) -> None:
-            pass
-
-    attn = FakeAttention()
-    fmha = _WatermarkedFmha(cast(TrtllmAttention, attn))
-    workspace = torch.empty(0, dtype=torch.int8)
-    metadata = SimpleNamespace(
-        effective_workspace=workspace,
-        kv_cache_block_offsets=None,
-        num_contexts=1,
-        num_ctx_tokens=2,
-        num_generations=0,
-        max_num_requests=4,
-        kv_lens_runtime=torch.tensor([2], dtype=torch.int32),
-        kv_lens_cuda_runtime=torch.tensor([2], dtype=torch.int32),
-        prompt_lens_cpu_runtime=torch.tensor([2], dtype=torch.int32),
-        prompt_lens_cuda_runtime=torch.tensor([2], dtype=torch.int32),
-        cache_indirection=None,
-        beam_width=1,
-        tokens_per_block=32,
-        is_cross=False,
-    )
-    q = torch.empty((2, (attn.num_heads + 2 * attn.num_kv_heads) * attn.head_dim))
-    fwd = AttentionForwardArgs(
-        output=torch.empty((2, attn.num_heads * attn.head_dim)),
-        is_fused_qkv=True,
-        attention_window_size=64,
-        attention_input_type=AttentionInputType.context_only,
-    )
-
-    fmha.forward(q, None, None, cast(TrtllmAttentionMetadata, metadata), fwd)
-    assert fmha.prepare_calls == 1
-    assert workspace.numel() == 128
-
-    # Repeated forward with the same workspace and key hits the watermark.
-    fmha.forward(q, None, None, cast(TrtllmAttentionMetadata, metadata), fwd)
-    assert fmha.prepare_calls == 1
-
-    # EagerWorkspaceReclaimer demand collection shrinks workspace to 0 in place; must re-run.
-    workspace.resize_(0)
-    fmha.forward(q, None, None, cast(TrtllmAttentionMetadata, metadata), fwd)
-    assert fmha.prepare_calls == 2
-    assert workspace.numel() == 128
-
-    # Key change must re-run.
-    metadata.max_num_requests = 8
-    fmha.forward(q, None, None, cast(TrtllmAttentionMetadata, metadata), fwd)
-    assert fmha.prepare_calls == 3
-
-    # Replacing the workspace must not be pinned by the watermark and must re-run.
-    old_ws_ref = weakref.ref(workspace)
-    workspace = torch.empty(128, dtype=torch.int8)
-    metadata.effective_workspace = workspace
-    gc.collect()
-    assert old_ws_ref() is None
-    fmha.forward(q, None, None, cast(TrtllmAttentionMetadata, metadata), fwd)
-    assert fmha.prepare_calls == 4

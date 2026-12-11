@@ -160,21 +160,6 @@ class TritonCustomMaskFmha(PhasedFmha):
             device_index = torch.cuda.current_device()
         return get_multi_processor_count_for_device(device_index)
 
-    def _workspace_prepare_key(
-        self,
-        q: torch.Tensor,
-        k: Optional[torch.Tensor],
-        v: Optional[torch.Tensor],
-        metadata: "TrtllmAttentionMetadata",
-        forward_args: AttentionForwardArgs,
-    ) -> Optional[tuple]:
-        return (
-            q.device,
-            q.dtype,
-            metadata.max_num_requests,
-            max(q.size(0), metadata.max_context_length),
-        )
-
     def prepare_workspace(
         self,
         q: torch.Tensor,

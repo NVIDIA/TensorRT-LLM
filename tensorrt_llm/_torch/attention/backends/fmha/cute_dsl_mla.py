@@ -922,18 +922,6 @@ class CuteDslMlaFmha(PhasedFmha):
             cutlass.Float32,
         )
 
-    def _workspace_prepare_key(
-        self,
-        q: torch.Tensor,
-        k: Optional[torch.Tensor],
-        v: Optional[torch.Tensor],
-        metadata: "TrtllmAttentionMetadata",
-        forward_args: AttentionForwardArgs,
-    ) -> Optional[tuple]:
-        if metadata.num_generations <= 0:
-            return None
-        return (q.shape[0] // metadata.num_generations, metadata.max_num_requests)
-
     def prepare_workspace(
         self,
         q: torch.Tensor,
