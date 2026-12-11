@@ -1320,7 +1320,6 @@ class MuseSparkForConditionalGeneration(MultimodalModelMixin, PreTrainedModel):
         `orig_input_ids`: a step with media passes the decoder
         `inputs_embeds` instead of `input_ids`.
         """
-        del position_ids, mm_inputs, forward_kwargs
         return {
             "spec_metadata": spec_metadata,
             "lora_params": lora_params,

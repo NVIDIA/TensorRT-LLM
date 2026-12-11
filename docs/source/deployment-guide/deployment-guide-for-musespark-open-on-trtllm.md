@@ -201,7 +201,7 @@ speculative_config:
 
 In aggregated serving with `attention_backend: TRTLLM`, the drafter keeps the context it attends to in the shared KV-cache pool, so the recommended `max_batch_size: 256` stays. On GB300 the KV cache shrinks from about 108 GiB to about 98 GiB per GPU. Disaggregated workers share it only as described in [DFlash draft KV cache](../features/speculative-decoding.md#dflash-draft-kv-cache).
 
-The default backend, `VANILLA`, instead keeps a context buffer, sized for `max_seq_len`, for every request slot of the executor, and the executor keeps twice `max_batch_size` plus one request slots. At `max_seq_len: 49152` each slot takes about 0.23 GiB per GPU, so every unit of `max_batch_size` adds about 0.47 GiB per GPU, and that memory comes out of the KV cache. At `max_batch_size: 256` the buffer would take about 120 GiB per GPU, most of the memory left after the weights even on GB300. With `VANILLA`, lower `max_batch_size` (or `max_seq_len`) and set `cuda_graph_config.max_batch_size` to the same value. On B200 the `VANILLA` buffer fits up to `max_batch_size: 48` at `max_seq_len: 49152`, which leaves about 6 GiB per GPU for the KV cache; `max_batch_size: 32` leaves about 12 GiB. To keep `max_batch_size: 64`, halve `max_seq_len` to 24576, which also leaves about 12 GiB.
+The default backend, `VANILLA`, instead keeps a context buffer sized for `max_seq_len` for every request slot, and that memory comes out of the KV cache. At the recommended `max_batch_size: 256` it would take most of the memory left after the weights, so with `VANILLA` lower `max_batch_size` and `cuda_graph_config.max_batch_size` together; on B200, `max_batch_size: 32` fits at `max_seq_len: 49152`.
 
 The drafter pays off up to moderate concurrency. With the benchmark in [Benchmarking Performance](#benchmarking-performance) on GB300, the recommended configuration measured as follows, without and with the overlay above (with the overlay, `guided_decoding_backend` removed as described below):
 
@@ -279,7 +279,7 @@ Each concurrency replays a different subset of the traces, so tail latency need 
 
 ### Adding DFlash2 Speculative Decoding
 
-The DFlash2 drafter (see [Speculative Decoding](#speculative-decoding)) runs with the agentic recipes when its context attention uses the `TRTLLM` backend, which keeps the drafter's context in the shared KV-cache pool. The default backend, `VANILLA`, reserves a context buffer sized for `max_seq_len` in every slot of the executor's request-slot pool: about 5 GiB per GPU per slot at 1M tokens. With these recipes the pool has twice `max_batch_size` plus one slots, so that buffer would take 485 GiB per GPU with the max-throughput recipe and 245 GiB with the balanced one, more than the GPU has left after the model weights.
+The DFlash2 drafter (see [Speculative Decoding](#speculative-decoding)) runs with the agentic recipes when its context attention uses the `TRTLLM` backend, which keeps the drafter's context in the shared KV-cache pool. The default backend, `VANILLA`, reserves a context buffer sized for `max_seq_len` for every request slot, which at these recipes' 1M-token `max_seq_len` is more than the GPU has left after the model weights.
 
 To add the drafter to a recipe, append
 
