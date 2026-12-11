@@ -24,6 +24,7 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
     resolve_fork_join_attn,
 )
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
+from tensorrt_llm._torch.pyexecutor.py_executor import _picks_locality_domains
 from tensorrt_llm.sampling_params import SamplingParams
 
 pytestmark = pytest.mark.cpu_only
@@ -144,3 +145,17 @@ def test_draft_manager_with_a_different_domain_count_gets_a_valid_domain(
         else:
             assert 0 <= draft_domain < draft_domains
             assert draft._request_locality_domain_id(request) == draft_domain
+
+
+@pytest.mark.parametrize(
+    ("is_kv_v2", "num_locality_domains", "picks"),
+    [(False, 2, False), (True, 1, False), (True, 2, True)],
+)
+def test_single_domain_executor_skips_locality_domain_placement(
+    is_kv_v2, num_locality_domains, picks
+):
+    executor = SimpleNamespace(
+        _is_kv_manager_v2=is_kv_v2,
+        kv_cache_manager=SimpleNamespace(num_locality_domains=num_locality_domains),
+    )
+    assert _picks_locality_domains(executor) is picks
