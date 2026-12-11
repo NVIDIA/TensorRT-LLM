@@ -446,8 +446,16 @@ public:
 
     // Mirrors Python's need_adjustment property and adjust() method.
     // All KvCaches must be suspended before calling adjust().
+    //! Whether to call adjust(): enough sampled caches, the cooldown passed, the target ratios recomputed
+    //! (or set) since the last adjust() attempt, and some level off its target by more than the tolerance.
+    //! A target adjust() could not reach is not retried until the next recompute.
     bool needAdjustment() const;
     void adjust();
+    //! Raise the hot-level slot floors that pool rebalancing (tuner targets, adjust()) must respect to what
+    //! `batch` needs, capped at the current slot counts (see StorageManager::raiseHotMinSlots). Meant for the
+    //! executor right after it clamps max_seq_len to the initial split, so that rebalancing keeps one request
+    //! of that length (and its prefill chunks) schedulable. Returns the hot-level floors.
+    TypedVec<PoolGroupIndex, SlotCount> raiseHotMinSlots(BatchDesc const& batch);
 
     // ---- Internals used by KvCache ----------------------------------------
 
@@ -844,6 +852,13 @@ private:
 
     TypedVec<PoolGroupIndex, float> mTargetRatioListHot;
     TypedVec<PoolGroupIndex, float> mTargetRatioListCold;
+    //! Bumped whenever the target ratios are recomputed or set. adjust() records the generation it acted
+    //! on, even when it throws, and needAdjustment() waits for a newer one, so a target the pools cannot
+    //! reach within the tolerance (slot floors, fixed groups, allocation granularity) is attempted once per
+    //! recompute instead of on every check.
+    std::uint64_t mTargetRatioGeneration{0};
+    //! The generation the last adjust() attempted; empty before the first.
+    std::optional<std::uint64_t> mAdjustedTargetRatioGeneration;
 
     int mNumCreatedKvCaches{0};
     int mNumSampledKvCaches{0};

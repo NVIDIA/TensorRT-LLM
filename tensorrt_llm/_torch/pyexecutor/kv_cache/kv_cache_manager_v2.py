@@ -2753,6 +2753,9 @@ class KVCacheManagerV2(BaseResourceManager):
     block_offset_patches: int = 0
     # On the class for instances built without running __init__.
     _keep_growth_block = False
+    # Whether pool rebalancing (kv_cache_config.enable_kv_pool_rebalance) tunes this
+    # manager's pool ratios from closed caches; see free_unadmitted.
+    _kv_pool_rebalance = False
     # Context-MLA admission token cap attached by KvCacheCreator after capacity
     # estimation; None when uncapped or before final sizing.
     fp8_ctx_mla_kv_len_cap: Optional[int] = None
@@ -3887,6 +3890,10 @@ class KVCacheManagerV2(BaseResourceManager):
             # so downstream int-only consumers (torch.randint size, range)
             # stay int.
             self.max_seq_len = int(max_num_tokens)
+
+        self._kv_pool_rebalance = kv_cache_config.enable_kv_pool_rebalance
+        if self._kv_pool_rebalance:
+            self._raise_rebalance_floors()
 
         self.max_blocks_per_seq = self._get_max_blocks_per_seq(self.max_seq_len)
 
@@ -7342,6 +7349,63 @@ class KVCacheManagerV2(BaseResourceManager):
         )
         return locality_domain_id
 
+    def _raise_rebalance_floors(self) -> None:
+        """Keep one ``max_seq_len`` request schedulable under pool rebalancing.
+
+        Construction clamps ``max_seq_len`` to what the initial split holds, but the
+        hot-level floors rebalancing respects (the construction constraints such as
+        the warmup chunk and model constraints, structural window floors, fixed
+        groups) need not cover one such request. The tuner could then shrink a pool
+        group below it, and the V2 scheduler deadlocks once a request needs more than
+        the group holds. The floor added here is one request at its last prefill
+        chunk, at the configured beam width: ``max_seq_len`` blocks in full-attention
+        groups, window + one chunk + one block in sliding-window groups. The manager
+        caps each floor at the group's current slot count, so nothing moves now, and
+        a capped floor covers less than the request.
+
+        Not covered: pages the CUDA-graph padding dummies hold, which the
+        ``1 / max_util_for_resume`` scaling of the floors absorbs only while
+        ``max_util_for_resume`` stays below about 0.99.
+        """
+        # The same extra tokens the max_seq_len clamp counts (get_num_available_tokens).
+        capacity = self.max_seq_len + self._kv_alloc_extra_tokens
+        chunk = self.max_num_tokens if self.max_num_tokens is not None else capacity
+        # The last chunk starts at max_seq_len - chunk; the extra tokens extend the
+        # capacity, not the chunk start. One block of margin covers a chunk that
+        # starts inside a block (after a partial prefix reuse), which needs one more
+        # window block.
+        history = max(0, self.max_seq_len - chunk - self.tokens_per_block)
+        floors = list(
+            self.impl.raise_hot_min_slots(
+                BatchDesc(
+                    [
+                        KVCacheDesc(
+                            capacity=capacity,
+                            history_length=history,
+                            beam_width=self.max_beam_width,
+                        )
+                    ]
+                )
+            )
+        )
+        if self.is_draft or self.is_estimating_kv_cache:
+            return
+        slots = {d.pool_group_index: d.num_slots for d in self.impl.pool_group_descs}
+        capped = [pg for pg, floor in enumerate(floors) if floor >= slots.get(pg, floor + 1)]
+        logger.info(
+            f"KV pool rebalancing: per-pool-group slot floors {floors} for one "
+            f"{self.max_seq_len}-token request (prefill chunk {chunk}, beam width "
+            f"{self.max_beam_width})"
+        )
+        if capped:
+            logger.warning(
+                f"KV pool rebalancing: the slot floors of pool groups {capped} are capped at "
+                "their current size, which may be less than one "
+                f"{self.max_seq_len}-token request needs at max_util_for_resume; "
+                "rebalancing does not shrink them, but a request of that length may wait "
+                "for other requests to finish"
+            )
+
     def get_num_available_tokens(
         self, *, token_num_upper_bound: int, batch_size: int = 1, max_num_draft_tokens: int = 0
     ) -> int:
@@ -7650,7 +7714,8 @@ class KVCacheManagerV2(BaseResourceManager):
 
         Used for a request skipped past a connector prefix whose pages could not
         be filled (`KvCacheConnectorWorker.reports_failed_loads`), and wherever
-        the manager drops a context cache (for example `revert_allocate_context`).
+        the manager drops a context cache. `revert_allocate_context` does the same
+        through `free_unadmitted`, so its aborted admission skips the pool-ratio tuner.
 
         `free_resources` releases unstarted prefix loads, raises RuntimeError on
         a load still pending instead of risking a use-after-free, resets the
@@ -7666,11 +7731,16 @@ class KVCacheManagerV2(BaseResourceManager):
 
     def revert_allocate_context(self, req: LlmRequest) -> bool:
         """Undo this iteration's context resize. False means the cache was dropped,
-        not shrunk (history outran pre-resize capacity); the caller drops any draft pool.
+        not shrunk (history outran pre-resize capacity); the caller drops any draft pool
+        (with ``free_unadmitted``, as the dropped cache is: the request replays and is
+        sampled when it completes).
         """
         if self._connector_reservations_enabled():
             if self.kv_connector_manager.get_prefix_reservation(req) is not None:
-                self.drop_context_allocation(req)
+                # Not drop_context_allocation: an aborted admission must not feed the
+                # pool-ratio tuner, so free through free_unadmitted, then rewind the same way.
+                self.free_unadmitted(req)
+                rewind_context_after_cache_drop(req, self.tokens_per_block)
                 return False
         pre_cap = getattr(req, "py_ctx_pre_resize_cap", None)
         if pre_cap is None:
@@ -7682,7 +7752,10 @@ class KVCacheManagerV2(BaseResourceManager):
         if pre_cap >= kv_cache.capacity:
             return True
         if kv_cache.history_length > pre_cap:
-            self.drop_context_allocation(req)
+            # Not drop_context_allocation: an aborted admission must not feed the
+            # pool-ratio tuner, so free through free_unadmitted, then rewind the same way.
+            self.free_unadmitted(req)
+            rewind_context_after_cache_drop(req, self.tokens_per_block)
             return False
         history_length = min(kv_cache.history_length, pre_cap)
         if not kv_cache.resize(pre_cap, history_length):
@@ -11143,6 +11216,38 @@ class KVCacheManagerV2(BaseResourceManager):
             finally:
                 self.impl.clear_stats_excluded(request_id)
         return True
+
+    def free_unadmitted(self, request: LlmRequest) -> None:
+        """Free ``request``'s cache in this pool without feeding the pool-ratio tuner.
+
+        For a cache whose admission did not go through: a first context chunk that
+        was not scheduled, a paired target/draft claim one pool refused, or a context
+        resize reverted by dropping the cache. The request is admitted again later and
+        its real cache is sampled when that one closes. Sampled, these closes would add
+        the aborted attempt's small length on every retry of a waiting request, shrink
+        the tuner's target for the pools it waits for, and can keep long prompts
+        starved.
+
+        With pool rebalancing the cache is marked stats-excluded before it is freed;
+        ``_remove_kv_cache`` clears the mark after ``close()``. If freeing raises, the
+        cache is kept (e.g. a connector load is pending) and a mark set here is cleared
+        again, so its later, real close is still sampled. Without pool rebalancing
+        nothing reads the samples, and this is ``free_resources``, stats included.
+        """
+        rid = request.py_request_id
+        if not self._kv_pool_rebalance or rid not in self.kv_cache_map:
+            self.free_resources(request)
+            return
+        was_excluded = self.impl.is_stats_excluded(rid)
+        self.impl.mark_stats_excluded(rid)
+        try:
+            self.free_resources(request)
+        except BaseException:
+            # Kept, or gone with a close() that raised: either way the request's
+            # next cache under this id must be sampled.
+            if not was_excluded:
+                self.impl.clear_stats_excluded(rid)
+            raise
 
     def free_resources(self, request: LlmRequest, pin_on_release: bool = False):
         # A request awaiting preemption can still be cancelled or fail while

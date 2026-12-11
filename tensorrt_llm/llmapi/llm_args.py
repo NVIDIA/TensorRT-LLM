@@ -6796,7 +6796,9 @@ class KvPoolRebalanceConfig(StrictBaseModel):
         status="prototype",
         description=
         "Number of newly sampled KvCaches between recomputations of the target "
-        "pool-group ratios.")
+        "pool-group ratios. Each recomputation allows one rebalance attempt: a "
+        "target the pools cannot reach (for example because of their slot floors) "
+        "is not retried until the next recomputation.")
 
     ratio_tolerance: float = Field(
         default=0.25,
@@ -6807,7 +6809,8 @@ class KvPoolRebalanceConfig(StrictBaseModel):
         "How far a pool group's current ratio may drift from its target before a "
         "rebalance is triggered, as a fraction of the smaller of the two. The "
         "comparison is symmetric, so 0.25 means a rebalance is triggered once one of "
-        "the two exceeds the other by more than 25%.")
+        "the two exceeds the other by more than 25%. Each target is attempted once "
+        "per recomputation (see target_ratio_update_interval).")
 
     moving_average_decay: float = Field(
         default=0.9999,
