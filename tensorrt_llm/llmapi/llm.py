@@ -524,14 +524,14 @@ class BaseLLM:
                         f"{self.__class__.__name__} got invalid argument: {key}"
                     )
 
-            tok_raw = (str(tokenizer).strip() if isinstance(
-                tokenizer, (str, Path)) else "")
-            model_raw = (str(model).strip() if isinstance(model,
-                                                          (str, Path)) else "")
-            resolved_tokenizer_dir: Optional[Path] = (Path(tok_raw)
-                                                      if tok_raw else None)
+            resolved_tokenizer_dir: Optional[Path] = None
             effective_tokenizer = tokenizer
             if self._is_remote_engine_frontend and not skip_tokenizer_init:
+                tok_raw = (str(tokenizer).strip() if isinstance(
+                    tokenizer, (str, Path)) else "")
+                model_raw = (str(model).strip() if isinstance(
+                    model, (str, Path)) else "")
+                resolved_tokenizer_dir = Path(tok_raw) if tok_raw else None
                 if (resolved_tokenizer_dir is not None
                         and not resolved_tokenizer_dir.is_dir()
                         and not tok_raw.startswith((".", "/", "~"))):
