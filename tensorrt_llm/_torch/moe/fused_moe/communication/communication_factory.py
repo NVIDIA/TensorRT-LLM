@@ -198,7 +198,7 @@ class CommunicationFactory:
 
         # Per-layer dynamic EPLB routes to slot ids rank * (H + S) + slot; DeepEP sizes its
         # dispatch by H alone (drops helper-slot tokens) and DeepEPLowLatency fails in combine.
-        balancer = model_config.moe_load_balancer
+        balancer = getattr(model_config, "moe_load_balancer", None)
         per_layer_dynamic = (
             balancer is not None and getattr(balancer, "mode", None) == "per_layer_dynamic"
         )
