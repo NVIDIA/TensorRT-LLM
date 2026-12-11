@@ -35,6 +35,7 @@ from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.dsa_metadata 
     K31DSAtrtllmAttentionMetadata,
 )
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.dsa_params import k31_dsa_params
+from tensorrt_llm._torch.pyexecutor.kv_cache.levels.read.sparse import cache_levels_of
 from tensorrt_llm._utils import get_sm_version
 from tensorrt_llm.logger import logger
 from tensorrt_llm.models.modeling_utils import QuantConfig
@@ -302,6 +303,17 @@ class K31MLAAttention:
                 scale, layer_offset = metadata.kv_cache_manager.get_primary_pool_page_index_params(
                     self.get_local_layer_idx(metadata)
                 )
+            cache_levels = cache_levels_of(metadata)
+            needs_two_level_gather = cache_levels is not None and cache_levels.needs_gather(
+                is_generation
+            )
+            if (
+                self._k31_perf
+                and is_generation
+                and shared_topk_indices is None
+                and not needs_two_level_gather
+                and metadata._cached_block_table_gen is not None
+            ):
                 tpb = metadata._cached_tokens_per_block
                 indexer._gen_pool_remap = (
                     metadata._cached_block_table_gen,
@@ -323,9 +335,14 @@ class K31MLAAttention:
                     phase_start : phase_start + topk_indices.shape[0],
                     : topk_indices.shape[1],
                 ].copy_(topk_indices)
+            if needs_two_level_gather:
+                return cache_levels.gather_rows(self, metadata, topk_indices, None, is_generation)
             if indexer._gen_rows_paged:
                 # The decode Top-K already wrote ordered pool rows.
                 return topk_indices
+        cache_levels = cache_levels_of(metadata)
+        if cache_levels is not None and cache_levels.needs_gather(is_generation):
+            return cache_levels.gather_rows(self, metadata, topk_indices, None, is_generation)
         topk_indices_global, _ = transform_local_topk_and_prepare_pool_view(
             topk_indices, metadata, self.get_local_layer_idx(metadata), is_generation
         )

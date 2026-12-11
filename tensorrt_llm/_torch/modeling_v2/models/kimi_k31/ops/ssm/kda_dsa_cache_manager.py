@@ -62,6 +62,48 @@ class KimiK3DSAHybridCacheManager(K31HybridCacheManager):
     # Read by ``is_dsa_cache_manager``: the DSA backend and metadata may use
     # this manager's indexer K-cache and primary-pool page mapping.
     provides_dsa_indexer_k_cache = True
+    # Virtual cache levels: 24 FP8 MLA+DSA layers use 352-byte ``fp8rope`` records read in gpu.lo via gather;
+    # 69 KDA recurrent-state layers and DFlash2 sliding-window draft layers remain on gpu.hi.
+    cache_levels_sparse_record_format = "fp8rope"
+    cache_levels_modeling_v2_reader = "gather"
+
+    @classmethod
+    @override
+    def cache_levels_low_formats(cls, facts: object) -> tuple:
+        from tensorrt_llm._torch.pyexecutor.kv_cache.levels.plan import sparse_record_low_formats
+
+        return sparse_record_low_formats(
+            facts,
+            cls.cache_levels_sparse_record_format,
+            lambda f: super(KimiK3DSAHybridCacheManager, cls).cache_levels_low_formats(f),
+        )
+
+    @classmethod
+    @override
+    def create_cache_levels_codec_provider(
+        cls,
+        low_format: str,
+        kv_cache_config: KvCacheConfig,
+        pretrained_config: object,
+        compression_config: Optional[object] = None,
+    ) -> Optional[object]:
+        if low_format == cls.cache_levels_sparse_record_format:
+            from tensorrt_llm._torch.pyexecutor.kv_cache.levels.read.records import (
+                CacheLevelsRecordCodecProvider,
+            )
+
+            return CacheLevelsRecordCodecProvider(low_format)
+        return super().create_cache_levels_codec_provider(
+            low_format, kv_cache_config, pretrained_config, compression_config
+        )
+
+    @override
+    def attach_cache_levels_reader(self, codec_provider: object) -> Optional[object]:
+        from tensorrt_llm._torch.pyexecutor.kv_cache.levels.read.base import (
+            attach_cache_levels_read,
+        )
+
+        return attach_cache_levels_read(self, codec_provider)
 
     @override
     def __init__(

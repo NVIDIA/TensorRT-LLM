@@ -55,6 +55,7 @@ from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.get_paged_mqa
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.paged_mqa_schedule import (
     paged_mqa_schedule,
 )
+from tensorrt_llm._torch.pyexecutor.kv_cache.levels.read.sparse import cache_levels_of
 from tensorrt_llm._utils import prefer_pinned
 from tensorrt_llm.logger import logger
 
@@ -913,6 +914,9 @@ class K31DSAtrtllmAttentionMetadata(_EngineDSAtrtllmAttentionMetadata):
         host_block_table.masked_fill_(
             pad_cols.unsqueeze(0) >= num_blocks_per_seq[: self.num_seqs].unsqueeze(1), -1
         )
+        cache_levels = cache_levels_of(self)
+        if cache_levels is not None:
+            cache_levels.prepare(self, kv_lens, host_block_table)
         # Copy to GPU
         dst = self.block_table[: self.num_seqs, :max_blocks_used]
         if dst.is_contiguous():

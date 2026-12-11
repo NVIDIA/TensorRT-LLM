@@ -7090,6 +7090,7 @@ class KimiK31ForConditionalGeneration(K31VLWrapper):
     """
 
     runtime_hooks = replace(K31_RUNTIME_HOOKS, attention_backend_cls=K31PerfDSABackend)
+    cache_levels_kv_cache_manager_cls = K31_RUNTIME_HOOKS.kv_cache_manager_cls
 
     @classmethod
     def get_model_defaults(cls, llm_args) -> dict:

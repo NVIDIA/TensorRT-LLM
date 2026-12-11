@@ -1,0 +1,179 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""Unit tests for Kimi K3.1 Pro (Modeling V2 + DSA hybrid manager + DFlash2) on Virtual Cache Levels."""
+
+from __future__ import annotations
+
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kimi_k31_pro_mxfp4__sm_10x__default.modeling import (
+    ModelingV2KimiK31ProMxfp4Sm10xDefault,
+)
+from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kimi_k31_pro_mxfp4__sm_103__dep.modeling import (
+    ModelingV2KimiK31ProMxfp4Sm103Dep,
+)
+from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kimi_k31_pro_nvfp4__sm_10x__default.modeling import (
+    ModelingV2KimiK31ProNvfp4Sm10xDefault,
+)
+from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.dsa_attention import (
+    K31MLAAttention,
+)
+from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.ssm.kda_dsa_cache_manager import (
+    KimiK3DSAHybridCacheManager,
+)
+from tensorrt_llm._torch.pyexecutor.kv_cache.levels.plan import (
+    CacheLevelsFacts,
+    choose_levels,
+    modeling_v2_manager_cls,
+)
+from tensorrt_llm._torch.pyexecutor.kv_cache.levels.read.sparse import CacheLevelsBatch
+from tensorrt_llm.bindings import DataType
+from tensorrt_llm.llmapi.llm_args import (
+    DeepSeekSparseAttentionConfig,
+    KvCacheConfig,
+    KvCacheLevelsConfig,
+)
+
+
+@pytest.mark.parametrize(
+    "target_cls",
+    [
+        ModelingV2KimiK31ProMxfp4Sm10xDefault,
+        ModelingV2KimiK31ProNvfp4Sm10xDefault,
+        ModelingV2KimiK31ProMxfp4Sm103Dep,
+    ],
+)
+def test_kimi_k31_targets_declare_gather_cache_manager(target_cls) -> None:
+    resolved = modeling_v2_manager_cls(target_cls)
+    assert resolved is KimiK3DSAHybridCacheManager
+    assert resolved.cache_levels_sparse_record_format == "fp8rope"
+    assert resolved.cache_levels_modeling_v2_reader == "gather"
+
+
+@pytest.mark.parametrize(
+    "feature_kwargs",
+    [
+        dict(
+            kv_cache_config=KvCacheConfig(
+                dtype="mixed_nvfp4_fp8",
+                mixed_precision_first_n=4,
+                mixed_precision_last_n=4,
+                enable_block_reuse=True,
+                use_kv_cache_manager_v2=True,
+                cache_levels=KvCacheLevelsConfig(gpu_low_precision_fraction=0.75),
+            ),
+            kv_cache_compression_config=None,
+        ),
+        dict(
+            kv_cache_config=KvCacheConfig(
+                dtype="fp8",
+                enable_block_reuse=True,
+                host_cache_size=1 << 30,
+                use_kv_cache_manager_v2=True,
+                cache_levels=KvCacheLevelsConfig(gpu_low_precision_fraction=0.5),
+            ),
+            kv_cache_compression_config=SimpleNamespace(
+                algorithm="quantization_for_cold_page",
+                quant="nvfp4",
+                cold_page_v2=True,
+                mixed_precision_high_window=None,
+            ),
+        ),
+    ],
+)
+def test_kimi_k31_choose_levels_enables_fp8rope_with_dflash(monkeypatch, feature_kwargs) -> None:
+    monkeypatch.setattr("tensorrt_llm._utils.get_sm_version", lambda: 103)
+    sparse_cfg = DeepSeekSparseAttentionConfig(algorithm="dsa")
+    dflash_spec = SimpleNamespace(
+        decoding_type="DFlash",
+        max_draft_len=4,
+        spec_dec_mode=SimpleNamespace(
+            is_mtp_eagle_one_model=lambda: False,
+            is_eagle3_one_model=lambda: False,
+            name="DFLASH",
+        ),
+    )
+    llm_args = SimpleNamespace(
+        kv_cache_config=feature_kwargs["kv_cache_config"],
+        kv_cache_compression_config=feature_kwargs["kv_cache_compression_config"],
+        sparse_attention_config=sparse_cfg,
+        attn_backend="TRTLLM",
+        max_beam_width=1,
+        context_parallel_size=1,
+        enable_locality_domains=False,
+        kv_connector_config=None,
+    )
+    model_config = SimpleNamespace(
+        modeling_v2_target=ModelingV2KimiK31ProMxfp4Sm103Dep,
+        sparse_attention_config=sparse_cfg,
+    )
+    facts = CacheLevelsFacts(
+        kv_cache_config=llm_args.kv_cache_config,
+        kv_dtype=DataType.FP8,
+        attn_backend="TRTLLM",
+        sm_version=103,
+        modeling_v2_target=True,
+        spec_config=dflash_spec,
+        sparse_attention_config=sparse_cfg,
+        compression_config=llm_args.kv_cache_compression_config,
+        max_beam_width=1,
+    )
+    choice = choose_levels(llm_args, model_config, KimiK3DSAHybridCacheManager, facts)
+    assert choice is not None
+    assert not choice.keeps_mains_code, f"Unexpected refusal reasons: {choice.reasons}"
+    assert choice.gpu_lo is True
+    assert choice.low_format == "fp8rope"
+
+
+def test_k31_mla_attention_dispatches_to_cache_levels_gather() -> None:
+    gathered = torch.tensor([[10, 11]], dtype=torch.int32)
+    calls = []
+
+    class _FakeLevels(CacheLevelsBatch):
+        def __init__(self) -> None:
+            pass
+
+        def needs_gather(self, is_gen: bool) -> bool:
+            return True
+
+        def gather_rows(self, attn, meta, topk, fwd_args, is_gen):
+            calls.append((is_gen, topk.tolist(), attn.indexer._gen_pool_remap))
+            return gathered
+
+    class _FakeIndexer:
+        _gen_rows_paged = False
+        _gen_pool_remap = None
+
+        def forward_from_projected(self, meta, q, inter, is_generation):
+            return torch.tensor([[0, 1]], dtype=torch.int32)
+
+    attn = object.__new__(K31MLAAttention)
+    attn._k31_predicted_topk = None
+    attn._k31_perf = True
+    attn.indexer = _FakeIndexer()
+    attn.get_local_layer_idx = lambda meta: 0
+
+    kv_mgr = SimpleNamespace(get_primary_pool_page_index_params=lambda idx: (24, 0))
+    fake_levels = _FakeLevels()
+    fake_levels.manager = kv_mgr
+    meta = SimpleNamespace(
+        num_ctx_tokens=0,
+        num_tokens=1,
+        shared_topk_indices=None,
+        cache_levels=fake_levels,
+        _cached_block_table_gen=torch.zeros((1, 2), dtype=torch.int32),
+        _cached_tokens_per_block=64,
+        _ensure_pool_view_cached=lambda: None,
+        kv_cache_manager=kv_mgr,
+    )
+    out = attn.sparse_attn_predict(
+        torch.zeros((1, 4)),
+        meta,
+        True,
+        SimpleNamespace(indexer_intermediates=None),
+    )
+    assert torch.equal(out, gathered)
+    assert calls == [(True, [[0, 1]], None)]
