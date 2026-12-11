@@ -248,7 +248,10 @@ def _fp8_block_scale_small_m_tuned(input: torch.Tensor, weight: torch.Tensor,
     return hit
 
 
-def can_fuse_fp8_block_input(module: Linear, input: torch.Tensor) -> bool:
+def can_fuse_fp8_block_input(module: Linear,
+                             input: torch.Tensor,
+                             *,
+                             min_tokens: int = 1024) -> bool:
     """Whether a BF16 producer may supply packed UE8M0 input to this Linear.
 
     The caller must exclude active LoRA. Keep small-M and alternative backend
@@ -256,7 +259,7 @@ def can_fuse_fp8_block_input(module: Linear, input: torch.Tensor) -> bool:
     """
     if (is_torch_compiling() or not input.is_cuda
             or input.dtype != torch.bfloat16 or input.ndim != 2
-            or not input.is_contiguous() or input.shape[0] < 1024
+            or not input.is_contiguous() or input.shape[0] < min_tokens
             or input.shape[1] % 512 != 0 or torch.is_grad_enabled()
             or torch.cuda.is_current_stream_capturing()):
         return False
