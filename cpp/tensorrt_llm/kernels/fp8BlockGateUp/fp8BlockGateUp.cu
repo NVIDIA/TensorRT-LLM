@@ -1,0 +1,112 @@
+/*
+ * Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#include "3rdparty/deepgemm/sm100_fp8_fp4_gemm_1d1d.cuh"
+#include "fp8BlockGateUp.h"
+
+#include <cuda.h>
+#include <cuda_runtime.h>
+#include <stdexcept>
+#include <string>
+
+TRTLLM_NAMESPACE_BEGIN
+
+namespace kernels
+{
+namespace
+{
+void checkDriver(CUresult result)
+{
+    if (result != CUDA_SUCCESS)
+    {
+        char const* message = "unknown CUDA driver error";
+        cuGetErrorString(result, &message);
+        throw std::runtime_error(message);
+    }
+}
+
+void checkRuntime(cudaError_t result)
+{
+    if (result != cudaSuccess)
+    {
+        throw std::runtime_error(cudaGetErrorString(result));
+    }
+}
+
+void encodeMap(cute::TmaDescriptor& output, void const* pointer, CUtensorMapDataType type, uint64_t inner,
+    uint64_t outer, uint64_t stride, uint32_t boxInner, uint32_t boxOuter, CUtensorMapSwizzle swizzle)
+{
+    uint64_t const dimensions[2] = {inner, outer};
+    uint64_t const strides[1] = {stride};
+    uint32_t const box[2] = {boxInner, boxOuter};
+    uint32_t const elementStrides[2] = {1, 1};
+    checkDriver(cuTensorMapEncodeTiled(&output, type, 2, const_cast<void*>(pointer), dimensions, strides, box,
+        elementStrides, CU_TENSOR_MAP_INTERLEAVE_NONE, swizzle, CU_TENSOR_MAP_L2_PROMOTION_NONE,
+        CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE));
+}
+} // namespace
+
+void invokeFp8BlockGateUp(void const* input, void const* weight, uint32_t const* inputScale,
+    uint32_t const* weightScale, void* output, uint32_t* outputScale, uint32_t rows, uint32_t scaleLeadingDimension,
+    cudaStream_t stream)
+{
+    using namespace deep_gemm;
+    using Epilogue = epilogue::transform::EpilogueIdentity;
+    auto kernel = sm103_fp8_block_gate_up_swiglu_impl<cute::UMMA::Major::K, cute::UMMA::Major::K, 128, 128, 128, 0,
+        34816, 5120, 128, 256, 128, 1, 128, 128, 128, 5, 2, 128, 128, 2, false, 148, false, true, GemmType::Normal,
+        false, cutlass::float_e4m3_t, cutlass::float_e4m3_t, cutlass::bfloat16_t, Epilogue>;
+    constexpr uint32_t kN = 34816;
+    constexpr uint32_t kK = 5120;
+    constexpr uint32_t kSharedMemory = 223232;
+    int device = 0;
+    checkRuntime(cudaGetDevice(&device));
+    static thread_local int configuredDevice = -1;
+    if (configuredDevice != device)
+    {
+        checkRuntime(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kSharedMemory));
+        configuredDevice = device;
+    }
+    cute::TmaDescriptor a{}, b{}, sfa{}, sfb{}, result{};
+    uint32_t const inputLd = (rows + 3) / 4 * 4;
+    encodeMap(a, input, CU_TENSOR_MAP_DATA_TYPE_UINT8, kK, rows, kK, 128, 128, CU_TENSOR_MAP_SWIZZLE_128B);
+    encodeMap(b, weight, CU_TENSOR_MAP_DATA_TYPE_UINT8, kK, kN, kK, 128, 128, CU_TENSOR_MAP_SWIZZLE_128B);
+    encodeMap(sfa, inputScale, CU_TENSOR_MAP_DATA_TYPE_UINT32, inputLd, 10, uint64_t(inputLd) * 4, 128, 1,
+        CU_TENSOR_MAP_SWIZZLE_NONE);
+    encodeMap(
+        sfb, weightScale, CU_TENSOR_MAP_DATA_TYPE_UINT32, kN, 10, uint64_t(kN) * 4, 256, 1, CU_TENSOR_MAP_SWIZZLE_NONE);
+    encodeMap(
+        result, output, CU_TENSOR_MAP_DATA_TYPE_UINT8, kN / 2, rows, kN / 2, 128, 128, CU_TENSOR_MAP_SWIZZLE_128B);
+    Epilogue epilogue{};
+    epilogue.sfd = outputScale;
+    epilogue.sfd_stride = scaleLeadingDimension;
+    epilogue.shape_m = rows;
+    epilogue.shape_n = kN / 2;
+    cudaLaunchAttribute attribute{};
+    attribute.id = cudaLaunchAttributeClusterDimension;
+    attribute.val.clusterDim = {2, 1, 1};
+    cudaLaunchConfig_t config{};
+    config.gridDim = {148, 1, 1};
+    config.blockDim = {256, 1, 1};
+    config.dynamicSmemBytes = kSharedMemory;
+    config.stream = stream;
+    config.attrs = &attribute;
+    config.numAttrs = 1;
+    checkRuntime(cudaLaunchKernelEx(&config, kernel, static_cast<int*>(nullptr), (rows + 255) / 256 * 256, kN, kK, rows,
+        static_cast<uint8_t*>(output), outputScale, scaleLeadingDimension, epilogue, a, b, sfa, sfb, result));
+}
+} // namespace kernels
+
+TRTLLM_NAMESPACE_END
