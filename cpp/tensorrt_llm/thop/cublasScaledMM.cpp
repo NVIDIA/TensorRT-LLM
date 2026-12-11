@@ -423,6 +423,7 @@ void cublaslt_fp8_epilogue_gemm(Tensor& out, Tensor const& a, Tensor const& b, T
     if (!hasAlgo)
     {
         static std::mutex algoMutex;
+
         // The first valid heuristic per problem (absent when none fits the workspace), with an LRU order.
         struct AlgoEntry
         {

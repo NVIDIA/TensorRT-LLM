@@ -80,8 +80,8 @@ std::tuple<torch::Tensor, torch::Tensor> fused_residual_norm_quant(torch::Tensor
     TORCH_CHECK(x.dim() >= 1 && x.size(-1) > 0, "fused_residual_norm_quant: x must have a non-empty last dimension");
     int64_t const hidden = x.size(-1);
     int64_t const rows = x.numel() / hidden;
-    TORCH_CHECK(hidden <= std::numeric_limits<int>::max()
-            && tk::residualNormQuantSupportsHidden(static_cast<int>(hidden)),
+    TORCH_CHECK(
+        hidden <= std::numeric_limits<int>::max() && tk::residualNormQuantSupportsHidden(static_cast<int>(hidden)),
         "fused_residual_norm_quant: unsupported hidden size ", hidden);
     TORCH_CHECK(rows_per_batch > 0 && rows % rows_per_batch == 0, "rows_per_batch (", rows_per_batch,
         ") must evenly divide the rows (", rows, ")");
