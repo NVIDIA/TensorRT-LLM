@@ -2689,7 +2689,8 @@ class KVCacheV2Scheduler(RequestScheduler):
         # gets no transfer and no paired-reuse path here.
         try:
             prepared = self.kv_cache_manager.prepare_disagg_gen_init(req)
-            if not prepared and self.kv_cache_manager.flush_deferred_closes():
+            flush = getattr(self.kv_cache_manager, "flush_deferred_closes", None)
+            if not prepared and flush is not None and flush():
                 self._reclaimed_pages = True
                 prepared = self.kv_cache_manager.prepare_disagg_gen_init(req)
         except RemoteMemError as error:

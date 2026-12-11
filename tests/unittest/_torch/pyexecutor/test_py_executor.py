@@ -6079,11 +6079,11 @@ class TestPendingTransferResponseFlush:
         executor._stage_begin = Mock()
         executor._stage_mark = Mock()
         executor._stage_end = Mock()
-        executor._kv_connector_moves_kv = False
         executor.enable_early_first_token_response = False
         executor.gather_all_responses = False
         executor.iter_counter = 0
         executor.disagg = Mock()
+        executor.disagg.handle_errors_synced.return_value = False
         executor.active_requests = [
             types.SimpleNamespace(py_request_id=7, state=LlmRequestState.DISAGG_GENERATION_INIT)
         ]
