@@ -693,6 +693,44 @@ def _kda_heads_mismatch(text, mapping) -> Optional[str]:
     return None
 
 
+def _pp_capture_layers_mismatch(spec_config, text_config, mapping) -> Optional[str]:
+    """Why a PP>1 partition leaves speculative capture layers outside the last PP stage, or None."""
+    if mapping.pp_size <= 1:
+        return None
+    target_layer_ids = getattr(spec_config, "target_layer_ids", None)
+    if not target_layer_ids:
+        raw = dspark_checkpoint_config(getattr(spec_config, "speculative_model", None))
+        if raw is not None:
+            aux = raw.get("aux_hidden_state_layer_ids")
+            if isinstance(aux, list) and aux and all(type(lid) is int and lid >= 1 for lid in aux):
+                target_layer_ids = [lid - 1 for lid in aux]
+            else:
+                target_layer_ids = (raw.get("dflash_config") or {}).get(
+                    "target_layer_ids"
+                ) or raw.get("dspark_target_layer_ids")
+    if not target_layer_ids:
+        return None
+    num_layers = int(getattr(text_config, "num_hidden_layers", 0) or 0)
+    if num_layers <= 0:
+        return None
+    if mapping.pp_partition is not None:
+        if len(mapping.pp_partition) != mapping.pp_size or sum(mapping.pp_partition) != num_layers:
+            return None
+        last_stage_start = sum(mapping.pp_partition[:-1])
+    else:
+        rem = num_layers % mapping.pp_size
+        base = num_layers // mapping.pp_size
+        last_stage_start = (mapping.pp_size - 1) * base + min(mapping.pp_size - 1, rem)
+    missing = sorted(int(lid) for lid in target_layer_ids if int(lid) < last_stage_start)
+    if missing:
+        return (
+            f"PP{mapping.pp_size} partition places the last stage starting at layer {last_stage_start}, "
+            f"leaving speculative capture layer(s) {missing} on earlier PP stages; choose a partition "
+            f"whose last stage starts at or before layer {min(missing)}"
+        )
+    return None
+
+
 def _draft_cache_mismatch(
     llm_args: TorchLlmArgs, mapping, unified_always: bool = False
 ) -> Optional[str]:
@@ -1901,6 +1939,10 @@ def route(
                         "verify it against; turn use_rejection_sampling off (sampled requests verify by exact match)"
                     )
         elif (mismatch := _draft_heads_mismatch(spec_config, model_config.mapping)) is not None:
+            raise NoTarget(mismatch)
+        if (
+            mismatch := _pp_capture_layers_mismatch(spec_config, text, model_config.mapping)
+        ) is not None:
             raise NoTarget(mismatch)
         if (mismatch := _draft_cache_mismatch(llm_args, model_config.mapping)) is not None:
             raise NoTarget(mismatch)

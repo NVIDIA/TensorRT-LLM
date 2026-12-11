@@ -7,6 +7,7 @@ import os
 from contextlib import ExitStack
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import numpy as np
 import pytest
@@ -15,6 +16,11 @@ import torch.distributed as dist
 from torch import nn
 
 from tensorrt_llm.mapping import Mapping
+
+__extra_import_path__ = [".."]
+from _k31_utils import pickle_by_value, run_per_rank  # noqa: E402 — needs the path declared above
+
+pickle_by_value(__name__)
 
 
 @pytest.mark.cpu_only
@@ -694,18 +700,191 @@ def test_pp_attn_res_persistent_x_mx_opwrapper_and_misaligned_fallback(num_adden
     )
 
 
-@pytest.fixture(scope="module")
-def pp_mapping():
+@pytest.mark.cpu_only
+def test_pp_draft_owner_filter_installed_when_overlap_disabled(monkeypatch):
+    """Single-writer draft KV filter must stay active even when TRTLLM_K31_PP_PIPELINE_OVERLAP=0."""
+    from tensorrt_llm._torch.disaggregation.native.peer import PeerRegistrar
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kimi_k31_pro_nvfp4__sm_103__dep.ops.common import (
+        pp_runtime,
+    )
+
+    orig_should_send = PeerRegistrar.should_send_pool
+    orig_patched = getattr(PeerRegistrar, "_k31_pp_draft_owner_patched", False)
+    try:
+        if orig_patched:
+            monkeypatch.setattr(PeerRegistrar, "_k31_pp_draft_owner_patched", False)
+            monkeypatch.setattr(PeerRegistrar, "should_send_pool", lambda self, *a, **kw: True)
+        monkeypatch.setenv("TRTLLM_K31_PP_PIPELINE_OVERLAP", "0")
+        monkeypatch.setenv("TRTLLM_K31_PP_COMPACT_DRAFT", "0")
+        pp_runtime.install_pp_disagg_pipeline_overlap_hooks()
+        assert getattr(PeerRegistrar, "_k31_pp_draft_owner_patched", False)
+
+        # Target layers 0..92 (PP2: 47 + 46 = 93); draft layers 93..97 in layer_group 1.
+        target_lg = SimpleNamespace(local_layers=[SimpleNamespace(global_layer_id=0)])
+        draft_lg = SimpleNamespace(
+            local_layers=[SimpleNamespace(global_layer_id=93 + i) for i in range(5)]
+        )
+        ext = SimpleNamespace(page_table=SimpleNamespace(layer_groups=[target_lg, draft_lg]))
+
+        stage0 = SimpleNamespace(
+            _ri=SimpleNamespace(
+                pp_size=2, pp_rank=0, num_draft_layers=5, layer_num_per_pp=(47, 46)
+            ),
+            _self_ext_cache=ext,
+        )
+        stage1 = SimpleNamespace(
+            _ri=SimpleNamespace(
+                pp_size=2, pp_rank=1, num_draft_layers=5, layer_num_per_pp=(47, 46)
+            ),
+            _self_ext_cache=ext,
+        )
+        assert PeerRegistrar.should_send_pool(stage0, None, None, 1, 0) is False
+        assert PeerRegistrar.should_send_pool(stage0, None, None, 0, 0) is True
+        assert PeerRegistrar.should_send_pool(stage1, None, None, 1, 0) is True
+    finally:
+        PeerRegistrar.should_send_pool = orig_should_send
+        PeerRegistrar._k31_pp_draft_owner_patched = orig_patched
+
+
+@pytest.mark.cpu_only
+def test_pp_continuation_terminal_failure_is_not_dropped(monkeypatch):
+    """A page-holding context request that cannot grow its next chunk must reach orig_fail_sched."""
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kimi_k31_pro_nvfp4__sm_103__dep.ops.common import (
+        pp_runtime,
+    )
+    from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
+    from tensorrt_llm._torch.pyexecutor.scheduler.scheduler import ScheduledRequests
+
+    monkeypatch.setenv("TRTLLM_DISAGG_ROLE", "context")
+    monkeypatch.setenv("TRTLLM_K31_PP_PIPELINE_OVERLAP", "1")
+    pp_runtime.install_pp_disagg_pipeline_overlap_hooks()
+
+    req = SimpleNamespace(
+        request_id=77,
+        py_request_id=77,
+        is_first_context_chunk=False,
+        context_current_position=4096,
+        context_chunk_size=4096,
+    )
+    # Two-stage executor simulation: Stage 0 nominates `req` in failed_requests after chunk 1
+    # succeeded and chunk 2 could not allocate with no transfers outstanding.
+    agreed_errors: list[tuple[int, str, list[int]]] = []
+    mailboxes: list[tuple[list[int], bool]] = []
+
+    class _StageDist:
+        def __init__(self, pp_rank: int):
+            self.pp_rank = pp_rank
+            self.pp_size = 2
+            self.tp_size = 1
+            self.cp_size = 1
+            self.rank = pp_rank
+            self.is_first_pp_rank = pp_rank == 0
+
+        def pp_allgather(self, vote):
+            mailboxes.append(vote)
+            return list(mailboxes)
+
+    def _make_exec(pp_rank: int):
+        return SimpleNamespace(
+            _is_kv_manager_v2=True,
+            dist=_StageDist(pp_rank),
+            enable_attention_dp=True,
+            scheduler=SimpleNamespace(),
+            iter_counter=1,
+            active_requests=[req],
+            _pending_scheduler_failures=set(),
+            _scheduler_failure_sync_tick=63,
+            _scheduler_progress_since_vote=False,
+            _scheduler_stall_rounds=0,
+            _handle_errors=lambda msg, *, requests, charge_budget: agreed_errors.append(
+                (pp_rank, msg, [r.py_request_id for r in requests])
+            ),
+        )
+
+    exec0 = _make_exec(0)
+    exec1 = _make_exec(1)
+
+    # Healthy empty-failure passes must skip the 64-tick blocking pp_allgather drain.
+    healthy0 = ScheduledRequests()
+    healthy0._k31_async_claims = True
+    healthy1 = ScheduledRequests()
+    healthy1._k31_async_claims = True
+    PyExecutor._fail_scheduler_requests(exec0, healthy0)
+    PyExecutor._fail_scheduler_requests(exec1, healthy1)
+    assert not mailboxes and exec0._scheduler_failure_sync_tick == 63
+    assert exec1._scheduler_failure_sync_tick == 63
+
+    # Once Stage 0 nominates a stalled continuation request, SerializableSchedulerOutput
+    # delivers that identical failed_requests list to all PP stages so every stage enters
+    # orig_fail_sched in lockstep and retires the request via `_handle_errors`.
+    batch0 = ScheduledRequests()
+    batch0.failed_requests = [req]
+    batch0._k31_async_claims = True
+    batch1 = ScheduledRequests()
+    batch1.failed_requests = [req]
+    batch1._k31_async_claims = True
+
+    PyExecutor._fail_scheduler_requests(exec0, batch0)
+    PyExecutor._fail_scheduler_requests(exec1, batch1)
+    assert [(rank, ids) for rank, _, ids in agreed_errors] == [(0, [77]), (1, [77])]
+
+
+@pytest.mark.cpu_only
+def test_pp_dspark_capture_layers_rejects_out_of_stage_partition():
+    """PP>1 partitions whose last stage omits any DSpark capture layer must be rejected upfront."""
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.routing import _pp_capture_layers_mismatch
+
+    text = SimpleNamespace(num_hidden_layers=93)
+    spec = SimpleNamespace(target_layer_ids=[75, 79, 83, 87, 91])
+
+    # [26, 26, 26, 15] puts last stage at layer 78..92 -> capture layer 75 is missing.
+    bad = Mapping(
+        world_size=32,
+        rank=0,
+        tp_size=8,
+        pp_size=4,
+        moe_ep_size=8,
+        moe_tp_size=1,
+        enable_attention_dp=True,
+        pp_partition=[26, 26, 26, 15],
+    )
+    msg = _pp_capture_layers_mismatch(spec, text, bad)
+    assert msg is not None and "78" in msg and "75" in msg
+
+    # [24, 24, 24, 21] puts last stage at layer 72..92 -> all 5 capture layers are covered.
+    good = Mapping(
+        world_size=32,
+        rank=0,
+        tp_size=8,
+        pp_size=4,
+        moe_ep_size=8,
+        moe_tp_size=1,
+        enable_attention_dp=True,
+        pp_partition=[24, 24, 24, 21],
+    )
+    assert _pp_capture_layers_mismatch(spec, text, good) is None
+
+    # Default even split of 93 across PP4 is [24, 23, 23, 23] -> last stage starts at 70.
+    default_pp4 = Mapping(
+        world_size=32,
+        rank=0,
+        tp_size=8,
+        pp_size=4,
+        moe_ep_size=8,
+        moe_tp_size=1,
+        enable_attention_dp=True,
+    )
+    assert _pp_capture_layers_mismatch(spec, text, default_pp4) is None
+
+
+def _init_pp4_rank() -> Mapping:
     from mpi4py import MPI
 
     from tensorrt_llm._torch.distributed.initialization import ensure_cutedsl_torch_distributed
 
     world = MPI.COMM_WORLD
-    if world.size != 4 or torch.cuda.device_count() < 4:
-        pytest.skip("requires four MPI ranks on one four-GPU GB300 node")
+    assert world.size == 4, f"expected 4 MPI ranks, got {world.size}"
     torch.cuda.set_device(world.rank)
-    if torch.cuda.get_device_capability() != (10, 3):
-        pytest.skip("requires SM103")
     ensure_cutedsl_torch_distributed(4)
     return Mapping(
         world_size=4,
@@ -730,18 +909,16 @@ class _MoE(nn.Module):
         return x * 0.75, x.roll(-1, dims=-1) * 0.125
 
 
-@pytest.mark.gpu4
-@pytest.mark.parametrize("spill", [False, True])
 @torch.inference_mode()
-def test_pp2_attn_res_matches_single_stage(pp_mapping, monkeypatch, spill):
+def _rank_pp2_attn_res(spill: bool) -> dict:
     from tensorrt_llm._torch.distributed import communicator
     from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kimi_k31_pro_nvfp4__sm_103__dep import (
         modeling,
     )
     from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph import enable_breakable_cuda_graph
 
-    # Exercise the production decoder residual, output destination, text-model forward
-    # and NCCL send. Only the attention and expert computations are synthetic.
+    pp_mapping = _init_pp4_rank()
+
     def init_layer(layer, model_config, cfg, layer_idx, aux_stream_dict, *, owns_moe=True):
         nn.Module.__init__(layer)
         layer.layer_idx = layer_idx
@@ -762,87 +939,111 @@ def test_pp2_attn_res_matches_single_stage(pp_mapping, monkeypatch, spill):
             proj.weight.fill_((layer_idx + 1) / 128)
             setattr(layer, name, proj)
 
-    monkeypatch.setattr(modeling.K31Nvfp4DecoderLayer, "__init__", init_layer)
-    monkeypatch.setattr(modeling, "K31Nvfp4MoE", lambda *args: _MoE())
-    monkeypatch.setenv("TRTLLM_DISAGG_ROLE", "context")
-    monkeypatch.setenv("TRTLLM_K31_PP_MOE_SPILL", "2" if spill else "0")
-    model_cfg = SimpleNamespace(
-        torch_dtype=torch.bfloat16,
-        hidden_size=128,
-        num_hidden_layers=6,
-        attn_res_block_size=12 if spill else 2,
-        num_experts=16,
-        first_k_dense_replace=1,
-        rms_norm_eps=1e-6,
-        vocab_size=4,
-    )
-    single = Mapping(
-        world_size=2, rank=pp_mapping.tp_rank, tp_size=2, moe_ep_size=2, enable_attention_dp=True
-    )
-    with torch.device("cuda"):
-        reference, local = [
-            modeling.K31Nvfp4TextModel(SimpleNamespace(mapping=m, pretrained_config=model_cfg))
-            for m in (single, pp_mapping)
-        ]
-    reference.output_attn_res_proj.weight.fill_(0.125)
-    if pp_mapping.is_last_pp_rank():
-        local.output_attn_res_proj.weight.fill_(0.125)
-    communicator.init_pp_comm(pp_mapping)
-    generator = torch.Generator(device="cuda").manual_seed(911 + pp_mapping.tp_rank)
-    held = None
-    sent = []
-    send = local._pp_send
-
-    def observe_send(packet, buf):
-        assert packet.is_contiguous() and packet.shape[0] == 3
-        assert packet.data_ptr() == buf.data.data_ptr()
-        sent.append(packet.data_ptr())
-        send(packet, buf)
-
-    monkeypatch.setattr(local, "_pp_send", observe_send)
-    correct = []
-    for rows in (19, 7, 23, 7, 19):
-        x = torch.randn((rows, 128), device="cuda", dtype=torch.bfloat16, generator=generator)
-        expected = reference(None, inputs_embeds=x)
-        got = local(None, inputs_embeds=x)
+    with ExitStack() as stack:
+        stack.enter_context(patch.object(modeling.K31Nvfp4DecoderLayer, "__init__", init_layer))
+        stack.enter_context(patch.object(modeling, "K31Nvfp4MoE", lambda *args: _MoE()))
+        stack.enter_context(
+            patch.dict(
+                os.environ,
+                {
+                    "TRTLLM_DISAGG_ROLE": "context",
+                    "TRTLLM_K31_PP_MOE_SPILL": "2" if spill else "0",
+                },
+            )
+        )
+        model_cfg = SimpleNamespace(
+            torch_dtype=torch.bfloat16,
+            hidden_size=128,
+            num_hidden_layers=6,
+            attn_res_block_size=12 if spill else 2,
+            num_experts=16,
+            first_k_dense_replace=1,
+            rms_norm_eps=1e-6,
+            vocab_size=4,
+        )
+        single = Mapping(
+            world_size=2,
+            rank=pp_mapping.tp_rank,
+            tp_size=2,
+            moe_ep_size=2,
+            enable_attention_dp=True,
+        )
+        with torch.device("cuda"):
+            reference, local = [
+                modeling.K31Nvfp4TextModel(SimpleNamespace(mapping=m, pretrained_config=model_cfg))
+                for m in (single, pp_mapping)
+            ]
+        reference.output_attn_res_proj.weight.fill_(0.125)
         if pp_mapping.is_last_pp_rank():
-            correct.append(torch.eq(got.view(torch.int16), expected.view(torch.int16)).all())
-        else:
-            assert got.data_ptr() == sent[-1]
-            if held is None:
-                held = got[1:]
-                saved = held.clone()
-        del got
-    if sent:
-        assert sent[0] != sent[-1] and sent[-3:] == [sent[-1]] * 3
-    if held is not None:
-        correct.append(torch.eq(held.view(torch.int16), saved.view(torch.int16)).all())
-    # Each capture retains its own packet. Change the data and interleave an eager
-    # forward between replays to exercise both send streams on the same communicator.
-    monkeypatch.setattr(local, "_pp_send", send)
-    graph_inputs = x.clone()
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        captured = local(None, inputs_embeds=graph_inputs)
-    for _ in range(2):
-        graph_inputs.normal_(generator=generator)
-        expected = reference(None, inputs_embeds=graph_inputs)
-        graph.replay()
+            local.output_attn_res_proj.weight.fill_(0.125)
+        communicator.init_pp_comm(pp_mapping)
+        generator = torch.Generator(device="cuda").manual_seed(911 + pp_mapping.tp_rank)
+        held = None
+        sent = []
+        send = local._pp_send
+
+        def observe_send(packet, buf):
+            assert packet.is_contiguous() and packet.shape[0] == 3
+            assert packet.data_ptr() == buf.data.data_ptr()
+            sent.append(packet.data_ptr())
+            send(packet, buf)
+
+        stack.enter_context(patch.object(local, "_pp_send", observe_send))
+        correct = []
+        for rows in (19, 7, 23, 7, 19):
+            x = torch.randn((rows, 128), device="cuda", dtype=torch.bfloat16, generator=generator)
+            expected = reference(None, inputs_embeds=x)
+            got = local(None, inputs_embeds=x)
+            if pp_mapping.is_last_pp_rank():
+                correct.append(torch.eq(got.view(torch.int16), expected.view(torch.int16)).all())
+            else:
+                assert got.data_ptr() == sent[-1]
+                if held is None:
+                    held = got[1:]
+                    saved = held.clone()
+            del got
+        if sent:
+            assert sent[0] != sent[-1] and sent[-3:] == [sent[-1]] * 3
+        if held is not None:
+            correct.append(torch.eq(held.view(torch.int16), saved.view(torch.int16)).all())
+        stack.enter_context(patch.object(local, "_pp_send", send))
+        graph_inputs = x.clone()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            captured = local(None, inputs_embeds=graph_inputs)
+        for _ in range(2):
+            graph_inputs.normal_(generator=generator)
+            expected = reference(None, inputs_embeds=graph_inputs)
+            graph.replay()
+            if pp_mapping.is_last_pp_rank():
+                correct.append(
+                    torch.eq(captured.view(torch.int16), expected.view(torch.int16)).all()
+                )
+            local(None, inputs_embeds=x)
+        with enable_breakable_cuda_graph():
+            at_break = local(None, inputs_embeds=graph_inputs)
         if pp_mapping.is_last_pp_rank():
-            correct.append(torch.eq(captured.view(torch.int16), expected.view(torch.int16)).all())
-        local(None, inputs_embeds=x)
-    with enable_breakable_cuda_graph():
-        at_break = local(None, inputs_embeds=graph_inputs)
-    if pp_mapping.is_last_pp_rank():
-        correct.append(torch.eq(at_break.view(torch.int16), expected.view(torch.int16)).all())
-    flag = torch.stack(correct).all().int()
-    dist.all_reduce(flag, op=dist.ReduceOp.MIN)
-    assert flag.item() == 1
+            correct.append(torch.eq(at_break.view(torch.int16), expected.view(torch.int16)).all())
+        flag = torch.stack(correct).all().int()
+        dist.all_reduce(flag, op=dist.ReduceOp.MIN)
+        assert flag.item() == 1
+        return {"rank": pp_mapping.rank, "ok": True}
 
 
 @pytest.mark.gpu4
+@pytest.mark.threadleak(enabled=False)
+@pytest.mark.skipif(torch.cuda.device_count() < 4, reason="requires four GPUs on one GB300 node")
+@pytest.mark.parametrize("mpi_pool_executor", [4], indirect=True)
+@pytest.mark.parametrize("spill", [False, True])
+def test_pp2_attn_res_matches_single_stage(mpi_pool_executor, spill):
+    if torch.cuda.get_device_capability() != (10, 3):
+        pytest.skip("requires SM103")
+    results = run_per_rank(mpi_pool_executor, _rank_pp2_attn_res, spill, world=4)
+    assert all(r["ok"] for r in results)
+
+
 @torch.no_grad()
-def test_pp2_megamoe_online_subgroups(pp_mapping, monkeypatch):
+def _rank_pp2_megamoe_online_subgroups(checkpoint_str: str) -> dict:
     from mpi4py import MPI
     from safetensors import safe_open
 
@@ -862,12 +1063,10 @@ def test_pp2_megamoe_online_subgroups(pp_mapping, monkeypatch):
     )
     from tensorrt_llm.llmapi.llm_args import MoeLoadBalancerConfig
 
-    checkpoint = Path(os.environ.get("LLM_MODELS_ROOT", "")) / "Kimi-K3.1-Pro-NVFP4"
-    if not (checkpoint / "model.safetensors.index.json").is_file():
-        pytest.skip("set LLM_MODELS_ROOT to the directory containing the official NVFP4 export")
+    p = _init_pp4_rank()
+    checkpoint = Path(checkpoint_str)
     index = json.loads((checkpoint / "model.safetensors.index.json").read_text())["weight_map"]
     cfg = json.loads((checkpoint / "config.json").read_text())["text_config"]
-    p = pp_mapping
     device = torch.device("cuda", p.rank)
     config = MoeLoadBalancerConfig(num_slots=900, layer_updates_per_iter=1)
     config.setup(p.moe_ep_rank, 2)
@@ -909,8 +1108,6 @@ def test_pp2_megamoe_online_subgroups(pp_mapping, monkeypatch):
         assert dist.get_process_group_ranks(ws.group) == p.moe_ep_group
         assert len(ws.buckets[0].symm_handle.buffer_ptrs) == 2
 
-        # Each single-stage EP2 reference owns 448 distinct experts. The online
-        # initial map adds two replicas after this prefix on each rank.
         assert experts.initial_local_expert_ids[:448] == list(
             range(448 * p.moe_ep_rank, 448 * (p.moe_ep_rank + 1))
         )
@@ -944,8 +1141,6 @@ def test_pp2_megamoe_online_subgroups(pp_mapping, monkeypatch):
         expected = kernel.run_bucket(ref, bucket, *weights, {}, rows).clone()
         assert torch.isfinite(expected).all() and expected.abs().any()
 
-        # Turn an accidental WORLD fence into a local assertion before ranks with
-        # different layer counts could deadlock. The real NCCL barrier still runs.
         barrier = dist.barrier
         fenced = []
 
@@ -954,8 +1149,7 @@ def test_pp2_megamoe_online_subgroups(pp_mapping, monkeypatch):
             fenced.append(group)
             return barrier(group=group)
 
-        with monkeypatch.context() as patch:
-            patch.setattr(dist, "barrier", stage_barrier)
+        with patch.object(dist, "barrier", stage_barrier):
             with MoeLoadBalancerIterContext(manager, True, False):
                 got = experts(x, logits, [rows, rows])
         assert fenced and torch.equal(got.view(torch.int16), expected.view(torch.int16))
@@ -965,3 +1159,21 @@ def test_pp2_megamoe_online_subgroups(pp_mapping, monkeypatch):
                 got = experts(x, logits, [rows, rows])
             assert torch.equal(got.view(torch.int16), expected.view(torch.int16))
         assert not torch.equal(ws.buckets[0].topk_idx, before)
+        MPI.COMM_WORLD.Barrier()
+        return {"rank": p.rank, "ok": True}
+
+
+@pytest.mark.gpu4
+@pytest.mark.threadleak(enabled=False)
+@pytest.mark.skipif(torch.cuda.device_count() < 4, reason="requires four GPUs on one GB300 node")
+@pytest.mark.parametrize("mpi_pool_executor", [4], indirect=True)
+def test_pp2_megamoe_online_subgroups(mpi_pool_executor):
+    if torch.cuda.get_device_capability() != (10, 3):
+        pytest.skip("requires SM103")
+    checkpoint = Path(os.environ.get("LLM_MODELS_ROOT", "")) / "Kimi-K3.1-Pro-NVFP4"
+    if not (checkpoint / "model.safetensors.index.json").is_file():
+        pytest.skip("set LLM_MODELS_ROOT to the directory containing the official NVFP4 export")
+    results = run_per_rank(
+        mpi_pool_executor, _rank_pp2_megamoe_online_subgroups, str(checkpoint), world=4
+    )
+    assert all(r["ok"] for r in results)

@@ -608,13 +608,31 @@ def test_dspark_dep_rank_gpu_budget(monkeypatch):
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
 @pytest.mark.timeout(240)
 @pytest.mark.parametrize(
-    "ctx_tp,ctx_pp,gen_tp,kv_dtype,dspark",
-    [(2, 1, 4, "fp8", False), (2, 1, 2, "fp8", True), (1, 2, 2, "fp8", True)],
-    ids=["tep2_to_dep4-fp8_latent", "tep2_to_dep2-dspark_gqa", "pp2_to_dep2-dspark_owner"],
+    "ctx_tp,ctx_pp,gen_tp,kv_dtype,dspark,compact_draft",
+    [
+        (2, 1, 4, "fp8", False, True),
+        (2, 1, 2, "fp8", True, True),
+        (1, 2, 2, "fp8", True, True),
+        (1, 2, 2, "fp8", True, False),
+    ],
+    ids=[
+        "tep2_to_dep4-fp8_latent",
+        "tep2_to_dep2-dspark_gqa",
+        "pp2_to_dep2-dspark_owner",
+        "pp2_to_dep2-dspark_noncompact_optout",
+    ],
 )
 def test_tep_to_dep_transfer(
-    transfer_harness, monkeypatch, ctx_tp, ctx_pp, gen_tp, kv_dtype, dspark
+    transfer_harness, monkeypatch, ctx_tp, ctx_pp, gen_tp, kv_dtype, dspark, compact_draft
 ):
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kimi_k31_pro_nvfp4__sm_103__dep.ops.common import (
+        pp_runtime,
+    )
+
+    if ctx_pp > 1 and not compact_draft:
+        monkeypatch.setenv("TRTLLM_K31_PP_PIPELINE_OVERLAP", "0")
+        monkeypatch.setenv("TRTLLM_K31_PP_COMPACT_DRAFT", "0")
+        pp_runtime.install_pp_disagg_pipeline_overlap_hooks()
     harness = transfer_harness
     ctx_world = ctx_tp * ctx_pp
     indexer = "fp8" if ctx_pp > 1 else None
@@ -627,7 +645,7 @@ def test_tep_to_dep_transfer(
             dspark=dspark,
             pp=ctx_pp,
             indexer_k_dtype=indexer,
-            reservation_only=ctx_pp > 1 and rank // ctx_tp != ctx_pp - 1,
+            reservation_only=compact_draft and ctx_pp > 1 and rank // ctx_tp != ctx_pp - 1,
         )
         for rank in range(ctx_world)
     ]
@@ -673,6 +691,14 @@ def test_tep_to_dep_transfer(
         for rank, manager in enumerate(ctx_managers):
             for request in requests:
                 _fill_context(manager, request, ctx_tp, rank % ctx_tp, truth)
+                if ctx_pp > 1 and not compact_draft and rank // ctx_tp != ctx_pp - 1:
+                    # Non-owner PP stages never populate draft KV bytes; poison them so
+                    # any stray send from stage 0 would corrupt GEN and fail verification.
+                    for region in _regions(
+                        manager, request.ctx.py_request_id, request.idx, request.num_blocks
+                    ):
+                        if region.key[1] == "draft":
+                            _bytes(region.view).fill_(0x5A)
         gen_regions = {
             r.idx: _regions(gen_managers[r.owner], r.gen.py_request_id, r.idx, r.num_blocks)
             for r in requests

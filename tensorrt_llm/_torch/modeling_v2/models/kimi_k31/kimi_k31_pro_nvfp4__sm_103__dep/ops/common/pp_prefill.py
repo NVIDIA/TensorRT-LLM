@@ -409,6 +409,15 @@ def run_pp_backbone(
         else None
     )
     local_indices = text_model._pp_layer_indices
+    if is_last and capture_set:
+        first_local = local_indices[0]
+        missing = sorted(lid for lid in capture_set if lid < first_local)
+        if missing:
+            raise ValueError(
+                f"PP last stage starts at layer {first_local}, which cannot capture "
+                f"speculative hidden states for earlier layer(s) {missing}; adjust "
+                "pp_partition so the last PP stage covers every capture layer."
+            )
     if text_model._pp_spill_in:
         moe = text_model.layers[local_indices[0] - 1].block_sparse_moe
         routed, shared = moe(

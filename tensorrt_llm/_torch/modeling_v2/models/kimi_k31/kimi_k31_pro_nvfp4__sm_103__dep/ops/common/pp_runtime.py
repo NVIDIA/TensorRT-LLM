@@ -544,6 +544,53 @@ def install_pp_disagg_pipeline_overlap_hooks() -> None:
        role, enforce fail-fast Stage-0 V2 schedule following with reuse-depth capping, synchronize
        in-flight H2D input copies before host page-table mutations, and fast-path error votes.
     """
+    # Single-writer draft KV ownership is a correctness invariant under PP>1
+    # unified standalone draft KV: every stage hosts the draft lifecycle for
+    # aligned prefix reuse, but only the last PP stage populates valid draft KV
+    # bytes. Install this sender filter unconditionally even when overlap hooks
+    # are disabled (`TRTLLM_K31_PP_PIPELINE_OVERLAP=0`).
+    try:
+        from tensorrt_llm._torch.disaggregation.native.peer import PeerRegistrar
+    except Exception:
+        PeerRegistrar = None
+    if PeerRegistrar is not None and not getattr(
+        PeerRegistrar, "_k31_pp_draft_owner_patched", False
+    ):
+        orig_should_send_pool = PeerRegistrar.should_send_pool
+
+        def _k31_should_send_pool(
+            self,
+            peer_overlap,
+            peer_rank_info,
+            layer_group_id: int,
+            pool_idx: int,
+        ) -> bool:
+            ri = getattr(self, "_ri", None)
+            if (
+                ri is not None
+                and getattr(ri, "pp_size", 1) > 1
+                and getattr(ri, "pp_rank", 0) != ri.pp_size - 1
+                and getattr(ri, "num_draft_layers", 0) > 0
+            ):
+                ext = getattr(self, "_self_ext_cache", None)
+                pt = getattr(ext, "page_table", None) if ext is not None else None
+                if pt is not None and layer_group_id < len(pt.layer_groups):
+                    lg = pt.layer_groups[layer_group_id]
+                    total_target = sum(getattr(ri, "layer_num_per_pp", ()) or ())
+                    if (
+                        total_target > 0
+                        and lg.local_layers
+                        and all(ll.global_layer_id >= total_target for ll in lg.local_layers)
+                    ):
+                        return False
+            return orig_should_send_pool(
+                self, peer_overlap, peer_rank_info, layer_group_id, pool_idx
+            )
+
+        PeerRegistrar.should_send_pool = _k31_should_send_pool
+        PeerRegistrar._k31_pp_draft_owner_patched = True
+        logger.info("Kimi K3.1 PP hook: restricted unified draft KV sends to the last PP stage")
+
     if os.environ.get("TRTLLM_K31_PP_PIPELINE_OVERLAP", "1").strip().lower() in (
         "0",
         "false",
@@ -605,54 +652,6 @@ def install_pp_disagg_pipeline_overlap_hooks() -> None:
             "Kimi K3.1 PP4 overlap hook: bypassed per-iter pp_allgather in "
             "KvCacheTransceiverV2.check_context_transfer_status (DisaggPPTerminationHandler "
             "owns cross-PP retirement)"
-        )
-
-    try:
-        from tensorrt_llm._torch.disaggregation.native.peer import PeerRegistrar
-    except Exception:
-        PeerRegistrar = None
-    if PeerRegistrar is not None and not getattr(
-        PeerRegistrar, "_k31_pp_draft_owner_patched", False
-    ):
-        orig_should_send_pool = PeerRegistrar.should_send_pool
-
-        def _k31_should_send_pool(
-            self,
-            peer_overlap,
-            peer_rank_info,
-            layer_group_id: int,
-            pool_idx: int,
-        ) -> bool:
-            ri = getattr(self, "_ri", None)
-            if (
-                ri is not None
-                and getattr(ri, "pp_size", 1) > 1
-                and getattr(ri, "pp_rank", 0) != ri.pp_size - 1
-                and getattr(ri, "num_draft_layers", 0) > 0
-            ):
-                # Under PP>1 unified standalone draft KV, every stage hosts the draft
-                # lifecycle for aligned prefix reuse, but only the last PP stage runs the
-                # drafter and populates valid draft KV bytes. Suppress sends from earlier
-                # stages so they never overwrite Stage pp-1's draft KV on the peer.
-                ext = getattr(self, "_self_ext_cache", None)
-                pt = getattr(ext, "page_table", None) if ext is not None else None
-                if pt is not None and layer_group_id < len(pt.layer_groups):
-                    lg = pt.layer_groups[layer_group_id]
-                    total_target = sum(getattr(ri, "layer_num_per_pp", ()) or ())
-                    if (
-                        total_target > 0
-                        and lg.local_layers
-                        and all(ll.global_layer_id >= total_target for ll in lg.local_layers)
-                    ):
-                        return False
-            return orig_should_send_pool(
-                self, peer_overlap, peer_rank_info, layer_group_id, pool_idx
-            )
-
-        PeerRegistrar.should_send_pool = _k31_should_send_pool
-        PeerRegistrar._k31_pp_draft_owner_patched = True
-        logger.info(
-            "Kimi K3.1 PP4 overlap hook: restricted unified draft KV sends to the last PP stage"
         )
 
     if not getattr(KvCacheTransceiverV2, "_k31_pp_ctx_gen_poll_skip_patched", False):
@@ -1989,8 +1988,19 @@ def install_pp_disagg_pipeline_overlap_hooks() -> None:
                         counts.clear()
                 else:
                     _agree_pp_context_reuse(self.scheduler, scheduled_batch, self.dist)
-                scheduled_batch.failed_requests = []
-                return
+                # Under ADP PP>1 context-only serving, Stage 0 broadcasts `failed_requests`
+                # in `SerializableSchedulerOutput` and followers never append local failures,
+                # so `failed_requests` and `_pending_scheduler_failures` match across all PP
+                # stages on every microbatch. Skipping `orig_fail_sched` while both are empty
+                # avoids a 64-tick blocking `pp_allgather` pipeline drain on the healthy path,
+                # while keeping full consensus and terminal retirement once a failure arrives.
+                if (
+                    getattr(self, "enable_attention_dp", False)
+                    and getattr(self.dist, "cp_size", 1) == 1
+                    and not scheduled_batch.failed_requests
+                    and not getattr(self, "_pending_scheduler_failures", None)
+                ):
+                    return
             return orig_fail_sched(self, scheduled_batch)
 
         def _k31_to_scheduler_result(self, active_requests):
