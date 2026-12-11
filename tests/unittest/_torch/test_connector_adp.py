@@ -1612,7 +1612,6 @@ def test_prefix_load_recovery_lifetime(
     executor._prepare_and_schedule_batch = MagicMock(return_value=(batch, None))
     executor.is_benchmark_disagg = False
     executor._check_benchmark_disagg_gate = MagicMock(return_value=(True, False))
-    executor._terminate_requests = MagicMock()
     executor._pause_requests = MagicMock()
     executor._can_queue = can_queue
     executor._finalize_adp_dummy_allocation = finalize

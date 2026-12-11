@@ -75,24 +75,33 @@ def check_llm_return_logprobs(
     """
     prompts = ["A B C D E F G H I J K"]
     sampling_params = SamplingParams(
+        max_tokens=4,
+        ignore_eos=True,
         logprobs=logprobs,
         prompt_logprobs=prompt_logprobs,
         return_context_logits=return_context_logits,
         return_generation_logits=return_generation_logits,
     )
 
-    for output in llm.generate(prompts, sampling_params):
+    outputs = llm.generate(prompts, sampling_params)
+    assert len(outputs) == len(prompts)
+    for output in outputs:
         context_logits = output.context_logits
         generation_logits = output.outputs[0].generation_logits
         logprobs_result = output.outputs[0].logprobs
         prompt_logprobs_result = output.outputs[0].prompt_logprobs
         token_ids = output.outputs[0].token_ids
+        assert len(token_ids) == sampling_params.max_tokens
+        if prompt_logprobs is None:
+            assert not prompt_logprobs_result
+        if logprobs is None:
+            assert not logprobs_result
 
         # ensure logits are dropped unless users specify return_context_logits=True
-        if prompt_logprobs and not return_context_logits:
+        if not return_context_logits:
             assert context_logits is None
 
-        if logprobs and not return_generation_logits:
+        if not return_generation_logits:
             assert generation_logits is None
 
         if return_context_logits:

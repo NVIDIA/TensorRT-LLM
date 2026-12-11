@@ -24,6 +24,7 @@ from typing import (TYPE_CHECKING, Callable, Dict, Iterable, Iterator, List,
 import torch
 from strenum import StrEnum
 
+from tensorrt_llm.executor.logprobs import Logprob
 from tensorrt_llm.llmapi import DisaggScheduleStyle
 
 try:
@@ -2536,8 +2537,7 @@ class PyExecutor:
             self.disagg.release_transfer(request)
             return
         if self.async_transfer_manager.end_transfer(request):
-            if not self.force_terminate_ctx_for_partial_reuse:
-                self._terminate_request(request)
+            self._terminate_request(request)
 
     def _flush_pending_transfer_responses(self, merge: bool = False):
         """Enqueue responses buffered by rank-divergent executor paths.
@@ -2563,9 +2563,17 @@ class PyExecutor:
             # Even when this rank has no responses we must participate in the
             # collective when ADP is enabled so that the other rank's gather
             # can complete.
-            self._enqueue_responses(responses)
-        for request in requests_to_terminate:
-            self._terminate_request(request)
+            self._publish_responses_and_terminate(responses,
+                                                  requests_to_terminate)
+        else:
+            self._terminate_requests(requests_to_terminate)
+
+    def _publish_responses_and_terminate(
+            self, responses: list[tuple[int, LlmResponse]],
+            requests: Iterable[LlmRequest]) -> None:
+        """Publish at the caller's collective boundary before removing routing."""
+        self._enqueue_responses(responses)
+        self._terminate_requests(requests)
 
     def _flush_iter_stats_synced(self):
         """ADP-safe drain of the TLLM_METRICS_ALL_RANKS dict-gather collective.
@@ -6682,8 +6690,7 @@ class PyExecutor:
                                 graph_batch_size=common_graph_batch_size,
                                 verifier_budget=selected_verifier_budget,
                             ))
-                        if (is_distributed
-                                and not self.dist.mapping.enable_attention_dp):
+                        if is_distributed and not self.enable_attention_dp:
                             ragged_lens = _dspark_tp_shared_ragged_lens(
                                 self.dist, ragged_lens)
                         if exact_local.num_requests == 0:
@@ -7986,14 +7993,17 @@ class PyExecutor:
         one is, so both come back through `get_finished` and only the KV cache
         manager knows which is which.
 
-        Returns True when *request* was preempted rather than finished, in
-        which case its pages are now released and it is back in context state
-        awaiting a re-prefill.
+        Returns True when a preemption completion was handled, either by
+        replaying prefill or by requesting terminal teardown. Preemption saves
+        have no async-transfer claim, so terminal victims are retired here.
         """
         if not self._is_kv_manager_v2:
             return False
         if not self.kv_cache_manager.try_complete_preemption(request):
             return False
+        if request.py_request_termination_requested:
+            self._terminate_request(request)
+            return True
         # The same teardown an immediate recompute pause does. Pausing alone
         # would clear py_seq_slot while SeqSlotManager still owned the slot,
         # and the next schedule would trip its assertion.
@@ -13991,8 +14001,10 @@ class PyExecutor:
             if beam_width != 1:
                 pass
             else:
-                req.py_result.append_log_probs(
-                    [disagg_params.first_gen_log_probs])
+                req.py_result.append_log_probs([
+                    self._first_gen_log_probs_in_request_format(
+                        req, disagg_params)
+                ])
 
         if getattr(disagg_params, 'first_gen_logits', None) is not None:
             if beam_width != 1:
@@ -14005,6 +14017,30 @@ class PyExecutor:
                 for logits_tensor in disagg_params.first_gen_logits:
                     req.py_result.append_generation_logits(
                         logits_tensor.to(device))
+
+    @staticmethod
+    def _first_gen_log_probs_in_request_format(req, disagg_params) -> list:
+        """The first token's logprobs as the request returns every other token's.
+
+        The context worker may not share the generation worker's format: one-model speculative decoding
+        returns a flat float per token, the other samplers a ``{token: Logprob}`` dict. A request that mixes
+        the two would have entries of different types, and the dict form of the top logprobs a different
+        length.
+        """
+        entries = disagg_params.first_gen_log_probs
+        tokens = getattr(disagg_params, 'first_gen_tokens', None) or []
+        simple = bool(getattr(req, 'py_logprobs_simple_format', False))
+        converted = []
+        for i, entry in enumerate(entries):
+            token = tokens[i] if i < len(tokens) else None
+            if simple and isinstance(entry, dict) and token in entry:
+                entry = entry[token].logprob
+            elif not simple and isinstance(entry, (int, float)):
+                # A scalar score cannot give the token's vocabulary rank (the sampled token need not be the
+                # argmax), so the rank is left unknown rather than guessed.
+                entry = {token: Logprob(logprob=entry, rank=None)}
+            converted.append(entry)
+        return converted
 
     def _has_prepended_logits(self, req) -> bool:
         """Check whether the request has first-gen logits prepended from
@@ -14720,6 +14756,7 @@ class PyExecutor:
                     "whose KV blocks a transfer still owns")
         for request in failed_requests:
             req_id = request.py_request_id
+            request.py_request_termination_requested = True
             if is_fatal:
                 self.disagg.retain_fatal_gen_receive(request)
             request.state = LlmRequestState.GENERATION_COMPLETE
@@ -14799,9 +14836,8 @@ class PyExecutor:
             self._pending_transfer_responses = []
             pending_terminations = self._pending_response_terminations
             self._pending_response_terminations = []
-            self._enqueue_responses(pending + list(error_responses.items()))
-            for request in pending_terminations:
-                self._terminate_request(request)
+            self._publish_responses_and_terminate(
+                pending + list(error_responses.items()), pending_terminations)
 
         if not defer_termination:
             for request in failed_requests:
@@ -14830,7 +14866,46 @@ class PyExecutor:
                                                     None),
                                       background=True)
 
+    def _has_pending_response(self, request: LlmRequest) -> bool:
+        return any(req_id == request.py_request_id
+                   for req_id, _ in self._pending_transfer_responses)
+
+    def _can_release_allocation(self, request: LlmRequest) -> bool:
+        """Whether execution owners permit allocation release; PP consensus is separate.
+
+        Load ownership is checked independently of load-cancellation registration.
+        Legacy connector-only saves pin detached blocks and allow early teardown;
+        V2 saves and transceiver sends retain the request's allocation itself.
+        """
+        if self._is_preemption_pending(request):
+            return False
+        connector = getattr(self, "kv_connector_manager", None)
+        if connector is not None and connector.has_pending_load(request):
+            return False
+        if (getattr(self, "_is_kv_manager_v2", False)
+                or getattr(self, "kv_cache_transceiver", None) is not None):
+            transfers = getattr(self, "async_transfer_manager", None)
+            if (transfers is not None and request.py_request_id
+                    in transfers.requests_in_transfer()):
+                return False
+        return True
+
+    def _can_release_request(self, request: LlmRequest) -> bool:
+        """Whether allocation and response owners permit terminal teardown."""
+        return (self._can_release_allocation(request)
+                and not self._has_pending_response(request))
+
     def _terminate_request(self, request: LlmRequest) -> None:
+        """Record terminal intent and release once all owners permit teardown.
+
+        The coordinator retries retained receives, connector completion retries
+        loads and preemption saves, and the final transfer claim retries saves
+        and sends. Staged responses retry after publication. PP consensus calls
+        `_on_disagg_pp_termination`; its agreement survives any remaining owner.
+        """
+        if request.py_request_terminated:
+            return
+        request.py_request_termination_requested = True
         if self.disagg.defer_gen_termination(request) is True:
             return
         connector = getattr(self, "kv_connector_manager", None)
@@ -14838,28 +14913,30 @@ class PyExecutor:
             connector.release_unstarted_prefix_loads(request)
             if connector.defer_load_termination(request):
                 return
-        if (getattr(self, "_is_kv_manager_v2", False)
-                or getattr(self, "kv_cache_transceiver", None) is not None):
-            transfers = getattr(self, "async_transfer_manager", None)
-            if (transfers is not None and request.py_request_id
-                    in transfers.requests_in_transfer()):
-                # A transfer still holds a claim on this request's blocks.
-                # end_transfer pops the claim and the release path re-enters
-                # _terminate_request once the last owner lets go; freeing here
-                # would race the fabric and then double-free on that re-entry.
-                return
+        if self._has_pending_response(request):
+            # A second transfer owner can finish before the first owner's
+            # staged response is flushed. Keep routing until that publication.
+            if not any(req is request
+                       for req in self._pending_response_terminations):
+                self._pending_response_terminations.append(request)
+            return
+        if not self._can_release_request(request):
+            return
         # Dummy requests don't participate in disagg KV cache transfers,
         # so they must bypass the PP termination handler to avoid stale
         # sequences in the KV cache manager (the handler delays removal,
         # but the dummy ID is reused every iteration).
         if (self._disagg_pp_termination_handler is not None
-                and not request.is_dummy_request):
+                and not request.is_dummy_request
+                and not request.py_request_pp_termination_agreed):
             self._disagg_pp_termination_handler.terminate(request)
         else:
             self._do_terminate_request(request)
 
     def _free_request_resources(self, request: LlmRequest) -> None:
         """Release execution resources without removing response routing."""
+        if request.py_request_resources_released:
+            return
         connector = getattr(self, "kv_connector_manager", None)
         if (self.enable_attention_dp and connector is not None
                 and connector.has_pending_transfers(request.request_id)):
@@ -14888,8 +14965,19 @@ class PyExecutor:
                               "release_request_state", None)
             if release is not None:
                 release(request.py_request_id)
+        request.py_request_resources_released = True
 
     def _do_terminate_request(self, request: LlmRequest) -> None:
+        if request.py_request_terminated:
+            return
+        if not self._can_release_request(request):
+            if (request.py_request_pp_termination_agreed
+                    and self._can_release_allocation(request)):
+                # PP peers release their allocations at consensus. Buffered
+                # responses retain routing until publication, but not KV slots.
+                self._free_request_resources(request)
+            self._terminate_request(request)
+            return
         self._free_request_resources(request)
         # Cancellation and request-scoped failures can terminate before the
         # normal post-prefill release point, including with a partial buffer.
@@ -14907,10 +14995,14 @@ class PyExecutor:
             request.py_encoder_output_ready_event = None
         if self.gather_all_responses or self.dist.rank == 0:
             self._response_channel.release(request.py_request_id)
+        request.py_request_terminated = True
 
     def _on_disagg_pp_termination(self, request: LlmRequest) -> None:
         """Finish a PP-synchronized termination and any deferred recompute."""
         request_id = request.py_request_id
+        # A buffered response can retain routing after allocation release.
+        # The completed vote stays valid while remaining owners drain.
+        request.py_request_pp_termination_agreed = True
         if request_id not in self._pending_recompute_pause_ids:
             self._do_terminate_request(request)
             return
@@ -15860,7 +15952,7 @@ class PyExecutor:
                 if response:
                     if first_gen_emit:
                         request.py_gen_first_emitted = True
-                    request_done = request.is_finished
+                    request_done = is_finished
                     new_responses.append((req_id, response))
 
             if request_done:
@@ -15887,9 +15979,8 @@ class PyExecutor:
         self.active_requests.clear()
         self.active_requests.extend(new_active_requests)
         # Request should be terminated after enqueueing response to ensure we can enqueue response successfully.
-        self._enqueue_responses(new_responses)
-        for request in requests_to_terminate:
-            self._terminate_request(request)
+        self._publish_responses_and_terminate(new_responses,
+                                              requests_to_terminate)
         # Under multi-rank ADP the coordinator defers the error response to
         # its synced drain; an in-place tp_allgather here would desync
         # (reached from per-rank-divergent gates).
@@ -15930,6 +16021,7 @@ class PyExecutor:
     def _pause_requests(self, requests_to_pause: Iterable[LlmRequest]) -> None:
         for req in requests_to_pause:
             req.pause(self.max_input_len)
+            req.reset_teardown_state(clear_terminal_intent=True)
 
     def _pause_recompute_request(self, req: LlmRequest) -> None:
         req.reset_for_recompute(_UNBOUNDED_PAUSE_MAX_INPUT_LEN)

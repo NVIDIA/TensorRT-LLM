@@ -42,10 +42,13 @@ from tensorrt_llm.llmapi.engine_client.grpc.errors import (
     EngineProtocolError,
     EngineRequestError,
     EngineStartupError,
+    EngineValidationError,
+    PublicErrorCategory,
+    error_code_to_category,
     error_code_to_http_status,
+    error_code_to_public_message,
     error_info_to_exception,
     is_client_fault_error_code,
-    redact_addresses,
 )
 from tensorrt_llm.llmapi.engine_client.grpc.frame_decoder import (
     _MAX_CONTINUATION_ENTRIES,
@@ -181,40 +184,53 @@ def test_package_lazy_exports_and_error_mappings() -> None:
     assert is_client_fault_error_code(pb.common_pb2.ERROR_CODE_CONTEXT_TOO_LONG)
     assert not is_client_fault_error_code(pb.common_pb2.ERROR_CODE_ENGINE_DEAD)
     assert (
-        redact_addresses("failed connecting ipv4:10.0.0.1:9000 at 10.0.0.1:9000", "10.0.0.1:9000")
-        == "failed connecting <engine> at <engine>"
-    )
-    # Bare short hostnames must be boundary-anchored so common words are never corrupted.
-    assert (
-        redact_addresses("unsupported feature on port:50051 (host port)", "port:50051")
-        == "unsupported feature on <engine> (host <engine>)"
+        error_code_to_category(pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT)
+        == PublicErrorCategory.CLIENT_FAULT
     )
     assert (
-        redact_addresses(
-            "failed dns://10.0.0.2/my-engine.local:50051 at my-engine.local",
-            "dns://10.0.0.2/my-engine.local:50051",
-        )
-        == "failed <engine> at <engine>"
+        error_code_to_category(pb.common_pb2.ERROR_CODE_KV_TRANSFER_TIMEOUT)
+        == PublicErrorCategory.OVERLOAD
     )
     assert (
-        redact_addresses(
-            "unsupported on dns://port/my-engine.local:50051 (authority port)",
-            "dns://port/my-engine.local:50051",
-        )
-        == "unsupported on <engine> (authority <engine>)"
+        error_code_to_category(pb.common_pb2.ERROR_CODE_ENGINE_DEAD)
+        == PublicErrorCategory.TRANSPORT
     )
+    assert error_code_to_category(pb.common_pb2.ERROR_CODE_INTERNAL) == PublicErrorCategory.INTERNAL
+    assert not hasattr(pkg, "redact_addresses")
 
-    err = error_info_to_exception(
+    # All remote ErrorInfo payloads emit static endpoint-free text and proto-allowlisted fields.
+    client_err = error_info_to_exception(
         pb.common_pb2.ErrorInfo(
             code=pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT,
-            message="bad field at 127.0.0.1:9999",
+            message="validation failed on 127.0.0.1:9999 via unix:///run/private/engine.sock",
             field="sampling.temperature",
         ),
         target="127.0.0.1:9999",
     )
-    assert err.http_status == HTTPStatus.BAD_REQUEST
-    assert err.field == "sampling.temperature"
-    assert "127.0.0.1:9999" not in str(err)
+    assert client_err.http_status == HTTPStatus.BAD_REQUEST
+    assert client_err.category == PublicErrorCategory.CLIENT_FAULT
+    assert client_err.field == "sampling.temperature"
+    assert client_err.engine_message == error_code_to_public_message(
+        pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT
+    )
+    assert "127.0.0.1" not in str(client_err)
+    assert "/run/private/engine.sock" not in str(client_err)
+
+    internal_err = error_info_to_exception(
+        pb.common_pb2.ErrorInfo(
+            code=pb.common_pb2.ERROR_CODE_INTERNAL,
+            message="dial failed at 127.0.0.1:9999",
+            field="internal.host",
+        ),
+        target="127.0.0.1:9999",
+    )
+    assert internal_err.http_status == HTTPStatus.INTERNAL_SERVER_ERROR
+    assert internal_err.category == PublicErrorCategory.INTERNAL
+    assert internal_err.field is None
+    assert internal_err.engine_message == error_code_to_public_message(
+        pb.common_pb2.ERROR_CODE_INTERNAL
+    )
+    assert "127.0.0.1" not in str(internal_err)
 
 
 def test_tokenizer_fingerprint_and_param_domains(tmp_path: Path) -> None:
@@ -2046,7 +2062,7 @@ def test_grpc_proxy_edge_cases_and_contracts(
     assert out_c_wrap.outputs[0].stop_reason == "STOP"
     assert out_c_wrap.outputs[0].text == "foo"
 
-    # RowExtra.error.message containing raw endpoint/IP is redacted before reaching caller.
+    # Internal ERROR rows emit stable, endpoint-free messages without leaking engine addresses.
     proxy_redact = _make_stub_proxy()
     req_redact = GenerationRequest(
         prompt_token_ids=[1],
@@ -2085,7 +2101,7 @@ def test_grpc_proxy_edge_cases_and_contracts(
     err_text = str(exc_info.value)
     assert "10.23.45.67" not in err_text
     assert "192.168.1.9" not in err_text
-    assert "<engine>" in err_text
+    assert error_code_to_public_message(pb.common_pb2.ERROR_CODE_INTERNAL) in err_text
 
     # Non-inline SHM PromptLogprobs and OutputTensor payloads are rejected before decode_shm_bytes
     # or open_cuda_ipc_ref can ever be called, even when the SHM file exists on disk.
@@ -2539,7 +2555,7 @@ def test_grpc_proxy_regressions(monkeypatch: pytest.MonkeyPatch, tmp_path: Path)
             await ch.close()
 
     asyncio.run(_run_sink_error_direct())
-    with pytest.raises(RequestError, match="Failed to decode response payload"):
+    with pytest.raises(RequestError, match="Failed to decode engine response"):
         res_r4.result(timeout=5.0)
 
     # Generation guard blocks stale cancel / abort from pre-reconnect session handle.
@@ -2677,7 +2693,7 @@ def test_grpc_proxy_regressions(monkeypatch: pytest.MonkeyPatch, tmp_path: Path)
             )
         ],
     )
-    with pytest.raises(RequestError, match="Failed to decode response payload"):
+    with pytest.raises(RequestError, match="Failed to decode engine response"):
         res_r12.result(timeout=5.0)
 
 
@@ -2749,7 +2765,14 @@ def test_grpc_proxy_structured_errors_engine_fatal_and_prompt_truncation(
         proxy._client_session_gen[client_id] = 1
         return res
 
-    def _error_row(handle: int, *, engine_fatal: bool) -> wire_codec.FrameRow:
+    def _error_row(
+        handle: int,
+        *,
+        engine_fatal: bool,
+        code: int = pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT,
+        message: str = "top_k must be >= 0",
+        field: str = "sampling.top_k",
+    ) -> wire_codec.FrameRow:
         return wire_codec.FrameRow(
             handle=handle,
             seq=0,
@@ -2758,39 +2781,87 @@ def test_grpc_proxy_structured_errors_engine_fatal_and_prompt_truncation(
             row_flags=wire_codec.ROW_FLAG_REQUEST_DONE | wire_codec.ROW_FLAG_HAS_EXTRA,
             extra=pb.output_pb2.RowExtra(
                 error=pb.common_pb2.ErrorInfo(
-                    code=pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT,
+                    code=code,
                     retry_scope=pb.common_pb2.RETRY_SCOPE_NONE,
-                    field="sampling.top_k",
-                    message="bad value from 10.23.45.67:50051",
+                    field=field,
+                    message=message,
                     engine_fatal=engine_fatal,
                 )
             ),
         )
 
-    # A non-fatal ERROR row reaches the caller as EngineRequestError with its ErrorInfo
-    # fields and a redacted message; GenerationResult.error stays a str.
+    # A non-fatal client-fault ERROR row reaches the caller as EngineRequestError with its
+    # proto-allowlisted field and static public message (never echoing embedded endpoints).
     proxy = _make_proxy()
+    proxy.endpoint = "dns:///sampling"
     res_row = _register(proxy, 1, 101)
-    proxy._on_frame_rows(1, [_error_row(101, engine_fatal=False)])
+    proxy._on_frame_rows(
+        1,
+        [
+            _error_row(
+                101,
+                engine_fatal=False,
+                message="bad value from 10.23.45.67:50051 via unix:///run/private/engine.sock",
+            )
+        ],
+    )
     with pytest.raises(EngineRequestError) as row_exc:
         res_row.result(timeout=5.0)
     assert isinstance(row_exc.value, RequestError)
     assert row_exc.value.code == pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT
     assert row_exc.value.field == "sampling.top_k"
     assert row_exc.value.status_code == HTTPStatus.BAD_REQUEST
+    assert row_exc.value.engine_message == error_code_to_public_message(
+        pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT
+    )
     assert "10.23.45.67" not in str(row_exc.value)
-    assert isinstance(res_row.error, str) and "10.23.45.67" not in res_row.error
+    assert "/run/private/engine.sock" not in str(row_exc.value)
+    assert isinstance(res_row.error, str) and "sampling.top_k" in res_row.error
     assert proxy._fatal_error is None and not proxy._engine_dead
 
-    # An engine_fatal ERROR row fails the request with its typed error, then fails every
-    # other pending request and blocks new submissions.
+    # A non-client (5xx/503) ERROR row replaces any raw endpoint text with a static public message.
+    res_overload = _register(proxy, 2, 102)
+    proxy._on_frame_rows(
+        2,
+        [
+            _error_row(
+                102,
+                engine_fatal=False,
+                code=pb.common_pb2.ERROR_CODE_OVERLOADED,
+                message="queue full on 10.23.45.67:50051",
+                field="output.tensors",
+            )
+        ],
+    )
+    with pytest.raises(EngineRequestError) as overload_exc:
+        res_overload.result(timeout=5.0)
+    assert overload_exc.value.code == pb.common_pb2.ERROR_CODE_OVERLOADED
+    assert overload_exc.value.field == "output.tensors"
+    assert "10.23.45.67" not in str(overload_exc.value)
+    assert isinstance(res_overload.error, str) and "10.23.45.67" not in res_overload.error
+
+    # An engine_fatal ERROR row fails the request with its typed error (withholding raw detail
+    # and suppressing field), then fails every other pending request and blocks new submissions.
     proxy_fatal = _make_proxy()
     res_fatal = _register(proxy_fatal, 1, 201)
     res_other = _register(proxy_fatal, 2, 202)
-    proxy_fatal._on_frame_rows(1, [_error_row(201, engine_fatal=True)])
+    proxy_fatal._on_frame_rows(
+        1,
+        [
+            _error_row(
+                201,
+                engine_fatal=True,
+                field="route.internal.corp.example",
+                message="fatal internal failure on 10.23.45.67:50051",
+            )
+        ],
+    )
     with pytest.raises(EngineRequestError) as fatal_exc:
         res_fatal.result(timeout=5.0)
     assert fatal_exc.value.engine_fatal
+    assert fatal_exc.value.field is None
+    assert "10.23.45.67" not in str(fatal_exc.value)
+    assert "internal.corp.example" not in str(fatal_exc.value)
     assert proxy_fatal._engine_dead and proxy_fatal._fatal_error is not None
     assert not proxy_fatal._healthy
     with pytest.raises(EngineDeadError):
@@ -2834,17 +2905,23 @@ def test_grpc_proxy_structured_errors_engine_fatal_and_prompt_truncation(
         proxy_ack = _make_proxy()
         res_ack = _register(proxy_ack, 1, 301)
         res_ack_other = _register(proxy_ack, 2, 302)
-        rejected = EngineRequestError(
-            pb.common_pb2.ERROR_CODE_OVERLOADED,
-            "queue full at 10.23.45.67:50051",
-            retry_scope=pb.common_pb2.RETRY_SCOPE_SAME_REQUEST,
-            engine_fatal=fatal,
+        rejected = error_info_to_exception(
+            pb.common_pb2.ErrorInfo(
+                code=pb.common_pb2.ERROR_CODE_OVERLOADED,
+                message="queue full at 10.23.45.67:50051",
+                retry_scope=pb.common_pb2.RETRY_SCOPE_SAME_REQUEST,
+                field="output.tensors",
+                engine_fatal=fatal,
+            ),
+            target=proxy_ack.endpoint,
+            accepted=False,
         )
         asyncio.run(proxy_ack._watch_stream_accepted(1, _RejectedStream(rejected)))
         with pytest.raises(EngineRequestError) as ack_exc:
             res_ack.result(timeout=5.0)
         assert ack_exc.value.code == pb.common_pb2.ERROR_CODE_OVERLOADED
         assert ack_exc.value.retry_scope == pb.common_pb2.RETRY_SCOPE_SAME_REQUEST
+        assert ack_exc.value.field == (None if fatal else "output.tensors")
         assert ack_exc.value.status_code == rejected.status_code
         assert "10.23.45.67" not in str(ack_exc.value)
         assert isinstance(res_ack.error, str)
@@ -2866,6 +2943,68 @@ def test_grpc_proxy_structured_errors_engine_fatal_and_prompt_truncation(
         )
     )
     assert proxy_ack_gone._engine_dead
+
+    # Untyped str passed to _fail_all_pending_results is converted to a static INTERNAL error,
+    # and _typed_row_errors maps post-processing decode failures vs untyped strings distinctly.
+    proxy_str = _make_proxy()
+    res_str = _register(proxy_str, 1, 601)
+    proxy_str._fail_all_pending_results("raw disconnect on 10.23.45.67:50051")
+    with pytest.raises(EngineRequestError) as str_exc:
+        res_str.result(timeout=5.0)
+    assert str_exc.value.code == pb.common_pb2.ERROR_CODE_INTERNAL
+    assert "10.23.45.67" not in str(str_exc.value)
+
+    from tensorrt_llm.executor.utils import ErrorResponse as _ErrorResponse
+    from tensorrt_llm.llmapi.engine_client._error_policy import (
+        PUBLIC_DECODE_ERROR_MESSAGE as _PUB_DECODE,
+    )
+    from tensorrt_llm.llmapi.engine_client._error_policy import (
+        PUBLIC_INTERNAL_ERROR_MESSAGE as _PUB_INTERNAL,
+    )
+
+    typed_dec = proxy_str._typed_row_errors(
+        [_ErrorResponse(11, "Failed to decode response payload", 11)],
+        [],
+        decode_error_client_ids={11},
+    )
+    assert isinstance(typed_dec[0], _ErrorResponse)
+    assert isinstance(typed_dec[0].error_msg, EngineRequestError)
+    assert typed_dec[0].error_msg.engine_message == _PUB_DECODE
+
+    typed_untyped = proxy_str._typed_row_errors(
+        [_ErrorResponse(12, "leak 10.23.45.67:50051", 12)],
+        [],
+    )
+    assert isinstance(typed_untyped[0], _ErrorResponse)
+    assert isinstance(typed_untyped[0].error_msg, EngineRequestError)
+    assert typed_untyped[0].error_msg.engine_message == _PUB_INTERNAL
+    assert "10.23.45.67" not in str(typed_untyped[0].error_msg)
+
+    # _on_session_disconnect classifies slow-consumer UNAVAILABLE as SLOW_CONSUMER (503) with
+    # PHASE_AGGREGATED retry scope and delivers distinct EngineRequestError instances per pending
+    # request (avoiding shared-traceback O(N^2) growth when re-raised across concurrent callers).
+    proxy_sc = _make_proxy()
+    res_sc_1 = _register(proxy_sc, 1, 701)
+    res_sc_2 = _register(proxy_sc, 2, 702)
+    res_sc_3 = _register(proxy_sc, 3, 703)
+    proxy_sc._on_session_disconnect(
+        grpc.aio.AioRpcError(
+            grpc.StatusCode.UNAVAILABLE,
+            grpc.aio.Metadata(),
+            grpc.aio.Metadata(),
+            details="session closed: slow consumer on 10.23.45.67:50051",
+        )
+    )
+    sc_errs: list[EngineRequestError] = []
+    for pending_res in (res_sc_1, res_sc_2, res_sc_3):
+        with pytest.raises(EngineRequestError) as sc_exc:
+            pending_res.result(timeout=5.0)
+        assert sc_exc.value.code == pb.common_pb2.ERROR_CODE_SLOW_CONSUMER
+        assert sc_exc.value.http_status == HTTPStatus.SERVICE_UNAVAILABLE
+        assert sc_exc.value.retry_scope == pb.common_pb2.RETRY_SCOPE_SAME_REQUEST
+        assert "10.23.45.67" not in str(sc_exc.value)
+        sc_errs.append(sc_exc.value)
+    assert len({id(e) for e in sc_errs}) == 3
 
     # truncate_prompt_tokens on a token-id prompt is reflected in the GenerationResult.
     proxy_trunc = _make_proxy()
@@ -3647,717 +3786,489 @@ def test_frame_decoder_sibling_continuation_check_and_state_cleanup() -> None:
     assert decoder.get_state(24, 1) is None
 
 
-def test_redact_addresses_hardening_and_error_info_field() -> None:
-    """Redact multi-target ipv4/ipv6, IPv4-mapped/zone/[::1], JSON delimiters, and ErrorInfo.field."""
-    # Multi-target ipv4: and ipv6: redact both the full target and each bare host.
-    assert (
-        redact_addresses(
-            "backend 10.0.0.1 and 10.0.0.2 overloaded",
-            "ipv4:10.0.0.1:50051,10.0.0.2:50052",
-        )
-        == "backend <engine> and <engine> overloaded"
-    )
-    assert (
-        redact_addresses(
-            "peer [fd00::1] and fd00::2 unreachable",
-            "ipv6:[fd00::1]:50051,[fd00::2]:50052",
-        )
-        == "peer <engine> and <engine> unreachable"
-    )
-    assert (
-        redact_addresses("peers ipv4:10.0.0.1:50051,10.0.0.2:50052 failed")
-        == "peers <engine> failed"
-    )
-    assert (
-        redact_addresses("peers ipv6:[fd00::1]:50051,[fd00::2]:50052 failed")
-        == "peers <engine> failed"
+def test_public_error_policy_categories_disagg_dynamo_and_logging(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Public error policy hides endpoints, keeps 4xx/disagg/Dynamo semantics, and logs raw detail."""
+    import logging
+    import pickle
+
+    from tensorrt_llm.executor.utils import RequestError
+    from tensorrt_llm.llmapi.engine_client._error_policy import (
+        DEFAULT_MAX_PUBLIC_MESSAGE_CHARS,
+        PUBLIC_DECODE_ERROR_MESSAGE,
+        PUBLIC_STARTUP_TIMEOUT_MESSAGE,
+        format_engine_disconnected_message,
+        format_startup_rpc_error_message,
+        sanitize_logical_field_name,
+        sanitize_public_client_message,
     )
 
-    # IPv4-mapped IPv6, zone IDs, and short [::1] forms are redacted.
-    assert redact_addresses("peer [::ffff:10.0.0.1]:50051 refused") == "peer <engine> refused"
-    assert redact_addresses("peer [fe80::1%eth0]:50051 refused") == "peer <engine> refused"
+    # 1. Pure-stdlib helpers: strict logical-field allowlist & bounded client-message cleanup.
+    assert sanitize_logical_field_name("sampling.top_k") == "sampling.top_k"
+    assert sanitize_logical_field_name("mm.io.video.num_frames") == "mm.io.video.num_frames"
     assert (
-        redact_addresses("peer [::1] and ::1 refused", "[::1]:50051")
-        == "peer <engine> and <engine> refused"
-    )
-    # Bare IPv6 adjacent to sentence/message punctuation (":" / ".") is still redacted,
-    # while distinct addresses sharing a suffix (e.g. "::1" inside "fe80::1") remain untouched.
-    assert (
-        redact_addresses("connect to fd00::1: connection refused", "ipv6:[fd00::1]:50051")
-        == "connect to <engine>: connection refused"
-    )
-    assert (
-        redact_addresses("Connection reset by peer fd00::1.", "ipv6:[fd00::1]:50051")
-        == "Connection reset by peer <engine>."
-    )
-    assert (
-        redact_addresses("peer:fd00::1 refused", "ipv6:[fd00::1]:50051") == "peer:<engine> refused"
-    )
-    # Hex-ending label prefixes (backend:, failed:, node1:) must not suppress bare IPv6 redaction.
-    for labeled in ("backend:fd00::1", "failed:fd00::1", "node1:fd00::1"):
-        prefix = labeled.split(":", 1)[0]
-        assert redact_addresses(f"{labeled} refused", "ipv6:[fd00::1]:50051") == (
-            f"{prefix}:<engine> refused"
+        sanitize_logical_field_name(
+            "internal.corp.example",
+            allowed_fields={"sampling.top_k"},
+            allowed_prefixes=("mm.io.",),
         )
-    # Non-hex tokens and longer IPv6 addresses sharing a prefix/suffix remain untouched.
-    assert (
-        redact_addresses("peer fe80::1 and ::1:2 failed", "[::1]:50051")
-        == "peer fe80::1 and ::1:2 failed"
+        is None
     )
     assert (
-        redact_addresses("connect to fe80::1:2: connection refused", "[fe80::1]:50051")
-        == "connect to fe80::1:2: connection refused"
-    )
-    assert redact_addresses("fe80::1:2:refused", "[fe80::1]:50051") == "fe80::1:2:refused"
-    assert redact_addresses("fe80::1:refused", "[fe80::1]:50051") == "<engine>:refused"
-    assert (
-        redact_addresses("connect to 2001:db8::1:2.", "[2001:db8::1]:50051")
-        == "connect to 2001:db8::1:2."
-    )
-    assert (
-        redact_addresses("peer:2001:db8::1 refused", "[db8::1]:50051") == "peer:2001:db8::1 refused"
-    )
-    assert redact_addresses("backend::fd00::1 refused", "fd00::1") == "backend::<engine> refused"
-    assert redact_addresses("peer 2001:db8::1 refused", "db8::1") == "peer 2001:db8::1 refused"
-    # Bare IPv6 with configured port or attached zone is redacted without over-matching longer IPs.
-    assert (
-        redact_addresses("engine at fd00::1:50051 is shutting down", "[fd00::1]:50051")
-        == "engine at <engine> is shutting down"
-    )
-    assert (
-        redact_addresses("peer fd00::1%eth0 unreachable", "[fd00::1]:50051")
-        == "peer <engine> unreachable"
-    )
-    assert (
-        redact_addresses("peer fe80::1:8000 down", "[fe80::1%25eth0]:8000") == "peer <engine> down"
-    )
-    assert (
-        redact_addresses("peer fd00::1:8000:Connection refused", "[fd00::1]:8000")
-        == "peer <engine>:Connection refused"
-    )
-    assert (
-        redact_addresses("peer fe80::1:50051 refused", "[::1]:50051")
-        == "peer fe80::1:50051 refused"
-    )
-    assert (
-        redact_addresses("ns::1 and ::1ms and fe80::1%enp0s3", "[::1]:50051")
-        == "ns::1 and ::1ms and fe80::1%enp0s3"
-    )
-    assert (
-        redact_addresses("peer fe80::1%enp0s3 stayed", "ipv6:[fe80::1%en]:50051")
-        == "peer fe80::1%enp0s3 stayed"
-    )
-    assert (
-        redact_addresses("peer fe80::1%eth0.vlan1 stayed", "ipv6:[fe80::1%eth0]:50051")
-        == "peer fe80::1%eth0.vlan1 stayed"
-    )
-    # Bare IPv4:port and hex-only host:port targets still redact bare host occurrences.
-    assert (
-        redact_addresses("connect to 10.0.0.1 failed", "10.0.0.1:50051")
-        == "connect to <engine> failed"
-    )
-    assert (
-        redact_addresses("DNS lookup failed for cafe.beef", "cafe.beef:50051")
-        == "DNS lookup failed for <engine>"
-    )
-    # Unbracketed ipv6: targets (::1, fd00::1, fe80::1%eth0) route through IPv6 variant logic.
-    assert (
-        redact_addresses("peer ::1 and fe80::1 refused", "ipv6:::1")
-        == "peer <engine> and fe80::1 refused"
-    )
-    assert (
-        redact_addresses("peer fd00::1 and fd00: other", "ipv6:fd00::1")
-        == "peer <engine> and fd00: other"
-    )
-    assert (
-        redact_addresses("peer fe80::1%25eth0 refused", "ipv6:fe80::1%eth0")
-        == "peer <engine> refused"
-    )
-    assert (
-        redact_addresses("dial fe80::1%eth0:50051 refused", "ipv6:[fe80::1%25eth0]:50051")
-        == "dial <engine> refused"
-    )
-    assert (
-        redact_addresses("fe80::1%eth0:refused", "ipv6:[fe80::1%eth0]:50051") == "<engine>:refused"
-    )
-    assert redact_addresses("peers ipv6:fd00::1,fd00::2 failed") == "peers <engine> failed"
-    assert (
-        redact_addresses("peers ipv6:%5Bfd00::1%5D:50051,%5Bfd00::2%5D:50052 failed")
-        == "peers <engine> failed"
-    )
-    assert (
-        redact_addresses("peers ipv6:%5bfd00::1%5d:50051,%5bfd00::2%5d:50052 failed")
-        == "peers <engine> failed"
-    )
-    assert redact_addresses("peers ipv6:fd00::1,2001:db8:: failed") == "peers <engine> failed"
-    assert redact_addresses("peers ipv6:2001:db8::,fd00::1 failed") == "peers <engine> failed"
-    assert redact_addresses("peers ipv6:fd00::1,fe80::%eth0 failed") == "peers <engine> failed"
-    assert (
-        redact_addresses("peers ipv6:fd00::1,fd00::2%eth0:50052 failed") == "peers <engine> failed"
-    )
-    assert (
-        redact_addresses("peer ipv6:fe80::1:2,fe80::1:3 failed", "ipv6:fe80::1")
-        == "peer <engine> failed"
-    )
-    assert (
-        redact_addresses("peer fd00::1%eth0:50051 refused", "[fd00::1]:50051")
-        == "peer <engine> refused"
-    )
-    assert (
-        redact_addresses("peer 2001:db8::1:8000:1 failed", "[2001:db8::1]:8000")
-        == "peer 2001:db8::1:8000:1 failed"
-    )
-    assert redact_addresses("dial %5bfd00::1%5d:50051 refused") == "dial <engine> refused"
-    assert (
-        redact_addresses("dial fd00::1 refused", "ipv6:%5Bfd00::1%5D:50051")
-        == "dial <engine> refused"
-    )
-    assert (
-        redact_addresses("ipv6:[fd00::1]:50051,%5Bfd00::2%5D:50052: Failed", "ipv6:[fd00::1]:50051")
-        == "<engine>: Failed"
-    )
-    assert (
-        redact_addresses("ipv6:[fd00::1]:50051,fd00::2:Failed", "ipv6:[fd00::1]:50051")
-        == "<engine>:Failed"
-    )
-    assert redact_addresses("ipv6:[fd00::1]:50051,fd00::2:Failed") == "<engine>:Failed"
-    assert (
-        redact_addresses("ipv6:[fd00::1]:50051,fd00::2: Failed", "ipv6:[fd00::1]:50051")
-        == "<engine>: Failed"
-    )
-    assert redact_addresses("ipv6:[fd00::1]:50051,fd00::2: Failed") == "<engine>: Failed"
-    assert redact_addresses("peer `ipv6:fd00::1` down", "[fd00::1]:50051") == "peer `<engine>` down"
-    assert redact_addresses("peer `ipv6:fd00::1` down") == "peer `<engine>` down"
-    assert (
-        redact_addresses("err ipv6:fe80::1%eth0|next", "[fe80::1%eth0]:50051")
-        == "err <engine>|next"
-    )
-    assert redact_addresses("err ipv6:fe80::1%eth0|next") == "err <engine>|next"
-    assert redact_addresses("ipv6:2001:db8::1/64") == "<engine>/64"
-    assert redact_addresses("ipv6:fd00::1!boom") == "<engine>!boom"
-    assert redact_addresses("ipv6:[::1],ipv6:[::2]") == "<engine>,<engine>"
-    assert redact_addresses("ipv6:[::1],retrying") == "<engine>,retrying"
-    assert redact_addresses("ipv6:[::1],face:book") == "<engine>,face:book"
-    assert (
-        redact_addresses("ipv6:[fd00::1]:50051,[fd00::2]%eth0", "ipv6:[fd00::1]:50051")
-        == "<engine>%eth0"
-    )
-    assert (
-        redact_addresses("ipv4:10.0.0.1:50051,10.0.0.2%20failed", "ipv4:10.0.0.1:50051")
-        == "<engine>%20failed"
-    )
-    assert (
-        redact_addresses("peer ipv6:fe80::1%eth0 failed", "ipv6:fe80::1") == "peer <engine> failed"
-    )
-    assert (
-        redact_addresses("ipv4:10.0.0.1:50051,12:34:56,status=503")
-        == "<engine>,12:34:56,status=503"
-    )
-    assert (
-        redact_addresses("ipv4:10.0.0.1:50051,12:34:56,status=503", "ipv4:10.0.0.1:50051")
-        == "<engine>,12:34:56,status=503"
-    )
-    assert (
-        redact_addresses("connect dns://10.0.0.1:53/[fd00::1] failed", "dns://10.0.0.1:53")
-        == "connect <engine> failed"
-    )
-    assert (
-        redact_addresses("connect dns://[fd00::1]:53/[fd00::2] failed", "dns://[fd00::1]:53")
-        == "connect <engine> failed"
-    )
-    assert (
-        redact_addresses("connect dns://10.0.0.1:53/[fd00::1]:50051 failed", "dns://10.0.0.1:53")
-        == "connect <engine> failed"
-    )
-    assert (
-        redact_addresses("dial `dns://10.0.0.1:53/svc` failed", "dns://10.0.0.1:53")
-        == "dial `<engine>` failed"
-    )
-    assert (
-        redact_addresses("dial dns://10.0.0.1:53/svc: Connection refused", "dns://10.0.0.1:53")
-        == "dial <engine>: Connection refused"
-    )
-    # Non-ASCII/CJK-adjacent configured IPv6 hosts and addr.port notation are redacted (an ASCII
-    # run glued directly to a non-ASCII word counts as part of that label unless it contains ":"),
-    # while longer valid IPv6 literals (including dotted IPv4-embedded IPv6) and CJK "::" stay intact.
-    assert redact_addresses("连接fd00::1失败", "[fd00::1]:50051") == "连接<engine>失败"
-    assert (
-        redact_addresses("fd00::1に接続できません", "[fd00::1]:50051") == "<engine>に接続できません"
-    )
-    assert redact_addresses("连接fe80::1%eth0失败", "[fe80::1%eth0]:50051") == "连接<engine>失败"
-    assert redact_addresses("连接fd00::1:50051失败", "[fd00::1]:50051") == "连接<engine>失败"
-    assert redact_addresses("连接::1失败", "[::1]:50051") == "连接<engine>失败"
-    assert redact_addresses("连接2001:db8::1失败", "[db8::1]:50051") == "连接2001:<engine>失败"
-    assert redact_addresses("连接2001:0:db8::1失败", "[db8::1]:50051") == "连接2001:0:db8::1失败"
-    assert redact_addresses("连接：2001:db8::1失败", "[db8::1]:50051") == "连接：2001:db8::1失败"
-    assert redact_addresses("连接fe80::1:2失败", "[fe80::1]:50051") == "连接fe80::1:2失败"
-    assert redact_addresses("连接：fd00::1:9000失败", "[fd00::1]:50051") == "连接：fd00::1:9000失败"
-    assert redact_addresses("连接：fd00::1失败", "[fd00::1]:50051") == "连接：<engine>失败"
-    assert redact_addresses("节点1:fd00::1 refused", "[fd00::1]:50051") == "节点1:<engine> refused"
-    assert (
-        redact_addresses("节点12:fd00::1 refused", "[fd00::1]:50051") == "节点12:<engine> refused"
-    )
-    assert (
-        redact_addresses("错误码1234:fd00::1 连接失败", "[fd00::1]:50051")
-        == "错误码1234:<engine> 连接失败"
-    )
-    assert (
-        redact_addresses("端口8080:fd00::1:50051 拒绝", "[fd00::1]:50051")
-        == "端口8080:<engine> 拒绝"
-    )
-    assert redact_addresses("त्रुटि1:fd00::1 refused", "[fd00::1]:50051") == "त्रुटि1:<engine> refused"
-    assert redact_addresses("ที่1234:fd00::1", "[fd00::1]:50051") == "ที่1234:<engine>"
-    assert redact_addresses("模块::函数", "[::]:50051") == "模块::函数"
-    assert (
-        redact_addresses("peer fd00::1.50051 reset", "[fd00::1]:50051")
-        == "peer <engine>.50051 reset"
-    )
-    assert (
-        redact_addresses("peer fd00::1.2.3.4 reset", "[fd00::1]:50051")
-        == "peer fd00::1.2.3.4 reset"
-    )
-    assert (
-        redact_addresses("peer fd00::1.2.3.4.50051 reset", "[fd00::1]:50051")
-        == "peer fd00::1.2.3.4.50051 reset"
-    )
-    assert (
-        redact_addresses("peer fe80::1:2.50051 reset", "[fe80::1]:50051")
-        == "peer fe80::1:2.50051 reset"
-    )
-    assert (
-        redact_addresses("peer fe80::1%eth0.50051 reset", "[fe80::1%eth0]:50051")
-        == "peer fe80::1%eth0.50051 reset"
-    )
-    # Hostnames ending in -ipv6/-dns/-unix/.vsock, parenthesized/comma unix: targets followed by
-    # gRPC's ": reason", and a host named "engine" do not leak or nest "<engine>".
-    assert (
-        redact_addresses(
-            "DNS resolution failed for gpu-node-ipv6:50051: timeout", "gpu-node-ipv6:50051"
+        sanitize_logical_field_name(
+            "mm.io.video.num_frames",
+            allowed_fields={"sampling.top_k"},
+            allowed_prefixes=("mm.io.",),
         )
-        == "DNS resolution failed for <engine>: timeout"
-    )
-    assert (
-        redact_addresses("DNS resolution failed for gpu-node-ipv6:50051:404", "gpu-node-ipv6:50051")
-        == "DNS resolution failed for <engine>:404"
-    )
-    assert (
-        redact_addresses("DNS resolution failed for gpu-node-ipv6:50051:bad", "gpu-node-ipv6:50051")
-        == "DNS resolution failed for <engine>:bad"
-    )
-    assert (
-        redact_addresses("dial gpu-node-ipv6:50051.bak", "gpu-node-ipv6:50051")
-        == "dial <engine>.bak"
-    )
-    assert (
-        redact_addresses("GET http://gpu-node-ipv6:8000/metrics failed", "gpu-node-ipv6:50051")
-        == "GET http://<engine>:8000/metrics failed"
-    )
-    assert (
-        redact_addresses("KV peer gpu-node-unix-abstract:8001 down", "gpu-node-unix-abstract:50051")
-        == "KV peer <engine>:8001 down"
-    )
-    assert (
-        redact_addresses(
-            "connect to unix:/workspace/run/gpu-node-ipv6:50051.kv-peer.sock failed",
-            "gpu-node-ipv6:50051",
-        )
-        == "connect to <engine> failed"
-    )
-    assert "kv-peer" not in redact_addresses(
-        "route unix:///workspace/run/engine.sock|unix:/workspace/run/kv-peer.sock failed",
-        "unix:///workspace/run/engine.sock",
-    )
-    assert "kv-peer" not in redact_addresses(
-        "route dns:///gpu-node-7:50051|unix:/workspace/run/kv-peer.sock failed",
-        "dns:///gpu-node-7:50051",
-    )
-    assert "fd00::9" not in redact_addresses(
-        "target=dns:///gpu-node-7:50051&peer=ipv6:fd00::9",
-        "dns:///gpu-node-7:50051",
-    )
-    assert (
-        redact_addresses("connect dns://10.0.0.1:53/GPU-NODE-DNS:50051 failed", "dns://10.0.0.1:53")
-        == "connect <engine> failed"
-    )
-    assert (
-        redact_addresses(
-            "dial dns://10.0.0.1:53/gpu-node-IPV6:50051/secret-tenant failed",
-            "dns://10.0.0.1:53",
-        )
-        == "dial <engine> failed"
-    )
-    assert (
-        redact_addresses(
-            "connect dns://10.0.0.1:53/coredns: Connection refused", "dns://10.0.0.1:53"
-        )
-        == "connect <engine>: Connection refused"
-    )
-    assert (
-        redact_addresses(
-            "connect dns://10.0.0.1:53/gpu-node-ipv6:50051 failed", "dns://10.0.0.1:53"
-        )
-        == "connect <engine> failed"
-    )
-    assert (
-        redact_addresses("connect unix:///run/engine-unix: refused", "unix:///run/engine")
-        == "connect <engine>: refused"
-    )
-    assert (
-        redact_addresses("GET http://gpu-node-ipv6:8000/metrics failed", "gpu-node-ipv6")
-        == "GET http://<engine>:8000/metrics failed"
-    )
-    assert (
-        redact_addresses("peer-unix:/workspace/peer.sock refused", "peer-unix:50051")
-        == "peer-<engine> refused"
-    )
-    assert (
-        redact_addresses("peer-dns:///kv-peer:8001 failed", "peer-dns:50051")
-        == "peer-<engine> failed"
-    )
-    assert (
-        redact_addresses("dial kv-node.a-ipv6:53 failed", "dns://a-ipv6:53/kv-node.a-ipv6:50051")
-        == "dial <engine>:53 failed"
-    )
-    assert (
-        redact_addresses(
-            "DNS resolution failed for gpu-node-dns:50051: timeout",
-            "dns:///gpu-node-dns:50051",
-        )
-        == "DNS resolution failed for <engine>: timeout"
-    )
-    assert (
-        redact_addresses(
-            "DNS resolution failed for gpu-node-dns:50051:503",
-            "dns:///gpu-node-dns:50051",
-        )
-        == "DNS resolution failed for <engine>:503"
-    )
-    assert (
-        redact_addresses("connect failed for node-unix:50051", "node-unix:50051")
-        == "connect failed for <engine>"
-    )
-    assert (
-        redact_addresses("connect failed for a.vsock:50051", "a.vsock:50051")
-        == "connect failed for <engine>"
-    )
-    assert redact_addresses("peer-unix:/workspace/peer.sock refused") == "peer-<engine> refused"
-    assert redact_addresses("peer-unix:1234/engine.sock refused") == "peer-<engine> refused"
-    assert redact_addresses("peer-unix-abstract:12345 refused") == "peer-<engine> refused"
-    assert redact_addresses("kv-vsock:3:50051 refused") == "kv-<engine> refused"
-    assert (
-        redact_addresses("KV peer 10.0.0.9:8001 unreachable", "engine:50051")
-        == "KV peer <engine> unreachable"
-    )
-    assert (
-        redact_addresses("KV peer 10.0.0.9:8001 unreachable", "dns:///engine:50051")
-        == "KV peer <engine> unreachable"
-    )
-    assert (
-        redact_addresses(
-            "unix:///workspace/run/(private)/engine.sock: Connection refused",
-            "unix:///workspace/run/(private)/engine.sock",
-        )
-        == "<engine>: Connection refused"
-    )
-    assert (
-        redact_addresses(
-            "unix:///workspace/run/(private)/engine.sock:Connection refused",
-            "unix:///workspace/run/(private)/engine.sock",
-        )
-        == "<engine>:Connection refused"
-    )
-    assert (
-        redact_addresses(
-            "dial `unix:///run/(private)/engine.sock` failed",
-            "unix:///run/(private)/engine.sock",
-        )
-        == "dial `<engine>` failed"
-    )
-    assert (
-        redact_addresses(
-            "dial unix:///run/a,b/engine.sock: refused",
-            "unix:///run/a,b/engine.sock",
-        )
-        == "dial <engine>: refused"
-    )
-    assert (
-        redact_addresses(
-            "dial unix:///run/(private)/engine.sock.bak failed",
-            "unix:///run/(private)/engine.sock",
-        )
-        == "dial <engine> failed"
-    )
-    assert (
-        redact_addresses(
-            "unix:/workspace/models/llama(70b)/engine.sock: No such file or directory",
-            "unix:///workspace/models/llama(70b)/engine.sock",
-        )
-        == "<engine>: No such file or directory"
-    )
-    assert (
-        redact_addresses(
-            "unix:///workspace/models/llama(70b)/engine.sock: No such file or directory",
-            "unix:/workspace/models/llama(70b)/engine.sock",
-        )
-        == "<engine>: No such file or directory"
-    )
-    assert (
-        redact_addresses(
-            "unix-abstract:trtllm-engine(0): Address already in use",
-            "unix-abstract:trtllm-engine(0)",
-        )
-        == "<engine>: Address already in use"
-    )
-    # Portless ipv6:[...], dns://[v6]:port/host, and triple-slash multi-target ipv4/ipv6.
-    assert redact_addresses("peer ipv6:[fd00::1] failed") == "peer <engine> failed"
-    assert redact_addresses('{"peer":"ipv6:[fd00::1]"}') == '{"peer":"<engine>"}'
-    assert (
-        redact_addresses("connect dns://[fd00::1]:53/secret-host.internal:50051 failed")
-        == "connect <engine> failed"
-    )
-    assert (
-        redact_addresses("peer ipv4:///10.0.0.1:50051,10.0.0.2:50052 failed")
-        == "peer <engine> failed"
-    )
-    # Exact UDS socket paths containing embedded IP:port are redacted as a single unit while
-    # preserving single-unit replacement across unix:/// vs unix:/ URI forms.
-    assert (
-        redact_addresses(
-            "cannot open /run/private/10.0.0.1:50051.sock",
-            "unix:///run/private/10.0.0.1:50051.sock",
-        )
-        == "cannot open <engine>"
-    )
-    assert (
-        redact_addresses(
-            "dial unix:/run/engine.sock refused",
-            "unix:///run/engine.sock",
-        )
-        == "dial <engine> refused"
-    )
-    assert (
-        redact_addresses(
-            "dial unix:///run/engine.sock refused",
-            "unix:/run/engine.sock",
-        )
-        == "dial <engine> refused"
-    )
-    assert (
-        redact_addresses(
-            "dial unix:/run/(private)/engine.sock refused",
-            "unix:///run/(private)/engine.sock",
-        )
-        == "dial <engine> refused"
-    )
-    assert (
-        redact_addresses(
-            "dial unix:///run/(private)/engine.sock refused",
-            "unix:/run/(private)/engine.sock",
-        )
-        == "dial <engine> refused"
-    )
-    assert (
-        redact_addresses(
-            "dial unix:/run/engine.sock.bak failed",
-            "unix:///run/engine.sock",
-        )
-        == "dial <engine> failed"
-    )
-    assert (
-        redact_addresses(
-            "dial unix:///run/engine.sock.bak failed",
-            "unix:/run/engine.sock",
-        )
-        == "dial <engine> failed"
-    )
-    # Non-IPv6 bracketed numbers must not be falsely redacted.
-    assert redact_addresses("version [1.2]:80 and bucket [0]:128") == (
-        "version [1.2]:80 and bucket [0]:128"
-    )
-    # RFC 6874 %25-encoded and raw % zone IDs interoperate without leaking interface names.
-    assert (
-        redact_addresses("peer fe80::1%eth0 refused", "ipv6:[fe80::1%25eth0]:50051")
-        == "peer <engine> refused"
-    )
-    assert (
-        redact_addresses("peer fe80::1%25eth0 refused", "ipv6:[fe80::1%eth0]:50051")
-        == "peer <engine> refused"
-    )
-    # IPv4-mapped IPv6 bare host:port, dns:/// with scheme-suffix bare target, and portless %5B...%5D.
-    assert (
-        redact_addresses("peer ::ffff:10.0.0.1:50051 refused", "[::ffff:10.0.0.1]:50051")
-        == "peer <engine> refused"
-    )
-    assert (
-        redact_addresses("peer ::ffff:10.0.0.1:50051 refused", "ipv6:[::ffff:10.0.0.1]:50051")
-        == "peer <engine> refused"
-    )
-    assert (
-        redact_addresses(
-            "peer 0:0:0:0:0:ffff:10.0.0.1:50051 refused", "[0:0:0:0:0:ffff:10.0.0.1]:50051"
-        )
-        == "peer <engine> refused"
-    )
-    assert redact_addresses("peer ::0:0:0:0:ffff:10.0.0.1:50051 refused") == "peer <engine> refused"
-    assert redact_addresses("peer ::ffff:10.0.0.1%eth0:50051 refused") == "peer <engine> refused"
-    assert (
-        redact_addresses("peer:::ffff:10.0.0.1:50051 refused", "[::ffff:10.0.0.1]:50051")
-        == "peer:<engine> refused"
-    )
-    assert (
-        redact_addresses("backend:64:ff9b::10.0.0.1:50051 refused", "[64:ff9b::10.0.0.1]:50051")
-        == "backend:<engine> refused"
-    )
-    assert redact_addresses("peer:10.0.0.1:50051 refused") == "peer:<engine> refused"
-    assert redact_addresses("peer::10.0.0.1:50051 refused") == "peer::<engine> refused"
-    assert redact_addresses("模块::10.0.0.1:50051 refused") == "模块::<engine> refused"
-    assert (
-        redact_addresses("1:2:3:4:5:6::7:8:9:a:10.0.0.1:50051") == "1:2:3:4:5:6::7:8:9:a:<engine>"
-    )
-    assert (
-        redact_addresses("dial dns:///gpu-node-ipv6:50051 failed", "gpu-node-ipv6:50051")
-        == "dial <engine> failed"
-    )
-    assert (
-        redact_addresses("dial dns:gpu-node-ipv6:50051 failed", "gpu-node-ipv6:50051")
-        == "dial <engine> failed"
-    )
-    assert (
-        redact_addresses("dial ipv4:gpu-node-ipv6:50051 failed", "gpu-node-ipv6:50051")
-        == "dial <engine> failed"
-    )
-    assert (
-        redact_addresses("POST http://gpu-node-ipv6:50051/v1/chat failed", "gpu-node-ipv6:50051")
-        == "POST http://<engine>/v1/chat failed"
-    )
-    assert (
-        redact_addresses(
-            "GET https://secret-cluster-dns:8443/metrics failed", "secret-cluster-dns:8443"
-        )
-        == "GET https://<engine>/metrics failed"
-    )
-    assert (
-        redact_addresses(
-            "call grpc://corp-node-unix:50051/Engine/Submit failed", "corp-node-unix:50051"
-        )
-        == "call grpc://<engine>/Engine/Submit failed"
-    )
-    assert (
-        redact_addresses("dial DNS:///gpu-node-ipv6:50051:404 failed", "gpu-node-ipv6:50051")
-        == "dial DNS:///<engine>:404 failed"
-    )
-    assert (
-        redact_addresses("coredns:gpu-node-ipv6:50051:404 refused", "gpu-node-ipv6:50051")
-        == "coredns:<engine>:404 refused"
-    )
-    assert (
-        redact_addresses("peer:gpu-node-ipv6:50051:404 refused", "gpu-node-ipv6:50051")
-        == "peer:<engine>:404 refused"
-    )
-    assert (
-        redact_addresses("peer %5Bfd00::1%5D refused", "ipv6:%5Bfd00::1%5D:50051")
-        == "peer <engine> refused"
-    )
-    assert (
-        redact_addresses("peer %5bfd00::1%5d refused", "ipv6:[fd00::1]:50051")
-        == "peer <engine> refused"
-    )
-    assert (
-        redact_addresses("peer %5Bfd00::1%25eth0%5D refused", "ipv6:[fd00::1]:50051")
-        == "peer <engine> refused"
-    )
-    assert (
-        redact_addresses("peer %5Bfe80::1%25eth0%5D refused", "ipv6:[fe80::1%eth0]:50051")
-        == "peer <engine> refused"
-    )
-    assert (
-        redact_addresses("peer %5Bfe80::1%enp0s3%5D refused", "ipv6:[fe80::1%eth0]:50051")
-        == "peer %5Bfe80::1%enp0s3%5D refused"
-    )
+        == "mm.io.video.num_frames"
+    )
+    for bad_field in (
+        "",
+        "   ",
+        "route[10.0.0.2:50052]",
+        "ipv6:[fd00::1]:50051",
+        "unix:///run/engine.sock",
+        "10.0.0.1",
+        "a" * 129,
+        "sampling.top-k",
+    ):
+        assert sanitize_logical_field_name(bad_field) is None
 
-    # JSON and parenthesis delimiters are preserved instead of consumed by greedy matching.
-    assert (
-        redact_addresses('{"target":"ipv4:10.0.0.1:50051","errno":111}')
-        == '{"target":"<engine>","errno":111}'
+    assert sanitize_public_client_message("  bad\x00\nvalue\r\n ", fallback="fallback") == (
+        "bad value"
     )
-    assert redact_addresses("(unix:///tmp/a.sock), retry") == "(<engine>), retry"
+    assert sanitize_public_client_message("bad\r\n\r\nvalue", fallback="fallback") == "bad value"
+    assert sanitize_public_client_message("   \x00  ", fallback="fallback") == "fallback"
+    long_msg = sanitize_public_client_message(
+        "x" * (DEFAULT_MAX_PUBLIC_MESSAGE_CHARS + 50), fallback="f"
+    )
+    assert len(long_msg) == DEFAULT_MAX_PUBLIC_MESSAGE_CHARS
+    assert long_msg.endswith("...")
+    assert format_startup_rpc_error_message("UNAVAILABLE") == (
+        "Engine session handshake failed (UNAVAILABLE)."
+    )
+    assert format_startup_rpc_error_message("http://10.0.0.1:50051") == (
+        "Engine session handshake failed."
+    )
+    assert format_engine_disconnected_message("UNAVAILABLE") == (
+        "Engine session disconnected (UNAVAILABLE)."
+    )
+    assert format_engine_disconnected_message("10.0.0.1:50051") == "Engine session disconnected."
 
-    # Relative unix:/unix-abstract: and portless dns:/unix:// names are token-anchored, and
-    # short (1-3 char) relative/abstract names or colon-containing abstract names do not corrupt prose.
-    assert (
-        redact_addresses("request unsupported on engine", "unix-abstract:port")
-        == "request unsupported on engine"
+    # 2. Every remote ErrorCode (including all 4xx client-fault codes, overload, disagg peer/KV
+    #    transfer, transport, and internal) never echoes raw engine free text or non-schema fields
+    #    (IPv4/IPv6/zone/UDS/URL/Unicode/internal DNS hostnames) and always logs raw detail.
+    exotic_detail = (
+        "dial ipv6:[2001:0db8::1%25eth0]:50051 / gpu-node-unix-abstract:8001 / "
+        "unix:///run/secret/engine.sock / http://10.23.45.67:8001/v1 / 错误:fd00::2 refused"
     )
-    assert (
-        redact_addresses("failed on port (unix-abstract:port)", "unix-abstract:port")
-        == "failed on <engine> (<engine>)"
-    )
-    assert (
-        redact_addresses("failed to connect with id 12", "unix:to")
-        == "failed to connect with id 12"
-    )
-    assert (
-        redact_addresses("failed to connect with id 12", "unix-abstract:id")
-        == "failed to connect with id 12"
-    )
-    assert (
-        redact_addresses("xsvc:foo and svc:fooy stayed", "unix-abstract:svc:foo")
-        == "xsvc:foo and svc:fooy stayed"
-    )
-    assert (
-        redact_addresses("connect to svc:foo failed", "unix-abstract:svc:foo")
-        == "connect to <engine> failed"
-    )
-    assert (
-        redact_addresses("request unsupported on engine", "unix:port")
-        == "request unsupported on engine"
-    )
-    for portless_target in ("dns:port", "dns:///port", "dns://10.0.0.2/port", "unix://port"):
-        assert (
-            redact_addresses("request unsupported on engine", portless_target)
-            == "request unsupported on engine"
-        )
-
-    # ErrorInfo.field redacts embedded addresses while preserving standard dotted logical field paths.
-    err = error_info_to_exception(
-        pb.common_pb2.ErrorInfo(
-            code=pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT,
-            message="bad backend 10.0.0.1",
-            field="route[10.0.0.2:50052]",
+    exotic_target = "dns:///gpu-node-unix-abstract:50051"
+    withheld_cases = [
+        (
+            pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT,
+            HTTPStatus.BAD_REQUEST,
+            PublicErrorCategory.CLIENT_FAULT,
         ),
-        target="ipv4:10.0.0.1:50051,10.0.0.2:50052",
-    )
-    assert err.field == "route[<engine>]"
-    assert "10.0.0.1" not in str(err)
-    assert "10.0.0.2" not in str(err)
+        (
+            pb.common_pb2.ERROR_CODE_UNSUPPORTED,
+            HTTPStatus.BAD_REQUEST,
+            PublicErrorCategory.CLIENT_FAULT,
+        ),
+        (
+            pb.common_pb2.ERROR_CODE_CONTEXT_TOO_LONG,
+            HTTPStatus.BAD_REQUEST,
+            PublicErrorCategory.CLIENT_FAULT,
+        ),
+        (
+            pb.common_pb2.ERROR_CODE_LORA_NOT_LOADED,
+            HTTPStatus.BAD_REQUEST,
+            PublicErrorCategory.CLIENT_FAULT,
+        ),
+        (
+            pb.common_pb2.ERROR_CODE_PHASE_NOT_SUPPORTED,
+            HTTPStatus.BAD_REQUEST,
+            PublicErrorCategory.CLIENT_FAULT,
+        ),
+        (
+            pb.common_pb2.ERROR_CODE_UNSUPPORTED_IN_DISAGG,
+            HTTPStatus.BAD_REQUEST,
+            PublicErrorCategory.CLIENT_FAULT,
+        ),
+        (
+            pb.common_pb2.ERROR_CODE_ALREADY_EXISTS,
+            HTTPStatus.CONFLICT,
+            PublicErrorCategory.CLIENT_FAULT,
+        ),
+        (
+            pb.common_pb2.ERROR_CODE_OVERLOADED,
+            HTTPStatus.SERVICE_UNAVAILABLE,
+            PublicErrorCategory.OVERLOAD,
+        ),
+        (
+            pb.common_pb2.ERROR_CODE_DRAINING,
+            HTTPStatus.SERVICE_UNAVAILABLE,
+            PublicErrorCategory.OVERLOAD,
+        ),
+        (
+            pb.common_pb2.ERROR_CODE_SLOW_CONSUMER,
+            HTTPStatus.SERVICE_UNAVAILABLE,
+            PublicErrorCategory.OVERLOAD,
+        ),
+        (
+            pb.common_pb2.ERROR_CODE_ENGINE_DEAD,
+            HTTPStatus.SERVICE_UNAVAILABLE,
+            PublicErrorCategory.TRANSPORT,
+        ),
+        (
+            pb.common_pb2.ERROR_CODE_INTERNAL,
+            HTTPStatus.INTERNAL_SERVER_ERROR,
+            PublicErrorCategory.INTERNAL,
+        ),
+        (
+            pb.common_pb2.ERROR_CODE_DUPLICATE_HANDLE,
+            HTTPStatus.INTERNAL_SERVER_ERROR,
+            PublicErrorCategory.INTERNAL,
+        ),
+        (
+            pb.common_pb2.ERROR_CODE_DISAGG_UNAVAILABLE,
+            HTTPStatus.SERVICE_UNAVAILABLE,
+            PublicErrorCategory.OVERLOAD,
+        ),
+        (
+            pb.common_pb2.ERROR_CODE_PEER_INCOMPATIBLE,
+            HTTPStatus.INTERNAL_SERVER_ERROR,
+            PublicErrorCategory.INTERNAL,
+        ),
+        (
+            pb.common_pb2.ERROR_CODE_HANDOFF_NOT_FOUND,
+            HTTPStatus.SERVICE_UNAVAILABLE,
+            PublicErrorCategory.OVERLOAD,
+        ),
+        (
+            pb.common_pb2.ERROR_CODE_PEER_UNREACHABLE,
+            HTTPStatus.SERVICE_UNAVAILABLE,
+            PublicErrorCategory.OVERLOAD,
+        ),
+        (
+            pb.common_pb2.ERROR_CODE_KV_TRANSFER_FAILED,
+            HTTPStatus.SERVICE_UNAVAILABLE,
+            PublicErrorCategory.OVERLOAD,
+        ),
+        (
+            pb.common_pb2.ERROR_CODE_KV_TRANSFER_TIMEOUT,
+            HTTPStatus.GATEWAY_TIMEOUT,
+            PublicErrorCategory.OVERLOAD,
+        ),
+        (
+            pb.common_pb2.ERROR_CODE_LORA_CONFLICT,
+            HTTPStatus.BAD_REQUEST,
+            PublicErrorCategory.CLIENT_FAULT,
+        ),
+        (
+            pb.common_pb2.ERROR_CODE_LORA_LOAD_FAILED,
+            HTTPStatus.BAD_REQUEST,
+            PublicErrorCategory.CLIENT_FAULT,
+        ),
+        (
+            pb.common_pb2.ERROR_CODE_BLOB_UNAVAILABLE,
+            HTTPStatus.BAD_REQUEST,
+            PublicErrorCategory.CLIENT_FAULT,
+        ),
+        (
+            pb.common_pb2.ERROR_CODE_HANDOFF_INVALID,
+            HTTPStatus.BAD_REQUEST,
+            PublicErrorCategory.CLIENT_FAULT,
+        ),
+        (
+            pb.common_pb2.ERROR_CODE_FAILED_PRECONDITION,
+            HTTPStatus.CONFLICT,
+            PublicErrorCategory.CLIENT_FAULT,
+        ),
+    ]
+    assert {code for code, _, _ in withheld_cases} == {
+        val.number
+        for val in pb.common_pb2.ErrorCode.DESCRIPTOR.values
+        if val.number != pb.common_pb2.ERROR_CODE_UNSPECIFIED
+    }
+    for code, expected_status, expected_cat in withheld_cases:
+        caplog.clear()
+        with caplog.at_level(
+            logging.WARNING, logger="tensorrt_llm.llmapi.engine_client.grpc.errors"
+        ):
+            err = error_info_to_exception(
+                pb.common_pb2.ErrorInfo(
+                    code=code,
+                    message=exotic_detail,
+                    field="route[10.23.45.67:50051]",
+                ),
+                target=exotic_target,
+                phase=pb.common_pb2.PHASE_GENERATION_ONLY,
+                accepted=True,
+            )
+        assert err.http_status == expected_status
+        assert err.category == expected_cat
+        assert err.field is None
+        assert err.engine_message == error_code_to_public_message(code)
+        for leaked in (
+            "2001:0db8",
+            "gpu-node-unix-abstract",
+            "/run/secret",
+            "10.23.45.67",
+            "fd00::2",
+        ):
+            assert leaked not in str(err)
+        assert exotic_detail in caplog.text
+        assert exotic_target in caplog.text
 
+    # 3. Disaggregated phase-aware RetryScope rules survive for generation/context legs.
+    for disagg_code in (
+        pb.common_pb2.ERROR_CODE_HANDOFF_NOT_FOUND,
+        pb.common_pb2.ERROR_CODE_PEER_UNREACHABLE,
+        pb.common_pb2.ERROR_CODE_KV_TRANSFER_FAILED,
+        pb.common_pb2.ERROR_CODE_KV_TRANSFER_TIMEOUT,
+    ):
+        gen_err = error_info_to_exception(
+            pb.common_pb2.ErrorInfo(code=disagg_code, message="peer 10.0.0.9:50051 failed"),
+            target="10.0.0.9:50051",
+            phase=pb.common_pb2.PHASE_GENERATION_ONLY,
+            accepted=True,
+        )
+        assert gen_err.retry_scope == pb.common_pb2.RETRY_SCOPE_FROM_PREFILL
+        assert "10.0.0.9" not in str(gen_err)
+
+    ctx_err = error_info_to_exception(
+        pb.common_pb2.ErrorInfo(
+            code=pb.common_pb2.ERROR_CODE_ALREADY_EXISTS,
+            retry_scope=pb.common_pb2.RETRY_SCOPE_SAME_REQUEST,
+            message="duplicate disagg_request_id",
+        ),
+        phase=pb.common_pb2.PHASE_CONTEXT_ONLY,
+        accepted=False,
+    )
+    assert ctx_err.http_status == HTTPStatus.CONFLICT
+    assert ctx_err.retry_scope == pb.common_pb2.RETRY_SCOPE_NEW_DISAGG_ID
+
+    # 4. Known proto logical field paths survive target-name collision, while dotted DNS hostnames
+    #    and engine_fatal=True fields are rejected/suppressed and raw diagnostics are logged.
     for logical_target in ("dns:///sampling:50051", "dns:///sampling", "sampling:50051"):
-        for logical_field in ("sampling.top_k", "sampling"):
+        for logical_field in ("sampling.top_k", "sampling", "mm.io.video.num_frames"):
             logical_err = error_info_to_exception(
                 pb.common_pb2.ErrorInfo(
                     code=pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT,
-                    message="invalid value from sampling",
+                    message="validation failed on 10.23.45.67:50051 via unix:///run/private/engine.sock",
                     field=logical_field,
                 ),
                 target=logical_target,
             )
             assert logical_err.field == logical_field
-            assert "<engine>" in str(logical_err)
+            assert logical_err.engine_message == error_code_to_public_message(
+                pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT
+            )
+            assert "10.23.45.67" not in str(logical_err)
+            assert "/run/private/engine.sock" not in str(logical_err)
 
-    for fqdn_field, expected_field in (
-        ("internal.corp.example", "<engine>"),
-        ("internal.corp.example.sub", "<engine>.sub"),
-        ("route.internal.corp.example", "route.<engine>"),
+    for hostname_field in (
+        "internal.corp.example",
+        "route.internal.corp.example",
+        "mm.io.internal.corp.example",
+        "mm.processor.secret.internal.corp.example",
     ):
-        fqdn_err = error_info_to_exception(
-            pb.common_pb2.ErrorInfo(
-                code=pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT,
-                message="bad target",
-                field=fqdn_field,
+        for host_code, host_fatal in (
+            (pb.common_pb2.ERROR_CODE_OVERLOADED, False),
+            (pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT, False),
+            (pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT, True),
+        ):
+            caplog.clear()
+            with caplog.at_level(
+                logging.WARNING, logger="tensorrt_llm.llmapi.engine_client.grpc.errors"
+            ):
+                host_err = error_info_to_exception(
+                    pb.common_pb2.ErrorInfo(
+                        code=host_code,
+                        field=hostname_field,
+                        message="backend error on internal.corp.example:50051",
+                        engine_fatal=host_fatal,
+                    ),
+                    target="dns:///internal.corp.example:50051",
+                )
+            assert host_err.field is None
+            assert "internal.corp.example" not in str(host_err)
+            assert hostname_field in caplog.text
+
+    # Even a valid proto field is suppressed when engine_fatal=True.
+    fatal_valid_field_err = error_info_to_exception(
+        pb.common_pb2.ErrorInfo(
+            code=pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT,
+            field="sampling.top_k",
+            message="fatal engine crash",
+            engine_fatal=True,
+        ),
+        target="dns:///internal.corp.example:50051",
+    )
+    assert fatal_valid_field_err.field is None
+    assert fatal_valid_field_err.engine_fatal is True
+
+    # 5. Overloaded keeps allowlisted field (e.g. output.tensors) while dropping raw message.
+    ov_err = error_info_to_exception(
+        pb.common_pb2.ErrorInfo(
+            code=pb.common_pb2.ERROR_CODE_OVERLOADED,
+            field="output.tensors",
+            message="quota exceeded on 10.0.0.5:50051",
+        ),
+        target="10.0.0.5:50051",
+    )
+    assert ov_err.field == "output.tensors"
+    assert "10.0.0.5" not in str(ov_err)
+
+    # 6. Pre-submit validation/capability rejections raise EngineValidationError, which subclasses
+    #    both RequestError (for Dynamo -> HTTP 400 InvalidArgument) and ValueError (backward compat),
+    #    keeps local non-proto logical fields, omits remote engine_name, and maps beam/bad fields.
+    caps_with_host_name = _make_caps()
+    caps_with_host_name.model.engine_name = "pod-secret.internal.corp.example:50051"
+    cache = CapabilityCache(caps_with_host_name)
+    mapper = RequestMapper(cache, tokenizer=_DummyTokenizer())
+    with pytest.raises(EngineValidationError) as cap_exc:
+        mapper.prepare_request(
+            handle=1,
+            prompt_token_ids=[1, 2, 3],
+            sampling_params=SimpleNamespace(
+                end_id=2,
+                max_tokens=4,
+                guided_decoding=SimpleNamespace(structural_tag="tag"),
             ),
-            target="dns:///internal.corp.example:50051",
+            validate=True,
         )
-        assert fqdn_err.field == expected_field
+    assert isinstance(cap_exc.value, RequestError)
+    assert isinstance(cap_exc.value, ValueError)
+    assert cap_exc.value.code == pb.common_pb2.ERROR_CODE_UNSUPPORTED
+    assert cap_exc.value.http_status == HTTPStatus.BAD_REQUEST
+    assert cap_exc.value.field == "guided.structural_tag"
+    assert cap_exc.value.category == PublicErrorCategory.CLIENT_FAULT
+    cloned_val = pickle.loads(pickle.dumps(cap_exc.value))
+    assert type(cloned_val) is EngineValidationError
+    assert cloned_val.code == cap_exc.value.code
+    assert cloned_val.field == cap_exc.value.field
+    assert str(cloned_val) == str(cap_exc.value)
+
+    # Unregistered logits_processors and unsupported kv.hints.protocol_version errors must not
+    # reflect untrusted remote Capabilities strings (engine_name / kv.hints.versions).
+    with pytest.raises(EngineValidationError) as lp_exc:
+        mapper.prepare_request(
+            handle=2,
+            prompt_token_ids=[1, 2, 3],
+            sampling_params=SimpleNamespace(end_id=2, max_tokens=4),
+            logits_processor_names=["unknown_proc"],
+            validate=True,
+        )
+    assert lp_exc.value.field == "logits_processors"
+    assert "pod-secret.internal.corp.example" not in str(lp_exc.value)
+
+    caps_kv_hints = _make_caps()
+    caps_kv_hints.kv.hints.versions.extend(["1.0", "pod-secret.internal.corp.example:50051"])
+    kv_req = pb.request_pb2.Request(
+        handle=6,
+        prompt_tokens=[1, 2],
+        stop=pb.request_pb2.StopParams(end_id=2),
+        kv=pb.request_pb2.KvParams(hints=pb.request_pb2.KvHints(protocol_version="9.9")),
+    )
+    with pytest.raises(EngineValidationError) as kv_exc:
+        CapabilityCache(caps_kv_hints).validate_request(kv_req)
+    assert kv_exc.value.field == "kv.hints.protocol_version"
+    assert "pod-secret.internal.corp.example" not in str(kv_exc.value)
+
+    # Local frontend-only validation fields survive EngineValidationError allowlist, while
+    # bad_token_ids reports stop.bad_sequences and beam_width_array reports sampling.beam_width_array.
+    local_val_err = EngineValidationError("bad prompt_embeds", field="prompt_embeds")
+    assert local_val_err.field == "prompt_embeds"
+    assert EngineValidationError("bad host", field="internal.corp.example").field is None
+    with pytest.raises(EngineValidationError) as bad_word_exc:
+        mapper.prepare_request(
+            handle=3,
+            prompt_token_ids=[1, 2, 3],
+            sampling_params=SimpleNamespace(end_id=2, max_tokens=4, bad_token_ids=[-1]),
+            validate=True,
+        )
+    assert bad_word_exc.value.field == "stop.bad_sequences"
+    with pytest.raises(EngineValidationError) as bwa_exc:
+        mapper.prepare_request(
+            handle=4,
+            prompt_token_ids=[1, 2, 3],
+            sampling_params=SimpleNamespace(
+                end_id=2, max_tokens=4, use_beam_search=False, beam_width_array=[2]
+            ),
+            validate=True,
+        )
+    assert bwa_exc.value.field == "sampling.beam_width_array"
+    beam_req = pb.request_pb2.Request(
+        handle=5,
+        prompt_tokens=[1, 2],
+        stop=pb.request_pb2.StopParams(end_id=2),
+        sampling=pb.request_pb2.SamplingParams(beam_width=2),
+    )
+    with pytest.raises(EngineValidationError) as bw_exc:
+        cache.validate_request(beam_req)
+    assert bw_exc.value.field == "sampling.beam_width"
+
+    # 7. Session handshake RPC/timeout errors and per-row decode errors emit endpoint-free messages
+    #    while preserving full endpoint/detail diagnostics in server logs.
+    async def _check_session_errors() -> None:
+        class _FailHandshakeSvc(grpc_stubs.SessionServiceServicer):
+            async def Stream(
+                self,
+                request_iterator: grpc.aio.StreamStreamCall[object, object],
+                context: grpc.aio.ServicerContext[object, object],
+            ) -> None:
+                await request_iterator.__anext__()
+                await context.abort(
+                    grpc.StatusCode.UNAVAILABLE,
+                    "backend down at ipv6:[fd00::99]:50051 and /run/engine.sock",
+                )
+
+        server = grpc.aio.server()
+        grpc_stubs.add_SessionServiceServicer_to_server(_FailHandshakeSvc(), server)
+        port = server.add_insecure_port("127.0.0.1:0")
+        await server.start()
+        channel = grpc.aio.insecure_channel(f"127.0.0.1:{port}")
+        endpoint = f"127.0.0.1:{port}"
+        sess = SessionClient(channel, endpoint=endpoint)
+        try:
+            caplog.clear()
+            with caplog.at_level(
+                logging.WARNING, logger="tensorrt_llm.llmapi.engine_client.grpc.session"
+            ):
+                with pytest.raises(EngineStartupError) as rpc_exc:
+                    await sess.open(timeout=5.0)
+            assert str(rpc_exc.value) == "Engine session handshake failed (UNAVAILABLE)."
+            assert "fd00::99" not in str(rpc_exc.value)
+            assert "/run/engine.sock" not in str(rpc_exc.value)
+            assert endpoint not in str(rpc_exc.value)
+            assert "fd00::99" in caplog.text
+            assert endpoint in caplog.text
+
+            # Per-row decode failure isolates with static message and logs raw exception.
+            s = RequestStream(sess, 77, pb.common_pb2.PHASE_AGGREGATED)
+            sess._inflight[77] = s
+            caplog.clear()
+            with caplog.at_level(
+                logging.WARNING, logger="tensorrt_llm.llmapi.engine_client.grpc.session"
+            ):
+                sess._fail_inflight_decode_error(
+                    77,
+                    raw_row_flags=wire_codec.ROW_FLAG_REQUEST_DONE,
+                    exc=EngineProtocolError("bad frame from 10.99.88.77:50051"),
+                )
+            assert isinstance(s._terminal_error, EngineRequestError)
+            assert s._terminal_error.engine_message == PUBLIC_DECODE_ERROR_MESSAGE
+            assert "10.99.88.77" not in str(s._terminal_error)
+            assert "10.99.88.77" in caplog.text
+            assert PUBLIC_STARTUP_TIMEOUT_MESSAGE == "Engine session handshake timed out."
+        finally:
+            await sess.close(cancel_inflight=False)
+            await channel.close()
+            await server.stop(grace=0.5)
+
+    asyncio.run(_check_session_errors())
 
 
 def test_session_writer_loop_does_not_swallow_progress_on_oversized_submit() -> None:
@@ -4682,8 +4593,12 @@ def test_session_apply_submit_ack_batch_seq_zero_with_multiple_inflight_batches(
             )
             sess._apply_submit_ack(ack2)
             assert s2_live.accepted is False
-            with pytest.raises(EngineRequestError, match="batch 2 live rejected"):
+            with pytest.raises(EngineRequestError) as s2_live_exc:
                 await asyncio.wait_for(s2_live.wait_accepted(), timeout=1.0)
+            assert s2_live_exc.value.code == pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT
+            assert s2_live_exc.value.engine_message == error_code_to_public_message(
+                pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT
+            )
             assert 20 not in sess._inflight
             assert s3.accepted is False
             assert list(sess._pending_batches) == [(3, [3])]

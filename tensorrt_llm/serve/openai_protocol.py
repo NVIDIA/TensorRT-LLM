@@ -919,13 +919,15 @@ class CompletionRequest(OpenAIBaseModel):
 
     # doc: end-completion-extra-params
 
-    def to_sampling_params(self,
-                           vocab_size: Optional[int] = None,
-                           gather_generation_logits: bool = False,
-                           backend: Optional[str] = None,
-                           materialize_logit_bias: bool = True,
-                           external_engine: bool = False,
-                           encoder_decoder: bool = False) -> SamplingParams:
+    def to_sampling_params(
+            self,
+            vocab_size: Optional[int] = None,
+            gather_generation_logits: bool = False,
+            backend: Optional[str] = None,
+            materialize_logit_bias: bool = True,
+            external_engine: bool = False,
+            encoder_decoder: bool = False,
+            sampled_token_logprobs_only: bool = False) -> SamplingParams:
         """Build the engine's sampling parameters for this completion request.
 
         Args:
@@ -944,6 +946,10 @@ class CompletionRequest(OpenAIBaseModel):
                 whose prompt feeds the encoder; echo with logprobs is then
                 rejected, unless a disaggregated worker or an external engine
                 already skips prompt logprobs.
+            sampled_token_logprobs_only: Whether the engine scores only the
+                sampled token (one-model speculative decoding); ``logprobs=1``
+                without beam search then asks for that logprob alone, in the
+                simple format.
         """
         sampling_logprobs = None
         if self.logprobs:
@@ -953,6 +959,13 @@ class CompletionRequest(OpenAIBaseModel):
                 raise ValueError(
                     "`logprobs` must be 1 or `gather_generation_logits` must be `True` to use `logprobs` > 1"
                 )
+        # Speculative decoding scores only the sampled token: `logprobs=1` then returns that logprob as a flat
+        # float per token, without a top-1 alternative.
+        simple_logprobs = (sampled_token_logprobs_only
+                           and sampling_logprobs == 1
+                           and not self.use_beam_search)
+        if simple_logprobs:
+            sampling_logprobs = 0
 
         # As in the OpenAI API, an echoed prompt reports its logprobs too, on
         # PyTorch, where context logits are available on demand.
@@ -997,6 +1010,7 @@ class CompletionRequest(OpenAIBaseModel):
             logprobs=sampling_logprobs,
             prompt_logprobs=(sampling_logprobs
                              if echo_prompt_logprobs else None),
+            logprobs_simple_format=simple_logprobs,
             max_tokens=self.max_tokens,
             n=self.n,
             presence_penalty=self.presence_penalty,
@@ -1589,7 +1603,8 @@ class ChatCompletionRequest(OpenAIBaseModel):
             gather_generation_logits: bool = False,
             reasoning_parser: Optional[str] = None,
             backend: Optional[str] = None,
-            materialize_logit_bias: bool = True) -> SamplingParams:
+            materialize_logit_bias: bool = True,
+            sampled_token_logprobs_only: bool = False) -> SamplingParams:
         validate_tools_for(reasoning_parser, self.tools)
         sampling_logprobs = None
         if self.logprobs:
@@ -1600,10 +1615,18 @@ class ChatCompletionRequest(OpenAIBaseModel):
                 raise ValueError(
                     "`gather_generation_logits` must be `True` to use `top_logprobs`"
                 )
+        # Speculative decoding scores only the sampled token, which is all a request without `top_logprobs` shows.
+        simple_logprobs = (sampled_token_logprobs_only
+                           and sampling_logprobs is not None
+                           and not self.top_logprobs
+                           and not self.use_beam_search)
+        if simple_logprobs:
+            sampling_logprobs = 0
 
         sampling_params = SamplingParams(
             frequency_penalty=self.frequency_penalty,
             logprobs=sampling_logprobs,
+            logprobs_simple_format=simple_logprobs,
             max_tokens=self.max_completion_tokens,
             n=self.n,
             presence_penalty=self.presence_penalty,
