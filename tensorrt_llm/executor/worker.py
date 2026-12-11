@@ -653,45 +653,51 @@ def worker_main(
                     failed_wids.append(wid)
             except Exception:
                 failed_wids.append(wid)
+        had_relay = shm_relay is not None
         if shutdown_pool and shm_relay is not None:
             shm_relay.close(close_error_queues=pub_stopped)
             shm_relay = None
         all_failed = bool(failed_wids) and len(failed_wids) >= len(result_queues
                                                                    or ())
-        if postproc_worker_pool is not None and (shutdown_pool or failed_wids):
-            if failed_wids and not shutdown_pool and not all_failed:
+        if postproc_worker_pool is not None and (shutdown_pool or failed_wids
+                                                 or had_relay):
+            unfinished = bool(failed_wids)
+            if not shutdown_pool and not all_failed:
                 # Let healthy postprocess lanes drain their quit sentinels before
-                # retiring any remaining tasks blocked on faulted lanes.
+                # retiring any remaining tasks blocked on faulted or stalled lanes.
                 healthy_futs = [
                     fut for idx, fut in enumerate(postprocess_worker_futures)
                     if idx not in failed_wids
                 ]
                 if healthy_futs:
-                    wait_futures(healthy_futs, timeout=5.0)
-            if failed_wids:
-                logger.warning(
-                    f"Postproc quit failed ({failed_wids}); terminating pool.")
-            procs = list((getattr(postproc_worker_pool, "_processes", None)
-                          or {}).values())
-            for p in procs:
-                try:
-                    p.terminate()
-                except OSError:
-                    pass
-            for p in procs:
-                if callable(getattr(p, "join", None)):
+                    _, not_done = wait_futures(healthy_futs, timeout=5.0)
+                    unfinished = unfinished or bool(not_done)
+            if shutdown_pool or unfinished:
+                if failed_wids or not shutdown_pool:
+                    logger.warning(
+                        f"Postproc quit incomplete (failed={failed_wids}); "
+                        "terminating pool.")
+                procs = list((getattr(postproc_worker_pool, "_processes", None)
+                              or {}).values())
+                for p in procs:
                     try:
-                        p.join(timeout=1.0)
-                        if callable(
-                                getattr(p, "is_alive",
-                                        None)) and p.is_alive() and callable(
-                                            getattr(p, "kill", None)):
-                            p.kill()
-                            p.join(timeout=0.5)
+                        p.terminate()
                     except OSError:
                         pass
-            postproc_worker_pool.shutdown(wait=False, cancel_futures=True)
-            postproc_worker_pool = None
+                for p in procs:
+                    if callable(getattr(p, "join", None)):
+                        try:
+                            p.join(timeout=1.0)
+                            if callable(getattr(
+                                    p, "is_alive",
+                                    None)) and p.is_alive() and callable(
+                                        getattr(p, "kill", None)):
+                                p.kill()
+                                p.join(timeout=0.5)
+                        except OSError:
+                            pass
+                postproc_worker_pool.shutdown(wait=False, cancel_futures=True)
+                postproc_worker_pool = None
 
     def notify_proxy_threads_to_quit(raise_on_failure: bool = True) -> None:
         nonlocal notified_proxy_threads, worker_publisher_stopped, all_result_lanes_failed

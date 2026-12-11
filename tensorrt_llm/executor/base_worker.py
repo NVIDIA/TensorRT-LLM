@@ -2097,7 +2097,8 @@ class AwaitResponseHelper:
                     pp_queues[wid].put(batch)
                 except RelayOversizeFrameError as exc:
                     handle_relay_oversize(self.worker, relay, wid,
-                                          exc.failed_requests, rsp_batch)
+                                          exc.failed_requests, rsp_batch,
+                                          exc.lane_routed_requests)
                 except RelayLaneFaultError as exc:
                     batch_pairs = [
                         (inp.rsp.client_id, getattr(inp.rsp, "request_id", -1))
