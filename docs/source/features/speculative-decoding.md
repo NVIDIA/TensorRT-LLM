@@ -582,11 +582,11 @@ and 4.59 GiB at TP2. The allocation reduces memory available for the KV cache.
 Look for the `stage-0 token table` log line to confirm that validation accepted
 the table.
 
-On SM103, the validated table can use a fused kernel that builds the block
-embeddings, RoPE phases and stage-0 attention inputs in a single launch. It
-preserves the BF16 table values and the validated FP32 RoPE arithmetic. Set
-`TRTLLM_DSPARK_STAGE0_PROLOGUE=0` to use the separate block preparation and
-table gather kernels with the same table.
+On SM103, set `TRTLLM_DSPARK_STAGE0_PROLOGUE=1` to use a fused kernel with
+the validated table. It builds the block embeddings, RoPE phases and stage-0
+attention inputs in a single launch and preserves the BF16 table values and
+the validated FP32 RoPE arithmetic. The default is `0`, which uses separate
+block preparation and table gather kernels with the same table.
 
 On SM103, set `TRTLLM_DSPARK_DRAFT_HEAD_NO_RESIDUAL=1` to omit the final
 residual write when the embedded DSpark draft head uses the fused TP MoE
@@ -620,9 +620,10 @@ graph launch. Each follow-up uses the previous step's accepted tokens and
 drafts. The executor reserves KV capacity before launching the group and
 reclaims unused capacity when it reads the results.
 
-The graph is eligible for one active, non-streaming request with greedy
-sampling, EOS ignored, and no stop sequences. It requires tensor-parallel
-attention, KV cache manager V2, and the overlap scheduler. Requests that
+The graph is eligible when `max_batch_size=1` and the active request uses
+non-streaming greedy sampling, ignores EOS, and has no stop sequences. It
+requires tensor-parallel attention, KV cache manager V2, and the overlap
+scheduler. Requests that
 approach their token limit, cross a graph boundary, or cannot reserve the
 required capacity use the ordinary single-step path. All tensor-parallel
 ranks must agree before launching the follow-up graph. Look for the

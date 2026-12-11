@@ -4091,7 +4091,7 @@ class DSv4DSparkDraftModel(nn.Module):
                 use_tp_attention
                 and self.uses_lagged_pre
                 and get_sm_version() == 103
-                and os.environ.get("TRTLLM_DSPARK_STAGE0_PROLOGUE", "1") == "1"
+                and os.environ.get("TRTLLM_DSPARK_STAGE0_PROLOGUE", "0") == "1"
             ):
                 table = self._stage0_table_for(bonus_token_ids.shape[0], rows)
                 if table is not None:
