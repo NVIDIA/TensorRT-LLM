@@ -252,6 +252,12 @@ class QKNormRoPEAttention(Attention):
             position_ids: Optional[torch.Tensor]) -> bool:
         if not self._fuse_qk_norm_rope_gate:
             return False
+        # YaRN takes its factor from max_position_embeddings, so it can be on
+        # while the config factor (rope.scale below) is 1.0. The fused gate
+        # kernel rotates with a table that has no YaRN; apply_qk_norm_rope
+        # applies it.
+        if compute_yarn_parameters(self.pretrained_config)[0] != 1.0:
+            return False
         if torch.version.hip is not None or qkv.device.type != "cuda":
             return False
         if qkv.dim() != 2 or qkv.stride(-1) != 1:

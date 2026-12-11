@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import json
+import math
 import os
 from copy import deepcopy
 from pathlib import Path
@@ -17,6 +18,10 @@ from transformers import Qwen3_5ForConditionalGeneration as HFQwen3_5ForConditio
 from utils.llm_data import llm_models_root
 from utils.util import skip_pre_hopper
 
+from tensorrt_llm._torch.attention.qk_norm_attention import (
+    QKNormRoPEAttention,
+    compute_yarn_parameters,
+)
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.models import Qwen3_5ForCausalLM, Qwen3_5VLModel
 from tensorrt_llm._torch.models.checkpoints.auto_mapper import AutoCheckpointMapper
@@ -226,8 +231,62 @@ def test_qwen35_dense_vl_config_preserves_vlm_architecture(
     # gates the mRoPE path on it, and without it position_ids gets flattened
     # to 3*num_tokens and mismatches the QKV token count.
     assert config.text_config.rope_scaling["mrope_interleaved"] is True
+    # The published checkpoints declare rope_type "default": no YaRN.
+    assert "rope_type" not in config.text_config.rope_scaling
+    assert compute_yarn_parameters(config.text_config) == (1.0, 0, 0, 1.0)
     assert config.text_config.mamba_ssm_dtype == "float32"
     assert config.get_text_config() is config.text_config
+
+
+def _write_qwen35_dense_vl_yarn_config(tmp_path: Path, *, factor: float) -> Path:
+    """The dense config with YaRN over four times the native 262,144 positions."""
+    config_path = _write_qwen35_dense_vl_config(tmp_path) / "config.json"
+    config_dict = json.loads(config_path.read_text(encoding="utf-8"))
+    text_config = config_dict["text_config"]
+    text_config["max_position_embeddings"] = 4 * 262144
+    text_config["rope_parameters"].update(
+        rope_type="yarn", factor=factor, original_max_position_embeddings=262144
+    )
+    config_path.write_text(json.dumps(config_dict), encoding="utf-8")
+    return tmp_path
+
+
+def test_qwen35_dense_vl_config_keeps_yarn_next_to_mrope(tmp_path: Path) -> None:
+    """YaRN declared next to the mRoPE keys reaches the attention layers.
+
+    This is the context extension past 262,144 tokens: `rope_type: yarn` with
+    `factor` and `original_max_position_embeddings` in the same
+    `rope_parameters` dict as the mRoPE keys. `compute_yarn_parameters` turns
+    YaRN on from `rope_type`, so the normalizer must keep it when it sets
+    `type: mrope`.
+    """
+    config = load_pretrained_config(str(_write_qwen35_dense_vl_yarn_config(tmp_path, factor=4.0)))
+
+    rope_scaling = config.text_config.rope_scaling
+    assert rope_scaling["type"] == "mrope"
+    assert rope_scaling["rope_type"] == "yarn"
+    assert rope_scaling["mrope_section"] == [11, 11, 10]
+    assert rope_scaling["mrope_interleaved"] is True
+    factor, low, high, attention_factor = compute_yarn_parameters(config.text_config)
+    assert factor == 4.0
+    assert 0 < low < high
+    assert attention_factor == pytest.approx(0.1 * math.log(4.0) + 1.0)
+
+
+def test_qwen35_yarn_from_position_ratio_skips_fused_gate(tmp_path: Path) -> None:
+    """A YaRN factor that comes only from the position ratio keeps the fused gate off.
+
+    `compute_yarn_parameters` takes the factor from `max_position_embeddings /
+    original_max_position_embeddings`, so a config can leave `factor` at 1.0 and
+    still ask for YaRN. The fused QK-norm/RoPE/gate kernel rotates with a table
+    that has no YaRN, and only `apply_qk_norm_rope` applies it.
+    """
+    config = load_pretrained_config(str(_write_qwen35_dense_vl_yarn_config(tmp_path, factor=1.0)))
+
+    assert config.text_config.rope_scaling["factor"] == 1.0
+    assert compute_yarn_parameters(config.text_config)[0] == 4.0
+    attention = SimpleNamespace(_fuse_qk_norm_rope_gate=True, pretrained_config=config.text_config)
+    assert not QKNormRoPEAttention._can_use_fused_qk_norm_rope_gate(attention, None, None)
 
 
 def test_qwen35_dense_vl_resolves_mamba_ssm_cache_dtype(
