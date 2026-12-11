@@ -14,7 +14,7 @@
 # limitations under the License.
 """Attributing torch-visible memory to the code that asked for it.
 
-There are two ways in, and they suit different memory.
+There are three ways in, and they suit different memory.
 
 **Claiming a module.** :func:`claim_module_memory` records a weak reference
 to a module; when a report is built, the module's current parameters and
@@ -22,6 +22,12 @@ buffers are mapped onto the allocator's live blocks. This is how weights
 are attributed. It needs no history recording, costs nothing until a report
 is built, and follows the module through anything that replaces its
 storage -- fused or quantised weights, a weight update, sleep and wake.
+
+**Claiming runtime buffer pools and attention workspaces.**
+:func:`claim_buffer_pool` and :func:`claim_attention_metadata` record weak
+references to ``Buffers`` pools and attention metadata objects so their
+current reusable blocks and workspaces are attributed at report time, even
+when allocated or grown after startup (or in ``oom`` mode).
 
 **Tagging allocations.** :func:`tag` labels allocations made inside a
 block, for memory that no module owns. ``_set_memory_metadata`` does not put
@@ -83,8 +89,6 @@ from tensorrt_llm.logger import logger
 from . import providers, startup
 from .capability import tagging_supported
 from .claims import (
-    claim_attention_metadata,
-    claim_buffer_pool,
     claim_module_memory,
     claimed_modules,
     claimed_runtime_storages,
@@ -100,8 +104,6 @@ from .stacks import site_of, stacks_enabled, start_stack_recording, stop_stack_r
 __all__ = [
     "CUDA_GRAPHS",
     "UNTAGGED",
-    "claim_attention_metadata",
-    "claim_buffer_pool",
     "claim_module_memory",
     "claimed_modules",
     "clear_claims",
@@ -488,15 +490,23 @@ def live_attribution(
 ) -> tuple[dict[str, int], dict[str, int]]:
     """Live torch memory by label, and the untagged part by allocating code.
 
-    Labels come from tags and claimed modules.
+    Labels come from claimed modules, CUDA graph pools, claimed runtime buffer
+    pools / attention workspaces, and startup allocation tags.
 
-    A block held by a claimed module is labelled from the module; otherwise
-    the frozen trace map applies. The ``untagged`` entry is always present
-    when anything is live, even at zero, so a caller cannot mistake a
-    partial breakdown for a complete one. Returns an empty mapping when
-    neither source has anything -- not a dict of zeros, which would read as
-    a measurement. ``segments`` is an allocator snapshot the caller already
-    holds, so the tags describe the same moment as its other figures.
+    A block held by a claimed module is labelled from the module; next come
+    private CUDA graph pools, then claimed runtime workspaces and reusable
+    ``Buffers`` pools, and finally the frozen trace map. The ``untagged`` entry
+    is always present when anything is live, even at zero, so a caller cannot
+    mistake a partial breakdown for a complete one. Returns an empty mapping
+    when no source has anything -- not a dict of zeros, which would read as a
+    measurement.
+
+    Args:
+        snapshot: Frozen startup tag map.
+        segments: Optional allocator snapshot the caller already holds, so the
+            tags describe the same moment as its other figures.
+        device_index: Optional CUDA device ordinal; when given, only claimed
+            tensors on that device are matched.
     """
     module_claims = claimed_storages(device_index=device_index)
     runtime_claims = claimed_runtime_storages(device_index=device_index)
@@ -533,7 +543,8 @@ def live_attribution(
     # Precedence: a claimed module (weights), then the graph pool a block sits
     # in (so graph-pool buffers stay counted in CUDA_GRAPHS), then claimed
     # runtime workspaces / reusable Buffers, then the creation step's tag when
-    # the live allocation matches its frozen record.
+    # the live allocation matches its frozen record (address, requested size,
+    # and stack fingerprint).
     totals: dict[str, int] = {UNTAGGED: 0}
     # What is left untagged, by the code that allocated it -- populated for any
     # block carrying a recorded stack (full-mode startup or ``record_stacks``).

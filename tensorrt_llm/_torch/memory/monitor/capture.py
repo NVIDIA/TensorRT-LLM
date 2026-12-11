@@ -147,11 +147,13 @@ def _segments(device_index: int) -> list[dict] | None:
     return device_segments(segments, device_index)[0]
 
 
-#: Labels attached during startup, by the category they report under.
-#: ``WEIGHTS`` comes from claiming the model; the rest are the executor's
-#: creation steps (``ExecutorMemoryType`` values), each of which tags what
-#: it allocates. A step whose allocations are temporary maps to the same
-#: category as its permanent counterpart, so anything it leaks lands there.
+#: Labels attached during startup or claimed at report time, by the category
+#: they report under. ``WEIGHTS`` comes from claiming the model;
+#: ``MEMORY_BUFFERS`` and ``ATTENTION_WORKSPACE`` come from report-time runtime
+#: claims; ``CUDA_GRAPHS`` comes from graph-pool classification; the rest are
+#: the executor's creation steps (``ExecutorMemoryType`` values), each of which
+#: tags what it allocates. A step whose allocations are temporary maps to the
+#: same category as its permanent counterpart, so anything it leaks lands there.
 #: A label with no mapping is still reported, under its own name, rather
 #: than dropped -- an unmapped label is a gap in this table, not absent
 #: memory.
@@ -181,7 +183,7 @@ _TAG_OWNERS: dict[str, str] = {
 
 
 def _tag_entries(by_tag: dict[str, int]) -> list[Entry]:
-    """Monitor entries for the startup tags and claimed modules.
+    """Monitor entries for startup tags, claimed modules, and runtime claims.
 
     Returns nothing when nothing was attributed, so the torch-side rows stay
     absent rather than appearing as zeros.

@@ -140,8 +140,9 @@ class Category(StrEnum):
 class Source(StrEnum):
     """How a number was obtained -- i.e. how much to trust it."""
 
-    #: Attributed to code: a claimed module's parameters and buffers, or an
-    #: allocation tagged through allocator metadata.
+    #: Attributed to code: a claimed module's parameters and buffers, a claimed
+    #: runtime buffer pool / attention workspace, or an allocation tagged
+    #: through allocator metadata.
     TAG = "tag"
     #: Read from a component that keeps its own accounting.
     COMPONENT = "component"

@@ -393,17 +393,20 @@ def test_a_block_with_frames_never_takes_a_frozen_startup_label():
     assert sum(sites.values()) == size
 
 
-def test_runtime_claims_attribute_buffers_and_attention_workspaces(monkeypatch):
+def test_runtime_claims_attribute_buffers_and_attention_workspaces(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Buffer pools and attention workspaces are attributed in default pool without double counting."""
     import gc
     from types import SimpleNamespace
 
+    from tensorrt_llm._torch import memory_buffer_utils as mbu
+    from tensorrt_llm._torch.memory.monitor import claims as claims_mod
     from tensorrt_llm._torch.memory.monitor.capture import _tag_entries
     from tensorrt_llm._torch.memory.monitor.claims import (
         claim_attention_metadata,
         claim_buffer_pool,
         claimed_runtime_storages,
-        clear_claims,
     )
     from tensorrt_llm._torch.memory.monitor.names import (
         ATTENTION_WORKSPACE,
@@ -414,7 +417,7 @@ def test_runtime_claims_attribute_buffers_and_attention_workspaces(monkeypatch):
     from tensorrt_llm._torch.memory.monitor.tagging import TagSnapshot, live_attribution
 
     class _FakeStorage:
-        def __init__(self, ptr: int):
+        def __init__(self, ptr: int) -> None:
             self._ptr = ptr
 
         def data_ptr(self) -> int:
@@ -429,7 +432,6 @@ def test_runtime_claims_attribute_buffers_and_attention_workspaces(monkeypatch):
         monkeypatch.setattr(tensor, "untyped_storage", lambda: _FakeStorage(ptr), raising=False)
         return tensor
 
-    orig_is_cuda = _FakeCudaTensor.is_cuda
     monkeypatch.setattr(_FakeCudaTensor, "is_cuda", property(lambda self: True))
     monkeypatch.setattr(
         _FakeCudaTensor,
@@ -437,129 +439,198 @@ def test_runtime_claims_attribute_buffers_and_attention_workspaces(monkeypatch):
         property(lambda self: torch.device("cuda", getattr(self, "_fake_dev_idx", 0))),
     )
 
-    try:
-        ws_addr, buf_addr, graph_addr, other_addr = 0x100000, 0x200000, 0x300000, 0x400000
-        cross_addr, dev1_addr = 0x500000, 0x600000
-        size = 16 * MB
+    size = 16 * MB
+    step = size * 2
+    ws_addr = 0x1000_0000
+    cg_ws_addr = ws_addr + step
+    fi_ws_addr = cg_ws_addr + step
+    ld_ws_addr = fi_ws_addr + step
+    ld_cg_ws_addr = ld_ws_addr + step
+    buf_addr = ld_cg_ws_addr + step
+    global_buf_addr = buf_addr + step
+    cross_addr = global_buf_addr + step
+    graph_addr = cross_addr + step
+    other_addr = graph_addr + step
+    dev1_addr = other_addr + step
 
-        class _FakeMetadata:
-            def __init__(self):
-                self.workspace = _fake_cuda(ws_addr)
-                self.cuda_graph_workspace = _fake_cuda(ws_addr)  # shared storage -> counted once
-                self.locality_domain_workspaces = [_fake_cuda(ws_addr)]
-                self.cross = SimpleNamespace(
-                    cuda_graph_buffers=SimpleNamespace(
-                        buffers={"cross": [SimpleNamespace(buffer=_fake_cuda(cross_addr))]}
-                    )
+    class _FakeMetadata:
+        def __init__(self, *, is_cuda_graph: bool) -> None:
+            self.is_cuda_graph = is_cuda_graph
+            self.workspace = _fake_cuda(ws_addr)
+            self.cuda_graph_workspace = _fake_cuda(cg_ws_addr) if is_cuda_graph else None
+            self.workspace_buffer = _fake_cuda(fi_ws_addr) if is_cuda_graph else None
+            self.locality_domain_workspaces = [_fake_cuda(ld_ws_addr)] if not is_cuda_graph else []
+            self.locality_domain_cuda_graph_workspaces = (
+                [_fake_cuda(ld_cg_ws_addr)] if is_cuda_graph else []
+            )
+            self.cross = SimpleNamespace(
+                cuda_graph_buffers=SimpleNamespace(
+                    buffers={"cross": [SimpleNamespace(buffer=_fake_cuda(cross_addr))]}
                 )
+            )
 
-        class _FakeBuffers:
-            def __init__(self):
-                self.buffers = {
-                    "scratch": [SimpleNamespace(buffer=_fake_cuda(buf_addr))],
-                    "in_graph": [SimpleNamespace(buffer=_fake_cuda(graph_addr))],
-                    "other_device": [SimpleNamespace(buffer=_fake_cuda(dev1_addr, dev_idx=1))],
-                }
+    class _FakeBuffers:
+        def __init__(self) -> None:
+            self.buffers = {
+                "scratch": [SimpleNamespace(buffer=_fake_cuda(buf_addr))],
+                "in_graph": [SimpleNamespace(buffer=_fake_cuda(graph_addr))],
+                "other_device": [SimpleNamespace(buffer=_fake_cuda(dev1_addr, dev_idx=1))],
+            }
 
-        md = _FakeMetadata()
-        pool = _FakeBuffers()
-        # Register the buffer pool first to verify attention workspace still wins
-        # precedence if both point to the same storage.
-        pool.buffers["shared_ws"] = [SimpleNamespace(buffer=_fake_cuda(ws_addr))]
-        assert claim_buffer_pool(pool) is True
-        assert claim_attention_metadata(md) is True
+    # 1. Eager metadata registers only the workspace extractor (does not walk cross pool).
+    eager_md = _FakeMetadata(is_cuda_graph=False)
+    assert claim_attention_metadata(eager_md) is True
+    assert len(claims_mod._claimed_owners) == 1
+    eager_claims = claimed_runtime_storages(device_index=0)
+    assert (ws_addr, ATTENTION_WORKSPACE) in eager_claims
+    assert (ld_ws_addr, ATTENTION_WORKSPACE) in eager_claims
+    assert (cross_addr, MEMORY_BUFFERS) not in eager_claims
 
-        segments = [
-            {
-                "segment_pool_id": (0, 0),
-                "blocks": [
-                    {
-                        "address": ws_addr,
-                        "size": size,
-                        "requested_size": size,
-                        "state": "active_allocated",
-                    },
-                    {
-                        "address": buf_addr,
-                        "size": size,
-                        "requested_size": size,
-                        "state": "active_allocated",
-                    },
-                    {
-                        "address": cross_addr,
-                        "size": size,
-                        "requested_size": size,
-                        "state": "active_allocated",
-                    },
-                    {
-                        "address": other_addr,
-                        "size": size,
-                        "requested_size": size,
-                        "state": "active_allocated",
-                    },
-                ],
-            },
-            {
-                "segment_pool_id": (0, 99),
-                "blocks": [
-                    {
-                        "address": graph_addr,
-                        "size": size,
-                        "requested_size": size,
-                        "state": "active_allocated",
-                    },
-                ],
-            },
-        ]
-        monkeypatch.setattr(
-            "tensorrt_llm._torch.memory.monitor.tagging.classify_all",
-            lambda ids: {
-                (0, 0): ("default", "default"),
-                (0, 99): ("graph", "graph"),
-            },
-        )
-        totals, _ = live_attribution(TagSnapshot(supported=False), segments, device_index=0)
-        assert totals[ATTENTION_WORKSPACE] == size
-        assert totals[MEMORY_BUFFERS] == 2 * size
-        # Block physically in a private graph pool stays CUDA_GRAPHS, not double-counted.
-        assert totals[CUDA_GRAPHS] == size
-        assert totals["untagged"] == size
+    # 2. Graph metadata registers both workspace and cross-pool extractors; workspace
+    #    claims take precedence over generic buffer-pool claims and startup tags.
+    md = _FakeMetadata(is_cuda_graph=True)
+    pool = _FakeBuffers()
+    pool.buffers["shared_ws"] = [SimpleNamespace(buffer=_fake_cuda(ws_addr))]
+    assert claim_buffer_pool(pool) is True
+    assert claim_attention_metadata(md) is True
+    monkeypatch.setitem(
+        mbu.get_memory_buffers().buffers,
+        "global_scratch",
+        [SimpleNamespace(buffer=_fake_cuda(global_buf_addr))],
+    )
 
-        entries = {e.category: e for e in _tag_entries(totals)}
-        assert GROUP_OF[Category.ATTENTION_WORKSPACE] is Group.WORKSPACE
-        assert GROUP_OF[Category.MEMORY_BUFFERS] is Group.WORKSPACE
-        assert entries[Category.ATTENTION_WORKSPACE].owner == "attention workspace"
-        assert entries[Category.MEMORY_BUFFERS].owner == "reusable memory buffers"
+    def _blk(addr: int) -> dict[str, object]:
+        return {
+            "address": addr,
+            "size": size,
+            "requested_size": size,
+            "state": "active_allocated",
+        }
 
-        # Device filtering: device 1 matches dev1_addr and excludes device-0 claims;
-        # device 0 excludes dev1_addr.
-        dev0_ptrs = {p for p, _ in claimed_runtime_storages(device_index=0)}
-        dev1_ptrs = {p for p, _ in claimed_runtime_storages(device_index=1)}
-        assert dev1_addr in dev1_ptrs
-        assert dev1_addr not in dev0_ptrs
-        assert not (dev1_ptrs & {ws_addr, buf_addr, cross_addr, graph_addr})
+    segments = [
+        {
+            "segment_pool_id": (0, 0),
+            "blocks": [
+                _blk(ws_addr),
+                _blk(cg_ws_addr),
+                _blk(fi_ws_addr),
+                _blk(ld_ws_addr),
+                _blk(ld_cg_ws_addr),
+                _blk(buf_addr),
+                _blk(global_buf_addr),
+                _blk(cross_addr),
+                _blk(other_addr),
+            ],
+        },
+        {
+            "segment_pool_id": (0, 99),
+            "blocks": [_blk(graph_addr)],
+        },
+    ]
+    monkeypatch.setattr(
+        "tensorrt_llm._torch.memory.monitor.tagging.classify_all",
+        lambda ids: {
+            (0, 0): ("default", "default"),
+            (0, 99): ("graph", "graph"),
+        },
+    )
+    # Startup snapshot tags ws_addr and buf_addr; runtime claims must supersede startup tags.
+    startup_snapshot = TagSnapshot(
+        supported=True,
+        owners={
+            ws_addr: ("executor_extra", size, ()),
+            buf_addr: ("executor_extra", size, ()),
+        },
+    )
+    totals, _ = live_attribution(startup_snapshot, segments, device_index=0)
+    assert totals[ATTENTION_WORKSPACE] == 5 * size
+    assert totals[MEMORY_BUFFERS] == 3 * size
+    assert totals[CUDA_GRAPHS] == size
+    assert totals["untagged"] == size
+    assert "executor_extra" not in totals
 
-        # Claims resolve lazily: replacing workspace storage and adding a pool block
-        # updates attribution on the next read without re-registering.
-        ws_addr_new, added_buf_addr = 0x700000, 0x800000
-        md.workspace = _fake_cuda(ws_addr_new)
-        md.cuda_graph_workspace = None
-        md.locality_domain_workspaces = []
-        pool.buffers["added"] = [SimpleNamespace(buffer=_fake_cuda(added_buf_addr))]
-        updated_claims = claimed_runtime_storages(device_index=0)
-        assert (ws_addr_new, ATTENTION_WORKSPACE) in updated_claims
-        assert (added_buf_addr, MEMORY_BUFFERS) in updated_claims
-        assert (ws_addr, ATTENTION_WORKSPACE) not in updated_claims
-        assert (ws_addr, MEMORY_BUFFERS) in updated_claims
+    entries = {e.category: e for e in _tag_entries(totals)}
+    assert GROUP_OF[Category.ATTENTION_WORKSPACE] is Group.WORKSPACE
+    assert GROUP_OF[Category.MEMORY_BUFFERS] is Group.WORKSPACE
+    assert entries[Category.ATTENTION_WORKSPACE].owner == "attention workspace"
+    assert entries[Category.MEMORY_BUFFERS].owner == "reusable memory buffers"
 
-        # Claims are weak: dropping owners removes them cleanly.
-        del md, pool
-        gc.collect()
-        assert not [
-            p
-            for p, _ in claimed_runtime_storages(device_index=0)
-            if p in (ws_addr, ws_addr_new, buf_addr, cross_addr, added_buf_addr, graph_addr)
-        ]
-    finally:
-        clear_claims()
-        monkeypatch.setattr(_FakeCudaTensor, "is_cuda", orig_is_cuda)
+    # 3. Device filtering isolates per-device claims.
+    dev0_ptrs = {p for p, _ in claimed_runtime_storages(device_index=0)}
+    dev1_ptrs = {p for p, _ in claimed_runtime_storages(device_index=1)}
+    assert dev1_addr in dev1_ptrs
+    assert dev1_addr not in dev0_ptrs
+    assert not (dev1_ptrs & {ws_addr, buf_addr, global_buf_addr, cross_addr, graph_addr})
+
+    # 4. Walk holds memory_buffer_utils.release_lock so release paths cannot race with it.
+    lock_held: list[bool] = []
+    orig_release_lock = mbu.release_lock
+
+    class _TrackingLock:
+        def __enter__(self) -> None:
+            orig_release_lock.acquire()
+            lock_held.append(True)
+
+        def __exit__(self, *args: object) -> None:
+            orig_release_lock.release()
+
+    monkeypatch.setattr(mbu, "release_lock", _TrackingLock())
+    claimed_runtime_storages(device_index=0)
+    assert lock_held == [True]
+    monkeypatch.setattr(mbu, "release_lock", orig_release_lock)
+
+    # 5. Lazy resolution: replacing workspace storage and adding a pool block updates
+    #    attribution without re-registering.
+    ws_addr_new = dev1_addr + step
+    added_buf_addr = ws_addr_new + step
+    md.workspace = _fake_cuda(ws_addr_new)
+    md.cuda_graph_workspace = None
+    md.workspace_buffer = None
+    md.locality_domain_cuda_graph_workspaces = []
+    eager_md.workspace = None
+    eager_md.locality_domain_workspaces = []
+    pool.buffers["added"] = [SimpleNamespace(buffer=_fake_cuda(added_buf_addr))]
+    updated_claims = claimed_runtime_storages(device_index=0)
+    assert (ws_addr_new, ATTENTION_WORKSPACE) in updated_claims
+    assert (added_buf_addr, MEMORY_BUFFERS) in updated_claims
+    assert (ws_addr, ATTENTION_WORKSPACE) not in updated_claims
+    assert (ws_addr, MEMORY_BUFFERS) in updated_claims
+
+    # 6. O(1) registry pruning: allocating fresh owners before dropping old ones crosses
+    #    the prune watermark, shrinks the registry, and preserves every live claim.
+    class _DummyOwner:
+        def __init__(self, ptr: int) -> None:
+            self.workspace = _fake_cuda(ptr)
+
+    batch_a = [_DummyOwner(added_buf_addr + (i + 1) * step) for i in range(40)]
+    for obj in batch_a:
+        assert claim_attention_metadata(obj) is True
+    live_addr = added_buf_addr + 100 * step
+    survivor = _DummyOwner(live_addr)
+    assert claim_attention_metadata(survivor) is True
+    # Allocate replacement owners before dropping batch_a so CPython cannot reuse their ids.
+    batch_b = [_DummyOwner(live_addr + (i + 1) * step) for i in range(90)]
+    del batch_a
+    gc.collect()
+    peak_before_prune = len(claims_mod._claimed_owners)
+    for obj in batch_b:
+        assert claim_attention_metadata(obj) is True
+    # Claiming batch_b crosses the doubling prune watermark inside _claim_owner itself,
+    # dropping dead batch_a entries without needing a report walk.
+    assert len(claims_mod._claimed_owners) == len(batch_b) + 5
+    assert peak_before_prune == 45
+    del batch_b, obj
+    gc.collect()
+    pruned_claims = claimed_runtime_storages(device_index=0)
+    assert (live_addr, ATTENTION_WORKSPACE) in pruned_claims
+    assert len(claims_mod._claimed_owners) == 5
+
+    # 7. Weak references: dropping remaining owners removes their claims cleanly.
+    del eager_md, md, pool, survivor
+    gc.collect()
+    assert not [
+        p
+        for p, _ in claimed_runtime_storages(device_index=0)
+        if p in (ws_addr, ws_addr_new, buf_addr, cross_addr, added_buf_addr, graph_addr, live_addr)
+    ]
+    assert not claims_mod._claimed_owners

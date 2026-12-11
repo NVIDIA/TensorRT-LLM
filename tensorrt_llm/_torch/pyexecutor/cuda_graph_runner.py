@@ -25,7 +25,7 @@ from ..attention.backends.trtllm import TrtllmAttentionMetadata
 from ..distributed import Distributed
 from ..hostfunc import HOSTFUNC_USER_DATA_HANDLES, record_hostfunc_graph_replay
 from ..memory.monitor.claims import claim_attention_metadata, claim_buffer_pool
-from ..memory_buffer_utils import Buffers, get_memory_buffers
+from ..memory_buffer_utils import Buffers, get_memory_buffers, release_lock
 from ..modules.multi_stream_utils import with_multi_stream
 from ..moe.expert_statistic import ExpertStatistic
 from ..nccl_window_graph import (nccl_window_graph_capture,
@@ -2377,8 +2377,9 @@ class CUDAGraphRunner:
             graph.reset()
         self.graphs.clear()
         self.graph_outputs.clear()
-        self.graph_metadata.clear()
-        self.forward_scratch_buffers.buffers.clear()
+        with release_lock:
+            self.graph_metadata.clear()
+            self.forward_scratch_buffers.buffers.clear()
         self._hostfunc_graph_keys.clear()
         self._pre_replay_position_ids = None
         self._step_input_prologue_keys.clear()
@@ -3930,7 +3931,8 @@ class EncoderCUDAGraphRunner:
             graph.reset()
         self.graphs.clear()
         self.graph_outputs.clear()
-        self.graph_metadata.clear()
+        with release_lock:
+            self.graph_metadata.clear()
         del self.memory_pool
         self.memory_pool = None
         if release_nccl_window_owners and graph_pool is not None:
