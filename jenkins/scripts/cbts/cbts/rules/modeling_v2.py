@@ -54,8 +54,14 @@ target to have accuracy tests, and every accuracy directory to name a target.
 - A Python file under `catalog/<category>/` selects
   `unittest/_torch/modeling_v2/<category>` plus the tests of every target
   that imports it, or every modeling_v2 entry if that directory is missing.
-- A Python file of family or catalog code also selects every unit test file
-  under `unittest/_torch/modeling_v2/` that imports it, wherever it sits.
+- A Python file under `weight_layout/` selects
+  `unittest/_torch/modeling_v2/weight_layout/<domain>` (for a domain
+  subdirectory) or `unittest/_torch/modeling_v2/weight_layout` (for a file
+  directly under `weight_layout/`) plus the tests of every target that
+  imports it, or every modeling_v2 entry if that directory is missing.
+- A Python file of family, catalog or weight_layout code also selects every
+  unit test file under `unittest/_torch/modeling_v2/` that imports it,
+  wherever it sits.
 - Anything else -- `catalog/_op.py`, the resolver, `models/__init__.py`,
   the shared native build -- can reach every target and selects every
   modeling_v2 entry.
@@ -529,8 +535,15 @@ class ModelingV2Rule(Rule):
         parts = rel.parts
         if _is_shared(rel):
             return None
-        if parts[0] == "catalog":
-            unit = f"{_UNIT_ROOT}/{parts[1]}"
+        if parts[0] in ("catalog", "weight_layout"):
+            if parts[0] == "catalog":
+                unit = f"{_UNIT_ROOT}/{parts[1]}"
+            else:
+                unit = (
+                    f"{_UNIT_ROOT}/weight_layout/{parts[1]}"
+                    if len(parts) > 2
+                    else f"{_UNIT_ROOT}/weight_layout"
+                )
             if rel.suffix != ".py" or not (self._repo_root / "tests" / unit).is_dir():
                 return None
             importers = self._importers(rel)

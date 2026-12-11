@@ -324,11 +324,11 @@ def _torch_forward(m, x, ctx):
 
 def _run(L, lens, bases, fused=True, shared=True):
     """Layers chain so that reuse layers and candidate consumers see their source's state. `fused`: the target's
-    forward, else the torch oracle; `shared=False`: the step's rows marked as a mixed step's (one row short of all
-    context), whose rows attend on the decode kernel as stock's mixed steps do."""
+    forward, else the torch oracle; `shared=False`: `nctx=0` keeps the step on `_forward_fused`'s non-shared decode
+    kernel path."""
     ctx = _ctx(lens, bases)
     if fused and not shared:
-        ctx.nctx = sum(lens) - 1
+        ctx.nctx = 0
     x = torch.randn(
         sum(lens), 5120, device=DEV, generator=torch.Generator(device=DEV).manual_seed(3)
     ).bfloat16()
@@ -365,6 +365,46 @@ def test_context_attends_as_stock(L, lens, bases, monkeypatch):
         rel
     )  # the gate of the target's attention tests (MXFP8 projections over random data)
     assert pair < 0.08, pair
+
+
+@pytest.mark.parametrize("L", [0, 2, 3, 20])
+@pytest.mark.parametrize(
+    "lens, bases", [([140, 1, 1], [0, 256, 300]), ([140, 1, 3], [0, 256, 300])]
+)
+def test_mixed_step_projects_once_and_matches_oracle(L, lens, bases):
+    """A mixed step (context requests followed by uniform or nonuniform generation requests) takes `_forward_mixed`,
+    matches `_torch_forward` on both context and generation slices, uses the bounded `mixed_plans` LRU instead of
+    leaking into `uniform_plans`, and creates no `ctx` reference cycle."""
+    ctx = _ctx(lens, bases)
+    ctx.nctx = 140
+    x = torch.randn(
+        sum(lens), 5120, device=DEV, generator=torch.Generator(device=DEV).manual_seed(7)
+    ).bfloat16()
+    for layer in {0: [0], 2: [2], 3: [2, 3], 20: [20]}[L]:
+        m = _layer(layer)
+        got = m(x, ctx)
+    ref_ctx = _ctx(lens, bases)
+    ref_ctx.nctx = 140
+    for layer in {0: [0], 2: [2], 3: [2, 3], 20: [20]}[L]:
+        m = _layer(layer)
+        ref = _torch_forward(m, x, ref_ctx)
+    torch.cuda.synchronize()
+    assert torch.isfinite(got).all()
+    for sl in (slice(0, 140), slice(140, sum(lens))):
+        ref_norm = float(ref[sl].float().norm())
+        assert ref_norm > 0
+        rel = float((got[sl].float() - ref[sl].float()).norm() / ref_norm)
+        assert rel < 0.35, (sl, rel)
+    # Verify `_forward_mixed` actually ran (populated `mixed` tiles in `ctx.cache` and `mixed_plans` for L != 0)
+    assert any(isinstance(k, tuple) and k[:1] == ("mixed",) for k in ctx.cache), list(ctx.cache)
+    # Verify `_mixed_tiles` did not store `ctx` inside `ctx.cache` (no strong ref cycle)
+    for val in ctx.cache.values():
+        assert val is not ctx and not (isinstance(val, tuple) and any(item is ctx for item in val))
+    # Verify generation tile used `mixed_plans` (for sparse layers) and did not pollute `uniform_plans`
+    uniform_plans, mixed_plans = att._owner_plans(ctx)
+    assert not uniform_plans
+    if L != 0:
+        assert mixed_plans
 
 
 # ---- generation steps: the side streams and the uniform steps' decode Top-K ----------------------------------------
