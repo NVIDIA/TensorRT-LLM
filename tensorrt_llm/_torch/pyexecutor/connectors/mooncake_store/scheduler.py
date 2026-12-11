@@ -187,6 +187,8 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
     #: last block whose lookahead the prompt holds, and saves publish only the
     #: blocks a pass computed.
     supports_speculative_prefill = True
+    #: `request_finished` never reads its page indices.
+    uses_finished_block_ids = False
 
     def __init__(self, llm_args: TorchLlmArgs):
         super().__init__(llm_args)
@@ -249,6 +251,11 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
             f"tokens_per_block={self._tokens_per_block}, "
             f"prompt_lookahead={self._prompt_lookahead}, async_load={self._async_load})"
         )
+
+    @property
+    def loads_async(self) -> bool:
+        """Whether hits load asynchronously: `async_load` is on and this role loads."""
+        return self._async_load
 
     def wait_for_initialization(self):
         """Bind to the process-local worker, which owns the store handle."""
