@@ -31,7 +31,6 @@ from tensorrt_llm._torch.attention.backends.interface import (
     AttentionForwardArgs,
     AttentionInputType,
     CustomAttentionMask,
-    PredefinedAttentionMask,
 )
 from tensorrt_llm.functional import AttentionMaskType
 from tensorrt_llm.logger import logger
@@ -383,7 +382,7 @@ class FmhaManager:
         # Environment configuration is fixed for the manager lifetime so
         # normal forwarding never pays for an environment lookup.
         self._cache_sanity_check_enabled = _is_fmha_cache_sanity_check_enabled()
-        libs: list[Fmha] = []
+        self.fmha_libs: list[Fmha] = []
         candidates = get_enabled_fmha_lib_classes(
             fmha_libs,
             use_fmha_libs_env=use_fmha_libs_env,
@@ -391,31 +390,17 @@ class FmhaManager:
         )
         for fmha_cls in candidates:
             if fmha_cls.is_available(attn):
-                libs.append(fmha_cls(attn))
-        self.fmha_libs = libs
+                self.fmha_libs.append(fmha_cls(attn))
         # Libraries of this layer that prepare() plans every step (Fmha.plan_step): their
         # support follows that plan.
-        available = tuple(type(fmha) for fmha in self._fmha_libs)
+        available = tuple(type(fmha) for fmha in self.fmha_libs)
         self._planning_libs = tuple(fmha_cls for fmha_cls in available if fmha_cls.plans_steps())
         self._layer_idx = getattr(attn, "layer_idx", None)
         # Only a library that serves uniform generation rows alone makes the key check them.
         self._keys_rows_uniform = any(
-            getattr(fmha, "requires_uniform_generation_rows", False) for fmha in self._fmha_libs
+            getattr(fmha, "requires_uniform_generation_rows", False) for fmha in self.fmha_libs
         )
         registry.INITIALIZED_FMHA_LIBS.update(available)
-
-    @property
-    def fmha_libs(self) -> list[Fmha]:
-        return self._fmha_libs
-
-    @fmha_libs.setter
-    def fmha_libs(self, libs: list[Fmha]) -> None:
-        self._fmha_libs = libs
-        self._paired_mixed_gen_libs = tuple(
-            fmha
-            for fmha in libs
-            if isinstance(fmha, PhasedFmha) and fmha.pairs_with_whole_batch_context
-        )
 
     def prewarm(self, config: FmhaPrewarmConfig, attempted: set[type[Fmha]]) -> None:
         """Try each eligible library once across all local attention layers."""
@@ -476,59 +461,42 @@ class FmhaManager:
         subcall from a generation-active subcall.
         """
         attention_input_type = forward_args.attention_input_type
-        output = forward_args.output
-        output_dtype = output.dtype if output is not None else None
-        output_sf = forward_args.output_sf
-        output_sf_dtype = output_sf.dtype if output_sf is not None else None
+        output_dtype = forward_args.output.dtype if forward_args.output is not None else None
+        output_sf_dtype = (
+            forward_args.output_sf.dtype if forward_args.output_sf is not None else None
+        )
         # Explicit mask data has the same FMHA support constraints as a
         # custom mask enum, even when the accompanying enum remains causal.
-        mask = forward_args.attention_mask
-        if forward_args.attention_mask_data is not None or mask == CustomAttentionMask.CUSTOM:
-            attention_mask_type = AttentionMaskType.custom_mask
-        elif mask == PredefinedAttentionMask.CAUSAL:
-            attention_mask_type = AttentionMaskType.causal
-        elif mask == PredefinedAttentionMask.FULL:
-            attention_mask_type = AttentionMaskType.padding
-        else:
-            attention_mask_type = AttentionMaskType(forward_args.mask_type)
-
-        num_contexts = metadata.num_contexts
-        num_generations = metadata.num_generations
-        context_batch_size = (
-            _normalize_fmha_cache_grid_value(num_contexts, _FMHA_CACHE_BATCH_SIZE_GRID)
-            if num_contexts > 0
-            else 0
+        attention_mask_type = (
+            AttentionMaskType.custom_mask
+            if (
+                forward_args.attention_mask == CustomAttentionMask.CUSTOM
+                or forward_args.attention_mask_data is not None
+            )
+            else AttentionMaskType(forward_args.mask_type)
         )
-        generation_batch_size = (
-            _normalize_fmha_cache_grid_value(num_generations, _FMHA_CACHE_BATCH_SIZE_GRID)
-            if num_generations > 0
-            else 0
+
+        context_batch_size = _normalize_fmha_cache_grid_value(
+            metadata.num_contexts, _FMHA_CACHE_BATCH_SIZE_GRID
+        )
+        generation_batch_size = _normalize_fmha_cache_grid_value(
+            metadata.num_generations, _FMHA_CACHE_BATCH_SIZE_GRID
         )
         generation_seq_len_q = 0
         rows_uniform = True
-        if attention_input_type != AttentionInputType.context_only and num_generations > 0:
+        if attention_input_type != AttentionInputType.context_only and metadata.num_generations > 0:
             generation_num_tokens = q.shape[0]
             if attention_input_type == AttentionInputType.mixed:
                 generation_num_tokens -= metadata.num_ctx_tokens
             if self._keys_rows_uniform:
                 rows_uniform = generation_rows_uniform(q, metadata, generation_num_tokens)
+            generation_seq_len_q = generation_num_tokens // metadata.num_generations
             generation_seq_len_q = _normalize_fmha_cache_grid_value(
-                generation_num_tokens // num_generations, _FMHA_CACHE_SEQ_LEN_Q_GRID
+                generation_seq_len_q, _FMHA_CACHE_SEQ_LEN_Q_GRID
             )
 
         sparse_runtime_params = forward_args.sparse_runtime_params
-        kv_append = forward_args.kv_append
-        library_plans = (
-            tuple(fmha_cls.selection_cache_key(metadata) for fmha_cls in self._planning_libs)
-            if self._planning_libs
-            else ()
-        )
-        if self._paired_mixed_gen_libs and _has_both_phases(metadata, forward_args):
-            mixed_generation_rows = tuple(
-                fmha.serves_mixed_generation_rows(metadata) for fmha in self._paired_mixed_gen_libs
-            )
-        else:
-            mixed_generation_rows = ()
+        block_sparse_inputs = sparse_runtime_params.block_sparse_inputs
         return _FmhaCacheKey(
             context_batch_size=context_batch_size,
             generation_batch_size=generation_batch_size,
@@ -537,15 +505,21 @@ class FmhaManager:
             attention_mask_type=attention_mask_type,
             has_variable_window=forward_args.variable_window_token_starts is not None,
             use_spec_decoding=metadata.use_spec_decoding,
-            has_block_sparse_inputs=sparse_runtime_params.block_sparse_inputs is not None,
+            has_block_sparse_inputs=block_sparse_inputs is not None,
             has_skip_softmax_prefill=bool(sparse_runtime_params.threshold_scale_factor_prefill),
             has_skip_softmax_decode=bool(sparse_runtime_params.threshold_scale_factor_decode),
             sage_attn_smooth_v=forward_args.sage_attn_smooth_v,
             output_dtype=output_dtype,
             output_sf_dtype=output_sf_dtype,
-            deferred_prologue=kv_append is not None and kv_append.fold is not None,
-            library_plans=library_plans,
-            mixed_generation_rows=mixed_generation_rows,
+            deferred_prologue=(
+                forward_args.kv_append is not None and forward_args.kv_append.fold is not None
+            ),
+            library_plans=tuple(
+                fmha_cls.selection_cache_key(metadata) for fmha_cls in self._planning_libs
+            ),
+            mixed_generation_rows=tuple(
+                serves for _, serves in self._mixed_generation_choices(metadata, forward_args)
+            ),
         )
 
     def select(
@@ -621,11 +595,12 @@ class FmhaManager:
     ) -> _MixedGenerationChoices:
         """Each library paired with a whole-batch context library and whether it serves the
         generation rows of this batch with both phases (``serves_mixed_generation_rows``)."""
-        if not self._paired_mixed_gen_libs or not _has_both_phases(metadata, forward_args):
+        if not _has_both_phases(metadata, forward_args):
             return ()
         return tuple(
             (fmha, fmha.serves_mixed_generation_rows(metadata))
-            for fmha in self._paired_mixed_gen_libs
+            for fmha in self.fmha_libs
+            if isinstance(fmha, PhasedFmha) and fmha.pairs_with_whole_batch_context
         )
 
     def _select_non_mla(
