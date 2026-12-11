@@ -723,10 +723,16 @@ def test_segment_is_private_and_unlink_removes_its_name(make_group) -> None:
         NodeWakeGroup.attach(group.name, group.nonce, impl="python")
 
 
-def _record_backing(monkeypatch, fallocate_error=None):
-    """Record the segment's page allocation and its mapping, in order."""
+def _record_backing(monkeypatch, fallocate_error=None, pwrites=None):
+    """Record the segment's page allocation and its mapping, in order.
+
+    ``pwrites`` scripts the zero writes in turn: how many bytes each writes of what it is given,
+    or the ``OSError`` it raises. A write past the script raises ``EIO``, so a loop that would
+    not end fails its test instead of hanging it.
+    """
     calls = []
     real_fallocate, real_pwrite, real_mmap = os.posix_fallocate, os.pwrite, cpu_wake.mmap.mmap
+    script = None if pwrites is None else iter(pwrites)
 
     def fallocate(fd, offset, size):
         calls.append(("fallocate", offset, size))
@@ -736,7 +742,14 @@ def _record_backing(monkeypatch, fallocate_error=None):
 
     def pwrite(fd, data, offset):
         calls.append(("pwrite", offset, len(data)))
-        return real_pwrite(fd, data, offset)
+        if script is None:
+            return real_pwrite(fd, data, offset)
+        written = next(script, None)
+        if written is None:
+            raise OSError(errno.EIO, "a zero write past the test's script")
+        if isinstance(written, OSError):
+            raise written
+        return real_pwrite(fd, data[:written], offset)
 
     def mapped(*args, **kwargs):
         calls.append(("mmap",))
@@ -749,31 +762,49 @@ def _record_backing(monkeypatch, fallocate_error=None):
 
 
 @needs_node_wake
-def test_a_full_dev_shm_fails_create_and_leaves_no_name(monkeypatch) -> None:
+@pytest.mark.parametrize("full_at", ["fallocate", "zero_write_takes_nothing", "zero_write_fails"])
+def test_a_full_dev_shm_fails_create_and_leaves_no_name(monkeypatch, full_at) -> None:
     """tmpfs allocates a page at its first write, and a full /dev/shm answers that fault with
     SIGBUS. create allocates the page before it maps the segment, so a full /dev/shm is an
-    OSError that the tier selection falls back on, and the name is removed."""
+    OSError that the tier selection falls back on, and the name is removed: from fallocate, or,
+    where the file system has none, from a zero write that takes nothing or fails."""
     token = os.urandom(16).hex()
     monkeypatch.setattr(cpu_wake.secrets, "token_hex", lambda size: token)
-    calls = _record_backing(monkeypatch, OSError(errno.ENOSPC, "No space left on device"))
+    full = OSError(errno.ENOSPC, "No space left on device")
+    backing = [("fallocate", 0, cpu_wake._SIZE)]
+    if full_at == "fallocate":
+        calls = _record_backing(monkeypatch, full)
+    else:
+        unsupported = OSError(errno.EOPNOTSUPP, "Operation not supported")
+        writes = [0] if full_at == "zero_write_takes_nothing" else [full]
+        calls = _record_backing(monkeypatch, unsupported, writes)
+        backing.append(("pwrite", 0, cpu_wake._SIZE))
     with pytest.raises(OSError) as raised:
         NodeWakeGroup.create(impl="python")
     assert raised.value.errno == errno.ENOSPC
-    assert calls == [("fallocate", 0, cpu_wake._SIZE)]
+    assert calls == backing
     assert not os.path.exists(os.path.join(cpu_wake._SHM_DIR, f"trtllm-wake-{token}"))
 
 
 @needs_node_wake
-@pytest.mark.parametrize("fallocate", ["supported", "unsupported"])
+@pytest.mark.parametrize("fallocate", ["supported", "unsupported", "unsupported_short_writes"])
 def test_create_allocates_the_page_before_it_maps_the_segment(monkeypatch, fallocate) -> None:
-    """Where the file system has no fallocate, create writes the page's zeros instead."""
+    """Where the file system has no fallocate, create writes the page's zeros instead, each write
+    from where the last one stopped."""
     unsupported = OSError(errno.EOPNOTSUPP, "Operation not supported")
-    calls = _record_backing(monkeypatch, unsupported if fallocate == "unsupported" else None)
+    half = cpu_wake._SIZE // 2
+    calls = _record_backing(
+        monkeypatch,
+        None if fallocate == "supported" else unsupported,
+        [half, half] if fallocate == "unsupported_short_writes" else None,
+    )
     group = NodeWakeGroup.create(impl="python")
     try:
         backing = [("fallocate", 0, cpu_wake._SIZE)]
         if fallocate == "unsupported":
             backing.append(("pwrite", 0, cpu_wake._SIZE))
+        elif fallocate == "unsupported_short_writes":
+            backing += [("pwrite", 0, cpu_wake._SIZE), ("pwrite", half, half)]
         assert calls == backing + [("mmap",)]
         follower = NodeWakeGroup.attach(group.name, group.nonce, impl="python")
         follower.close()
