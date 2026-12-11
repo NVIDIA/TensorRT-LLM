@@ -2517,7 +2517,8 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
     async def get_next_server_by_key(self,
                                      routing_key,
                                      exclude_server=None,
-                                     req_id=None):
+                                     req_id=None,
+                                     retire_lease=None):
         """Place by a ``routing_key()`` or ``content_routing_key()`` key.
 
         Returns ``(None, {ROUTING_CONTENT_REQUIRED: True}, req_id)``, placing
@@ -2534,18 +2535,23 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
         self._validate_servers_available()
         async with self._lock:
             load = previous = None
-            if conv_id and self._is_routable_session(conv_id, exclude_server):
+            sticky = conv_id and self._is_routable_session(
+                conv_id, exclude_server)
+            if conv_id and not sticky and content_hashes is not None and (
+                    not isinstance(content_hashes, list)
+                    or not all(type(h) is int for h in content_hashes)):
+                raise ValueError("block_hashes must be a list of integers")
+            # The coordinator may retry with the same request ID. Reject invalid
+            # keys before releasing its old load, under the same placement lock.
+            if retire_lease is not None:
+                retire_lease()
+                self._finish_pending_locked(req_id, False)
+            if sticky:
                 server = self._session_table[conv_id][0]
                 self._session_table.move_to_end(conv_id)
                 previous = self._conv_num_tokens.get(conv_id)
                 load = self._known_conversation_load(conv_id, num_tokens)
             elif conv_id:
-                # A new placement retains the full suffix in a compressed edge.
-                # Sticky placements above do not consume the content hashes.
-                if content_hashes is not None and (
-                        not isinstance(content_hashes, list)
-                        or not all(type(h) is int for h in content_hashes)):
-                    raise ValueError("block_hashes must be a list of integers")
                 if (content_hashes is None
                         and self._needs_content(conv_id, exclude_server)):
                     return None, {ROUTING_CONTENT_REQUIRED: True}, req_id
@@ -2580,14 +2586,17 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
         if req_id is None:
             return
         async with self._lock:
-            self._finish_conversation_tokens(("req_id", req_id), success)
-            pending = self._coord_pending.pop(req_id, None)
-            if pending is None:
-                return
-            server, load = pending
-            if server in self._server_content_load:
-                self._server_content_load[server] = max(
-                    0, self._server_content_load[server] - load)
+            self._finish_pending_locked(req_id, success)
+
+    def _finish_pending_locked(self, req_id, success):
+        self._finish_conversation_tokens(("req_id", req_id), success)
+        pending = self._coord_pending.pop(req_id, None)
+        if pending is None:
+            return
+        server, load = pending
+        if server in self._server_content_load:
+            self._server_content_load[server] = max(
+                0, self._server_content_load[server] - load)
 
 
 class _CoordinatorFinishError(RuntimeError):
