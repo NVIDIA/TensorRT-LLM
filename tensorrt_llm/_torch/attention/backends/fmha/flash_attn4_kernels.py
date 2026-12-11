@@ -50,7 +50,6 @@ if TYPE_CHECKING:
 
 
 FA4_TILE_MN = (64, 128)
-FA4_NUM_THREADS = 256
 """FA4 SM90 tile for generation rows. With GQA packing a row holds ``q_len * heads_per_kv_head``
 query rows, usually far fewer than 128, so a 64-row tile pads less than the default 128-row one."""
 
@@ -75,12 +74,13 @@ def fa4_arch_supported(device=None) -> bool:
 def fa4_generation_options(device=None) -> dict:
     """Tile and thread options of the FA4 calls over generation rows.
 
-    SM90 uses the 64-row tile of ``FA4_TILE_MN``. SM100 takes FA4's own defaults (128-row tile,
+    SM90 uses the 64-row tile of ``FA4_TILE_MN``; FA4 derives its thread layout from that tile.
+    SM100 takes FA4's own defaults (128-row tile,
     two Q stages, a warp-specialized kernel that sets its own thread count).
     """
     index = torch.device(device).index if device is not None else None
     if _fa4_sm(index) == 90:
-        return dict(tile_mn=FA4_TILE_MN, num_threads=FA4_NUM_THREADS)
+        return dict(tile_mn=FA4_TILE_MN)
     return {}
 
 
