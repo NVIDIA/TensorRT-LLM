@@ -3,10 +3,13 @@
 
 """CPU-only tests for host-completion events and stream fences."""
 
+import contextlib
 import threading
+from collections.abc import Callable
 from types import SimpleNamespace
 from unittest.mock import Mock, call
 
+import numpy as np
 import pytest
 import torch
 
@@ -19,6 +22,7 @@ from tensorrt_llm._torch.host_completion import (
     host_completion_policy,
     synchronize_stream,
 )
+from tensorrt_llm._torch.pyexecutor import perf_metrics_manager
 from tensorrt_llm._torch.pyexecutor.kv_cache import kv_cache_manager_v2
 from tensorrt_llm._torch.pyexecutor.sampler.sampler_features import AsyncWorkerMixin
 from tensorrt_llm.mapping import Mapping
@@ -315,3 +319,75 @@ def test_allocation_fence_fallback_waits_through_the_stream_helper(
 
     assert waits == [(manager._stream, "result")]
     manager._stream.synchronize.assert_not_called()
+
+
+def _event_factory(made: list[tuple]) -> Callable[..., Mock]:
+    # Stands in for host_completion_event: records each kind and flags with the event it returns.
+    def make_event(kind: str, **flags) -> Mock:
+        made.append((kind, flags, Mock(name=f"{kind}_event")))
+        return made[-1][2]
+
+    return make_event
+
+
+def test_gpu_timestamp_waits_on_a_fence_event(
+    monkeypatch: pytest.MonkeyPatch, event_calls: list[dict]
+) -> None:
+    # The host reads a GPU timestamp by synchronizing its completion event, which
+    # the factory makes as a fence.
+    made = []
+    follower = Mock(name="follower")
+    monkeypatch.setattr(perf_metrics_manager, "host_completion_event", _event_factory(made))
+    monkeypatch.setattr(
+        perf_metrics_manager.GpuTimestamp,
+        "_new_stream",
+        staticmethod(lambda device: (follower, 0, 0)),
+    )
+    monkeypatch.setattr(perf_metrics_manager, "_return_follower", lambda index, handle: None)
+    monkeypatch.setattr(perf_metrics_manager, "_STAMP_OP", Mock(name="stamp_op"))
+    monkeypatch.setattr(perf_metrics_manager, "prefer_pinned", lambda: False)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(torch.cuda, "stream", lambda stream: contextlib.nullcontext())
+    stamp = perf_metrics_manager.GpuTimestamp()
+
+    stamp.record(SimpleNamespace(device=torch.device("cpu")))
+    stamp.synchronize()
+
+    assert [(kind, flags) for kind, flags, _ in made] == [("fence", {})]
+    # The fork event, which only the follower stream waits on, stays a plain event.
+    assert event_calls == [{}]
+    done = made[0][2]
+    assert stamp._done is done
+    assert done.mock_calls == [call.record(follower), call.synchronize()]
+
+
+def test_block_offset_patch_slot_waits_on_a_fence_event(monkeypatch: pytest.MonkeyPatch) -> None:
+    # A pinned staging slot is refilled only after the host waits for the copy that
+    # last read it, on an event the factory makes as a fence.
+    made = []
+    stream = object()
+    monkeypatch.setattr(kv_cache_manager_v2, "host_completion_event", _event_factory(made))
+    monkeypatch.setattr(kv_cache_manager_v2, "prefer_pinned", lambda: False)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda: stream)
+    manager = SimpleNamespace(
+        BLOCK_OFFSET_PATCH_SLOTS=1,
+        block_offset_patches=0,
+        _block_offset_images=None,
+        _block_offset_patch_ring=None,
+        _block_offset_transform=lambda values, pools: (values, values + 1),
+        _stream=stream,
+    )
+    destination = torch.zeros((1, 1, 2, 2), dtype=torch.int32)
+    previous = np.array([[[1, 2]]])
+    for current in (np.array([[[1, 3]]]), np.array([[[4, 3]]])):
+        assert kv_cache_manager_v2.KVCacheManagerV2._patch_block_offsets(
+            manager, destination, 0, previous, current, current != previous
+        )
+        manager.block_offset_patches += 1
+        previous = current
+
+    assert [(kind, flags) for kind, flags, _ in made] == [("fence", {})]
+    # The one slot's event: recorded after each copy, waited on before the slot is refilled.
+    assert made[0][2].mock_calls == [call.record(stream), call.synchronize(), call.record(stream)]
+    assert destination.tolist() == [[[[4, 3], [5, 4]]]]
