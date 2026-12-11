@@ -3321,11 +3321,9 @@ def test_a_full_notice_cycle_wakes_a_real_node_follower_into_each_payload_broadc
     count, the second notice repeated the first one's word, and the follower went back to sleep
     while the leader waited in the payload broadcast.
     """
-    from tensorrt_llm._torch.pyexecutor import cpu_wake
     from tensorrt_llm._torch.pyexecutor import idle_notification_runtime as runtime
 
-    if not cpu_wake.node_wake_supported(impl):
-        pytest.skip(f"needs Linux futexes, /dev/shm and the {impl} node wake implementation")
+    _node_wake_or_skip(impl)
     if overflow:
         monkeypatch.setattr(runtime, "NODE_NOTICE_MAX_COUNT", 0)
     notices = runtime._NODE_NOTICE_EPOCHS + 4
@@ -3568,11 +3566,9 @@ def test_node_notices_round_trip(epoch, ready) -> None:
 
 @pytest.mark.parametrize("impl", ["python", "native"])
 def test_node_notice_count_crosses_a_real_node_group(impl) -> None:
-    from tensorrt_llm._torch.pyexecutor import cpu_wake
     from tensorrt_llm._torch.pyexecutor import idle_notification_runtime as runtime
 
-    if not cpu_wake.node_wake_supported(impl):
-        pytest.skip(f"needs Linux futexes, /dev/shm and the {impl} node wake implementation")
+    _node_wake_or_skip(impl)
     leader, follower = _attached_group(impl)
     waiter = None
     try:
@@ -4007,11 +4003,9 @@ def test_last_notice_reaches_a_remote_follower_after_the_leader_closes(
 def test_last_notice_reaches_a_same_node_follower_after_the_leader_closes(
     monkeypatch, impl, remote, completed
 ) -> None:
-    from tensorrt_llm._torch.pyexecutor import cpu_wake
     from tensorrt_llm._torch.pyexecutor import idle_notification_runtime as runtime
 
-    if not cpu_wake.node_wake_supported(impl):
-        pytest.skip(f"needs Linux futexes, /dev/shm and the {impl} node wake implementation")
+    _node_wake_or_skip(impl)
     # Rank 1 shares the leader's node; with ``remote``, rank 2 is on another node.
     tiers = [runtime.WakeTier.REMOTE, runtime.WakeTier.NODE]
     if remote:
@@ -7992,6 +7986,43 @@ def _group_library_or_skip():
     return _helper_or_skip(_remote_wake.group_library, "the helper's NIQL wake group")
 
 
+def _node_wake_or_skip(impl: str) -> None:
+    """Skip where this host cannot run the ``impl`` node wake; a native helper that is there but
+    broken fails, as in test_cpu_wake.
+
+    Both implementations need Linux futexes and ``/dev/shm``. ``native`` also needs its helper
+    (``TLLM_NODE_WAKE_LIBRARY`` or TensorRT-LLM's ``libth_common.so``), and is skipped only where
+    neither is there: a helper that cannot be loaded or lacks an export fails the test, since a
+    skip would hide the broken helper.
+    """
+    from tensorrt_llm._torch.pyexecutor import cpu_wake
+
+    if not cpu_wake.node_wake_supported("python"):
+        pytest.skip("needs Linux futexes and /dev/shm")
+    if impl != "native":
+        return
+    if not os.environ.get(cpu_wake._LIBRARY_ENV) and not os.path.exists(cpu_wake._DEFAULT_LIBRARY):
+        pytest.skip("needs the node wake helper (libth_common.so or TLLM_NODE_WAKE_LIBRARY)")
+    cpu_wake._native_library()
+
+
+def test_a_broken_node_wake_helper_fails_rather_than_skips(monkeypatch, tmp_path) -> None:
+    """A native node wake helper that is there but cannot be loaded fails the native cases; only
+    a host without futexes or /dev/shm, or without any helper, skips them. Fail-before: the native
+    cases asked node_wake_supported, which answers False for a broken helper, and skipped."""
+    from tensorrt_llm._torch.pyexecutor import cpu_wake
+
+    if not cpu_wake.node_wake_supported("python"):
+        pytest.skip("needs Linux futexes and /dev/shm")
+    broken = tmp_path / "libth_common.so"
+    broken.write_text("not a library\n")
+    monkeypatch.setenv(cpu_wake._LIBRARY_ENV, str(broken))
+    assert not cpu_wake.node_wake_supported("native")
+    with pytest.raises(OSError):
+        _node_wake_or_skip("native")
+    _node_wake_or_skip("python")
+
+
 def _parked_on_word(thread: threading.Thread, address: int) -> bool:
     """Wait up to 5 s for ``thread`` to sleep in its futex wait on ``address``.
 
@@ -8176,11 +8207,10 @@ def test_the_wake_group_notifies_every_tcp_follower_and_wakes_the_node(impl) -> 
     passed too."""
     from tensorrt_llm._torch.pyexecutor import idle_notification_runtime as runtime
     from tensorrt_llm._torch.pyexecutor import remote_wake
-    from tensorrt_llm._torch.pyexecutor.cpu_wake import NodeWakeGroup, node_wake_supported
+    from tensorrt_llm._torch.pyexecutor.cpu_wake import NodeWakeGroup
 
     library = _group_library_or_skip()
-    if not node_wake_supported(impl):
-        pytest.skip(f"needs the {impl} node wake group")
+    _node_wake_or_skip(impl)
     pairs = _niql_tcp_pairs(3)
     keys = [remote_wake.new_key() for _ in pairs]
     followers = [
