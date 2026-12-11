@@ -150,6 +150,16 @@ public:
         return mSlots.end();
     }
 
+    //! In-place relocation (copy-based rebalancing): the locks themselves, so that a rebalance can
+    //! hand a slot outside its pool group's new window a new one. Call republish() afterwards.
+    [[nodiscard]] std::vector<ScratchSlotLock>& locksForRelocation() noexcept
+    {
+        return mSlots;
+    }
+
+    //! Rewrite every live entry of the mirror from its lock's slot, after slots were relocated.
+    void republish();
+
 private:
     void _mirrorBack();
     //! Fill [from, to) of the mirror with the sentinel; unset `to` means its end.
@@ -346,6 +356,21 @@ public:
     //! exhaustion, rolling back capacity, history, and recovery state together.
     bool resize(std::optional<int> capacity, std::optional<int> historyLength = std::nullopt,
         bool completeOptionalRecovery = false);
+
+    // ---- Lane placement (CoReba doc 44) --------------------------------------
+
+    //! Where this cache's blocks of life cycle `lc` go in its lane group: block ordinal `ord` at position
+    //! begin + (ord - firstOrdinal), or, as a ring, begin + ord % size. begin < 0 clears it.
+    void setLanePlacement(LifeCycleId lc, int begin, int size, int firstOrdinal, bool ring);
+    //! The position block `ord` of life cycle `lc` should have; nullopt without a placement or outside it.
+    [[nodiscard]] std::optional<SlotCount> wantedLanePosition(LifeCycleId lc, BlockOrdinal ord) const;
+    //! (life cycle, hot slot id, wanted position) of every block of this cache with a lane placement.
+    void collectLanePositions(std::vector<std::tuple<LifeCycleId, SlotId, SlotCount>>& out) const;
+    //! Blocks of this cache whose position differs from wantedLanePosition (the contiguity checker).
+    [[nodiscard]] int laneViolations() const;
+    //! Give each (ordinal, unwritten slot) of `assignment` the id at its wanted lane position: by swapping slots
+    //! within the batch where the wanted id is in it, else by exchanging with the free id.
+    void _placeLaneSlots(LifeCycleId lc, std::vector<std::pair<BlockOrdinal, Slot*>> const& assignment);
 
     // ---- Sparse history cache ----------------------------------------------
 
@@ -688,6 +713,13 @@ public:
     // True if any lifecycle has scratch slots allocated.
     bool hasScratchSlots() const;
 
+    // In-place relocation (copy-based rebalancing): the scratch slots this cache holds, per
+    // lifecycle, so that a rebalance can move those outside their pool group's new window.
+    TypedVec<LifeCycleId, ScratchSlots>& scratchSlotLocks() noexcept
+    {
+        return mScratchSlots;
+    }
+
     // Whether SWA scratch reuse is enabled for this KvCache.
     bool isSwaScratchReuseEnabled() const noexcept;
 
@@ -984,6 +1016,17 @@ private:
     // SWA scratch slot support.
     bool mEnableSwaScratchReuse = false;
     TypedVec<LifeCycleId, ScratchSlots> mScratchSlots;
+
+    // Lane placement per life cycle (CoReba doc 44); begin < 0 = none.
+    struct LanePlacement
+    {
+        int begin = -1;
+        int size = 0;
+        int firstOrdinal = 0;
+        bool ring = false;
+    };
+
+    std::vector<LanePlacement> mLanePlacement;
     // Previously active caches resume after sleep without new-request utilization gating.
     bool mResumeAfterSleep = false;
 };

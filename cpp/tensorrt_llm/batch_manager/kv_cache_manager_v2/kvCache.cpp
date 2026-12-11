@@ -32,8 +32,11 @@
 #include "tensorrt_llm/common/assert.h"
 #include <algorithm>
 #include <array>
+#include <cstdio>
+#include <cstdlib>
 #include <set>
 #include <stdexcept>
+#include <unordered_map>
 #include <unordered_set>
 
 namespace tensorrt_llm::batch_manager::kv_cache_manager_v2
@@ -380,6 +383,113 @@ void KvCache::_collectReuseCandidates(
         }
         mReuseStatus.push_back(std::move(status));
     }
+}
+
+void KvCache::_placeLaneSlots(LifeCycleId lc, std::vector<std::pair<BlockOrdinal, Slot*>> const& assignment)
+{
+    auto& storage = mManager->storage();
+    // Ids of this batch: a wanted id is often one of them, handed to another block of the same batch.
+    std::unordered_map<SlotCount, size_t> inBatch;
+    for (size_t k = 0; k < assignment.size(); ++k)
+        inBatch[assignment[k].second->slotId().value()] = k;
+    bool const debug = std::getenv("COREBA_LANES_DEBUG") != nullptr;
+    for (size_t k = 0; k < assignment.size(); ++k)
+    {
+        auto const [ord, slot] = assignment[k];
+        auto const pos = wantedLanePosition(lc, ord);
+        if (!pos.has_value())
+            continue;
+        auto const target = storage.laneIdAt(lc, *pos);
+        if (!target.has_value() || *target == slot->slotId())
+            continue;
+        auto const before = slot->slotId();
+        bool ok = true;
+        if (auto const it = inBatch.find(target->value()); it != inBatch.end() && it->second > k)
+        {
+            // Swap with the later block of this batch that holds it (earlier ones are already placed).
+            Slot* other = assignment[it->second].second;
+            std::swap(*slot, *other);
+            inBatch[other->slotId().value()] = it->second;
+            inBatch[slot->slotId().value()] = k;
+        }
+        else
+        {
+            inBatch.erase(slot->slotId().value());
+            ok = storage.exchangeForLanePosition(lc, *slot, *pos);
+            inBatch[slot->slotId().value()] = k;
+        }
+        if (debug)
+            std::printf("[lanes-x] id=%ld lc=%d ord=%d want=%ld slot %ld->%ld ok=%d\n",
+                static_cast<long>(id.value_or(-1)), lc.value(), ord.value(), static_cast<long>(*pos),
+                static_cast<long>(before.value()), static_cast<long>(slot->slotId().value()), ok);
+    }
+}
+
+void KvCache::setLanePlacement(LifeCycleId lc, int begin, int size, int firstOrdinal, bool ring)
+{
+    if (mLanePlacement.size() <= toSizeT(lc))
+        mLanePlacement.resize(toSizeT(lc) + 1);
+    mLanePlacement[toSizeT(lc)] = LanePlacement{begin, size, firstOrdinal, ring};
+}
+
+std::optional<SlotCount> KvCache::wantedLanePosition(LifeCycleId lc, BlockOrdinal ord) const
+{
+    if (toSizeT(lc) >= mLanePlacement.size())
+        return std::nullopt;
+    auto const& p = mLanePlacement[toSizeT(lc)];
+    if (p.begin < 0 || p.size <= 0)
+        return std::nullopt;
+    if (p.ring)
+        return SlotCount{p.begin + ord.value() % p.size};
+    int const rel = ord.value() - p.firstOrdinal;
+    if (rel < 0 || rel >= p.size)
+        return std::nullopt;
+    return SlotCount{p.begin + rel};
+}
+
+void KvCache::collectLanePositions(std::vector<std::tuple<LifeCycleId, SlotId, SlotCount>>& out) const
+{
+    for (LifeCycleId lc{0}; lc < LifeCycleId{static_cast<int>(mLanePlacement.size())}; ++lc)
+    {
+        if (mLanePlacement[toSizeT(lc)].begin < 0)
+            continue;
+        for (BlockOrdinal ord{0}; ord < mBlocks.size(); ++ord)
+        {
+            auto const& pages = mBlocks[ord].pages;
+            if (pages.empty() || !(lc < pages[kDefaultBeamIndex].size()))
+                continue;
+            auto const page = blockPageGetPage(pages[kDefaultBeamIndex][lc]);
+            if (!page || page->cacheLevel != kHotLevel)
+                continue;
+            if (auto const want = wantedLanePosition(lc, ord))
+                out.emplace_back(lc, page->slotId(), *want);
+        }
+    }
+}
+
+int KvCache::laneViolations() const
+{
+    int violations = 0;
+    auto& storage = mManager->storage();
+    for (LifeCycleId lc{0}; lc < LifeCycleId{static_cast<int>(mLanePlacement.size())}; ++lc)
+    {
+        if (mLanePlacement[toSizeT(lc)].begin < 0)
+            continue;
+        for (BlockOrdinal ord{0}; ord < mBlocks.size(); ++ord)
+        {
+            auto const& pages = mBlocks[ord].pages;
+            if (pages.empty() || !(lc < pages[kDefaultBeamIndex].size()))
+                continue;
+            auto const page = blockPageGetPage(pages[kDefaultBeamIndex][lc]);
+            if (!page || page->cacheLevel != kHotLevel)
+                continue;
+            auto const want = wantedLanePosition(lc, ord);
+            auto const have = storage.lanePosition(lc, page->slotId());
+            if (!want.has_value() || !have.has_value() || *want != *have)
+                ++violations;
+        }
+    }
+    return violations;
 }
 
 bool KvCache::_needsFreshPrefixPages(LifeCycleId lc) const
@@ -874,6 +984,21 @@ bool KvCache::resume(std::optional<CUstream> stream, std::optional<std::vector<L
         // E.g. a RemoteMemError reading pages back: the same rollback, then the error.
         releaseDeferredSlots();
         throw;
+    }
+
+    // Lane placement (CoReba doc 44): each private page's unwritten slot is exchanged for the free id at its wanted
+    // position, as in resize().
+    if (storageMgr.arenaLanes() && !mLanePlacement.empty())
+    {
+        for (LifeCycleId lc{0}; lc < numLc; ++lc)
+        {
+            if (mManager->lifeCycles().isSsm(lc))
+                continue;
+            std::vector<std::pair<BlockOrdinal, Slot*>> assignment;
+            for (size_t i = 0; i < privateSlots[lc].size(); ++i)
+                assignment.emplace_back(privateOrdinals[lc][i], &privateSlots[lc][i]);
+            _placeLaneSlots(lc, assignment);
+        }
     }
 
     // Private recovery pages have no reusable source. Their contents are
@@ -2238,6 +2363,27 @@ bool KvCache::resize(std::optional<int> capacity, std::optional<int> historyLeng
                         return !vec || vec->size() == toSizeT(oldNumBlocks);
                     });
             }));
+
+        // Lane placement (CoReba doc 44): the slot each new block will take (popped from the back, in ordinal order)
+        // is exchanged for the free id at the block's wanted position. The slots are unwritten, so nothing moves.
+        if (mManager->storage().arenaLanes() && !mLanePlacement.empty())
+        {
+            for (LifeCycleId lc{0}; lc < numLc; ++lc)
+            {
+                if (mManager->lifeCycles().isSsm(lc) || slots[lc].empty())
+                    continue;
+                std::vector<std::pair<BlockOrdinal, Slot*>> assignment;
+                size_t next = slots[lc].size();
+                for (BlockOrdinal ord = oldNumBlocks; ord < newNumBlocks && next > 0; ++ord)
+                {
+                    if (enableScratch ? scratchRanges[lc].contains(ord) : staleRanges[lc].contains(ord))
+                        continue;
+                    for (BeamIndex bi{0}; bi < mBeamWidth && next > 0; ++bi)
+                        assignment.emplace_back(ord, &slots[lc][--next]);
+                }
+                _placeLaneSlots(lc, assignment);
+            }
+        }
 
         // Create SeqBlocks for new ordinals (pop slots from end, matching Python).
         _resizePageIndexBuffers(newNumBlocks);
@@ -4221,6 +4367,20 @@ void ScratchSlots::_mirrorSentinel(size_t from, std::optional<size_t> to)
     std::fill(mirror.ptr + from, mirror.ptr + end, kBadPageIndex.value());
 }
 
+void ScratchSlots::republish()
+{
+    std::visit(
+        [this](auto& buf)
+        {
+            TLLM_CHECK_DEBUG(static_cast<size_t>(buf.size()) >= mSlots.size());
+            for (size_t i = 0; i < mSlots.size(); ++i)
+            {
+                buf[i] = slotIdToPageIndexValue(mSlots[i].slot().slotId());
+            }
+        },
+        mIndices);
+}
+
 ScratchSlotLock ScratchSlots::popBack()
 {
     ScratchSlotLock lock = std::move(mSlots.back());
@@ -4278,8 +4438,9 @@ Span<int const> ScratchSlots::indices() const
 
 HalfOpenRange<BlockOrdinal> KvCache::getSwaScratchRange(LayerGroupId lgId) const
 {
-    // Lock-free: scratch slots are exclusively owned by this KvCache, and defrag-caused page
-    // movement happens only when every KvCache is suspended, which means mScratchSlots is empty.
+    // Lock-free: scratch slots are exclusively owned by this KvCache. Defrag-caused page movement
+    // happens only when every KvCache is suspended (mScratchSlots empty), or, with in-place
+    // relocation, inside adjust() at the executor's quiescence point; either way not concurrently.
     TLLM_CHECK_WITH_INFO(isActive(), "getSwaScratchRange() requires an ACTIVE KvCache");
     return _getScratchRange(mManager->lifeCycles().getLifeCycle(lgId));
 }

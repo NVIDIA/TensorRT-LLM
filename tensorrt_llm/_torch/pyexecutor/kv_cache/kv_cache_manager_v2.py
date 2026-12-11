@@ -13,11 +13,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import array
+import bisect
 import functools
 import hashlib
 import math
 import os
 import sys
+import time
 import weakref
 from collections import OrderedDict, defaultdict, deque
 from dataclasses import dataclass, field, replace
@@ -809,6 +811,23 @@ def get_host_memory_limits(mapping: Mapping) -> HostMemoryLimits:
     return HostMemoryLimits(local_ranks, mem_available, memlock_limit)
 
 
+def _copy_based_rebalancing_flags(kv_cache_config: KvCacheConfig) -> tuple[bool, bool, bool]:
+    """(copy_based_rebalancing, drop_unreferenced_on_rebalance, in_place_relocation) to build with.
+
+    kv_pool_rebalance_config only applies with enable_kv_pool_rebalance. Without it the GPU arena
+    would buy nothing, and building it anyway would bypass checks keyed on rebalancing, such as
+    sparse KV cache offload's (the arena cannot hold host-backed pools).
+    """
+    if not kv_cache_config.enable_kv_pool_rebalance:
+        return False, False, False
+    cfg = kv_cache_config.kv_pool_rebalance_config
+    return (
+        cfg.copy_based_rebalancing,
+        cfg.drop_unreferenced_on_rebalance,
+        cfg.in_place_relocation,
+    )
+
+
 def _compute_auto_host_tier_quota(
     quota: int,
     local_ranks: int,
@@ -906,6 +925,103 @@ def _sync_host_tier_quota(host_quota: int, mapping: Mapping) -> int:
     if mapping.world_size > 1:
         host_quota = Distributed.get(mapping).allreduce(host_quota, op=ReduceOp.MIN)
     return host_quota
+
+
+def _layer_major_requested() -> bool:
+    """Prototype switch (doc 44 step 2): one pool per (layer, role) laid out as lanes of the arena."""
+    return os.environ.get("COREBA_LAYER_MAJOR", "0") == "1"
+
+
+def _layer_major_coalescing_group(layer_id: int, role_idx: int) -> int:
+    """A coalescing group of its own for every (layer, role), so no two buffers share a slot."""
+    return 1 << 20 | (int(layer_id) << 4) | role_idx
+
+
+def layer_major_lane_offset(
+    impl: KVCacheManagerPy, layer_id, role, cache: Optional[Dict[Any, int]] = None
+) -> int:
+    """Offset of a buffer's lane: its page index is the group slot id plus this.
+
+    Pool 0 of a group uses the group's ids (offset 0). A bound pool's bindings must be in order
+    (``local = slot + offset`` for every bound slot); anything else is not a lane layout.
+    """
+    # `cache` belongs to one manager (never keyed by id(impl): a later manager may reuse the address) and is valid
+    # while its page-index binding version holds.
+    if cache is None:
+        cache = {}
+    version = impl.get_page_index_binding_version()
+    if cache.get("version") != version:
+        cache.clear()
+        cache["version"] = version
+    key = (int(layer_id), str(role))
+    if key in cache:
+        return cache[key]
+    # A lane's offset is its window's start: ids reach their cells through the group's position table (step 3a),
+    # so bindings are by position and need not be in id order.
+    first, _ = impl.get_page_index_range(layer_id, role)
+    cache[key] = int(first)
+    return cache[key]
+    bindings = impl.get_page_index_bindings(layer_id, role)
+    if bindings is None:
+        cache[key] = 0
+        return 0
+    local = np.asarray(bindings, dtype=np.int64)
+    bound = np.flatnonzero(local >= 0)
+    offsets = np.unique(local[bound] - bound)
+    if offsets.size != 1:
+        raise RuntimeError(
+            f"layer-major KV layout: layer {int(layer_id)} role {role} is not an in-order lane "
+            f"({offsets.size} distinct binding offsets)"
+        )
+    cache[key] = int(offsets[0])
+    return cache[key]
+
+
+class _LaneExtents:
+    """Extents of one lane group in position space [0, n) (doc 44 step 3b): sorted (begin, end, request id).
+
+    Placed in the highest gap that fits: unplaced allocations (warmup and padding dummies) take low positions.
+    """
+
+    def __init__(self, n: int):
+        self.n = n
+        self.ext: List[Tuple[int, int, int]] = []
+
+    def find(self, size: int) -> Optional[int]:
+        top = self.n
+        for begin, end, _ in reversed(self.ext):
+            if top - end >= size:
+                return top - size
+            top = begin
+        return top - size if top >= size else None
+
+    def add(self, begin: int, size: int, rid: int) -> None:
+        bisect.insort(self.ext, (begin, begin + size, rid))
+
+    def free(self, rid: int) -> None:
+        self.ext = [e for e in self.ext if e[2] != rid]
+
+
+def bound_pool_ids(impl: KVCacheManagerPy) -> List[Tuple[int, int]]:
+    """Pools that copy-based rebalancing addresses with slot ids of their own ("bound pools").
+
+    With ``copy_based_rebalancing``, a pool group whose buffers have several sizes gets one arena
+    window per pool. Pool 0 uses the group's slot ids (the base page indices); every other pool has
+    its own ids, so a buffer there is addressed through
+    ``impl.get_page_index_bindings(layer_id, role)[base_page_index]``, never through the base page
+    index itself. Returns ``(layer group id, pool index)`` per bound pool; empty without
+    copy-based rebalancing or without multi-pool groups.
+    """
+    bound = []
+    for pool_group in impl.pool_group_descs:
+        for variant in pool_group.slot_desc.variants:
+            for pool_idx, coalesced in enumerate(variant.coalesced_buffers):
+                if not coalesced.buffer_ids:
+                    continue
+                buffer_id = coalesced.buffer_ids[0]
+                if impl.get_page_index_bindings(buffer_id.layer_id, buffer_id.role) is not None:
+                    bound.append((int(variant.layer_group_id), pool_idx))
+    return bound
 
 
 class _KVCacheManagerInitStatus(IntEnum):
@@ -1957,6 +2073,27 @@ def _copy_per_layer_block_offsets_compiled(
 
 
 @maybe_compile(options={"max-autotune": True})
+def _copy_lane_block_offsets_compiled(
+    block_offsets: torch.Tensor,
+    copy_idx: torch.Tensor,
+    pool_ids: torch.Tensor,
+    lane_offsets: torch.Tensor,
+    positions: torch.Tensor,
+    output: torch.Tensor,
+) -> None:
+    """Per-layer tables of a layer-major manager (doc 44): a block's page is its id's position in its lane
+    group plus the lane's start (scale 1)."""
+    base = block_offsets[pool_ids[:, :, None], copy_idx[None, None, :], 0, :]
+    pos = positions[pool_ids[:, :, None, None], base.clamp(min=0).long()]
+    converted = torch.where(
+        base == BAD_PAGE_INDEX,
+        BAD_PAGE_INDEX,
+        pos + lane_offsets[:, :, None, None],
+    )
+    output.copy_(converted.permute(0, 2, 1, 3))
+
+
+@maybe_compile(options={"max-autotune": True})
 def _overlay_swa_scratch_pages_compiled(
     tables: torch.Tensor,
     pool_ids: torch.Tensor,
@@ -2598,6 +2735,10 @@ class KVCacheManagerV2(BaseResourceManager):
     hosts_unified_draft_layers: bool = False
     # Layer specs coalesce NVFP4 data and scales apart; a subclass addressing its pools by size opts out.
     _separate_nvfp4_coalescing: bool = True
+    # Doc 44 step 2: every (layer, role) its own pool, laid out as arena lanes (COREBA_LAYER_MAJOR=1).
+    _layer_major: bool = False
+    # Lane offsets of this manager by (layer, role), with the binding version they hold for.
+    _lane_offset_cache: Dict[Any, int]
     # Declared regions and, once laid out, the ownership of their buffers; see region_layout.
     _region_layout: Optional[RegionLayout] = None
     # In-flight prefix sharing counters, logged by managers that report them:
@@ -2642,8 +2783,15 @@ class KVCacheManagerV2(BaseResourceManager):
     # The manager config offload is sized from, built once with a placeholder
     # device quota; None until offload sizing first asks for it.
     _offload_sizing_config: Optional[KVCacheManagerConfigPy] = None
+    # Whether this manager builds its page tables for bound pools through
+    # get_page_index_bindings (see bound_pool_ids). Copy-based rebalancing with
+    # multi-pool pool groups is rejected for managers that do not.
+    _translates_bound_pools = False
     # On the class for instances built without running __init__.
     _keep_growth_block = False
+    # Whether pool rebalancing (kv_cache_config.enable_kv_pool_rebalance) tunes this
+    # manager's pool ratios from closed caches; see free_unadmitted.
+    _kv_pool_rebalance = False
 
     def __init_subclass__(cls, **kwargs: Any) -> None:
         super().__init_subclass__(**kwargs)
@@ -2831,8 +2979,11 @@ class KVCacheManagerV2(BaseResourceManager):
 
         # Set True by a compression manager; generation-step resize then leaves history untouched.
         self.kv_compression_manages_history: bool = False
+        # Layer-major lanes (doc 44) leave scratch out: a scratch page is slot * scale + (offset + layer offset) %
+        # scale, which drops a lane's offset (scale 1). Not in the prototype's scope.
         self.enable_swa_scratch_reuse = (
             kv_cache_config.enable_swa_scratch_reuse
+            and not _layer_major_requested()
             and not self.is_draft
             and not any(layer.owner is KVCacheLayerOwner.DRAFT for layer in draft_layer_specs or ())
         )
@@ -3621,6 +3772,50 @@ class KVCacheManagerV2(BaseResourceManager):
         assert candidate is not None
         if host_tier_numa_node is not None:
             logger.info(f"KV cache manager v2 host tier bound to NUMA node {host_tier_numa_node}")
+        self._layer_major = _layer_major_requested()
+        self._lane_offset_cache = {}
+        self._lane_owned: set = set()
+        self._lane_group_info = None
+        self._lane_extents: Dict[int, _LaneExtents] = {}
+        self._lane_check = [0, 0]  # (blocks checked, violations), COREBA_LANES_CHECK=1
+        # Capacity epochs (doc 44 §3): a boundary repack every N steps, early after W blocked admission steps.
+        self._lane_epoch = int(os.environ.get("COREBA_LANES_EPOCH", "128"))
+        self._lane_early = int(os.environ.get("COREBA_LANES_EARLY", "32"))
+        self._lane_step = 0
+        self._lane_next_boundary = self._lane_epoch
+        self._lane_blocked_since: Optional[int] = None
+        self._lane_waiting_at_boundary = False
+        self._lane_req: Dict[int, LlmRequest] = {}
+        self._lane_rings: Dict[Tuple[int, int], bool] = {}  # (group, rid) -> ring
+        self._lane_version: Optional[int] = None  # binding version after our last repack
+        self._lane_stats = {
+            "boundaries": 0,
+            "early": 0,
+            "forced": 0,
+            "repack_ms": 0.0,
+            "blocked": 0,
+            "kept": 0,
+            "relocated": 0,
+            "keep_fallbacks": 0,
+        }
+        self._lane_check_reports = 0
+        if self._layer_major and not bound_pool_ids(candidate):
+            candidate.shutdown()
+            # Per-layer tables address K and V from one base pointer: only arena lanes share one.
+            raise ValueError(
+                "COREBA_LAYER_MAJOR=1 needs kv_pool_rebalance_config.copy_based_rebalancing (arena lanes)"
+            )
+        if not self._translates_bound_pools and not self._layer_major:
+            bound = bound_pool_ids(candidate)
+            if bound:
+                candidate.shutdown()
+                raise ValueError(
+                    "kv_pool_rebalance_config.copy_based_rebalancing: pool groups with several "
+                    f"pools give each pool its own block ids (bound pools {bound}, as (layer group, "
+                    f"pool)), but {type(self).__name__} does not translate them through "
+                    "get_page_index_bindings and would read the wrong pages. Disable "
+                    "copy_based_rebalancing for this model."
+                )
         if self._get_external_cache_bytes(candidate):
             config = replace(
                 config,
@@ -3758,6 +3953,10 @@ class KVCacheManagerV2(BaseResourceManager):
             # so downstream int-only consumers (torch.randint size, range)
             # stay int.
             self.max_seq_len = int(max_num_tokens)
+
+        self._kv_pool_rebalance = kv_cache_config.enable_kv_pool_rebalance
+        if self._kv_pool_rebalance:
+            self._raise_rebalance_floors()
 
         self.max_blocks_per_seq = self._get_max_blocks_per_seq(self.max_seq_len)
 
@@ -4405,6 +4604,9 @@ class KVCacheManagerV2(BaseResourceManager):
                 for layer in self._appended_draft_layer_specs.values()
             }
             self._use_per_layer_page_tables |= len(storage_layouts) > 1
+        if self._layer_major:
+            # Lanes: a buffer's page index is the group slot id plus its lane offset, per layer.
+            self._use_per_layer_page_tables = True
         if self._use_per_layer_page_tables:
             self.num_attention_op_pools = self.num_local_layers
         else:
@@ -4823,6 +5025,11 @@ class KVCacheManagerV2(BaseResourceManager):
                 pool_ids[local_layer_idx, role_idx] = pool_id
                 scales[local_layer_idx, role_idx] = int(converter.scale)
                 layer_offsets[local_layer_idx, role_idx] = int(converter.layer_offset)
+                if self._layer_major and converter.scale != 1:
+                    raise RuntimeError(
+                        f"layer-major KV layout: layer {int(layer_id)} role {role} coalesces "
+                        f"{converter.scale} buffers per slot"
+                    )
                 scratch_pages[local_layer_idx, role_idx] = int(converter.scratch_pages_per_block)
 
         staging_capacity = index_mapper_capacity * self.max_copy_beam_width
@@ -4842,6 +5049,10 @@ class KVCacheManagerV2(BaseResourceManager):
         self._device_num_contexts = torch.empty((), dtype=torch.int32, device=device)
         self._device_attention_op_pool_ids = pool_ids.to(device=device)
         self._device_attention_op_scales = scales.to(device=device)
+        if self._layer_major:
+            # Lane offsets move with every ratio change; _refresh_lane_offsets adds them (in place).
+            self._lane_base_layer_offsets = layer_offsets.clone()
+            self._lane_binding_version = None
         self._device_attention_op_layer_offsets = layer_offsets.to(device=device)
         if self.enable_swa_scratch_reuse:
             # Lane ``layer * 2 + role`` is relative to the full per-layer output.
@@ -4874,6 +5085,8 @@ class KVCacheManagerV2(BaseResourceManager):
         # never stale and so never scratch, and that reasoning belongs with the window and
         # rewind margins the manager already holds.
         self._max_scratch_slots = max(1, self.impl.max_scratch_slots(self.max_blocks_per_seq))
+        if self._layer_major:
+            self._refresh_lane_offsets()
         scratch_slots_shape = (
             self.num_pools,
             staging_capacity,
@@ -4997,6 +5210,310 @@ class KVCacheManagerV2(BaseResourceManager):
             stream.cuda_stream,
         )
 
+    def _lane_page_table_roles(self, layer_id: LayerId) -> List[Any]:
+        """The two roles of a layer's per-layer page table rows (K, then V or K again)."""
+        role_a, role_b = self._get_layer_page_table_roles(
+            layer_id, self._get_layer_execution_group(layer_id)
+        )
+        return [role_a, role_a if role_b is None else role_b]
+
+    def _lane_groups(self) -> Dict[int, Tuple[int, Optional[int]]]:
+        """Per lane group (layer group id): (positions, sliding window or None), from one representative layer."""
+        if self._lane_group_info is None:
+            info = {}
+            for local in range(self.num_local_layers):
+                group = self._get_layer_execution_group(LayerId(local))
+                if group in info:
+                    continue
+                first, last = self.impl.get_page_index_range(
+                    LayerId(local), self._lane_page_table_roles(LayerId(local))[0]
+                )
+                window = self.max_attention_window_vec[local]
+                info[group] = (
+                    last - first,
+                    window if window is not None and window < self.max_seq_len else None,
+                )
+            self._lane_group_info = info
+            self._lane_extents = {
+                g: _LaneExtents(n) for g, (n, _) in info.items()
+            }  # refilled by the caller
+        return self._lane_group_info
+
+    def _place_lane_extents(self, req: LlmRequest, kv_cache: Any) -> bool:
+        """Give a new request one extent per lane group, room for the whole request (doc 44 step 3b, v1)."""
+        groups = self._lane_groups()
+        plan = {}
+        for group, (n, window) in groups.items():
+            size, ring = self._lane_room(req, None, window)
+            begin = self._lane_extents[group].find(size)
+            if begin is None:
+                self._lane_stats["blocked"] += 1
+                if self._lane_blocked_since is None:
+                    self._lane_blocked_since = self._lane_step
+                return False
+            plan[group] = (begin, size, ring)
+        for group, (begin, size, ring) in plan.items():
+            self._lane_extents[group].add(begin, size, req.py_request_id)
+            self._lane_rings[(group, req.py_request_id)] = ring
+            kv_cache.set_lane_placement(group, begin, size, 0, ring)
+        self._lane_owned.add(req.py_request_id)
+        self._lane_req[req.py_request_id] = req
+        self._lane_blocked_since = None
+        if self._lane_version is None:
+            # From the first placement on, any binding change that is not our repack (a ratio change) forces one.
+            self._lane_version = self.impl.get_page_index_binding_version()
+        return True
+
+    def _lane_room(
+        self, req: LlmRequest, kv_cache: Any, window: Optional[int], group: Optional[int] = None
+    ) -> Tuple[int, bool]:
+        """Extent size (blocks) of a request in a lane group, with room to the next boundary (doc 44 §3.1).
+
+        Full attention: the tokens it may hold by the next boundary, an upper bound (one token per step, the whole
+        prompt at once), capped by the request's own end. Sliding window: a ring of the window plus a prefill chunk,
+        trimmed to the window once prefill is done.
+        """
+        T = self.tokens_per_block
+        steps_left = max(1, self._lane_next_boundary - self._lane_step) + 1
+        end = req.prompt_len + req.max_new_tokens
+        held = req.prompt_len if kv_cache is None else max(int(kv_cache.capacity), req.prompt_len)
+        tokens = min(end, held + steps_left)
+        used = 0 if kv_cache is None else int(kv_cache.num_blocks)
+        full = max(-(-tokens // T) + 1, used)
+        if window is None:
+            return full, False
+        prefilling = kv_cache is None or int(kv_cache.capacity) < req.prompt_len
+        chunk = min(req.prompt_len, self.max_num_tokens) if prefilling else 0
+        ring = min(full, -(-(window + chunk) // T) + 2)
+        if kv_cache is not None and group is not None:
+            # The ring must hold every block still live (pages behind the window go only when the history advances)
+            # plus the blocks it may add before the next boundary: ordinals o and o + size must never both live.
+            idx = np.asarray(kv_cache.get_base_page_indices(group))
+            live = np.flatnonzero(idx >= 0)
+            if live.size:
+                span = int(live[-1] - live[0] + 1)
+                ring = max(ring, min(full, span + -(-steps_left // T) + 1))
+        return ring, True
+
+    def _lane_snapshot(self) -> Dict[Tuple[int, int, int], torch.Tensor]:
+        """(request, group, ordinal) -> bytes of that block in one layer of the group, read at its position."""
+        torch.cuda.synchronize()
+        out = {}
+        for layer in range(self.num_local_layers):
+            group = self._get_layer_execution_group(LayerId(layer))
+            role = self._lane_page_table_roles(LayerId(layer))[0]
+            b = np.asarray(self.impl.get_page_index_bindings(LayerId(layer), role), dtype=np.int64)
+            first, _ = self.impl.get_page_index_range(LayerId(layer), role)
+            view = self.get_buffers(layer)  # indexed by position
+            for rid in self._lane_owned:
+                idx = self.kv_cache_map[rid].get_base_page_indices(group)
+                for ordinal, page in enumerate(idx):
+                    if page >= 0:
+                        out[(rid, layer, ordinal)] = view[int(b[page] - first)].clone()
+        return out
+
+    def lane_boundary_due(self) -> Optional[str]:
+        """Why a capacity boundary is due now, or None. The executor asks at the top of an iteration; when one is,
+        it drains the in-flight batch and calls run_lane_boundary (a repack moves blocks under page tables)."""
+        if not self._layer_major or self.is_draft or not self._lane_owned:
+            return None
+        return self._lane_boundary_due()
+
+    def run_lane_boundary(self, reason: str) -> None:
+        self._lane_boundary(reason)
+
+    def _lane_boundary_due(self) -> Optional[str]:
+        version = self.impl.get_page_index_binding_version()
+        if self._lane_version is not None and version != self._lane_version:
+            return (
+                "forced"  # a ratio change moved the lanes: positions no longer follow the extents
+            )
+        if self._lane_step >= self._lane_next_boundary:
+            return "scheduled"
+        if (
+            self._lane_early >= 0
+            and self._lane_blocked_since is not None
+            and self._lane_step - self._lane_blocked_since >= self._lane_early
+        ):
+            return "early"
+        return None
+
+    def _lane_repack_mode(self, reason: str) -> str:
+        """Hybrid repack (doc 44 §8i): scheduled boundaries only give running sequences room, so extents stay where
+        they fit (keep); early boundaries exist to make a gap and forced ones follow a ratio change (compact).
+        COREBA_LANES_REPACK=compact|keep|hybrid (default hybrid)."""
+        mode = os.environ.get("COREBA_LANES_REPACK", "hybrid")
+        if mode == "hybrid":
+            # A request waiting for a gap needs a compaction whatever triggered the boundary (with N below the early
+            # wait, scheduled boundaries come first and an early one never would).
+            waiting = self._lane_waiting_at_boundary
+            return "keep" if reason == "scheduled" and not waiting else "compact"
+        return mode
+
+    def _lane_keep_placement(
+        self, extents: "_LaneExtents", sizes: Dict[int, int], window: Optional[int]
+    ) -> Optional[Dict[int, int]]:
+        """Greedy-keep: an extent whose new size fits before the next extent's start keeps its begin (its blocks do
+        not move; a ring keeps its size too unless it must grow, since a ring's size decides its positions). The
+        others move alone to the highest free gap. None when one finds no gap (the caller compacts). May grow
+        `sizes`."""
+        n = extents.n
+        items = sorted((b, e, rid) for b, e, rid in extents.ext if rid in sizes)
+        if window is not None:
+            for b, e, rid in items:
+                sizes[rid] = max(sizes[rid], e - b)
+        placement: Dict[int, int] = {}
+        taken: List[Tuple[int, int]] = []
+        for i, (b, e, rid) in enumerate(items):
+            nxt = items[i + 1][0] if i + 1 < len(items) else n
+            prev_end = taken[-1][1] if taken else 0
+            if b >= prev_end and b + sizes[rid] <= min(nxt, n):
+                placement[rid] = b
+                taken.append((b, b + sizes[rid]))
+        kept = len(placement)
+        for b, e, rid in items:
+            if rid in placement:
+                continue
+            size, top, spot = sizes[rid], n, None
+            for tb, te in reversed(taken):
+                if top - te >= size:
+                    spot = top - size
+                    break
+                top = tb
+            if spot is None and top >= size:
+                spot = top - size
+            if spot is None:
+                return None
+            bisect.insort(taken, (spot, spot + size))
+            placement[rid] = spot
+        self._lane_stats["kept"] += kept
+        self._lane_stats["relocated"] += len(placement) - kept
+        return placement
+
+    def _lane_boundary(self, reason: str) -> None:
+        """Capacity boundary (doc 44 §3.3): every placed request gets room to the next boundary, extents are packed
+        at the top of each lane group, and one repack puts every block at its new position."""
+        t0 = time.perf_counter()
+        self._lane_next_boundary = self._lane_step + self._lane_epoch
+        self._lane_waiting_at_boundary = self._lane_blocked_since is not None
+        self._lane_blocked_since = None
+        # A ratio change may have resized the groups.
+        self._lane_group_info = None
+        old = self._lane_extents
+        groups = self._lane_groups()
+        for group, extents in self._lane_extents.items():
+            window = groups[group][1]
+            # Oldest first get room when space is short; keep the current address order otherwise.
+            rids = [e[2] for e in sorted(old[group].ext, key=lambda e: -e[0])]
+            sizes = {}
+            for rid in rids:
+                cache = self.kv_cache_map.get(rid)
+                if cache is None or rid not in self._lane_req:
+                    continue
+                sizes[rid] = self._lane_room(self._lane_req[rid], cache, window, group)[0]
+            short = sum(sizes.values()) - extents.n
+            if short > 0:
+                for rid in sorted(sizes, reverse=True):  # youngest (largest request id) first
+                    minimum = int(self.kv_cache_map[rid].num_blocks) + 1
+                    if window is not None:
+                        minimum = min(minimum, sizes[rid])
+                    cut = min(short, sizes[rid] - minimum)
+                    if cut > 0:
+                        sizes[rid] -= cut
+                        short -= cut
+                    if short <= 0:
+                        break
+            placement = None
+            if self._lane_repack_mode(reason) == "keep" and old[group].n == extents.n:
+                keep_sizes = dict(
+                    sizes
+                )  # keep may grow rings; a fallback compacts with the sizes checked above
+                placement = self._lane_keep_placement(old[group], keep_sizes, window)
+                if placement is None:
+                    self._lane_stats["keep_fallbacks"] += 1
+                else:
+                    sizes = keep_sizes
+            if placement is None:
+                # Compact: pack at the top in the current address order.
+                placement, top = {}, extents.n
+                for rid in rids:
+                    if rid in sizes:
+                        placement[rid] = max(0, top - sizes[rid])
+                        top = placement[rid]
+            for rid in rids:
+                if rid not in sizes:
+                    continue
+                begin = placement[rid]
+                extents.add(begin, sizes[rid], rid)
+                ring = self._lane_rings.get((group, rid), window is not None)
+                self.kv_cache_map[rid].set_lane_placement(group, begin, sizes[rid], 0, ring)
+        verify = os.environ.get("COREBA_LANES_VERIFY", "0") == "1"
+        if verify:
+            snap = self._lane_snapshot()
+        self.impl.repack_lanes()
+        self._lane_version = self.impl.get_page_index_binding_version()
+        if verify:
+            after = self._lane_snapshot()
+            bad = [k for k, v in snap.items() if k in after and not torch.equal(after[k], v)]
+            self._lane_stats.setdefault("verified", 0)
+            self._lane_stats.setdefault("mismatched", 0)
+            self._lane_stats["verified"] += len(snap)
+            self._lane_stats["mismatched"] += len(bad)
+            if bad:
+                print(
+                    f"[coreba-lanes] repack verify: {len(bad)}/{len(snap)} blocks differ, e.g. {bad[:4]}",
+                    flush=True,
+                )
+        self._lane_stats["boundaries"] += 1
+        if reason != "scheduled":
+            self._lane_stats[reason] += 1
+        self._lane_stats["repack_ms"] += (time.perf_counter() - t0) * 1000
+
+    def _refresh_lane_offsets(self) -> None:
+        """Rewrite the per-layer offsets after the lanes moved (binding version changed); in place, so tensors
+        captured by CUDA graphs keep pointing at them."""
+        version = self.impl.get_page_index_binding_version()
+        if version == self._lane_binding_version:
+            return
+        offsets = self._lane_base_layer_offsets.clone()
+        for local in range(self.num_local_layers):
+            for role_idx, role in enumerate(self._lane_page_table_roles(LayerId(local))):
+                offsets[local, role_idx] += layer_major_lane_offset(
+                    self.impl, LayerId(local), role, self._lane_offset_cache
+                )
+        self._device_attention_op_layer_offsets.copy_(offsets, non_blocking=False)
+        converters = getattr(self, "_device_attention_op_converters", None)
+        if converters is not None:
+            # The scratch-reuse path converts through (pool, scale, layer offset) triples instead.
+            converters[..., 2].copy_(offsets.to(dtype=converters.dtype), non_blocking=False)
+        # Positions per lane group: pos(id) = binding(id) - lane start, the same in every lane of the group, so one
+        # representative (layer, role) per group gives the table.
+        rows = {}
+        for local in range(self.num_local_layers):
+            group = self._get_layer_execution_group(LayerId(local))
+            if group not in rows:
+                role = self._lane_page_table_roles(LayerId(local))[0]
+                bindings = self.impl.get_page_index_bindings(LayerId(local), role)
+                first, _ = self.impl.get_page_index_range(LayerId(local), role)
+                b = np.asarray(bindings, dtype=np.int64)
+                rows[group] = np.where(b >= 0, b - first, 0).astype(np.int32)
+        width = max(len(r) for r in rows.values())
+        table = getattr(self, "_device_lane_positions", None)
+        if table is None or table.shape[1] < width:
+            # Sized once, from the bound on group ids (a binding table spans every id a group can have).
+            table = torch.zeros(
+                self.num_pools,
+                width,
+                dtype=torch.int32,
+                device=self._device_attention_op_layer_offsets.device,
+            )
+            self._device_lane_positions = table
+        host = np.zeros((self.num_pools, table.shape[1]), dtype=np.int32)
+        for group, r in rows.items():
+            host[group, : len(r)] = r
+        table.copy_(torch.from_numpy(host), non_blocking=False)
+        self._lane_binding_version = version
+
     def _copy_batch_block_offsets_per_layer(
         self,
         dst_tensor: torch.Tensor,
@@ -5006,6 +5523,44 @@ class KVCacheManagerV2(BaseResourceManager):
         num_seqs: int,
         max_blocks: Optional[int],
     ) -> None:
+        if self._layer_major:
+            self._refresh_lane_offsets()
+            if os.environ.get("COREBA_LANES_CHECK", "0") == "1":
+                for rid in request_ids:
+                    if rid in self._lane_owned:
+                        cache = self.kv_cache_map[rid]
+                        self._lane_check[0] += int(cache.num_blocks)
+                        v = cache.lane_violations()
+                        self._lane_check[1] += v
+                        if v and self._lane_check_reports < 8:
+                            self._lane_check_reports += 1
+                            ext = {
+                                g: [e for e in x.ext if e[2] == rid]
+                                for g, x in self._lane_extents.items()
+                            }
+                            print(
+                                f"[coreba-lanes] violation rid {rid}: {v} blocks, num_blocks {int(cache.num_blocks)} "
+                                f"capacity {cache.capacity} history {cache.history_length} extents {ext} "
+                                f"pages {[list(cache.get_base_page_indices(g)) for g in self._lane_extents]}",
+                                flush=True,
+                            )
+            self._device_kv_cache_block_offsets_input.copy_(
+                self.host_kv_cache_block_offsets, non_blocking=True
+            )
+            self._device_copy_idx_staging[:num_seqs].copy_(copy_idx, non_blocking=True)
+            _copy_lane_block_offsets_compiled(
+                self._device_kv_cache_block_offsets_input,
+                self._device_copy_idx_staging,
+                self._device_attention_op_pool_ids,
+                self._device_attention_op_layer_offsets,
+                self._device_lane_positions,
+                self._device_attention_op_block_offsets_staging,
+            )
+            dst_tensor[: self.num_attention_op_pools, :num_seqs].copy_(
+                self._device_attention_op_block_offsets_staging[:, :num_seqs],
+                non_blocking=True,
+            )
+            return
         if not self.enable_swa_scratch_reuse:
             self._device_kv_cache_block_offsets_input.copy_(
                 self.host_kv_cache_block_offsets, non_blocking=True
@@ -5112,12 +5667,14 @@ class KVCacheManagerV2(BaseResourceManager):
                     # Keep NVFP4 data (1), its scales (2), and other data (0)
                     # separate while preserving matching K/V page order.
                     coalescing_group=(
-                        1 + int(role in scale_roles)
+                        _layer_major_coalescing_group(local_layer_id, role_idx)
+                        if _layer_major_requested()
+                        else 1 + int(role in scale_roles)
                         if layer.dtype == DataType.NVFP4 and self._separate_nvfp4_coalescing
                         else 0
                     ),
                 )
-                for role in (Role.KEY, Role.VALUE, *scale_roles)
+                for role_idx, role in enumerate((Role.KEY, Role.VALUE, *scale_roles))
                 if role in layer.buffer_roles
             ]
             + list(extra_buffers),
@@ -5287,8 +5844,13 @@ class KVCacheManagerV2(BaseResourceManager):
                             local_layer_idx=layer_id, data_role=role
                         )
                         * tokens_per_block,
+                        coalescing_group=(
+                            _layer_major_coalescing_group(int(layer_id), role_idx)
+                            if _layer_major_requested()
+                            else 0
+                        ),
                     )
-                    for role in buffer_type
+                    for role_idx, role in enumerate(buffer_type)
                 ]
                 for extra in extra_buffers_per_layer.get(int(layer_id), ()):
                     assert extra.role not in buffer_type, (
@@ -5306,6 +5868,7 @@ class KVCacheManagerV2(BaseResourceManager):
                 )
 
         rebalance_cfg = kv_cache_config.kv_pool_rebalance_config
+        copy_based, drop_unreferenced, in_place = _copy_based_rebalancing_flags(kv_cache_config)
         reuse_match_alignment = self._connector_reuse_match_alignment()
         return KVCacheManagerConfigPy(
             # Used by the backend only for token<->block arithmetic and
@@ -5349,6 +5912,9 @@ class KVCacheManagerV2(BaseResourceManager):
                 target_ratio_update_interval=rebalance_cfg.target_ratio_update_interval,
                 ratio_tolerance=rebalance_cfg.ratio_tolerance,
                 moving_average_decay=rebalance_cfg.moving_average_decay,
+                copy_based_rebalancing=copy_based,
+                drop_unreferenced_on_rebalance=drop_unreferenced,
+                in_place_relocation=in_place,
             ),
             cold_tier_offload_min_priority=(
                 DEFAULT_COLD_TIER_OFFLOAD_MIN_PRIORITY
@@ -6606,6 +7172,8 @@ class KVCacheManagerV2(BaseResourceManager):
             return None
         if layer_offset in self.mixed_precision_high_layers:
             return self._get_mixed_precision_buffers(layer_offset, kv_layout, mixed_precision_pool)
+        if self._layer_major:
+            return self._get_layer_major_buffers(layer_offset, kv_layout)
         addr_key = self.impl.get_mem_pool_base_address(layer_offset, Role.KEY, PageIndexMode.SHARED)
         layer_kv_factor = self._get_layer_kv_factor_by_local_id(layer_offset)
         if layer_kv_factor == 2:
@@ -6663,6 +7231,64 @@ class KVCacheManagerV2(BaseResourceManager):
                 page_elements,
                 *[math.prod(shape[i + 1 :]) for i in range(2, len(shape))],
             ]
+        return convert_to_torch_tensor(wrapper)
+
+    def _layer_major_slot_range(self, layer_offset: int) -> Tuple[int, int]:
+        """Group slot ids [begin, end) of a layer-major layer: its K lane's window less its offset."""
+        off = layer_major_lane_offset(
+            self.impl, LayerId(layer_offset), Role.KEY, self._lane_offset_cache
+        )
+        first, last = self.impl.get_page_index_range(LayerId(layer_offset), Role.KEY)
+        return first - off, last - off
+
+    def _get_layer_major_buffers(self, layer_offset: int, kv_layout: str) -> torch.Tensor:
+        """KV view of a layer-major layer, indexed by group slot id: [slot, kv, ...].
+
+        K and V are separate lanes, so the kv dimension strides by the distance between the
+        lanes instead of one page. Only ids inside the group's window address this layer's
+        memory (see _layer_major_slot_range).
+        """
+        assert kv_layout in ["NHD", "HND"], f"Unsupported kv_layout: {kv_layout}"
+        layer_id = LayerId(layer_offset)
+        dtype = self._get_layer_dtype_by_local_id(layer_offset)
+        if dtype == DataType.NVFP4:
+            raise NotImplementedError("layer-major KV layout: NVFP4 views")
+        kv_factor = self._get_layer_kv_factor_by_local_id(layer_offset)
+        page_bytes = self.impl.get_page_stride(layer_id, Role.KEY)
+
+        def lane_base(role):
+            base = self.impl.get_mem_pool_base_address(layer_id, role, PageIndexMode.PER_LAYER)
+            return (
+                base
+                + layer_major_lane_offset(self.impl, layer_id, role, self._lane_offset_cache)
+                * page_bytes
+            )
+
+        base_k = lane_base(Role.KEY)
+        heads, head_dim = (
+            self.num_kv_heads_per_layer[layer_offset],
+            self.head_dim_per_layer[layer_offset],
+        )
+        inner = (
+            [self.tokens_per_block, heads, head_dim]
+            if kv_layout == "NHD"
+            else [heads, self.tokens_per_block, head_dim]
+        )
+        _, end = self._layer_major_slot_range(layer_offset)
+        wrapper = TensorWrapper(base_k, dtype, [end, kv_factor, *inner])
+        element_size = torch.empty(0, dtype=wrapper.dtype).element_size()
+        page_elements = exact_div(page_bytes, element_size)
+        kv_stride = page_elements
+        if kv_factor == 2:
+            assert self.impl.get_page_stride(layer_id, Role.VALUE) == page_bytes
+            delta = lane_base(Role.VALUE) - base_k
+            assert delta > 0, "layer-major KV layout: the V lane must follow the K lane"
+            kv_stride = exact_div(delta, element_size)
+        wrapper.strides = [
+            page_elements,
+            kv_stride,
+            *[math.prod(inner[i + 1 :]) for i in range(len(inner))],
+        ]
         return convert_to_torch_tensor(wrapper)
 
     def get_index_k_buffer(
@@ -6877,6 +7503,63 @@ class KVCacheManagerV2(BaseResourceManager):
             f"got {locality_domain_id}"
         )
         return locality_domain_id
+
+    def _raise_rebalance_floors(self) -> None:
+        """Keep one ``max_seq_len`` request schedulable under pool rebalancing.
+
+        Construction clamps ``max_seq_len`` to what the initial split holds, but the
+        hot-level floors rebalancing respects (the construction constraints such as
+        the warmup chunk and model constraints, structural window floors, fixed
+        groups) need not cover one such request. The tuner could then shrink a pool
+        group below it, and the V2 scheduler deadlocks once a request needs more than
+        the group holds. The floor added here is one request at its last prefill
+        chunk, at the configured beam width: ``max_seq_len`` blocks in full-attention
+        groups, window + one chunk + one block in sliding-window groups. The manager
+        caps each floor at the group's current slot count, so nothing moves now, and
+        a capped floor covers less than the request.
+
+        Not covered: pages the CUDA-graph padding dummies hold, which the
+        ``1 / max_util_for_resume`` scaling of the floors absorbs only while
+        ``max_util_for_resume`` stays below about 0.99.
+        """
+        # The same extra tokens the max_seq_len clamp counts (get_num_available_tokens).
+        capacity = self.max_seq_len + self._kv_alloc_extra_tokens
+        chunk = self.max_num_tokens if self.max_num_tokens is not None else capacity
+        # The last chunk starts at max_seq_len - chunk; the extra tokens extend the
+        # capacity, not the chunk start. One block of margin covers a chunk that
+        # starts inside a block (after a partial prefix reuse), which needs one more
+        # window block.
+        history = max(0, self.max_seq_len - chunk - self.tokens_per_block)
+        floors = list(
+            self.impl.raise_hot_min_slots(
+                BatchDesc(
+                    [
+                        KVCacheDesc(
+                            capacity=capacity,
+                            history_length=history,
+                            beam_width=self.max_beam_width,
+                        )
+                    ]
+                )
+            )
+        )
+        if self.is_draft or self.is_estimating_kv_cache:
+            return
+        slots = {d.pool_group_index: d.num_slots for d in self.impl.pool_group_descs}
+        capped = [pg for pg, floor in enumerate(floors) if floor >= slots.get(pg, floor + 1)]
+        logger.info(
+            f"KV pool rebalancing: per-pool-group slot floors {floors} for one "
+            f"{self.max_seq_len}-token request (prefill chunk {chunk}, beam width "
+            f"{self.max_beam_width})"
+        )
+        if capped:
+            logger.warning(
+                f"KV pool rebalancing: the slot floors of pool groups {capped} are capped at "
+                "their current size, which may be less than one "
+                f"{self.max_seq_len}-token request needs at max_util_for_resume; "
+                "rebalancing does not shrink them, but a request of that length may wait "
+                "for other requests to finish"
+            )
 
     def get_num_available_tokens(
         self, *, token_num_upper_bound: int, batch_size: int = 1, max_num_draft_tokens: int = 0
@@ -7202,11 +7885,14 @@ class KVCacheManagerV2(BaseResourceManager):
 
     def revert_allocate_context(self, req: LlmRequest) -> bool:
         """Undo this iteration's context resize. False means the cache was dropped,
-        not shrunk (history outran pre-resize capacity); the caller drops any draft pool.
+        not shrunk (history outran pre-resize capacity); the caller drops any draft pool
+        (with ``free_unadmitted``, as the dropped cache is: the request replays and is
+        sampled when it completes).
         """
         if self._connector_reservations_enabled():
             if self.kv_connector_manager.get_prefix_reservation(req) is not None:
-                self.drop_context_allocation(req)
+                self.free_unadmitted(req)
+                rewind_context_after_cache_drop(req, self.tokens_per_block)
                 return False
         pre_cap = getattr(req, "py_ctx_pre_resize_cap", None)
         if pre_cap is None:
@@ -7218,7 +7904,8 @@ class KVCacheManagerV2(BaseResourceManager):
         if pre_cap >= kv_cache.capacity:
             return True
         if kv_cache.history_length > pre_cap:
-            self.drop_context_allocation(req)
+            self.free_unadmitted(req)
+            rewind_context_after_cache_drop(req, self.tokens_per_block)
             return False
         history_length = min(kv_cache.history_length, pre_cap)
         if not kv_cache.resize(pre_cap, history_length):
@@ -7702,6 +8389,15 @@ class KVCacheManagerV2(BaseResourceManager):
                     # path leaves locality_domain_id None and has nothing to check.
                     assert getattr(kv_cache, "locality_domain_id", None) == locality_domain_id
                 kv_cache.cuda_stream = self._cache_stream(req.py_request_id)
+                if (
+                    self._layer_major
+                    and not req.is_dummy
+                    and req.py_request_id not in self._lane_owned
+                    and not self._place_lane_extents(req, kv_cache)
+                ):
+                    # No gap in some lane group: before any page exists, so drop the cache and wait.
+                    self._remove_kv_cache(req.py_request_id)
+                    return None
 
             if not self.enable_block_reuse:
                 kv_cache.stop_committing()
@@ -7825,6 +8521,9 @@ class KVCacheManagerV2(BaseResourceManager):
         kv_cache = self.kv_cache_map.get(req.py_request_id)
         if kv_cache is None:
             return False
+        if self._layer_major and not req.is_dummy and req.py_request_id not in self._lane_owned:
+            if not self._place_lane_extents(req, kv_cache):
+                return False  # no gap in some lane group: wait like an allocation failure
 
         target = req.context_current_position + num_tokens + self._kv_alloc_extra_tokens
         capacity = max(kv_cache.capacity, target)
@@ -8273,6 +8972,8 @@ class KVCacheManagerV2(BaseResourceManager):
     @nvtx_range("prepare_resources_kv_cache_manager_v2")
     def prepare_resources(self, scheduled_batch: ScheduledRequests):
         self.impl.refresh_retention()
+        if self._layer_major and not self.is_draft and self._lane_owned:
+            self._lane_step += 1
         if self.is_draft:
             # Mirror the main manager. Under one-model spec decoding the
             # scheduler may already have created the context cache.
@@ -9479,7 +10180,7 @@ class KVCacheManagerV2(BaseResourceManager):
         and all of them raise when any rank cannot honor the settings.
 
         Raises:
-            ValueError: KV pool rebalancing, speculative decoding or pipeline
+            ValueError: KV pool rebalancing without copy-based rebalancing, speculative decoding or pipeline
                 parallelism is enabled, or the host history size, with an explicit
                 host cache tier, exceeds this rank's share of available host memory or
                 the pinned-memory limit.
@@ -9487,11 +10188,17 @@ class KVCacheManagerV2(BaseResourceManager):
         """
         error: Optional[ValueError] = None
         host_history_size = offload_config.host_history_size
-        if kv_cache_config.enable_kv_pool_rebalance:
+        if (
+            kv_cache_config.enable_kv_pool_rebalance
+            and not _copy_based_rebalancing_flags(kv_cache_config)[0]
+        ):
+            # Copy-based rebalancing holds every pool group with host-backed history pools at its
+            # initial size and rebalances the others, so pinned host memory never changes.
             error = ValueError(
                 "Sparse KV cache offload is incompatible with "
-                "kv_cache_config.enable_kv_pool_rebalance=True: host-backed history pools "
-                "take their pool group's slot count, so a rebalance would resize pinned host "
+                "kv_cache_config.enable_kv_pool_rebalance=True unless "
+                "kv_pool_rebalance_config.copy_based_rebalancing=True: host-backed history pools "
+                "take their pool group's slot count, so a VMM rebalance would resize pinned host "
                 "memory outside the host budget."
             )
         elif spec_config is not None:
@@ -10246,6 +10953,12 @@ class KVCacheManagerV2(BaseResourceManager):
         close it, clear its stats exclusion and free its index slot. Calling
         this again for the same id does nothing."""
         kv_cache = self.kv_cache_map.pop(request_id, None)
+        if self._layer_major and request_id in self._lane_owned:
+            self._lane_owned.discard(request_id)
+            self._lane_req.pop(request_id, None)
+            for group, extents in self._lane_extents.items():
+                extents.free(request_id)
+                self._lane_rings.pop((group, request_id), None)
         if kv_cache is None:
             self.impl.clear_stats_excluded(request_id)
             return
@@ -10410,6 +11123,38 @@ class KVCacheManagerV2(BaseResourceManager):
             finally:
                 self.impl.clear_stats_excluded(request_id)
         return True
+
+    def free_unadmitted(self, request: LlmRequest) -> None:
+        """Free ``request``'s cache in this pool without feeding the pool-ratio tuner.
+
+        For a cache whose admission did not go through: a first context chunk that
+        was not scheduled, a paired target/draft claim one pool refused, or a context
+        resize reverted by dropping the cache. The request is admitted again later and
+        its real cache is sampled when that one closes. Sampled, these closes would add
+        the aborted attempt's small length on every retry of a waiting request, shrink
+        the tuner's target for the pools it waits for, and can keep long prompts
+        starved.
+
+        With pool rebalancing the cache is marked stats-excluded before it is freed;
+        ``_remove_kv_cache`` clears the mark after ``close()``. If freeing raises, the
+        cache is kept (e.g. a connector load is pending) and a mark set here is cleared
+        again, so its later, real close is still sampled. Without pool rebalancing
+        nothing reads the samples, and this is ``free_resources``, stats included.
+        """
+        rid = request.py_request_id
+        if not self._kv_pool_rebalance or rid not in self.kv_cache_map:
+            self.free_resources(request)
+            return
+        was_excluded = self.impl.is_stats_excluded(rid)
+        self.impl.mark_stats_excluded(rid)
+        try:
+            self.free_resources(request)
+        except BaseException:
+            # Kept, or gone with a close() that raised: either way the request's
+            # next cache under this id must be sampled.
+            if not was_excluded:
+                self.impl.clear_stats_excluded(rid)
+            raise
 
     def free_resources(self, request: LlmRequest, pin_on_release: bool = False):
         # A request awaiting preemption can still be cancelled or fail while
@@ -10771,6 +11516,15 @@ class KVCacheManagerV2(BaseResourceManager):
         # PCIe for every page of the host budget.
         skip_sparse = self._sparse_kv_offload is not None
         pool_handled = set()
+        if self._layer_major:
+            # One view per layer over its group's ids only: a lane view must not reach
+            # another lane. No guard page key (guard pages index the coalesced layout).
+            for layer_id, layer_offset in self.layer_offsets.items():
+                if not self.is_attention_layer(layer_id):
+                    continue
+                begin, end = self._layer_major_slot_range(layer_offset)
+                yield None, self.get_buffers(layer_id)[begin:end]
+            return
         for layer_id, layer_offset in self.layer_offsets.items():
             if skip_sparse and self.impl.is_sparse(LayerId(layer_offset), Role.KEY):
                 continue
@@ -11637,13 +12391,22 @@ class KVCacheManagerV2(BaseResourceManager):
     # most one block and the rewind of its rejected drafts frees at most one, so only the last block can come back
     # on another page; two cover any step of fewer than two blocks' tokens.
     _BLOCK_TABLE_KEY_TAIL_BLOCKS = 2
+    # Part of every batch_block_table_key; invalidate_batch_block_table_keys bumps it (per instance).
+    _block_table_generation = 0
+
+    def invalidate_batch_block_table_keys(self) -> None:
+        """Make every batch_block_table_key computed so far stale. Called after a pool rebalance's
+        adjust(): it can move any block of an active request, so a key over the trailing blocks
+        alone could match a device table that still names the old page."""
+        self._block_table_generation += 1
 
     def batch_block_table_key(self, request_ids: List[int]) -> Optional[tuple]:
         """Key of the rows ``copy_batch_block_offsets`` writes for ``request_ids``: equal keys mean an identical
         copy for a batch of fewer than two blocks' tokens per request and step. Per request: its block count and
-        the page indices of its last blocks (beam 0). None where the device table is not a plain copy of the host
-        table (per-layer page tables, sparse KV offload) or blocks can change otherwise (block or scratch reuse, a
-        finite attention window freeing earlier blocks, other beams)."""
+        the page indices of its last blocks (beam 0), and for the batch the block-table generation, which a pool
+        rebalance bumps (it can move earlier blocks too). None where the device table is not a plain copy of the
+        host table (per-layer page tables, sparse KV offload) or blocks can change otherwise (block or scratch
+        reuse, a finite attention window freeing earlier blocks, other beams)."""
         if (
             self.enable_swa_scratch_reuse
             or self.enable_block_reuse
@@ -11666,7 +12429,7 @@ class KVCacheManagerV2(BaseResourceManager):
             row = self.index_mapper.get_index(request_id) * self.max_beam_width
             first = max(0, num_blocks - self._BLOCK_TABLE_KEY_TAIL_BLOCKS)
             keys.append((num_blocks, host[:, row, 0, first:num_blocks].tobytes()))
-        return tuple(keys)
+        return (self._block_table_generation, tuple(keys))
 
     @staticmethod
     def _derive_reuse_salt(cache_salt: str | None) -> str | None:

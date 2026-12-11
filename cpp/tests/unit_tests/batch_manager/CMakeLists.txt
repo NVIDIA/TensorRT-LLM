@@ -284,6 +284,17 @@ add_tllm_gtest(
   "unit;batch-manager;gpu")
 
 add_tllm_gtest(
+  kvCacheManagerV2RelayoutTest
+  OWNER
+  batch-manager
+  SOURCES
+  kvCacheManagerV2RelayoutTest.cpp
+  LINK_LIBRARIES
+  tllm::kv_cache
+  LABELS
+  "unit;batch-manager;host")
+
+add_tllm_gtest(
   kvCacheManagerV2SlotAllocatorTest
   OWNER
   batch-manager
@@ -294,6 +305,18 @@ add_tllm_gtest(
   $<LINK_LIBRARY:WHOLE_ARCHIVE,tllm_kv_cache_test_support>
   LABELS
   "unit;batch-manager;host")
+
+add_tllm_gtest(
+  kvCacheManagerV2ArenaFixedGroupTest
+  OWNER
+  batch-manager
+  SOURCES
+  kvCacheManagerV2ArenaFixedGroupTest.cpp
+  LINK_LIBRARIES
+  tllm::kv_cache
+  $<LINK_LIBRARY:WHOLE_ARCHIVE,tllm_kv_cache_test_support>
+  LABELS
+  "unit;batch-manager;gpu")
 
 add_tllm_gtest(
   kvCacheManagerV2SmallObjectPoolTest
