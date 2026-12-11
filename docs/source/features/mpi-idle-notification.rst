@@ -296,8 +296,8 @@ multipart message, so a peer without the key that reaches a follower's listener
 can grow its queue with one unending message; HMAC rejects a message only once
 it is complete. ``ZeroMqQueue`` checks each frame's HMAC before it
 unpickles it; a follower drops a frame that fails the check, logs the first
-drop and then each power of two, and keeps waiting, so a peer without the key
-cannot end its loop.
+drop and then each power of two, and keeps waiting: a frame that fails the
+check does not end the follower's wait.
 
 An address may be local only inside a VRF, as on hosts that put each rail's
 RoCE virtual functions in a per-plane VRF: a plain bind of it fails and the
