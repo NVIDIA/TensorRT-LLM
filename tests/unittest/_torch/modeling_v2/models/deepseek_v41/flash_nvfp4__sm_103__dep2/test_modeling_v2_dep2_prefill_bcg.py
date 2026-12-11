@@ -3,6 +3,8 @@
 """dep2's breakable two-pass prefill graphs (`prefill_graphs.py`): bucket selection as stock's, and a pass graph that
 captures every bucket on first use and replays with eager breaks over the live rows."""
 
+from bisect import bisect_left
+
 import pytest
 import torch
 
@@ -12,11 +14,21 @@ from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.flash_nvfp4__sm_103__de
 from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph import eager_on_graph
 
 
-def test_decoder_buckets_match_stock():
+@pytest.mark.parametrize(
+    ("window", "limit", "count"), [(128, 8064, 27), (140, 8064, 26), (140, 560, 4), (128, 127, 1)]
+)
+def test_decoder_buckets_match_stock(window: int, limit: int, count: int) -> None:
     from tensorrt_llm._torch.models.deepseekv41_decoder_graph import decoder_pass_buckets as stock
 
-    for window, top in ((140, 8064), (140, 560), (128, 5000)):
-        assert pg.decoder_pass_buckets(window, top) == stock(window, top)
+    buckets = pg.decoder_pass_buckets(window, limit)
+    assert buckets == stock(window, limit)
+    assert len(buckets) == count
+    assert buckets[-1] == limit
+    assert buckets == tuple(sorted(set(buckets)))
+    assert all(0 < bucket < limit and bucket % window == 0 for bucket in buckets[:-1])
+    for rows in range(1, limit + 1):
+        padding = buckets[bisect_left(buckets, rows)] - rows
+        assert padding <= max(window - 1, rows // 4)
 
 
 @pytest.mark.parametrize(
@@ -38,9 +50,11 @@ def test_encoder_select(counts, want):
 
 def test_decoder_select():
     g = pg.DecoderPassGraph(lambda *a: None, pg.PassGraphPool(), 2, 140)
-    assert g.select([700, 560], 32768, 256) == 840
+    assert g.select([560, 700], 32768, 256) == 700
+    assert g.select([4000, 3000], 32768, 256) == 4060
     assert g.select([0, 0], 32768, 256) is None
-    assert g.select([9000, 10], 32768, 256) is None  # past the largest bucket
+    assert g.select([8064, 10], 32768, 256) == 8064
+    assert g.select([8065, 10], 32768, 256) is None
     assert g.buckets[-1] == 8064
 
 
