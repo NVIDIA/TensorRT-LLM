@@ -216,6 +216,19 @@ class Mxfp8W8A16Experts(OpWrapper):
             why="EP1 full local routing with larger batch",
             spec=dict(tokens=16, num_local=4, ep_rank=0, topk=2, inter=128, latent=128),
         ),
+        Cell(
+            why="num_local=65 (> chunk_size 64) exercises cross-chunk accumulation and trailing chunk",
+            spec=dict(
+                tokens=2,
+                num_local=65,
+                ep_rank=0,
+                topk=2,
+                inter=128,
+                latent=128,
+                expert_ids=((0, 64), (64, 1)),
+                scores=((0.35, 0.75), (0.65, 0.25)),
+            ),
+        ),
     )
 
     def __call__(

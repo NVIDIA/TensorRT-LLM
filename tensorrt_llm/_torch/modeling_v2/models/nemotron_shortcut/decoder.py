@@ -382,6 +382,7 @@ class ShortcutDecoder(DecoderModel):
                 (_ATTN_MOE, _GDP_MOE),
                 self.num_experts,
                 self.topk,
+                layer_ids=self.local_layer_ids,
             )
 
         attention_layers = [i for i in self.local_layer_ids if self.kinds[i] == _ATTN_MOE]

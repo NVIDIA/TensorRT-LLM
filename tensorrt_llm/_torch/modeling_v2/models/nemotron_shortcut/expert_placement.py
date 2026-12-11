@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Collection, Sequence
+from collections.abc import Collection, Iterable, Sequence
 from typing import Any
 
 from ..._router_index import moe_eplb_mode
@@ -21,6 +21,7 @@ def placement_slots(
     kinds: Sequence[str],
     moe_kinds: Collection[str],
     num_experts: int,
+    layer_ids: Iterable[int] | None = None,
 ) -> dict[str, EplbSlots]:
     """Validate static or online slots without registering runtime layers or allocating tensors.
 
@@ -47,12 +48,13 @@ def placement_slots(
     if config.num_slots is None:
         config = config.model_copy(update={"num_slots": slots})
     mapping = model_config.mapping
+    indices = range(len(kinds)) if layer_ids is None else layer_ids
     out = {
         f"l{i}_": EplbSlots.from_config(
             config, i, num_experts, mapping.moe_ep_size, mapping.moe_ep_rank
         )
-        for i, kind in enumerate(kinds)
-        if kind in moe_kinds
+        for i in indices
+        if kinds[i] in moe_kinds
     }
     if _mtp_enabled(model_config):
         mtp_layer = len(kinds)
@@ -75,8 +77,9 @@ def create_placements(
     moe_kinds: Collection[str],
     num_experts: int,
     topk: int,
+    layer_ids: Iterable[int] | None = None,
 ) -> tuple[EplbLayers, dict[str, EplbLayer]]:
-    """Register routed MoE layers in execution order through the shared catalog interface.
+    """Register local routed MoE layers in execution order through the shared catalog interface.
 
     Args:
         model_config: Model configuration carrying mapping, spec, and load balancer settings.
@@ -84,6 +87,7 @@ def create_placements(
         moe_kinds: Block kinds that carry routed MoE experts.
         num_experts: Total logical routed experts per layer.
         topk: Number of experts routed per token.
+        layer_ids: Optional subset of trunk layer indices owned by this pipeline stage.
 
     Returns:
         Tuple of the ordered ``EplbLayers`` scope and prefix-keyed ``EplbLayer`` mapping.
@@ -93,7 +97,9 @@ def create_placements(
     mtp_repeat = (
         max(1, int(model_config.spec_config.max_draft_len)) if _mtp_enabled(model_config) else 1
     )
-    for prefix, slots in placement_slots(model_config, kinds, moe_kinds, num_experts).items():
+    for prefix, slots in placement_slots(
+        model_config, kinds, moe_kinds, num_experts, layer_ids=layer_ids
+    ).items():
         repeat_count = mtp_repeat if prefix == "mtp_" else 1
         placements[prefix] = layers.register(slots, topk, repeat_count=repeat_count)
     return layers, placements
