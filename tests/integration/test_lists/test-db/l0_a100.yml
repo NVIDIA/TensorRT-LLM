@@ -280,7 +280,6 @@ l0_a100:
     - llmapi/test_llm_api_connector.py::test_connector_max_utilization_is_rejected_on_v1_only[kv_cache_manager_v2]
     - llmapi/test_llm_api_connector.py::test_connector_e2e_persistent_cache[kv_cache_manager_v2]
     - llmapi/test_llm_api_connector.py::test_connector_reservations_hold_source_without_transmission
-    - llmapi/test_llm_api_connector.py::test_connector_cancel_drains_real_prefix_load[alone-True]
     - llmapi/test_llm_api_connector.py::test_connector_cancel_drains_real_prefix_load[alone-False]
     - llmapi/test_llm_api_connector.py::test_connector_cancel_drains_real_prefix_load[traffic-True]
     - llmapi/test_llm_api_connector.py::test_connector_cancel_drains_real_prefix_load[traffic-False]
