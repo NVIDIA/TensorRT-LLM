@@ -194,6 +194,8 @@ def build_replay_work_items(
     replay_indices: torch.Tensor,
     work_items: torch.Tensor,
     n_writes: torch.Tensor,
+    *,
+    active_width: int | None = None,
 ) -> None:
     """Order the decode rows of a verify step write-first for the replay kernels.
 
@@ -208,6 +210,7 @@ def build_replay_work_items(
         replay_indices: ``[num_decodes]`` int32 replay slots of the same rows.
         work_items: ``[>= num_decodes, REPLAY_WORK_ITEM_WIDTH]`` int32 output.
         n_writes: ``[1]`` int32 output: the rows that write a checkpoint.
+        active_width: Current verification width; defaults to allocated capacity.
     """
     # The kernel reads the accepted counts and active buffers through their
     # strides: a manager that keeps them in its KV cache pool hands out
@@ -222,7 +225,7 @@ def build_replay_work_items(
         replay_metadata.cache_buf_idx,
         work_items,
         n_writes,
-        replay_metadata.replay_step_width,
+        replay_metadata.replay_step_width if active_width is None else active_width,
         replay_metadata.replay_history_size,
         replay_indices,
     )

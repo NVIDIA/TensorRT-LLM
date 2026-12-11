@@ -1726,8 +1726,15 @@ class Qwen3NextGatedDeltaNet(nn.Module):
             "GDN replay enabled but replay metadata was not allocated."
         )
         validate_replay_active_width(
-            draft_token_num, replay_metadata.replay_step_width, supports_dynamic_draft_len=False
+            draft_token_num,
+            replay_metadata.replay_step_width,
+            supports_dynamic_draft_len=(
+                layer_cache.cache_base is None
+                and getattr(replay_metadata, "active_width", None) is not None
+            ),
         )
+        if getattr(replay_metadata, "active_width", None) is not None:
+            assert draft_token_num == replay_metadata.active_width
         if draft_token_num > 8 or replay_metadata.replay_history_size > 16:
             raise RuntimeError(
                 "GDN cached replay requires draft_token_num <= 8 and replay_history_size <= 16."
@@ -2978,6 +2985,10 @@ class Qwen3NextGatedDeltaNet(nn.Module):
         )
         use_replay = replay_metadata is not None
         use_mtp_replay = use_replay and verify_mode is GDNVerifyMode.MTP_REPLAY
+        if use_replay and getattr(kv_cache_manager, "supports_dynamic_draft_len", False):
+            replay_metadata = replay_metadata._replace(
+                active_width=mamba_metadata.replay_active_width
+            )
         replay_is_dummy = None
         if use_mtp_replay:
             dummy_mask = kv_cache_manager.get_replay_dummy_request_mask()
