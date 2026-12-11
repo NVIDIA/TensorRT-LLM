@@ -2021,7 +2021,7 @@ def test_deco_mxfp8_qk_and_wide_nvfp4(require_deco_kernels) -> None:
 
     # 5. Edge blocks on MXFP8: all-zero Q, far-anchor constant Q = K = 8192, and a two-tile
     # mid-range anchor test (67,108,880 vs 67,108,888 in [2^26, 2^27) with V = 1 vs 0) whose
-    # exact weight 1/257 distinguishes FAR_ANCHOR_LOG2 = 2^16 from the old 2^27 path (1/17).
+    # exact weight is 1/257 with FAR_ANCHOR_LOG2 = 2^16 and would be 1/17 with a 2^27 limit.
     v_nc = (torch.randn((1, 512, 2, 128), device=device) + 1.0).bfloat16()
     v_unif = v_nc.float().mean(dim=1, keepdim=True).expand_as(v_nc)
     ws_edge = torch.empty(
@@ -2185,7 +2185,7 @@ def test_deco_qk_smoothing_and_separate_bases_all_gpus(require_deco_kernels) -> 
     q, k, v = _random_qkv(2, 1032, num_heads, device, q_scale=2.0)
     q[..., 51] *= 0.02
     k[..., 51] = k[..., 51] * 8.0 + 120.0
-    # Near-constant large-offset K channel to guard against negative FP32 diagonal cancellation (H2).
+    # Near-constant large-offset K channel to guard against negative FP32 diagonal cancellation.
     k[..., 7] = 120.5
     lens = (800, 960)
     mask = (

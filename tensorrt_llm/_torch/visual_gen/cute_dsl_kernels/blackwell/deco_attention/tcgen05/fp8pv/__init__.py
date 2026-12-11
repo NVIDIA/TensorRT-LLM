@@ -12,7 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""The FP8-PV kernel of the tcgen05 family: NVFP4 QK with residual compensation and FP8 PV with V smoothing.
+"""The FP8-PV kernel of the tcgen05 family: NVFP4 or MXFP8 QK with residual compensation and FP8 PV with V smoothing.
 
 Files:
     prep.py      host chain of the preparation (the family's shared passes of ../prep and this kernel's V pass)

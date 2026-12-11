@@ -25,13 +25,13 @@ Workspace:
 
 Kernels:
     * Family of the current GPU (target.kernel_family()): "tcgen05" on B200, GB300 and Rubin, "sm120" on RTX PRO 6000.
-    * pv: None or "fp8" selects NVFP4 QK and FP8 PV on all supported families.
-      On sm120, "nvfp4" selects NVFP4 for both products.
+    * pv: None or "fp8" selects FP8 PV on all supported families. On sm120, "nvfp4" selects NVFP4 PV.
+    * qk: None or "nvfp4" selects NVFP4 QK on all supported families. On tcgen05, "mxfp8" selects MXFP8 QK.
     * Sequences of at least min_seq_len(pv) tokens: one token, or one key tile of 128 for "fp8" on sm120.
-    * A family package deco_attention/<family> exports DEFAULT_PV, pv_formats, max_comp_channels, min_seq_len,
-      workspace_size, prepare, attention and basis; the functions here check the caller's arguments (ValueError),
-      resolve the defaults and forward resolved values to it: the compensation of a call as inputs.Compensation, a
-      basis as the tuple of its tensors (runtime.Basis).
+    * A family package deco_attention/<family> exports DEFAULT_PV, DEFAULT_QK, pv_formats, qk_formats,
+      max_comp_channels, min_seq_len, workspace_size, prepare, attention and basis; the functions here check the
+      caller's arguments (ValueError), resolve the defaults and forward resolved values to it: the compensation of a
+      call as inputs.Compensation, a basis as the tuple of its tensors (runtime.Basis).
 
 Compensation (the switches of prepare; workspace_size takes rank, bases, qk and qk_smoothing):
     * rank: the channels (r_q, r_k) of the two compensation terms, multiples of 16 with r_q + r_k at most
@@ -66,8 +66,9 @@ from .runtime import Basis
 
 
 class Operands(NamedTuple):
-    """What prepare returns and attention takes: the kernel (PV format, rank), the shape (batch, seq_len, heads)
-    and the buffers of the call, name -> view into the workspace (the operands and the scratch of the attention)."""
+    """What prepare returns and attention takes: the kernel (PV format, rank, QK format), the shape (batch, seq_len,
+    heads) and the buffers of the call, name -> view into the workspace (the operands and the scratch of the
+    attention)."""
 
     pv: str
     rank: tuple[int, int]
@@ -320,8 +321,9 @@ def prepare(
             * A basis that overlaps the bytes of this call in the workspace must be the view of such a call
               (ValueError otherwise); a clone lies anywhere else.
         qk: QK format ("nvfp4" or "mxfp8", None selects the GPU default).
-        qk_smoothing: when True, applies fused K-smoothing (channel mean subtraction) followed by per-channel RMS Q/K
-            equalization clamped to [1/32, 32] before rotation and quantization.
+        qk_smoothing: True selects the fused Q/K smoothing of the preparation (constants.py). K is centered by its
+            sampled channel mean, then each channel of Q is multiplied and that of K divided by a factor in
+            [1/32, 32] that equalizes their RMS, before rotation and quantization. Mutually exclusive with basis.
         k_mean: required when both qk_smoothing and grams are given: contiguous FP32 [B, H, 128] weighted mean of K
             on the input device, outside the workspace, matching the sample weights of grams (e.g. modality_k_mean).
         valid_seq_lens: None (every batch element is full), or int32 [B] on that device at a 16-byte aligned address.

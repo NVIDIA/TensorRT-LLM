@@ -50,7 +50,8 @@ class Compensation(NamedTuple):
                   basis of the other operand)
     gram_weight   internal Q contribution for the eigensolver, as determined by the rank and basis kind
     rows_q, rows_k    int32 [m] or [B, m]: the tokens that the Gram matrices of Q and of K are taken over, the same
-                  tensor when one set serves both; None with caller-supplied grams or basis, or zero channels
+                  tensor when one set serves both; None with caller-supplied grams or basis, or with zero channels
+                  and qk_smoothing off
     map_rows      with valid lengths: the rows are the default draw over the padded sequence, which the eigensolver
                   maps into each valid prefix (row r stands for token floor(r n / S) of n valid tokens); otherwise
                   they are taken as given (a row at or past a length stands for the last valid token)
@@ -58,7 +59,7 @@ class Compensation(NamedTuple):
                   not read
     grams         None, or contiguous FP32 [2, B, H, 128, 128] containing Gq and Gk before trace normalization; when
                   qk_smoothing is True, must be mean outer products matching the sample weights of k_mean
-    qk_smoothing  whether fused K-smoothing + RMS Q/K channel equalization is enabled
+    qk_smoothing  whether the fused Q/K smoothing is enabled (constants.py)
     k_mean        None, or contiguous FP32 [B, H, 128] weighted mean of K paired with caller-supplied grams
     """
 
@@ -80,6 +81,9 @@ def rank_pair(
 ) -> tuple[int, int]:
     """Return the rank (r_q, r_k) of a rank argument for QK format `qk` (None selects the GPU default, among "nvfp4"
     and "mxfp8").
+
+    The rank argument is None (the target's default rank for each term), an int r (r each) or a pair, a tuple or a
+    list of two channel counts. A None count takes the target's default rank.
 
     Raises ValueError if `qk` is not offered on the target GPU, if either count is not a nonnegative multiple of 16,
     or if r_q + r_k exceeds the target's compensation channel ceiling for `qk`.
@@ -724,7 +728,18 @@ def smoothing_basis_inputs(
     torch.Tensor | None,
     torch.Tensor | None,
 ]:
-    """Return (rows, grams, k_mean) for prepare, reusing a single _ordered_rows sort when tagged + qk_smoothing."""
+    """Return the rows, grams and k_mean arguments of prepare for a call.
+
+    A tagged sequence gets modality-weighted Grams from modality_grams at VISUAL_WEIGHT, and with qk_smoothing the
+    matching K mean from the same sort of token_tags. An untagged sequence gets sampled rows from sample_rows. The
+    rows are one draw when Q and K have equal sample budgets and a pair of draws otherwise. All three results are
+    None without compensation channels and qk_smoothing.
+
+    * rank is the rank (r_q, r_k) that rank_pair returns for QK format qk.
+    * tokens is the caller's mask [B, S], or None. The sampler keeps its last draws by mask identity and version.
+    * valid_seq_lens is the int32 [B] count of leading tokens per sample on the q device, or None without a mask.
+    * q_rate, k_rate and min_rows give the sample budgets of Q and K as in sample_count. min_rows is capped at S.
+    """
     if rank == (0, 0) and not qk_smoothing:
         return None, None, None
     seq_len = q.shape[1]
@@ -779,7 +794,7 @@ def basis_inputs(
     qk: str | None = None,
     qk_smoothing: bool = False,
 ) -> tuple[torch.Tensor | tuple[torch.Tensor, torch.Tensor] | None, torch.Tensor | None]:
-    """Return the rows and grams arguments of prepare for a call. One of the two is None."""
+    """Return the rows and grams arguments of prepare for a call (smoothing_basis_inputs). One of the two is None."""
     rows, grams, _ = smoothing_basis_inputs(
         q,
         k,

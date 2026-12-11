@@ -189,8 +189,9 @@ def _reduce_k_sum(st, row_sum):
 @cute.jit
 def _store_smoothing_factors(st, ga_diag, gk_diag, m, sa, nq_f, nk_f, live, record, write_record):
     """Thread tidx < 128: compute smoothing factors via common.expmath.smoothing_factors, publish them into shared
-    arrays (sTau, sD, sE, sE2, sLam) and write the record. Zeroes sD (the Gk Gram scale) whenever centered K variance
-    collapses to FP32 cancellation noise so the entire covariance row and column stay zero."""
+    arrays (sTau, sD, sE, sE2, sLam) and, when write_record != 0, write d and 1 / d to the record. Zeroes sD (the Gk
+    Gram scale) whenever centered K variance collapses to FP32 cancellation noise so the entire covariance row and
+    column stay zero."""
     d_bits, d_q, inv_bits, d_k = smoothing_factors(ga_diag, gk_diag, m, sa, nq_f, nk_f, live)
     k_var = gk_diag - (sa + sa) * m + nk_f * m * m
     k_gram = Float32(cutlass.select_(k_var > gk_diag * Float32(1.0e-6), d_k, Float32(0.0)))
@@ -227,7 +228,7 @@ def _rotated_center(st, hadamard: cute.Tensor, record):
 def _load_grams(st, grams, bh, gram_weight, smoothing=None):
     """Stage the weighted sum of the trace-normalized FP32 Grams from [2, B, H, 128, 128] in the VH layout.
 
-    smoothing: None, or (records, k_mean, hadamard, write_record, skip_vh) for fused K-smoothing + RMS equalize.
+    smoothing: None, or (records, k_mean, hadamard, write_record, skip_vh) for fused Q/K smoothing.
     """
     matrix_bytes = 128 * 128 * 4
     qbase = Int64(grams.iterator.toint()) + Int64(bh) * matrix_bytes
@@ -328,7 +329,7 @@ def _gram(
       sample a row argument is [B, rows] and the batch element uses its own row; a row r of a batch element of n valid
       tokens stands for token floor(r n / S) with mapped rows and for token min(r, n - 1) otherwise (token 0 when n
       is 0).
-    * smoothing: None, or (records, hadamard, write_record, skip_vh) for fused K-smoothing + RMS equalize.
+    * smoothing: None, or (records, hadamard, write_record, skip_vh) for fused Q/K smoothing.
     """
     sRed = st.sRed
     if st.tidx == 0:
@@ -1721,7 +1722,7 @@ def _eig_body(
 ):
     """Solve one eigenproblem per CTA: CTA c writes basis c of uT, U^T [B, H, DIRECTIONS, 128] of the weighted Gram
     sum of (batch, head) c, or with SEPARATE U^T [2, B, H, DIRECTIONS, 128]: the basis of Gk, then that of Gq (module
-    docstring). When DIRECTIONS == 0 with smoothing, only the per-head smoothing record is written.
+    docstring). When DIRECTIONS == 0 with smoothing, only the record of the (batch, head) is written.
 
     * The launch is a programmatic dependent of the clear launch and releases its own dependent at once: the V pass
       launched beside it touches only the original V, its own outputs and its words of gmax.
@@ -1889,9 +1890,8 @@ def eig_smooth_kernel(
     SEPARATE: cutlass.Constexpr,
     GRAMS: cutlass.Constexpr,
 ):
-    """Run _eig_body with fused K-smoothing + RMS Q/K channel equalization, writing per-(batch, head) records at
-    `records`. When DIRECTIONS == 0, writes records and skips the eigensolve. With GRAMS, reads modality-weighted K
-    means [B, H, 128] from `k_mean`."""
+    """Run _eig_body with fused Q/K smoothing, writing per-(batch, head) records at `records`. When DIRECTIONS == 0,
+    writes records and skips the eigensolve. With GRAMS, reads the caller's K means, FP32 [B, H, 128], from `k_mean`."""
     lens_arg = (lens, ROWS_MODE[0], ROWS_MODE[1]) if ROWS_MODE else None
     _eig_body(
         qtens,

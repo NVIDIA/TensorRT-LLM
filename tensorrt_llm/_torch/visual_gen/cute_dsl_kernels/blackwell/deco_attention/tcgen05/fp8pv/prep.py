@@ -14,19 +14,23 @@
 # limitations under the License.
 """Host entry of the preparation of the tcgen05 FP8-PV kernel: run turns raw BF16 q, k, v into its operands.
 
-One TVM-FFI host function per device and configuration launches the kernel chain on the current stream (_make_host,
-which lists what a configuration is); its scratch is part of the buffers of the call (scratch). Nothing reads a
-device value back, so the chain captures into a CUDA graph; the first call of a configuration compiles its host
-function (the rule of a capture: api.py).
+One TVM-FFI host function per device and configuration launches the kernel chain on the current stream
+(_make_host); its scratch is part of the buffers of the call (scratch). Nothing reads a device value back, so the
+chain captures into a CUDA graph; the first call of a configuration compiles its host function (the rule of a
+capture: api.py).
 
     clear launch        zeroes the per-call words of gmax                                    basis.clear_kernel
-    eigensolver launch  one CTA per basis of a (batch, head): the directions of the          basis.eig_kernel
-                        compensation terms; not launched with a caller's basis or rank (0, 0)
+    eigensolver launch  one CTA per basis of a (batch, head): the directions of the          basis.eig_kernel,
+                        compensation terms and, with qk_smoothing, the smoothing records;    basis.eig_smooth_kernel
+                        not launched with a caller's basis, or rank (0, 0) without
+                        qk_smoothing
     V scan              128-key means of V (v_mean) and their largest deviation, beside the   v_pass.v_scan_kernel
                         eigensolver
     V encode            E4M3 V minus its means (v8) and the scaled means (v_mean)            v_pass.v_encode_kernel
-    Q/K pass            Hadamard rotation, NVFP4 codes and compensation channels (q4, k4)    qk_pass.qk_kernel
-    encode launch       UE4M3 scale factors (q_sf, k_sf), score_scale and v8_scale           encode.encode_kernel
+    Q/K pass            Hadamard rotation, NVFP4 or MXFP8 codes and compensation channels    qk_pass.qk_kernel,
+                        (q4, k4); with MXFP8 also the UE8M0 scale factors (q_sf, k_sf)       qk_pass.qk_smooth_kernel
+    encode launch       NVFP4: UE4M3 scale factors (q_sf, k_sf), score_scale and v8_scale    encode.encode_kernel,
+                        MXFP8: score_scale and v8_scale                                      mxfp8_finalize_kernel
 
 The first three are chained by programmatic dependent launch: the eigensolver waits for the clear launch, and the V
 scan starts beside the eigensolver CTAs and ends with a wait for them, so the plain launches after it see the basis.
@@ -264,7 +268,8 @@ def scratch(
     qk: str = DEFAULT_QK,
     qk_smoothing: bool = False,
 ) -> Layout:
-    """Return the scratch of the chain at this shape, rank, bases, QK format and smoothing setting."""
+    """Return the scratch of the chain at this shape, rank, bases, QK format and qk_smoothing, name -> (dtype,
+    shape)."""
     NB = key_tiles(S)
     atoms = qk_scale_atoms(qk_channels(rank, qk), qk)
     directions = eig_directions(rank)
@@ -308,7 +313,7 @@ def run(
     """Fill the operands of a call (buffers: the buffers of the call, the layout of this package) from raw BF16 q, k, v.
 
     * Operands: see layout. score_scale is the multiplier of the raw scores in log2 units, a power of two of at
-      least 2^MIN_SCORE_LOG2 (_make_host); v8 and v_mean (row j: the mean of block j) are over v8_scale (v_pass.py).
+      least 2^MIN_SCORE_LOG2 (softmax.py); v8 and v_mean (row j: the mean of block j) are over v8_scale (v_pass.py).
     * lens: None, or the int32 valid prefix lengths [B] on the device, which the kernels read in place.
     * comp: the compensation of the call (inputs.Compensation). The eigensolver reads supplied grams or samples
       rows. With a caller's basis it is not launched; with rank (0, 0) it runs only when qk_smoothing is enabled.

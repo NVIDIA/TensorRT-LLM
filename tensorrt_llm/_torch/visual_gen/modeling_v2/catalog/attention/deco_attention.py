@@ -29,7 +29,7 @@ def _kernels() -> ModuleType:
 def deco_unavailable_reason(recipe: "DeCoQuantAttentionConfig") -> str | None:
     """Why the current GPU has no DeCo-Attention kernel for the recipe; None when it has one.
 
-    An unset channel count is the GPU's default.
+    An unset channel count is the default of the GPU and ``recipe.qk_dtype``.
     """
     qk_dtype, v_dtype = recipe.qk_dtype, recipe.v_dtype
     try:
@@ -165,10 +165,10 @@ class DeCoAttention(OpWrapper):
 
     ``key_padding_mask`` ``[B, S]`` is read as each sample's count of leading tokens; padded rows
     get no attention weight and return zero. With ``token_tags`` ``[S]`` (0 video, positive text
-    or audio, negative padding), the compensation bases (shared or separate per ``recipe.basis``)
-    and optional ``recipe.qk_smoothing`` K mean are estimated from sampled video rows and all valid
-    text and audio rows. Video gets weight 0.7 when both groups are present. ``recipe`` sets the
-    channels, basis mode, smoothing switch, and sampling budgets.
+    or audio, negative padding), the compensation bases and the K mean of ``recipe.qk_smoothing``
+    are estimated from sampled video rows and all valid text and audio rows. Video gets weight 0.7
+    when both groups are present. ``recipe`` gives the compensation channels, the shared or
+    separate bases, the Q/K smoothing switch and the sampling budgets.
     A self-attention call the kernels do not take (``deco_attention_ineligible_reason``) runs
     unquantized with the same padding semantics.
     """

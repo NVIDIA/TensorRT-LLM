@@ -73,7 +73,8 @@ def qk_channels(
 
     * "nvfp4": 192 (up to 64 compensation channels) or 256 (up to 128 compensation channels).
     * "mxfp8": 128 (uncompensated), 160 (up to 32 compensation channels on K=32 targets), or 192 (up to 64
-      compensation channels, or any compensated rank on K=64 targets).
+      compensation channels, or any compensated rank on K=64 targets). mxfp8_k is the K of the MXFP8 QK MMA of the
+      target (target.mxfp8_mma_k).
     """
     comp = rank[0] + rank[1]
     if qk == "mxfp8":
@@ -91,8 +92,8 @@ def qk_channels(
 def qk_row_bytes(channels: int, qk: str = DEFAULT_QK) -> int:
     """Return the byte stride per head of a Q' / K' token row in global memory.
 
-    MXFP8 rows round up to 64 bytes (128 or 192) so TMA and SMEM stay on 128B/64B swizzling (K_SW128/K_SW64)
-    instead of 32B swizzling (K_SW32); trailing bytes past `channels` are neither written nor read.
+    MXFP8 rows round up to a multiple of 64 bytes (128 or 192) so TMA and SMEM stay on 128B/64B swizzling
+    (K_SW128/K_SW64). Trailing bytes past `channels` are neither written nor read.
     """
     if qk == "mxfp8":
         return ((channels + 63) // 64) * 64

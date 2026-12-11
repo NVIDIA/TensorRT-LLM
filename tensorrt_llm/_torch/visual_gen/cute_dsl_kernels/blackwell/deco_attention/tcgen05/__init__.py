@@ -14,8 +14,8 @@
 # limitations under the License.
 """DeCo-Attention on the tcgen05 targets (B200 sm_100a, GB300 sm_103a, Rubin sm_107a).
 
-    workspace_size(b, s, h, device, pv, rank, bases)      # bytes of the caller's workspace for one call
-    prepare(q, k, v, workspace, pv, valid_seq_lens, comp) # BF16 q, k, v [B, S, H, 128] -> the buffers of the call
+    workspace_size(b, s, h, device, pv, rank, bases, qk, qk_smoothing)  # bytes of the caller's workspace for one call
+    prepare(q, k, v, workspace, pv, valid_seq_lens, comp, qk)  # BF16 q, k, v [B, S, H, 128] -> the buffers of the call
     attention(buffers, o, pv, rank, ...)                  # the buffers -> BF16 o [B, S, H, 128]
     basis(buffers, pv, bases)                             # the compensation basis of the call
 
@@ -26,8 +26,9 @@ Kernels:
 Files (what does not depend on the PV format is at this level):
     ptx.py   the inline PTX that the family alone issues
     tmem.py  tensor-memory loads and stores of register values
-    qk.py    the NVFP4 QK and its block-scaled layouts
-    prep/    the preparation passes of Q and K: rotation, NVFP4 codes and scales, compensation channels and basis
+    qk.py    the NVFP4 and MXFP8 QK and their block-scaled layouts
+    prep/    the preparation passes of Q and K: rotation, NVFP4 or MXFP8 codes and scales, compensation channels and
+             basis
     fp8pv/   the kernel package: its attention, its V pass and the chain of its preparation
 Calls:
     * The buffers of a call (operands and scratch of its launches) are views into the caller's workspace, laid out
@@ -98,7 +99,8 @@ def workspace_size(
     qk: str = DEFAULT_QK,
     qk_smoothing: bool = False,
 ) -> int:
-    """Return the bytes of the workspace of one call of this shape, PV/QK format, rank and bases on `device`."""
+    """Return the bytes of the workspace of one call of this shape, PV/QK format, rank, bases and qk_smoothing on
+    `device`."""
     return workspace_bytes(
         _KERNELS[pv].layout(b, s, h, rank, bases, num_sms(device), qk, qk_smoothing)
     )

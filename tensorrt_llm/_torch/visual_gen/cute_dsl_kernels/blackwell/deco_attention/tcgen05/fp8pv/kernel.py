@@ -14,8 +14,8 @@
 # limitations under the License.
 """The attention kernel of the tcgen05 targets (sm_100a, sm_103a, sm_107a), in a ping-pong schedule.
 
-NVFP4 Q'K' + FP8 P x E4M3 V with BF16 output. Persistent warp-specialized CTAs hold two 128-row Q tiles (one softmax
-warpgroup each) that share one physical S tile in TMEM, with independent FP8 P tiles and O accumulators.
+NVFP4 or MXFP8 Q'K' + FP8 P x E4M3 V with BF16 output. Persistent warp-specialized CTAs hold two 128-row Q tiles (one
+softmax warpgroup each) that share one physical S tile in TMEM, with independent FP8 P tiles and O accumulators.
 
 Warp roles:
     warps 0-3, 4-7   softmax warpgroups 0 and 1: S_j -> P_j (softmax.py)
@@ -230,8 +230,9 @@ class PingPongAttention(LoadRole, MmaRole, SoftmaxRole, EpilogueRole):
             tmem_holding_buf=Int32,
             # softmax warpgroup j -> MMA warp: the last quarter of P_j is stored
             p_tail_mbar_ptr=MemRange[Int64, 2],
-            # Keep vm_mbar_ptr in the leading barrier block rather than after sMB so trailing 1 KiB alignment
-            # padding does not push the 256-channel NVFP4 split launch past Blackwell's 227 KiB SMEM opt-in limit.
+            # the v_mean ring's empty barriers (its TMA completes on the K/V slot loaded with it). They sit in the
+            # leading barrier block. After sMB their 1 KiB alignment padding would take the 256-channel NVFP4 split
+            # launch past the opt-in shared-memory limit (target.max_smem_optin)
             vm_mbar_ptr=MemRange[Int64, 2],
         )
         if self.split:

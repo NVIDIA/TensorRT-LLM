@@ -58,8 +58,8 @@ from ..tmem import ld_tmem_f32, st_tmem_f32
 # The score-scale floor of this family: log2 of the smallest multiplier of the raw scores the landing takes exactly,
 # a power of two from 1 / SUBNORMAL_ULPS up (I-ExpCast above); the preparation raises the score scale to at least it.
 MIN_SCORE_LOG2 = -(SUBNORMAL_ULPS.bit_length() - 1)
-# A far anchor is an anchor at least 2^16 log2 units from zero (matching sm120's ONE_FMA_ANCHOR_LIMIT): above this
-# magnitude the subnormal anchor bias loses precision, so softmax_step lands the row by explicit origin subtraction.
+# A far anchor is an anchor at least 2^16 log2 units from zero, the ONE_FMA_ANCHOR_LIMIT of sm120. The subnormal
+# anchor bias of a far anchor is not exact, so softmax_step subtracts the anchor from the scores of the row first.
 FAR_ANCHOR_LOG2 = 2.0**16
 
 

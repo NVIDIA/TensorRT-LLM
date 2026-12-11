@@ -176,7 +176,7 @@ def _landed_bits(t):
 # the blocks of the softmax (softmax.py), down to packed_pv_needed; n ULP has the f32 bits n, TO_GRID 2^-139
 ULP = 2.0**-149
 TO_GRID = f32_literal(SUBNORMAL_ULPS * ULP)
-# Anchors at or above this magnitude (log2 units) take the two-FMA landing of land_pack so large scores stay finite.
+# An anchor of this magnitude or more, in log2 units, takes the two-FMA landing of land_pack (expcast_guard).
 ONE_FMA_ANCHOR_LIMIT = 2.0**16
 
 

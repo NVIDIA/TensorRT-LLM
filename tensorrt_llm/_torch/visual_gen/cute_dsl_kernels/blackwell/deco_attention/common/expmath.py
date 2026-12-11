@@ -164,7 +164,7 @@ def scale_bf16x2(x, a):
 
 
 def smoothing_factors(ga_diag, gk_diag, m, sa, nq_f, nk_f, live):
-    """Return (d_bits, d_q, inv_bits, d_k) for one channel under fused K-smoothing + RMS Q/K equalization.
+    """Return (d_bits, d_q, inv_bits, d_k) for one channel under fused Q/K smoothing (constants.py).
 
     ga_diag, gk_diag are the diagonal sums (or mean outer products with nq_f = nk_f = 1, sa = m) of Q and K;
     d_q and d_k are the exact FP32 values of the rounded BF16 bits d_bits and inv_bits.

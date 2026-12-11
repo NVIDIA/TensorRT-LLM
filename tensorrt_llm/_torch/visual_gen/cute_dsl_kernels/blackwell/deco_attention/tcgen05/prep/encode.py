@@ -240,8 +240,9 @@ def mxfp8_finalize_kernel(
     score_scale: cute.Tensor,
     v8_scale: cute.Tensor,
 ):
-    """Finalize per-call device scalars for MXFP8 QK: score_scale = 1/128 (exact power of two undoing
-    H @ H^T = 128 I, with QPRE and UE8M0 scales folded in MMA) and v8_scale = pow2_ceil_448(gmax[GMAX_V])."""
+    """Write the per-call device scalars for MXFP8 QK: score_scale = 1 / 128, the power of two that undoes
+    Hd Hd^T = 128 I (QPRE is folded into Q' and the QK MMA applies the UE8M0 scales), and
+    v8_scale = pow2_ceil_448(gmax[GMAX_V])."""
     tidx, _, _ = cute.arch.thread_idx()
     if tidx == 0:
         gb = Int64(gmax.iterator.toint())

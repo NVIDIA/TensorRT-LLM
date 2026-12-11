@@ -12,8 +12,8 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""DeCo-Attention kernels in CuTe DSL: NVFP4 QK with FP8 PV on B200, GB300 and Rubin, NVFP4 QK with NVFP4 PV or FP8
-PV on RTX PRO 6000 (README.md)."""
+"""DeCo-Attention kernels in CuTe DSL: NVFP4 or MXFP8 QK with FP8 PV on B200, GB300 and Rubin, NVFP4 QK with NVFP4 PV
+or FP8 PV on RTX PRO 6000 (README.md)."""
 
 from .api import (
     TENSOR_ALIGNMENT,

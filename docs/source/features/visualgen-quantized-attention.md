@@ -63,7 +63,7 @@ Video quality is generally more sensitive to BMM1 accuracy than BMM2 accuracy, s
 - The `CUDNN` backend requires Q/K and V to use the same format. Use `fp8` for per-tensor scaling or `mxfp8` for block scaling.
 - For VC-Attention (`algorithm: vc_attention`), `repair_budget: 0.005` (0.5% of the tokens as repair rows) runs faster than the default tile means at unchanged quality; `0.005` to `0.02` is the useful range.
 - For `CUTEDSL` MXFP8 or NVFP4 recipes, `v_scale_granularity: per_channel` uses a separate V scale per head and channel, while `v_scale_granularity: per_tensor` uses one tensor-wide V scale. Try the per-channel variant when the tensor-wide scale loses quality.
-- DeCo-Attention (`algorithm: deco_attention`) defaults to NVFP4 Q/K with FP8 PV and a shared compensation basis on all supported GPUs, and supports `basis: separate`, `qk_smoothing: true`, and (on SM100/SM103/SM107) MXFP8 Q/K. See [Tuning DeCo-Attention](#tuning-deco-attention) for quality and latency trade-offs.
+- DeCo-Attention (`algorithm: deco_attention`) defaults to NVFP4 Q/K with FP8 PV and a shared compensation basis on all supported GPUs. It also takes `basis: separate`, `qk_smoothing: true` and, on SM100/SM103/SM107, MXFP8 Q/K. See [Tuning DeCo-Attention](#tuning-deco-attention) for quality and latency trade-offs.
 
 After a recipe meets the quality target, benchmark its end-to-end throughput with the production workload.
 
@@ -106,7 +106,7 @@ After a recipe meets the quality target, benchmark its end-to-end throughput wit
 |---|---|---|---|
 | `q_channels` | int ≥ 0, multiple of 16, or `null` | `null` | Compensation channels for the Q-residual term (`null` selects the GPU/`qk_dtype` default; `0` drops the term). |
 | `k_channels` | int ≥ 0, multiple of 16, or `null` | `null` | Compensation channels for the K-residual term (`null` selects the GPU/`qk_dtype` default; `0` drops the term). |
-| `basis` | `"shared" \| "separate"` | `"shared"` | `shared`: one basis from the trace-normalized Q + K Gram sum; `separate`: dedicated bases for the Q- and K-residual terms when both are active. |
+| `basis` | `"shared" \| "separate"` | `"shared"` | `shared`: one basis from the trace-normalized Q + K Gram sum; `separate`: the Q-residual basis from the K Gram matrix and the K-residual basis from the Q Gram matrix. |
 | `qk_smoothing` | bool | `False` | Fuse K-smoothing (subtracting sampled K channel mean) and per-channel RMS Q/K equalization (clamped to `[1/32, 32]`) before Hadamard rotation. |
 | `q_sample_rate` | float in `(0, 1]` | `1/64` | Fraction of the sequence length used for the Q Gram sample budget. |
 | `k_sample_rate` | float in `(0, 1]` | `1/64` | Fraction of the sequence length used for the K Gram sample budget. |
@@ -368,7 +368,7 @@ attention_config:
 
 The [Configuration Surface](#configuration-surface) table lists the fields of `DeCoQuantAttentionConfig`, their defaults and accepted values. Select it in YAML with `algorithm: deco_attention`. It also supports the common [layer and step exclusions](#layer-and-step-exclusions).
 
-The supported GPU, precision, and compensation-channel combinations are (`basis: separate` and `qk_smoothing: true` are supported across all entries):
+The supported GPU, precision, and compensation-channel combinations are:
 
 | GPU | `qk_dtype` | `v_dtype` | `q_channels + k_channels` | Default `q_channels` / `k_channels` |
 |---|---|---|---|---|
@@ -380,7 +380,7 @@ The supported GPU, precision, and compensation-channel combinations are (`basis:
 
 Config validation runs before model construction without querying the GPU, so when only one of `q_channels` / `k_channels` is set, the unset term is checked against the widest GPU's default (`64` for `nvfp4`, `32` for `mxfp8`); set both counts explicitly for asymmetric pairs such as `qk_dtype: mxfp8, q_channels: 48, k_channels: 16`.
 
-- **Compensation channels and bases.** Each residual uses a multiple of 16 channels. Set either count to zero to drop that term. `basis: shared` (default) uses one eigendecomposition on the sum of the trace-normalized Q and K Gram matrices; `basis: separate` computes a separate basis for each active term.
+- **Compensation channels and bases.** Each residual uses a multiple of 16 channels. Set either count to zero to drop that term. `basis: shared` (default) uses one eigendecomposition on the sum of the trace-normalized Q and K Gram matrices. `basis: separate` takes the Q-residual basis from the K Gram matrix and the K-residual basis from the Q Gram matrix, and two active terms take a second eigendecomposition.
 - **Q/K smoothing.** `qk_smoothing: true` subtracts the sampled K channel mean (using the same 70%/30% modality weights on tagged sequences) and applies per-channel RMS Q/K equalization clamped to `[1/32, 32]` inside the preparation kernels, including for `(0, 0)` uncompensated ranks, with no attention-kernel overhead.
 - **Sampling.** For a padded sequence of length `S`, the default budget is `min(S, max(1024, floor(S / 64)))`. For example, with 65,536 positions, 200 valid text or audio tokens and sufficient visual tokens, each Gram matrix uses 1,024 visual rows and all 200 text or audio rows. Padding is excluded from both groups.
 
@@ -416,7 +416,7 @@ Start with the minimal YAML above and check that the target layer runs DeCo. Sel
 |---|---|
 | Flexibly trade QK width vs fidelity | Tune `q_channels` and `k_channels` in multiples of 16 within the GPU/`qk_dtype` ceiling (NVFP4: up to 128 total on SM100/SM103/SM107 and 64 on SM120; MXFP8: up to 64 total on SM100/SM103/SM107). Even splits work well: for example, raise NVFP4 from `32/32` to `64/64` on SM100/SM103 for higher fidelity, lower NVFP4 from `64/64` to `32/32` on SM107 for lower latency, or switch to `qk_dtype: mxfp8` (`16/16`, `32/32`, or uncompensated `0/0`) when higher Q/K precision is needed. |
 | Mitigate channel outliers or large K offsets | Set `qk_smoothing: true` to fuse K-centering and per-channel RMS Q/K equalization (clamped to `[1/32, 32]`) into preparation. Works for both compensated and `(0, 0)` ranks with no attention-kernel overhead. |
-| Handle asymmetric Q/K distributions (e.g., multimodal sequences or kernel-level cross-attention) | Set `basis: separate` so each residual term projects onto the other operand's own top eigenspace rather than a shared Gram sum. When K spans a wider or more diverse distribution than Q, also raise `k_sample_rate` (or `q_sample_rate` symmetrically) for denser Gram estimation. |
+| Handle asymmetric Q/K distributions (e.g., multimodal sequences) | Set `basis: separate` so each residual term projects onto the leading eigenvectors of the other operand's Gram matrix. When K spans a wider or more diverse distribution than Q, also raise `k_sample_rate` (or `q_sample_rate` symmetrically) for denser Gram estimation. |
 | Reduce preparation time | Lower `q_sample_rate` and `k_sample_rate` together. With the default `min_sample_rows: 1024`, halving both rates from 1/64 to `0.0078125` (1/128) cuts each sample budget from 2,048 to 1,024 at a padded length of 131,072. At 65,536 both rates give 1,024, so a smaller budget also requires lowering `min_sample_rows`. |
 | Prioritize throughput on RTX Blackwell (SM120) | Try `v_dtype: nvfp4`. Compare outputs per second at your production batch size and LPIPS against the `v_dtype: fp8` default. |
 

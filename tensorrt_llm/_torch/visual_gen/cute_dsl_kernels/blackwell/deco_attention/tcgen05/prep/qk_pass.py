@@ -29,6 +29,10 @@
   K-residual term) to gmax.
 * QPRE, the score prescale log2(e) / sqrt(128), multiplies the rotated Q before its quantization: the scores arrive
   in the log2 units the attention exponentiates while the score scale stays a power of two.
+* With QK_DTYPE "mxfp8" the blocks have 32 channels. The pass writes E4M3 codes and the UE8M0 scale atoms the
+  attention's QK reads, and the Q/K scale encoding does not run.
+* With fused Q/K smoothing (qk_smooth_kernel) a Q tile is rotated by diag(d) Hd and a K tile by diag(1 / d) Hd, and
+  the rotated center of K is subtracted from the valid rows of a K tile before quantization.
 
 TMEM columns of a CTA:
     * Two rotated tiles (2 x 128), the residual dq as the A operand of the projections (128) and, from TM_D on, the
@@ -1157,7 +1161,7 @@ def _qk_body(
       Q-residual term and that of the K-residual term.
     * lens: None, or the global address of the valid prefix lengths: the block scales of the tokens past the length of
       their batch element are then zero and stay out of the maxima, and the CTAs share the live tiles (_live_tiles).
-    * smoothing: None, or (records, rotation_t) for fused K-smoothing + RMS Q/K channel equalization.
+    * smoothing: None, or (records, rotation_t) for fused Q/K smoothing.
     """
     tidx, _, _ = cute.arch.thread_idx()
     bidx, _, _ = cute.arch.block_idx()
@@ -1433,7 +1437,7 @@ def qk_smooth_kernel(
     SEPARATE: cutlass.Constexpr,
     QK_DTYPE: cutlass.Constexpr = "nvfp4",
 ):
-    """Run the Q'/K' pass (_qk_body) with fused K-smoothing + RMS Q/K equalization from `records` and `rotation_t`."""
+    """Run the Q'/K' pass (_qk_body) with fused Q/K smoothing from `records` and `rotation_t`."""
     _qk_body(
         tiled_mma,
         tma_q,

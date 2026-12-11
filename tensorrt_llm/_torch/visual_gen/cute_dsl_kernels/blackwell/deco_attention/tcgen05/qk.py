@@ -12,12 +12,15 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""The QK of the attention kernel: S = Q' K'^T over the QK channels of NVFP4, both operands staged in shared memory.
+"""The QK of the attention kernel: S = Q' K'^T over the QK channels of NVFP4 or MXFP8, both operands staged in shared
+memory.
 
 Operands:
-    * Q' and K': rows of 256 E2M1 codes (128 bytes), the 128 rotated head channels and then the compensation
+    * NVFP4 Q' and K': rows of 256 E2M1 codes (128 bytes), the 128 rotated head channels and then the compensation
       channels; a QK build uses the first 192 codes or all 256 (constants.qk_channels). One UE4M3 scale factor per
       16 channels.
+    * MXFP8 Q' and K': rows of E4M3 codes, one byte per channel of the QK build, in rows of constants.qk_row_bytes
+      bytes. One UE8M0 scale factor per 32 channels.
     * The scale factors are read as the preparation wrote them: its power-of-two score scale in log2 units is the
       softmax multiplier itself, so no per-call pass touches them.
 Classes, one per MMA width of the compile target (the operand layouts, the TMA atoms of Q', K' and their scale
@@ -936,7 +939,7 @@ class QkMxf8(QkK64):
     * sm_100a / sm_103a: MmaMXF8F6F4Op with K = 32 (4, 5 or 6 MMAs for 128, 160 or 192 channels).
     * sm_107a: SM107BlockScaledMmaMXF8F6F4Op with K = 64 (2 or 3 MMAs for 128 or 192 channels).
     * Scale factors: one 512-byte UE8M0 atom per 128 channels (1 atom = 4 TMEM cols for 128 ch; 2 atoms = 8 TMEM
-      cols for 160 or 192 ch -> 16 cols total, well within the 32 reserved columns 192..223).
+      cols for 160 or 192 ch). Q' and K' together take at most 16 of the 32 reserved columns 192..223.
     """
 
     sf_dtype = cutlass.Float8E8M0FNU

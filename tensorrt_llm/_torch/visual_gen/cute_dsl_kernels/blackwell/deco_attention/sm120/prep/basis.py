@@ -110,8 +110,8 @@ def basis_plan(
 ) -> tuple[int, int]:
     """Return (problems per (batch, head), directions a problem solves for) of the terms rank = (r_q, r_k).
 
-    * Problems: none without a term unless qk_smoothing is enabled (1 CTA per head, 0 directions); one with bases
-      "shared"; two with "separate".
+    * Problems: none without a term unless qk_smoothing is enabled (one per (batch, head), 0 directions); one with
+      bases "shared"; two with "separate".
     * Directions: 0 when rank == (0, 0), 32 up to max(r_q, r_k) = 32, else 64.
     """
     top = max(rank)
@@ -329,7 +329,7 @@ def publish_diag_and_sum(st, acc, k_sum, has_rows: cutlass.Constexpr):
 
 @cute.jit
 def channel_factors(st, has_rows: cutlass.Constexpr, k_mean_p, bh, record, write):
-    """Thread c < 128: compute K-smoothing mean m and RMS equalization factors (via common.expmath.smoothing_factors),
+    """Thread c < 128: compute the K mean m and the factors of fused Q/K smoothing (common.expmath.smoothing_factors),
     publish them into FACT_* arrays, and write (d, 1/d) BF16 bits to `record` when write != 0."""
     if st.tid < 128:
         fact = st.sb + st.tid * 4
@@ -951,7 +951,7 @@ def _eig(
 ):
     """Run the eigensolver CTA of a problem (thread tid of EIG_THREADS, shared memory at sb with the map SM_*).
 
-    * smoothing: None, or (tr_p, k_mean_p) for fused K-smoothing + RMS Q/K equalization. When rank == (0, 0) with
+    * smoothing: None, or (tr_p, k_mean_p) for fused Q/K smoothing. When rank == (0, 0) with
       smoothing, writes the per-head transform record and skips the eigensolve.
     """
     qk_smoothing = smoothing is not None
@@ -1495,7 +1495,8 @@ def basis_cta(
     * eig, the run-time arguments of the eigenproblems: (the addresses of the basis of the Q-residual term and
       of that of the K-residual term, the rows of q and of k, their counts NQ and NK, neig, the weights weight_q and
       weight_k, the rows mode). neig is 0 when the caller gave the basis.
-    * QP, KP: the token pitches of q and k; lens_p, rank, separate, smoothing: as in _eig.
+    * QP, KP: the token pitches of q and k. lens_p: None, or the address of the valid prefix lengths.
+    * rank, separate: the channels of the two terms and whether each has a basis of its own. smoothing: as in _eig.
     """
     ut_q_p, ut_k_p, rows_q_p, rows_k_p, NQ, NK, neig, weight_q, weight_k, rows_mode = eig
     tid, _, _ = cute.arch.thread_idx()

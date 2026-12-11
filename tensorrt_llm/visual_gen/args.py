@@ -269,10 +269,11 @@ DeCoSampleRate = Annotated[float, Field(gt=0.0, le=1.0, allow_inf_nan=False)]
 class DeCoQuantAttentionConfig(BaseQuantAttentionConfig):
     """DeCo-Attention recipe of the CUTEDSL backend (``algorithm: deco_attention``).
 
-    nvfp4 or mxfp8 Q/K are Hadamard-rotated (with optional fused K-smoothing and RMS
-    equalization) and carry compensation channels for the first-order quantization error of the
-    scores, using a shared or separate basis estimated from sampled Q/K rows. V is smoothed over
-    blocks of keys and quantized to fp8, or to nvfp4 on SM120.
+    nvfp4 or mxfp8 Q/K are Hadamard-rotated and carry compensation channels for the first-order
+    quantization error of the scores. The two compensation terms use one shared basis or two
+    separate bases estimated from sampled Q/K rows. qk_smoothing centers K and equalizes the
+    per-channel RMS of Q and K before the rotation. V is smoothed over blocks of keys and
+    quantized to fp8, or to nvfp4 on SM120.
     """
 
     class Config(BaseQuantAttentionConfig.Config):
@@ -313,7 +314,8 @@ class DeCoQuantAttentionConfig(BaseQuantAttentionConfig):
         status="prototype",
         description=(
             "Compensation channels of the Q-residual term, in multiples of 16. Use 0 to drop "
-            "the term. Defaults to null, which selects the GPU's default channel count."
+            "the term. Defaults to null, which selects the default channel count of the GPU and "
+            "qk_dtype."
         ),
     )
     k_channels: Optional[DeCoChannels] = Field(
@@ -321,7 +323,8 @@ class DeCoQuantAttentionConfig(BaseQuantAttentionConfig):
         status="prototype",
         description=(
             "Compensation channels of the K-residual term, in multiples of 16. Use 0 to drop "
-            "the term. Defaults to null, which selects the GPU's default channel count."
+            "the term. Defaults to null, which selects the default channel count of the GPU and "
+            "qk_dtype."
         ),
     )
     basis: Literal["shared", "separate"] = Field(
@@ -330,8 +333,8 @@ class DeCoQuantAttentionConfig(BaseQuantAttentionConfig):
         description=(
             "Bases of the two compensation terms. shared: one basis for both terms, from one "
             "eigensolve on the sum of the trace-normalized Q and K Gram matrices. separate: "
-            "with both terms active, the Q-residual basis from the K Gram matrix and the "
-            "K-residual basis from the Q Gram matrix, which takes a second eigensolve."
+            "the Q-residual basis from the K Gram matrix and the K-residual basis from the Q "
+            "Gram matrix. Two active terms take a second eigensolve."
         ),
     )
     qk_smoothing: bool = Field(
