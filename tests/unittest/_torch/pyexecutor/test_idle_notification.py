@@ -4598,7 +4598,9 @@ class _FakeNiql:
     outcome (``tcp_pin`` and its reason; by default as asked). A receiving TCP channel reports
     listener ports from its rank, none for a rank in ``no_ports``. A dialing TCP
     channel whose pin outcome is -1 took the plain path (``plain_dials``),
-    unless it is strict: its connect then fails, as NIQL's does.
+    unless it is strict: its connect then fails, as NIQL's does. A channel's
+    blob read raises ``blob_fails[(rank, device)]``, by the rank that opened
+    it and its RDMA device, or ``"tcp"``.
     """
 
     def __init__(
@@ -4619,9 +4621,11 @@ class _FakeNiql:
         no_ports=(),
         ports=None,
         cards=None,
+        blob_fails=None,
     ) -> None:
         self.ports = ports or {}
         self.cards = cards
+        self.blob_fails = blob_fails or {}
         self.tcp_refused = tcp_refused or {}
         self.tcp_unreached = tcp_unreached
         self.pins = pins or {}
@@ -4732,6 +4736,9 @@ class _FakeChannel:
             domain.channels += 1
 
     def blob(self) -> bytes:
+        failure = self.fabric.blob_fails.get((self.rank, "tcp" if self.tcp else self.domain.device))
+        if failure is not None:
+            raise failure
         return f"{'tc' if self.tcp else 'qp'}{self.index}".encode()
 
     def connect(self, peer: bytes, deadline: float) -> None:
@@ -5654,6 +5661,49 @@ def test_rdma_leader_failure_on_one_card_moves_only_its_followers(monkeypatch) -
     assert message.endswith("; rank 2: tcp (rdma: the leader's mlx5_11 port 1: memlock)")
     # Follower 2's receiving domain closed with its failed path; the rest at the end.
     assert len(fabric.domains) == 3 and all(domain.closed for domain in fabric.domains)
+
+
+@pytest.mark.parametrize("end", [2, 0], ids=["follower", "leader"])
+def test_a_failed_rdma_blob_read_moves_only_its_follower_to_tcp(monkeypatch, end) -> None:
+    """A channel's blob read can fail after the channel opened. The rank that read it reports the
+    failure in the setup's vote, as for a channel that failed to open: follower 2 its own read, or
+    the leader its read of the blob it sends follower 2 from mlx5_11. Every rank takes the same
+    outcome: follower 2 moves to TCP, follower 1 keeps RDMA, and every channel closes.
+    Fail-before: the read's OSError left that rank's setup while the other ranks waited in its
+    next collective."""
+    fabric = _FakeNiql(
+        devices={1: "mlx5_0", 2: "mlx5_11"},
+        blob_fails={(end, "mlx5_11"): OSError(errno.EIO, "the local info failed")},
+    )
+    results, message = _run_rdma_world(monkeypatch, fabric, 3)
+    assert [transport for transport, _, _ in results] == ["rdma+tcp", "rdma", "tcp"]
+    why = "blob: EIO" if end else "the leader's blob on mlx5_11 port 1: EIO"
+    assert message.endswith(f"; rank 2: tcp (rdma: {why})")
+
+
+def test_a_failed_tcp_blob_read_on_the_leader_fails_only_that_pair(monkeypatch) -> None:
+    """The TCP leader's blob read can fail after its channel opened. As the follower's own read
+    does, it goes into the setup's vote, for that follower only: both ranks make the same
+    collectives, agree that the pair failed, and close what they opened. Fail-before: the
+    leader's OSError left its setup while the follower waited in the scatter."""
+    from tensorrt_llm._torch.pyexecutor import idle_notification_runtime as runtime
+
+    fabric = _FakeNiql(blob_fails={(0, "tcp"): OSError(errno.EIO, "the local info failed")})
+    _use_fake_niql(monkeypatch, fabric)
+    world = _ThreadWorld(2)
+    tiers = [runtime.WakeTier.REMOTE] * 2
+
+    def run(rank):
+        _RANK.value = rank
+        worker = IdleNotificationRuntime(
+            world.comm(rank), "127.0.0.1" if rank else None, tiers, None, remote=("tcp",)
+        )
+        _, failed, connected, _ = worker._setup_tcp(rank, [1])
+        return failed, connected
+
+    assert _run_ranks(2, run) == [({1: "the leader's blob: EIO"}, set())] * 2
+    assert world.kinds[0] == world.kinds[1]
+    assert len(fabric.channels) == 2 and all(channel.closed for channel in fabric.channels)
 
 
 def test_rdma_followers_receive_on_their_fabric_card_and_the_summary_counts_tiers(
