@@ -73,6 +73,12 @@ Every donor on a node takes one lock around its room check and allocation.
 It lives in ``/dev/shm`` by default; donors whose containers do not share
 that mount name a shared directory with ``TLLM_STORE_HOST_DONOR_LOCK_DIR``,
 which a ``late_auto.job_memory_limit`` (a host-wide bound) requires.
+
+``TLLM_MOONCAKE_STORE_EGM=1`` runs the whole store over NVLink with EGM (host
+memory the GPUs reach through NVLink-C2C and the NVLink fabric) instead of
+RDMA. Every share, every late lend and the KV connector's own segment then
+becomes a separate Mooncake client that allocates its segment as EGM on one
+NUMA node (``enable_egm_store_pool``); the sizing above is unchanged.
 """
 
 import atexit
@@ -108,11 +114,14 @@ if TYPE_CHECKING:
 
 __all__ = [
     "DISABLE_ENV",
+    "EGM_PROTOCOL",
     "MASTER_ENV",
+    "STORE_EGM_ENV",
     "DonorShare",
     "LateAuto",
     "StoreHostDonor",
     "active_donor",
+    "adopt_store_segment",
     "cgroup_memory",
     "close_active_donor",
     "cpu_numa_nodes",
@@ -125,6 +134,7 @@ __all__ = [
     "resolve_master",
     "resolve_pool_settings",
     "start_store_host_donor",
+    "store_egm_enabled",
 ]
 
 #: Set to 1 to ignore ``store_host_donor``.
@@ -753,6 +763,191 @@ def node_obtainable_bytes(info: Dict[str, int]) -> Optional[int]:
 
 
 # --------------------------------------------------------------------------
+# EGM over NVLink (TLLM_MOONCAKE_STORE_EGM)
+# --------------------------------------------------------------------------
+
+#: 1 runs the store over NVLink with EGM segments; unset or 0 keeps RDMA.
+STORE_EGM_ENV = "TLLM_MOONCAKE_STORE_EGM"
+EGM_PROTOCOL = "nvlink"
+EGM_TAG = "STORE_EGM"
+#: Most EGM clients one process keeps open (each is a transfer engine and a port).
+EGM_MAX_CLIENTS = 16
+#: Every EGM segment is a whole number of these, so the size asked for is the
+#: size mounted under any HOST_NUMA allocation granularity up to it.
+EGM_ALIGN = _GIB
+#: Smallest contiguous block a HOST_NUMA (EGM) allocation is built from.
+EGM_HOST_BLOCK = 2 << 20
+#: A segment whose job-cgroup growth stays below this share of its size is
+#: treated as not charged to the job (other ranks' usage can fall meanwhile).
+EGM_CHARGED_FRACTION = 0.5
+#: Failed setups one late EGM lend accepts per NUMA node before it moves on.
+EGM_LEND_FAILS_PER_NODE = 5
+#: Free large-block memory a retried late EGM lend leaves on its NUMA node.
+EGM_USABLE_MARGIN = 2 * _GIB
+#: Kept-but-unlent memory above this is reported.
+EGM_KEPT_REPORT_BYTES = 2 * _GIB
+#: After a failed setup, wait (polling every interval, at most this long) until
+#: the job cgroup and the NUMA node hold still before retrying.
+EGM_SETTLE_INTERVAL = 0.5
+EGM_SETTLE_SECONDS = 10.0
+EGM_SETTLE_STILL_BYTES = 256 << 20
+#: A late share left short is retried in the background this often, this many times.
+EGM_LATE_RETRY_SECONDS = 300.0
+EGM_LATE_RETRY_PASSES = 12
+#: Process environment the NVLink transport needs; Mooncake reads it when a
+#: client is set up, so it is fixed before the first one.
+_EGM_ENV_SET = {
+    "MC_MS_AUTO_DISC": "0",
+    "MC_USE_TENT": "0",
+    "MC_USE_TEV1": "0",
+    "MC_ENABLE_PARALLEL_REG_MR": "0",
+    "MOONCAKE_STORE_BACKEND": "cpp",
+}
+_EGM_ENV_POP = (
+    "MC_USE_NVLINK_IPC",
+    "MC_FORCE_MNNVL",
+    "MC_INTRANODE_NVLINK",
+    "MC_TE_FILTERS",
+    "MC_ENABLE_DEST_DEVICE_AFFINITY",
+)
+#: Mooncake clients opened in this process under the switch.
+_EGM_STATE = {"clients": 0}
+_EGM_STATE_LOCK = threading.Lock()
+
+
+class EgmSetupError(RuntimeError):
+    """Mooncake could not set up an EGM client (its ``setup`` returned nonzero)."""
+
+
+def store_egm_enabled(environ: Optional[Mapping[str, str]] = None) -> bool:
+    """Whether the store runs over NVLink with EGM segments.
+
+    The only reader of `STORE_EGM_ENV`, so the donor and the KV connector
+    cannot disagree. A value that is neither on nor off raises.
+    """
+    environ = os.environ if environ is None else environ
+    value = (environ.get(STORE_EGM_ENV) or "").strip().lower()
+    if value in ("", "0", "off", "false", "no"):
+        return False
+    if value in ("1", "on", "true", "yes"):
+        return True
+    raise ValueError(f"{EGM_TAG}: {STORE_EGM_ENV}={value!r} must be 1/on or 0/off")
+
+
+def latch_egm_environment(environ: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
+    """Fix the process environment the NVLink transport needs. Idempotent.
+
+    Returns what it changed. Raises when a change is needed after a client
+    was already set up under the switch, since that client used the old values.
+    """
+    environ = os.environ if environ is None else environ
+    changed = {
+        name: [environ.get(name), value]
+        for name, value in _EGM_ENV_SET.items()
+        if environ.get(name) != value
+    }
+    popped = [name for name in _EGM_ENV_POP if name in environ]
+    with _EGM_STATE_LOCK:
+        if (changed or popped) and _EGM_STATE["clients"] > 0:
+            raise RuntimeError(
+                f"{EGM_TAG}: the environment changed ({sorted(changed) + popped}) after a "
+                "Mooncake client was set up; set it before the first client"
+            )
+        environ.update(_EGM_ENV_SET)
+        for name in popped:
+            environ.pop(name, None)
+    return {"set": changed, "popped": popped}
+
+
+def egm_wheel_check(store_type: Any = None) -> None:
+    """Raise unless the Mooncake binding can allocate EGM segments.
+
+    ``setup`` ignores dictionary keys it does not know, so only its docstring
+    tells a wheel with the EGM store pool from one without.
+    """
+    if store_type is None:
+        try:
+            from mooncake.store import MooncakeDistributedStore as store_type
+        except ImportError as error:
+            raise RuntimeError(
+                f"{EGM_TAG}: {STORE_EGM_ENV}=1 needs the Mooncake Python bindings"
+            ) from error
+    doc = getattr(getattr(store_type, "setup", None), "__doc__", None) or ""
+    missing = [key for key in ("enable_egm_store_pool", "egm_numa_nodes") if key not in doc]
+    if missing:
+        raise RuntimeError(
+            f"{EGM_TAG}: {STORE_EGM_ENV}=1 but this Mooncake wheel cannot allocate EGM "
+            f"segments (setup lacks {missing}); there is no RDMA fallback"
+        )
+
+
+def egm_setup_config(
+    *,
+    hostname: str,
+    master: str,
+    size: int,
+    numa_node: int,
+    metadata_server: str = METADATA_SERVER,
+) -> Dict[str, str]:
+    """The dictionary ``setup`` of a client that provides one EGM segment.
+
+    ``egm_numa_nodes`` names the socket: Mooncake's ``auto`` would follow the
+    visible GPUs instead of the share's NUMA node.
+    """
+    return {
+        "local_hostname": hostname,
+        "metadata_server": metadata_server,
+        "master_server_addr": master,
+        "protocol": EGM_PROTOCOL,
+        "rdma_devices": "",
+        "global_segment_size": str(size),
+        "local_buffer_size": "0",
+        "enable_egm_store_pool": "true",
+        "egm_numa_nodes": str(numa_node),
+    }
+
+
+def node_egm_usable_bytes(
+    node: int,
+    buddyinfo_path: str = "/proc/buddyinfo",
+    page_size: Optional[int] = None,
+) -> Optional[int]:
+    """Free memory of a NUMA node in blocks an EGM allocation can use, or None.
+
+    Sums the node's free buddy blocks of at least `EGM_HOST_BLOCK`; MemFree
+    also counts smaller pieces that cannot back a HOST_NUMA allocation. A
+    hint, not a bound.
+    """
+    if page_size is None:
+        try:
+            page_size = os.sysconf("SC_PAGE_SIZE")
+        except (OSError, ValueError, AttributeError):
+            return None
+    if page_size <= 0:
+        return None
+    order = max(0, (max(1, EGM_HOST_BLOCK // page_size) - 1).bit_length())
+    total, found = 0, False
+    try:
+        with open(buddyinfo_path) as handle:
+            for line in handle:
+                # "Node 0, zone   Normal   1180  16528 ..."
+                parts = line.split()
+                if len(parts) < 5 or parts[0] != "Node" or parts[1].rstrip(",") != str(node):
+                    continue
+                found = True
+                for index, count in enumerate(parts[4:]):
+                    if index >= order:
+                        total += int(count) * (page_size << index)
+    except (OSError, ValueError):
+        return None
+    return total if found else None
+
+
+def _egm_kind(phase: str) -> str:
+    return phase if phase in ("startup", "startup_adopted") else "late"
+
+
+# --------------------------------------------------------------------------
 # The donor
 # --------------------------------------------------------------------------
 
@@ -988,9 +1183,17 @@ class StoreHostDonor:
         store_factory: Callable[[], Any] = _default_store_factory,
         bind_thread: Callable[[int], None] = _bind_current_thread,
         meminfo: Callable[[int], Dict[str, int]] = node_meminfo,
+        egm: bool = False,
+        egm_usable: Callable[[int], Optional[int]] = node_egm_usable_bytes,
     ) -> None:
         if late_mode not in ("auto", "same_client", "new_client"):
             raise ValueError(f"{LOG_TAG}: unknown late_mode {late_mode!r}")
+        self.egm = bool(egm)
+        if self.egm:
+            # Each EGM segment is its own client: a segment mounted on an
+            # existing client is plain host memory peers cannot reach over
+            # NVLink, and a provider needs no transfer buffer.
+            device_name, local_buffer_size, late_mode = "", 0, "new_client"
         if not 0 <= late_delay_seconds <= threading.TIMEOUT_MAX:
             raise ValueError(
                 f"{LOG_TAG}: late_delay_seconds must be between 0 and {threading.TIMEOUT_MAX}"
@@ -1000,12 +1203,12 @@ class StoreHostDonor:
         self.rank = rank
         self.local_rank = local_rank
         self.local_size = local_size
-        if protocol != "rdma":
+        if protocol != "rdma" and not self.egm:
             raise ValueError(
                 f"{LOG_TAG}: a donation needs an rdma pool, not {protocol!r}: a tcp segment is "
                 "committed only when the pool writes it, so no room check can hold"
             )
-        self.protocol = protocol
+        self.protocol = EGM_PROTOCOL if self.egm else protocol
         self.metadata_server = metadata_server
         self.device_name = device_name
         self.local_buffer_size = local_buffer_size
@@ -1039,6 +1242,25 @@ class StoreHostDonor:
         self.retire_requested = False
         self._close_lock = threading.Lock()
         self._stop = threading.Event()
+        self._egm_usable = egm_usable
+        #: Why EGM lending stopped for good, or None.
+        self._egm_stop: Optional[str] = None
+        #: Per NUMA node: bytes failed EGM setups left charged to the job, which
+        #: the driver hands to this process's next allocation on that node.
+        self._egm_kept: Dict[int, int] = {}
+        #: Late shares left short: [phase, home, short bytes, {node: kept bytes}].
+        self._egm_late_short: List[List[Any]] = []
+        self._egm_late_retry_thread: Optional[threading.Thread] = None
+        if self.egm:
+            egm_wheel_check(None if store_factory is _default_store_factory else store_factory)
+            record = {
+                "rank": rank,
+                "local_rank": local_rank,
+                "numa": self.numa_nodes,
+                "owned": [s.numa_node for s in self.shares],
+                "env": latch_egm_environment(),
+            }
+            logger.info(f"{EGM_TAG}_ENGAGED {json.dumps(record, sort_keys=True)}")
 
     # -- helpers ----------------------------------------------------------
 
@@ -1060,7 +1282,13 @@ class StoreHostDonor:
                 self._held_since = None
 
     def _check_headroom(
-        self, node: int, size: int, client: bool = False, auto: bool = False, spare: int = 0
+        self,
+        node: int,
+        size: int,
+        client: bool = False,
+        auto: bool = False,
+        spare: int = 0,
+        kept: int = 0,
     ) -> Dict[str, int]:
         """Refuse an allocation the NUMA node or the job cgroup cannot take.
 
@@ -1069,6 +1297,9 @@ class StoreHostDonor:
         margin of this server's ranks on the socket, and the process reserve
         under the job bound (``late_auto.job_memory_limit`` against the host
         memory in use). ``spare`` is room it must leave on both on top.
+        ``kept`` is memory a failed EGM setup left on ``node`` that this
+        allocation reuses, so the node needs that much less free memory (the
+        cgroup check does not count on it).
 
         The registering thread is bound to ``node`` (``MPOL_BIND``), which keeps
         a segment mounted at ``cpu:<node>`` there. It also keeps a new client's
@@ -1080,6 +1311,7 @@ class StoreHostDonor:
         # Mooncake rounds a segment up to whole slabs, and opening a client
         # also allocates its transfer buffer under the binding.
         need = slab_rounded(size) + (self.local_buffer_size if client else 0)
+        node_need = max(0, need - max(0, kept))
         kept = NODE_HEADROOM_BYTES + (self._socket_margin() + spare if auto else 0)
         info = self._meminfo(node)
         obtainable = node_obtainable_bytes(info)
@@ -1089,10 +1321,10 @@ class StoreHostDonor:
                 f"{LOG_TAG}: NUMA node {node} memory is unreadable; deferring an optional "
                 "AUTO allocation that could not keep its socket headroom"
             )
-        if obtainable is not None and obtainable < need + kept:
+        if obtainable is not None and obtainable < node_need + kept:
             raise _NoRoom(
                 f"{LOG_TAG}: NUMA node {node} has {obtainable / _GIB:.1f} GiB free or "
-                f"reclaimable, short of {need / _GIB:.1f} GiB (share and transfer buffer) "
+                f"reclaimable, short of {node_need / _GIB:.1f} GiB (share and transfer buffer) "
                 f"plus {kept / _GIB:.1f} GiB kept free; refusing an "
                 "allocation that would invoke the OOM killer"
             )
@@ -1135,7 +1367,13 @@ class StoreHostDonor:
         ranks_per_socket = -(-self.local_size // max(1, len(self.numa_nodes)))
         return ranks_per_socket * self.late_auto.margin_per_gpu
 
-    def _log_registered(self, reg: _Registration, seconds: float, before: Dict[str, int]) -> None:
+    def _log_registered(
+        self,
+        reg: _Registration,
+        seconds: float,
+        before: Dict[str, int],
+        egm: Optional[Dict[str, Any]] = None,
+    ) -> None:
         after = self._meminfo(reg.share.numa_node)
         drop = (
             (before.get("MemFree", 0) - after.get("MemFree", 0)) / _GIB
@@ -1164,6 +1402,8 @@ class StoreHostDonor:
             "host": socket.gethostname(),
             "pid": os.getpid(),
         }
+        if egm is not None:
+            record.update(memory="egm", kind=_egm_kind(reg.phase), **egm)
         logger.info(f"{LOG_TAG}_REGISTERED {json.dumps(record, sort_keys=True)}")
 
     def _run_bound(self, node: int, work: Callable[[], Any], name: str) -> Any:
@@ -1285,6 +1525,9 @@ class StoreHostDonor:
         )
 
     def _open_client_locked(self, reg: _Registration, auto: bool = False, spare: int = 0) -> None:
+        if self.egm:
+            self._open_egm_client_locked(reg)
+            return
         node = reg.share.numa_node
         before = self._check_headroom(node, reg.bytes, client=True, auto=auto, spare=spare)
         hostname = self._hostname()
@@ -1321,6 +1564,111 @@ class StoreHostDonor:
             self._registrations.append(reg)
         self._log_registered(reg, time.monotonic() - started, before)
 
+    def _egm_live_clients(self) -> int:
+        with self._lock:
+            return sum(1 for r in self._registrations if r.own_client)
+
+    def _open_egm_client_locked(
+        self, reg: _Registration, kept: int = 0, auto: bool = False
+    ) -> None:
+        """Open one client whose segment Mooncake allocates as EGM on the share's
+        NUMA node. Call with the node lock held.
+
+        ``kept`` is memory an earlier failed setup on this node left charged to
+        the job; the driver backs this segment from it first. An ``auto``
+        segment (an AUTO late share) also keeps the reserves its fit kept.
+        """
+        node = reg.share.numa_node
+        reg.bytes = reg.bytes // EGM_ALIGN * EGM_ALIGN
+        if reg.bytes <= 0:
+            return
+        if self._egm_stop == "egm_uncharged" and _egm_kind(reg.phase) == "late":
+            raise RuntimeError(
+                f"{EGM_TAG}: an earlier EGM segment was not charged to the job cgroup; "
+                f"refusing the {reg.phase} segment of {reg.bytes} bytes"
+            )
+        if self._egm_live_clients() >= EGM_MAX_CLIENTS:
+            raise RuntimeError(
+                f"{EGM_TAG}: {EGM_MAX_CLIENTS} EGM clients already open on rank {self.rank}"
+            )
+        before = self._check_headroom(node, reg.bytes, client=True, auto=auto, kept=kept)
+        job_before = self._job_memory().get("nonfile")
+        hostname = self._hostname()
+        config = egm_setup_config(
+            hostname=hostname,
+            master=self.master,
+            size=reg.bytes,
+            numa_node=node,
+            metadata_server=self.metadata_server,
+        )
+        started = time.monotonic()
+
+        def work():
+            store = self._store_factory()
+            with _EGM_STATE_LOCK:
+                _EGM_STATE["clients"] += 1
+            try:
+                status = store.setup(config)
+                if status != 0:
+                    raise EgmSetupError(
+                        f"{EGM_TAG}: EGM setup failed with status {status} (master="
+                        f"{self.master}, bytes={reg.bytes}, numa_node={node}); no RDMA fallback"
+                    )
+            except BaseException:
+                with contextlib.suppress(Exception):
+                    store.close()
+                raise
+            return store
+
+        reg.store = self._run_bound(node, work, f"store-host-donor-{reg.phase}-n{node}")
+        reg.segment_name = _segment_name(reg.store, hostname)
+        with self._lock:
+            self._registrations.append(reg)
+        job_after = self._job_memory().get("nonfile")
+        cgroup_delta = None if job_before is None or job_after is None else job_after - job_before
+        # Memory the driver pooled earlier was charged when it left the node;
+        # only memory that leaves the node uncharged is a shortfall.
+        was = node_obtainable_bytes(before)
+        now = node_obtainable_bytes(self._meminfo(node))
+        node_taken = None if was is None or now is None else was - now
+        egm = {"cgroup_delta": cgroup_delta, "node_taken": node_taken, "kept_reused": kept}
+        self._log_registered(reg, time.monotonic() - started, before, egm=egm)
+        threshold = EGM_CHARGED_FRACTION * reg.bytes
+        if (
+            cgroup_delta is not None
+            and cgroup_delta + max(0, kept) < threshold
+            and (node_taken is None or node_taken - max(0, kept) >= threshold)
+        ):
+            # Accounting that reads the job cgroup would miss this memory:
+            # stop lending rather than lend into it twice.
+            self._egm_stop = "egm_uncharged"
+            logger.error(
+                f"{EGM_TAG}_UNCHARGED "
+                + json.dumps({"rank": self.rank, "phase": reg.phase, **egm}, sort_keys=True)
+            )
+
+    def adopt_store_segment(self, size: int) -> int:
+        """Provide this rank's KV connector segment as an EGM client on the rank's
+        own NUMA node, in place of the connector mounting it. Returns the bytes.
+
+        Over NVLink the connector's own segment would be plain host memory its
+        peers cannot reach.
+        """
+        if not self.egm:
+            raise RuntimeError(f"{EGM_TAG}: segment adoption needs {STORE_EGM_ENV}=1")
+        if not self.numa_nodes:
+            raise RuntimeError(f"{EGM_TAG}: segment adoption needs the NUMA node list")
+        # The inverse of `plan_shares`: ranks fill the sockets in order.
+        node = self.numa_nodes[self.local_rank * len(self.numa_nodes) // self.local_size]
+        reg = _Registration("startup_adopted", DonorShare(node, size, 0), size)
+        self._open_client(reg)
+        if reg not in self._registrations:
+            raise RuntimeError(
+                f"{EGM_TAG}: store segment of {size} bytes rounds to nothing at "
+                f"{EGM_ALIGN} bytes per segment"
+            )
+        return reg.bytes
+
     def _mount_on(self, base: _Registration, reg: _Registration, fit: bool = False) -> None:
         with self._node_serialized():
             if fit:
@@ -1331,6 +1679,8 @@ class StoreHostDonor:
                 self._mount_on_locked(base, reg)
 
     def _mount_on_locked(self, base: _Registration, reg: _Registration, auto: bool = False) -> None:
+        if self.egm:
+            raise RuntimeError(f"{EGM_TAG}: every EGM segment needs its own client")
         node = reg.share.numa_node
         before = self._check_headroom(node, reg.bytes, auto=auto)
         started = time.monotonic()
@@ -1403,6 +1753,9 @@ class StoreHostDonor:
             "status": str(status),
             "ok": ok,
         }
+        if self.egm:
+            # The driver does not hand closed EGM back to the job promptly.
+            record.update(memory="egm", held_until_exit=True)
         if ok:
             logger.info(f"{LOG_TAG}_RETIRED {json.dumps(record, sort_keys=True)}")
             with self._lock:
@@ -1642,6 +1995,8 @@ class StoreHostDonor:
                 (auto.store_per_gpu + peak + startup_per_gpu + total / self.local_size) / _GIB, 3
             ),
         }
+        if self.egm:
+            self.late_auto_record["memory"] = "egm"
         line = f"{LOG_TAG}_LATE_AUTO {json.dumps(self.late_auto_record, sort_keys=True)}"
         if planned > 0 and total == 0:
             why = bound.unreadable or "the job's memory bound"
@@ -1691,6 +2046,12 @@ class StoreHostDonor:
                 fit = self.late_auto is not None
                 if base is not None:
                     self._mount_on(base, reg, fit=fit)
+                elif self.egm:
+                    lending = self._open_egm_late(reg, fit=fit)
+                    unfinished.discard(share.numa_node)
+                    if not lending:
+                        break
+                    continue
                 else:
                     self._open_client(reg, fit=fit)
                 unfinished.discard(share.numa_node)
@@ -1699,6 +2060,282 @@ class StoreHostDonor:
             if not self._stop.is_set():
                 self._retire_idle_clients(keep=unfinished)
         self._late_done = True
+        if self.egm:
+            self._egm_start_late_retry()
+
+    def _open_egm_late(self, reg: _Registration, fit: bool) -> bool:
+        """Lend a planned late share as EGM (see `_lend_egm_locked`). Returns
+        False once lending on this rank has stopped for good."""
+        if self._egm_stop == "egm_uncharged":
+            raise RuntimeError(
+                f"{EGM_TAG}: an earlier EGM segment was not charged to the job cgroup; "
+                f"refusing the {reg.phase} segment of {reg.bytes} bytes"
+            )
+        with self._node_serialized():
+            if fit and not self._fit_late_auto(reg, client=True):
+                return True
+            summary = self._lend_egm_locked(reg.phase, reg.share.numa_node, reg.bytes, auto=fit)
+        if summary["short"] >= EGM_ALIGN and self._egm_stop is None:
+            kept = {int(n): b for n, b in summary["kept"].items()}
+            self._egm_late_short.append([reg.phase, reg.share.numa_node, summary["short"], kept])
+        return self._egm_stop is None
+
+    def _egm_late_retry_loop(self) -> None:
+        """Retry the late EGM shares left short, asking only for the bytes still
+        unlent; memory earlier failures kept counts as growth already made."""
+        for attempt in range(1, EGM_LATE_RETRY_PASSES + 1):
+            if self._stop.wait(EGM_LATE_RETRY_SECONDS) or self._egm_stop is not None:
+                return
+            with self._node_serialized():
+                for entry in self._egm_late_short:
+                    phase, home, short, kept = entry
+                    if short < EGM_ALIGN or self._stop.is_set():
+                        continue
+                    summary = self._lend_egm_locked(
+                        f"{phase}_retry{attempt}",
+                        home,
+                        short,
+                        carried=kept,
+                        auto=self.late_auto is not None,
+                    )
+                    entry[2] = short - summary["lent"]
+                    entry[3] = {int(n): b for n, b in summary["kept"].items()}
+            if sum(entry[2] for entry in self._egm_late_short) < EGM_ALIGN:
+                break
+        left = sum(entry[2] for entry in self._egm_late_short)
+        record = {"rank": self.rank, "short": left, "egm_stop": self._egm_stop}
+        if left >= EGM_ALIGN:
+            logger.error(f"{EGM_TAG}_LATE_INCOMPLETE {json.dumps(record, sort_keys=True)}")
+        else:
+            logger.info(f"{EGM_TAG}_LATE_COMPLETE {json.dumps(record, sort_keys=True)}")
+
+    def _egm_start_late_retry(self) -> None:
+        if not any(entry[2] >= EGM_ALIGN for entry in self._egm_late_short):
+            return
+
+        def target():
+            try:
+                self._egm_late_retry_loop()
+            except _Stopped:
+                return
+            except BaseException as error:  # noqa: BLE001 - nobody to raise to
+                logger.error(f"{LOG_TAG}_FAILED phase=late_retry rank={self.rank}: {error}")
+
+        with self._lock:
+            # No retry once close has begun: close joins only a thread it sees.
+            if self._stop.is_set():
+                return
+            self._egm_late_retry_thread = threading.Thread(
+                target=target, name="store-host-donor-late-retry", daemon=True
+            )
+            self._egm_late_retry_thread.start()
+
+    def _egm_settle(self, node: int) -> float:
+        """Wait until the job cgroup and NUMA node ``node`` hold still after a
+        failed setup (the driver may still be returning pages). Returns the
+        seconds waited."""
+        start = time.monotonic()
+
+        def read():
+            return self._job_memory().get("nonfile"), self._meminfo(node).get("MemFree")
+
+        last = read()
+        while time.monotonic() - start < EGM_SETTLE_SECONDS:
+            if self._stop.wait(EGM_SETTLE_INTERVAL):
+                break
+            now = read()
+            if all(
+                a is None or b is None or abs(a - b) < EGM_SETTLE_STILL_BYTES
+                for a, b in zip(last, now)
+            ):
+                break
+            last = now
+        return round(time.monotonic() - start, 3)
+
+    @staticmethod
+    def _egm_next_size(
+        remaining: int,
+        kept: int,
+        usable: Optional[int],
+        last_failed: Optional[int],
+        failed_kept: int = 0,
+    ) -> int:
+        """Bytes the next EGM setup on one NUMA node asks for (before clamps)."""
+        if last_failed is None:
+            return remaining
+        if kept > 0 or usable is not None:
+            size = kept + max(0, (usable or 0) - EGM_USABLE_MARGIN)
+            # Round up so the kept memory is reused in full.
+            size = -(-size // EGM_ALIGN) * EGM_ALIGN
+        else:
+            size = last_failed // 2
+        if size < last_failed:
+            return size
+        if size == last_failed and kept >= failed_kept + EGM_ALIGN:
+            # The failure left more memory kept since; one more try is worth it.
+            return size
+        # Never repeat a failed size without more memory known.
+        return kept if 0 < kept < last_failed else last_failed // 2
+
+    def _lend_egm_locked(
+        self,
+        phase: str,
+        home: int,
+        planned: int,
+        carried: Optional[Mapping[int, int]] = None,
+        auto: bool = False,
+    ) -> Dict[str, Any]:
+        """Lend ``planned`` bytes of EGM, starting on NUMA node ``home``, as one
+        or more segments. Call with the node lock held.
+
+        A segment is one HOST_NUMA allocation built from large free blocks, so a
+        size taken from MemFree can fail on a fragmented node. A failed setup
+        leaves what it took charged to the job, and the driver hands that memory
+        to this process's next allocation on the node. So after a failure the
+        lend retries on the same node, sized from that kept memory plus the
+        node's free large blocks, and moves what the node cannot back to the
+        other NUMA nodes.
+
+        The job grows by at most ``planned``: each setup asks for no more than
+        the plan less what the job grew by since the call started (lent segments
+        and kept memory, re-measured from the job cgroup after each failure),
+        plus the memory kept on its own node, which it reuses first.
+        ``carried`` is memory an earlier call for the same plan left kept, per
+        node: it counts as growth already made and may be reused on its node,
+        but it is never trusted to relax a room check, since another process
+        may have reused it since. ``auto`` segments keep the AUTO reserves
+        (see `_check_headroom`).
+
+        Returns the summary that is also logged.
+        """
+        align = EGM_ALIGN
+        planned = max(0, planned) // align * align
+        nodes = [home] + [n for n in self.numa_nodes if n != home]
+        job_start = self._job_memory().get("nonfile")
+        lent, failures = 0, 0
+        # Only this call's failures count: earlier kept memory may be reused since.
+        self._egm_kept = {}
+        carry: Dict[int, int] = {int(n): max(0, int(b)) for n, b in (carried or {}).items()}
+
+        def grown() -> int:
+            return lent + sum(self._egm_kept.values()) + sum(carry.values())
+
+        segments: List[Dict[str, Any]] = []
+        refused: List[Dict[str, Any]] = []
+        for node in nodes:
+            last_failed: Optional[int] = None
+            failed_kept = 0
+            fails = 0
+            while planned - lent >= align and not self._stop.is_set():
+                if self._egm_stop is None and self._egm_live_clients() >= EGM_MAX_CLIENTS:
+                    self._egm_stop = "egm_client_cap"
+                if self._egm_stop is not None:
+                    break
+                remaining = planned - lent
+                kept = self._egm_kept.get(node, 0)
+                pooled = kept + carry.get(node, 0)
+                budget = planned - grown() + pooled
+                usable = self._egm_usable(node)
+                size = self._egm_next_size(remaining, pooled, usable, last_failed, failed_kept)
+                obtainable = node_obtainable_bytes(self._meminfo(node))
+                if obtainable is not None:
+                    size = min(size, obtainable + kept - NODE_HEADROOM_BYTES)
+                size = max(0, min(size, remaining, budget)) // align * align
+                if size < align:
+                    break
+                reg = _Registration(phase, DonorShare(node, 0, size), size)
+                free_before = self._meminfo(node).get("MemFree")
+                job_before = self._job_memory().get("nonfile")
+                try:
+                    self._open_egm_client_locked(reg, kept=min(kept, size), auto=auto)
+                except EgmSetupError as error:
+                    failures, fails, last_failed, failed_kept = (
+                        failures + 1,
+                        fails + 1,
+                        size,
+                        pooled,
+                    )
+                    settled = self._egm_settle(node)
+                    free_after = self._meminfo(node).get("MemFree")
+                    job_after = self._job_memory().get("nonfile")
+                    if job_before is not None and job_after is not None:
+                        taken, basis = job_after - job_before, "job_cgroup"
+                    elif free_before is not None and free_after is not None:
+                        taken, basis = free_before - free_after, "numa_memfree"
+                    else:
+                        taken, basis = 0, "unknown"
+                    kept += max(0, min(size, taken))
+                    if job_start is not None and job_after is not None:
+                        # Re-measure: all kept memory is job growth not lent.
+                        others = sum(b for n, b in self._egm_kept.items() if n != node)
+                        kept = max(0, min(kept, job_after - job_start - lent - others))
+                    self._egm_kept[node] = kept
+                    record = {
+                        "rank": self.rank,
+                        "phase": phase,
+                        "numa_node": node,
+                        "requested": size,
+                        "failure": fails,
+                        "kept": kept,
+                        "kept_basis": basis,
+                        "settle_seconds": settled,
+                        "usable_before": usable,
+                        "lent_so_far": lent,
+                        "planned": planned,
+                        "error": str(error),
+                    }
+                    logger.warning(f"{EGM_TAG}_LEND_RETRY {json.dumps(record, sort_keys=True)}")
+                    if fails >= EGM_LEND_FAILS_PER_NODE:
+                        break
+                    continue
+                except RuntimeError as error:
+                    # Headroom, cgroup or client-cap refusals: this node takes no more now.
+                    refused.append({"numa_node": node, "bytes": size, "error": str(error)})
+                    break
+                if reg not in self._registrations:
+                    break
+                lent += reg.bytes
+                reused = min(carry.get(node, 0), reg.bytes)
+                if reused:
+                    carry[node] -= reused
+                self._egm_kept[node] = max(0, kept - (reg.bytes - reused))
+                segments.append(
+                    {"numa_node": node, "bytes": reg.bytes, "segment": reg.segment_name}
+                )
+            if self._egm_stop is not None or planned - lent < align:
+                break
+        job_end = self._job_memory().get("nonfile")
+        growth = None if job_start is None or job_end is None else job_end - job_start
+        kept_by_node = {
+            str(n): self._egm_kept.get(n, 0) + carry.get(n, 0)
+            for n in set(self._egm_kept) | set(carry)
+            if self._egm_kept.get(n, 0) + carry.get(n, 0)
+        }
+        summary = {
+            "rank": self.rank,
+            "phase": phase,
+            "home": home,
+            "planned": planned,
+            "lent": lent,
+            "short": planned - lent,
+            "failures": failures,
+            "segments": segments,
+            "refused": refused,
+            "kept": kept_by_node,
+            "cgroup_growth": growth,
+            "egm_stop": self._egm_stop,
+        }
+        line = f"{EGM_TAG}_LATE_LEND {json.dumps(summary, sort_keys=True)}"
+        if failures or refused or summary["short"] >= align:
+            logger.warning(line)
+        else:
+            logger.info(line)
+        if sum(kept_by_node.values()) > EGM_KEPT_REPORT_BYTES or (
+            growth is not None and growth > lent + EGM_KEPT_REPORT_BYTES
+        ):
+            # Charged to the job but not lent: the next lend on that node reuses it first.
+            logger.warning(f"{EGM_TAG}_KEPT {json.dumps(summary, sort_keys=True)}")
+        return summary
 
     def _retire_idle_clients(self, keep: Set[int]) -> None:
         """Close a startup client that lends nothing and holds no late segment.
@@ -1821,7 +2458,8 @@ class StoreHostDonor:
         if self._closed:
             return True
         self._stop.set()
-        for name in ("_late_thread", "_startup_thread"):
+        # The late thread may start the retry thread, so it is joined first.
+        for name in ("_late_thread", "_startup_thread", "_egm_late_retry_thread"):
             with self._lock:
                 thread = getattr(self, name)
             # An unstarted thread (a close racing its launch) never registers:
@@ -1887,6 +2525,21 @@ _RESERVED = object()
 def active_donor() -> Optional[StoreHostDonor]:
     donor = _ACTIVE
     return None if donor is _RESERVED else donor
+
+
+def adopt_store_segment(size: int) -> int:
+    """Have this process's donor provide the KV connector's segment over EGM.
+
+    Returns the bytes provided. The connector calls this under
+    ``TLLM_MOONCAKE_STORE_EGM=1`` in place of mounting the segment itself.
+    """
+    donor = active_donor()
+    if donor is None:
+        raise RuntimeError(
+            f"{EGM_TAG}: {STORE_EGM_ENV}=1 moves the KV connector's {size}-byte segment to "
+            "the store host donor, but this server runs none; set store_host_donor"
+        )
+    return donor.adopt_store_segment(size)
 
 
 def close_active_donor(expected: Optional["StoreHostDonor"] = None) -> bool:
@@ -2061,14 +2714,18 @@ def _build_donor(
     shares = plan_shares(startup, late, nodes, local_rank, local_size)
     pool = resolve_pool_settings(config.master, environ, timeout=config.master_timeout)
     master = pool.master
-    if pool.protocol != config.protocol:
+    egm = store_egm_enabled(environ)
+    if egm:
+        # Under EGM every client speaks nvlink whatever the pool config names.
+        donor_kwargs = {"egm": True, **donor_kwargs}
+    elif pool.protocol != config.protocol:
         raise ValueError(
             f"{LOG_TAG}: the pool from {pool.source} uses protocol {pool.protocol!r}; a "
             "donation needs an rdma pool (a tcp segment is committed only when the pool "
             "writes it, so no room check can hold)"
         )
     device_name = ""
-    if shares:
+    if shares and not egm:
         from .connectors.mooncake_store.master import resolve_donor_devices
 
         device_name = resolve_donor_devices(
@@ -2110,6 +2767,8 @@ def _build_donor(
         "late_mode": config.late_mode,
         "late_delay_seconds": config.late_delay_seconds,
     }
+    if egm:
+        plan.update(memory="egm", protocol=EGM_PROTOCOL, late_mode=donor.late_mode)
     logger.info(f"{LOG_TAG}_PLAN {json.dumps(plan, sort_keys=True)}")
     return donor
 

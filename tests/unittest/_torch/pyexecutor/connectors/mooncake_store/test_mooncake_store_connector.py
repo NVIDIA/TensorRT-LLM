@@ -124,6 +124,8 @@ class FakeStore:
         #: The arguments of every put past the three buffers, as `(args, kwargs)`.
         self.put_options = []
         self.get_calls = []
+        #: The positional arguments of every get past the sizes (Mooncake's grouping flag).
+        self.get_grouped = []
         self.exist_calls = []
         self.closed = False
         #: Keys whose get fails as a miss found before any transfer.
@@ -157,8 +159,9 @@ class FakeStore:
         self.objects.update(keys)
         return [sum(size) for size in sizes]
 
-    def batch_get_into_multi_buffers(self, keys, addresses, sizes):
+    def batch_get_into_multi_buffers(self, keys, addresses, sizes, *grouped):
         self.get_calls.append((list(keys), [list(a) for a in addresses], [list(s) for s in sizes]))
+        self.get_grouped.append(grouped)
         return [
             TRANSFER_FAIL
             if key in self.fail_transfers_for
@@ -5525,3 +5528,140 @@ def test_encoded_key_namespace_adds_the_encoding_last():
     assert namespace.prefix == (
         "trtllm/m/k2/w2r1/lg0/t32b1168/equantization_for_cold_page-0011223344556677.r4096"
     )
+
+
+# ---- the store over NVLink with EGM segments ----
+
+
+@pytest.fixture
+def egm_env(monkeypatch):
+    """Turn the EGM store on for this test, from a process with no client yet."""
+    from tensorrt_llm._torch.pyexecutor import store_host_donor as shd
+
+    monkeypatch.setenv(shd.STORE_EGM_ENV, "1")
+    for name in (*shd._EGM_ENV_SET, *shd._EGM_ENV_POP):
+        # setenv first, so teardown restores keys the latch creates.
+        monkeypatch.setenv(name, "")
+        monkeypatch.delenv(name)
+    monkeypatch.setitem(shd._EGM_STATE, "clients", 0)
+    # Saves build a put config, which needs the bindings' ReplicateConfig.
+    _fake_mooncake_store(
+        monkeypatch, ReplicateConfig=_ReplicateConfig, SoftPinAction=_SoftPinAction
+    )
+    monkeypatch.setattr(worker_module, "adopt_store_segment", lambda size: size)
+    monkeypatch.setattr(worker_module, "record_segment", lambda *_a, **_kw: None)
+
+
+@contextlib.contextmanager
+def make_async_worker(fake_store, store_config, **settings):
+    enable_async_load(store_config)
+    if settings:
+        set_pool_setting(store_config, **settings)
+    with make_worker(fake_store, layout=make_layout()) as worker:
+        yield worker
+
+
+def _put_pages(worker, fake_store, hashes):
+    for block_hash in hashes:
+        fake_store.objects.add(worker._namespaces[0].key(block_hash))
+
+
+def _load_parked(worker, request_id, hashes):
+    """Park one request's pages on the load threads and report it finished."""
+    pages = [PageTransfer(block_hash, 0, index) for index, block_hash in enumerate(hashes)]
+    queue_async(worker, RequestTransfers(request_id, pages))
+    wait_async_idle(worker)
+    _saving, finished = worker.get_finished([], [request_id])
+    return finished
+
+
+def test_worker_over_egm_moves_its_segment_to_the_donor(
+    store_config, fake_store, monkeypatch, egm_env
+):
+    opened, adopted, budgets, recorded = [], [], [], []
+    monkeypatch.setattr(
+        worker_module, "_open_store", lambda config: opened.append(config) or (fake_store, "h")
+    )
+    monkeypatch.setattr(
+        worker_module, "adopt_store_segment", lambda size: adopted.append(size) or size - (1 << 20)
+    )
+    monkeypatch.setattr(
+        worker_module, "validate_node_budget", lambda config, **_kw: budgets.append(config)
+    )
+    monkeypatch.setattr(
+        worker_module, "record_segment", lambda *_a, **kw: recorded.append(kw["segment_size"])
+    )
+    with make_worker(fake_store):
+        pass
+    (config,) = opened
+    assert (config.protocol, config.device_name, config.global_segment_size) == ("nvlink", "", 0)
+    assert not config.stage_through_host and os.environ["MC_USE_TENT"] == "0"
+    # The donor provides the segment; the ledger records what it mounted and
+    # the node budget still counts the store bytes this rank stands for.
+    assert adopted == [1 << 30] and recorded == [(1 << 30) - (1 << 20)]
+    assert budgets[0].global_segment_size == 1 << 30
+
+
+def test_egm_copies_go_straight_to_the_kv_pages_grouped_by_segment(
+    store_config, fake_store, egm_env
+):
+    hashes = [bytes([index]) * 16 for index in range(1, 4)]
+    with make_async_worker(fake_store, store_config, transfer_batch_size=2) as worker:
+        assert worker.wants_private_loop_stream
+        assert worker._async_stagings == [] and worker._save_staging is None
+        _put_pages(worker, fake_store, hashes)
+        assert _load_parked(worker, 7, hashes) == [7]
+        loaded = [worker._addressing.buffers(0, index)[0] for index in range(len(hashes))]
+        worker._put([RequestTransfers(1, [PageTransfer(b"\x05" * 16, 0, 3)])])
+        saved = worker._addressing.buffers(0, 3)[0]
+    assert fake_store.registered == []
+    assert [len(keys) for keys, _, _ in fake_store.get_calls] == [2, 1]
+    assert [a for _, addresses, _ in fake_store.get_calls for a in addresses] == loaded
+    assert fake_store.get_grouped == [(True,), (True,)]
+    ((_, addresses, _),) = fake_store.put_calls
+    ((args, kwargs),) = fake_store.put_options
+    assert addresses == [saved] and args[0].prefer_alloc_in_same_node is True and kwargs == {}
+
+
+def test_off_egm_loads_and_saves_are_unchanged(store_config, fake_store):
+    block_hash = b"\x07" * 16
+    with make_async_worker(fake_store, store_config) as worker:
+        assert not worker.wants_private_loop_stream and not worker._egm_direct
+        _put_pages(worker, fake_store, [block_hash])
+        assert _load_parked(worker, 7, [block_hash]) == [7]
+        worker._put([RequestTransfers(1, [PageTransfer(b"\x05" * 16, 0, 3)])])
+    assert fake_store.get_grouped == [()] and fake_store.put_options == [((), {})]
+
+
+def test_fanout_ranges_split_evenly_and_keep_small_loads_whole(monkeypatch):
+    assert list(worker_module._fanout_ranges(40, 2)) == [(0, 40)]
+    assert list(worker_module._fanout_ranges(64, 4)) == [(0, 32), (32, 64)]
+    monkeypatch.setattr(worker_module, "FANOUT_MIN_PAGES", 1)
+    assert list(worker_module._fanout_ranges(7, 3)) == [(0, 3), (3, 5), (5, 7)]
+
+
+def test_egm_fanout_retires_every_range_before_raising(
+    store_config, fake_store, monkeypatch, egm_env
+):
+    monkeypatch.setattr(worker_module, "FANOUT_MIN_PAGES", 1)
+    hashes = [bytes([index]) * 16 for index in range(1, 5)]
+    calls = []
+    with make_async_worker(fake_store, store_config, transfer_batch_size=8) as worker:
+        _put_pages(worker, fake_store, hashes)
+        broken_key = worker._namespaces[0].key(hashes[0])
+
+        def get(keys, addresses, sizes, *grouped):
+            calls.append(list(keys))
+            if broken_key in keys:
+                raise RuntimeError("transport lost")
+            return [sum(size) for size in sizes]
+
+        fake_store.batch_get_into_multi_buffers = get
+        queue_async(
+            worker, RequestTransfers(7, [PageTransfer(h, 0, i) for i, h in enumerate(hashes)])
+        )
+        wait_async_idle(worker)
+        # Both ranges were issued and returned before the error surfaced.
+        assert sorted(len(keys) for keys in calls) == [2, 2]
+        with pytest.raises(RuntimeError, match="background load failed"):
+            worker.get_finished([], [7])
