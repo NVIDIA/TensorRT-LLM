@@ -82,6 +82,9 @@ l0_gb300_multi_gpus:
   # sampling, the breakable prefill graph, every opt-in projection) on one context and one
   # generation GPU.
   - accuracy/modeling_v2/qwen4_exp/qwen3_8_flash_next_nvfp4__sm_10x__default/test_accuracy.py::TestModelingV2Qwen38FlashNextNvfp4Sm10xDefault::test_tp1_disaggregated_mtp2 TIMEOUT (90)
+  # Inkling-2-Small modeling_v2 target on a GB300 tray (attention TP4, MoE EP4), eager: GSM8K
+  # (about 40 minutes).
+  - accuracy/modeling_v2/inkling2/inkling_2_small_nvfp4__sm_103__tep4/test_accuracy.py::TestModelingV2Inkling2SmallNvfp4Sm103Tep4::test_gsm8k TIMEOUT (90)
   # modeling_v2 Mistral-Large-4-1T-A52B-NVFP4 sm_103 post-merge: native DSpark quick
   # coverage (GSM8K + AL, MMMU, multimodal panel with block reuse) on dep4/tp4 and
   # llguidance on tp4. tep4-quick runs pre-merge (l0_gb300); spec-off tp4 GSM8K runs in QA.
