@@ -59,7 +59,6 @@ QWENIMAGE_LPIPS_NEGATIVE_PROMPT_CFG_SCALE = 4.0
 QWENIMAGE_LPIPS_SEED = 42
 QWENIMAGE_LPIPS_THRESHOLD = 0.05
 
-QWEN_IMAGE_EDIT_MODEL_SUBPATH = "Qwen-Image-Edit-2511"
 QWEN_IMAGE_LAYERED_MODEL_SUBPATH = "Qwen-Image-Layered"
 QWEN_IMAGE_LAYERED_LPIPS_PROMPT = ""
 QWEN_IMAGE_LAYERED_LPIPS_NEGATIVE_PROMPT = " "
@@ -416,20 +415,19 @@ def test_qwen_image_layered_example(_visual_gen_deps, tmp_path, llm_root, llm_ve
     with open(cache_dit_config_path, "w") as config_file:
         yaml.safe_dump(cache_dit_config, config_file, sort_keys=False)
 
-    for feature_config_path in (cache_dit_config_path,):
-        venv_check_call(
-            llm_venv,
-            [
-                script_path,
-                "--model",
-                model_path,
-                "--visual_gen_args",
-                feature_config_path,
-                "--image",
-                str(input_path),
-                "--prompt",
-                QWEN_IMAGE_LAYERED_LPIPS_PROMPT,
-                "--output_path",
-                output_path,
-            ],
-        )
+    venv_check_call(
+        llm_venv,
+        [
+            script_path,
+            "--model",
+            model_path,
+            "--visual_gen_args",
+            cache_dit_config_path,
+            "--image",
+            str(input_path),
+            "--prompt",
+            QWEN_IMAGE_LAYERED_LPIPS_PROMPT,
+            "--output_path",
+            output_path,
+        ],
+    )
