@@ -168,6 +168,14 @@ class OpenAIBaseModel(BaseModel):
     # OpenAI API does not allow extra fields & allow to initialize by both alias and field name
     model_config = ConfigDict(extra="forbid", populate_by_name=True)
 
+    @field_validator("stop", check_fields=False)
+    @classmethod
+    def reject_empty_stop_strings(cls, value):
+        if value is not None and "" in ([value]
+                                        if isinstance(value, str) else value):
+            raise ValueError("stop strings must not be empty")
+        return value
+
     @field_validator("kv_hints", mode="before", check_fields=False)
     @classmethod
     def admit_hint_envelope(cls, value: Any) -> Optional[KvHintsEnvelope]:
