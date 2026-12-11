@@ -11,7 +11,7 @@ import os
 import re
 import signal
 import socket
-import stat
+import stat as stat_module
 import sys
 import tempfile
 import time
@@ -634,13 +634,13 @@ def _resolve_dir_path(path: str,
         except OSError as exc:
             raise ValueError(_PROFILE_OUTSIDE_ROOT_ERROR) from exc
 
-        if stat.S_ISLNK(st.st_mode):
+        if stat_module.S_ISLNK(st.st_mode):
             seen_links += 1
             if seen_links > _MAX_PROFILE_SYMLINK_HOPS:
                 raise ValueError(_PROFILE_OUTSIDE_ROOT_ERROR)
             try:
                 target_st = os.stat(nxt)
-                if not stat.S_ISDIR(target_st.st_mode):
+                if not stat_module.S_ISDIR(target_st.st_mode):
                     raise ValueError(_PROFILE_OUTSIDE_ROOT_ERROR)
                 link_target = os.readlink(nxt)
             except OSError as exc:
@@ -650,7 +650,7 @@ def _resolve_dir_path(path: str,
             for link_part in reversed(link_target.split(os.sep)):
                 if link_part:
                     queue.appendleft(link_part)
-        elif not stat.S_ISDIR(st.st_mode):
+        elif not stat_module.S_ISDIR(st.st_mode):
             raise ValueError(_PROFILE_OUTSIDE_ROOT_ERROR)
         else:
             cur = nxt
