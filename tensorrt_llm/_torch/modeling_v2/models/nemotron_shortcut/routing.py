@@ -37,8 +37,19 @@ _FOUR_RANK_LAYOUTS = {
     (4, True, 2, 2),
     (4, True, 4, 1),
 }
-_EIGHT_RANK_BF16_LAYOUTS = {(8, dp, mtp, 8 // mtp) for dp in (False, True) for mtp in (1, 2, 4, 8)}
-_EIGHT_RANK_LAYOUTS = _EIGHT_RANK_BF16_LAYOUTS
+_EIGHT_RANK_TP_LAYOUTS = {
+    (8, False, 1, 8),
+    (8, False, 2, 4),
+    (8, False, 4, 2),
+    (8, False, 8, 1),
+}
+_EIGHT_RANK_LAYOUTS = _EIGHT_RANK_TP_LAYOUTS | {
+    (8, True, 1, 8),
+    (8, True, 2, 4),
+    (8, True, 4, 2),
+    (8, True, 8, 1),
+}
+_EIGHT_RANK_BF16_LAYOUTS = _EIGHT_RANK_LAYOUTS
 _SM90_QUANTIZED_LAYOUTS = _FOUR_RANK_LAYOUTS | _EIGHT_RANK_LAYOUTS
 _QUANTIZED_LAYOUTS = _FOUR_RANK_LAYOUTS | {
     (1, False, 1, 1),
@@ -389,7 +400,7 @@ def route(model_config: Any, llm_args: Any, compute_capability: tuple[int, int])
             )
     if quant is None:
         if compute_capability == (9, 0):
-            if layout not in _EIGHT_RANK_LAYOUTS:
+            if layout not in _EIGHT_RANK_TP_LAYOUTS:
                 raise NoTarget(f"Unsupported BF16 text decoder mapping: {layout}.")
             if media:
                 from .bf16__sm_90__default.multimodal import (

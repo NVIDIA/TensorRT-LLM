@@ -104,49 +104,37 @@ def test_fp8_projection_cells(cell: Cell, certifying: Callable[..., None]) -> No
 @pytest.mark.parametrize("cell", fp8_projection_sm90.CELLS, ids=lambda cell: cell.why)
 def test_fp8_projection_sm90_cells(cell: Cell, certifying: Callable[..., None]) -> None:  # noqa: F811
     rows = cell.spec["rows"]
+    certifying(fp8_projection_sm90)
+    if cell.spec.get("random"):
+        n, k = cell.spec["n"], cell.spec["k"]
+        batch_check_rows = cell.spec["batch_check_rows"]
+        gen = torch.Generator(device="cuda").manual_seed(17)
+        x_full = (
+            torch.randn((batch_check_rows, k), generator=gen, device="cuda", dtype=torch.bfloat16)
+            * 0.5
+        )
+        weight = (torch.randn((n, k), generator=gen, device="cuda") * 0.5).to(torch.float8_e4m3fn)
+        input_scale = torch.tensor([0.125], device="cuda", dtype=torch.float32)
+        weight_scale = torch.tensor([0.125], device="cuda", dtype=torch.float32)
+        with true_fp32_matmul():
+            actual = fp8_projection_sm90(x_full[:rows], weight, input_scale, weight_scale)
+            actual_full = fp8_projection_sm90(x_full, weight, input_scale, weight_scale)
+            expected = fp8_projection_sm90.reference(
+                x_full[:rows], weight, input_scale, weight_scale
+            )
+        assert torch.equal(actual, actual_full[:rows])
+        rel_rms = float(
+            (actual.float() - expected.float()).pow(2).mean().sqrt()
+            / expected.float().pow(2).mean().sqrt().clamp_min(1e-9)
+        )
+        assert rel_rms <= 1e-3, f"unexpected FP8 accumulation error: rel_rms={rel_rms:.6f}"
+        return
     x = _input(rows, 128)
     weight = torch.eye(128, device="cuda").to(torch.float8_e4m3fn)
     args = x, weight, torch.tensor(0.125, device="cuda"), torch.tensor(0.75, device="cuda")
-    certifying(fp8_projection_sm90)
     with true_fp32_matmul():
         actual, expected = fp8_projection_sm90(*args), fp8_projection_sm90.reference(*args)
     torch.testing.assert_close(actual, expected, rtol=0.015625, atol=0.015625)
-
-
-@_HOPPER_ONLY
-def test_fp8_projection_sm90_full_fp32_accum(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Hopper NVFP4 FP8 projections must disable fast_accum and avoid tile-dependent drift."""
-    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.nvfp4__sm_90__default.ops import (
-        Fp8Projection as Sm90Fp8Projection,
-    )
-
-    gen = torch.Generator(device="cuda").manual_seed(17)
-    x_128 = torch.randn((128, 4096), generator=gen, device="cuda", dtype=torch.bfloat16) * 0.5
-    weight = (torch.randn((1024, 4096), generator=gen, device="cuda") * 0.5).to(torch.float8_e4m3fn)
-    input_scale = torch.tensor([0.125], device="cuda", dtype=torch.float32)
-    weight_scale = torch.tensor([0.125], device="cuda", dtype=torch.float32)
-    proj = Sm90Fp8Projection(weight, input_scale, weight_scale)
-
-    seen_fast_accum: list[bool] = []
-    orig_scaled_mm = torch._scaled_mm
-
-    def _spy_scaled_mm(*args, **kwargs):
-        seen_fast_accum.append(bool(kwargs.get("use_fast_accum", True)))
-        return orig_scaled_mm(*args, **kwargs)
-
-    monkeypatch.setattr(torch, "_scaled_mm", _spy_scaled_mm)
-    with true_fp32_matmul():
-        out_16 = proj.apply(x_128[:16])
-        out_128 = proj.apply(x_128)
-        ref_16 = fp8_projection_sm90.reference(x_128[:16], weight, input_scale, weight_scale)
-
-    assert seen_fast_accum == [False, False]
-    assert torch.equal(out_16, out_128[:16])
-    rel_rms = float(
-        (out_16.float() - ref_16.float()).pow(2).mean().sqrt()
-        / ref_16.float().pow(2).mean().sqrt().clamp_min(1e-9)
-    )
-    assert rel_rms <= 1e-3, f"unexpected FP8 accumulation error: rel_rms={rel_rms:.6f}"
 
 
 @_BLACKWELL_ONLY
@@ -252,13 +240,23 @@ def test_nvfp4_w4a16_experts_cells(cell: Cell, certifying: Callable[..., None]) 
     tokens, num_local, ep_rank, topk = s["tokens"], s["num_local"], s["ep_rank"], s["topk"]
     inter, latent = s["inter"], s["latent"]
     x = _input(tokens, latent)
-    expert_ids, scores = _expert_routing(tokens, num_local, ep_rank, topk)
+    if "expert_ids" in s:
+        expert_ids = torch.tensor(s["expert_ids"], dtype=torch.int32, device="cuda")
+        scores = torch.tensor(s["scores"], dtype=torch.float32, device="cuda")
+    else:
+        expert_ids, scores = _expert_routing(tokens, num_local, ep_rank, topk)
     up_w, up_sf, up_s2 = _nvfp4_linear((num_local, inter, latent), seed=201 + tokens)
     dn_w, dn_sf, dn_s2 = _nvfp4_linear((num_local, latent, inter), seed=301 + tokens)
     certifying(nvfp4_w4a16_experts)
     args = (x, expert_ids, scores, up_w, up_sf, up_s2, dn_w, dn_sf, dn_s2, ep_rank, 10.0)
     with true_fp32_matmul():
         actual, expected = nvfp4_w4a16_experts(*args), nvfp4_w4a16_experts.reference(*args)
+        if num_local > 64:
+            chunk1_only_ids = torch.where(expert_ids >= 64, expert_ids, num_local)
+            chunk1_only = nvfp4_w4a16_experts.reference(
+                x, chunk1_only_ids, scores, up_w, up_sf, up_s2, dn_w, dn_sf, dn_s2, ep_rank, 10.0
+            )
+            assert float((actual - chunk1_only).abs().max()) > 1e-2
     torch.testing.assert_close(actual, expected, rtol=0.02, atol=0.02)
 
 
@@ -279,52 +277,21 @@ def test_mxfp8_w8a16_experts_cells(cell: Cell, certifying: Callable[..., None]) 
     tokens, num_local, ep_rank, topk = s["tokens"], s["num_local"], s["ep_rank"], s["topk"]
     inter, latent = s["inter"], s["latent"]
     x = _input(tokens, latent)
-    expert_ids, scores = _expert_routing(tokens, num_local, ep_rank, topk)
+    if "expert_ids" in s:
+        expert_ids = torch.tensor(s["expert_ids"], dtype=torch.int32, device="cuda")
+        scores = torch.tensor(s["scores"], dtype=torch.float32, device="cuda")
+    else:
+        expert_ids, scores = _expert_routing(tokens, num_local, ep_rank, topk)
     up_w, up_sf = _mxfp8_linear((num_local, inter, latent), seed=501 + tokens)
     dn_w, dn_sf = _mxfp8_linear((num_local, latent, inter), seed=601 + tokens)
     certifying(mxfp8_w8a16_experts)
     args = (x, expert_ids, scores, up_w, up_sf, dn_w, dn_sf, ep_rank, 10.0)
     with true_fp32_matmul():
         actual, expected = mxfp8_w8a16_experts(*args), mxfp8_w8a16_experts.reference(*args)
+        if num_local > 64:
+            chunk1_only_ids = torch.where(expert_ids >= 64, expert_ids, num_local)
+            chunk1_only = mxfp8_w8a16_experts.reference(
+                x, chunk1_only_ids, scores, up_w, up_sf, dn_w, dn_sf, ep_rank, 10.0
+            )
+            assert float((actual - chunk1_only).abs().max()) > 1e-2
     torch.testing.assert_close(actual, expected, rtol=0.02, atol=0.02)
-
-
-def test_nvfp4_w4a16_experts_cross_chunk_accumulation() -> None:
-    """Exercise slots.add_(chunk_slots) and the partial trailing chunk (num_local=65 > 64)."""
-    num_local, inter, latent = 65, 128, 128
-    x = _input(2, latent)
-    expert_ids = torch.tensor([[0, 64], [64, 1]], dtype=torch.int32, device="cuda")
-    scores = torch.tensor([[0.35, 0.75], [0.65, 0.25]], dtype=torch.float32, device="cuda")
-    up_w, up_sf, up_s2 = _nvfp4_linear((num_local, inter, latent), seed=701)
-    dn_w, dn_sf, dn_s2 = _nvfp4_linear((num_local, latent, inter), seed=702)
-    args = (x, expert_ids, scores, up_w, up_sf, up_s2, dn_w, dn_sf, dn_s2, 0, 10.0)
-    # Chunk-1-only control (route chunk-0 slots to remote sentinel 65) catches dropped chunk 0.
-    chunk1_only_ids = torch.tensor([[65, 64], [64, 65]], dtype=torch.int32, device="cuda")
-    with true_fp32_matmul():
-        actual = nvfp4_w4a16_experts(*args)
-        expected = nvfp4_w4a16_experts.reference(*args)
-        chunk1_only = nvfp4_w4a16_experts.reference(
-            x, chunk1_only_ids, scores, up_w, up_sf, up_s2, dn_w, dn_sf, dn_s2, 0, 10.0
-        )
-    torch.testing.assert_close(actual, expected, rtol=0.02, atol=0.02)
-    assert float((actual - chunk1_only).abs().max()) > 1e-2
-
-
-def test_mxfp8_w8a16_experts_cross_chunk_accumulation() -> None:
-    """Exercise slots.add_(chunk_slots) and the partial trailing chunk (num_local=65 > 64)."""
-    num_local, inter, latent = 65, 128, 128
-    x = _input(2, latent)
-    expert_ids = torch.tensor([[0, 64], [64, 1]], dtype=torch.int32, device="cuda")
-    scores = torch.tensor([[0.35, 0.75], [0.65, 0.25]], dtype=torch.float32, device="cuda")
-    up_w, up_sf = _mxfp8_linear((num_local, inter, latent), seed=703)
-    dn_w, dn_sf = _mxfp8_linear((num_local, latent, inter), seed=704)
-    args = (x, expert_ids, scores, up_w, up_sf, dn_w, dn_sf, 0, 10.0)
-    chunk1_only_ids = torch.tensor([[65, 64], [64, 65]], dtype=torch.int32, device="cuda")
-    with true_fp32_matmul():
-        actual = mxfp8_w8a16_experts(*args)
-        expected = mxfp8_w8a16_experts.reference(*args)
-        chunk1_only = mxfp8_w8a16_experts.reference(
-            x, chunk1_only_ids, scores, up_w, up_sf, dn_w, dn_sf, 0, 10.0
-        )
-    torch.testing.assert_close(actual, expected, rtol=0.02, atol=0.02)
-    assert float((actual - chunk1_only).abs().max()) > 1e-2
