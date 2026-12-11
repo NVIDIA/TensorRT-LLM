@@ -227,9 +227,20 @@ def _reject_non_standard_json_constant(token: str) -> Any:
     raise _ProtocolError(f"non-standard JSON constant {token!r} is not allowed")
 
 
+def _parse_finite_json_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise _ProtocolError(f"non-finite JSON float {token!r} is not allowed")
+    return value
+
+
 def _parse_json_object(raw_text: str) -> Dict[str, Any]:
     try:
-        payload = json.loads(raw_text, parse_constant=_reject_non_standard_json_constant)
+        payload = json.loads(
+            raw_text,
+            parse_constant=_reject_non_standard_json_constant,
+            parse_float=_parse_finite_json_float,
+        )
     except json.JSONDecodeError as exc:
         raise _ProtocolError(f"malformed JSON: {exc.msg}") from exc
     if not isinstance(payload, dict):
@@ -343,6 +354,8 @@ class VisualGenSessionHandler:
         await websocket.accept()
 
         send_lock = asyncio.Lock()
+        ws_closing = False
+        ws_close_sent = False
         terminal_owner: Optional[str] = None
         session: Optional["VisualGenSession"] = None
         close_task: Optional[asyncio.Task[None]] = None
@@ -384,11 +397,18 @@ class VisualGenSessionHandler:
         async def _write_error_and_close(
             code: SessionErrorCode, message: str, close_code: int
         ) -> None:
+            nonlocal ws_closing, ws_close_sent
             err = SessionErrorResponse(code=code, message=message).model_dump()
             try:
                 async with send_lock:
-                    await _send_json(err)
-                    await websocket.close(code=close_code)
+                    if ws_closing:
+                        return
+                    ws_closing = True
+                    try:
+                        await _send_json(err)
+                        await websocket.close(code=close_code)
+                    finally:
+                        ws_close_sent = True
             except Exception:
                 pass
 
@@ -429,6 +449,7 @@ class VisualGenSessionHandler:
         try:
             open_task = asyncio.create_task(self._generator.open_session_async(open_prompt, params))
             pre_open_watch = asyncio.create_task(_watch_pre_open_socket())
+            open_consumed = False
             try:
                 done_set, _ = await asyncio.wait(
                     {open_task, pre_open_watch}, return_when=asyncio.FIRST_COMPLETED
@@ -437,6 +458,7 @@ class VisualGenSessionHandler:
                     if open_task.done():
                         if not open_task.cancelled() and open_task.exception() is None:
                             session = open_task.result()
+                            open_consumed = True
                     else:
                         open_task.cancel()
                         await asyncio.gather(open_task, return_exceptions=True)
@@ -445,10 +467,22 @@ class VisualGenSessionHandler:
                     pre_open_watch.cancel()
                     await asyncio.gather(pre_open_watch, return_exceptions=True)
                     session = open_task.result()
+                    open_consumed = True
             finally:
                 if not pre_open_watch.done():
                     pre_open_watch.cancel()
                     await asyncio.gather(pre_open_watch, return_exceptions=True)
+                if not open_consumed:
+                    if not open_task.done():
+                        open_task.cancel()
+                        await asyncio.gather(open_task, return_exceptions=True)
+                    if (
+                        open_task.done()
+                        and not open_task.cancelled()
+                        and open_task.exception() is None
+                    ):
+                        session = open_task.result()
+                        open_consumed = True
                 del params
 
             assert session is not None
@@ -512,6 +546,10 @@ class VisualGenSessionHandler:
             if _claim_terminal("open_invalid"):
                 await _write_error_and_close("invalid_request", str(exc), WS_CLOSE_POLICY_VIOLATION)
             return
+        except asyncio.CancelledError:
+            if session is not None:
+                await asyncio.shield(_await_engine_close())
+            raise
         except Exception as exc:
             logger.error(
                 f"Unexpected error opening VisualGen streaming session:\n{traceback.format_exc()}"
@@ -544,6 +582,9 @@ class VisualGenSessionHandler:
 
             async def _read_cancellable(coro: Any) -> Any:
                 nonlocal active_read_task
+                if stop_reading.is_set():
+                    coro.close()
+                    raise asyncio.CancelledError
                 task = asyncio.create_task(coro)
                 active_read_task = task
                 try:
@@ -555,10 +596,12 @@ class VisualGenSessionHandler:
             async def _send_rejected(reason: SessionRejectedReason, message: str) -> None:
                 payload = SessionRejectedResponse(reason=reason, message=message).model_dump()
                 async with send_lock:
+                    if ws_closing or terminal_owner == "lease_expired":
+                        return
                     await _send_json(payload)
 
-            async def _send_bytes_watching_lease(result: Any, payload: bytes) -> None:
-                send_coro = asyncio.create_task(websocket.send_bytes(payload))
+            async def _send_watching_lease(result: Any, send_fn: Callable[[], Any]) -> None:
+                send_coro = asyncio.create_task(send_fn())
 
                 async def _watch_lease() -> None:
                     while not send_coro.done():
@@ -570,10 +613,12 @@ class VisualGenSessionHandler:
                     done_set, _ = await asyncio.wait(
                         {send_coro, watch_task}, return_when=asyncio.FIRST_COMPLETED
                     )
-                    if watch_task in done_set:
-                        watch_task.result()
-                    await send_coro
-                    _ = result.outputs
+                    if send_coro in done_set:
+                        await send_coro
+                        return
+                    send_coro.cancel()
+                    await asyncio.gather(send_coro, return_exceptions=True)
+                    watch_task.result()
                 finally:
                     for task in (watch_task, send_coro):
                         if not task.done():
@@ -581,7 +626,7 @@ class VisualGenSessionHandler:
                     await asyncio.gather(watch_task, send_coro, return_exceptions=True)
 
             async def _recv_loop() -> None:
-                nonlocal queued_admitted
+                nonlocal queued_admitted, ws_closing, ws_close_sent
                 try:
                     while not stop_reading.is_set():
                         try:
@@ -612,8 +657,14 @@ class VisualGenSessionHandler:
                             await _await_engine_close()
                             try:
                                 async with send_lock:
-                                    await _send_json(SessionClosedResponse().model_dump())
-                                    await websocket.close(code=WS_CLOSE_NORMAL)
+                                    if ws_closing:
+                                        return
+                                    ws_closing = True
+                                    try:
+                                        await _send_json(SessionClosedResponse().model_dump())
+                                        await websocket.close(code=WS_CLOSE_NORMAL)
+                                    finally:
+                                        ws_close_sent = True
                             except Exception:
                                 pass
                             return
@@ -722,6 +773,8 @@ class VisualGenSessionHandler:
                                 advance_index=advance_index
                             ).model_dump()
                             async with send_lock:
+                                if ws_closing or terminal_owner == "lease_expired":
+                                    return
                                 await _send_json(admitted_payload)
                             if has_queued_in_submit:
                                 async with admitted_cond:
@@ -756,6 +809,8 @@ class VisualGenSessionHandler:
                         return
                     raise
                 except Exception as exc:
+                    if stop_reading.is_set() or ws_closing:
+                        return
                     logger.error(
                         f"Unexpected error in /v1/sessions receive task:\n{traceback.format_exc()}"
                     )
@@ -769,10 +824,11 @@ class VisualGenSessionHandler:
                         await _write_error_and_close("internal", str(exc), WS_CLOSE_INTERNAL_ERROR)
 
             async def _send_loop() -> None:
-                nonlocal terminal_owner
+                nonlocal terminal_owner, ws_closing, ws_close_sent
                 last_sequence = -1
 
                 async def _finish_with_done(sequence: int, error: Optional[str]) -> None:
+                    nonlocal ws_closing, ws_close_sent
                     if not _claim_terminal("worker_done"):
                         return
                     stop_reading.set()
@@ -781,10 +837,16 @@ class VisualGenSessionHandler:
                     await _await_engine_close()
                     try:
                         async with send_lock:
-                            await _send_json(
-                                SessionDoneResponse(sequence=sequence, error=error).model_dump()
-                            )
-                            await websocket.close(code=WS_CLOSE_NORMAL)
+                            if ws_closing:
+                                return
+                            ws_closing = True
+                            try:
+                                await _send_json(
+                                    SessionDoneResponse(sequence=sequence, error=error).model_dump()
+                                )
+                                await websocket.close(code=WS_CLOSE_NORMAL)
+                            finally:
+                                ws_close_sent = True
                     except Exception:
                         pass
 
@@ -844,23 +906,51 @@ class VisualGenSessionHandler:
                                     )
                                     binary_frames.append(_tensor_to_wire_bytes(tensor))
 
+                                # Re-check lease right after copying from shared memory so
+                                # torn reads never reach the wire.
+                                _ = result.outputs
                                 header = SessionResultHeader(
                                     sequence=result.sequence,
                                     advance_index=result.advance_index,
                                     streams=stream_metas,
                                 ).model_dump()
                                 async with send_lock:
-                                    _ = result.outputs
-                                    await _send_json(header)
-                                    for frame_bytes in binary_frames:
+                                    if ws_closing:
+                                        return
+                                    try:
                                         _ = result.outputs
-                                        await _send_bytes_watching_lease(result, frame_bytes)
+                                        await _send_watching_lease(
+                                            result, lambda: _send_json(header)
+                                        )
+                                        for frame_bytes in binary_frames:
+                                            _ = result.outputs
+                                            await _send_watching_lease(
+                                                result,
+                                                lambda payload=frame_bytes: websocket.send_bytes(
+                                                    payload
+                                                ),
+                                            )
+                                    except SessionLeaseExpired:
+                                        # Keep send_lock held through close(1011) so no
+                                        # queued admitted/rejected reply can slip between
+                                        # an incomplete result and the 1011 close frame.
+                                        terminal_owner = "lease_expired"
+                                        ws_closing = True
+                                        stop_reading.set()
+                                        stop_sending.set()
+                                        _cancel_active_read()
+                                        _start_engine_close()
+                                        try:
+                                            await websocket.close(code=WS_CLOSE_INTERNAL_ERROR)
+                                        except Exception:
+                                            pass
+                                        finally:
+                                            ws_close_sent = True
+                                        return
                             except SessionLeaseExpired:
-                                # Lease lost before the result was sent whole: abandon
-                                # without sending a terminal JSON message and close 1011.
-                                # Preempt any pending client_close/client_error waiting on
-                                # result_send_idle because a truncated result is already on
-                                # the wire.
+                                # Lease lost before acquiring send_lock (e.g. reading or
+                                # copying result.outputs): abandon and close 1011 with no
+                                # terminal JSON message.
                                 terminal_owner = "lease_expired"
                                 stop_reading.set()
                                 stop_sending.set()
@@ -868,7 +958,12 @@ class VisualGenSessionHandler:
                                 _start_engine_close()
                                 try:
                                     async with send_lock:
-                                        await websocket.close(code=WS_CLOSE_INTERNAL_ERROR)
+                                        if not ws_closing:
+                                            ws_closing = True
+                                            try:
+                                                await websocket.close(code=WS_CLOSE_INTERNAL_ERROR)
+                                            finally:
+                                                ws_close_sent = True
                                 except Exception:
                                     pass
                                 return
@@ -912,7 +1007,7 @@ class VisualGenSessionHandler:
                 done, pending = await asyncio.wait(
                     {recv_task, send_task}, return_when=asyncio.FIRST_COMPLETED
                 )
-                if terminal_owner == "client_disconnect":
+                if ws_close_sent or terminal_owner == "client_disconnect":
                     for task in pending:
                         task.cancel()
                 if pending:

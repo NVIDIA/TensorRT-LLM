@@ -169,6 +169,8 @@ class _FakeResultsIterator:
         item = await self._queue.get()
         if item is None:
             raise StopAsyncIteration
+        if isinstance(item, BaseException):
+            raise item
         return item
 
 
@@ -997,3 +999,347 @@ def test_session_open_request_field_parity_with_video_generation_request():
     )
     assert open_only == ["type"]
     assert video_only == ["format", "input_reference", "response_format"]
+
+
+def test_lease_expired_blocks_queued_rejection_from_slipping_before_1011():
+    """Round-2 regression: no queued ``rejected`` slips before ``1011`` on lease loss."""
+
+    class _ExpiringResult(_FakeResult):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            self.expired = False
+
+        @property
+        def outputs(self) -> Dict[str, Any]:
+            if self.expired:
+                raise SessionLeaseExpired("idle timeout expired during send_bytes")
+            return self._outputs
+
+    result = _ExpiringResult(
+        sequence=0,
+        advance_index=None,
+        _outputs={"video": _FakeTensor(b"abcd", (1, 1, 2, 2, 1), _FakeDtype("uint8", 1))},
+        position={"video": (0, 1)},
+    )
+    fake_session = _FakeSession(
+        request_id=26,
+        capabilities=_video_caps(),
+        initial_results=[result],
+    )
+    handler = VisualGenSessionHandler(
+        generator=_FakeGenerator(lambda _p, _params: fake_session),
+        parse_params=lambda req, _g: {"prompt": req.prompt},
+        lease_watch_interval_s=0.005,
+    )
+
+    events: List[Any] = []
+    block_send = asyncio.Event()
+
+    class _ProbeWebSocket:
+        def __init__(self) -> None:
+            self._incoming: asyncio.Queue[Dict[str, Any]] = asyncio.Queue()
+            self._incoming.put_nowait(
+                {"type": "websocket.receive", "text": json.dumps({"type": "open", "prompt": "hi"})}
+            )
+
+        async def accept(self) -> None:
+            return None
+
+        async def receive(self) -> Dict[str, Any]:
+            return await self._incoming.get()
+
+        async def send_text(self, text: str) -> None:
+            msg = json.loads(text)
+            events.append(msg["type"])
+
+        async def send_bytes(self, _data: bytes) -> None:
+            # Queue an invalid submit so _recv_loop blocks waiting on send_lock
+            # before the lease expires.
+            self._incoming.put_nowait(
+                {
+                    "type": "websocket.receive",
+                    "text": json.dumps(
+                        {"type": "submit", "inputs": [{"name": "unknown", "value": 1}]}
+                    ),
+                }
+            )
+            await asyncio.sleep(0.01)
+            result.expired = True
+            await block_send.wait()
+
+        async def close(self, code: int = 1000) -> None:
+            events.append(("close", code))
+
+    asyncio.run(handler.handle(_ProbeWebSocket()))  # type: ignore[arg-type]
+
+    assert events == ["opened", "result", ("close", WS_CLOSE_INTERNAL_ERROR)]
+    assert fake_session.closed_count == 1
+
+
+def test_lease_expired_after_final_binary_send_completes_still_emits_done():
+    """Round-2 regression: lease loss after final ``send_bytes`` does not false-1011."""
+
+    class _ExpireOnSendResult(_FakeResult):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            self.expired = False
+
+        @property
+        def outputs(self) -> Dict[str, Any]:
+            if self.expired:
+                raise SessionLeaseExpired("expired after send_bytes returned")
+            return self._outputs
+
+    result = _ExpireOnSendResult(
+        sequence=0,
+        advance_index=None,
+        _outputs={"video": _FakeTensor(b"abcd", (1, 1, 2, 2, 1), _FakeDtype("uint8", 1))},
+        position={"video": (0, 1)},
+    )
+    fake_session = _FakeSession(
+        request_id=27,
+        capabilities=_video_caps(),
+        initial_results=[
+            result,
+            _FakeResult(sequence=1, advance_index=None, done=True),
+        ],
+    )
+    handler = VisualGenSessionHandler(
+        generator=_FakeGenerator(lambda _p, _params: fake_session),
+        parse_params=lambda req, _g: {"prompt": req.prompt},
+        lease_watch_interval_s=0.005,
+    )
+
+    events: List[Any] = []
+
+    class _AfterBinaryWebSocket:
+        def __init__(self) -> None:
+            self._incoming: asyncio.Queue[Dict[str, Any]] = asyncio.Queue()
+            self._incoming.put_nowait(
+                {"type": "websocket.receive", "text": json.dumps({"type": "open", "prompt": "hi"})}
+            )
+
+        async def accept(self) -> None:
+            return None
+
+        async def receive(self) -> Dict[str, Any]:
+            return await self._incoming.get()
+
+        async def send_text(self, text: str) -> None:
+            events.append(json.loads(text)["type"])
+
+        async def send_bytes(self, _data: bytes) -> None:
+            events.append("binary")
+            result.expired = True
+
+        async def close(self, code: int = 1000) -> None:
+            events.append(("close", code))
+
+    asyncio.run(handler.handle(_AfterBinaryWebSocket()))  # type: ignore[arg-type]
+
+    assert events == ["opened", "result", "binary", "done", ("close", 1000)]
+
+
+def test_lease_expired_during_stalled_header_send_closes_1011():
+    """Round-2 regression: lease loss during stalled header ``send_text`` closes 1011."""
+
+    class _ExpiringResult(_FakeResult):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            self.expired = False
+
+        @property
+        def outputs(self) -> Dict[str, Any]:
+            if self.expired:
+                raise SessionLeaseExpired("expired during header send")
+            return self._outputs
+
+    result = _ExpiringResult(
+        sequence=0,
+        advance_index=None,
+        _outputs={"video": _FakeTensor(b"abcd", (1, 1, 2, 2, 1), _FakeDtype("uint8", 1))},
+        position={"video": (0, 1)},
+    )
+    fake_session = _FakeSession(
+        request_id=28,
+        capabilities=_video_caps(),
+        initial_results=[result],
+    )
+    handler = VisualGenSessionHandler(
+        generator=_FakeGenerator(lambda _p, _params: fake_session),
+        parse_params=lambda req, _g: {"prompt": req.prompt},
+        lease_watch_interval_s=0.005,
+    )
+
+    events: List[Any] = []
+    block_header = asyncio.Event()
+
+    class _StalledHeaderWebSocket:
+        def __init__(self) -> None:
+            self._incoming: asyncio.Queue[Dict[str, Any]] = asyncio.Queue()
+            self._incoming.put_nowait(
+                {"type": "websocket.receive", "text": json.dumps({"type": "open", "prompt": "hi"})}
+            )
+
+        async def accept(self) -> None:
+            return None
+
+        async def receive(self) -> Dict[str, Any]:
+            return await self._incoming.get()
+
+        async def send_text(self, text: str) -> None:
+            msg = json.loads(text)
+            events.append(msg["type"])
+            if msg["type"] == "result":
+                result.expired = True
+                await block_header.wait()
+
+        async def send_bytes(self, _data: bytes) -> None:
+            events.append("binary")
+
+        async def close(self, code: int = 1000) -> None:
+            events.append(("close", code))
+
+    async def _run() -> None:
+        await asyncio.wait_for(handler.handle(_StalledHeaderWebSocket()), timeout=1.0)  # type: ignore[arg-type]
+
+    asyncio.run(_run())
+    assert events == ["opened", "result", ("close", WS_CLOSE_INTERNAL_ERROR)]
+    assert fake_session.closed_count == 1
+
+
+def test_external_cancellation_during_open_cancels_open_task():
+    """Round-2 regression: cancelling ``handle()`` during open cancels ``open_task``."""
+    open_started = asyncio.Event()
+    open_cancelled = False
+
+    class _CancellableGenerator:
+        async def open_session_async(self, _prompt: str, _params: Any) -> Any:
+            nonlocal open_cancelled
+            open_started.set()
+            try:
+                await asyncio.sleep(10)
+            except asyncio.CancelledError:
+                open_cancelled = True
+                raise
+
+    handler = VisualGenSessionHandler(
+        generator=_CancellableGenerator(),  # type: ignore[arg-type]
+        parse_params=lambda req, _g: {"prompt": req.prompt},
+    )
+
+    class _IdleWebSocket:
+        def __init__(self) -> None:
+            self._incoming: asyncio.Queue[Dict[str, Any]] = asyncio.Queue()
+            self._incoming.put_nowait(
+                {"type": "websocket.receive", "text": json.dumps({"type": "open", "prompt": "hi"})}
+            )
+
+        async def accept(self) -> None:
+            return None
+
+        async def receive(self) -> Dict[str, Any]:
+            return await self._incoming.get()
+
+        async def send_text(self, _text: str) -> None:
+            return None
+
+        async def close(self, code: int = 1000) -> None:
+            return None
+
+    async def _run() -> None:
+        task = asyncio.create_task(handler.handle(_IdleWebSocket()))  # type: ignore[arg-type]
+        await open_started.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(_run())
+    assert open_cancelled is True
+
+
+def test_done_racing_mid_binary_drain_exits_cleanly():
+    """Round-2 regression: ``done`` racing mid-binary-drain exits cleanly."""
+    caps = _video_caps(
+        inputs=(_FakeInputSpec(name="img", type="bytes", policy="live", default=None),)
+    )
+    fake_session = _FakeSession(request_id=29, capabilities=caps)
+    handler = VisualGenSessionHandler(
+        generator=_FakeGenerator(lambda _p, _params: fake_session),
+        parse_params=lambda req, _g: {"prompt": req.prompt},
+    )
+
+    events: List[Any] = []
+
+    class _RacingDrainWebSocket:
+        def __init__(self) -> None:
+            self._incoming: asyncio.Queue[Dict[str, Any]] = asyncio.Queue()
+            self._incoming.put_nowait(
+                {"type": "websocket.receive", "text": json.dumps({"type": "open", "prompt": "hi"})}
+            )
+
+        async def accept(self) -> None:
+            return None
+
+        async def receive(self) -> Dict[str, Any]:
+            frame = await self._incoming.get()
+            if frame.get("bytes") == b"a":
+                # Emit terminal result right as the first drained frame completes.
+                fake_session._queue.put_nowait(
+                    _FakeResult(sequence=0, advance_index=None, done=True)
+                )
+                await asyncio.sleep(0.01)
+            return frame
+
+        async def send_text(self, text: str) -> None:
+            msg_type = json.loads(text)["type"]
+            events.append(msg_type)
+            if msg_type == "opened":
+                # Submit announcing 2 binary inputs where the second is invalid metadata,
+                # followed by only 1 binary frame before the engine finishes with done.
+                self._incoming.put_nowait(
+                    {
+                        "type": "websocket.receive",
+                        "text": json.dumps(
+                            {
+                                "type": "submit",
+                                "inputs": [
+                                    {"name": "img", "bytes": 1},
+                                    {"name": "unknown", "bytes": 1},
+                                ],
+                            }
+                        ),
+                    }
+                )
+                self._incoming.put_nowait({"type": "websocket.receive", "bytes": b"a"})
+
+        async def close(self, code: int = 1000) -> None:
+            events.append(("close", code))
+
+    async def _run() -> None:
+        await asyncio.wait_for(handler.handle(_RacingDrainWebSocket()), timeout=1.0)  # type: ignore[arg-type]
+
+    asyncio.run(_run())
+    assert events == ["opened", "done", ("close", 1000)]
+
+
+def test_overflow_json_float_is_rejected(monkeypatch):
+    """Round-2 regression: overflowing JSON float ``1e400`` is rejected with 1008."""
+    fake_session = _FakeSession(
+        request_id=30,
+        capabilities=_video_caps(
+            inputs=(_FakeInputSpec(name="scale", type="float", policy="live", default=1.0),)
+        ),
+    )
+    app = _make_app(_FakeGenerator(lambda _p, _params: fake_session), monkeypatch)
+
+    with TestClient(app).websocket_connect("/v1/sessions") as ws:
+        ws.send_text(json.dumps({"type": "open", "prompt": "hi"}))
+        assert json.loads(ws.receive_text())["type"] == "opened"
+        ws.send_text('{"type": "submit", "inputs": [{"name": "scale", "value": 1e400}]}')
+        err = json.loads(ws.receive_text())
+        assert err["type"] == "error"
+        assert err["code"] == "invalid_request"
+        frame = ws.receive()
+        assert frame["type"] == "websocket.close"
+        assert frame["code"] == WS_CLOSE_POLICY_VIOLATION

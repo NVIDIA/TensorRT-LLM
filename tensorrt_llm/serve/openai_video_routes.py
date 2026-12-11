@@ -21,7 +21,7 @@ import traceback
 import uuid
 from http import HTTPStatus
 from pathlib import Path
-from typing import TYPE_CHECKING, Optional, Union
+from typing import TYPE_CHECKING, Callable, Optional, Union
 
 from fastapi import Request
 from fastapi.responses import FileResponse, JSONResponse, Response
@@ -149,6 +149,9 @@ class _VideoRoutesMixin:
     ``self._adjusted_steady_clock``, ``self._parse_visual_gen_params``, and
     ``self.create_error_response``.
     """
+
+    if TYPE_CHECKING:
+        create_error_response: Callable[..., JSONResponse]
 
     async def openai_video_generation_sync(self, raw_request: Request) -> Response:
         """Synchronous video generation endpoint.
