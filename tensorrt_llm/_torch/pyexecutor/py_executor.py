@@ -1966,7 +1966,9 @@ class PyExecutor:
         # and GEN slot preemption resumes paused requests on the clock: each
         # pass takes the next such event as a deadline (_wake_on_clock_due). The
         # resource governor's requests end the wait too
-        # (_wake_on_resource_governor_queue).
+        # (_wake_on_resource_governor_queue). An encoder step's completion rings
+        # nothing, so the pacing keeps the 1 ms sleep while one waits to be
+        # published (the request registry's holds_encoder_steps).
         self._paces_on_transfer_progress = (paces_on_transfer_progress(
             self.kv_cache_transceiver, self.dist, self.kv_connector_manager
             is not None) and TRANSFER_PROGRESS.start())

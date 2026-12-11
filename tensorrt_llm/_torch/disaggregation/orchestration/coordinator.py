@@ -2470,6 +2470,14 @@ class DisaggTransferCoordinator:
         holds = getattr(self._registry, "holds_drain_cancellations", None)
         return holds is not None and holds() is True
 
+    def _holds_encoder_steps(self) -> bool:
+        """Whether the registry holds an encoder step that waits to be published.
+
+        A registry without the check holds none.
+        """
+        holds = getattr(self._registry, "holds_encoder_steps", None)
+        return holds is not None and holds() is True
+
     def _polled_only(self) -> bool:
         """Whether some pending work advances only when polled (see _idle_wait_timeout)."""
         return bool(
@@ -2480,6 +2488,7 @@ class DisaggTransferCoordinator:
             or self._peer_failed_gen_cancellations
             or getattr(self._transceiver, "has_pending_agent_recovery", False) is True
             or self._holds_drain_cancellations()
+            or self._holds_encoder_steps()
             or any(
                 req.py_kv_transfer_timed_out
                 for req in self._transfers.requests_in_transfer().values()
@@ -2501,9 +2510,11 @@ class DisaggTransferCoordinator:
         transceiver take it), a
         timed-out transfer (its cancellation is retried each poll), a NIXL
         agent recovery (admission reopens at a poll that finds the rebuilt
-        agent, which rings nothing) and a cancellation held behind a drain
-        control (the drain's next fetch takes it, and nothing rings for it).
-        Otherwise the
+        agent, which rings nothing), a cancellation held behind a drain
+        control (the drain's next fetch takes it, and nothing rings for it) and
+        an encoder step that waits to be published (a later pass's poll
+        publishes it once its ready event has completed, and nothing rings for
+        that). Otherwise the
         wait lasts until the transceiver's next deadline or the first transfer
         timeout, or for a ring alone without either. Mirrors
         ``check_transfer_timeouts``: a context send that still waits for its peer
@@ -2519,6 +2530,7 @@ class DisaggTransferCoordinator:
             or self._peer_failed_gen_cancellations
             or getattr(self._transceiver, "has_pending_agent_recovery", False) is True
             or self._holds_drain_cancellations()
+            or self._holds_encoder_steps()
         ):
             return True, None
         timeout_ms = self._transceiver.kv_transfer_timeout_ms

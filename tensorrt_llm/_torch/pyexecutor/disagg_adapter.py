@@ -85,3 +85,6 @@ class PyExecutorRequestRegistry(ActiveRequestRegistry):
 
     def holds_drain_cancellations(self) -> bool:
         return self._executor._holds_drain_cancellations()
+
+    def holds_encoder_steps(self) -> bool:
+        return bool(getattr(self._executor, "pending_encoder_steps", None))
