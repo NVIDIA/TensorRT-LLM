@@ -547,6 +547,7 @@ BUILT_IN_MODELS: Dict[str, ModelSpec] = {
         quant_algo=None,
         routing_method="RENORMALIZE",
     ),
+    # Shapes from Qwen/Qwen4-35B-A3B text_config. The benchmark excludes the gated shared expert.
     "qwen4_35b_a3b": ModelSpec(
         name="qwen4_35b_a3b",
         num_experts=256,
