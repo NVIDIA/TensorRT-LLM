@@ -647,6 +647,23 @@ def test_alltoall_counts_own_tokens_and_hands_the_histogram_to_the_last_dispatch
 
 
 @pytest.mark.cpu_only
+def test_the_gathered_histogram_outlives_the_caller_until_the_layer_closes(no_route):
+    """The balancer sums the gathered histogram on its own stream, which joins the forward's
+    only when the layer closes, so the layer holds it until then: a copy the caller drops
+    right after `gathered` cannot be freed and reused before the balancer reads it."""
+    eplb, _ = _online(view=TokenView.ALLTOALL)
+    _route(eplb, _ids([0, 1]), last=True)
+    histogram = eplb.local_statistic()
+    every_rank = torch.stack([histogram, histogram])
+    held = weakref.ref(every_rank)
+    eplb.gathered(every_rank)
+    del every_rank
+    assert held() is not None
+    eplb.close()
+    assert held() is None
+
+
+@pytest.mark.cpu_only
 def test_alltoall_draft_steps_add_up_to_one_histogram(no_route):
     """The MTP layer under an alltoall: each draft step is a pass that ends on `last`, and
     the histogram completes on the last of `repeat_count` passes, so one dispatch carries
