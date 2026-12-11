@@ -120,6 +120,7 @@ export TRTLLM_DISABLE_COSMOS3_GUARDRAILS=1
 See `examples/visual_gen/configs/`:
 
 - `cosmos3-nano-1gpu.yaml` — 1 GPU
+- [cosmos3-deco-1gpu.yaml](../../configs/cosmos3-deco-1gpu.yaml) — 1 Blackwell or Rubin GPU with [DeCo-Attention](../../../../docs/source/features/visualgen-quantized-attention.md#deco-attention-in-the-cutedsl-backend): the generation attention runs on 4-bit Q/K for requests of at least 8192 generated tokens
 - [cosmos3-super-4gpu.yaml](../../configs/cosmos3-super-4gpu.yaml) — default for 4 Blackwell GPUs (B200 / B300), CFG + Ulysses + parallel VAE
 - [cosmos3-super-4gpu-hopper.yaml](../../configs/cosmos3-super-4gpu-hopper.yaml) — 4 Hopper GPUs (H200), tensor parallel + Ulysses + parallel VAE to reduce per-GPU memory use
 - `cosmos3-t2i-1gpu.yaml` — 1 GPU, text-to-image deployments (base or distilled): warms the deployed 1024×1024 single-frame shape instead of the omni video shape.
