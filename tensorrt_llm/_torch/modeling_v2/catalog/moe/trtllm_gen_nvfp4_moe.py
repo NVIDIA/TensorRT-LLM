@@ -24,6 +24,10 @@ from tensorrt_llm._torch.modeling_v2.catalog.moe.fp4_block_scale_moe_runner impo
     Operand,
     fp4_block_scale_moe_runner,
 )
+from tensorrt_llm._torch.modeling_v2.weight_layout.moe.trtllm_gen import (
+    assert_trtllm_gen_nvfp4_weights_match_layout,
+    build_trtllm_gen_nvfp4_launch_layout,
+)
 from tensorrt_llm._torch.moe.core.trtllm_gen import launcher
 from tensorrt_llm._torch.moe.core.trtllm_gen.nvfp4 import (
     TrtllmGenNvfp4Weights,
@@ -131,6 +135,14 @@ class TrtllmGenNvfp4MoeOp(OpWrapper):
     ) -> None:
         is_gated = act_type not in (ActType_TrtllmGen.Relu2.value, ActType_TrtllmGen.Silu.value)
         validate_trtllm_gen_nvfp4_packed_layout(weights, is_gated=is_gated)
+        expected_layout = build_trtllm_gen_nvfp4_launch_layout(
+            int(weights.fc1_weight.shape[-1]) * 2,
+            weights.intermediate_size_per_partition,
+            act_type=act_type,
+            with_fc1_bias=weights.fc1_bias is not None,
+            with_fc2_bias=weights.fc2_bias is not None,
+        )
+        assert_trtllm_gen_nvfp4_weights_match_layout(weights, expected_layout)
         for name, tensor in (
             ("x_fp4", x_fp4),
             ("x_sf", x_sf),

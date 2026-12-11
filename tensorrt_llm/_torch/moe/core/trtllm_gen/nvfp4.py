@@ -41,7 +41,9 @@ class TrtllmGenNvfp4Weights:
 
     The weight owner computes the optional input quantization multiplier and
     GEMM scales before binding. The logical sizes can differ from the packed
-    dimensions.
+    dimensions. ``layout`` optionally carries the ``MoEWeightLayout`` contract
+    this bundle was packed against so ``OpWrapper.is_valid`` and step-contract
+    checks can verify the layout fingerprint without touching the hot path.
     """
 
     fc1_weight: torch.Tensor
@@ -56,6 +58,7 @@ class TrtllmGenNvfp4Weights:
     input_quant_scale: torch.Tensor | None = None
     fc1_bias: torch.Tensor | None = None
     fc2_bias: torch.Tensor | None = None
+    layout: object | None = None
     local_num_experts: int = field(init=False)
 
     def __post_init__(self) -> None:

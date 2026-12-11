@@ -93,6 +93,11 @@ import torch
 import torch.nn as nn
 
 from tensorrt_llm._torch.modeling_v2.catalog.moe.eplb import eplb_mode, eplb_slots
+from tensorrt_llm._torch.modeling_v2.weight_layout.moe.spec import MoEWeightLayout
+from tensorrt_llm._torch.modeling_v2.weight_layout.moe.trtllm_gen import (
+    assert_trtllm_gen_nvfp4_weights_match_layout,
+    build_trtllm_gen_nvfp4_launch_layout,
+)
 from tensorrt_llm._torch.moe.core.trtllm_gen.nvfp4 import (
     TrtllmGenNvfp4Weights,
     pack_trtllm_gen_nvfp4_fc1_scale,
@@ -101,6 +106,7 @@ from tensorrt_llm._torch.moe.core.trtllm_gen.nvfp4 import (
     pack_trtllm_gen_nvfp4_fc2_weight,
     validate_trtllm_gen_nvfp4_packed_layout,
 )
+from tensorrt_llm._torch.utils import ActType_TrtllmGen
 
 #: `layers=ALL_LAYERS` is the common case and the default. A sentinel rather
 #: than a lambda so the table reads as data, and rather than `True` so the
@@ -614,13 +620,26 @@ class MoEWeightsSpec:
             ),
         )
 
+    def build_launch_layout(self, *, hidden: int, moe_inter: int) -> MoEWeightLayout:
+        """Build the post-TP ``MoEWeightLayout`` contract for trunk MoE layers."""
+        return build_trtllm_gen_nvfp4_launch_layout(
+            hidden,
+            moe_inter,
+            act_type=ActType_TrtllmGen.SwiGlu,
+            with_fc1_bias=False,
+            with_fc2_bias=False,
+        )
+
     def bind_layer(
         self,
         w: nn.ParameterDict,
         d: SimpleNamespace,
         layer_idx: int,
     ) -> TrtllmGenNvfp4Weights:
-        """Bind trunk MoE layer `layer_idx`'s packed operands and per-slot scales."""
+        """Bind trunk MoE layer `layer_idx`'s packed operands, scales, and launch layout."""
+        launch_layout = getattr(d, "moe_launch_layout", None)
+        if launch_layout is None:
+            launch_layout = self.build_launch_layout(hidden=d.hidden, moe_inter=d.moe_inter)
         isc1 = w[f"l{layer_idx}_{self.act_input_scale_name}"]
         # fc1_* packs the fused up (w3 / legacy fc3) and gate (w1 / legacy fc1) matrices.
         moe = TrtllmGenNvfp4Weights(
@@ -634,8 +653,10 @@ class MoEWeightsSpec:
             hidden_size=d.hidden,
             intermediate_size_per_partition=d.moe_inter,
             input_quant_scale=(1.0 / isc1).contiguous(),
+            layout=launch_layout,
         )
         validate_trtllm_gen_nvfp4_packed_layout(moe)
+        assert_trtllm_gen_nvfp4_weights_match_layout(moe, launch_layout)
         return moe
 
 
@@ -1072,6 +1093,12 @@ class DeepseekV3DefaultWeights:
                 f"{name} intermediate {full} does not split {parts} ways on "
                 f"{_ROW_ALIGN}-row NVFP4 tiles"
             )
+        moe_inter = cfg.moe_intermediate_size // m.moe_tp_size
+        moe_launch_layout = (
+            self.MOE_SPEC.build_launch_layout(hidden=cfg.hidden_size, moe_inter=moe_inter)
+            if cfg.hidden_size % 256 == 0
+            else None
+        )
         return SimpleNamespace(
             num_layers=cfg.num_hidden_layers,
             hidden=cfg.hidden_size,
@@ -1096,7 +1123,8 @@ class DeepseekV3DefaultWeights:
             shared_inter=shared_full // attn_tp,
             moe_tp=m.moe_tp_size,
             moe_tp_rank=m.moe_tp_rank,
-            moe_inter=cfg.moe_intermediate_size // m.moe_tp_size,
+            moe_inter=moe_inter,
+            moe_launch_layout=moe_launch_layout,
             moe_ep=m.moe_ep_size,
             moe_ep_rank=m.moe_ep_rank,
             eplb=eplb_mode(core.model_config),

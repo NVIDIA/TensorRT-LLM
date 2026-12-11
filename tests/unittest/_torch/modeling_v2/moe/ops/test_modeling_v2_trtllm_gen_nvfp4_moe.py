@@ -569,7 +569,11 @@ def test_nvfp4_moe_rejects_noncontiguous_operands() -> None:
 
 
 def test_nvfp4_moe_rejects_mismatched_bundle_shapes_and_dtypes() -> None:
-    """`is_valid` checks `isinstance(weights, TrtllmGenNvfp4Weights)` and exact operand shapes/dtypes."""
+    """`is_valid` checks `isinstance(weights, TrtllmGenNvfp4Weights)`, operand shapes/dtypes, and `weights.layout`."""
+    from tensorrt_llm._torch.modeling_v2.weight_layout.moe.registry import build_moe_weight_layout
+    from tensorrt_llm._torch.modeling_v2.weight_layout.moe.trtllm_gen import (
+        build_trtllm_gen_nvfp4_launch_layout,
+    )
     from tensorrt_llm._torch.utils import ActType_TrtllmGen
 
     num_experts, hidden, inter, top_k, tokens = 8, 256, 128, 2, 4
@@ -579,6 +583,18 @@ def test_nvfp4_moe_rejects_mismatched_bundle_shapes_and_dtypes() -> None:
     ids, wts = _routing(tokens, num_experts, top_k, ref["gen"])
     s1, sg, s2 = _scalars(num_experts, 137.0, 1.0 / 32.0)
     bundle = _make_weights(args, hidden, 137.0, s1, sg, s2)
+    nvfp4_moe.is_valid(
+        data,
+        sf_fp8,
+        replace(bundle, layout=build_trtllm_gen_nvfp4_launch_layout(hidden, inter)),
+        num_experts,
+        0,
+        top_k,
+        0,
+        1,
+        ids,
+        wts,
+    )
 
     with pytest.raises(AssertionError, match="weights must be TrtllmGenNvfp4Weights"):
         nvfp4_moe.is_valid(
@@ -641,6 +657,19 @@ def test_nvfp4_moe_rejects_mismatched_bundle_shapes_and_dtypes() -> None:
         (
             replace(bundle, hidden_size=hidden + 256),
             "exceeds packed width",
+        ),
+        (
+            replace(bundle, layout=object()),
+            "weights.layout must be MoEWeightLayout",
+        ),
+        (
+            replace(
+                bundle,
+                layout=build_moe_weight_layout(
+                    "cutedsl_nvfp4", hidden_size=hidden, inter_part=inter
+                ),
+            ),
+            "TRTLLM-Gen NVFP4 weight layout mismatch",
         ),
     )
     for bad, match in bad_bundles:

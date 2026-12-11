@@ -101,6 +101,9 @@ from tensorrt_llm._torch.modeling_v2.catalog.norm.flashinfer_fused_add_rmsnorm i
 )
 from tensorrt_llm._torch.modeling_v2.catalog.norm.flashinfer_rmsnorm import flashinfer_rmsnorm
 from tensorrt_llm._torch.modeling_v2.catalog.quantization.fp4_quantize import fp4_quantize
+from tensorrt_llm._torch.modeling_v2.weight_layout.moe.trtllm_gen import (
+    assert_trtllm_gen_nvfp4_weights_match_layout,
+)
 from tensorrt_llm._torch.models.modeling_utils import DecoderModel, DecoderModelForCausalLM
 from tensorrt_llm._torch.moe.core.trtllm_gen.nvfp4 import TrtllmGenNvfp4Weights
 from tensorrt_llm._torch.speculative import get_spec_worker, should_use_separate_draft_kv_cache
@@ -974,6 +977,11 @@ class PrefillTarget:
             self.step_args(md)
         except AttributeError as exc:
             raise AssertionError(f"attention metadata surface drifted: {exc}") from exc
+        for layer in self._layer_weights:
+            if layer.moe is not None:
+                assert_trtllm_gen_nvfp4_weights_match_layout(
+                    layer.moe, self.core.dims.moe_launch_layout
+                )
         self._contract_pending = False
 
     def step_args(self, md: TrtllmAttentionMetadata) -> dict:
@@ -1547,6 +1555,11 @@ class DecodeTarget:
             self.step_args(md)
         except AttributeError as exc:
             raise AssertionError(f"attention metadata surface drifted: {exc}") from exc
+        for layer in self._layer_weights:
+            if layer.moe is not None:
+                assert_trtllm_gen_nvfp4_weights_match_layout(
+                    layer.moe, self.core.dims.moe_launch_layout
+                )
         self._contract_pending = False
 
     def step_args(self, md: TrtllmAttentionMetadata) -> dict:

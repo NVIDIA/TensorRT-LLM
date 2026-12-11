@@ -395,15 +395,33 @@ def test_padded_nvfp4_tp_preparation_checks_inputs() -> None:
 def test_launch_validation_takes_hidden_from_the_packed_width() -> None:
     spec = build_trtllm_gen_nvfp4_launch_layout(768, 128)
     bundle, _, _, _ = _pack_bundle(spec, 2, 768, 128)
-    logical = replace(bundle, hidden_size=448)
+    logical = replace(bundle, hidden_size=448, layout=spec)
     _validate_launch_bundle(logical, act_type=0)
     other = build_trtllm_gen_nvfp4_launch_layout(512, 128)
     assert spec != other and spec.fingerprint() != other.fingerprint()
     assert "launch_shape" in spec.diff_summary(other)
-    with pytest.raises(AssertionError, match="fc1_weight shape"):
+    with pytest.raises(AssertionError, match="TRTLLM-Gen NVFP4 weight layout mismatch"):
         assert_trtllm_gen_nvfp4_weights_match_layout(logical, other)
+    with pytest.raises(AssertionError, match="fc1_weight shape"):
+        assert_trtllm_gen_nvfp4_weights_match_layout(replace(logical, layout=None), other)
     with pytest.raises(AssertionError, match="exceeds packed width"):
         assert_trtllm_gen_nvfp4_weights_match_layout(replace(bundle, hidden_size=769), spec)
+
+
+def test_assert_nvfp4_weights_match_layout_verifies_attached_layout_fingerprint() -> None:
+    spec = build_trtllm_gen_nvfp4_launch_layout(512, 128)
+    bundle, _, _, _ = _pack_bundle(spec, 2, 512, 128)
+    bound = replace(bundle, layout=spec)
+    assert_trtllm_gen_nvfp4_weights_match_layout(bound, spec)
+
+    with pytest.raises(AssertionError, match="weights.layout must be MoEWeightLayout"):
+        assert_trtllm_gen_nvfp4_weights_match_layout(replace(bundle, layout=object()), spec)
+
+    # CuteDSL NVFP4 has identical [E, 2*I, H//2] uint8 and [E, 2*I, H//16] fp8 shapes,
+    # so only the attached MoEWeightLayout fingerprint catches cross-kernel miswiring.
+    cutedsl_layout = build_moe_weight_layout("cutedsl_nvfp4", hidden_size=512, inter_part=128)
+    with pytest.raises(AssertionError, match="TRTLLM-Gen NVFP4 weight layout mismatch"):
+        assert_trtllm_gen_nvfp4_weights_match_layout(replace(bundle, layout=cutedsl_layout), spec)
 
 
 @pytest.mark.parametrize("method", ["trtllm_gen_nvfp4_unpadded", "trtllm_gen_w4a8_nvfp4_fp8"])
