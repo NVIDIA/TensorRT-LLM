@@ -2009,24 +2009,35 @@ class TestBroadcasterClock:
         read, and the receipt elsewhere, on the count's header and on the single round alike."""
         from tensorrt_llm._torch.pyexecutor import request_utils
 
-        root = self._dist(rank=0)
-        root.broadcast_int64 = Mock(side_effect=lambda header, root, prefer_cpu: header)
-        b = RequestBroadcaster(root, self._hang_detector(), sync_clock=True)
-        b.broadcast([])
-        assert b.rank0_now is not None and b.rank0_local == b.rank0_now
-
         # The local clock moves on during each collective, so only a read after the receipt
-        # gives 77.0; one before it gives 70.0.
+        # gives 77.0; one before it gives 70.0, rank 0's own read.
         clock = {"now": 70.0}
         monkeypatch.setattr(request_utils, "time", SimpleNamespace(monotonic=lambda: clock["now"]))
 
         def received(value):
             def collective(*args, **kwargs):
                 clock["now"] = 77.0
-                return value
+                return value(*args, **kwargs) if callable(value) else value
 
             return collective
 
+        root = self._dist(rank=0)
+        root.broadcast_int64 = Mock(side_effect=received(lambda header, root, prefer_cpu: header))
+        b = RequestBroadcaster(root, self._hang_detector(), sync_clock=True)
+        b.broadcast([])
+        assert (b.rank0_now, b.rank0_local) == (70.0, 70.0)
+
+        clock["now"] = 70.0
+        single_root = self._dist(rank=0)
+        single_root.supports_single_round_broadcast = True
+        single_root.broadcast_or_none_with_header = Mock(
+            side_effect=received(lambda payloads, header, root: (header, None))
+        )
+        b = RequestBroadcaster(single_root, self._hang_detector(), sync_clock=True)
+        assert b.broadcast([]) == []
+        assert (b.rank0_now, b.rank0_local) == (70.0, 70.0)
+
+        clock["now"] = 70.0
         other = self._dist(rank=1)
         other.broadcast_int64 = Mock(side_effect=received([0, 1_000_000, -1]))
         b = RequestBroadcaster(other, self._hang_detector(), sync_clock=True)

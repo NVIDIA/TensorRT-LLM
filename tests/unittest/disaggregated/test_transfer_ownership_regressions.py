@@ -3919,7 +3919,9 @@ def test_the_receivers_listener_rings_for_a_failure_and_the_last_result(monkeypa
 
     For a receive from two writers, a success that leaves the other writer to report rings
     nothing, since the receive status poll would read nothing new. The last result rings, and so
-    does a failure, with a writer still out.
+    does a failure, with a writer still out. After a failure, the other writer's last result rings
+    too: it ends the failed receive's hold, which the next poll retires, and nothing else rings
+    for that.
     """
     rings = []
     monkeypatch.setattr(transfer_mod.TRANSFER_PROGRESS, "ring", lambda: rings.append(1))
@@ -3941,6 +3943,9 @@ def test_the_receivers_listener_rings_for_a_failure_and_the_last_result(monkeypa
     assert listen(result(3, first)) is True
     if first is AgentResult.FAILED:
         assert rings == [1] and session.has_failed()
+        assert session.failed_receive_awaits_writers()
+        assert listen(result(4, AgentResult.SUCCESS)) is True
+        assert rings == [1, 1] and not session.failed_receive_awaits_writers()
         return
     assert rings == [] and not session.settled
     assert listen(result(4, AgentResult.SUCCESS)) is True
@@ -5685,17 +5690,19 @@ def test_a_retiring_cancelled_receive_bounds_the_idle_pacing_wait(monkeypatch, r
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize("holding_first", [True, False], ids=["holding_first", "holding_last"])
+@pytest.mark.parametrize("sessions", ["holding_first", "holding_last", "holding_only"])
 def test_a_receive_holding_resources_keeps_an_earlier_writer_deadline(
-    monkeypatch, holding_first
+    monkeypatch, sessions
 ) -> None:
     """A receive holding resources leaves an earlier writer deadline standing.
 
     A failed receive that still holds resources asks for the next poll within
     the fixed pacing's 1 ms, and another failed receive whose writer wait the
     next poll starts asks for it at once: the earlier wins, whichever session
-    comes first. Fail-before: the receive holding resources returned its 1 ms
-    at once, over the other's deadline.
+    comes first. Alone, the receive holding resources still asks for the next
+    poll within 1 ms, which re-sends its cancellation. Fail-before: the
+    receive holding resources returned its 1 ms at once, over the other's
+    deadline.
     """
     transceiver = object.__new__(KvCacheTransceiverV2)
     transceiver._init_receive_cancellation_state()
@@ -5706,7 +5713,11 @@ def test_a_receive_holding_resources_keeps_an_earlier_writer_deadline(
         session.has_failed.return_value = True
     holding.writer_wait_deadline.return_value = None
     waiting.writer_wait_deadline.return_value = 100.0  # the next poll starts its wait
-    order = [holding, waiting] if holding_first else [waiting, holding]
+    order = {
+        "holding_first": [holding, waiting],
+        "holding_last": [waiting, holding],
+        "holding_only": [holding],
+    }[sessions]
     transceiver._recv_sessions = dict(enumerate(order))
     monkeypatch.setattr(
         KvCacheTransceiverV2,
@@ -5714,4 +5725,5 @@ def test_a_receive_holding_resources_keeps_an_earlier_writer_deadline(
         staticmethod(lambda session: session is holding),
     )
 
-    assert transceiver.next_progress_deadline() == 100.0
+    expected = 100.0 + transceiver_mod._POLLED_RETRY_S if sessions == "holding_only" else 100.0
+    assert transceiver.next_progress_deadline() == expected
