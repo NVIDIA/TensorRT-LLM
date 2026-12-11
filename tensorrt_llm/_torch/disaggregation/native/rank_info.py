@@ -90,6 +90,9 @@ class RankInfo:
     # Storage-scale exponent of a CSA2 cache's swa_fp8 SWA rows (TRTLLM_CSA2_SWA_FP8_AMAX), which
     # both peers must share; None for caches without them.
     swa_fp8_scale_exponent: Optional[int] = None
+    # FABRIC handles of the physical chunks backing this rank's KV pools, for peers that write
+    # them with copy engines (native/fabric_writer.py). Serialized only when set.
+    fabric_export: Optional[bytes] = None
 
     @property
     def tp_size_per_dp_group(self) -> int:
@@ -114,6 +117,8 @@ class RankInfo:
         data["attention"] = self.attention.to_dict() if self.attention is not None else None
         data["aux_meta"] = self.aux_meta.to_dict() if self.aux_meta is not None else None
         data["page_table"] = self.page_table.to_dict() if self.page_table is not None else None
+        if self.fabric_export is None:
+            data.pop("fabric_export", None)
         return msgpack.packb(data)
 
     @classmethod

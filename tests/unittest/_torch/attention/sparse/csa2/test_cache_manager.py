@@ -598,7 +598,7 @@ def test_modeling_v2_targets_read_the_swa_rows_of_the_dtypes_they_admit(manager,
     accessor as those records."""
     from tensorrt_llm._torch.attention.backends.sparse.csa2.quantization import pack_rows
     from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.common import KvPools
-    from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.flash_nvfp4__sm_103__tep8_moe_tp4_ep2.ops.attention.csa2_staged_context import (  # noqa: E501
+    from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_staged_context import (
         SWA_ROW,
     )
 

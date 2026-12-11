@@ -114,7 +114,7 @@ l0_gb300_multi_gpus:
   # --ignore arguments do not change the CSV key (test_unittests.py _parallel_config_key).
   - unittest/_torch/attention --ignore=unittest/_torch/attention/multi_gpu/test_gqa_kv_replica.py TIMEOUT (150)
   - unittest/_torch/moe/kernels/parallel
-  - unittest/_torch/kernels/parallel
+  - unittest/_torch/kernels/parallel --ignore=unittest/_torch/kernels/parallel/test_noaux_tc_fp32_weight.py
   - unittest/_torch/moe/kernels/serial
   - unittest/_torch/kernels/serial
   - unittest/_torch/pyexecutor

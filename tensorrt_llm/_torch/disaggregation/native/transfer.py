@@ -28,7 +28,7 @@ from collections import OrderedDict, defaultdict
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import TYPE_CHECKING, Callable, Dict, Iterable, Iterator, List, Optional, Union
+from typing import TYPE_CHECKING, Callable, Dict, Iterable, Iterator, List, Optional, Set, Union
 
 import msgpack
 import numpy as np
@@ -66,6 +66,7 @@ from tensorrt_llm._torch.disaggregation.lifecycle.retirement import (
     RetirementDeadline,
     RetirementWatchdog,
 )
+from tensorrt_llm._torch.disaggregation.native import fabric_writer
 from tensorrt_llm._torch.disaggregation.native.auxiliary import (
     AuxBuffer,
     build_aux_transfer_layout,
@@ -833,6 +834,11 @@ class _SessionQuiescence:
     endpoint: Optional[str]
 
 
+# Sender.shutdown with the fabric writer: how long send workers still inside a fabric job get to
+# finish after the writer drained before the process fail-stops.
+_SENDER_FABRIC_WORKER_DRAIN_S = 60.0
+
+
 class Sender(SenderBase):
     # Time-to-live for orphaned RecvReqInfo entries (seconds).
     # In gen-first ADP broadcast, non-assigned DP ranks accumulate
@@ -843,6 +849,8 @@ class Sender(SenderBase):
     # long after the context side gave up on it (its request may wait in the generation queue
     # for minutes), so this outlives the stale-request-info TTL.
     _RETIRED_SESSION_TTL_S = 600.0
+    # Fabric batch writer (native/fabric_writer.py); None = transfer agent only.
+    _fabric = None
 
     def __init__(
         self,
@@ -929,6 +937,10 @@ class Sender(SenderBase):
         self._ownership_poison_lock = (
             threading.Lock() if retirement_watchdog is None else retirement_watchdog.lock
         )
+        # Copy-engine writes into peers' imported KV pools (None = transfer agent only).
+        self._fabric = fabric_writer.FabricWriter.create(agent, self._device_id)
+        # Idents of the send workers inside a fabric job, its wait or its transfer-agent fallback.
+        self._fabric_job_threads: Set[int] = set()
         self._num_threads = KV_TRANSFER_NUM_THREADS
         self._send_task_queues: List[queue.Queue] = [
             queue.Queue() for _ in range(self._num_threads)
@@ -1830,12 +1842,24 @@ class Sender(SenderBase):
         self,
         task: SendTaskBase,
         peer_rank: int,
-        request: TransferRequest | _TransferRequestGroup,
+        request: TransferRequest | _TransferRequestGroup | fabric_writer.FabricJob,
         on_submitted: Optional[Callable[[], None]] = None,
         *,
         agent_generation: Optional[int] = None,
         session: Optional["TxSession"] = None,
     ) -> tuple[bool, Optional[str]]:
+        if isinstance(request, fabric_writer.FabricJob):
+            # A failed fabric write re-enters this path with its transfer-agent request, so the
+            # retry takes the same admission, agent generation check, recovery fencing and bounce
+            # drain settlement as any write.
+            request.resubmit = lambda fallback: self._submit_transfer(
+                task,
+                peer_rank,
+                fallback,
+                agent_generation=agent_generation,
+                session=session,
+            )
+            return self._submit_fabric_job(task, peer_rank, request, on_submitted, session)
         requests = request.requests if isinstance(request, _TransferRequestGroup) else (request,)
         owned = self._owns_task(task)
         if not owned and getattr(self, "_recover_agent", None) is not None:
@@ -1977,6 +2001,80 @@ class Sender(SenderBase):
         if not task.retire_backend_done_physical_operation(peer_rank):
             return False, "quiescence deadline expired before backend completion"
         return True, None
+
+    def _submit_fabric_job(
+        self,
+        task: SendTaskBase,
+        peer_rank: int,
+        job: fabric_writer.FabricJob,
+        on_submitted: Optional[Callable[[], None]],
+        session: Optional["TxSession"],
+    ) -> tuple[bool, Optional[str]]:
+        """Run a fabric job (built only for tasks without physical ownership) to completion.
+
+        The job takes the same session admission and in-flight reservation as a transfer-agent
+        write and holds them until its copies and any retry end, so a cancellation never sees its
+        pages as free while a copy may still land in them.
+        """
+        threads = self._fabric_job_threads
+        ident = threading.get_ident()
+        # Register before the shutdown check: shutdown sets the flag before it waits for the
+        # registered threads, so this job is either refused here or drained by shutdown.
+        threads.add(ident)
+        try:
+            try:
+                if self._shutdown_requested:
+                    raise _TransferNotSubmittedError("NIXL transfer admission is closed")
+                with session.lock if session is not None else nullcontext():
+                    if session is not None and (
+                        getattr(session, "_closed", False) is True
+                        or getattr(session, "_routed_cancelled", False) is True
+                    ):
+                        raise _TransferNotSubmittedError(
+                            "NIXL transfer session is closed or fenced"
+                        )
+                    _admit_kv_write_locked(session, task, peer_rank)
+                    with task.lock:
+                        task._native_inflight += 1
+            except BaseException:
+                self._fabric.discard(job)
+                raise
+            try:
+                status = self._fabric.submit(job)
+                if on_submitted is not None:
+                    with disagg_diagnostics.suppress_diagnostic_errors():
+                        on_submitted()
+                try:
+                    completed = status.wait()
+                except (_DestinationDrainUnproven, _TransferNotSubmittedError):
+                    raise
+                except Exception as error:
+                    if job.fallback_started:
+                        # The transfer-agent retry may have posted a write: not a rejection.
+                        raise
+                    # Only a quiesced job retries through the transfer agent, so no copy is in
+                    # flight.
+                    raise _TransferNotSubmittedError(
+                        "NIXL fabric retry rejected before backend submission"
+                    ) from error
+                detail = None if completed else status.last_status_str()
+                if not completed and status.unquiesced:
+                    # Without physical ownership a failed result lets both sides release the
+                    # request's pages while a copy may still land in them: stop instead.
+                    fabric_writer.fail_stop(
+                        f"unquiesced write for request {getattr(task, '_unique_rid', '?')}: {detail}"
+                    )
+                return completed, detail
+            except _TransferNotSubmittedError:
+                # No copy and no retry write is in flight, so the peer may be settled.
+                with session.lock if session is not None else nullcontext():
+                    _withdraw_kv_write_locked(session, task, peer_rank)
+                raise
+            finally:
+                with task.lock:
+                    task._native_inflight -= 1
+        finally:
+            threads.discard(ident)
 
     def _process_task_queue(self, thread_idx: int):
         device_id = self._device_id
@@ -2181,6 +2279,30 @@ class Sender(SenderBase):
             )
         return requests[0] if len(requests) == 1 else _TransferRequestGroup(tuple(requests))
 
+    def _build_kv_request(self, write_meta: WriteMeta, owned: bool):
+        """The KV write as a fabric job when eligible, else the transfer-agent request.
+
+        Fabric writes serve only device-to-device writes of tasks without physical ownership
+        enforcement; every other write keeps the transfer agent.
+        """
+
+        def make_agent_request():
+            return Sender._make_agent_request(write_meta, device_id=self._device_id)
+
+        if (
+            self._fabric is not None
+            and not owned
+            and len(write_meta.transfer_groups) <= 1
+            and all(
+                group.src_memory_type == "VRAM" and group.dst_memory_type == "VRAM"
+                for group in write_meta.transfer_groups
+            )
+        ):
+            job = self._fabric.prepare(write_meta, make_agent_request)
+            if job is not None:
+                return job
+        return make_agent_request()
+
     @nvtx_range("_deliver_kv_to_agent")
     def _deliver_kv_to_agent(self, write_meta: WriteMeta):
         assert write_meta.src_ptrs.size == write_meta.dst_ptrs.size == write_meta.sizes.size, (
@@ -2271,7 +2393,7 @@ class Sender(SenderBase):
             submission_callback = emit_submitted
         if write_meta.src_ptrs.size > 0:
             try:
-                request = Sender._make_agent_request(write_meta, device_id=self._device_id)
+                request = self._build_kv_request(write_meta, owned)
             except Exception as e:
                 # Report the failure instead of letting it escape: without a result the receiver
                 # waits until its transfer timeout. Nothing was submitted yet.
@@ -2335,6 +2457,9 @@ class Sender(SenderBase):
                     logger.error(detail)
                     error = RuntimeError(detail)
                     task.fail(error)
+                    if self._fabric is not None:
+                        # The peer may be gone: stop pinning its KV pool now rather than once idle.
+                        self._fabric.unmap_peer(write_meta.peer_name, "had a write fail")
             except _DestinationDrainUnproven as error:
                 logger.error(
                     f"KV write for {write_meta.unique_rid} still lacks bounce drain evidence: {error}"
@@ -2995,6 +3120,10 @@ class Sender(SenderBase):
                 getattr(self, "_peer_refresh_enabled", False)
                 or getattr(self, "_recover_agent", None) is not None
             )
+            if self._fabric is not None:
+                # The fabric mapping is independent of the transfer-agent descriptor, which may load
+                # later (deferred refresh) or already be current.
+                self._fabric.add_peer(agent_name, ri.fabric_export)
             peer_supports_bounce = getattr(self._agent, "peer_supports_bounce", None)
             bounce_peer = (
                 getattr(self._agent, "bounce_enabled", False) is True
@@ -3555,6 +3684,31 @@ class Sender(SenderBase):
             q.put(None)
         for t in self._worker_threads:
             t.join(timeout=5)
+        if self._fabric is not None:
+            self._fabric.shutdown()
+            # A worker still inside a fabric job at the join above may, once the writer drained,
+            # fall back to the transfer agent: such a worker must finish before the agents are
+            # invalidated and the registrations released, and one that does not fail-stops. Any
+            # other live worker (one blocked in an ordinary transfer-agent write) is left
+            # behind, as without the writer.
+            fabric_threads = self._fabric_job_threads
+
+            def in_fabric_job(t: threading.Thread) -> bool:
+                return t.is_alive() and t.ident in fabric_threads
+
+            deadline = time.monotonic() + _SENDER_FABRIC_WORKER_DRAIN_S
+            while any(in_fabric_job(t) for t in self._worker_threads):
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    break
+                for t in self._worker_threads:
+                    if in_fabric_job(t):
+                        t.join(timeout=min(left, 0.05))
+            stuck = [t.name for t in self._worker_threads if in_fabric_job(t)]
+            if stuck:
+                fabric_writer.fail_stop(
+                    f"sender workers {stuck} still in a fabric job after the fabric writer drained"
+                )
 
         # Snapshot under lock as defense in depth.
         with self._loaded_remote_agents_lock:
@@ -4459,6 +4613,9 @@ class KVRecvTask(_LogicalTask):
 
 
 class Receiver(ReceiverBase):
+    # Set once this rank's KV pool fabric export is attached to its RankInfo (or not wanted).
+    _fabric_export_done = True
+
     def __init__(
         self,
         peer_registrar: PeerRegistrar,
@@ -4498,9 +4655,22 @@ class Receiver(ReceiverBase):
         self._ownership_admission_lock = threading.Lock()
         self._recovery_sender: Optional[weakref.ReferenceType[Sender]] = None
         self._ownership_poisoned: Optional[Exception] = None
+        self._fabric_export_lock = threading.Lock()
+        self._fabric_export_done = not fabric_writer.fabric_write_enabled()
 
         self._start_listener()
         logger.info(f"Receiver init with endpoint: {self._messenger.endpoint}")
+
+    def _ensure_fabric_export(self) -> None:
+        """Attach the KV pool fabric export to this rank's info before it first registers."""
+        if self._fabric_export_done:
+            return
+        with self._fabric_export_lock:
+            if self._fabric_export_done:
+                return
+            rank_info = self._registrar.self_rank_info
+            rank_info.fabric_export = fabric_writer.export_rank_pools(rank_info)
+            self._fabric_export_done = True
 
     @property
     def endpoint(self):
@@ -4986,6 +5156,7 @@ class Receiver(ReceiverBase):
                 self._incompatible_peers[info_endpoint] = msg
                 raise PeerIncompatibleError(msg) from e
 
+            self._ensure_fabric_export()
             while True:
                 # Agent recovery replaces the local descriptor and clears this cache under
                 # _sessions_lock; a registration that raced it is sent again.
@@ -6509,6 +6680,7 @@ class TransferWorker:
             self._aux_buffer.meta if self._aux_buffer is not None else None,
         )
         self._rank_info.context_first_ownership = config.context_first_ownership
+        fabric_writer.note_worker_init()
         self._setup_peer_infrastructure(kvm)
         self._setup_transfer_engine()
         if self._retirement_watchdog is not None:
@@ -6992,6 +7164,28 @@ class TransferWorker:
     def page_table(self):
         assert self._rank_info is not None
         return self._rank_info.page_table
+
+    def set_scatter_order_stream(self, stream_handle: int) -> bool:
+        """Order the transfer-agent bounce receive scatters on ``stream_handle`` (a cudaStream_t).
+
+        Only meaningful with the C++ transfer-agent bounce active; otherwise a no-op that returns
+        False. The scatter then runs between the model forwards enqueued on that stream instead of
+        concurrently with them.
+        """
+        agent = self._agent
+        if (
+            agent is None
+            or self._config.agent_buffer_size_mb <= 0
+            or not getattr(agent, "bounce_enabled", False)
+        ):
+            return False
+        armed = bool(agent.set_scatter_order_stream(int(stream_handle)))
+        logger.info(
+            f"TransferWorker: bounce receive scatters "
+            f"{'ordered on the execution stream' if armed else 'stay on private copy streams'} "
+            f"(agent={agent.name})"
+        )
+        return armed
 
     def prepare_shutdown(self) -> None:
         """Stop listeners and transfers, refusing active owners; retain registrations."""

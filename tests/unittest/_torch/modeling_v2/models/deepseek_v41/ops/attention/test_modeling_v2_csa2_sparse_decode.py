@@ -589,8 +589,7 @@ def test_staged_context_keeps_the_native_backend_under_a_provider_override(monke
     import importlib
 
     staged = importlib.import_module(
-        "tensorrt_llm._torch.modeling_v2.models.deepseek_v41."
-        "flash_nvfp4__sm_103__tep8_moe_tp4_ep2.ops.attention.csa2_staged_context"
+        "tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_staged_context"
     )
     monkeypatch.setenv("TRTLLM_CSA2_COMPUTE_BACKEND", "prims_ts")
     monkeypatch.setattr(staged, "_BACKENDS", {})
