@@ -13,10 +13,6 @@ Weight layout contract:
     ``weight`` has shape ``[28672, 5376]`` (``[2 * I_DIM, K_DIM]``), row-major stacked
     ``[gate; up]`` where ``gate = weight[:14336]`` and ``up = weight[14336:]`` — identical
     to ``GatedMLP.gate_up_proj.weight`` in ``components/mlp.py``.
-
-Measured on OCI-HSG GB200 (1200W TDP steady-state, M=37757, 3 interleaved rounds):
-    7.928 ms (1,468.2 TF/s, 1,200 MHz SM, 0.798 J/TF, -1,142.2 ms/req across 2,450 calls,
-    parity_pass=True vs FP32 oracle and stock QuACK).
 """
 
 import torch
@@ -24,7 +20,6 @@ import torch.nn.functional as F
 
 from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
 from tensorrt_llm._utils import get_sm_version
-from tensorrt_llm.logger import logger
 
 from ....catalog.gemm.gate_up_swiglu_quack import (
     gate_up_swiglu_quack_available,
@@ -1187,7 +1182,6 @@ if _CUTE_DSL_AVAILABLE and cute is not None and dsl_user_op is not None:
 
 
 _compiled = {}
-_ffn_swiglu_cute_failed_devices: set[int] = set()
 # grid.z = num_m_clusters * num_n_tiles = ceil(M / 512) * 56 must stay <= 65535 (CUDA limit).
 _MAX_ROWS_PER_LAUNCH = (65535 // 56) * 512  # 599,040
 
@@ -1202,14 +1196,7 @@ def _is_sm100_device(device: torch.device | None = None) -> bool:
 
 def ffn_swiglu_cute_available(device: torch.device | None = None) -> bool:
     """Return True when the SM100 CuTe-DSL FFN Gate+Up+SwiGLU kernel can run."""
-    if not (_CUTE_DSL_AVAILABLE and _is_sm100_device(device)):
-        return False
-    dev_idx = (
-        device.index
-        if device is not None and device.index is not None
-        else torch.cuda.current_device()
-    )
-    return dev_idx not in _ffn_swiglu_cute_failed_devices
+    return bool(_CUTE_DSL_AVAILABLE and _is_sm100_device(device))
 
 
 def ffn_swiglu_cute_shape_ok(weight_shape: tuple[int, ...], in_features: int) -> bool:
@@ -1276,12 +1263,7 @@ def _fallback_gate_up_swiglu(x: torch.Tensor, weight: torch.Tensor) -> torch.Ten
         and weight.dtype == torch.bfloat16
         and gate_up_swiglu_quack_shape_ok(x.shape[1], weight.shape[0] // 2)
     ):
-        try:
-            return gate_up_swiglu_quack_bf16(x, weight)
-        except torch.cuda.OutOfMemoryError:
-            raise
-        except Exception as exc:
-            logger.warning(f"QuACK gemm_act fallback failed. Using unfused BF16 SwiGLU: {exc}")
+        return gate_up_swiglu_quack_bf16(x, weight)
     gate, up = F.linear(x, weight).chunk(2, dim=-1)
     return F.silu(gate) * up
 
@@ -1294,7 +1276,6 @@ def _fallback_gate_up_swiglu(x: torch.Tensor, weight: torch.Tensor) -> torch.Ten
 )
 def ffn_swiglu_cute(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     """Opaque custom op for H3 BF16 FFN Gate+Up+SwiGLU (``torch.compile(fullgraph=True)``-safe)."""
-    global _ffn_swiglu_cute_failed
     if x.ndim != 2 or weight.ndim != 2 or weight.shape[1] != x.shape[1] or weight.shape[0] % 2:
         raise ValueError(
             "Expected 2D x [M, K] and weight [2I, K], got "
@@ -1311,23 +1292,11 @@ def ffn_swiglu_cute(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
         and weight.shape == (N_DIM, K_DIM)
         and x.shape[1] == K_DIM
     ):
-        dev_idx = x.device.index if x.device.index is not None else torch.cuda.current_device()
-        try:
-            _get_compiled(x.device)
-        except torch.cuda.OutOfMemoryError:
-            raise
-        except Exception as exc:
-            _ffn_swiglu_cute_failed_devices.add(dev_idx)
-            logger.warning(
-                f"CuTe-DSL FFN Gate+Up+SwiGLU compile failed on cuda:{dev_idx}; "
-                f"falling back to QuACK/unfused BF16 SwiGLU: {exc}"
-            )
-        else:
-            x_c = _ensure_aligned_contiguous(x)
-            w_c = _ensure_aligned_contiguous(weight)
-            out = torch.empty((x_c.shape[0], I_DIM), dtype=x_c.dtype, device=x_c.device)
-            run(x_c, w_c, out)
-            return out
+        x_c = _ensure_aligned_contiguous(x)
+        w_c = _ensure_aligned_contiguous(weight)
+        out = torch.empty((x_c.shape[0], I_DIM), dtype=x_c.dtype, device=x_c.device)
+        run(x_c, w_c, out)
+        return out
     return _fallback_gate_up_swiglu(x, weight)
 
 

@@ -20,6 +20,20 @@ from tensorrt_llm.serve.chat_utils import parse_chat_message_content_part
 pytestmark = pytest.mark.cpu_only
 
 
+@pytest.mark.parametrize(
+    "media, error",
+    [
+        (ImageMediaIO(format="pil"), "Invalid image data"),
+        (AudioMediaIO(), "Invalid audio data"),
+    ],
+)
+def test_invalid_uploaded_media_has_sanitized_error(
+    media: ImageMediaIO | AudioMediaIO, error: str
+) -> None:
+    with pytest.raises(ValueError, match=f"^{error}$"):
+        media.load_bytes(b"not valid media")
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "media_cls, mime",
