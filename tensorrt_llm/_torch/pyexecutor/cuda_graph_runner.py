@@ -1805,7 +1805,7 @@ class CUDAGraphRunner:
                 and key.ragged_verify_bucket is None and not key.use_lora_graph)
 
     def prepare_multistep_chain(self, inputs, outputs, refresh, tensors,
-                                followups: int):
+                                followups: int, history_rows: tuple[int, ...]):
         """Prepare a bounded chain for the last replay without launching additional work."""
         from ..speculative.dspark_decode_graph import DSparkDecodeGraph
 
@@ -1815,7 +1815,8 @@ class CUDAGraphRunner:
                 or key in self._step_input_prologue_keys
                 or key in self._prologue_copiers):
             return None
-        signature = (key, followups, *(tensor.data_ptr() for tensor in tensors))
+        signature = (key, followups, history_rows, *(tensor.data_ptr()
+                                                     for tensor in tensors))
         if signature != self._multistep_chain_signature:
             self._close_multistep_chain()
             self._multistep_chain_signature = signature
