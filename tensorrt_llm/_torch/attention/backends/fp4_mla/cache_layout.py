@@ -17,8 +17,8 @@ from typing import TYPE_CHECKING, Any, Callable, Iterable, List, Optional
 
 import torch
 
-from tensorrt_llm._torch.disaggregation.resource.page import MapperKind, RoleLayout
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import Role
+from tensorrt_llm._torch.pyexecutor.kv_cache.kv_layout import NHD, by_head, derived, ring
 from tensorrt_llm._torch.pyexecutor.resource_manager import DataType
 from tensorrt_llm._utils import (
     TensorWrapper,
@@ -82,18 +82,6 @@ class Fp4MlaCacheLayout:
     creates the layout before the manager's base class is constructed, because
     that construction already runs the hooks.
     """
-
-    # Transfer layout of the MLA roles. FP4 and FP8-fallback latent pages are
-    # written token-major by the FP4 MLA kernels, and every TP rank holds the
-    # same single-head latent state, including its HP ring.
-    DISAGG_ROLE_MAPPER_KINDS: dict[DataRole, MapperKind] = {
-        Role.KEY: MapperKind.NHD,
-        Role.KEY_BLOCK_SCALE: MapperKind.NHD,
-        Role.MLA_HP_TAIL: MapperKind.REPLICATED,
-    }
-    # V scales and packed V derive from K and K scales; the generation worker
-    # rebuilds them locally in rebuild_disagg_imported_cache.
-    DISAGG_IGNORED_ROLES: frozenset[DataRole] = frozenset((Role.MLA_V_SCALE, Role.MLA_V_PACKED))
 
     def __init__(self, manager: "KVCacheManagerV2") -> None:
         # Weak: the manager owns its layout, so the pair is not a reference
@@ -335,6 +323,7 @@ class Fp4MlaCacheLayout:
                     BufferConfig(
                         role=Role.MLA_V_SCALE,
                         size=self._v_scale_bytes_per_page(),
+                        mapping=derived(),
                     )
                 )
             if self.mla_v_head_dim is not None:
@@ -342,6 +331,7 @@ class Fp4MlaCacheLayout:
                     BufferConfig(
                         role=Role.MLA_V_PACKED,
                         size=self._v_packed_bytes_per_page(),
+                        mapping=derived(),
                     )
                 )
             result[local_layer] = buffers
@@ -377,6 +367,7 @@ class Fp4MlaCacheLayout:
                             role=Role.KEY,
                             size=self._fp8_mla_bytes_per_token(local_layer)
                             * self._manager.tokens_per_block,
+                            mapping=by_head(order=NHD, total_heads=1),
                         )
                     ],
                     # A distinct, non-evicting lifecycle gives FP8 pages their
@@ -421,6 +412,7 @@ class Fp4MlaCacheLayout:
                         BufferConfig(
                             role=Role.MLA_HP_TAIL,
                             size=self._hp_bytes_per_page(local_layer),
+                            mapping=ring(self._fp4_mla_hp_pool_size, dtype="bf16"),
                         )
                     ],
                     sliding_window_size=self._fp4_mla_hp_pool_size,
@@ -1024,24 +1016,6 @@ class Fp4MlaCacheLayout:
                 * self._manager.head_dim_per_layer[self._fp4_mla_compact_to_local[0]],
             ),
         ).permute(1, 0, 2, 3)
-
-    def _fp4_mla_disagg_role_layouts(self) -> dict[DataRole, RoleLayout]:
-        """Declare the HP role as a ring of BF16 latent tokens.
-
-        A token at global position ``p`` sits in ring slot ``p % ring_size``,
-        and the ring size depends on the worker's speculative rewind, so a
-        context and a generation worker usually size it differently.
-        """
-        head_dims = {
-            int(self._manager.head_dim_per_layer[local_layer])
-            for local_layer in self._fp4_mla_compact_to_local
-        }
-        if len(head_dims) != 1:
-            raise ValueError(
-                f"FP4 MLA HP ring needs one head dimension across layers, got {sorted(head_dims)}."
-            )
-        slot_bytes = head_dims.pop() * torch.empty((), dtype=torch.bfloat16).element_size()
-        return {Role.MLA_HP_TAIL: RoleLayout(ring_slot_bytes=slot_bytes)}
 
     def rebuild_disagg_imported_cache(self, requests: Iterable["LlmRequest"]) -> None:
         """Rebuild the derived V sidecars of requests whose prompt KV was imported."""

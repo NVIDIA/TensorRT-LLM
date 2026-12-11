@@ -13,15 +13,8 @@ import os
 
 from tensorrt_llm._torch.disaggregation.base.agent import use_pure_python_transfer_agent
 from tensorrt_llm._torch.disaggregation.native.rank_info import RankInfo
-from tensorrt_llm._torch.disaggregation.resource.kv_extractor import build_page_table_from_manager
-from tensorrt_llm._torch.disaggregation.resource.page import (
-    AttentionLayerGroup,
-    CacheKind,
-    KVCachePageTable,
-    MapperKind,
-)
-from tensorrt_llm._torch.disaggregation.resource.utils import get_layer_byte_ranges
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2, Role
+from tensorrt_llm._torch.pyexecutor.kv_cache.kv_layout import KVLayout, expand_buffer
 from tensorrt_llm._torch.pyexecutor.resource_manager import CacheTypeCpp
 from tensorrt_llm.bindings import DataType
 from tensorrt_llm.llmapi.llm_args import CacheTransceiverConfig
@@ -30,11 +23,11 @@ from tensorrt_llm.mapping import Mapping
 _KV_ROLES = frozenset({str(Role.KEY), str(Role.VALUE)})
 
 
-def _ordinary_kv_layout(page_table: KVCachePageTable) -> dict[int, tuple[int, int | None, int]]:
-    """Describe complete HND K/V layers, rejecting unqualified storage roles.
+def _ordinary_kv_layout(kv_layout: KVLayout) -> dict[int, tuple[int, int | None, int]]:
+    """Describe complete head-sharded K/V layers, rejecting unqualified storage roles.
 
     Args:
-        page_table: Manager-declared physical pools and logical transfer views.
+        kv_layout: The rank's self-declared pool layout.
 
     Returns:
         Global layer IDs mapped to head count, window size and bytes per K/V buffer.
@@ -42,52 +35,43 @@ def _ordinary_kv_layout(page_table: KVCachePageTable) -> dict[int, tuple[int, in
     Raises:
         ValueError: A layer lacks an ordinary, complete, nonempty K/V view.
     """
-    if page_table.tokens_per_block <= 0 or not page_table.layer_groups:
+    if kv_layout is None or kv_layout.tokens_per_block <= 0 or not kv_layout.layer_groups:
         raise ValueError("context-first retirement requires nonempty paged K/V storage")
     layout: dict[int, tuple[int, int | None, int]] = {}
-    for group in page_table.layer_groups:
-        if (
-            not isinstance(group, AttentionLayerGroup)
-            or group.kind != CacheKind.PAGED
-            or group.kv_head_num_per_rank <= 0
-            or not group.pool_views
-        ):
+    for group in kv_layout.layer_groups:
+        if group.is_state or not group.pool_indices:
             raise ValueError("context-first retirement requires ordinary attention K/V")
-        global_ids = {layer.local_layer_id: layer.global_layer_id for layer in group.local_layers}
-        if len(global_ids) != len(group.local_layers):
-            raise ValueError("context-first retirement requires unique local layers")
+        group_layers = set(group.global_layer_ids)
+        if len(group_layers) != len(group.global_layer_ids):
+            raise ValueError("context-first retirement requires unique global layers")
         covered: set[int] = set()
-        for view in group.pool_views:
+        for pool in kv_layout.pools_of(group.layer_group_id):
+            shared = [b for b in pool.buffers if b.shared]
+            # The ordinary profile is a full, sharded K/V pair per layer: no
+            # replicated, ring, opaque or per-layer-extra roles.
             if (
-                view.pool_role != _KV_ROLES
-                or view.mapper_kind != MapperKind.INDEXED
-                or view.section_bytes is not None
-                or view.bytes_per_head is not None
+                {b.name for b in shared} != _KV_ROLES
+                or len({b.layer for b in shared} - group_layers)
+                or any(b.opaque or b.ring_slots is not None or b.dup_factor != 1 for b in shared)
             ):
-                raise ValueError("context-first retirement requires full HND KEY+VALUE views")
-            starts, _ = get_layer_byte_ranges(view)
-            for local_id in starts:
-                entries = view.buffer_entries[view.buffer_entries["local_layer_id"] == local_id]
-                if (
-                    local_id not in global_ids
-                    or local_id in covered
-                    or len(entries) != 2
-                    or int(entries[0]["size"]) <= 0
-                    or entries[0]["size"] != entries[1]["size"]
-                ):
+                raise ValueError("context-first retirement requires full sharded KEY+VALUE views")
+            for layer_id in {b.layer for b in shared}:
+                if layer_id in covered:
+                    raise ValueError("context-first retirement requires unique global layers")
+                bufs = [b for b in shared if b.layer == layer_id]
+                sizes = sorted(sum(s.count * s.elem_bytes for s in b.spans) for b in bufs)
+                units = {len({unit for unit, _, _, _ in expand_buffer(b) or ()}) for b in bufs}
+                if len(bufs) != 2 or len(units) != 1 or sizes[0] <= 0 or sizes[0] != sizes[1]:
                     raise ValueError(
                         "context-first retirement requires one complete K/V pair per layer"
                     )
-                global_id = global_ids[local_id]
-                if global_id in layout:
-                    raise ValueError("context-first retirement requires unique global layers")
-                layout[global_id] = (
-                    group.kv_head_num_per_rank,
+                layout[layer_id] = (
+                    next(iter(units)),
                     group.sliding_window_size,
-                    int(entries[0]["size"]),
+                    sizes[0],
                 )
-                covered.add(local_id)
-        if covered != set(global_ids):
+                covered.add(layer_id)
+        if covered != group_layers:
             raise ValueError("context-first retirement requires all local layers to be transferred")
     if not layout:
         raise ValueError("context-first retirement requires nonempty K/V layers")
@@ -114,7 +98,10 @@ def supports_context_first_bf16(
         and manager.dtype == DataType.BF16
         and manager.kv_cache_type == CacheTypeCpp.SELF
         and manager.mixed_precision_low_dtype is None
-        and not manager.get_disagg_ignored_roles()
+        and not any(
+            getattr(m, "local_only", False) or getattr(m, "derived", False)
+            for m in (getattr(manager, "_buffer_mappings", None) or {}).values()
+        )
         and not mapping.enable_attention_dp
         and mapping.tp_size in (1, 2)
         and mapping.pp_size == mapping.cp_size == mapping.dp_size == 1
@@ -138,7 +125,7 @@ def supports_context_first_bf16(
     ):
         return False
     try:
-        layout = _ordinary_kv_layout(build_page_table_from_manager(manager))
+        layout = _ordinary_kv_layout(manager.kv_layout())
     except ValueError:
         return False
     return all(window is None or window >= manager.max_seq_len for _, window, _ in layout.values())
@@ -169,16 +156,16 @@ def validate_context_first_peer(local: RankInfo, peer: RankInfo) -> None:
             or attention.is_mla
             or attention.element_bytes != 2
             or attention.kv_heads_per_rank <= 0
-            or info.page_table is None
+            or info.kv_layout is None
         ):
             raise ValueError("context-first retirement requires non-ADP TP1/TP2 ordinary K/V peers")
     if local.tp_size != peer.tp_size or local.attention != peer.attention:
         raise ValueError("context-first retirement requires symmetric TP and K/V geometry")
-    assert local.page_table is not None and peer.page_table is not None
-    local_layout = _ordinary_kv_layout(local.page_table)
-    peer_layout = _ordinary_kv_layout(peer.page_table)
+    assert local.kv_layout is not None and peer.kv_layout is not None
+    local_layout = _ordinary_kv_layout(local.kv_layout)
+    peer_layout = _ordinary_kv_layout(peer.kv_layout)
     if (
-        local.page_table.tokens_per_block != peer.page_table.tokens_per_block
+        local.kv_layout.tokens_per_block != peer.kv_layout.tokens_per_block
         or local_layout != peer_layout
     ):
         raise ValueError("context-first retirement requires matching complete K/V layers")

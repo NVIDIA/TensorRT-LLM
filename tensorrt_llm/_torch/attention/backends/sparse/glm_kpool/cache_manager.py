@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import sys
 from collections.abc import Sequence
-from dataclasses import replace
 
 import torch
 
@@ -44,19 +43,19 @@ from tensorrt_llm._torch.pyexecutor.config_utils import (
     unwrap_glm5_next_text_config,
 )
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import Role
+from tensorrt_llm._torch.pyexecutor.kv_cache.kv_layout import BufferConfig, replicated
 from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import MambaHybridCacheManagerV2
 from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.common import (
     MambaAcceptanceBatch,
     _host_slots_to_device,
 )
-from tensorrt_llm._torch.pyexecutor.kv_cache.page_table import PageTableSpec
 from tensorrt_llm._torch.pyexecutor.kv_cache.regions import RegionProvider
 from tensorrt_llm._torch.pyexecutor.resource_manager import CacheTypeCpp, get_pp_layers
 from tensorrt_llm._torch.virtual_memory import RestoreMode
 from tensorrt_llm.llmapi.llm_args import KvCacheConfig
 from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
-from tensorrt_llm.runtime.kv_cache_manager_v2 import BufferConfig, DataRole
+from tensorrt_llm.runtime.kv_cache_manager_v2 import DataRole
 
 from .params import glm_kpool_cache_row_dim
 
@@ -250,24 +249,6 @@ class Glm5NextCacheManager(MambaHybridCacheManagerV2):
         if self._kda_replay_region is not None:
             buffers += self._kda_replay_region.shared_buffers(global_layer_id)
         return buffers
-
-    @override
-    def page_table_spec(self) -> PageTableSpec:
-        """The KDA replay caches are generation-local and never move."""
-        spec = super().page_table_spec()
-        if self._kda_replay_region is None:
-            return spec
-        return replace(
-            spec,
-            untransferred_roles=spec.untransferred_roles | self._kda_replay_region.roles,
-        )
-
-    @override
-    def get_disagg_ignored_roles(self) -> frozenset[DataRole]:
-        roles = super().get_disagg_ignored_roles()
-        if self._kda_replay_region is not None:
-            roles |= self._kda_replay_region.roles
-        return roles
 
     @override
     def _setup_model_state(self) -> None:
@@ -585,6 +566,7 @@ class Glm5NextCacheManager(MambaHybridCacheManagerV2):
                         self.layer_offsets[layer_id], Role.INDEX_KEY
                     )
                     * tokens_per_block,
+                    mapping=replicated(),
                 )
             ]
             for layer_id in self.sparse_layer_ids

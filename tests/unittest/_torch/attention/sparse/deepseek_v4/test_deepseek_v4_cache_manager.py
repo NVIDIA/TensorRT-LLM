@@ -34,11 +34,6 @@ from tensorrt_llm._torch.attention.backends.sparse.deepseek_v4.params import (
 from tensorrt_llm._torch.attention.backends.sparse.offload import SparseOffloadPaddingRegion
 from tensorrt_llm._torch.disaggregation.native.peer import PeerRegistrar
 from tensorrt_llm._torch.disaggregation.native.rank_info import RankInfo
-from tensorrt_llm._torch.disaggregation.resource.kv_extractor import (
-    KVRegionExtractorV1,
-    build_page_table_from_manager,
-)
-from tensorrt_llm._torch.disaggregation.resource.page import MapperKind
 from tensorrt_llm._torch.kv_cache_compression.quantization_for_cold_page.nvfp4_quantization import (
     Nvfp4ColdPageQuantizationCompression,
 )
@@ -1792,11 +1787,7 @@ def test_sparse_offload_initializes_host_history_and_gpu_arena(
     )
     try:
         assert manager.get_host_backed_pool_groups()
-        page_table = build_page_table_from_manager(manager)
-        assert {pool.memory_type for group in page_table.pool_groups for pool in group.pools} == {
-            "DRAM",
-            "VRAM",
-        }
+        assert {pool.memory_type for pool in manager.kv_layout().pools} == {"DRAM", "VRAM"}
         assert set(manager.get_sparse_offload_descriptors()) == {0}
         assert set(manager._sparse_arena_buffers) == {0}
         data, scales = manager._sparse_arena_buffers[0]
@@ -3349,22 +3340,17 @@ class TestDeepseekV4CacheManager:
         )
 
         try:
-            page_table = build_page_table_from_manager(cache_manager)
-            saw_pool_view = False
-            for layer_group in page_table.layer_groups:
-                for pool_view in layer_group.pool_views:
-                    saw_pool_view = True
-                    # All DSv4 pools publish per-layer buffer_entries (INDEXED);
-                    # the FLAT layout is reserved for the DSA (DeepSeek v3.2)
-                    # indexer K cache pool.
-                    assert pool_view.mapper_kind == MapperKind.INDEXED
-                    # pool_role carries the manager-native role-name strings,
-                    # which are all DSv4 attention-type names like
-                    # "deepseek_v4_swa", "deepseek_v4_compress", etc.
-                    assert pool_view.pool_role
-                    for role_name in pool_view.pool_role:
-                        assert role_name.startswith("deepseek_v4_"), role_name
-            assert saw_pool_view
+            # All DSv4 pools publish per-layer buffer_entries (INDEXED);
+            # the FLAT layout is reserved for the DSA (DeepSeek v3.2)
+            # indexer K cache pool.
+            mappings = cache_manager._buffer_mappings
+            assert mappings
+            for (_layer_id, name), mapping in mappings.items():
+                assert mapping.declared_kind == "indexed"
+                # buffer names carry the manager-native role-name strings,
+                # which are all DSv4 attention-type names like
+                # "deepseek_v4_swa", "deepseek_v4_compress", etc.
+                assert name.startswith("deepseek_v4_"), name
         finally:
             cache_manager.shutdown()
 
@@ -3392,13 +3378,11 @@ class TestDeepseekV4CacheManager:
         try:
             ctx_rank_info = RankInfo.from_kv_cache_manager("ctx", ctx_cache_manager, 0)
             gen_rank_info = RankInfo.from_kv_cache_manager("gen", gen_cache_manager, 0)
-            registrar = PeerRegistrar(gen_rank_info, KVRegionExtractorV1(gen_cache_manager))
+            registrar = PeerRegistrar(gen_rank_info)
             registrar.register("ctx", 0, ctx_rank_info)
 
-            pool_mapping = registrar.get_pool_mapping(ctx_rank_info)
-            assert pool_mapping
-            for self_pool_key, peer_pool_key in pool_mapping.items():
-                registrar.get_kv_map(ctx_rank_info, self_pool_key, peer_pool_key)
+            pool_mappers = registrar.get_unified_pool_mappers(ctx_rank_info)
+            assert pool_mappers
         finally:
             ctx_cache_manager.shutdown()
             gen_cache_manager.shutdown()

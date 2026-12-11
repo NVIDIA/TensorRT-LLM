@@ -171,8 +171,7 @@ def test_receiver_rank_info_exchange(key):
     with (
         patch(f"{_TRANSFER_MODULE}.ZMQMessenger", return_value=messenger),
         patch(f"{_TRANSFER_MODULE}.RankInfo.from_bytes", return_value=sender_info),
-        patch(f"{_TRANSFER_MODULE}.MambaPolicy.validate_peer_compatible"),
-        patch(f"{_TRANSFER_MODULE}.AttentionPolicy.validate_peer_compatible"),
+        patch(f"{_TRANSFER_MODULE}.validate_unified_peer"),
     ):
         assert receiver._get_sender_info(Mock()) is sender_info
 
@@ -477,7 +476,7 @@ def test_receive_start_failure_preserves_collectives_and_ownership(
         tc._ever_had_recv_session = True
         tc._recv_sessions, tc._recv_reqs = {}, {}
         tc._wait_reqs, tc._send_sessions = {}, {}
-        tc._page_table = None
+        tc._kv_layout = None
         tc._request_kv_bytes = Mock(return_value=0)
         rank_requests = {
             rid: SimpleNamespace(
@@ -846,7 +845,7 @@ def test_sync_rank_info_admission_rejects_all_ranks_before_publication(rejected_
         fetches = Mock()
         fetches.session.wait_complete.return_value = WaitResult.COMPLETED
         tc._open_peer_source = Mock(return_value=fetches)
-        tc._page_table = None
+        tc._kv_layout = None
         tc._request_kv_bytes = Mock(return_value=8)
         tc._need_aux_transfer = Mock(return_value=False)
         tc._assert_disagg_history_declared = Mock()

@@ -20,10 +20,9 @@ from typing import List, Sequence
 import numpy as np
 
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
+from tensorrt_llm._torch.pyexecutor.kv_cache.kv_layout import LayerGroupLayout
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
 from tensorrt_llm.runtime.kv_cache_manager_v2 import ReusePolicy
-
-from .page import AttentionLayerGroup
 
 
 class CacheReuseAdapter(ABC):
@@ -44,7 +43,7 @@ class CacheReuseAdapter(ABC):
     def get_cached_token_count_per_layer_group(
         self,
         req: LlmRequest,
-        layer_groups: Sequence[AttentionLayerGroup],
+        layer_groups: Sequence[LayerGroupLayout],
     ) -> List[int]:
         """Per-layer-group cached prefix in tokens (block-aligned).
 
@@ -61,14 +60,14 @@ class CacheReuseAdapter(ABC):
         self,
         req: LlmRequest,
         group_idx: int,
-        lg: AttentionLayerGroup,
+        lg: LayerGroupLayout,
     ) -> np.ndarray:
         """Per-layer-group block identifiers for *req* (dtype ``int64``).
 
         Returned values are **primary memory-pool slot indices**, not raw block IDs:
-        ``KVRegionExtractorV1.extract`` and downstream transfer code do
-        ``base_ptr + slot_idx * slot_bytes`` and require the value to be a current
-        primary-pool offset. V2 reports these pool slot indices directly.
+        downstream transfer code does ``base_ptr + slot_idx * slot_bytes`` and
+        requires the value to be a current primary-pool offset. V2 reports these
+        pool slot indices directly.
         """
 
     @abstractmethod
@@ -76,7 +75,7 @@ class CacheReuseAdapter(ABC):
         self,
         req: LlmRequest,
         group_idx: int,
-        lg: AttentionLayerGroup,
+        lg: LayerGroupLayout,
     ) -> np.ndarray:
         """Positional block table for *req* (dtype ``int64``, beam 0).
 
@@ -122,7 +121,7 @@ class _CacheReuseAdapterV2(CacheReuseAdapter):
     def get_cached_token_count_per_layer_group(
         self,
         req: LlmRequest,
-        layer_groups: Sequence[AttentionLayerGroup],
+        layer_groups: Sequence[LayerGroupLayout],
     ) -> List[int]:
         """Skip only groups actually restored by admission and normal resume.
 

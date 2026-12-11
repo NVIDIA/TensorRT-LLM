@@ -73,7 +73,6 @@ from tensorrt_llm._torch.disaggregation.resource.cache_reuse import (
     CacheReuseAdapter,
     create_cache_reuse_adapter,
 )
-from tensorrt_llm._torch.disaggregation.resource.utils import get_pool_view_slot_bytes
 from tensorrt_llm._torch.distributed.communicator import Distributed
 from tensorrt_llm._torch.pyexecutor import hang_detector
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
@@ -335,17 +334,17 @@ def _select_lifecycle_ownership(
     return fp4, context_first, communicator
 
 
-def _chunk_bytes_by_kind(page_table, chunk: Chunk) -> Tuple[int, int]:
+def _chunk_bytes_by_kind(kv_layout, chunk: Chunk) -> Tuple[int, int]:
     """This rank's (paged, STATE) KV bytes in a chunk, as the mappers move them.
 
-    Per view, the valid block count (one slot for STATE) times the view's transferable slot
-    region. The sum is expected_write_bytes: verified-reuse admission compares the sender's
-    attested bytes against it. The pair also feeds kv_cache_size. So count the bytes the
-    mappers move, never physical slot bytes: a coalesced pool carries one view per role class
-    (summing slot_bytes per view would double count the slot) and ignored-role buffers occupy
-    slot offsets no view transfers.
+    Per pool view, the valid block count (one slot for STATE) times the view's transferable
+    (shared) slot bytes. The sum is expected_write_bytes: verified-reuse admission compares
+    the sender's attested bytes against it. The pair also feeds kv_cache_size. So count the
+    bytes the mappers move, never physical slot bytes: a coalesced pool carries one view per
+    role class (summing slot_bytes per view would double count the slot) and local-only
+    buffers occupy slot offsets no peer receives.
     """
-    if page_table is None:
+    if kv_layout is None:
         return 0, 0
     paged_bytes = state_bytes = 0
     for lg_id, block_ids in enumerate(chunk.block_ids_per_layer_groups):
@@ -354,13 +353,11 @@ def _chunk_bytes_by_kind(page_table, chunk: Chunk) -> Tuple[int, int]:
         n = int((block_ids >= 0).sum())
         if n == 0:
             continue
-        lg = page_table.layer_groups[lg_id]
-        for pool_idx, pv in enumerate(lg.pool_views):
-            if (lg_id, pool_idx) in chunk.excluded_pool_views:
+        for pool in kv_layout.pools_of(lg_id):
+            if (lg_id, pool.pool_idx) in chunk.excluded_pool_views:
                 continue
-            # The view's byte regions within one slot (all of its layers).
-            view_bytes = get_pool_view_slot_bytes(pv)
-            if lg.kind == CacheKind.STATE:
+            view_bytes = pool.shared_bytes
+            if pool.is_state:
                 # STATE: one slot per request; the transfer covers each
                 # view region once regardless of the block count.
                 state_bytes += view_bytes
@@ -605,7 +602,7 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         self._recv_reqs = {}
         self._cancelled_receive_fences: dict[int, dict[int, _CancelledReceiveFence]] = {}
         self._wait_reqs = {}
-        self._page_table = self._transfer_worker.page_table
+        self._kv_layout = self._transfer_worker.kv_layout
         try:
             self._enable_pipelined_transfer = self._resolve_pipelined_transfer(
                 cache_transceiver_config
@@ -983,8 +980,8 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         """
         adapter = self._reuse_adapter
         tpb = adapter.tokens_per_block
-        assert self._page_table is not None
-        layer_groups = self._page_table.layer_groups
+        assert self._kv_layout is not None
+        layer_groups = self._kv_layout.layer_groups
         remote_tail_start = getattr(req, "py_csa2_remote_tail_start", None)
         transfer_len = remote_tail_start if remote_tail_start is not None else req.prompt_len
         prompt_blocks = (transfer_len + tpb - 1) // tpb
@@ -994,7 +991,7 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
             exclude = getattr(self._kv_cache_manager, "remote_tail_excluded_pool_views", None)
             if exclude is None:
                 raise ValueError("remote-tail replay requires a CSA2 cache manager")
-            excluded_pool_views = exclude(self._page_table, remote_tail_split)
+            excluded_pool_views = exclude(self._kv_layout, remote_tail_split)
 
         is_gen_only = req.is_generation_only_request
         cached_per_lg = (
@@ -1005,10 +1002,10 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
 
         empty = np.array([], dtype=np.int64)
         groups = []
-        kinds = [lg.kind for lg in layer_groups]
+        kinds = [CacheKind.STATE if lg.is_state else CacheKind.PAGED for lg in layer_groups]
         for idx, lg in enumerate(layer_groups):
-            if lg.kind == CacheKind.STATE:
-                slot = self._get_mamba_slot_for_request(req) if lg.pool_views else None
+            if lg.is_state:
+                slot = self._get_mamba_slot_for_request(req) if lg.pool_indices else None
                 group = np.array([slot], dtype=np.int64) if slot is not None else empty
             else:
                 # Block lists carry beam 0 only (beam-search attention reads
@@ -1885,8 +1882,8 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         whole = self._describe_local(req)
         all_block_ids = whole.block_ids_per_layer_groups
         chunk_block_ids = []
-        assert self._page_table is not None
-        for lg, block_ids in zip(self._page_table.layer_groups, all_block_ids):
+        assert self._kv_layout is not None
+        for lg, block_ids in zip(self._kv_layout.layer_groups, all_block_ids):
             window_size = getattr(lg, "sliding_window_size", None)
             if window_size is not None and window_size < req.prompt_len:
                 # SWA pages can leave the active window between chunks. Defer
@@ -1998,7 +1995,7 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         settlement_outcome = None
         try:
             extent = self._create_cache_extent(req)
-            paged_bytes, state_bytes = _chunk_bytes_by_kind(self._page_table, extent.local)
+            paged_bytes, state_bytes = _chunk_bytes_by_kind(self._kv_layout, extent.local)
             fetches = self._open_peer_source(req)
             if disagg_diagnostics.DISAGG_TRANSFER_DIAGNOSTICS_ENABLED:
                 with disagg_diagnostics.suppress_diagnostic_errors():
@@ -2224,7 +2221,7 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
     def _start_async_receive(self, req: LlmRequest) -> None:
         rid = get_unique_rid(req)
         extent = self._create_cache_extent(req)
-        paged_bytes, state_bytes = _chunk_bytes_by_kind(self._page_table, extent.local)
+        paged_bytes, state_bytes = _chunk_bytes_by_kind(self._kv_layout, extent.local)
         req.py_kv_cache_xfer_bytes = self._request_kv_bytes(req, paged_bytes, state_bytes)
         fetches = self._open_peer_source(req)
         # Claimed to be transferring only once there is something to transfer: a builder that

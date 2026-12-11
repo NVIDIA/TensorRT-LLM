@@ -1702,32 +1702,43 @@ def test_kv_payload_snapshot_is_shared_and_survives_same_peer_redispatch(
         dp_rank=0,
         device_id=0,
     )
-    extractor = Mock()
-    # The write descriptor groups its fragments by the memory type of each side's pool.
-    extractor.page_table = SimpleNamespace(
-        tokens_per_block=1,
-        layer_groups=[
-            SimpleNamespace(
-                kind=CacheKind.PAGED, pool_group_idx=0, pool_views=[SimpleNamespace(pool_idx=0)]
-            )
-        ],
-        pool_groups=[SimpleNamespace(pools=[SimpleNamespace(memory_type="VRAM")])],
-    )
     regions = SimpleNamespace(
         src=SimpleNamespace(
             memory=SimpleNamespace(ptrs=np.array([0x1000, 0x2000]), bytes_per_region=0x100)
         ),
         dst=SimpleNamespace(memory=SimpleNamespace(ptrs=np.array([0x3000, 0x4000]))),
     )
+    # The write descriptor groups its fragments by the memory type of each side's pool.
+    src_pool = SimpleNamespace(
+        layer_group_id=0,
+        pool_idx=0,
+        is_state=False,
+        base_address=0,
+        slot_stride_bytes=1,
+        memory_type="VRAM",
+    )
+    dst_pool = SimpleNamespace(
+        layer_group_id=0,
+        pool_idx=0,
+        base_address=0,
+        slot_stride_bytes=1,
+        memory_type="VRAM",
+    )
+    mapper = SimpleNamespace(
+        is_ring=False,
+        map_slots=Mock(return_value=[regions]),
+        map=Mock(return_value=regions),
+    )
     sender._registrar = SimpleNamespace(
-        self_rank_info=SimpleNamespace(instance_name="ctx", instance_rank=0, cp_size=1),
+        self_rank_info=SimpleNamespace(
+            instance_name="ctx",
+            instance_rank=0,
+            cp_size=1,
+            kv_layout=SimpleNamespace(tokens_per_block=1),
+        ),
         get_peer_rank_info=Mock(return_value=peer_info),
         get_peer_overlap=Mock(return_value=SimpleNamespace(ranks=[peer_rank])),
-        self_extractor=extractor,
-        peer_extractor=Mock(return_value=extractor),
-        get_pool_mapping=Mock(return_value={(0, 0): (0, 0)}),
-        should_send_pool=Mock(return_value=True),
-        get_kv_map=Mock(return_value=SimpleNamespace(map=Mock(return_value=regions))),
+        get_unified_pool_mappers=Mock(return_value=[(src_pool, dst_pool, mapper)]),
     )
     sizes = Mock(size=2)
     sizes.sum.return_value = 0x180
@@ -3508,7 +3519,7 @@ def test_sync_recovery_failure_retires_after_delayed_aux_result(
     gen._recv_sessions.clear()
     gen._recv_reqs.clear()
     gen._pending_rank_info_admissions = None
-    gen._page_table = None
+    gen._kv_layout = None
     gen._create_cache_extent = Mock(return_value=SimpleNamespace(local=_sole_piece()))
     request.is_child = request.is_context_only_request = False
     request.is_generation_only_request = True
@@ -3723,7 +3734,7 @@ def _drive_sync_receive_of(
     transceiver._recv_sessions = {}
     transceiver._recv_reqs = {}
     transceiver._pending_rank_info_admissions = None
-    transceiver._page_table = None
+    transceiver._kv_layout = None
     transceiver._validate_bridge_req = lambda req, synchronous=False: True
     transceiver._create_cache_extent = lambda req: SimpleNamespace(local=None)
     transceiver._open_peer_source = lambda req: SimpleNamespace(
@@ -4986,7 +4997,7 @@ def test_fp4_mla_bridge_roots_send_and_receive_requests_before_admission() -> No
     receiver._recv_sessions = {}
     receiver._recv_reqs = {}
     receiver._kv_size_rank_factor = 1
-    receiver._page_table = None
+    receiver._kv_layout = None
     receiver._mapping = SimpleNamespace(cp_size=1)
 
     recv_tasks = []
@@ -5417,8 +5428,7 @@ def test_registration_raced_by_agent_recovery_publishes_the_new_descriptor(monke
     monkeypatch.setattr(transfer_mod, "ZMQMessenger", Mock(return_value=messenger))
     monkeypatch.setattr(transfer_mod.RankInfo, "from_bytes", Mock(return_value=sender_info))
     monkeypatch.setattr(transfer_mod, "validate_protocol_version", Mock())
-    monkeypatch.setattr(transfer_mod.MambaPolicy, "validate_peer_compatible", Mock())
-    monkeypatch.setattr(transfer_mod.AttentionPolicy, "validate_peer_compatible", Mock())
+    monkeypatch.setattr(transfer_mod, "validate_unified_peer", Mock())
     params = DisaggregatedParams(ctx_info_endpoint="ctx-info")
 
     assert receiver._get_sender_info(params) is sender_info

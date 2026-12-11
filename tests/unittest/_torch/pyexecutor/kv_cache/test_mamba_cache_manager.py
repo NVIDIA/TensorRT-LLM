@@ -42,14 +42,6 @@ from tensorrt_llm._torch.attention.backends.sparse.qsa.indexer import (
     QSASpeculativeRecord,
 )
 from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
-from tensorrt_llm._torch.disaggregation.resource.kv_extractor import build_page_table_from_manager
-from tensorrt_llm._torch.disaggregation.resource.page import (
-    MAMBA_CONV_ROLE,
-    MAMBA_SSM_ROLE,
-    AttentionLayerGroup,
-    MambaLayerGroup,
-    MapperKind,
-)
 from tensorrt_llm._torch.disaggregation.transceiver import KvCacheTransceiverV2
 from tensorrt_llm._torch.kimi_k3_cache_policy import KIMI_K3_FP8_KV_LAYERS_ENV
 from tensorrt_llm._torch.model_config import KVCacheLayerSpec as ModelKVCacheLayerSpec
@@ -217,6 +209,26 @@ from tensorrt_llm.runtime.kv_cache_manager_v2 import (
 )
 from tensorrt_llm.runtime.kv_cache_manager_v2 import KVCacheManager as RuntimeKVCacheManager
 from tensorrt_llm.sampling_params import SamplingParams
+
+
+def _untransferred_buffer_names(mgr) -> set:
+    """Buffer names the manager's KV layout holds back from disaggregated transfer."""
+    return {buf.name for pool in mgr.kv_layout().pools for buf in pool.buffers if not buf.shared}
+
+
+def _transferred_layer_groups(mgr) -> set:
+    """Layer-group ids whose pools export at least one shared buffer for transfer."""
+    return {
+        pool.layer_group_id
+        for pool in mgr.kv_layout().pools
+        if any(buf.shared for buf in pool.buffers)
+    }
+
+
+def _declared_mapper_kinds(mgr) -> dict:
+    """Role name -> declared mapping kind for buffers with an explicit mapping."""
+    return {name: m.declared_kind for (_lid, name), m in mgr._buffer_mappings.items()}
+
 
 skip_no_cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 
@@ -1756,7 +1768,7 @@ def test_v2_disagg_slice_skips_state_index_on_mamba_free_pp_rank():
     transceiver = object.__new__(KvCacheTransceiverV2)
     transceiver._kv_cache_manager = manager
     transceiver._reuse_adapter = SimpleNamespace(tokens_per_block=32)
-    transceiver._page_table = SimpleNamespace(layer_groups=[])
+    transceiver._kv_layout = SimpleNamespace(layer_groups=[])
     request = _make_v2_prompt_request(123, [])
 
     chunk = transceiver._create_chunk(request)
@@ -1783,8 +1795,6 @@ def test_v2_disagg_gen_init_without_local_mamba_layers_keeps_complete_blocks():
 
 
 def test_v2_disagg_slice_reads_state_index_without_refreshing_batch_mask():
-    from tensorrt_llm._torch.disaggregation.resource.page import CacheKind
-
     manager = object.__new__(MambaHybridCacheManagerV2)
     manager.kv_connector_manager = None
     manager.is_estimating_kv_cache = False
@@ -1794,11 +1804,11 @@ def test_v2_disagg_slice_reads_state_index_without_refreshing_batch_mask():
         side_effect=AssertionError("state-index lookup must not refresh the dummy mask")
     )
     # Provide a mamba layer group so _create_chunk places the slot ID
-    mamba_lg = SimpleNamespace(kind=CacheKind.STATE, pool_views=[object()])
+    mamba_lg = SimpleNamespace(is_state=True, pool_indices=[0])
     transceiver = object.__new__(KvCacheTransceiverV2)
     transceiver._kv_cache_manager = manager
     transceiver._reuse_adapter = SimpleNamespace(tokens_per_block=32)
-    transceiver._page_table = SimpleNamespace(layer_groups=[mamba_lg])
+    transceiver._kv_layout = SimpleNamespace(layer_groups=[mamba_lg])
     request = _make_v2_prompt_request(123, [])
 
     chunk = transceiver._create_chunk(request)
@@ -3164,92 +3174,6 @@ def _fp4_mla_hybrid_with_fp8_fallback(
     return mgr
 
 
-def test_v2_hybrid_fp4_disagg_role_mapping_covers_mla_and_ssm_roles(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    mgr = _fp4_mla_hybrid_with_fp8_fallback(monkeypatch)
-
-    kinds = mgr.get_disagg_role_mapper_kinds()
-
-    # SSM state keeps the INDEXED Role.ALL fallback and convolution state its
-    # SECTIONED reshard, while the MLA roles take the FP4 MLA layout per role.
-    assert kinds[Role.ALL] == MapperKind.INDEXED
-    assert MambaRole.SSM_STATE not in kinds
-    assert kinds[MambaRole.CONV_STATE] == MapperKind.SECTIONED
-    assert kinds[Role.KEY] == MapperKind.NHD
-    assert kinds[Role.KEY_BLOCK_SCALE] == MapperKind.NHD
-    assert kinds[Role.MLA_HP_TAIL] == MapperKind.REPLICATED
-    # INDEXED stays the whole-manager fallback only, as the page-table
-    # builder requires.
-    assert [role for role, kind in kinds.items() if kind == MapperKind.INDEXED] == [Role.ALL]
-
-
-def test_v2_hybrid_without_fp4_mla_keeps_its_disagg_role_mapping() -> None:
-    mgr = object.__new__(MambaHybridCacheManagerV2)
-    mgr.kv_connector_manager = None
-    mgr.is_estimating_kv_cache = False
-    mgr._use_kda_replay_update = False
-    mgr.local_num_mamba_layers = 1
-
-    kinds = mgr.get_disagg_role_mapper_kinds()
-
-    assert kinds[Role.ALL] == MapperKind.INDEXED
-    assert Role.KEY not in kinds
-    assert Role.MLA_HP_TAIL not in kinds
-    assert mgr.get_disagg_ignored_roles() == frozenset()
-
-
-@pytest.mark.parametrize("kda_replay", [False, True])
-def test_v2_hybrid_fp4_disagg_ignores_derived_mla_and_kda_replay_roles(
-    monkeypatch: pytest.MonkeyPatch, kda_replay: bool
-) -> None:
-    mgr = _fp4_mla_hybrid_with_fp8_fallback(monkeypatch, KimiK3HybridCacheManager)
-    mgr._kda_replay_region = (
-        SimpleNamespace(roles=frozenset({DataRole("kda_conv_q")})) if kda_replay else None
-    )
-
-    ignored = mgr.get_disagg_ignored_roles()
-
-    # The generation worker rebuilds V scales and packed V from K and K
-    # scales, and seeds its KDA replay buffers from the transferred conv
-    # state; neither is transferred.
-    assert {Role.MLA_V_SCALE, Role.MLA_V_PACKED} <= ignored
-    assert (DataRole("kda_conv_q") in ignored) == kda_replay
-    assert ignored.isdisjoint(
-        {
-            Role.KEY,
-            Role.KEY_BLOCK_SCALE,
-            Role.MLA_HP_TAIL,
-            MambaRole.SSM_STATE,
-            MambaRole.CONV_STATE,
-        }
-    )
-
-
-def test_v2_hybrid_fp4_disagg_global_layer_ids_cover_every_layer(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    mgr = _fp4_mla_hybrid_with_fp8_fallback(monkeypatch)
-
-    ids = [mgr.get_disagg_global_layer_ids(group) for group in range(4)]
-
-    # SSM layers and MLA latent caches (FP4 and FP8 fallback) map to 2 * L,
-    # and the HP ring of FP4 layer 1 to 2 * 1 + 1.
-    assert ids == [[0, 4], [2], [6], [3]]
-    all_ids = [gid for group in ids for gid in group]
-    assert len(set(all_ids)) == len(all_ids)
-
-
-def test_v2_hybrid_fp4_disagg_global_layer_ids_reject_unknown_virtual_layer(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    mgr = _fp4_mla_hybrid_with_fp8_fallback(monkeypatch)
-    mgr.impl = SimpleNamespace(buffer_grouping=_stub_buffer_grouping([[5]]))
-
-    with pytest.raises(ValueError, match="Unknown hybrid attention layout layer 5"):
-        mgr.get_disagg_global_layer_ids(0)
-
-
 def _build_v2_hybrid_fp4_mla(
     monkeypatch: pytest.MonkeyPatch,
     *,
@@ -3314,33 +3238,33 @@ def test_v2_hybrid_fp4_disagg_page_table_covers_every_role(
     mgr = _build_v2_hybrid_fp4_mla(monkeypatch, is_disagg=True)
     try:
         assert has_fp4_mla_cache_layout(mgr)
-        page_table = build_page_table_from_manager(mgr)
+        layout = mgr.kv_layout()
 
-        state_groups = [lg for lg in page_table.layer_groups if isinstance(lg, MambaLayerGroup)]
-        paged_groups = [lg for lg in page_table.layer_groups if isinstance(lg, AttentionLayerGroup)]
+        state_groups = [g for g in layout.layer_groups if g.is_state]
+        paged_groups = [g for g in layout.layer_groups if not g.is_state]
         assert len(state_groups) == 1
         # The FP4 latent cache and the HP ring are distinct lifecycles.
         assert len(paged_groups) == 2
 
-        state_kinds = {
-            frozenset(view.pool_role): view.mapper_kind for view in state_groups[0].pool_views
-        }
-        assert state_kinds[MAMBA_SSM_ROLE] == MapperKind.INDEXED
-        assert state_kinds[MAMBA_CONV_ROLE] == MapperKind.SECTIONED
-        assert [ll.global_layer_id for ll in state_groups[0].local_layers] == [0]
+        kinds = _declared_mapper_kinds(mgr)
+        assert kinds.get(str(MambaRole.SSM_STATE), "indexed") == "indexed"
+        assert kinds[str(MambaRole.CONV_STATE)] == "sectioned"
+        assert state_groups[0].global_layer_ids == [0]
 
-        paged_roles = {}
-        for group in paged_groups:
-            for view in group.pool_views:
-                for role in view.pool_role:
-                    paged_roles[role] = view.mapper_kind
         # V scales are derived on the generation worker and never transferred.
-        assert paged_roles == {
-            str(Role.KEY): MapperKind.NHD,
-            str(Role.KEY_BLOCK_SCALE): MapperKind.NHD,
-            str(Role.MLA_HP_TAIL): MapperKind.REPLICATED,
+        assert {
+            name: kinds.get(name)
+            for name in (
+                str(Role.KEY),
+                str(Role.KEY_BLOCK_SCALE),
+                str(Role.MLA_HP_TAIL),
+            )
+        } == {
+            str(Role.KEY): "nhd",
+            str(Role.KEY_BLOCK_SCALE): "nhd",
+            str(Role.MLA_HP_TAIL): "replicated",
         }
-        paged_ids = sorted(ll.global_layer_id for lg in paged_groups for ll in lg.local_layers)
+        paged_ids = sorted(gid for g in paged_groups for gid in g.global_layer_ids)
         assert paged_ids == [2, 3]
     finally:
         mgr.shutdown()
@@ -3375,18 +3299,18 @@ def test_v2_hybrid_fp4_hosts_fp8_draft_layers_in_their_own_lifecycle(
         assert view.dtype == torch.float8_e4m3fn
         assert tuple(view.shape[1:]) == (1, 1, FP4_MLA_TOKENS_PER_BLOCK, 96)
 
-        page_table = build_page_table_from_manager(mgr)
+        layout = mgr.kv_layout()
         draft_groups = [
-            lg
-            for lg in page_table.layer_groups
-            if isinstance(lg, AttentionLayerGroup)
-            and [ll.global_layer_id for ll in lg.local_layers] == [4]
+            g for g in layout.layer_groups if not g.is_state and g.global_layer_ids == [4]
         ]
         # FP4 MLA transfer ids: draft layer 2 travels as 2 * 2.
         assert len(draft_groups) == 1
-        assert [view.pool_role for view in draft_groups[0].pool_views] == [
-            frozenset({str(Role.KEY)})
-        ]
+        assert {
+            buf.name
+            for pool in layout.pools_of(draft_groups[0].layer_group_id)
+            for buf in pool.buffers
+            if buf.shared
+        } == {str(Role.KEY)}
 
         # The warmup scrub reaches the draft pool as well as the target pools.
         view.view(torch.uint8).fill_(0x3C)
@@ -4933,9 +4857,9 @@ def test_v2_hybrid_mixed_precision_appends_high_group():
         assert isinstance(mgr.check_invalid_values_in_kv_cache(), bool)
         # Model layer L -> 2L, the mixed-precision high layer of layer L -> 2L + 1.
         ids = {
-            layer.local_layer_id: layer.global_layer_id
-            for group in build_page_table_from_manager(mgr).layer_groups
-            for layer in group.local_layers
+            local: gid
+            for group in mgr.kv_layout().layer_groups
+            for local, gid in zip(group.local_layer_ids, group.global_layer_ids)
         }
         assert ids == {0: 0, 1: 2, 2: 3}
     finally:
@@ -6264,11 +6188,11 @@ def test_v2_hybrid_swa_scratch_keeps_ssm_placeholder_rows():
 def test_v2_hybrid_disagg_page_table_preserves_lifecycle_indices():
     mgr = _build_v2_hybrid_with_mamba_layer(max_batch_size=4, num_mamba_layers=2)
     try:
-        page_table = build_page_table_from_manager(mgr)
+        layout = mgr.kv_layout()
 
-        assert len(page_table.layer_groups) == len(mgr.impl.layer_grouping)
-        assert isinstance(page_table.layer_groups[0], MambaLayerGroup)
-        assert isinstance(page_table.layer_groups[1], AttentionLayerGroup)
+        assert len(layout.layer_groups) == len(mgr.impl.layer_grouping)
+        assert layout.layer_groups[0].is_state
+        assert not layout.layer_groups[1].is_state
 
         requests = mgr.add_dummy_requests([123], token_nums=[64], is_gen=False)
         assert len(requests) == 1
@@ -6285,14 +6209,9 @@ def test_v2_hybrid_private_ssm_buffer_uses_buffer_group_lookups():
     """A request-private region on the Mamba layers splits each of them across two layer groups. The manager resolves
     the recurrent-state group through the SSM_STATE buffer, describes the private group by its own role, and leaves
     the private group, whose role the manager excludes, out of the disaggregated transfer."""
-    from tensorrt_llm._torch.disaggregation.native.mixers.ssm.peer import MambaPolicy
-
     private_role = DataRole("private_scratch")
 
     class PrivateBufferManager(NemotronHybridCacheManager):
-        def get_disagg_ignored_roles(self):
-            return super().get_disagg_ignored_roles() | {private_role}
-
         def _region_providers(self):
             return (*super()._region_providers(), self)
 
@@ -6347,11 +6266,12 @@ def test_v2_hybrid_private_ssm_buffer_uses_buffer_group_lookups():
         mgr._get_state_buffer(1, private_role, torch.uint8, [256])
         assert isinstance(mgr.check_invalid_values_in_kv_cache(), bool)
 
-        page_table = build_page_table_from_manager(mgr)
-        assert len(page_table.layer_groups) == len(mgr.impl.buffer_grouping)
-        assert not page_table.layer_groups[private].pool_views
-        assert not page_table.layer_groups[private].local_layers
-        assert MambaPolicy._find_mamba_layer_group(page_table) is page_table.layer_groups[required]
+        layout = mgr.kv_layout()
+        assert len(layout.layer_groups) == len(mgr.impl.buffer_grouping)
+        assert private not in _transferred_layer_groups(mgr)
+        assert str(private_role) in _untransferred_buffer_names(mgr)
+        assert not layout.layer_groups[private].local_layer_ids
+        assert layout.layer_groups[required].is_state
     finally:
         mgr.shutdown()
 
@@ -6363,16 +6283,16 @@ def test_v2_hybrid_disagg_page_table_uses_qwen3_next_conv_sections():
         conv_state_layout="q_k_v",
     )
     try:
-        page_table = build_page_table_from_manager(mgr)
-        mamba_group = page_table.layer_groups[0]
+        layout = mgr.kv_layout()
+        mamba_group = layout.layer_groups[0]
 
-        assert isinstance(mamba_group, MambaLayerGroup)
+        assert mamba_group.is_state
         d_conv_m1 = mgr.conv_state_shape[1]
         conv_elem_size = mgr.all_conv_states[0].element_size()
-        conv_view = next(pv for pv in mamba_group.pool_views if pv.pool_role == MAMBA_CONV_ROLE)
-        assert conv_view.section_bytes == [
+        conv_mapping = mgr._buffer_mappings[(0, str(MambaRole.CONV_STATE))]
+        assert conv_mapping.declared_section_bytes == tuple(
             dim * d_conv_m1 * conv_elem_size for dim in mgr.conv_section_dims
-        ]
+        )
         assert mgr.conv_section_dims == [8, 8, 32]
     finally:
         mgr.shutdown()
@@ -7521,9 +7441,10 @@ def test_v2_mamba2_replay_history_uses_private_kvcm_buffers():
         # PNAT and the active buffer share one 16-byte row per slot.
         assert layer_cache.prev_num_accepted_tokens.stride(0) == 4
         assert layer_cache.cache_buf_idx.stride(0) == 4
-        assert set(mgr._replay_region.layouts[0]) <= mgr.get_disagg_ignored_roles()
-        page_table = build_page_table_from_manager(mgr)
-        assert not page_table.layer_groups[replay_group].pool_views
+        assert {str(role) for role in mgr._replay_region.layouts[0]} <= _untransferred_buffer_names(
+            mgr
+        )
+        assert replay_group not in _transferred_layer_groups(mgr)
         # The history is the replay-state region on the recurrent layers: never handed off, its own layer group, and
         # the source of the fixed replay quota. The recurrent state stays in the layers' configs, outside any region.
         layout = mgr.region_layout
@@ -7661,7 +7582,7 @@ def test_v2_replay_buffers_can_share_the_recurrent_state_slot(monkeypatch, manag
         ) + _replay_layout_bytes(mgr._replay_region.layouts)
         state = mgr._speculative_state
         assert state.prev_num_accepted_tokens.shape[0] == mgr.all_ssm_states[0].shape[0]
-        assert set(layout) <= mgr.get_disagg_ignored_roles()
+        assert {str(role) for role in layout} <= _untransferred_buffer_names(mgr)
         assert mgr.cuda_replay_state_indices is mgr.cuda_state_indices
 
         for slot in range(state.prev_num_accepted_tokens.shape[0]):
@@ -9257,7 +9178,7 @@ def test_v2_kda_draft_records_replace_the_replay_caches(kda_replay_num_spec):
             "kda_state_tok",
         }
         # A KVCM state buffer of the SSM layers, kept out of disaggregated transfers like the other replay buffers.
-        assert DataRole("kda_state_tok") in mgr.get_disagg_ignored_roles()
+        assert "kda_state_tok" in _untransferred_buffer_names(mgr)
         assert len(mgr.kda_state_tok) == 2
         for layer_idx in range(2):
             layer_cache = mgr.mamba_layer_cache(layer_idx)
@@ -9565,10 +9486,9 @@ def test_v2_kda_replay_buffers_are_private_kvcm_buffers(manager_cls):
             assert layer_cache.prev_num_accepted_tokens.shape == (private_stats.total,)
             # The count shares a 16-byte row per replay slot.
             assert layer_cache.prev_num_accepted_tokens.stride(0) == 4
-        ignored = {str(role) for role in mgr.get_disagg_ignored_roles()}
+        ignored = _untransferred_buffer_names(mgr)
         assert set(layout) | {"prev_num_accepted_tokens"} <= ignored
-        page_table = build_page_table_from_manager(mgr)
-        assert not page_table.layer_groups[replay_group].pool_views
+        assert replay_group not in _transferred_layer_groups(mgr)
 
         mgr.add_dummy_requests([7], token_nums=[8], is_gen=False)
         kv_cache = mgr.kv_cache_map[7]
@@ -9815,9 +9735,7 @@ def test_v2_kda_worker_role_cache(monkeypatch, role, is_disagg, manager_cls):
             # A context server declares no replay buffers.
             assert mgr.replay_layer_group_id is None
             assert not mgr.kv_cache_manager_py_config.regions
-            assert not mgr.get_disagg_ignored_roles() & {
-                DataRole(name) for name in _KDA_REPLAY_FIELDS
-            }
+            assert not _untransferred_buffer_names(mgr) & set(_KDA_REPLAY_FIELDS)
             mgr.update_mamba_states(
                 SimpleNamespace(num_seqs=1, num_contexts=1),
                 torch.ones(1, device="cuda", dtype=torch.int32),
@@ -9838,9 +9756,8 @@ def test_v2_kda_asymmetric_context_generation_transfer(monkeypatch):
     """A context server without replay caches and a generation server with them, in a PRIVATE group of its own,
     describe the same transferable recurrent state, and the generation server seeds the replay caches at the request's
     replay slot from the conv state transferred into its state slot."""
-    from tensorrt_llm._torch.disaggregation.native.mixers.ssm.peer import MambaPolicy
     from tensorrt_llm._torch.disaggregation.native.rank_info import RankInfo
-    from tensorrt_llm._torch.disaggregation.resource.utils import get_pool_view_global_layer_ids
+    from tensorrt_llm._torch.disaggregation.native.universal_mapper import validate_unified_peer
 
     monkeypatch.setenv("TRTLLM_DISAGG_ROLE", "context")
     ctx = _build_kda_replay_manager(is_disagg=True)
@@ -9854,20 +9771,29 @@ def test_v2_kda_asymmetric_context_generation_transfer(monkeypatch):
         src_slot = ctx.get_state_indices([101])[0]
         dst_slot = gen.get_state_indices([101])[0]
         dst_replay_slot = gen.get_replay_state_indices([101])[0]
-        src_table = build_page_table_from_manager(ctx)
-        dst_table = build_page_table_from_manager(gen)
         src_rank = RankInfo.from_kv_cache_manager("ctx", ctx, device_id=0)
         dst_rank = RankInfo.from_kv_cache_manager("gen", gen, device_id=0)
-        MambaPolicy.validate_peer_compatible(src_rank, dst_rank, src_table, dst_table)
-        src_group = MambaPolicy._find_mamba_layer_group(src_table)
-        dst_group = MambaPolicy._find_mamba_layer_group(dst_table)
-        for group in (src_group, dst_group):
-            assert {pv.pool_role for pv in group.pool_views} == {MAMBA_CONV_ROLE, MAMBA_SSM_ROLE}
-        # A generation slot receives each view's bytes for every layer the view covers: the conv
-        # and temporal state, without the replay caches.
+        validate_unified_peer(src_rank.kv_layout, dst_rank.kv_layout)
+        src_group = next(g for g in src_rank.kv_layout.layer_groups if g.is_state)
+        dst_group = next(g for g in dst_rank.kv_layout.layer_groups if g.is_state)
+        for layout, group in (
+            (src_rank.kv_layout, src_group),
+            (dst_rank.kv_layout, dst_group),
+        ):
+            assert {
+                buf.name
+                for pool in layout.pools_of(group.layer_group_id)
+                for buf in pool.buffers
+                if buf.shared
+            } == {str(MambaRole.CONV_STATE), str(MambaRole.SSM_STATE)}
+        # A generation slot receives each shared buffer's bytes for every layer the group
+        # covers: the conv and temporal state, without the replay caches.
         assert sum(
-            len(get_pool_view_global_layer_ids(view, dst_group)) * view.bytes_per_layer
-            for view in dst_group.pool_views
+            span.count * span.elem_bytes
+            for pool in dst_rank.kv_layout.pools_of(dst_group.layer_group_id)
+            for buf in pool.buffers
+            if buf.shared
+            for span in buf.spans
         ) == sum(
             gen.mamba_layer_cache(i).conv[dst_slot].numel() * 2
             + gen.mamba_layer_cache(i).temporal[dst_slot].numel() * 4
@@ -10269,9 +10195,10 @@ def test_v2_gdn_replay_history_uses_private_kvcm_buffers(manager_cls):
         assert state.cache_buf_idx.stride(0) == 4
         assert mgr.use_gdn_cached_replay_all_layer_commit
         assert not mgr.use_gdn_flashinfer_ring_replay
-        assert set(mgr._replay_region.layouts[first]) <= mgr.get_disagg_ignored_roles()
-        page_table = build_page_table_from_manager(mgr)
-        assert not page_table.layer_groups[replay_group].pool_views
+        assert {
+            str(role) for role in mgr._replay_region.layouts[first]
+        } <= _untransferred_buffer_names(mgr)
+        assert replay_group not in _transferred_layer_groups(mgr)
 
         mgr.add_dummy_requests([7], token_nums=[8], is_gen=False)
         kv_cache = mgr.kv_cache_map[7]
@@ -10565,7 +10492,7 @@ def test_v2_gdn_ring_replay_buffers_share_the_recurrent_state_slot(monkeypatch, 
         assert set(mgr._replay_region.layouts[first]) == ring_roles | {DataRole("gdn_replay_meta")}
         # The rings are buffers of the recurrent layers' configs, which the manager keeps out of transfers.
         assert REPLAY_STATE_REGION not in mgr.region_layout
-        assert ring_roles <= mgr.get_disagg_ignored_roles()
+        assert {str(r) for r in ring_roles} <= _untransferred_buffer_names(mgr)
         for layer_id in mgr.mamba_pp_layers:
             local_layer = LayerId(mgr.layer_offsets[layer_id])
             ssm_roles = {
@@ -10591,7 +10518,9 @@ def test_v2_gdn_ring_replay_buffers_share_the_recurrent_state_slot(monkeypatch, 
         assert layer_cache.u_ring.shape == (num_slots, n_heads, ring_size, head_dim)
         assert layer_cache.g_ring.shape == (num_slots, n_heads, ring_size)
         assert layer_cache.old_x is None
-        assert set(mgr._replay_region.layouts[first]) <= mgr.get_disagg_ignored_roles()
+        assert {
+            str(role) for role in mgr._replay_region.layouts[first]
+        } <= _untransferred_buffer_names(mgr)
 
         for slot in range(num_slots):
             _fill_gdn_replay_slot(mgr, slot, accepted=13, active_buffer=1, value=float("nan"))
@@ -11205,10 +11134,9 @@ def test_v2_gdn_mtp_replay_is_selected_when_supported(
         assert layer_cache.old_dt.shape == (replay_slots, 16, 20)
         assert layer_cache.old_dt.dtype == torch.float32
         assert layer_cache.intermediate_conv_window.shape == (2, 4, mgr.all_conv_states[0].shape[1])
-        assert (
-            set(mgr._replay_region.layouts[mgr.mamba_pp_layers[0]])
-            <= mgr.get_disagg_ignored_roles()
-        )
+        assert {
+            str(role) for role in mgr._replay_region.layouts[mgr.mamba_pp_layers[0]]
+        } <= _untransferred_buffer_names(mgr)
         # A replay slot a generation request acquires for the first time is empty.
         state.prev_num_accepted_tokens.fill_(9)
         mgr.add_dummy_requests([5], token_nums=[8], is_gen=True, max_num_draft_tokens=3)
@@ -11342,11 +11270,10 @@ def test_v2_hybrid_mixed_precision_disagg_ids_of_a_recurrent_only_rank():
     )
     try:
         assert mgr.mixed_precision_high_layers == {}
-        page_table = build_page_table_from_manager(mgr)
         ids = {
-            layer.local_layer_id: layer.global_layer_id
-            for group in page_table.layer_groups
-            for layer in group.local_layers
+            local: gid
+            for group in mgr.kv_layout().layer_groups
+            for local, gid in zip(group.local_layer_ids, group.global_layer_ids)
         }
         assert ids == {0: 0, 1: 2}
     finally:
@@ -11386,7 +11313,6 @@ def test_v2_hybrid_mixed_precision_beside_private_mamba2_replay():
 
     The mixed-precision page tables and the disaggregated layer ids resolve groups per buffer.
     """
-    from tensorrt_llm._torch.disaggregation.resource.kv_extractor import _compute_global_layer_ids
 
     mgr = _build_v2_mamba2_replay_manager(
         dtype=DataType.HALF,
@@ -11413,10 +11339,11 @@ def test_v2_hybrid_mixed_precision_beside_private_mamba2_replay():
 
         # Model layer L -> 2L, the mixed-precision high layer of layer L -> 2L + 1. The PRIVATE
         # group names the recurrent layers it splits once each.
-        assert sorted(_compute_global_layer_ids(mgr, replay_group)) == [0, 2]
+        layout = mgr.kv_layout()
+        assert sorted(layout.layer_groups[replay_group].global_layer_ids) == [0, 2]
         ids = {}
-        for group, layer_ids in enumerate(mgr._layer_ids_by_group):
-            ids.update(zip(layer_ids, _compute_global_layer_ids(mgr, group)))
+        for group in layout.layer_groups:
+            ids.update(zip(group.local_layer_ids, group.global_layer_ids))
         assert ids == {0: 0, 1: 2, 2: 4, 3: 5}
     finally:
         mgr.shutdown()

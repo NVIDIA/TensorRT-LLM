@@ -176,42 +176,66 @@ def pool_group_descriptors(manager: KVCacheManagerV2) -> Sequence[PoolGroupDesc]
 
 def declared_global_layer_ids(manager: KVCacheManagerV2) -> dict[int, int] | None:
     """Internal-to-global layer ids, or ``None`` without the manager's declaration."""
-    getter = getattr(manager, "get_disagg_global_layer_ids", None)
+    getter = getattr(manager, "kv_layer_names", None)
     if getter is None:
         return None
-    table: dict[int, int] = {}
-    for layer_group, layer_ids in enumerate(manager.impl.layer_grouping):
-        ids = [int(value) for value in getter(layer_group)]
-        if len(ids) != len(layer_ids):
-            raise ValueError(
-                f"layer group {layer_group}: {len(ids)} declared global ids for {len(layer_ids)} layers"
-            )
-        table.update(zip((int(layer_id) for layer_id in layer_ids), ids))
-    return table
+    return {
+        int(layer_id): int(global_layer_id)
+        for layer_id, (global_layer_id, _model_layer) in dict(getter()).items()
+    }
 
 
-def disagg_declaration(manager: KVCacheManagerV2, name: str) -> dict[str, object]:
-    """Role-keyed layout declarations from the named manager getter."""
-    getter = getattr(manager, name, None)
-    if getter is None:
-        return {}
-    return {str(role): value for role, value in dict(getter()).items()}
+class _RoleGeometry(NamedTuple):
+    """The geometry a buffer's mapping declares: its section sizes or its
+    bytes per head, ``None`` where the mapping declares none."""
+
+    section_bytes: tuple[int, ...] | None = None
+    bytes_per_head: int | None = None
+
+
+# ``BufferMapping.declared_kind`` to the sharing-side mapper kind value
+# (``_layout.BufferMapper``).
+_MAPPER_KINDS = {
+    "indexed": 0,  # head-major K/V: a head range is one contiguous range per buffer
+    "replicated": 1,  # bytes identical on every TP rank
+    "nhd": 2,  # token-major [token, head, dim] K/V
+    "sectioned": 3,  # [Sec0|Sec1|...], each section sharded independently
+}
 
 
 def role_mapper_kinds(manager: KVCacheManagerV2) -> dict[str, object]:
-    """The manager's per-role disaggregation mapper declarations."""
-    return disagg_declaration(manager, "get_disagg_role_mapper_kinds")
+    """The manager's per-role mapper declarations, read off the ``mapping=``
+    its buffers declared at registration; empty where none did."""
+    out: dict[str, object] = {}
+    for (_layer_id, role), mapping in (getattr(manager, "_buffer_mappings", None) or {}).items():
+        kind = getattr(mapping, "declared_kind", None)
+        if kind is not None:
+            out[str(role)] = _MAPPER_KINDS[kind]
+    return out
 
 
 def role_layouts(manager: KVCacheManagerV2) -> dict[str, object]:
-    """The manager's per-role disaggregation layout declarations."""
-    return disagg_declaration(manager, "get_disagg_role_layouts")
+    """The manager's per-role geometry declarations: section sizes and bytes
+    per head its buffer mappings declared."""
+    out: dict[str, object] = {}
+    for (_layer_id, role), mapping in (getattr(manager, "_buffer_mappings", None) or {}).items():
+        geometry = _RoleGeometry(
+            section_bytes=getattr(mapping, "declared_section_bytes", None),
+            bytes_per_head=getattr(mapping, "declared_bytes_per_head", None),
+        )
+        if geometry != _RoleGeometry():
+            out[str(role)] = geometry
+    return out
 
 
 def ignored_roles(manager: KVCacheManagerV2) -> frozenset[str]:
-    """Roles omitted by the manager's disaggregation declaration."""
-    getter = getattr(manager, "get_disagg_ignored_roles", None)
-    return frozenset(str(role) for role in (getter() if getter else ()))
+    """Roles omitted by the manager's buffers' transfer declarations:
+    local-only buffers no peer moves and roles a receiver rebuilds."""
+    return frozenset(
+        str(role)
+        for (_layer_id, role), mapping in (getattr(manager, "_buffer_mappings", None) or {}).items()
+        if getattr(mapping, "local_only", False) or getattr(mapping, "derived", False)
+    )
 
 
 def layer_group_pool_indices(manager: KVCacheManagerV2) -> list[int]:
