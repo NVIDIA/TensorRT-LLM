@@ -967,8 +967,8 @@ def test_self_review_regressions_perf_metrics_redaction_and_logprobs() -> None:
     assert record is not None
     assert record["phases"]["server"]["timing_metrics"]["kv_cache_size"] == 0
 
-    # 2. Public-error policy replaces non-client/internal engine messages with stable
-    #    endpoint-free text while preserving actionable 4xx client-fault messages and logical fields.
+    # 2. Public-error policy replaces all remote engine messages with stable endpoint-free text
+    #    while preserving proto-allowlisted logical fields on non-fatal client faults.
     internal_err = errors_mod.error_info_to_exception(
         pb.common_pb2.ErrorInfo(
             code=pb.common_pb2.ERROR_CODE_INTERNAL,
@@ -987,13 +987,16 @@ def test_self_review_regressions_perf_metrics_redaction_and_logprobs() -> None:
     client_err = errors_mod.error_info_to_exception(
         pb.common_pb2.ErrorInfo(
             code=pb.common_pb2.ERROR_CODE_UNSUPPORTED,
-            message="sampling.top_k is not supported by this engine",
+            message="sampling.top_k is not supported on 10.20.30.40:50051",
             field="sampling.top_k",
         ),
         target="dns:///sampling:50051",
     )
     assert client_err.field == "sampling.top_k"
-    assert "sampling.top_k is not supported" in str(client_err)
+    assert client_err.engine_message == errors_mod.error_code_to_public_message(
+        pb.common_pb2.ERROR_CODE_UNSUPPORTED
+    )
+    assert "10.20.30.40" not in str(client_err)
 
     # 3. _format_token_logprob preserves topk rank ordering with sampled token fallback.
     formatted = facade_mod._format_token_logprob(

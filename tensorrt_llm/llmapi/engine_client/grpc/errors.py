@@ -3,12 +3,13 @@
 """Errors, HTTP status mappings, and lightweight result types for the trtllm.engine.v1 client.
 
 Public-error policy:
-- Actionable client-fault errors (4xx validation/capability rejections) keep their HTTP status,
-  machine-readable ``ErrorCode``, allowlisted logical ``field`` name, and actionable text (with
-  path-sensitive codes such as LoRA load / blob / handoff failures mapped to static safe messages).
-- Overload, disaggregated peer/KV-transfer, transport, protocol, and internal errors always emit
-  stable, endpoint-free public messages derived from structured error codes while logging full
-  raw diagnostics on the server side.
+- Remote engine ``ErrorInfo`` payloads never echo raw free-form engine text to external callers.
+  All remote error codes emit stable, endpoint-free public messages derived from structured
+  ``ErrorCode`` policies, optional proto-allowlisted logical ``field`` names (suppressed when
+  ``engine_fatal=True``), and log full raw diagnostics on the server side.
+- Synchronous client-side pre-submit rejections raise ``EngineValidationError`` (subclassing both
+  ``EngineRequestError`` / ``RequestError`` and ``ValueError``) with client-authored messages and
+  allowlisted logical fields.
 """
 
 from __future__ import annotations
@@ -16,9 +17,11 @@ from __future__ import annotations
 import copyreg
 import dataclasses
 import logging
+import re
 from http import HTTPStatus
 from typing import Literal
 
+from google.protobuf.descriptor import Descriptor, FieldDescriptor
 from google.protobuf.message import Message as ProtoMessage
 
 from tensorrt_llm.contracts.engine.v1 import bindings as pb
@@ -58,20 +61,76 @@ __all__ = [
 logger = logging.getLogger(__name__)
 
 
+def _collect_proto_field_paths(
+    descriptor: Descriptor,
+    *,
+    prefix: str = "",
+    seen: frozenset[str] = frozenset(),
+) -> frozenset[str]:
+    """Recursively collect every dotted logical field path defined on ``descriptor``."""
+    paths: set[str] = set()
+    next_seen = seen | {descriptor.full_name}
+    for field_desc in descriptor.fields:
+        path = f"{prefix}.{field_desc.name}" if prefix else field_desc.name
+        paths.add(path)
+        if (
+            field_desc.type == FieldDescriptor.TYPE_MESSAGE
+            and field_desc.message_type is not None
+            and field_desc.message_type.full_name not in next_seen
+        ):
+            paths.update(
+                _collect_proto_field_paths(
+                    field_desc.message_type,
+                    prefix=path,
+                    seen=next_seen,
+                )
+            )
+    return frozenset(paths)
+
+
+# Known logical field paths derived directly from trtllm.engine.v1.Request plus the exact
+# request-direction TypedExtension grammars documented in contracts/engine/v1/common.proto:
+# - ``mm.io.<modality>.<kwarg>`` (modality in image|video|audio, single identifier kwarg)
+# - ``mm.processor.<kwarg>`` (single identifier kwarg)
+# Bounded segment counts reject dotted internal DNS hostnames (both bare like
+# "internal.corp.example" and prefixed like "mm.io.internal.corp.example") without maintaining
+# hostname blacklists.
+_REMOTE_REQUEST_FIELD_PATHS: frozenset[str] = _collect_proto_field_paths(
+    pb.request_pb2.Request.DESCRIPTOR
+)
+_REMOTE_EXTENSION_FIELD_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"^mm\.io\.(?:image|video|audio)\.[A-Za-z_][A-Za-z0-9_]*$"),
+    re.compile(r"^mm\.processor\.[A-Za-z_][A-Za-z0-9_]*$"),
+)
+
+# Additional frontend-only logical field names raised by local pre-submit validation
+# (RequestMapper / GenerationExecutorGrpcProxy) for Python/API arguments that do not exist on
+# the wire trtllm.engine.v1.Request schema. Never admitted from untrusted remote ErrorInfo.
+_LOCAL_VALIDATION_FIELD_NAMES: frozenset[str] = _REMOTE_REQUEST_FIELD_PATHS | frozenset(
+    {
+        "apply_batched_logits_processor",
+        "exclude_input_from_output",
+        "prompt_adapter_request",
+        "prompt_embeds",
+        "thinking_token_budget",
+        "truncate_prompt_tokens",
+        "watermarking",
+    }
+)
+
+
 @dataclasses.dataclass(frozen=True, slots=True)
 class _ErrorCodePolicy:
     """Single-source policy entry for a ``trtllm.engine.v1.ErrorCode`` value.
 
-    Path/signature-sensitive 4xx codes (``LORA_CONFLICT``, ``LORA_LOAD_FAILED``,
-    ``BLOB_UNAVAILABLE``, ``HANDOFF_INVALID``) and all non-client-fault codes keep
-    ``echo_message=False`` so external callers receive stable, endpoint/path-free text
-    while complete raw diagnostics stay in server-side logs.
+    Remote ``ErrorInfo`` exceptions always emit ``public_message`` (never raw engine free text)
+    while logging complete raw diagnostics server-side. ``allow_field`` gates whether a
+    schema-allowlisted ``ErrorInfo.field`` may be attached when ``engine_fatal`` is False.
     """
 
     http_status: HTTPStatus
     category: PublicErrorCategory
     public_message: str
-    echo_message: bool = False
     allow_field: bool = False
 
 
@@ -88,21 +147,18 @@ _ERROR_CODE_POLICY: dict[int, _ErrorCodePolicy] = {
         HTTPStatus.BAD_REQUEST,
         PublicErrorCategory.CLIENT_FAULT,
         "Invalid request argument.",
-        echo_message=True,
         allow_field=True,
     ),
     pb.common_pb2.ERROR_CODE_UNSUPPORTED: _ErrorCodePolicy(
         HTTPStatus.BAD_REQUEST,
         PublicErrorCategory.CLIENT_FAULT,
         "Request feature or parameter is not supported by this engine.",
-        echo_message=True,
         allow_field=True,
     ),
     pb.common_pb2.ERROR_CODE_CONTEXT_TOO_LONG: _ErrorCodePolicy(
         HTTPStatus.BAD_REQUEST,
         PublicErrorCategory.CLIENT_FAULT,
         "Prompt exceeds the model's maximum context length.",
-        echo_message=True,
         allow_field=True,
     ),
     pb.common_pb2.ERROR_CODE_DUPLICATE_HANDLE: _DEFAULT_ERROR_POLICY,
@@ -121,7 +177,6 @@ _ERROR_CODE_POLICY: dict[int, _ErrorCodePolicy] = {
         HTTPStatus.BAD_REQUEST,
         PublicErrorCategory.CLIENT_FAULT,
         "Requested LoRA adapter is not loaded.",
-        echo_message=True,
         allow_field=True,
     ),
     pb.common_pb2.ERROR_CODE_LORA_CONFLICT: _ErrorCodePolicy(
@@ -163,7 +218,6 @@ _ERROR_CODE_POLICY: dict[int, _ErrorCodePolicy] = {
         HTTPStatus.BAD_REQUEST,
         PublicErrorCategory.CLIENT_FAULT,
         "Requested disaggregated phase is not supported by this engine.",
-        echo_message=True,
         allow_field=True,
     ),
     pb.common_pb2.ERROR_CODE_HANDOFF_INVALID: _ErrorCodePolicy(
@@ -176,14 +230,12 @@ _ERROR_CODE_POLICY: dict[int, _ErrorCodePolicy] = {
         HTTPStatus.BAD_REQUEST,
         PublicErrorCategory.CLIENT_FAULT,
         "Requested feature is not supported in disaggregated mode.",
-        echo_message=True,
         allow_field=True,
     ),
     pb.common_pb2.ERROR_CODE_ALREADY_EXISTS: _ErrorCodePolicy(
         HTTPStatus.CONFLICT,
         PublicErrorCategory.CLIENT_FAULT,
         "Disaggregated request id already exists.",
-        echo_message=True,
         allow_field=True,
     ),
     pb.common_pb2.ERROR_CODE_PEER_INCOMPATIBLE: _ErrorCodePolicy(
@@ -327,14 +379,21 @@ class EngineValidationError(EngineRequestError, ValueError):
         code: int = pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT,
         field: str | None = None,
     ) -> None:
-        safe_field = sanitize_logical_field_name(field)
+        safe_field = sanitize_logical_field_name(
+            field,
+            allowed_fields=_LOCAL_VALIDATION_FIELD_NAMES,
+            allowed_patterns=_REMOTE_EXTENSION_FIELD_PATTERNS,
+        )
+        safe_message = sanitize_public_client_message(
+            message,
+            fallback=error_code_to_public_message(code),
+        )
         super().__init__(
             code=code,
-            message=message,
+            message=safe_message,
             retry_scope=pb.common_pb2.RETRY_SCOPE_NONE,
             field=safe_field,
             engine_fatal=False,
-            http_status=error_code_to_http_status(code),
         )
 
 
@@ -355,10 +414,10 @@ def error_info_to_exception(
 ) -> EngineRequestError:
     """Convert common_pb2.ErrorInfo into an endpoint-free EngineRequestError.
 
-    Raw engine diagnostics for non-echoed error codes (overload, disaggregated peer/KV
-    transfer, transport, internal, and path-sensitive 4xx codes) and any dropped non-logical
-    ``field`` values are logged server-side while the returned exception carries a stable,
-    endpoint-free public message.
+    Never echoes raw free-form engine text to external callers: always emits the static
+    public message for ``code``, validates any exposed ``field`` against the known
+    ``trtllm.engine.v1.Request`` schema (suppressing ``field`` when ``engine_fatal=True``),
+    and logs the complete raw engine diagnostics on the server side.
     """
     code = int(getattr(error_info, "code", pb.common_pb2.ERROR_CODE_UNSPECIFIED))
     if code == pb.common_pb2.ERROR_CODE_UNSPECIFIED:
@@ -392,21 +451,26 @@ def error_info_to_exception(
     )
 
     policy = _error_code_policy(code)
-    if raw_field_name is not None and policy.allow_field:
-        field_name = sanitize_logical_field_name(raw_field_name)
+    if raw_field_name is not None and policy.allow_field and not engine_fatal:
+        field_name = sanitize_logical_field_name(
+            raw_field_name,
+            allowed_fields=_REMOTE_REQUEST_FIELD_PATHS,
+            allowed_patterns=_REMOTE_EXTENSION_FIELD_PATTERNS,
+        )
     else:
         field_name = None
 
-    echo_message = policy.echo_message and not engine_fatal
-    if echo_message:
-        public_msg = sanitize_public_client_message(raw_msg, fallback=policy.public_message)
-    else:
-        public_msg = policy.public_message
+    public_msg = policy.public_message
 
-    # Preserve complete raw diagnostics in server-side logs whenever the engine message
-    # or field is withheld, or when the error is non-client-fault / fatal.
+    # Preserve complete raw diagnostics in server-side logs whenever raw text or a dropped
+    # field was withheld, or for non-client-fault / fatal engine errors.
     field_dropped = raw_field_name is not None and field_name is None
-    if not echo_message or field_dropped or engine_fatal:
+    if (
+        raw_msg
+        or field_dropped
+        or engine_fatal
+        or policy.category != PublicErrorCategory.CLIENT_FAULT
+    ):
         try:
             code_name = pb.common_pb2.ErrorCode.Name(code)
         except ValueError:

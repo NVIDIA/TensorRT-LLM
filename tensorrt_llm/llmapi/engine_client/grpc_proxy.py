@@ -42,7 +42,6 @@ from tensorrt_llm.llmapi.engine_client._error_policy import (
     PUBLIC_DECODE_ERROR_MESSAGE,
     PUBLIC_ENGINE_FATAL_MESSAGE,
     PUBLIC_INTERNAL_ERROR_MESSAGE,
-    format_engine_disconnected_message,
 )
 from tensorrt_llm.llmapi.engine_client.executor import GenerationExecutor
 from tensorrt_llm.llmapi.engine_client.grpc.capabilities import CapabilityCache
@@ -66,7 +65,11 @@ from tensorrt_llm.llmapi.engine_client.grpc.request_mapper import (
     apply_prompt_truncation,
     perf_metrics_emitted,
 )
-from tensorrt_llm.llmapi.engine_client.grpc.session import RequestStream, SessionClient
+from tensorrt_llm.llmapi.engine_client.grpc.session import (
+    RequestStream,
+    SessionClient,
+    classify_disconnect_error,
+)
 from tensorrt_llm.llmapi.engine_client.result import GenerationResult
 from tensorrt_llm.llmapi.engine_client.zmq_wire import finalize_step_responses
 from tensorrt_llm.llmapi.utils import AsyncQueue, _SyncQueue
@@ -1156,8 +1159,8 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
             self._frag_states.clear()
             self._wire_decode_logged_handles.clear()
             if isinstance(error, (EngineDeadError, EngineRequestError)):
-                payload: EngineDeadError | EngineRequestError | str = error
-            elif isinstance(error, BaseException):
+                payload: EngineDeadError | EngineRequestError = error
+            else:
                 logger.error(
                     "Failing pending requests on %s with unexpected error: %r",
                     self.endpoint,
@@ -1167,8 +1170,6 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
                     pb.common_pb2.ERROR_CODE_INTERNAL,
                     PUBLIC_INTERNAL_ERROR_MESSAGE,
                 )
-            else:
-                payload = error
             for client_id, result in pending:
                 item: EngineDeadError | ErrorResponse = (
                     payload
@@ -1206,29 +1207,11 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
         if not self._closing:
             self._healthy = False
             self._verified_ready = False
-        if isinstance(exc, grpc.aio.AioRpcError):
-            rpc_code = exc.code()
-            logger.warning(
-                "GenerationExecutorGrpcProxy session disconnected from %s (%s): %s",
-                self.endpoint,
-                rpc_code.name,
-                exc.details() or rpc_code.name,
-            )
-            public_reason = format_engine_disconnected_message(rpc_code.name)
-        else:
-            if exc is not None:
-                logger.warning(
-                    "GenerationExecutorGrpcProxy session disconnected from %s: %r",
-                    self.endpoint,
-                    exc,
-                )
-            public_reason = format_engine_disconnected_message()
+        err_code, public_reason = classify_disconnect_error(exc)
         if self._engine_dead or self._fatal_error is not None:
             self._fail_all_pending_results(EngineDeadError(self._fatal_error))
         else:
-            self._fail_all_pending_results(
-                EngineRequestError(pb.common_pb2.ERROR_CODE_ENGINE_DEAD, public_reason)
-            )
+            self._fail_all_pending_results(EngineRequestError(err_code, public_reason))
 
     def _on_session_sink_error(self, handle: int, exc: Exception) -> None:
         """Fail the GenerationResult mapped to ``handle`` if frame_sink raised unexpectedly."""
@@ -1443,6 +1426,8 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
         self,
         finalized: list[ZmqStepResponse | ErrorResponse | ResponseWrapper],
         step_rsps: Sequence[ZmqStepResponse],
+        *,
+        decode_error_client_ids: set[int] | frozenset[int] = frozenset(),
     ) -> list[ZmqStepResponse | ErrorResponse | ResponseWrapper]:
         """Turn string ``ErrorResponse`` items of rows that carry ErrorInfo into typed errors.
 
@@ -1466,12 +1451,25 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
             if not (isinstance(item, ErrorResponse) and isinstance(item.error_msg, str)):
                 out.append(item)
                 continue
-            info = info_by_client.get(int(item.client_id))
+            cid = int(item.client_id)
+            info = info_by_client.get(cid)
             if info is None:
+                if cid in decode_error_client_ids:
+                    out.append(
+                        ErrorResponse(
+                            item.client_id,
+                            EngineRequestError(
+                                pb.common_pb2.ERROR_CODE_INTERNAL,
+                                PUBLIC_DECODE_ERROR_MESSAGE,
+                            ),
+                            item.request_id,
+                        )
+                    )
+                    continue
                 logger.error(
                     "Untyped string error from %s for request %d: %r",
                     self.endpoint,
-                    int(item.client_id),
+                    cid,
                     item.error_msg,
                 )
                 out.append(
@@ -1913,7 +1911,10 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
                             f"(ignored): {abort_exc}"
                         )
 
-        self._deliver_responses(self._typed_row_errors(finalized, step_rsps))
+        decode_error_cids = {int(bad_cid) for bad_cid, _ in row_errors}
+        self._deliver_responses(
+            self._typed_row_errors(finalized, step_rsps, decode_error_client_ids=decode_error_cids)
+        )
         if fatal_row is not None:
             self._mark_engine_fatal_row(fatal_row)
 

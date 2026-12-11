@@ -138,6 +138,7 @@ def tokenize_stop_sequences(
     stop_token_ids: Sequence[int] | None = None,
     stop_strings: str | Sequence[str] | None = None,
     extra_eos_ids: Sequence[int] | None = None,
+    field: str = "stop.sequences",
 ) -> list[tuple[int | str, tuple[int, ...]]]:
     """Assemble stop sequences in native REQ-45 order."""
     entries: list[tuple[int | str, tuple[int, ...]]] = []
@@ -148,7 +149,7 @@ def tokenize_stop_sequences(
         if tid_i < 0:
             raise EngineValidationError(
                 f"stop_token_ids entry must be non-negative, got {tid_i}",
-                field="stop.sequences",
+                field=field,
             )
         seq = (tid_i,)
         if seq not in seen_seqs:
@@ -161,7 +162,7 @@ def tokenize_stop_sequences(
             if not isinstance(s, str) or not s:
                 raise EngineValidationError(
                     f"stop strings must be non-empty strings, got {s!r}",
-                    field="stop.sequences",
+                    field=field,
                 )
             ids = tuple(_encode_text_no_special(tokenizer, s))
             if ids and ids not in seen_seqs:
@@ -584,7 +585,7 @@ class RequestMapper:
             raise EngineValidationError(
                 "beam search is not supported on this engine gRPC client",
                 code=pb.common_pb2.ERROR_CODE_UNSUPPORTED,
-                field="sampling.use_beam_search",
+                field="sampling.use_beam_search" if use_beam else "sampling.beam_width_array",
             )
 
         provided = getattr(sp, "_request_provided_fields", None)
@@ -869,6 +870,7 @@ class RequestMapper:
                     tokenizer,
                     stop_token_ids=bad_token_ids,
                     stop_strings=bad_strs,
+                    field="stop.bad_sequences",
                 )
                 for _label, seq in bad_entries:
                     stop_proto.bad_sequences.append(pb.common_pb2.TokenSeq(tokens=list(seq)))

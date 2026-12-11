@@ -198,11 +198,11 @@ def test_package_lazy_exports_and_error_mappings() -> None:
     assert error_code_to_category(pb.common_pb2.ERROR_CODE_INTERNAL) == PublicErrorCategory.INTERNAL
     assert not hasattr(pkg, "redact_addresses")
 
-    # Actionable 4xx validation errors keep their field and message; non-client errors use static text.
+    # All remote ErrorInfo payloads emit static endpoint-free text and proto-allowlisted fields.
     client_err = error_info_to_exception(
         pb.common_pb2.ErrorInfo(
             code=pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT,
-            message="temperature must be >= 0",
+            message="validation failed on 127.0.0.1:9999 via unix:///run/private/engine.sock",
             field="sampling.temperature",
         ),
         target="127.0.0.1:9999",
@@ -210,7 +210,11 @@ def test_package_lazy_exports_and_error_mappings() -> None:
     assert client_err.http_status == HTTPStatus.BAD_REQUEST
     assert client_err.category == PublicErrorCategory.CLIENT_FAULT
     assert client_err.field == "sampling.temperature"
-    assert "temperature must be >= 0" in str(client_err)
+    assert client_err.engine_message == error_code_to_public_message(
+        pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT
+    )
+    assert "127.0.0.1" not in str(client_err)
+    assert "/run/private/engine.sock" not in str(client_err)
 
     internal_err = error_info_to_exception(
         pb.common_pb2.ErrorInfo(
@@ -2787,18 +2791,31 @@ def test_grpc_proxy_structured_errors_engine_fatal_and_prompt_truncation(
         )
 
     # A non-fatal client-fault ERROR row reaches the caller as EngineRequestError with its
-    # ErrorInfo fields and actionable message; GenerationResult.error stays a str.
+    # proto-allowlisted field and static public message (never echoing embedded endpoints).
     proxy = _make_proxy()
     proxy.endpoint = "dns:///sampling"
     res_row = _register(proxy, 1, 101)
-    proxy._on_frame_rows(1, [_error_row(101, engine_fatal=False)])
+    proxy._on_frame_rows(
+        1,
+        [
+            _error_row(
+                101,
+                engine_fatal=False,
+                message="bad value from 10.23.45.67:50051 via unix:///run/private/engine.sock",
+            )
+        ],
+    )
     with pytest.raises(EngineRequestError) as row_exc:
         res_row.result(timeout=5.0)
     assert isinstance(row_exc.value, RequestError)
     assert row_exc.value.code == pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT
     assert row_exc.value.field == "sampling.top_k"
     assert row_exc.value.status_code == HTTPStatus.BAD_REQUEST
-    assert "top_k must be >= 0" in str(row_exc.value)
+    assert row_exc.value.engine_message == error_code_to_public_message(
+        pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT
+    )
+    assert "10.23.45.67" not in str(row_exc.value)
+    assert "/run/private/engine.sock" not in str(row_exc.value)
     assert isinstance(res_row.error, str) and "sampling.top_k" in res_row.error
     assert proxy._fatal_error is None and not proxy._engine_dead
 
@@ -2823,8 +2840,8 @@ def test_grpc_proxy_structured_errors_engine_fatal_and_prompt_truncation(
     assert "10.23.45.67" not in str(overload_exc.value)
     assert isinstance(res_overload.error, str) and "10.23.45.67" not in res_overload.error
 
-    # An engine_fatal ERROR row fails the request with its typed error (withholding raw detail),
-    # then fails every other pending request and blocks new submissions.
+    # An engine_fatal ERROR row fails the request with its typed error (withholding raw detail
+    # and suppressing field), then fails every other pending request and blocks new submissions.
     proxy_fatal = _make_proxy()
     res_fatal = _register(proxy_fatal, 1, 201)
     res_other = _register(proxy_fatal, 2, 202)
@@ -2834,6 +2851,7 @@ def test_grpc_proxy_structured_errors_engine_fatal_and_prompt_truncation(
             _error_row(
                 201,
                 engine_fatal=True,
+                field="route.internal.corp.example",
                 message="fatal internal failure on 10.23.45.67:50051",
             )
         ],
@@ -2841,7 +2859,9 @@ def test_grpc_proxy_structured_errors_engine_fatal_and_prompt_truncation(
     with pytest.raises(EngineRequestError) as fatal_exc:
         res_fatal.result(timeout=5.0)
     assert fatal_exc.value.engine_fatal
+    assert fatal_exc.value.field is None
     assert "10.23.45.67" not in str(fatal_exc.value)
+    assert "internal.corp.example" not in str(fatal_exc.value)
     assert proxy_fatal._engine_dead and proxy_fatal._fatal_error is not None
     assert not proxy_fatal._healthy
     with pytest.raises(EngineDeadError):
@@ -2901,7 +2921,7 @@ def test_grpc_proxy_structured_errors_engine_fatal_and_prompt_truncation(
             res_ack.result(timeout=5.0)
         assert ack_exc.value.code == pb.common_pb2.ERROR_CODE_OVERLOADED
         assert ack_exc.value.retry_scope == pb.common_pb2.RETRY_SCOPE_SAME_REQUEST
-        assert ack_exc.value.field == "output.tensors"
+        assert ack_exc.value.field == (None if fatal else "output.tensors")
         assert ack_exc.value.status_code == rejected.status_code
         assert "10.23.45.67" not in str(ack_exc.value)
         assert isinstance(res_ack.error, str)
@@ -2923,6 +2943,59 @@ def test_grpc_proxy_structured_errors_engine_fatal_and_prompt_truncation(
         )
     )
     assert proxy_ack_gone._engine_dead
+
+    # Untyped str passed to _fail_all_pending_results is converted to a static INTERNAL error,
+    # and _typed_row_errors maps post-processing decode failures vs untyped strings distinctly.
+    proxy_str = _make_proxy()
+    res_str = _register(proxy_str, 1, 601)
+    proxy_str._fail_all_pending_results("raw disconnect on 10.23.45.67:50051")
+    with pytest.raises(EngineRequestError) as str_exc:
+        res_str.result(timeout=5.0)
+    assert str_exc.value.code == pb.common_pb2.ERROR_CODE_INTERNAL
+    assert "10.23.45.67" not in str(str_exc.value)
+
+    from tensorrt_llm.executor.utils import ErrorResponse as _ErrorResponse
+    from tensorrt_llm.llmapi.engine_client._error_policy import (
+        PUBLIC_DECODE_ERROR_MESSAGE as _PUB_DECODE,
+    )
+    from tensorrt_llm.llmapi.engine_client._error_policy import (
+        PUBLIC_INTERNAL_ERROR_MESSAGE as _PUB_INTERNAL,
+    )
+
+    typed_dec = proxy_str._typed_row_errors(
+        [_ErrorResponse(11, "Failed to decode response payload", 11)],
+        [],
+        decode_error_client_ids={11},
+    )
+    assert isinstance(typed_dec[0], _ErrorResponse)
+    assert isinstance(typed_dec[0].error_msg, EngineRequestError)
+    assert typed_dec[0].error_msg.engine_message == _PUB_DECODE
+
+    typed_untyped = proxy_str._typed_row_errors(
+        [_ErrorResponse(12, "leak 10.23.45.67:50051", 12)],
+        [],
+    )
+    assert isinstance(typed_untyped[0], _ErrorResponse)
+    assert isinstance(typed_untyped[0].error_msg, EngineRequestError)
+    assert typed_untyped[0].error_msg.engine_message == _PUB_INTERNAL
+    assert "10.23.45.67" not in str(typed_untyped[0].error_msg)
+
+    # _on_session_disconnect classifies slow-consumer UNAVAILABLE as SLOW_CONSUMER (503).
+    proxy_sc = _make_proxy()
+    res_sc = _register(proxy_sc, 1, 701)
+    proxy_sc._on_session_disconnect(
+        grpc.aio.AioRpcError(
+            grpc.StatusCode.UNAVAILABLE,
+            grpc.aio.Metadata(),
+            grpc.aio.Metadata(),
+            details="session closed: slow consumer on 10.23.45.67:50051",
+        )
+    )
+    with pytest.raises(EngineRequestError) as sc_exc:
+        res_sc.result(timeout=5.0)
+    assert sc_exc.value.code == pb.common_pb2.ERROR_CODE_SLOW_CONSUMER
+    assert sc_exc.value.http_status == HTTPStatus.SERVICE_UNAVAILABLE
+    assert "10.23.45.67" not in str(sc_exc.value)
 
     # truncate_prompt_tokens on a token-id prompt is reflected in the GenerationResult.
     proxy_trunc = _make_proxy()
@@ -3725,6 +3798,22 @@ def test_public_error_policy_categories_disagg_dynamo_and_logging(
     # 1. Pure-stdlib helpers: strict logical-field allowlist & bounded client-message cleanup.
     assert sanitize_logical_field_name("sampling.top_k") == "sampling.top_k"
     assert sanitize_logical_field_name("mm.io.video.num_frames") == "mm.io.video.num_frames"
+    assert (
+        sanitize_logical_field_name(
+            "internal.corp.example",
+            allowed_fields={"sampling.top_k"},
+            allowed_prefixes=("mm.io.",),
+        )
+        is None
+    )
+    assert (
+        sanitize_logical_field_name(
+            "mm.io.video.num_frames",
+            allowed_fields={"sampling.top_k"},
+            allowed_prefixes=("mm.io.",),
+        )
+        == "mm.io.video.num_frames"
+    )
     for bad_field in (
         "",
         "   ",
@@ -3740,6 +3829,7 @@ def test_public_error_policy_categories_disagg_dynamo_and_logging(
     assert sanitize_public_client_message("  bad\x00\nvalue\r\n ", fallback="fallback") == (
         "bad value"
     )
+    assert sanitize_public_client_message("bad\r\n\r\nvalue", fallback="fallback") == "bad value"
     assert sanitize_public_client_message("   \x00  ", fallback="fallback") == "fallback"
     long_msg = sanitize_public_client_message(
         "x" * (DEFAULT_MAX_PUBLIC_MESSAGE_CHARS + 50), fallback="f"
@@ -3757,14 +3847,50 @@ def test_public_error_policy_categories_disagg_dynamo_and_logging(
     )
     assert format_engine_disconnected_message("10.0.0.1:50051") == "Engine session disconnected."
 
-    # 2. Non-echoed codes (overload, disagg peer/KV transfer, transport, internal, path-sensitive 4xx)
-    #    never leak arbitrary endpoint spellings (IPv4/IPv6/zone/UDS/URL/Unicode) and always log raw detail.
+    # 2. Every remote ErrorCode (including all 4xx client-fault codes, overload, disagg peer/KV
+    #    transfer, transport, and internal) never echoes raw engine free text or non-schema fields
+    #    (IPv4/IPv6/zone/UDS/URL/Unicode/internal DNS hostnames) and always logs raw detail.
     exotic_detail = (
         "dial ipv6:[2001:0db8::1%25eth0]:50051 / gpu-node-unix-abstract:8001 / "
         "unix:///run/secret/engine.sock / http://10.23.45.67:8001/v1 / 错误:fd00::2 refused"
     )
     exotic_target = "dns:///gpu-node-unix-abstract:50051"
     withheld_cases = [
+        (
+            pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT,
+            HTTPStatus.BAD_REQUEST,
+            PublicErrorCategory.CLIENT_FAULT,
+        ),
+        (
+            pb.common_pb2.ERROR_CODE_UNSUPPORTED,
+            HTTPStatus.BAD_REQUEST,
+            PublicErrorCategory.CLIENT_FAULT,
+        ),
+        (
+            pb.common_pb2.ERROR_CODE_CONTEXT_TOO_LONG,
+            HTTPStatus.BAD_REQUEST,
+            PublicErrorCategory.CLIENT_FAULT,
+        ),
+        (
+            pb.common_pb2.ERROR_CODE_LORA_NOT_LOADED,
+            HTTPStatus.BAD_REQUEST,
+            PublicErrorCategory.CLIENT_FAULT,
+        ),
+        (
+            pb.common_pb2.ERROR_CODE_PHASE_NOT_SUPPORTED,
+            HTTPStatus.BAD_REQUEST,
+            PublicErrorCategory.CLIENT_FAULT,
+        ),
+        (
+            pb.common_pb2.ERROR_CODE_UNSUPPORTED_IN_DISAGG,
+            HTTPStatus.BAD_REQUEST,
+            PublicErrorCategory.CLIENT_FAULT,
+        ),
+        (
+            pb.common_pb2.ERROR_CODE_ALREADY_EXISTS,
+            HTTPStatus.CONFLICT,
+            PublicErrorCategory.CLIENT_FAULT,
+        ),
         (
             pb.common_pb2.ERROR_CODE_OVERLOADED,
             HTTPStatus.SERVICE_UNAVAILABLE,
@@ -3904,19 +4030,65 @@ def test_public_error_policy_categories_disagg_dynamo_and_logging(
     assert ctx_err.http_status == HTTPStatus.CONFLICT
     assert ctx_err.retry_scope == pb.common_pb2.RETRY_SCOPE_NEW_DISAGG_ID
 
-    # 4. Actionable 4xx errors keep logical field paths even when the target hostname collides.
+    # 4. Known proto logical field paths survive target-name collision, while dotted DNS hostnames
+    #    and engine_fatal=True fields are rejected/suppressed and raw diagnostics are logged.
     for logical_target in ("dns:///sampling:50051", "dns:///sampling", "sampling:50051"):
-        for logical_field in ("sampling.top_k", "sampling"):
+        for logical_field in ("sampling.top_k", "sampling", "mm.io.video.num_frames"):
             logical_err = error_info_to_exception(
                 pb.common_pb2.ErrorInfo(
                     code=pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT,
-                    message="sampling.top_k must be >= 0",
+                    message="validation failed on 10.23.45.67:50051 via unix:///run/private/engine.sock",
                     field=logical_field,
                 ),
                 target=logical_target,
             )
             assert logical_err.field == logical_field
-            assert "sampling.top_k must be >= 0" in str(logical_err)
+            assert logical_err.engine_message == error_code_to_public_message(
+                pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT
+            )
+            assert "10.23.45.67" not in str(logical_err)
+            assert "/run/private/engine.sock" not in str(logical_err)
+
+    for hostname_field in (
+        "internal.corp.example",
+        "route.internal.corp.example",
+        "mm.io.internal.corp.example",
+        "mm.processor.secret.internal.corp.example",
+    ):
+        for host_code, host_fatal in (
+            (pb.common_pb2.ERROR_CODE_OVERLOADED, False),
+            (pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT, False),
+            (pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT, True),
+        ):
+            caplog.clear()
+            with caplog.at_level(
+                logging.WARNING, logger="tensorrt_llm.llmapi.engine_client.grpc.errors"
+            ):
+                host_err = error_info_to_exception(
+                    pb.common_pb2.ErrorInfo(
+                        code=host_code,
+                        field=hostname_field,
+                        message="backend error on internal.corp.example:50051",
+                        engine_fatal=host_fatal,
+                    ),
+                    target="dns:///internal.corp.example:50051",
+                )
+            assert host_err.field is None
+            assert "internal.corp.example" not in str(host_err)
+            assert hostname_field in caplog.text
+
+    # Even a valid proto field is suppressed when engine_fatal=True.
+    fatal_valid_field_err = error_info_to_exception(
+        pb.common_pb2.ErrorInfo(
+            code=pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT,
+            field="sampling.top_k",
+            message="fatal engine crash",
+            engine_fatal=True,
+        ),
+        target="dns:///internal.corp.example:50051",
+    )
+    assert fatal_valid_field_err.field is None
+    assert fatal_valid_field_err.engine_fatal is True
 
     # 5. Overloaded keeps allowlisted field (e.g. output.tensors) while dropping raw message.
     ov_err = error_info_to_exception(
@@ -3931,8 +4103,11 @@ def test_public_error_policy_categories_disagg_dynamo_and_logging(
     assert "10.0.0.5" not in str(ov_err)
 
     # 6. Pre-submit validation/capability rejections raise EngineValidationError, which subclasses
-    #    both RequestError (for Dynamo -> HTTP 400 InvalidArgument) and ValueError (backward compat).
-    cache = CapabilityCache(_make_caps())
+    #    both RequestError (for Dynamo -> HTTP 400 InvalidArgument) and ValueError (backward compat),
+    #    keeps local non-proto logical fields, omits remote engine_name, and maps beam/bad fields.
+    caps_with_host_name = _make_caps()
+    caps_with_host_name.model.engine_name = "pod-secret.internal.corp.example:50051"
+    cache = CapabilityCache(caps_with_host_name)
     mapper = RequestMapper(cache, tokenizer=_DummyTokenizer())
     with pytest.raises(EngineValidationError) as cap_exc:
         mapper.prepare_request(
@@ -3956,6 +4131,65 @@ def test_public_error_policy_categories_disagg_dynamo_and_logging(
     assert cloned_val.code == cap_exc.value.code
     assert cloned_val.field == cap_exc.value.field
     assert str(cloned_val) == str(cap_exc.value)
+
+    # Unregistered logits_processors and unsupported kv.hints.protocol_version errors must not
+    # reflect untrusted remote Capabilities strings (engine_name / kv.hints.versions).
+    with pytest.raises(EngineValidationError) as lp_exc:
+        mapper.prepare_request(
+            handle=2,
+            prompt_token_ids=[1, 2, 3],
+            sampling_params=SimpleNamespace(end_id=2, max_tokens=4),
+            logits_processor_names=["unknown_proc"],
+            validate=True,
+        )
+    assert lp_exc.value.field == "logits_processors"
+    assert "pod-secret.internal.corp.example" not in str(lp_exc.value)
+
+    caps_kv_hints = _make_caps()
+    caps_kv_hints.kv.hints.versions.extend(["1.0", "pod-secret.internal.corp.example:50051"])
+    kv_req = pb.request_pb2.Request(
+        handle=6,
+        prompt_tokens=[1, 2],
+        stop=pb.request_pb2.StopParams(end_id=2),
+        kv=pb.request_pb2.KvParams(hints=pb.request_pb2.KvHints(protocol_version="9.9")),
+    )
+    with pytest.raises(EngineValidationError) as kv_exc:
+        CapabilityCache(caps_kv_hints).validate_request(kv_req)
+    assert kv_exc.value.field == "kv.hints.protocol_version"
+    assert "pod-secret.internal.corp.example" not in str(kv_exc.value)
+
+    # Local frontend-only validation fields survive EngineValidationError allowlist, while
+    # bad_token_ids reports stop.bad_sequences and beam_width_array reports sampling.beam_width_array.
+    local_val_err = EngineValidationError("bad prompt_embeds", field="prompt_embeds")
+    assert local_val_err.field == "prompt_embeds"
+    assert EngineValidationError("bad host", field="internal.corp.example").field is None
+    with pytest.raises(EngineValidationError) as bad_word_exc:
+        mapper.prepare_request(
+            handle=3,
+            prompt_token_ids=[1, 2, 3],
+            sampling_params=SimpleNamespace(end_id=2, max_tokens=4, bad_token_ids=[-1]),
+            validate=True,
+        )
+    assert bad_word_exc.value.field == "stop.bad_sequences"
+    with pytest.raises(EngineValidationError) as bwa_exc:
+        mapper.prepare_request(
+            handle=4,
+            prompt_token_ids=[1, 2, 3],
+            sampling_params=SimpleNamespace(
+                end_id=2, max_tokens=4, use_beam_search=False, beam_width_array=[2]
+            ),
+            validate=True,
+        )
+    assert bwa_exc.value.field == "sampling.beam_width_array"
+    beam_req = pb.request_pb2.Request(
+        handle=5,
+        prompt_tokens=[1, 2],
+        stop=pb.request_pb2.StopParams(end_id=2),
+        sampling=pb.request_pb2.SamplingParams(beam_width=2),
+    )
+    with pytest.raises(EngineValidationError) as bw_exc:
+        cache.validate_request(beam_req)
+    assert bw_exc.value.field == "sampling.beam_width"
 
     # 7. Session handshake RPC/timeout errors and per-row decode errors emit endpoint-free messages
     #    while preserving full endpoint/detail diagnostics in server logs.
@@ -4340,8 +4574,12 @@ def test_session_apply_submit_ack_batch_seq_zero_with_multiple_inflight_batches(
             )
             sess._apply_submit_ack(ack2)
             assert s2_live.accepted is False
-            with pytest.raises(EngineRequestError, match="batch 2 live rejected"):
+            with pytest.raises(EngineRequestError) as s2_live_exc:
                 await asyncio.wait_for(s2_live.wait_accepted(), timeout=1.0)
+            assert s2_live_exc.value.code == pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT
+            assert s2_live_exc.value.engine_message == error_code_to_public_message(
+                pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT
+            )
             assert 20 not in sess._inflight
             assert s3.accepted is False
             assert list(sess._pending_batches) == [(3, [3])]

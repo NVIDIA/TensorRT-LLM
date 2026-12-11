@@ -44,9 +44,36 @@ __all__ = [
     "RequestStream",
     "SessionClient",
     "SessionState",
+    "classify_disconnect_error",
 ]
 
 logger = logging.getLogger(__name__)
+
+
+def classify_disconnect_error(exc: BaseException | None) -> tuple[int, str]:
+    """Classify a broken gRPC session stream into ``(ErrorCode, endpoint_free_public_msg)``."""
+    if isinstance(exc, grpc.aio.AioRpcError):
+        rpc_code = exc.code()
+        rpc_detail = exc.details() or rpc_code.name
+        rpc_detail_lower = rpc_detail.lower()
+        if rpc_code == grpc.StatusCode.UNAVAILABLE and (
+            "slow" in rpc_detail_lower
+            or "consumer" in rpc_detail_lower
+            or "stall" in rpc_detail_lower
+        ):
+            return (
+                pb.common_pb2.ERROR_CODE_SLOW_CONSUMER,
+                error_code_to_public_message(pb.common_pb2.ERROR_CODE_SLOW_CONSUMER),
+            )
+        return (
+            pb.common_pb2.ERROR_CODE_ENGINE_DEAD,
+            format_engine_disconnected_message(rpc_code.name),
+        )
+    return (
+        pb.common_pb2.ERROR_CODE_ENGINE_DEAD,
+        format_engine_disconnected_message(),
+    )
+
 
 _END_SENTINEL = object()
 _GRPC_AIO_EOF = getattr(grpc.aio, "EOF", None)
@@ -1563,31 +1590,18 @@ class SessionClient:
                 pass
             self._call = None
 
-        err_code = pb.common_pb2.ERROR_CODE_ENGINE_DEAD
-        detail = format_engine_disconnected_message()
         if isinstance(exc, grpc.aio.AioRpcError):
             rpc_code = exc.code()
-            rpc_detail = exc.details() or rpc_code.name
             logger.warning(
                 "Session stream to %s broken (%s): %s",
                 self._endpoint,
                 rpc_code.name,
-                rpc_detail,
+                exc.details() or rpc_code.name,
             )
-            rpc_detail_lower = rpc_detail.lower()
-            if rpc_code == grpc.StatusCode.UNAVAILABLE and (
-                "slow" in rpc_detail_lower
-                or "consumer" in rpc_detail_lower
-                or "stall" in rpc_detail_lower
-            ):
-                err_code = pb.common_pb2.ERROR_CODE_SLOW_CONSUMER
-                detail = error_code_to_public_message(pb.common_pb2.ERROR_CODE_SLOW_CONSUMER)
-            else:
-                detail = format_engine_disconnected_message(rpc_code.name)
         elif exc is not None:
             logger.warning("Session stream to %s broken with exception: %r", self._endpoint, exc)
-            detail = format_engine_disconnected_message()
 
+        err_code, detail = classify_disconnect_error(exc)
         self._fail_all_inflight(err_code, detail, engine_fatal=False)
         if self._flush_event is not None:
             self._flush_event.set()

@@ -476,9 +476,10 @@ class CapabilityCache:
                     f"max_request_bytes={max_request_bytes}"
                 )
 
-        if int(req.phase) != pb.common_pb2.PHASE_AGGREGATED:
+        req_phase = int(getattr(req, "phase"))
+        if req_phase != pb.common_pb2.PHASE_AGGREGATED:
             raise EngineValidationError(
-                f"phase={req.phase} is not supported (only aggregated requests are enabled)",
+                f"phase={req_phase} is not supported (only aggregated requests are enabled)",
                 code=pb.common_pb2.ERROR_CODE_PHASE_NOT_SUPPORTED,
                 field="phase",
             )
@@ -524,7 +525,8 @@ class CapabilityCache:
                 )
 
         if caps.HasField("model"):
-            vocab_limit = int(caps.model.vocab_size) if caps.model.vocab_size > 0 else 0
+            model_caps = getattr(caps, "model")
+            vocab_limit = int(model_caps.vocab_size) if model_caps.vocab_size > 0 else 0
             if vocab_limit > 0:
                 for tok in req.prompt_tokens:
                     if tok < 0 or tok >= vocab_limit:
@@ -538,22 +540,24 @@ class CapabilityCache:
                 else 1
             )
             prompt_len = len(req.prompt_tokens)
-            if caps.model.max_seq_len > 0 and prompt_len >= caps.model.max_seq_len:
+            max_seq_len = int(model_caps.max_seq_len)
+            if max_seq_len > 0 and prompt_len >= max_seq_len:
                 raise EngineValidationError(
-                    f"This model's maximum context length is {caps.model.max_seq_len} tokens. "
+                    f"This model's maximum context length is {max_seq_len} tokens. "
                     f"However, your messages resulted in {prompt_len} tokens.",
                     code=pb.common_pb2.ERROR_CODE_CONTEXT_TOO_LONG,
                     field="prompt_tokens",
                 )
             eff_prompt = (prompt_len + cp_size - 1) // cp_size
+            max_num_tokens = int(model_caps.max_num_tokens)
             if (
-                not caps.model.chunked_prefill
-                and caps.model.max_num_tokens > 0
-                and eff_prompt > caps.model.max_num_tokens
+                not model_caps.chunked_prefill
+                and max_num_tokens > 0
+                and eff_prompt > max_num_tokens
             ):
                 raise EngineValidationError(
                     f"prompt length {prompt_len} exceeds max_num_tokens "
-                    f"{caps.model.max_num_tokens} without chunked_prefill",
+                    f"{max_num_tokens} without chunked_prefill",
                     code=pb.common_pb2.ERROR_CODE_CONTEXT_TOO_LONG,
                     field="prompt_tokens",
                 )
@@ -634,7 +638,7 @@ class CapabilityCache:
             for name in req.logits_processors:
                 if name not in registered:
                     raise EngineValidationError(
-                        f"logits_processors entry {name!r} is not registered by engine {self.engine_name!r}",
+                        f"logits_processors entry {name!r} is not registered by this engine",
                         code=pb.common_pb2.ERROR_CODE_UNSUPPORTED,
                         field="logits_processors",
                     )
@@ -670,10 +674,16 @@ class CapabilityCache:
         beam_w = int(sp.beam_width) if sp.beam_width else 1
         use_beam_search = bool(sp.use_beam_search) if sp.HasField("use_beam_search") else False
         if use_beam_search or beam_w > 1 or bool(sp.beam_width_array):
+            if use_beam_search:
+                beam_reject_field = "sampling.use_beam_search"
+            elif beam_w > 1:
+                beam_reject_field = "sampling.beam_width"
+            else:
+                beam_reject_field = "sampling.beam_width_array"
             raise EngineValidationError(
                 "beam search is not supported by this engine client",
                 code=pb.common_pb2.ERROR_CODE_UNSUPPORTED,
-                field="sampling.use_beam_search",
+                field=beam_reject_field,
             )
         if sp.HasField("num_return_beams"):
             raise EngineValidationError(
@@ -952,8 +962,8 @@ class CapabilityCache:
             allowed_versions = list(kc.hints.versions)
             if kv.hints.protocol_version not in allowed_versions:
                 raise EngineValidationError(
-                    f"kv.hints.protocol_version {kv.hints.protocol_version!r} is not in "
-                    f"supported versions {allowed_versions}",
+                    f"kv.hints.protocol_version {kv.hints.protocol_version!r} is not supported "
+                    "by this engine",
                     field="kv.hints.protocol_version",
                 )
             max_hb = int(kc.hints.max_bytes)
