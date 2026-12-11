@@ -379,11 +379,13 @@ def _wake_on_clock_due(executor,
     rings then, so the next such event is a deadline for the pacing's wait
     (``TRANSFER_PROGRESS.wake_by``, the executor's ``clock`` slot), as the
     control drain's is, and the pass after the wake acts on it. A deadline
-    registered earlier for an instant no later than this one stands while it
-    is still to come, or once it passed after this observation (its event
-    came after the clock this pass acts on); otherwise this one replaces it.
-    The pass it ends registers the next. The doorbell takes no deadline until
-    it starts.
+    registered earlier under the executor's current pacing token, for an
+    instant no later than this one, stands while it is still to come, or
+    once it passed after this observation (its event came after the clock
+    this pass acts on); otherwise this one replaces it. One registered under
+    an earlier token (the executor was rebound, and its loop's exit dropped
+    that token's deadlines) never stands. The pass it ends registers the
+    next. The doorbell takes no deadline until it starts.
 
     ``observed_at`` is this rank's ``time.monotonic()`` at the clock
     observation the delay counts from (``RequestBroadcaster.rank0_local``:
@@ -396,12 +398,13 @@ def _wake_on_clock_due(executor,
     now = time.monotonic()
     start = now if observed_at is None else observed_at
     due = start + delay + _CLOCK_WAKE_MARGIN_S
+    owner = getattr(executor, "_pacing_owner", None)
     registered = getattr(executor, "_clock_wake", None)
-    if registered is not None and start < registered <= due:
+    if (registered is not None and registered[0] is owner
+            and start < registered[1] <= due):
         return
-    TRANSFER_PROGRESS.wake_by(due, getattr(executor, "_pacing_owner", None),
-                              "clock")
-    executor._clock_wake = due
+    TRANSFER_PROGRESS.wake_by(due, owner, "clock")
+    executor._clock_wake = (owner, due)
 
 
 class _ADPForwardIntent(IntEnum):
@@ -1063,9 +1066,9 @@ class PyExecutor:
     # (_wake_on_resource_governor_queue).
     _resource_governor_woken: object = None
     _resource_governor_watched_fd: Optional[int] = None
-    # When the idle pacing's wait last registered for a clock event ends
-    # (_wake_on_clock_due).
-    _clock_wake: Optional[float] = None
+    # The pacing token and the deadline that the idle pacing's wait last
+    # registered for a clock event under it (_wake_on_clock_due).
+    _clock_wake: Optional[Tuple[object, float]] = None
     # This executor's token for the deadlines it registers with the process's
     # doorbell, whose waits see only their own executor's
     # (TRANSFER_PROGRESS.wake_by); None for one assembled without __init__.
