@@ -5500,6 +5500,12 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
     def support_fused_rope(cls) -> bool:
         return True
 
+    def supports_mla_rope_mixing(self) -> bool:
+        # The MLA RoPE kernels mix the RoPE part of a 512 + 64 latent whose RoPE they append.
+        return bool(self.is_mla_enable and self.rope_append
+                    and self.kv_lora_rank == 512
+                    and self.qk_rope_head_dim == 64)
+
     @classmethod
     def support_fused_qkv(cls) -> bool:
         return True
