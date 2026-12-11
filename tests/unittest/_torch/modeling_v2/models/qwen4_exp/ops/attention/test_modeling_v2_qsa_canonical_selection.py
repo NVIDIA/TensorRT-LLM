@@ -14,6 +14,7 @@ one-element `row_starts`.
 import pytest
 import torch
 
+from tensorrt_llm._torch.modeling_v2.catalog._op import Cell
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_canonical_selection import (  # noqa: E501
     _SPLIT_ROWS,
 )
@@ -25,6 +26,7 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_topk_sel
 )
 
 __extra_import_path__ = ["../../../.."]
+from _cells import certified_cells  # noqa: E402 — needs the path declared above
 from _validating import certifying, validating  # noqa: E402,F401
 
 assert torch.cuda.is_available(), "qsa_canonical_selection requires a CUDA device"
@@ -165,7 +167,73 @@ def _build(spec: dict, rows: int, seed: int):
     return logits, starts, ends, indices
 
 
-@pytest.mark.parametrize("cell", op.CELLS, ids=[c.why[:44] for c in op.CELLS])
+def _qwen4_cell(why: str, rows, cols: int, windows, logits: str, selection: str) -> Cell:
+    return Cell(
+        why=why,
+        spec=dict(
+            rows=rows,
+            cols=cols,
+            index_topk=BLOCK_TOPK,
+            windows=windows,
+            logits=logits,
+            tail="nan",
+            selection=selection,
+        ),
+    )
+
+
+#: The shapes both Qwen4 ModelCores call this entry with: score tables one column per 4-token
+#: group of the engine's QSA table -- 262176 columns at max_seq_len 1048576, narrower where a
+#: rank's KV pool caps the table (203808 and 208096 at tp1). The rewrite is per row, so the
+#: layout changes only the row count.
+_QWEN4_CELLS = (
+    _qwen4_cell(
+        "Qwen4 tp2/tep2 decode-sized steps: 1, 16 and 128 rows at the 262176-column table, "
+        "windows to position 1048575, input from the radix engine",
+        (1, 16, 128),
+        262176,
+        ("positions_random", 2051, 1048575),
+        "relu_sparse",
+        "radix",
+    ),
+    _qwen4_cell(
+        "Qwen4 tp1/dep2/dep4 decode: 1 and 16 rows at the 203808-column table, relu-zero ties",
+        (1, 16),
+        203808,
+        ("positions_random", 2051, 203808 * 4 - 1),
+        "relu_rare",
+        "random",
+    ),
+    _qwen4_cell(
+        "Qwen4 tp4/tep4 prefill chunk: 4096 rows at 262176 columns, positions 28672..32767",
+        4096,
+        262176,
+        ("chunk", 28672),
+        "relu",
+        "random",
+    ),
+    _qwen4_cell(
+        "Qwen4 tp1/dep2/dep4 prefill chunk: 8192 rows at 208096 columns from position 0, input "
+        "from the radix engine",
+        8192,
+        208096,
+        ("chunk", 0),
+        "relu",
+        "radix",
+    ),
+)
+
+#: The shapes each Qwen4 ModelCore calls this entry with beyond its own cells, by ModelCore
+#: directory.
+TARGET_CELLS: dict[str, tuple[Cell, ...]] = {
+    "qwen4_exp/qwen4_35b_a3b_fp8__sm_103__default": _QWEN4_CELLS,
+    "qwen4_exp/qwen4_35b_a3b_bf16__sm_103__default": _QWEN4_CELLS,
+}
+
+CELLS = certified_cells(op, TARGET_CELLS)
+
+
+@pytest.mark.parametrize("cell", CELLS, ids=[c.why[:44] for c in CELLS])
 def test_certified_cells(cell, certifying) -> None:  # noqa: F811
     certifying(op)
     spec = cell.spec

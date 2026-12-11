@@ -11,20 +11,14 @@ import itertools
 import pytest
 import torch
 
-from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_rollback_planes import (  # noqa: E501
-    plane_table as _plane_table,
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_paged_index_store__stable_jit import (  # noqa: E501
+    qsa_paged_index_store,
 )
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.ple.ngram_token_history import (  # noqa: E501
     ngram_token_history,
 )
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.qwen3_8_flash_next_fp8__sm_10x__default.modeling import (  # noqa: E501
     SpeculativeRollback,
-)
-from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.qwen3_8_flash_next_fp8__sm_10x__default.ops.attention.qsa_paged_index_store import (  # noqa: E501
-    qsa_paged_index_store,
-)
-from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.qwen3_8_flash_next_fp8__sm_10x__default.ops.attention.spec_rollback_begin__verify import (  # noqa: E501
-    spec_rollback_begin,
 )
 
 __extra_import_path__ = ["../../.."]
@@ -318,37 +312,3 @@ def test_commit_leaves_the_accepted_prefix_state(run, case, mode):
     """After partial acceptance, the n-gram and conv pools and every index and position plane
     are bitwise those of a run over the context rows and the accepted prefixes only."""
     run(case, mode)
-
-
-@pytest.mark.parametrize(
-    "cell", spec_rollback_begin.CELLS, ids=[c.why[:40] for c in spec_rollback_begin.CELLS]
-)
-def test_certified_cells(cell, certifying):  # noqa: F811 — fixture by name
-    """Bitwise the composed torch reference, eagerly and in a capture replayed at new slots."""
-    certifying(spec_rollback_begin)
-    n, p = cell.spec["requests"], cell.spec["p"]
-    starts = [(37 * s + 5) % 100 for s in range(n)]
-    b = _Batch(23 + n * p, (), starts, p, _slots(n))
-    planes = [torch.randn_like(t) for t in b.index0] * (cell.spec["planes"] // LAYERS)
-    ptrs, strides = _plane_table(planes)
-    args = (b.req_idx, b.logical, b.block_table, TPB)
-    got = spec_rollback_begin(*args, ptrs, strides, b.position0)
-    want = spec_rollback_begin.reference(*args, planes, b.position0)
-    for g, w in zip(got, want):
-        assert torch.equal(_bits(g), _bits(w))
-    if not cell.spec["capture"]:
-        return
-    logical = b.logical.clone()
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        outs = spec_rollback_begin(
-            b.req_idx, logical, b.block_table, TPB, ptrs, strides, b.position0
-        )
-    logical.add_(3)
-    graph.replay()
-    torch.cuda.synchronize()
-    want = spec_rollback_begin.reference(
-        b.req_idx, logical, b.block_table, TPB, planes, b.position0
-    )
-    for g, w in zip(outs, want):
-        assert torch.equal(_bits(g), _bits(w)), "replay at new slots"
