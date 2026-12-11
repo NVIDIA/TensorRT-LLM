@@ -22,6 +22,7 @@
 
 #include <Python.h>
 #include <nanobind/nanobind.h>
+#include <nanobind/ndarray.h>
 
 #include <algorithm>
 #include <array>
@@ -41,6 +42,10 @@ constexpr int kSpecHostAbiVersion = 1;
 constexpr char const* kSpecHostAbiTag = "trtllm-spec-host-v1";
 constexpr int kPlainCacheSize = 16;
 constexpr int64_t kSafeAddBound = int64_t{1} << 60;
+
+using NewTokensArray = nb::ndarray<int32_t const, nb::shape<-1, -1, 1>, nb::c_contig, nb::device::cpu>;
+using NewTokensLensArray = nb::ndarray<int32_t const, nb::shape<-1>, nb::c_contig, nb::device::cpu>;
+using NextDraftTokensArray = nb::ndarray<int32_t const, nb::shape<-1, -1>, nb::c_contig, nb::device::cpu>;
 
 enum class CommonName : size_t
 {
@@ -547,21 +552,28 @@ void updateOneRequest(PyObject* req, PyObject* exactDict, Py_ssize_t idx, FusedU
     fieldSet(req, exactDict, iterKey, addDelta(lookupField(req, exactDict, iterKey, iterOwn), 1).ptr());
 }
 
-nb::tuple fusedUpdate(nb::handle requestsObj, uintptr_t newTokensAddr, uintptr_t lensAddr, uintptr_t draftsAddr,
-    int64_t numSlots, int64_t pathLen, int64_t draftWidth, int64_t runtimeDraftLen, nb::handle draftLensObj,
-    int64_t maxSeqLen, int64_t maxAcceptedPathLen, nb::handle completeObj, nb::handle endReasonObj,
-    nb::handle lengthReasonObj, nb::handle stopWordsFnObj, nb::handle beamObj)
+nb::tuple fusedUpdate(nb::handle requestsObj, NewTokensArray newTokens, NewTokensLensArray newTokensLens,
+    NextDraftTokensArray nextDraftTokens, int64_t runtimeDraftLen, nb::handle draftLensObj, int64_t maxSeqLen,
+    int64_t maxAcceptedPathLen, nb::handle completeObj, nb::handle endReasonObj, nb::handle lengthReasonObj,
+    nb::handle stopWordsFnObj, int64_t beamIdx)
 {
     PyObject* const requests = requestsObj.ptr();
     raiseIf(!PyList_CheckExact(requests), PyExc_TypeError, "fused_update: requests must be a list");
+    raiseIf(beamIdx != 0, PyExc_ValueError, "fused_update: only beam_idx == 0 is supported");
+    int64_t const pathLen = static_cast<int64_t>(newTokens.shape(0));
+    int64_t const numSlots = static_cast<int64_t>(newTokens.shape(1));
+    int64_t const draftWidth = static_cast<int64_t>(nextDraftTokens.shape(1));
     int64_t const draftKeep = std::min(runtimeDraftLen, draftWidth);
-    auto const* const nt = reinterpret_cast<int32_t const*>(newTokensAddr);
-    auto const* const lens = reinterpret_cast<int32_t const*>(lensAddr);
-    auto const* const drafts = reinterpret_cast<int32_t const*>(draftsAddr);
+    int32_t const* const nt = newTokens.data();
+    int32_t const* const lens = newTokensLens.data();
+    int32_t const* const drafts = nextDraftTokens.data();
     raiseIf(nt == nullptr || lens == nullptr || (draftKeep > 0 && drafts == nullptr) || numSlots <= 0 || pathLen <= 0
-            || draftWidth < 0 || runtimeDraftLen < 0 || maxAcceptedPathLen <= 0,
-        PyExc_ValueError, "fused_update: bad buffer description");
+            || maxAcceptedPathLen <= 0 || pathLen != maxAcceptedPathLen
+            || static_cast<int64_t>(newTokensLens.shape(0)) != numSlots
+            || static_cast<int64_t>(nextDraftTokens.shape(0)) != numSlots || draftWidth < 0 || runtimeDraftLen < 0,
+        PyExc_ValueError, "fused_update: bad host snapshot shape");
 
+    auto const& names = getNames();
     FusedUpdateContext const ctx{
         .newTokens = nt,
         .lens = lens,
@@ -578,7 +590,7 @@ nb::tuple fusedUpdate(nb::handle requestsObj, uintptr_t newTokensAddr, uintptr_t
         .endReason = endReasonObj.ptr(),
         .lengthReason = lengthReasonObj.ptr(),
         .stopWordsFn = stopWordsFnObj.ptr(),
-        .beamObj = beamObj.ptr(),
+        .beamObj = names.zeroInt,
     };
     Py_ssize_t const n = PyList_GET_SIZE(requests);
     if (ctx.draftLens != Py_None)
@@ -588,7 +600,7 @@ nb::tuple fusedUpdate(nb::handle requestsObj, uintptr_t newTokensAddr, uintptr_t
         raiseIf(draftLensSize < n, PyExc_IndexError, "fused_update: draft_lens shorter than requests");
     }
 
-    auto const& u = getNames().upd;
+    auto const& u = names.upd;
     auto& state = getState();
     PyTypeObject* lastType = nullptr;
     for (Py_ssize_t i = 0; i < n; ++i)
@@ -748,11 +760,10 @@ void initBindings(nb::module_& m)
     getNames();
     m.attr("ABI_VERSION") = nb::int_(kSpecHostAbiVersion);
     m.attr("ABI_TAG") = nb::str(kSpecHostAbiTag);
-    m.def("fused_update", &fusedUpdate, nb::arg("requests"), nb::arg("new_tokens_addr"), nb::arg("lens_addr"),
-        nb::arg("drafts_addr"), nb::arg("num_slots"), nb::arg("path_len"), nb::arg("draft_width"),
-        nb::arg("runtime_draft_len"), nb::arg("draft_lens").none(), nb::arg("max_seq_len"),
-        nb::arg("max_accepted_path_len"), nb::arg("complete"), nb::arg("end_reason"), nb::arg("length_reason"),
-        nb::arg("stop_words_fn").none(), nb::arg("beam_idx"));
+    m.def("fused_update", &fusedUpdate, nb::arg("requests"), nb::arg("new_tokens").noconvert(),
+        nb::arg("new_tokens_lens").noconvert(), nb::arg("next_draft_tokens").noconvert(), nb::arg("runtime_draft_len"),
+        nb::arg("draft_lens").none(), nb::arg("max_seq_len"), nb::arg("max_accepted_path_len"), nb::arg("complete"),
+        nb::arg("end_reason"), nb::arg("length_reason"), nb::arg("stop_words_fn").none(), nb::arg("beam_idx") = 0);
     m.def("scan_sample2", &scanSample2, nb::arg("requests"), nb::arg("check_verify_len") = true);
     m.def("fast_accumulate_spec_stats", &fastAccumulateSpecStats, nb::arg("requests"), nb::arg("max_draft_len"));
     m.def(

@@ -333,20 +333,30 @@ def test_spec_host_switches_guards_and_plain_fallback(monkeypatch: pytest.Monkey
             isinstance(k, tuple) and len(k) == 4 and expected_reason in str(k[3])
             for k in logger._appeared_keys
         )
-    nt_u, l_u = torch.ones((4, 2, 1), dtype=torch.int32), torch.tensor([1, 2], dtype=torch.int32)
-    p1 = ([_spec_req(1)], nt_u.data_ptr(), l_u.data_ptr(), 0, 2, 4, 3, 0, [3], MAX_SEQ_LEN, 4)
-    p2 = (LlmRequestState.GENERATION_COMPLETE, FinishReason.END_ID, FinishReason.LENGTH, None, 0)
-    assert spec_host.get(fu).fused_update(*p1, *p2) == (True, "")
+    nt_u = torch.ones((4, 2, 1), dtype=torch.int32)
+    l_u = torch.tensor([1, 2], dtype=torch.int32)
+    dr_empty = torch.empty((2, 0), dtype=torch.int32)
+    mod_fu = spec_host.get(fu)
+    p2 = (LlmRequestState.GENERATION_COMPLETE, FinishReason.END_ID, FinishReason.LENGTH, None)
+    assert mod_fu.fused_update(
+        [_spec_req(1)], nt_u, l_u, dr_empty, 0, [3], MAX_SEQ_LEN, 4, *p2, 0
+    ) == (True, "")
+    with pytest.raises(ValueError, match="beam_idx == 0"):
+        mod_fu.fused_update([_spec_req(1)], nt_u, l_u, dr_empty, 0, [3], MAX_SEQ_LEN, 4, *p2, 1)
+    with pytest.raises(TypeError):
+        mod_fu.fused_update([_spec_req(1)], nt_u.long(), l_u, dr_empty, 0, [3], MAX_SEQ_LEN, 4, *p2)
     with pytest.raises(ValueError, match="negative new_tokens_lens"):
         sampler.update_requests(_state([_spec_req(0)], [[[1]], [[2]], [[3]], [[4]]], [-1]))
     with pytest.raises(AssertionError, match="accepted 5 tokens"):
         sampler.update_requests(_state([_spec_req(0)], [[[1]], [[2]], [[3]], [[4]]], [5]))
+    monkeypatch.setattr(logger, "_appeared_keys", set())
     calls0, rr = spec_host.counters()["fused_update_calls"], _spec_req(0)
     vl = torch.tensor([2], dtype=torch.int32)
     sampler.update_requests(_state([rr], [[[2]], [[3]], [[4]], [[6]]], [2], verify_lens=vl))
     assert (
         spec_host.counters()["fused_update_calls"] == calls0
         and rr.py_num_draft_tokens_verified == 1
+        and ("spec_host", "declined", "fused_update", "ragged verify_lens") in logger._appeared_keys
     )
     dyn_req = type("DynReq", (LlmRequest,), {})
     assert spec_host.type_check(dyn_req) == (True, "")
@@ -420,12 +430,16 @@ def test_spec_host_scan_accumulate_and_store_parity(monkeypatch: pytest.MonkeyPa
     assert any_v and not mod.scan_sample2(reqs, check_verify_len=False)[2]
     assert spec_host.counters()["scan2_generic_types"] >= gen0 + 1
     sched = SimpleNamespace(
-        context_requests_chunking=[], context_requests_last_chunk=[], generation_requests=[reqs[0]]
+        context_requests_chunking=[],
+        context_requests_last_chunk=[],
+        generation_requests=[SimpleNamespace()],
     )
+    scan_bad0 = spec_host.counters()["scan2_calls"]
     with pytest.raises(ValueError, match="verification-window markers must be boolean"):
         SpecSampler.__new__(SpecSampler).sample_async(
             sched, {"native_uniform_verify": torch.tensor([1, 2])}, []
         )
+    assert spec_host.counters()["scan2_calls"] == scan_bad0
     sched_ragged = SimpleNamespace(
         context_requests_chunking=[], context_requests_last_chunk=[], generation_requests=[reqs[2]]
     )
