@@ -751,6 +751,11 @@ class StreamingKVCacheEventManager:
         manager it is installed in). Checkpoint events use the attention block's hash with
         ``group_idx`` = that life cycle's id and ``kv_cache_spec_kind="mamba"``; attention
         events stay untagged.
+
+        The gate covers new publications only. Closing it withdraws nothing by itself: an
+        already published checkpoint stays advertised while its snapshot is cached and its
+        tagged ``BlockRemoved`` is still published with the gate closed. Reopening it does not
+        publish a still-advertised checkpoint twice.
         """
         self.publish_recurrent_checkpoints = enabled
         self._event_source.set_publish_recurrent_checkpoints(enabled)

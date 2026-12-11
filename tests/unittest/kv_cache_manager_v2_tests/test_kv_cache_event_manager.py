@@ -548,6 +548,99 @@ def test_native_streaming_sink_recurrent_publishing_is_opt_in(
         manager.shutdown()
 
 
+def test_native_streaming_sink_withdraws_published_checkpoints_after_disable(
+    real_block_factory: Callable[..., Callable[..., Any]],
+) -> None:
+    """Closing the gate stops new checkpoints but still withdraws published ones.
+
+    A snapshot evicted while publishing is off must still publish its tagged BlockRemoved,
+    so no stale group keeps a later snapshot on that block from being published.
+    """
+    manager = StreamingKVCacheEventManager(
+        KVEventsConfig(
+            enable_kv_cache_events=True, publisher="null", publish_recurrent_checkpoints=True
+        ),
+        data_parallel_rank=0,
+        block_size=2,
+        max_window_size=128,
+        max_entries=16,
+    )
+    event_sink = manager.event_sink
+    manager.start()
+    try:
+        manager.set_layer_group_window_sizes({0: 128, 1: 64})
+        published: list[KVEventBatch] = []
+        manager._publisher.publish = lambda batch: published.append(batch) or True
+        make_block = real_block_factory(event_sink, num_life_cycles=2, tokens_per_block=2)
+        manager.set_recurrent_life_cycles([1])
+
+        first = make_block(_token_ids(1, 3), [2, 2])
+        second = make_block(_token_ids(3, 5), [2, 2], parent=first)
+        third = make_block(_token_ids(5, 7), [2, 2], parent=first)
+        for block in (first, second, third):
+            _add_streaming_stored_block(event_sink, block)
+        manager.flush_iteration_events()
+        first_hash = int.from_bytes(_block_key(first)[:8], byteorder="big", signed=True)
+        second_hash = int.from_bytes(_block_key(second)[:8], byteorder="big", signed=True)
+        assert [e.group_idx for e in published[-1].events] == [None, 1, None, 1, None, 1]
+        assert manager.recurrent_checkpoints_stored == 3
+
+        manager.set_publish_recurrent_checkpoints(False)
+        assert event_sink.publishes_recurrent_checkpoints is False
+
+        # Snapshot eviction with the gate closed: the tagged removal is still published and
+        # the attention block stays.
+        _add_streaming_removed_life_cycle(event_sink, first, 1)
+        manager.flush_iteration_events()
+        events = published[-1].events
+        assert [type(e).__name__ for e in events] == ["BlockRemoved"]
+        assert events[0].block_hashes == [first_hash]
+        assert events[0].group_idx == 1
+        assert events[0].kv_cache_spec_kind == "mamba"
+        assert manager.recurrent_checkpoints_removed == 1
+        assert manager.removed_blocks == 0
+        assert manager.non_target_life_cycles_ignored == 0
+
+        # Block removal with the gate closed withdraws its published checkpoint too.
+        _add_streaming_removed_block(event_sink, second)
+        manager.flush_iteration_events()
+        events = published[-1].events
+        assert [type(e).__name__ for e in events] == ["BlockRemoved", "BlockRemoved"]
+        assert {e.group_idx for e in events} == {1, None}
+        assert all(e.block_hashes == [second_hash] for e in events)
+        assert manager.recurrent_checkpoints_removed == 2
+        assert manager.removed_blocks == 1
+
+        # While the gate is closed a new snapshot is not published.
+        batches = len(published)
+        _add_streaming_stored_life_cycle(event_sink, first, 1)
+        manager.flush_iteration_events()
+        assert len(published) == batches
+        assert manager.non_target_life_cycles_ignored == 1
+        assert manager.recurrent_checkpoints_stored == 3
+
+        # Reopened: no stale group is left on `first`, so a new snapshot there publishes again.
+        manager.set_publish_recurrent_checkpoints(True)
+        assert event_sink.publishes_recurrent_checkpoints is True
+        _add_streaming_stored_life_cycle(event_sink, first, 1)
+        manager.flush_iteration_events()
+        events = published[-1].events
+        assert [type(e).__name__ for e in events] == ["BlockStored"]
+        assert events[0].block_hashes == [first_hash]
+        assert events[0].group_idx == 1
+        assert manager.recurrent_checkpoints_stored == 4
+
+        # `third` stayed advertised across the toggle: it is not published a second time.
+        batches = len(published)
+        _add_streaming_stored_block(event_sink, third)
+        _add_streaming_stored_life_cycle(event_sink, third, 1)
+        manager.flush_iteration_events()
+        assert len(published) == batches
+        assert manager.recurrent_checkpoints_stored == 4
+    finally:
+        manager.shutdown()
+
+
 def test_native_streaming_sink_rejects_recurrent_target_overlap() -> None:
     event_sink = StreamingEventSink(max_entries=8)
     event_sink.set_target_life_cycle(0)

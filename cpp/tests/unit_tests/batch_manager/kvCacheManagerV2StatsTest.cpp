@@ -332,6 +332,48 @@ TEST_F(ReplayCacheTest, RecurrentCheckpointsArePublishedUnderTheAttentionBlockHa
     EXPECT_TRUE(sawCleared);
 }
 
+// Turning publishing off gates new checkpoints only: a checkpoint published before still has
+// its snapshot-only eviction announced, so no consumer keeps a stale one and no stale record
+// blocks a later snapshot on that block.
+TEST_F(ReplayCacheTest, PublishedRecurrentCheckpointsAreWithdrawnAfterPublishingIsTurnedOff)
+{
+    auto const config = makeHybridEventConfig();
+    auto const streaming = std::make_shared<StreamingEventSink>(64);
+    streaming->setPublishRecurrentCheckpoints(true);
+    auto manager = std::make_shared<KvCacheManager>(config, streaming);
+    auto const ssmLc = manager->lifeCycles().ssmLifeCycleIds().front();
+    streaming->setTargetLifeCycle(manager->getLayerGroupId(LayerId{0}));
+
+    auto const tokens = makeTokens(8);
+    TokenSpan const tokenSpan{tokens.data(), static_cast<int>(tokens.size())};
+    auto first = manager->createKvCache({}, {}, 1);
+    ASSERT_TRUE(first->resume(mStream));
+    ASSERT_TRUE(first->resize(8));
+    first->commit(tokenSpan, true);
+    ASSERT_EQ(streaming->getStats().recurrentCheckpointsStored, 1);
+    (void) streaming->drainIterationEvents();
+
+    streaming->setPublishRecurrentCheckpoints(false);
+    EXPECT_FALSE(streaming->publishesRecurrentCheckpoints());
+    first->close();
+    evictSsmSnapshot(*manager, ssmLc);
+    auto const events = streaming->drainIterationEvents();
+    ASSERT_EQ(events.size(), 1U);
+    auto const* removed = std::get_if<StreamingBlockRemovedData>(&events.front());
+    ASSERT_NE(removed, nullptr);
+    ASSERT_TRUE(removed->groupIdx.has_value());
+    EXPECT_EQ(*removed->groupIdx, ssmLc.value());
+    EXPECT_EQ(removed->blockHashes.size(), 1U);
+    auto const stats = streaming->getStats();
+    EXPECT_EQ(stats.recurrentCheckpointsRemoved, 1);
+    EXPECT_EQ(stats.removedBlocks, 0);
+    EXPECT_EQ(stats.nonTargetLifeCyclesIgnored, 0);
+
+    streaming->setPublishRecurrentCheckpoints(true);
+    EXPECT_TRUE(streaming->publishesRecurrentCheckpoints());
+    manager->shutdown();
+}
+
 TEST_F(ReplayCacheTest, RecurrentCheckpointsStayUnpublishedWithoutTheOptIn)
 {
     auto const config = makeHybridEventConfig();

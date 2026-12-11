@@ -83,6 +83,11 @@ void StreamingEventSink::setRecurrentLifeCycles(std::vector<LifeCycleId> lifeCyc
 void StreamingEventSink::setPublishRecurrentCheckpoints(bool enabled)
 {
     std::lock_guard<std::mutex> lock(mMutex);
+    // Gates new checkpoint publications only. Checkpoints published before the gate closed stay
+    // recorded per block and are still withdrawn when their snapshot or block goes away (see
+    // addRemovedLifeCycle and addRemovedBlockUnlocked), and are not published twice when the
+    // gate reopens. They are not withdrawn in bulk here: a burst of removals could exceed the
+    // per-iteration event cap.
     mPublishRecurrentCheckpoints = enabled;
 }
 
@@ -198,23 +203,26 @@ void StreamingEventSink::addRemovedLifeCycle(Digest const& blockKey, LifeCycleId
         addRemovedBlockUnlocked(blockKey);
         return;
     }
-    if (isRecurrentLifeCycle(lifeCycle))
+    // A published checkpoint is withdrawn whether or not publishing is still on: the block's own
+    // record decides, and the opt-in gates new publications only. Otherwise a snapshot evicted
+    // after publishing was turned off would stay advertised, and its stale record would keep a
+    // later snapshot on the same block from being published once publishing is back on.
+    if (auto const stored = mStoredBlocks.find(blockKey); stored != mStoredBlocks.end())
     {
-        // The snapshot page was evicted on its own; the attention block stays published.
-        auto const stored = mStoredBlocks.find(blockKey);
-        if (stored == mStoredBlocks.end())
-        {
-            return;
-        }
         auto& groups = stored->second.publishedCheckpointGroups;
         auto const it = std::find(groups.begin(), groups.end(), lifeCycle.value());
-        if (it == groups.end())
+        if (it != groups.end())
         {
+            // The snapshot page was evicted on its own; the attention block stays published.
+            groups.erase(it);
+            addRemovedHashUnlocked(stored->second.blockHash, lifeCycle.value());
+            ++mStats.recurrentCheckpointsRemoved;
             return;
         }
-        groups.erase(it);
-        addRemovedHashUnlocked(stored->second.blockHash, lifeCycle.value());
-        ++mStats.recurrentCheckpointsRemoved;
+    }
+    if (isRecurrentLifeCycle(lifeCycle))
+    {
+        // Publishing is on, but no checkpoint of this group was published for the block.
         return;
     }
     ++mStats.nonTargetLifeCyclesIgnored;
@@ -408,6 +416,7 @@ void StreamingEventSink::addRemovedBlockUnlocked(Digest const& blockKey)
         return;
     }
     int64_t const blockHash = stored->second.blockHash;
+    // Published checkpoints leave with their block, whether or not publishing is still on.
     auto const groups = std::move(stored->second.publishedCheckpointGroups);
     mStoredBlocks.erase(stored);
     for (int const groupIdx : groups)

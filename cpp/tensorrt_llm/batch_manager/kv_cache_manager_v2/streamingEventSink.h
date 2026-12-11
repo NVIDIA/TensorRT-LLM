@@ -101,6 +101,13 @@ public:
     //! life cycles come from declareLifeCycles(): every non-PRIVATE SSM life cycle. A checkpoint is
     //! published for a block only after the block's attention page was published, under the same
     //! block hash, so consumers can align it with the attention prefix.
+    //!
+    //! The switch gates new publications only. Turning it off withdraws nothing by itself: a
+    //! checkpoint that was already published stays advertised while its snapshot is cached, and
+    //! its removal (snapshot eviction, block removal, reset) is still published with the switch
+    //! off, so consumers never keep a stale checkpoint. Turning it back on does not publish a
+    //! still-advertised checkpoint again; a snapshot installed while it was off is announced the
+    //! next time its block is announced.
     void setPublishRecurrentCheckpoints(bool enabled);
     //! Override the recurrent life cycles and opt in. Every KvCacheManager declares its registry
     //! through declareLifeCycles() in its constructor, which replaces an earlier override, so a
