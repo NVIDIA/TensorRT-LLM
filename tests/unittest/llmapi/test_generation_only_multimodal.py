@@ -368,7 +368,12 @@ def test_placeholder_in_a_text_request_is_text(llm, monkeypatch, data):
     state = {"mrope_position_ids": torch.zeros(3, 1, 3), "mrope_position_deltas": torch.zeros(1, 1)}
 
     class LiteralProcessor(NoItemsProcessor):
-        def __call__(self, *args, **kwargs):
+        def __call__(self, inputs, sampling_params):
+            if (inputs.get("multi_modal_data") or {}).get("image"):
+                image = {"pixel_values": torch.zeros(1)}
+                return [1, 91, 2], {
+                    "multimodal_data": {"image": image, "mrope_config": dict(state)}
+                }
             # Token 91 is a media placeholder typed as text. For a request
             # without media a processor returns no data, empty data, or
             # mRoPE state without vision spans.
@@ -376,14 +381,55 @@ def test_placeholder_in_a_text_request_is_text(llm, monkeypatch, data):
                 return [1, 91, 2], None
             return [1, 91, 2], {"multimodal_data": {key: dict(state) for key in data}}
 
+    # A context worker marks text only for a multimodal input processor.
+    BaseMultimodalInputProcessor.register(LiteralProcessor)
     monkeypatch.setattr(MultimodalParams, "to_handle", lambda self, element: None)
     llm.input_processor = LiteralProcessor()
     llm.args.multimodal_config = None
-    # No spans are relayed, so only the request says that it brings no media.
-    disagg = DisaggregatedParams(request_type="generation_only")
+    llm._configure_bart_decoder_prefix = lambda params: None
+    gen = DisaggregatedParams(request_type="generation_only")
+
+    def relayed(request):
+        """The context worker's reply, with the mRoPE handles it exports for mRoPE state."""
+        sent = submit(llm, request, DisaggregatedParams(request_type="context_only"))
+        handles = params() if sent is not None and "mrope_config" in sent.multimodal_data else gen
+        return replace(
+            llm._executor.requests[-1]["disaggregated_params"],
+            request_type="generation_only",
+            mrope_position_ids_handle=handles.mrope_position_ids_handle,
+            mrope_position_deltas_handle=handles.mrope_position_deltas_handle,
+        )
+
+    # Only the request says that it brings no media. That holds when it is
+    # submitted directly, prepared first, or relayed by the context worker.
     for media in ({}, {"multi_modal_data": {}}, {"multi_modal_data": {"image": None, "video": []}}):
-        submit(llm, {"prompt": "text", **media}, disagg)
-        assert llm._executor.requests[-1]["cache_salt"] is None
+        request = {"prompt": "text", **media}
+        reply = relayed(request)
+        assert reply.multimodal_positions == []
+        for inputs, disagg in (
+            (request, gen),
+            (llm.preprocess(request, None, gen), gen),
+            ([1, 91, 2], reply),
+        ):
+            submit(llm, inputs, disagg)
+            assert llm._executor.requests[-1]["cache_salt"] is None
+    if data:
+        # The mRoPE state of a text prompt has no position delta.
+        delta = SharedTensorContainer.from_tensor_bytes(torch.tensor([[-1]], dtype=torch.int32))
+        reply = replace(reply, mrope_position_deltas_handle=delta.dump_to_dict())
+        with pytest.raises(ValueError, match="empty media span list"):
+            submit(llm, [1, 91, 2], reply)
+    # A request with media still needs an identity in each form.
+    request = {"prompt": "text", "multi_modal_data": {"image": [torch.zeros(1)]}}
+    reply = relayed(request)
+    assert reply.multimodal_positions is None
+    for send in (
+        lambda: submit(llm, request, gen),
+        lambda: llm.preprocess(request, None, gen),
+        lambda: submit(llm, [1, 91, 2], reply),
+    ):
+        with pytest.raises(ValueError, match="KV reuse requires cache identity"):
+            send()
 
 
 def test_media_without_cache_identity_gets_private_salt(llm):

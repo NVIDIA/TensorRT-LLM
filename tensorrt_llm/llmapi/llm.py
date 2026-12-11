@@ -418,6 +418,9 @@ class PreprocessedInputs:
     prompt_token_ids: List[int]
     multimodal_params: Optional[MultimodalParams] = None
     encoder_input_token_ids: Optional[List[int]] = None
+    no_media: bool = False
+    """Set by `LLM.preprocess()` for a request without media items: a media
+    placeholder in its prompt is text."""
 
 
 def _read_config_eos_token_id(
@@ -920,8 +923,19 @@ class BaseLLM:
             "decoder_start_token_id is required for encoder-decoder models.")
 
     @staticmethod
-    def _is_raw_text(inputs: Any) -> bool:
-        """A raw prompt that brings no media: a placeholder in it is text."""
+    def _brings_no_media(inputs: Any,
+                         params: Optional[MultimodalParams]) -> bool:
+        """The request brought no media items: a placeholder in it is text.
+
+        A raw prompt says so itself, and prepared inputs keep what
+        `LLM.preprocess()` saw in the raw request. Media can also arrive in
+        the parameters, as the encoder embeddings of another worker.
+        """
+        if params is not None and (params.multimodal_input is not None
+                                   or BaseLLM._carries_media(params)):
+            return False
+        if isinstance(inputs, PreprocessedInputs):
+            return inputs.no_media
         if isinstance(inputs, str):
             return True
         if (not isinstance(inputs, dict) or "prompt" not in inputs
@@ -1162,22 +1176,23 @@ class BaseLLM:
                  sampling_params,
                  disaggregated_params,
              )
+        no_media = self._brings_no_media(inputs, multimodal_params)
         if (disaggregated_params is not None and is_ctx_only
-                and multimodal_params is None
+                and (multimodal_params is None or no_media)
                 and disaggregated_params.multimodal_positions is None and
                 isinstance(self.input_processor, BaseMultimodalInputProcessor)):
-            # An empty span list distinguishes literal placeholder text from
-            # expanded media on a generation worker with no original input.
+            # An empty span list tells a generation worker, which has no
+            # original input, that the prompt has no media: a placeholder in
+            # it is text, and its mRoPE state is that of a text prompt.
             disaggregated_params = replace(disaggregated_params,
                                            multimodal_positions=[],
                                            multimodal_lengths=[])
         if is_gen_only:
             assert disaggregated_params is not None
-            self._check_generation_only_inputs(
-                prompt_token_ids,
-                multimodal_params,
-                disaggregated_params,
-                raw_text=self._is_raw_text(inputs))
+            self._check_generation_only_inputs(prompt_token_ids,
+                                               multimodal_params,
+                                               disaggregated_params,
+                                               no_media=no_media)
 
             if (disaggregated_params.multimodal_input is not None or
                     disaggregated_params.mrope_position_ids_handle is not None):
@@ -1381,6 +1396,11 @@ class BaseLLM:
             _check_mrope_bytes_handle(name, handle, prompt_len)
             for name, handle in zip(names, handles)
         ]
+        if disaggregated_params.multimodal_positions == [] and delta.item():
+            # Text positions end at the prompt length, so their delta is 0.
+            raise ValueError(
+                "mRoPE state relayed with an empty media span list must be "
+                "that of a text prompt; its position delta is not zero")
         check_positions = getattr(self.input_processor, "check_mrope_positions",
                                   None)
         if callable(check_positions):
@@ -1394,13 +1414,14 @@ class BaseLLM:
             multimodal_params: Optional[MultimodalParams],
             disaggregated_params: DisaggregatedParams,
             *,
-            raw_text: bool = False) -> None:
+            no_media: bool = False) -> None:
         """Check that a generation-only request carries the state it needs.
 
         The state comes from the context worker's handles or from prepared
         inputs. A media prompt needs portable mRoPE state when the input
         processor uses mRoPE or the request carries any, and a cache identity
         when KV reuse is on. The prompt is scanned only when state is missing.
+        `no_media` is the request's own word that it brought no media items.
         """
         from tensorrt_llm._torch.shared_tensor import \
             _SharedTensorRebuildMethodRegistry
@@ -1429,21 +1450,24 @@ class BaseLLM:
         if (has_mrope or not needs_mrope) and not needs_identity:
             return
 
+        # The request says that it brought no media, or the context worker
+        # says so with an empty span list.
+        no_media = no_media or disaggregated_params.multimodal_positions == []
         # Other metadata is not media: a processor can return an all-zero
         # embedding mask for a text prompt. Prepared decode inputs carry
-        # only the mRoPE state of their media; a processor can also return
-        # mRoPE state for a raw prompt without media.
+        # only the mRoPE state of their media, so mRoPE state counts as
+        # media unless the request has none: a processor can also return
+        # mRoPE state for a text prompt, and the context worker relays it.
         has_media = bool((multimodal_params is not None and
                           (multimodal_params.multimodal_input is not None
                            or self._carries_media(multimodal_params)))
-                         or (mrope_config and not raw_text) or has_handles
+                         or ((mrope_config or has_handles) and not no_media)
                          or disaggregated_params.multimodal_input is not None
                          or disaggregated_params.multimodal_positions)
         if not has_media:
             # Under generation_first this worker gets no context state and
             # processes the request's own media, so none here means text.
-            if (raw_text or disaggregated_params.multimodal_positions == []
-                    or disaggregated_params.schedule_style
+            if (no_media or disaggregated_params.schedule_style
                     == DisaggScheduleStyle.GENERATION_FIRST):
                 return
             # Older context workers and token-only callers can omit the spans.
@@ -1689,7 +1713,8 @@ class BaseLLM:
                             prompt_token_ids,
                             multimodal_params,
                             disaggregated_params,
-                            raw_text=self._is_raw_text(inputs))
+                            no_media=self._brings_no_media(
+                                inputs, multimodal_params))
                     multimodal_params.to_handle("multimodal_data")
         else:
             raise TypeError(
@@ -1754,6 +1779,7 @@ class BaseLLM:
             prompt_token_ids=prompt_token_ids,
             multimodal_params=multimodal_params,
             encoder_input_token_ids=encoder_input_token_ids,
+            no_media=self._brings_no_media(inputs, multimodal_params),
         )
 
     @set_api_status("prototype")
