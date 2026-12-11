@@ -1,5 +1,6 @@
 import base64
 import pickle
+import warnings
 from types import SimpleNamespace
 
 import numpy as np
@@ -227,12 +228,11 @@ def test_context_relay_reuses_the_wire_encoding(monkeypatch):
     state = req.__getstate__()  # submitting pickles it once
     _, raw = state["_prompt_token_ids"]
     assert "_keep_prompt_int32" not in state  # the worker gets the request as before
-    wire = req.__dict__["_prompt_token_ids_wire"]
-    assert wire.tobytes() == raw
+    assert req.__dict__["_prompt_token_ids_wire"] is raw
     result = GenerationResult(req)
     relayed = result._prompt_token_ids_int32()
-    # A read-only view of that array: a caller cannot change the bytes the relay sends.
-    assert np.shares_memory(relayed, wire)
+    # A read-only array over those bytes: a caller cannot change the bytes the relay sends.
+    assert np.shares_memory(relayed, np.frombuffer(raw, dtype=np.int32))
     assert not relayed.flags.writeable
     expected = base64.b64encode(np.asarray(ids, dtype=np.int32).tobytes()).decode("ascii")
     conversions = []
@@ -253,11 +253,11 @@ def test_context_relay_reuses_the_wire_encoding(monkeypatch):
 def test_the_relayed_prompt_is_the_workers_bytes_and_cannot_be_written(read, prompt):
     """The relay sends the bytes the worker got, and no caller can change them.
 
-    A request that relays its prompt keeps an array over the immutable bytes its pickle
-    sends the worker (or, when the relay reads it before the pickle, over immutable bytes of
-    its own), whether it holds the prompt as a list or as the int32 buffer it copies a flat
-    array or tensor into. Neither that array nor the read-only view the relay reads can be
-    written or made writable again.
+    A request that relays its prompt keeps the immutable bytes its pickle sends the worker
+    (or, when the relay reads it before the pickle, immutable bytes of its own), whether it
+    holds the prompt as a list or as the int32 buffer it copies a flat array or tensor into.
+    The array a read returns cannot be written or made writable again, and a caller that
+    changes its layout, or the layout of any array it views, leaves the next read as it was.
     """
     from tensorrt_llm.disaggregated_params import DisaggregatedParams
 
@@ -281,12 +281,22 @@ def test_the_relayed_prompt_is_the_workers_bytes_and_cannot_be_written(read, pro
         relayed = req.prompt_token_ids_int32()
         # The very bytes the worker got.
         assert np.shares_memory(relayed, np.frombuffer(sent, dtype=np.int32))
-    for arr in (relayed, req.__dict__["_prompt_token_ids_wire"]):
-        with pytest.raises(ValueError):
-            arr.flags.writeable = True
-        with pytest.raises(ValueError):
-            arr[0] = -1
+    with pytest.raises(ValueError):
+        relayed.flags.writeable = True
+    with pytest.raises(ValueError):
+        relayed[0] = -1
     assert relayed.tobytes() == sent == ids.tobytes()
+    # Read the prompt in column order through every array the caller can reach.
+    arr = relayed
+    while isinstance(arr, np.ndarray):
+        with warnings.catch_warnings():
+            # Setting an array's shape or strides in place may warn as deprecated.
+            warnings.simplefilter("ignore", DeprecationWarning)
+            arr.shape = (2, arr.size // 2)
+            arr.strides = (arr.itemsize, 2 * arr.itemsize)
+        arr = arr.base
+    assert relayed.tobytes() != sent  # the caller's own array reads the new order
+    assert req.prompt_token_ids_int32().tobytes() == sent  # a later read does not
 
 
 def test_postprocessed_response_counts_the_prompt_without_building_the_list():

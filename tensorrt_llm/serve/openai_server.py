@@ -549,7 +549,7 @@ def _relays_prompt_token_ids_b64(request) -> bool:
 def _encode_prompt_token_ids_b64(promise, prompt_token_ids) -> str:
     """Base64 of the prompt as int32, for the disaggregated orchestrator.
 
-    Reuses the int32 array the request kept when it was submitted with
+    Reuses the int32 bytes the request kept when it was submitted with
     ``_keep_prompt_int32``, so a context server converts its prompt from
     Python ints once, not twice.
     """
