@@ -3217,13 +3217,12 @@ class Sender(SenderBase):
         agent_name = ri.instance_name + str(ri.instance_rank)
         if (
             _split_sleep_epoch(ri.instance_name)[1] > 0
-            and not in_standby_fleet()
+            and not is_standby_worker()
             and os.getenv("TRTLLM_NIXL_NUM_THREADS", "8") != "0"
             and _ucx_peer_refresh_supported()
         ):
             logger.warning_once(
-                "This worker receives registrations from a switching KV peer. Set "
-                "TRTLLM_SWITCH_TOPOLOGY on all communicating workers or start this "
+                "This worker receives registrations from a switching KV peer. Start this "
                 "worker with TRTLLM_NIXL_NUM_THREADS=0 so UCX can retire idle connections.",
                 key="switching-peer-ucx-dedicated-workers",
             )
@@ -6739,11 +6738,8 @@ class RankInfoServer:
         self.shutdown()
 
 
-def in_standby_fleet() -> bool:
-    return bool(os.getenv("TRTLLM_SWITCH_TOPOLOGY")) or os.getenv("TRTLLM_STANDBY_ROLE") in (
-        "active",
-        "standby",
-    )
+def is_standby_worker() -> bool:
+    return os.getenv("TRTLLM_STANDBY_ROLE") in ("active", "standby")
 
 
 def _create_nixl_agent(
@@ -6759,7 +6755,7 @@ def _create_nixl_agent(
     # Dedicated UCX workers only progress split transfers. After a peer disconnects,
     # their asynchronous endpoint closes can retain one socket per worker per wake.
     # Preserve background progress on the shared workers of a switching fleet.
-    shared_progress = in_standby_fleet() and (
+    shared_progress = is_standby_worker() and (
         not hasattr(NixlTransferAgent, "normalize_backend") or _ucx_peer_refresh_supported()
     )
     num_threads = int(os.environ.get("TRTLLM_NIXL_NUM_THREADS", "0" if shared_progress else "8"))

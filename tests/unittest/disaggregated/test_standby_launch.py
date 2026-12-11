@@ -14,9 +14,13 @@
 # limitations under the License.
 
 import asyncio
+import builtins
 import json
+import os
 import socket
+import subprocess
 import sys
+import tempfile
 from contextlib import AsyncExitStack, asynccontextmanager, nullcontext
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -24,6 +28,7 @@ from unittest.mock import AsyncMock
 import aiohttp
 import pytest
 import uvicorn
+import yaml
 from aiohttp import web
 from fastapi import FastAPI
 
@@ -37,6 +42,7 @@ from tensorrt_llm.serve.runtime_control_auth import (
 from tensorrt_llm.serve.switch_transaction import (
     InstanceClient,
     ResourceGroup,
+    SwitchTopology,
     SwitchTransactionCoordinator,
     Template,
     mount_switch_routes,
@@ -60,17 +66,19 @@ while not name.with_suffix(".exit").exists():
 
 class Store:
     def __init__(self):
-        self.value = None
-        self.version = 0
+        self.records = {}
+
+    async def prefix_revisions(self, prefix):
+        return {k: version for k, (_, version) in self.records.items() if k.startswith(prefix)}
 
     async def read_revision(self, key):
-        return self.value, self.version
+        return self.records.get(key, (None, 0))
 
     async def compare_and_swap(self, key, expected, value):
-        if self.version != expected:
+        _, version = await self.read_revision(key)
+        if version != expected:
             return False
-        self.value = value
-        self.version += 1
+        self.records[key] = (value, version + 1)
         return True
 
 
@@ -351,7 +359,7 @@ def test_published_donor_with_no_live_owner_has_zero_budget(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_grpc_permit_activates_worker_and_keeps_data_address(tmp_path, monkeypatch):
+async def test_grpc_permit_activates_worker_and_keeps_data_address(monkeypatch):
     pytest.importorskip("grpc_health")
     from tensorrt_llm.grpc.openengine.server import OpenEngineServer
 
@@ -393,11 +401,8 @@ async def test_grpc_permit_activates_worker_and_keeps_data_address(tmp_path, mon
             parked_tags=("model",),
         )
         group = ResourceGroup(templates={"A": template}, primary=("A",), reserve_bytes=0)
-        topology = tmp_path / "topology.json"
-        topology.write_text(json.dumps({"groups": {"G": group.model_dump()}}))
-        owner = SwitchTransactionCoordinator.from_file(
-            str(topology), Store(), "grpc", _KEY, AsyncMock()
-        )
+        owner = SwitchTransactionCoordinator.for_registration(Store(), "grpc", _KEY, AsyncMock())
+        await owner.register_topology(SwitchTopology(groups={"G": group}))
         permit = await owner.reserve_launch("G", "A", 0, "start-A", free, {"A": None})
         assert (permit["address"], permit["control_address"], permit["control_transport"]) == (
             data_address,
@@ -534,3 +539,206 @@ def test_manual_switch_lost_reply_fences_new_owner(monkeypatch):
         "/switch",
         "/switch/status/G",
     ]
+
+
+@pytest.mark.parametrize("overlap", [None, "node", "donor"])
+def test_fleet_cli_registers_all_groups_and_supervises_workers(tmp_path, monkeypatch, overlap):
+    topology = {"groups": {}, "launch": {}}
+    for index, group in enumerate(("east", "west")):
+        gpu = "GPU-" + group
+        costs = {gpu: 4}
+        templates = {
+            name: {
+                "address": f"localhost:{8000 + index * 2 + offset}",
+                "role": "generation",
+                "parked_tags": ["model"],
+                "cold_bytes": costs,
+                "wake_bytes": costs,
+            }
+            for offset, name in enumerate(("primary", "backup"))
+        }
+        topology["groups"][group] = {
+            "templates": templates,
+            "primary": ["primary"],
+            "reserve_bytes": 1,
+        }
+        topology["launch"][group] = {
+            name: {
+                "nodes": {
+                    (
+                        ("localhost" if index == 0 else socket.gethostname())
+                        if overlap == "node"
+                        else group
+                    ): {"gpu_uuids": [gpu]}
+                },
+                "donors": (
+                    [{"directory": "/donors", "transport": "ucx", "min_bytes": 1}]
+                    if overlap == "donor"
+                    else []
+                ),
+                "command": ["srun", "{rank_exec}", "worker", name],
+                "max_parked_growth_bytes": costs,
+            }
+            for name in templates
+        }
+    path = tmp_path / "topology.yaml"
+    path.write_text(yaml.safe_dump(topology))
+    monkeypatch.setattr(
+        sys, "argv", ["standby_launch", "--coordinator", "http://owner", "--topology", str(path)]
+    )
+    monkeypatch.setenv("TRTLLM_RUNTIME_CONTROL_API_KEY", _KEY)
+    calls = []
+    started = []
+    stopped = []
+    both_backups = asyncio.Event()
+    both_primaries = asyncio.Event()
+    preparing = set()
+
+    async def call(self, endpoint, payload=None):
+        calls.append(endpoint)
+        if endpoint == "/switch/topology":
+            assert payload == {"groups": topology["groups"]}
+            return {"groups": ["east", "west"]}
+        assert calls[0] == "/switch/topology"
+        return {"phase": "IDLE", "revision": 2, "instances": {}, "launch": None}
+
+    async def worker(control, group, name, report, command, timeout, ready, local_exits):
+        assert command == ["srun", "{rank_exec}", "worker", name]
+        assert next(iter(report.nodes.values())).gpu_uuids == ["GPU-" + group]
+        assert (group, name) not in started
+        started.append((group, name))
+        if overlap:
+            assert not preparing
+        preparing.add((group, name))
+        try:
+            if name == "backup":
+                assert report.revision == 2 and report.exited == {"backup": None, "primary": None}
+                if ("west", "backup") in started and ("east", "backup") in started:
+                    both_backups.set()
+                if overlap:
+                    await asyncio.sleep(0.01)
+                else:
+                    await asyncio.wait_for(both_backups.wait(), 2)
+            else:
+                assert (group, "backup") in started
+                assert report.revision == 3 and report.exited == {"primary": None}
+                if ("west", "primary") in started and ("east", "primary") in started:
+                    both_primaries.set()
+                if not overlap:
+                    await asyncio.wait_for(both_primaries.wait(), 2)
+            preparing.remove((group, name))
+            ready.set()
+            if group == "west" and name == "primary":
+                await asyncio.wait_for(both_primaries.wait(), 2)
+                return 9
+            await asyncio.Future()
+        finally:
+            stopped.append((group, name))
+
+    monkeypatch.setattr(launcher.Control, "call", call)
+    monkeypatch.setattr(launcher, "launch", worker)
+    with pytest.raises(builtins.ExceptionGroup) as failure:
+        launcher.main()
+    assert failure.value.subgroup(
+        lambda exc: (
+            isinstance(exc, RuntimeError) and str(exc) == "Worker west/primary exited with status 9"
+        )
+    )
+    assert (
+        set(stopped)
+        == set(started)
+        == {(group, name) for group in ("west", "east") for name in ("backup", "primary")}
+    )
+    assert sorted(calls) == ["/switch/status/east", "/switch/status/west", "/switch/topology"]
+
+    topology["launch"]["east"].pop("backup")
+    path.write_text(yaml.safe_dump(topology))
+    with pytest.raises(SystemExit) as invalid:
+        launcher.main()
+    assert invalid.value.code == 2
+    assert len(calls) == 3
+    path.write_text("groups: [")
+    with pytest.raises(SystemExit) as malformed:
+        launcher.main()
+    assert malformed.value.code == 2
+    assert len(calls) == 3
+
+
+@pytest.mark.asyncio
+async def test_fleet_restart_requires_all_prior_exits(monkeypatch):
+    state = {
+        "phase": "IDLE",
+        "revision": 3,
+        "instances": {"resident": "i"},
+        "instance_launch_ids": {"resident": "l1"},
+        "launch": {"member": "starting", "operation_id": "l2"},
+    }
+    resident = launcher.PreviousExit(step_id="10.1", ntasks=2, instance_id="i", launch_id="l1")
+    starting = launcher.PreviousExit(step_id="10.2", ntasks=2, launch_id="l2")
+    members = {n: SimpleNamespace(previous_exit=None) for n in ("resident", "starting")}
+    verify = AsyncMock()
+    monkeypatch.setattr(launcher, "_verify_exit", verify)
+    with pytest.raises(RuntimeError, match="resident"):
+        await launcher._group_exit_proof("G", state, members, {})
+    members["resident"].previous_exit = resident
+    with pytest.raises(RuntimeError, match="starting"):
+        await launcher._group_exit_proof("G", state, members, {})
+    members["starting"].previous_exit = starting
+    receipt = await launcher._group_exit_proof("G", state, members, {})
+    assert [call.args for call in verify.await_args_list[-2:]] == [
+        (resident, "l1"),
+        (starting, "l2"),
+    ]
+    assert receipt["instances"] == {
+        "resident": {"launch_id": "l1", "instance_id": "i", "all_ranks_exited": True}
+    }
+    assert receipt["launch"] == {
+        "member": "starting",
+        "operation_id": "l2",
+        "all_ranks_exited": True,
+    }
+    verify.reset_mock()
+    local = await launcher._group_exit_proof(
+        "G", state, members, {"resident": "l1", "starting": "l2"}
+    )
+    assert local["instances"] == receipt["instances"] and local["launch"] == receipt["launch"]
+    verify.assert_not_awaited()
+
+
+def test_local_reaper_waits_for_detached_descendants(tmp_path):
+    from tensorrt_llm.commands import standby_local_worker
+
+    marker = tmp_path / "pid"
+    child = [
+        sys.executable,
+        "-c",
+        "import pathlib,subprocess,sys; "
+        "p=subprocess.Popen([sys.executable,'-c','import time; time.sleep(60)'],start_new_session=True); "
+        "pathlib.Path(sys.argv[1]).write_text(str(p.pid))",
+        str(marker),
+    ]
+    with tempfile.TemporaryFile() as receipt:
+        result = subprocess.run(
+            [sys.executable, standby_local_worker.__file__, str(receipt.fileno()), *child],
+            pass_fds=(receipt.fileno(),),
+            timeout=10,
+        )
+        assert result.returncode == 0
+        receipt.seek(0)
+        assert receipt.read() == b"exited"
+    with pytest.raises(ProcessLookupError):
+        os.kill(int(marker.read_text()), 0)
+    with tempfile.TemporaryFile() as receipt:
+        result = subprocess.run(
+            [
+                sys.executable,
+                standby_local_worker.__file__,
+                str(receipt.fileno()),
+                str(tmp_path / "missing"),
+            ],
+            pass_fds=(receipt.fileno(),),
+            timeout=10,
+        )
+        assert result.returncode != 0
+        receipt.seek(0)
+        assert receipt.read() == b"exited"

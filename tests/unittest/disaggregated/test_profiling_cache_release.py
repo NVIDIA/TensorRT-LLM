@@ -373,7 +373,6 @@ def test_standby_fleet_uses_shared_ucx_progress(monkeypatch):
     agent.normalize_backend.side_effect = lambda backend: backend
     monkeypatch.setattr(transfer, "NixlTransferAgent", agent)
     for var in (
-        "TRTLLM_SWITCH_TOPOLOGY",
         "TRTLLM_STANDBY_ROLE",
         "TRTLLM_NIXL_KVCACHE_BACKEND",
         "TRTLLM_NIXL_NUM_THREADS",
@@ -385,8 +384,12 @@ def test_standby_fleet_uses_shared_ucx_progress(monkeypatch):
         return agent.call_args.kwargs["num_threads"]
 
     assert make() == 8
-    monkeypatch.setenv("TRTLLM_SWITCH_TOPOLOGY", "/etc/fleet.json")
+    monkeypatch.setenv("TRTLLM_NIXL_NUM_THREADS", "0")
     assert make() == 0
+    monkeypatch.delenv("TRTLLM_NIXL_NUM_THREADS")
+    for role in ("active", "standby"):
+        monkeypatch.setenv("TRTLLM_STANDBY_ROLE", role)
+        assert make() == 0
     monkeypatch.setenv("TRTLLM_NIXL_NUM_THREADS", "8")
     with pytest.raises(ValueError, match="requires TRTLLM_NIXL_NUM_THREADS=0"):
         make()

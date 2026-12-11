@@ -44,8 +44,8 @@ from tensorrt_llm.serve.router import (CONVERSATION_CONTENT_STRIDE,
                                        KvCacheAwareRouter,
                                        KvCacheAwareServerState,
                                        LoadBalancingRouter, RoundRobinRouter,
-                                       block_key_hasher, create_router,
-                                       responses_request_text)
+                                       block_key_hasher, build_disagg_routers,
+                                       create_router, responses_request_text)
 
 # yapf: enable
 
@@ -1719,6 +1719,14 @@ async def test_kv_cache_aware_router_multi_turn_conversation(
 def test_create_router(servers):
     default_router = create_router(None, servers)
     assert isinstance(default_router, RoundRobinRouter)
+    assert not hasattr(default_router, "get_next_server_by_key")
+    for router in build_disagg_routers(None,
+                                       None,
+                                       servers,
+                                       servers,
+                                       managed_switching=True):
+        assert isinstance(router, RoundRobinRouter)
+        assert hasattr(router, "get_next_server_by_key")
 
     round_robin_router = create_router(RouterConfig(type="round_robin"),
                                        servers)

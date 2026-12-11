@@ -20,7 +20,6 @@ import hashlib
 import json
 import time
 from collections.abc import Awaitable, Callable
-from pathlib import Path
 from typing import Literal, Protocol, Self
 
 import aiohttp
@@ -32,6 +31,7 @@ from .runtime_control_auth import (
     build_runtime_control_auth_headers,
     validate_runtime_control_request,
 )
+from .topology_autoscaler import TopologyPolicyConfig
 
 
 class SwitchConflict(RuntimeError):
@@ -100,8 +100,11 @@ class ResourceGroup(_Model):
             or any(not value for value in self.initial_instances.values())
         ):
             raise ValueError("Initial placement must identify each adopted instance")
-        self.devices(self.initial_active)
-        self.devices(self.primary)
+        try:
+            self.devices(self.initial_active)
+            self.devices(self.primary)
+        except SwitchConflict as exc:
+            raise ValueError(str(exc)) from exc
         return self
 
 
@@ -113,9 +116,60 @@ class SwitchPlan(_Model):
     targets: tuple[str, ...]
 
 
-class _Deployment(_Model):
+class SwitchTopology(_Model):
+    """The supervisor's immutable deployment declaration within one cluster namespace."""
+
     groups: dict[str, ResourceGroup] = Field(min_length=1)
-    policy: dict = Field(default_factory=dict)
+    policy: dict[str, TopologyPolicyConfig] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def _validate_deployment(self) -> Self:
+        devices: set[str] = set()
+        addresses: set[str] = set()
+        controls: set[tuple[str, str]] = set()
+        for name, group in self.groups.items():
+            if not name or "/" in name:
+                raise ValueError("Resource group names must be nonempty path components")
+            assigned = {gpu for template in group.templates.values() for gpu in template.cold_bytes}
+            if devices & assigned:
+                raise ValueError("A physical GPU belongs to multiple resource groups")
+            devices.update(assigned)
+            for member, template in group.templates.items():
+                if not member.strip():
+                    raise ValueError("Template names must be nonempty")
+                if template.address in addresses:
+                    raise ValueError(f"Duplicate switch endpoint {template.address}")
+                addresses.add(template.address)
+                control = template.control_transport, template.control_address or template.address
+                if control in controls:
+                    raise ValueError("Each template must have a distinct worker control endpoint")
+                controls.add(control)
+        for name, cfg in self.policy.items():
+            if name not in self.groups:
+                raise ValueError(f"Unknown topology policy group {name}")
+            group = self.groups[name]
+            try:
+                if group.devices(cfg.latency_templates) != group.devices(cfg.throughput_templates):
+                    raise ValueError(f"Topology policy profiles in {name} must cover the same GPUs")
+            except SwitchConflict as exc:
+                raise ValueError(str(exc)) from exc
+        return self
+
+    def equivalent(self, other: Self) -> bool:
+        # The wire format uses arrays for sets of participants and allocation tags.
+        def normalized(deployment: SwitchTopology) -> dict:
+            obj = deployment.model_dump(mode="json")
+            for group in obj["groups"].values():
+                for key in ("initial_active", "primary"):
+                    group[key].sort()
+                for template in group["templates"].values():
+                    template["parked_tags"].sort()
+            for config in obj["policy"].values():
+                for key in ("latency_templates", "throughput_templates"):
+                    config[key].sort()
+            return obj
+
+        return normalized(self) == normalized(other)
 
 
 class _Store(Protocol):
@@ -134,6 +188,9 @@ class InstanceClient:
     def __init__(self, api_key: str, endpoints: dict[str, tuple[str, str]] | None = None) -> None:
         self._key = api_key
         self._endpoints = endpoints or {}
+
+    def set_endpoints(self, endpoints: dict[str, tuple[str, str]]) -> None:
+        self._endpoints = endpoints
 
     async def __call__(
         self, server: str, action: str, params: dict, *, timeout: float | None = None
@@ -246,65 +303,150 @@ class SwitchTransactionCoordinator:
         publish: Callable[[str, dict, bool], Awaitable[None]],
         policy_config: dict | None = None,
     ) -> None:
-        self.groups = groups
-        self.policy_config = policy_config or {}
         self._store = store
         self._prefix = f"/trtllm-disagg/{namespace}/switch/"
+        self._topology_key = f"/trtllm-disagg/{namespace}/switch-topology"
+        self._topology_lock = asyncio.Lock()
+        self._topology: SwitchTopology | None = None
+        self._ready = False
+        self._on_topology: Callable[[], Awaitable[None]] | None = None
+        self._native_router = False
         self._command = command
         self._publish = publish
-        self._locks = {name: asyncio.Lock() for name in groups}
-        self._fingerprints = {}
+        self.groups: dict[str, ResourceGroup] = {}
         self.members: dict[str, tuple[str, str]] = {}
-        all_devices: set[str] = set()
-        for name, group in groups.items():
-            if not name or "/" in name:
-                raise ValueError("Resource group names must be nonempty path components")
-            devices = {gpu for template in group.templates.values() for gpu in template.cold_bytes}
-            if devices & all_devices:
-                raise ValueError("A physical GPU belongs to multiple resource groups")
-            all_devices.update(devices)
+        self._locks: dict[str, asyncio.Lock] = {}
+        self._fingerprints: dict[str, tuple[str, ...]] = {}
+        self.policy_config = policy_config or {}
+        if groups:
+            self._install(SwitchTopology(groups=groups, policy=self.policy_config))
+            self._ready = True
+
+    def _install(self, topology: SwitchTopology) -> None:
+        self.groups = topology.groups
+        self.policy_config = topology.policy
+        self._locks = {name: asyncio.Lock() for name in self.groups}
+        for name, group in self.groups.items():
             for member, template in group.templates.items():
-                if template.address in self.members:
-                    raise ValueError(f"Duplicate switch endpoint {template.address}")
                 self.members[template.address] = (name, member)
-            topology = group.model_dump()
-            # Retain the durable fingerprint of existing HTTP-only deployments.
-            for endpoint in topology["templates"].values():
-                if endpoint["control_transport"] == "http":
-                    endpoint.pop("control_transport")
-                if endpoint["control_address"] is None:
-                    endpoint.pop("control_address")
-            manifest = json.dumps(topology, sort_keys=True).encode()
-            self._fingerprints[name] = hashlib.sha256(manifest).hexdigest()
+            self._fingerprints[name] = self._fingerprint(group)
+        if isinstance(self._command, InstanceClient):
+            self._command.set_endpoints(
+                {
+                    template.address: (
+                        template.control_transport,
+                        template.control_address or template.address,
+                    )
+                    for group in self.groups.values()
+                    for template in group.templates.values()
+                }
+            )
+        self._topology = topology
+
+    @staticmethod
+    def _fingerprint(group: ResourceGroup) -> tuple[str, ...]:
+        topology = group.model_dump()
+        # Retain the durable fingerprint of existing HTTP-only deployments.
+        for endpoint in topology["templates"].values():
+            if endpoint["control_transport"] == "http":
+                endpoint.pop("control_transport")
+            if endpoint["control_address"] is None:
+                endpoint.pop("control_address")
+
+        # Older records encoded the omitted float defaults as 0 and 60. Explicitly supplied
+        # defaults produced 0.0 and 60.0. Both represent the same resource group.
+        def representations(value: float, default: int) -> tuple:
+            return (float(value), default) if value == default else (float(value),)
+
+        return tuple(
+            hashlib.sha256(
+                json.dumps(
+                    {**topology, "soft_drain_seconds": drain, "timeout_seconds": timeout},
+                    sort_keys=True,
+                ).encode()
+            ).hexdigest()
+            for drain in representations(group.soft_drain_seconds, 0)
+            for timeout in representations(group.timeout_seconds, 60)
+        )
 
     @classmethod
-    def from_file(
+    def for_registration(
         cls,
-        path: str,
         store: _Store,
         namespace: str,
         api_key: str,
         publish: Callable[[str, dict, bool], Awaitable[None]],
+        *,
+        on_topology: Callable[[], Awaitable[None]] | None = None,
+        native_router: bool = False,
     ) -> Self:
-        deployment = _Deployment.model_validate_json(Path(path).read_bytes())
-        endpoints = {
-            template.address: (
-                template.control_transport,
-                template.control_address or template.address,
+        owner = cls({}, store, namespace, InstanceClient(api_key), publish)
+        owner._on_topology = on_topology
+        owner._native_router = native_router
+        return owner
+
+    def _validate_transport(self, topology: SwitchTopology) -> None:
+        if self._native_router and any(
+            endpoint.control_transport == "grpc"
+            and endpoint.control_address in {None, endpoint.address}
+            for group in topology.groups.values()
+            for endpoint in group.templates.values()
+        ):
+            raise ValueError(
+                "Native routing needs a distinct gRPC control_address and HTTP data address"
             )
-            for group in deployment.groups.values()
-            for template in group.templates.values()
-        }
-        if len(set(endpoints.values())) != len(endpoints):
-            raise ValueError("Each template must have a distinct worker control endpoint")
-        return cls(
-            deployment.groups,
-            store,
-            namespace,
-            InstanceClient(api_key, endpoints),
-            publish,
-            deployment.policy,
-        )
+
+    async def _load_topology(self, proposal: SwitchTopology | None) -> None:
+        if self._ready and proposal is None:
+            return
+        async with self._topology_lock:
+            if self._topology is None:
+                record, _ = await self._store.read_revision(self._topology_key)
+                if record is None:
+                    if proposal is None:
+                        return
+                    self._validate_transport(proposal)
+                    # A namespace upgraded from file-based provisioning can already own live groups.
+                    for key in await self._store.prefix_revisions(self._prefix):
+                        group = proposal.groups.get(key.removeprefix(self._prefix))
+                        data, _ = await self._store.read_revision(key)
+                        if (
+                            group is None
+                            or data is None
+                            or json.loads(data)["topology"] not in self._fingerprint(group)
+                        ):
+                            # A concurrent registrant may have created this group between
+                            # our initial read and the migration check.
+                            record, _ = await self._store.read_revision(self._topology_key)
+                            if record is None:
+                                raise SwitchConflict(
+                                    "Declaration conflicts with a durable switch group"
+                                )
+                            break
+                    if record is None:
+                        encoded = proposal.model_dump_json()
+                        if await self._store.compare_and_swap(self._topology_key, 0, encoded):
+                            record = encoded
+                        else:
+                            record, _ = await self._store.read_revision(self._topology_key)
+                            if record is None:
+                                raise SwitchConflict("Unable to establish durable topology")
+                topology = SwitchTopology.model_validate_json(record)
+                self._validate_transport(topology)
+                self._install(topology)
+            if not self._ready:
+                if self._on_topology:
+                    await self._on_topology()
+                self._ready = True
+            if proposal is not None and not self._topology.equivalent(proposal):
+                raise SwitchConflict("The namespace already has a different switch topology")
+
+    async def restore_topology(self) -> None:
+        await self._load_topology(None)
+
+    async def register_topology(self, topology: SwitchTopology) -> dict:
+        await self._load_topology(topology)
+        return {"groups": sorted(self.groups)}
 
     async def _read(self, group: str) -> tuple[dict, int]:
         if group not in self.groups:
@@ -326,14 +468,14 @@ class SwitchTransactionCoordinator:
                 route_revision=cfg.initial_revision,
                 launch=None,
                 committed_at=0.0,
-                topology=self._fingerprints[group],
+                topology=self._fingerprints[group][0],
             )
             await self._store.compare_and_swap(key, 0, json.dumps(record))
             encoded, version = await self._store.read_revision(key)
         if encoded is None:
             raise SwitchConflict("Unable to establish durable switch ownership")
         record = json.loads(encoded)
-        if record["topology"] != self._fingerprints[group]:
+        if record["topology"] not in self._fingerprints[group]:
             raise SwitchConflict("Deployment differs from the durable group topology")
         return record, version
 
@@ -1046,6 +1188,60 @@ class SwitchTransactionCoordinator:
             await self._save(group, state, version)
             return state
 
+    async def fleet_exited(self, report: "_FleetExit") -> dict:
+        """Clear only the terminal generation whose complete rank exits the supervisor witnessed."""
+        group = report.group
+        receipt = report.model_dump(mode="json")
+        async with self._locks[group]:
+            state, version = await self._read(group)
+            if state["revision"] == report.revision + 1 and state.get("last_fleet_exit") == receipt:
+                await self._publish(group, state, True)
+                return state
+            if state["phase"] not in self.terminal or state["revision"] != report.revision:
+                raise SwitchConflict("Fleet exit does not match the terminal generation")
+            if not state["instances"] and not state["launch"]:
+                raise SwitchConflict("There is no recorded fleet generation to release")
+            witnessed = {
+                name: (proof.instance_id, proof.launch_id)
+                for name, proof in report.instances.items()
+            }
+            expected = {
+                name: (identity, state.get("instance_launch_ids", {}).get(name))
+                for name, identity in state["instances"].items()
+            }
+            if expected != witnessed:
+                raise SwitchConflict(
+                    "Every recorded instance and launch generation needs an exit witness"
+                )
+            pending = state["launch"]
+            if (pending is None) != (report.launch is None) or (
+                pending
+                and report.launch
+                and (pending["member"], pending["operation_id"])
+                != (report.launch.member, report.launch.operation_id)
+            ):
+                raise SwitchConflict("Pending cold launch does not match the exit witness")
+            revision = report.revision + 1
+            empty = dict(
+                revision=revision,
+                phase="IDLE",
+                instances={},
+                active=[],
+                plan=None,
+                confirmed={},
+                results={},
+                command_timings={},
+                routes={},
+                route_revision=revision,
+                launch=None,
+                committed_at=0.0,
+                topology=state["topology"],
+                last_fleet_exit=receipt,
+            )
+            await self._save(group, empty, version)
+            await self._publish(group, empty, True)
+            return empty
+
 
 class _Operation(_Model):
     group: str
@@ -1082,6 +1278,23 @@ class _ExitWitness(_Exited):
     instance_id: str = Field(min_length=1)
 
 
+class _ResidentExit(_Model):
+    instance_id: str = Field(min_length=1)
+    launch_id: str | None
+    all_ranks_exited: Literal[True]
+
+
+class _PendingExit(_Model):
+    member: str = Field(min_length=1)
+    operation_id: str = Field(min_length=1)
+    all_ranks_exited: Literal[True]
+
+
+class _FleetExit(_Operation):
+    instances: dict[str, _ResidentExit]
+    launch: _PendingExit | None
+
+
 def mount_switch_routes(
     app: FastAPI, transactions: SwitchTransactionCoordinator, api_key: str
 ) -> None:
@@ -1101,7 +1314,10 @@ def mount_switch_routes(
         except ValueError as exc:
             raise HTTPException(401, str(exc)) from exc
 
-    deps = [Depends(authenticate)]
+    async def restore() -> None:
+        await transactions.restore_topology()
+
+    deps = [Depends(authenticate), Depends(restore)]
 
     async def execute(call: Awaitable[dict]) -> dict:
         try:
@@ -1110,6 +1326,13 @@ def mount_switch_routes(
             raise HTTPException(409, str(exc)) from exc
         except (aiohttp.ClientError, TimeoutError) as exc:
             raise HTTPException(503, str(exc)) from exc
+
+    @app.post("/switch/topology", dependencies=[Depends(authenticate)])
+    async def register(topology: SwitchTopology) -> dict:
+        try:
+            return await execute(transactions.register_topology(topology))
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
 
     @app.post("/switch", dependencies=deps)
     async def switch(plan: SwitchPlan) -> dict:
@@ -1156,11 +1379,14 @@ def mount_switch_routes(
     async def failed(result: _FailedLaunch) -> dict:
         return await execute(transactions.fail_launch(**result.model_dump()))
 
+    @app.post("/switch/fleet_exited", dependencies=deps)
+    async def fleet_exited(report: _FleetExit) -> dict:
+        return await execute(transactions.fleet_exited(report))
+
     @app.post("/switch/launch_exited", dependencies=deps)
     async def exited(result: _Exited) -> dict:
         return await execute(transactions.abandon_launch(**result.model_dump()))
 
-    if transactions.policy_config:
-        from .topology_autoscaler import mount_policy_routes
+    from .topology_autoscaler import mount_policy_routes
 
-        mount_policy_routes(app, transactions, authenticate)
+    mount_policy_routes(app, transactions, authenticate)

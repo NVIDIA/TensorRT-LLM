@@ -23,6 +23,7 @@ import math
 import os
 import time
 from datetime import datetime, timezone
+from functools import partial
 from pathlib import Path
 from typing import NamedTuple
 from urllib.parse import quote
@@ -30,7 +31,12 @@ from urllib.parse import quote
 import aiohttp
 from pydantic import ConfigDict, Field, PositiveInt
 
-from tensorrt_llm.commands.standby_launch import Control, LaunchReport, confirm_capacity
+from tensorrt_llm.commands.standby_launch import (
+    Control,
+    LaunchReport,
+    confirm_capacity,
+    load_topology,
+)
 from tensorrt_llm.llmapi.utils import StrictBaseModel
 from tensorrt_llm.metrics.perf import kv_cache_utilization
 from tensorrt_llm.serve.switch_transaction import ResourceGroup, SwitchTransactionCoordinator
@@ -217,15 +223,17 @@ async def tick(
 
 
 async def run(args: argparse.Namespace) -> None:
-    manifest = json.loads(args.topology.read_bytes())
-    topology = ResourceGroup.model_validate(manifest["groups"][args.group])
+    manifest = args.topology
+    if args.group not in manifest.groups or args.group not in manifest.policy:
+        raise ValueError(f"Observer requires a group and policy for {args.group!r} in --topology")
+    topology = manifest.groups[args.group]
     config = ObserverConfig.model_validate_json(args.config.read_bytes())
     if config.members.keys() != topology.templates.keys():
         raise ValueError("Observer members must match the group's templates")
-    managed = {t["address"] for g in manifest["groups"].values() for t in g["templates"].values()}
+    managed = {t.address for g in manifest.groups.values() for t in g.templates.values()}
     if managed.intersection(config.base):
         raise ValueError("Every base address must be permanently available outside managed groups")
-    if not 0 < args.interval < manifest["policy"][args.group].get("max_sample_gap_s", 10):
+    if not 0 < args.interval < manifest.policy[args.group].max_sample_gap_s:
         raise ValueError(
             "Polling interval must be positive and shorter than the policy's maximum sample gap"
         )
@@ -263,7 +271,9 @@ def main() -> None:
     parser.add_argument("--coordinator", required=True)
     parser.add_argument("--prometheus", required=True)
     parser.add_argument("--group", required=True)
-    parser.add_argument("--topology", required=True, type=Path)
+    parser.add_argument(
+        "--topology", required=True, type=partial(load_topology, observer=True), metavar="YAML"
+    )
     parser.add_argument("--config", required=True, type=Path)
     parser.add_argument(
         "--capacity-report", type=Path, help="Confirm post-park HBM using the supervisor allocation"

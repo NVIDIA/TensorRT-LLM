@@ -19,7 +19,7 @@ Start with a working [disaggregated serving deployment](disagg-serving.md#coordi
 | 2 | `decode` | `127.0.0.1:8102` | After the first switch |
 
 1. Give the frontend and all four workers the same `disagg_cluster.cluster_uri` (here `etcd://127.0.0.1:2379`) and `disagg_cluster.cluster_name`. Configure service discovery with a minimum of one context worker and one generation worker. If using signed etcd records, provision the same `record_auth_key` for all participants.
-2. Set `TRTLLM_SWITCH_TOPOLOGY` to the absolute path of the topology file below on the coordinator and frontend fleet. Provide the same `TRTLLM_RUNTIME_CONTROL_API_KEY` to the coordinator, both managed workers and their launch supervisors. On all communicating workers, use KV cache manager V2 and the Python NIXL transceiver. For the UCX transport, leave `TRTLLM_NIXL_NUM_THREADS` unset or set it to `0`.
+2. Set `enable_warm_switching: true` in the frontend YAML. Provision the same `TRTLLM_RUNTIME_CONTROL_API_KEY` on the coordinator, supervisor and managed workers. Configure KV cache manager V2 and the Python NIXL transceiver on all communicating workers. For UCX, set `TRTLLM_NIXL_NUM_THREADS=0` on fixed workers. The supervisor starts managed workers with shared UCX progress by default.
 3. Configure the frontend with `hostname: 127.0.0.1`, `port: 8000` and `num_workers: 2`. This starts an implicit coordinator with a TCP listener on port 7999 by default. Use the conversation router for context if existing sessions should retain their placement during soft drain. Set `perf_metrics_output_dir` on the frontend to a writable directory to record the actual worker pair for each request.
 
 For example, save the frontend configuration below as `frontend.yaml`. Copy its `disagg_cluster` block into each worker config. The fixed workers need the same model and compatible KV transfer settings as the managed workers.
@@ -28,6 +28,7 @@ For example, save the frontend configuration below as `frontend.yaml`. Copy its 
 hostname: 127.0.0.1
 port: 8000
 num_workers: 2
+enable_warm_switching: true
 backend: pytorch
 perf_metrics_output_dir: ./frontend-metrics
 disagg_cluster:
@@ -44,42 +45,50 @@ generation_servers:
     type: load_balancing
 ```
 
-For more than two profiles, add a template and serving YAML for each additional worker. Start overlapping standby members before the primary. Put the complete current and desired sets of member names in the switch plan.
-
-The coordinator owns route publication. One `standby_launch` supervisor per managed worker starts and monitors its foreground process. The topology file describes placement and capacity. Each supervisor receives its worker's serving YAML in the launch command.
+The supervisor reads one deployment YAML for all managed groups. It reports the `groups` and optional `policy` sections to the coordinator over the signed management API. The coordinator stores the declaration in the cluster's etcd namespace and uses it to recover after a restart. Repeating the same declaration is safe. A conflicting declaration in the same namespace is rejected. The worker commands and host allocation settings under `launch` stay on the supervisor. Warm switching defaults to disabled. The two fixed workers in this walkthrough belong to the existing fleet. To have the supervisor start those too, declare each as a separate group with one template, make it the primary, and give it its own GPU UUID and managed launch command.
 
 ## Configure the two managed workers
 
-Save the following as `topology.json`. The costs are illustrative. Replace **every** `GPU-SHARED` in this guide with GPU 2's physical UUID from `nvidia-smi -L`. Measure each profile's peak additional HBM at cold start and at wake, its residual HBM after parking, and its host memory and disk requirements before using the reports. All memory values are bytes. Calibrate one profile at a time on the target GPUs with the production model and KV limits. For each UUID, record free HBM before cold start, the minimum during initialization and graph capture, free HBM after parking, and the minimum while waking. The first drop gives the cold cost. The drop from parked to the wake minimum gives the wake cost. Allow a reserve for run-to-run variation.
+Save the following as `topology.yaml`. The costs are illustrative. Replace **every** `GPU-SHARED` in this guide with GPU 2's physical UUID from `nvidia-smi -L`. Measure each profile's peak additional HBM at cold start and at wake, its residual HBM after parking, and its host memory and disk requirements before using the reports. All memory values are bytes. Calibrate one profile at a time on the target GPUs with the production model and KV limits. For each UUID, record free HBM before cold start, the minimum during initialization and graph capture, free HBM after parking, and the minimum while waking. The first drop gives the cold cost. The drop from parked to the wake minimum gives the wake cost. Allow a reserve for run-to-run variation.
 
-```json
-{
-  "groups": {
-    "shared": {
-      "primary": ["prefill"],
-      "reserve_bytes": 2147483648,
-      "soft_drain_seconds": 2,
-      "timeout_seconds": 120,
-      "templates": {
-        "prefill": {
-          "address": "127.0.0.1:8101",
-          "role": "context",
-          "cold_bytes": {"GPU-SHARED": 48318382080},
-          "wake_bytes": {"GPU-SHARED": 42949672960},
-          "parked_tags": ["model_weights", "model", "kv_cache"]
-        },
-        "decode": {
-          "address": "127.0.0.1:8102",
-          "role": "generation",
-          "cold_bytes": {"GPU-SHARED": 53687091200},
-          "wake_bytes": {"GPU-SHARED": 51539607552},
-          "parked_tags": ["model_weights", "model", "kv_cache"]
-        }
-      }
-    }
-  }
-}
+```yaml
+groups:
+  shared:
+    primary: [prefill]
+    reserve_bytes: 2147483648
+    soft_drain_seconds: 2
+    timeout_seconds: 120
+    templates:
+      prefill:
+        address: 127.0.0.1:8101
+        role: context
+        cold_bytes: {GPU-SHARED: 48318382080}
+        wake_bytes: {GPU-SHARED: 42949672960}
+        parked_tags: [model_weights, model, kv_cache]
+      decode:
+        address: 127.0.0.1:8102
+        role: generation
+        cold_bytes: {GPU-SHARED: 53687091200}
+        wake_bytes: {GPU-SHARED: 51539607552}
+        parked_tags: [model_weights, model, kv_cache]
+launch:
+  shared:
+    prefill:
+      nodes: &shared_nodes
+        localhost:
+          gpu_uuids: [GPU-SHARED]
+          min_host_free_bytes: 8589934592
+          disk_free_bytes: {/mnt/local-nvme/standby: 107374182400}
+      command: [trtllm-serve, /models/checkpoint, --host, 127.0.0.1, --port, '8101',
+                --server_role, CONTEXT, --enable_sleep_mode, --config, prefill.yaml]
+    decode:
+      nodes: *shared_nodes
+      max_parked_growth_bytes: {GPU-SHARED: 10737418240}
+      command: [trtllm-serve, /models/checkpoint, --host, 127.0.0.1, --port, '8102',
+                --server_role, GENERATION, --enable_sleep_mode, --config, decode.yaml]
 ```
+
+Replace `/models/checkpoint` with the checkpoint path visible to the worker. Each `command` is an argument list, so write the resolved model path and quote numeric arguments. Add one template and matching launch entry for each additional profile. For MPI or Slurm, put the literal `'{rank_exec}'` immediately before the rank executable and list each participating host and its UUIDs under `nodes`. See the [multi-rank example](../../../examples/disaggregated/standby/README.md#warm-the-allocation).
 
 The registered worker address must match its template's `address` exactly. On multiple hosts use a routable hostname or IP for each worker. A managed heartbeat with an unknown address cannot add the worker to the ordinary routing pool.
 
@@ -101,59 +110,23 @@ sleep_config:
 
 Here a parked worker keeps its process and backs the selected model allocations on local disk. `kv_cache: NONE` releases the local KV pages and discards their contents. If prefix reuse must survive a prefill switch, arrange and verify a separate KV retention path before parking the worker. Include any additional allocation tags your model needs, such as draft weights. See [sleep and wakeup](sleep-wakeup.md) for tag semantics.
 
-## Start the standby, then the primary
+## Start all managed instances
 
-Use the same deployment directory in each terminal. Set `MODEL` to the checkpoint and provision the shared control key before starting any managed process. Export these settings before starting the frontend. Direct inference requests to port 8000 and signed management requests to port 7999.
-
-```bash
-export ADMIN=http://127.0.0.1:7999
-export PUBLIC=http://127.0.0.1:8000
-export TRTLLM_SWITCH_TOPOLOGY="$PWD/topology.json"
-```
-
-Start the two fixed workers and the frontend in separate terminals. Use your working single-GPU role configurations for `fixed-ctx.yaml` and `fixed-gen.yaml`. Each includes the cluster and KV settings described above.
-
-```bash
-CUDA_VISIBLE_DEVICES=0 trtllm-serve "$MODEL" --host 127.0.0.1 --port 8201 \
-  --server_role CONTEXT --config fixed-ctx.yaml
-```
-
-```bash
-CUDA_VISIBLE_DEVICES=1 trtllm-serve "$MODEL" --host 127.0.0.1 --port 8202 \
-  --server_role GENERATION --config fixed-gen.yaml
-```
+Run the fixed workers as part of your existing fleet. In this example they use ports 8201 and 8202. Start the frontend with its management listener on port 7999, then start one supervisor from the deployment directory. Keep the supervisor in the foreground under your process manager.
 
 ```bash
 trtllm-serve disaggregated -c frontend.yaml
 ```
 
-Save this first-deployment inventory as `allocation.json`. List the measured budgets for the host and the same UUIDs used by the template. A null entry in `exited` declares that the member has never run. The launcher's `nodes` map also sets GPU visibility for the managed worker.
-
-```json
-{
-  "revision": 0,
-  "nodes": {
-    "localhost": {
-      "gpu_uuids": ["GPU-SHARED"],
-      "min_host_free_bytes": 8589934592,
-      "disk_free_bytes": {"/mnt/local-nvme/standby": 107374182400}
-    }
-  },
-  "max_parked_growth_bytes": {"GPU-SHARED": 10737418240},
-  "exited": {"prefill": null, "decode": null}
-}
-```
-
-Launch the alternate profile first. Keep its supervisor running in its own terminal or process manager.
-
 ```bash
-python -m tensorrt_llm.commands.standby_launch --coordinator "$ADMIN" --group shared \
-  --member decode --report allocation.json -- \
-  trtllm-serve "$MODEL" --host 127.0.0.1 --port 8102 --server_role GENERATION \
-    --enable_sleep_mode --config decode.yaml
+export ADMIN=http://127.0.0.1:7999
+export PUBLIC=http://127.0.0.1:8000
+python -m tensorrt_llm.commands.standby_launch --coordinator "$ADMIN" --topology topology.yaml
 ```
 
-Read the signed group status from another terminal. Save this helper as `group-status.py` and run `python group-status.py` whenever you need the current revision, instances, routes or error.
+The supervisor starts `decode`, waits for its initial park and checks the remaining HBM before it starts `prefill` on the same GPU. It monitors both processes. Groups on separate hosts with independent donor pools can initialize concurrently. Each group opens its primary route after startup succeeds.
+
+Run the status and switch commands in another terminal with `ADMIN`, `PUBLIC` and the control key set. Save this helper as `group-status.py` and run `python group-status.py` whenever you need the current revision, instances, routes or error.
 
 ```python
 import asyncio
@@ -174,21 +147,15 @@ async def main():
 asyncio.run(main())
 ```
 
-Wait until `instances.decode` contains an instance ID, `launch` is null and `routes` is empty. Start the primary with the revision just read and an absence declaration for the new primary. The coordinator checks the already parked standby.
-
-```bash
-revision=$(python group-status.py | jq -er '.revision')
-jq --argjson rev "$revision" '.revision = $rev | .exited = {"prefill": null}' \
-  allocation.json > primary-allocation.json
-python -m tensorrt_llm.commands.standby_launch --coordinator "$ADMIN" --group shared \
-  --member prefill --report primary-allocation.json -- \
-  trtllm-serve "$MODEL" --host 127.0.0.1 --port 8101 --server_role CONTEXT \
-    --enable_sleep_mode --config prefill.yaml
-```
-
-Leave this supervisor running too. Check that `instances` now contains both IDs, `active` is `["prefill"]`, and `routes.prefill` is `"open"`. On multiple nodes, supply the host-to-UUID mapping and put the literal `'{rank_exec}'` immediately before the rank executable in the MPI or Slurm command. See the [multi-rank launcher and allocation example](../../../examples/disaggregated/standby/README.md#warm-the-allocation).
+Once startup completes, `instances` contains both worker IDs, `active` is `["prefill"]`, and `routes.prefill` is `"open"`.
 
 ## Switch to decode and back
+
+The switch command samples target GPU capacity after the source parks. For this single-GPU example, save the following inventory as `allocation.json`, using the same physical UUID as in `topology.yaml`.
+
+```json
+{"revision": 0, "nodes": {"localhost": {"gpu_uuids": ["GPU-SHARED"]}}}
+```
 
 Generate a plan from the current placement. Keep the saved file so that a retry uses the same operation ID and revision. These commands require `jq`.
 
@@ -209,7 +176,7 @@ switch_to decode to-decode.json
 
 During the configured soft-drain interval, the conversation router can still select the source for sessions already bound to it. The coordinator then withdraws the source route and drains in-flight work. After every source acknowledges Sleep, the supervisor samples free HBM on the target GPUs. The coordinator wakes the targets and publishes the group after they acknowledge readiness and activation. Fixed workers remain available throughout.
 
-A successful command prints `phase: COMMITTED`, `active: ["decode"]` and `routes: {"decode": "open"}`. Send a request to the public frontend. To switch back, run `switch_to prefill to-prefill.json` from the same shell, then check that the two instance IDs are unchanged and the prefill route is open again.
+A successful command prints `phase: COMMITTED`, `active: ["decode"]` and `routes: {"decode": "open"}`. Set `MODEL` to the served model name and send a request to the public frontend. To switch back, run `switch_to prefill to-prefill.json` from the same shell, then check that the two instance IDs are unchanged and the prefill route is open again.
 
 ```bash
 jq -n --arg model "$MODEL" \
@@ -229,6 +196,8 @@ jq -r '[.disagg_request_id, .ctx_server, .gen_server] | @tsv' \
 Use the group's `command_timings` to measure the Wake RPC and `committed_at` to identify route publication. Measure time to the first token separately at the streaming client, and correlate that request with the recorded worker pair.
 
 ## Recover an interrupted operation
+
+One supervisor owns the foreground launchers for the whole deployment. Sending it `SIGTERM` stops its children. An unexpected child exit also stops the other launchers and surfaces the failing group and member. For the local `trtllm-serve` example, after every descendant exits and the coordinator acknowledges teardown, rerun the same supervisor command to start a fresh set of workers. An interrupted switch or a remote launcher with outstanding ranks requires reconciliation first.
 
 | What you see | What to do |
 |---|---|

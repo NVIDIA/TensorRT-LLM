@@ -24,6 +24,7 @@ from tensorrt_llm.serve.switch_transaction import (
     ResourceGroup,
     SwitchConflict,
     SwitchPlan,
+    SwitchTopology,
     SwitchTransactionCoordinator,
     Template,
 )
@@ -33,20 +34,18 @@ pytestmark = pytest.mark.cpu_only
 
 class Store:
     def __init__(self):
-        self.version = 0
-        self.record = None
+        self.records = {}
 
     async def prefix_revisions(self, prefix):
-        return {prefix + "G": self.version}
+        return {k: revision for k, (_, revision) in self.records.items() if k.startswith(prefix)}
 
     async def read_revision(self, key):
-        return self.record, self.version
+        return self.records.get(key, (None, 0))
 
     async def compare_and_swap(self, key, expected, value):
-        if expected != self.version:
+        if expected != self.records.get(key, (None, 0))[1]:
             return False
-        self.record = value
-        self.version += 1
+        self.records[key] = value, expected + 1
         return True
 
 
@@ -382,6 +381,8 @@ def test_soft_drain_and_stale_instance_heartbeat():
         service = object.__new__(DisaggCoordinatorService)
         service.switch_transactions = dep.tx
         service._switch_publish_lock = asyncio.Lock()
+        service._switch_discovery_lock = asyncio.Lock()
+        service._before_topology = None
         service._switch_registrations = {}
         service._switch_versions = {}
         gen = service._gen_router = ConversationRouter(
@@ -479,10 +480,66 @@ def test_soft_drain_and_stale_instance_heartbeat():
     asyncio.run(run())
 
 
+def test_reported_topology_reserves_routes_and_replays_early_heartbeat():
+    from tensorrt_llm.llmapi.disagg_utils import ServerRole
+    from tensorrt_llm.serve.cluster_storage import WatchEventType
+    from tensorrt_llm.serve.disagg_auto_scaling import WorkerInfo
+    from tensorrt_llm.serve.disagg_coordinator import DisaggCoordinatorService
+    from tensorrt_llm.serve.router import ConversationRouter
+
+    async def run():
+        dep = Deployment()
+        await dep.setup()
+        service = object.__new__(DisaggCoordinatorService)
+        service._switch_registrations = {}
+        service._switch_versions = {}
+        service._switch_publish_lock = asyncio.Lock()
+        service._switch_discovery_lock = asyncio.Lock()
+        service._before_topology = {}
+        service._disagg_cluster_manager = None
+        ctx = service._ctx_router = ConversationRouter(ServerRole.CONTEXT, ["A:8000"])
+        gen = service._gen_router = ConversationRouter(ServerRole.GENERATION, [])
+
+        async def info(server, timeout):
+            return {"server": server}
+
+        ctx._fetch_server_info = gen._fetch_server_info = info
+        tx = service.switch_transactions = SwitchTransactionCoordinator.for_registration(
+            dep.store,
+            "test",
+            "key",
+            service._publish_switch_routes,
+            on_topology=service._reserve_switch_endpoints,
+            native_router=True,
+        )
+        tx._command = dep.command
+        fixed = WorkerInfo("fixed", "fixed", 8010, ServerRole.CONTEXT)
+        await service._on_worker_event(fixed, WatchEventType.SET)
+        for name, role in (("A", ServerRole.GENERATION), ("B0", ServerRole.CONTEXT)):
+            identity = dep.instances[name][0].instance_id
+            await service._on_worker_event(
+                WorkerInfo(name, name, 8000, role, identity), WatchEventType.SET
+            )
+        assert not gen.servers and ctx.servers == ["fixed:8010"]
+        # A different coordinator wins the declaration. The next local placement observes it,
+        # invalidates the static entry of the wrong role and honors the original signed worker.
+        remote = SwitchTransactionCoordinator.for_registration(
+            dep.store, "test", "key", dep.publish
+        )
+        await remote.register_topology(SwitchTopology(groups={"G": dep.group}))
+        await service._refresh_switch_placement()
+        assert ctx.servers == ["fixed:8010"]
+        assert gen.servers == ["A:8000"]
+        assert tx.groups == {"G": dep.group}
+
+    asyncio.run(run())
+
+
 def test_signed_http_two_coordinators_and_etcd_takeover(tmp_path):
     import json
     import secrets
     import subprocess
+    import time
 
     import httpx
     from fastapi import FastAPI
@@ -500,10 +557,52 @@ def test_signed_http_two_coordinators_and_etcd_takeover(tmp_path):
     async def run():
         dep = Deployment()
 
-        # Each owner opens its own independent etcd connection.
+        topology = SwitchTopology(groups={"G": dep.group}).model_dump(mode="json")
+
+        topology["policy"] = {
+            "G": dict(
+                latency_templates=["A"],
+                throughput_templates=list(dep.standbys),
+                latency_kv_capacity=100,
+                throughput_kv_capacity=200,
+                high_concurrency=4,
+                ttft_slo_s=1,
+                itl_slo_s=1,
+            )
+        }
+        sample = dict(
+            observed_at=time.time(),
+            p90_ttft_s=None,
+            p90_itl_s=None,
+            revision=0,
+            running_requests=0,
+            queued_requests=0,
+            kv_utilization=0,
+            estimated_drain_s=0,
+            remaining_capacity=4,
+        )
+        observe = "/topology/G/observe"
+
+        def exit_report(state):
+            return dict(
+                group="G",
+                revision=state["revision"],
+                operation_id="cleanup",
+                launch=None,
+                instances={
+                    name: dict(
+                        instance_id=identity,
+                        launch_id=state["instance_launch_ids"][name],
+                        all_ranks_exited=True,
+                    )
+                    for name, identity in state["instances"].items()
+                },
+            )
+
+        # Each owner opens its own independent etcd connection, without an attached topology.
         def owner():
             dep.store = Etcd3ClusterStorage(uri, "switch-test")
-            dep.connect()
+            dep.tx = SwitchTransactionCoordinator({}, dep.store, "test", dep.command, dep.publish)
             app = FastAPI()
             mount_switch_routes(app, dep.tx, secret)
             return httpx.AsyncClient(
@@ -526,6 +625,23 @@ def test_signed_http_two_coordinators_and_etcd_takeover(tmp_path):
                     break
                 except OSError:
                     await asyncio.sleep(0.025)
+            assert (await post(first, observe, sample)).status_code == 404
+            path = "/switch/topology"
+            assert (await first.post(path, json=topology)).status_code == 401
+            assert (await post(first, path, {"groups": {}})).status_code == 422
+            other = json.loads(json.dumps(topology))
+            other["groups"]["G"]["reserve_bytes"] += 1
+            async with owner() as rival:
+                declarations = await asyncio.gather(
+                    post(first, path, topology), post(rival, path, other)
+                )
+                assert sorted(r.status_code for r in declarations) == [200, 409]
+                accepted = topology if declarations[0].status_code == 200 else other
+                # Explicit defaults and omitted defaults identify the same declaration.
+                accepted["groups"]["G"].pop("timeout_seconds")
+                assert (await post(first, path, accepted)).json() == {"groups": ["G"]}
+                assert (await post(rival, path, accepted)).json() == {"groups": ["G"]}
+                assert (await post(rival, observe, sample)).json() == {"switch_requested": False}
             await dep.setup()
             assert (await dep.tx.placement_versions())["G"] > 0
             plan = (await dep.plan(("A",), dep.standbys)).model_dump(mode="json")
@@ -538,6 +654,9 @@ def test_signed_http_two_coordinators_and_etcd_takeover(tmp_path):
             assert sorted(r.status_code for r in replies) == [200, 409]
             winner = next(r.json() for r in replies if r.status_code == 200)
             assert winner["phase"] == "CHECK_CAPACITY"
+            assert (
+                await post(first, "/switch/fleet_exited", exit_report(winner))
+            ).status_code == 409
         async with owner() as restarted:
             dep.failure = ("after", "B1", "wake")
             body = {
@@ -553,6 +672,43 @@ def test_signed_http_two_coordinators_and_etcd_takeover(tmp_path):
             assert result.status_code == 200
             assert result.json()["phase"] == "COMMITTED"
             assert set(result.json()["active"]) == set(dep.standbys)
+            report = exit_report(result.json())
+            cleanup = "/switch/fleet_exited"
+            known = report["instances"]
+            for wrong in (
+                {},
+                {**known, "A": {**known["A"], "instance_id": "stale"}},
+                {**known, "A": {**known["A"], "launch_id": "stale"}},
+            ):
+                assert (
+                    await post(replacement, cleanup, {**report, "instances": wrong})
+                ).status_code == 409
+            partial = {**known, "A": {**known["A"], "all_ranks_exited": False}}
+            assert (
+                await post(replacement, cleanup, {**report, "instances": partial})
+            ).status_code == 422
+            dep.instances.clear()
+            for _ in range(2):
+                receipt = await post(replacement, cleanup, report)
+                assert receipt.status_code == 200
+                assert receipt.json()["revision"] == report["revision"] + 1
+                assert not receipt.json()["routes"] and not receipt.json()["instances"]
+        async with owner() as fresh:
+            assert (await post(fresh, path, accepted)).status_code == 200
+            await dep.launch("B0")
+            assert (await post(fresh, cleanup, report)).status_code == 409
+            state = await dep.tx.status("G")
+            permit = await dep.tx.reserve_launch(
+                "G", "B1", state["revision"], "new-launch", dep.free, {"A": None, "B1": None}
+            )
+            state = await dep.tx.status("G")
+            pending = exit_report(state)
+            assert (await post(fresh, cleanup, pending)).status_code == 409
+            pending["launch"] = dict(member="B1", operation_id="old-launch", all_ranks_exited=True)
+            assert (await post(fresh, cleanup, pending)).status_code == 409
+            pending["launch"]["operation_id"] = permit["operation_id"]
+            dep.instances.clear()
+            assert (await post(fresh, cleanup, pending)).json()["phase"] == "IDLE"
 
     with subprocess.Popen(
         [

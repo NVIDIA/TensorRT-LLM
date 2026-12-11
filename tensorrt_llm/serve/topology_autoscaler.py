@@ -15,10 +15,12 @@
 
 """Decide when a warmed resource group should switch between two measured profiles."""
 
+from __future__ import annotations
+
 import asyncio
 import time
 from collections.abc import Callable, Sequence
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 import aiohttp
@@ -27,7 +29,8 @@ from pydantic import ConfigDict, Field, model_validator
 
 from tensorrt_llm.llmapi.utils import StrictBaseModel
 
-from .switch_transaction import SwitchConflict, SwitchPlan, SwitchTransactionCoordinator
+if TYPE_CHECKING:
+    from .switch_transaction import SwitchPlan, SwitchTransactionCoordinator
 
 
 class TopologyPolicyConfig(StrictBaseModel):
@@ -153,6 +156,8 @@ class TopologyAutoscaler:
         committed_at: float,
     ) -> SwitchPlan | None:
         """Return a plan only after consecutive fresh samples satisfy all switch criteria."""
+        from .switch_transaction import SwitchPlan, SwitchTransactionCoordinator
+
         if revision < self._revision:
             return None
         if revision != self._revision:
@@ -197,24 +202,19 @@ def mount_policy_routes(
     authenticate: Callable[..., Any],
 ) -> None:
     """Feed an opt-in group's policy from authenticated monitoring snapshots."""
-    policies = {}
-    for name, raw in transactions.policy_config.items():
-        config = TopologyPolicyConfig.model_validate(raw)
-        if name not in transactions.groups:
-            raise ValueError(f"Unknown topology policy group {name}")
-        group = transactions.groups[name]
-        if group.devices(config.latency_templates) != group.devices(config.throughput_templates):
-            raise ValueError(f"Topology policy profiles in {name} must cover the same GPUs")
-        policies[name] = TopologyAutoscaler(name, config)
-    if not policies:
-        return
+    from .switch_transaction import SwitchConflict
 
+    policies = {}
     lock = asyncio.Lock()
 
     @app.post("/topology/{group}/observe", dependencies=[Depends(authenticate)])
     async def observe(group: str, load: TopologyLoadSnapshot) -> dict:
-        if group not in policies:
+        await transactions.restore_topology()
+        if group not in transactions.policy_config:
             raise HTTPException(404, "No topology policy for this group")
+        if group not in policies:
+            config = TopologyPolicyConfig.model_validate(transactions.policy_config[group])
+            policies[group] = TopologyAutoscaler(group, config)
         try:
             state = await transactions.status(group)
             plan = policies[group].observe(

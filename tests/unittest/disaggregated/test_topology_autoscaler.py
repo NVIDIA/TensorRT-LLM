@@ -14,9 +14,12 @@
 # limitations under the License.
 
 import time
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
+import msgpack
 import pytest
+import yaml
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
@@ -263,18 +266,19 @@ def test_native_worker_sample_requires_fresh_complete_dp_iteration():
         worker_sample([native_row(100, 0), native_row(100, 1)], limits, 120, 10)
 
 
-def test_observer_reads_native_serving_metrics_and_signs_snapshot():
+def test_observer_reads_native_serving_metrics_and_signs_snapshot(tmp_path, monkeypatch):
     import asyncio
 
-    asyncio.run(exercise_http_observer())
+    monkeypatch.setenv("TRTLLM_RUNTIME_CONTROL_API_KEY", "test-secret")
+    asyncio.run(exercise_http_observer(tmp_path))
 
 
-async def exercise_http_observer():
-    from aiohttp import ClientSession, web
+async def exercise_http_observer(tmp_path):
+    from aiohttp import web
     from aiohttp.test_utils import TestServer
 
-    from tensorrt_llm.commands.standby_launch import Control
-    from tensorrt_llm.commands.topology_observer import ObserverConfig, WorkerLimits, tick
+    from tensorrt_llm.commands.standby_launch import load_topology
+    from tensorrt_llm.commands.topology_observer import ObserverConfig, WorkerLimits, run
     from tensorrt_llm.serve.runtime_control_auth import (
         RuntimeControlReplayCache,
         validate_runtime_control_request,
@@ -320,15 +324,18 @@ async def exercise_http_observer():
                     {"phase": "COMMITTED", "active": ["dep"], "revision": 4, "launch": None}
                 )
             if request.path == "/cluster_info":
-                return web.json_response(
-                    {"is_ready": True, "server_lists": {"generation": [source_addr, base_addr]}}
+                return web.Response(
+                    body=msgpack.packb(
+                        {"is_ready": True, "server_lists": {"generation": [source_addr, base_addr]}}
+                    ),
+                    content_type="application/msgpack",
                 )
             assert request.path == "/topology/g/observe"
             snapshots.append(TopologyLoadSnapshot.model_validate(await request.json()))
             return web.json_response({"switch_requested": False})
 
         admin.router.add_route("*", "/{path:.*}", handle)
-        async with TestServer(admin) as a, ClientSession() as session:
+        async with TestServer(admin) as a:
             costs = {"gpu": 16}
             template = Template(
                 address=source_addr,
@@ -337,16 +344,47 @@ async def exercise_http_observer():
                 wake_bytes=costs,
                 parked_tags=("model",),
             )
-            group = ResourceGroup(templates={"dep": template}, reserve_bytes=1, primary=("dep",))
+            group = ResourceGroup(
+                templates={
+                    "dep": template,
+                    "alt": template.model_copy(update={"address": "unused:8001"}),
+                },
+                reserve_bytes=1,
+                primary=("dep",),
+            )
             limits = WorkerLimits(dp_ranks=2, slots_per_rank=8, kv_blocks_per_request=4)
             config = ObserverConfig(
-                members={"dep": limits},
+                members={"dep": limits, "alt": limits},
                 base={base_addr: limits.model_copy(update={"dp_ranks": 1})},
                 max_output_tokens=32,
                 frontend_job="stream",
             )
             url = str(a.make_url("/"))
-            await tick(Control(session, url, "test-secret"), "g", group, config, url, None)
+            topology = tmp_path / "topology.yaml"
+            config_path = tmp_path / "observer.json"
+            rule = policy().model_copy(update={"latency_templates": ("alt",)})
+            topology.write_text(
+                yaml.safe_dump(
+                    {
+                        "groups": {"g": group.model_dump(mode="json")},
+                        "policy": {"g": rule.model_dump(mode="json")},
+                        "launch": {"g": {"dep": {"command": ["local-to-the-supervisor"]}}},
+                    }
+                )
+            )
+            config_path.write_text(config.model_dump_json())
+            await run(
+                SimpleNamespace(
+                    topology=load_topology(str(topology), observer=True),
+                    group="g",
+                    config=config_path,
+                    capacity_report=None,
+                    coordinator=url,
+                    prometheus=url,
+                    interval=3,
+                    once=True,
+                )
+            )
 
     (snapshot,) = snapshots
     assert snapshot.revision == 4

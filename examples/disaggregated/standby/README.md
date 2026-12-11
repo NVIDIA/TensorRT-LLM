@@ -7,49 +7,68 @@ This example runs two generation jobs on the same allocation. It uses one GPU to
 
 ## Configure the fleet
 
-Start with a working PyTorch disaggregated fleet. Configure its persistent etcd cluster and worker registration, and enable its coordinator management listener. The supervisor needs to reach that listener and each worker's management endpoint. Provision the same `TRTLLM_RUNTIME_CONTROL_API_KEY` on the coordinator, supervisors, and managed workers. Set `TRTLLM_SWITCH_TOPOLOGY` to the path of `topology.json` on the coordinator **and fleet workers** before starting the fleet.
+Start with a working PyTorch disaggregated fleet. Configure its persistent etcd cluster and worker registration, and enable its coordinator management listener. The supervisor needs to reach that listener and each worker's management endpoint. Provision the same `TRTLLM_RUNTIME_CONTROL_API_KEY` on the coordinator, supervisor and managed workers. Set `enable_warm_switching: true` in the disaggregated frontend YAML. One supervisor reads the deployment YAML, registers its topology with the coordinator and launches every declared member.
 
-Python/NIXL UCX uses a shared progress worker for switching fleets. Leave `TRTLLM_NIXL_NUM_THREADS` unset or set it to `0` on every communicating worker, including the persistent context worker. Dedicated UCX workers can retain TCP connections from retired peer generations until another split transfer progresses them. Benchmark both contiguous and fragmented KV transfers when calibrating the fleet. Shared-worker progress can reduce throughput for highly fragmented transfers.
+Python/NIXL UCX uses a shared progress worker for switching fleets. Set `TRTLLM_NIXL_NUM_THREADS=0` on fixed peers, including the persistent context worker. Managed workers default to zero. Dedicated UCX workers can retain TCP connections from retired peer generations until another split transfer progresses them. Benchmark both contiguous and fragmented KV transfers when calibrating the fleet. Shared-worker progress can reduce throughput for highly fragmented transfers.
 
 Large GPU KV pools can reduce NIXL registration time on wake by using fewer physical allocations. Set `TRTLLM_KV_CACHE_V2_MAX_GPU_PAGE_MIB=64` or `128` before starting the workers and their memory-budget estimator to try a larger upper limit. The default limit is 32 MiB. The actual allocation size scales with the GPU tier quota, independently of KV tokens per block. Larger allocations round each pool up further. Recalibrate per-GPU cold and wake budgets and compare usable KV slots at the same total quota before selecting a limit.
 
 The numeric values below illustrate the schema. Replace the UUID and addresses with the deployment inventory. Measure cold-start and wake peaks separately per physical GPU in bytes, add a reserve for variability, and list the tags the standby worker actually releases. Measure each profile's usable KV tokens and the concurrency at which throughput overtakes the latency profile at the intended sequence lengths.
 
-`topology.json`
+`topology.yaml`
 
-```json
-{
-  "groups": {
-    "decode": {
-      "primary": ["fast"],
-      "reserve_bytes": 2147483648,
-      "timeout_seconds": 120,
-      "templates": {
-        "fast": {
-          "address": "node-a:8101", "role": "generation",
-          "cold_bytes": {"GPU-A": 48318382080}, "wake_bytes": {"GPU-A": 42949672960},
-          "parked_tags": ["model_weights", "model", "kv_cache"], "probe": true
-        },
-        "large": {
-          "address": "node-a:8102", "role": "generation",
-          "cold_bytes": {"GPU-A": 53687091200}, "wake_bytes": {"GPU-A": 51539607552},
-          "parked_tags": ["model_weights", "model", "kv_cache"], "probe": true
-        }
-      }
-    }
-  },
-  "policy": {
-    "decode": {
-      "latency_templates": ["fast"], "throughput_templates": ["large"],
-      "latency_kv_capacity": 65536, "throughput_kv_capacity": 131072,
-      "high_concurrency": 24, "ttft_slo_s": 0.5, "itl_slo_s": 0.03,
-      "sustain_s": 45, "cooldown_s": 240, "max_sample_gap_s": 10, "drain_budget_s": 30
-    }
-  }
-}
+```yaml
+groups:
+  decode:
+    primary: [fast]
+    reserve_bytes: 2147483648
+    timeout_seconds: 120
+    templates:
+      fast:
+        address: node-a:8101
+        role: generation
+        cold_bytes: {GPU-A: 48318382080}
+        wake_bytes: {GPU-A: 42949672960}
+        parked_tags: [model_weights, model, kv_cache]
+        probe: true
+      large:
+        address: node-a:8102
+        role: generation
+        cold_bytes: {GPU-A: 53687091200}
+        wake_bytes: {GPU-A: 51539607552}
+        parked_tags: [model_weights, model, kv_cache]
+        probe: true
+launch:
+  decode:
+    fast:
+      nodes: &nodes
+        localhost:
+          gpu_uuids: [GPU-A]
+          min_host_free_bytes: 8589934592
+          disk_free_bytes: {/raid: 64424509440}
+      command: [trtllm-serve, /models/checkpoint, --host, node-a, --port, '8101',
+                --server_role, GENERATION, --enable_sleep_mode, --config, fast.yaml]
+    large:
+      nodes: *nodes
+      max_parked_growth_bytes: {GPU-A: 10737418240}
+      command: [trtllm-serve, /models/checkpoint, --host, node-a, --port, '8102',
+                --server_role, GENERATION, --enable_sleep_mode, --config, large.yaml]
+policy:
+  decode:
+    latency_templates: [fast]
+    throughput_templates: [large]
+    latency_kv_capacity: 65536
+    throughput_kv_capacity: 131072
+    high_concurrency: 24
+    ttft_slo_s: 0.5
+    itl_slo_s: 0.03
+    sustain_s: 45
+    cooldown_s: 240
+    max_sample_gap_s: 10
+    drain_budget_s: 30
 ```
 
-Each template's `address` identifies its inference endpoint. Set `--host` to a hostname or IP address bound to the worker's network interface and reachable from the coordinator. The registered `host:port` must exactly match the template's `address`. Worker controls default to HTTP at that address. To use an OpenEngine worker, set `"control_transport": "grpc"` and launch it with `--grpc --grpc-protocol openengine --enable_sleep_mode`. The coordinator and supervisor discover the versioned private service and sign each call with the deployment key. Both use `control_address` when supplied (format `host:port`). With the native HTTP router, `address` must still expose the HTTP data and registration APIs for that same instance, and the gRPC management listener needs a distinct `control_address`. A deployment routing inference directly to gRPC workers supplies its own route publication adapter.
+Each template's `address` identifies its inference endpoint. Set `--host` to a hostname or IP address bound to the worker's network interface and reachable from the coordinator. The registered `host:port` must exactly match the template's `address`. Worker controls default to HTTP at that address. To use an OpenEngine worker, set `control_transport: grpc` and launch it with `--grpc --grpc-protocol openengine --enable_sleep_mode`. The coordinator and supervisor discover the versioned private service and sign each call with the deployment key. Both use `control_address` when supplied (format `host:port`). With the native HTTP router, `address` must still expose the HTTP data and registration APIs for that same instance, and the gRPC management listener needs a distinct `control_address`. A deployment routing inference directly to gRPC workers supplies its own route publication adapter.
 
 For templates with `probe: true`, export `TRTLLM_STANDBY_PROBE` as JSON with `prompt_token_ids` and `expected_token_ids`. Pin the prompt and at least two expected output tokens against the deployed checkpoint and tokenizer.
 
@@ -71,46 +90,26 @@ Create `/raid/standby` on a local filesystem with direct I/O support. The model 
 
 ## Warm the allocation
 
-Save the following as `allocation.json` on the supervisor. Replace the GPU UUID, directories, budgets and revision before launching. List each participating host in `nodes` on a multi-node allocation. The supervisor checks available host memory, filesystem capacity and the donor budget, and measures free HBM per UUID at launch and after parking. Include a `donors` entry when the worker depends on remote KV capacity.
-
-```json
-{
-  "revision": 0,
-  "exited": {"fast": null, "large": null},
-  "nodes": {
-    "localhost": {
-      "gpu_uuids": ["GPU-A"], "min_host_free_bytes": 8589934592,
-      "disk_free_bytes": {"/raid": 64424509440}
-    }
-  },
-  "max_parked_growth_bytes": {"GPU-A": 10737418240},
-  "donors": []
-}
-```
-
-A null exit record declares a first deployment with no previous process. For a replacement supply the old instance ID and the Slurm step ID and task count requested by the supervisor. Measure `max_parked_growth_bytes` for persistent allocations after the first park. The supervisor stays attached to the foreground launcher for the entire job lifetime.
-
-Run the following commands in separate supervised processes. Start `large` first and wait for its initial park and launch receipt before starting the primary. Set `MODEL` to the deployment checkpoint and `ADMIN` to the HTTP management listener. Use the allocation revision in the signed group status for each launch. The first successful permit advances revision 0 to 1. Set `revision` in the primary’s report to 1 after verifying the standby receipt and group status.
+Run the supervisor on `node-a` from the directory containing the worker configs. Replace `/models/checkpoint` in both argument lists and provision the signed API key. Set `ADMIN` to the coordinator management URL.
 
 ```bash
 export TZ=UTC TLLM_METRICS_ALL_RANKS=1
-export TRTLLM_SWITCH_TOPOLOGY="$PWD/topology.json"
-python -m tensorrt_llm.commands.standby_launch --coordinator "$ADMIN" --group decode \
-  --member large --report allocation.json -- \
-  trtllm-serve "$MODEL" --host node-a --port 8102 --enable_sleep_mode --server_role GENERATION --config large.yaml
+python -m tensorrt_llm.commands.standby_launch --coordinator "$ADMIN" --topology topology.yaml
 ```
 
-```bash
-python -m tensorrt_llm.commands.standby_launch --coordinator "$ADMIN" --group decode \
-  --member fast --report allocation.json -- \
-  trtllm-serve "$MODEL" --host node-a --port 8101 --enable_sleep_mode --server_role GENERATION --config fast.yaml
-```
+The supervisor launches `large`, waits for the park receipt and checks its measured HBM growth against `max_parked_growth_bytes`. It then launches `fast` and stays attached to both jobs. For a multi-node job, put the MPI or Slurm launcher in `command` and the literal `'{rank_exec}'` immediately before the rank executable. For example, a two-node, one-rank-per-node command can start with `[srun, -N2, -n2, '{rank_exec}', trtllm-serve, ...]`. Use each allocated hostname and its GPU UUIDs under `nodes`. The wrapper supplies per-node CUDA visibility and the launch token. Configure `donors` for a member that relies on remote KV capacity.
 
-For an MPI or Slurm step, pass the full launcher command after `--` with the literal `'{rank_exec}'` immediately before the rank executable. The wrapper sets each node's CUDA visibility and launch token. When a failed step needs explicit exit confirmation, use a step created by wrapping `srun`, supply its `exit_step` in the report, and run `--member NAME --confirm-exit OPERATION_ID --report allocation.json`. The supervisor checks Slurm accounting before releasing the recorded instance.
+To restart a stopped Slurm fleet in the same namespace, attach `previous_exit` to each affected `launch.<group>.<member>` entry. Supply `step_id`, `ntasks`, the recorded `launch_id`, and the `instance_id` for a completed launch. For a pending launch, use its operation ID as `launch_id` and omit `instance_id`. Rerun the same supervisor command. It verifies the matching `srun` step name, final state and rank count in Slurm accounting before requesting a new permit. A switch still in progress must be reconciled first. For a participant requiring explicit exit confirmation during such an operation, set `exit_step` and the current `revision` in the report and run `--group GROUP --member NAME --confirm-exit OPERATION_ID --report allocation.json`.
 
 ## Run a manual switch
 
-After both launch receipts, the example group is at revision 2 with `fast` active. Save this plan as `switch.json`. Use the current group revision, a unique operation ID, the whole active set and the desired replacement set.
+For the switch command, save the following capacity inventory as `allocation.json` using the physical UUID from the topology.
+
+```json
+{"revision": 0, "nodes": {"localhost": {"gpu_uuids": ["GPU-A"]}}}
+```
+
+After both launch receipts on a fresh deployment, the example group is at revision 2 with `fast` active. Save this plan as `switch.json`. Use the current group revision, a unique operation ID, the whole active set and the desired replacement set.
 
 ```json
 {
@@ -149,7 +148,7 @@ Save `observer.json` with the number of attention DP ranks per worker and the su
 
 ```bash
 python -m tensorrt_llm.commands.topology_observer --coordinator "$ADMIN" \
-  --prometheus "$PROMETHEUS_URL" --group decode --topology topology.json \
+  --prometheus "$PROMETHEUS_URL" --group decode --topology topology.yaml \
   --config observer.json --capacity-report allocation.json --interval 3
 ```
 

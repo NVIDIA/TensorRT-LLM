@@ -26,13 +26,26 @@ import shlex
 import signal
 import socket
 import sys
+import tempfile
 import time
 import uuid
+from contextlib import AsyncExitStack
 from pathlib import Path
+from typing import Self
 from urllib.parse import quote
 
 import aiohttp
-from pydantic import BaseModel, ConfigDict, Field, NonNegativeInt, PositiveInt
+import msgpack
+import yaml
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    NonNegativeInt,
+    PositiveInt,
+    ValidationError,
+    model_validator,
+)
 
 from tensorrt_llm._torch.pyexecutor.kv_cache.remote_donor import (
     ensure_rendezvous_directory,
@@ -40,7 +53,13 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.remote_donor import (
     scan_donors,
 )
 from tensorrt_llm.serve.runtime_control_auth import build_runtime_control_auth_headers
-from tensorrt_llm.serve.switch_transaction import InstanceClient, InstanceControlError, SwitchPlan
+from tensorrt_llm.serve.switch_transaction import (
+    InstanceClient,
+    InstanceControlError,
+    SwitchPlan,
+    SwitchTopology,
+    SwitchTransactionCoordinator,
+)
 
 
 class _Model(BaseModel):
@@ -68,19 +87,89 @@ class PreviousInstance(StepExit):
     instance_id: str = Field(min_length=1)
 
 
-class LaunchReport(_Model):
-    revision: NonNegativeInt
+class Allocation(_Model):
     nodes: dict[str, Node] = Field(min_length=1)
-    exited: dict[str, PreviousInstance | None] = Field(default_factory=dict)
     donors: list[DonorBudget] = Field(default_factory=list)
     max_parked_growth_bytes: dict[str, NonNegativeInt] = Field(default_factory=dict)
+
+
+class LaunchReport(Allocation):
+    revision: NonNegativeInt
+    exited: dict[str, PreviousInstance | None] = Field(default_factory=dict)
     exit_step: StepExit | None = None
+
+
+class PreviousExit(StepExit):
+    launch_id: str = Field(min_length=1)
+    instance_id: str | None = Field(default=None, min_length=1)
+
+
+class MemberLaunch(Allocation):
+    command: list[str] = Field(min_length=1)
+    previous_exit: PreviousExit | None = None
+
+
+def _host_key(host: str) -> str:
+    normalized = host.lower().rstrip(".")
+    names = {socket.getfqdn().lower().rstrip("."), socket.gethostname().lower().rstrip(".")}
+    if normalized in {"localhost", "127.0.0.1", *names, *(n.split(".")[0] for n in names)}:
+        return "localhost"
+    return normalized
+
+
+def _startup_resources(member: MemberLaunch) -> set[tuple[str, str]]:
+    return {("node", _host_key(host)) for host in member.nodes} | {
+        ("donor", os.path.realpath(resolve_rendezvous_directory(donor.directory)))
+        for donor in member.donors
+    }
+
+
+class SupervisorTopology(SwitchTopology):
+    launch: dict[str, dict[str, MemberLaunch]] | None = None
+
+    @model_validator(mode="after")
+    def _check_launch(self) -> Self:
+        if self.launch is None:
+            return self
+        if self.groups.keys() != self.launch.keys():
+            raise ValueError("launch must configure exactly the groups in the topology")
+        hosts_by_gpu = {}
+        for group_name, members in self.launch.items():
+            group = self.groups[group_name]
+            if members.keys() != group.templates.keys():
+                raise ValueError(
+                    f"launch.{group_name} must configure exactly the group's templates"
+                )
+            for name, member in members.items():
+                gpus = []
+                for host, node in member.nodes.items():
+                    if not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]*", host):
+                        raise ValueError(f"Invalid node name {host!r}")
+                    for gpu in node.gpu_uuids:
+                        if hosts_by_gpu.setdefault(gpu, _host_key(host)) != _host_key(host):
+                            raise ValueError(f"GPU {gpu!r} is assigned to two hosts")
+                        gpus.append(gpu)
+                if (
+                    len(gpus) != len(set(gpus))
+                    or set(gpus) != group.templates[name].cold_bytes.keys()
+                ):
+                    raise ValueError(
+                        f"Allocated GPUs for {group_name}/{name} must match its template"
+                    )
+                if name not in group.primary and member.max_parked_growth_bytes.keys() != set(gpus):
+                    raise ValueError(f"Missing parked GPU growth bounds for {group_name}/{name}")
+                if not member.command[0] or any("\x00" in arg for arg in member.command):
+                    raise ValueError(f"Invalid command for {group_name}/{name}")
+                _placement(member, member.command, "")
+                _startup_resources(member)
+        return self
 
 
 # The probe runs on the allocated node, before any inference process is created.
 # It has no CUDA or TensorRT-LLM imports and works on remote nodes with Python and nvidia-smi.
 _NODE_PROBE = """
 import json, shutil, subprocess, sys
+from contextlib import AsyncExitStack
 from pathlib import Path
 q = json.load(sys.stdin)
 smi = subprocess.check_output(["nvidia-smi", "--query-gpu=uuid,memory.free",
@@ -119,7 +208,7 @@ async def _capture(argv: list[str], data: bytes = b"") -> bytes:
 async def _observe_node(host: str, node: Node, startup: bool) -> dict[str, int]:
     if not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]*", host):
         raise ValueError(f"Invalid node name {host!r}")
-    if host in {"localhost", socket.gethostname(), socket.getfqdn()}:
+    if _host_key(host) == "localhost":
         argv = [sys.executable, "-c", _NODE_PROBE]
     else:
         argv = [
@@ -211,6 +300,19 @@ class ControlError(RuntimeError):
         self.status = status
 
 
+def load_topology(path: str, *, observer: bool = False) -> SwitchTopology:
+    """Read the shared declaration and validate local launch commands only on the supervisor."""
+    try:
+        document = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
+        if observer:
+            if isinstance(document, dict):
+                document.pop("launch", None)
+            return SwitchTopology.model_validate(document)
+        return SupervisorTopology.model_validate(document)
+    except (OSError, UnicodeError, yaml.YAMLError, ValidationError) as exc:
+        raise argparse.ArgumentTypeError(f"Invalid topology {path}: {exc}") from exc
+
+
 class Control:
     def __init__(self, session: aiohttp.ClientSession, url: str, key: str) -> None:
         self.session = session
@@ -235,7 +337,15 @@ class Control:
                     response.status,
                     f"{method} {path} returned {response.status}: {(await response.text())[:512]}",
                 )
+            if response.content_type == "application/msgpack":
+                return msgpack.unpackb(await response.read(), raw=False)
             return await response.json()
+
+    async def register_topology(self, topology: SwitchTopology) -> None:
+        await self.call(
+            "/switch/topology",
+            topology.model_dump(mode="json", include={"groups", "policy"}, exclude_unset=True),
+        )
 
 
 async def _prepare_instance(
@@ -330,7 +440,7 @@ async def _prepare_instance(
     return identity
 
 
-def _placement(report: LaunchReport, argv: list[str], op: str) -> tuple[list[str], dict[str, str]]:
+def _placement(report: Allocation, argv: list[str], op: str) -> tuple[list[str], dict[str, str]]:
     env = {**os.environ, "TRTLLM_STANDBY_ROLE": "standby", "TRTLLM_STANDBY_LAUNCH_ID": op}
     layout = {host: node.gpu_uuids for host, node in report.nodes.items()}
     if "{rank_exec}" in argv:
@@ -348,12 +458,7 @@ def _placement(report: LaunchReport, argv: list[str], op: str) -> tuple[list[str
     elif (
         Path(argv[0]).name not in {"srun", "mpirun", "mpiexec", "prun"}
         and len(layout) == 1
-        and next(iter(layout))
-        in {
-            "localhost",
-            socket.getfqdn(),
-            socket.gethostname(),
-        }
+        and _host_key(next(iter(layout))) == "localhost"
     ):
         env["CUDA_VISIBLE_DEVICES"] = ",".join(next(iter(layout.values())))
     else:
@@ -404,6 +509,23 @@ async def _complete(
     raise RuntimeError("MPI launcher exited while reconciling startup")
 
 
+async def _stop_child(child: asyncio.subprocess.Process) -> None:
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        if child.returncode is None:
+            try:
+                os.killpg(child.pid, sig)
+            except ProcessLookupError:
+                pass
+        if sig == signal.SIGKILL:
+            await child.wait()
+        else:
+            try:
+                await asyncio.wait_for(child.wait(), timeout=20)
+            except TimeoutError:
+                continue
+        return
+
+
 async def launch(
     coordinator: Control,
     group: str,
@@ -411,6 +533,8 @@ async def launch(
     report: LaunchReport,
     argv: list[str],
     ready_timeout: float,
+    ready: asyncio.Event | None = None,
+    local_exits: dict[str, str] | None = None,
 ) -> int:
     free = await _observe(report, startup=True)
     exited = {}
@@ -431,11 +555,27 @@ async def launch(
     op = uuid.uuid4().hex
     payload = dict(group=group, member=member, operation_id=op)
     print(json.dumps({"request_launch": {**payload, "revision": report.revision}}), flush=True)
-    try:
-        permit = await coordinator.call(
+    reserve = asyncio.create_task(
+        coordinator.call(
             "/switch/launch",
             {**payload, "revision": report.revision, "free": free, "exited": exited},
         )
+    )
+    try:
+        try:
+            permit = await asyncio.shield(reserve)
+        except asyncio.CancelledError:
+            # The coordinator may already have accepted the permit; no process was started.
+            granted = await reserve
+            await coordinator.call(
+                "/switch/launch_exited",
+                {
+                    **payload,
+                    "revision": granted["revision"],
+                    "all_ranks_exited": True,
+                },
+            )
+            raise
     except (aiohttp.ClientError, TimeoutError, ControlError) as err:
         if isinstance(err, ControlError) and err.status < 500:
             raise
@@ -451,29 +591,43 @@ async def launch(
         raise RuntimeError("Coordinator returned a mismatched launch permit")
     receipt = {**payload, "revision": permit["revision"]}
     print(json.dumps({"launch_permit": receipt}), flush=True)
+    local = (
+        local_exits is not None
+        and Path(argv[0]).name == "trtllm-serve"
+        and "{rank_exec}" not in argv
+    )
+    proof = tempfile.TemporaryFile() if local else None
+    child = None
     try:
-        if set(permit["gpu_uuids"]) != free.keys():
-            raise ValueError("Allocated physical GPU UUIDs differ from the permit")
-        limits = {} if permit["primary"] else report.max_parked_growth_bytes
-        if not permit["primary"] and limits.keys() != free.keys():
-            raise ValueError("Missing calibrated parked growth limit for each standby GPU")
-        argv, env = _placement(report, argv, op)
-        child = await asyncio.create_subprocess_exec(*argv, start_new_session=True, env=env)
-    except (OSError, ValueError):
-        await coordinator.call("/switch/launch_exited", {**receipt, "all_ranks_exited": True})
-        raise
-
-    def forward(sig: signal.Signals) -> None:
-        if child.returncode is None:
+        try:
+            if set(permit["gpu_uuids"]) != free.keys():
+                raise ValueError("Allocated physical GPU UUIDs differ from the permit")
+            limits = {} if permit["primary"] else report.max_parked_growth_bytes
+            if not permit["primary"] and limits.keys() != free.keys():
+                raise ValueError("Missing calibrated parked growth limit for each standby GPU")
+            argv, env = _placement(report, argv, op)
+            pass_fds = ()
+            if proof is not None:
+                pass_fds = (proof.fileno(),)
+                argv = [
+                    sys.executable,
+                    str(Path(__file__).with_name("standby_local_worker.py")),
+                    str(proof.fileno()),
+                    *argv,
+                ]
+            spawn = asyncio.create_task(
+                asyncio.create_subprocess_exec(
+                    *argv, start_new_session=True, env=env, pass_fds=pass_fds
+                )
+            )
             try:
-                os.killpg(child.pid, sig)
-            except ProcessLookupError:
-                pass
-
-    loop = asyncio.get_running_loop()
-    for sig in (signal.SIGTERM, signal.SIGINT):
-        loop.add_signal_handler(sig, forward, sig)
-    try:
+                child = await asyncio.shield(spawn)
+            except asyncio.CancelledError:
+                child = await spawn
+                raise
+        except (OSError, ValueError):
+            await coordinator.call("/switch/launch_exited", {**receipt, "all_ranks_exited": True})
+            raise
         try:
             identity = await _prepare_instance(coordinator.key, permit, child, ready_timeout)
             observed = await _observe(report)
@@ -484,7 +638,6 @@ async def launch(
                     )
             await _complete(coordinator, receipt, identity, observed, limits, child)
         except Exception as error:
-            # Acknowledged failure retains the reservation. A local MPI exit proves nothing about remote ranks.
             try:
                 await coordinator.call(
                     "/switch/launch_failed",
@@ -492,19 +645,161 @@ async def launch(
                 )
             except (aiohttp.ClientError, TimeoutError, ControlError) as reporting_error:
                 print(
-                    f"Could not fence failed launch: {reporting_error}; supervising existing process",
+                    f"Could not record failed startup: {reporting_error}",
                     file=sys.stderr,
                     flush=True,
                 )
-                await child.wait()
-            else:
-                forward(signal.SIGTERM)
-                await child.wait()
             raise
+        if ready is not None:
+            ready.set()
         return await child.wait()
     finally:
-        for sig in (signal.SIGTERM, signal.SIGINT):
-            loop.remove_signal_handler(sig)
+        try:
+            if child is not None:
+                await _stop_child(child)
+            if proof is not None and local_exits is not None:
+                proof.seek(0)
+                if proof.read() == b"exited":
+                    local_exits[member] = op
+        finally:
+            if proof is not None:
+                proof.close()
+
+
+async def _group_exit_proof(
+    group: str,
+    state: dict,
+    members: dict[str, MemberLaunch],
+    local_exits: dict[str, str],
+) -> dict | None:
+    """Collect all generation-specific exits before clearing any group's durable record."""
+    if state["phase"] not in SwitchTransactionCoordinator.terminal:
+        raise RuntimeError(
+            f"Group {group!r} has an unfinished switch; reconcile the operation first"
+        )
+    if not state["instances"] and not state["launch"]:
+        return None
+
+    async def verify(name: str, launch_id: str | None, instance_id: str | None) -> None:
+        if launch_id and local_exits.get(name) == launch_id:
+            return
+        step = members[name].previous_exit
+        if (
+            not launch_id
+            or step is None
+            or step.launch_id != launch_id
+            or step.instance_id != instance_id
+        ):
+            raise RuntimeError(f"Missing matching previous_exit proof for {group}/{name}")
+        await _verify_exit(step, launch_id)
+
+    instances = {}
+    for name, instance_id in state["instances"].items():
+        launch_id = state.get("instance_launch_ids", {}).get(name)
+        await verify(name, launch_id, instance_id)
+        instances[name] = dict(instance_id=instance_id, launch_id=launch_id, all_ranks_exited=True)
+    pending = state["launch"]
+    if pending is not None:
+        await verify(pending["member"], pending["operation_id"], None)
+        pending = dict(
+            member=pending["member"], operation_id=pending["operation_id"], all_ranks_exited=True
+        )
+    return dict(
+        group=group,
+        revision=state["revision"],
+        operation_id=uuid.uuid4().hex,
+        instances=instances,
+        launch=pending,
+    )
+
+
+async def _confirm_group_exit(coordinator: Control, receipt: dict) -> dict:
+    try:
+        return await coordinator.call("/switch/fleet_exited", receipt)
+    except (aiohttp.ClientError, TimeoutError):
+        return await coordinator.call("/switch/fleet_exited", receipt)
+
+
+async def supervise(
+    coordinator: Control, topology: SupervisorTopology, ready_timeout: float
+) -> None:
+    """Start standby members before primaries and supervise every foreground process."""
+    if topology.launch is None:
+        raise ValueError("Fleet startup requires launch settings for every group and member")
+    await coordinator.register_topology(topology)
+    groups = list(topology.groups)
+    states = await asyncio.gather(
+        *(coordinator.call(f"/switch/status/{quote(group, safe='')}") for group in groups)
+    )
+    local_exits: dict[str, dict[str, str]] = {group: {} for group in groups}
+    receipts = await asyncio.gather(
+        *(
+            _group_exit_proof(group, state, topology.launch[group], {})
+            for group, state in zip(groups, states, strict=True)
+        )
+    )
+    for index, receipt in enumerate(receipts):
+        if receipt is not None:
+            states[index] = await _confirm_group_exit(coordinator, receipt)
+
+    async def supervise_member(
+        group: str, name: str, member: MemberLaunch, report: LaunchReport, ready: asyncio.Event
+    ) -> None:
+        code = await launch(
+            coordinator,
+            group,
+            name,
+            report,
+            member.command,
+            ready_timeout,
+            ready,
+            local_exits[group],
+        )
+        raise RuntimeError(f"Worker {group}/{name} exited with status {code}")
+
+    resource_locks: dict[tuple[str, str], asyncio.Lock] = {}
+
+    async def start_group(group: str, members: dict[str, MemberLaunch], revision: int) -> None:
+        primary = topology.groups[group].primary
+        order = [n for n in members if n not in primary] + list(primary)
+        async with asyncio.TaskGroup() as tasks:
+            for index, name in enumerate(order):
+                member = members[name]
+                report = LaunchReport(
+                    **member.model_dump(exclude={"command", "previous_exit"}),
+                    revision=revision + index,
+                    exited=dict.fromkeys(order[index:]),
+                )
+                ready = asyncio.Event()
+                # Keep shared capacity observations valid until this cold start is accounted for.
+                async with AsyncExitStack() as locks:
+                    for key in sorted(_startup_resources(member)):
+                        if key not in resource_locks:
+                            resource_locks[key] = asyncio.Lock()
+                        await locks.enter_async_context(resource_locks[key])
+                    tasks.create_task(supervise_member(group, name, member, report, ready))
+                    await ready.wait()
+
+    # Signal the one fleet owner. TaskGroup cancellation reaches each local launcher process group.
+    owner = asyncio.current_task()
+    assert owner is not None
+    loop = asyncio.get_running_loop()
+    loop.add_signal_handler(signal.SIGTERM, owner.cancel)
+    try:
+        async with asyncio.TaskGroup() as tasks:
+            for group, state in zip(groups, states, strict=True):
+                tasks.create_task(start_group(group, topology.launch[group], state["revision"]))
+    finally:
+        loop.remove_signal_handler(signal.SIGTERM)
+        for group, proofs in local_exits.items():
+            if proofs:
+                try:
+                    state = await coordinator.call(f"/switch/status/{quote(group, safe='')}")
+                    receipt = await _group_exit_proof(group, state, topology.launch[group], proofs)
+                    if receipt is not None:
+                        await _confirm_group_exit(coordinator, receipt)
+                except (aiohttp.ClientError, TimeoutError, RuntimeError) as exc:
+                    print(f"Group {group!r} retains its deployment fence: {exc}", file=sys.stderr)
 
 
 async def confirm_capacity(
@@ -586,10 +881,15 @@ async def switch_and_confirm(coordinator: Control, plan: SwitchPlan, report: Lau
 
 
 async def _run(args: argparse.Namespace) -> int:
-    report = LaunchReport.model_validate_json(args.report.read_bytes())
     key = os.environ["TRTLLM_RUNTIME_CONTROL_API_KEY"]
     async with aiohttp.ClientSession() as session:
         coordinator = Control(session, args.coordinator, key)
+        if not (args.switch or args.capacity or args.confirm_exit):
+            await supervise(coordinator, args.topology, args.ready_timeout)
+            return 0
+        report = LaunchReport.model_validate_json(args.report.read_bytes())
+        if args.topology is not None:
+            await coordinator.register_topology(args.topology)
         if args.switch:
             plan = SwitchPlan.model_validate_json(args.switch.read_bytes())
             if plan.group != args.group:
@@ -624,56 +924,60 @@ async def _run(args: argparse.Namespace) -> int:
             await _verify_exit(report.exit_step, launch_id)
             await coordinator.call(path, payload)
             return 0
-        if args.capacity:
-            state = await coordinator.call(f"/switch/status/{quote(args.group, safe='')}")
-            if state["phase"] != "CHECK_CAPACITY" or state["revision"] != report.revision:
-                raise RuntimeError("Group is not awaiting capacity at the reported revision")
-            await confirm_capacity(coordinator, args.group, state, report)
-            return 0
-        return await launch(
-            coordinator, args.group, args.member, report, args.command, args.ready_timeout
-        )
+        state = await coordinator.call(f"/switch/status/{quote(args.group, safe='')}")
+        if state["phase"] != "CHECK_CAPACITY" or state["revision"] != report.revision:
+            raise RuntimeError("Group is not awaiting capacity at the reported revision")
+        await confirm_capacity(coordinator, args.group, state, report)
+        return 0
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--coordinator", required=True, help="Coordinator management URL")
-    parser.add_argument("--group", required=True)
-    action = parser.add_mutually_exclusive_group(required=True)
-    action.add_argument("--member")
+    parser.add_argument("--group", help="resource group for a one-shot management operation")
+    parser.add_argument(
+        "--topology",
+        type=load_topology,
+        metavar="YAML",
+        help="register the full deployment topology and optional policy (required for cold launch)",
+    )
+    parser.add_argument("--member", help="member for --confirm-exit")
+    action = parser.add_mutually_exclusive_group()
     action.add_argument(
         "--switch", type=Path, metavar="PLAN", help="run a manual switch and confirm its capacity"
     )
     action.add_argument(
         "--capacity", action="store_true", help="confirm fresh HBM after source sleep"
     )
-    parser.add_argument(
+    action.add_argument(
         "--confirm-exit", help="operation ID of a reserved launch whose Slurm step exited"
     )
-    parser.add_argument(
-        "--report", required=True, type=Path, help="JSON allocation and supervisor exit report"
-    )
+    parser.add_argument("--report", type=Path, help="JSON allocation and supervisor exit report")
     parser.add_argument(
         "--ready-timeout", type=float, default=1800, help="seconds to wait for cold startup"
     )
-    parser.add_argument(
-        "command", nargs=argparse.REMAINDER, help="foreground MPI launcher and its arguments"
-    )
     args = parser.parse_args()
-    if args.command[:1] == ["--"]:
-        args.command.pop(0)
-    if (
-        args.confirm_exit
-        and not args.member
-        or bool(args.command) == bool(args.capacity or args.switch or args.confirm_exit)
-        or not math.isfinite(args.ready_timeout)
-        or args.ready_timeout <= 0
+    if not math.isfinite(args.ready_timeout) or args.ready_timeout <= 0:
+        parser.error("--ready-timeout must be positive")
+    if args.switch or args.capacity or args.confirm_exit:
+        if not args.group or not args.report:
+            parser.error("a one-shot operation requires --group and --report")
+        if bool(args.member) != bool(args.confirm_exit):
+            parser.error("--member and --confirm-exit must be used together")
+        if args.topology is not None and args.group not in args.topology.groups:
+            parser.error(f"Group {args.group!r} is missing from --topology")
+    elif (
+        args.topology is None
+        or args.topology.launch is None
+        or args.group
+        or args.member
+        or args.report
     ):
-        parser.error(
-            "supply a worker command, --switch PLAN, --capacity, or --member with --confirm-exit; "
-            "ready timeout must be positive"
-        )
-    raise SystemExit(asyncio.run(_run(args)))
+        parser.error("fleet startup requires --topology YAML with launch settings for every member")
+    try:
+        raise SystemExit(asyncio.run(_run(args)))
+    except asyncio.CancelledError:
+        raise SystemExit(128 + signal.SIGTERM) from None
 
 
 if __name__ == "__main__":

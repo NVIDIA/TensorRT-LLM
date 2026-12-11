@@ -1527,6 +1527,33 @@ def test_load_balancer_schema_defaults_match_runtime(
 
 
 @pytest.mark.parametrize(
+    "config",
+    [
+        {},
+        {"enable_warm_switching": True},
+        {"enable_warm_switching": False},
+        {"enable_warm_switching": "true"},
+        {"enable_warm_switching": 1},
+        {"enable_warm_switching": None},
+    ],
+)
+def test_warm_switching_schema_matches_runtime(schemas: dict[str, dict], config: dict) -> None:
+    from tensorrt_llm.llmapi.disagg_utils import extract_disagg_cfg
+
+    value = config.get("enable_warm_switching", False)
+    schema = schemas[generator.DISAGG_SCHEMA]
+    assert schema["properties"]["enable_warm_switching"]["default"] is False
+    assert "enable_warm_switching" not in schema["$defs"]["DisaggServerBlock"]["properties"]
+    if isinstance(value, bool):
+        Draft202012Validator(schema).validate(config)
+        assert extract_disagg_cfg(**config).enable_warm_switching is value
+    else:
+        assert not Draft202012Validator(schema).is_valid(config)
+        with pytest.raises(ValueError, match="enable_warm_switching must be a boolean"):
+            extract_disagg_cfg(**config)
+
+
+@pytest.mark.parametrize(
     ("config", "valid"),
     [
         ({"output_length_prediction": {}}, True),

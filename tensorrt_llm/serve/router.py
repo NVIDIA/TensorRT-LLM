@@ -13,7 +13,6 @@
 # limitations under the License.
 
 import asyncio
-import os
 import sys
 import time
 from abc import ABC, abstractmethod
@@ -3264,6 +3263,8 @@ def create_router(
     metadata_server: Optional[JsonDictionary] = None,
     server_preparation_func: Optional[Callable[[str], Awaitable[None]]] = None,
     disagg_node_id: int = 0,
+    *,
+    managed_switching: bool = False,
 ) -> Router:
     """Factory function to create different types of router instances.
 
@@ -3281,9 +3282,8 @@ def create_router(
         ValueError: If an unsupported router type is provided
     """
     router_map = {
-        "round_robin":
-        (_CoordinatedRoundRobinRouter
-         if os.getenv("TRTLLM_SWITCH_TOPOLOGY") else RoundRobinRouter),
+        "round_robin": (_CoordinatedRoundRobinRouter
+                        if managed_switching else RoundRobinRouter),
         "load_balancing":
         LoadBalancingRouter,
         "kv_cache_aware":
@@ -3322,6 +3322,8 @@ def build_disagg_routers(
     metadata_server: Optional[JsonDictionary] = None,
     server_preparation_func: Optional[Callable[[str], Awaitable[None]]] = None,
     disagg_node_id: int = 0,
+    *,
+    managed_switching: bool = False,
 ) -> tuple[Router, Router]:
     """Build the ctx and gen routers for one disagg process.
 
@@ -3330,14 +3332,22 @@ def build_disagg_routers(
     ``get_next_server_by_key``; when this process is a delegating client, the
     caller (:class:`CoordinatorClient`) wraps those in a
     :class:`CoordinatorDelegatingRouter` so placement is delegated to the
-    coordinator. Round-robin placement stays local.
+    coordinator. Warm switching also delegates round-robin placement.
     """
-    ctx_router = create_router(ctx_router_config, ctx_servers,
-                               metadata_server_cfg, metadata_server,
-                               server_preparation_func, disagg_node_id)
-    gen_router = create_router(gen_router_config, gen_servers,
-                               metadata_server_cfg, metadata_server,
-                               server_preparation_func, disagg_node_id)
+    ctx_router = create_router(ctx_router_config,
+                               ctx_servers,
+                               metadata_server_cfg,
+                               metadata_server,
+                               server_preparation_func,
+                               disagg_node_id,
+                               managed_switching=managed_switching)
+    gen_router = create_router(gen_router_config,
+                               gen_servers,
+                               metadata_server_cfg,
+                               metadata_server,
+                               server_preparation_func,
+                               disagg_node_id,
+                               managed_switching=managed_switching)
     if gen_router.pooled:
         gen_router.set_context_router(ctx_router)
     return ctx_router, gen_router

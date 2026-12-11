@@ -360,7 +360,7 @@ The three resulting topologies:
 | any | set | **No** coordinator starts here; a fleet of `num_workers` delegating servers points at the external `disagg_coordinator_url`. |
 
 ```{note}
-The fleet delegates `load_balancing`, `kv_cache_aware`, and `conversation` routing to the coordinator, so their placement and in-flight load state are globally consistent across workers. `round_robin` runs locally by default. Deployments with `TRTLLM_SWITCH_TOPOLOGY` delegate round-robin placement to the coordinator so that a draining group stops receiving new requests.
+The fleet delegates `load_balancing`, `kv_cache_aware`, and `conversation` routing to the coordinator, so their placement and in-flight load state are globally consistent across workers. `round_robin` runs locally by default. Deployments with `enable_warm_switching: true` in the disaggregated frontend YAML delegate round-robin placement to the coordinator so that a draining group stops receiving new requests.
 ```
 
 #### Generation admission by predicted output length
