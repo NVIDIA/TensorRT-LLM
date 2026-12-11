@@ -2220,6 +2220,30 @@ def get_draft_token_length(request: LlmRequest) -> int:
     return 0
 
 
+def get_effective_draft_token_length(request: LlmRequest,
+                                     actual_draft_len: Optional[int] = None
+                                     ) -> int:
+    """Get the pre-padding draft token count for a request, clamped to its buffer.
+
+    Drafter-fed flows may pad ``py_draft_tokens`` to the static max for CUDA
+    graphs and record the real proposal count in
+    ``py_draft_tokens_effective_len``. Clamping to ``actual_draft_len`` guards
+    against a stale count when the draft buffer was cleared.
+
+    Args:
+        request: The LlmRequest to inspect.
+        actual_draft_len: Optional precomputed ``get_draft_token_length(request)``.
+
+    Returns:
+        The effective draft token count for this step.
+    """
+    draft_len = (get_draft_token_length(request)
+                 if actual_draft_len is None else actual_draft_len)
+    effective_len = request.py_draft_tokens_effective_len
+    return (min(effective_len, draft_len)
+            if effective_len is not None else draft_len)
+
+
 def get_request_tokens_per_gen_step(request: LlmRequest,
                                     runtime_tokens_per_gen_step: int) -> int:
     """How many tokens this request contributes to one generation step.

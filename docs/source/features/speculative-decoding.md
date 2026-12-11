@@ -576,3 +576,24 @@ parallelism, and MTP-Eagle does not pick them on the spec-decode fast paths.
 are numerically equivalent to the full layer's but not bitwise identical for
 MoE draft layers, whose kernels may round differently at another row count, so
 an occasional draft token can differ.
+
+### Native host loop acceleration (opt-in)
+
+The one-model speculative sampler and `PyExecutor._accumulate_spec_dec_stats`
+include optional C++20 nanobind host loops (`tensorrt_llm.bindings.internal.spec_host`)
+preserving bitwise identical behavior for standard integer or unset `py_end_id`. All
+paths default to **OFF**. Switches accept
+`1`/`true`/`yes`/`on` to enable and `0`/`false`/`no`/`off` to disable; empty values
+are treated as unset (inheriting `TLLM_SPEC_HOST_ACCEL`), and unrecognized values log
+a one-time warning and are ignored:
+
+* `TLLM_SPEC_HOST_ACCEL`: Master opt-in switch (default `0`).
+* `TLLM_SPEC_HOST_FUSED_UPDATE`: Per-loop override for `SpecSampler.update_requests`
+  (`fused_update`). Declines and falls back to Python on non-CPU/non-`int32`/non-contiguous
+  host snapshots, ragged `verify_lens` steps, or non-plain request subclasses
+  (`__setattr__`/`__getattr__`/`__slots__`/MRO descriptors).
+* `TLLM_SPEC_HOST_SCAN_SAMPLE`: Per-loop override for `SpecSampler.sample_async`
+  (`scan_sample2`).
+* `TLLM_SPEC_HOST_ACCUMULATE_STATS`: Per-loop override for
+  `PyExecutor._accumulate_spec_dec_stats` (a no-op on requests with no verified
+  draft tokens, including non-speculative models).

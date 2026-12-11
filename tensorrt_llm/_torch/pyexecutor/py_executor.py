@@ -105,6 +105,7 @@ from ..moe.fused_moe.moe_warmup_placement import \
     on_executor_restart as moe_warmup_placement_restart
 from ..moe.fused_moe.moe_warmup_placement import \
     on_executor_step as moe_warmup_placement_step
+from ..speculative import spec_host
 from ..speculative.drafter import Drafter
 from ..speculative.spec_sampler_base import SpecSampler
 from ..speculative.speculation_gate import SpeculationGate
@@ -14505,8 +14506,16 @@ class PyExecutor:
         requests = sample_state.requests
         if not requests:
             return
-        # Per-request hot loop: bound-type attribute reads are hoisted.
         max_draft_len = self.max_draft_len
+        acc_mod = spec_host.get(spec_host.SPEC_HOST_ACCUMULATE_STATS_ENV_VAR)
+        if acc_mod is not None:
+            spec_host.log_engaged(
+                "fast_accumulate_spec_stats",
+                "PyExecutor._accumulate_spec_dec_stats",
+            )
+            acc_mod.fast_accumulate_spec_stats(requests, max_draft_len)
+            return
+        # Per-request hot loop: bound-type attribute reads are hoisted.
         for request in requests:
             drafted_step = request.py_num_draft_tokens_verified
             if drafted_step <= 0:
