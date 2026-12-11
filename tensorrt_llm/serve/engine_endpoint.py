@@ -78,11 +78,42 @@ def is_external_grpc_engine(generator: object) -> bool:
 
 def _stop_frontend_on_engine_lost(proxy: GenerationExecutorGrpcProxy) -> None:
     if not proxy.doing_shutdown:
+        proxy.doing_shutdown = True
         logger.error(
             f"External trtllm.engine.v1 engine {proxy.endpoint} was lost; "
             "initiating frontend shutdown"
         )
         signal.raise_signal(signal.SIGINT)
+
+
+def _replace_api_route(
+    app: FastAPI,
+    method: str,
+    path: str,
+    endpoint: Callable[[], Awaitable[Response]],
+    *,
+    require_existing: bool = True,
+) -> None:
+    routes = app.router.routes
+    matched = [
+        route
+        for route in list(routes)
+        if isinstance(route, APIRoute) and route.path == path and method in route.methods
+    ]
+    if require_existing and not matched:
+        return
+    include_in_schema = any(r.include_in_schema for r in matched)
+    dependencies = list(matched[0].dependencies) if matched else []
+    for route in matched:
+        routes.remove(route)
+    app.add_api_route(
+        path,
+        endpoint,
+        methods=[method],
+        include_in_schema=include_in_schema,
+        dependencies=dependencies,
+        response_model=None,
+    )
 
 
 def adapt_engine_endpoint_server(server: _AdaptableServer) -> bool:
@@ -102,7 +133,12 @@ def adapt_engine_endpoint_server(server: _AdaptableServer) -> bool:
     if executor._on_engine_lost is None:
         executor._on_engine_lost = _stop_frontend_on_engine_lost
         if executor._engine_lost_notified:
-            _stop_frontend_on_engine_lost(executor)
+            # Do not raise SIGINT synchronously inside OpenAIServer.__init__ before uvicorn
+            # installs its signal handlers; fail construction so the launcher cleans up llm.
+            raise EngineDeadError(
+                executor._fatal_error
+                or RuntimeError("External trtllm.engine.v1 engine was lost during startup")
+            )
 
     app = server.app
 
@@ -119,26 +155,7 @@ def adapt_engine_endpoint_server(server: _AdaptableServer) -> bool:
             return JSONResponse(content=content, status_code=response.status_code)
 
         server.get_server_info = server_info
-        routes = app.router.routes
-        server_info_routes = [
-            route
-            for route in list(routes)
-            if isinstance(route, APIRoute)
-            and route.path == "/server_info"
-            and "GET" in route.methods
-        ]
-        include_in_schema = any(r.include_in_schema for r in server_info_routes)
-        server_info_deps = list(server_info_routes[0].dependencies) if server_info_routes else []
-        for route in server_info_routes:
-            routes.remove(route)
-        app.add_api_route(
-            "/server_info",
-            server_info,
-            methods=["GET"],
-            include_in_schema=include_in_schema,
-            dependencies=server_info_deps,
-            response_model=None,
-        )
+        _replace_api_route(app, "GET", "/server_info", server_info, require_existing=False)
 
         # OpenAIServer's /start_profile, /stop_profile, and /memory_report handlers catch
         # RuntimeError/Exception and downgrade them to HTTP 500 before FastAPI's exception
@@ -152,24 +169,12 @@ def adapt_engine_endpoint_server(server: _AdaptableServer) -> bool:
             return _unsupported_endpoint
 
         for (method, path), msg in _UNSUPPORTED_ROUTES.items():
-            matched_routes = [
-                route
-                for route in list(routes)
-                if isinstance(route, APIRoute) and route.path == path and method in route.methods
-            ]
-            if not matched_routes:
-                continue
-            route_in_schema = any(r.include_in_schema for r in matched_routes)
-            route_dependencies = list(matched_routes[0].dependencies)
-            for route in matched_routes:
-                routes.remove(route)
-            app.add_api_route(
+            _replace_api_route(
+                app,
+                method,
                 path,
                 _make_unsupported_endpoint(msg),
-                methods=[method],
-                include_in_schema=route_in_schema,
-                dependencies=route_dependencies,
-                response_model=None,
+                require_existing=True,
             )
 
     async def unsupported_handler(request: object, error: Exception) -> Response:
@@ -188,17 +193,22 @@ def adapt_engine_endpoint_server(server: _AdaptableServer) -> bool:
         err = sys.exc_info()[1]
         if status_code == HTTPStatus.BAD_REQUEST:
             if isinstance(err, EngineUnsupportedError):
-                status_code = HTTPStatus(getattr(err, "http_status", HTTPStatus.NOT_IMPLEMENTED))
-                err_type = _ERROR_TYPES.get(status_code, "NotImplementedError")
+                status_code = HTTPStatus.NOT_IMPLEMENTED
+                err_type = "NotImplementedError"
             elif isinstance(err, EngineRequestError):
                 status_code = HTTPStatus(err.http_status)
                 err_type = _ERROR_TYPES.get(status_code, "InternalServerError")
             elif isinstance(err, (EngineUnavailableError, EngineDeadError)):
                 status_code = HTTPStatus.SERVICE_UNAVAILABLE
-                err_type = _ERROR_TYPES.get(status_code, "ServiceUnavailableError")
+                err_type = "ServiceUnavailableError"
             elif isinstance(err, EngineClientError):
                 status_code = HTTPStatus.INTERNAL_SERVER_ERROR
-                err_type = _ERROR_TYPES.get(status_code, "InternalServerError")
+                err_type = "InternalServerError"
+            elif isinstance(err, RuntimeError) and executor.is_shutdown():
+                # BaseLLM.generate_async() checks executor.is_shutdown() before proxy.submit()
+                # and raises plain RuntimeError("LLM is shutting down"); preserve 503 semantics.
+                status_code = HTTPStatus.SERVICE_UNAVAILABLE
+                err_type = "ServiceUnavailableError"
         return create_error_response(message, err_type, status_code)
 
     server.create_error_response = create_status_error_response

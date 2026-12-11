@@ -2315,6 +2315,8 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
             if rpc_timeout is None
             else min(self._control_timeout, max(float(rpc_timeout), 0.0))
         )
+        if eff_rpc_timeout <= 0.0:
+            return []
         caps = self._caps_proto()
         gen_before = self._session_gen
         if caps.HasField("metrics") and caps.metrics.iteration_stats:
@@ -2359,10 +2361,14 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
         if self._loop is None or self._closing or self._loop.is_closed():
             return []
         eff_timeout = self._control_timeout if timeout is None else max(float(timeout), 0.0)
+        # When called with timeout=0 (e.g., periodic non-blocking timer ticks), drain any
+        # already-pushed session stats without issuing a network RPC, and give the cross-thread
+        # wakeup a small bounded grace window so fut.result(timeout=0.0) does not always time out.
+        wait_timeout = eff_timeout if eff_timeout > 0.0 else min(self._control_timeout, 0.25)
         try:
             return self._run_coro_sync(
                 self._fetch_stats(rpc_timeout=eff_timeout),
-                timeout=eff_timeout,
+                timeout=wait_timeout,
             )
         except (
             TimeoutError,

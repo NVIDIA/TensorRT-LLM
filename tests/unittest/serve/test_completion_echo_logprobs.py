@@ -526,12 +526,9 @@ def test_the_completion_route_asks_an_external_engine_for_no_prompt_logprobs(
     from tensorrt_llm.llmapi.engine_client.grpc_proxy import GenerationExecutorGrpcProxy
 
     server = serve_env.build_openai_server(AggConfig())
-    monkeypatch.setattr(
-        server.generator,
-        "_executor",
-        object.__new__(GenerationExecutorGrpcProxy),
-        raising=False,
-    )
+    fake_proxy = object.__new__(GenerationExecutorGrpcProxy)
+    monkeypatch.setattr(fake_proxy, "shutdown", lambda: None, raising=False)
+    monkeypatch.setattr(server.generator, "_executor", fake_proxy, raising=False)
     server.generator.script(
         ScriptedOutput(
             steps=(

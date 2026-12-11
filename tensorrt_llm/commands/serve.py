@@ -801,15 +801,15 @@ def launch_server(
                     param_hint="backend")
 
             # The finally below is the cleanup boundary for the attached
-            # frontends: it must cover everything from their spawn through
-            # server construction, middleware registration, and runtime, or a
-            # failure in between leaks the child processes.
+            # frontends and for llm if server construction fails before
+            # uvicorn lifespan takes ownership of llm.shutdown().
             frontend_children = []
             stop_watching_frontends = None
             sockets = [s]
             if affinity_socket is not None:
                 sockets.append(affinity_socket)
             launcher_uds_sock = None
+            server_started = False
             try:
                 if multi_frontend.is_launcher:
                     launcher_uds_sock, launcher_uds_path = _listen_on_launcher_uds(
@@ -858,8 +858,11 @@ def launch_server(
                     gc.disable()
 
                 _signal_frontend_ready(multi_frontend)
+                server_started = True
                 uvloop.run(server(host, port, sockets=sockets))
             finally:
+                if not server_started:
+                    llm.shutdown()
                 if stop_watching_frontends is not None:
                     stop_watching_frontends.set()
                 if frontend_children:
@@ -2146,9 +2149,11 @@ def serve(
             if llm_args.get("sleep_config") is not None:
                 raise click.UsageError(
                     "TLLM_ENGINE_ENDPOINT does not support sleep_config")
-            if llm_args.get("lora_config") is not None:
+            if llm_args.get("enable_lora") or llm_args.get(
+                    "lora_config") is not None:
                 raise click.UsageError(
-                    "TLLM_ENGINE_ENDPOINT does not support LoRA (lora_config)")
+                    "TLLM_ENGINE_ENDPOINT does not support LoRA (enable_lora / lora_config)"
+                )
             if llm_args.get("skip_tokenizer_init"):
                 raise click.UsageError(
                     "TLLM_ENGINE_ENDPOINT requires tokenizer; do not set "

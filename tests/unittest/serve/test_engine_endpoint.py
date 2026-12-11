@@ -221,6 +221,16 @@ def test_serve_env_endpoint_validation_and_dispatch(
     assert res_bad_lora.exit_code != 0
     assert "TLLM_ENGINE_ENDPOINT does not support LoRA" in res_bad_lora.output
 
+    bad_enable_lora_yaml = tmp_path / "enable_lora.yaml"
+    bad_enable_lora_yaml.write_text("enable_lora: true\n", encoding="utf-8")
+    res_bad_enable_lora = runner.invoke(
+        serve_mod.serve,
+        [str(tmp_path), "--config", str(bad_enable_lora_yaml)],
+        env={"TLLM_ENGINE_ENDPOINT": "127.0.0.1:50051"},
+    )
+    assert res_bad_enable_lora.exit_code != 0
+    assert "TLLM_ENGINE_ENDPOINT does not support LoRA" in res_bad_enable_lora.output
+
     bad_skip_tok_yaml = tmp_path / "skip_tok.yaml"
     bad_skip_tok_yaml.write_text("skip_tokenizer_init: true\n", encoding="utf-8")
     res_bad_skip_tok = runner.invoke(
@@ -289,6 +299,7 @@ _STANDALONE_CUSTOM_ENGINE_SCRIPT = textwrap.dedent(
         "cancelled_handles": [],
         "cancelled_reasons": [],
         "logit_bias_counts": [],
+        "prompt_logprobs_requested": [],
     }
 
     def _atomic_write_text(path: Path, text: str) -> None:
@@ -444,6 +455,8 @@ _STANDALONE_CUSTOM_ENGINE_SCRIPT = textwrap.dedent(
                 emit = [10, 11, 12, 2] if not slow else [10, 11, 12, 13, 10, 11, 12, 13]
                 if max_tokens > 0:
                     emit = emit[:max_tokens]
+                want_lp = req.HasField("output") and req.output.HasField("logprobs")
+                lp_k = int(req.output.logprobs) if want_lp else 0
                 for idx, tid in enumerate(emit):
                     await asyncio.sleep(0.25 if slow else 0.005)
                     seq += 1
@@ -480,6 +493,8 @@ _STANDALONE_CUSTOM_ENGINE_SCRIPT = textwrap.dedent(
                                 tokens=[tid],
                                 finish=fr,
                                 row_flags=flags,
+                                lp_sampled=[-0.1] if want_lp else None,
+                                lp_topk=[[(tid, -0.1)]] if (want_lp and lp_k > 0) else None,
                                 extra=extra,
                             )
                         ],
@@ -500,6 +515,12 @@ _STANDALONE_CUSTOM_ENGINE_SCRIPT = textwrap.dedent(
                             STATE["submitted_handles"].append(h)
                             STATE["logit_bias_counts"].append(
                                 len(req.sampling.logit_bias) if req.HasField("sampling") else 0
+                            )
+                            STATE["prompt_logprobs_requested"].append(
+                                bool(
+                                    req.HasField("output")
+                                    and req.output.HasField("prompt_logprobs")
+                                )
                             )
                             _flush_state()
                             active_tasks[h] = asyncio.create_task(
@@ -582,15 +603,16 @@ class _SimpleChatTokenizer:
 
     def decode(
         self,
-        token_ids: list[int],
+        token_ids: int | list[int],
         skip_special_tokens: bool = True,
         spaces_between_special_tokens: bool = True,
     ) -> str:
         del spaces_between_special_tokens
+        ids = [token_ids] if isinstance(token_ids, int) else token_ids
         specials = {0, 1, 2}
         return "".join(
             self._id_to_tok.get(int(tid), f"<{tid}>")
-            for tid in token_ids
+            for tid in ids
             if not (skip_special_tokens and tid in specials)
         )
 
@@ -649,11 +671,25 @@ class _WrappedChatTokenizer(TokenizerBase):
 
     def decode(
         self,
-        token_ids: list[int],
+        token_ids: int | list[int],
         skip_special_tokens: bool = True,
         **kwargs: object,
     ) -> str:
         return self._inner.decode(token_ids, skip_special_tokens=skip_special_tokens, **kwargs)
+
+    def apply_chat_template(
+        self,
+        conversation: list[dict[str, object]],
+        tokenize: bool = False,
+        add_generation_prompt: bool = True,
+        **kwargs: object,
+    ) -> str | list[int]:
+        return self._inner.apply_chat_template(
+            conversation,
+            tokenize=tokenize,
+            add_generation_prompt=add_generation_prompt,
+            **kwargs,
+        )
 
     def batch_encode_plus(self, texts: list[str], **kwargs: object) -> dict[str, list[list[int]]]:
         return {"input_ids": [self.encode(t, **kwargs) for t in texts]}
@@ -685,10 +721,12 @@ def _make_minimal_model_dir(model_dir: Path) -> Path:
 
 
 @contextmanager
-def _spawn_external_custom_engine(tmp_path: Path) -> Iterator[tuple[str, Path]]:
-    script_path = tmp_path / "external_custom_engine.py"
-    port_file = tmp_path / "engine.port"
-    state_file = tmp_path / "engine.state.json"
+def _spawn_external_custom_engine_proc(
+    tmp_path: Path, *, name_prefix: str = "engine"
+) -> Iterator[tuple[str, Path, subprocess.Popen[str]]]:
+    script_path = tmp_path / f"external_custom_{name_prefix}.py"
+    port_file = tmp_path / f"{name_prefix}.port"
+    state_file = tmp_path / f"{name_prefix}.state.json"
     script_path.write_text(_STANDALONE_CUSTOM_ENGINE_SCRIPT, encoding="utf-8")
 
     installed_pkg_root = str(Path(tensorrt_llm.__file__).resolve().parent)
@@ -715,7 +753,7 @@ def _spawn_external_custom_engine(tmp_path: Path) -> Iterator[tuple[str, Path]]:
                 )
             if port_file.exists() and port_file.read_text(encoding="utf-8").strip():
                 port = int(port_file.read_text(encoding="utf-8").strip())
-                yield f"127.0.0.1:{port}", state_file
+                yield f"127.0.0.1:{port}", state_file, proc
                 return
             time.sleep(0.05)
         raise TimeoutError("Timed out waiting for external custom engine subprocess to bind")
@@ -733,6 +771,12 @@ def _spawn_external_custom_engine(tmp_path: Path) -> Iterator[tuple[str, Path]]:
                 if stream is not None:
                     with contextlib.suppress(OSError, ValueError):
                         stream.close()
+
+
+@contextmanager
+def _spawn_external_custom_engine(tmp_path: Path) -> Iterator[tuple[str, Path]]:
+    with _spawn_external_custom_engine_proc(tmp_path) as (endpoint, state_file, _proc):
+        yield endpoint, state_file
 
 
 def _teardown_openai_server(server: object) -> None:
@@ -842,6 +886,8 @@ def test_external_custom_engine_subprocess_openai_asgi_e2e(
                     )
                     assert r_echo.status_code == 200, r_echo.text
                     assert r_echo.json()["choices"][0]["text"] == "HelloHello world"
+                    state_after_echo = json.loads(state_file.read_text(encoding="utf-8"))
+                    assert state_after_echo["prompt_logprobs_requested"][-1] is False
 
                     # 3. Non-streaming /v1/chat/completions
                     r_chat = await client.post(
@@ -1316,79 +1362,50 @@ def test_grpc_proxy_e2e_against_external_custom_engine(
 
 def test_grpc_proxy_engine_exit_unblocks_pending_request(tmp_path: Path) -> None:
     """When the external engine process terminates mid-request, GenerationResult fails fast."""
-    from tensorrt_llm.executor import GenerationRequest, RequestError
-    from tensorrt_llm.llmapi.engine_client.grpc_proxy import GenerationExecutorGrpcProxy
-    from tensorrt_llm.sampling_params import SamplingParams
+    from tensorrt_llm.executor import GenerationRequest
 
     tok = _SimpleChatTokenizer()
-    script_path = tmp_path / "external_custom_engine_kill.py"
-    port_file = tmp_path / "engine_kill.port"
-    state_file = tmp_path / "engine_kill.state.json"
-    script_path.write_text(_STANDALONE_CUSTOM_ENGINE_SCRIPT, encoding="utf-8")
-    installed_pkg_root = str(Path(tensorrt_llm.__file__).resolve().parent)
-
-    proc = subprocess.Popen(
-        [
-            sys.executable,
-            str(script_path),
-            str(_REPO_ROOT),
-            str(port_file),
-            str(state_file),
-            installed_pkg_root,
-        ],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
     proxy: GenerationExecutorGrpcProxy | None = None
-    try:
-        deadline = time.monotonic() + 20.0
-        endpoint = ""
-        while time.monotonic() < deadline:
-            assert proc.poll() is None
-            if port_file.exists() and port_file.read_text(encoding="utf-8").strip():
-                endpoint = f"127.0.0.1:{int(port_file.read_text(encoding='utf-8').strip())}"
-                break
-            time.sleep(0.05)
-        assert endpoint
-
-        proxy = GenerationExecutorGrpcProxy(
-            endpoint,
-            tokenizer=tok,
-            is_llm_executor=True,
-            ready_timeout=15.0,
-            control_timeout=2.0,
-            engine_lost_timeout=1.0,
-            health_poll_interval=0.2,
-            check_tokenizer_fingerprint=False,
-            start_health_watcher=True,
-        )
-        res = proxy.submit(
-            GenerationRequest(
-                prompt_token_ids=[25, 21],
-                sampling_params=SamplingParams(max_tokens=8, temperature=0.0, end_id=2, pad_id=0),
-                streaming=True,
+    with _spawn_external_custom_engine_proc(tmp_path, name_prefix="engine_kill") as (
+        endpoint,
+        _state_file,
+        proc,
+    ):
+        try:
+            proxy = GenerationExecutorGrpcProxy(
+                endpoint,
+                tokenizer=tok,
+                is_llm_executor=True,
+                ready_timeout=15.0,
+                control_timeout=2.0,
+                engine_lost_timeout=1.0,
+                health_poll_interval=0.2,
+                check_tokenizer_fingerprint=False,
+                start_health_watcher=True,
             )
-        )
-        res._result_step(timeout=10.0)
-        assert res.outputs[0].token_ids
+            res = proxy.submit(
+                GenerationRequest(
+                    prompt_token_ids=[25, 21],
+                    sampling_params=SamplingParams(
+                        max_tokens=8, temperature=0.0, end_id=2, pad_id=0
+                    ),
+                    streaming=True,
+                )
+            )
+            res._result_step(timeout=10.0)
+            assert res.outputs[0].token_ids
 
-        # Terminate external engine while request is still streaming.
-        proc.terminate()
-        proc.wait(timeout=5.0)
-
-        with pytest.raises((RequestError, RuntimeError)):
-            res.result(timeout=10.0)
-    finally:
-        if proxy is not None:
-            proxy.shutdown()
-        if proc.poll() is None:
-            proc.kill()
+            # Terminate external engine while request is still streaming.
+            proc.terminate()
             proc.wait(timeout=5.0)
-        for stream in (proc.stdout, proc.stderr):
-            if stream is not None:
-                with contextlib.suppress(OSError, ValueError):
-                    stream.close()
+
+            with pytest.raises((errors_mod.EngineRequestError, RuntimeError)) as exc_info:
+                res.result(timeout=10.0)
+            if isinstance(exc_info.value, errors_mod.EngineRequestError):
+                assert exc_info.value.http_status == 503
+        finally:
+            if proxy is not None:
+                proxy.shutdown()
 
 
 def test_llm_construction_via_env_endpoint_on_cpu(
@@ -1520,11 +1537,34 @@ def test_engine_endpoint_adapter_status_mapping_and_engine_lost_signal(
                     resp = server.create_error_response(str(caught))
                     assert resp.status_code == expected_status, (type(exc), resp.status_code)
 
-            # Engine-lost callback triggers SIGINT once when proxy is not shutting down.
+            # Engine-lost callback triggers SIGINT once, sets doing_shutdown=True so subsequent
+            # /health probes do not stack a second SIGINT, and new ASGI requests return HTTP 503.
             signals_sent: list[int] = []
             monkeypatch.setattr(signal, "raise_signal", signals_sent.append)
             proxy._mark_engine_lost("simulated loss")
             assert signals_sent == [signal.SIGINT]
+            assert proxy.doing_shutdown is True
+
+            async def _check_post_loss_http() -> None:
+                transport = httpx.ASGITransport(app=server.app)
+                async with httpx.AsyncClient(
+                    transport=transport, base_url="http://testserver", timeout=10.0
+                ) as client:
+                    r_health = await client.get("/health")
+                    assert r_health.status_code == 503
+                    assert signals_sent == [signal.SIGINT]
+
+                    r_chat = await client.post(
+                        "/v1/chat/completions",
+                        json={
+                            "model": "external-custom-engine-v1",
+                            "messages": [{"role": "user", "content": "hi"}],
+                            "max_tokens": 2,
+                        },
+                    )
+                    assert r_chat.status_code == 503, r_chat.text
+
+            asyncio.run(_check_post_loss_http())
         finally:
             try:
                 llm.shutdown()
