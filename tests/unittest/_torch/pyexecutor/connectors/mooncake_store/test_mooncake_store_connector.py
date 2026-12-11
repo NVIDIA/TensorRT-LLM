@@ -51,6 +51,7 @@ from tensorrt_llm._torch.pyexecutor.connectors.kv_cache_layout import (
     KvCacheRegion,
 )
 from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store import gpudirect as gpudirect_module
+from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store import scheduler as scheduler_module
 from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store import staging as staging_module
 from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store import worker as worker_module
 from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store.addressing import (
@@ -3389,7 +3390,7 @@ class FakeWorker:
         #: What the last `wait_for_save` queued; see `submit_saves`.
         self.submitted = set()
 
-    def count_prefix_hit(self, block_hashes):
+    def count_prefix_hit(self, block_hashes, record_stats=True):
         self.queries.append(list(block_hashes))
         return min(self.hit_blocks, len(block_hashes))
 
@@ -4458,6 +4459,47 @@ def test_scheduler_recomputes_after_failed_load_despite_persistent_store_hit(
     # The fallback belongs to this request, not the pool or other requests.
     healthy = make_request(2, tokens)
     assert scheduler.get_num_new_matched_tokens(healthy, 0) == (2 * TOKENS_PER_BLOCK, async_load)
+
+
+# ---- prefix probe ----
+
+
+@pytest.mark.parametrize("local", [0, TOKENS_PER_BLOCK])
+def test_probe_answers_what_the_lookup_offers_without_recording_it(store_config, local):
+    tokens = list(range(5 * TOKENS_PER_BLOCK))
+    probed = make_scheduler(store_config, hit_blocks=3)
+    looked_up = make_scheduler(store_config, hit_blocks=3)
+    offered, _ = looked_up.get_num_new_matched_tokens(make_request(1, tokens), local)
+    assert probed.probe_num_matched_tokens(make_request(1, tokens), local) == offered > 0
+    assert probed._worker.queries == looked_up._worker.queries
+    assert probed._requests == {}
+
+
+@pytest.mark.parametrize("forget", ["request_finished", "request_reset"])
+def test_lookup_reuses_the_probe_chain_until_the_request_ends(store_config, forget):
+    tokens = list(range(5 * TOKENS_PER_BLOCK))
+    scheduler = make_scheduler(store_config, hit_blocks=2)
+    request = make_request(1, tokens)
+    scheduler.probe_num_matched_tokens(request, 0)
+    chain = scheduler._probe_chains[1]
+    assert scheduler.get_num_new_matched_tokens(request, 0)[0] == 2 * TOKENS_PER_BLOCK
+    assert scheduler._requests[1].chain is chain and scheduler._probe_chains == {}
+
+    other = make_request(2, tokens)
+    scheduler.probe_num_matched_tokens(other, 0)
+    if forget == "request_finished":
+        scheduler.request_finished(other, [])
+    else:
+        scheduler.request_reset(other)
+    assert scheduler._probe_chains == {}
+
+
+def test_probe_chain_cache_is_bounded(store_config, monkeypatch):
+    monkeypatch.setattr(scheduler_module, "PROBE_CHAIN_CACHE_SIZE", 2)
+    scheduler = make_scheduler(store_config, hit_blocks=2)
+    for request_id in (1, 2, 3):
+        scheduler.probe_num_matched_tokens(make_request(request_id, list(range(20))), 0)
+    assert list(scheduler._probe_chains) == [2, 3]
 
 
 # ---- cold-page codec ----
