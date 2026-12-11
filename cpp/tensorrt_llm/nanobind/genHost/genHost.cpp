@@ -40,22 +40,22 @@ namespace
 //! Return the admitted count, their token charge, and the token count of the
 //! first attempted allocation that failed. Python owns allocation and all
 //! subsequent retries. The GIL protects request attributes and the callback.
-std::tuple<size_t, int64_t, std::optional<int64_t>> scheduleGenerationPrefix(
-    nb::list const& requests, int64_t maxRequests, std::optional<int64_t> maxTokens, nb::callable const& allocate)
+std::tuple<size_t, int64_t, std::optional<int64_t>> scheduleGenerationPrefix(nb::list const& requests,
+    int64_t maxRequests, std::optional<int64_t> maxTokens, nb::callable const& allocate, size_t startIndex)
 {
     constexpr auto kGeneration = tb::LlmRequestState::kGENERATION_IN_PROGRESS;
     auto const count = requests.size();
     size_t admitted = 0;
     int64_t tokens = 0;
     std::optional<int64_t> failedTokens;
-    if (maxRequests <= 0)
+    if (maxRequests <= 0 || startIndex >= count)
     {
         return {admitted, tokens, failedTokens};
     }
     nb::str const draftAttr("py_draft_tokens");
-    for (; admitted < count && admitted < static_cast<uint64_t>(maxRequests); ++admitted)
+    for (; admitted < count - startIndex && admitted < static_cast<uint64_t>(maxRequests); ++admitted)
     {
-        nb::object const item = requests[admitted];
+        nb::object const item = requests[startIndex + admitted];
         tb::LlmRequest const* request = nullptr;
         if (!nb::try_cast(item, request, /*convert=*/false) || request->getState() != kGeneration)
         {
@@ -84,7 +84,7 @@ std::tuple<size_t, int64_t, std::optional<int64_t>> scheduleGenerationPrefix(
 void initBindings(nb::module_& m)
 {
     m.def("schedule_generation_prefix", &scheduleGenerationPrefix, nb::arg("requests"), nb::arg("max_requests"),
-        nb::arg("max_tokens").none(), nb::arg("allocate"));
+        nb::arg("max_tokens").none(), nb::arg("allocate"), nb::arg("start_index") = 0);
 }
 
 } // namespace tensorrt_llm::nanobind::gen_host
