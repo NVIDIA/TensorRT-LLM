@@ -14,11 +14,15 @@ verdict that is the same on every rank. When it says park, every rank waits:
   ``LEADER_BOUND_S``. It reads only the relay endpoints that report a record,
   by their arm or by the wait's poll; a record on any other one makes its next
   arm report it. When the wait ends it sends go in one call of NIQL's wake
-  group (``remote_wake.NoticeFanout``, as idle notification's notices): a
-  wake-only record on each remote follower's go endpoint, RDMA ones first,
-  then TCP ones, then one value on the pace's own node word. The records are
-  sealed as the pace arms, so the wake path seals nothing, and a follower
-  that is gone does not hold up the others.
+  group (``remote_wake.NoticeFanout``, as idle notification's notices, by its
+  ``send_nowait``): a wake-only record on each remote follower's go endpoint,
+  RDMA ones first, then TCP ones, then one value on the pace's own node word.
+  The records are sealed as the pace arms, so the wake path seals nothing,
+  and a follower that is gone does not hold up the others. Go never waits, as
+  a relay does not: a record an endpoint takes in part goes first with the
+  next go, and a follower whose go does not go out whole leaves at its own
+  bound. Its link has stopped draining, so the leader then keeps the group on
+  the fixed sleep.
 - **A follower** waits for go on the word or its go endpoint, for at most
   ``FOLLOWER_BOUND_S``. Its first ring during the pace, or since the pass's
   snapshot, is relayed to the leader. A follower on the leader's node relays
@@ -119,9 +123,10 @@ class PaceGroup:
         self._send_lock = threading.Lock()
         self._epoch = 0
         self._poller = None
-        # The leader: each relay pair by the descriptor its wait polls, and whether one failed.
+        # The leader: each relay pair by the descriptor its wait polls, and whether a follower's
+        # relay end or go failed (link_failed).
         self._relay_at: dict[int, tuple[int, remote_wake.Channel, bytes]] = {}
-        self._relay_failed = False
+        self._link_failed = False
         if leader:
             self._poller = select.poll()
             self._poller.register(progress.fileno(), select.POLLIN)
@@ -131,15 +136,16 @@ class PaceGroup:
                 self._relay_at[fd] = relay
 
     @property
-    def relay_failed(self) -> bool:
-        """Whether one of the leader's relay ends failed, so its follower's relays end no pace.
+    def link_failed(self) -> bool:
+        """Whether a follower's link failed: its relay end, or a go that did not go out whole.
 
         The leader then votes the group onto the fixed sleep for good
         (``DisaggTransferCoordinator.pace_vote``): with that follower still
-        alive, every later pace would end at once, leaving idle passes no
-        sleep at all.
+        alive, every later pace would end at once on its failed relay end,
+        leaving idle passes no sleep at all, or would wait out the follower's
+        bound without its go.
         """
-        return self._relay_failed
+        return self._link_failed
 
     def pace(self, epoch: int, since: int, timeout: Optional[float]) -> None:
         """This rank's part of the group's pace ``epoch``; ``since`` is its pass's ring snapshot.
@@ -188,7 +194,7 @@ class PaceGroup:
                 ready = [self._relay_at[fd] for fd in fds if fd in self._relay_at]
             relayed, lost = self._drain_relays(ready)
             if failed or lost:
-                self._relay_failed = True
+                self._link_failed = True
             if (
                 failed
                 or lost
@@ -204,10 +210,18 @@ class PaceGroup:
                 self._word.publish(_word_value(epoch))
             return
         try:
-            # One call: each remote follower's go (RDMA ones, then TCP ones), then the word's value.
-            self._fanout.send(record, _word_value(epoch))
+            # One call that never waits: each remote follower's go (RDMA ones, then TCP ones), then
+            # the word's value.
+            whole = self._fanout.send_nowait(record, _word_value(epoch))
         except OSError:
-            pass  # every other member had its go; one that is gone fails at the next collective
+            whole = False
+        if not whole:
+            # A follower whose go did not go out whole (its link refused it, took part of it, or
+            # failed) leaves at its own bound, or once its own end fails. A live follower reads its
+            # go every pace, so a link that does not take one record has stopped draining, and
+            # every later pace would wait out that bound: the leader keeps the group on the fixed
+            # sleep from here on.
+            self._link_failed = True
 
     def _drain_relays(
         self, relays: Sequence[tuple[int, remote_wake.Channel, bytes]]

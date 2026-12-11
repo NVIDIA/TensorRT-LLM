@@ -8029,6 +8029,54 @@ def test_group_finishes_every_follower_before_it_raises() -> None:
     assert (fanout.publishes, fanout.wakes) == (1, 1)
 
 
+@pytest.mark.parametrize(
+    "results, whole",
+    [({}, True), ({1: 10}, False), ({1: -errno.EAGAIN}, False), ({0: -errno.ECONNRESET}, False)],
+    ids=["whole", "torn", "refused", "failed"],
+)
+def test_group_send_nowait_finishes_nothing_and_says_whether_every_frame_went_whole(
+    results, whole
+) -> None:
+    """send_nowait is send's one wake group call and nothing after it, for a sender that must not
+    wait for a follower (the group pace's go): a torn frame's rest stays in its endpoint, and a
+    refused or failed one does not go, so neither niql_remote_send_complete nor send_by runs. It
+    still publishes the node value, and it returns whether every follower took its frame whole,
+    where send raises a follower's failed send. Fail-before: NoticeFanout had no send_nowait."""
+    from tensorrt_llm._torch.pyexecutor import remote_wake
+
+    libs = [_SendLib(0), _SendLib(0)]
+    followers = [
+        (rank, _channel(0x1000 + rank, lib), remote_wake.new_key())
+        for rank, lib in enumerate(libs, start=1)
+    ]
+    library = _GroupLibrary(results=results, woken=1)
+    fanout = remote_wake.NoticeFanout(library, followers, (1, 2))
+    record = remote_wake.notice_record(0, True, 1)
+    fanout.prepare([record])
+    assert fanout.send_nowait(record, 3) is whole
+    assert libs[0].calls == libs[1].calls == []
+    (call,) = library.calls
+    assert [endpoint for endpoint, _ in call.posted] == [0x1001, 0x1002] and call.value == 3
+    assert (fanout.publishes, fanout.wakes) == (1, 1)
+
+
+def test_group_send_nowait_raises_a_failed_call_or_publish() -> None:
+    from tensorrt_llm._torch.pyexecutor import remote_wake
+
+    followers = [(rank, _channel(0x1000 + rank), remote_wake.new_key()) for rank in (1, 2)]
+    record = remote_wake.notice_record(0, True, 1)
+    library = _GroupLibrary()
+    fanout = remote_wake.NoticeFanout(library, followers, None)
+    library.send = lambda *args: -errno.ENOMEM
+    with pytest.raises(OSError) as raised:
+        fanout.send_nowait(record)
+    assert raised.value.errno == errno.ENOMEM
+    library = _GroupLibrary(woken=-errno.EFAULT)
+    with pytest.raises(OSError) as raised:
+        remote_wake.NoticeFanout(library, followers, (1, 2)).send_nowait(record, 3)
+    assert raised.value.errno == errno.EFAULT
+
+
 def test_group_runs_no_python_per_follower_when_every_frame_went_whole(monkeypatch) -> None:
     from tensorrt_llm._torch.pyexecutor import remote_wake
 

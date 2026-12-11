@@ -652,6 +652,10 @@ class _FinishCalls:
         self.calls.append("send_complete")
         return 0
 
+    def send_by(self, ep, data, length, deadline):
+        self.calls.append("send_by")
+        return 0
+
     def send(self, ep, data, length):
         self.calls.append("send")
         return 0
@@ -715,6 +719,7 @@ def test_go_is_one_wake_group_call_remote_followers_first_then_the_word():
             events.clear()
             leader.pace(epoch, progress.rings(), 0.0)
             assert events == _go_posts(go, epoch) + [("word", pace_group._word_value(epoch))]
+        assert not leader.link_failed
 
 
 def test_the_leader_seals_go_as_the_pace_arms_and_nothing_on_the_wake_path(monkeypatch):
@@ -740,14 +745,22 @@ def test_the_leader_seals_go_as_the_pace_arms_and_nothing_on_the_wake_path(monke
         assert events[4:7] == expected
 
 
-def test_a_gone_follower_does_not_hold_up_the_others_go():
-    """The first follower's send fails and the second's frame is torn: the same call still posts the
-    third's and sets the word, the torn frame is finished, and the pace ends as usual. The gone
-    follower fails at the next collective."""
-    with _three_remote_followers({0: -errno.ECONNRESET, 1: 10}) as (progress, leader, go, events):
+@pytest.mark.parametrize(
+    "results",
+    [{0: -errno.ECONNRESET, 1: 10}, {2: -errno.EAGAIN}],
+    ids=["failed_and_torn", "refused"],
+)
+def test_a_go_that_does_not_go_out_whole_holds_up_neither_the_others_nor_the_leader(results):
+    """A follower's send fails, its frame is torn, or its link takes none of it: the same call still
+    posts every other go and sets the word, and nothing finishes a frame afterwards (a torn one's
+    rest goes first with that endpoint's next go). Those followers leave at their own bounds, so
+    the leader keeps the group on the fixed sleep from then on. Fail-before: the torn or refused
+    frame was finished by a send that could wait 10 s past the pace's bound."""
+    with _three_remote_followers(results) as (progress, leader, go, events):
         leader.pace(8, progress.rings(), 0.0)
         assert events == _go_posts(go, 8) + [("word", pace_group._word_value(8))]
-        assert [channel._lib.calls for _, channel, _ in go] == [[], ["send_complete"], []]
+        assert [channel._lib.calls for _, channel, _ in go] == [[], [], []]
+        assert leader.link_failed
         events.clear()
         leader.pace(9, progress.rings(), 0.0)
         assert events == _go_posts(go, 9) + [("word", pace_group._word_value(9))]
@@ -851,10 +864,43 @@ def test_a_gone_tcp_follower_does_not_hold_up_another_ones_go():
             data = pairs[1][1].receive(time.monotonic() + 5)
             assert remote_wake.open_pace(go[1][2], data, go=True) == epoch
             time.sleep(0.05)  # the closed end's reset reaches the leader's socket
+        assert leader.link_failed
     finally:
         leader.close()
         pairs[1][1].close()
         os.close(lead.fileno())
+
+
+def test_a_go_link_under_backpressure_holds_neither_the_leader_nor_another_followers_go():
+    """NIQL for real: one follower reads nothing of its go link, whose socket buffers are full. The
+    leader's go never waits: the pace ends at once, where finishing that follower's frame held the
+    leader up to 10 s past its 1 s bound while the followers that had their go waited for it in
+    the next collective. The other follower gets its go. The stuck one leaves at its own bound, and
+    its link would hold every later pace as long, so the leader keeps the group on the fixed sleep
+    from then on. Fail-before: the pace took the 10 s of the finishing send's deadline."""
+    library = _group_library()
+    with contextlib.ExitStack() as opened:
+        lead = _doorbell()
+        opened.callback(_close_doorbells, lead)
+        pairs = _wake_pairs(2, opened)
+        go = [
+            (rank, writer, remote_wake.new_key()) for rank, (writer, _) in enumerate(pairs, start=1)
+        ]
+        fanout = remote_wake.NoticeFanout(library, go, None)
+        opened.callback(fanout.close)
+        leader = PaceGroup(lead, leader=True, go=go, fanout=fanout)
+        # Stale go records the stuck follower never read fill its link until it takes no more.
+        stuck, stale = pairs[1][0], remote_wake.seal(go[1][2], remote_wake.pace_record(True, 0))
+        until = time.monotonic() + 30
+        while stuck.send_nowait(stale):
+            assert time.monotonic() < until, "the link still took records after 30 s"
+        start = time.monotonic()
+        leader.pace(1, lead.rings(), 0.0)
+        took = time.monotonic() - start
+        assert took < 0.5, f"the leader's pace took {took:.3f} s"
+        data = pairs[0][1].receive(time.monotonic() + 5)
+        assert remote_wake.open_pace(go[0][2], data, go=True) == 1
+        assert leader.link_failed
 
 
 def test_only_a_leader_with_remote_followers_has_a_wake_group():
@@ -1361,7 +1407,7 @@ def test_a_failed_relay_end_ends_the_leaders_pace_at_once():
                 writer.join(5)
             assert time.monotonic() - start < 0.5
             assert c.pace_vote()[0] == 0, "the leader still let the group park"
-            assert leader.relay_failed
+            assert leader.link_failed
 
 
 class _World:
@@ -1686,7 +1732,7 @@ def _coordinator(
     from tensorrt_llm._torch.disaggregation.orchestration import coordinator
 
     c = object.__new__(coordinator.DisaggTransferCoordinator)
-    c._pace_group = SimpleNamespace(leader=leader, pace=Mock(), relay_failed=False)
+    c._pace_group = SimpleNamespace(leader=leader, pace=Mock(), link_failed=False)
     c._pace_leader = leader
     c._pause_hang_detector = contextlib.nullcontext
     c._registry = SimpleNamespace(has_queued_requests=Mock(return_value=queued))

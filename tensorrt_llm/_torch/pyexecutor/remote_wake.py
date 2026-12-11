@@ -2033,7 +2033,8 @@ class NoticeFanout:
     or sends each follower's notice, then publishes the same-node value. A
     record that was not prepared is sealed when it is sent. A TCP frame the
     kernel takes in part, or not at all, is finished as :meth:`Channel.send`
-    finishes one.
+    finishes one; :meth:`send_nowait` finishes nothing, for a sender that must
+    not wait for a follower.
 
     Args:
         library: :func:`group_library`'s functions.
@@ -2115,13 +2116,7 @@ class NoticeFanout:
             OSError: The call failed, else the first follower's send or the
                 publish that failed.
         """
-        entry = self._prepared.get(record)
-        sealed, pointers = entry if entry is not None else self._seal(record)
-        result = self._library.send(
-            self._group, pointers, self._lengths, value if self._words else 0, self._results
-        )
-        if result < 0:
-            raise OSError(-result, os.strerror(-result))
+        sealed, result = self._send_group(record, value)
         failure = None
         if result:  # how many members did not take their frame whole, or failed their wake
             deadline = time.monotonic() + _FINISH_S
@@ -2136,6 +2131,50 @@ class NoticeFanout:
             failure = failure or error
         if failure is not None:
             raise failure
+
+    def send_nowait(self, record: bytes, value: int = 0) -> bool:
+        """Send ``record`` as far as each follower's transport takes it now, then publish ``value``.
+
+        :meth:`send`'s one wake group call, which never waits, and nothing
+        after it, so no follower can hold the caller up. A frame that a TCP
+        endpoint took in part stays in the endpoint, which sends its rest
+        before its next frame; one that an endpoint took none of, or that
+        failed, does not go.
+
+        Args:
+            record: The record (:func:`notice_record` or :func:`pace_record`).
+            value: The same-node value, from 1 to ``MAX_WAKE_VALUE``; ignored
+                without a word.
+
+        Returns:
+            Whether every remote follower took its frame whole.
+
+        Raises:
+            OSError: The call failed, or the publish did.
+        """
+        self._send_group(record, value)
+        self._settle_word()
+        return all(self._results[k] == 0 for k in range(len(self._channels)))
+
+    def _send_group(self, record: bytes, value: int) -> tuple[list[bytes], int]:
+        """One ``niql_wake_group_send`` of ``record``, sealed per follower, and ``value``.
+
+        Returns:
+            The sealed frames, in follower order, and how many members did not
+            take their frame whole or failed their wake.
+
+        Raises:
+            OSError: The call failed.
+        """
+        entry = self._prepared.get(record)
+        # The pointers point into ``sealed``, which stays referenced through the call.
+        sealed, pointers = entry if entry is not None else self._seal(record)
+        result = self._library.send(
+            self._group, pointers, self._lengths, value if self._words else 0, self._results
+        )
+        if result < 0:
+            raise OSError(-result, os.strerror(-result))
+        return sealed, result
 
     def _settle_word(self) -> None:
         if self._words:

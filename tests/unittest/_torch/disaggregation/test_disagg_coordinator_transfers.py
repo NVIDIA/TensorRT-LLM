@@ -1733,7 +1733,7 @@ def test_a_request_freed_in_the_pass_ends_the_groups_pace_at_once(monkeypatch, f
         type(coordinator_module.TRANSFER_PROGRESS), "started", property(lambda _: True)
     )
     h = _Harness(world_size=2)
-    group = SimpleNamespace(leader=False, pace=Mock(), relay_failed=False)
+    group = SimpleNamespace(leader=False, pace=Mock(), link_failed=False)
     h.coordinator.set_pace_group(group)
     finished = _Request(1, is_context_only_request=False)
     h.active.extend(
