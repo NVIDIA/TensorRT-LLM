@@ -34,9 +34,12 @@ pytestmark = pytest.mark.cpu_only
 
 
 def _doorbell() -> TransferProgress:
-    progress = TransferProgress()
-    if not progress.start():
+    """A started doorbell, skipped only where the platform has no eventfd or poll: a start that
+    fails where it has them fails the test."""
+    if not TransferProgress.supported():
         pytest.skip("needs eventfd and poll")
+    progress = TransferProgress()
+    assert progress.start(), "the doorbell did not start where eventfd and poll exist"
     return progress
 
 

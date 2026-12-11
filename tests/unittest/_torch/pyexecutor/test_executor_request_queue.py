@@ -266,11 +266,11 @@ class _ErrorWithoutRepr(RuntimeError):
 def test_a_ring_that_fails_leaves_the_put_done(mock_dist, monkeypatch, error,
                                                logged):
     """The item is queued before its ring, so a ring that raises must not fail
-    the submission: both items stay queued, and the shutdown request still
-    marks the queue inactive. The warning, once, is a fixed text, so an error
-    that cannot be formatted fails nothing, and a warning that raises fails
-    nothing either. Fail-before: a warning that raised failed the submission
-    of an item already queued."""
+    the submission: both items stay queued, in order, and the shutdown request
+    still marks the queue inactive. The warning, once, is a fixed text, so an
+    error that cannot be formatted fails nothing, and a warning that raises
+    fails nothing either. Fail-before: a warning that raised failed the
+    submission of an item already queued."""
     from tensorrt_llm._torch.pyexecutor import executor_request_queue
 
     warnings = []
@@ -295,7 +295,11 @@ def test_a_ring_that_fails_leaves_the_put_done(mock_dist, monkeypatch, error,
     executor_queue.enqueue_cancel_request(42)
     executor_queue.enqueue_shutdown_request()
 
-    assert executor_queue.request_queue.qsize() == 2
+    cancel = executor_queue.request_queue.get_nowait()
+    shutdown = executor_queue.request_queue.get_nowait()
+    assert (cancel.id, cancel.is_canceled_request) == (42, True)
+    assert shutdown.is_shutdown_request
+    assert executor_queue.request_queue.empty()
     assert not executor_queue.active
     assert len(warnings) == 1 and "the item stays queued" in warnings[0]
 
