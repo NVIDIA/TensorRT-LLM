@@ -124,6 +124,7 @@ def test_routes_replaced_after_the_fused_route_quant_are_staged_without_the_acti
     words = []
 
     def route_quant(logits, bias, x, scale, k, scaling, dtype, *, staged, slot_of_expert, **kw):
+        assert kw["native_sm103"] is False
         words.append(kw.get("live_row_word"))
         ids_out, weights_out, x_out, sf_out = staged
         ids = torch.zeros(rows, k, dtype=torch.int32)

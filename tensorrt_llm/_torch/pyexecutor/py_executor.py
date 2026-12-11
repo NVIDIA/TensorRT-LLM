@@ -192,6 +192,7 @@ if TYPE_CHECKING:
 
     from ..moe.fused_moe.communication.base import CheckpointableCommunication
     from .checkpoint import NativeCheckpoint
+    from .store_host_donor import StoreHostDonor
 
 _UNBOUNDED_STATS_MAX_LEN = -1
 
@@ -967,6 +968,11 @@ class PyExecutor:
     _benchmark_gate_rearm_pending = False
     # Whether the KV cache manager is a KVCacheManagerV2; set at construction.
     _is_kv_manager_v2 = False
+    # Device memory in use as read for the last measured record, or at startup
+    # before the first one. Zero-duration records (idle heartbeats, queue
+    # snapshots) report it instead of querying CUDA, which can be unavailable
+    # while the engine is idle (e.g. while its CUDA state is checkpointed).
+    _last_gpu_mem_usage = 0
     # Context chunks given back since the last stats record, by cause, and their tokens.
     _num_skipped_forward_ctx_chunks = 0
     _num_dropped_ctx_chunks = 0
@@ -983,6 +989,9 @@ class PyExecutor:
     # Turns the responses a rank gathers to the leader into what the leader's
     # consumer forwards. Set to the same callable on every rank, or on none.
     peer_response_packer: Optional[Callable[[Iterable], list]] = None
+    # Host memory this process lends to a Mooncake store pool; set by the executor
+    # creator when llm_args.store_host_donor is on and released in shutdown().
+    store_host_donor: Optional["StoreHostDonor"] = None
 
     # Minimum number of async micro batches for async PP execution.
     # This is a trade-off between memory usage and performance.
@@ -1011,6 +1020,8 @@ class PyExecutor:
     ctx_decoder_batcher: Optional[CtxDecoderBatcher] = None
     # Process-wide PyTorch CUDA memory fraction applied for this executor on creation.
     _torch_mem_fraction: Optional[float] = None
+    enable_batch_waiting: bool = False
+    batch_wait_iter_log: str = ""
 
     def __init__(
         self,
@@ -1768,7 +1779,7 @@ class PyExecutor:
         self.max_batch_size = max_batch_size
         self.adp_ctx_waiting_iters_count = 0
         self.adp_ctx_batching_wait_iters_count = 0
-        self.batch_wait_iters_count = 0
+        self._init_batch_wait_stats()
         self.encoder_batch_wait_iters_count = 0
 
         def on_detected():
@@ -2563,6 +2574,8 @@ class PyExecutor:
                 if node_server is not None:
                     node_server.close()
                     self._openengine_node_server = None
+                if self.enable_batch_waiting:
+                    self._maybe_log_batch_wait_stats(force=True)
                 self._executor_loop_cleanup()
             finally:
                 if not crashed:
@@ -3240,6 +3253,8 @@ class PyExecutor:
     def shutdown(self) -> None:
         """Finally close the executor; closed executors cannot be rebound."""
         if self._closed:
+            # A donor whose earlier retirement failed is retried here.
+            self._retire_store_host_donor()
             return
         # Capture model owners before any rank-local shutdown step can fail;
         # outer workers still need them for an all-rank unsafe preflight.
@@ -3254,6 +3269,7 @@ class PyExecutor:
                     release_model_owned_graphs=True):
                 return
         else:
+            self._retire_store_host_donor()
             for engine in self._terminal_model_engines:
                 engine.release_executor_resources(
                     release_model_owned_graphs=True)
@@ -3268,12 +3284,26 @@ class PyExecutor:
         if self.draft_model_engine is not None:
             del self.draft_model_engine
 
+    def _retire_store_host_donor(self) -> None:
+        """Retire the lent host memory; on failure keep the reference to retry."""
+        if self.store_host_donor is None:
+            return
+        from .store_host_donor import close_active_donor
+        if close_active_donor(self.store_host_donor):
+            self.store_host_donor = None
+        else:
+            logger.error(
+                "store_host_donor: retiring the lent host memory failed; it "
+                "stays registered with the store")
+
     def _release_execution_resources(self,
                                      *,
                                      release_model_owned_graphs: bool = False
                                      ) -> bool:
         """Stop execution and release GPU resources; retain model ownership."""
         if getattr(self, "_shutdown_runtime_complete", False):
+            # A donor whose earlier retirement failed is retried here.
+            self._retire_store_host_donor()
             return self._release_execution_pools()
         # Released whichever step below raises or returns early: a live
         # registration would keep the next executor in this process from
@@ -3330,6 +3360,9 @@ class PyExecutor:
                 self.worker_thread.join()
             if self.kv_connector_manager is not None and not self._kv_connector_failed:
                 self.kv_connector_manager.shutdown()
+            # The worker loop has exited; nothing in this process uses the
+            # lent memory, so its registrations can be retired now.
+            self._retire_store_host_donor()
             if self.dist.pp_size > 1 and self.worker_started:
                 # The worker thread has exited, so no PP traffic needs progress.
                 self._pp_mpi_progress_stop.set()
@@ -4287,7 +4320,9 @@ class PyExecutor:
         stats.num_completed_requests = num_completed_requests
         stats.max_num_active_requests = self.max_num_active_requests
 
-        stats.gpu_mem_usage = self._gpu_mem_usage_sampler.get()
+        if consume_deltas:
+            self._last_gpu_mem_usage = self._gpu_mem_usage_sampler.get()
+        stats.gpu_mem_usage = self._last_gpu_mem_usage
         stats.cpu_mem_usage = 0
         stats.pinned_mem_usage = 0
 
@@ -8022,6 +8057,9 @@ class PyExecutor:
         Kubernetes Inference Gateway EPP) before any inference request."""
         if not self.enable_iter_perf_stats:
             return
+        # Zero-duration records report this value until the first measured one.
+        free_gpu_memory, total_gpu_memory = torch.cuda.mem_get_info()
+        self._last_gpu_mem_usage = total_gpu_memory - free_gpu_memory
         stats = self._get_init_iter_stats(0, 0)
         kv_cache_manager = self.resource_manager.resource_managers.get(
             ResourceManagerType.KV_CACHE_MANAGER)
@@ -11697,20 +11735,78 @@ class PyExecutor:
         """
         Return an empty list if scheduled requests fulfill the waiting conditions, otherwise return the original context requests.
         Waiting conditions:
+        - Every scheduled context request has been held fewer than `self.batch_wait_timeout_iters` iterations.
         - The number of scheduled tokens (both context and generation) is smaller than `self.batch_wait_max_tokens_ratio * self.max_num_tokens`
-        - The number of waiting iterations is smaller than `self.batch_wait_timeout_iters`.
+
+        Held iterations are tracked per request (`py_batch_wait_iters`); once released,
+        a request is marked at the limit and never held again.
         """
+        limit = self.batch_wait_timeout_iters
+        if limit > 0 and any(req.py_batch_wait_iters == limit
+                             for req in context_requests):
+            return self._release_batch_wait(context_requests, "timeout")
 
         num_scheduled_tokens = self._compute_scheduled_tokens(
             context_requests, generation_requests)
+        token_threshold = self.batch_wait_max_tokens_ratio * self.max_num_tokens
+        if num_scheduled_tokens >= token_threshold:
+            return self._release_batch_wait(context_requests, "tokens")
 
-        should_waiting = self.batch_wait_iters_count < self.batch_wait_timeout_iters and num_scheduled_tokens < self.batch_wait_max_tokens_ratio * self.max_num_tokens
-        if should_waiting:
-            self.batch_wait_iters_count += 1
-            return []
+        if any(req.py_batch_wait_iters >= limit for req in context_requests):
+            return self._release_batch_wait(context_requests, "timeout")
 
+        for req in context_requests:
+            req.py_batch_wait_iters += 1
+        self.batch_wait_iters_count = max(req.py_batch_wait_iters
+                                          for req in context_requests)
+        self._batch_wait_stats["held_iters"] += 1
+        self._batch_wait_stats["max_hold"] = max(
+            self._batch_wait_stats["max_hold"], self.batch_wait_iters_count)
+        return []
+
+    def _init_batch_wait_stats(self) -> None:
+        self.batch_wait_iters_count = 0
+        self._batch_wait_stats = dict.fromkeys(
+            ("held_iters", "release_timeout", "release_drain", "release_tokens",
+             "max_hold"), 0)
+        self._batch_wait_stats_logged = dict(self._batch_wait_stats)
+        self._batch_wait_stats_logged_at = time.monotonic()
+        self.batch_wait_iter_log = ""
+
+    def _release_batch_wait(self, context_requests: list[LlmRequest],
+                            reason: str) -> list[LlmRequest]:
+        """Admit `context_requests` and mark them released (`limit + 1`) so they are not held again.
+
+        `release_*` counters increment only when the release actually ends a hold.
+        """
+        limit = self.batch_wait_timeout_iters
+        if reason == "timeout":
+            ended_hold = limit > 0 and any(req.py_batch_wait_iters == limit
+                                           for req in context_requests)
+        else:
+            ended_hold = any(0 < req.py_batch_wait_iters <= limit
+                             for req in context_requests)
+        if ended_hold:
+            self._batch_wait_stats[f"release_{reason}"] += 1
+        released_sentinel = limit + 1
+        for req in context_requests:
+            req.py_batch_wait_iters = released_sentinel
         self.batch_wait_iters_count = 0
         return context_requests
+
+    def _maybe_log_batch_wait_stats(self, force: bool = False) -> None:
+        """Log cumulative batch-wait counters at INFO on rank 0, at most once a minute unless forced."""
+        now = time.monotonic()
+        if not force and now - self._batch_wait_stats_logged_at < 60.0:
+            return
+        if self._batch_wait_stats == self._batch_wait_stats_logged:
+            return
+        self._batch_wait_stats_logged_at = now
+        self._batch_wait_stats_logged = dict(self._batch_wait_stats)
+        if self.global_rank == 0:
+            counts = " ".join(f"{key}={value}"
+                              for key, value in self._batch_wait_stats.items())
+            logger.info(f"Batch waiting: {counts}")
 
     def _waiting_encoder_requests(
             self, encoder_requests: list[LlmRequest],
@@ -12022,18 +12118,25 @@ class PyExecutor:
                 scheduler_output.generation_requests)
 
         # If no generation requests, no need to wait, to avoid dead waiting
-        should_check_waiting = (not self.is_encoder_decoder
-                                and not self.enable_attention_dp
-                                and self.enable_batch_waiting
+        decoder_batch_wait_eligible = (not self.is_encoder_decoder
+                                       and not self.enable_attention_dp
+                                       and self.enable_batch_waiting)
+        should_check_waiting = (decoder_batch_wait_eligible
                                 and len(scheduler_output.context_requests) > 0
                                 and len(
                                     scheduler_output.generation_requests) > 0)
+        batch_wait_held = False
+        release_without_wait_check = False
         if should_check_waiting:
             # With KV cache manager V2, scheduling has already grown context request KV cache capacity. Requests dropped
             # for batch waiting still occupy KV cache and may reduce the batch size available for generation requests.
             scheduled_context_requests = self._waiting_requests(
                 scheduler_output.context_requests,
                 scheduler_output.generation_requests)
+            batch_wait_held = not scheduled_context_requests
+        elif (decoder_batch_wait_eligible
+              and len(scheduler_output.context_requests) > 0):
+            release_without_wait_check = True
 
         num_fitting = scheduler_output.num_fitting_requests
         #TODO(TRTLLM-12359): remove the WAR when PythonMambaCacheManager is deprecated.
@@ -12058,6 +12161,15 @@ class PyExecutor:
                 req for req in scheduler_output.context_requests
                 if id(req) not in kept
             ])
+
+        if decoder_batch_wait_eligible:
+            if release_without_wait_check:
+                # Mark only context requests surviving capacity filters.
+                self._release_batch_wait(scheduled_context_requests, "drain")
+            self.batch_wait_iter_log = (
+                f"batch_wait_hold = {self.batch_wait_iters_count}, "
+                if batch_wait_held else "")
+            self._maybe_log_batch_wait_stats()
 
         scheduled_requests = ScheduledRequests()
         if getattr(self, "_enable_remote_tail_adp", False):

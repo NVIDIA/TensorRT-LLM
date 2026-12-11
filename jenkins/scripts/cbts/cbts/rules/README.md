@@ -126,6 +126,9 @@ For each file under `tests/` in the diff:
    A complete set of direct `test_*.py` importers becomes the anchors; an
    ambiguous, dynamic, transitive, or non-test importer retains the directory
    fallback.
+   For a changed `test_*.py` module, directly importing L0 test modules add
+   file-level anchors alongside the changed file's own anchors. This covers
+   tests that also provide shared code to separately registered tests.
    ModelingV2 tests also have explicit groups spanning component directories.
    For the named test and helper inputs, a whole-file fallback adds their
    group to the ordinary anchors. Function/class anchors retain precise

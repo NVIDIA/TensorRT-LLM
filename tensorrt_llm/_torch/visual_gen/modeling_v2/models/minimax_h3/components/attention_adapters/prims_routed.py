@@ -104,12 +104,6 @@ class H3PrimsRoutedAttention(H3TrtllmAttentionBase):
             return KeyPadding.PREFIX
         return KeyPadding.NONE
 
-    @staticmethod
-    def check_device_support(device: torch.device | str) -> None:
-        if torch.device(device).type == "cuda" and torch.cuda.is_available():
-            if torch.cuda.get_device_capability(device) not in ((10, 0), (10, 3)):
-                raise NotImplementedError("FastH3 TRTLLM attention requires SM100 or SM103.")
-
     @classmethod
     def build(
         cls,
