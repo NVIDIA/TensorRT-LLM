@@ -26,11 +26,14 @@ K_LD = 128
 
 @dsl_user_op
 def _ldg1(addr: Int64, *, loc=None, ip=None) -> Int32:
+    # Coherent ld.global (not ld.global.nc) so post-PDL-wait reads of freshly
+    # written q_base stay ordered behind griddepcontrol.wait and bypass the
+    # non-coherent read-only cache.
     return Int32(
         llvm.inline_asm(
             T.i32(),
             [addr.ir_value(loc=loc, ip=ip)],
-            "ld.global.nc.u32 $0, [$1];",
+            "ld.global.u32 $0, [$1];",
             "=r,l",
             has_side_effects=True,
             is_align_stack=False,

@@ -1202,7 +1202,7 @@ def _a2a_fold_strided_kernel(
     s_raw = cutlass.Array(cutlass.Int32, 16, space=cutlass.AddressSpace.smem, alignment=16)
     s_sl = cutlass.Array(cutlass.Int32, NR * TOPK, space=cutlass.AddressSpace.smem, alignment=16)
     s_sw = cutlass.Array(cutlass.Float32, NR * TOPK, space=cutlass.AddressSpace.smem, alignment=16)
-    s_cn = cutlass.Array(cutlass.Int32, 16, space=cutlass.AddressSpace.smem, alignment=16)
+    s_cn = cutlass.Array(cutlass.Int32, max(16, MP), space=cutlass.AddressSpace.smem, alignment=16)
     s_cs = cutlass.Array(cutlass.Int32, NR * TOPK, space=cutlass.AddressSpace.smem, alignment=16)
     s_cw = cutlass.Array(cutlass.Float32, NR * TOPK, space=cutlass.AddressSpace.smem, alignment=16)
     if cutlass.const_expr(INJECT):
