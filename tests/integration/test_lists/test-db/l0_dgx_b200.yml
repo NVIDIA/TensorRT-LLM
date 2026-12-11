@@ -102,6 +102,8 @@ l0_dgx_b200:
   - unittest/_torch/visual_gen/multi_gpu/test_tp_attention.py -k "TestTPAttention or test_tp_ulysses_combined"
   - unittest/_torch/visual_gen/multi_gpu/test_token_sharded_tp_collectives.py -k "nccl and not [8]"
   - unittest/_torch/visual_gen/multi_gpu/test_ulysses_attention.py -k "not (TestAllToAll4D or TestAllToAll5D or (TestUlyssesAttention and not TestUlyssesAttentionEdgeCases) or test_different_batch_sizes or test_different_head_dims or test_forward_async_redistributes_vsa_gates or test_ulysses_fp8_matches_single_gpu[2-1] or test_ulysses_fp8_cuda_graph_replay)"
+  - unittest/_torch/visual_gen/multi_gpu/test_ulysses_attention.py::TestUlyssesAttention::test_head_chunked_exchange[4]
+  - unittest/_torch/visual_gen/multi_gpu/test_ulysses_attention.py::TestUlyssesAttention::test_whole_group_dynamic_fp8
   - unittest/_torch/visual_gen/multi_gpu/test_visual_gen_mapping.py -k "test_default_order_cfg2_ulysses2 or test_allreduce_over_tp_group or test_attn2d_mesh_rank_and_group or test_vae_group_and_adj_groups or test_vae_group_full_world_cfg2_ulysses2 or test_tp2_attn2d_2x1_groups"
   - unittest/_torch/visual_gen/multi_gpu/test_wan_pipeline_parallel.py::TestWanPipelineParallel::test_cfg2_ulysses2_pvae2
   - unittest/_torch/visual_gen/multi_gpu/test_wan_token_sharded_tp.py -k "not tp8"
