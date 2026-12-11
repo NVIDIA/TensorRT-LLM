@@ -814,7 +814,7 @@ def runLLMBuild(pipeline, buildFlags, cpuArch, versionOverride, artifacts)
         for (f in ["missing_files.json", "import_payload.json", "file_mappings.json"]) {
             def attrFile = "${LLM_ROOT}/cpp/build/attribution/${f}"
             if (fileExists(attrFile)) {
-                artifacts["${cpuArch}/attribution/${wheelBase}/${f}"] = [path: attrFile, flat: true]
+                artifacts["${cpuArch}/${buildFlags.wheelDirectory}attribution/${wheelBase}/${f}"] = [path: attrFile, flat: true]
             }
         }
     } else if (publishWheel) {

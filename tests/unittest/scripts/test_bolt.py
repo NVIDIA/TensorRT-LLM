@@ -409,7 +409,12 @@ def test_tar_exports_the_already_processed_wheel(
 ) -> None:
     args = _tar_apply_args(tmp_path)
     original_tar = args.tarball.read_bytes()
-    monkeypatch.setattr(shutil, "which", lambda _name: "/usr/bin/llvm-bolt")
+    real_which = shutil.which
+    monkeypatch.setattr(
+        shutil,
+        "which",
+        lambda name: "/usr/bin/llvm-bolt" if name == "llvm-bolt" else real_which(name),
+    )
     monkeypatch.setattr(apply_bolt, "is_bolt_applicable", lambda _path: True)
     monkeypatch.setattr(apply_bolt, "bolt_elf", _fake_bolt)
     original_process = apply_bolt.process_wheel
