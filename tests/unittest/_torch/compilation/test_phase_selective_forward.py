@@ -174,7 +174,10 @@ def test_decoder_runner_validates_compiled_body_at_initialization(
     wrapper, _, _ = _create_prefill_compiled_model()
     model.model = wrapper if has_wrapper else torch.nn.Identity()
     config = SimpleNamespace(
-        compile_only_piecewise_graphs=enabled, max_beam_width=1, is_spec_decode=False
+        compile_only_piecewise_graphs=enabled,
+        max_beam_width=1,
+        is_spec_decode=False,
+        batched_logits_processor=None,
     )
     from tensorrt_llm._torch.pyexecutor.engine.runners.decoder import runner as runner_module
 

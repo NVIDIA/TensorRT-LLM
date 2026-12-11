@@ -1362,17 +1362,6 @@ class DecoderRunner(ScheduledModelRunner):
             self.sample_in_graph_callable(outputs)
         return outputs
 
-    @staticmethod
-    def _has_logits_post_processors(request: LlmRequest, batched: bool) -> bool:
-        """Whether the walk hands this request's logits to any processor.
-
-        batched: whether a batched processor is configured, read once per step
-        by the caller.
-        """
-        return bool(getattr(request, "py_logits_post_processors", None)) or (
-            batched and getattr(request, "py_apply_batched_logits_processor", False)
-        )
-
     def _apply_batched_logits_processor(
         self,
         req_ids: list[int],
@@ -1410,7 +1399,10 @@ class DecoderRunner(ScheduledModelRunner):
         beam_requests = [
             request
             for request in scheduled_requests.generation_requests
-            if self._has_logits_post_processors(request, batched)
+            if (
+                getattr(request, "py_logits_post_processors", None)
+                or (batched and getattr(request, "py_apply_batched_logits_processor", False))
+            )
             and request.get_beam_width_by_iter(for_next_iteration=False) > 1
         ]
         if not beam_requests:
@@ -1455,8 +1447,10 @@ class DecoderRunner(ScheduledModelRunner):
                 "not"
             )
         batched = self.batched_logits_processor is not None
+        # Written inline: both scans run for every scheduled request each step.
         if not any(
-            self._has_logits_post_processors(request, batched)
+            getattr(request, "py_logits_post_processors", None)
+            or (batched and getattr(request, "py_apply_batched_logits_processor", False))
             for request in scheduled_requests.all_requests()
         ):
             return
