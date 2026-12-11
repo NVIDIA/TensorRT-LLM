@@ -340,12 +340,6 @@ _PRESEALED_COUNTS = (None, 0, 1, 2, 3)
 # A follower's socket failure when the leader's connection to it would leave
 # from a front-end, management or storage path.
 _LEADER_PATH = "the leader's path to it is a never path"
-# What a remote follower without a socket address that ZeroMqQueue can use
-# answers in place of None: one that keeps notification on RDMA alone, or one
-# whose address only a VRF holds (ZeroMqQueue binds and connects by the main
-# table). Not a failure (falsy), but every rank then knows that ZeroMqQueue
-# cannot carry the group.
-_NO_SOCKET = ""
 # Bounds on one transport's setup: every follower's admission, and each
 # connection the leader makes; the RDMA hello's delivery; a completed loop's
 # flush of the leader's queued notices before it closes; and, in a group with
@@ -2571,16 +2565,17 @@ def prepare_idle_notification(executor: PyExecutor) -> IdleNotificationRuntime |
             address = str(_address_map_entry())
         except (KeyError, TypeError, ValueError):
             address = None
-    # A follower without a socket address that ZeroMqQueue can use (it keeps
-    # notification on RDMA alone, or only a VRF holds its address) answers
-    # _NO_SOCKET, so every rank learns that ZeroMqQueue cannot carry it.
-    failures = comm.allgather(_NO_SOCKET if failure is None and no_zmq else failure)
-    if any(failures):
+    # Each rank's setup failure (None if none), and whether it is a follower
+    # without a socket address that ZeroMqQueue can use (it keeps notification
+    # on RDMA alone, or only a VRF holds its address): not a failure, but every
+    # rank then knows that ZeroMqQueue cannot carry it.
+    outcomes = comm.allgather((failure, failure is None and no_zmq))
+    failed = [f"rank {r}: {value}" for r, (value, _) in enumerate(outcomes) if value is not None]
+    if failed:
         if node_group is not None:
             _close_node_group(node_group)  # every rank keeps the existing wait
         # Every rank logs why the group keeps the existing wait.
-        reason = next(f"rank {r}: {value}" for r, value in enumerate(failures) if value)
-        logger.info(f"MPI idle notification inactive (auto): {reason}; keeping existing wait")
+        logger.info(f"MPI idle notification inactive (auto): {failed[0]}; keeping existing wait")
         return None
     if executor.dist.rank == 0:
         same_node = tiers.count(WakeTier.NODE)
@@ -2600,7 +2595,7 @@ def prepare_idle_notification(executor: PyExecutor) -> IdleNotificationRuntime |
         gpu_pci=gpu_pci,
         rdma_devices=rdma_devices,
         address_note=address_note,
-        addressless=(r for r, value in enumerate(failures) if value == _NO_SOCKET),
+        addressless=(r for r, (_, no_socket) in enumerate(outcomes) if no_socket),
         allow_frontend=allow_frontend,
         card=card,
         measure=True,
