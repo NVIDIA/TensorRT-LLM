@@ -382,6 +382,9 @@ _ENGRAM_CONTEXT_MIN_TOKENS = 256
 # MoE calls of up to this many rows (decode sizes, where the 8-row FC2 cubin tiles run in rounds) take the CuTe DSL
 # FC2 (MoEDecodeOptions.cute_fc2_rows).
 _MOE_CUTE_FC2_ROWS = 16
+# On SM103, native low-M tcgen05 FC1/FC2 kernels serve un-finalized attention-TP MoE calls up to this many rows
+# (MoEDecodeOptions.sm103_lowm_moe_rows).
+_MOE_SM103_LOWM_ROWS = 48
 
 
 @dataclass(frozen=True)
@@ -1695,6 +1698,9 @@ class DeepseekV41Model(DeepseekV4Model):
             MoEDecodeOptions.of(model_config.extra_attrs),
             cute_fc2_rows=0 if get_sm_version() == 107 and not sm107_moe else _MOE_CUTE_FC2_ROWS,
             one_cluster_route=True,
+            sm103_lowm_moe_rows=_MOE_SM103_LOWM_ROWS,
+            sm103_lowm_route_quant=True,
+            sm103_fast_shared_fc1=True,
         )
         # Batch-1 attention-TP workers split each MoE call's experts over the two EP ranks.
         model_config.extra_attrs["moe_dynamic_ep"] = True
@@ -2039,6 +2045,7 @@ class DeepseekV41Model(DeepseekV4Model):
             max_seq_len=getattr(attn_metadata.kv_cache_manager, "max_seq_len", None),
             padded_num_tokens=padded_num_tokens,
             **({"token_mask": token_mask[:real_num_tokens]} if token_mask is not None else {}),
+            **({} if refresh else {"graph_shape": getattr(attn_metadata, "is_cuda_graph", False)}),
         )
         if not refresh and self._engram_adp_exchange is not None:
             # The forward's first exchanged lookup sends every layer's rows in one launch.

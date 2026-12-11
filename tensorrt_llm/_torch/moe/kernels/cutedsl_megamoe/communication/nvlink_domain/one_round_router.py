@@ -39,7 +39,15 @@ from cutlass.cutlass_dsl import Int32, Int64, T, dsl_user_op
 from ...api import ImplDesc, KernelComponent, OptionalRequirement, ProblemDesc
 from ...helpers.device_workspace import DeviceWorkspace
 from ...helpers.dsl_helpers import smem_exclusive_prefix
-from ...helpers.ptx_helpers import nanosleep, stg_b64, stg_f32
+from ...helpers.ptx_helpers import (
+    ld_acquire_sys_s32,
+    ld_relaxed_sys_s32,
+    nanosleep,
+    st_relaxed_sys_s32,
+    st_release_gpu_s32,
+    stg_b64,
+    stg_f32,
+)
 from ...helpers.smem_workspace import SmemWorkspace
 from ...helpers.utils import ceil_div, round_up
 from ...quant_def import QuantKind
@@ -85,22 +93,6 @@ def _ld_b64(address: Int64, *, loc=None, ip=None) -> Int64:
             [address.ir_value()],
             "ld.global.b64 $0, [$1];",
             "=l,l",
-            has_side_effects=True,
-            asm_dialect=0,
-            loc=loc,
-            ip=ip,
-        )
-    )
-
-
-@dsl_user_op
-def _ld_acquire_sys_s32(address: Int64, *, loc=None, ip=None) -> Int32:
-    return Int32(
-        llvm.inline_asm(
-            T.i32(),
-            [address.ir_value()],
-            "ld.acquire.sys.global.b32 $0, [$1];",
-            "=r,l",
             has_side_effects=True,
             asm_dialect=0,
             loc=loc,
@@ -212,6 +204,7 @@ class _OneRoundRouter(KernelComponent):
         self.apply_topk_at_fc1 = problem_desc["apply_topk_at_fc1"]
         self.token_padding_block = impl_desc["token_padding_block"]
         self.one_round_cta_count = int(impl_desc.get("one_round_cta_count", 2))
+        self.inbox_count_stride_bytes = 32 if self.world_size <= 32 else 4
         self._validate_configuration()
 
         self.experts_per_rank = self.expert_count // self.world_size
@@ -310,8 +303,9 @@ class _OneRoundRouter(KernelComponent):
         workspace.register(
             self.inbox_count_region,
             cutlass.Int32,
-            (2 * self.chunk_count,),
+            (2 * self.chunk_count * (self.inbox_count_stride_bytes // 4),),
             buffer_space="shared",
+            byte_alignment=128 if self.inbox_count_stride_bytes >= 32 else 16,
             reset="zero_on_first_allocate",
         )
         # In the symmetric buffer (written by this rank only) so it lives and dies with the inbox it tags.
@@ -428,8 +422,11 @@ class _OneRoundRouter(KernelComponent):
     def _wait_flag(self, pointer: cute.Pointer, sleep_cycles: int) -> None:
         thread_idx, _, _ = cute.arch.thread_idx()
         if thread_idx % Int32(32) == Int32(0):
-            while cute.arch.load(pointer, Int32, sem="acquire", scope="gpu") == Int32(0):
-                nanosleep(sleep_cycles)
+            if cute.arch.load(pointer, Int32, sem="acquire", scope="gpu") == Int32(0):
+                while cute.arch.load(pointer, Int32, sem="relaxed", scope="gpu") == Int32(0):
+                    if cutlass.const_expr(sleep_cycles > 0):
+                        nanosleep(sleep_cycles)
+                _ = cute.arch.load(pointer, Int32, sem="acquire", scope="gpu")
         cute.arch.sync_warp()
 
     @cute.jit
@@ -632,25 +629,42 @@ class _OneRoundRouter(KernelComponent):
                         lane_idx,
                     )
 
-        # Every payload and record of this CTA is issued. The CTA barrier carries the other threads' stores into the
-        # publishing warp, whose release store (one MEMBAR.SYS per warp) orders them before each count word; a
-        # separate fence in thread 0 would add a second system fence on the same warp.
+        # Every payload and record of this CTA is issued. The CTA barrier carries the other threads' stores into
+        # warp 0, whose lockstep fence.acq_rel.sys (world_size <= 32) or per-lane release store (> 32) orders
+        # them before each peer count word.
         cute.arch.sync_warp()
         cute.arch.sync_threads()
-        epoch = cute.arch.load(device_workspace.ptr(self.epoch_region), Int32)
-        epoch_tag = (epoch & Int32(0xFFF)) << Int32(self.count_bits)
-        count_address = device_workspace.ptr(self.inbox_count_region).toint() + (
-            Int64(epoch & Int32(1)) * Int64(self.chunk_count) + Int64(chunk)
-        ) * Int64(4)
-        for publish_round in cutlass.range_constexpr(
-            ceil_div(self.world_size, self.threads_per_cta)
-        ):
-            destination = Int32(publish_round * self.threads_per_cta) + thread_idx
-            if destination < Int32(self.world_size):
-                _st_release_sys_s32(
-                    peer_rank_ptr_mapper.map(count_address, destination, Int64(0)),
-                    epoch_tag | (destination_count[destination] + Int32(1)),
-                )
+        if cutlass.const_expr(self.world_size <= 32):
+            if thread_idx < Int32(32):
+                epoch = Int32(0)
+                if thread_idx == Int32(0):
+                    epoch = cute.arch.load(device_workspace.ptr(self.epoch_region), Int32)
+                epoch = Int32(cute.arch.shuffle_sync(epoch, Int32(0)))
+                cute.arch.fence_acq_rel_sys()
+                epoch_tag = (epoch & Int32(0xFFF)) << Int32(self.count_bits)
+                count_address = device_workspace.ptr(self.inbox_count_region).toint() + (
+                    Int64(epoch & Int32(1)) * Int64(self.chunk_count) + Int64(chunk)
+                ) * Int64(self.inbox_count_stride_bytes)
+                if thread_idx < Int32(self.world_size):
+                    st_relaxed_sys_s32(
+                        peer_rank_ptr_mapper.map(count_address, thread_idx, Int64(0)),
+                        epoch_tag | (destination_count[thread_idx] + Int32(1)),
+                    )
+        else:
+            epoch = cute.arch.load(device_workspace.ptr(self.epoch_region), Int32)
+            epoch_tag = (epoch & Int32(0xFFF)) << Int32(self.count_bits)
+            count_address = device_workspace.ptr(self.inbox_count_region).toint() + (
+                Int64(epoch & Int32(1)) * Int64(self.chunk_count) + Int64(chunk)
+            ) * Int64(self.inbox_count_stride_bytes)
+            for publish_round in cutlass.range_constexpr(
+                ceil_div(self.world_size, self.threads_per_cta)
+            ):
+                destination = Int32(publish_round * self.threads_per_cta) + thread_idx
+                if destination < Int32(self.world_size):
+                    _st_release_sys_s32(
+                        peer_rank_ptr_mapper.map(count_address, destination, Int64(0)),
+                        epoch_tag | (destination_count[destination] + Int32(1)),
+                    )
 
     @cute.jit
     def _push_row(
@@ -740,7 +754,7 @@ class _OneRoundRouter(KernelComponent):
         epoch = cute.arch.load(device_workspace.ptr(self.epoch_region), Int32)
         count_address = device_workspace.ptr(self.inbox_count_region).toint() + Int64(
             epoch & Int32(1)
-        ) * Int64(self.chunk_count * 4)
+        ) * Int64(self.chunk_count * self.inbox_count_stride_bytes)
         epoch_tag = (epoch & Int32(0xFFF)) << Int32(self.count_bits)
         count_mask = Int32((1 << self.count_bits) - 1)
         epoch_mask = Int32(-(1 << self.count_bits))
@@ -757,10 +771,13 @@ class _OneRoundRouter(KernelComponent):
 
         # Pass 1: counts, record loads and in-expert slots, chunk by chunk as they arrive.
         if thread_idx < Int32(self.chunk_count):
-            published = _ld_acquire_sys_s32(count_address + Int64(thread_idx) * Int64(4))
-            while ((published & epoch_mask) != epoch_tag) | ((published & count_mask) == Int32(0)):
-                nanosleep(self.wait_sleep_cycles)
-                published = _ld_acquire_sys_s32(count_address + Int64(thread_idx) * Int64(4))
+            my_count_addr = count_address + Int64(thread_idx) * Int64(self.inbox_count_stride_bytes)
+            published = ld_acquire_sys_s32(my_count_addr)
+            if ((published & epoch_mask) != epoch_tag) | ((published & count_mask) == Int32(0)):
+                while ((published & epoch_mask) != epoch_tag) | ((published & count_mask) == Int32(0)):
+                    nanosleep(self.wait_sleep_cycles)
+                    published = ld_relaxed_sys_s32(my_count_addr)
+                published = ld_acquire_sys_s32(my_count_addr)
             record_count = (published & count_mask) - Int32(1)
             for slot in cutlass.range_constexpr(keep):
                 if Int32(slot) < record_count:
@@ -824,9 +841,7 @@ class _OneRoundRouter(KernelComponent):
                 pool_expert_base[expert] = prefix[expert]
         cute.arch.sync_threads()
         if thread_idx == Int32(0):
-            cute.arch.atomic_add(
-                device_workspace.ptr(self.sizes_ready_region), Int32(1), sem="release", scope="gpu"
-            )
+            st_release_gpu_s32(device_workspace.ptr(self.sizes_ready_region).toint(), Int32(1))
 
         # Pass 2: pool rows of this thread's chunk.
         metadata_address = device_workspace.ptr(self.token_src_metadata_region).toint()
@@ -864,12 +879,7 @@ class _OneRoundRouter(KernelComponent):
         cute.arch.sync_warp()
         cute.arch.sync_threads()
         if thread_idx == Int32(0):
-            cute.arch.atomic_add(
-                device_workspace.ptr(self.metadata_ready_region),
-                Int32(1),
-                sem="release",
-                scope="gpu",
-            )
+            st_release_gpu_s32(device_workspace.ptr(self.metadata_ready_region).toint(), Int32(1))
             # Every CTA of this grid read the epoch before it published (the sorter counted all of them).
             cute.arch.store(device_workspace.ptr(self.epoch_region), epoch + Int32(1))
 

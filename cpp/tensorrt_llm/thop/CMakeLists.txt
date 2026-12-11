@@ -151,6 +151,9 @@ add_th_common_family(
   virtualMemoryAllocator.cpp
   fusedGemmAllreduceOp.cpp
   dwdpFabricGatherOp.cpp)
+target_compile_definitions(
+  th_common_distributed
+  PRIVATE TRTLLM_ENABLE_NCCL_PROFILING=$<BOOL:${ENABLE_NCCL_PROFILING}>)
 
 add_th_common_family(
   th_common_sequence causalConv1dOp.cpp gdnVerifyOp.cpp mambaConv1dOp.cpp
@@ -185,6 +188,7 @@ add_th_common_family(
   dynamicTreeOp.cpp
   loraOp.cpp
   inplaceSliceCopyOp.cpp
+  globaltimerStampOp.cpp
   mhcOp.cpp
   compressorOp.cpp)
 

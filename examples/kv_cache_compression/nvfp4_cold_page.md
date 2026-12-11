@@ -72,7 +72,12 @@ unchanged. One-model MTP-EAGLE and EAGLE3 are supported; HELIX context
 parallelism is not currently supported.
 
 Set `kv_cache_config.use_kv_cache_manager_v2: true` explicitly. A nonzero Host
-or Disk cache is also required for Pages to cross a compression boundary.
+or Disk cache is also required for Pages to cross a compression boundary, unless
+a transferring role (`both`, `producer`, or `consumer`) of the `mooncake-store`
+KV connector is configured: its pool takes the place of those tiers and holds
+the Pages in the same NVFP4 representation (a `capacity` server keeps its local
+tiers; connector restrictions such as no speculative decoding or recurrent-state
+layers still apply — see [KV cache connector restrictions](../../docs/source/features/kv-cache-connector.md#restrictions)).
 
 On Linux 6.11 through 6.13, mixed models that need both NVFP4 Attention
 lifecycles and lossless SSM/GDN fallback lifecycles are not supported. See the
@@ -422,12 +427,26 @@ kv_cache_compression_config:
    `auto`, FP16/BF16, or FP8.
 4. Provision a nonzero Host cache and, optionally, a Disk cache. A positive
    `disk_cache_size` also requires `disk_cache_path` to name an existing
-   directory.
+   directory. With a transferring role (`both`, `producer`, or `consumer`) of
+   the `mooncake-store` KV connector, leave both at 0: its pool holds the NVFP4
+   Pages instead (a `capacity` server does not transfer Pages to the pool and
+   retains the local cold-tier requirement).
 5. Set `kv_cache_compression_config.algorithm` to
    `quantization_for_cold_page` and `quant` to `nvfp4`.
-6. Apply both cache configurations to every worker that owns a local cold tier.
+6. Apply both cache configurations to every worker that owns a local cold tier
+   (or apply the same `kv_cache_compression_config` to every server sharing a
+   `mooncake-store` pool).
 7. Verify nonzero offload and onboard bytes under a workload that creates real
-   KV pressure.
+   KV pressure (this also applies to a `mooncake-store` `capacity` server,
+   which keeps its local cold tiers and runs no Mooncake codec). For
+   transferring roles (`both`, `producer`, or `consumer`) of `mooncake-store`,
+   local tier counters stay 0: check the worker startup log for `stores pages
+   through the KV cache's cold-page codec` to confirm setup. On a `consumer` or
+   `both` server sharing a populated pool, run a reusable-prefix workload with
+   debug logging enabled and verify a nonzero `loaded <N> encoded pages`
+   message; a `producer` never loads pages and emits no save-success log, so
+   verify it by the startup line and the absence of `failed to save <N> of <M>
+   encoded pages` warnings.
 
 In this design, `KvCacheConfig` and KVCacheManagerV2 own capacity, Page/Slot
 allocation, cache-level routing, migration batching, completion events, and

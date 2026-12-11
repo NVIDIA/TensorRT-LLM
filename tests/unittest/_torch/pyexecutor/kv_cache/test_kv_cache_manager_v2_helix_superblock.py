@@ -665,6 +665,7 @@ def _host_tier_preempt_scheduler(
     sched = SimpleNamespace(
         has_cp_helix=True,
         enable_recompute_pause=True,
+        _ctx_preempt_least_progress=False,
         kv_cache_manager=SimpleNamespace(
             has_cache_tier_below_gpu=True,
             is_request_active=lambda request_id: active,
@@ -676,6 +677,7 @@ def _host_tier_preempt_scheduler(
         KVCacheV2Scheduler._short_pool_may_free_gpu, sched
     )
     sched._is_recompute_pause_candidate = lambda req, inflight_request_ids: True
+    sched._prefill_progress = KVCacheV2Scheduler._prefill_progress
     sched._preempt_or_defer = lambda victim, recompute_paused: preempted.append(victim) or True
     return sched
 
@@ -698,6 +700,8 @@ def _preempt_req(request_id: int, in_generation: bool) -> SimpleNamespace:
     return SimpleNamespace(
         py_request_id=request_id,
         request_id=request_id,
+        context_current_position=0,
+        prepopulated_prompt_len=0,
         is_generation_in_progress_state=in_generation,
         state=LlmRequestState.GENERATION_IN_PROGRESS
         if in_generation
