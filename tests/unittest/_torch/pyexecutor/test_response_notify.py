@@ -96,6 +96,8 @@ def _executor(attention_dp=False, gathered=None, stage=False, rank=0, gather_all
         "_await_single_response",
         "_mark_loop_error_delivered",
         "_handle_errors",
+        "_publish_responses_and_terminate",
+        "_terminate_requests",
         "_held_transfer_failures",
     ):
         setattr(executor, name, MethodType(getattr(PyExecutor, name), executor))
@@ -449,13 +451,15 @@ def test_a_fatal_error_reaches_a_waiter_that_the_shutdown_wakes_first(monkeypatc
 
     monkeypatch.setattr(py_executor, "drain_queued_items", lambda *queues: [])
     executor = _executor()
-    executor.active_requests = [SimpleNamespace(py_request_id=7, py_client_id=None)]
+    request = SimpleNamespace(py_request_id=7, py_client_id=None)
+    executor.active_requests = [request]
     thread, raised = _sleeping_executor_waiter(executor, executor._await_single_response)
     errors_at_wake = _errors_at_each_wake(executor)
     enqueue_responses = executor._enqueue_responses
     published, raised_first = [], []
 
     def enqueue_once_the_waiter_raised(responses):
+        assert executor.terminated == []
         thread.join(timeout=2)
         raised_first.extend(raised)
         published.extend(request_id for request_id, _ in responses)
@@ -466,6 +470,7 @@ def test_a_fatal_error_reaches_a_waiter_that_the_shutdown_wakes_first(monkeypatc
     thread.join(timeout=5)
     assert raised_first == ["Event loop terminated with error: Fatal error: the device was lost"]
     assert published == [7]
+    assert executor.terminated == [request]
     # _handle_errors' own wake, then the one that publishes the error response.
     assert errors_at_wake == [executor._fatal_error] * 2
     assert not executor._event_loop_error_delivered.is_set()
