@@ -12,6 +12,7 @@ separate Q, the latent cache appended in the op, no FlashMLA, no sinks, no paged
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from typing import Optional
 
 import torch
@@ -127,6 +128,8 @@ class K31MLAAttention:
     #: Pool rows a caller already predicted for the next call (set and cleared by the caller around ``forward``):
     #: that call attends over them instead of running the indexer again.
     _k31_predicted_topk: Optional[torch.Tensor] = None
+    #: Scratch FP8 KV pool pointer populated by two-level ``cache_levels.gather_rows`` for the current call.
+    _k31_aux_kv_cache_pool_ptr: Optional[int] = None
 
     is_mla_enable = True
 
@@ -278,6 +281,20 @@ class K31MLAAttention:
             self.quant_mode,
         )
 
+    def _gather_cache_levels(
+        self,
+        cache_levels,
+        metadata: K31DSAtrtllmAttentionMetadata,
+        topk_indices: torch.Tensor,
+        is_generation: bool,
+    ) -> torch.Tensor:
+        fwd_args = SimpleNamespace(
+            sparse_runtime_params=SimpleNamespace(aux_kv_cache_pool_ptr=None)
+        )
+        gathered = cache_levels.gather_rows(self, metadata, topk_indices, fwd_args, is_generation)
+        self._k31_aux_kv_cache_pool_ptr = fwd_args.sparse_runtime_params.aux_kv_cache_pool_ptr
+        return gathered
+
     def sparse_attn_predict(
         self,
         q: torch.Tensor,
@@ -287,6 +304,7 @@ class K31MLAAttention:
     ) -> torch.Tensor:
         """This call's attended pool rows: the DSA indexer's Top-K (or the shared layer's, or the caller's
         prediction) remapped from request-local positions to pool rows."""
+        self._k31_aux_kv_cache_pool_ptr = None
         if self._k31_predicted_topk is not None:
             return self._k31_predicted_topk
         phase_start = metadata.num_ctx_tokens if is_generation else 0
@@ -336,13 +354,15 @@ class K31MLAAttention:
                     : topk_indices.shape[1],
                 ].copy_(topk_indices)
             if needs_two_level_gather:
-                return cache_levels.gather_rows(self, metadata, topk_indices, None, is_generation)
+                return self._gather_cache_levels(
+                    cache_levels, metadata, topk_indices, is_generation
+                )
             if indexer._gen_rows_paged:
                 # The decode Top-K already wrote ordered pool rows.
                 return topk_indices
         cache_levels = cache_levels_of(metadata)
         if cache_levels is not None and cache_levels.needs_gather(is_generation):
-            return cache_levels.gather_rows(self, metadata, topk_indices, None, is_generation)
+            return self._gather_cache_levels(cache_levels, metadata, topk_indices, is_generation)
         topk_indices_global, _ = transform_local_topk_and_prepare_pool_view(
             topk_indices, metadata, self.get_local_layer_idx(metadata), is_generation
         )
@@ -389,6 +409,8 @@ class K31MLAAttention:
         sparse_attn_indices = self.sparse_attn_predict(
             q, metadata, is_generation, sparse_backend_args
         )
+        aux_kv_cache_pool_ptr = self._k31_aux_kv_cache_pool_ptr
+        self._k31_aux_kv_cache_pool_ptr = None
 
         local_layer_idx = self.get_local_layer_idx(metadata)
         if local_layer_idx == 0 and (
@@ -512,7 +534,7 @@ class K31MLAAttention:
             num_contexts=metadata.num_contexts,
             num_ctx_tokens=metadata.num_ctx_tokens,
             trtllm_gen_jit_warmup=metadata.trtllm_gen_jit_warmup,
-            aux_kv_cache_pool_ptr=None,
+            aux_kv_cache_pool_ptr=aux_kv_cache_pool_ptr,
             is_cross=metadata.is_cross,
             cross_kv=None,
             relative_attention_bias=None,

@@ -1276,6 +1276,14 @@ def route(
         )
     kv_dtype = llm_args.kv_cache_config.dtype
     kv_algo = engine_kv_cache_quant_algo(model_config, llm_args)
+    if (
+        isinstance(kv_algo, str)
+        and kv_algo.startswith("mixed_")
+        and getattr(llm_args.kv_cache_config, "use_kv_cache_manager_v2", True) is True
+        and getattr(llm_args.kv_cache_config, "mixed_precision_kv", None) is not None
+        and str(llm_args.kv_cache_config.mixed_precision_kv.high).lower() == "fp8"
+    ):
+        kv_algo = QuantAlgo.FP8
     # 'auto' over a checkpoint that declares no KV-cache scheme keeps the checkpoint's BF16 latents, which only the
     # general target serves.
     bf16_latents = kv_dtype == "auto" and kv_algo is None

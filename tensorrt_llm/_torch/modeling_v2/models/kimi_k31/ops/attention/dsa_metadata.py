@@ -99,6 +99,10 @@ class K31DSAtrtllmAttentionMetadata(_EngineDSAtrtllmAttentionMetadata):
         self._cached_req_idx_gen = None
         self.num_ctx_mla_kv_tokens = 0
         self._radix_rows_per_sequence = 1
+        self.nvfp4_mla_fp8_scratch = None
+        self.nvfp4_mla_compact_indices = None
+        self.nvfp4_mla_context_fp8_scratch = None
+        self.cache_levels = None
         TrtllmAttentionMetadata.__init__(self, *args, **kwargs)
         sparse_metadata_params = self.sparse_metadata_params
         if not isinstance(sparse_metadata_params, DSAMetadataParams):
@@ -130,6 +134,7 @@ class K31DSAtrtllmAttentionMetadata(_EngineDSAtrtllmAttentionMetadata):
 
         self.create_buffers_for_mla_rope_append(capture_graph=capture_graph)
         self.create_buffers_for_indexer(capture_graph=capture_graph)
+        self._init_cache_levels(capture_graph=capture_graph)
         # The attention-TP perf target's key-sharded decode Top-K (None elsewhere).
         self._k31_key_shard = KeyShardDecode.create(self) if self._k31_perf else None
 
@@ -715,6 +720,12 @@ class K31DSAtrtllmAttentionMetadata(_EngineDSAtrtllmAttentionMetadata):
             int(getattr(self, "_draft_alloc_cap", 0) or 0),
         )
         capture_graph = self.is_cuda_graph
+        max_gen_tokens = self.max_num_sequences * (1 + self.max_draft_tokens)
+        if (
+            self.nvfp4_mla_fp8_scratch is not None
+            and self.nvfp4_mla_fp8_scratch.shape[0] != max_gen_tokens
+        ):
+            self._allocate_nvfp4_mla_generation_buffers(capture_graph=capture_graph)
         previous_cap = int(getattr(self, "_expanded_alloc_draft_cap", -1))
         allocation_cap = max(self._draft_sizing_cap, previous_cap)
         if allocation_cap > previous_cap:
@@ -753,6 +764,7 @@ class K31DSAtrtllmAttentionMetadata(_EngineDSAtrtllmAttentionMetadata):
         _ensure_pool_view_cached() recomputes them for the new batch.
         """
         self._pool_cache_valid = False
+        self.nvfp4_mla_context_fp8_scratch = None
 
     def _ensure_pool_view_cached(self):
         """Compute and cache values used by

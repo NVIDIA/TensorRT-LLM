@@ -140,6 +140,8 @@ def test_k31_mla_attention_dispatches_to_cache_levels_gather() -> None:
             return True
 
         def gather_rows(self, attn, meta, topk, fwd_args, is_gen):
+            assert fwd_args is not None and hasattr(fwd_args, "sparse_runtime_params")
+            fwd_args.sparse_runtime_params.aux_kv_cache_pool_ptr = 0xDEADBEEF
             calls.append((is_gen, topk.tolist(), attn.indexer._gen_pool_remap))
             return gathered
 
@@ -176,4 +178,49 @@ def test_k31_mla_attention_dispatches_to_cache_levels_gather() -> None:
         SimpleNamespace(indexer_intermediates=None),
     )
     assert torch.equal(out, gathered)
+    assert attn._k31_aux_kv_cache_pool_ptr == 0xDEADBEEF
     assert calls == [(True, [[0, 1]], None)]
+
+
+def test_k31_codec_provider_and_choose_before_load(monkeypatch) -> None:
+    from tensorrt_llm._torch.pyexecutor.kv_cache.levels.plan import choose_before_load
+    from tensorrt_llm._torch.pyexecutor.kv_cache.levels.read.records import (
+        CacheLevelsRecordCodecProvider,
+    )
+
+    kv_cfg = KvCacheConfig(
+        dtype="mixed_nvfp4_fp8",
+        mixed_precision_first_n=4,
+        mixed_precision_last_n=4,
+        enable_block_reuse=True,
+        use_kv_cache_manager_v2=True,
+        cache_levels=KvCacheLevelsConfig(gpu_low_precision_fraction=0.75),
+    )
+    provider = KimiK3DSAHybridCacheManager.create_cache_levels_codec_provider(
+        "fp8rope", None, kv_cfg, None
+    )
+    assert isinstance(provider, CacheLevelsRecordCodecProvider)
+
+    monkeypatch.setattr("tensorrt_llm._utils.get_sm_version", lambda: 103)
+    sparse_cfg = DeepSeekSparseAttentionConfig(algorithm="dsa")
+    llm_args = SimpleNamespace(
+        kv_cache_config=kv_cfg,
+        kv_cache_compression_config=None,
+        sparse_attention_config=sparse_cfg,
+        attn_backend="TRTLLM",
+        max_beam_width=1,
+        context_parallel_size=1,
+        enable_locality_domains=False,
+        kv_connector_config=None,
+    )
+    # No built-in pretrained_config model class: choose_before_load must resolve via modeling_v2_target!
+    model_config = SimpleNamespace(
+        modeling_v2_target=ModelingV2KimiK31ProMxfp4Sm103Dep,
+        sparse_attention_config=sparse_cfg,
+        pretrained_config=SimpleNamespace(
+            model_type="kimi_k31", architectures=["KimiK31ForConditionalGeneration"]
+        ),
+    )
+    choice = choose_before_load(llm_args, model_config)
+    assert choice is not None and not choice.keeps_mains_code
+    assert choice.low_format == "fp8rope" and choice.gpu_lo is True

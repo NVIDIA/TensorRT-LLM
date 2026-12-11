@@ -909,7 +909,9 @@ def choose_before_load(llm_args: object, model_config: object) -> LevelChoice:
         sparse_attention_config=getattr(model_config, "sparse_attention_config", None),
         max_beam_width=int(getattr(llm_args, "max_beam_width", 1) or 1),
     )
-    manager_cls = get_kv_cache_manager_cls(model_config, kv)
+    manager_cls = modeling_v2_manager_cls(getattr(model_config, "modeling_v2_target", None))
+    if manager_cls is None:
+        manager_cls = get_kv_cache_manager_cls(model_config, kv)
     return choose_levels(llm_args, model_config, manager_cls, facts)
 
 

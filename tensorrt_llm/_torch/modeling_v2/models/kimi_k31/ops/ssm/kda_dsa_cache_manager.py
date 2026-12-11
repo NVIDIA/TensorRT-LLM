@@ -82,9 +82,9 @@ class KimiK3DSAHybridCacheManager(K31HybridCacheManager):
     @override
     def create_cache_levels_codec_provider(
         cls,
-        low_format: str,
+        low_format: Optional[str],
+        model_engine: object,
         kv_cache_config: KvCacheConfig,
-        pretrained_config: object,
         compression_config: Optional[object] = None,
     ) -> Optional[object]:
         if low_format == cls.cache_levels_sparse_record_format:
@@ -92,9 +92,9 @@ class KimiK3DSAHybridCacheManager(K31HybridCacheManager):
                 CacheLevelsRecordCodecProvider,
             )
 
-            return CacheLevelsRecordCodecProvider(low_format)
+            return CacheLevelsRecordCodecProvider()
         return super().create_cache_levels_codec_provider(
-            low_format, kv_cache_config, pretrained_config, compression_config
+            low_format, model_engine, kv_cache_config, compression_config
         )
 
     @override

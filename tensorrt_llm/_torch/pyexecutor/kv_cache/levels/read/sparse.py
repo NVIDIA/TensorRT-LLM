@@ -2022,18 +2022,24 @@ class CacheLevelsBatch:
         scale_indices: torch.Tensor,
         compute_mappings: Callable[[torch.Tensor], tuple[torch.Tensor, torch.Tensor]],
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Prefill indexer: the flat key positions of the context KV tokens, by level (host tensors)."""
+        """Prefill indexer: the flat key positions of the context KV tokens, by level (host or device tensors)."""
         rows_per_block = self._key_rows_per_block(metadata)
-        table1 = self.host_block_table
+        on_device = kv_positions.is_cuda
+        table1 = self.block_table if on_device else self.host_block_table
         in_level1 = table1[req_indices, kv_positions // rows_per_block] >= 0
         device = self.block_table.device
 
         def to_device(mapping: torch.Tensor) -> torch.Tensor:
+            if on_device:
+                return mapping
             host = torch.empty(mapping.shape, dtype=mapping.dtype, pin_memory=prefer_pinned())
             host.copy_(mapping)
             return host.to(device, non_blocking=True)
 
         if not bool(in_level1.any()):
+            self.ctx_key_mapping_fp8 = None
+            self.ctx_key_mapping_scale = None
+            self.ctx_keys_in_level1 = None
             return fp8_indices, scale_indices
         minus_one = torch.full_like(fp8_indices, -1)
         level1_fp8, level1_scale = compute_mappings(table1)
