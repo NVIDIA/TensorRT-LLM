@@ -13402,7 +13402,7 @@ class PyExecutor:
         length.
         """
         entries = disagg_params.first_gen_log_probs
-        tokens = disagg_params.first_gen_tokens or []
+        tokens = getattr(disagg_params, 'first_gen_tokens', None) or []
         simple = bool(getattr(req, 'py_logprobs_simple_format', False))
         converted = []
         for i, entry in enumerate(entries):

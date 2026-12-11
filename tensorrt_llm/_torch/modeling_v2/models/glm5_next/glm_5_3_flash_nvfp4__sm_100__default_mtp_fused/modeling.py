@@ -141,6 +141,7 @@ UNCERTIFIED_GENERIC_CALLS = (
     # prompt-lookahead sentinel and the MoE load balancer's count of the MTP layer.
     "tensorrt_llm._torch.pyexecutor.sampler.ops.custom",
     "tensorrt_llm._torch.pyexecutor.sampler.ops.flashinfer",
+    "tensorrt_llm._torch.pyexecutor.sampler.ops.vanilla.GREEDY_TEMPERATURE_THRESHOLD",
     "tensorrt_llm._torch.speculative.spec_tail_kernels.strict_accept",
     "tensorrt_llm._torch.distributed.ops.allgather",
     "tensorrt_llm._torch.speculative.interface.INVALID_PROMPT_LOOKAHEAD_TOKEN",

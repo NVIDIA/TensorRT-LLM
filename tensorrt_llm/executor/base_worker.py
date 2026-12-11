@@ -442,7 +442,7 @@ class BaseWorker(GenerationExecutor):
         The generation request is scheduled before the context side finishes, so the first token's score
         never reaches it: the request would return one logprob fewer than it has tokens.
         """
-        params = request.disaggregated_params
+        params = getattr(request, "disaggregated_params", None)
         if (params is None
                 or params.schedule_style != DisaggScheduleStyle.GENERATION_FIRST
                 or request.sampling_params.logprobs is None
