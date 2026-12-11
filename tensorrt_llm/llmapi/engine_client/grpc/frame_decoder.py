@@ -266,6 +266,7 @@ class DecodedRow:
     time_breakdown: DecodedTimeBreakdown | None = None
     step_metrics: ProtoMessage | None = None
     error: ProtoMessage | None = None
+    handoff: ProtoMessage | None = None
 
     @property
     def is_first_row(self) -> bool:
@@ -459,6 +460,7 @@ class FrameDecoder:
         step_metrics: ProtoMessage | None = None
         ctx_chunks: ProtoMessage | None = None
         error_info: ProtoMessage | None = synth_error
+        handoff_msg: ProtoMessage | None = None
 
         raw_extra = row.extra
         if isinstance(raw_extra, (bytes, bytearray, memoryview)):
@@ -494,6 +496,8 @@ class FrameDecoder:
                 step_metrics = extra.step_metrics
             if extra.HasField("error"):
                 error_info = extra.error
+            if extra.HasField("handoff"):
+                handoff_msg = extra.handoff
 
         is_seq_final = bool(row_flags & wire_codec.ROW_FLAG_SEQ_FINAL)
         is_request_done = bool(row_flags & wire_codec.ROW_FLAG_REQUEST_DONE)
@@ -542,6 +546,7 @@ class FrameDecoder:
             time_breakdown=time_breakdown_done,
             step_metrics=step_metrics,
             error=error_info,
+            handoff=handoff_msg,
         )
 
     def _apply_prompt_logprobs(

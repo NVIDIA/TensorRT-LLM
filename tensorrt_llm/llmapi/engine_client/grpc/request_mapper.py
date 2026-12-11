@@ -15,6 +15,7 @@ from google.protobuf.message import Message as ProtoMessage
 from tensorrt_llm.contracts.engine.v1 import bindings as pb
 
 from .capabilities import CapabilityCache, param_domain_accepts
+from .handoff import disaggregated_params_to_proto
 
 __all__ = [
     "MappedRequest",
@@ -267,7 +268,7 @@ def _materialize_logit_bias(
 
 
 class RequestMapper:
-    """Maps aggregated LLM / serving parameters to trtllm.engine.v1.Request."""
+    """Maps LLM / serving parameters to trtllm.engine.v1.Request (aggregated and disaggregated)."""
 
     def __init__(
         self,
@@ -277,6 +278,7 @@ class RequestMapper:
         default_end_id: int | None = None,
         default_pad_id: int | None = None,
         extra_eos_token_ids: Sequence[int] = (),
+        server_role: object = None,
         return_perf_metrics_default: bool = False,
     ) -> None:
         self._caps = capabilities
@@ -284,6 +286,7 @@ class RequestMapper:
         self._default_end_id = default_end_id
         self._default_pad_id = default_pad_id
         self._extra_eos_token_ids = tuple(int(x) for x in extra_eos_token_ids)
+        self._server_role = server_role
         self._return_perf_metrics_default = bool(return_perf_metrics_default)
 
     def _resolve_end_and_pad_id(
@@ -357,16 +360,13 @@ class RequestMapper:
         prompt_adapter_request: object | None = None,
         return_time_breakdown: bool = False,
         return_decoding_stats: bool = False,
+        extra_handoff_attributes: str | None = None,
         validate: bool = True,
         max_request_bytes: int = 0,
     ) -> MappedRequest:
-        """Synchronously build and validate an aggregated trtllm.engine.v1.Request."""
+        """Synchronously build and validate a trtllm.engine.v1.Request."""
         if prompt_adapter_request is not None:
             raise ValueError("prompt_adapter_request is deprecated and not supported")
-        if disaggregated_params is not None:
-            raise ValueError(
-                "disaggregated_params is not supported on the aggregated engine gRPC client"
-            )
         if lora_request is not None:
             raise ValueError("lora_request is not supported on this engine gRPC client")
         if multimodal_input:
@@ -410,26 +410,70 @@ class RequestMapper:
             raise ValueError("prompt_token_ids must be non-empty")
         prompt_ids = apply_prompt_truncation(prompt_token_ids, sp)
 
+        transfer_backend = ""
+        if self._caps.capabilities.HasField("disagg"):
+            transfer_backend = self._caps.capabilities.disagg.transfer_backend
+        ctx_instance_id = (
+            str(getattr(disaggregated_params, "ctx_instance_id", "") or "")
+            if disaggregated_params is not None
+            else ""
+        )
+        phase, disagg_proto = disaggregated_params_to_proto(
+            disaggregated_params,
+            server_role=self._server_role,
+            transfer_backend=transfer_backend,
+            ctx_instance_id=ctx_instance_id,
+            extra_handoff_attributes=extra_handoff_attributes,
+        )
+
+        caps = self._caps.capabilities
+        supports_queue_age = caps.HasField("sched") and caps.sched.queue_age
+        eff_queue_age_us = queue_age_us
+        if (
+            eff_queue_age_us is None
+            and supports_queue_age
+            and disaggregated_params is not None
+            and phase == pb.common_pb2.PHASE_GENERATION_ONLY
+        ):
+            orig_elapsed_s = getattr(disaggregated_params, "orig_elapsed_s", None)
+            if orig_elapsed_s is not None:
+                is_gen_first = (
+                    disagg_proto is not None
+                    and disagg_proto.schedule_style == pb.common_pb2.SCHEDULE_STYLE_GENERATION_FIRST
+                )
+                if not is_gen_first:
+                    if isinstance(orig_elapsed_s, bool) or not isinstance(
+                        orig_elapsed_s, (int, float)
+                    ):
+                        raise ValueError(f"orig_elapsed_s must be a number, got {orig_elapsed_s!r}")
+                    if not math.isfinite(orig_elapsed_s) or orig_elapsed_s < 0:
+                        raise ValueError(
+                            f"orig_elapsed_s must be finite and >= 0, got {orig_elapsed_s!r}"
+                        )
+                    eff_queue_age_us = int(orig_elapsed_s * 1_000_000)
+
         req = pb.request_pb2.Request(
             handle=int(handle),
             request_id=_truncate_utf8(str(request_id), 128),
             prompt_tokens=prompt_ids,
-            phase=pb.common_pb2.PHASE_AGGREGATED,
+            phase=phase,
             streaming=bool(streaming),
         )
+        if disagg_proto is not None:
+            req.disagg.CopyFrom(disagg_proto)
         if encoder_input_tokens:
             req.encoder_input_tokens.extend(int(t) for t in encoder_input_tokens)
-        if queue_age_us is not None:
+        if eff_queue_age_us is not None:
             if (
-                isinstance(queue_age_us, bool)
-                or not isinstance(queue_age_us, int)
-                or queue_age_us < 0
-                or queue_age_us > _UINT64_MAX
+                isinstance(eff_queue_age_us, bool)
+                or not isinstance(eff_queue_age_us, int)
+                or eff_queue_age_us < 0
+                or eff_queue_age_us > _UINT64_MAX
             ):
                 raise ValueError(
-                    f"queue_age_us must be an int in [0, {_UINT64_MAX}], got {queue_age_us!r}"
+                    f"queue_age_us must be an int in [0, {_UINT64_MAX}], got {eff_queue_age_us!r}"
                 )
-            req.queue_age_us = int(queue_age_us)
+            req.queue_age_us = int(eff_queue_age_us)
         if arrival_time_ns is not None:
             if (
                 isinstance(arrival_time_ns, bool)
