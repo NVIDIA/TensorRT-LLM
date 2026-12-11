@@ -2889,8 +2889,9 @@ class OpenAIServer(_VideoRoutesMixin):
                         strict_guided = _build_tool_strict_guided_decoding_params(
                             all_tools,
                             self.tool_parser,
-                            guided_decoding_backend=self.generator.args.
-                            guided_decoding_backend)
+                            guided_decoding_backend=getattr(
+                                self.generator.args, "guided_decoding_backend",
+                                None))
                         if strict_guided is not None:
                             sampling_params.guided_decoding = strict_guided
             elif forced_tool_name is not None:
