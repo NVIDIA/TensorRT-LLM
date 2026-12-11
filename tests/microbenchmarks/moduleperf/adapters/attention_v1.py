@@ -331,6 +331,7 @@ class AttentionV1Adapter(ModuleAdapterBase):
             "weight_layout": fixture.weight_layout,
             "layout_version": fixture.layout_version,
             "checkpoint": None,
+            "weight_seed": weight_seed,
         }
         introspection["parallel_mapping"] = {
             "world_size": int(getattr(ctx, "world_size", run.case.world_size)),

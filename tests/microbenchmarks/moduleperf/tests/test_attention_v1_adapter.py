@@ -266,13 +266,13 @@ def test_mla_head_dim_is_logical_qk_width_not_backend_latent_width():
         adapter.validate_row(_mla_row(head_dim="576"))
 
 
-def _run_context() -> RunContext:
+def _run_context(*, random_seed: int = 0) -> RunContext:
     return RunContext(
         rank=0,
         world_size=1,
         device="cuda:0",
         act_dtype=None,
-        random_seed=0,
+        random_seed=random_seed,
         isolation="subprocess",
         work_dir="/tmp",
         env={},
@@ -383,8 +383,57 @@ def test_build_uses_requested_config_candidate_identity(monkeypatch):
     assert captured[0][1] == "cuda:0"
     assert handle.module is module
     assert handle.introspection["actual_config"]["num_heads"] == 8
+    assert handle.introspection["weight_provenance"]["weight_seed"] == captured[0][2]
     adapter.build(run, _run_context())
     assert captured[0][2] == captured[1][2]
+    override = adapter.build(run, _run_context(random_seed=42))
+    assert override.introspection["weight_provenance"]["weight_seed"] == captured[2][2]
+    assert captured[2][2] != captured[0][2]
+
+
+def test_mla_constructs_yarn_tables_on_host_then_moves_module(monkeypatch):
+    torch = pytest.importorskip("torch")
+    adapter = AttentionV1Adapter()
+    row = next(row for row in _smoke_rows() if row["impl"] == "v1_mla")
+    case = adapter.validate_row(row)
+    run = next(iter(adapter.expand(case)))
+    config = v1_attention.config_from_mappings(
+        {}, run.requested_config, impl=case.impl, phase=case.phase
+    )
+    device = torch.device("meta")  # Non-CPU placement without requiring CUDA.
+    stream = object()
+    model_config = SimpleNamespace()
+
+    class HostTableAttention(torch.nn.Module):
+        def __init__(self, **kwargs):
+            super().__init__()
+            assert kwargs == {
+                "model_config": model_config,
+                "layer_idx": 0,
+                "aux_stream_dict": {"attention": stream},
+            }
+            # Like the production YaRN builder, convert a device-unspecified
+            # factory result to NumPy; a non-CPU default breaks construction.
+            assert torch.arange(1).numpy().tolist() == [0]
+            self.weight = torch.nn.Parameter(torch.empty(1))
+            self.register_buffer("buffer", torch.empty(1))
+
+    def make_stream(*, device):
+        assert device.type == "meta"
+        return stream
+
+    monkeypatch.setattr(torch.cuda, "Stream", make_stream)
+    monkeypatch.setitem(
+        sys.modules,
+        "tensorrt_llm._torch.utils",
+        SimpleNamespace(AuxStreamType=SimpleNamespace(Attention="attention")),
+    )
+    with torch.device(device):
+        module = v1_attention._construct_attention(  # pylint: disable=protected-access
+            HostTableAttention, model_config, config, device
+        )
+    assert module.weight.device == device
+    assert module.buffer.device == device
 
 
 @pytest.mark.parametrize(

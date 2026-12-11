@@ -554,16 +554,21 @@ def _construct_attention(
     device: torch.device,
 ) -> torch.nn.Module:
     torch = _torch_module()
-    with torch.device(device):
+    # The backend's YaRN constructor converts default-device tensors to NumPy.
+    # Keep those factories on the host; build_fixture selects the CUDA device
+    # for the constructor's explicit CUDA allocations and streams.
+    with torch.device("cpu"):
         if config.is_mla:
             from tensorrt_llm._torch.utils import AuxStreamType
 
-            return attention_class(
+            module = attention_class(
                 model_config=model_config,
                 layer_idx=0,
                 aux_stream_dict={AuxStreamType.Attention: torch.cuda.Stream(device=device)},
             )
-        return attention_class(model_config=model_config, layer_idx=0)
+        else:
+            module = attention_class(model_config=model_config, layer_idx=0)
+    return module.to(device)
 
 
 def _load_synthetic_weights(
