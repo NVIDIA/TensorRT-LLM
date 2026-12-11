@@ -1390,6 +1390,14 @@ class OpenAIServer(_VideoRoutesMixin):
                 and not self._has_cache_transceiver_config()):
             raise ValueError("Protected disaggregated request fields require "
                              "cache_transceiver_config to be configured")
+        disaggregated_params = getattr(request, "disaggregated_params", None)
+        if (disaggregated_params is not None
+                and disaggregated_params.request_type.lower() in (
+                    "context_only",
+                    "generation_only",
+                ) and not self._has_cache_transceiver_config()):
+            raise ValueError("Disaggregated request types require "
+                             "cache_transceiver_config to be configured")
         headers = None if raw_request is None else raw_request.headers
         validate_internal_disagg_request(
             getattr(self, "_internal_disagg_auth_key", None), request, headers)

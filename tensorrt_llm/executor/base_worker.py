@@ -591,22 +591,6 @@ class BaseWorker(GenerationExecutor):
             # NOTE: Setting to None here to avoid sending multimodal_input again through the Python input payload
             request.multimodal_params.multimodal_input = None
 
-        context_phase_params = None
-        request_type = tllm.RequestType.REQUEST_TYPE_CONTEXT_AND_GENERATION
-        disagg_request_id = 0
-
-        if request.disaggregated_params is not None:
-            assert (
-                self.engine.kv_cache_transceiver is not None
-                or request.disaggregated_params.request_type
-                == "context_and_generation"
-            ), "kv_cache_transceiver is disabled, please set 'cache_transceiver_config: backend:<backend_type>` in config file for disaggregated serving"
-            request_type = request.disaggregated_params.get_request_type()
-            disagg_request_id = request.disaggregated_params.disagg_request_id
-            if request_type == tllm.RequestType.REQUEST_TYPE_GENERATION_ONLY:
-                context_phase_params = request.disaggregated_params.get_context_phase_params(
-                )
-
         assert request.id is not None
 
         def _deduce_max_tokens(request: GenerationRequest) -> int:
@@ -673,6 +657,24 @@ class BaseWorker(GenerationExecutor):
                 return max_tokens
 
         try:
+            context_phase_params = None
+            request_type = tllm.RequestType.REQUEST_TYPE_CONTEXT_AND_GENERATION
+            disagg_request_id = 0
+
+            if request.disaggregated_params is not None:
+                request_type = request.disaggregated_params.get_request_type()
+                if (getattr(self.engine, "kv_cache_transceiver", None) is None
+                        and request_type !=
+                        tllm.RequestType.REQUEST_TYPE_CONTEXT_AND_GENERATION):
+                    raise ValueError(
+                        "kv_cache_transceiver is disabled, please set "
+                        "'cache_transceiver_config: backend:<backend_type>` in "
+                        "config file for disaggregated serving")
+                disagg_request_id = request.disaggregated_params.disagg_request_id
+                if request_type == tllm.RequestType.REQUEST_TYPE_GENERATION_ONLY:
+                    context_phase_params = request.disaggregated_params.get_context_phase_params(
+                    )
+
             # Dense embedding bias uses C++ path, sparse bias uses Python path
             embedding_bias = request.sampling_params.embedding_bias
             sparse_embedding_bias = None
