@@ -32,15 +32,10 @@ from _v41_util import DEV, IS_SM103, gen_for
 __extra_import_path__ = ["../../../.."]
 from _validating import certifying, validating  # noqa: E402,F401
 
-from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.flash_nvfp4__sm_103__dep.ops.attention.csa2_gen_fmha import (  # noqa: E501
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_gen_fmha import (  # noqa: E501
     csa2_gen_fmha_decode,
     csa2_gen_fmha_supported,
     csa2_gen_fmha_tile,
-)
-from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.flash_nvfp4__sm_103__tep8_moe_tp4_ep2.ops.attention.csa2_staged_context import (  # noqa: E501
-    csa2_main_mapping,
-    csa2_main_rows,
-    csa2_staged_context,
 )
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_pack_rows import (  # noqa: E501
     csa2_pack_rows,
@@ -55,6 +50,12 @@ from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_spar
     csa2_direct_decode_supported,
     csa2_sparse_decode,
     csa2_sparse_decode_workspace,
+)
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_staged_context import (  # noqa: E501
+    csa2_main_mapping,
+    csa2_main_rows,
+    csa2_staged_context,
+    csa2_staged_generation,
 )
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_swa_slots import (  # noqa: E501
     csa2_swa_slots,
@@ -614,6 +615,80 @@ def test_main_rows_walk_the_page_table():
             if 0 <= p < int(vis[t]):
                 expect[t, j] = int(c["main_table"][r, p // page]) * page + p % page
     assert torch.equal(rows, expect)
+
+
+def _staged_gen_case(spec):
+    hist = spec.get("hist", (0,) * len(spec["rows"]))
+    ratio = 2 if spec["topk"] else 0
+    c = _build(list(zip(hist, spec["rows"])), ratio, spec["topk"], gen=True, heads=spec["heads"])
+    nreq = len(spec["rows"])
+    desc = csa2_swa_table_descriptors(c["swa_table"].unsqueeze(0))
+    reads, _, _ = csa2_swa_slots(
+        c["pos"],
+        c["rid"],
+        c["swa_table"].unsqueeze(0),
+        desc,
+        torch.zeros(1, dtype=torch.int32, device=DEV),
+        torch.zeros(nreq, dtype=torch.int64, device=DEV),
+        WIN,
+        WIN,
+    )
+    main_logical = mapping = None
+    if ratio:
+        main_logical = c["idx"]
+        mapping = csa2_main_mapping(
+            c["main_table"],
+            c["rid"],
+            (c["pos"].long() + 1) // ratio,
+            ratio,
+            c["main_table"].shape[1] * (128 // ratio),
+        )
+    return c, (
+        c["q"],
+        c["sink"],
+        c["swa_pool"],
+        reads[0],
+        c["main_pool"] if ratio else None,
+        main_logical,
+        mapping,
+        spec["topk"],
+    )
+
+
+@STAGED
+@pytest.mark.parametrize(
+    "cell", csa2_staged_generation.CELLS, ids=[c.why[:44] for c in csa2_staged_generation.CELLS]
+)
+def test_staged_generation_cells(cell, certifying):  # noqa: F811
+    certifying(csa2_staged_generation)
+    c, args = _staged_gen_case(cell.spec)
+    n, heads = c["q"].shape[:2]
+    ref = csa2_staged_generation.reference(*args)
+    with validating(csa2_staged_generation):
+        got = csa2_staged_generation(*args)
+    assert got.dtype == torch.bfloat16 and got.shape == (n, heads, 512)
+    rel = _rel(got, ref)
+    print(f"staged generation {cell.why}: vs reference {rel:.4f}")
+    assert rel < 6e-2, rel
+    assert torch.equal(csa2_staged_generation(*args), got)
+    assert torch.equal(csa2_staged_generation(*args, graph=True), got)
+
+
+@STAGED
+def test_staged_generation_under_a_cuda_graph():
+    c, args = _staged_gen_case(dict(heads=8, rows=(4,) * 16, topk=512, hist=(3000,) * 16))
+    q = args[0].clone()
+    rest = args[1:]
+    csa2_staged_generation(q, *rest, graph=True)
+    torch.cuda.synchronize()
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        out = csa2_staged_generation(q, *rest, graph=True)
+    q.copy_(args[0] * 0.5)
+    g.replay()
+    torch.cuda.synchronize()
+    want = csa2_staged_generation(args[0] * 0.5, *rest)
+    assert _rel(out, want) < 1e-6
 
 
 # ---- csa2_swa_slots ----

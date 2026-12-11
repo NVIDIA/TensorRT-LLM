@@ -40,13 +40,20 @@ _DEP2_TARGET = (
     "models.deepseek_v41.flash_nvfp4__sm_103__dep2.modeling."
     "ModelingV2DeepseekV41FlashNvfp4Sm103Dep2"
 )
+_DEP2_IMAGES = _DEP2_TARGET + "Images"
 _TEP8_TARGET = (
     "models.deepseek_v41.flash_nvfp4__sm_103__tep8_moe_tp4_ep2.modeling."
     "ModelingV2DeepseekV41FlashNvfp4Sm103Tep8MoeTp4Ep2"
 )
+_TEP8_IMAGES = _TEP8_TARGET + "Images"
 # One attention-DP generation target serves both worlds.
 _DEP_TARGET = (
     "models.deepseek_v41.flash_nvfp4__sm_103__dep.modeling.ModelingV2DeepseekV41FlashNvfp4Sm103Dep"
+)
+_DEP_IMAGES = _DEP_TARGET + "Images"
+_DEFAULT_TARGET = (
+    "models.deepseek_v41.flash_nvfp4__sm_103__default.modeling."
+    "ModelingV2DeepseekV41FlashNvfp4Sm103Default"
 )
 # layout -> (mapping, its deployment's speculative config, the target that serves it)
 _LAYOUTS = {
@@ -211,7 +218,17 @@ CASES = [
     _case("dep2-without-adp", "dep2", "attention_dp=False", mapping=dict(enable_attention_dp=False)),
     _case("tep8-with-adp", "tep8", "attention_dp=True", spec=None, mapping=dict(enable_attention_dp=True)),
     _case("dep8-moe-tp2-ep4", "dep8", "moe_ep=4", spec=None, mapping=dict(moe_ep_size=4, moe_tp_size=2)),
-    _case("dep16", "dep8", "world_size=16", spec=None, mapping=dict(world_size=16, tp_size=16, moe_ep_size=16)),
+    # default target layouts (admitted instead of refused)
+    _case("default-dep4", "dep8", target=_DEFAULT_TARGET, modes=("unset", "auto", "require"), spec=None,
+          mapping=dict(world_size=4, tp_size=4, moe_ep_size=4, moe_tp_size=1)),
+    _case("default-dep16", "dep8", target=_DEFAULT_TARGET, spec=None,
+          mapping=dict(world_size=16, tp_size=16, moe_ep_size=16, moe_tp_size=1)),
+    _case("default-tp4-ep4", "tep8", target=_DEFAULT_TARGET, spec=None,
+          mapping=dict(world_size=4, tp_size=4, moe_ep_size=4, moe_tp_size=1)),
+    _case("default-tp8-moetp8", "tep8", target=_DEFAULT_TARGET, spec=_DSPARK,
+          mapping=dict(world_size=8, tp_size=8, moe_ep_size=1, moe_tp_size=8)),
+    _case("unmeasured-dep12", "dep8", "not been measured", spec=None,
+          mapping=dict(world_size=12, tp_size=12, moe_ep_size=12, moe_tp_size=1)),
     _case("ctx-with-dspark", "dep2", "DSPARK.*context role", spec=_DSPARK),
     _case("mtp", "tep8", "MTP.*DSpark", spec=MTPDecodingConfig(max_draft_len=3)),
     _case("14-drafts-overrun-the-engram-ring", "tep8", "14 draft tokens per step",
@@ -278,10 +295,37 @@ CASES = [
     _case("tep8-q-split-threshold", "tep8", "q_split_threshold 4096", model=_csa2(q_split_threshold=4096)),
     _case("deterministic", "dep2", "FORCE_DETERMINISTIC=1", env={"FORCE_DETERMINISTIC": "1"}),
     _case("lora", "dep32", "LoRA", fields=dict(lora_config=object())),
-    _case("bounded-replay-on-generation", "dep8", "bounded_replay_on_generation",
-          args=dict(bounded_replay_on_generation=True)),
-    _case("vision-with-encoder-composite", "dep2", "disable_mm_encoder", pretrained=lambda: _vision_config(True)),
-    _case("vision-with-encoder-flat", "dep8", "disable_mm_encoder", pretrained=lambda: _vision_config(False)),
+    _case("bounded-replay-dep2-context", "dep2", target=_DEP2_TARGET,
+          args=dict(bounded_replay_on_generation=True), env={"TRTLLM_DISAGG_ROLE": "context"}),
+    _case("bounded-replay-dep2-non-context", "dep2", "context-only worker",
+          args=dict(bounded_replay_on_generation=True), env={"TRTLLM_DISAGG_ROLE": "generation"}),
+    _case("bounded-replay-dep8-generation", "dep8", target=_DEP_TARGET,
+          args=dict(bounded_replay_on_generation=True), env={"TRTLLM_DISAGG_ROLE": "generation"}),
+    _case("bounded-replay-dep8-context-refused", "dep8", "context-only worker",
+          args=dict(bounded_replay_on_generation=True), env={"TRTLLM_DISAGG_ROLE": "context"}),
+    _case("bounded-replay-dep8-switch-off-refused", "dep8", "TRTLLM_V41_DECODER_BOUNDED_REPLAY",
+          args=dict(bounded_replay_on_generation=True),
+          env={"TRTLLM_DISAGG_ROLE": "generation", "TRTLLM_V41_DECODER_BOUNDED_REPLAY": "0"}),
+    _case("bounded-replay-tep8-generation", "tep8", target=_TEP8_TARGET,
+          args=dict(bounded_replay_on_generation=True), env={"TRTLLM_DISAGG_ROLE": "generation"}),
+    _case("bounded-replay-default-refused", "dep8", "bounded_replay_on_generation",
+          mapping=dict(world_size=4, tp_size=4, moe_ep_size=4, moe_tp_size=1),
+          args=dict(bounded_replay_on_generation=True), env={"TRTLLM_DISAGG_ROLE": "generation"}),
+    _case("vision-with-encoder-dep2", "dep2", target=_DEP2_IMAGES, modes=("unset", "auto", "require"),
+          pretrained=lambda: _vision_config(True)),
+    _case("vision-with-encoder-dep8", "dep8", target=_DEP_IMAGES, pretrained=lambda: _vision_config(False)),
+    _case("vision-with-encoder-tep8", "tep8", target=_TEP8_IMAGES, pretrained=lambda: _vision_config(True)),
+    _case("vision-with-encoder-default-refused", "dep8", "no image class",
+          mapping=dict(world_size=4, tp_size=4, moe_ep_size=4, moe_tp_size=1),
+          pretrained=lambda: _vision_config(True)),
+    _case("vision-mm-encoder-only-refused", "dep2", "mm_encoder_only",
+          pretrained=lambda: _vision_config(True), args=dict(mm_encoder_only=True)),
+    _case("vision-mm-encoder-dp2-refused", "dep8", "encoder_data_parallel_size=2",
+          pretrained=lambda: _vision_config(True),
+          args=dict(tensor_parallel_size=8, multimodal_config={"encoder_data_parallel_size": 2})),
+    _case("vision-mm-encoder-dp1-refused", "tep8", "encoder_data_parallel_size=1",
+          pretrained=lambda: _vision_config(True),
+          args=dict(tensor_parallel_size=8, multimodal_config={"encoder_data_parallel_size": 1})),
 ]  # fmt: skip
 
 
@@ -340,3 +384,71 @@ def test_routing(case, monkeypatch):
             assert got is None
         else:
             assert got is not None and _qualified(got) == want, mode
+
+
+def test_direct_constructor_limits_fallbacks(monkeypatch):
+    """`*_refused(model_config)` with `llm_args=None` checks `model_config` fallbacks (`mm_encoder_only`,
+    `use_low_precision_moe_combine`, `moe_backend=MEGAMOE_CUTEDSL`, and `bounded_replay_on_generation` role)."""
+    from tensorrt_llm._torch.distributed.mnnvl_memory import MnnvlMemory
+    from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.limits import (
+        default_refused,
+        dep2_refused,
+        dep_refused,
+    )
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(MnnvlMemory, "supports_mnnvl", staticmethod(lambda: True))
+
+    def _dep_cfg(**overrides):
+        brg = overrides.pop("bounded_replay_on_generation", False)
+        fields = dict(
+            pretrained_config=_config(),
+            mapping=Mapping(
+                world_size=8, tp_size=8, enable_attention_dp=True, moe_ep_size=8, moe_tp_size=1
+            ),
+            sparse_attention_config=CSA2SparseAttentionConfig(),
+            quant_config=QuantConfig(kv_cache_quant_algo=QuantAlgo.FP8),
+            quant_config_dict=_experts(),
+        )
+        fields.update(overrides)
+        cfg = ModelConfig(**fields)
+        if brg:
+            cfg.extra_attrs["bounded_replay_on_generation"] = True
+        return cfg
+
+    assert not dep_refused(_dep_cfg())
+    assert any("mm_encoder_only" in r for r in dep_refused(_dep_cfg(mm_encoder_only=True)))
+    assert any(
+        "use_low_precision_moe_combine" in r
+        for r in dep_refused(_dep_cfg(use_low_precision_moe_combine=True))
+    )
+    # AUTO backend with model_config.moe_backend == MEGAMOE_CUTEDSL triggers _megamoe_refused
+    mm_bad_slots = _dep_cfg(
+        moe_backend="MEGAMOE_CUTEDSL",
+        moe_load_balancer=MoeLoadBalancerConfig(num_slots=390),
+    )
+    assert any(
+        "num_slots 390" in r
+        for r in dep_refused(mm_bad_slots, _llm_args("auto", dict(args={}, fields={})))
+    )
+    # Direct constructor role refusal for bounded_replay_on_generation
+    monkeypatch.setenv("TRTLLM_DISAGG_ROLE", "context")
+    assert any(
+        "context-only worker" in r for r in dep_refused(_dep_cfg(bounded_replay_on_generation=True))
+    )
+    monkeypatch.setenv("TRTLLM_DISAGG_ROLE", "generation")
+    dep2_brg = _dep_cfg(
+        mapping=Mapping(
+            world_size=2, tp_size=2, enable_attention_dp=True, moe_ep_size=2, moe_tp_size=1
+        ),
+        bounded_replay_on_generation=True,
+    )
+    assert any("context-only worker" in r for r in dep2_refused(dep2_brg))
+    # Default refuses composite vision checkpoint even with llm_args=None
+    dft_vis = _dep_cfg(
+        pretrained_config=_vision_config(True),
+        mapping=Mapping(
+            world_size=4, tp_size=4, enable_attention_dp=True, moe_ep_size=4, moe_tp_size=1
+        ),
+    )
+    assert any("no image class" in r for r in default_refused(dft_vis))

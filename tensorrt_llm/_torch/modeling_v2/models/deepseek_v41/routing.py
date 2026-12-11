@@ -11,9 +11,11 @@ raises that error.
 The same checkpoint is published with a vision tower, whose ``architectures[0]``
 is ``DeepseekV41ForConditionalGeneration`` and whose text model is nested under
 ``text_config``; both names land here and the text model is what is routed on.
-The targets serve text only: such a checkpoint is routed only with the image
-encoder off (``disable_mm_encoder``), and the targets then refuse a context
-request that carries image input (``image_input.py``).
+With the image encoder on (``disable_mm_encoder`` off), ``dep2``, ``dep`` and
+``tep8_moe_tp4_ep2`` route to their ``*Images`` classes (``vision/image_model.py``);
+``default`` serves text only and declines vision checkpoints with the encoder on.
+With ``disable_mm_encoder`` on, every target routes to its text class, which
+refuses a context request that carries image input (``image_input.py``).
 """
 
 from __future__ import annotations
@@ -23,7 +25,7 @@ from typing import TYPE_CHECKING, Tuple
 from tensorrt_llm.quantization.mode import QuantAlgo
 
 from ..._router_index import NoTarget, engine_kv_cache_quant_algo, routes
-from .limits import dep2_refused, dep_refused, tep8_refused
+from .limits import default_refused, dep2_refused, dep_refused, serves_images, tep8_refused
 
 # sm is part of a target's identity, not a knob: the targets' kernels and their
 # tactics are measured on GB300 only.
@@ -41,13 +43,7 @@ if TYPE_CHECKING:
 
 def _serves_images(model_config: ModelConfig, llm_args: TorchLlmArgs) -> bool:
     """Whether this deployment takes image input: a checkpoint with a vision tower, served with the image encoder."""
-    vision = getattr(model_config.pretrained_config, "vision_config", None)
-    if vision is None or getattr(vision, "num_hidden_layers", 0) <= 0:
-        return False
-    return not (
-        getattr(model_config, "disable_mm_encoder", False)
-        or getattr(llm_args, "disable_mm_encoder", False)
-    )
+    return serves_images(model_config, llm_args)
 
 
 def _non_nvfp4_routed_experts(model_config: ModelConfig, num_layers: int) -> dict:
@@ -150,24 +146,7 @@ def route(
             "pools from CSA2CacheManager (sparse_attention_config.algorithm='csa2')"
         )
 
-    # `bounded_replay_on_generation` (disaggregated remote-tail replay: the context server skips the decoder layers and
-    # the generation server replays the prompt tail through them) changes what a context step must compute and what
-    # the generation server receives; no target implements either side of it.
-    if getattr(llm_args, "bounded_replay_on_generation", False) or model_config.extra_attrs.get(
-        "bounded_replay_on_generation", False
-    ):
-        raise NoTarget(
-            "bounded_replay_on_generation (disaggregated remote-tail replay) is enabled; the deepseek_v41 targets "
-            "do not implement it (set bounded_replay_on_generation=false to run them)"
-        )
-
-    # A vision checkpoint served with its image encoder: no target builds the encoder, and a target would answer an
-    # image request from placeholder embeddings of its image tokens.
-    if _serves_images(model_config, llm_args):
-        raise NoTarget(
-            "a checkpoint with a vision tower served with the image encoder (disable_mm_encoder off); the "
-            "deepseek_v41 targets serve text only (set disable_mm_encoder=true to run them on text requests)"
-        )
+    images = _serves_images(model_config, llm_args)
 
     # SWA scratch reuse (`kv_cache_config.enable_swa_scratch_reuse`, the built-in model's default): the manager maps a
     # prefill chunk's blocks that leave the window within the step to per-layer scratch slots instead of pages. The
@@ -203,10 +182,7 @@ def route(
         # dep2: the context role. Attention replicated on each of two ranks, experts split two ways.
         name, refused = "dep2", dep2_refused(model_config, llm_args)
     elif adp and mapping.world_size in (8, 32):
-        # dep: the generation role at 8 or 32 ranks (deployed at batch 320 and 25). One attention-DP target serves
-        # both worlds (its code derives the split from the mapping). It drives DSpark through the engine's one-model
-        # draft worker, or nothing, and runs the lm_head split across the attention-DP ranks when the engine is asked
-        # to (``enable_lm_head_tp_in_adp``), a runtime switch of the role rather than part of its identity.
+        # dep: the generation role at 8 or 32 ranks (deployed at batch 320 and 25).
         name, refused = "dep", dep_refused(model_config, llm_args)
     elif (
         mapping.world_size == 8
@@ -215,16 +191,10 @@ def route(
         and mapping.moe_ep_size == 2
         and mapping.moe_tp_size == 4
     ):
-        # tep8 with the experts split 4 (tensor) x 2 (expert): the generation role. Attention heads are split eight
-        # ways, so attention DP must be off. It drives DSpark through the engine's one-model draft worker, or nothing.
+        # tep8 with the experts split 4 (tensor) x 2 (expert): the generation role.
         name, refused = "tep8", tep8_refused(model_config, llm_args)
     else:
-        raise NoTarget(
-            f"parallel layout {split}; the deepseek_v41 targets are dep2 (2 ranks, attention DP, "
-            "moe ep2: the context role), dep (8 or 32 ranks, attention DP, moe ep = world "
-            "size: the generation role) and tep8 (8 ranks, tensor-parallel attention without attention "
-            "DP, moe tp4 x ep2: the generation role)"
-        )
+        name, refused = "default", default_refused(model_config, llm_args)
     if refused:
         raise NoTarget(
             f"the deepseek_v41 {name} target at parallel layout {split} does not implement: "
@@ -233,12 +203,30 @@ def route(
     # fmt: off
     # isort: off
     if name == "dep2":
-        from .flash_nvfp4__sm_103__dep2.modeling import ModelingV2DeepseekV41FlashNvfp4Sm103Dep2
+        from .flash_nvfp4__sm_103__dep2.modeling import (
+            ModelingV2DeepseekV41FlashNvfp4Sm103Dep2,
+            ModelingV2DeepseekV41FlashNvfp4Sm103Dep2Images,
+        )
+        if images:
+            return ModelingV2DeepseekV41FlashNvfp4Sm103Dep2Images
         return ModelingV2DeepseekV41FlashNvfp4Sm103Dep2
     if name == "dep":
-        from .flash_nvfp4__sm_103__dep.modeling import ModelingV2DeepseekV41FlashNvfp4Sm103Dep
+        from .flash_nvfp4__sm_103__dep.modeling import (
+            ModelingV2DeepseekV41FlashNvfp4Sm103Dep,
+            ModelingV2DeepseekV41FlashNvfp4Sm103DepImages,
+        )
+        if images:
+            return ModelingV2DeepseekV41FlashNvfp4Sm103DepImages
         return ModelingV2DeepseekV41FlashNvfp4Sm103Dep
-    from .flash_nvfp4__sm_103__tep8_moe_tp4_ep2.modeling import ModelingV2DeepseekV41FlashNvfp4Sm103Tep8MoeTp4Ep2
-    return ModelingV2DeepseekV41FlashNvfp4Sm103Tep8MoeTp4Ep2
+    if name == "tep8":
+        from .flash_nvfp4__sm_103__tep8_moe_tp4_ep2.modeling import (
+            ModelingV2DeepseekV41FlashNvfp4Sm103Tep8MoeTp4Ep2,
+            ModelingV2DeepseekV41FlashNvfp4Sm103Tep8MoeTp4Ep2Images,
+        )
+        if images:
+            return ModelingV2DeepseekV41FlashNvfp4Sm103Tep8MoeTp4Ep2Images
+        return ModelingV2DeepseekV41FlashNvfp4Sm103Tep8MoeTp4Ep2
+    from .flash_nvfp4__sm_103__default.modeling import ModelingV2DeepseekV41FlashNvfp4Sm103Default
+    return ModelingV2DeepseekV41FlashNvfp4Sm103Default
     # isort: on
     # fmt: on

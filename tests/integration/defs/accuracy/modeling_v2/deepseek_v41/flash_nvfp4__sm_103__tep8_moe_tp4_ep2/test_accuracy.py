@@ -64,3 +64,24 @@ class TestModelingV2DeepseekV41FlashNvfp4Sm103Tep8MoeTp4Ep2(_DeepseekV41Gate):
             ),
             speculative_config=speculative_config,
         )
+
+    @skip_not_sm103
+    @pytest.mark.skip_less_mpi_world_size(8)
+    @pytest.mark.timeout(7200)
+    def test_mmmu(self):
+        self._mmmu(
+            tensor_parallel_size=8,
+            moe_expert_parallel_size=2,
+            enable_attention_dp=False,
+            moe_config=MoeConfig(backend="TRTLLM", use_low_precision_moe_combine=True),
+            cuda_graph_config=CudaGraphConfig(batch_sizes=[1, 2, 4, 8, 16], enable_padding=True),
+            max_batch_size=16,
+            max_num_tokens=8192,
+            max_seq_len=10240,
+            kv_cache_config=KvCacheConfig(
+                dtype="fp8",
+                tokens_per_block=128,
+                enable_block_reuse=False,
+                free_gpu_memory_fraction=0.5,
+            ),
+        )

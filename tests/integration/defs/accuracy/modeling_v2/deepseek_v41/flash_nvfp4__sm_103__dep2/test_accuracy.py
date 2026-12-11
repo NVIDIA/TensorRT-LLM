@@ -48,3 +48,24 @@ class TestModelingV2DeepseekV41FlashNvfp4Sm103Dep2(_DeepseekV41Gate):
                 free_gpu_memory_fraction=0.8,
             ),
         )
+
+    @skip_not_sm103
+    @pytest.mark.skip_less_device(2)
+    @pytest.mark.timeout(7200)
+    def test_mmmu(self):
+        self._mmmu(
+            tensor_parallel_size=2,
+            moe_expert_parallel_size=2,
+            enable_attention_dp=True,
+            moe_config=MoeConfig(backend="CUTEDSL"),
+            disable_overlap_scheduler=True,
+            max_batch_size=16,
+            max_num_tokens=8192,
+            max_seq_len=10240,
+            kv_cache_config=KvCacheConfig(
+                dtype="fp8",
+                tokens_per_block=128,
+                enable_block_reuse=False,
+                free_gpu_memory_fraction=0.8,
+            ),
+        )
