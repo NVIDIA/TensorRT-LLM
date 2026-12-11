@@ -997,6 +997,7 @@ def test_a_put_that_races_the_queue_check_ends_the_pace(doorbell, monkeypatch, r
     c._dist = None
     c._paces_on_progress = True
     c._pace_group = None  # no group: this rank paces alone
+    c._pending_ctx_transfer_failures = set()
     c._pause_hang_detector = contextlib.nullcontext
     c._pacing_owner = object()
     c._idle_wait_timeout = lambda: (False, 0.3)
@@ -1096,6 +1097,7 @@ def _paced_single_rank(coordinator_module, doorbell, has_queued_requests, owner=
     c._dist = None
     c._paces_on_progress = True
     c._pace_group = None  # no group: this rank paces alone
+    c._pending_ctx_transfer_failures = set()
     c._pause_hang_detector = contextlib.nullcontext
     c._idle_wait_timeout = lambda: (False, 5.0)
     c._progress_seen = c._progress_counted = doorbell.rings()
@@ -1103,6 +1105,35 @@ def _paced_single_rank(coordinator_module, doorbell, has_queued_requests, owner=
     c._progress_gap = 0.0
     c._progress_decays = 0
     return c
+
+
+def test_a_context_send_failure_held_for_the_next_loop_head_ends_the_single_rank_pace(
+    doorbell, monkeypatch
+):
+    """A single rank whose pass's reap found a context send's failure after the send left the
+    transfer manager does not pace: the next loop head fails the request and frees its KV, and
+    nothing rings for that. Without one, the same pass parks to its wait's bound. Fail-before: the
+    rank parked until a deadline or unrelated progress."""
+    from tensorrt_llm._torch.disaggregation.orchestration import coordinator as coordinator_module
+
+    monkeypatch.setattr(coordinator_module, "TRANSFER_PROGRESS", doorbell)
+    waits = []
+    real_wait = doorbell.wait
+
+    def wait(*args, **kwargs):
+        waits.append(args)
+        return real_wait(*args, **kwargs)
+
+    monkeypatch.setattr(doorbell, "wait", wait)
+    for pending, parks in (({7}, False), (set(), True)):
+        c = _paced_single_rank(coordinator_module, doorbell, lambda: False)
+        c._idle_wait_timeout = lambda: (False, 0.3)
+        c._pending_ctx_transfer_failures = set(pending)
+        waits.clear()
+        start = time.monotonic()
+        c.pace_idle()
+        took = time.monotonic() - start
+        assert bool(waits) is parks and (took >= 0.25) is parks, f"paced {took:.3f} s"
 
 
 def _governor_executor(queue):
