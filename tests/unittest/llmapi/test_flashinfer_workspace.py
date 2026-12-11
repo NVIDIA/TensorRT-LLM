@@ -349,3 +349,26 @@ def test_mpi_pool_propagates_explicit_workspace(
         session.shutdown()
 
     assert all(workspace == explicit for workspace, _ in worker_envs)
+
+
+_OUTER_ISOLATION_ENABLED = (
+    mpi_session._resolve_flashinfer_workspace_isolation(
+        os.environ,
+        workspace_managed=os.environ.get(_FLASHINFER_MANAGED_ENV) == "1",
+    )
+    is not None
+)
+
+
+@pytest.mark.parametrize("mpi_pool_executor", [2], indirect=True)
+def test_mpi_pool_executor_fixture_isolates_flashinfer_workspaces(
+    mpi_pool_executor,
+) -> None:
+    if not _OUTER_ISOLATION_ENABLED:
+        pytest.skip("FlashInfer per-process workspace isolation disabled in outer environment")
+    workspaces = list(mpi_pool_executor.map(os.getenv, [_FLASHINFER_WORKSPACE_ENV] * 2))
+    managed = list(mpi_pool_executor.map(os.getenv, [_FLASHINFER_MANAGED_ENV] * 2))
+
+    assert managed == ["1", "1"]
+    assert all(workspace is not None and Path(workspace).is_dir() for workspace in workspaces)
+    assert len(set(workspaces)) == 2

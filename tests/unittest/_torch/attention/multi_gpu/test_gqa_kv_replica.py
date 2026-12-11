@@ -13,6 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import os
 import pickle
 import sys
 import traceback
@@ -33,6 +34,9 @@ from tensorrt_llm._torch.attention.backends.fmha.gqa_kv_replica_fused import (
     _plan,
     kv_replica_fused_state,
     kv_replica_fused_supported,
+)
+from tensorrt_llm._torch.attention.backends.fmha.gqa_segmented_decode import (
+    load_trtllm_gen_decode_module,
 )
 from tensorrt_llm._torch.distributed.ll_exchange import TPGroupExchange
 from tensorrt_llm.mapping import Mapping
@@ -181,10 +185,40 @@ def _decode_all(ex, q, kv, tables, seq, lens, q_len, sms, gate, enable_pdl, work
     return outs
 
 
+def _preload_decode_module(rank: int) -> None:
+    """Load FlashInfer's trtllm-gen decode module before entering GPU collectives.
+
+    Per-rank managed workspaces load in parallel; an unmanaged shared workspace
+    loads on rank 0 first so peers do not contend on FlashInfer's 30s artifact
+    download lock. Any load failure is shared across ranks so peers exit cleanly
+    instead of spinning in a subsequent GPU exchange kernel.
+    """
+    isolated = os.environ.get("TRTLLM_FLASHINFER_WORKSPACE_MANAGED") == "1"
+    phases = (True,) if isolated else (rank == 0, rank != 0)
+    for run_now in phases:
+        err: Exception | None = None
+        if run_now:
+            try:
+                load_trtllm_gen_decode_module()
+            except Exception as exc:  # noqa: BLE001
+                err = exc
+        errors = MPI.COMM_WORLD.allgather(
+            None if err is None else f"rank {rank}: {type(err).__name__}: {err}"
+        )
+        if any(errors):
+            if err is not None:
+                raise err
+            raise RuntimeError(
+                "FlashInfer trtllm-gen decode module preload failed on peer rank(s): "
+                + "; ".join(msg for msg in errors if msg is not None)
+            )
+
+
 def _kv_replica(tp):
     rank = tensorrt_llm.mpi_rank()
     torch.cuda.set_device(rank)
     MPI.COMM_WORLD.barrier()
+    _preload_decode_module(rank)
     mapping = Mapping(world_size=tp, tp_size=tp, rank=rank)
     sms = torch.cuda.get_device_properties(rank).multi_processor_count
     max_bytes, max_merge_rows = _kv_replica_exchange_sizes(128, 7, HQ, D)
@@ -192,45 +226,43 @@ def _kv_replica(tp):
     assert ex is not None, "no peer memory for the exchange"
     workspace = torch.zeros(128 << 20, dtype=torch.uint8, device="cuda")
     counter = torch.zeros(128 * 128, dtype=torch.int32, device="cuda")
-    try:
-        plans = set()
-        for lens, q_len in (
-            ([5000, 70, 1300], 7),
-            ([9000, 64, 130, 4100, 70, 12000], 1),
-            # The push channel with the wide (33-64 requests) and two-slot (above 64) plans.
-            ([64 + (i * 97) % 1200 for i in range(40)], 7),
-            ([7 + (i * 131) % 900 for i in range(100)], 7),
-        ):
-            if kv_replica_fused_supported(q_len, tp, HQ, len(lens), sms):
-                plans.add(_plan(len(lens), sms))
-            kv, tables, seq, q, gate = _inputs(lens, q_len, tp, rank)
-            ref = _reference(kv, tables, lens, q, gate, q_len)
-            for enable_pdl in (False, True):
-                args = (q, kv, tables, seq, lens, q_len, sms, gate, enable_pdl, workspace, counter)
-                outs = _decode_all(ex, *args)
-                if "fused_fp8" in outs:
-                    # The merge writing o_proj's E4M3 input: the bytes of the BF16 result's static quant.
-                    # static_quantize_e4m3_per_tensor: FP32(BF16) x (1 / s), round to nearest.
-                    out_scale = torch.tensor([_OUT_SCALE], dtype=torch.float32, device="cuda")
-                    expected_fp8 = (outs["fused"].float() * (1.0 / out_scale)).to(
-                        torch.float8_e4m3fn
-                    )
-                    assert torch.equal(
-                        outs.pop("fused_fp8").view(torch.uint8), expected_fp8.view(torch.uint8)
-                    ), (lens, q_len, enable_pdl)
-                if "fused_fresh" in outs:
-                    assert torch.equal(
-                        outs.pop("fused_fresh").view(torch.uint8), outs["fused"].view(torch.uint8)
-                    ), (lens, q_len, enable_pdl)
-                for name, out in outs.items():
-                    # FP8 P / partials: a few percent of the row max per element
-                    err = (out.float() - ref.float()).abs().amax(dim=-1)
-                    scale = ref.float().abs().amax(dim=-1).clamp_min(1e-3)
-                    assert (err / scale).amax().item() < 0.08, (name, lens, q_len, enable_pdl)
-        assert {"lane", "wide", "two"} <= plans, plans
-    finally:
-        MPI.COMM_WORLD.barrier()
-        ex.close()
+    plans = set()
+    for lens, q_len in (
+        ([5000, 70, 1300], 7),
+        ([9000, 64, 130, 4100, 70, 12000], 1),
+        # The push channel with the wide (33-64 requests) and two-slot (above 64) plans.
+        ([64 + (i * 97) % 1200 for i in range(40)], 7),
+        ([7 + (i * 131) % 900 for i in range(100)], 7),
+    ):
+        if kv_replica_fused_supported(q_len, tp, HQ, len(lens), sms):
+            plans.add(_plan(len(lens), sms))
+        kv, tables, seq, q, gate = _inputs(lens, q_len, tp, rank)
+        ref = _reference(kv, tables, lens, q, gate, q_len)
+        for enable_pdl in (False, True):
+            args = (q, kv, tables, seq, lens, q_len, sms, gate, enable_pdl, workspace, counter)
+            outs = _decode_all(ex, *args)
+            if "fused_fp8" in outs:
+                # The merge writing o_proj's E4M3 input: the bytes of the BF16 result's static quant.
+                # static_quantize_e4m3_per_tensor: FP32(BF16) x (1 / s), round to nearest.
+                out_scale = torch.tensor([_OUT_SCALE], dtype=torch.float32, device="cuda")
+                expected_fp8 = (outs["fused"].float() * (1.0 / out_scale)).to(
+                    torch.float8_e4m3fn
+                )
+                assert torch.equal(
+                    outs.pop("fused_fp8").view(torch.uint8), expected_fp8.view(torch.uint8)
+                ), (lens, q_len, enable_pdl)
+            if "fused_fresh" in outs:
+                assert torch.equal(
+                    outs.pop("fused_fresh").view(torch.uint8), outs["fused"].view(torch.uint8)
+                ), (lens, q_len, enable_pdl)
+            for name, out in outs.items():
+                # FP8 P / partials: a few percent of the row max per element
+                err = (out.float() - ref.float()).abs().amax(dim=-1)
+                scale = ref.float().abs().amax(dim=-1).clamp_min(1e-3)
+                assert (err / scale).amax().item() < 0.08, (name, lens, q_len, enable_pdl)
+    assert {"lane", "wide", "two"} <= plans, plans
+    MPI.COMM_WORLD.barrier()
+    ex.close()
 
 
 def _worker(tp):
