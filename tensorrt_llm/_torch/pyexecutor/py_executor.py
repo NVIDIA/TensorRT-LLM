@@ -10187,8 +10187,11 @@ class PyExecutor:
                             scheduled_batch)
 
                 if defer_kv_close:
-                    # Closes left by the previous iteration's terminations.
-                    self.kv_cache_manager.flush_deferred_closes()
+                    # Closes left by the previous iteration's terminations,
+                    # after the scheduler ran: the pass that frees their KV
+                    # must not leave a request it may fit waiting in a pace.
+                    if self.kv_cache_manager.flush_deferred_closes():
+                        self.disagg.note_kv_released()
 
                 # Staged responses go out now, so the response threads work
                 # while this thread waits on the sampler event below.

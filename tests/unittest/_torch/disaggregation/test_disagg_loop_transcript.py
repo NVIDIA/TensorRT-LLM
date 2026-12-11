@@ -336,6 +336,35 @@ def test_executor_loop_overlap_flushes_deferred_closes_on_a_retried_iteration(mo
     assert calls == [("enable_deferred_close", True)] + retried_pass + _SHUTDOWN_PASS
 
 
+def test_a_deferred_close_after_the_scheduler_marks_its_freed_kv(monkeypatch) -> None:
+    """The closes the overlap loop flushes after its scheduler ran free KV that the scheduler
+    could not use, so the loop marks that release when the flush closed any: the pass then does not
+    pace past a request that KV may fit. Fail-before: no flush marked its release."""
+    calls = []
+    executor = _deferred_close_executor(monkeypatch, calls)
+
+    def flush() -> bool:
+        calls.append(("flush_deferred_closes",))
+        return True  # a close was pending
+
+    executor.kv_cache_manager.flush_deferred_closes = flush
+
+    PyExecutor._executor_loop_overlap(executor)
+
+    idle_pass = _SCHEDULE_HEAD + [
+        ("flush_deferred_closes",),
+        ("note_kv_released",),
+        ("start_deferred_gen_receives", "wait_all=False"),
+        ("flush_pending_transfer_responses",),
+        ("flush_deferred_closes",),
+        ("handle_timeouts_synced",),
+        ("check_transfer_timeouts", "only_with_context_sends=True"),
+        ("flush_deferred_closes",),
+        ("pace_idle",),
+    ]
+    assert calls == [("enable_deferred_close", True)] + idle_pass + _SHUTDOWN_PASS
+
+
 @pytest.mark.parametrize("defer", [False, True], ids=["release_now", "defer_release"])
 def test_kv_pool_rebalance_flushes_deferred_closes_before_adjust(defer: bool) -> None:
     """adjust() moves pages, so a deferred close must not hold any: the rebalance closes them before it suspends
