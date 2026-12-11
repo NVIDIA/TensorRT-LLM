@@ -3,7 +3,7 @@
 
 # Low-level switching and policy observer example
 
-The proposed [grouped fleet configuration](fleet.yaml) declares profiles and per-replica resource counts. See the [fleet design](../../../docs/source/features/warm-worker-switching.md) for the single-supervisor launch and switch semantics.
+The proposed [grouped fleet configuration](fleet.yaml) declares each group’s node and GPU allocation, profiles, and replica counts. See the [fleet design](../../../docs/source/features/warm-worker-switching.md) for the single-supervisor launch and switch semantics.
 
 This lower-level example supplies an explicitly calibrated placement to exercise the transaction and policy observer interfaces. It runs two generation jobs on the same allocation. It uses one GPU to show the launch order and file formats. A DEP16 deployment lists all sixteen physical UUIDs under one template. Its alternate profile lists four TEP4 templates, each covering four of those UUIDs. Each template needs its own endpoint, MPI job and calibrated memory budgets. The context base and at least one additional generation worker stay on separate, permanently routed GPUs.
 

@@ -4,19 +4,16 @@
 # Proposed fleet configuration for one eight-GPU switching group.
 instances:
   - name: elastic
+    node_num: 2
+    gpu_per_node: 4
+    gpu_num: 8
     primary: prefill
     group:
       - name: prefill
         role: context
         replicas: 1
-        nodes_num: 2
-        gpu_num: 8
-        gpu_per_node: 4
         config: ./prefill-tep8.yaml
       - name: decode
         role: generation
         replicas: 2
-        nodes_num: 1
-        gpu_num: 4
-        gpu_per_node: 4
         config: ./decode-tep4.yaml

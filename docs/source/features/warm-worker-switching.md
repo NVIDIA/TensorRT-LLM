@@ -10,25 +10,22 @@ One supervisor manages the full list of groups in [fleet.yaml](../../../examples
 ```yaml
 instances:
   - name: elastic
+    node_num: 2
+    gpu_per_node: 4
+    gpu_num: 8
     primary: prefill
     group:
       - name: prefill
         role: context
         replicas: 1
-        nodes_num: 2
-        gpu_num: 8
-        gpu_per_node: 4
         config: ./prefill-tep8.yaml
       - name: decode
         role: generation
         replicas: 2
-        nodes_num: 1
-        gpu_num: 4
-        gpu_per_node: 4
         config: ./decode-tep4.yaml
 ```
 
-Each resource count applies to **one replica**. The prefill profile runs one eight-rank job across two nodes with four GPUs each. The decode profile runs two independent four-rank jobs, each on one node. Both profiles cover the same eight GPUs. A switch affects every replica of the selected profile. Other groups keep their own allocations and routes.
+The group reserves two nodes with four GPUs each, for eight GPUs total. Each profile must cover that allocation: its replica count times the GPUs required by its worker configuration must equal the group’s `gpu_num`. The prefill profile runs one eight-rank job across two nodes with four GPUs each. The decode profile runs two independent four-rank jobs, each on one node. Both profiles cover the same eight GPUs. A switch affects every replica of the selected profile. Other groups keep their own allocations and routes.
 
 The supervisor chooses the hosts, GPU IDs, and worker endpoints within the scheduler allocation, retains the assignments, and reports them to the coordinator. A worker config path resolves relative to the fleet file. The two decode replicas use the same ordinary [decode worker config](../../../examples/disaggregated/standby/decode-tep4.yaml). The [prefill worker config](../../../examples/disaggregated/standby/prefill-tep8.yaml) sets the parallelism for its eight ranks. Replace the example etcd endpoint and disk path for your deployment.
 
