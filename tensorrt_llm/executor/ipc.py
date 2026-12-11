@@ -47,6 +47,10 @@ SERVE_ENGINE_CHANNEL_TAGS = frozenset((1, 2, 3, 4, 5, 6))
 SERVE_ENGINE_MIN_FRAME_SIZE = 38
 
 
+class HmacVerificationError(RuntimeError):
+    """Raised when an incoming ZeroMqQueue frame fails HMAC authentication."""
+
+
 class RawServeEngineFrame(NamedTuple):
     """An authenticated serve_engine.v1 frame returned by ZeroMqQueue.get() unparsed."""
     data: bytes
@@ -513,13 +517,15 @@ class ZeroMqQueue:
             if raw is not None:
                 return raw
         if self.use_hmac_encryption:
+            if len(data) < 32:
+                raise HmacVerificationError("HMAC verification failed")
             # Split data and HMAC
             message_data = data[:-32]
             actual_hmac = data[-32:]
 
             # Verify HMAC
             if not self._verify_hmac(message_data, actual_hmac):
-                raise RuntimeError("HMAC verification failed")
+                raise HmacVerificationError("HMAC verification failed")
 
             return pickle.loads(message_data)  # nosec B301
         else:

@@ -11832,6 +11832,35 @@
           }
         }
       }
+    },
+    {
+      "if": {
+        "properties": {
+          "offload_generation_frontend": {
+            "const": true
+          }
+        },
+        "required": [
+          "offload_generation_frontend"
+        ]
+      },
+      "then": {
+        "properties": {
+          "disagg_cluster": {
+            "type": "null"
+          },
+          "disagg_coordinator_url": {
+            "type": "null"
+          },
+          "internal_request_auth_key": {
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "internal_request_auth_key"
+        ]
+      }
     }
   ],
   "description": "Static YAML checks only; runtime validation remains authoritative.",
@@ -13043,6 +13072,28 @@
       "$ref": "#/$defs/Nvfp4GemmConfig",
       "description": "NVFP4 GEMM backend config.",
       "status": "beta"
+    },
+    "offload_generation_frontend": {
+      "default": false,
+      "title": "Offload Generation Frontend",
+      "type": "boolean"
+    },
+    "offload_generation_frontend_bind_interface": {
+      "anyOf": [
+        {
+          "minLength": 1,
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "offload_generation_frontend_port": {
+      "default": 18677,
+      "maximum": 65535,
+      "minimum": 1,
+      "type": "integer"
     },
     "orchestrator_type": {
       "anyOf": [

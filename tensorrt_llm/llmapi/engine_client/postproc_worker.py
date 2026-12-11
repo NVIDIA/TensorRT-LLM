@@ -1,6 +1,9 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 import asyncio
+import json
+import os
+import signal
 import traceback
 from collections import OrderedDict
 from dataclasses import dataclass
@@ -8,10 +11,17 @@ from typing import (TYPE_CHECKING, Any, Callable, List, NamedTuple, Optional,
                     Union)
 
 import zmq
+import zmq.asyncio
 
 from ..._utils import nvtx_range_debug
 from ...bindings import executor as tllm
-from ...executor.ipc import ZeroMqQueue
+from ...executor.direct_postproc import (FRAME_DIRECT_RESPONSES,
+                                         assert_non_wildcard_tcp_endpoint,
+                                         decode_reg_fp_dp, decode_response_item,
+                                         unpack_direct_frame,
+                                         wrap_direct_postproc_response,
+                                         write_private_text)
+from ...executor.ipc import HmacVerificationError, ZeroMqQueue
 from ...executor.request import PostprocArgs, PostprocParams
 from ...executor.utils import (ErrorResponse, PostprocWorkerConfig,
                                bucket_responses_by_frontend, is_llm_response)
@@ -207,11 +217,22 @@ class PostprocProcessor:
             logger.error(f"Postprocessing error for client {client_id}: {e}\n"
                          f"{traceback.format_exc()}")
             self.end_record(client_id, "postprocessing_error")
+            raw_res = inp.rsp.result if is_llm_response(inp.rsp) else None
+            non_final = raw_res is not None and not getattr(
+                raw_res, "is_final", True)
             return ErrorResponse(
                 client_id=client_id,
                 error_msg=f"Postprocessing error: {e}",
                 request_id=getattr(inp.rsp, 'request_id', -1),
+                should_abort=non_final,
             )
+
+
+def _fast_pp_input(rsp, sp=None, pp=None, dp=None, streaming=None):
+    inp = PostprocWorker.Input.__new__(PostprocWorker.Input)
+    inp.rsp, inp.sampling_params, inp.postproc_params = rsp, sp, pp
+    inp.disaggregated_params, inp.streaming = dp, streaming
+    return inp
 
 
 class PostprocWorker(PostprocProcessor):
@@ -287,6 +308,8 @@ class PostprocWorker(PostprocProcessor):
         context_logits: Any = None
 
     _MAX_LOCALLY_FINISHED_CLIENT_IDS = 1024
+    _MAX_PENDING_DIRECT_JOINS = 65536
+    _MAX_PENDING_CHUNKS_PER_CLIENT = 1024
 
     def __init__(
         self,
@@ -296,6 +319,10 @@ class PostprocWorker(PostprocProcessor):
         record_creator: Callable[
             ["PostprocWorker.Input", Optional[TransformersTokenizer]], Any],
         post_processor_hook: Optional[str] = None,
+        direct_pull_hmac: Optional[bytes] = None,
+        direct_bind_ip: Optional[str] = None,
+        direct_port_file: Optional[str] = None,
+        meta_ipc_addr: Optional[tuple[str, Optional[bytes]]] = None,
     ):
         super().__init__(tokenizer_dir, record_creator, post_processor_hook)
         self._locally_finished_client_ids: OrderedDict[int,
@@ -313,6 +340,39 @@ class PostprocWorker(PostprocProcessor):
             for i, addr in enumerate(push_pipe_addrs)
         ]
         self._to_stop = asyncio.Event()
+        self._direct_pull_ctx = self._direct_pull_sock = None
+        self._direct_pull_hmac = self._direct_pull_endpoint = None
+        self._meta_pull_pipe: Optional[ZeroMqQueue] = None
+        self._pre_reg_fp: OrderedDict[int, tuple] = OrderedDict()
+        self._pending_direct: OrderedDict[int, list] = OrderedDict()
+        self._direct_errored_cids: OrderedDict[int, bool] = OrderedDict()
+        self._direct_return_perf_metrics: set[int] = set()
+        if direct_pull_hmac is not None and meta_ipc_addr is not None:
+            if not direct_bind_ip:
+                raise ValueError("direct_bind_ip must be a non-wildcard IPv4")
+            ep = f"tcp://{direct_bind_ip}:*"
+            assert_non_wildcard_tcp_endpoint(ep)
+            try:
+                self._direct_pull_ctx = zmq.asyncio.Context()
+                self._direct_pull_sock = self._direct_pull_ctx.socket(zmq.PULL)
+                self._direct_pull_sock.setsockopt(zmq.RCVHWM, 4096)
+                self._direct_pull_sock.bind(ep)
+                self._direct_pull_endpoint = (
+                    self._direct_pull_sock.getsockopt_string(zmq.LAST_ENDPOINT))
+                self._direct_pull_hmac = direct_pull_hmac
+                self._meta_pull_pipe = ZeroMqQueue(
+                    address=meta_ipc_addr,
+                    is_async=True,
+                    is_server=True,
+                    socket_type=zmq.PULL,
+                    name="postprocess_meta_pull_pipe")
+                if direct_port_file:
+                    write_private_text(
+                        direct_port_file,
+                        self._direct_pull_endpoint.rsplit(":", 1)[1])
+            except Exception:
+                self._close_direct_pipes()
+                raise
 
     @staticmethod
     def default_record_creator(
@@ -333,23 +393,64 @@ class PostprocWorker(PostprocProcessor):
         return PostprocProcessor._handle_record(self, input,
                                                 input.rsp.client_id, None)
 
+    def _close_direct_pipes(self) -> None:
+        if self._direct_pull_sock is not None:
+            self._direct_pull_sock.setsockopt(zmq.LINGER, 0)
+            self._direct_pull_sock.close()
+            self._direct_pull_sock = None
+        if self._direct_pull_ctx is not None:
+            self._direct_pull_ctx.term()
+            self._direct_pull_ctx = None
+        if self._meta_pull_pipe is not None:
+            if self._meta_pull_pipe.socket is not None:
+                self._meta_pull_pipe.socket.setsockopt(zmq.LINGER, 0)
+            self._meta_pull_pipe.close()
+            self._meta_pull_pipe = None
+
+    def _cleanup_direct_client(self,
+                               client_id: int,
+                               *,
+                               mark_errored: bool = False,
+                               mark_locally_finished: bool = False) -> None:
+        self._pre_reg_fp.pop(client_id, None)
+        self._pending_direct.pop(client_id, None)
+        self._direct_return_perf_metrics.discard(client_id)
+        if mark_errored:
+            self._direct_errored_cids[client_id] = True
+            self._direct_errored_cids.move_to_end(client_id)
+            while len(self._direct_errored_cids
+                      ) > self._MAX_LOCALLY_FINISHED_CLIENT_IDS:
+                self._direct_errored_cids.popitem(last=False)
+        if mark_locally_finished:
+            lf = self.__dict__.setdefault("_locally_finished_client_ids",
+                                          OrderedDict())
+            lf[client_id] = None
+            lf.move_to_end(client_id)
+            while len(lf) > self._MAX_LOCALLY_FINISHED_CLIENT_IDS:
+                lf.popitem(last=False)
+
     async def _batched_put(self):
         ''' Batched IPC send. '''
-        async for batch in self._mainloop():
-            if batch is None:
-                # notify the dispatch_result coroutine in every frontend to
-                # quit
-                for pipe in self._push_pipes:
-                    await pipe.put_async(None)
-                break
-            assert isinstance(batch, list)
-            if len(self._push_pipes) == 1:
-                await self._push_pipes[0].put_async(batch)
-                continue
-            for frontend_id, sub_batch in enumerate(
-                    bucket_responses_by_frontend(batch, len(self._push_pipes))):
-                if sub_batch:
-                    await self._push_pipes[frontend_id].put_async(sub_batch)
+        gen = self._mainloop()
+        try:
+            async for batch in gen:
+                if batch is None:
+                    # notify the dispatch_result coroutine in every frontend to
+                    # quit
+                    for pipe in self._push_pipes:
+                        await pipe.put_async(None)
+                    break
+                assert isinstance(batch, list)
+                if len(self._push_pipes) == 1:
+                    await self._push_pipes[0].put_async(batch)
+                    continue
+                for frontend_id, sub_batch in enumerate(
+                        bucket_responses_by_frontend(batch,
+                                                     len(self._push_pipes))):
+                    if sub_batch:
+                        await self._push_pipes[frontend_id].put_async(sub_batch)
+        finally:
+            await gen.aclose()
 
     async def _mainloop(self):
         ''' The loop for handle_response and keep producing outputs. '''
@@ -378,19 +479,42 @@ class PostprocWorker(PostprocProcessor):
             if output is None:
                 return
             batch.append(output)
-            if (isinstance(output, PostprocWorker.Output)
-                    and output.is_final and not getattr(
-                        getattr(inp.rsp, "result", None), "is_final", True)):
-                locally_finished[client_id] = None
-                while len(locally_finished
-                          ) > self._MAX_LOCALLY_FINISHED_CLIENT_IDS:
-                    locally_finished.popitem(last=False)
+            if isinstance(output, ErrorResponse):
+                raw_res = (getattr(inp.rsp, "result", None)
+                           if is_llm_response(inp.rsp) else None)
+                non_final = (raw_res is not None
+                             and not getattr(raw_res, "is_final", True))
+                self._cleanup_direct_client(client_id,
+                                            mark_errored=True,
+                                            mark_locally_finished=non_final)
+            elif isinstance(output, PostprocWorker.Output) and output.is_final:
+                self._direct_return_perf_metrics.discard(client_id)
+                if not getattr(getattr(inp.rsp, "result", None), "is_final",
+                               True):
+                    locally_finished[client_id] = None
+                    locally_finished.move_to_end(client_id)
+                    while len(locally_finished
+                              ) > self._MAX_LOCALLY_FINISHED_CLIENT_IDS:
+                        locally_finished.popitem(last=False)
+
+        if self._direct_pull_sock is not None and self._meta_pull_pipe is not None:
+            direct_gen = self._direct_mainloop(handle_single_input)
+            try:
+                async for batch in direct_gen:
+                    yield batch
+            finally:
+                await direct_gen.aclose()
+            return
 
         while not self._to_stop.is_set():
             batch = []
-            inputs: Optional[List[PostprocWorker.Input]
-                             | PostprocWorker.
-                             Input] = await self._pull_pipe.get_async()
+            try:
+                inputs: Optional[List[PostprocWorker.Input]
+                                 | PostprocWorker.
+                                 Input] = await self._pull_pipe.get_async()
+            except HmacVerificationError as exc:
+                logger.warning(f"Dropped invalid postproc frame: {exc}")
+                continue
 
             if not isinstance(inputs, list):
                 inputs = [inputs]
@@ -403,6 +527,250 @@ class PostprocWorker(PostprocProcessor):
                 await handle_single_input(inp, batch)
 
             yield batch
+
+    async def _direct_mainloop(self, handle_input):
+        sock, meta, key = (self._direct_pull_sock, self._meta_pull_pipe,
+                           self._direct_pull_hmac)
+        assert sock is not None and meta is not None and key is not None
+
+        async def _on_rsp(rsp, batch):
+            if isinstance(rsp, ErrorResponse):
+                batch.append(rsp)
+                self.end_record(rsp.client_id, "error")
+                self._cleanup_direct_client(rsp.client_id, mark_errored=True)
+                return
+            cid = rsp.client_id
+            if cid in self._records or cid in self._locally_finished_client_ids:
+                w = wrap_direct_postproc_response(
+                    rsp, None, None, cid in self._direct_return_perf_metrics)
+                await handle_input(_fast_pp_input(w), batch)
+                if isinstance(w, ErrorResponse):
+                    non_final = not getattr(getattr(rsp, "result", None),
+                                            "is_final", True)
+                    self._cleanup_direct_client(cid,
+                                                mark_errored=True,
+                                                mark_locally_finished=non_final)
+            elif (fp := self._pre_reg_fp.pop(cid, None)) is not None:
+                sp, pp, dp, st, pids = fp
+                pm = bool(getattr(sp, "return_perf_metrics", False))
+                if pm:
+                    self._direct_return_perf_metrics.add(cid)
+                w = wrap_direct_postproc_response(rsp, sp, pids, pm)
+                if isinstance(w, ErrorResponse):
+                    await handle_input(_fast_pp_input(w), batch)
+                    non_final = not getattr(getattr(rsp, "result", None),
+                                            "is_final", True)
+                    self._cleanup_direct_client(cid,
+                                                mark_errored=True,
+                                                mark_locally_finished=non_final)
+                else:
+                    await handle_input(_fast_pp_input(w, sp, pp, dp, st), batch)
+            else:
+                pend_list = self._pending_direct.setdefault(cid, [])
+                if len(pend_list) >= self._MAX_PENDING_CHUNKS_PER_CLIENT:
+                    logger.error(
+                        f"PostprocWorker pending direct chunk cap "
+                        f"({self._MAX_PENDING_CHUNKS_PER_CLIENT}) exceeded for "
+                        f"unmatched client {cid}; aborting request")
+                    batch.append(
+                        ErrorResponse(
+                            cid,
+                            "PostprocWorker pending direct chunk capacity exceeded",
+                            getattr(rsp, "request_id", -1),
+                            should_abort=True,
+                        ))
+                    self._cleanup_direct_client(cid,
+                                                mark_errored=True,
+                                                mark_locally_finished=True)
+                    return
+                pend_list.append(rsp)
+                self._pending_direct.move_to_end(cid)
+                while len(
+                        self._pending_direct) > self._MAX_PENDING_DIRECT_JOINS:
+                    evicted_cid, evicted_rsps = self._pending_direct.popitem(
+                        last=False)
+                    evicted_rid = (getattr(evicted_rsps[0], "request_id", -1)
+                                   if evicted_rsps else -1)
+                    logger.error(
+                        f"PostprocWorker pending direct response cap "
+                        f"({self._MAX_PENDING_DIRECT_JOINS}) exceeded; "
+                        f"aborting oldest unmatched client {evicted_cid}")
+                    batch.append(
+                        ErrorResponse(
+                            evicted_cid,
+                            "PostprocWorker pending direct join capacity exceeded",
+                            evicted_rid,
+                            should_abort=True,
+                        ))
+                    self._cleanup_direct_client(evicted_cid,
+                                                mark_errored=True,
+                                                mark_locally_finished=True)
+
+        async def _on_meta(m_in, batch):
+            for it in (m_in if isinstance(m_in, list) else [m_in]):
+                if type(it) is not tuple or not it or it[0] != "REG_FP":
+                    continue
+                _, cid, sp, pp, dp, st = it[:6]
+                if self._direct_errored_cids.pop(cid, False):
+                    self._pending_direct.pop(cid, None)
+                    continue
+                dp, pids = decode_reg_fp_dp(dp), it[6] if len(it) > 6 else None
+                if not (pend := self._pending_direct.pop(cid, None)):
+                    self._pre_reg_fp[cid] = (sp, pp, dp, st, pids)
+                    self._pre_reg_fp.move_to_end(cid)
+                    while len(
+                            self._pre_reg_fp) > self._MAX_PENDING_DIRECT_JOINS:
+                        evicted_cid, _ = self._pre_reg_fp.popitem(last=False)
+                        logger.error(
+                            f"PostprocWorker pre-registered metadata cap "
+                            f"({self._MAX_PENDING_DIRECT_JOINS}) exceeded; "
+                            f"aborting oldest unmatched client {evicted_cid}")
+                        batch.append(
+                            ErrorResponse(
+                                evicted_cid,
+                                "PostprocWorker pending metadata capacity exceeded",
+                                -1,
+                                should_abort=True,
+                            ))
+                        self._cleanup_direct_client(evicted_cid,
+                                                    mark_errored=True,
+                                                    mark_locally_finished=True)
+                    continue
+                pm = bool(getattr(sp, "return_perf_metrics", False))
+                if pm:
+                    self._direct_return_perf_metrics.add(cid)
+                for i, rsp in enumerate(pend):
+                    f = i == 0 and cid not in self._records
+                    w = wrap_direct_postproc_response(rsp, sp if f else None,
+                                                      pids if f else None, pm)
+                    if isinstance(w, ErrorResponse):
+                        await handle_input(_fast_pp_input(w), batch)
+                        non_final = not getattr(getattr(rsp, "result", None),
+                                                "is_final", True)
+                        self._cleanup_direct_client(
+                            cid,
+                            mark_errored=True,
+                            mark_locally_finished=non_final)
+                        break
+                    inp = (_fast_pp_input(w, sp, pp, dp, st)
+                           if f else _fast_pp_input(w))
+                    await handle_input(inp, batch)
+
+        async def _dispatch_direct(raw, batch):
+            try:
+                ft, body = unpack_direct_frame(raw, key)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning(f"Dropped invalid direct frame: {exc}")
+                return
+            if ft != FRAME_DIRECT_RESPONSES or not isinstance(body, list):
+                return
+            for enc in body:
+                try:
+                    rsp = decode_response_item(enc)[1]
+                except Exception as exc:
+                    logger.warning(f"Dropped invalid direct item: {exc}")
+                    continue
+                try:
+                    await _on_rsp(rsp, batch)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    logger.warning(
+                        f"Failed handling direct response item: {exc}")
+
+        t_leg = asyncio.create_task(self._pull_pipe.get_async())
+        t_meta = asyncio.create_task(meta.get_async())
+        t_dir: asyncio.Future[Any] = asyncio.ensure_future(sock.recv())
+        try:
+            while not self._to_stop.is_set():
+                done, _ = await asyncio.wait(
+                    {t_leg, t_meta, t_dir}, return_when=asyncio.FIRST_COMPLETED)
+                batch = []
+                if t_meta in done:
+                    try:
+                        await _on_meta(t_meta.result(), batch)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        logger.warning(f"Dropped invalid meta frame: {exc}")
+                    for _ in range(63):
+                        if meta.socket is None:
+                            break
+                        try:
+                            raw_m = zmq.Socket.recv(meta.socket,
+                                                    flags=zmq.NOBLOCK)
+                        except zmq.Again:
+                            break
+                        except Exception as exc:
+                            logger.warning(
+                                f"Meta socket non-blocking recv error: {exc}")
+                            break
+                        try:
+                            await _on_meta(meta._parse_data(raw_m), batch)
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception as exc:
+                            logger.warning(f"Dropped invalid meta frame: {exc}")
+                    t_meta = asyncio.create_task(meta.get_async())
+                if t_dir in done:
+                    try:
+                        first_raw = t_dir.result()
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        logger.warning(
+                            f"Direct socket recv error (dropping): {exc}")
+                    else:
+                        await _dispatch_direct(first_raw, batch)
+                        for _ in range(63):
+                            try:
+                                extra_raw = zmq.Socket.recv(sock,
+                                                            flags=zmq.NOBLOCK)
+                            except zmq.Again:
+                                break
+                            except Exception as exc:
+                                logger.warning(
+                                    f"Direct socket non-blocking recv error: {exc}"
+                                )
+                                break
+                            await _dispatch_direct(extra_raw, batch)
+                    t_dir = asyncio.ensure_future(sock.recv())
+                if t_leg in done:
+                    try:
+                        l_in = t_leg.result()
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        logger.warning(f"Dropped invalid legacy frame: {exc}")
+                        l_in = []
+                    saw_stop = False
+                    for inp in (l_in if isinstance(l_in, list) else [l_in]):
+                        if inp is None:
+                            saw_stop = True
+                            self._to_stop.set()
+                            if batch:
+                                yield batch
+                            yield None
+                            break
+                        await handle_input(inp, batch)
+                    if saw_stop:
+                        return
+                    t_leg = asyncio.create_task(self._pull_pipe.get_async())
+                if batch and not self._to_stop.is_set():
+                    yield batch
+        finally:
+            pending_tasks = []
+            for t in (t_leg, t_meta, t_dir):
+                if not t.done():
+                    t.cancel()
+                    pending_tasks.append(t)
+                elif not t.cancelled():
+                    t.exception()
+            if pending_tasks:
+                await asyncio.gather(*pending_tasks, return_exceptions=True)
+            self._close_direct_pipes()
 
     def start(self):
         ''' Start the workflow in the current thread. '''
@@ -429,4 +797,35 @@ def postproc_worker_main(feedin_ipc_addr: tuple[str, Optional[bytes]],
                             tokenizer_dir=tokenizer_dir,
                             record_creator=record_creator,
                             post_processor_hook=post_processor_hook)
+    worker.start()
+
+
+def _run_offnode_postproc_worker() -> None:
+    """Entrypoint for an offloaded PostprocWorker spawned on the coordinator node."""
+    if ppid_raw := os.environ.pop("TLLM_OFFLOAD_PARENT_PID", None):
+        from ...executor.direct_postproc import arm_parent_death_signal
+        arm_parent_death_signal(int(ppid_raw))
+    if not (spec_raw := os.environ.pop("TLLM_OFFNODE_PPW_SPEC", None)):
+        raise RuntimeError("TLLM_OFFNODE_PPW_SPEC is required")
+    spec = json.loads(spec_raw)
+    signal.signal(signal.SIGTERM, lambda *_: os._exit(0))
+    d_hmac = bytes.fromhex(
+        spec["direct_pull_hmac"]) if spec.get("direct_pull_hmac") else None
+    m_hmac = bytes.fromhex(
+        spec["meta_hmac"]) if spec.get("meta_hmac") else d_hmac
+    worker = PostprocWorker(
+        (spec["feedin_addr"], bytes.fromhex(spec["feedin_hmac"])),
+        [(a, bytes.fromhex(k)) for a, k in spec["feedout_addrs"]],
+        tokenizer_dir=spec["tokenizer_dir"],
+        record_creator=PostprocWorker.default_record_creator,
+        post_processor_hook=spec.get("post_processor_hook"),
+        direct_pull_hmac=d_hmac,
+        direct_bind_ip=spec.get("direct_bind_ip"),
+        direct_port_file=spec.get("direct_port_file"),
+        meta_ipc_addr=(spec["meta_ipc_addr"],
+                       m_hmac) if spec.get("meta_ipc_addr") else None,
+    )
+    if ready_fd := os.environ.pop("TLLM_PPW_READY_FD", None):
+        os.write(int(ready_fd), b"R")
+        os.close(int(ready_fd))
     worker.start()

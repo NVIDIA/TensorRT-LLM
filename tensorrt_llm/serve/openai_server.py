@@ -947,10 +947,15 @@ class OpenAIServer(_VideoRoutesMixin):
             TokenizationOwners] = start_tokenization_owners(
                 multi_frontend_serving,
                 getattr(generator, "input_processor", None))
+        offload_clock_dir = os.environ.get("TLLM_OFFLOAD_CLOCK_DIR")
+        self._is_offload_attached_frontend = bool(
+            offload_clock_dir and os.environ.get("TLLM_EXECUTOR_FRONTEND_ID"))
         self._shared_clock_offset: Optional[SharedClockOffset] = (
             SharedClockOffset(
                 os.path.dirname(multi_frontend_serving.launcher_uds))
-            if multi_frontend_serving is not None else None)
+            if multi_frontend_serving is not None else
+            (SharedClockOffset(offload_clock_dir)
+             if offload_clock_dir else None))
         self._clock_offset_task: Optional[asyncio.Task] = None
         # Idle observations and failed transfers can arrive without a successful request.
         self._iteration_stats_poll_interval = 1.0
@@ -1012,6 +1017,16 @@ class OpenAIServer(_VideoRoutesMixin):
                     logger.info(
                         "Attached frontend: forwarding launcher-owned routes "
                         f"to {self._multi_frontend.launcher_uds}")
+                elif self._is_offload_attached_frontend:
+                    if self._shared_clock_offset is not None:
+                        self._clock_offset_task = asyncio.create_task(
+                            follow_clock_offset(
+                                self._shared_clock_offset,
+                                self._apply_shared_clock_offset))
+                    logger.info(
+                        "Offloaded attached frontend: skipping duplicate "
+                        "iteration-stats collector and following shared clock offset"
+                    )
                 elif self.metrics_collector and getattr(
                         self.generator.args, "enable_iter_perf_stats", True):
                     # The background loop becomes the sole consumer of the
@@ -2278,6 +2293,10 @@ class OpenAIServer(_VideoRoutesMixin):
         return JSONResponse(content=model_list.model_dump())
 
     async def get_iteration_stats(self) -> JSONResponse:
+        if getattr(self, "_is_offload_attached_frontend", False):
+            # The remote GEN launcher is the sole owner of the destructive
+            # Rank-0 stats queue; avoid draining it from offloaded frontends.
+            return JSONResponse(content=[])
         # Visual-gen deployments use a separate iteration-stats producer
         # (see ``DiffusionRemoteClient._iter_stats``).  The LLM PyExecutor
         # stats queue is empty in visual-gen mode, so route /metrics to the
@@ -2364,6 +2383,12 @@ class OpenAIServer(_VideoRoutesMixin):
 
     async def set_steady_clock_offset(
             self, offset: Annotated[float, Body(embed=True)]) -> Response:
+        if getattr(self, "_is_offload_attached_frontend", False):
+            # Offloaded frontends run on the coordinator host, so a loopback
+            # probe yields ~0s rather than the remote GEN node's clock offset.
+            # OffloadGenFrontendManager syncs the real GEN launcher offset into
+            # SharedClockOffset; do not overwrite it with the loopback estimate.
+            return Response(status_code=200)
         self._adjusted_steady_clock.set_reference_offset(offset)
         logger.info(
             f"The steady clock offset between local and disagg server: {offset} second"

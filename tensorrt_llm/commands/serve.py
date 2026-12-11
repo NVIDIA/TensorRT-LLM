@@ -683,7 +683,10 @@ def launch_server(
         enable_runtime_control_endpoints: bool = False,
         runtime_control_api_key: Optional[str] = None,
         enable_checkpoint_mode: bool = False,
-        enable_prompt_embeds: bool = False) -> None:
+        enable_prompt_embeds: bool = False,
+        offload_frontend_dir: Optional[str] = None,
+        offload_bind_interface: Optional[str] = None,
+        offload_disagg_launch: Optional[dict[str, Any]] = None) -> None:
 
     # Model validation normalizes graph settings; keep those changes local to
     # this launch as well as edits to the outer mapping.
@@ -793,6 +796,27 @@ def launch_server(
               as llm_args):
             if backend == 'pytorch':
                 llm_args.pop("build_config", None)
+                if offload_frontend_dir is not None and multi_frontend.is_launcher:
+                    from tensorrt_llm.serve._offload_frontend import \
+                        prepare_offload_dir
+                    if not internal_disagg_auth_key:
+                        raise click.BadParameter(
+                            "offload_generation_frontend requires internal_request_auth_key"
+                        )
+                    prepare_offload_dir(offload_frontend_dir)
+                    llm_args["_offload_frontend_config"] = {
+                        "dir":
+                        offload_frontend_dir,
+                        "auth_key":
+                        internal_disagg_auth_key,
+                        "bind_host":
+                        host,
+                        "bind_interface":
+                        offload_bind_interface,
+                        "deployment_id":
+                        os.environ.get(
+                            DisaggLauncherEnvs.TLLM_DISAGG_DEPLOYMENT_ID),
+                    }
                 llm = PyTorchLLM(**llm_args)
             else:
                 raise click.BadParameter(
@@ -809,8 +833,23 @@ def launch_server(
             if affinity_socket is not None:
                 sockets.append(affinity_socket)
             launcher_uds_sock = None
+            offload_attach_path = None
             try:
-                if multi_frontend.is_launcher:
+                if multi_frontend.is_launcher and offload_frontend_dir is not None:
+                    from tensorrt_llm.serve._offload_frontend import \
+                        publish_offload_attach_manifest
+                    assert internal_disagg_auth_key is not None
+                    offload_attach_path = publish_offload_attach_manifest(
+                        offload_frontend_dir,
+                        llm,
+                        multi_frontend.num_frontends,
+                        internal_disagg_auth_key,
+                        offload_disagg_launch,
+                        os.environ.get(
+                            DisaggLauncherEnvs.TLLM_DISAGG_DEPLOYMENT_ID),
+                        launcher_host=host,
+                        launcher_port=port)
+                elif multi_frontend.is_launcher:
                     launcher_uds_sock, launcher_uds_path = _listen_on_launcher_uds(
                         llm)
                     _share_prometheus_multiproc_dir(
@@ -866,6 +905,11 @@ def launch_server(
                 if launcher_uds_sock is not None:
                     # Its file goes with the ipc dir (see _listen_on_launcher_uds).
                     launcher_uds_sock.close()
+                if offload_attach_path is not None:
+                    try:
+                        os.unlink(offload_attach_path)
+                    except OSError:
+                        pass
 
 
 def launch_mm_encoder_server(
@@ -2944,13 +2988,27 @@ def disaggregated(
         config_file,
         telemetry=telemetry,
     )
+    from tensorrt_llm.serve._offload_frontend import (
+        maybe_rewrite_offloaded_gen_urls, run_with_offload_watch,
+        start_offload_gen_managers)
     disagg_cfg = parse_disagg_config_file(config_file)
+    maybe_rewrite_offloaded_gen_urls(disagg_cfg)
     if schedule_style:
         disagg_cfg.schedule_style = schedule_style
 
-    # Generate a shared deployment ID for all workers in this disagg deployment.
-    # Inherited by child processes via env var; used for deduplication at query time.
-    os.environ[DisaggLauncherEnvs.TLLM_DISAGG_DEPLOYMENT_ID] = uuid.uuid4().hex
+    # Preserve a non-empty cluster-wide deployment ID only when offload is
+    # enabled so multi-node manifests match; default-off launches always stamp
+    # a fresh UUID (matching upstream behavior even if an empty env var exists).
+    inherited_deployment_id = (os.environ.get(
+        DisaggLauncherEnvs.TLLM_DISAGG_DEPLOYMENT_ID) or None)
+    shared_offload_deployment_id = (inherited_deployment_id if getattr(
+        disagg_cfg, "offload_generation_frontend", False) else None)
+    if shared_offload_deployment_id is not None:
+        os.environ[DisaggLauncherEnvs.TLLM_DISAGG_DEPLOYMENT_ID] = (
+            shared_offload_deployment_id)
+    else:
+        os.environ[
+            DisaggLauncherEnvs.TLLM_DISAGG_DEPLOYMENT_ID] = uuid.uuid4().hex
 
     logger.info(f"Reserving disaggregated server address "
                 f"{disagg_cfg.hostname}:{disagg_cfg.port} (pid={os.getpid()})")
@@ -2988,10 +3046,15 @@ def disaggregated(
         # (b) Implicit coordinator in this process (on port-1) + a delegating
         # uvicorn fleet (workers=N) on the public port. See below.
         os.environ[DisaggLauncherEnvs.TLLM_DISAGG_ROLE] = "coordinator"
-        _serve_coordinator_and_fleet(disagg_cfg, config_file,
-                                     metadata_server_config_file,
-                                     metadata_server_cfg, request_timeout,
-                                     server_start_timeout, num_workers)
+        _serve_coordinator_and_fleet(
+            disagg_cfg,
+            config_file,
+            metadata_server_config_file,
+            metadata_server_cfg,
+            request_timeout,
+            server_start_timeout,
+            num_workers,
+            offload_deployment_id=shared_offload_deployment_id)
         return
 
     # (c) num_workers==1, no external coordinator: a single disagg server with an
@@ -3032,7 +3095,16 @@ def disaggregated(
             gc.disable()
 
         set_lifecycle_phase("serving")
-        uvloop.run(server(disagg_cfg.hostname, disagg_cfg.port, sockets=[s]))
+        offload_mgrs = start_offload_gen_managers(disagg_cfg, config_file,
+                                                  shared_offload_deployment_id)
+        try:
+            coro = server(disagg_cfg.hostname, disagg_cfg.port, sockets=[s])
+            uvloop.run(
+                run_with_offload_watch(coro, offload_mgrs
+                                       ) if offload_mgrs else coro)
+        finally:
+            for mgr in offload_mgrs:
+                mgr.stop()
 
 
 def _launch_disagg_fleet(disagg_cfg, config_file, metadata_server_config_file,
@@ -3178,10 +3250,14 @@ def _make_coordinator_uds_dir(public_port: int) -> tempfile.TemporaryDirectory:
     return tempfile.TemporaryDirectory(prefix=prefix, dir="/tmp")  # nosec B108
 
 
-def _serve_coordinator_and_fleet(disagg_cfg, config_file,
+def _serve_coordinator_and_fleet(disagg_cfg,
+                                 config_file,
                                  metadata_server_config_file,
-                                 metadata_server_cfg, request_timeout,
-                                 server_start_timeout, num_workers):
+                                 metadata_server_cfg,
+                                 request_timeout,
+                                 server_start_timeout,
+                                 num_workers,
+                                 offload_deployment_id=None):
     """workers>1, no external URL: coordinator server here + a delegating fleet.
 
     This process runs the coordinator server (owns the ctx/gen routers, cluster
@@ -3195,6 +3271,15 @@ def _serve_coordinator_and_fleet(disagg_cfg, config_file,
     coord_port = int(
         os.environ.get(DisaggWorkerEnvs.TLLM_DISAGG_COORDINATOR_PORT,
                        public_port - 1))
+    if getattr(disagg_cfg, "offload_generation_frontend", False):
+        num_gens = sum(1 for sc in disagg_cfg.server_configs
+                       if sc.type != "ctx")
+        base_offload = disagg_cfg.offload_generation_frontend_port
+        offload_ports = range(base_offload, base_offload + num_gens)
+        if coord_port in offload_ports:
+            raise ValueError(
+                f"offload_generation_frontend_port range {list(offload_ports)} "
+                f"collides with effective coordinator port {coord_port}")
     # The fleet is co-located with the implicit coordinator, so route its hot
     # /select,/finish over a Unix domain socket (avoids the TCP loopback stack
     # that dominated per-request latency). Opt-out via the UDS env = "0".
@@ -3202,8 +3287,10 @@ def _serve_coordinator_and_fleet(disagg_cfg, config_file,
                              "1") == "1"
     # Set before the try so that its finally also cleans up after a failed
     # startup.
+    from tensorrt_llm.serve import _offload_frontend as _offload_fe
     coord_socket = None
     fleet = []
+    offload_mgrs: list[_offload_fe.OffloadGenFrontendManager] = []
     # The socket lives in a new directory that only this user can enter; the
     # permissions uvicorn sets on the socket file itself do not widen that.
     coord_uds_dir = _make_coordinator_uds_dir(public_port) if use_uds else None
@@ -3229,6 +3316,8 @@ def _serve_coordinator_and_fleet(disagg_cfg, config_file,
                                           public_host,
                                           coord_port,
                                           policy="ipv4"))
+        offload_mgrs = _offload_fe.start_offload_gen_managers(
+            disagg_cfg, config_file, offload_deployment_id)
 
         # 1. Launch the delegating fleet pointed at the implicit coordinator we start
         #    below (port-1 for TCP; UDS for the hot path). Workers hold
@@ -3272,6 +3361,7 @@ def _serve_coordinator_and_fleet(disagg_cfg, config_file,
 
             async def _monitor_fleet():
                 while True:
+                    _offload_fe.check_offload_managers(offload_mgrs)
                     for i, process in enumerate(fleet):
                         return_code = process.poll()
                         if return_code is not None:
@@ -3288,6 +3378,27 @@ def _serve_coordinator_and_fleet(disagg_cfg, config_file,
             done, pending = await asyncio.wait(
                 (server_task, monitor_task),
                 return_when=asyncio.FIRST_COMPLETED)
+            # If the fleet monitor finished while the coordinator is still
+            # serving, drain public fleet workers BEFORE stopping the
+            # coordinator so in-flight /finish calls can still complete.
+            if server_task in pending and fleet:
+
+                def _drain_fleet() -> None:
+                    for process in fleet:
+                        if process.poll() is None:
+                            process.terminate()
+                    deadline = time.monotonic() + 5.0
+                    for process in fleet:
+                        if process.poll() is None:
+                            try:
+                                process.wait(
+                                    timeout=max(0.0, deadline -
+                                                time.monotonic()))
+                            except subprocess.TimeoutExpired:
+                                process.kill()
+                                process.wait()
+
+                await asyncio.to_thread(_drain_fleet)
             for task in pending:
                 task.cancel()
             await asyncio.gather(*pending, return_exceptions=True)
@@ -3296,11 +3407,24 @@ def _serve_coordinator_and_fleet(disagg_cfg, config_file,
 
         asyncio.run(_serve_and_monitor())
     finally:
-        if coord_socket is not None:
-            coord_socket.close()
+        # Stop public fleet admission first so in-flight requests drain while
+        # offloaded GEN frontends and PostprocWorkers remain available.
         for process in fleet:
             if process.poll() is None:
                 process.terminate()
+        fleet_deadline = time.monotonic() + 5.0
+        for process in fleet:
+            if process.poll() is None:
+                try:
+                    process.wait(timeout=max(0.0, fleet_deadline -
+                                             time.monotonic()))
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
+        for mgr in offload_mgrs:
+            mgr.stop()
+        if coord_socket is not None:
+            coord_socket.close()
         if coord_uds_dir is not None:
             coord_uds_dir.cleanup()
 
@@ -3355,7 +3479,10 @@ def _build_disagg_server_from_env() -> "OpenAIDisaggServer":
         os.environ.get(DisaggWorkerEnvs.TLLM_DISAGG_SERVER_START_TIMEOUT,
                        "180"))
 
+    from tensorrt_llm.serve._offload_frontend import \
+        maybe_rewrite_offloaded_gen_urls
     disagg_cfg = parse_disagg_config_file(config_file)
+    maybe_rewrite_offloaded_gen_urls(disagg_cfg)
     schedule_style = os.environ.get(DisaggWorkerEnvs.TLLM_DISAGG_SCHEDULE_STYLE)
     if schedule_style:
         disagg_cfg.schedule_style = schedule_style
@@ -3730,12 +3857,31 @@ def _launch_disaggregated_server(disagg_config_file: str, llm_args: dict):
     logger.info(
         f"rank {mpi_rank()} for index {instance_idx} launch the disagg server")
 
-    launch_kwargs = {
+    offload_gen = bool(
+        getattr(disagg_config, "offload_generation_frontend", False)
+        and server_cfg.type != "ctx")
+    launch_kwargs: dict[str, Any] = {
         "allow_request_chat_template":
         disagg_config.allow_request_chat_template,
-        # Disagg ctx/gen MPI workers must not enter multi-frontend mode.
-        "multi_frontend_enabled": False,
+        # Disagg ctx/gen MPI workers enter multi-frontend mode only when
+        # offload_generation_frontend is enabled on the generation server.
+        "multi_frontend_enabled": offload_gen,
     }
+    if offload_gen:
+        from tensorrt_llm.serve._offload_frontend import \
+            offload_gen_instance_dir
+        idx_int = int(instance_idx)
+        gen_idx = sum(1 for sc in disagg_config.server_configs[:idx_int]
+                      if sc.type != "ctx")
+        offload_dir = offload_gen_instance_dir(disagg_config_file, gen_idx)
+        os.makedirs(offload_dir, mode=0o700, exist_ok=True)
+        launch_kwargs["offload_frontend_dir"] = offload_dir
+        launch_kwargs["offload_bind_interface"] = (
+            disagg_config.offload_generation_frontend_bind_interface)
+        launch_kwargs["offload_disagg_launch"] = {
+            "disagg_config_file": os.path.abspath(disagg_config_file),
+            "instance_idx": idx_int,
+        }
     internal_disagg_auth_key = getattr(disagg_config,
                                        "internal_request_auth_key", None)
     if internal_disagg_auth_key is not None:

@@ -929,6 +929,13 @@ class GenerationResultBase:
         elif isinstance(response, ErrorResponse):
             self._error_msg = str(response.error_msg)
             self._done = True
+            if getattr(response, "should_abort", False) and not self._aborted:
+                try:
+                    self.abort()
+                except Exception as abort_exc:
+                    logger.debug(
+                        f"Best-effort abort failed after ErrorResponse for "
+                        f"client {response.client_id} (ignored): {abort_exc}")
             if self._background_error_handler is not None and (
                     handler := self._background_error_handler()):
                 handler(response.error_msg)
