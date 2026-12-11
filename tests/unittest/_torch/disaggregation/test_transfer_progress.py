@@ -405,10 +405,11 @@ def test_stop_ends_the_thread_after_the_fences_queued_before_and_a_later_fence_s
 
 
 def test_a_fence_thread_that_cannot_start_leaves_none_behind(doorbell, monkeypatch):
-    """A fence helper that cannot start (no thread left to start) raises to the caller, which fails
-    its loop, and leaves no queue that nothing reads: the next fence starts a thread that rings,
-    and stop has a thread to end. Fail-before: the next fence went onto the dead queue and never
-    rang, and stop raised that it cannot join a thread that never started."""
+    """A fence helper that cannot start (no thread left to start) raises to the caller, which
+    leaves that fence's receive to polling (DisaggTransferCoordinator.receive_gen_init), and leaves
+    no queue that nothing reads: the next fence starts a thread that rings, and stop has a thread
+    to end. Fail-before: the next fence went onto the dead queue and never rang, and stop raised
+    that it cannot join a thread that never started."""
     real_thread = threading.Thread
     starts = []
 
@@ -1186,6 +1187,7 @@ def test_a_cancellation_held_behind_a_drain_is_work_only_polling_advances(
     )
     c._legacy_retire_retry = False
     c._deferred_gen_receives = c._pending_gen_cancellation_intents = {}
+    c._unrung_gen_receives = set()
     c._peer_failed_gen_cancellations = {}
     assert c._idle_wait_timeout() == ((True, None) if held else (False, None))
     assert c._polled_only() is held

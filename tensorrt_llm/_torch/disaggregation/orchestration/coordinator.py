@@ -250,6 +250,10 @@ class DisaggTransferCoordinator:
         self._unpublished_gen_receives: Dict[
             int, Tuple[LlmRequest, Optional["torch.cuda.Event"]]
         ] = {}
+        # The unpublished receives whose readiness event could not ring the doorbell (ring_after
+        # failed): only polling, under the fixed pacing, publishes them.
+        self._unrung_gen_receives: Set[int] = set()
+        self._unrung_fence_logged = False
         # Intent contains no resources. Existing receive tables remain the sole
         # owners while an unpublished cancellation handoff must be retried.
         self._pending_gen_cancellation_intents: Dict[int, bool] = {}
@@ -968,8 +972,20 @@ class DisaggTransferCoordinator:
         if self._paces_on_progress:
             # The poll that publishes a receive, or retires a cancelled one,
             # follows its fence; wake pace_idle when the fence completes.
-            for fence in fences.values():
-                TRANSFER_PROGRESS.ring_after(fence)
+            for request_id, fence in fences.items():
+                try:
+                    TRANSFER_PROGRESS.ring_after(fence)
+                except Exception as error:
+                    # Whatever kept the fence from ringing (no thread left to start its helper),
+                    # its receive is published by a poll, which the fixed pacing keeps running.
+                    self._unrung_gen_receives.add(request_id)
+                    if not self._unrung_fence_logged:
+                        self._unrung_fence_logged = True
+                        logger.warning(
+                            f"KV receive admission: a readiness fence cannot ring the idle "
+                            f"pacing ({type(error).__name__}: {error}); its receive is polled "
+                            f"on the fixed 1 ms sleep until it is published"
+                        )
         if not defer_unready:
             self._wait_gen_receive_ready(admitted)
         self._effects.prepare_gen_resources(admitted)
@@ -2053,6 +2069,7 @@ class DisaggTransferCoordinator:
         self._legacy_retire_retry.pop(request_id, None)
         self._context_cancellation_drains.discard(request_id)
         self._unpublished_gen_receives.pop(request_id, None)
+        self._unrung_gen_receives.discard(request_id)
         self._pending_gen_cancellation_intents.pop(request_id, None)
         self._peer_failed_gen_cancellations.discard(request_id)
         self._started_gen_receives.pop(request_id, None)
@@ -2444,6 +2461,7 @@ class DisaggTransferCoordinator:
         return bool(
             self._legacy_retire_retry
             or self._deferred_gen_receives
+            or any(rid in self._unpublished_gen_receives for rid in self._unrung_gen_receives)
             or self._pending_gen_cancellation_intents
             or self._peer_failed_gen_cancellations
             or getattr(self._transceiver, "has_pending_agent_recovery", False) is True
@@ -2462,9 +2480,11 @@ class DisaggTransferCoordinator:
         """Whether only polling advances the pending work, and how long pace_idle may wait.
 
         Only polling advances a legacy transceiver's refused cancel (retried by
-        poll count), a deferred receive (its admission work rings nothing), a
-        GEN cancellation that is handed off or follows a peer's failure (each
-        poll retries it until its fence and the transceiver take it), a
+        poll count), a deferred receive (its admission work rings nothing), an
+        unpublished receive whose readiness fence could not ring (its helper
+        thread could not start), a GEN cancellation that is handed off or
+        follows a peer's failure (each poll retries it until its fence and the
+        transceiver take it), a
         timed-out transfer (its cancellation is retried each poll), a NIXL
         agent recovery (admission reopens at a poll that finds the rebuilt
         agent, which rings nothing) and a cancellation held behind a drain
@@ -2479,6 +2499,7 @@ class DisaggTransferCoordinator:
         if (
             self._legacy_retire_retry
             or self._deferred_gen_receives
+            or any(rid in self._unpublished_gen_receives for rid in self._unrung_gen_receives)
             or self._pending_gen_cancellation_intents
             or self._peer_failed_gen_cancellations
             or getattr(self._transceiver, "has_pending_agent_recovery", False) is True

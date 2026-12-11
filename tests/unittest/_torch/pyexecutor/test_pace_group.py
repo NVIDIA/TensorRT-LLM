@@ -1722,6 +1722,25 @@ def test_a_retried_gen_cancellation_vetoes_the_groups_park(pending):
     assert c._idle_wait_timeout() == (True, None)
 
 
+def test_a_receive_whose_fence_cannot_ring_vetoes_the_groups_park_until_published():
+    """A receive whose readiness fence could not ring the doorbell (its helper thread could not
+    start) is published only by a poll. While it waits for that, it is work that only polling
+    advances, on every rank's vote too; once published it no longer is. Fail-before: the vote let
+    the group park, though nothing would ring when the fence completed."""
+    c = _polled_only_coordinator()
+    c._transceiver = SimpleNamespace(
+        has_pending_agent_recovery=False,
+        kv_transfer_timeout_ms=None,
+        next_progress_deadline=lambda: None,
+    )
+    c._unrung_gen_receives.add(7)
+    c._unpublished_gen_receives[7] = (SimpleNamespace(py_request_id=7), Mock())
+    assert c._polled_only()
+    assert c._idle_wait_timeout() == (True, None)
+    del c._unpublished_gen_receives[7]  # the poll that found its fence done published it
+    assert not c._polled_only() and c._idle_wait_timeout() == (False, None)
+
+
 def _polled_only_coordinator():
     """A coordinator with only the state its polled-only checks read, all empty."""
     from tensorrt_llm._torch.disaggregation.orchestration import coordinator
@@ -1729,6 +1748,8 @@ def _polled_only_coordinator():
     c = object.__new__(coordinator.DisaggTransferCoordinator)
     c._legacy_retire_retry = {}
     c._deferred_gen_receives = []
+    c._unpublished_gen_receives = {}
+    c._unrung_gen_receives = set()
     c._pending_gen_cancellation_intents = {}
     c._peer_failed_gen_cancellations = set()
     c._transfers = SimpleNamespace(requests_in_transfer=dict)
