@@ -826,6 +826,98 @@ def test_decode_places_resent_prompt_embeds_by_its_own_items():
                                                 media.multimodal_data, sent)
 
 
+def test_prompt_embeds_are_placed_when_item_hashing_fails():
+    import numpy as np
+    import torch
+
+    from tensorrt_llm._torch.pyexecutor import llm_request
+    from tensorrt_llm.inputs.prompt_embeds import (build_prompt_embeds,
+                                                   remap_prompt_embeds)
+    from tensorrt_llm.inputs.registry import BaseMultimodalInputProcessor
+    from tensorrt_llm.llmapi.llm import BaseLLM, RequestOutput
+
+    class Processor(SimpleNamespace, BaseMultimodalInputProcessor):
+        processor = config = tokenizer = dtype = None
+
+        def __call__(self, inputs, sampling_params):
+            return list(self.expanded), {"multimodal_data": {"image": {}}}
+
+        def get_vocab_size(self):
+            return 100
+
+        def get_mm_token_ids(self):
+            return None
+
+        def get_mm_special_token_ids(self):
+            return None
+
+    llm = object.__new__(BaseLLM)
+    llm.shutdown = Mock()
+    llm._encode_only = False
+    llm._executor = Mock()
+    llm._executor.is_shutdown.return_value = False
+    llm._check_arguments = Mock()
+    llm._is_encoder_decoder_model = Mock(return_value=False)
+    llm._tokenizer = None
+    llm._post_processor_hook = None
+    llm.args = SimpleNamespace(
+        kv_cache_config=SimpleNamespace(enable_block_reuse=True),
+        mm_encoder_only=False,
+        return_perf_metrics=False,
+        backend="pytorch")
+    sampling = SamplingParams(max_tokens=1)
+    llm._prepare_sampling_params = Mock(return_value=sampling)
+    # One image. Ids from the vocabulary size up are its slots. Request
+    # settings that cannot be serialized make its hashing fail.
+    ids, expanded = [1, 101, 2], [1, 101, 102, 2]
+    embeds, mask = torch.ones(1, 4), [False, False, True]
+    request = {
+        "prompt_token_ids": ids,
+        "multi_modal_data": {
+            "image": [np.array([1], dtype=np.uint8)]
+        },
+        "mm_processor_kwargs": {
+            "opaque": object()
+        },
+        "prompt_embeds": embeds,
+    }
+    _, snapshot = build_prompt_embeds(ids, embeds, mask)
+    identity = remap_prompt_embeds(snapshot, ids, expanded,
+                                   [(1, 3)]).identity_only()
+    handoff = DisaggregatedParams(request_type="generation_only",
+                                  ctx_request_id=1,
+                                  first_gen_tokens=[3],
+                                  opaque_state=b"state",
+                                  prompt_embeds=identity)
+    types = llm_request.LlmRequestType
+    llm.input_processor = Processor(expanded=expanded)
+    for params, request_type in ((None,
+                                  types.LLMREQUEST_TYPE_CONTEXT_AND_GENERATION),
+                                 (handoff,
+                                  types.LLMREQUEST_TYPE_GENERATION_ONLY)):
+        with patch.object(RequestOutput, "_from_generation_result"):
+            llm.generate_async(dict(request, prompt_embeds_mask=mask),
+                               sampling,
+                               disaggregated_params=params)
+        call = llm._executor.generate_async.call_args
+        assert call.args[0] == expanded
+        # The embedding moves with the text token behind the image.
+        assert call.kwargs["prompt_embeds"].digest == identity.digest
+        # The item has no digest and is not submitted: the request runs in
+        # a private cache scope.
+        media = call.kwargs["multimodal_params"]
+        assert media.multimodal_input is None
+        media.to_tensor("multimodal_data")
+        assert llm_request._missing_mm_identity(
+            {"llm_request_type": request_type}, media.multimodal_data,
+            call.kwargs["disaggregated_params"])
+    # An embedding on the slot of the image is rejected, as with digests.
+    llm.input_processor = Processor(expanded=ids)
+    on_image = dict(request, prompt_embeds_mask=[False, True, False])
+    with pytest.raises(ValueError, match="multimodal placeholder position"):
+        llm.generate_async(on_image, sampling)
+
+
 @pytest.mark.parametrize("postproc", [False, True])
 def test_encoder_reply_preserves_digest_and_handles(postproc):
     from tensorrt_llm._torch.pyexecutor.llm_request import (LlmResponse,

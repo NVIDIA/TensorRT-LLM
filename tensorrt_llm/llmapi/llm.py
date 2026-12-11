@@ -1103,22 +1103,23 @@ class BaseLLM:
             inputs, prompt_embeds = self._split_prompt_embeds(inputs)
 
         unsubmitted_exports: List[MultimodalParams] = []
-        decode_layouts: List[MultimodalInput] = []
+        placed_items: List[MultimodalInput] = []
         (prompt_token_ids, prompt, multimodal_params,
          encoder_input_token_ids) = self._preprocess(inputs, sampling_params,
                                                      disaggregated_params,
                                                      unsubmitted_exports,
-                                                     decode_layouts)
+                                                     placed_items)
 
         if prompt_embeds is not None:
             if multimodal_params is not None:
                 # Decode takes its prompt from the context's token layout and
                 # binds an item identity only with block reuse. Without
-                # either, the items decode placed itself move the positions.
+                # either, or when item hashing failed, the items the request
+                # placed itself move the positions.
                 multimodal_input = (multimodal_params.multimodal_input
                                     or getattr(disaggregated_params,
                                                "multimodal_input_layout", None)
-                                    or next(iter(decode_layouts), None))
+                                    or next(iter(placed_items), None))
                 spans = ((multimodal_item_spans(multimodal_input),
                           multimodal_run_spans(multimodal_input))
                          if multimodal_input is not None else ([], []))
@@ -1315,7 +1316,7 @@ class BaseLLM:
         sampling_params: SamplingParams,
         disaggregated_params: Optional[DisaggregatedParams] = None,
         unsubmitted_exports: Optional[List[MultimodalParams]] = None,
-        decode_layouts: Optional[List[MultimodalInput]] = None,
+        placed_items: Optional[List[MultimodalInput]] = None,
     ) -> Tuple[List[int], Optional[str], Optional[MultimodalParams],
                Optional[List[int]]]:
         """Preprocess raw prompts into token IDs and multimodal params.
@@ -1326,8 +1327,9 @@ class BaseLLM:
         Prepared exports that a decode request does not submit are appended to
         `unsubmitted_exports` for the caller to release once the request is
         accepted. Without the list they are released here. The items that a
-        decode request placed itself and does not submit are appended to
-        `decode_layouts`.
+        request placed itself and does not submit are appended to
+        `placed_items`: those of a decode request, and those of a request
+        whose item hashing failed.
 
         Returns:
             `(prompt_token_ids, prompt, multimodal_params, encoder_input_token_ids)`
@@ -1573,8 +1575,8 @@ class BaseLLM:
             # transferred KV. The identity decode computed or received only
             # checks the spans of the context's hashes.
             local_input = multimodal_params.multimodal_input
-            if local_input is not None and decode_layouts is not None:
-                decode_layouts.append(local_input)
+            if local_input is not None and placed_items is not None:
+                placed_items.append(local_input)
             assert multimodal_params.multimodal_data is not None
             mrope = multimodal_params.multimodal_data.get("mrope_config")
             if prepared is not None and prepared.multimodal_params is not None:
@@ -1639,6 +1641,15 @@ class BaseLLM:
                 multimodal_params = replace(multimodal_params
                                             or MultimodalParams(),
                                             multimodal_input=bound)
+        if (prepared is None and multimodal_params is not None
+                and multimodal_params.multimodal_input is not None
+                and not multimodal_params.multimodal_input.multimodal_hashes):
+            # Item hashing failed: the items are placed and not identified, so
+            # the request is submitted without them and runs private.
+            if placed_items is not None:
+                placed_items.append(multimodal_params.multimodal_input)
+            multimodal_params = replace(multimodal_params,
+                                        multimodal_input=None)
         if dropped_exports is not None:
             # Reclaim them once the request is accepted. A rejected request
             # leaves the caller's prepared inputs whole, as other checks do.

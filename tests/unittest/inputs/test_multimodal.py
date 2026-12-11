@@ -261,7 +261,7 @@ def test_uuid_count_is_checked_before_processing(mocker):
     ids, extra = process(inputs, None)
     preprocess.assert_called_once()
     assert ids == [101, 102] and extra["multimodal_data"]
-    assert "multimodal_input" not in extra
+    assert extra["multimodal_input"].multimodal_hashes == []
 
 
 @pytest.mark.parametrize(
@@ -771,10 +771,13 @@ def test_unplaceable_media_is_rejected_even_if_hashing_fails() -> None:
         ValueError, match=r"Processor cannot place the media items \[\('image', 0\)\]"
     ):
         wrapped(inputs, None)
-    # A hashing error leaves only that request without an identity.
+    # A hashing error leaves only that request without digests. Its item
+    # stays placed.
     processor.media_tokens = True
     _, extra = wrapped(inputs, None)
-    assert "multimodal_input" not in extra
+    placed = extra["multimodal_input"]
+    assert placed.multimodal_hashes == []
+    assert (placed.multimodal_run_positions, placed.multimodal_run_lengths) == ([1], [2])
     processor.hash_error = False
     _, extra = wrapped(inputs, None)
     assert extra["multimodal_input"].multimodal_hashes
@@ -1140,7 +1143,7 @@ def test_processor_settings_scope_item_identity(monkeypatch, tmp_path):
         nested = [nested]
     for custom in (object(), 10**700, nested):
         _, unkeyed = process({**request, "mm_processor_kwargs": {"custom": custom}}, None)
-        assert "multimodal_input" not in unkeyed
+        assert unkeyed["multimodal_input"].multimodal_hashes == []
     assert identity({"do_normalize": True}) != identity({"do_normalize": False})
     settings = identity({"images_kwargs": {"device": torch.device("cpu"), "dtype": torch.bfloat16}})
     assert settings == identity({"images_kwargs": {"device": "cpu", "dtype": "torch.bfloat16"}})

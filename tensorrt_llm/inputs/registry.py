@@ -773,7 +773,7 @@ class BaseMultimodalInputProcessor(ABC):
         multimodal_uuids: dict[str, list[str | None]] | None,
         attached_items: dict[str, Any],
         processor_kwargs: dict[str, Any],
-    ) -> MultimodalInput | None:
+    ) -> MultimodalInput:
         """Locate each attached embedding using the mask consumed by fusion.
 
         Prompt positions and lengths cover embedding slots, excluding framing
@@ -822,8 +822,9 @@ class BaseMultimodalInputProcessor(ABC):
             ]
         except (TypeError, ValueError, OSError, OverflowError,
                 RuntimeError) as error:
+            # The items stay placed. Without digests the request runs private.
             warn_unkeyed_multimodal_request(str(error))
-            return None
+            digests, uuids = [], None
         return MultimodalInput.from_components(
             digests, layout.multimodal_positions, layout.multimodal_lengths,
             [uuids[m][i] for m, i in refs] if uuids is not None else None,
@@ -2141,11 +2142,12 @@ def create_input_processor_with_hash(
         if layout.special_token_offsets:
             processed["special_token_offsets"] = layout.special_token_offsets
         if hashing_error is not None:
+            # The items stay placed. Without digests the request runs private.
             warn_unkeyed_multimodal_request(str(hashing_error))
-            return prompt_ids, extra
+            digests = uuids = None
         extra["multimodal_input"] = MultimodalInput.from_components(
-            [digests[ref] for ref in refs], layout.multimodal_positions,
-            layout.multimodal_lengths,
+            [digests[ref] for ref in refs] if digests else [],
+            layout.multimodal_positions, layout.multimodal_lengths,
             [uuids[m][i] for m, i in refs] if uuids is not None else None,
             layout.multimodal_item_run_cu_offsets,
             layout.multimodal_run_positions, layout.multimodal_run_lengths)
