@@ -6,6 +6,7 @@ import contextlib
 import errno
 import functools
 import itertools
+import math
 import os
 import queue
 import select
@@ -1333,12 +1334,12 @@ def test_each_clock_event_is_registered_once_and_an_earlier_one_at_once(monkeypa
     assert registered[0] - start == pytest.approx(5.0 + py_executor._CLOCK_WAKE_MARGIN_S, abs=0.5)
     wake(executor, 2.0)  # earlier: at once
     assert len(registered) == 2 and registered[1] < registered[0]
-    executor._clock_wake = time.monotonic() - 1.0  # the standing deadline passed
+    executor._clock_wake = (executor._pacing_owner, time.monotonic() - 1.0)  # it passed
     wake(executor, 9.0)
     assert len(registered) == 3 and registered[2] > registered[0]
     # Passed after this pass's observation: its event came after the clock the pass acts on.
     now = time.monotonic()
-    executor._clock_wake = now - 0.5
+    executor._clock_wake = (executor._pacing_owner, now - 0.5)
     wake(executor, 9.0, now - 1.0)
     assert len(registered) == 3
     # Passed before the observation: the pass acted on its event, so the next one replaces it.
@@ -1368,6 +1369,28 @@ def test_clock_events_that_pass_without_a_wait_leave_one_deadline(doorbell, monk
     py_executor._wake_on_clock_due(executor, 5.0)
     py_executor._wake_on_clock_due(executor, 2.0)  # earlier: it replaces the standing one
     assert doorbell._deadlines == {owner: {"clock": pytest.approx(clock["now"] + 2.0 + margin)}}
+
+
+def test_a_rebound_executors_new_token_registers_its_own_clock_deadline(doorbell, monkeypatch):
+    """A rebind gives the executor a new pacing token after its loop's exit dropped the old token's
+    deadlines. The clock deadline the old token registered does not stand for the new one: the
+    next clock event registers under the new token, even one later than the old deadline.
+    Fail-before: the old token's deadline stood, so the new token had no clock deadline, and an
+    idle wait missed the event until a pass after the old deadline."""
+    from tensorrt_llm._torch.pyexecutor import py_executor
+
+    monkeypatch.setattr(py_executor, "TRANSFER_PROGRESS", doorbell)
+    first, second = object(), object()
+    executor = _clock_paced_executor(first)
+    py_executor._wake_on_clock_due(executor, 10.0)
+    assert doorbell.next_deadline(first) is not None
+    doorbell.drop_deadlines(math.inf, first)  # the loop's exit
+    executor._pacing_owner = second  # the rebind's token
+    start = time.monotonic()
+    py_executor._wake_on_clock_due(executor, 20.0)
+    deadline = doorbell.next_deadline(second)
+    assert deadline is not None, "the new token has no clock deadline"
+    assert start + 20.0 <= deadline <= time.monotonic() + 20.01
 
 
 def test_a_clock_event_deadline_counts_from_its_observation(monkeypatch):
