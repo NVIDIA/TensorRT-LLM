@@ -284,7 +284,30 @@ def set_sizing_pass(active: bool) -> None:
     _sizing = active
 
 
+# Linux kernel ``PROC_PID_INIT_INO`` (include/linux/proc_ns.h): the inode
+# number of the initial (host) PID namespace at ``/proc/self/ns/pid``.
+_LINUX_HOST_PID_NS_INO = 0xEFFFFFFC
+
+
+@functools.cache
+def _host_pid_namespace_verified() -> bool:
+    """Whether ``os.getpid()`` is verified to match the host PID namespace.
+
+    In a container without ``--pid=host``, ``os.getpid()`` is container-local
+    and could collide with another GPU process's host PID in NVML's compute
+    process list. Returning ``False`` makes both ``oom`` and ``full`` startup
+    sampling fall back to device-wide deltas instead of misattributing another
+    process's memory as ``this process``.
+    """
+    try:
+        return os.stat("/proc/self/ns/pid").st_ino == _LINUX_HOST_PID_NS_INO
+    except OSError:
+        return False
+
+
 def _process_used() -> int | None:
+    if not _host_pid_namespace_verified():
+        return None
     try:
         return nvml_process_usage(torch.cuda.current_device())[0]
     except Exception as exc:  # Diagnostic reads must preserve the startup error.
@@ -317,31 +340,8 @@ def _reading() -> Reading | None:
         return None
 
 
-# Linux kernel ``PROC_PID_INIT_INO`` (include/linux/proc_ns.h): the inode
-# number of the initial (host) PID namespace at ``/proc/self/ns/pid``.
-_LINUX_HOST_PID_NS_INO = 0xEFFFFFFC
-
-
-@functools.cache
-def _host_pid_namespace_verified() -> bool:
-    """Whether ``os.getpid()`` is verified to match the host PID namespace.
-
-    In a container without ``--pid=host``, ``os.getpid()`` is container-local
-    and could collide with another GPU process's host PID in NVML's compute
-    process list. Returning ``False`` lets the default ``oom`` path fall back
-    to device-wide deltas instead of misattributing another process's memory
-    as ``this process``.
-    """
-    try:
-        return os.stat("/proc/self/ns/pid").st_ino == _LINUX_HOST_PID_NS_INO
-    except OSError:
-        return False
-
-
 def _process_reading() -> Reading | None:
     """Lightweight per-process NVML reading (without PyTorch/provider walks)."""
-    if not _host_pid_namespace_verified():
-        return None
     process = _process_used()
     return None if process is None else Reading(process)
 
@@ -350,14 +350,15 @@ def begin_stage(stage: str | None = None) -> Reading | None:
     """Read this process's memory as a step starts; pass it to :func:`record_stage`.
 
     While this executor records its startup (full mode, recording not paused),
-    returns a full :class:`Reading` and keeps the first reading so unexplained
-    memory before the first step is separated out. Outside full recording,
-    returns ``None`` in ``off`` mode (without calling NVML) or when this
-    process cannot be verified to share the host PID namespace (so the default
-    ``oom`` path falls back to device-wide deltas rather than risking a
-    container-local PID collision in NVML); otherwise returns a lightweight
-    per-process NVML :class:`Reading` without modifying module-level startup
-    state.
+    returns a full :class:`Reading` (or ``None`` when the host PID namespace
+    cannot be verified or NVML is unavailable) and keeps the first reading so
+    unexplained memory before the first step is separated out. Outside full
+    recording, returns ``None`` in ``off`` mode (without calling NVML) or when
+    this process cannot be verified to share the host PID namespace (so both
+    ``oom`` and ``full`` startup sampling fall back to device-wide deltas rather
+    than risking a container-local PID collision in NVML); otherwise returns a
+    lightweight per-process NVML :class:`Reading` without modifying module-level
+    startup state.
     """
     global _first, _active_stage
     if not _on():

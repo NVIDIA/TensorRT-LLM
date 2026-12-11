@@ -251,32 +251,47 @@ def test_steps_only_in_startup_reports(monkeypatch: pytest.MonkeyPatch) -> None:
     # namespace is verified.
     startup.clear()
     monkeypatch.setenv("TLLM_MEM_MONITOR", "oom")
-    monkeypatch.setattr(startup, "_host_pid_namespace_verified", lambda: True)
-    used = iter([0, 8 * GIB, 8 * GIB, None, 10 * GIB, 12 * GIB])
-    monkeypatch.setattr(startup, "_process_used", lambda: next(used))
-    startup.set_stage_advice({"model": "Model", "sampler": "Sampler", "kv_cache": "KV cache"}, {})
-    s_model = startup.record_stage("model", 50 * GIB, 38 * GIB, startup.begin_stage("model"))
-    s_sampler = startup.record_stage("sampler", 38 * GIB, 40 * GIB, startup.begin_stage("sampler"))
-    s_failed = startup.record_stage("kv_cache", 40 * GIB, None, startup.begin_stage("kv_cache"))
-    assert s_model.format_completed() == "       +8.00 GiB  Model (this process)"
-    assert s_sampler.format_completed() == "       -2.00 GiB  Sampler (device-wide)"
-    assert s_failed.process_taken == 2 * GIB and s_failed.free_after is None
-    assert not startup.stages() and startup.failed_stage() is None
-    assert startup._first is None and startup._active_stage is None
+    with monkeypatch.context() as m:
+        m.setattr(startup, "_host_pid_namespace_verified", lambda: True)
+        used = iter([0, 8 * GIB, 8 * GIB, None, 10 * GIB, 12 * GIB])
+        m.setattr(startup, "_process_used", lambda: next(used))
+        startup.set_stage_advice(
+            {"model": "Model", "sampler": "Sampler", "kv_cache": "KV cache"}, {}
+        )
+        s_model = startup.record_stage("model", 50 * GIB, 38 * GIB, startup.begin_stage("model"))
+        s_sampler = startup.record_stage(
+            "sampler", 38 * GIB, 40 * GIB, startup.begin_stage("sampler")
+        )
+        s_failed = startup.record_stage("kv_cache", 40 * GIB, None, startup.begin_stage("kv_cache"))
+        assert s_model.format_completed() == "       +8.00 GiB  Model (this process)"
+        assert s_sampler.format_completed() == "       -2.00 GiB  Sampler (device-wide)"
+        assert s_failed.process_taken == 2 * GIB and s_failed.free_after is None
+        assert not startup.stages() and startup.failed_stage() is None
+        assert startup._first is None and startup._active_stage is None
 
-    # In default oom mode, when the host PID namespace cannot be verified (e.g.
-    # container without --pid=host), skip NVML and fall back to device-wide so a
-    # container-local PID cannot match another GPU process.
-    monkeypatch.setattr(startup, "_host_pid_namespace_verified", lambda: False)
-    monkeypatch.setattr(
-        startup,
-        "_process_used",
-        lambda: pytest.fail("oom mode must not call NVML with unverified host PID namespace"),
-    )
-    unverified_before = startup.begin_stage("model")
-    assert unverified_before is None
-    unverified_sample = startup.record_stage("model", 50 * GIB, 38 * GIB, unverified_before)
-    assert unverified_sample.format_completed() == "      +12.00 GiB  Model (device-wide)"
+    # When the host PID namespace cannot be verified (e.g. container without
+    # --pid=host), both default oom mode and full mode skip NVML and fall back
+    # to device-wide so a container-local PID cannot match another GPU process.
+    for monitor_mode in ("oom", "full"):
+        startup.clear()
+        monkeypatch.setenv("TLLM_MEM_MONITOR", monitor_mode)
+        startup.set_stage_advice({"model": "Model", "kv_cache": "KV cache"}, {})
+        with monkeypatch.context() as m:
+            m.setattr(startup, "_host_pid_namespace_verified", lambda: False)
+            m.setattr(
+                startup,
+                "nvml_process_usage",
+                lambda _dev: pytest.fail(
+                    f"{monitor_mode} mode must not call NVML with unverified host PID namespace"
+                ),
+            )
+            unverified_before = startup.begin_stage("model")
+            assert unverified_before is None
+            unverified_sample = startup.record_stage("model", 50 * GIB, 38 * GIB, unverified_before)
+            assert unverified_sample.format_completed() == "      +12.00 GiB  Model (device-wide)"
+            unverified_failed = startup.record_stage("kv_cache", 38 * GIB, None, unverified_before)
+            assert unverified_failed.process_taken is None
+    startup.clear()
 
     # In off mode, begin_stage skips NVML entirely and steps fall back to device-wide.
     monkeypatch.setenv("TLLM_MEM_MONITOR", "0")
