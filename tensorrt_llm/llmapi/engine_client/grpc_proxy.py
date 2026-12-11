@@ -16,6 +16,7 @@ import re
 import struct
 import threading
 import time
+from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol, TypeVar, cast
@@ -24,6 +25,7 @@ import grpc
 from google.protobuf.message import DecodeError
 from google.protobuf.message import Message as ProtoMessage
 
+from tensorrt_llm._utils import get_steady_clock_now_in_seconds
 from tensorrt_llm.contracts.engine.v1 import bindings as pb
 from tensorrt_llm.contracts.engine.v1 import wire_codec
 from tensorrt_llm.executor.request import DEFAULT_REQUEST_PRIORITY, GenerationRequest
@@ -75,9 +77,13 @@ from tensorrt_llm.llmapi.engine_client.grpc.session import (
     retry_scope_for_phase,
 )
 from tensorrt_llm.llmapi.engine_client.result import GenerationResult
-from tensorrt_llm.llmapi.engine_client.zmq_wire import finalize_step_responses
+from tensorrt_llm.llmapi.engine_client.zmq_wire import (
+    _is_not_finished_reason,
+    finalize_step_responses,
+)
 from tensorrt_llm.llmapi.utils import AsyncQueue, _SyncQueue
 from tensorrt_llm.logger import logger
+from tensorrt_llm.metrics.enums import RequestEventTiming
 
 if TYPE_CHECKING:
 
@@ -187,10 +193,12 @@ if TYPE_CHECKING:
         is_final: bool
         sequence_index: int
         row_flags: int
+        output_token_ids: Sequence[Sequence[int]]
         finish_reasons: Sequence[ZmqFinishReason] | None
 
 
 _DEFAULT_MAX_QUEUED_RESPONSES = 16384
+_PENDING_STATS_MAXLEN = 1024
 _UINT64_MAX = (1 << 64) - 1
 
 __all__ = [
@@ -545,8 +553,8 @@ class _GrpcStatsAsyncIterable:
             yield entry
 
 
-def _arrival_time_to_ns(arrival_time: object) -> int | None:
-    """Convert a GenerationRequest ``arrival_time`` (timedelta or seconds) to uint64 nanoseconds."""
+def _arrival_time_to_seconds(arrival_time: object) -> float | None:
+    """Convert a GenerationRequest ``arrival_time`` (timedelta or seconds) to seconds."""
     if arrival_time is None:
         return None
     if hasattr(arrival_time, "total_seconds"):
@@ -560,6 +568,14 @@ def _arrival_time_to_ns(arrival_time: object) -> int | None:
             f"arrival_time must be finite, got {arrival_time!r}",
             field="arrival_time_ns",
         )
+    return secs
+
+
+def _arrival_time_to_ns(arrival_time: object) -> int | None:
+    """Convert a GenerationRequest ``arrival_time`` (timedelta or seconds) to uint64 nanoseconds."""
+    secs = _arrival_time_to_seconds(arrival_time)
+    if secs is None:
+        return None
     if secs <= 0.0:
         return 0
     ns = int(round(secs * 1e9))
@@ -761,6 +777,7 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
         self._capabilities = CapabilityCache()
         self._last_iter_seen_by_rank: dict[int | None, int] = {}
         self._last_load_stat_key: tuple[int, int, int, int] | None = None
+        self._pending_stats_deque: deque[dict[str, object]] = deque(maxlen=_PENDING_STATS_MAXLEN)
         self.doing_shutdown = False
         self._fatal_error: BaseException | None = None
 
@@ -1122,6 +1139,7 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
         self._build_request_mapper()
         self._last_iter_seen_by_rank.clear()
         self._last_load_stat_key = None
+        self._pending_stats_buf().clear()
 
     def _on_session_notice(self, notice: ProtoMessage) -> None:
         typed_notice = cast("_SessionNoticeProto", notice)
@@ -1957,6 +1975,7 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
             preserve_prompt_logprobs_start=True,
             preserve_logprobs_dict_format=True,
         )
+        finalized = self._attach_frontend_perf_metrics(finalized, results_snapshot)
 
         if row_errors:
             handles_to_abort: list[tuple[int, bool]] = []
@@ -1997,6 +2016,78 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
         )
         if fatal_row is not None:
             self._mark_engine_fatal_row(fatal_row)
+
+    def _attach_frontend_perf_metrics(
+        self,
+        items: list[ZmqStepResponse | ErrorResponse | ResponseWrapper],
+        results_snapshot: dict[int, GenerationResult],
+    ) -> list[ZmqStepResponse | ErrorResponse | ResponseWrapper]:
+        """Fill frontend steady-clock event timings when the engine omits ``metrics.perf``.
+
+        Leaves ``sr.result.request_perf_metrics`` untouched (None) so ``/perf_metrics`` still
+        reflects engine-side timing while ``GenerationResult.record_stats`` can populate
+        Prometheus request counters, token counts, and E2E/TTFT histograms.
+        """
+        now_s: float | None = None
+
+        def _maybe_wrap(
+            item: ZmqStepResponse | ErrorResponse | ResponseWrapper,
+        ) -> ZmqStepResponse | ErrorResponse | ResponseWrapper:
+            nonlocal now_s
+            if isinstance(item, ResponseWrapper):
+                inner = item._response
+                existing_lp = item.logprobs
+                existing_perf = item.request_perf_metrics
+            else:
+                inner = item
+                existing_lp = None
+                existing_perf = None
+            if (
+                existing_perf
+                or not isinstance(inner, ZmqStepResponse)
+                or inner.has_error()
+                or inner.result is None
+            ):
+                return item
+            gen_res = results_snapshot.get(inner.client_id)
+            gen_req = getattr(gen_res, "_generation_request", None)
+            try:
+                arrival_s = _arrival_time_to_seconds(getattr(gen_req, "arrival_time", None))
+            except (TypeError, ValueError):
+                return item
+            if gen_res is None or arrival_s is None or arrival_s <= 0.0:
+                return item
+
+            res = cast("_StepResultLike", inner.result)
+            seq_idx = res.sequence_index
+            if now_s is None:
+                now_s = get_steady_clock_now_in_seconds()
+
+            ft_by_seq = gen_res.__dict__.setdefault("_grpc_first_token_time_by_seq", {})
+            if (
+                isinstance(ft_by_seq, dict)
+                and any(res.output_token_ids)
+                and seq_idx not in ft_by_seq
+            ):
+                ft_by_seq[seq_idx] = now_s
+
+            finish_reasons = res.finish_reasons or ()
+            is_seq_final = bool(res.is_final) or any(
+                not _is_not_finished_reason(fr) and not _is_cancelled_reason(fr)
+                for fr in finish_reasons
+            )
+            if not is_seq_final:
+                return item
+
+            synth: dict[RequestEventTiming, float] = {
+                RequestEventTiming.ARRIVAL_TIME: arrival_s,
+                RequestEventTiming.LAST_TOKEN_TIME: now_s,
+            }
+            if isinstance(ft_by_seq, dict) and seq_idx in ft_by_seq:
+                synth[RequestEventTiming.FIRST_TOKEN_TIME] = float(ft_by_seq[seq_idx])
+            return ResponseWrapper(inner, existing_lp, synth)
+
+        return [_maybe_wrap(item) for item in items]
 
     def _mark_engine_fatal_row(self, row: wire_codec.FrameRow) -> None:
         """Fail every pending request and stop admitting new ones after an engine_fatal row."""
@@ -2371,12 +2462,29 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
                 out.append(sanitized)
         return out
 
-    async def _fetch_stats(self, *, rpc_timeout: float | None = None) -> list[dict[str, object]]:
+    def _pending_stats_buf(self) -> deque[dict[str, object]]:
+        buf = getattr(self, "_pending_stats_deque", None)
+        if not isinstance(buf, deque):
+            buf = deque(maxlen=_PENDING_STATS_MAXLEN)
+            self._pending_stats_deque = buf
+        return buf
+
+    def _drain_pending_stats(self) -> list[dict[str, object]]:
+        buf = self._pending_stats_buf()
         out: list[dict[str, object]] = []
+        while True:
+            try:
+                out.append(buf.popleft())
+            except IndexError:
+                break
+        return out
+
+    async def _fetch_stats(self, *, rpc_timeout: float | None = None) -> list[dict[str, object]]:
+        buf = self._pending_stats_buf()
         if self._session is not None:
-            out.extend(self._collect_new_iteration_stats(self._session.drain_iteration_stats()))
-        if out:
-            return out
+            buf.extend(self._collect_new_iteration_stats(self._session.drain_iteration_stats()))
+        if buf:
+            return []
         if self._control is None:
             return []
         eff_rpc_timeout = (
@@ -2403,8 +2511,8 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
                 )
                 if self._session_gen != gen_before:
                     return []
-                out.extend(self._collect_new_iteration_stats(resp.stats))
-                return out
+                buf.extend(self._collect_new_iteration_stats(resp.stats))
+                return []
             except grpc.aio.AioRpcError:
                 return []
         try:
@@ -2422,20 +2530,23 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
                 return []
             self._last_load_stat_key = key
             sanitized = _sanitize_non_finite(load_info_proto_to_iteration_stat(raw_load))
-            return [sanitized] if isinstance(sanitized, dict) else []
+            if isinstance(sanitized, dict):
+                buf.append(sanitized)
+            return []
         except grpc.aio.AioRpcError:
             return []
 
     def get_stats(self, timeout: float | None = 2.0) -> list[dict[str, object]]:
         if self._loop is None or self._closing or self._loop.is_closed():
-            return []
+            return self._drain_pending_stats()
         eff_timeout = self._control_timeout if timeout is None else max(float(timeout), 0.0)
         # When called with timeout=0 (e.g., periodic non-blocking timer ticks), drain any
         # already-pushed session stats without issuing a network RPC, and give the cross-thread
         # wakeup a small bounded grace window so fut.result(timeout=0.0) does not always time out.
         wait_timeout = eff_timeout if eff_timeout > 0.0 else min(self._control_timeout, 0.25)
+        direct: list[dict[str, object]] = []
         try:
-            return self._run_coro_sync(
+            direct = self._run_coro_sync(
                 self._fetch_stats(rpc_timeout=eff_timeout),
                 timeout=wait_timeout,
             )
@@ -2445,24 +2556,32 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
             EngineUnavailableError,
             RuntimeError,
         ):
-            return []
+            pass
+        drained = self._drain_pending_stats()
+        if direct:
+            drained.extend(direct)
+        return drained
 
     async def _aget_stats_entries(self, timeout: float | None) -> list[dict[str, object]]:
         loop = self._loop
         if loop is None or self._closing or loop.is_closed():
-            return []
+            return self._drain_pending_stats()
         eff_timeout = self._control_timeout if timeout is None else max(float(timeout), 0.0)
         try:
             cfut = asyncio.run_coroutine_threadsafe(
                 self._fetch_stats(rpc_timeout=eff_timeout), loop
             )
         except RuntimeError:
-            return []
+            return self._drain_pending_stats()
+        direct: list[dict[str, object]] = []
         try:
-            return await asyncio.wait_for(asyncio.wrap_future(cfut), timeout=eff_timeout)
+            direct = await asyncio.wait_for(asyncio.wrap_future(cfut), timeout=eff_timeout)
         except (asyncio.TimeoutError, TimeoutError, RuntimeError):
             cfut.cancel()
-            return []
+        drained = self._drain_pending_stats()
+        if direct:
+            drained.extend(direct)
+        return drained
 
     def aget_stats(self, timeout: float | None = 2.0) -> _GrpcStatsAsyncIterable:
         """Return an async iterable yielding iteration stats dicts from the remote engine."""

@@ -863,12 +863,18 @@ def launch_server(
                 if callable(set_on_engine_lost):
 
                     def _stop_on_engine_lost(proxy: object) -> None:
-                        if not getattr(proxy, "doing_shutdown", False):
-                            setattr(proxy, "doing_shutdown", True)
-                            endpoint = getattr(proxy, "endpoint", "<engine>")
-                            logger.error(
-                                f"External trtllm.engine.v1 engine {endpoint} was lost; "
-                                "initiating frontend shutdown")
+                        if getattr(proxy, "doing_shutdown", False):
+                            return
+                        endpoint = getattr(proxy, "endpoint", "<engine>")
+                        reason = (
+                            f"External trtllm.engine.v1 engine {endpoint} was lost; "
+                            "initiating frontend shutdown")
+                        signal_once = getattr(server, "_signal_shutdown_once",
+                                              None)
+                        if callable(signal_once):
+                            signal_once(reason)
+                        else:
+                            logger.error(reason)
                             signal.raise_signal(signal.SIGINT)
 
                     set_on_engine_lost(_stop_on_engine_lost)

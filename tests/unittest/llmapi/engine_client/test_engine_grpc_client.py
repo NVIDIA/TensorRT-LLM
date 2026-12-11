@@ -1860,6 +1860,34 @@ def test_grpc_proxy_edge_cases_and_contracts(
             assert len(drained_zero) == 1
             assert drained_zero[0]["iter"] == 9
             assert rpc_calls == []
+
+            # A timed-out get_stats() call whose _fetch_stats still drains the session on the
+            # proxy loop must buffer those stats so the next call delivers them without loss.
+            gate_entered = threading.Event()
+            release_loop = threading.Event()
+
+            def _block_loop_briefly() -> None:
+                gate_entered.set()
+                release_loop.wait(timeout=2.0)
+
+            buffered_stats.append(pb.stats_pb2.IterationStats(iter=10))
+            proxy._loop.call_soon_threadsafe(_block_loop_briefly)
+            assert gate_entered.wait(timeout=2.0)
+            try:
+                assert proxy.get_stats(timeout=0.01) == []
+            finally:
+                release_loop.set()
+
+            # Wait briefly for the queued _fetch_stats coroutine to drain into _pending_stats_deque.
+            recovered: list[dict[str, object]] = []
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline and not recovered:
+                recovered = proxy.get_stats(0)
+                if not recovered:
+                    time.sleep(0.01)
+            assert len(recovered) == 1
+            assert recovered[0]["iter"] == 10
+            assert proxy.get_stats(0) == []
         finally:
             proxy._session = None
             proxy._control = None

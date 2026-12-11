@@ -13,6 +13,7 @@ import signal
 import socket
 import sys
 import tempfile
+import threading
 import time
 import traceback
 import uuid
@@ -824,6 +825,10 @@ class OpenAIServer(_VideoRoutesMixin):
         self._enable_runtime_control_endpoints = enable_runtime_control_endpoints
         self._runtime_control_api_key = runtime_control_api_key
         self._runtime_control_replay_cache = RuntimeControlReplayCache()
+        # Guards fatal-error SIGINT delivery so concurrent /health probes and
+        # engine/launcher-loss callbacks cannot stack a second SIGINT on uvicorn.
+        self._shutdown_signal_lock = threading.Lock()
+        self._shutdown_signaled = False
         # The gather in flight for GET /memory_report, shared by concurrent requests.
         self._memory_report_task: Optional[asyncio.Future] = None
         self.server_role = server_role
@@ -2184,6 +2189,24 @@ class OpenAIServer(_VideoRoutesMixin):
         logger.info(f"Following the launcher's steady clock offset between "
                     f"local and disagg server: {offset} second")
 
+    def _signal_shutdown_once(self, reason: str | None = None) -> bool:
+        """Record termination and send SIGINT at most once across fatal paths."""
+        lock = getattr(self, "_shutdown_signal_lock", None)
+        if lock is not None:
+            with lock:
+                if getattr(self, "_shutdown_signaled", False):
+                    return False
+                self._shutdown_signaled = True
+        else:
+            if getattr(self, "_shutdown_signaled", False):
+                return False
+            self._shutdown_signaled = True
+        if reason:
+            logger.error(reason)
+        _record_generator_termination(self.generator)
+        signal.raise_signal(signal.SIGINT)
+        return True
+
     def _on_launcher_lost(self, error: BaseException) -> None:
         """Watchdog callback: fail requests with EngineDeadError, then shut down.
 
@@ -2194,8 +2217,7 @@ class OpenAIServer(_VideoRoutesMixin):
             return
         executor._set_fatal_error(error)  # keeps only the first error
         if not executor.doing_shutdown:
-            _record_generator_termination(self.generator)
-            signal.raise_signal(signal.SIGINT)
+            self._signal_shutdown_once()
 
     def _frontend_is_ready(self) -> bool:
         frontend_ready = self._frontend_affinity_ready
@@ -2212,18 +2234,16 @@ class OpenAIServer(_VideoRoutesMixin):
             # pod doesn't linger as a zombie that accepts connections but never
             # produces tokens.  Uses SIGINT (not SIGTERM) to match the
             # existing CppExecutorError handlers and let uvicorn perform
-            # its graceful shutdown sequence.  The doing_shutdown guard
-            # ensures we only send SIGINT once — repeated health probes
-            # won't stack signals during an in-progress teardown.
+            # its graceful shutdown sequence.  _signal_shutdown_once ensures we
+            # only send SIGINT once across repeated health probes and concurrent
+            # engine/launcher-loss callbacks.
             executor = getattr(self.generator, '_executor', None)
             if executor is not None and getattr(executor, '_fatal_error',
                                                 None) is not None:
                 if not getattr(executor, 'doing_shutdown', True):
-                    logger.error(
+                    self._signal_shutdown_once(
                         "Health check detected fatal engine error, initiating "
                         f"server shutdown: {executor._fatal_error}")
-                    _record_generator_termination(self.generator)
-                    signal.raise_signal(signal.SIGINT)
             return False
 
     async def health_generate(self, raw_request: Request) -> Response:

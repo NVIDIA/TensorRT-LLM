@@ -1637,7 +1637,8 @@ def test_external_engine_status_mapping_context_length_and_engine_lost_signal(
 
             proxy._mark_engine_lost("simulated loss")
             assert signals_sent == [signal.SIGINT]
-            assert proxy.doing_shutdown is True
+            # The launcher callback must not mark proxy.doing_shutdown before shutdown() runs.
+            assert proxy.doing_shutdown is False
             with pytest.raises(EngineDeadError):
                 proxy.set_on_engine_lost(lambda _p: None)
 
@@ -1661,6 +1662,29 @@ def test_external_engine_status_mapping_context_length_and_engine_lost_signal(
                     assert r_chat.status_code == 503, r_chat.text
 
             asyncio.run(_check_post_loss_http())
+
+            # Reverse ordering race: a concurrent /health probe observes _fatal_error and raises
+            # SIGINT first, then _stop_on_engine_lost runs afterwards — SIGINT must still fire once.
+            signals_sent.clear()
+            server._shutdown_signaled = False
+            proxy._set_fatal_error(RuntimeError("race loss"))
+            assert proxy.doing_shutdown is False
+
+            async def _check_health_then_callback_race() -> None:
+                transport = httpx.ASGITransport(app=server.app)
+                async with httpx.AsyncClient(
+                    transport=transport, base_url="http://testserver", timeout=10.0
+                ) as client:
+                    r_health = await client.get("/health")
+                    assert r_health.status_code == 503
+
+            asyncio.run(_check_health_then_callback_race())
+            assert signals_sent == [signal.SIGINT]
+            cb = registered_cb[0]
+            assert callable(cb)
+            cb(proxy)
+            assert signals_sent == [signal.SIGINT]
+            assert proxy.doing_shutdown is False
         finally:
             try:
                 llm.shutdown()
@@ -1807,3 +1831,105 @@ def test_remote_tokenizer_revision_resolved_before_llm_args(
             tokenizer="org/custom-tokenizer",
             tokenizer_revision="bad-rev",
         )
+
+
+def test_external_engine_frontend_prometheus_metrics_without_engine_perf(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Prometheus request metrics populate via frontend steady clock when engine omits metrics.perf."""
+    import queue as stdlib_queue
+    import threading
+    from datetime import timedelta
+
+    from tensorrt_llm.contracts.engine.v1 import wire_codec
+    from tensorrt_llm.executor import GenerationRequest, GenerationResult
+    from tensorrt_llm.llmapi.engine_client import grpc_proxy as grpc_proxy_mod
+    from tensorrt_llm.metrics.collector import FINISH_REASON_LABEL
+    from tensorrt_llm.metrics.enums import MetricNames
+
+    proxy = object.__new__(GenerationExecutorGrpcProxy)
+    proxy._error_queue = stdlib_queue.Queue()
+    proxy._results = {}
+    proxy._results_lock = threading.Lock()
+    proxy._client_to_handle = {}
+    proxy._handle_to_client = {}
+    proxy._client_session_gen = {}
+    proxy._stop_entries_by_client = {}
+    proxy._frag_states = {}
+    proxy._wire_decode_logged_handles = set()
+    proxy._session_gen = 1
+    proxy._session = None
+    proxy._llm_args = None
+    proxy._max_queued_responses = 64
+    proxy._loop = None
+    proxy._thread = None
+    proxy.endpoint = "127.0.0.1:50051"
+
+    clock_ticks = iter([100.25, 100.75])
+    monkeypatch.setattr(
+        grpc_proxy_mod, "get_steady_clock_now_in_seconds", lambda: next(clock_ticks)
+    )
+
+    req = GenerationRequest(
+        prompt_token_ids=[10, 20, 30],
+        sampling_params=SamplingParams(max_tokens=4, end_id=2, pad_id=0),
+        streaming=True,
+        arrival_time=timedelta(seconds=100.0),
+    )
+    req.set_id(77)
+    res = GenerationResult(
+        req,
+        background_error_handler=proxy._handle_background_error,
+        executor=proxy,
+    )
+    with proxy._results_lock:
+        proxy._results[77] = res
+        proxy._client_to_handle[77] = 77
+        proxy._handle_to_client[77] = 77
+        proxy._client_session_gen[77] = 1
+
+    # Step 1: non-final row carrying first token (no engine perf_metrics extra).
+    proxy._on_frame_rows(
+        1,
+        [
+            wire_codec.FrameRow(
+                handle=77,
+                seq=0,
+                tokens=[41],
+                finish=pb.common_pb2.FINISH_REASON_NOT_FINISHED,
+                row_flags=wire_codec.ROW_FLAG_FIRST_ROW,
+                extra=None,
+            )
+        ],
+    )
+    # Step 1 must NOT be wrapped as sequence-final even when C++ nanobind FinishReason is active.
+    assert len(res.queue._aq._q if hasattr(res.queue, "_aq") else res.queue.queue) == 1
+    first_item = (res.queue._aq._q if hasattr(res.queue, "_aq") else res.queue.queue)[0]
+    assert not hasattr(first_item, "request_perf_metrics")
+
+    # Step 2: final row carrying second token (still no engine perf_metrics extra).
+    proxy._on_frame_rows(
+        2,
+        [
+            wire_codec.FrameRow(
+                handle=77,
+                seq=0,
+                tokens=[42],
+                finish=pb.common_pb2.FINISH_REASON_END_ID,
+                row_flags=wire_codec.ROW_FLAG_SEQ_FINAL | wire_codec.ROW_FLAG_REQUEST_DONE,
+                extra=None,
+            )
+        ],
+    )
+
+    final_res = res.result(timeout=5.0)
+    assert final_res.outputs[0].token_ids == [41, 42]
+    assert final_res.outputs[0].request_perf_metrics is None
+    assert len(final_res.candidate_metrics) == 1
+    metrics = final_res.candidate_metrics[0]
+    assert metrics[FINISH_REASON_LABEL] == "stop"
+    assert metrics[MetricNames.PROMPT_TOKENS] == 3
+    assert metrics[MetricNames.GENERATION_TOKENS] == 2
+    assert metrics[MetricNames.TTFT] == pytest.approx(0.25)
+    assert metrics[MetricNames.E2E] == pytest.approx(0.75)
+    assert metrics[MetricNames.TPOT] == pytest.approx(0.5)
