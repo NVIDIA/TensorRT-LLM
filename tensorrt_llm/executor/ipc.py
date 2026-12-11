@@ -506,6 +506,20 @@ class ZeroMqQueue:
             return self._sign_data(data)
         return data
 
+    @classmethod
+    def encoded_size(cls, obj: Any) -> int:
+        """Return the size in bytes of the one frame that ``put`` sends for ``obj``.
+
+        Every queue signs its frames, and the size does not depend on the key,
+        so it can bound a queue's frames (``zmq.MAXMSGSIZE``) before any queue
+        exists. It is measured with ``_prepare_data`` itself, on an instance
+        that opens no socket.
+        """
+        encoder = cls.__new__(cls)
+        encoder.use_hmac_encryption = True
+        encoder.hmac_key = bytes(32)
+        return len(encoder._prepare_data(obj))
+
     def _parse_data(self, data: bytes) -> Any:
         """Parse data and optionally verify HMAC signature.
 
