@@ -438,7 +438,7 @@ A fleet worker fails fast if its coordinator is unreachable: on startup it probe
 
 ### Switching warm worker topologies
 
-An etcd-backed coordinator can switch a GPU group between prewarmed generation jobs. The supervisor verifies per-device memory capacity before launch and wake. An optional monitoring process evaluates sustained demand, queueing, streaming latency, KV occupancy and the remaining base capacity. See the [warm standby deployment example](../../../examples/disaggregated/standby/README.md) for configuration, launch order, and policy controls.
+An etcd-backed coordinator can move a GPU group between warm context and generation workers or between parallelism configurations for the same role. The [warm worker switching guide](warm-worker-switching.md) walks through starting a primary and a standby, switching in both directions, and verifying the worker pair that actually handled a request.
 
 ### DeepSeek-V4.1 DSpark context KV
 

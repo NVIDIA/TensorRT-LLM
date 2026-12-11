@@ -68,6 +68,7 @@ Welcome to TensorRT LLM's Documentation!
    features/feature-combination-matrix.md
    features/attention.md
    features/disagg-serving.md
+   features/warm-worker-switching.md
    features/subagent-routing.md
    features/decisions.md
    features/embeddings.md
