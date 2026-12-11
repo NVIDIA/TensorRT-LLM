@@ -1,25 +1,32 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""ModelingV2 target: Qwen3.5/3.6-27B-FP8 / sm_120 / tp4 (engine-facing shell).
+"""ModelingV2 target: Qwen3.5/3.6-27B-FP8 / sm_120 / tp4.
 
-The shell declares what the engine needs of a target: the V2 hybrid KV cache manager
-(`cache_manager.py`, bf16 paged KV and fp32 recurrent state, no in-forward snapshots), the
-text-only admission check, and the post-load construction of the opt-in option objects
-(`runtime_options.py`). The decoder core (`Qwen3527BTp4ModelingV2`) holds the layers; its
-weights loader and Gated-DeltaNet / attention ops are not written yet, so the core's forward
-raises `NotImplementedError` and no request can be served by this target until they land.
+A dense Qwen3.5 Gated-DeltaNet hybrid (64 layers, every fourth a gated full-attention layer,
+the rest Gated-DeltaNet, each followed by a SwiGLU MLP) over four tensor-parallel ranks. Per rank:
+6 of 24 query heads and 1 of 4 KV heads, 4 of 16 key and 12 of 48 value heads of the linear
+attention, 4352 of 17408 MLP columns, and a vocab shard of the LM head. Projections are FP8
+block-scaled (`ops/gemm/fp8_block_scale_mm`); the paged KV cache is bf16 and the recurrent state
+fp32, on the V2 hybrid cache manager (`cache_manager.py`).
 
-Options reach the target through `model_kwargs={"sm120_tp4_options": {...}}`
-(`options.py`); all are off by default.
+Each layer ends in a row-parallel projection (attention `o_proj`, Gated-DeltaNet `out_proj`, MLP
+`down`) whose partial sums are all-reduced across the TP group, then fused with the residual add
+and the next RMSNorm (`gemma_add_rmsnorm`, applied as `1 + w` in fp32).
+
+The weights are loaded per rank by `weights.py`; options (`options.py`) are all off by default.
 """
 
 from __future__ import annotations
 
+import copy
+
 import torch
+import torch.nn.functional as F
 from torch import nn
 from transformers import PretrainedConfig
 
-from tensorrt_llm._torch.attention.backends.interface import AttentionMetadata
+from tensorrt_llm._torch.attention.backends.interface import AttentionMetadata, RopeParams
+from tensorrt_llm._torch.distributed.ops import allgather
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.modeling_v2._router_index import disable_v2_by_default
 from tensorrt_llm._torch.models.modeling_utils import DecoderModel, DecoderModelForCausalLM
@@ -27,7 +34,27 @@ from tensorrt_llm._torch.modules.logits_processor import LogitsProcessor
 from tensorrt_llm._torch.pyexecutor.config_utils import SSMStatePoolGeometry
 from tensorrt_llm._torch.pyexecutor.runtime_hooks import RuntimeHooks
 
+from . import weights as _weights
 from .cache_manager import Qwen3527BSm120Tp4CacheManager
+from .ops.activation.fused_sigmoid_mul_inplace import fused_sigmoid_mul_inplace
+from .ops.activation.silu_mul import silu_mul
+from .ops.attention.attention_bf16 import (
+    AttentionBatch,
+    attention_bf16,
+    make_spec_decode_params,
+)
+from .ops.attention.qkv_gemma_rmsnorm_rope_gate import qkv_gemma_rmsnorm_rope_gate
+from .ops.comm.tp_allreduce import NONE as _AR_NONE
+from .ops.comm.tp_allreduce import allreduce_group_args, tp_allreduce
+from .ops.embedding.masked_embedding_gather import masked_embedding_gather
+from .ops.gemm.fp8_block_scale_mm import fp8_block_scale_mm
+from .ops.gemm.sm120_inproj_ba import sm120_inproj_ba
+from .ops.norm.gemma_add_rmsnorm import gemma_add_rmsnorm
+from .ops.norm.rms_norm_gated import rms_norm_gated
+from .ops.ssm.causal_conv1d_fwd import causal_conv1d_fwd
+from .ops.ssm.causal_conv1d_update import causal_conv1d_update
+from .ops.ssm.gdn_decode import gdn_decode
+from .ops.ssm.gdn_prefill import gdn_prefill
 from .options import Sm120Tp4Options, options_of
 from .runtime_options import Sm120Tp4Runtime, build_runtime
 
@@ -37,6 +64,11 @@ _TEXT_ONLY = (
 )
 
 _RUNTIME_HOOKS = RuntimeHooks(kv_cache_manager_cls=Qwen3527BSm120Tp4CacheManager)
+
+#: Recurrent-state slot id the conv kernels skip.
+_PAD_SLOT_ID = -1
+#: in_proj_ba runs the split-K kernel up to this many rows (when the option is on).
+_BA_MAX_ROWS = 64
 
 
 def _carries_media(data) -> bool:
@@ -50,31 +82,163 @@ def _carries_media(data) -> bool:
     )
 
 
+def _rope_params(cfg) -> RopeParams:
+    """The rope constants the built-in Qwen3.5 attention builds: `RopeParams.from_config`
+    on the text config with its scaling marked mRoPE (as the composite model does)."""
+    text = copy.deepcopy(cfg)
+    scaling = dict(getattr(text, "rope_scaling", None) or getattr(text, "rope_parameters", {}))
+    scaling["type"] = "mrope"
+    text.rope_scaling = scaling
+    return RopeParams.from_config(text)
+
+
+class _EngineReader:
+    """`weights.Reader` over the engine's checkpoint mapping (lazy safetensors slices or
+    tensors, keyed by the checkpoint's own names)."""
+
+    def __init__(self, weights) -> None:
+        self._w = weights
+
+    def keys(self):
+        return self._w.keys()
+
+    def read(self, key, rows=None, cols=None):
+        entry = self._w[key]
+        if hasattr(entry, "get_shape"):  # lazy safetensors slice
+            shape = entry.get_shape()
+            if not shape:
+                return entry[...]
+            if rows is None and cols is None:
+                return entry[:]
+            if len(shape) == 1:
+                return entry[rows]
+            if len(shape) == 2:
+                return entry[
+                    rows if rows is not None else slice(None),
+                    cols if cols is not None else slice(None),
+                ]
+            return entry[rows]
+        t = entry
+        if rows is not None:
+            t = t[rows]
+        if cols is not None:
+            t = t[:, cols]
+        return t.clone() if (rows is not None or cols is not None) else t
+
+
+class _Step:
+    """One step's host-side state, built by `Qwen3527BTp4ModelingV2.prepare`."""
+
+    __slots__ = (
+        "rows",
+        "num_contexts",
+        "num_ctx_tokens",
+        "num_gen_seqs",
+        "gen_rows_per_seq",
+        "batch",
+        "si_p",
+        "si_d",
+        "hi_p",
+        "all_initial",
+        "qsl_p",
+        "qsl_long_p",
+    )
+
+
 class Qwen3527BTp4ModelingV2(DecoderModel):
-    """The decoder core. M1 work: weights loader, FP8 projections, GDN and attention ops."""
+    """The decoder core (embedding, 64 layers, final norm; the LM head is the shell's)."""
 
     def __init__(self, model_config: ModelConfig):
         super().__init__(model_config)
         cfg = model_config.pretrained_config
+        assert torch.cuda.get_device_capability() == (12, 0), "target certified on sm_120"
+        mapping = model_config.mapping
+        assert mapping.tp_size == 4 and mapping.pp_size == 1 and mapping.cp_size == 1, "tp4 target"
+        assert not mapping.enable_attention_dp, "tp4 target"
+        assert model_config.torch_dtype == torch.bfloat16, model_config.torch_dtype
+        assert not cfg.tie_word_embeddings, "untied lm_head"
+        assert not cfg.attention_bias, "no q/k/v/o bias"
+        assert cfg.hidden_act == "silu", "SwiGLU over a silu gate"
+        assert getattr(cfg, "attn_output_gate", True), "the gated-attention assembly"
+
+        self.mapping = mapping
         self.hidden = cfg.hidden_size
         self.vocab = cfg.vocab_size
-        self.mapping = model_config.mapping
-        self.options: Sm120Tp4Options = (
-            options_of(getattr(model_config, "composite_config", None) or cfg) or Sm120Tp4Options()
-        )
+        self.eps = cfg.rms_norm_eps
+        self.options: Sm120Tp4Options = options_of(cfg) or Sm120Tp4Options()
         self.spec_config = getattr(model_config, "spec_config", None)
-        self.runtime: Sm120Tp4Runtime | None = None
-        # TODO(M1): layers, weights, FP8 projections, GDN prefill/decode, attention.
+        self.dims = _weights.Qwen35Dims.from_config(cfg, mapping.tp_size)
+        d = self.dims
+        self.num_layers = d.num_layers
+        self.is_attn = list(d.is_attn)
+        self.attn_layers = [i for i, a in enumerate(self.is_attn) if a]
+        self.gdn_layers = [i for i, a in enumerate(self.is_attn) if not a]
+        self.heads_q = d.q_heads // d.tp
+        self.heads_kv = d.kv_heads // d.tp
+        self.head_dim = d.head_dim
+        self.q_width = self.heads_q * self.head_dim
+        self.num_k_heads = d.lin_k_heads // d.tp
+        self.num_v_heads = d.vheads
+        self.head_k_dim = d.lin_k_dim
+        self.head_v_dim = d.lin_v_dim
+        assert self.head_k_dim == self.head_v_dim == 128, "the GDN kernels' head width"
+        self.key_dim = d.lk
+        self.value_dim = d.lv
+        self.conv_dim = d.conv_rows
+        assert d.conv_kernel == 4, "the conv kernels' width"
 
-    def post_load_weights(self, *, lm_head_weight, broadcast, barrier, all_gather) -> None:
+        rope = getattr(cfg, "rope_parameters", None) or getattr(cfg, "rope_scaling", None)
+        assert isinstance(rope, dict) and rope.get("mrope_interleaved", False), rope
+        self.mrope_section = tuple(rope["mrope_section"])
+        partial = float(
+            rope.get("partial_rotary_factor", getattr(cfg, "partial_rotary_factor", 1.0))
+        )
+        self.rotary_dim = int(self.head_dim * partial)
+        assert sum(self.mrope_section) * 2 == self.rotary_dim, (self.mrope_section, self.rotary_dim)
+        self._rope_params = _rope_params(cfg)
+
+        # Placeholder so `parameters()` is non-empty; the weights live in `self.w`.
+        self._anchor = nn.Parameter(torch.zeros(1), requires_grad=False)
+        self.w: dict[str, torch.Tensor] = {}
+        self.runtime: Sm120Tp4Runtime | None = None
+        self._cos_sin: torch.Tensor | None = None
+        self._ar_args: dict | None = None
+        self._bound = None
+        self._binds = 0
+        self._step: _Step | None = None
+        self._spec_params = None
+
+    # ------------------------------------------------------------- loading ---
+
+    def load_weights(self, weights) -> None:
+        include_mtp = self.spec_config is not None
+        reader = _EngineReader(weights)
+        device = torch.device("cuda", torch.cuda.current_device())
+        self.w = _weights.load_rank_weights(
+            reader,
+            self.dims,
+            self.mapping.tp_rank,
+            self.options,
+            device,
+            include_mtp=include_mtp,
+        )
+
+    def post_load_weights(self, *, broadcast=None, barrier=None, all_gather=None) -> None:
         """Collective, once, after the weights are loaded and before CUDA-graph capture."""
+        device = self.w["embed_tokens.weight"].device
+        self._cos_sin = (
+            self._rope_params.create_rope_const_params(interleave=False)[1]
+            .reshape(self._rope_params.max_positions, 2, -1)
+            .to(device)
+        )
+        self._ar_args = allreduce_group_args(self.mapping)
         self.runtime = build_runtime(
             self.options,
             mapping=self.mapping,
             hidden_size=self.hidden,
             vocab_size=self.vocab,
-            device=torch.device("cuda", torch.cuda.current_device()),
-            lm_head_weight=lm_head_weight,
+            device=device,
+            lm_head_weight=self.w["lm_head.weight"],
             speculative=self.spec_config is not None,
             broadcast=broadcast,
             barrier=barrier,
@@ -82,15 +246,302 @@ class Qwen3527BTp4ModelingV2(DecoderModel):
             enable_attention_dp=bool(getattr(self.model_config, "enable_attention_dp", False)),
         )
 
-    def forward(self, attn_metadata, input_ids=None, position_ids=None, inputs_embeds=None):
-        raise NotImplementedError(
-            "qwen3_5_27b_fp8__sm_120__tp4: the decoder core's weights loader and "
-            "Gated-DeltaNet / attention ops are not implemented yet (milestone M1)"
+    # ------------------------------------------------------------- binding ---
+
+    def _bind_cache_manager(self, md) -> None:
+        """Take the pool views of one KV cache manager (capacity estimation builds a
+        throwaway manager and then the real one on the same module)."""
+        cm = md.kv_cache_manager
+        assert cm is not None, "a paged KV cache is required"
+        assert not (self._binds and torch.cuda.is_current_stream_capturing()), (
+            "the KV cache manager changed during CUDA graph capture"
         )
+        self._binds += 1
+        mm = md.mamba_metadata
+        assert mm is not None and mm is not False, (
+            "attn_metadata.mamba_metadata is absent: no recurrent-state pool was allocated"
+        )
+        assert getattr(cm, "inforward_snapshot_rows", 0) == 0, (
+            f"{type(cm).__name__} plans in-forward recurrent-state snapshots, which this "
+            "target does not implement"
+        )
+        pool_idx = {i: cm.layer_offsets[i] for i in self.attn_layers}
+        conv = {i: cm.get_conv_states(i) for i in self.gdn_layers}
+        ssm = {i: cm.get_ssm_states(i) for i in self.gdn_layers}
+        g0 = self.gdn_layers[0]
+        assert ssm[g0].dtype == torch.float32 and tuple(ssm[g0].shape[1:]) == (
+            self.num_v_heads,
+            self.head_v_dim,
+            self.head_k_dim,
+        ), (ssm[g0].dtype, tuple(ssm[g0].shape))
+        assert conv[g0].dtype == torch.bfloat16 and tuple(conv[g0].shape[1:]) == (
+            self.conv_dim,
+            3,
+        ), (conv[g0].dtype, tuple(conv[g0].shape))
+        assert md.effective_beam_width == 1 and md.cache_indirection is None
+        self._bound = (cm, pool_idx, conv, ssm)
+
+    # ------------------------------------------------------------- prepare ---
+
+    def prepare(self, md) -> None:
+        """Bind the cache manager and build the step's host-side state."""
+        assert self.w, "load_weights must run before forward"
+        if self._bound is None or md.kv_cache_manager is not self._bound[0]:
+            self._bind_cache_manager(md)
+        mm = md.mamba_metadata
+        st = _Step()
+        st.rows = md.num_tokens
+        st.num_contexts = md.num_contexts
+        st.num_ctx_tokens = md.num_ctx_tokens
+        batch = md.num_seqs
+        st.num_gen_seqs = batch - md.num_contexts
+        st.gen_rows_per_seq = (st.rows - st.num_ctx_tokens) // max(st.num_gen_seqs, 1)
+        si_all = mm.state_indices[:batch]
+        P = md.num_contexts
+        st.si_p, st.si_d = torch.split(si_all, [P, st.num_gen_seqs], 0)
+        st.hi_p = mm.has_initial_states[:P]
+        st.all_initial = P == 0 or bool(mm.has_initial_states_cpu[:P].all())
+        st.qsl_p = mm.query_start_loc[: P + 1] if P else None
+        st.qsl_long_p = mm.query_start_loc_long[: P + 1] if P else None
+        st.batch = AttentionBatch(
+            kv_lens=md.kv_lens_cuda_runtime,
+            host_kv_lens=md.kv_lens_runtime,
+            host_total_kv_lens=md.host_total_kv_lens,
+            context_lengths=md.prompt_lens_cuda_runtime,
+            host_context_lengths=md.prompt_lens_cpu_runtime,
+            request_types=md.host_request_types,
+            block_offsets=md.kv_cache_block_offsets,
+            pool_pointers=md.host_kv_cache_pool_pointers,
+            pool_mapping=md.host_kv_cache_pool_mapping,
+            workspace=md.effective_workspace,
+            max_num_requests=md.max_num_requests,
+            max_seq_len=md.max_seq_len,
+            tokens_per_block=md.tokens_per_block,
+            spec=self._spec_params,
+        )
+        self._step = st
+
+    # ---------------------------------------------------------- projections ---
+
+    def _fp8(self, x: torch.Tensor, name: str) -> torch.Tensor:
+        return fp8_block_scale_mm(x, self.w[f"{name}.weight"], self.w[f"{name}.weight_scale"])
+
+    def _allreduce(self, x: torch.Tensor) -> torch.Tensor:
+        return tp_allreduce(
+            x,
+            None,
+            None,
+            None,
+            None,
+            op=_AR_NONE,
+            eps=self.eps,
+            trigger_completion_at_end=False,
+            **self._ar_args,
+        )
+
+    # ------------------------------------------------------------- layers ---
+
+    def _attention(self, i: int, x, positions, st: _Step):
+        w = self.w
+        p = f"layers.{i}.self_attn"
+        qkv = self._fp8(x, f"{p}.qkv_proj")
+        qkv, gate = qkv_gemma_rmsnorm_rope_gate(
+            qkv,
+            w[f"{p}.q_norm.weight"],
+            w[f"{p}.k_norm.weight"],
+            self._cos_sin,
+            positions,
+            self.eps,
+            self.heads_q,
+            self.heads_kv,
+            self.head_dim,
+            self.rotary_dim,
+            self.mrope_section,
+        )
+        rows = x.shape[0]
+        attn_out = torch.empty([rows, self.q_width], dtype=x.dtype, device=x.device)
+        attention_bf16(
+            qkv,
+            attn_out,
+            st.batch,
+            layer_idx=self._bound[1][i],
+            num_contexts=st.num_contexts,
+            num_ctx_tokens=st.num_ctx_tokens,
+            predicted_tokens_per_seq=max(st.gen_rows_per_seq, 1),
+            num_heads=self.heads_q,
+            num_kv_heads=self.heads_kv,
+            head_size=self.head_dim,
+        )
+        fused_sigmoid_mul_inplace(attn_out, gate)
+        return self._fp8(attn_out, f"{p}.o_proj")
+
+    def _qkvz(self, x, i: int):
+        name = f"layers.{i}.linear_attn.in_proj_qkvz"
+        if self.options.keep_fp8_qkvz:
+            return self._fp8(x, name)
+        return F.linear(x, self.w[f"{name}.weight"])
+
+    def _ba(self, x, i: int):
+        w = self.w[f"layers.{i}.linear_attn.in_proj_ba.weight"]
+        rt = self.runtime
+        if rt is not None and rt.ba_workspace is not None and x.shape[0] <= _BA_MAX_ROWS:
+            return sm120_inproj_ba(x, w, rt.ba_workspace)
+        return F.linear(x, w)
+
+    def _gdn(self, i: int, x, st: _Step):
+        w = self.w
+        p = f"layers.{i}.linear_attn"
+        cm, _, conv_pools, ssm_pools = self._bound
+        conv, ssm = conv_pools[i], ssm_pools[i]
+        rows = x.shape[0]
+        proj = self._qkvz(x, i)
+        ba = self._ba(x, i)
+        mixed = proj[:, : self.conv_dim]
+        z = proj[:, self.conv_dim :].reshape(rows, self.num_v_heads, self.head_v_dim)
+        b = ba[:, : self.num_v_heads]
+        a = ba[:, self.num_v_heads :]
+        conv_w = w[f"{p}.conv1d.weight"].squeeze(1)
+        A_log, dt_bias = w[f"{p}.A_log"], w[f"{p}.dt_bias"]
+        P = st.num_ctx_tokens
+        out = torch.empty(rows, self.num_v_heads, self.head_v_dim, dtype=x.dtype, device=x.device)
+        if st.num_contexts > 0:
+            if not st.all_initial:
+                # A context carrying nothing starts from a zeroed slot.
+                keep = st.hi_p.view(-1, 1, 1, 1)
+                ssm[st.si_p.long()] = torch.where(keep, ssm[st.si_p.long()], 0.0)
+            conv_buf = torch.empty(P, self.conv_dim, dtype=x.dtype, device=x.device)
+            causal_conv1d_fwd(
+                mixed[:P].contiguous().t(),
+                conv_w,
+                None,
+                conv,
+                st.qsl_p,
+                st.si_p,
+                st.hi_p,
+                True,
+                _PAD_SLOT_ID,
+                conv_buf.t(),
+            )
+            c = conv_buf
+            q, k, v = self._split_qkv(c, 1, P)
+            o = gdn_prefill(
+                A_log,
+                a[:P].unsqueeze(0),
+                dt_bias,
+                q,
+                k,
+                v,
+                b[:P].unsqueeze(0),
+                ssm,
+                st.si_p,
+                st.qsl_long_p,
+            )
+            out[:P] = o[0]
+        if st.num_gen_seqs > 0:
+            n, t = st.num_gen_seqs, st.gen_rows_per_seq
+            assert t == 1, "multi-token verify rows are not implemented yet"
+            mq = mixed[P:]
+            causal_conv1d_update(mq, conv, conv_w, None, True, None, st.si_d, _PAD_SLOT_ID)
+            q, k, v = self._split_qkv(mq, n, 1)
+            o = gdn_decode(
+                A_log,
+                a[P:].reshape(n, 1, -1),
+                dt_bias,
+                q,
+                k,
+                v,
+                b[P:].reshape(n, 1, -1),
+                ssm,
+                st.si_d,
+            )
+            out[P:] = o.reshape(n, self.num_v_heads, self.head_v_dim)
+        y = rms_norm_gated(
+            out.reshape(-1, self.head_v_dim),
+            z,
+            w[f"{p}.norm.weight"],
+            self.eps,
+        )
+        return self._fp8(y.reshape(rows, self.value_dim), f"{p}.out_proj")
+
+    def _split_qkv(self, mixed, n: int, t: int):
+        """q, k `[n, t, H, K]` and v `[n, t, HV, V]` from `[n*t, conv_dim]` conv output."""
+        q, k, v = torch.split(mixed, [self.key_dim, self.key_dim, self.value_dim], 1)
+        return (
+            q.reshape(n, t, self.num_k_heads, self.head_k_dim),
+            k.reshape(n, t, self.num_k_heads, self.head_k_dim),
+            v.reshape(n, t, self.num_v_heads, self.head_v_dim),
+        )
+
+    def _mlp(self, i: int, x):
+        p = f"layers.{i}.mlp"
+        return self._fp8(silu_mul(self._fp8(x, f"{p}.gate_up")), f"{p}.down")
+
+    # ------------------------------------------------------------- forward ---
+
+    def forward(
+        self,
+        attn_metadata: AttentionMetadata,
+        input_ids=None,
+        position_ids=None,
+        inputs_embeds=None,
+        **kwargs,
+    ):
+        assert (input_ids is None) != (inputs_embeds is None), (
+            "exactly one of input_ids and inputs_embeds"
+        )
+        assert position_ids is not None and position_ids.dim() == 3, (
+            "the mRoPE position layout [3, 1, T] is required"
+        )
+        st = self._step
+        w = self.w
+        positions = position_ids.reshape(3, -1)
+        h = (
+            inputs_embeds
+            if inputs_embeds is not None
+            else masked_embedding_gather(input_ids, w["embed_tokens.weight"])
+        )
+        # Layer 0's input norm: x = h, residual = 0 gives norm(h) and residual = h.
+        residual = torch.zeros_like(h)
+        x = h.clone()
+        x, residual = gemma_add_rmsnorm(x, residual, w["layers.0.input_layernorm.weight"], self.eps, False)
+        for i in range(self.num_layers):
+            if self.is_attn[i]:
+                x = self._attention(i, x, positions, st)
+            else:
+                x = self._gdn(i, x, st)
+            x = self._allreduce(x)
+            x, residual = gemma_add_rmsnorm(
+                x, residual, w[f"layers.{i}.post_attention_layernorm.weight"], self.eps, False
+            )
+            x = self._allreduce(self._mlp(i, x))
+            nxt = (
+                w[f"layers.{i + 1}.input_layernorm.weight"]
+                if i + 1 < self.num_layers
+                else w["norm.weight"]
+            )
+            x, residual = gemma_add_rmsnorm(x, residual, nxt, self.eps, False)
+        return x
+
+
+class _LMHead(nn.Module):
+    """The vocab-sharded LM head: local logits `[rows, vocab/tp]`, all-gathered on dim -1."""
+
+    def __init__(self, core: Qwen3527BTp4ModelingV2) -> None:
+        super().__init__()
+        self._core = (core,)  # not a submodule: the core is the shell's `model`
+        self.vocab_size_padded = core.vocab
+        self.num_embeddings = core.vocab
+
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        core = self._core[0]
+        local = F.linear(hidden_states, core.w["lm_head.weight"])
+        return allgather(local, core.mapping, dim=-1)
 
 
 @disable_v2_by_default
-class ModelingV2Qwen3527BFp8Sm120Tp4(DecoderModelForCausalLM[Qwen3527BTp4ModelingV2, PretrainedConfig]):
+class ModelingV2Qwen3527BFp8Sm120Tp4(
+    DecoderModelForCausalLM[Qwen3527BTp4ModelingV2, PretrainedConfig]
+):
     """Built only when `modeling_v2` is set explicitly."""
 
     @classmethod
@@ -127,6 +578,9 @@ class ModelingV2Qwen3527BFp8Sm120Tp4(DecoderModelForCausalLM[Qwen3527BTp4Modelin
             hidden_size=text.hidden_size,
             vocab_size=text.vocab_size,
         )
+        # The target's own head (a vocab shard); the base class's head is replaced so it never
+        # holds storage.
+        self.lm_head = _LMHead(self.model)
         self.logits_processor = LogitsProcessor()
 
     def validate_request(self, request) -> None:
@@ -144,11 +598,14 @@ class ModelingV2Qwen3527BFp8Sm120Tp4(DecoderModelForCausalLM[Qwen3527BTp4Modelin
         lora_params: dict | None = None,
         **kwargs,
     ):
+        assert lora_params is None, "LoRA is not implemented by this target"
+        assert spec_metadata is None, "speculative decoding is not implemented yet"
         if any(
             _carries_media(getattr(p, "multimodal_data", None))
             for p in kwargs.get("multimodal_params") or ()
         ):
             raise ValueError(_TEXT_ONLY)
+        self.model.prepare(attn_metadata)
         hidden = self.model(
             attn_metadata=attn_metadata,
             input_ids=input_ids,
@@ -160,4 +617,8 @@ class ModelingV2Qwen3527BFp8Sm120Tp4(DecoderModelForCausalLM[Qwen3527BTp4Modelin
         )
 
     def load_weights(self, weights, *args, **kwargs):
-        raise NotImplementedError("weights loader not implemented yet (milestone M1)")
+        self.model.load_weights(weights)
+
+    def post_load_weights(self):
+        super().post_load_weights()
+        self.model.post_load_weights()
