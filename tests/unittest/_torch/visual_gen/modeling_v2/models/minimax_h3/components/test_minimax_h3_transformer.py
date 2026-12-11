@@ -460,7 +460,7 @@ def test_fp8_block_scales_forward_with_excluded_ff_down_proj() -> None:
     block_ff = model.transformer_blocks[0].ff
     assert block_ff.gate_up_proj.has_fp8_block_scales
     assert not block_ff.down_proj.has_fp8_block_scales
-    assert block_ff.down_proj.packed_sm100
+    assert block_ff.gate_up_proj.packed_sm100
     with torch.no_grad():
         for name, param in model.named_parameters():
             if name.endswith("weight_scale") or ("norm" in name and name.endswith("weight")):
