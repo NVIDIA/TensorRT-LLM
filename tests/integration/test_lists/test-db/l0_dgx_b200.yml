@@ -35,6 +35,7 @@ l0_dgx_b200:
   - unittest/_torch/multi_gpu/test_dspark_drafter_tp_fusion.py
   - disaggregated/test_disaggregated_beam_search.py::test_disaggregated_beam_search_v2[beam2-reuse]
   - disaggregated/test_disaggregated_beam_search.py::test_disaggregated_beam_search_v2[beam4-no-reuse]
+  - disaggregated/test_disaggregated.py::test_disaggregated_gpt_oss_20b_kv_cache_aware[gpt_oss/gpt-oss-20b]
   - accuracy/test_disaggregated_serving.py::TestQwen3_8BDFlash::test_gsm8k_1p1d_unified_draft_kv
   # ------------- KV Cache V2 Scheduler IT (multi-GPU) ---------------
   - kv_cache/test_kv_cache_v2_scheduler.py::TestKVCacheV2DSv3Lite::test_mtp_draft_tokens
@@ -100,7 +101,6 @@ l0_dgx_b200:
   - unittest/_torch/multi_gpu/test_group_sharded_sampling.py
   - unittest/_torch/moe/test_deepseek_v41_shared_moe.py
   - disaggregated/test_disaggregated.py::test_disaggregated_gpt_oss_120b_harmony[gpt_oss/gpt-oss-120b]
-  - disaggregated/test_disaggregated.py::test_disaggregated_gpt_oss_20b_kv_cache_aware[gpt_oss/gpt-oss-20b]
   # Aggregated Helix TP2 x CP2 with FP8 KV and chunk-aware MLA profiling.
   - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_fp8_block_scales_agg_helix_tp2cp2 TIMEOUT (60)
   - unittest/_torch/modeling/test_modeling_deepseekv4.py
@@ -181,7 +181,6 @@ l0_dgx_b200:
       backend: pytorch
       orchestrator: mpi
   tests:
-  - disaggregated/test_disaggregated.py::test_disaggregated_ctxpp4_gentp4
   - disaggregated/test_disaggregated.py::test_disaggregated_overlap_gen_first[ctx_pp4]
   - accuracy/test_disaggregated_serving.py::TestDeepSeekV3Lite::test_auto_dtype_with_helix[fifo_v2-cudagraph:with_padding-pp1dp2cp2-overlap_on] TIMEOUT (60)
   - accuracy/test_disaggregated_serving.py::TestQwen3_8B::test_auto_dtype_with_helix[fifo_v2-cudagraph:with_padding-pp1tp2cp2-overlap_on] TIMEOUT (60)

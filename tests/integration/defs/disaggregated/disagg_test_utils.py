@@ -25,17 +25,19 @@ import time
 import traceback
 import uuid
 from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
 from functools import wraps
 from typing import Any
 
 import aiohttp
 import openai
+import psutil
 import pytest
 import requests
 import yaml
 from defs.common import get_free_port_in_ci as get_free_port
 from defs.common import single_host_ucx_env
-from defs.trt_test_alternative import cleanup_process_tree
+from defs.trt_test_alternative import cleanup_process_tree, list_process_sid
 from test_common.disagg_timeout import ReadinessBudget
 
 from tensorrt_llm.logger import logger
@@ -505,44 +507,109 @@ def tail(file_path, n):
         return ""
 
 
+def _print_log_tail(wrapper: ProcessWrapper, show_log_lines: int) -> None:
+    try:
+        if wrapper.log_path and os.path.exists(wrapper.log_path):
+            print(f"-------------{wrapper.log_path}---------------")
+            try:
+                print(tail(wrapper.log_path, show_log_lines))
+            except Exception as e:
+                print(f"Failed to read log: {e}")
+    except Exception as e:
+        print(f"Failed to tail {wrapper.log_path}: {e}")
+
+
+def _kill_session_leader(wrapper: ProcessWrapper) -> bool:
+    pid = wrapper.process.pid
+    print(f"Killing process {pid}")
+    try:
+        wrapper.process.kill()
+        wrapper.process.wait(timeout=10)
+        return True
+    except Exception as e:
+        print(f"Failed to terminate process {pid}: {e}")
+        return False
+
+
+SESSION_EXIT_TIMEOUT_S = 30
+
+
+def _is_running(proc: psutil.Process) -> bool:
+    """Whether proc still runs.
+
+    A zombie has exited even if nobody reaps it, as under a container init that
+    does not reap orphans. A process whose main thread exited while its other
+    threads still run also reads as a zombie, but with more than one thread.
+    """
+    try:
+        return proc.status() != psutil.STATUS_ZOMBIE or proc.num_threads() > 1
+    except psutil.NoSuchProcess:
+        return False
+
+
+def _wait_for_sessions_to_exit(wrappers: list[ProcessWrapper], timeout: float) -> None:
+    """Wait until the processes left in the wrappers' sessions exit or the timeout passes."""
+    members = []
+    for wrapper in wrappers:
+        for pid in list_process_sid(wrapper.process.pid):
+            try:
+                members.append(psutil.Process(pid))
+            except psutil.NoSuchProcess:
+                pass
+    start = time.monotonic()
+    running = [proc for proc in members if _is_running(proc)]
+    while running and time.monotonic() - start < timeout:
+        time.sleep(0.2)
+        running = [proc for proc in running if _is_running(proc)]
+    print(
+        f"{len(members) - len(running)}/{len(members)} session processes exited "
+        f"in {time.monotonic() - start:.1f}s"
+    )
+
+
+def _reap_session(wrapper: ProcessWrapper) -> None:
+    pid = wrapper.process.pid
+    try:
+        cleanup_process_tree(wrapper.process, has_session=True)
+        wrapper.process = None
+        if wrapper.log_file:
+            wrapper.log_file.close()
+            wrapper.log_file = None
+    except Exception as e:
+        print(f"Failed to terminate process {pid}: {e}")
+
+
 def terminate(*args, show_log_lines=30):
     """Terminate processes and show their logs.
+
+    Every session leader is killed first, then the processes left in the
+    sessions (a worker's MPI ranks) get one shared wait to exit on their own,
+    and then the sessions are reaped concurrently. cleanup_process_tree waits a
+    grace period whenever a session still lists processes (also zombies, which
+    a container's init may never reap) and then kills them, so reaping the
+    sessions concurrently waits that period at most once.
 
     Args:
         *args: ProcessWrapper instances to terminate
         show_log_lines: Number of log lines to show for debugging
     """
-    for arg in args:
-        if arg and isinstance(arg, ProcessWrapper):
-            try:
-                # Print log tail for debugging
-                if arg.log_path and os.path.exists(arg.log_path):
-                    print(f"-------------{arg.log_path}---------------")
-                    try:
-                        print(tail(arg.log_path, show_log_lines))
-                    except Exception as e:
-                        print(f"Failed to read log: {e}")
-            except Exception as e:
-                print(f"Failed to tail {arg.log_path}: {e}")
-
-            if arg.process:
-                pid = arg.process.pid
-                print(f"Killing process {pid}")
-                try:
-                    # Stop the session leader first so healthy teardowns do not
-                    # hit cleanup_process_tree's leftover-process grace sleep,
-                    # then reap any remaining descendants in its session.
-                    arg.process.kill()
-                    arg.process.wait(timeout=10)
-                    cleanup_process_tree(arg.process, has_session=True)
-                    arg.process = None
-                    if arg.log_file:
-                        arg.log_file.close()
-                        arg.log_file = None
-                except Exception as e:
-                    print(f"Failed to terminate process {pid}: {e}")
-            else:
-                print(f"Process is None on port {arg.port}")
+    wrappers = [arg for arg in args if arg and isinstance(arg, ProcessWrapper)]
+    killed = []
+    for wrapper in wrappers:
+        _print_log_tail(wrapper, show_log_lines)
+        if wrapper.process:
+            if _kill_session_leader(wrapper):
+                killed.append(wrapper)
+        else:
+            print(f"Process is None on port {wrapper.port}")
+    if not killed:
+        return
+    try:
+        _wait_for_sessions_to_exit(killed, SESSION_EXIT_TIMEOUT_S)
+    except psutil.Error as e:
+        print(f"Failed to wait for the session processes to exit: {e}")
+    with ThreadPoolExecutor(max_workers=len(killed)) as pool:
+        list(pool.map(_reap_session, killed))
 
 
 def request_completion(model_name, prompt, port):

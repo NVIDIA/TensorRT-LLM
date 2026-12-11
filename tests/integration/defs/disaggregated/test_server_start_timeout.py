@@ -128,31 +128,40 @@ def test_wait_for_disagg_server_ready_fails_fast_on_exited_process(monkeypatch) 
 
 
 def test_terminate_kills_process_group(monkeypatch) -> None:
-    """terminate() kills and waits on the leader before session-tree cleanup."""
+    """terminate() kills every leader, waits once for the sessions, then cleans each up."""
     events: list[tuple] = []
-    proc = MagicMock()
-    proc.pid = 4242
-    proc.kill.side_effect = lambda: events.append(("kill",))
-    proc.wait.side_effect = lambda timeout=None: events.append(("wait", timeout))
-    log_file = MagicMock()
-    log_file.close.side_effect = lambda: events.append(("close",))
+
+    def _wrapper(pid: int) -> ProcessWrapper:
+        proc = MagicMock()
+        proc.pid = pid
+        proc.kill.side_effect = lambda: events.append(("kill", pid))
+        proc.wait.side_effect = lambda timeout=None: events.append(("wait", pid, timeout))
+        log_file = MagicMock()
+        log_file.close.side_effect = lambda: events.append(("close", pid))
+        return ProcessWrapper(proc, log_file=log_file)
 
     def _cleanup(process, has_session=False):
-        events.append(("cleanup", process, has_session))
+        events.append(("cleanup", process.pid, has_session))
+
+    def _wait_for_sessions(wrappers, timeout):
+        events.append(("wait_sessions", tuple(w.process.pid for w in wrappers), timeout))
 
     monkeypatch.setattr(disagg_test_utils, "cleanup_process_tree", _cleanup)
-    wrapper = ProcessWrapper(proc, log_file=log_file)
+    monkeypatch.setattr(disagg_test_utils, "_wait_for_sessions_to_exit", _wait_for_sessions)
+    wrappers = [_wrapper(4242), _wrapper(4343)]
 
-    terminate(wrapper)
+    terminate(*wrappers)
 
-    assert wrapper.process is None
-    assert wrapper.log_file is None
-    assert events == [
-        ("kill",),
-        ("wait", 10),
-        ("cleanup", proc, True),
-        ("close",),
+    assert all(w.process is None and w.log_file is None for w in wrappers)
+    assert events[:5] == [
+        ("kill", 4242),
+        ("wait", 4242, 10),
+        ("kill", 4343),
+        ("wait", 4343, 10),
+        ("wait_sessions", (4242, 4343), disagg_test_utils.SESSION_EXIT_TIMEOUT_S),
     ]
+    for pid in (4242, 4343):
+        assert events.index(("cleanup", pid, True)) < events.index(("close", pid))
 
 
 def _patch_fake_clock(monkeypatch) -> list[float]:
