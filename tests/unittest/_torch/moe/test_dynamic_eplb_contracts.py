@@ -23,8 +23,8 @@ import pytest
 pytestmark = pytest.mark.cpu_only
 
 _ROOT = Path(__file__).resolve().parents[4]
-# Worker shutdown contracts below cover the collective path, which only
-# per-layer dynamic EPLB takes.
+# Worker shutdown contracts below cover the collective path, which per-layer
+# dynamic EPLB and online expert placement take.
 _PER_LAYER_DYNAMIC_SHUTDOWN = {"uses_collective_shutdown": lambda llm_args: True}
 _TORCH_ROOT = _ROOT / "tensorrt_llm/_torch"
 _QUEUE = "CUDA_SCALE_LAUNCH_QUEUES"
@@ -923,6 +923,7 @@ def test_pyexecutor_shutdown_tail_failure_is_retryable():
             "_release_execution_resources",
             "_release_execution_pools",
             "_shutdown_resource_managers",
+            "_retire_store_host_donor",
         },
         {
             "AsyncWorkerMixin": AsyncWorkerMixin,
@@ -957,6 +958,7 @@ def test_pyexecutor_shutdown_tail_failure_is_retryable():
     executor.hang_detector = SimpleNamespace(detected=lambda: False)
     executor.worker_thread = SimpleNamespace(join=lambda: events.append("worker_join"))
     executor.kv_connector_manager = None
+    executor.store_host_donor = None
     executor.enable_attention_dp = False
     executor._kv_connector_failed = False
     executor.dist = SimpleNamespace(pp_size=1)
@@ -1078,7 +1080,7 @@ class _StageTensor:
 
 
 def test_launch_queue_is_enabled_only_for_per_layer_dynamic_mode(monkeypatch):
-    path = _ROOT / "tensorrt_llm/llmapi/_load_balance_env.py"
+    path = _ROOT / "tensorrt_llm/executor/_load_balance_env.py"
     spec = importlib.util.spec_from_file_location("load_balance_env_under_test", path)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
@@ -2123,6 +2125,8 @@ def _autotune_helpers(torch):
         "_sm107_kimi_k3_problem_key",
         "_sm107_decode_tactic",
         "_sm107_genphase_shape_tactic",
+        "_sm107_genphase_sf_plain_transport",
+        "megamoe_activation_sf_bytes_per_row",
         "default_megamoe_tactic",
     }
     constants = {
@@ -2164,6 +2168,10 @@ def _autotune_helpers(torch):
         "_SM107_GENPHASE_SHAPE_TACTICS",
         "_SM107_GENPHASE_TACTICS",
         "_SM107_GENPHASE_MAX_TOKENS_PER_RANK",
+        "_SM107_GENPHASE_SF_PLAIN_ENV_VAR",
+        "_SM107_GENPHASE_SF_PLAIN_WORLD_SIZES",
+        "_SM107_GENPHASE_SF_PLAIN_MIN_BYTES",
+        "_SM107_GENPHASE_SF_PLAIN_MAX_ROW_BYTES",
         "_WEIGHT_EVICT_FIRST_MAX_ROWS_PER_EXPERT",
         "_WEIGHT_EVICT_FIRST_MAX_ROWS_PER_RANK",
     }
@@ -2185,6 +2193,8 @@ def _autotune_helpers(torch):
         "Optional": Optional,
         "Any": Any,
         "logger": SimpleNamespace(debug=lambda *args: None),
+        "ceil_div": lambda a, b: (a + b - 1) // b,
+        "pad_up": lambda a, b: (a + b - 1) // b * b,
     }
     exec(
         compile(

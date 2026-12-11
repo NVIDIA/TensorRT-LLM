@@ -19,6 +19,7 @@ l0_dgx_h100:
   tests:
   - llmapi/test_llm_api_connector.py::test_connector_adp_failed_async_load_recomputes_output[False]
   - llmapi/test_llm_api_connector.py::test_connector_adp_failed_async_load_recomputes_output[True]
+  - unittest/_torch/distributed/test_nccl_profiler.py::test_nccl_owner_boundaries[point-to-point-2]
   - llmapi/test_llm_api_connector.py::test_connector_adp_persistent_pool[False]
   - llmapi/test_llm_api_connector.py::test_connector_adp_persistent_pool[True]
   - llmapi/test_llm_api_connector.py::test_connector_adp_async_without_dummy[False]
@@ -27,9 +28,11 @@ l0_dgx_h100:
   - llmapi/test_llm_api_connector.py::test_connector_adp_transfer_timeout[True]
   - unittest/llmapi/test_llm_multi_gpu_pytorch.py -m "gpu2"
   - unittest/llmapi/test_additional_model_outputs.py -m "gpu2"
+  - unittest/llmapi/test_llm_prompt_embeds.py -m "gpu2"
   - unittest/_torch/multi_gpu -m "not post_merge" TIMEOUT (90)
   - unittest/_torch/moe/multi_gpu -m "not post_merge" TIMEOUT (90)
   - unittest/_torch/modeling/test_modeling_pixtral.py::test_tensor_parallelism
+  - unittest/_torch/modeling/test_modeling_nemotron_h.py::test_nemotron_h_breakable_prefill_cuda_graph[tp2] TIMEOUT (90)
   - unittest/_torch/modeling/test_modeling_qwen3vl.py::test_qwen_vision_parallel_combinations
   - kv_cache/test_final_single_token_context_cuda_graph.py::test_final_token_reuse_cuda_graph_tp2[v2]
   # ------------- Encoder-decoder TP tests ---------------
@@ -47,8 +50,6 @@ l0_dgx_h100:
   - accuracy/test_disaggregated_serving.py::TestDeepSeekV3Lite::test_gen_only_sync
   - accuracy/test_disaggregated_serving.py::TestQwen3_5_4B::test_mismatched_block_reuse
   - unittest/llmapi/apps/test_disagg_serving_perf_metrics.py
-  # ------------- Model specific tests ---------------
-  - unittest/_torch/modeling/test_modeling_nemotron_h.py::test_nemotron_h_breakable_prefill_cuda_graph[tp2] TIMEOUT (90)
 - condition:
     ranges:
       system_gpu_count:

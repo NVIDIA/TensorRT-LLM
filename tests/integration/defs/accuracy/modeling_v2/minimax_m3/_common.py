@@ -81,6 +81,27 @@ def _drain_spec_stats(llm):
     return drafted, accepted, steps
 
 
+def check_chat_gsm8k_acceptance(llm, label: str, min_rate: float, min_length: float) -> None:
+    """Run 200 chat-templated GSM8K prompts and assert the speculative acceptance rate and length floors."""
+    from datasets import load_dataset
+
+    questions = [r["question"] for r in load_dataset(GSM8K.DATASET_DIR, "main", split="test")][:200]
+    prompts = [
+        llm.tokenizer.apply_chat_template(
+            [{"role": "user", "content": q}], tokenize=False, add_generation_prompt=True
+        )
+        for q in questions
+    ]
+    _drain_spec_stats(llm)
+    llm.generate(prompts, SamplingParams(max_tokens=512, temperature=0))
+    drafted, accepted, steps = _drain_spec_stats(llm)
+    assert steps > 0, "no speculative iterations recorded"
+    rate, length = accepted / drafted, 1 + accepted / steps
+    print(f"{label} chat-GSM8K acceptance: rate={rate:.3f}, length={length:.3f}")
+    assert rate > min_rate, f"acceptance rate {rate:.3f} <= {min_rate}"
+    assert length > min_length, f"acceptance length {length:.3f} <= {min_length}"
+
+
 class _MiniMaxM3Target(LlmapiAccuracyTestHarness):
     MODEL_NAME = "nvidia/MiniMax-M3-NVFP4"
     MODEL_PATH = f"{llm_models_root()}/MiniMax-M3-NVFP4"
@@ -140,28 +161,6 @@ class _MiniMaxM3Target(LlmapiAccuracyTestHarness):
             task.evaluate(llm)
             if not eagle3:
                 return
-            from datasets import load_dataset
-
-            questions = [
-                r["question"] for r in load_dataset(GSM8K.DATASET_DIR, "main", split="test")
-            ][:200]
-            prompts = [
-                llm.tokenizer.apply_chat_template(
-                    [{"role": "user", "content": q}], tokenize=False, add_generation_prompt=True
-                )
-                for q in questions
-            ]
-            _drain_spec_stats(llm)
-            llm.generate(prompts, SamplingParams(max_tokens=512, temperature=0))
-            drafted, accepted, steps = _drain_spec_stats(llm)
-            assert steps > 0, "no speculative iterations recorded"
-            rate, length = accepted / drafted, 1 + accepted / steps
-            print(
-                f"MiniMax-M3 tp{self.TP} Eagle3 chat-GSM8K acceptance: rate={rate:.3f}, length={length:.3f}"
-            )
-            assert rate > MIN_ACCEPTANCE_RATE, (
-                f"acceptance rate {rate:.3f} <= {MIN_ACCEPTANCE_RATE}"
-            )
-            assert length > MIN_ACCEPTANCE_LENGTH, (
-                f"acceptance length {length:.3f} <= {MIN_ACCEPTANCE_LENGTH}"
+            check_chat_gsm8k_acceptance(
+                llm, f"MiniMax-M3 tp{self.TP} Eagle3", MIN_ACCEPTANCE_RATE, MIN_ACCEPTANCE_LENGTH
             )

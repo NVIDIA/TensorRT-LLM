@@ -247,6 +247,8 @@ class TokenMajorGenView:
 
 @dataclass(kw_only=True)
 class TrtllmAttentionMetadata(AttentionMetadata):
+    # Eager-only attention scratch; None on CUDA-graph metadata. Kernels read
+    # ``effective_workspace``.
     workspace: Optional[torch.Tensor] = None
     cuda_graph_workspace: Optional[torch.Tensor] = None
     workspace_reclaimable: bool = field(default=True, init=False)
@@ -535,7 +537,7 @@ class TrtllmAttentionMetadata(AttentionMetadata):
 
     @property
     def effective_workspace(self) -> Optional[torch.Tensor]:
-        """Attention-kernel workspace, switching to the CUDA-graph copy under capture."""
+        """Attention-kernel workspace, switching to ``cuda_graph_workspace`` on CUDA-graph metadata (where ``workspace`` is ``None``)."""
         return self.cuda_graph_workspace if self.is_cuda_graph else self.workspace
 
     @property
@@ -563,7 +565,8 @@ class TrtllmAttentionMetadata(AttentionMetadata):
         torch.Tensor]] = None
     # Per-locality-domain MLA generation state computed by mla_rope_generation.
     locality_domain_mla_gen_state: Optional[List[Optional[dict]]] = None
-    # Pre-allocated per-locality-domain workspaces.
+    # Eager-only per-locality-domain workspaces; None on CUDA-graph metadata
+    # (which uses ``locality_domain_cuda_graph_workspaces``).
     locality_domain_workspaces: Optional[List[torch.Tensor]] = None
     locality_domain_cuda_graph_workspaces: Optional[List[torch.Tensor]] = None
     # Per-domain trtllm-gen tree mask buffers; entry 0 is None (domain 0 keeps
@@ -658,6 +661,7 @@ class TrtllmAttentionMetadata(AttentionMetadata):
         self.beam_shared_prefix_enabled = is_fmha_lib_enabled(
             "beam_shared_prefix")
         self.fmha_step_caches = {}
+        self.context_plan = None
         # Each copy records and restores its own draft swaps.
         self.draft_replay_swapped_attrs = {}
         self._post_init_with_buffers(self.cuda_graph_buffers)
@@ -733,7 +737,15 @@ class TrtllmAttentionMetadata(AttentionMetadata):
         self.mla_ctx_cu_q_seqlens[:1].zero_()
         self._invalidate_mla_scheduler_buffers()
 
-        if self.workspace is None:
+        if self.is_cuda_graph:
+            # CUDA-graph metadata is shallow-copied from the eager metadata and
+            # reads only cuda_graph_workspace (via effective_workspace). Drop
+            # eager-only workspace references so reclaiming or shrinking the
+            # eager workspace releases its storage instead of pinning it behind
+            # cached graph metadata.
+            self.workspace = None
+            self.locality_domain_workspaces = None
+        elif self.workspace is None:
             self.workspace = torch.empty(
                 (0, ),
                 device='cuda',
@@ -4826,14 +4838,12 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
             else:
                 forward_args.fmha_scheduler_counter.zero_()
             assert forward_args.latent_cache is not None
-            from ...pyexecutor.kv_cache.mamba_cache_manager import \
-                BaseMambaCacheManager
-
             # Hybrid (mamba/masked-layer) KV managers take the graph-safe
             # append; the same predicate interface.py uses to detect hybrid
             # managers for mamba metadata. Dense MLA models keep the
             # host-side path unchanged.
-            if isinstance(metadata.kv_cache_manager, BaseMambaCacheManager):
+            if (metadata.kv_cache_manager is not None
+                    and metadata.kv_cache_manager.keeps_recurrent_state):
                 from .utils import \
                     append_mla_latent_cache_generation_cuda_graph_safe
 
