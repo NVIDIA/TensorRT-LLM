@@ -156,6 +156,8 @@ class BaseWorker(GenerationExecutor):
         # mapping: client_id -> GenerationResult
         # (None for a prefill-only request that needs no result, see submit)
         self._results: Dict[int, Optional[GenerationResult]] = {}
+        # True for proto requests (generated tokens only), False for native prompt echo.
+        self._wire_request_origins: dict[int, bool] = {}
         # mapping: client_id from Proxy -> request_id returned from runtime backend
         self._client_id_to_request_id: Dict[int, int] = {}
         self._results_lock = RLock()
@@ -251,6 +253,15 @@ class BaseWorker(GenerationExecutor):
 
     def fetch_stats(self) -> list:
         return self.engine.get_latest_iteration_stats()
+
+    def _fetch_stats_with_raw_entries(self) -> tuple[list, list, bool]:
+        drain_raw = getattr(self.engine,
+                            "_drain_iteration_stats_with_raw_entries", None)
+        if callable(drain_raw):
+            rows, raw_entries = drain_raw()
+            return rows, raw_entries, True
+        rows = self.fetch_stats()
+        return rows, rows, False
 
     def fetch_kv_cache_capacity(self) -> dict:
         if self.engine is None:
@@ -580,22 +591,6 @@ class BaseWorker(GenerationExecutor):
             # NOTE: Setting to None here to avoid sending multimodal_input again through the Python input payload
             request.multimodal_params.multimodal_input = None
 
-        context_phase_params = None
-        request_type = tllm.RequestType.REQUEST_TYPE_CONTEXT_AND_GENERATION
-        disagg_request_id = 0
-
-        if request.disaggregated_params is not None:
-            assert (
-                self.engine.kv_cache_transceiver is not None
-                or request.disaggregated_params.request_type
-                == "context_and_generation"
-            ), "kv_cache_transceiver is disabled, please set 'cache_transceiver_config: backend:<backend_type>` in config file for disaggregated serving"
-            request_type = request.disaggregated_params.get_request_type()
-            disagg_request_id = request.disaggregated_params.disagg_request_id
-            if request_type == tllm.RequestType.REQUEST_TYPE_GENERATION_ONLY:
-                context_phase_params = request.disaggregated_params.get_context_phase_params(
-                )
-
         assert request.id is not None
 
         def _deduce_max_tokens(request: GenerationRequest) -> int:
@@ -662,6 +657,24 @@ class BaseWorker(GenerationExecutor):
                 return max_tokens
 
         try:
+            context_phase_params = None
+            request_type = tllm.RequestType.REQUEST_TYPE_CONTEXT_AND_GENERATION
+            disagg_request_id = 0
+
+            if request.disaggregated_params is not None:
+                request_type = request.disaggregated_params.get_request_type()
+                if (getattr(self.engine, "kv_cache_transceiver", None) is None
+                        and request_type !=
+                        tllm.RequestType.REQUEST_TYPE_CONTEXT_AND_GENERATION):
+                    raise ValueError(
+                        "kv_cache_transceiver is disabled, please set "
+                        "'cache_transceiver_config: backend:<backend_type>` in "
+                        "config file for disaggregated serving")
+                disagg_request_id = request.disaggregated_params.disagg_request_id
+                if request_type == tllm.RequestType.REQUEST_TYPE_GENERATION_ONLY:
+                    context_phase_params = request.disaggregated_params.get_context_phase_params(
+                    )
+
             # Dense embedding bias uses C++ path, sparse bias uses Python path
             embedding_bias = request.sampling_params.embedding_bias
             sparse_embedding_bias = None
@@ -677,10 +690,17 @@ class BaseWorker(GenerationExecutor):
                 else:
                     raise ValueError("Unsupported embedding bias type")
 
+            deduced_max_tokens = _deduce_max_tokens(request)
+            request._wire_effective_max_tokens = deduced_max_tokens
+            if request._decoded_from_proto_wire:
+                from .zmq_wire.worker_bridge import \
+                    record_request_effective_max_tokens
+                record_request_effective_max_tokens(self, request.id,
+                                                    deduced_max_tokens)
             executor_request = tllm.Request(
                 client_id=request.id,
                 input_token_ids=prompt_token_ids,
-                max_tokens=_deduce_max_tokens(request),
+                max_tokens=deduced_max_tokens,
                 streaming=request.streaming,
                 sampling_config=request.sampling_params._get_sampling_config(),
                 end_id=-1 if request.sampling_params.ignore_eos else
@@ -868,6 +888,12 @@ class BaseWorker(GenerationExecutor):
                 logprob_params=logprob_params)
 
         self._results[client_id] = result
+        origins = getattr(self, "_wire_request_origins", None)
+        if origins is not None:
+            if getattr(request, "_decoded_from_proto_wire", False):
+                origins[client_id] = True
+            elif not request.sampling_params.exclude_input_from_output:
+                origins[client_id] = False
 
         enqueued = False
         try:
@@ -876,6 +902,8 @@ class BaseWorker(GenerationExecutor):
         finally:
             if not enqueued:
                 self._results.pop(client_id, None)
+                if origins is not None:
+                    origins.pop(client_id, None)
         # request_id returned from backend is necessary for the abort_request method.
         self._client_id_to_request_id[client_id] = request_id
 
@@ -1698,6 +1726,8 @@ class BaseWorker(GenerationExecutor):
         with self._results_lock:
             result = self._results.pop(client_id, None)
             self._client_id_to_request_id.pop(client_id, None)
+            if origins := getattr(self, "_wire_request_origins", None):
+                origins.pop(client_id, None)
         if getattr(self, "_serve_engine_wire_state_key", None) is not None:
             from .zmq_wire.worker_bridge import clear_client_wire_state
 
@@ -2163,7 +2193,9 @@ def _compute_pytorch_prompt_logprobs(
             raise IncompleteContextLogitsError(
                 f"prompt logprobs need context logits for all "
                 f"{len(prompt_token_ids)} prompt tokens, got {rows.shape[0] + 1} "
-                "(a reused KV cache prefix is not rescored)")
+                "(a reused KV cache prefix is not rescored; if using the legacy "
+                "V1 KV cache manager, set kv_cache_config.enable_block_reuse=False "
+                "or kv_cache_config.use_kv_cache_manager_v2=True)")
         tail = response.result.context_prompt_last_logprobs
         assert tail is not None, "Completed prompt must retain its last prediction row"
         # The executor already normalized the last row on the logits' device,
@@ -2222,18 +2254,25 @@ def _send_rsp_to_postproc(
         worker, response: Union[tllm.Response, ResponseWrapper, ErrorResponse],
         postproc_batches: Optional[List[List["PostprocWorker.Input"]]]):
     """Shard a raw response to the postproc workers (batched or direct put)."""
-    sampling_params, postproc_params, disaggregated_params = (
-        _get_params_for_first_rsp(worker, response.client_id))
-    inp = PostprocWorker.Input(
-        response,
-        # sampling_params is necessary for creating fake GenerationResult
-        # instances in the postproc processes. They are for incremental
-        # detokenize. They should be transmitted only once for each
-        # Request.
-        sampling_params=sampling_params,
-        postproc_params=postproc_params,
-        disaggregated_params=disaggregated_params,
-        streaming=worker._results.get(response.client_id, None)._streaming)
+    result = worker._results.get(response.client_id, None)
+    if result is None and isinstance(response, ErrorResponse):
+        # The error of a request that registered no result, such as one its
+        # submit rejected: the postproc worker passes an ErrorResponse through
+        # to the proxy without reading any parameters.
+        inp = PostprocWorker.Input(response)
+    else:
+        sampling_params, postproc_params, disaggregated_params = (
+            _get_params_for_first_rsp(worker, response.client_id))
+        inp = PostprocWorker.Input(
+            response,
+            # sampling_params is necessary for creating fake GenerationResult
+            # instances in the postproc processes. They are for incremental
+            # detokenize. They should be transmitted only once for each
+            # Request.
+            sampling_params=sampling_params,
+            postproc_params=postproc_params,
+            disaggregated_params=disaggregated_params,
+            streaming=result._streaming)
 
     # Group the responses into buckets for the postprocessing steps.
     # Bucketing is used instead of random dispatching because the
@@ -2260,12 +2299,12 @@ def _send_rsp(
     # raw responses must go to the postproc workers first — their finished
     # Output records re-enter the result_queue via the collector thread
     # (see RpcWorkerMixin.init_postproc_workers). ErrorResponse records are
-    # exempt when a direct route exists: PostprocWorker reads input.rsp.result,
-    # which they lack, so they ride the result queue instead (the proxy demux
-    # already terminates on them). Note the direct route can overtake earlier
-    # responses of the same client still queued for postproc; the proxy pops
-    # the record on the error, so a trailing Output may log a benign
-    # "unknown client_id" warning.
+    # exempt when a direct route exists: they ride the result queue, whose
+    # proxy demux terminates on them. Without one, a postproc worker passes
+    # them on to the proxy as they are. Note the direct route can overtake
+    # earlier responses of the same client still queued for postproc; the
+    # proxy pops the record on the error, so a trailing Output may log a
+    # benign "unknown client_id" warning.
     _error_with_direct_route = (isinstance(response, ErrorResponse)
                                 and (worker.frontend_result_queues is not None
                                      or worker.result_queue is not None))

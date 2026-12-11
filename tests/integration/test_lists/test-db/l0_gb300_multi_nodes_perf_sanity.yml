@@ -193,6 +193,57 @@ l0_gb300_multi_nodes_perf_sanity_ctx2_node1_gpu4_gen1_node2_gpu8_mistral_large4_
   tests:
   # mistral-large-4-nvfp4 agentx con360 (high concurrency Pareto point: 2P1D DEP4 -> DEP8)
   - perf/test_perf_sanity.py::test_e2e[disagg_upload-e2e-gb300_mistral-large-4-nvfp4_agentx_con360_ctx2_dep4_gen1_dep8_dspark3_ccb-NIXL] TIMEOUT (180)
+l0_gb300_multi_nodes_perf_sanity_ctx1_node1_gpu2_gen4_node2_gpu8_deepseek_v41_flash_agentx:
+- condition:
+    ranges:
+      # 1 ctx worker with 1 node and 2 GPUs (DEP2)
+      # 4 gen workers each with 2 nodes and 8 GPUs (4x TEP8)
+      system_gpu_count:
+        gte: 36
+        lte: 36
+    wildcards:
+      gpu:
+      - '*gb300*'
+    terms:
+      stage: post_merge
+      backend: pytorch
+  tests:
+  # deepseek-v41-flash-fp4 agentx con84 (low-latency Pareto point: 1P4D DEP2 -> 4x TEP8, gen modeling_v2)
+  - perf/test_perf_sanity.py::test_e2e[disagg_upload-e2e-gb300_deepseek-v41-flash-fp4-dspark_agentx_con84_ctx1_dep2_gen4_tep8_eplb0_dspark5_ccb-NIXL] TIMEOUT (180)
+l0_gb300_multi_nodes_perf_sanity_ctx7_node1_gpu2_gen1_node8_gpu32_deepseek_v41_flash_agentx:
+- condition:
+    ranges:
+      # 7 ctx workers each with 1 node and 2 GPUs (7x DEP2)
+      # 1 gen worker with 8 nodes and 32 GPUs (DEP32)
+      system_gpu_count:
+        gte: 60
+        lte: 60
+    wildcards:
+      gpu:
+      - '*gb300*'
+    terms:
+      stage: post_merge
+      backend: pytorch
+  tests:
+  # deepseek-v41-flash-fp4 agentx con7600 (middle Pareto point: 7P1D DEP2 -> DEP32, gen modeling_v2)
+  - perf/test_perf_sanity.py::test_e2e[disagg_upload-e2e-gb300_deepseek-v41-flash-fp4-dspark_agentx_con7600_ctx7_dep2_gen1_dep32_eplb416_dspark5_ccb-NIXL] TIMEOUT (180)
+l0_gb300_multi_nodes_perf_sanity_ctx5_node1_gpu2_gen1_node2_gpu8_deepseek_v41_flash_agentx:
+- condition:
+    ranges:
+      # 5 ctx workers each with 1 node and 2 GPUs (5x DEP2)
+      # 1 gen worker with 2 nodes and 8 GPUs (DEP8)
+      system_gpu_count:
+        gte: 28
+        lte: 28
+    wildcards:
+      gpu:
+      - '*gb300*'
+    terms:
+      stage: post_merge
+      backend: pytorch
+  tests:
+  # deepseek-v41-flash-fp4 agentx con7000 (high-throughput Pareto point: 5P1D DEP2 -> DEP8, gen modeling_v2)
+  - perf/test_perf_sanity.py::test_e2e[disagg_upload-e2e-gb300_deepseek-v41-flash-fp4-dspark_agentx_con7000_ctx5_dep2_gen1_dep8_eplb384_dspark3_ccb-NIXL] TIMEOUT (180)
 l0_gb300_multi_nodes_perf_sanity_ctx1_node1_gpu4_gen4_node2_gpu8:
 - condition:
     ranges:
@@ -210,6 +261,74 @@ l0_gb300_multi_nodes_perf_sanity_ctx1_node1_gpu4_gen4_node2_gpu8:
   tests:
   # deepseek-v4-pro-fp4 8k1k con8 (single-user latency)
   - perf/test_perf_sanity.py::test_e2e[disagg_upload-e2e-gb300_deepseek-v4-pro-fp4_8k1k_con8_ctx1_dep4_gen4_tep8_eplb0_mtp3_ccb-NIXL] TIMEOUT (35)
+l0_gb300_multi_nodes_perf_sanity_ctx1_node2_gpu8_gen1_node8_gpu32:
+- condition:
+    ranges:
+      # 1 ctx worker with 2 nodes and 8 GPUs
+      # 1 gen worker with 8 nodes and 32 GPUs
+      system_gpu_count:
+        gte: 40
+        lte: 40
+    wildcards:
+      gpu:
+      - '*gb300*'
+    terms:
+      stage: post_merge
+      backend: pytorch
+  tests:
+  # kimi-k3.1-pro mxfp4 dflash2 agentx con1 (low concurrency): TEP8 ctx, TEP32 gen
+  - perf/test_perf_sanity.py::test_e2e[disagg_upload-e2e-gb300_kimi-k31-pro-mxfp4_agentx_con1_ctx1_tep8_gen1_tep32_eplb0_dflash2w8_ccb-NIXL] TIMEOUT (180)
+l0_gb300_multi_nodes_perf_sanity_ctx1_node2_gpu8_gen3_node2_gpu8:
+- condition:
+    ranges:
+      # 1 ctx worker with 2 nodes and 8 GPUs
+      # 3 gen workers each with 2 nodes and 8 GPUs
+      system_gpu_count:
+        gte: 32
+        lte: 32
+    wildcards:
+      gpu:
+      - '*gb300*'
+    terms:
+      stage: post_merge
+      backend: pytorch
+  tests:
+  # kimi-k3.1-pro mxfp4 dflash2 agentx con56 (medium concurrency): TEP8 ctx, 3x TEP8 gen
+  - perf/test_perf_sanity.py::test_e2e[disagg_upload-e2e-gb300_kimi-k31-pro-mxfp4_agentx_con56_ctx1_tep8_gen3_tep8_eplb0_dflash2w5_ccb-NIXL] TIMEOUT (180)
+l0_gb300_multi_nodes_perf_sanity_ctx2_node2_gpu8_gen1_node4_gpu16:
+- condition:
+    ranges:
+      # 2 ctx workers each with 2 nodes and 8 GPUs
+      # 1 gen worker with 4 nodes and 16 GPUs
+      system_gpu_count:
+        gte: 32
+        lte: 32
+    wildcards:
+      gpu:
+      - '*gb300*'
+    terms:
+      stage: post_merge
+      backend: pytorch
+  tests:
+  # kimi-k3.1-pro mxfp4 dflash2 8k1k con128: 2x TEP8 ctx, DEP16 gen (PR #22660)
+  - perf/test_perf_sanity.py::test_e2e[disagg_upload-e2e-gb300_kimi-k31-pro-mxfp4_8k1k_con128_ctx2_tep8_gen1_dep16_eplb0_dflash2w5_ccb-NIXL] TIMEOUT (30)
+l0_gb300_multi_nodes_perf_sanity_ctx2_node4_gpu16_gen1_node4_gpu16:
+- condition:
+    ranges:
+      # 2 ctx workers each with 4 nodes and 16 GPUs
+      # 1 gen worker with 4 nodes and 16 GPUs
+      system_gpu_count:
+        gte: 48
+        lte: 48
+    wildcards:
+      gpu:
+      - '*gb300*'
+    terms:
+      stage: post_merge
+      backend: pytorch
+  tests:
+  # kimi-k3.1-pro mxfp4 dflash2 agentx con540 (high concurrency): 2x DEP16 ctx, DEP16 gen
+  - perf/test_perf_sanity.py::test_e2e[disagg_upload-e2e-gb300_kimi-k31-pro-mxfp4_agentx_con540_ctx2_dep16_gen1_dep16_eplb896_dflash2w5_ccb-NIXL] TIMEOUT (180)
 l0_gb300_multi_nodes_perf_sanity_ctx3_node1_gpu4_gen1_node8_gpu32:
 - condition:
     ranges:
@@ -303,6 +422,23 @@ l0_gb300_multi_nodes_perf_sanity_gen1_node4_gpu16:
   - perf/test_perf_sanity.py::test_e2e[aggr_upload-gen_only_no_context-gb300_deepseek-v4-pro-fp4_8k1k_con666_ctx6_dep4_gen1_dep16_eplb384_mtp3_ccb-NIXL] TIMEOUT (30)
   # kimi-k3-fp4 dspark 160k1k con32, helix CP16 gen worker
   - perf/test_perf_sanity.py::test_e2e[aggr_upload-gen_only_no_context-gb300_kimi-k3-fp4-dspark_160k1k_con32_ctx16_dwdp16_gen1_helix16_bs32_dspark6_ccb-NIXL] TIMEOUT (30)
+l0_gb300_multi_nodes_perf_sanity_gen1_node4_gpu16_key_models:
+- condition:
+    ranges:
+      # 0 ctx workers
+      # 1 gen worker with 4 nodes and 16 GPUs
+      system_gpu_count:
+        gte: 16
+        lte: 16
+    wildcards:
+      gpu:
+      - '*gb300*'
+    terms:
+      stage: post_merge
+      backend: pytorch
+  tests:
+  # kimi-k3.1-pro mxfp4 dflash2 8k1k con128, DEP16 gen worker (PR #22660)
+  - perf/test_perf_sanity.py::test_e2e[aggr_upload-gen_only_no_context-gb300_kimi-k31-pro-mxfp4_8k1k_con128_ctx2_tep8_gen1_dep16_eplb0_dflash2w5_ccb-NIXL] TIMEOUT (30)
 l0_gb300_multi_nodes_perf_sanity_gen1_node8_gpu32:
 - condition:
     ranges:
@@ -336,6 +472,22 @@ l0_gb300_multi_nodes_perf_sanity_node2_gpu8_mistral_large4_agentx:
   tests:
   # mistral-large-4-nvfp4 agentx con1 (low concurrency Pareto point: aggregated TP8)
   - perf/test_perf_sanity.py::test_e2e[aggr_upload-gb300_mistral_large_4_nvfp4_agentx_grace_blackwell-mistral_large_4_nvfp4_tp8_dspark3_con1_agentx] TIMEOUT (180)
+l0_gb300_multi_nodes_perf_sanity_node2_gpu8:
+- condition:
+    ranges:
+      # 2 nodes with each node has 4 GPUs
+      system_gpu_count:
+        gte: 8
+        lte: 8
+    wildcards:
+      gpu:
+      - '*gb300*'
+    terms:
+      stage: post_merge
+      backend: pytorch
+  tests:
+  # kimi-k3.1-pro mxfp4 aggregated TEP8: standard 8k1k (PR #22660)
+  - perf/test_perf_sanity.py::test_e2e[aggr_upload-gb300_kimi_k31_pro_grace_blackwell-kimi_k31_pro_mxfp4_tep8_dflash2w5_8k1k] TIMEOUT (30)
 l0_gb300_multi_nodes_perf_sanity_node4_gpu16:
 - condition:
     ranges:
@@ -354,3 +506,20 @@ l0_gb300_multi_nodes_perf_sanity_node4_gpu16:
   # kimi-k3-fp4 dspark 160k1k: the DWDP16 ctx side runs as one 16-GPU
   # attention-DP server. Both 160k1k configs share this ctx worker.
   - perf/test_perf_sanity.py::test_e2e[aggr_upload-ctx_only-gb300_kimi-k3-fp4-dspark_160k1k_con16_ctx16_dwdp16_gen1_helix8_bs16_dspark5_ccb-NIXL] TIMEOUT (45)
+l0_gb300_multi_nodes_perf_sanity_node4_gpu16_kimi_k31:
+- condition:
+    ranges:
+      # 4 nodes with each node has 4 GPUs
+      system_gpu_count:
+        gte: 16
+        lte: 16
+    wildcards:
+      gpu:
+      - '*gb300*'
+    terms:
+      stage: post_merge
+      backend: pytorch
+  tests:
+  # kimi-k3.1-pro mxfp4 aggregated DEP16: standard 8k1k (PR #22660) and AgentX
+  - perf/test_perf_sanity.py::test_e2e[aggr_upload-gb300_kimi_k31_pro_grace_blackwell-kimi_k31_pro_mxfp4_dep16_dflash2w5_8k1k] TIMEOUT (35)
+  - perf/test_perf_sanity.py::test_e2e[aggr_upload-gb300_kimi_k31_pro_mxfp4_agentx_grace_blackwell-kimi_k31_pro_mxfp4_dep16_dflash2w5_con64_agentx] TIMEOUT (180)
