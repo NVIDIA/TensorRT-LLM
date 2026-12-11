@@ -1691,13 +1691,15 @@ def _check_queue_limits(socket_options) -> None:
     assert socket_options == _zmq_queue_limits()
 
 
-@pytest.mark.parametrize("phase", ["hello", "notice", "silent"])
+@pytest.mark.parametrize("phase", ["hello", "notice", "silent", "flood"])
 def test_a_follower_drops_frames_that_fail_its_queue_hmac_check(monkeypatch, phase) -> None:
     """A frame that fails the follower's ZeroMqQueue HMAC check, at setup or in a parked
     follower's wait, is dropped and logged at the first drop and each power of two, and the wait
-    goes on to the leader's frame; a setup that never gets the hello names the drops. Any other
+    goes on to the leader's frame; a setup that never gets the hello names the drops. A peer that
+    keeps such a frame ready does not hold the setup past the hello's bound ("flood"). Any other
     error still ends the wait. Fail-before: the check's error kept every rank on the existing
-    wait at setup and ended a parked follower's loop."""
+    wait at setup and ended a parked follower's loop; and with a forged frame always ready, the
+    wait read again with no time left, which takes a ready frame, so it outlived its bound."""
     from queue import Empty
 
     from tensorrt_llm._torch.pyexecutor import idle_notification_runtime as runtime
@@ -1709,6 +1711,7 @@ def test_a_follower_drops_frames_that_fail_its_queue_hmac_check(monkeypatch, pha
         "hello": [forged] * 3 + [runtime._ZMQ_HELLO, (0, True, 2)],
         "notice": [runtime._ZMQ_HELLO] + [forged] * 4 + [(0, True, 2)],
         "silent": [forged] * 2,
+        "flood": [],
     }[phase] + [RuntimeError("closed")]
 
     class Queue:
@@ -1718,6 +1721,13 @@ def test_a_follower_drops_frames_that_fail_its_queue_hmac_check(monkeypatch, pha
             self.socket = Mock()
 
         def get(self, timeout=None):
+            if phase == "flood":
+                # Each read waits out its time, then takes a forged frame; a read with no time
+                # left would take one too.
+                if timeout is None or timeout <= 0:
+                    raise AssertionError("read past the hello deadline")
+                time.sleep(timeout + 0.001)
+                raise forged
             frame = frames.pop(0)
             if phase == "silent" and frame is not forged:
                 raise Empty  # past the forged frames, the hello never comes
@@ -1746,14 +1756,14 @@ def test_a_follower_drops_frames_that_fail_its_queue_hmac_check(monkeypatch, pha
     )
     with IdleNotificationRuntime(comm, "192.0.2.1").worker(executor):
         notification = executor.request_broadcaster.idle_notification
-        if phase == "silent":
+        if phase in ("silent", "flood"):
             assert notification is None
         else:
             assert notification.count(1, [], Mock(return_value=-1), None) == ([], 2)
             with pytest.raises(RuntimeError, match="closed"):
                 notification.count(1, [], Mock(return_value=-1), None)
 
-    drops = {"hello": 3, "notice": 4, "silent": 2}[phase]
+    drops = {"hello": 3, "notice": 4, "silent": 2, "flood": 1}[phase]
     assert [call.args[0] for call in warning.call_args_list] == [
         f"MPI idle notification: remote follower 1 dropped {count} frame(s) that failed its "
         "ZeroMqQueue's HMAC check"
@@ -1761,10 +1771,10 @@ def test_a_follower_drops_frames_that_fail_its_queue_hmac_check(monkeypatch, pha
         if count <= drops
     ]
     hello_outcome = comm.allgather.call_args.args[0]
-    if phase == "silent":
+    if phase in ("silent", "flood"):
         assert hello_outcome == (
-            "remote follower 1 got no ZeroMqQueue hello within 0.2 s; it dropped 2 frame(s) "
-            "that failed the HMAC check"
+            f"remote follower 1 got no ZeroMqQueue hello within 0.2 s; it dropped {drops} "
+            "frame(s) that failed the HMAC check"
         )
         assert [call.args[0] for call in info.call_args_list] == [
             f"MPI idle notification inactive (auto): {hello_outcome}; keeping existing wait"
