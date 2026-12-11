@@ -19,6 +19,7 @@
 #include "tensorrt_llm/kernels/csa2Indexer/csa2Indexer.h"
 
 #include <ATen/cuda/CUDAContext.h>
+#include <algorithm>
 #include <c10/cuda/CUDAException.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <cstdint>
@@ -43,6 +44,59 @@ bool isAlignedPtr(void const* ptr, size_t alignment)
 bool csa2IndexerSm103Supported()
 {
     return csa2::isSupported();
+}
+
+void csa2BlockSelectSm103(at::Tensor const& logits, at::Tensor const& maxima, at::Tensor const& valid,
+    at::Tensor const& visible, at::Tensor& output, std::optional<at::Tensor> const& published,
+    std::optional<at::Tensor> const& sparseIds, std::optional<at::Tensor> const& sparseCounts, bool enablePdl)
+{
+    TORCH_CHECK(logits.is_cuda() && logits.dim() == 2 && logits.scalar_type() == at::kFloat,
+        "CSA2 BlockSelect expects CUDA FP32 logits");
+    auto const device = logits.device();
+    int64_t const rows = logits.size(0);
+    int64_t const width = logits.size(1);
+    auto matrix = [&](at::Tensor const& t, at::ScalarType type, int64_t columns)
+    {
+        return t.device() == device && t.scalar_type() == type && t.dim() == 2 && t.size(0) == rows
+            && t.size(1) >= columns && t.stride(1) == 1;
+    };
+    auto writableMatrix = [&](at::Tensor const& t, int64_t columns)
+    { return matrix(t, at::kInt, columns) && (rows <= 1 || t.stride(0) >= columns); };
+    auto rowScalar = [&](at::Tensor const& t)
+    { return t.device() == device && t.scalar_type() == at::kInt && t.numel() == rows && t.is_contiguous(); };
+    TORCH_CHECK(rows > 0 && rows <= INT32_MAX && width > 0 && width <= csa2::kBlockSelectMaxWidth
+            && logits.stride(1) == 1 && logits.stride(0) % 4 == 0 && isAlignedPtr(logits.data_ptr(), 16)
+            && matrix(maxima, at::kFloat, ((width + 127) / 128) * 4) && maxima.stride(0) % 4 == 0
+            && isAlignedPtr(maxima.data_ptr(), 16) && matrix(valid, at::kBool, (width + 63) / 64) && rowScalar(visible)
+            && writableMatrix(output, csa2::kBlockSelectTopK) && output.size(1) == csa2::kBlockSelectTopK,
+        "CSA2 BlockSelect has unsupported input or output geometry");
+
+    TORCH_CHECK(published.has_value() == sparseIds.has_value() && published.has_value() == sparseCounts.has_value(),
+        "CSA2 BlockSelect requires all publication tensors together");
+    int64_t pubWidth = 0;
+    if (published)
+    {
+        TORCH_CHECK(published->dim() == 2, "CSA2 BlockSelect has unsupported publication geometry");
+        pubWidth = published->size(1);
+        TORCH_CHECK(pubWidth % 32 == 0 && pubWidth <= INT32_MAX - 32
+                && pubWidth >= 8 * std::min<int64_t>(csa2::kBlockSelectPublishK, (width + 7) / 8)
+                && writableMatrix(*published, pubWidth) && published->stride(0) % 4 == 0
+                && isAlignedPtr(published->data_ptr(), 16) && writableMatrix(*sparseIds, pubWidth / 8)
+                && rowScalar(*sparseCounts),
+            "CSA2 BlockSelect has unsupported publication geometry");
+    }
+
+    c10::cuda::CUDAGuard const guard(device);
+    TORCH_CHECK(csa2::isSupported(), "CSA2 BlockSelect requires SM103 and an sm_103a build");
+    auto const* validPages = reinterpret_cast<uint8_t const*>(valid.data_ptr<bool>());
+    csa2::BlockSelectParams const params{logits.data_ptr<float>(), maxima.data_ptr<float>(), validPages,
+        visible.data_ptr<int32_t>(), output.data_ptr<int32_t>(), published ? published->data_ptr<int32_t>() : nullptr,
+        sparseIds ? sparseIds->data_ptr<int32_t>() : nullptr,
+        sparseCounts ? sparseCounts->data_ptr<int32_t>() : nullptr, logits.stride(0), maxima.stride(0), valid.stride(0),
+        output.stride(0), published ? published->stride(0) : 0, sparseIds ? sparseIds->stride(0) : 0,
+        static_cast<int32_t>(rows), static_cast<int32_t>(width), static_cast<int32_t>(pubWidth), enablePdl};
+    csa2::runBlockSelect(params, at::cuda::getCurrentCUDAStream(device.index()));
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
 void csa2SparseTopkBlocksSm103(at::Tensor const& logits, at::Tensor const& counts, at::Tensor const& sparseBlocks,
@@ -547,6 +601,9 @@ TORCH_LIBRARY_FRAGMENT(trtllm, m)
 {
     m.def("csa2_indexer_sm103_supported() -> bool", &tensorrt_llm::torch_ext::csa2IndexerSm103Supported);
     m.def(
+        "csa2_block_select_sm103(Tensor logits, Tensor maxima, Tensor valid, Tensor visible, Tensor(a!) output, "
+        "Tensor(b!)? published, Tensor(c!)? sparse_ids, Tensor(d!)? sparse_counts, bool enable_pdl) -> ()");
+    m.def(
         "csa2_sparse_topk_blocks_sm103(Tensor logits, Tensor counts, Tensor sparse_blocks, Tensor(a!) output, "
         "bool enable_pdl) -> ()");
     m.def(
@@ -577,6 +634,7 @@ TORCH_LIBRARY_FRAGMENT(trtllm, m)
 
 TORCH_LIBRARY_IMPL(trtllm, CUDA, m)
 {
+    m.impl("csa2_block_select_sm103", &tensorrt_llm::torch_ext::csa2BlockSelectSm103);
     m.impl("csa2_sparse_topk_blocks_sm103", &tensorrt_llm::torch_ext::csa2SparseTopkBlocksSm103);
     m.impl("csa2_mapped_radix_topk_sm103", &tensorrt_llm::torch_ext::csa2MappedRadixTopkSm103);
     m.impl("csa2_pre_mqa_metadata_sm103", &tensorrt_llm::torch_ext::csa2PreMqaMetadataSm103);

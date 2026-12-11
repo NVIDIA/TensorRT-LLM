@@ -40,6 +40,35 @@ constexpr int kReindexTopK = 512;
 constexpr int kReindexHeads = 32;
 constexpr int kIndexPageRows = 64;
 
+constexpr int kBlockSelectTopK = 512;
+constexpr int kBlockSelectPublishK = 2048;
+constexpr int kBlockSelectMaxWidth = 1 << 20;
+
+struct BlockSelectParams
+{
+    float const* logits;
+    float const* maxima;
+    uint8_t const* valid;
+    int32_t const* visible;
+    int32_t* output;
+    int32_t* published;
+    int32_t* sparseIds;
+    int32_t* sparseCounts;
+    int64_t logitsStride;
+    int64_t maximaStride;
+    int64_t validStride;
+    int64_t outputStride;
+    int64_t publishedStride;
+    int64_t sparseStride;
+    int32_t rows;
+    int32_t width;
+    int32_t publishedWidth;
+    bool enablePdl;
+};
+
+//! Select exact FP32 positions with optional 8-position candidate publication on SM103.
+void runBlockSelect(BlockSelectParams const& params, cudaStream_t stream);
+
 struct SparseTopkBlocksParams
 {
     uint16_t const* logits{nullptr};      //!< BF16 [rows, 16384], 32-B aligned, stride % 16 == 0.
