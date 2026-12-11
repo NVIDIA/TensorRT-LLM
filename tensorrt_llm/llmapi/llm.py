@@ -534,16 +534,14 @@ class BaseLLM:
             if self._is_remote_engine_frontend and not skip_tokenizer_init:
                 if (resolved_tokenizer_dir is not None
                         and not resolved_tokenizer_dir.is_dir()
-                        and "/" in tok_raw and not tok_raw.startswith(
-                            (".", "/"))):
+                        and not tok_raw.startswith((".", "/", "~"))):
                     same_as_model = bool(model_raw) and tok_raw == model_raw
                     tok_rev = tokenizer_revision or (revision
                                                      if same_as_model else None)
                     tok_spec = tok_raw
                 elif (tokenizer is None and tokenizer_revision is not None
                       and model_raw and not Path(model_raw).is_dir()
-                      and "/" in model_raw and not model_raw.startswith(
-                          (".", "/"))):
+                      and not model_raw.startswith((".", "/", "~"))):
                     tok_rev = tokenizer_revision
                     tok_spec = model_raw
                 else:

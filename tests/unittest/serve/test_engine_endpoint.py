@@ -1694,6 +1694,8 @@ def test_external_engine_status_mapping_context_length_and_engine_lost_signal(
     # Verify _iteration_stats_collector_loop uses a positive polling timeout on timer wakeups
     # for external gRPC engines (so GetLoad / GetIterationStats fallback runs when session pushes
     # are unavailable), while preserving 0-timeout timer polling for local executors.
+    from test_common.serve.app_factory import AggConfig, isolated_serve_env
+
     async def _check_collector_timer_poll(external: bool) -> list[float]:
         poll_timeouts: list[float] = []
         recorded: list[dict[str, object]] = []
@@ -1705,24 +1707,25 @@ def test_external_engine_status_mapping_context_length_and_engine_lost_signal(
             loop.call_soon_threadsafe(done.set)
             return [{"iter": 1, "numActiveRequests": 3}] if timeout > 0 else []
 
-        stub = object.__new__(OpenAIServer)
-        stub.generator = SimpleNamespace(
-            _executor=SimpleNamespace(is_external_grpc_engine=external),
-            get_stats=_fake_get_stats,
-        )
-        stub._iteration_stats_poll_interval = 0.01
-        stub._iteration_stats_wakeup_event = asyncio.Event()
-        stub._metrics_stats_executor = None
-        stub._record_iteration_stat = recorded.append
+        with isolated_serve_env(tmp_path / f"collector_{external}") as env:
+            srv = env.build_openai_server(AggConfig())
+            srv.generator = SimpleNamespace(
+                _executor=SimpleNamespace(is_external_grpc_engine=external),
+                get_stats=_fake_get_stats,
+            )
+            srv._iteration_stats_poll_interval = 0.01
+            srv._iteration_stats_wakeup_event = asyncio.Event()
+            srv._metrics_stats_executor = None
+            srv._record_iteration_stat = recorded.append
 
-        task = asyncio.create_task(stub._iteration_stats_collector_loop())
-        try:
-            await asyncio.wait_for(done.wait(), timeout=2.0)
-            await asyncio.sleep(0.02)
-        finally:
-            task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await task
+            task = asyncio.create_task(srv._iteration_stats_collector_loop())
+            try:
+                await asyncio.wait_for(done.wait(), timeout=2.0)
+                await asyncio.sleep(0.02)
+            finally:
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
         if external:
             assert recorded and recorded[0]["numActiveRequests"] == 3
         else:
@@ -1823,7 +1826,22 @@ def test_remote_tokenizer_revision_resolved_before_llm_args(
     assert factory_inputs == [tok_snap_dir]
     assert len(captured_tok_dir) == 1 and captured_tok_dir[0][0] == tok_snap_dir
 
-    # 4. Failed explicit tokenizer_revision fails fast with ValueError instead of silent fallback.
+    # 4. Single-segment Hub tokenizer ID (e.g. "gpt2") with tokenizer_revision also resolves.
+    download_calls.clear()
+    factory_inputs.clear()
+    captured_tok_dir.clear()
+    with pytest.raises(_StopAfterArgs):
+        LLM(
+            model=str(model_dir),
+            tokenizer="gpt2",
+            tokenizer_revision="v1-gpt2",
+            skip_tokenizer_init=False,
+        )
+    assert download_calls == [("gpt2", "v1-gpt2")]
+    assert factory_inputs == [tok_snap_dir]
+    assert len(captured_tok_dir) == 1 and captured_tok_dir[0][0] == tok_snap_dir
+
+    # 5. Failed explicit tokenizer_revision fails fast with ValueError instead of silent fallback.
     download_calls.clear()
     with pytest.raises(ValueError, match="Failed to resolve tokenizer snapshot"):
         LLM(

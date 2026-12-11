@@ -656,7 +656,7 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
         llm_args: object = None,
     ) -> Path | None:
         """Download metadata files for a Hub tokenizer repo spec without fetching weights."""
-        if "/" not in tokenizer_spec or tokenizer_spec.startswith((".", "/")):
+        if not tokenizer_spec or tokenizer_spec.startswith((".", "/", "~")):
             return None
         from tensorrt_llm.llmapi.llm_utils import _REMOTE_METADATA_PATTERNS
         from tensorrt_llm.llmapi.utils import download_hf_partial
