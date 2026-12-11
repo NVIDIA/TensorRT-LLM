@@ -10880,7 +10880,7 @@ class PyExecutor:
         graphs = self.model_engine.cuda_graph_runner
         if graphs is None:
             return 0
-        threshold = graphs.short_long_seq_len_threshold()
+        threshold = graphs.short_long_seq_len_threshold
         n = request.get_num_tokens(0)
         if threshold is not None and n <= threshold < n + 9 * width:
             return 0

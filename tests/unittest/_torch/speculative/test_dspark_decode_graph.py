@@ -1,14 +1,93 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+from types import SimpleNamespace
+from typing import cast
+from unittest.mock import Mock
+
 import pytest
 import torch
 
+from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import CUDAGraphRunner
+from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequestState
+from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
+from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
 from tensorrt_llm._torch.speculative.dspark_decode_graph import (
     DecodeGraphInputs,
     DecodeGraphOutputs,
     DSparkDecodeGraph,
 )
+from tensorrt_llm._torch.speculative.spec_sampler_base import SpecSampler
+
+
+@pytest.mark.parametrize(
+    ("threshold", "peer_reserved", "expected"),
+    [(None, True, 42), (100, True, 0), (None, False, 0)],
+)
+def test_multistep_reservation_uses_graph_boundary_and_rolls_back_rank_failure(
+    threshold, peer_reserved, expected
+):
+    graphs = object.__new__(CUDAGraphRunner)
+    graphs._configured_seq_len_threshold = threshold
+    graphs.sparse_config = None
+    request = SimpleNamespace(
+        state=LlmRequestState.GENERATION_IN_PROGRESS,
+        is_dummy=False,
+        streaming=False,
+        py_end_id=-1,
+        py_stop_words_list=[],
+        py_seq_slot=0,
+        py_batch_idx=0,
+        py_return_generation_logits=False,
+        py_return_log_probs=False,
+        py_additional_outputs=[],
+        py_spec_sampling_params=SimpleNamespace(is_greedy=True),
+        py_orig_prompt_len=32,
+        py_max_new_tokens=128,
+        get_num_tokens=lambda _: 64,
+    )
+    batch = SimpleNamespace(context_requests=[], generation_requests=[request])
+    kv_cache = Mock()
+    kv_cache.reserve_generation_graph.return_value = True
+    executor = SimpleNamespace(
+        _is_kv_manager_v2=True,
+        enable_attention_dp=False,
+        dist=SimpleNamespace(
+            tp_size=2,
+            world_size=2,
+            tp_allgather_int64=Mock(return_value=torch.tensor([[1], [int(peer_reserved)]])),
+        ),
+        max_batch_size=1,
+        max_seq_len=256,
+        kv_cache_transceiver=None,
+        kv_connector_manager=None,
+        guided_decoder=None,
+        enable_kv_cache_events=False,
+        speculation_gate=None,
+        previous_batch=SimpleNamespace(sample_state=SimpleNamespace(requests=[request])),
+        sampler=Mock(spec=SpecSampler),
+        runtime_draft_len=5,
+        max_draft_len=5,
+        model_engine=SimpleNamespace(cuda_graph_runner=graphs),
+        kv_cache_manager=kv_cache,
+    )
+
+    assert (
+        PyExecutor._reserve_multistep_decode(
+            cast(PyExecutor, executor), cast(ScheduledRequests, batch)
+        )
+        == expected
+    )
+    if threshold is not None:
+        kv_cache.reserve_generation_graph.assert_not_called()
+        executor.dist.tp_allgather_int64.assert_not_called()
+    else:
+        kv_cache.reserve_generation_graph.assert_called_once_with(request, 42)
+        executor.dist.tp_allgather_int64.assert_called_once_with([1], prefer_cpu=True)
+    if peer_reserved:
+        kv_cache.release_generation_graph.assert_not_called()
+    else:
+        kv_cache.release_generation_graph.assert_called_once_with(request, 42)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA graph replay requires CUDA")
