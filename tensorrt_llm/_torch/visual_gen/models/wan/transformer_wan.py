@@ -1494,6 +1494,11 @@ class WanTransformer3DModel(BaseDiffusionModel):
         # norm + quantization; the others keep the unfused path.
         self._fused_output_modulation = False
         extra_attrs = self.model_config.extra_attrs
+        if extra_attrs.get("enable_fp8_block_fusions") is not None:
+            logger.warning(
+                "pipeline_config enable_fp8_block_fusions is deprecated and ignored: static FP8 "
+                "Wan blocks always fuse."
+            )
         q_amax_path = extra_attrs.get("fp8_cross_attention_q_amax", "")
         lossy_attention = extra_attrs.get("enable_fp8_lossy_attention", False)
         if q_amax_path and not lossy_attention:
