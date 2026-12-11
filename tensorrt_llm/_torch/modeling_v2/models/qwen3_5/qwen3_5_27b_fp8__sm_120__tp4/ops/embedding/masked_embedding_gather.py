@@ -18,7 +18,9 @@ import torch
 
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 
-from ._masked_embedding_gather import masked_embedding_gather as _gather
+from tensorrt_llm._torch.modeling_v2.models.qwen3_5.kernels._masked_embedding_gather import (
+    masked_embedding_gather as _gather,
+)
 
 #: Qwen3.5-27B: vocab 248320, hidden 5120; a TP4 shard holds 62080 rows.
 VOCAB, HIDDEN, TP = 248320, 5120, 4

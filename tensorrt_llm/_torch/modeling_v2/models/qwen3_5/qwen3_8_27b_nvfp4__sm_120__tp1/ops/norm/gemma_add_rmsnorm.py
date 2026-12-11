@@ -25,8 +25,12 @@ import torch
 import tensorrt_llm._torch.custom_ops  # noqa: F401 — registers torch.ops.trtllm.*
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 
-from ._gemma_add_rmsnorm_1row import gemma_fused_add_rmsnorm_1row
-from ._gemma_add_rmsnorm_early_trigger import gemma_fused_add_rmsnorm_early_trigger
+from tensorrt_llm._torch.modeling_v2.models.qwen3_5.kernels._gemma_add_rmsnorm_1row import (  # noqa: E501
+    gemma_fused_add_rmsnorm_1row,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen3_5.kernels._gemma_add_rmsnorm_early_trigger import (  # noqa: E501
+    gemma_fused_add_rmsnorm_early_trigger,
+)
 
 #: Up to this many rows a norm whose consumer waits before reading triggers it early.
 EARLY_TRIGGER_MAX_ROWS = 32

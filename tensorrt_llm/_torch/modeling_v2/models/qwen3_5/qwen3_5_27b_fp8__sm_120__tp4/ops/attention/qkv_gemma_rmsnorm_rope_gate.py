@@ -17,7 +17,9 @@ import torch
 
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 
-from ._qkv_gemma_rmsnorm_rope_gate import qkv_gemma_rmsnorm_mrope
+from tensorrt_llm._torch.modeling_v2.models.qwen3_5.kernels._qkv_gemma_rmsnorm_rope_gate import (  # noqa: E501
+    qkv_gemma_rmsnorm_mrope,
+)
 
 #: The checkpoint's gated attention per TP4 rank: 6 q heads and 1 kv head of 256, partial rotary
 #: 0.25 (64 rotary dims), interleaved MRoPE sections (11, 11, 10), theta 1e7, eps 1e-6.
