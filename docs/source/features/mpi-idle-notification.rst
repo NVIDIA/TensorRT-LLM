@@ -193,8 +193,10 @@ participating MPI rank through the launcher's normal environment mechanism:
     a TCP connection to the follower (policy routing included, a rule that
     selects by protocol too). Such a route can leave through another device
     than the one that holds its source address (a rule or a route's
-    preferred source can name another device's address): that device is
-    judged by the same rules, and a refusal of either device refuses the
+    preferred source can name another device's address, and a VRF's table
+    can route a connection bound inside it through another of the VRF's
+    devices, so the leader looks that route up through the VRF): that device
+    is judged by the same rules, and a refusal of either device refuses the
     connection. That first lookup carries no destination port,
     since the follower's socket has none yet; before it dials, the leader
     looks up the route again with the port the follower's listener took, so a
