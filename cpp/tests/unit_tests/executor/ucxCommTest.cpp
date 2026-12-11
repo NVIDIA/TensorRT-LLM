@@ -63,6 +63,7 @@
 #include <cstring>
 #include <optional>
 #include <string_view>
+#include <tensorrt_llm/executor/cache_transmission/ucx_utils/ucxCacheCommunicator.h>
 #include <thread>
 #include <ucp/api/ucp.h>
 #include <zmq.hpp>
@@ -936,6 +937,25 @@ TEST_F(UcxCommTest, RecvConnectPendingFutureAllowsAdmissionAndCancellation)
         // Unrelated connection admission and transfer must succeed while responderConnId stays unfinished.
         auto healthyPeer = makeOneUcxConnectionManager();
         ASSERT_NE(healthyPeer, nullptr);
+        auto* ucxResponder = dynamic_cast<texec::kv_cache::UcxConnectionManager*>(responder.get());
+        ASSERT_NE(ucxResponder, nullptr);
+
+        // Admit healthyPeer while responderConnId stays unfinished, observe its specific responder future
+        // becoming ready without consuming the stored slot, and verify termination is honored on that
+        // still-valid, ready future before verifyHostTransfer runs.
+        auto healthyConns = healthyPeer->getConnections(responder->getCommState());
+        ASSERT_EQ(healthyConns.size(), 1U);
+        auto const* healthyUcxConn = dynamic_cast<texec::kv_cache::UcxConnection const*>(healthyConns[0]);
+        ASSERT_NE(healthyUcxConn, nullptr);
+        ASSERT_TRUE(ucxResponder->waitForResponderFutureReady(*healthyUcxConn, std::chrono::seconds(5)));
+        healthyConns[0]->send(DataContext{TransceiverTag::kID_TAG}, &sendId, sizeof(sendId));
+        std::atomic<bool> alreadyTerminated{true};
+        TransceiverTag::Id readyRecvId = TransceiverTag::Id::TERMINATION;
+        EXPECT_EQ(responder->recvConnect(
+                      DataContext{TransceiverTag::kID_TAG, alreadyTerminated}, &readyRecvId, sizeof(readyRecvId)),
+            nullptr);
+        EXPECT_EQ(readyRecvId, sendId);
+
         verifyHostTransfer(*healthyPeer, *responder);
 
         // Transfer termination must release the consumer waiting on the unfinished connection future.

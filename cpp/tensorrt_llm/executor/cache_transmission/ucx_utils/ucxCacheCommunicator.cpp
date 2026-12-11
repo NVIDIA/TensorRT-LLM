@@ -945,9 +945,9 @@ Connection const* UcxConnectionManager::recvConnect(DataContext const& ctx, void
             "connectionFuture not found In recvConnect connectionId : %lu , worldRank: %d", connectionId, mRank);
         connectionFuture = it->second;
     }
+    auto const& terminate = ctx.getTransferTerminate();
     if (connectionFuture.valid())
     {
-        auto const& terminate = ctx.getTransferTerminate();
         while (connectionFuture.wait_for(std::chrono::milliseconds(100)) != std::future_status::ready)
         {
             if (terminate.load())
@@ -964,6 +964,10 @@ Connection const* UcxConnectionManager::recvConnect(DataContext const& ctx, void
             }
         }
         connectionFuture.get();
+    }
+    if (terminate.load())
+    {
+        return nullptr;
     }
     std::scoped_lock lock(mConnectionsMutex);
     TLLM_CHECK_WITH_INFO(mConnections.find(connectionId) != mConnections.end(),

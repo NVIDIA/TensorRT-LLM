@@ -23,6 +23,7 @@
 #include "ucxx/api.h"
 #include "ucxx/utils/sockaddr.h"
 #include "ucxx/utils/ucx.h"
+#include <chrono>
 #include <cstdint>
 #include <future>
 #if __linux__
@@ -99,6 +100,23 @@ public:
     [[nodiscard]] int getRank() const
     {
         return mRank;
+    }
+
+    [[nodiscard]] bool waitForResponderFutureReady(
+        UcxConnection const& requesterConn, std::chrono::milliseconds timeout)
+    {
+        auto const connectionId = requesterConn.mConnectionIdInPeer;
+        std::shared_future<void> futureCopy;
+        {
+            std::scoped_lock lock(mConnectionFuturesMutex);
+            auto it = mConnectionFutures.find(connectionId);
+            if (it == mConnectionFutures.end() || !it->second.valid())
+            {
+                return false;
+            }
+            futureCopy = it->second;
+        }
+        return futureCopy.wait_for(timeout) == std::future_status::ready;
     }
 
     [[nodiscard]] bool isRunning() const override;
