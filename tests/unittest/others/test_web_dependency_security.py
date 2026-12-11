@@ -75,6 +75,17 @@ def test_aiohttp_constraint_floor() -> None:
     assert Version("3.13.3") not in aiohttp.specifier
 
 
+@pytest.mark.parametrize(
+    "python_version, should_install",
+    [("3.10", False), ("3.11", True), ("3.13", True), ("3.14", False)],
+)
+def test_aiperf_python_compatibility(python_version: str, should_install: bool) -> None:
+    aiperf = _requirement("aiperf", "requirements-dev.txt")
+
+    assert aiperf.marker is not None
+    assert aiperf.marker.evaluate({"python_version": python_version}) is should_install
+
+
 def test_openai_floor_is_at_least_1_108_1() -> None:
     # Checks the requirement floor only. tensorrt_llm/serve imports Responses API types from
     # openai at module load. The newest, PartReasoningText (response_content_part_added_event /
