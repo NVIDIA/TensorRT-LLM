@@ -45,33 +45,6 @@ def test_system_serving_requires_arguments():
         SystemServing()
 
 
-def test_model_metadata_is_evaluated_per_request():
-    expected_values = [
-        None,
-        {"speculative_config": {"spec_enabled": "true", "spec_method": "Eagle3"}},
-        {"speculative_config": None},
-    ]
-    metadata_values = iter(expected_values)
-    metadata_calls = 0
-
-    def model_metadata():
-        nonlocal metadata_calls
-        metadata_calls += 1
-        return next(metadata_values)
-
-    app = FastAPI()
-    app.state.ops_serving_system = SystemServing(
-        model="model", health_probe=lambda: True, model_metadata=model_metadata
-    )
-    attach_router(app)
-    with TestClient(app) as client:
-        for expected_metadata in expected_values:
-            response = client.get("/v1/models")
-            assert response.status_code == 200
-            assert response.json()["data"][0]["metadata"] == expected_metadata
-    assert metadata_calls == len(expected_values)
-
-
 @pytest.mark.parametrize(
     "role",
     [None, ServerRole.MM_ENCODER, ServerRole.EMBEDDING, ServerRole.RERANK],

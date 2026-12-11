@@ -106,14 +106,19 @@ def test_speculative_config_info():
 async def test_get_model_speculative_metadata(tmp_path: Path, llm_args, expected_metadata) -> None:
     with isolated_serve_env(tmp_path) as serve_env:
         server = serve_env.build_openai_server(AggConfig())
-        server.generator.args = llm_args
         async with AsyncClient(
             transport=ASGITransport(app=server.app), base_url="http://test"
         ) as client:
-            response = await client.get("/v1/models")
+            for current_args, current_metadata in [
+                (llm_args, expected_metadata),
+                (None, None),
+                (llm_args, expected_metadata),
+            ]:
+                server.generator.args = current_args
+                response = await client.get("/v1/models")
 
-        assert response.status_code == 200
-        assert response.json()["data"][0]["metadata"] == expected_metadata
+                assert response.status_code == 200
+                assert response.json()["data"][0]["metadata"] == current_metadata
 
 
 def _models_payload(args):
