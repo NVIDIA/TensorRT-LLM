@@ -3,7 +3,7 @@
 
 # Switch a worker group between prefill and decode
 
-**Design status:** The grouped fleet interface below is proposed. The feature branch’s implemented launcher is documented in the [standby example](../../../examples/disaggregated/standby/README.md).
+The grouped fleet interface described here is proposed.
 
 One long-lived supervisor manages the whole fleet. Each group has its own allocation and can switch between the profiles listed under `group`. In this example, the `elastic` group switches eight GPUs between one TEP8 prefill worker and two TEP4 decode workers.
 
@@ -48,13 +48,19 @@ trtllm-supervisor "$MODEL" --config fleet.yaml
 
 The supervisor selects the physical hosts and GPUs, retains the rank assignments, and reports the placement to the coordinator. It warms and parks both decode jobs before starting the primary prefill job. All three processes retain their own MPI worlds across switches.
 
-## Switch the group
+## Request a switch
+
+After startup, the active profile stays selected until an operator requests another profile. The operator chooses the group, target profile, and timing. Queue depth, latency, and GPU utilization can inform that choice.
+
+To move the eight GPUs to decode, run the following command.
 
 ```bash
 trtllm-supervisor switch --group elastic --to decode
 ```
 
-The coordinator withdraws the prefill route. The supervisor drains and parks the prefill job, checks the available memory on the assigned GPUs, and wakes both decode replicas. The coordinator publishes the two decode routes together once both replicas are ready.
+The coordinator records the requested switch and withdraws the prefill route. The supervisor drains and parks the prefill job, checks the available memory on the assigned GPUs, and wakes both decode replicas. The coordinator publishes the two decode routes together once both replicas are ready.
+
+Returning to prefill requires a second operator request.
 
 ```bash
 trtllm-supervisor switch --group elastic --to prefill
