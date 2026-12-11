@@ -142,6 +142,8 @@ def test_a_ring_while_parked_writes_the_eventfd_and_ends_the_wait(doorbell, writ
     finally:
         ringer.join(5)
     assert writes == [1]
+    # The poll returned the readable eventfd, not its bound: the write ended the wait.
+    assert poll.returned == [[(doorbell.fileno(), select.POLLIN)]]
 
 
 class _ArmedPoll:
@@ -1232,6 +1234,18 @@ def _governor_queues(kind):
     return sender, ZeroMqQueue(sender.address, is_server=False, name="test_resource_governor")
 
 
+def _primed(sender, governor) -> None:
+    """Send a first request through a multi-process governor queue and take it: the connection is
+    then up, and the readiness its socket's descriptor showed for it is taken, so that only a
+    later request can end a wait on that descriptor."""
+    # The governor's end connects at its first use, here; the sender's put waits for that.
+    assert not governor.poll(0)
+    sender.put("prime")
+    assert governor.poll(5), "the governor queue's connection did not come up"
+    assert governor.drain() == ["prime"]
+    assert not governor.poll(0)
+
+
 def _putter(sender, ready) -> tuple[threading.Thread, list]:
     """A thread that puts one governor request once ``ready()`` returns True; ``outcome`` gets None
     once the put returns, or what it raised."""
@@ -1258,8 +1272,10 @@ def test_a_resource_governor_request_ends_the_single_rank_pace(doorbell, monkeyp
     """A single rank paces on transfer progress with the resource governor too. Rank 0's governor
     sync at the loop head lets each later request end the wait: an in-process queue rings the
     doorbell after its put, and the doorbell watches the multi-process queue's ZeroMQ socket,
-    whose puts come from another process. The request waits for the next loop head's drain.
-    Fail-before: the governor kept the fixed sleep, and nothing ended a wait for its requests."""
+    whose puts come from another process. The request waits for the next loop head's drain, and
+    it is there when the pace returns: its arrival ended the wait, not another readiness of the
+    socket's descriptor. Fail-before: the governor kept the fixed sleep, and nothing ended a wait
+    for its requests."""
     from tensorrt_llm._torch.disaggregation.orchestration import coordinator as coordinator_module
     from tensorrt_llm._torch.pyexecutor import py_executor
 
@@ -1281,6 +1297,8 @@ def test_a_resource_governor_request_ends_the_single_rank_pace(doorbell, monkeyp
     sender, governor = _governor_queues(kind)
     putter = None
     try:
+        if kind == "zeromq":
+            _primed(sender, governor)
         executor = _governor_executor(governor)
         executor._sync_and_process_resource_governor_queue()  # the loop head: nothing yet
         c = _paced_single_rank(coordinator_module, doorbell, lambda: False)
@@ -1288,6 +1306,7 @@ def test_a_resource_governor_request_ends_the_single_rank_pace(doorbell, monkeyp
         start = time.monotonic()
         c.pace_idle()
         elapsed = time.monotonic() - start
+        assert governor.poll(0), "the pace returned before the governor's request was there"
         putter.join(15)
         assert not putter.is_alive() and outcome == [None], f"the put: {outcome}"
         assert poll.armed.is_set(), "the pace never parked"
@@ -1574,19 +1593,17 @@ def test_the_fetch_and_the_preemption_step_register_their_clock_events():
 def test_a_swapped_resource_governor_queue_takes_over_at_the_next_drain(doorbell, monkeypatch):
     """Rank 0 swaps to the multi-process governor queue after construction
     (set_resource_governor_queue). The next drain moves the wake: the old in-process queue's puts
-    ring nothing any more, and the doorbell watches the new queue's socket instead. Fail-before:
-    neither queue's requests ended a wait."""
+    ring nothing any more, and the doorbell watches the new queue's socket instead: a request put
+    once the wait has armed ends it, and is there when it ends. Fail-before: neither queue's
+    requests ended a wait."""
     from tensorrt_llm._torch.pyexecutor import py_executor
 
     monkeypatch.setattr(py_executor, "TRANSFER_PROGRESS", doorbell)
+    poll = _ArmedPoll(doorbell._poller)
+    monkeypatch.setattr(doorbell, "_poller", poll)
     old, _ = _governor_queues("in_process")
     sender, new = _governor_queues("zeromq")
     putter = None
-
-    def after_50_ms():
-        time.sleep(0.05)
-        return True
-
     try:
         executor = _governor_executor(old)
         executor._sync_and_process_resource_governor_queue()
@@ -1594,14 +1611,17 @@ def test_a_swapped_resource_governor_queue_takes_over_at_the_next_drain(doorbell
         old.put("truncate")
         assert doorbell.rings() == since + 1
         assert old.drain() == ["truncate"]
+        _primed(sender, new)
         executor.set_resource_governor_queue(new)
         executor._sync_and_process_resource_governor_queue()
         since = doorbell.rings()
         old.put("stale")
         assert doorbell.rings() == since
-        putter, outcome = _putter(sender, after_50_ms)
+        poll.armed.clear()
+        putter, outcome = _putter(sender, lambda: poll.armed.wait(5))
         start = time.monotonic()
         assert doorbell.wait(since, 5.0) is True
+        assert new.poll(0), "the wait ended before the request was there"
         assert time.monotonic() - start < 1.0
         putter.join(10)
         assert not putter.is_alive() and outcome == [None], f"the put: {outcome}"

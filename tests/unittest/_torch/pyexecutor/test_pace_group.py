@@ -233,14 +233,17 @@ def ranks(request):
 
 
 def test_go_ends_the_followers_pace(ranks):
+    """Go releases a follower that waits for it. Fail-before (a timer): a follower that started late
+    read a go already sent, and one that left before go passed with a negative wait."""
     lead, follow, leader, follower = ranks
+    waiting = _wait_for_go(follower, 1)
     thread, ended = _pacing(follower, follow, 1)
-    time.sleep(0.05)
+    assert waiting.wait(5), "the follower did not wait for go"
     assert not ended, "the follower left before go"
     start = time.monotonic()
     leader.pace(1, lead.rings(), 0.01)  # its deadline ends its wait, then go
     thread.join(5)
-    assert ended and ended[0] - start < 0.5
+    assert ended and start <= ended[0] < start + 0.5
 
 
 def test_a_followers_ring_ends_the_groups_pace(ranks):
@@ -491,7 +494,9 @@ def _hold_word(conn):
 
 
 def test_a_follower_leaves_within_its_bound_when_the_leader_is_killed_on_the_node():
-    """A killed leader never closes its node word: the follower leaves at its bound."""
+    """A killed leader never closes its node word: a follower already parked on it leaves at its
+    bound, counted from its wait. Fail-before (a timer): a follower that started after the kill
+    passed without a wait that outlived the leader."""
     if not node_wake_supported():
         pytest.skip("needs the node wake tier")
     context = multiprocessing.get_context("fork")
@@ -507,14 +512,21 @@ def test_a_follower_leaves_within_its_bound_when_the_leader_is_killed_on_the_nod
         name, nonce = parent.recv()
         progress = _doorbell()
         follower = PaceGroup(progress, leader=False, word=NodeWakeGroup.attach(name, nonce))
-        start = time.monotonic()
+        waits = []
+        await_go = follower._await_go
+
+        def timed(epoch, until):
+            waits.append(time.monotonic())
+            return await_go(epoch, until)
+
+        follower._await_go = timed
         thread, ended = _pacing(follower, progress, 1)
-        time.sleep(0.1)
+        _parked_on_word(thread, follower._word._address)
         os.kill(holder.pid, signal.SIGKILL)
         thread.join(5)
         assert not thread.is_alive()
         assert ended, "the follower's pace did not return normally"
-        took = ended[0] - start
+        took = ended[0] - waits[0]
         assert pace_group.FOLLOWER_BOUND_S - 0.05 <= took < pace_group.FOLLOWER_BOUND_S + 1.0
     finally:
         # The follower's word and doorbell close only once its pace has left them; a pace still
@@ -772,14 +784,23 @@ def test_the_leader_seals_go_as_the_pace_arms_and_nothing_on_the_wake_path(monke
             events.append(("wait",))
             return real_wait(*args, **kwargs)
 
+        def ring():
+            events.append(("ring",))
+            progress.ring()
+
         monkeypatch.setattr(remote_wake, "seal", seal)
         progress.wait = wait
-        ringer = threading.Timer(0.05, progress.ring)
-        ringer.start()
-        leader.pace(7, progress.rings(), 5.0)
-        ringer.join()
-        assert [event[0] for event in events] == ["seal"] * 3 + ["wait"] + ["post"] * 3 + ["word"]
-        assert events[4:7] == expected
+        since = progress.rings()  # before anything rings
+        ringer = _once_polling(_poll_signal(leader), ring)
+        start = time.monotonic()
+        leader.pace(7, since, 5.0)
+        took = time.monotonic() - start
+        ringer.join(5)
+        assert [event[0] for event in events] == (
+            ["seal"] * 3 + ["wait", "ring"] + ["post"] * 3 + ["word"]
+        )
+        assert events[5:8] == expected
+        assert took < 0.5, f"the ring did not end the wait ({took:.3f} s)"
 
 
 @pytest.mark.parametrize(
