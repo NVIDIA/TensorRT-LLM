@@ -21,6 +21,22 @@ from types import ModuleType
 
 from tensorrt_llm.logger import logger
 
+__all__ = [
+    "ABI_TAG",
+    "ABI_VERSION",
+    "SPEC_HOST_ACCEL_ENV_VAR",
+    "SPEC_HOST_ACCUMULATE_STATS_ENV_VAR",
+    "SPEC_HOST_FUSED_UPDATE_ENV_VAR",
+    "SPEC_HOST_SCAN_SAMPLE_ENV_VAR",
+    "available",
+    "counters",
+    "enabled",
+    "get",
+    "log_declined",
+    "log_engaged",
+    "type_check",
+]
+
 ABI_VERSION = 1
 ABI_TAG = "trtllm-spec-host-v1"
 SPEC_HOST_ACCEL_ENV_VAR = "TLLM_SPEC_HOST_ACCEL"

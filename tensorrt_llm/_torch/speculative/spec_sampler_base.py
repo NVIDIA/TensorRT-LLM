@@ -675,7 +675,7 @@ class SpecSampler(Sampler[SampleStateSpec], AsyncWorkerMixin):
         assert isinstance(state, SampleStateSpec)
 
         state.sampler_event.synchronize()
-        if state.host.verify_lens is None and self._update_requests_native(state):
+        if self._update_requests_native(state):
             return
         new_tokens = state.host.new_tokens.tolist()
         new_tokens_lens_list = state.host.new_tokens_lens.tolist()
@@ -753,6 +753,9 @@ class SpecSampler(Sampler[SampleStateSpec], AsyncWorkerMixin):
         if not state.requests:
             return True
         host = state.host
+        if host.verify_lens is not None:
+            spec_host.log_declined("fused_update", "ragged verify_lens")
+            return False
         nt, lens, drafts = host.new_tokens, host.new_tokens_lens, host.next_draft_tokens
         nt_s, lens_s, dr_s = nt.shape, lens.shape, drafts.shape
         rlen = getattr(state, "runtime_draft_len", self.draft_len)
@@ -789,10 +792,18 @@ class SpecSampler(Sampler[SampleStateSpec], AsyncWorkerMixin):
                 )
             spec_host.log_declined("fused_update", decline_reason)
             return False
-        p1 = (state.requests, nt.data_ptr(), lens.data_ptr(), drafts.data_ptr(), nt_s[1], nt_s[0])
-        p2 = (dr_s[1], rlen, state.draft_lens, self.max_seq_len, self.max_accepted_path_len)
         done, reason = mod.fused_update(
-            *p1, *p2, *_UPDATE_CONSTS, _add_tokens_with_stop_words, DEFAULT_BEAM_IDX
+            state.requests,
+            nt.numpy(),
+            lens.numpy(),
+            drafts.numpy(),
+            rlen,
+            state.draft_lens,
+            self.max_seq_len,
+            self.max_accepted_path_len,
+            *_UPDATE_CONSTS,
+            _add_tokens_with_stop_words,
+            DEFAULT_BEAM_IDX,
         )
         if not done:
             spec_host.log_declined("fused_update", reason)
@@ -928,6 +939,18 @@ class SpecSampler(Sampler[SampleStateSpec], AsyncWorkerMixin):
 
         o_verify_lens = outputs.get("verify_lens")
         native_uniform = outputs.get("native_uniform_verify", False)
+        host_snapshot = outputs.get("host_policy_windows_snapshot", False)
+        output_order = outputs.get("verify_lens_in_output_order", False)
+        if any(
+            type(marker) is not bool for marker in (native_uniform, host_snapshot, output_order)
+        ):
+            raise ValueError("verification-window markers must be boolean")
+        if host_snapshot:
+            raise ValueError("legacy ragged producers must publish executed output-row verify_lens")
+        if native_uniform and (o_verify_lens is not None or output_order):
+            raise ValueError("native-uniform verification cannot also publish ragged windows")
+        if output_order != (o_verify_lens is not None):
+            raise ValueError("verify_lens requires an explicit output-row layout declaration")
         # Snapshot each request's draft count for THIS step before
         # _add_dummy_draft_tokens below installs placeholder drafts on
         # finished-context requests; update_requests pairs these with the
@@ -944,7 +967,7 @@ class SpecSampler(Sampler[SampleStateSpec], AsyncWorkerMixin):
         if scan_mod is not None:
             draft_lens, slot_ids, any_verify_len = scan_mod.scan_sample2(
                 sampling_requests,
-                check_verify_len=(o_verify_lens is None and native_uniform is False),
+                check_verify_len=(o_verify_lens is None and not native_uniform),
             )
             spec_host.log_engaged("scan_sample2", "SpecSampler.sample_async")
         else:
@@ -952,18 +975,6 @@ class SpecSampler(Sampler[SampleStateSpec], AsyncWorkerMixin):
             slot_ids, any_verify_len = None, None
 
         num_sampling_requests = len(sampling_requests)
-        host_snapshot = outputs.get("host_policy_windows_snapshot", False)
-        output_order = outputs.get("verify_lens_in_output_order", False)
-        if any(
-            type(marker) is not bool for marker in (native_uniform, host_snapshot, output_order)
-        ):
-            raise ValueError("verification-window markers must be boolean")
-        if host_snapshot:
-            raise ValueError("legacy ragged producers must publish executed output-row verify_lens")
-        if native_uniform and (o_verify_lens is not None or output_order):
-            raise ValueError("native-uniform verification cannot also publish ragged windows")
-        if output_order != (o_verify_lens is not None):
-            raise ValueError("verify_lens requires an explicit output-row layout declaration")
         if o_verify_lens is None:
             if not native_uniform and (
                 any_verify_len
