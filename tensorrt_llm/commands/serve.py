@@ -54,13 +54,16 @@ from tensorrt_llm.commands._config_overrides import (ConfigOverride,
                                                      apply_config_overrides,
                                                      parse_config_overrides)
 from tensorrt_llm.commands._serve_stability import stability_option
-from tensorrt_llm.commands.mooncake import mooncake_master, mooncake_pool_report
+from tensorrt_llm.commands.mooncake import (mooncake_donor, mooncake_master,
+                                            mooncake_pool_report)
 from tensorrt_llm.commands.serve_cli._net import (_bind_listener,
                                                   _diagnose_port_in_use,
                                                   _listener_address_family,
                                                   _publish_bound_address)
 from tensorrt_llm.commands.utils import (collect_explicit_cli_keys,
                                          get_is_diffusion_only_model)
+from tensorrt_llm.executor.mpi_session import find_free_ipc_addr
+from tensorrt_llm.executor.startup_checks import no_visible_gpu_error
 from tensorrt_llm.executor.utils import MAX_NUM_FRONTENDS, LlmLauncherEnvs
 from tensorrt_llm.inputs.multimodal import MultimodalServerConfig
 from tensorrt_llm.llmapi.disagg_utils import (
@@ -74,11 +77,9 @@ from tensorrt_llm.llmapi.llm_args import (SERVE_CLI_CONFIG_FIELDS,
                                           KvCacheConnectorConfig, SleepConfig,
                                           TorchLlmArgs, build_cli_config)
 from tensorrt_llm.llmapi.llm_utils import update_llm_args_with_extra_dict
-from tensorrt_llm.llmapi.mpi_session import find_free_ipc_addr
 from tensorrt_llm.llmapi.reasoning_parser import (
     DEEPSEEK_R1_ONLY_MODEL_TYPES, MODEL_TYPE_TO_REASONING_PARSER,
     ReasoningParserFactory, detect_auto_reasoning_parser)
-from tensorrt_llm.llmapi.startup_checks import no_visible_gpu_error
 from tensorrt_llm.logger import logger, severity_map
 from tensorrt_llm.mapping import CpType
 from tensorrt_llm.serve import OpenAIDisaggServer, OpenAIServer
@@ -681,7 +682,8 @@ def launch_server(
         report_addr: Optional[str] = None,
         enable_runtime_control_endpoints: bool = False,
         runtime_control_api_key: Optional[str] = None,
-        enable_checkpoint_mode: bool = False) -> None:
+        enable_checkpoint_mode: bool = False,
+        enable_prompt_embeds: bool = False) -> None:
 
     # Model validation normalizes graph settings; keep those changes local to
     # this launch as well as edits to the outer mapping.
@@ -846,7 +848,8 @@ def launch_server(
                     enable_checkpoint_mode=enable_checkpoint_mode,
                     multi_frontend_serving=multi_frontend_serving,
                     graceful_shutdown_timeout=llm.args.
-                    serve_graceful_shutdown_timeout_s)
+                    serve_graceful_shutdown_timeout_s,
+                    enable_prompt_embeds=enable_prompt_embeds)
                 _apply_fastapi_middlewares(server.app, middleware)
 
                 # Optionally disable GC (default: not disabled)
@@ -935,18 +938,14 @@ def _is_pplx_decider_checkpoint(model: str,
         )
         return False
 
-    if not isinstance(decision_config, dict):
+    from tensorrt_llm.serve.render.pplx_decision import \
+        validate_pplx_checkpoint_contract
+    try:
+        validate_pplx_checkpoint_contract(decision_config,
+                                          require_calibration=False)
+    except ValueError:
         return False
-    from tensorrt_llm._torch.models.modeling_pplx_decider import \
-        PPLX_DECIDER_NUM_LABELS
-    codes = decision_config.get("codes")
-    token_ids = decision_config.get("token_ids")
-    return (decision_config.get("attention_mode") == "noncausal_full_attention"
-            and decision_config.get("pooling") == "last"
-            and isinstance(codes, list)
-            and len(codes) == PPLX_DECIDER_NUM_LABELS
-            and isinstance(token_ids, list)
-            and len(token_ids) == PPLX_DECIDER_NUM_LABELS)
+    return True
 
 
 def _resolve_embedding_architecture_override(
@@ -976,7 +975,9 @@ def _resolve_embedding_architecture_override(
     architecture = architectures[0]
     if architecture == "Qwen3_5Model" and _is_pplx_decider_checkpoint(
             model, revision):
-        target = "PplxDeciderForDecision"
+        from tensorrt_llm.serve.render.pplx_decision import \
+            PPLX_DECIDER_ARCHITECTURE
+        target = PPLX_DECIDER_ARCHITECTURE
     else:
         target = _EMBEDDING_ARCH_MAP.get(architecture)
     if target is None:
@@ -1263,7 +1264,7 @@ def launch_visual_gen_server(
     "detokenization and before the per-endpoint response formatter (e.g. "
     "'my_pkg.guardrail.MyPostProcessorHook'). The class must be importable "
     "and picklable, take no constructor arguments, and be callable as "
-    "'__call__(chunk) -> verdict' (see tensorrt_llm.executor.postprocessor_hook). "
+    "'__call__(chunk) -> verdict' (see tensorrt_llm.llmapi.engine_client.postprocessor_hook). "
     "It runs once per output, per streaming chunk, and may rewrite, "
     "suppress, or terminate the output; it owns its own per-request state.",
     status="prototype")
@@ -1539,6 +1540,15 @@ def launch_visual_gen_server(
     "Only enable this for trusted clients.",
     status="prototype")
 @stability_option(
+    "--enable_prompt_embeds",
+    is_flag=True,
+    default=False,
+    help="Accept precomputed input embeddings (prompt_embeds) on "
+    "/v1/completions and as chat content parts. Payloads are torch.save "
+    "files of one tensor, decoded without unpickling; only enable this for "
+    "trusted clients.",
+    status="prototype")
+@stability_option(
     "--middleware",
     multiple=True,
     type=str,
@@ -1681,6 +1691,7 @@ def serve(
     custom_module_dirs: list[Path],
     chat_template: Optional[str],
     allow_request_chat_template: bool,
+    enable_prompt_embeds: bool,
     middleware: tuple[str, ...],
     grpc: bool,
     grpc_protocol: str,
@@ -1739,7 +1750,9 @@ def serve(
         "TLLM_ENGINE_CONTROL_TIMEOUT")
     if engine_endpoint is not None:
         conflicting = {
-            "--grpc": grpc,
+            "--grpc (--grpc-protocol smg)": grpc
+            and grpc_protocol != "openengine",
+            "--openengine-enable-load-metrics": openengine_enable_load_metrics,
             "--enable_sleep_mode": enable_sleep_mode,
             "--enable_checkpoint_mode": enable_checkpoint_mode,
             "--metadata_server_config_file": metadata_server_config_file,
@@ -1750,6 +1763,7 @@ def serve(
             "--media_io_kwargs": media_io_kwargs is not None,
             "--video_pruning_rate": video_pruning_rate is not None,
             "--post_processor_hook": post_processor_hook,
+            "--enable_prompt_embeds": enable_prompt_embeds,
         }
         used = [name for name, value in conflicting.items() if value]
         if used:
@@ -1956,6 +1970,10 @@ def serve(
             param_hint="--set")
     parsed_config_overrides = _parse_config_overrides(config_overrides)
 
+    if enable_prompt_embeds and is_visual_gen:
+        raise click.UsageError(
+            "--enable_prompt_embeds is not supported by VisualGen.")
+
     if (enable_sleep_mode or enable_checkpoint_mode) and is_visual_gen:
         raise click.UsageError(
             "Runtime controls are only supported by the HTTP "
@@ -1982,6 +2000,27 @@ def serve(
             except Exception:
                 pass
         nonlocal server_role, allow_request_chat_template
+        llm_args_extra_dict = dict(raw_llm_args_extra_dict)
+        extra_allow_request_chat_template = _pop_bool_config_option(
+            llm_args_extra_dict, "allow_request_chat_template")
+        allow_request_chat_template = (allow_request_chat_template
+                                       or extra_allow_request_chat_template)
+        internal_disagg_auth_key = validate_internal_request_auth_key(
+            llm_args_extra_dict.pop("internal_request_auth_key", None))
+        # Apply to the raw mapping first so a higher-precedence override can
+        # replace an invalid YAML value before nested config construction.
+        llm_args_extra_dict = _apply_config_overrides(llm_args_extra_dict,
+                                                      parsed_config_overrides)
+        env_overrides = llm_args_extra_dict.get("env_overrides")
+        if (grpc and grpc_protocol == "openengine"
+                and isinstance(env_overrides, dict)
+                and "TLLM_ENGINE_ENDPOINT" in env_overrides
+                and str(env_overrides["TLLM_ENGINE_ENDPOINT"]).strip()
+                != engine_endpoint):
+            raise click.UsageError(
+                "OpenEngine requires TLLM_ENGINE_ENDPOINT in the process "
+                "environment and does not allow env_overrides to change it.")
+
         llm_args, _ = get_llm_args(
             model=model,
             tokenizer=tokenizer,
@@ -2016,17 +2055,6 @@ def serve(
             agent_types=agent_types,
             explicit_cli_keys=explicit_cli_keys)
 
-        llm_args_extra_dict = dict(raw_llm_args_extra_dict)
-        extra_allow_request_chat_template = _pop_bool_config_option(
-            llm_args_extra_dict, "allow_request_chat_template")
-        allow_request_chat_template = (allow_request_chat_template
-                                       or extra_allow_request_chat_template)
-        internal_disagg_auth_key = validate_internal_request_auth_key(
-            llm_args_extra_dict.pop("internal_request_auth_key", None))
-        # Apply to the raw mapping first so a higher-precedence override can
-        # replace an invalid YAML value before nested config construction.
-        llm_args_extra_dict = _apply_config_overrides(llm_args_extra_dict,
-                                                      parsed_config_overrides)
         set_top_level_fields = {
             override.path[0]
             for override in parsed_config_overrides if len(override.path) == 1
@@ -2225,6 +2253,8 @@ def serve(
                 "allow_request_chat_template":
                 allow_request_chat_template
                 if allow_request_chat_template else None,
+                "enable_prompt_embeds":
+                enable_prompt_embeds if enable_prompt_embeds else None,
                 "metadata_server_config_file":
                 metadata_server_config_file,
                 "server_role":
@@ -2337,6 +2367,7 @@ def serve(
                 num_media_load_workers=num_media_load_workers,
                 internal_disagg_auth_key=internal_disagg_auth_key,
                 report_addr=report_addr,
+                enable_prompt_embeds=enable_prompt_embeds,
                 enable_runtime_control_endpoints=enable_sleep_mode,
                 enable_checkpoint_mode=enable_checkpoint_mode,
                 runtime_control_api_key=runtime_control_api_key)
@@ -3721,9 +3752,9 @@ def _launch_disaggregated_leader(sub_comm, instance_idx: int, config_file: str,
     global _child_p_global  # Declare usage of global variable
     # Assuming logger and mpi_rank are available from module imports or passed in
     from tensorrt_llm._utils import mpi_rank
+    from tensorrt_llm.executor.mpi_session import split_mpi_env
     from tensorrt_llm.llmapi.mgmn_leader_node import \
         launch_server_main as launch_remote_mpi_session_server
-    from tensorrt_llm.llmapi.mpi_session import split_mpi_env
 
     # This mimics the behavior of trtllm-llmapi-launch
     # TODO: Make the port allocation atomic
@@ -3881,7 +3912,9 @@ main = DefaultGroup(
         "mm_embedding_serve": serve_encoder,
         "embeddings": serve_embedding,
         # The part of a Mooncake pool that outlives and is shared by every
-        # server, and the report of what they collectively contributed to it.
+        # server, a donor lending a node's memory to it, and the report of
+        # what they collectively contributed to it.
+        "mooncake_donor": mooncake_donor,
         "mooncake_master": mooncake_master,
         "mooncake_pool_report": mooncake_pool_report,
         "rerank": serve_rerank,

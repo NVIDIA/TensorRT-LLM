@@ -57,6 +57,15 @@ if [[ "${infraDryRun:-false}" == "true" || "$stageName" != *Disagg* ]]; then
     slurm_install_setup
 fi
 
+# Canonicalize llmSrcNode so pytest's --rootdir and working dir agree when
+# fat_sqsh links /tmp/TensorRT-LLM -> /opt/trtllm-fat/TensorRT-LLM; otherwise
+# pytest emits ../../../ node IDs that break --test-list matching.
+realLlmSrcNode="$(realpath "$llmSrcNode")"
+if [ "$realLlmSrcNode" != "$llmSrcNode" ]; then
+    pytestCommand="${pytestCommand//$llmSrcNode/$realLlmSrcNode}"
+    llmSrcNode="$realLlmSrcNode"
+fi
+
 if [[ "$stageName" == *GB200* ]]; then
     echo "Checking Coherent GPU mapping (for GB200)..."
     grep Coherent /proc/driver/nvidia/params || echo "Unable to grep Coherent from /proc/driver/nvidia/params"

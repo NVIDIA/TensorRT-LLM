@@ -31,7 +31,7 @@ from tensorrt_llm._torch.visual_gen.pipeline_registry import PipelineComponent
 from tensorrt_llm._utils import mpi_disabled
 from tensorrt_llm.logger import logger
 
-from ..components.dense_attention import PADDED_ATTENTION
+from ..components.attention_adapters import PADDED_ATTENTION
 from ..components.linear import TensorParallelSubgroup
 from ..components.transformer import (
     MiniMaxH3Transformer3DModel,
@@ -118,7 +118,9 @@ class MiniMaxH3Pipeline(H3PipelineBase):
     def _init_transformer(self) -> None:
         config = self.pipeline_config.primary_model_config
         self.transformer = MiniMaxH3Transformer3DModel(
-            config, attention_cls=trunk_attention_for(config)
+            config,
+            attention_cls=trunk_attention_for(config),
+            attention_runtime=self.attention_runtime,
         )
 
     def load_transformer_weights(self, checkpoint_dir: str) -> dict:

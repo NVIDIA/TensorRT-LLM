@@ -42,7 +42,7 @@ _PICKLE_PROTOCOL = pickle.HIGHEST_PROTOCOL
 # serve_engine.v1 frames (tensorrt_llm/executor/zmq_wire/transport.py) start with this
 # magic byte and one of these channel tags; pickled messages start with 0x80.
 SERVE_ENGINE_FRAME_MAGIC = 0x53
-SERVE_ENGINE_CHANNEL_TAGS = frozenset((1, 2, 3, 4, 5))
+SERVE_ENGINE_CHANNEL_TAGS = frozenset((1, 2, 3, 4, 5, 6))
 # 6-byte header + 32-byte HMAC-SHA256.
 SERVE_ENGINE_MIN_FRAME_SIZE = 38
 
@@ -77,7 +77,8 @@ class ZeroMqQueue:
                  name: Optional[str] = None,
                  use_hmac_encryption: bool = True,
                  serve_engine_wire_enabled: bool = False,
-                 serve_engine_wire_strict: bool = False):
+                 serve_engine_wire_strict: bool = False,
+                 socket_options: Optional[dict[int, int]] = None):
         '''
         Parameters:
             address (tuple[str, Optional[bytes]], optional): The address (tcp-ip_port, hmac_auth_key) for the IPC. Defaults to None. If hmac_auth_key is None and use_hmac_encryption is False, the queue will not use HMAC encryption.
@@ -90,6 +91,7 @@ class ZeroMqQueue:
                 frames (magic 0x53) as RawServeEngineFrame instead of unpickling them. Defaults to False.
             serve_engine_wire_strict (bool): Whether get() rejects every message that is not a
                 serve_engine.v1 frame before unpickling it. Defaults to False.
+            socket_options (dict[int, int], optional): ZMQ socket options to apply before bind or connect. Defaults to None.
         '''
 
         if not use_hmac_encryption:
@@ -109,6 +111,9 @@ class ZeroMqQueue:
         self.name = name
         self.socket = self.context.socket(socket_type)
         self.socket.set_hwm(0)
+        if socket_options:
+            for option, value in socket_options.items():
+                self.socket.setsockopt(option, value)
 
         # For ROUTER sockets, track the last identity to enable replies. For now we assume there is only one client in our case.
         self._last_identity = None
