@@ -424,7 +424,8 @@ _OVER_LENGTH = context_length_exceeded_message(max_context_length=8, num_prompt_
         (RequestError(_OVER_LENGTH), "context_length_exceeded", _OVER_LENGTH),
         (EngineDeadError(), "engine_error", "EngineDeadError: Engine has died"),
         (ValueError("at 10.0.0.7:8001"), "internal_error", "ValueError"),
-        (ValueError(_OVER_LENGTH), "internal_error", "ValueError"),
+        (ValueError(_OVER_LENGTH), "context_length_exceeded", _OVER_LENGTH),
+        (RuntimeError(_OVER_LENGTH), "internal_error", "RuntimeError"),
         (aiohttp.ClientPayloadError("from 10.0.0.7:8001"), "upstream_error", "ClientPayloadError"),
     ],
 )
