@@ -31,7 +31,6 @@ from .runtime_control_auth import (
     build_runtime_control_auth_headers,
     validate_runtime_control_request,
 )
-from .topology_autoscaler import TopologyPolicyConfig
 
 
 class SwitchConflict(RuntimeError):
@@ -153,7 +152,6 @@ class SwitchTopology(_Model):
     """The supervisor's immutable deployment declaration within one cluster namespace."""
 
     groups: dict[str, ResourceGroup] = Field(min_length=1)
-    policy: dict[str, TopologyPolicyConfig] = Field(default_factory=dict)
 
     @model_validator(mode="after")
     def _validate_deployment(self) -> Self:
@@ -177,17 +175,6 @@ class SwitchTopology(_Model):
                 if control in controls:
                     raise ValueError("Each template must have a distinct worker control endpoint")
                 controls.add(control)
-        for name, cfg in self.policy.items():
-            if name not in self.groups:
-                raise ValueError(f"Unknown topology policy group {name}")
-            group = self.groups[name]
-            if group.profiles:
-                raise ValueError("Named profile groups support operator-initiated switches only")
-            try:
-                if group.devices(cfg.latency_templates) != group.devices(cfg.throughput_templates):
-                    raise ValueError(f"Topology policy profiles in {name} must cover the same GPUs")
-            except SwitchConflict as exc:
-                raise ValueError(str(exc)) from exc
         return self
 
     def equivalent(self, other: Self) -> bool:
@@ -201,9 +188,6 @@ class SwitchTopology(_Model):
                     group[key].sort()
                 for template in group["templates"].values():
                     template["parked_tags"].sort()
-            for config in obj["policy"].values():
-                for key in ("latency_templates", "throughput_templates"):
-                    config[key].sort()
             return obj
 
         return normalized(self) == normalized(other)
@@ -344,7 +328,6 @@ class SwitchTransactionCoordinator:
         namespace: str,
         command: Callable[[str, str, dict], Awaitable[dict]],
         publish: Callable[[str, dict, bool], Awaitable[None]],
-        policy_config: dict | None = None,
     ) -> None:
         self._store = store
         self._prefix = f"/trtllm-disagg/{namespace}/switch/"
@@ -360,14 +343,12 @@ class SwitchTransactionCoordinator:
         self.members: dict[str, tuple[str, str]] = {}
         self._locks: dict[str, asyncio.Lock] = {}
         self._fingerprints: dict[str, tuple[str, ...]] = {}
-        self.policy_config = policy_config or {}
         if groups:
-            self._install(SwitchTopology(groups=groups, policy=self.policy_config))
+            self._install(SwitchTopology(groups=groups))
             self._ready = True
 
     def _install(self, topology: SwitchTopology) -> None:
         self.groups = topology.groups
-        self.policy_config = topology.policy
         self._locks = {name: asyncio.Lock() for name in self.groups}
         for name, group in self.groups.items():
             for member, template in group.templates.items():
@@ -484,7 +465,11 @@ class SwitchTransactionCoordinator:
                             record, _ = await self._store.read_revision(self._topology_key)
                             if record is None:
                                 raise SwitchConflict("Unable to establish durable topology")
-                topology = SwitchTopology.model_validate_json(record)
+                declaration = json.loads(record)
+                # Previously stored manual deployments serialized an empty policy mapping.
+                if declaration.get("policy") == {}:
+                    declaration.pop("policy")
+                topology = SwitchTopology.model_validate(declaration)
                 self._validate_transport(topology)
                 self._install(topology)
             if not self._ready:
@@ -1465,9 +1450,7 @@ def mount_switch_routes(
     async def topology() -> dict:
         if not transactions.groups:
             raise HTTPException(404, "No registered fleet")
-        return SwitchTopology(
-            groups=transactions.groups, policy=transactions.policy_config
-        ).model_dump(mode="json")
+        return SwitchTopology(groups=transactions.groups).model_dump(mode="json")
 
     @app.post("/switch", dependencies=deps)
     async def switch(plan: SwitchPlan) -> dict:
@@ -1521,7 +1504,3 @@ def mount_switch_routes(
     @app.post("/switch/launch_exited", dependencies=deps)
     async def exited(result: _Exited) -> dict:
         return await execute(transactions.abandon_launch(**result.model_dump()))
-
-    from .topology_autoscaler import mount_policy_routes
-
-    mount_policy_routes(app, transactions, authenticate)

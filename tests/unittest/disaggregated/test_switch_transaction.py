@@ -565,7 +565,6 @@ def test_signed_http_two_coordinators_and_etcd_takeover(tmp_path):
     import json
     import secrets
     import subprocess
-    import time
 
     import httpx
     from fastapi import FastAPI
@@ -584,30 +583,6 @@ def test_signed_http_two_coordinators_and_etcd_takeover(tmp_path):
         dep = Deployment()
 
         topology = SwitchTopology(groups={"G": dep.group}).model_dump(mode="json")
-
-        topology["policy"] = {
-            "G": dict(
-                latency_templates=["A"],
-                throughput_templates=list(dep.standbys),
-                latency_kv_capacity=100,
-                throughput_kv_capacity=200,
-                high_concurrency=4,
-                ttft_slo_s=1,
-                itl_slo_s=1,
-            )
-        }
-        sample = dict(
-            observed_at=time.time(),
-            p90_ttft_s=None,
-            p90_itl_s=None,
-            revision=0,
-            running_requests=0,
-            queued_requests=0,
-            kv_utilization=0,
-            estimated_drain_s=0,
-            remaining_capacity=4,
-        )
-        observe = "/topology/G/observe"
 
         def exit_report(state):
             return dict(
@@ -655,12 +630,12 @@ def test_signed_http_two_coordinators_and_etcd_takeover(tmp_path):
                     break
                 except OSError:
                     await asyncio.sleep(0.025)
-            assert (await post(first, observe, sample)).status_code == 404
             path = "/switch/topology"
             assert (await first.get(path)).status_code == 401
             assert (await get(first, path)).status_code == 404
             assert (await first.post(path, json=topology)).status_code == 401
             assert (await post(first, path, {"groups": {}})).status_code == 422
+            assert (await post(first, path, {**topology, "policy": {"G": {}}})).status_code == 422
             other = json.loads(json.dumps(topology))
             other["groups"]["G"]["reserve_bytes"] += 1
             async with owner() as rival:
@@ -678,7 +653,12 @@ def test_signed_http_two_coordinators_and_etcd_takeover(tmp_path):
                 accepted["groups"]["G"].pop("timeout_seconds")
                 assert (await post(first, path, accepted)).json() == {"groups": ["G"]}
                 assert (await post(rival, path, accepted)).json() == {"groups": ["G"]}
-                assert (await post(rival, observe, sample)).json() == {"switch_requested": False}
+                status = "/switch/status/G"
+                before = (await get(rival, status)).json()
+                assert (
+                    await post(rival, "/topology/G/observe", {"queued_requests": 1000})
+                ).status_code == 404
+                assert (await get(rival, status)).json() == before
             await dep.setup()
             assert (await dep.tx.placement_versions())["G"] > 0
             plan = (await dep.plan(("A",), dep.standbys)).model_dump(mode="json")

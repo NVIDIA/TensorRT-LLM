@@ -116,7 +116,7 @@ def test_named_fleet_compiles_profiles_and_restores_placement(monkeypatch, tmp_p
             launch.command[launch.command.index("--server_role") + 1]
             == elastic.templates[name].role.upper()
         )
-    recovered = deployment.model_dump(mode="json", include={"groups", "policy"})
+    recovered = deployment.model_dump(mode="json", include={"groups"})
     recovered["groups"]["elastic"]["templates"]["prefill-0"]["address"] = "a:9999"
     lookup.side_effect = None
     lookup.return_value = recovered

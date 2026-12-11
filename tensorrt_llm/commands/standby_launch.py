@@ -349,14 +349,10 @@ class ControlError(RuntimeError):
         self.status = status
 
 
-def load_topology(path: str, *, observer: bool = False) -> SwitchTopology:
+def load_topology(path: str) -> SupervisorTopology:
     """Read the shared declaration and validate local launch commands only on the supervisor."""
     try:
         document = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
-        if observer:
-            if isinstance(document, dict):
-                document.pop("launch", None)
-            return SwitchTopology.model_validate(document)
         return SupervisorTopology.model_validate(document)
     except (OSError, UnicodeError, yaml.YAMLError, ValidationError) as exc:
         raise argparse.ArgumentTypeError(f"Invalid topology {path}: {exc}") from exc
@@ -393,7 +389,7 @@ class Control:
     async def register_topology(self, topology: SwitchTopology) -> None:
         await self.call(
             "/switch/topology",
-            topology.model_dump(mode="json", include={"groups", "policy"}, exclude_unset=True),
+            topology.model_dump(mode="json", include={"groups"}, exclude_unset=True),
         )
 
 
@@ -1141,7 +1137,7 @@ def main() -> None:
         "--topology",
         type=load_topology,
         metavar="YAML",
-        help="register the full deployment topology and optional policy (required for cold launch)",
+        help="register the deployment topology (required for cold launch)",
     )
     parser.add_argument("--member", help="member for --confirm-exit")
     action = parser.add_mutually_exclusive_group()
