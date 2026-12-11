@@ -34,7 +34,8 @@ from tensorrt_llm import MultimodalEncoder
 from tensorrt_llm._torch.models.modeling_qwen2vl import Qwen2_5_VLModel
 from tensorrt_llm._torch.models.modeling_qwen3vl import (
     Qwen3VLInputProcessorBase, Qwen3VLModelBase)
-from tensorrt_llm._torch.shared_tensor import SharedTensorContainer
+from tensorrt_llm._torch.shared_tensor import (
+    SharedTensorContainer, _SharedTensorRebuildMethodRegistry)
 from tensorrt_llm.inputs import TextPrompt, default_multimodal_input_loader
 from tensorrt_llm.inputs.multimodal import apply_mm_hashes
 from tensorrt_llm.inputs.multimodal_data import VideoData
@@ -819,39 +820,26 @@ def _load_inputs(llm: LLM, prompts, media, mm_embeddings=None):
     return inputs
 
 
-def _assert_handles_are_different(x: dict | None, y: dict | None) -> None:
-    # Helper function for checking that two SharedTensorContainer dict representations of the same
-    # underlying data are different. Certain metadata should stay the same (basically those describing
-    # the tensor's contents), while others should actually differ (those pertaining to the underlying
-    # storage).
-    matching_keys = [
-        "dtype",
-        "event_sync_required",
-        "method_key",
-        "requires_grad",
-        # NOTE: this assumes the workers are on the same physical device, which is the case in
-        # the tests in this file since `LLM` API does not expose a way to select the device ID.
-        "storage_device",
-        "storage_size_bytes",
-        "tensor_offset",
-        "tensor_size",
-        "tensor_stride",
-    ]
+def _assert_inline_mrope_handle(handle: dict, num_tokens: int) -> None:
+    # Prefill hands mRoPE tensors to decode inline, so the handle is plain JSON data.
+    assert handle[
+        "method_key"] == _SharedTensorRebuildMethodRegistry.REBUILD_INLINE
+    handle = json.loads(json.dumps(handle))
+    tensor = SharedTensorContainer.from_dict(handle).get_local_view()
+    assert tensor.device.type == "cpu"
+    assert str(tensor.dtype) == handle["dtype"]
+    assert list(tensor.shape) == handle["tensor_size"]
+    if tensor.dim() == 3:
+        assert tuple(tensor.shape) == (3, 1, num_tokens)
 
-    different_keys = [
-        "event_handle",
-        "ref_counter_handle",
-        "ref_counter_offset",
-        "storage_handle",
-        "storage_offset_bytes",
-    ]
 
-    assert set(matching_keys + different_keys) == x.keys() == y.keys()
-
-    for key in matching_keys:
-        assert x[key] == y[key]
-    for key in different_keys:
-        assert x[key] != y[key]
+def _assert_inline_copy_of(src: dict, dst: dict) -> None:
+    # The encoder exports over CUDA IPC; prefill re-exports the same tensor inline.
+    assert src["method_key"] == _SharedTensorRebuildMethodRegistry.REBUILD_CUDA
+    assert dst[
+        "method_key"] == _SharedTensorRebuildMethodRegistry.REBUILD_INLINE
+    assert dst["dtype"] == src["dtype"]
+    assert dst["tensor_size"] == src["tensor_size"]
 
 
 @pytest.mark.threadleak(enabled=False)
@@ -911,11 +899,15 @@ def test_single_request_chat_multiple_images(
         assert len(outputs) == 1
         pd_disaggregated_params = outputs[0].disaggregated_params
 
-        ep_handle = ep_disaggregated_params.mrope_position_ids_handle
-        pd_handle = pd_disaggregated_params.mrope_position_ids_handle
-        assert type(ep_handle) is type(pd_handle)
-        if ep_handle is not None:
-            _assert_handles_are_different(ep_handle, pd_handle)
+        for name in ("mrope_position_ids_handle",
+                     "mrope_position_deltas_handle"):
+            ep_handle = getattr(ep_disaggregated_params, name)
+            pd_handle = getattr(pd_disaggregated_params, name)
+            assert type(ep_handle) is type(pd_handle)
+            if ep_handle is not None:
+                _assert_inline_copy_of(ep_handle, pd_handle)
+                _assert_inline_mrope_handle(pd_handle,
+                                            len(outputs[0].prompt_token_ids))
         pd_disaggregated_params.request_type = "generation_only"
         sampling_params = SamplingParams(max_tokens=max_tokens)
         # remove multimodal data from input as decoder worker doesn't need it
@@ -1303,6 +1295,15 @@ def test_pd_disagg_with_image_input(
                            disaggregated_params=prefill_disagg_params)
     assert len(outputs) == 1
     pd_disaggregated_params = outputs[0].disaggregated_params
+    num_tokens = len(outputs[0].prompt_token_ids)
+    _assert_inline_mrope_handle(
+        pd_disaggregated_params.mrope_position_ids_handle, num_tokens)
+    _assert_inline_mrope_handle(
+        pd_disaggregated_params.mrope_position_deltas_handle, num_tokens)
+    # Decode from JSON copies of the handles, as a worker on another host would.
+    for name in ("mrope_position_ids_handle", "mrope_position_deltas_handle"):
+        setattr(pd_disaggregated_params, name,
+                json.loads(json.dumps(getattr(pd_disaggregated_params, name))))
     pd_disaggregated_params.request_type = "generation_only"
 
     # Decode: use desired `max_tokens`.

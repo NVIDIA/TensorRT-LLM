@@ -1848,6 +1848,20 @@ class DecoderInputPreparer:
                         leaf.record_stream(consumer_stream)
                 request.py_mm_encoder_event = None
         if multimodal_params.has_content():
+            if (
+                request.is_context_only_request
+                and _use_mrope
+                and request.py_result.mrope_position_ids_handle is None
+            ):
+                # Export once, before the first to_device, while the tensors are on the host.
+                # Inline handles let the generation worker rebuild them on any host.
+                mrope_config = multimodal_params.multimodal_data.get("mrope_config") or {}
+                _mrope_position_ids = mrope_config.get("mrope_position_ids")
+                _mrope_position_deltas = mrope_config.get("mrope_position_deltas")
+                if _mrope_position_ids is not None and _mrope_position_deltas is not None:
+                    request.py_result.set_mrope_position(
+                        _mrope_position_ids, _mrope_position_deltas, inline=True
+                    )
             # TODO(TRTLLM-14726): Check the persistent MM encoder cache before H2D and avoid
             # transferring raw encoder inputs for full hits in both regular and
             # side-stream-prefetched paths.
@@ -1892,24 +1906,6 @@ class DecoderInputPreparer:
             if request.py_mm_encoder_state is None:
                 request.py_multimodal_data = multimodal_params.multimodal_data
             multimodal_params_list.append(multimodal_params)
-
-            # Re-register mrope tensors for context-only requests (EPD disaggregated serving).
-            # This creates new IPC handles owned by the prefill worker, so the decode worker
-            # can access them even after the encode worker's GC deallocates the original memory.
-            # Without this, the decode worker would receive handles pointing to freed memory.
-            if (
-                request.is_context_only_request
-                and _use_mrope
-                and "mrope_config" in multimodal_params.multimodal_data
-            ):
-                mrope_config = multimodal_params.multimodal_data["mrope_config"]
-                _mrope_position_ids = mrope_config.get("mrope_position_ids")
-                _mrope_position_deltas = mrope_config.get("mrope_position_deltas")
-                if _mrope_position_ids is not None and _mrope_position_deltas is not None:
-                    # Clone to allocate new memory owned by this (prefill) worker.
-                    request.py_result.set_mrope_position(
-                        _mrope_position_ids.clone(), _mrope_position_deltas.clone()
-                    )
 
     def _classify_generation_requests(
         self,

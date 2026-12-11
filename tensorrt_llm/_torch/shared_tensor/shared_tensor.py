@@ -79,6 +79,7 @@ class _SharedTensorRebuildMethodRegistry:
     REBUILD_CUDA = 1
     REBUILD_CPU = 2
     REBUILD_LOCAL = 3
+    REBUILD_INLINE = 4
 
     _registry: Dict[int, Callable] = {}
 
@@ -343,7 +344,8 @@ class SharedTensorContainer:
     @classmethod
     def from_tensor(cls,
                     tensor: torch.Tensor,
-                    local: bool = False) -> 'SharedTensorContainer':
+                    local: bool = False,
+                    inline: bool = False) -> 'SharedTensorContainer':
         """Create a SharedTensorContainer from a local tensor (Producer side).
 
         This method is called by the producer process to prepare a tensor for sharing
@@ -359,6 +361,9 @@ class SharedTensorContainer:
                 skip the cross-process IPC handle, for a consumer in the same
                 process (e.g. external-launch where producer and consumer are
                 threads of one process). CUDA IPC handles are invalid same-process.
+            inline: When True, embed a host copy of the tensor's bytes in the
+                handle, so a consumer on any host rebuilds it as a CPU tensor.
+                Meant for small tensors; a CUDA tensor is copied synchronously.
 
         Returns:
             SharedTensorContainer instance that can be serialized later for IPC
@@ -369,6 +374,15 @@ class SharedTensorContainer:
                 "local_token": token,
                 "producer_pid": os.getpid()
             })
+        if inline:
+            data = tensor.detach().cpu().contiguous()
+            raw = data.reshape(-1).view(torch.uint8).numpy().tobytes()
+            return cls(
+                _SharedTensorRebuildMethodRegistry.REBUILD_INLINE, {
+                    "dtype": str(data.dtype),
+                    "tensor_size": list(data.shape),
+                    "data": base64.b64encode(raw).decode("ascii"),
+                })
         rebuild_method, tensor_handle = reductions.reduce_tensor(tensor)
         method_key = _SharedTensorRebuildMethodRegistry.register(rebuild_method)
         return cls(method_key, tensor_handle)
@@ -396,6 +410,13 @@ class SharedTensorContainer:
                 method_key, {
                     "local_token": tensor_info["local_token"],
                     "producer_pid": tensor_info["producer_pid"],
+                })
+        if method_key == _SharedTensorRebuildMethodRegistry.REBUILD_INLINE:
+            return cls(
+                method_key, {
+                    "dtype": tensor_info["dtype"],
+                    "tensor_size": tensor_info["tensor_size"],
+                    "data": tensor_info["data"],
                 })
         if method_key == _SharedTensorRebuildMethodRegistry.REBUILD_CUDA:
             tensor_handle = SharedTensorContainer.dict_to_cuda_handle(
@@ -427,6 +448,18 @@ class SharedTensorContainer:
                 raise RuntimeError(
                     "REBUILD_LOCAL tensor missing from same-process registry.")
             return tensor
+        if self.method_key == _SharedTensorRebuildMethodRegistry.REBUILD_INLINE:
+            dtype = str_to_torch_dtype(self.tensor_handle["dtype"])
+            data = bytearray(base64.b64decode(self.tensor_handle["data"]))
+            if not data:
+                if torch.Size(self.tensor_handle["tensor_size"]).numel() != 0:
+                    raise ValueError(
+                        "REBUILD_INLINE handle has no data for tensor_size "
+                        f"{self.tensor_handle['tensor_size']}.")
+                return torch.empty(self.tensor_handle["tensor_size"],
+                                   dtype=dtype)
+            return torch.frombuffer(data, dtype=dtype).reshape(
+                self.tensor_handle["tensor_size"])
         rebuild_method = _SharedTensorRebuildMethodRegistry.get_method(
             self.method_key)
         return rebuild_method(*self.tensor_handle)
@@ -434,13 +467,14 @@ class SharedTensorContainer:
     @classmethod
     def release_dict(cls, tensor_info: Dict[str, Any]) -> None:
         """Consume an exported handle that will not be delivered to a consumer."""
-        if tensor_info[
-                'method_key'] == _SharedTensorRebuildMethodRegistry.REBUILD_CUDA:
+        method_key = tensor_info['method_key']
+        if method_key == _SharedTensorRebuildMethodRegistry.REBUILD_CUDA:
             torch.UntypedStorage._release_ipc_counter(
                 base64.b64decode(tensor_info['ref_counter_handle']),
                 tensor_info['ref_counter_offset'],
                 device=tensor_info['storage_device'])
-        else:
+        elif method_key != _SharedTensorRebuildMethodRegistry.REBUILD_INLINE:
+            # An inline handle holds no producer resource to consume.
             cls.from_dict(tensor_info).get_local_view()
 
     def dump_to_dict(self) -> Dict[str, Any]:
@@ -458,6 +492,8 @@ class SharedTensorContainer:
                 "local_token": self.tensor_handle["local_token"],
                 "producer_pid": self.tensor_handle["producer_pid"],
             }
+        if self.method_key == _SharedTensorRebuildMethodRegistry.REBUILD_INLINE:
+            return {"method_key": self.method_key, **self.tensor_handle}
         if self.method_key == _SharedTensorRebuildMethodRegistry.REBUILD_CUDA:
             tensor_dict = SharedTensorContainer.cuda_handle_to_dict(
                 self.tensor_handle)
