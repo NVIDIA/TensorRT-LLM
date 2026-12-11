@@ -126,7 +126,7 @@ def test_certified_cells(cell, certifying):  # noqa: F811 — fixture by name
     n, p = cell.spec["requests"], cell.spec["p"]
     starts = [(37 * s + 5) % 100 for s in range(n)]
     b = _Batch(23 + n * p, (), starts, p, _slots(n))
-    planes = [torch.randn_like(t) for t in b.index0] * (cell.spec["planes"] // LAYERS)
+    planes = [torch.randn_like(b.index0[i % LAYERS]) for i in range(cell.spec["planes"])]
     ptrs, strides = _plane_table(planes)
     args = (b.req_idx, b.logical, b.block_table, TPB)
     got = spec_rollback_begin(*args, ptrs, strides, b.position0)

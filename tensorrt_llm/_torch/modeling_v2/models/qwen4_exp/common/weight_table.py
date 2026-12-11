@@ -126,6 +126,9 @@ class _RegisteredHostBuffer:
     """
 
     def __init__(self, nbytes: int, device=None) -> None:
+        self.pointer = 0
+        # Bound now: at interpreter shutdown the module may already be torn down.
+        self._unregister = cudart.cudaHostUnregister
         # Registration faults the pages in on this thread, so they land on its NUMA node:
         # run on `device`'s local CPUs meanwhile to put the table next to its GPU.
         local = _local_cpus(device) if device is not None else None
@@ -143,17 +146,16 @@ class _RegisteredHostBuffer:
                 )
             # Shares the mapping's pages, and keeps the mapping alive while it lives.
             self._storage = torch.frombuffer(self._mapping, dtype=torch.uint8)
-            self.pointer = self._storage.data_ptr()
+            pointer = self._storage.data_ptr()
             CUASSERT(
                 cudart.cudaHostRegister(
-                    self.pointer, nbytes, _CUDA_HOST_REGISTER_PORTABLE | _CUDA_HOST_REGISTER_MAPPED
+                    pointer, nbytes, _CUDA_HOST_REGISTER_PORTABLE | _CUDA_HOST_REGISTER_MAPPED
                 )
             )
+            self.pointer = pointer
         finally:
             if previous:
                 os.sched_setaffinity(0, previous)
-        # Bound now: at interpreter shutdown the module may already be torn down.
-        self._unregister = cudart.cudaHostUnregister
 
     def __del__(self) -> None:
         pointer, self.pointer = self.pointer, 0
@@ -817,6 +819,14 @@ class WeightTable:
                 torch.cuda.empty_cache()
 
         # The shell owns lm_head (untied, bf16); read only the rows it built.
+        if "lm_head.weight" not in weights:
+            raise ValueError("checkpoint key missing: lm_head.weight")
+        lm_head_shape = tuple(weights["lm_head.weight"].shape)
+        if lm_head_shape != (d.vocab, d.hidden):
+            raise ValueError(
+                f"checkpoint tensor lm_head.weight has shape {lm_head_shape}; expected "
+                f"({d.vocab}, {d.hidden})"
+            )
         cut, pad = lm_head_share(model.lm_head.weight.shape[0], d.vocab, d.tp_rank)
         assert tuple(model.lm_head.weight.shape[1:]) == (d.hidden,), (
             f"the shell built lm_head {tuple(model.lm_head.weight.shape)}; this checkpoint's "
@@ -829,7 +839,8 @@ class WeightTable:
         shell = {n for n, _ in model.named_parameters() if not n.startswith("model.w.")}
         assert shell == {"lm_head.weight"}, f"unfed shell parameters: {sorted(shell)}"
 
-        torch.cuda.synchronize()
+        if core.w["embed"].is_cuda:
+            torch.cuda.synchronize(core.w["embed"].device)
         leftover = set(weights.keys()) - consumed
         expected = self.expected_unconsumed(d, weights.keys())
         if leftover != expected:
@@ -903,12 +914,13 @@ def declare_ngram_table(core, d: SimpleNamespace, weights) -> int:
             f"the n-gram table is {head_dim} wide but {d.ngram_heads} heads must "
             f"tile ple_embed_dim {d.ple_embed_dim}, i.e. {d.ple_head_dim}"
         )
-    dtype = weights[keys[0]].dtype
-    if dtype != d.ple_table_dtype:
+    dtypes = {weights[key].dtype for key in keys}
+    if dtypes != {d.ple_table_dtype}:
         raise ValueError(
-            f"the n-gram table is stored {dtype}; this ModelCore declares "
-            f"{d.ple_table_dtype} and does not convert it"
+            f"the n-gram table shards store dtypes {sorted(map(str, dtypes))}; this ModelCore "
+            f"declares {d.ple_table_dtype} and does not convert it"
         )
+    dtype = d.ple_table_dtype
     device = core.w["embed"].device
     rows = d.ple_shards * rows_per_shard
     check_ngram_id_space(d, weights, rows)
@@ -943,9 +955,22 @@ def check_ngram_id_space(d: SimpleNamespace, weights, rows: int) -> None:
     one carry more padding than that, and do not concatenate to the padded id space: every id
     past the first shard would read a shifted row."""
     prefix = f"{LM}.layers.{d.ple_layer}.ple.ple_embedding"
-    offsets = read_entry(weights[f"{prefix}.ngram_heads_offsets"], None)
-    vocab = read_entry(weights[f"{prefix}.ngram_heads_vocab_sizes"], None)
-    used = int(offsets[-1]) + int(vocab[-1])
+    offsets = [
+        int(v) for v in read_entry(weights[f"{prefix}.ngram_heads_offsets"], None).reshape(-1)
+    ]
+    vocab = [
+        int(v) for v in read_entry(weights[f"{prefix}.ngram_heads_vocab_sizes"], None).reshape(-1)
+    ]
+    if len(offsets) != d.ngram_heads or len(vocab) != d.ngram_heads:
+        raise ValueError(
+            f"the n-gram table declares {len(offsets)} offsets and {len(vocab)} vocabulary sizes; "
+            f"expected {d.ngram_heads} heads"
+        )
+    if any(o < 0 or v <= 0 for o, v in zip(offsets, vocab)):
+        raise ValueError(
+            f"the n-gram table has invalid per-head offsets {offsets} or vocabulary sizes {vocab}"
+        )
+    used = max(o + v for o, v in zip(offsets, vocab))
     divisor = d.ngram_vocab_divisor
     if used > rows:
         raise ValueError(

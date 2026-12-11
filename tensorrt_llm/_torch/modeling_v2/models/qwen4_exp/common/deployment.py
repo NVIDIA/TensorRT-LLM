@@ -19,7 +19,11 @@ import torch
 from tensorrt_llm._torch.modeling_v2._features import PrefillCudaGraph
 from tensorrt_llm._torch.modeling_v2._router_index import NoTarget, engine_kv_cache_quant_algo
 from tensorrt_llm._torch.pyexecutor.model_loader import effective_mamba_ssm_cache_dtype
-from tensorrt_llm._torch.utils import is_gdn_flashinfer_replay_enabled, is_gdn_replay_enabled
+from tensorrt_llm._torch.utils import (
+    is_gdn_flashinfer_replay_enabled,
+    is_gdn_flashinfer_replay_required,
+    is_gdn_replay_enabled,
+)
 from tensorrt_llm.functional import AllReduceStrategy
 from tensorrt_llm.llmapi.llm_args import PrefillCudaGraphBackend
 from tensorrt_llm.quantization.mode import QuantAlgo
@@ -367,11 +371,18 @@ def check_deployment(
                 "MTP with TRTLLM_USE_GDN_REPLAY=0: the verify step runs the GDN cached replay, "
                 "not the legacy per-step recurrent states; leave TRTLLM_USE_GDN_REPLAY unset"
             )
-        if is_gdn_flashinfer_replay_enabled() and spec.max_draft_len + 1 in (4, 8):
+        state_dtype = effective_mamba_ssm_cache_dtype(
+            model_config, llm_args.kv_cache_config.mamba_ssm_cache_dtype
+        )
+        if is_gdn_flashinfer_replay_required() or (
+            is_gdn_flashinfer_replay_enabled()
+            and state_dtype == torch.bfloat16
+            and spec.max_draft_len + 1 in (4, 8)
+        ):
             raise NoTarget(
-                f"TRTLLM_USE_GDN_FLASHINFER_REPLAY with max_draft_len={spec.max_draft_len}: "
-                "the manager lays the replay history out for the FlashInfer ring kernel, "
-                "which the verify step does not run"
+                f"TRTLLM_USE_GDN_FLASHINFER_REPLAY with {state_dtype} recurrent state and "
+                f"max_draft_len={spec.max_draft_len}: the manager lays the replay history out "
+                "for the FlashInfer ring kernel, which the verify step does not run"
             )
     # Unset, max_seq_len is inferred after the build from the text tower's
     # max_position_embeddings (the pinned rope declares no scaling factor).
@@ -393,6 +404,12 @@ def check_deployment(
             "multimodal_config.encoder_attention_backend="
             f"{mm_config.encoder_attention_backend}; the ModelCore's vision tower runs its "
             "own attention"
+        )
+    if mm_config is not None and mm_config.encoder_data_parallel_size is not None:
+        raise NoTarget(
+            "multimodal_config.encoder_data_parallel_size="
+            f"{mm_config.encoder_data_parallel_size}; the ModelCore replicates its vision tower "
+            "without encoder data parallelism"
         )
     if llm_args.attn_backend != "TRTLLM":
         raise NoTarget(

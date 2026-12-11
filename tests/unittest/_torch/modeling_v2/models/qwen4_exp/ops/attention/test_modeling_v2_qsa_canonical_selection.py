@@ -161,7 +161,8 @@ def _build(spec: dict, rows: int, seed: int):
     starts, ends = _windows(spec, rows, spec["cols"], gen)
     _poison(logits, starts, ends, spec["tail"])
     if spec["selection"] == "random":
-        indices = _adversary(logits, starts, ends, spec["index_topk"], gen)
+        visible = max(1, min(logits.shape[1], int(ends.amax().item())))
+        indices = _adversary(logits[:, :visible], starts, ends, spec["index_topk"], gen)
     else:
         indices = _radix(logits, starts, ends)
     return logits, starts, ends, indices
@@ -241,8 +242,10 @@ def test_certified_cells(cell, certifying) -> None:  # noqa: F811
     row_counts = spec["rows"] if isinstance(spec["rows"], tuple) else (spec["rows"],)
     for rows in row_counts:
         args = _build(spec, rows, seed + rows)
-        expected = op.reference(*args)
-        composed = _torch_rewrite(args[0], args[1], args[2], args[3].clone())
+        visible = max(1, min(args[0].shape[1], int(args[2].amax().item())))
+        prefix = args[0][:, :visible]
+        expected = op.reference(prefix, args[1], args[2], args[3])
+        composed = _torch_rewrite(prefix, args[1], args[2], args[3].clone())
         out = op(*args)
         assert out is args[3], "the rewrite writes `indices` and returns it"
         _compare(out, expected)

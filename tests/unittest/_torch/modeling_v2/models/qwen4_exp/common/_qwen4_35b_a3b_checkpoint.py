@@ -675,7 +675,7 @@ SHARED_CLAIMED_CASES = (
     (
         "tp1-fp32-state",
         "tp1",
-        {},
+        {"TRTLLM_USE_GDN_FLASHINFER_REPLAY": "1"},
         dict(MTP3_OPTIONS, kv_cache_config=dict(mamba_ssm_cache_dtype="float32")),
     ),
     (
@@ -758,6 +758,14 @@ SHARED_DECLINED_CASES = (
         MTP3_OPTIONS,
         "TRTLLM_USE_GDN_REPLAY=0",
     ),
+    (
+        "flashinfer-replay-bf16-state",
+        "tp1",
+        None,
+        {"TRTLLM_USE_GDN_FLASHINFER_REPLAY": "1"},
+        MTP3_OPTIONS,
+        "TRTLLM_USE_GDN_FLASHINFER_REPLAY",
+    ),
     ("piecewise", "tep4", None, {}, dict(prefill_cuda_graph_backend="piecewise"), "piecewise"),
     (
         "dep4-breakable",
@@ -800,6 +808,14 @@ SHARED_DECLINED_CASES = (
         {},
         dict(multimodal_config=dict(encoder_attention_backend={"vision": "TRTLLM"})),
         "encoder_attention_backend",
+    ),
+    (
+        "encoder-data-parallel",
+        "tp2",
+        None,
+        {},
+        dict(tensor_parallel_size=2, multimodal_config=dict(encoder_data_parallel_size=2)),
+        "encoder_data_parallel_size",
     ),
     ("beam-search", "tp1", None, {}, dict(max_beam_width=2), "beam search"),
     (

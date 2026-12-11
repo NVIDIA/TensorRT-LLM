@@ -354,9 +354,13 @@ def _wide_tactic_under_skewed_routing(rows, offset):
     logits[: rows // 3, offset + 100] = logits.abs().amax() + 2.0
     inputs = [logits, None, xq, xsf, *_stack_window(offset, 256), None, None]
     geometry = (512, 10, 640, offset, 256, 1, 0, None, 8192, False)
+    saved = dict(_runner_mod._DISPATCH)
     _runner_mod._DISPATCH.clear()
-    runner, tactic = _runner_mod._dispatch(geometry, inputs)
-    _runner_mod._DISPATCH.clear()
+    try:
+        runner, tactic = _runner_mod._dispatch(geometry, inputs)
+    finally:
+        _runner_mod._DISPATCH.clear()
+        _runner_mod._DISPATCH.update(saved)
     fallback = [int(v) for v in runner.get_fallback_tactic(2560, rows)]
     if rows >= WIDE_DECODE_MIN_ROWS:
         want = WIDE_DECODE_TACTIC
