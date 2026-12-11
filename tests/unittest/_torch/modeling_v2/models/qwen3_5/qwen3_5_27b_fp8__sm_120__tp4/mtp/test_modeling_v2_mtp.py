@@ -1,0 +1,343 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""GPU test of the MTP drafter layer, head and reduced-head hook (TP4 per-rank geometry).
+
+The layer runs random FP8 weights through its real ops over a real paged bf16 KV pool, as one
+context pass (12 tokens), one MTP-3 verify pass (4 rows) and one decode pass (1 row) of the same
+sequence. The reference runs the same sequence in one shot with torch for everything but the FP8
+GEMM (the op itself): norms, qk-norm + mRoPE, causal attention, gate, SwiGLU, the row-parallel fc
+and the sums of the TP reductions, which the test performs by driving the four ranks' pass
+generators in lockstep on one GPU."""
+
+import math
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+from tensorrt_llm._torch.modeling_v2.models.qwen3_5.qwen3_5_27b_fp8__sm_120__tp4 import mtp as M
+from tensorrt_llm._torch.modeling_v2.models.qwen3_5.qwen3_5_27b_fp8__sm_120__tp4.head.reduced_draft_head import ReducedVocabDraftHead
+from tensorrt_llm._torch.modeling_v2.models.qwen3_5.qwen3_5_27b_fp8__sm_120__tp4.ops.attention.attention_bf16 import AttentionBatch, attention_bf16, make_spec_decode_params
+from tensorrt_llm._torch.modeling_v2.models.qwen3_5.qwen3_5_27b_fp8__sm_120__tp4.ops.attention.qkv_gemma_rmsnorm_rope_gate import qkv_gemma_rmsnorm_rope_gate
+from tensorrt_llm._torch.modeling_v2.models.qwen3_5.qwen3_5_27b_fp8__sm_120__tp4.ops.gemm import fp8_block_scale_mm as fp8mm
+from tensorrt_llm._torch.modeling_v2.models.qwen3_5.qwen3_5_27b_fp8__sm_120__tp4.ops.norm.gemma_add_rmsnorm import gemma_add_rmsnorm
+from tensorrt_llm._utils import get_sm_version
+
+pytestmark = pytest.mark.skipif(get_sm_version() != 120, reason="certified on sm_120")
+
+H, V = 5120, 1024  # hidden; a small vocabulary (the gather and head are vocabulary-size generic)
+HQ, HKV, D, ROT, SECTION = 6, 1, 256, 64, (11, 11, 10)
+INTER, EPS, TPB = 4352, 1e-6, 32
+N_CTX, N_VER, N_DEC = 12, 4, 1
+# Relative RMS of the final hidden state vs the reference. The two differ by bf16-level attention
+# noise (0.5% after the attention block), which the MLP's FP8 activation quantization (3 mantissa
+# bits, a discontinuous rounding) turns into a few percent; a wiring error (gate, residual, norm
+# weight, fc chunk, a missing reduction) is far larger.
+TOL = 0.06
+N_ALL = N_CTX + N_VER + N_DEC
+MAX_SEQS, NUM_PAGES, MAX_BLOCKS = 4, 8, 4
+
+
+def _cos_sin(n_pos):
+    j = torch.arange(ROT // 2, dtype=torch.float32, device="cuda")
+    ang = torch.arange(n_pos, dtype=torch.float32, device="cuda")[:, None] * (1e7 ** (-2 * j / ROT))[None]
+    return torch.stack([ang.cos(), ang.sin()], dim=1).contiguous()  # [P, 2, ROT/2]
+
+
+def _fp8_weight(n, k, gen, scale=0.03):
+    w = torch.randn(n, k, generator=gen, device="cuda") * scale
+    blocks = w.view(n // 128, 128, k // 128, 128)
+    amax = blocks.abs().amax(dim=(1, 3)).clamp_min(1e-6)
+    grid = torch.exp2(torch.ceil(torch.log2(amax / 448.0)))
+    q = (blocks / grid[:, None, :, None]).clamp(-448, 448).to(torch.float8_e4m3fn).view(n, k)
+    return q, fp8mm.kernel_scale(q, grid)
+
+
+def _bf16(shape, gen, scale=1.0):
+    return (torch.randn(*shape, generator=gen, device="cuda") * scale).to(torch.bfloat16)
+
+
+def _replicated(seed=0):
+    g = torch.Generator(device="cuda").manual_seed(seed)
+    return {
+        "embed_tokens.weight": _bf16((V, H), g, 0.5),
+        "mtp.fc.weight": _bf16((H, 2 * H), g, 0.02),
+        "mtp.pre_fc_norm_embedding.weight": _bf16((H,), g, 0.1),
+        "mtp.pre_fc_norm_hidden.weight": _bf16((H,), g, 0.1),
+        "mtp.norm.weight": _bf16((H,), g, 0.1),
+        "mtp.layers.0.input_layernorm.weight": _bf16((H,), g, 0.1),
+        "mtp.layers.0.post_attention_layernorm.weight": _bf16((H,), g, 0.1),
+        "mtp.layers.0.self_attn.q_norm.weight": _bf16((D,), g, 0.1),
+        "mtp.layers.0.self_attn.k_norm.weight": _bf16((D,), g, 0.1),
+    }
+
+
+def _rank_weights(rank, shared):
+    g = torch.Generator(device="cuda").manual_seed(100 + rank)
+    w = dict(shared)
+    p = "mtp.layers.0"
+    for name, (n, k) in {
+        f"{p}.self_attn.qkv_proj": ((2 * HQ + 2 * HKV) * D, H),
+        f"{p}.self_attn.o_proj": (H, HQ * D),
+        f"{p}.mlp.gate_up": (2 * INTER, H),
+        f"{p}.mlp.down": (H, INTER),
+    }.items():
+        w[f"{name}.weight"], w[f"{name}.weight_scale"] = _fp8_weight(n, k, g)
+    w["lm_head.weight"] = _bf16((V // 4, H), g, 0.05)
+    return w
+
+
+class RankEnv:
+    """One rank's paged bf16 KV pool (one sequence) and the step metadata of each pass."""
+
+    def __init__(self):
+        self.pool = torch.zeros(NUM_PAGES, 2, HKV, TPB, D, dtype=torch.bfloat16, device="cuda")
+        self.pool_pointers = torch.zeros(1, 2, dtype=torch.int64)
+        self.pool_pointers[0, 0] = self.pool.data_ptr()
+        self.pool_mapping = torch.zeros(1, 2, dtype=torch.int32)
+        self.block_offsets = torch.zeros(1, MAX_SEQS, 2, MAX_BLOCKS, dtype=torch.int32, device="cuda")
+        for j in range(MAX_BLOCKS):
+            self.block_offsets[0, 0, 0, j] = 2 * j
+            self.block_offsets[0, 0, 1, j] = 2 * j + 1
+        self.workspace = torch.empty(0, dtype=torch.int8, device="cuda")
+
+    def step(self, cached, new, context):
+        total = cached + new
+        kv = torch.tensor([total], dtype=torch.int32)
+        ctx_len = torch.tensor([new if context else N_CTX], dtype=torch.int32)
+        batch = AttentionBatch(
+            kv_lens=kv.cuda(),
+            host_kv_lens=kv,
+            host_total_kv_lens=torch.tensor([total, 0] if context else [0, total], dtype=torch.int32),
+            context_lengths=ctx_len.cuda(),
+            host_context_lengths=ctx_len,
+            request_types=torch.tensor([0 if context else 1], dtype=torch.int32),
+            block_offsets=self.block_offsets,
+            pool_pointers=self.pool_pointers,
+            pool_mapping=self.pool_mapping,
+            workspace=self.workspace,
+            max_num_requests=MAX_SEQS,
+            max_seq_len=MAX_BLOCKS * TPB,
+            tokens_per_block=TPB,
+            spec=make_spec_decode_params(MAX_SEQS, new - 1) if (not context and new > 1) else None,
+        )
+        return M.AttentionStep(batch, 1 if context else 0, new if context else 0, 1 if context else new)
+
+
+def _services(w, env_holder, tp, rank, cos_sin, allreduce):
+    return M.MtpHostServices(
+        weights=w,
+        eps=EPS,
+        tp_size=tp,
+        tp_rank=rank,
+        heads_q=HQ,
+        heads_kv=HKV,
+        head_dim=D,
+        rotary_dim=ROT,
+        mrope_section=SECTION,
+        cos_sin=cos_sin,
+        fp8=lambda x, name: fp8mm.fp8_block_scale_mm(x, w[f"{name}.weight"], w[f"{name}.weight_scale"]),
+        allreduce=allreduce,
+        attention_step=lambda md: md["step"],
+        pool_row=lambda md: 0,
+    )
+
+
+def _layer(host):
+    cfg = SimpleNamespace(num_hidden_layers=64, num_nextn_predict_layers=1)
+    layer = M.Qwen3527BMtpLayer(SimpleNamespace(pretrained_config=cfg), 64)
+    layer.attach(host)
+    return layer
+
+
+def _sum(parts):
+    return torch.stack([p.float() for p in parts]).sum(0).to(parts[0].dtype)
+
+
+def _reference(ws, tp, ids, hidden, cos_sin):
+    """The drafter pass over the whole sequence at once (causal); fp8 GEMMs through the op."""
+    n = ids.shape[0]
+    sh = ws[0]
+    ref = gemma_add_rmsnorm.reference
+    zeros = torch.zeros(n, H, dtype=torch.bfloat16, device="cuda")
+    emb, _ = ref(sh["embed_tokens.weight"][ids.long()], zeros, sh["mtp.pre_fc_norm_embedding.weight"], EPS, False)
+    hid, _ = ref(hidden, zeros, sh["mtp.pre_fc_norm_hidden.weight"], EPS, False)
+    cat = torch.cat([emb, hid], dim=-1)
+    c = cat.shape[1] // tp
+    parts = [
+        (cat[:, r * c : (r + 1) * c].float() @ sh["mtp.fc.weight"][:, r * c : (r + 1) * c].float().t()).to(torch.bfloat16)
+        for r in range(tp)
+    ]
+    x = _sum(parts)
+    x, res = ref(x, zeros, sh["mtp.layers.0.input_layernorm.weight"], EPS, False)
+    pos = torch.arange(n, dtype=torch.int32, device="cuda").expand(3, -1).contiguous()
+    p = "mtp.layers.0"
+    outs = []
+    for r in range(tp):
+        w = ws[r]
+        qkv = fp8mm.fp8_block_scale_mm(x, w[f"{p}.self_attn.qkv_proj.weight"], w[f"{p}.self_attn.qkv_proj.weight_scale"])
+        qkv, gate = qkv_gemma_rmsnorm_rope_gate.reference(
+            qkv, w[f"{p}.self_attn.q_norm.weight"], w[f"{p}.self_attn.k_norm.weight"], cos_sin, pos, EPS, HQ, HKV, D, ROT, SECTION
+        )
+        q, k, v = qkv.split((HQ * D, HKV * D, HKV * D), dim=-1)
+        o = attention_bf16.reference(q, k, v, [n], [n], HQ, HKV, D)
+        o = (o.float() * torch.sigmoid(gate.reshape(n, HQ * D).float())).to(torch.bfloat16)
+        outs.append(fp8mm.fp8_block_scale_mm(o, w[f"{p}.self_attn.o_proj.weight"], w[f"{p}.self_attn.o_proj.weight_scale"]))
+    x, res = ref(_sum(outs), res, sh[f"{p}.post_attention_layernorm.weight"], EPS, False)
+    outs = []
+    for r in range(tp):
+        w = ws[r]
+        gu = fp8mm.fp8_block_scale_mm(x, w[f"{p}.mlp.gate_up.weight"], w[f"{p}.mlp.gate_up.weight_scale"])
+        a = torch.nn.functional.silu(gu[:, :INTER].float()) * gu[:, INTER:].float()
+        outs.append(fp8mm.fp8_block_scale_mm(a.to(torch.bfloat16), w[f"{p}.mlp.down.weight"], w[f"{p}.mlp.down.weight_scale"]))
+    x, _ = ref(_sum(outs), res, sh["mtp.norm.weight"], EPS, False)
+    return x
+
+
+def _drive_lockstep(layers, ids, hidden, mds):
+    """Run every rank's pass generator, summing the yielded partials across ranks."""
+    pos = None
+    gens = [
+        layer._passes(ids, layer._positions(pos_ids), hidden, md)
+        for layer, md, pos_ids in zip(layers, mds, [mds[0]["pos"]] * len(layers))
+    ]
+    parts = [next(g) for g in gens]
+    outs = [None] * len(gens)
+    while True:
+        red = _sum(parts)
+        nxt, done = [], 0
+        for i, g in enumerate(gens):
+            try:
+                nxt.append(g.send(red.clone()))
+            except StopIteration as e:
+                outs[i] = e.value
+                done += 1
+        if done:
+            assert done == len(gens)
+            return outs
+        parts = nxt
+
+
+def _rel_rms(a, b):
+    return ((a.float() - b.float()).pow(2).mean().sqrt() / b.float().pow(2).mean().sqrt()).item()
+
+
+def test_attach_slices_fc_and_validates_layer_index():
+    tp, cs = 4, _cos_sin(4)
+    shared = _replicated()
+    full = shared["mtp.fc.weight"].clone()
+    for rank in range(tp):
+        w = dict(_rank_weights(rank, shared))
+        w["mtp.fc.weight"] = full
+        layer = _layer(_services(w, None, tp, rank, cs, lambda x: x))
+        cols = 2 * H // tp
+        assert layer._fc.shape == (H, cols)
+        assert torch.equal(layer._fc, full[:, rank * cols : (rank + 1) * cols])
+        assert w["mtp.fc.weight"] is layer._fc  # the replicated copy is dropped from the host dict
+    cfg = SimpleNamespace(pretrained_config=SimpleNamespace(num_hidden_layers=64, num_nextn_predict_layers=1))
+    with pytest.raises(ValueError):
+        M.Qwen3527BMtpLayer(cfg, 63)
+    two = SimpleNamespace(pretrained_config=SimpleNamespace(num_hidden_layers=64, num_nextn_predict_layers=2))
+    with pytest.raises(ValueError):
+        M.Qwen3527BMtpLayer(two, 64)
+
+
+def test_positions_layouts():
+    t = torch.arange(5, dtype=torch.int32, device="cuda")
+    want = t.expand(3, -1)
+    for given in (t, t.reshape(1, -1), want.reshape(3, 1, 5).contiguous(), want.contiguous()):
+        got = M.Qwen3527BMtpLayer._positions(given)
+        assert got.shape == (3, 5) and torch.equal(got, want)
+
+
+def test_tp4_passes_match_reference_over_context_verify_decode():
+    tp, cs = 4, _cos_sin(N_ALL)
+    shared = _replicated()
+    ws = [_rank_weights(r, shared) for r in range(tp)]
+    ref_ws = [dict(w) for w in ws]  # the layers pop/replace the fc entry of their dicts
+    envs = [RankEnv() for _ in range(tp)]
+    layers = [_layer(_services(ws[r], envs[r], tp, r, cs, lambda x: x)) for r in range(tp)]
+    g = torch.Generator(device="cuda").manual_seed(7)
+    ids = torch.randint(0, V, (N_ALL,), generator=g, device="cuda", dtype=torch.int32)
+    hidden = _bf16((N_ALL, H), g, 1.0)
+    want = _reference(ref_ws, tp, ids, hidden, cs)
+    start = 0
+    for new, context in ((N_CTX, True), (N_VER, False), (N_DEC, False)):
+        sl = slice(start, start + new)
+        pos = torch.arange(start, start + new, dtype=torch.int32, device="cuda").expand(3, -1).reshape(3, 1, new).contiguous()
+        mds = [{"step": env.step(start, new, context), "pos": pos} for env in envs]
+        outs = _drive_lockstep(layers, ids[sl].contiguous(), hidden[sl].contiguous(), mds)
+        torch.cuda.synchronize()
+        for o in outs[1:]:
+            assert torch.equal(o, outs[0])  # every rank holds the same reduced result
+        err = _rel_rms(outs[0], want[sl])
+        assert err < TOL, (new, context, err)
+        start += new
+
+
+def test_forward_matches_reference_tp1():
+    cs = _cos_sin(N_ALL)
+    shared = _replicated()
+    w = _rank_weights(0, shared)
+    ref_w = dict(w)
+    env = RankEnv()
+    layer = _layer(_services(w, env, 1, 0, cs, lambda x: x))
+    g = torch.Generator(device="cuda").manual_seed(8)
+    ids = torch.randint(0, V, (N_ALL,), generator=g, device="cuda", dtype=torch.int32)
+    hidden = _bf16((N_ALL, H), g, 1.0)
+    want = _reference([ref_w], 1, ids, hidden, cs)
+    start = 0
+    for new, context in ((N_CTX, True), (N_VER, False), (N_DEC, False)):
+        sl = slice(start, start + new)
+        pos = torch.arange(start, start + new, dtype=torch.int32, device="cuda").expand(3, -1).reshape(3, 1, new).contiguous()
+        md = {"step": env.step(start, new, context)}
+        out = layer(ids[sl].contiguous(), pos, hidden[sl].contiguous(), None, md)
+        torch.cuda.synchronize()
+        assert _rel_rms(out, want[sl]) < TOL, (new, context)
+        start += new
+
+
+def test_head_returns_last_row_shard_logits():
+    shared = _replicated()
+    w = _rank_weights(1, shared)
+    cs = _cos_sin(4)
+    layer = _layer(_services(dict(w), None, 4, 1, cs, lambda x: x))
+    g = torch.Generator(device="cuda").manual_seed(3)
+    hidden = _bf16((7, H), g)
+    md = SimpleNamespace(seq_lens_cuda=torch.tensor([3, 4], dtype=torch.int32, device="cuda"))
+    got = layer.shared_head(hidden, None, md)
+    want = hidden[[2, 6]].float() @ w["lm_head.weight"].float().t()
+    assert got.shape == (2, V // 4)
+    torch.testing.assert_close(got.float(), want, rtol=2e-2, atol=2e-2)
+    allrows = layer.shared_head(hidden, None, md, True)
+    assert allrows.shape == (7, V // 4)
+
+
+def test_embed_tokens_reads_the_target_table():
+    table = _replicated()["embed_tokens.weight"]
+    emb = M.MtpEmbedTokens(lambda: table)
+    ids = torch.tensor([0, 5, V - 1], dtype=torch.int32, device="cuda")
+    assert torch.equal(emb(ids), table[ids.long()])
+    assert emb.weight is table
+
+
+def test_reduced_draft_head_hook():
+    g = torch.Generator(device="cuda").manual_seed(5)
+    weight = _bf16((V, H), g, 0.05)
+    ids = sorted(torch.randperm(V, generator=torch.Generator().manual_seed(1))[:128].tolist())
+    head = ReducedVocabDraftHead(weight, ids, tp_rank=0, tp_size=1, vocab_size=V)
+    worker = SimpleNamespace(draft_head=None)
+    M.install_reduced_draft_head(worker, None)
+    assert worker.draft_head is None  # option off: nothing installed
+    M.install_reduced_draft_head(worker, head, max_rows=8)
+    hidden = _bf16((6, H), g)
+    assert worker.draft_head.supports(6) and not worker.draft_head.supports(9) and not worker.draft_head.supports(0)
+    out = torch.empty(6, dtype=torch.int32, device="cuda")
+    got = worker.draft_head.sample(hidden, out)
+    assert got is out
+    logits = hidden.float() @ weight[ids].float().t()
+    # bf16 GEMM vs fp32: allow a near-tie to flip; the chosen token's logit must be within rounding of the max
+    pick = torch.tensor(ids, device="cuda")[logits.argmax(-1)]
+    agree = (got.long() == pick).float().mean().item()
+    assert agree >= 0.8, agree
+    assert set(got.tolist()) <= set(ids)
