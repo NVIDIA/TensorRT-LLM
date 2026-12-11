@@ -13,6 +13,7 @@ import os
 import socket
 import time
 from collections.abc import Callable, Sequence
+from typing import Protocol, cast
 
 import grpc
 from google.protobuf.message import DecodeError
@@ -61,6 +62,20 @@ _KNOWN_FINISH_REASONS: frozenset[int] = frozenset(
         int(pb.common_pb2.FINISH_REASON_CONTEXT_DONE),
     }
 )
+
+
+class _RejectedRequestProto(Protocol):
+    """Typed structural view over ``common_pb2.RejectedRequest``."""
+
+    handle: int
+    error: ProtoMessage
+
+
+class _SubmitAckProto(Protocol):
+    """Typed structural view over ``common_pb2.SubmitAck``."""
+
+    batch_seq: int
+    rejected: Sequence[_RejectedRequestProto]
 
 
 def _retry_scope_for_phase(phase: int) -> int:
@@ -532,7 +547,13 @@ class SessionClient:
         max_attempts: int = 3,
         backoff_s: float = 0.25,
     ) -> SessionState:
-        """Close current broken stream and re-establish a fresh session handshake."""
+        """Close current broken stream and re-establish a fresh session handshake.
+
+        Retries transient failures up to ``max_attempts`` times with linear backoff, but
+        immediately re-raises ``EngineProtocolError`` and fatal ``EngineStartupError``
+        without retrying (applies to direct callers with ``max_attempts > 1``; higher-level
+        health-watcher retry loops remain governed by their own outer policy).
+        """
         async with self._lifecycle_lock:
             await self._close_locked(cancel_inflight=False)
             if channel is not None:
@@ -544,6 +565,14 @@ class SessionClient:
             for attempt in range(max(1, max_attempts)):
                 try:
                     return await self._open_locked(timeout=timeout)
+                except EngineProtocolError:
+                    raise
+                except EngineStartupError as exc:
+                    if exc.fatal:
+                        raise
+                    last_exc = exc
+                    if attempt + 1 < max_attempts:
+                        await asyncio.sleep(backoff_s * (attempt + 1))
                 except Exception as exc:
                     last_exc = exc
                     if attempt + 1 < max_attempts:
@@ -763,13 +792,18 @@ class SessionClient:
         if self._flush_event is not None:
             self._flush_event.set()
 
-    def _take_consumed_seq_for_piggyback(self) -> int:
-        if self._local_consumed_frame_seq > self._last_reported_frame_seq:
-            self._last_reported_frame_seq = self._local_consumed_frame_seq
-            self._unreported_frame_bytes = 0
-            self._first_unreported_frame_time = None
+    def _commit_consumed_seq_for_piggyback(self, seq: int) -> None:
+        if seq > self._last_reported_frame_seq:
+            self._last_reported_frame_seq = seq
+            if seq >= self._local_consumed_frame_seq:
+                self._unreported_frame_bytes = 0
+                self._first_unreported_frame_time = None
             self._last_progress_report_time = time.monotonic()
-        return self._local_consumed_frame_seq
+
+    def _take_consumed_seq_for_piggyback(self) -> int:
+        seq = self._local_consumed_frame_seq
+        self._commit_consumed_seq_for_piggyback(seq)
+        return seq
 
     def _max_submit_batch(self) -> int:
         if self._state and self._state.limits and self._state.limits.max_submit_batch > 0:
@@ -1026,26 +1060,6 @@ class SessionClient:
                         consumed_frame_seq=peek_consumed,
                     )
                     sb_size = sb.ByteSize()
-                    msg_size = pb.session_pb2.ClientMessage(submit_batch=sb).ByteSize()
-                    while len(batch_reqs) > 1 and (
-                        (max_submit_bytes > 0 and sb_size > max_submit_bytes)
-                        or msg_size > max_msg_bytes
-                    ):
-                        extra_req = batch_reqs.pop()
-                        extra_h = batch_handles.pop()
-                        extra_stream = self._inflight.get(extra_h)
-                        if extra_stream is not None:
-                            self._pending_submits.appendleft((extra_req, extra_stream))
-                        sb = pb.session_pb2.SubmitBatch(
-                            requests=batch_reqs,
-                            consumed_frame_seq=peek_consumed,
-                        )
-                        sb_size = sb.ByteSize()
-                        msg_size = pb.session_pb2.ClientMessage(submit_batch=sb).ByteSize()
-                    consumed = self._take_consumed_seq_for_piggyback()
-                    if consumed != peek_consumed:
-                        sb.consumed_frame_seq = consumed
-                    sb_size = sb.ByteSize()
                     final_msg = pb.session_pb2.ClientMessage(submit_batch=sb)
                     msg_size = final_msg.ByteSize()
                     while len(batch_reqs) > 1 and (
@@ -1059,7 +1073,7 @@ class SessionClient:
                             self._pending_submits.appendleft((extra_req, extra_stream))
                         sb = pb.session_pb2.SubmitBatch(
                             requests=batch_reqs,
-                            consumed_frame_seq=consumed,
+                            consumed_frame_seq=peek_consumed,
                         )
                         sb_size = sb.ByteSize()
                         final_msg = pb.session_pb2.ClientMessage(submit_batch=sb)
@@ -1087,6 +1101,9 @@ class SessionClient:
                                 err_msg,
                             )
                         continue
+
+                    # All size checks passed; commit the exact piggybacked progress that was sized.
+                    self._commit_consumed_seq_for_piggyback(peek_consumed)
 
                     batch_seq = self._next_batch_seq
                     self._next_batch_seq += 1
@@ -1188,18 +1205,24 @@ class SessionClient:
             self._apply_iteration_stats(payload)
 
     def _apply_submit_ack(self, ack: ProtoMessage) -> None:
+        # Per common.proto, SubmitAcks correspond one-to-one in arrival order to SubmitBatch
+        # messages (with batch_seq starting at 1). Non-conforming engines that emit batch_seq=0
+        # are tolerated under the same one-to-one FIFO rule: pop the head pending batch, reject
+        # any explicitly named handles (logging a warning if any rejected handle is outside the
+        # head batch), and leave remaining pending batches aligned for subsequent acks.
+        ack_msg = cast(_SubmitAckProto, ack)
         rejected_by_handle: dict[int, ProtoMessage] = {
-            int(rej.handle): rej.error for rej in ack.rejected
+            int(rej.handle): rej.error for rej in ack_msg.rejected
         }
         batch_handles: list[int] | None = None
         if self._pending_batches:
             expected_seq, handles = self._pending_batches[0]
-            if ack.batch_seq == expected_seq or ack.batch_seq == 0:
+            if ack_msg.batch_seq in (expected_seq, 0):
                 self._pending_batches.popleft()
                 batch_handles = handles
-            elif ack.batch_seq > expected_seq:
+            elif ack_msg.batch_seq > expected_seq:
                 for idx, (bseq, bhandles) in enumerate(self._pending_batches):
-                    if bseq == ack.batch_seq:
+                    if bseq == ack_msg.batch_seq:
                         # Drain skipped older batches (accepted without explicit ack) to avoid leaks.
                         for _ in range(idx):
                             _skipped_seq, skipped_handles = self._pending_batches.popleft()
@@ -1231,18 +1254,28 @@ class SessionClient:
                 else:
                     stream._mark_accepted()
 
-        for handle, err_info in rejected_by_handle.items():
-            stream = self._inflight.pop(handle, None)
-            self._decoder.clear_handle(handle)
-            if stream is not None:
-                stream._mark_rejected(
-                    error_info_to_exception(
-                        err_info,
-                        target=self._endpoint,
-                        phase=stream.phase,
-                        accepted=False,
+        if rejected_by_handle:
+            extra_handles = sorted(rejected_by_handle)
+            preview = extra_handles[:16]
+            logger.warning(
+                "SubmitAck(batch_seq=%d) rejected %d handle(s) outside matched batch: %s%s",
+                int(ack_msg.batch_seq),
+                len(extra_handles),
+                preview,
+                "..." if len(extra_handles) > len(preview) else "",
+            )
+            for handle, err_info in rejected_by_handle.items():
+                stream = self._inflight.pop(handle, None)
+                self._decoder.clear_handle(handle)
+                if stream is not None:
+                    stream._mark_rejected(
+                        error_info_to_exception(
+                            err_info,
+                            target=self._endpoint,
+                            phase=stream.phase,
+                            accepted=False,
+                        )
                     )
-                )
 
     def _fail_inflight_decode_error(
         self, handle: int, *, raw_row_flags: int, exc: Exception
