@@ -27,6 +27,10 @@ l0_b300:
   - unittest/_torch/speculative/test_dspark_cute_dsl_attention.py
   - unittest/_torch/speculative/test_dspark_draft_step.py
   - unittest/_torch/speculative/test_dspark_tp1_argmax.py
+  - unittest/_torch/speculative/test_dspark_markov_chain.py::test_sm103_markov_hop_replay
+  - unittest/_torch/speculative/test_dspark_markov_chain.py::test_sm103_markov_hop_compact_proposal
+  - unittest/_torch/speculative/test_dspark_fused_accept.py::test_accept_prepare_keeps_bonus_after_64_requests
+  - unittest/_torch/speculative/test_dspark_fused_accept.py::test_markov_next_replay_advances_acceptance_rng
   - unittest/_torch/speculative/hw_agnostic/test_dspark_wkv_projection.py
   - unittest/_torch/moe/test_dsv4_route_quant.py
   - unittest/_torch/moe/test_dsv4_fused_router_quant.py
