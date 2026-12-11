@@ -13,6 +13,7 @@ from typing import Any
 
 import numpy as np
 import torch
+from blake3 import blake3
 from PIL import Image
 from transformers import AutoProcessor, AutoTokenizer, PretrainedConfig, PreTrainedTokenizerBase
 
@@ -26,7 +27,7 @@ from tensorrt_llm.inputs.multimodal import (
     MultimodalItemMetadata,
     MultimodalItemPartition,
 )
-from tensorrt_llm.inputs.multimodal_data import VideoData
+from tensorrt_llm.inputs.multimodal_data import VideoData, serialize_item
 from tensorrt_llm.inputs.registry import (
     BaseMultimodalDummyInputsBuilder,
     BaseMultimodalInputProcessor,
@@ -163,6 +164,11 @@ class ShortcutInputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyIn
         if "video" not in self.supported_modalities:
             return {}
         return {"video": {"num_frames": _MAX_VIDEO_FRAMES, "fps": _DEFAULT_VIDEO_FPS}}
+
+    def get_cache_fingerprint(self) -> bytes:
+        # EVS drops video patches, which changes the encoder output and the item length.
+        settings = serialize_item(("video_pruning_rate", self.video_pruning_rate))
+        return blake3(super().get_cache_fingerprint() + settings).digest()
 
     @cached_property
     def _video_prompt_processor(self) -> Any:
