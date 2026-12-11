@@ -167,6 +167,7 @@ class _FmhaCacheKey(NamedTuple):
     update_kv_cache: bool
     read_only_kv_inputs: _ReadOnlyKVCacheInputs | None
     has_variable_window: bool
+    has_short_full_attention_window: bool
     use_spec_decoding: bool
     # Eager and captured batches can have different library support constraints.
     is_cuda_graph: bool
@@ -547,6 +548,11 @@ class FmhaManager:
             update_kv_cache=forward_args.update_kv_cache,
             read_only_kv_inputs=read_only_kv_inputs,
             has_variable_window=forward_args.variable_window_token_starts is not None,
+            has_short_full_attention_window=(
+                attention_mask_type == AttentionMaskType.padding
+                and forward_args.attention_window_size is not None
+                and forward_args.attention_window_size < metadata.max_seq_len
+            ),
             use_spec_decoding=metadata.use_spec_decoding,
             is_cuda_graph=metadata.is_cuda_graph,
             has_block_sparse_inputs=block_sparse_inputs is not None,

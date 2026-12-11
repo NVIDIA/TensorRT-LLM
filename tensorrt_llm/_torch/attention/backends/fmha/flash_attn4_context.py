@@ -72,8 +72,12 @@ class FlashAttn4ContextFmha(Fmha):
             or (metadata.kv_cache_params is not None and metadata.kv_cache_params.use_cache)
             or forward_args.attention_input_type == AttentionInputType.generation_only
             or forward_args.attention_mask != PredefinedAttentionMask.FULL
-            or forward_args.attention_window_size is not None
+            or forward_args.variable_window_token_starts is not None
         ):
+            return False
+        # TrtllmAttention resolves an unspecified window to max_seq_len before dispatch.
+        window = forward_args.attention_window_size
+        if window is not None and window < metadata.max_seq_len:
             return False
         # These outputs/prologues require semantics beyond noncausal BF16 attention.
         if any(
