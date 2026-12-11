@@ -92,7 +92,7 @@ def test_the_busy_fast_path_parks_and_sleeps_as_the_plain_bookkeeping(monkeypatc
         state["parked"] = False
         arrive(seconds)
 
-    def wait(since, timeout):
+    def wait(since, timeout, owner):
         state["parked"] = True
         arrive(script[state["pace"]][1])
         return True
@@ -112,6 +112,7 @@ def test_the_busy_fast_path_parks_and_sleeps_as_the_plain_bookkeeping(monkeypatc
     c._progress_decays = 0
     c._pause_hang_detector = contextlib.nullcontext
     c._idle_wait_timeout = lambda: (False, None)
+    c._pacing_owner = object()
 
     plain = _Plain()
     plain_rings = 0

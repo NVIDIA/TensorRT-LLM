@@ -50,9 +50,11 @@ def writes(monkeypatch):
 
 def test_nothing_rings_before_start():
     progress = TransferProgress()
+    owner = object()
     progress.ring()
-    progress.wake_by(time.monotonic())
+    progress.wake_by(time.monotonic(), owner, "clock")
     assert not progress.started and progress.rings() == 0
+    assert progress.next_deadline(owner) is None
 
 
 def test_a_doorbell_that_cannot_open_its_eventfd_does_not_start(monkeypatch):
@@ -253,21 +255,51 @@ def test_a_registered_deadline_bounds_the_wait(doorbell):
             assert timeout_ms >= 0, "the registered deadline did not bound the poll"
             return real.poll(timeout_ms)
 
+    owner = object()
     doorbell._poller = Bounded()
-    doorbell.wake_by(time.monotonic() + 0.05)
+    doorbell.wake_by(time.monotonic() + 0.05, owner, "clock")
     start = time.monotonic()
-    assert doorbell.wait(doorbell.rings(), None) is False
+    assert doorbell.wait(doorbell.rings(), None, owner=owner) is False
     assert 0.04 <= time.monotonic() - start < 5.0
     assert len(asked) == 1 and 0 <= asked[0] <= 50
 
 
 def test_a_passed_deadline_ends_the_wait_at_once_and_is_dropped(doorbell):
-    doorbell.wake_by(time.monotonic() - 1.0)
+    owner = object()
+    doorbell.wake_by(time.monotonic() - 1.0, owner, "clock")
     start = time.monotonic()
-    assert doorbell.wait(doorbell.rings(), 5.0) is False
+    assert doorbell.wait(doorbell.rings(), 5.0, owner=owner) is False
     assert time.monotonic() - start < 1.0
-    assert doorbell.next_deadline() is None
-    assert doorbell.wait(doorbell.rings(), 0.01) is False
+    assert doorbell.next_deadline(owner) is None
+    assert doorbell.wait(doorbell.rings(), 0.01, owner=owner) is False
+
+
+def test_each_executors_waits_see_only_its_own_deadlines(doorbell):
+    """The doorbell is one per process, and two executors of one process (in-process workers) may
+    pace on it. A wait sees only its own executor's deadlines: another's passed deadline neither
+    ends it nor goes with it, and still ends that executor's next wait at once. Each source of an
+    executor's deadlines holds one, which the next replaces, and a group pace's next_deadline and
+    drop_deadlines see only their own executor's. Fail-before: every wait took every passed
+    deadline, so one executor's wait ended on the other's, which then waited on."""
+    first, second = object(), object()
+    doorbell.wake_by(time.monotonic() - 1.0, first, "clock")
+    start = time.monotonic()
+    assert doorbell.wait(doorbell.rings(), 0.05, owner=second) is False
+    assert time.monotonic() - start >= 0.04, "a wait ended on another executor's deadline"
+    assert doorbell.next_deadline(second) is None
+    start = time.monotonic()
+    assert doorbell.wait(doorbell.rings(), 5.0, owner=first) is False
+    assert time.monotonic() - start < 1.0, "the executor's passed deadline did not end its wait"
+    assert doorbell.next_deadline(first) is None
+    later = time.monotonic() + 60.0
+    doorbell.wake_by(later, first, "clock")
+    doorbell.wake_by(later + 2.0, first, "drain")
+    doorbell.wake_by(later + 1.0, first, "clock")  # replaces the clock's, keeps the drain's
+    assert doorbell.next_deadline(first) == later + 1.0
+    doorbell.drop_deadlines(later + 1.0, second)
+    assert doorbell.next_deadline(first) == later + 1.0
+    doorbell.drop_deadlines(later + 1.0, first)
+    assert doorbell.next_deadline(first) == later + 2.0
 
 
 def _stop(progress):
@@ -413,10 +445,11 @@ def test_a_wait_for_a_deadline_days_away_polls_within_polls_limit(doorbell):
             asked.append(timeout_ms)
             return []
 
+    owner = object()
     assert doorbell.wait(doorbell.rings(), 3e6, poller=Recorder()) is False
-    doorbell.wake_by(time.monotonic() + 3e6)
-    assert doorbell.wait(doorbell.rings(), None, poller=Recorder()) is False
-    doorbell.drop_deadlines(time.monotonic() + 4e6)
+    doorbell.wake_by(time.monotonic() + 3e6, owner, "drain")
+    assert doorbell.wait(doorbell.rings(), None, poller=Recorder(), owner=owner) is False
+    doorbell.drop_deadlines(time.monotonic() + 4e6, owner)
     assert asked == [2**31 - 1, 2**31 - 1]
 
 
@@ -594,6 +627,7 @@ def test_a_put_that_races_the_queue_check_ends_the_pace(doorbell, monkeypatch, r
     c._paces_on_progress = True
     c._pace_group = None  # no group: this rank paces alone
     c._pause_hang_detector = contextlib.nullcontext
+    c._pacing_owner = object()
     c._idle_wait_timeout = lambda: (False, 0.3)
     c._progress_seen = c._progress_counted = doorbell.rings()
     c._progress_quiet_paces = (
@@ -680,10 +714,11 @@ def test_watching_before_start_does_nothing():
         os.close(write_end)
 
 
-def _paced_single_rank(coordinator_module, doorbell, has_queued_requests):
+def _paced_single_rank(coordinator_module, doorbell, has_queued_requests, owner=None):
     """A single rank's coordinator with a transfer pending and its park gate open; its wait for
-    progress is bounded at 5 s."""
+    progress is bounded at 5 s. ``owner`` is its executor's token for its deadlines."""
     c = object.__new__(coordinator_module.DisaggTransferCoordinator)
+    c._pacing_owner = owner
     c._retiring_gen_receives = {}
     c._transfers = SimpleNamespace(has_any_inflight_requests=lambda: True)
     c._registry = SimpleNamespace(has_queued_requests=has_queued_requests)
@@ -775,10 +810,10 @@ def test_a_resource_governor_request_ends_the_single_rank_pace(doorbell, monkeyp
             sender.close()
 
 
-def _clock_paced_executor():
+def _clock_paced_executor(owner=None):
     """A single-rank executor's state that paces on progress, for its clock events
-    (py_executor._wake_on_clock_due)."""
-    return SimpleNamespace(_paces_on_transfer_progress=True)
+    (py_executor._wake_on_clock_due); ``owner`` is its token for its deadlines."""
+    return SimpleNamespace(_paces_on_transfer_progress=True, _pacing_owner=owner)
 
 
 @pytest.mark.parametrize("source", ["reorder", "resume"])
@@ -793,8 +828,9 @@ def test_a_clock_event_ends_the_single_rank_pace(doorbell, monkeypatch, source):
 
     monkeypatch.setattr(coordinator_module, "TRANSFER_PROGRESS", doorbell)
     monkeypatch.setattr(py_executor, "TRANSFER_PROGRESS", doorbell)
-    executor = _clock_paced_executor()
-    c = _paced_single_rank(coordinator_module, doorbell, lambda: False)
+    owner = object()
+    executor = _clock_paced_executor(owner)
+    c = _paced_single_rank(coordinator_module, doorbell, lambda: False, owner)
     start = time.monotonic()  # before the event's delay starts, so a slow test cannot shorten it
     if source == "reorder":
         queue = SimpleNamespace(seconds_until_reorder=lambda: 0.05)
@@ -805,6 +841,37 @@ def test_a_clock_event_ends_the_single_rank_pace(doorbell, monkeypatch, source):
     c.pace_idle()
     elapsed = time.monotonic() - start
     assert 0.04 <= elapsed < 1.0, f"the pace ended after {elapsed:.3f} s, not at the clock event"
+
+
+def test_another_executors_pace_leaves_a_due_clock_event(doorbell, monkeypatch):
+    """Two single-rank executors pace in one process (in-process workers). The first registers a
+    clock event that is already due: the second's pace runs to its own bound without taking it, and
+    the first's next pace ends at once on it. Fail-before: the second's wait took the first's
+    deadline and ended at once, and the first's pace then parked to its bound past the event."""
+    from tensorrt_llm._torch.disaggregation.orchestration import coordinator as coordinator_module
+    from tensorrt_llm._torch.pyexecutor import py_executor
+
+    monkeypatch.setattr(coordinator_module, "TRANSFER_PROGRESS", doorbell)
+    monkeypatch.setattr(py_executor, "TRANSFER_PROGRESS", doorbell)
+    first, second = object(), object()
+    paces = {
+        owner: _paced_single_rank(coordinator_module, doorbell, lambda: False, owner)
+        for owner in (first, second)
+    }
+    for c in paces.values():
+        c._idle_wait_timeout = lambda: (False, 0.3)
+    observed = time.monotonic()
+    py_executor._wake_on_clock_due(_clock_paced_executor(first), 0.0, observed - 1.0)
+    start = time.monotonic()
+    paces[second].pace_idle()
+    took = time.monotonic() - start
+    assert took >= 0.25, (
+        f"the second executor's pace ended after {took:.3f} s, on the first's event"
+    )
+    start = time.monotonic()
+    paces[first].pace_idle()
+    took = time.monotonic() - start
+    assert took < 0.2, f"the first executor's pace ended after {took:.3f} s, not at its due event"
 
 
 @pytest.mark.parametrize(
@@ -821,12 +888,15 @@ def test_a_clock_event_is_a_deadline_wherever_the_pacing_may_wait(
     from tensorrt_llm._torch.pyexecutor import py_executor
 
     monkeypatch.setattr(py_executor, "TRANSFER_PROGRESS", doorbell)
-    executor = SimpleNamespace(_paces_on_transfer_progress=paces, _pace_group_eligible=group)
+    owner = object()
+    executor = SimpleNamespace(
+        _paces_on_transfer_progress=paces, _pace_group_eligible=group, _pacing_owner=owner
+    )
     assert py_executor._pacing_waits_on_clock(executor) is registered
     start = time.monotonic()
     if py_executor._pacing_waits_on_clock(executor):  # the call sites' statement
         py_executor._wake_on_clock_due(executor, 0.5)
-    deadline = doorbell.next_deadline()
+    deadline = doorbell.next_deadline(owner)
     if registered:
         assert deadline is not None and start + 0.5 <= deadline <= time.monotonic() + 0.51
     else:
@@ -836,14 +906,20 @@ def test_a_clock_event_is_a_deadline_wherever_the_pacing_may_wait(
 def test_each_clock_event_is_registered_once_and_an_earlier_one_at_once(monkeypatch):
     """A deadline registered for an instant no later than the next event, and not yet passed,
     stands: an unchanged event registers nothing more each pass, an earlier one registers at once,
-    and the pass that the standing deadline ends registers the next. No event, no deadline."""
+    and the pass that the standing deadline ends registers the next. One that passed only after
+    the pass's clock observation stands too: the pass did not act on its event, so the next wait
+    must still end at once. No event, no deadline. Each registration is the executor's clock slot.
+    Fail-before: a deadline that passed after the observation was registered over."""
     from tensorrt_llm._torch.pyexecutor import py_executor
 
-    registered = []
-    monkeypatch.setattr(
-        py_executor, "TRANSFER_PROGRESS", SimpleNamespace(wake_by=registered.append)
-    )
-    executor = _clock_paced_executor()
+    registered, slots = [], set()
+
+    def wake_by(deadline, *slot):
+        registered.append(deadline)
+        slots.add(slot)
+
+    monkeypatch.setattr(py_executor, "TRANSFER_PROGRESS", SimpleNamespace(wake_by=wake_by))
+    executor = _clock_paced_executor(object())
     wake = py_executor._wake_on_clock_due
     start = time.monotonic()
     wake(executor, None)
@@ -858,6 +934,38 @@ def test_each_clock_event_is_registered_once_and_an_earlier_one_at_once(monkeypa
     executor._clock_wake = time.monotonic() - 1.0  # the standing deadline passed
     wake(executor, 9.0)
     assert len(registered) == 3 and registered[2] > registered[0]
+    # Passed after this pass's observation: its event came after the clock the pass acts on.
+    now = time.monotonic()
+    executor._clock_wake = now - 0.5
+    wake(executor, 9.0, now - 1.0)
+    assert len(registered) == 3
+    # Passed before the observation: the pass acted on its event, so the next one replaces it.
+    wake(executor, 9.0, now - 0.25)
+    assert len(registered) == 4 and registered[3] == pytest.approx(now + 8.75, abs=0.01)
+    assert slots == {(executor._pacing_owner, "clock")}
+
+
+def test_clock_events_that_pass_without_a_wait_leave_one_deadline(doorbell, monkeypatch):
+    """A busy worker registers its clock events on every pass and may not wait for a long time (a
+    rank whose group pace stayed inactive never does). Each registration replaces the executor's
+    previous one, so 1,000 events that pass with no wait leave one clock deadline, and an earlier
+    event replaces the standing one rather than adding to it. Fail-before: each registration added
+    an entry that only a wait drained, and 1,000 remained."""
+    from tensorrt_llm._torch.pyexecutor import py_executor
+
+    monkeypatch.setattr(py_executor, "TRANSFER_PROGRESS", doorbell)
+    clock = {"now": 100.0}
+    monkeypatch.setattr(py_executor, "time", SimpleNamespace(monotonic=lambda: clock["now"]))
+    owner = object()
+    executor = _clock_paced_executor(owner)
+    margin = py_executor._CLOCK_WAKE_MARGIN_S
+    for _ in range(1000):
+        py_executor._wake_on_clock_due(executor, 0.01)
+        clock["now"] += 0.02  # past the standing deadline, with no wait
+    assert len(doorbell._deadlines) == 1
+    py_executor._wake_on_clock_due(executor, 5.0)
+    py_executor._wake_on_clock_due(executor, 2.0)  # earlier: it replaces the standing one
+    assert doorbell._deadlines == {owner: {"clock": pytest.approx(clock["now"] + 2.0 + margin)}}
 
 
 def test_a_clock_event_deadline_counts_from_its_observation(monkeypatch):
@@ -870,7 +978,9 @@ def test_a_clock_event_deadline_counts_from_its_observation(monkeypatch):
 
     registered = []
     monkeypatch.setattr(
-        py_executor, "TRANSFER_PROGRESS", SimpleNamespace(wake_by=registered.append)
+        py_executor,
+        "TRANSFER_PROGRESS",
+        SimpleNamespace(wake_by=lambda deadline, owner, slot: registered.append(deadline)),
     )
     monkeypatch.setattr(py_executor, "time", SimpleNamespace(monotonic=lambda: 100.3))
     margin = py_executor._CLOCK_WAKE_MARGIN_S
