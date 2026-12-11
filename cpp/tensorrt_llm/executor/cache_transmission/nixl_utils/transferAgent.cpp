@@ -251,7 +251,8 @@ void NixlTransferAgent::maybeInitBounce(
             return;
         }
         st->arenaRegistered = true;
-        st->exec = std::make_unique<bounce::ExecPool>(cfg.copyStreamCount, maxDescs, dev, cfg.useZeroCopyArguments);
+        st->exec = std::make_unique<bounce::ExecPool>(cfg.copyStreamCount, maxDescs, dev, cfg.useZeroCopyArguments,
+            cfg.copyStreamPriority, cfg.scatterOnOrderStream && cfg.scatterBlockingSync);
         st->transport = std::make_unique<bounce::BounceTransport>(
             mName, cfg, dev, st->channel.get(), *this, st->arena.get(), st->exec.get());
         // Log EVERY resolved knob so a mis-tuned deployment can tell which of dict/env/default won. The
@@ -415,6 +416,17 @@ bool NixlTransferAgent::shouldUseBounce(TransferRequest const& request) const
     }
     return false;
 }
+
+bool NixlTransferAgent::setScatterOrderStream(std::uintptr_t stream)
+{
+    // shutdown() resets mBounce under the exclusive lock: hold the shared one across the check and the call.
+    std::shared_lock<std::shared_mutex> lock(mLock);
+    if (mShutdown.load() || !mBounce || !mBounce->transport)
+    {
+        return false;
+    }
+    return mBounce->transport->setScatterOrderStream(reinterpret_cast<cudaStream_t>(stream));
+}
 #else  // !TLLM_BOUNCE_V2 — bounce not built; the member stays null; the stubs warn or throw as documented.
 namespace bounce
 {
@@ -451,6 +463,11 @@ std::optional<bounce::BounceRejectReason> NixlTransferAgent::bounceRejectReason(
 }
 
 bool NixlTransferAgent::shouldUseBounce(TransferRequest const&) const
+{
+    return false;
+}
+
+bool NixlTransferAgent::setScatterOrderStream(std::uintptr_t)
 {
     return false;
 }

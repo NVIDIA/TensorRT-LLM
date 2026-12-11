@@ -16,8 +16,10 @@
 
 set -ex
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
 # Authenticate the github.com clone below; no-op when no token is available.
-source "$(dirname "${BASH_SOURCE[0]}")/github_auth.sh"
+source "${SCRIPT_DIR}/github_auth.sh"
 
 UCX_VERSION="v1.23.x"
 UCX_COMMIT="65e342a82dd2609a28c8c2b8c45ed7fe2cb33fa0"
@@ -43,6 +45,10 @@ git -C ucx fetch -q --depth 2 origin ${UCX_TIMER_FIX_COMMIT}
 git -C ucx diff ${UCX_TIMER_FIX_COMMIT}^ ${UCX_TIMER_FIX_COMMIT} > ucx/ucx-timer-fix.patch
 git -C ucx apply ucx-timer-fix.patch
 rm ucx/ucx-timer-fix.patch
+
+# Inspect every netlink message in a reply datagram for NLMSG_DONE/NLMSG_ERROR
+# so multi-message dumps on Linux 5.15.212+ / Ubuntu 5.15.0-198+ do not hang.
+git -C ucx apply "${SCRIPT_DIR}/ucx-netlink-dump-end.patch"
 
 tar -czf /third-party-source/ucx-${UCX_VERSION}.tar.gz ucx
 cd ucx

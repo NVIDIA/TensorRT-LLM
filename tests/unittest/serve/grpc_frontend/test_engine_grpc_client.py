@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import collections
 import contextlib
 import json
 import struct
@@ -17,10 +18,12 @@ from types import SimpleNamespace
 
 import grpc
 import pytest
+from google.protobuf.message import Message as ProtoMessage
 from grpc_health.v1 import health_pb2, health_pb2_grpc
 
 from tensorrt_llm.contracts.engine.v1 import bindings as pb
 from tensorrt_llm.contracts.engine.v1 import grpc_stubs, wire_codec
+from tensorrt_llm.llmapi.engine_client.grpc import frame_decoder as frame_decoder_mod
 from tensorrt_llm.llmapi.engine_client.grpc.capabilities import (
     CapabilityCache,
     check_param_domain,
@@ -45,8 +48,11 @@ from tensorrt_llm.llmapi.engine_client.grpc.errors import (
     redact_addresses,
 )
 from tensorrt_llm.llmapi.engine_client.grpc.frame_decoder import (
+    _MAX_CONTINUATION_ENTRIES,
+    _MAX_PROMPT_LOGPROBS_TOPK_ENTRIES,
     DecodedRow,
     FrameDecoder,
+    decode_prompt_logprobs_proto,
     finish_reason_to_str,
 )
 from tensorrt_llm.llmapi.engine_client.grpc.request_mapper import (
@@ -614,6 +620,18 @@ def test_request_mapper_dp_targeting_kept_when_it_has_effect() -> None:
         req = _map_sched(targeting_caps, sched_rank0, validate=True)
         assert req.sched.HasField("attention_dp_rank") and req.sched.attention_dp_rank == 0
         assert req.sched.HasField("attention_dp_relax") and not req.sched.attention_dp_relax
+
+    with pytest.raises(ValueError, match=r"attention_dp_rank must be in \[0, 4\), got 4"):
+        _map_sched(
+            _make_sched_caps(
+                parallel=pb.capabilities_pb2.ParallelCapabilities(
+                    attention_dp_size=4, attention_dp_enabled=True
+                ),
+                dp_targeting=True,
+            ),
+            SchedulingParams(attention_dp_rank=4, attention_dp_relax=False),
+            validate=True,
+        )
 
 
 @pytest.mark.parametrize(
@@ -3213,3 +3231,1468 @@ def test_grpc_proxy_engine_lost_overflow_perf_gating_and_cleanup() -> None:
     loop_thread.join(timeout=5.0)
     assert not loop_thread.is_alive()
     assert looped._loop is None and looped._thread is None
+
+
+def test_prompt_logprobs_bounds_and_strict_column_validation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Reject oversized start/count/topk, trailing column bytes, and payload_ref."""
+    # Oversized start with count=0 (e.g. 0xFFFFFFFF) must be rejected before allocation.
+    plp_huge_start = pb.output_pb2.PromptLogprobs(start=0xFFFFFFFF, count=0, has_more=False)
+    with pytest.raises(EngineProtocolError, match="start\\+count"):
+        decode_prompt_logprobs_proto(plp_huge_start)
+
+    # Oversized count must be rejected before unpacking inline bytes.
+    plp_huge_count = pb.output_pb2.PromptLogprobs(
+        start=0, count=_MAX_CONTINUATION_ENTRIES + 1, has_more=False
+    )
+    with pytest.raises(EngineProtocolError, match="start\\+count"):
+        decode_prompt_logprobs_proto(plp_huge_count)
+
+    # start + count exceeding limit across valid pieces is rejected before unpacking.
+    plp_range_overflow = pb.output_pb2.PromptLogprobs(
+        start=_MAX_CONTINUATION_ENTRIES, count=1, has_more=False
+    )
+    with pytest.raises(EngineProtocolError, match="start\\+count"):
+        decode_prompt_logprobs_proto(plp_range_overflow)
+
+    # Topk candidate count exceeding limit is rejected before unpacking topk columns.
+    plp_huge_topk = pb.output_pb2.PromptLogprobs(
+        start=0,
+        count=1,
+        ids=struct.pack("<i", 10),
+        sampled=struct.pack("<f", -0.5),
+        topk_offsets=struct.pack("<2I", 0, _MAX_PROMPT_LOGPROBS_TOPK_ENTRIES + 1),
+    )
+    with pytest.raises(EngineProtocolError, match="topk candidates"):
+        decode_prompt_logprobs_proto(plp_huge_topk)
+
+    # Cumulative topk count across continuation fragments is bounded in FrameDecoder.
+    # Use a small budget of 5 and send three 2-candidate fragments so the counter must genuinely
+    # accumulate across fragments (2 + 2 <= 5, then + 2 > 5).
+    monkeypatch.setattr(frame_decoder_mod, "_MAX_PROMPT_LOGPROBS_TOPK_ENTRIES", 5)
+    decoder = FrameDecoder()
+    frag1 = pb.output_pb2.PromptLogprobs(
+        start=0,
+        count=1,
+        ids=struct.pack("<i", 10),
+        sampled=struct.pack("<f", -0.1),
+        topk_offsets=struct.pack("<2I", 0, 2),
+        topk_ids=struct.pack("<2i", 10, 11),
+        topk_logprobs=struct.pack("<2f", -0.1, -0.2),
+        has_more=True,
+    )
+    frag2 = pb.output_pb2.PromptLogprobs(
+        start=1,
+        count=1,
+        ids=struct.pack("<i", 12),
+        sampled=struct.pack("<f", -0.3),
+        topk_offsets=struct.pack("<2I", 0, 2),
+        topk_ids=struct.pack("<2i", 12, 13),
+        topk_logprobs=struct.pack("<2f", -0.3, -0.4),
+        has_more=True,
+    )
+    frag3 = pb.output_pb2.PromptLogprobs(
+        start=2,
+        count=1,
+        ids=struct.pack("<i", 14),
+        sampled=struct.pack("<f", -0.5),
+        topk_offsets=struct.pack("<2I", 0, 2),
+        topk_ids=struct.pack("<2i", 14, 15),
+        topk_logprobs=struct.pack("<2f", -0.5, -0.6),
+        has_more=False,
+    )
+    frame1 = wire_codec.encode_frame(
+        [
+            wire_codec.FrameRow(
+                handle=10,
+                seq=0,
+                tokens=[1],
+                row_flags=wire_codec.ROW_FLAG_FIRST_ROW | wire_codec.ROW_FLAG_HAS_EXTRA,
+                extra=pb.output_pb2.RowExtra(
+                    prompt_info=pb.output_pb2.PromptInfo(prompt_logprobs=frag1)
+                ),
+            )
+        ],
+        frame_seq=1,
+    )
+    decoder.decode(frame1)
+    st = decoder.get_state(10, 0)
+    assert st is not None
+    assert st.prompt_logprobs_topk_entries == 2
+    frame2 = wire_codec.encode_frame(
+        [
+            wire_codec.FrameRow(
+                handle=10,
+                seq=0,
+                tokens=[2],
+                row_flags=wire_codec.ROW_FLAG_HAS_EXTRA,
+                extra=pb.output_pb2.RowExtra(
+                    prompt_info=pb.output_pb2.PromptInfo(prompt_logprobs=frag2)
+                ),
+            )
+        ],
+        frame_seq=2,
+    )
+    decoder.decode(frame2)
+    st = decoder.get_state(10, 0)
+    assert st is not None
+    assert st.prompt_logprobs_topk_entries == 4
+    frame3 = wire_codec.encode_frame(
+        [
+            wire_codec.FrameRow(
+                handle=10,
+                seq=0,
+                tokens=[3],
+                row_flags=wire_codec.ROW_FLAG_HAS_EXTRA,
+                extra=pb.output_pb2.RowExtra(
+                    prompt_info=pb.output_pb2.PromptInfo(prompt_logprobs=frag3)
+                ),
+            )
+        ],
+        frame_seq=3,
+    )
+    with pytest.raises(EngineProtocolError, match="topk candidates"):
+        decoder.decode(frame3)
+    assert decoder.get_state(10, 0) is None
+
+    # count=0 accepts either omitted topk_offsets or a single [0] CSR offset, while rejecting
+    # non-zero offsets, bad offset lengths, or non-empty data columns.
+    for empty_offsets in (b"", struct.pack("<I", 0)):
+        plp_zero_csr = pb.output_pb2.PromptLogprobs(
+            start=0, count=0, topk_offsets=empty_offsets, has_more=False
+        )
+        decoded_zero_csr = decode_prompt_logprobs_proto(plp_zero_csr)
+        assert decoded_zero_csr.start == 0
+        assert decoded_zero_csr.ids == []
+        assert decoded_zero_csr.complete is True
+
+    plp_zero_bad_offset = pb.output_pb2.PromptLogprobs(
+        start=0, count=0, topk_offsets=struct.pack("<I", 1), has_more=False
+    )
+    with pytest.raises(EngineProtocolError, match="topk_offsets"):
+        decode_prompt_logprobs_proto(plp_zero_bad_offset)
+
+    plp_zero_extra_offsets = pb.output_pb2.PromptLogprobs(
+        start=0, count=0, topk_offsets=struct.pack("<2I", 0, 0), has_more=False
+    )
+    with pytest.raises(EngineProtocolError, match="topk_offsets"):
+        decode_prompt_logprobs_proto(plp_zero_extra_offsets)
+
+    plp_zero_trailing = pb.output_pb2.PromptLogprobs(
+        start=0, count=0, ids=struct.pack("<i", 1), has_more=False
+    )
+    with pytest.raises(EngineProtocolError, match="must be empty when count=0"):
+        decode_prompt_logprobs_proto(plp_zero_trailing)
+
+    # payload_ref (shm / blob) must be rejected inside decode_prompt_logprobs_proto even when count=0.
+    plp_shm = pb.output_pb2.PromptLogprobs(
+        start=0,
+        count=0,
+        shm=pb.common_pb2.ShmLocation(name="/trtllm_se_test", size=16),
+    )
+    with pytest.raises(EngineProtocolError, match="payload_ref=shm"):
+        decode_prompt_logprobs_proto(plp_shm)
+
+    plp_blob = pb.output_pb2.PromptLogprobs(
+        start=0,
+        count=1,
+        blob=pb.common_pb2.BlobLocation(blob_id=1, size=16),
+    )
+    with pytest.raises(EngineProtocolError, match="payload_ref=blob"):
+        decode_prompt_logprobs_proto(plp_blob)
+
+    # topk_offsets=[0, 0] with non-empty topk_ids/topk_logprobs must raise EngineProtocolError.
+    plp_zero_total_trailing = pb.output_pb2.PromptLogprobs(
+        start=0,
+        count=1,
+        ids=struct.pack("<i", 10),
+        sampled=struct.pack("<f", -0.5),
+        topk_offsets=struct.pack("<2I", 0, 0),
+        topk_ids=struct.pack("<i", 99),
+    )
+    with pytest.raises(EngineProtocolError, match="topk_ids"):
+        decode_prompt_logprobs_proto(plp_zero_total_trailing)
+
+    # Absent topk_offsets with non-empty topk_ids/topk_logprobs must raise EngineProtocolError.
+    plp_no_offsets_trailing = pb.output_pb2.PromptLogprobs(
+        start=0,
+        count=1,
+        ids=struct.pack("<i", 10),
+        sampled=struct.pack("<f", -0.5),
+        topk_logprobs=struct.pack("<f", -0.5),
+    )
+    with pytest.raises(EngineProtocolError, match="topk_offsets is absent"):
+        decode_prompt_logprobs_proto(plp_no_offsets_trailing)
+
+    # Column length mismatch raises EngineProtocolError (not raw ValueError).
+    plp_bad_len = pb.output_pb2.PromptLogprobs(
+        start=0,
+        count=2,
+        ids=struct.pack("<i", 10),
+        sampled=struct.pack("<2f", -0.5, -0.4),
+    )
+    with pytest.raises(EngineProtocolError, match="prompt_logprobs.ids"):
+        decode_prompt_logprobs_proto(plp_bad_len)
+
+
+def test_frame_decoder_sibling_continuation_check_and_state_cleanup() -> None:
+    """Detect unfinished sibling continuations on REQUEST_DONE and clean up on errors."""
+    decoder = FrameDecoder()
+
+    # seq=0 starts a PromptLogprobs continuation (has_more=True), then seq=1 arrives with
+    # REQUEST_DONE -> must raise EngineProtocolError and clear all sequence states for the handle.
+    partial_plp = pb.output_pb2.PromptLogprobs(
+        start=0,
+        count=1,
+        ids=struct.pack("<i", 10),
+        sampled=struct.pack("<f", -0.2),
+        has_more=True,
+    )
+    f_start = wire_codec.encode_frame(
+        [
+            wire_codec.FrameRow(
+                handle=20,
+                seq=0,
+                tokens=[5],
+                row_flags=wire_codec.ROW_FLAG_FIRST_ROW | wire_codec.ROW_FLAG_HAS_EXTRA,
+                extra=pb.output_pb2.RowExtra(
+                    prompt_info=pb.output_pb2.PromptInfo(prompt_logprobs=partial_plp)
+                ),
+            ),
+            wire_codec.FrameRow(
+                handle=20,
+                seq=1,
+                tokens=[6],
+                row_flags=wire_codec.ROW_FLAG_FIRST_ROW,
+            ),
+        ],
+        frame_seq=1,
+    )
+    decoder.decode(f_start)
+    assert decoder.get_state(20, 0) is not None
+    assert decoder.get_state(20, 1) is not None
+
+    f_done_on_sibling = wire_codec.encode_frame(
+        [
+            wire_codec.FrameRow(
+                handle=20,
+                seq=1,
+                tokens=[7],
+                finish=pb.common_pb2.FINISH_REASON_END_ID,
+                row_flags=wire_codec.ROW_FLAG_SEQ_FINAL | wire_codec.ROW_FLAG_REQUEST_DONE,
+            )
+        ],
+        frame_seq=2,
+    )
+    with pytest.raises(EngineProtocolError, match="Incomplete PromptLogprobs.*seq=0"):
+        decoder.decode(f_done_on_sibling)
+    assert decoder.get_state(20, 0) is None
+    assert decoder.get_state(20, 1) is None
+
+    # Same check for sibling TimeBreakdown continuation when REQUEST_DONE arrives on another seq.
+    partial_tb = pb.output_pb2.TimeBreakdown(has_more=True)
+    f_tb_start = wire_codec.encode_frame(
+        [
+            wire_codec.FrameRow(
+                handle=21,
+                seq=0,
+                tokens=[5],
+                row_flags=wire_codec.ROW_FLAG_FIRST_ROW | wire_codec.ROW_FLAG_HAS_EXTRA,
+                extra=pb.output_pb2.RowExtra(
+                    final_info=pb.output_pb2.FinalInfo(time_breakdown=partial_tb)
+                ),
+            )
+        ],
+        frame_seq=3,
+    )
+    decoder.decode(f_tb_start)
+    f_tb_done_sibling = wire_codec.encode_frame(
+        [
+            wire_codec.FrameRow(
+                handle=21,
+                seq=1,
+                tokens=[8],
+                finish=pb.common_pb2.FINISH_REASON_END_ID,
+                row_flags=wire_codec.ROW_FLAG_SEQ_FINAL | wire_codec.ROW_FLAG_REQUEST_DONE,
+            )
+        ],
+        frame_seq=4,
+    )
+    with pytest.raises(EngineProtocolError, match="Incomplete TimeBreakdown.*seq=0"):
+        decoder.decode(f_tb_done_sibling)
+    assert decoder.get_state(21, 0) is None
+    assert decoder.get_state(21, 1) is None
+
+    # FINISH_REASON_ERROR without ROW_FLAG_REQUEST_DONE clears only that sequence's state,
+    # keeping sibling sequence state intact until its own terminal / REQUEST_DONE row arrives.
+    f_err_start = wire_codec.encode_frame(
+        [
+            wire_codec.FrameRow(
+                handle=22, seq=0, tokens=[1], row_flags=wire_codec.ROW_FLAG_FIRST_ROW
+            ),
+            wire_codec.FrameRow(
+                handle=22, seq=1, tokens=[2], row_flags=wire_codec.ROW_FLAG_FIRST_ROW
+            ),
+        ],
+        frame_seq=5,
+    )
+    decoder.decode(f_err_start)
+    assert decoder.get_state(22, 0) is not None
+    assert decoder.get_state(22, 1) is not None
+
+    f_err_no_done = wire_codec.encode_frame(
+        [
+            wire_codec.FrameRow(
+                handle=22,
+                seq=0,
+                tokens=[],
+                finish=pb.common_pb2.FINISH_REASON_ERROR,
+                row_flags=wire_codec.ROW_FLAG_SEQ_FINAL | wire_codec.ROW_FLAG_HAS_EXTRA,
+                extra=pb.output_pb2.RowExtra(
+                    error=pb.common_pb2.ErrorInfo(
+                        code=pb.common_pb2.ERROR_CODE_INTERNAL, message="boom"
+                    )
+                ),
+            )
+        ],
+        frame_seq=6,
+    )
+    err_rows = decoder.decode(f_err_no_done)
+    assert len(err_rows) == 1
+    assert err_rows[0].finish == pb.common_pb2.FINISH_REASON_ERROR
+    assert decoder.get_state(22, 0) is None
+    assert decoder.get_state(22, 1) is not None
+
+    # Decode exception inside _apply_row cleans up handle state without leaking _states.
+    f_bad_row = wire_codec.encode_frame(
+        [wire_codec.FrameRow(handle=23, seq=0, tokens=[9], replace_from=0)],
+        frame_seq=7,
+    )
+    with pytest.raises(EngineProtocolError, match="replace_from"):
+        decoder.decode(f_bad_row)
+    assert decoder.get_state(23, 0) is None
+
+    # Multi-row frame: seq 0 ERROR|SEQ_FINAL does not drop seq 1's ERROR|SEQ_FINAL|REQUEST_DONE
+    # (which preserves seq 1's earlier tokens), while duplicate rows after REQUEST_DONE are skipped
+    # and all handle state is cleared.
+    f_multi_err_init = wire_codec.encode_frame(
+        [
+            wire_codec.FrameRow(
+                handle=24, seq=0, tokens=[11], row_flags=wire_codec.ROW_FLAG_FIRST_ROW
+            ),
+            wire_codec.FrameRow(
+                handle=24, seq=1, tokens=[42], row_flags=wire_codec.ROW_FLAG_FIRST_ROW
+            ),
+        ],
+        frame_seq=8,
+    )
+    decoder.decode(f_multi_err_init)
+    f_err_and_sibling = wire_codec.encode_frame(
+        [
+            wire_codec.FrameRow(
+                handle=24,
+                seq=0,
+                tokens=[],
+                finish=pb.common_pb2.FINISH_REASON_ERROR,
+                row_flags=wire_codec.ROW_FLAG_SEQ_FINAL | wire_codec.ROW_FLAG_HAS_EXTRA,
+                extra=pb.output_pb2.RowExtra(
+                    error=pb.common_pb2.ErrorInfo(
+                        code=pb.common_pb2.ERROR_CODE_INTERNAL, message="seq 0 error"
+                    )
+                ),
+            ),
+            wire_codec.FrameRow(
+                handle=24,
+                seq=1,
+                tokens=[],
+                finish=pb.common_pb2.FINISH_REASON_ERROR,
+                row_flags=(
+                    wire_codec.ROW_FLAG_SEQ_FINAL
+                    | wire_codec.ROW_FLAG_REQUEST_DONE
+                    | wire_codec.ROW_FLAG_HAS_EXTRA
+                ),
+                extra=pb.output_pb2.RowExtra(
+                    error=pb.common_pb2.ErrorInfo(
+                        code=pb.common_pb2.ERROR_CODE_INTERNAL, message="seq 1 done"
+                    )
+                ),
+            ),
+            wire_codec.FrameRow(
+                handle=24,
+                seq=1,
+                tokens=[],
+                finish=pb.common_pb2.FINISH_REASON_ERROR,
+                row_flags=(
+                    wire_codec.ROW_FLAG_SEQ_FINAL
+                    | wire_codec.ROW_FLAG_REQUEST_DONE
+                    | wire_codec.ROW_FLAG_HAS_EXTRA
+                ),
+                extra=pb.output_pb2.RowExtra(
+                    error=pb.common_pb2.ErrorInfo(
+                        code=pb.common_pb2.ERROR_CODE_INTERNAL, message="duplicate done"
+                    )
+                ),
+            ),
+        ],
+        frame_seq=9,
+    )
+    multi_err_rows = decoder.decode(f_err_and_sibling)
+    assert [r.seq for r in multi_err_rows] == [0, 1]
+    assert multi_err_rows[1].is_request_done is True
+    assert multi_err_rows[1].error is not None
+    assert multi_err_rows[1].error.message == "seq 1 done"
+    assert multi_err_rows[1].all_token_ids == [42]
+    assert decoder.get_state(24, 0) is None
+    assert decoder.get_state(24, 1) is None
+
+
+def test_redact_addresses_hardening_and_error_info_field() -> None:
+    """Redact multi-target ipv4/ipv6, IPv4-mapped/zone/[::1], JSON delimiters, and ErrorInfo.field."""
+    # Multi-target ipv4: and ipv6: redact both the full target and each bare host.
+    assert (
+        redact_addresses(
+            "backend 10.0.0.1 and 10.0.0.2 overloaded",
+            "ipv4:10.0.0.1:50051,10.0.0.2:50052",
+        )
+        == "backend <engine> and <engine> overloaded"
+    )
+    assert (
+        redact_addresses(
+            "peer [fd00::1] and fd00::2 unreachable",
+            "ipv6:[fd00::1]:50051,[fd00::2]:50052",
+        )
+        == "peer <engine> and <engine> unreachable"
+    )
+    assert (
+        redact_addresses("peers ipv4:10.0.0.1:50051,10.0.0.2:50052 failed")
+        == "peers <engine> failed"
+    )
+    assert (
+        redact_addresses("peers ipv6:[fd00::1]:50051,[fd00::2]:50052 failed")
+        == "peers <engine> failed"
+    )
+
+    # IPv4-mapped IPv6, zone IDs, and short [::1] forms are redacted.
+    assert redact_addresses("peer [::ffff:10.0.0.1]:50051 refused") == "peer <engine> refused"
+    assert redact_addresses("peer [fe80::1%eth0]:50051 refused") == "peer <engine> refused"
+    assert (
+        redact_addresses("peer [::1] and ::1 refused", "[::1]:50051")
+        == "peer <engine> and <engine> refused"
+    )
+    # Bare IPv6 adjacent to sentence/message punctuation (":" / ".") is still redacted,
+    # while distinct addresses sharing a suffix (e.g. "::1" inside "fe80::1") remain untouched.
+    assert (
+        redact_addresses("connect to fd00::1: connection refused", "ipv6:[fd00::1]:50051")
+        == "connect to <engine>: connection refused"
+    )
+    assert (
+        redact_addresses("Connection reset by peer fd00::1.", "ipv6:[fd00::1]:50051")
+        == "Connection reset by peer <engine>."
+    )
+    assert (
+        redact_addresses("peer:fd00::1 refused", "ipv6:[fd00::1]:50051") == "peer:<engine> refused"
+    )
+    # Hex-ending label prefixes (backend:, failed:, node1:) must not suppress bare IPv6 redaction.
+    for labeled in ("backend:fd00::1", "failed:fd00::1", "node1:fd00::1"):
+        prefix = labeled.split(":", 1)[0]
+        assert redact_addresses(f"{labeled} refused", "ipv6:[fd00::1]:50051") == (
+            f"{prefix}:<engine> refused"
+        )
+    # Non-hex tokens and longer IPv6 addresses sharing a prefix/suffix remain untouched.
+    assert (
+        redact_addresses("peer fe80::1 and ::1:2 failed", "[::1]:50051")
+        == "peer fe80::1 and ::1:2 failed"
+    )
+    assert (
+        redact_addresses("connect to fe80::1:2: connection refused", "[fe80::1]:50051")
+        == "connect to fe80::1:2: connection refused"
+    )
+    assert redact_addresses("fe80::1:2:refused", "[fe80::1]:50051") == "fe80::1:2:refused"
+    assert redact_addresses("fe80::1:refused", "[fe80::1]:50051") == "<engine>:refused"
+    assert (
+        redact_addresses("connect to 2001:db8::1:2.", "[2001:db8::1]:50051")
+        == "connect to 2001:db8::1:2."
+    )
+    assert (
+        redact_addresses("peer:2001:db8::1 refused", "[db8::1]:50051") == "peer:2001:db8::1 refused"
+    )
+    assert redact_addresses("backend::fd00::1 refused", "fd00::1") == "backend::<engine> refused"
+    assert redact_addresses("peer 2001:db8::1 refused", "db8::1") == "peer 2001:db8::1 refused"
+    # Bare IPv6 with configured port or attached zone is redacted without over-matching longer IPs.
+    assert (
+        redact_addresses("engine at fd00::1:50051 is shutting down", "[fd00::1]:50051")
+        == "engine at <engine> is shutting down"
+    )
+    assert (
+        redact_addresses("peer fd00::1%eth0 unreachable", "[fd00::1]:50051")
+        == "peer <engine> unreachable"
+    )
+    assert (
+        redact_addresses("peer fe80::1:8000 down", "[fe80::1%25eth0]:8000") == "peer <engine> down"
+    )
+    assert (
+        redact_addresses("peer fd00::1:8000:Connection refused", "[fd00::1]:8000")
+        == "peer <engine>:Connection refused"
+    )
+    assert (
+        redact_addresses("peer fe80::1:50051 refused", "[::1]:50051")
+        == "peer fe80::1:50051 refused"
+    )
+    assert (
+        redact_addresses("ns::1 and ::1ms and fe80::1%enp0s3", "[::1]:50051")
+        == "ns::1 and ::1ms and fe80::1%enp0s3"
+    )
+    assert (
+        redact_addresses("peer fe80::1%enp0s3 stayed", "ipv6:[fe80::1%en]:50051")
+        == "peer fe80::1%enp0s3 stayed"
+    )
+    assert (
+        redact_addresses("peer fe80::1%eth0.vlan1 stayed", "ipv6:[fe80::1%eth0]:50051")
+        == "peer fe80::1%eth0.vlan1 stayed"
+    )
+    # Bare IPv4:port and hex-only host:port targets still redact bare host occurrences.
+    assert (
+        redact_addresses("connect to 10.0.0.1 failed", "10.0.0.1:50051")
+        == "connect to <engine> failed"
+    )
+    assert (
+        redact_addresses("DNS lookup failed for cafe.beef", "cafe.beef:50051")
+        == "DNS lookup failed for <engine>"
+    )
+    # Unbracketed ipv6: targets (::1, fd00::1, fe80::1%eth0) route through IPv6 variant logic.
+    assert (
+        redact_addresses("peer ::1 and fe80::1 refused", "ipv6:::1")
+        == "peer <engine> and fe80::1 refused"
+    )
+    assert (
+        redact_addresses("peer fd00::1 and fd00: other", "ipv6:fd00::1")
+        == "peer <engine> and fd00: other"
+    )
+    assert (
+        redact_addresses("peer fe80::1%25eth0 refused", "ipv6:fe80::1%eth0")
+        == "peer <engine> refused"
+    )
+    assert (
+        redact_addresses("dial fe80::1%eth0:50051 refused", "ipv6:[fe80::1%25eth0]:50051")
+        == "dial <engine> refused"
+    )
+    assert (
+        redact_addresses("fe80::1%eth0:refused", "ipv6:[fe80::1%eth0]:50051") == "<engine>:refused"
+    )
+    assert redact_addresses("peers ipv6:fd00::1,fd00::2 failed") == "peers <engine> failed"
+    assert (
+        redact_addresses("peers ipv6:%5Bfd00::1%5D:50051,%5Bfd00::2%5D:50052 failed")
+        == "peers <engine> failed"
+    )
+    assert (
+        redact_addresses("peers ipv6:%5bfd00::1%5d:50051,%5bfd00::2%5d:50052 failed")
+        == "peers <engine> failed"
+    )
+    assert redact_addresses("peers ipv6:fd00::1,2001:db8:: failed") == "peers <engine> failed"
+    assert redact_addresses("peers ipv6:2001:db8::,fd00::1 failed") == "peers <engine> failed"
+    assert redact_addresses("peers ipv6:fd00::1,fe80::%eth0 failed") == "peers <engine> failed"
+    assert (
+        redact_addresses("peers ipv6:fd00::1,fd00::2%eth0:50052 failed") == "peers <engine> failed"
+    )
+    assert (
+        redact_addresses("peer ipv6:fe80::1:2,fe80::1:3 failed", "ipv6:fe80::1")
+        == "peer <engine> failed"
+    )
+    assert (
+        redact_addresses("peer fd00::1%eth0:50051 refused", "[fd00::1]:50051")
+        == "peer <engine> refused"
+    )
+    assert (
+        redact_addresses("peer 2001:db8::1:8000:1 failed", "[2001:db8::1]:8000")
+        == "peer 2001:db8::1:8000:1 failed"
+    )
+    assert redact_addresses("dial %5bfd00::1%5d:50051 refused") == "dial <engine> refused"
+    assert (
+        redact_addresses("dial fd00::1 refused", "ipv6:%5Bfd00::1%5D:50051")
+        == "dial <engine> refused"
+    )
+    assert (
+        redact_addresses("ipv6:[fd00::1]:50051,%5Bfd00::2%5D:50052: Failed", "ipv6:[fd00::1]:50051")
+        == "<engine>: Failed"
+    )
+    assert (
+        redact_addresses("ipv6:[fd00::1]:50051,fd00::2:Failed", "ipv6:[fd00::1]:50051")
+        == "<engine>:Failed"
+    )
+    assert redact_addresses("ipv6:[fd00::1]:50051,fd00::2:Failed") == "<engine>:Failed"
+    assert (
+        redact_addresses("ipv6:[fd00::1]:50051,fd00::2: Failed", "ipv6:[fd00::1]:50051")
+        == "<engine>: Failed"
+    )
+    assert redact_addresses("ipv6:[fd00::1]:50051,fd00::2: Failed") == "<engine>: Failed"
+    assert redact_addresses("peer `ipv6:fd00::1` down", "[fd00::1]:50051") == "peer `<engine>` down"
+    assert redact_addresses("peer `ipv6:fd00::1` down") == "peer `<engine>` down"
+    assert (
+        redact_addresses("err ipv6:fe80::1%eth0|next", "[fe80::1%eth0]:50051")
+        == "err <engine>|next"
+    )
+    assert redact_addresses("err ipv6:fe80::1%eth0|next") == "err <engine>|next"
+    assert redact_addresses("ipv6:2001:db8::1/64") == "<engine>/64"
+    assert redact_addresses("ipv6:fd00::1!boom") == "<engine>!boom"
+    assert redact_addresses("ipv6:[::1],ipv6:[::2]") == "<engine>,<engine>"
+    assert redact_addresses("ipv6:[::1],retrying") == "<engine>,retrying"
+    assert redact_addresses("ipv6:[::1],face:book") == "<engine>,face:book"
+    assert (
+        redact_addresses("ipv6:[fd00::1]:50051,[fd00::2]%eth0", "ipv6:[fd00::1]:50051")
+        == "<engine>%eth0"
+    )
+    assert (
+        redact_addresses("ipv4:10.0.0.1:50051,10.0.0.2%20failed", "ipv4:10.0.0.1:50051")
+        == "<engine>%20failed"
+    )
+    assert (
+        redact_addresses("peer ipv6:fe80::1%eth0 failed", "ipv6:fe80::1") == "peer <engine> failed"
+    )
+    assert (
+        redact_addresses("ipv4:10.0.0.1:50051,12:34:56,status=503")
+        == "<engine>,12:34:56,status=503"
+    )
+    assert (
+        redact_addresses("ipv4:10.0.0.1:50051,12:34:56,status=503", "ipv4:10.0.0.1:50051")
+        == "<engine>,12:34:56,status=503"
+    )
+    assert (
+        redact_addresses("connect dns://10.0.0.1:53/[fd00::1] failed", "dns://10.0.0.1:53")
+        == "connect <engine> failed"
+    )
+    assert (
+        redact_addresses("connect dns://[fd00::1]:53/[fd00::2] failed", "dns://[fd00::1]:53")
+        == "connect <engine> failed"
+    )
+    assert (
+        redact_addresses("connect dns://10.0.0.1:53/[fd00::1]:50051 failed", "dns://10.0.0.1:53")
+        == "connect <engine> failed"
+    )
+    assert (
+        redact_addresses("dial `dns://10.0.0.1:53/svc` failed", "dns://10.0.0.1:53")
+        == "dial `<engine>` failed"
+    )
+    assert (
+        redact_addresses("dial dns://10.0.0.1:53/svc: Connection refused", "dns://10.0.0.1:53")
+        == "dial <engine>: Connection refused"
+    )
+    # Non-ASCII/CJK-adjacent configured IPv6 hosts and addr.port notation are redacted (an ASCII
+    # run glued directly to a non-ASCII word counts as part of that label unless it contains ":"),
+    # while longer valid IPv6 literals (including dotted IPv4-embedded IPv6) and CJK "::" stay intact.
+    assert redact_addresses("连接fd00::1失败", "[fd00::1]:50051") == "连接<engine>失败"
+    assert (
+        redact_addresses("fd00::1に接続できません", "[fd00::1]:50051") == "<engine>に接続できません"
+    )
+    assert redact_addresses("连接fe80::1%eth0失败", "[fe80::1%eth0]:50051") == "连接<engine>失败"
+    assert redact_addresses("连接fd00::1:50051失败", "[fd00::1]:50051") == "连接<engine>失败"
+    assert redact_addresses("连接::1失败", "[::1]:50051") == "连接<engine>失败"
+    assert redact_addresses("连接2001:db8::1失败", "[db8::1]:50051") == "连接2001:<engine>失败"
+    assert redact_addresses("连接2001:0:db8::1失败", "[db8::1]:50051") == "连接2001:0:db8::1失败"
+    assert redact_addresses("连接：2001:db8::1失败", "[db8::1]:50051") == "连接：2001:db8::1失败"
+    assert redact_addresses("连接fe80::1:2失败", "[fe80::1]:50051") == "连接fe80::1:2失败"
+    assert redact_addresses("连接：fd00::1:9000失败", "[fd00::1]:50051") == "连接：fd00::1:9000失败"
+    assert redact_addresses("连接：fd00::1失败", "[fd00::1]:50051") == "连接：<engine>失败"
+    assert redact_addresses("节点1:fd00::1 refused", "[fd00::1]:50051") == "节点1:<engine> refused"
+    assert (
+        redact_addresses("节点12:fd00::1 refused", "[fd00::1]:50051") == "节点12:<engine> refused"
+    )
+    assert (
+        redact_addresses("错误码1234:fd00::1 连接失败", "[fd00::1]:50051")
+        == "错误码1234:<engine> 连接失败"
+    )
+    assert (
+        redact_addresses("端口8080:fd00::1:50051 拒绝", "[fd00::1]:50051")
+        == "端口8080:<engine> 拒绝"
+    )
+    assert redact_addresses("त्रुटि1:fd00::1 refused", "[fd00::1]:50051") == "त्रुटि1:<engine> refused"
+    assert redact_addresses("ที่1234:fd00::1", "[fd00::1]:50051") == "ที่1234:<engine>"
+    assert redact_addresses("模块::函数", "[::]:50051") == "模块::函数"
+    assert (
+        redact_addresses("peer fd00::1.50051 reset", "[fd00::1]:50051")
+        == "peer <engine>.50051 reset"
+    )
+    assert (
+        redact_addresses("peer fd00::1.2.3.4 reset", "[fd00::1]:50051")
+        == "peer fd00::1.2.3.4 reset"
+    )
+    assert (
+        redact_addresses("peer fd00::1.2.3.4.50051 reset", "[fd00::1]:50051")
+        == "peer fd00::1.2.3.4.50051 reset"
+    )
+    assert (
+        redact_addresses("peer fe80::1:2.50051 reset", "[fe80::1]:50051")
+        == "peer fe80::1:2.50051 reset"
+    )
+    assert (
+        redact_addresses("peer fe80::1%eth0.50051 reset", "[fe80::1%eth0]:50051")
+        == "peer fe80::1%eth0.50051 reset"
+    )
+    # Hostnames ending in -ipv6/-dns/-unix/.vsock, parenthesized/comma unix: targets followed by
+    # gRPC's ": reason", and a host named "engine" do not leak or nest "<engine>".
+    assert (
+        redact_addresses(
+            "DNS resolution failed for gpu-node-ipv6:50051: timeout", "gpu-node-ipv6:50051"
+        )
+        == "DNS resolution failed for <engine>: timeout"
+    )
+    assert (
+        redact_addresses("DNS resolution failed for gpu-node-ipv6:50051:404", "gpu-node-ipv6:50051")
+        == "DNS resolution failed for <engine>:404"
+    )
+    assert (
+        redact_addresses("DNS resolution failed for gpu-node-ipv6:50051:bad", "gpu-node-ipv6:50051")
+        == "DNS resolution failed for <engine>:bad"
+    )
+    assert (
+        redact_addresses("dial gpu-node-ipv6:50051.bak", "gpu-node-ipv6:50051")
+        == "dial <engine>.bak"
+    )
+    assert (
+        redact_addresses("GET http://gpu-node-ipv6:8000/metrics failed", "gpu-node-ipv6:50051")
+        == "GET http://<engine>:8000/metrics failed"
+    )
+    assert (
+        redact_addresses("KV peer gpu-node-unix-abstract:8001 down", "gpu-node-unix-abstract:50051")
+        == "KV peer <engine>:8001 down"
+    )
+    assert (
+        redact_addresses(
+            "connect to unix:/workspace/run/gpu-node-ipv6:50051.kv-peer.sock failed",
+            "gpu-node-ipv6:50051",
+        )
+        == "connect to <engine> failed"
+    )
+    assert "kv-peer" not in redact_addresses(
+        "route unix:///workspace/run/engine.sock|unix:/workspace/run/kv-peer.sock failed",
+        "unix:///workspace/run/engine.sock",
+    )
+    assert "kv-peer" not in redact_addresses(
+        "route dns:///gpu-node-7:50051|unix:/workspace/run/kv-peer.sock failed",
+        "dns:///gpu-node-7:50051",
+    )
+    assert "fd00::9" not in redact_addresses(
+        "target=dns:///gpu-node-7:50051&peer=ipv6:fd00::9",
+        "dns:///gpu-node-7:50051",
+    )
+    assert (
+        redact_addresses("connect dns://10.0.0.1:53/GPU-NODE-DNS:50051 failed", "dns://10.0.0.1:53")
+        == "connect <engine> failed"
+    )
+    assert (
+        redact_addresses(
+            "dial dns://10.0.0.1:53/gpu-node-IPV6:50051/secret-tenant failed",
+            "dns://10.0.0.1:53",
+        )
+        == "dial <engine> failed"
+    )
+    assert (
+        redact_addresses(
+            "connect dns://10.0.0.1:53/coredns: Connection refused", "dns://10.0.0.1:53"
+        )
+        == "connect <engine>: Connection refused"
+    )
+    assert (
+        redact_addresses(
+            "connect dns://10.0.0.1:53/gpu-node-ipv6:50051 failed", "dns://10.0.0.1:53"
+        )
+        == "connect <engine> failed"
+    )
+    assert (
+        redact_addresses("connect unix:///run/engine-unix: refused", "unix:///run/engine")
+        == "connect <engine>: refused"
+    )
+    assert (
+        redact_addresses("GET http://gpu-node-ipv6:8000/metrics failed", "gpu-node-ipv6")
+        == "GET http://<engine>:8000/metrics failed"
+    )
+    assert (
+        redact_addresses("peer-unix:/workspace/peer.sock refused", "peer-unix:50051")
+        == "peer-<engine> refused"
+    )
+    assert (
+        redact_addresses("peer-dns:///kv-peer:8001 failed", "peer-dns:50051")
+        == "peer-<engine> failed"
+    )
+    assert (
+        redact_addresses("dial kv-node.a-ipv6:53 failed", "dns://a-ipv6:53/kv-node.a-ipv6:50051")
+        == "dial <engine>:53 failed"
+    )
+    assert (
+        redact_addresses(
+            "DNS resolution failed for gpu-node-dns:50051: timeout",
+            "dns:///gpu-node-dns:50051",
+        )
+        == "DNS resolution failed for <engine>: timeout"
+    )
+    assert (
+        redact_addresses(
+            "DNS resolution failed for gpu-node-dns:50051:503",
+            "dns:///gpu-node-dns:50051",
+        )
+        == "DNS resolution failed for <engine>:503"
+    )
+    assert (
+        redact_addresses("connect failed for node-unix:50051", "node-unix:50051")
+        == "connect failed for <engine>"
+    )
+    assert (
+        redact_addresses("connect failed for a.vsock:50051", "a.vsock:50051")
+        == "connect failed for <engine>"
+    )
+    assert redact_addresses("peer-unix:/workspace/peer.sock refused") == "peer-<engine> refused"
+    assert redact_addresses("peer-unix:1234/engine.sock refused") == "peer-<engine> refused"
+    assert redact_addresses("peer-unix-abstract:12345 refused") == "peer-<engine> refused"
+    assert redact_addresses("kv-vsock:3:50051 refused") == "kv-<engine> refused"
+    assert (
+        redact_addresses("KV peer 10.0.0.9:8001 unreachable", "engine:50051")
+        == "KV peer <engine> unreachable"
+    )
+    assert (
+        redact_addresses("KV peer 10.0.0.9:8001 unreachable", "dns:///engine:50051")
+        == "KV peer <engine> unreachable"
+    )
+    assert (
+        redact_addresses(
+            "unix:///workspace/run/(private)/engine.sock: Connection refused",
+            "unix:///workspace/run/(private)/engine.sock",
+        )
+        == "<engine>: Connection refused"
+    )
+    assert (
+        redact_addresses(
+            "unix:///workspace/run/(private)/engine.sock:Connection refused",
+            "unix:///workspace/run/(private)/engine.sock",
+        )
+        == "<engine>:Connection refused"
+    )
+    assert (
+        redact_addresses(
+            "dial `unix:///run/(private)/engine.sock` failed",
+            "unix:///run/(private)/engine.sock",
+        )
+        == "dial `<engine>` failed"
+    )
+    assert (
+        redact_addresses(
+            "dial unix:///run/a,b/engine.sock: refused",
+            "unix:///run/a,b/engine.sock",
+        )
+        == "dial <engine>: refused"
+    )
+    assert (
+        redact_addresses(
+            "dial unix:///run/(private)/engine.sock.bak failed",
+            "unix:///run/(private)/engine.sock",
+        )
+        == "dial <engine> failed"
+    )
+    assert (
+        redact_addresses(
+            "unix:/workspace/models/llama(70b)/engine.sock: No such file or directory",
+            "unix:///workspace/models/llama(70b)/engine.sock",
+        )
+        == "<engine>: No such file or directory"
+    )
+    assert (
+        redact_addresses(
+            "unix:///workspace/models/llama(70b)/engine.sock: No such file or directory",
+            "unix:/workspace/models/llama(70b)/engine.sock",
+        )
+        == "<engine>: No such file or directory"
+    )
+    assert (
+        redact_addresses(
+            "unix-abstract:trtllm-engine(0): Address already in use",
+            "unix-abstract:trtllm-engine(0)",
+        )
+        == "<engine>: Address already in use"
+    )
+    # Portless ipv6:[...], dns://[v6]:port/host, and triple-slash multi-target ipv4/ipv6.
+    assert redact_addresses("peer ipv6:[fd00::1] failed") == "peer <engine> failed"
+    assert redact_addresses('{"peer":"ipv6:[fd00::1]"}') == '{"peer":"<engine>"}'
+    assert (
+        redact_addresses("connect dns://[fd00::1]:53/secret-host.internal:50051 failed")
+        == "connect <engine> failed"
+    )
+    assert (
+        redact_addresses("peer ipv4:///10.0.0.1:50051,10.0.0.2:50052 failed")
+        == "peer <engine> failed"
+    )
+    # Exact UDS socket paths containing embedded IP:port are redacted as a single unit while
+    # preserving single-unit replacement across unix:/// vs unix:/ URI forms.
+    assert (
+        redact_addresses(
+            "cannot open /run/private/10.0.0.1:50051.sock",
+            "unix:///run/private/10.0.0.1:50051.sock",
+        )
+        == "cannot open <engine>"
+    )
+    assert (
+        redact_addresses(
+            "dial unix:/run/engine.sock refused",
+            "unix:///run/engine.sock",
+        )
+        == "dial <engine> refused"
+    )
+    assert (
+        redact_addresses(
+            "dial unix:///run/engine.sock refused",
+            "unix:/run/engine.sock",
+        )
+        == "dial <engine> refused"
+    )
+    assert (
+        redact_addresses(
+            "dial unix:/run/(private)/engine.sock refused",
+            "unix:///run/(private)/engine.sock",
+        )
+        == "dial <engine> refused"
+    )
+    assert (
+        redact_addresses(
+            "dial unix:///run/(private)/engine.sock refused",
+            "unix:/run/(private)/engine.sock",
+        )
+        == "dial <engine> refused"
+    )
+    assert (
+        redact_addresses(
+            "dial unix:/run/engine.sock.bak failed",
+            "unix:///run/engine.sock",
+        )
+        == "dial <engine> failed"
+    )
+    assert (
+        redact_addresses(
+            "dial unix:///run/engine.sock.bak failed",
+            "unix:/run/engine.sock",
+        )
+        == "dial <engine> failed"
+    )
+    # Non-IPv6 bracketed numbers must not be falsely redacted.
+    assert redact_addresses("version [1.2]:80 and bucket [0]:128") == (
+        "version [1.2]:80 and bucket [0]:128"
+    )
+    # RFC 6874 %25-encoded and raw % zone IDs interoperate without leaking interface names.
+    assert (
+        redact_addresses("peer fe80::1%eth0 refused", "ipv6:[fe80::1%25eth0]:50051")
+        == "peer <engine> refused"
+    )
+    assert (
+        redact_addresses("peer fe80::1%25eth0 refused", "ipv6:[fe80::1%eth0]:50051")
+        == "peer <engine> refused"
+    )
+    # IPv4-mapped IPv6 bare host:port, dns:/// with scheme-suffix bare target, and portless %5B...%5D.
+    assert (
+        redact_addresses("peer ::ffff:10.0.0.1:50051 refused", "[::ffff:10.0.0.1]:50051")
+        == "peer <engine> refused"
+    )
+    assert (
+        redact_addresses("peer ::ffff:10.0.0.1:50051 refused", "ipv6:[::ffff:10.0.0.1]:50051")
+        == "peer <engine> refused"
+    )
+    assert (
+        redact_addresses(
+            "peer 0:0:0:0:0:ffff:10.0.0.1:50051 refused", "[0:0:0:0:0:ffff:10.0.0.1]:50051"
+        )
+        == "peer <engine> refused"
+    )
+    assert redact_addresses("peer ::0:0:0:0:ffff:10.0.0.1:50051 refused") == "peer <engine> refused"
+    assert redact_addresses("peer ::ffff:10.0.0.1%eth0:50051 refused") == "peer <engine> refused"
+    assert (
+        redact_addresses("peer:::ffff:10.0.0.1:50051 refused", "[::ffff:10.0.0.1]:50051")
+        == "peer:<engine> refused"
+    )
+    assert (
+        redact_addresses("backend:64:ff9b::10.0.0.1:50051 refused", "[64:ff9b::10.0.0.1]:50051")
+        == "backend:<engine> refused"
+    )
+    assert redact_addresses("peer:10.0.0.1:50051 refused") == "peer:<engine> refused"
+    assert redact_addresses("peer::10.0.0.1:50051 refused") == "peer::<engine> refused"
+    assert redact_addresses("模块::10.0.0.1:50051 refused") == "模块::<engine> refused"
+    assert (
+        redact_addresses("1:2:3:4:5:6::7:8:9:a:10.0.0.1:50051") == "1:2:3:4:5:6::7:8:9:a:<engine>"
+    )
+    assert (
+        redact_addresses("dial dns:///gpu-node-ipv6:50051 failed", "gpu-node-ipv6:50051")
+        == "dial <engine> failed"
+    )
+    assert (
+        redact_addresses("dial dns:gpu-node-ipv6:50051 failed", "gpu-node-ipv6:50051")
+        == "dial <engine> failed"
+    )
+    assert (
+        redact_addresses("dial ipv4:gpu-node-ipv6:50051 failed", "gpu-node-ipv6:50051")
+        == "dial <engine> failed"
+    )
+    assert (
+        redact_addresses("POST http://gpu-node-ipv6:50051/v1/chat failed", "gpu-node-ipv6:50051")
+        == "POST http://<engine>/v1/chat failed"
+    )
+    assert (
+        redact_addresses(
+            "GET https://secret-cluster-dns:8443/metrics failed", "secret-cluster-dns:8443"
+        )
+        == "GET https://<engine>/metrics failed"
+    )
+    assert (
+        redact_addresses(
+            "call grpc://corp-node-unix:50051/Engine/Submit failed", "corp-node-unix:50051"
+        )
+        == "call grpc://<engine>/Engine/Submit failed"
+    )
+    assert (
+        redact_addresses("dial DNS:///gpu-node-ipv6:50051:404 failed", "gpu-node-ipv6:50051")
+        == "dial DNS:///<engine>:404 failed"
+    )
+    assert (
+        redact_addresses("coredns:gpu-node-ipv6:50051:404 refused", "gpu-node-ipv6:50051")
+        == "coredns:<engine>:404 refused"
+    )
+    assert (
+        redact_addresses("peer:gpu-node-ipv6:50051:404 refused", "gpu-node-ipv6:50051")
+        == "peer:<engine>:404 refused"
+    )
+    assert (
+        redact_addresses("peer %5Bfd00::1%5D refused", "ipv6:%5Bfd00::1%5D:50051")
+        == "peer <engine> refused"
+    )
+    assert (
+        redact_addresses("peer %5bfd00::1%5d refused", "ipv6:[fd00::1]:50051")
+        == "peer <engine> refused"
+    )
+    assert (
+        redact_addresses("peer %5Bfd00::1%25eth0%5D refused", "ipv6:[fd00::1]:50051")
+        == "peer <engine> refused"
+    )
+    assert (
+        redact_addresses("peer %5Bfe80::1%25eth0%5D refused", "ipv6:[fe80::1%eth0]:50051")
+        == "peer <engine> refused"
+    )
+    assert (
+        redact_addresses("peer %5Bfe80::1%enp0s3%5D refused", "ipv6:[fe80::1%eth0]:50051")
+        == "peer %5Bfe80::1%enp0s3%5D refused"
+    )
+
+    # JSON and parenthesis delimiters are preserved instead of consumed by greedy matching.
+    assert (
+        redact_addresses('{"target":"ipv4:10.0.0.1:50051","errno":111}')
+        == '{"target":"<engine>","errno":111}'
+    )
+    assert redact_addresses("(unix:///tmp/a.sock), retry") == "(<engine>), retry"
+
+    # Relative unix:/unix-abstract: and portless dns:/unix:// names are token-anchored, and
+    # short (1-3 char) relative/abstract names or colon-containing abstract names do not corrupt prose.
+    assert (
+        redact_addresses("request unsupported on engine", "unix-abstract:port")
+        == "request unsupported on engine"
+    )
+    assert (
+        redact_addresses("failed on port (unix-abstract:port)", "unix-abstract:port")
+        == "failed on <engine> (<engine>)"
+    )
+    assert (
+        redact_addresses("failed to connect with id 12", "unix:to")
+        == "failed to connect with id 12"
+    )
+    assert (
+        redact_addresses("failed to connect with id 12", "unix-abstract:id")
+        == "failed to connect with id 12"
+    )
+    assert (
+        redact_addresses("xsvc:foo and svc:fooy stayed", "unix-abstract:svc:foo")
+        == "xsvc:foo and svc:fooy stayed"
+    )
+    assert (
+        redact_addresses("connect to svc:foo failed", "unix-abstract:svc:foo")
+        == "connect to <engine> failed"
+    )
+    assert (
+        redact_addresses("request unsupported on engine", "unix:port")
+        == "request unsupported on engine"
+    )
+    for portless_target in ("dns:port", "dns:///port", "dns://10.0.0.2/port", "unix://port"):
+        assert (
+            redact_addresses("request unsupported on engine", portless_target)
+            == "request unsupported on engine"
+        )
+
+    # ErrorInfo.field redacts embedded addresses while preserving standard dotted logical field paths.
+    err = error_info_to_exception(
+        pb.common_pb2.ErrorInfo(
+            code=pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT,
+            message="bad backend 10.0.0.1",
+            field="route[10.0.0.2:50052]",
+        ),
+        target="ipv4:10.0.0.1:50051,10.0.0.2:50052",
+    )
+    assert err.field == "route[<engine>]"
+    assert "10.0.0.1" not in str(err)
+    assert "10.0.0.2" not in str(err)
+
+    for logical_target in ("dns:///sampling:50051", "dns:///sampling", "sampling:50051"):
+        for logical_field in ("sampling.top_k", "sampling"):
+            logical_err = error_info_to_exception(
+                pb.common_pb2.ErrorInfo(
+                    code=pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT,
+                    message="invalid value from sampling",
+                    field=logical_field,
+                ),
+                target=logical_target,
+            )
+            assert logical_err.field == logical_field
+            assert "<engine>" in str(logical_err)
+
+    for fqdn_field, expected_field in (
+        ("internal.corp.example", "<engine>"),
+        ("internal.corp.example.sub", "<engine>.sub"),
+        ("route.internal.corp.example", "route.<engine>"),
+    ):
+        fqdn_err = error_info_to_exception(
+            pb.common_pb2.ErrorInfo(
+                code=pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT,
+                message="bad target",
+                field=fqdn_field,
+            ),
+            target="dns:///internal.corp.example:50051",
+        )
+        assert fqdn_err.field == expected_field
+
+
+def test_session_writer_loop_does_not_swallow_progress_on_oversized_submit() -> None:
+    """Oversized single-request rejection in _writer_loop must not swallow unreported progress."""
+
+    async def _run() -> None:
+        caps = _make_caps()
+        received_standalone_progress: list[int] = []
+        progress_seen = asyncio.Event()
+
+        class _AcceptOnlySvc(grpc_stubs.SessionServiceServicer):
+            async def Stream(
+                self,
+                request_iterator: grpc.aio.StreamStreamCall[object, object],
+                context: grpc.aio.ServicerContext[object, object],
+            ) -> None:
+                first = await request_iterator.__anext__()
+                assert first.WhichOneof("payload") == "open"
+                await context.write(
+                    pb.session_pb2.ServerMessage(
+                        accepted=pb.session_pb2.SessionAccepted(
+                            version=pb.common_pb2.ProtocolVersion(
+                                major=pb.PROTOCOL_MAJOR, minor=pb.PROTOCOL_MINOR
+                            ),
+                            session_id=91,
+                            capabilities=caps,
+                            limits=pb.session_pb2.SessionLimits(
+                                max_submit_batch=16,
+                                max_submit_bytes=1 << 20,
+                                max_request_bytes=1 << 20,
+                                progress_interval_frames=100,
+                                progress_interval_ms=60_000,
+                                session_stall_timeout_ms=120_000,
+                            ),
+                        )
+                    )
+                )
+                async for msg in request_iterator:
+                    if msg.WhichOneof("payload") == "progress":
+                        received_standalone_progress.append(int(msg.progress.consumed_frame_seq))
+                        progress_seen.set()
+
+        server = grpc.aio.server()
+        grpc_stubs.add_SessionServiceServicer_to_server(_AcceptOnlySvc(), server)
+        port = server.add_insecure_port("127.0.0.1:0")
+        await server.start()
+
+        channel = grpc.aio.insecure_channel(f"127.0.0.1:{port}")
+        sess: SessionClient | None = None
+        try:
+            sess = SessionClient(channel, endpoint=f"127.0.0.1:{port}")
+            await sess.open(timeout=5.0)
+            assert sess.state is not None
+
+            # Record unreported frame consumption while keeping standalone progress below threshold.
+            sess._local_consumed_frame_seq = 5
+            sess._last_reported_frame_seq = 0
+            sess._unreported_frame_bytes = 512
+
+            # Submit two requests that pass submit() checks, then tighten max_submit_bytes before
+            # the writer loop runs so the single-request guard rejects them without writing.
+            req1 = pb.request_pb2.Request(
+                prompt_tokens=[1] * 32,
+                phase=pb.common_pb2.PHASE_AGGREGATED,
+                stop=pb.request_pb2.StopParams(end_id=2, pad_id=0, max_tokens=4),
+            )
+            req2 = pb.request_pb2.Request(
+                prompt_tokens=[2] * 32,
+                phase=pb.common_pb2.PHASE_AGGREGATED,
+                stop=pb.request_pb2.StopParams(end_id=2, pad_id=0, max_tokens=4),
+            )
+            s1 = sess.submit(req1, validate=False)
+            s2 = sess.submit(req2, validate=False)
+
+            tight_limit = req1.ByteSize() // 2
+            sess.state.limits.max_submit_bytes = tight_limit
+
+            with pytest.raises(EngineRequestError) as exc1:
+                await asyncio.wait_for(s1.wait_accepted(), timeout=5.0)
+            assert exc1.value.code == pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT
+            with pytest.raises(EngineRequestError) as exc2:
+                await asyncio.wait_for(s2.wait_accepted(), timeout=5.0)
+            assert exc2.value.code == pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT
+
+            # Nothing was written to the wire, so progress state must remain unreported.
+            assert sess.reported_frame_seq == 0
+            assert sess._unreported_frame_bytes == 512
+            assert not received_standalone_progress
+
+            # Directly trigger the post-shrink single-request guard (after the initial single_sb
+            # check passes): keep _local_consumed_frame_seq below progress_interval_frames when
+            # bumped across a varint boundary (127 -> 128 adds 1 byte, while 128 - 100 = 28 < 100)
+            # so standalone Progress does NOT fire, proving the guard itself leaves progress
+            # untouched when rejecting req4.
+            req4 = pb.request_pb2.Request(
+                handle=1000,
+                prompt_tokens=[4] * 16,
+                phase=pb.common_pb2.PHASE_AGGREGATED,
+                stop=pb.request_pb2.StopParams(end_id=2, pad_id=0, max_tokens=4),
+            )
+            exact_req4 = pb.session_pb2.SubmitBatch(
+                requests=[req4], consumed_frame_seq=127
+            ).ByteSize()
+            sess.state.limits.max_submit_bytes = exact_req4
+            sess._local_consumed_frame_seq = 127
+            sess._last_reported_frame_seq = 100
+            sess._unreported_frame_bytes = 384
+            s4 = RequestStream(sess, 1000, pb.common_pb2.PHASE_AGGREGATED)
+            sess._inflight[1000] = s4
+            orig_pending = sess._pending_submits
+
+            class _BumpConsumedDeque(collections.deque[tuple[ProtoMessage, RequestStream]]):
+                def __init__(self, target_sess: SessionClient, target_seq: int) -> None:
+                    super().__init__()
+                    self._target_sess = target_sess
+                    self._target_seq = target_seq
+                    self._bumped = False
+
+                def popleft(self) -> tuple[ProtoMessage, RequestStream]:
+                    item = super().popleft()
+                    if not self._bumped:
+                        self._bumped = True
+                        self._target_sess._local_consumed_frame_seq = self._target_seq
+                    return item
+
+            bump_queue = _BumpConsumedDeque(sess, 128)
+            bump_queue.append((req4, s4))
+            sess._pending_submits = bump_queue
+            try:
+                sess._schedule_flush()
+                with pytest.raises(EngineRequestError) as exc4:
+                    await asyncio.wait_for(s4.wait_accepted(), timeout=5.0)
+                assert exc4.value.code == pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT
+                # Progress must remain unconsumed because req4 was never written to the wire.
+                assert sess.reported_frame_seq == 100
+                assert sess._unreported_frame_bytes == 384
+                assert not received_standalone_progress
+            finally:
+                sess._pending_submits = orig_pending
+
+            # When the post-shrink guard rejects a request and unreported frames ALSO exceed
+            # progress_interval_frames, a real standalone Progress message must reach the server
+            # instead of being silently swallowed before the continue.
+            req5 = pb.request_pb2.Request(
+                handle=1001,
+                prompt_tokens=[5] * 16,
+                phase=pb.common_pb2.PHASE_AGGREGATED,
+                stop=pb.request_pb2.StopParams(end_id=2, pad_id=0, max_tokens=4),
+            )
+            exact_req5 = pb.session_pb2.SubmitBatch(
+                requests=[req5], consumed_frame_seq=127
+            ).ByteSize()
+            sess.state.limits.max_submit_bytes = exact_req5
+            sess._local_consumed_frame_seq = 127
+            sess._last_reported_frame_seq = 100
+            sess._unreported_frame_bytes = 256
+            s5 = RequestStream(sess, 1001, pb.common_pb2.PHASE_AGGREGATED)
+            sess._inflight[1001] = s5
+            bump_queue_hi = _BumpConsumedDeque(sess, 1 << 40)
+            bump_queue_hi.append((req5, s5))
+            sess._pending_submits = bump_queue_hi
+            try:
+                sess._schedule_flush()
+                with pytest.raises(EngineRequestError) as exc5:
+                    await asyncio.wait_for(s5.wait_accepted(), timeout=5.0)
+                assert exc5.value.code == pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT
+                await asyncio.wait_for(progress_seen.wait(), timeout=5.0)
+                assert received_standalone_progress[-1] == (1 << 40)
+                assert sess.reported_frame_seq == (1 << 40)
+            finally:
+                sess._pending_submits = orig_pending
+        finally:
+            if sess is not None:
+                await sess.close(cancel_inflight=False)
+            await channel.close()
+            await server.stop(grace=0.5)
+
+    asyncio.run(_run())
+
+
+def test_session_reconnect_does_not_retry_fatal_or_protocol_errors() -> None:
+    """SessionClient.reconnect() must fail immediately on fatal EngineStartupError or EngineProtocolError."""
+
+    async def _run() -> None:
+        attempts = 0
+        mode = "fatal_precondition"
+
+        class _HandshakeFailSvc(grpc_stubs.SessionServiceServicer):
+            async def Stream(
+                self,
+                request_iterator: grpc.aio.StreamStreamCall[object, object],
+                context: grpc.aio.ServicerContext[object, object],
+            ) -> None:
+                nonlocal attempts
+                attempts += 1
+                await request_iterator.__anext__()
+                if mode == "fatal_precondition":
+                    await context.abort(grpc.StatusCode.FAILED_PRECONDITION, "bad major")
+                elif mode == "bad_major":
+                    await context.write(
+                        pb.session_pb2.ServerMessage(
+                            accepted=pb.session_pb2.SessionAccepted(
+                                version=pb.common_pb2.ProtocolVersion(
+                                    major=pb.PROTOCOL_MAJOR + 99, minor=0
+                                ),
+                                session_id=1,
+                            )
+                        )
+                    )
+                elif mode == "protocol_err":
+                    await context.write(
+                        pb.session_pb2.ServerMessage(
+                            submit_ack=pb.common_pb2.SubmitAck(batch_seq=1)
+                        )
+                    )
+                elif mode == "transient":
+                    await context.abort(grpc.StatusCode.UNAVAILABLE, "try again")
+
+        server = grpc.aio.server()
+        grpc_stubs.add_SessionServiceServicer_to_server(_HandshakeFailSvc(), server)
+        port = server.add_insecure_port("127.0.0.1:0")
+        await server.start()
+
+        channel = grpc.aio.insecure_channel(f"127.0.0.1:{port}")
+        sess = SessionClient(channel, endpoint=f"127.0.0.1:{port}")
+        try:
+            # 1. FAILED_PRECONDITION -> EngineStartupError(fatal=True), 1 attempt only.
+            attempts = 0
+            mode = "fatal_precondition"
+            with pytest.raises(EngineStartupError) as exc_fp:
+                await sess.reconnect(timeout=5.0, max_attempts=3, backoff_s=0.01)
+            assert exc_fp.value.fatal is True
+            assert attempts == 1
+
+            # 2. Protocol major mismatch -> EngineStartupError(fatal=True), 1 attempt only.
+            attempts = 0
+            mode = "bad_major"
+            with pytest.raises(EngineStartupError) as exc_maj:
+                await sess.reconnect(timeout=5.0, max_attempts=3, backoff_s=0.01)
+            assert exc_maj.value.fatal is True
+            assert attempts == 1
+
+            # 3. Non-accepted first ServerMessage -> EngineProtocolError, 1 attempt only.
+            attempts = 0
+            mode = "protocol_err"
+            with pytest.raises(EngineProtocolError):
+                await sess.reconnect(timeout=5.0, max_attempts=3, backoff_s=0.01)
+            assert attempts == 1
+
+            # 4. Transient UNAVAILABLE -> EngineStartupError(fatal=False), retried max_attempts times.
+            attempts = 0
+            mode = "transient"
+            with pytest.raises(EngineStartupError) as exc_tr:
+                await sess.reconnect(timeout=5.0, max_attempts=3, backoff_s=0.01)
+            assert exc_tr.value.fatal is False
+            assert attempts == 3
+        finally:
+            await sess.close(cancel_inflight=False)
+            await channel.close()
+            await server.stop(grace=0.5)
+
+    asyncio.run(_run())
+
+
+def test_session_apply_submit_ack_batch_seq_zero_with_multiple_inflight_batches() -> None:
+    """SubmitAck(batch_seq=0) preserves one-to-one FIFO alignment without queue drift."""
+
+    async def _run() -> None:
+        channel = grpc.aio.insecure_channel("127.0.0.1:1")
+        sess = SessionClient(channel, endpoint="127.0.0.1:1")
+        try:
+            s1 = RequestStream(sess, 1, pb.common_pb2.PHASE_AGGREGATED)
+            s2 = RequestStream(sess, 2, pb.common_pb2.PHASE_AGGREGATED)
+            s2_live = RequestStream(sess, 20, pb.common_pb2.PHASE_AGGREGATED)
+            s3 = RequestStream(sess, 3, pb.common_pb2.PHASE_AGGREGATED)
+            sess._inflight[1] = s1
+            sess._inflight[2] = s2
+            sess._inflight[20] = s2_live
+            sess._inflight[3] = s3
+            sess._pending_batches.append((1, [1]))
+            sess._pending_batches.append((2, [2, 20]))
+            sess._pending_batches.append((3, [3]))
+
+            # First batch_seq=0 ack pops head batch 1 (accepting handle 1) and rejects handle 2
+            # by handle without pruning batch 2, preserving FIFO alignment for subsequent acks.
+            ack1 = pb.common_pb2.SubmitAck(
+                batch_seq=0,
+                rejected=[
+                    pb.common_pb2.RejectedRequest(
+                        handle=2,
+                        error=pb.common_pb2.ErrorInfo(
+                            code=pb.common_pb2.ERROR_CODE_OVERLOADED, message="later rejected"
+                        ),
+                    )
+                ],
+            )
+            sess._apply_submit_ack(ack1)
+
+            assert s1.accepted is True
+            assert s2.done is True
+            assert isinstance(s2._terminal_error, EngineRequestError)
+            assert s2._terminal_error.code == pb.common_pb2.ERROR_CODE_OVERLOADED
+            assert 2 not in sess._inflight
+            assert s2_live.accepted is False
+            assert s3.accepted is False
+            assert list(sess._pending_batches) == [(2, [2, 20]), (3, [3])]
+
+            # Second batch_seq=0 ack pops batch 2 and rejects its live handle 20 (verifying that
+            # rejected handles in the matched head batch fail wait_accepted instead of being marked
+            # accepted); batch 3 stays pending until the third batch_seq=0 ack arrives.
+            ack2 = pb.common_pb2.SubmitAck(
+                batch_seq=0,
+                rejected=[
+                    pb.common_pb2.RejectedRequest(
+                        handle=20,
+                        error=pb.common_pb2.ErrorInfo(
+                            code=pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT,
+                            message="batch 2 live rejected",
+                        ),
+                    )
+                ],
+            )
+            sess._apply_submit_ack(ack2)
+            assert s2_live.accepted is False
+            with pytest.raises(EngineRequestError, match="batch 2 live rejected"):
+                await asyncio.wait_for(s2_live.wait_accepted(), timeout=1.0)
+            assert 20 not in sess._inflight
+            assert s3.accepted is False
+            assert list(sess._pending_batches) == [(3, [3])]
+
+            # Third batch_seq=0 ack pops batch 3 and accepts handle 3 cleanly with no stale entries.
+            sess._apply_submit_ack(pb.common_pb2.SubmitAck(batch_seq=0))
+            assert s3.accepted is True
+            assert not sess._pending_batches
+        finally:
+            await channel.close()
+
+    asyncio.run(_run())

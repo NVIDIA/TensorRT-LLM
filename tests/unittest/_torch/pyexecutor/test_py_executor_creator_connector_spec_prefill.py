@@ -44,8 +44,10 @@ from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store.worker import (
 from tensorrt_llm._torch.pyexecutor.py_executor import _validate_connector_admission
 from tensorrt_llm._torch.pyexecutor.py_executor_creator import (
     _connector_runs_speculative_prefill_only,
+    _refuse_speculation_next_to_connector,
     _validate_speculative_connector_role,
 )
+from tensorrt_llm._torch.speculative.interface import SpeculativeDecodingMode
 from tensorrt_llm.llmapi.llm_args import (
     CacheTransceiverConfig,
     Eagle3DecodingConfig,
@@ -248,3 +250,28 @@ def test_speculative_role_checked_before_serving(
         with patch("tensorrt_llm._torch.pyexecutor.py_executor_creator.logger.warning") as warning:
             _validate_speculative_connector_role(connector)
         assert warning.called is (normalized_role is None and restricted)
+
+
+@pytest.mark.parametrize(
+    "make_spec_config, refused",
+    [
+        (
+            lambda: SimpleNamespace(max_draft_len=7, spec_dec_mode=SpeculativeDecodingMode.DSPARK),
+            False,
+        ),
+        (_eagle3, True),
+        (_mtp_eagle, True),
+    ],
+    ids=["dspark", "eagle3", "mtp_eagle"],
+)
+def test_a_context_only_connector_exempts_only_dspark(
+    make_spec_config: Callable[[], SpeculativeConfig], refused: bool
+) -> None:
+    """A KV-moving connector on a context-only server runs next to DSpark only; EAGLE3 and MTP
+    still need a connector that declares supports_speculative_prefill."""
+    connector = SimpleNamespace(context_only=True, capacity_only=False)
+    if refused:
+        with pytest.raises(NotImplementedError, match="DSpark"):
+            _refuse_speculation_next_to_connector(make_spec_config(), True, False, connector)
+    else:
+        _refuse_speculation_next_to_connector(make_spec_config(), True, False, connector)

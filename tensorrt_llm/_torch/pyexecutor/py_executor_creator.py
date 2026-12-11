@@ -6,12 +6,12 @@ import functools
 import gc
 import importlib
 import os
+import platform
+import threading
 import traceback
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass
-from itertools import chain
-from typing import TYPE_CHECKING, Optional, Tuple
+from typing import TYPE_CHECKING, Callable, Optional, Tuple
 
 import torch
 from strenum import StrEnum
@@ -27,7 +27,8 @@ from tensorrt_llm._torch.modules.dwdp.dense.manager import (
 from tensorrt_llm._torch.modules.dwdp.dense.types import DenseMode
 from tensorrt_llm._torch.pyexecutor.resource_manager import (
     BaseResourceManager, ResourceManagerType)
-from tensorrt_llm._utils import get_sm_version, normalize_disagg_role
+from tensorrt_llm._utils import (get_sm_version, local_mpi_comm, local_mpi_size,
+                                 mpi_disabled, normalize_disagg_role)
 from tensorrt_llm.checkpoint_format import CheckpointFormat
 from tensorrt_llm.llmapi.llm_args import (CacheTransceiverConfig,
                                           CapacitySchedulerPolicy,
@@ -45,6 +46,7 @@ from tensorrt_llm.tools.layer_wise_benchmarks import get_calibrator
 
 if TYPE_CHECKING:
     from tensorrt_llm.executor.ipc import IpcQueue
+    from tensorrt_llm.llmapi.llm_args import StoreHostDonorConfig
 
     from ..models.checkpoints.base_checkpoint_loader import BaseCheckpointLoader
 
@@ -54,8 +56,10 @@ from ..attention.backends.fp4_mla.config import FP4_MLA_TOKENS_PER_BLOCK
 from ..attention.backends.interface import AttentionRuntimeFeatures
 from ..attention.backends.utils import get_attention_backend
 from ..distributed import Distributed
+from ..distributed.communicator import ReduceOp
 from ..memory.monitor import pools as monitor_pools
 from ..memory.monitor import providers as monitor_providers
+from ..memory.monitor import schema as monitor_schema
 from ..memory.monitor import settings as monitor_settings
 from ..memory.monitor import startup as monitor_startup
 from ..memory.monitor import tagging as monitor_tagging
@@ -85,6 +89,9 @@ from .py_executor import PyExecutor
 from .runtime_hooks import runtime_hooks_of
 from .scheduled_encoder_executor import ScheduledEncoderExecutor
 from .scheduler import gen_preemption
+from .store_host_donor import (DISABLE_ENV, StoreHostDonor, active_donor,
+                               close_active_donor, cpu_numa_nodes,
+                               node_numa_disagreement, start_store_host_donor)
 
 _MLA_KV_CACHE_REUSE_SUPPORTED_SM_VERSIONS = (90, 100, 103, 107, 120, 121)
 _MLA_CHUNKED_PREFILL_SUPPORTED_SM_VERSIONS = (90, 100, 103, 107, 120)
@@ -140,15 +147,9 @@ def _fp4_mla_block_reuse_blocker(pretrained_config, *,
 class _ExecutorMemoryMonitor:
     """Currently this focuses on tracking memory usage and related errors."""
 
-    @dataclass(frozen=True)
-    class _GpuMemoryUsageSample:
-        creation_stage: ExecutorMemoryType
-        free_gpu_memory_bytes_pre: int
-        free_gpu_memory_bytes_post: int
-
     def __init__(self):
         self._total_gpu_memory_bytes = torch.cuda.mem_get_info()[1]
-        self._samples: list["_ExecutorMemoryMonitor._GpuMemoryUsageSample"] = []
+        self._samples: list[monitor_startup.StageSample] = []
         # The memory monitor reuses these names and suggestions in its reports.
         monitor_startup.set_stage_advice(
             {
@@ -220,9 +221,9 @@ class _ExecutorMemoryMonitor:
         "reduce encoder_max_num_tokens (defaults to max_num_tokens) and/or max_num_tokens",
     }
 
-    def _maybe_explain_if_oom(self, e: Exception, *,
-                              current_stage: ExecutorMemoryType,
-                              free_gpu_memory_bytes_pre: int) -> Optional[str]:
+    def _maybe_explain_if_oom(
+            self, e: Exception,
+            failed: monitor_startup.StageSample) -> Optional[str]:
         # The same test startup classification and the memory monitor use;
         # host-memory failures get no GPU memory explanation.
         kind = out_of_memory_kind(e)
@@ -234,25 +235,44 @@ class _ExecutorMemoryMonitor:
             return f"Executor creation failed with NCCL error: {str(e)}"
         msg = "Executor creation failed due to insufficient GPU memory."
 
+        failed_growth = (
+            "Process memory change by exception handling: "
+            f"{monitor_schema.signed_gib(failed.process_taken)} GiB"
+            if failed.process_taken is not None else
+            "Process memory change by exception handling: unavailable")
+        seen_stages: set[str] = set()
+        suggestions: list[str] = []
+        for sample in (*self._samples, failed):
+            if sample.stage in seen_stages:
+                continue
+            seen_stages.add(sample.stage)
+            if sample.stage in self.memory_type_tuning_suggestion:
+                suggestions.append(
+                    f"  {sample.stage}: {self.memory_type_tuning_suggestion[sample.stage]}"
+                )
+        completed_lines = [
+            sample.format_completed() for sample in self._samples
+        ]
+        if any(sample.process_taken is None for sample in self._samples):
+            completed_lines.append(monitor_startup.DEVICE_WIDE_NOTE)
+        failed_name = self.memory_type_friendly_names.get(
+            failed.stage, failed.name)
         msg = "\n".join([
             msg,
             "",
-            f"The following component could not be created: {self.memory_type_friendly_names[current_stage]}",
+            f"The following component could not be created: {failed_name}",
             f"Total GPU memory (GiB): {self._bytes_to_gib(self._total_gpu_memory_bytes):.2f}",
-            f"Free GPU memory before component creation attempt (GiB): {self._bytes_to_gib(free_gpu_memory_bytes_pre):.2f}",
+            f"Free GPU memory before component creation attempt (GiB): {self._bytes_to_gib(failed.free_before):.2f}",
             "",
-            "Previously created components and free GPU memory before/after creation (GiB):",
-            *((f"{sample.creation_stage.value}: "
-               f"{self._bytes_to_gib(sample.free_gpu_memory_bytes_pre):.2f} / {self._bytes_to_gib(sample.free_gpu_memory_bytes_post):.2f}"
-               ) for sample in self._samples),
+            failed_growth,
+            "",
+            "Previously created components and net GPU memory change:",
+            *completed_lines,
             "",
             ("Please refer to the TensorRT LLM documentation for information on how "
              "to control the memory usage through TensorRT LLM configuration options. "
              "Possible options include:"),
-            *(f"  {stage.value}: {self.memory_type_tuning_suggestion[stage]}"
-              for stage in chain((sample.creation_stage
-                                  for sample in self._samples), [current_stage])
-              if stage in self.memory_type_tuning_suggestion),
+            *suggestions,
         ])
         return msg
 
@@ -262,6 +282,8 @@ class _ExecutorMemoryMonitor:
 
         free_gpu_memory_bytes_pre = torch.cuda.mem_get_info()[0]
         monitor_process_pre = monitor_startup.begin_stage(current_stage.value)
+        friendly_name = self.memory_type_friendly_names.get(
+            current_stage, current_stage.value)
 
         try:
             # Tag what the step allocates so the memory monitor can name its
@@ -269,28 +291,23 @@ class _ExecutorMemoryMonitor:
             with monitor_tagging.tag(current_stage.value):
                 yield
         except Exception as e:
-            monitor_startup.record_failed_stage(current_stage.value,
-                                                free_gpu_memory_bytes_pre,
-                                                monitor_process_pre)
-            explanation = self._maybe_explain_if_oom(
-                e,
-                current_stage=current_stage,
-                free_gpu_memory_bytes_pre=free_gpu_memory_bytes_pre)
+            failed = monitor_startup.record_stage(current_stage.value,
+                                                  free_gpu_memory_bytes_pre,
+                                                  None,
+                                                  monitor_process_pre,
+                                                  name=friendly_name)
+            explanation = self._maybe_explain_if_oom(e, failed)
             if explanation is None:
                 raise  # not an OOM
             raise RuntimeError(explanation) from e
         else:
             free_gpu_memory_bytes_post = torch.cuda.mem_get_info()[0]
-            monitor_startup.record_stage(current_stage.value,
-                                         free_gpu_memory_bytes_pre,
-                                         free_gpu_memory_bytes_post,
-                                         monitor_process_pre)
-            self._samples.append(
-                self._GpuMemoryUsageSample(
-                    creation_stage=current_stage,
-                    free_gpu_memory_bytes_pre=free_gpu_memory_bytes_pre,
-                    free_gpu_memory_bytes_post=free_gpu_memory_bytes_post,
-                ))
+            sample = monitor_startup.record_stage(current_stage.value,
+                                                  free_gpu_memory_bytes_pre,
+                                                  free_gpu_memory_bytes_post,
+                                                  monitor_process_pre,
+                                                  name=friendly_name)
+            self._samples.append(sample)
 
 
 def _check_dense_dwdp_launch(llm_args: TorchLlmArgs) -> Optional[DenseMode]:
@@ -409,8 +426,10 @@ def _refuse_speculation_next_to_connector(
 
     Rejected draft tokens free page slots that the next allocating request
     takes, but the connector only learns of appended pages, so it would keep
-    addressing a slot another request owns. The speculative-prefill-only mode
-    and a capacity-only connector, which registers no KV pages, are exempt.
+    addressing a slot another request owns. The speculative-prefill-only mode,
+    a capacity-only connector, which registers no KV pages, and DSpark on a
+    context-only server, which never rejects a draft and recomputes its drafter
+    window on a prefix hit, are exempt.
 
     Args:
         spec_config: The resolved speculative config, or None.
@@ -422,15 +441,19 @@ def _refuse_speculation_next_to_connector(
         NotImplementedError: If speculation would run next to a KV-moving
             connector outside the speculative-prefill-only mode.
     """
+    context_only_dspark = (connector.context_only is True
+                           and spec_config is not None
+                           and spec_config.spec_dec_mode.is_dspark())
     if (spec_config is None or (spec_config.max_draft_len or 0) <= 0
             or use_kv_cache_manager_v2 is not True or speculative_prefill_only
-            or connector.capacity_only):
+            or context_only_dspark or connector.capacity_only):
         return
     raise NotImplementedError(
         "KV connector is not supported with speculative decoding. "
         "One-model MTP or EAGLE3 is supported on a disaggregated "
         "context server when the connector scheduler and worker "
-        "both declare supports_speculative_prefill=True. Otherwise "
+        "both declare supports_speculative_prefill=True, and DSpark on a "
+        "server with kv_connector_config.context_only=True. Otherwise "
         "disable speculative decoding to run a connector.")
 
 
@@ -627,37 +650,57 @@ def _rank_dspark_on_host_without_overlap(
         spec_config.enable_fused_confidence_scheduler = False
 
 
-def _branch_snapshot_ctx_chunk_config(
+def _snapshot_ctx_chunk_config(
     ctx_chunk_config: Optional[tuple],
     kv_cache_manager: Optional[BaseResourceManager],
     tokens_per_block: int,
     configured_policy: Optional[ContextChunkingPolicy] = None
 ) -> Optional[tuple]:
-    """Force chunk boundaries at SWA branch points if the manager records them.
+    """Force chunk boundaries at the built manager's snapshot points, if needed.
 
-    Decided on the built manager, which alone knows whether branch points apply
-    (SWA layers present, no joint target/draft reuse). Otherwise the configured
-    chunking is kept unchanged.
+    The built manager says whether its snapshot points need chunk boundaries:
+    SWA branch points it records (SWA layers present, no joint target/draft
+    reuse), and recurrent-state snapshots under block reuse. For a model
+    whose class declares recurrent state, `_create_py_executor` has already
+    forced `(FORCE_CHUNK, tokens_per_block)` before building the manager;
+    this also forces a manager that a model declares while its class
+    declares no recurrent state, with the same unit. A configuration already
+    forced is not reported again. Otherwise the configured chunking is kept
+    unchanged.
     """
-    if not (isinstance(kv_cache_manager, KVCacheManagerV2)
-            and kv_cache_manager.records_branch_snapshots):
+    if not isinstance(kv_cache_manager, KVCacheManagerV2):
         return ctx_chunk_config
-    if ctx_chunk_config is None:
+    if kv_cache_manager.records_branch_snapshots:
+        reason = "block_reuse_config.enable_branch_snapshot"
+        key = "branch_snapshot"
+        # Keep the unit chosen for this model; it only aligns the chunks
+        # that the scheduling budget shortens.
+        chunk_unit_size = (tokens_per_block
+                           if ctx_chunk_config is None else ctx_chunk_config[1])
+    elif kv_cache_manager.chunks_at_snapshot_points:
+        reason = "KV cache block reuse of recurrent state"
+        key = "recurrent_snapshot"
+        # Shortened chunks end on cache blocks, as for a model whose class
+        # declares recurrent state.
+        chunk_unit_size = tokens_per_block
+    else:
+        return ctx_chunk_config
+    if (ctx_chunk_config is not None
+            and ctx_chunk_config[0] == ContextChunkingPolicy.FORCE_CHUNK):
+        # Forced already: by the configured policy, or before the manager
+        # was built.
+        pass
+    elif ctx_chunk_config is None:
         logger.warning_once(
-            "block_reuse_config.enable_branch_snapshot turns on chunked "
-            "prefill with the FORCE_CHUNK policy, although "
-            "enable_chunked_prefill is False.",
-            key="branch_snapshot_enables_chunking")
+            f"{reason} turns on chunked prefill with the FORCE_CHUNK policy, "
+            "although enable_chunked_prefill is False.",
+            key=f"{key}_enables_chunking")
     elif (configured_policy is not None
           and configured_policy != ContextChunkingPolicy.FORCE_CHUNK):
         logger.warning_once(
-            "block_reuse_config.enable_branch_snapshot replaces "
-            f"scheduler_config.context_chunking_policy={configured_policy} "
-            "with FORCE_CHUNK.",
-            key="branch_snapshot_replaces_chunking_policy")
-    # Keep the unit chosen for this model; it only aligns budget-shortened chunks.
-    chunk_unit_size = (ctx_chunk_config[1]
-                       if ctx_chunk_config is not None else tokens_per_block)
+            f"{reason} replaces scheduler_config.context_chunking_policy="
+            f"{configured_policy} with FORCE_CHUNK.",
+            key=f"{key}_replaces_chunking_policy")
     return (ContextChunkingPolicy.FORCE_CHUNK, chunk_unit_size)
 
 
@@ -697,6 +740,7 @@ def _check_scheduled_encoder_support(llm_args: TorchLlmArgs,
          is not None),
         ("enable_resource_governor", llm_args.enable_resource_governor),
         ("sleep_config", llm_args.sleep_config is not None),
+        ("store_host_donor", llm_args.store_host_donor is not None),
         ("orchestrator_type='ray'", llm_args.orchestrator_type == "ray"),
         ("enable_client_io_during_gpu_wait",
          llm_args.enable_client_io_during_gpu_wait),
@@ -1152,6 +1196,10 @@ def _create_py_executor(
 
     dist = Distributed.get(mapping)
 
+    # Registers on background threads while the model loads.
+    store_host_donor = _start_store_host_donor(llm_args.store_host_donor, dist,
+                                               mapping.rank)
+
     vm_pools = {}
     sleep_config = llm_args.sleep_config
     enable_sleep = sleep_config is not None
@@ -1567,6 +1615,13 @@ def _create_py_executor(
         )
         logger.info(f"Using Sampler: {type(sampler).__name__}")
 
+    if store_host_donor is not None:
+        # Join the startup registrations before the connector and the KV
+        # cache measure host memory, so none of them sizes from memory the
+        # donation is still taking.
+        with _startup_timer.phase("store_host_donor_startup"):
+            _fleet_vote(dist, store_host_donor.wait_startup)
+
     if kv_connector_config is not None:
         logger.info(
             f"Initializing kv connector with config: {kv_connector_config}")
@@ -1637,6 +1692,7 @@ def _create_py_executor(
                 connector_worker,
                 connector_scheduler,
                 enable_attention_dp=mapping.enable_attention_dp,
+                context_only=kv_connector_config.context_only,
                 speculative_prefill_only=speculative_prefill_only)
         except Exception as e:
             logger.error(f"Error instantiating connector: {e}")
@@ -1800,7 +1856,7 @@ def _create_py_executor(
                 resources=resources,
                 mapping=mapping,
                 llm_args=llm_args,
-                ctx_chunk_config=_branch_snapshot_ctx_chunk_config(
+                ctx_chunk_config=_snapshot_ctx_chunk_config(
                     ctx_chunk_config,
                     resources.get(ResourceManagerType.KV_CACHE_MANAGER),
                     tokens_per_block, scheduler_config.context_chunking_policy),
@@ -1850,27 +1906,56 @@ def _create_py_executor(
         raise
 
     if estimating_kv_cache:
+        reuse_kv_cache_manager = False
         try:
             assert kv_cache_creator is not None
             _move_model_engine_metrics(py_executor, model_engine, "initial")
             # Preserve profiling metrics across execution-state reinitialization.
             initial_model_engine_metrics = dict(py_executor.metrics)
+            reuse_kv_cache_manager = bool(
+                kv_cache_creator.can_reuse_kv_cache_manager_after_estimation(
+                    resources, model_engine_max_seq_len))
+            if mapping.world_size > 1:
+                # Synchronize reuse eligibility across all ranks with logical AND
+                # (e.g. PP ranks can disagree on local VSWA windows) so every rank
+                # enters the same collective sequence.
+                reuse_kv_cache_manager = bool(
+                    dist.allreduce(int(reuse_kv_cache_manager),
+                                   op=ReduceOp.MIN))
             with allocation_scope(ExecutorMemoryType.MODEL_EXTRA):
-                kv_cache_creator.configure_kv_cache_capacity(py_executor)
+                if reuse_kv_cache_manager:
+                    kv_cache_creator.configure_kv_cache_capacity(
+                        py_executor, preserve_kv_cache_managers=True)
+                else:
+                    kv_cache_creator.configure_kv_cache_capacity(py_executor)
 
             with _startup_timer.phase("profiling_resource_teardown"):
-                # Profiling has released graphs, registrations and manager resources.
-                kv_cache_creator.teardown_managers(resources)
+                # Profiling has released graphs, registrations and non-KV
+                # resource managers (plus KV managers unless expanded in place).
+                if not reuse_kv_cache_manager:
+                    kv_cache_creator.teardown_managers(resources)
                 gc.collect()
                 torch.cuda.empty_cache()
             monitor_startup.set_sizing_pass(False)
 
             with allocation_scope(ExecutorMemoryType.KV_CACHE):
-                # Before estimating KV cache size, a minimal KV cache has been allocated using
-                # create_kv_cache_manager above, which caps kv_cache_creator.max_seq_len. Restoring
-                # the original value before creating the final KV cache.
-                kv_cache_creator._max_seq_len = model_engine_max_seq_len
-                kv_cache_creator.build_managers(resources, False)
+                if reuse_kv_cache_manager:
+                    if not kv_cache_creator.expand_managers(
+                            resources, model_engine_max_seq_len):
+                        # In-place resize rejected the final quota (e.g. quota
+                        # below the estimation min_slots floor); fall back to
+                        # tearing down and rebuilding the final managers.
+                        kv_cache_creator.teardown_managers(resources)
+                        gc.collect()
+                        torch.cuda.empty_cache()
+                        kv_cache_creator._max_seq_len = model_engine_max_seq_len
+                        kv_cache_creator.build_managers(resources, False)
+                else:
+                    # Before estimating KV cache size, a minimal KV cache has been allocated using
+                    # create_kv_cache_manager above, which caps kv_cache_creator.max_seq_len. Restoring
+                    # the original value before creating the final KV cache.
+                    kv_cache_creator._max_seq_len = model_engine_max_seq_len
+                    kv_cache_creator.build_managers(resources, False)
 
             model_engine.set_warmup_purpose("final_executor")
 
@@ -1883,7 +1968,7 @@ def _create_py_executor(
                     resources=resources,
                     mapping=mapping,
                     llm_args=llm_args,
-                    ctx_chunk_config=_branch_snapshot_ctx_chunk_config(
+                    ctx_chunk_config=_snapshot_ctx_chunk_config(
                         ctx_chunk_config,
                         resources.get(ResourceManagerType.KV_CACHE_MANAGER),
                         tokens_per_block,
@@ -1908,7 +1993,11 @@ def _create_py_executor(
         except BaseException as error:
             # Also past the final build, whose target manager's shutdown would withdraw the donation unmarked.
             kv_cache_creator.close_remote_donor(error)
-            py_executor.shutdown()
+            try:
+                if reuse_kv_cache_manager and py_executor.resource_manager is None:
+                    kv_cache_creator.teardown_managers(resources)
+            finally:
+                py_executor.shutdown()
             raise
 
     torch_mem_fraction = _adjust_torch_mem_fraction(
@@ -1933,11 +2022,13 @@ def _create_py_executor(
         from .checkpoint import NativeCheckpoint
         if checkpoint_enabled(llm_args.env_overrides):
             py_executor.checkpoint = NativeCheckpoint(py_executor)
+        if store_host_donor is not None:
+            with _startup_timer.phase("store_host_donor_late"):
+                _register_store_host_donor_late(py_executor, store_host_donor,
+                                                dist)
         if start_worker:
-            with _startup_timer.phase("executor_start_worker",
-                                      metrics=creation_metrics,
-                                      metric_name="worker_start_seconds"):
-                py_executor.start_worker()
+            _start_worker(py_executor, store_host_donor, _startup_timer,
+                          creation_metrics)
     except BaseException:
         if getattr(py_executor, "_openengine_node_server", None) is not None:
             py_executor._openengine_node_server.close()
@@ -1951,6 +2042,157 @@ def _create_py_executor(
     return py_executor
 
 
+def _describe(error: BaseException) -> str:
+    """``Type: message`` of ``error`` and every cause behind it."""
+    parts = []
+    while error is not None and len(parts) < 5:
+        parts.append(f"{type(error).__name__}: {error}")
+        error = error.__cause__
+    return " <- ".join(parts)
+
+
+def _fleet_vote(dist: Distributed, step: Callable[[], None]) -> None:
+    """Run ``step`` on every rank, then fail every rank if any rank failed."""
+    error = None
+    try:
+        step()
+    except BaseException as exc:  # noqa: BLE001 - re-raised after the vote
+        # An interrupted rank still votes, or the other ranks would wait in
+        # the allgather forever.
+        error = exc
+    failures = [
+        failure for failure in dist.allgather(
+            None if error is None else f"rank {dist.rank}: {_describe(error)}")
+        if failure is not None
+    ]
+    if error is not None:
+        raise error
+    if failures:
+        raise RuntimeError("store_host_donor failed on other ranks: " +
+                           "; ".join(failures))
+
+
+def _start_store_host_donor(config: Optional["StoreHostDonorConfig"],
+                            dist: Distributed,
+                            rank: int) -> Optional[StoreHostDonor]:
+    """Start the donor on every rank, or fail every rank before model loading.
+
+    The vote runs only when the (rank-uniform) config is set, so executors
+    without a donor make no extra collective.
+    """
+    if config is None:
+        return None
+    disabled = os.environ.get(DISABLE_ENV, "0") == "1"
+    numa_nodes, detect_error = None, None
+    node_rank, node_size, node_error = 0, 1, None
+    if not mpi_disabled():
+        try:
+            # Split_type is a collective: every rank runs it here, even with
+            # the kill switch set, before anything can send some ranks
+            # straight to the vote.
+            node_size = local_mpi_size()
+            node_rank = local_mpi_comm().Get_rank() if node_size > 1 else 0
+        except BaseException as exc:  # noqa: BLE001 - raised inside the vote
+            node_error = exc
+    if not disabled and not config.numa_nodes:
+        try:
+            numa_nodes = cpu_numa_nodes()
+        except Exception as exc:  # noqa: BLE001 - raised inside the vote
+            detect_error = exc
+    # Every rank gathers, before anything that can fail: the kill switch and
+    # the detected socket lists must agree, or ranks would take different
+    # collective paths.
+    peers = dist.allgather((platform.node(), numa_nodes, disabled))
+    switch = {peer[2] for peer in peers}
+    if switch == {True}:
+        logger.warning(
+            f"{DISABLE_ENV}=1 on every rank: store_host_donor is off")
+        return None
+    started = []
+
+    def start():
+        if len(switch) > 1:
+            raise ValueError(
+                f"store_host_donor: {DISABLE_ENV} differs across ranks; set it "
+                "on all ranks or none")
+        if detect_error is not None:
+            raise detect_error
+        if node_error is not None:
+            raise node_error
+        if mpi_disabled():
+            # Without MPI the node-local rank is the CUDA device and the size
+            # is not the node's worker count, so the NUMA shares could be
+            # unowned or owned twice.
+            raise ValueError(
+                "store_host_donor needs MPI-launched workers to split each "
+                "node's sizes; it is not supported with TLLM_DISABLE_MPI=1")
+        reason = node_numa_disagreement([peer[:2] for peer in peers],
+                                        platform.node())
+        if reason is not None:
+            raise ValueError(reason)
+        # Rank and size from the same node-local communicator (taken above):
+        # the GPU-modulo local rank disagrees with it when a node runs more
+        # ranks than GPUs. Each server splits the sizes over its own ranks.
+        donor = start_store_host_donor(config,
+                                       rank=rank,
+                                       local_rank=node_rank,
+                                       local_size=node_size,
+                                       numa_nodes=numa_nodes)
+        owned = getattr(_construction_donors, "donors", None)
+        if owned is not None and donor is not None:
+            owned.append(donor)
+        started.append(donor)
+
+    _fleet_vote(dist, start)
+    return started[0]
+
+
+# Donors started by the executor construction running on this thread, so a
+# failed construction retires exactly its own donor.
+_construction_donors = threading.local()
+
+
+def _retire_owned_donor(donor: StoreHostDonor) -> None:
+    if active_donor() is donor:
+        close_active_donor()
+    else:
+        donor.close()
+
+
+def _register_store_host_donor_late(py_executor: PyExecutor,
+                                    donor: StoreHostDonor,
+                                    dist: Distributed) -> None:
+    """Finish the donor once the final executor's warmup is done everywhere.
+
+    The startup registrations were joined before KV sizing; joining again is
+    a no-op whose vote holds every rank until all have finished warmup. Then
+    (with no late delay) the late ones run, each step followed by a vote so
+    that one rank's failure fails all ranks instead of leaving them in a
+    collective.
+    """
+    py_executor.store_host_donor = donor
+    _fleet_vote(dist, donor.wait_startup)
+    if donor.late_delay_seconds == 0:
+        _fleet_vote(dist, donor.register_late)
+
+
+def _start_worker(py_executor: PyExecutor, donor: Optional[StoreHostDonor],
+                  startup_timer: _StartupTimer, metrics: dict[str,
+                                                              float]) -> None:
+    """Start the executor loop, launching a delayed donor thread first.
+
+    A donor thread that cannot start then fails construction before any
+    executor loop runs, so the caller is not left with a running worker it
+    has no executor to shut down.
+    """
+    if donor is not None and donor.late_delay_seconds > 0:
+        donor.schedule_late()
+    with startup_timer.phase("executor_start_worker",
+                             metrics=metrics,
+                             metric_name="worker_start_seconds"):
+        py_executor.start_worker()
+
+
 @functools.wraps(_create_py_executor_impl)
 def create_py_executor(
     llm_args: TorchLlmArgs,
@@ -1960,12 +2202,13 @@ def create_py_executor(
     resource_governor_queue=None,
     start_worker: bool = True,
 ) -> PyExecutor | ScheduledEncoderExecutor:
-    """Create a PyExecutor and roll back a partially initialized DWDP runtime.
+    """Create a PyExecutor and roll back a partially initialized runtime.
 
-    On an error, a DWDP manager and a dense DWDP manager registered during the
-    construction are exited, in that order; managers registered before it are
-    left alone. Exiting the DWDP manager also exits the dense manager it
-    registered, so the second rollback finds a standalone one only.
+    On an error, the store host donor this construction started is retired,
+    then a DWDP manager and a dense DWDP manager registered during the
+    construction are exited, in that order; a donor or managers registered
+    before it are left alone. Exiting the DWDP manager also exits the dense
+    manager it registered, so the second rollback finds a standalone one only.
     """
     previous_dwdp_manager = get_global_dwdp_manager()
     previous_dense_manager = get_global_dense_dwdp_manager()
@@ -1973,6 +2216,9 @@ def create_py_executor(
     # alive; the others are built and served without it.
     monitor_token = _begin_monitor(llm_args)
     model_engine_slot: list[Optional[ModelEngine]] = [None]
+    owned_donors = []
+    outer_donors = getattr(_construction_donors, "donors", None)
+    _construction_donors.donors = owned_donors
     try:
         with monitor_providers.building_executor(
                 monitor_token), _monitor_startup_scope(
@@ -1991,6 +2237,10 @@ def create_py_executor(
     except BaseException:
         monitor_providers.end_executor(monitor_token)
         monitor_startup.set_sizing_pass(False)
+        # Retire only donors this construction started; any other active donor
+        # belongs to another executor.
+        for donor in owned_donors:
+            _retire_owned_donor(donor)
         current_dwdp_manager = get_global_dwdp_manager()
         if (current_dwdp_manager is not None
                 and current_dwdp_manager is not previous_dwdp_manager):
@@ -2016,6 +2266,8 @@ def create_py_executor(
                 "Failed to release host-resident weights after PyExecutor "
                 f"construction error\n{traceback.format_exc()}")
         raise
+    finally:
+        _construction_donors.donors = outer_donors
     py_executor._memory_monitor_token = monitor_token
     if monitor_token.monitored:
         # Armed only once startup is over: KV sizing, warmup and graph

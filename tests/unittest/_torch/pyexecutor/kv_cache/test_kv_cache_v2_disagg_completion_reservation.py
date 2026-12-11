@@ -15,11 +15,12 @@
 """Disaggregated completion reservation in KVCacheManagerV2.
 
 With no eviction tier and a KV connector whose worker declares
-`requires_completion_reservation`, or `kv_cache_config.enable_disagg_completion_reservation`
-set, a full-attention disaggregated server reserves the pages an admitted request still needs to
-finish: a decode request its output growth, a connector prefill its remaining prompt. A new
-request is admitted only if the reservation of every admitted request still fits. Without either
-opt-in the server keeps its existing admission.
+`requires_completion_reservation`, `kv_cache_config.enable_disagg_completion_reservation` set,
+or the model's opt-in (`RuntimeHooks.disagg_gen_completion_reservation`), a full-attention
+disaggregated server reserves the pages an admitted request still needs to finish: a decode
+request its output growth, a connector prefill its remaining prompt. A new request is admitted
+only if the reservation of every admitted request still fits. Without an opt-in the server keeps
+its existing admission.
 
 Tests that build a manager without `__init__` assign both reservation dicts whenever they
 assign either, so each test owns its reservation state.
@@ -31,13 +32,17 @@ from unittest.mock import Mock
 import pytest
 import torch
 
-from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
+from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
+    GEN_COMPLETION_RESERVATION_ENV,
+    KVCacheManagerV2,
+)
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest, LlmRequestState
 from tensorrt_llm.bindings import DataType, SamplingConfig
 from tensorrt_llm.bindings.internal.batch_manager import CacheType
 from tensorrt_llm.llmapi.llm_args import KvCacheConfig
 from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
+from tensorrt_llm.math_utils import ceil_div
 from tensorrt_llm.runtime.kv_cache_manager_v2 import (
     AttentionLayerConfig,
     BufferConfig,
@@ -1058,6 +1063,41 @@ def test_completion_reservation_gate(overrides: dict, applies: bool) -> None:
     assert _gate_manager(**overrides)._disagg_completion_reservation_applies() is applies
 
 
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "env, applies", [(None, True), ("0", False)], ids=["model_opt_in", "env_opt_out"]
+)
+def test_model_opt_in_requests_the_reservation(
+    env: str | None, applies: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The model's opt-in turns the reservation on without a connector or configuration.
+
+    `TRTLLM_DISAGG_GEN_COMPLETION_RESERVATION=0` overrides it.
+    """
+    if env is None:
+        monkeypatch.delenv(GEN_COMPLETION_RESERVATION_ENV, raising=False)
+    else:
+        monkeypatch.setenv(GEN_COMPLETION_RESERVATION_ENV, env)
+    manager = _gate_manager(kv_connector_manager=None, gen_completion_reservation=True)
+    assert manager._disagg_completion_reservation_applies() is applies
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("clamps", [False, True], ids=["rejects_on_arrival", "model_opt_in"])
+def test_post_warmup_remeasure_clamps_only_under_the_model_opt_in(clamps: bool) -> None:
+    """Only the model's opt-in lowers max_seq_len to what the free pool holds after warmup.
+
+    One free 4-token block and a one-token headroom leave room for 3 tokens. Without the
+    opt-in, max_seq_len stays and an impossible request is rejected when it arrives.
+    """
+    manager = _context_reservation_manager(available=1)
+    manager.is_estimating_kv_cache = False
+    manager._clamps_to_completion_pool = clamps
+    manager.remeasure_disagg_completion_cap()
+    assert manager.max_seq_len == (3 if clamps else 64)
+    assert manager._disagg_max_seq_len_clamped_after_warmup is clamps
+
+
 def _real_manager(
     kv_cache_config: KvCacheConfig | None = None, **overrides: object
 ) -> KVCacheManagerV2:
@@ -1168,6 +1208,38 @@ def test_disagg_generation_progress_under_real_gpu_page_pressure(
                     break
             else:
                 pytest.fail("The unguarded control did not exhaust its GPU KV pool")
+    finally:
+        manager.shutdown()
+
+
+@pytest.mark.parametrize("model_opt_in", [False, True], ids=["connector", "model_opt_in"])
+def test_only_the_model_opt_in_clamps_max_seq_len_to_the_free_pool(
+    model_opt_in: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A model that opts in has max_seq_len lowered so its longest bound fits the free pool.
+
+    A connector or configuration opt-in measures no cap and keeps max_seq_len; an impossible
+    request is rejected when it arrives instead.
+    """
+    if not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    monkeypatch.delenv(GEN_COMPLETION_RESERVATION_ENV, raising=False)
+    overrides = (
+        dict(kv_connector_manager=None, gen_completion_reservation=True) if model_opt_in else {}
+    )
+    manager = _real_manager(**overrides)
+    try:
+        assert manager._disagg_completion_pool_counts == {0: 1}
+        assert manager._clamps_to_completion_pool is model_opt_in
+        cap = manager._disagg_completion_cap_blocks
+        if model_opt_in:
+            longest = ceil_div(
+                manager.max_seq_len + manager._generation_kv_capacity_headroom,
+                manager._ledger_tokens_per_block,
+            )
+            assert longest <= cap
+        else:
+            assert cap is None
     finally:
         manager.shutdown()
 
