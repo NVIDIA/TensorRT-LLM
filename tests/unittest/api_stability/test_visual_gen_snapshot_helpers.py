@@ -3,8 +3,10 @@
 """Mutation tests for the API guard, independent of product imports and GPUs."""
 
 import dataclasses
+import subprocess
 import sys
 from enum import Enum
+from pathlib import Path
 from types import ModuleType
 from typing import Annotated, Literal
 
@@ -17,6 +19,7 @@ from visual_gen_api_snapshot import (
     snapshot_class,
     snapshot_classes,
     snapshot_exports,
+    snapshot_root_exports,
     verify_source_module,
 )
 
@@ -246,6 +249,75 @@ def test_export_drift_and_provider_identity(tmp_path, monkeypatch) -> None:
     package.Api = object()
     with pytest.raises(AssertionError, match="differs from"):
         snapshot_exports(package)
+
+
+def test_ar_only_export_changes_leave_non_ar_snapshot_unchanged(tmp_path, monkeypatch) -> None:
+    root = ModuleType("tensorrt_llm")
+    package = ModuleType("tensorrt_llm.visual_gen")
+    provider = ModuleType("tensorrt_llm.visual_gen.args")
+    monkeypatch.setitem(sys.modules, provider.__name__, provider)
+    root.__all__ = package.__all__ = []
+    root._LAZY_ATTRS = {}
+    package._LAZY_ATTRS = {}
+    before = snapshot_exports(package)
+    before_root = snapshot_root_exports(root, package)
+
+    # The excluded providers need not be imported to snapshot this contract.
+    package.__all__ = ["NewSessionExport"]
+    package._LAZY_ATTRS["NewSessionExport"] = "tensorrt_llm.visual_gen.session"
+    root.__all__ = ["NewSessionExport"]
+    root._LAZY_ATTRS["NewSessionExport"] = (package.__name__, "NewSessionExport")
+    assert snapshot_exports(package) == before
+    assert snapshot_root_exports(root, package) == before_root
+
+    root.Args = package.Args = provider.Args = type("Args", (), {})
+    package.__all__.append("Args")
+    package._LAZY_ATTRS["Args"] = provider.__name__
+    root.__all__.append("Args")
+    root._LAZY_ATTRS["Args"] = (package.__name__, "Args")
+    _changed(before, snapshot_exports(package), tmp_path)
+    _changed(before_root, snapshot_root_exports(root, package), tmp_path)
+
+
+def test_non_ar_schema_cannot_reach_an_ar_only_class() -> None:
+    class SessionInputSpec(BaseModel):
+        __module__ = "tensorrt_llm._torch.visual_gen.pipeline"
+        __qualname__ = "SessionInputSpec"
+
+    class NonStreamingArgs(BaseModel):
+        __module__ = "tensorrt_llm.visual_gen.args"
+        session: SessionInputSpec | None = None
+
+    with pytest.raises(AssertionError, match="reaches session type .*SessionInputSpec"):
+        snapshot_classes([NonStreamingArgs])
+
+
+def test_callable_discriminator_metadata_is_stable_across_processes() -> None:
+    code = """
+from typing import Annotated, Optional, Union
+
+from pydantic import BaseModel, Discriminator, Tag
+from visual_gen_api_snapshot import render_snapshot, snapshot_class
+
+def recipe(value):
+    return type(value).__name__
+
+class Args(BaseModel):
+    algorithm: Optional[Annotated[Union[Annotated[int, Tag('int')],
+                                        Annotated[str, Tag('str')]], Discriminator(recipe)]] = None
+
+print(render_snapshot(snapshot_class(Args)), end='')
+"""
+    directory = Path(__file__).resolve().parent
+    first = subprocess.check_output(
+        [sys.executable, "-c", code], cwd=directory, text=True, timeout=30
+    )
+    second = subprocess.check_output(
+        [sys.executable, "-c", code], cwd=directory, text=True, timeout=30
+    )
+    assert first == second
+    assert "__main__.recipe" in first
+    assert first.index("tag: int") < first.index("tag: str")
 
 
 def test_unsupported_defaults_fail() -> None:

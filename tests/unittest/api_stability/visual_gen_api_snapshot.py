@@ -14,13 +14,24 @@ import importlib
 import inspect
 from pathlib import Path
 from types import ModuleType
-from typing import get_args
+from typing import Annotated, get_args, get_origin
 
 import yaml
-from pydantic import BaseModel
+from pydantic import AllowInfNan, BaseModel
+from pydantic.fields import FieldInfo
+from pydantic_core import PydanticUndefined
 
 REFERENCE_PATH = Path(__file__).parent / "references/visual_gen_api.yaml"
 _OWNED_PREFIXES = ("tensorrt_llm.visual_gen", "tensorrt_llm._torch.visual_gen")
+_AR_PROVIDERS = {
+    f"tensorrt_llm.visual_gen.{module}"
+    for module in ("session", "session_errors", "streaming", "streaming_args")
+}
+# These session types live beside shared diffusion schema types.
+_AR_PIPELINE_TYPES = {
+    f"tensorrt_llm._torch.visual_gen.pipeline.{name}"
+    for name in ("SessionCapabilities", "SessionInputSpec", "SessionStreamSpec")
+}
 _API_DUNDERS = {
     "__init__",
     "__await__",
@@ -45,13 +56,20 @@ def _factory_name(factory: object) -> str:
     return name
 
 
-def _annotation(annotation: object) -> str:
+def _annotation(annotation: object) -> str | dict:
     if annotation is inspect.Signature.empty:
         return "<unspecified>"
     if isinstance(annotation, str):
         return annotation
     if inspect.isclass(annotation):
         return _qualified(annotation)
+    origin = get_origin(annotation)
+    if origin is Annotated:
+        base, *metadata = get_args(annotation)
+        return {"annotated": _annotation(base), "metadata": [_metadata(item) for item in metadata]}
+    args = [_annotation(arg) for arg in get_args(annotation)]
+    if any(isinstance(arg, dict) for arg in args):
+        return {"origin": _annotation(origin), "args": args}
     return inspect.formatannotation(annotation)
 
 
@@ -93,6 +111,36 @@ def _default(default: object, factory: object, *, required: bool) -> dict:
 
 
 def _metadata(value: object) -> object:
+    if isinstance(value, FieldInfo):
+        # FieldInfo can appear inside a nested Annotated type without being
+        # flattened into the enclosing Pydantic field's metadata.
+        attributes = {
+            name: _value(getattr(value, name))
+            for name in (
+                "default",
+                "default_factory",
+                "alias",
+                "validation_alias",
+                "serialization_alias",
+                "discriminator",
+                "json_schema_extra",
+                "frozen",
+                "validate_default",
+            )
+            if getattr(value, name) is not PydanticUndefined
+            and (getattr(value, name) is not None or name == "default")
+        }
+        return {
+            "type": _qualified(type(value)),
+            "fields": attributes,
+            "metadata": [_metadata(item) for item in value.metadata],
+        }
+    # Pydantic has represented this constraint both generically and as a dataclass.
+    if isinstance(value, AllowInfNan) or (
+        type(value).__name__ == "_PydanticGeneralMetadata"
+        and vars(value).keys() == {"allow_inf_nan"}
+    ):
+        return {"type": "pydantic.AllowInfNan", "fields": {"allow_inf_nan": value.allow_inf_nan}}
     if dataclasses.is_dataclass(value):
         return _value(value)
     # Pydantic uses this metadata object for constraints such as pattern.
@@ -243,13 +291,16 @@ def snapshot_classes(roots: list[object]) -> dict:
     pending = list(roots)
     while pending:
         annotation = pending.pop()
-        pending.extend(get_args(annotation))
+        args = get_args(annotation)
+        pending.extend(args[:1] if get_origin(annotation) is Annotated else args)
         if isinstance(annotation, enum.Enum):
             pending.append(type(annotation))
             continue
         if not inspect.isclass(annotation) or not _owned(annotation):
             continue
         name = _qualified(annotation)
+        if annotation.__module__ in _AR_PROVIDERS or name in _AR_PIPELINE_TYPES:
+            raise AssertionError(f"Non-AR VisualGen API reaches session type {name}")
         if name in result:
             continue
         result[name] = snapshot_class(annotation)
@@ -262,18 +313,38 @@ def snapshot_classes(roots: list[object]) -> dict:
 
 
 def snapshot_exports(package: ModuleType) -> dict:
-    """Verify every lazy public export resolves to its declared provider."""
-    names = package.__all__
+    """Verify that non-AR public exports resolve to their declared providers."""
+    lazy_exports = {
+        name: provider
+        for name, provider in package._LAZY_ATTRS.items()
+        if provider not in _AR_PROVIDERS
+    }
+    names = [name for name in package.__all__ if package._LAZY_ATTRS.get(name) not in _AR_PROVIDERS]
     if len(names) != len(set(names)):
         raise AssertionError(f"Duplicate public exports in {package.__name__}")
     exports = {}
     for name in names:
-        provider = package._LAZY_ATTRS[name]
+        provider = lazy_exports[name]
         value = getattr(package, name)
         if value is not getattr(importlib.import_module(provider), name):
             raise AssertionError(f"{package.__name__}.{name} differs from {provider}.{name}")
         exports[name] = {"provider": provider, "annotation": _annotation(value)}
-    return {"exports": exports, "lazy_exports": dict(package._LAZY_ATTRS)}
+    return {"exports": exports, "lazy_exports": lazy_exports}
+
+
+def snapshot_root_exports(root: ModuleType, package: ModuleType) -> dict:
+    exports = {}
+    for name, (module, attribute) in root._LAZY_ATTRS.items():
+        if not module.startswith("tensorrt_llm.visual_gen"):
+            continue
+        if module in _AR_PROVIDERS or package._LAZY_ATTRS.get(attribute) in _AR_PROVIDERS:
+            continue
+        if name not in root.__all__:
+            raise AssertionError(f"Missing top-level __all__ entry: {name}")
+        if getattr(root, name) is not getattr(package, attribute):
+            raise AssertionError(f"Top-level VisualGen re-export differs: {name}")
+        exports[name] = {"module": module, "attribute": attribute}
+    return exports
 
 
 def verify_source_module(module: ModuleType, source_root: Path) -> None:
@@ -297,7 +368,7 @@ def collect_snapshot() -> dict:
     from tensorrt_llm.llmapi.utils import get_api_status
 
     result = snapshot_exports(visual_gen)
-    roots = [getattr(visual_gen, name) for name in visual_gen.__all__]
+    roots = [getattr(visual_gen, name) for name in result["exports"]]
     roots.extend([ExtraParamSchema, RefSlotSpec])
     result["classes"] = snapshot_classes(roots)
     source_root = Path(__file__).resolve().parents[3]
@@ -323,15 +394,7 @@ def collect_snapshot() -> dict:
             if isinstance(raw, property):
                 raw = raw.fget
             member["status"] = get_api_status(raw)
-    root_exports = {}
-    for name, (module, attribute) in tensorrt_llm._LAZY_ATTRS.items():
-        if module.startswith("tensorrt_llm.visual_gen"):
-            if name not in tensorrt_llm.__all__:
-                raise AssertionError(f"Missing top-level __all__ entry: {name}")
-            if getattr(tensorrt_llm, name) is not getattr(visual_gen, attribute):
-                raise AssertionError(f"Top-level VisualGen re-export differs: {name}")
-            root_exports[name] = {"module": module, "attribute": attribute}
-    result["root_exports"] = root_exports
+    result["root_exports"] = snapshot_root_exports(tensorrt_llm, visual_gen)
     return result
 
 

@@ -166,7 +166,7 @@ Key files:
 
 - **Pre-commit modifies files in-place** — if hooks fail, files are already modified. Re-stage (`git add`) and commit again.
 - **Protected APIs exist** — changes to LLM API signatures will fail `tests/unittest/api_stability` tests. Get code owner review.
-- **VisualGen Python API is snapshotted** — intentional contract changes require regenerating
+- **Non-streaming VisualGen Python API is snapshotted** — intentional contract changes require regenerating
   `tests/unittest/api_stability/references/visual_gen_api.yaml` with
   `python3 tests/unittest/api_stability/visual_gen_api_snapshot.py --write` in a matching build.
   Run the VisualGen API and snapshot-helper tests; review the reference diff and compatibility

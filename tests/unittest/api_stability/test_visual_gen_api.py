@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 
 import pytest
-from visual_gen_api_snapshot import check_reference, collect_snapshot, render_snapshot
+from visual_gen_api_snapshot import check_reference, collect_snapshot
 
 pytestmark = pytest.mark.cpu_only
 
@@ -17,22 +17,21 @@ def test_visual_gen_api_matches_reference() -> None:
     check_reference(collect_snapshot())
 
 
-def test_visual_gen_snapshot_is_deterministic() -> None:
-    assert render_snapshot(collect_snapshot()) == render_snapshot(collect_snapshot())
-
-
-def test_visual_gen_snapshot_does_not_start_runtime() -> None:
+def test_visual_gen_snapshot_is_stable_in_a_fresh_process(tmp_path: Path) -> None:
     code = """
 import multiprocessing
+import sys
+from pathlib import Path
+
 import torch
 from tensorrt_llm import VisualGen
-from visual_gen_api_snapshot import collect_snapshot
+from visual_gen_api_snapshot import collect_snapshot, render_snapshot
 
 def forbidden(*args, **kwargs):
     raise AssertionError("The API guard must not construct an engine")
 
 VisualGen.__new__ = staticmethod(forbidden)
-collect_snapshot()
+Path(sys.argv[1]).write_text(render_snapshot(collect_snapshot()))
 assert not torch.cuda.is_initialized()
 assert not torch.distributed.is_initialized()
 assert not multiprocessing.active_children()
@@ -42,7 +41,13 @@ assert not multiprocessing.active_children()
     if environment.get("PYTHONPATH"):
         paths.append(environment["PYTHONPATH"])
     environment["PYTHONPATH"] = os.pathsep.join(paths)
+    reference = tmp_path / "subprocess.yaml"
     result = subprocess.run(
-        [sys.executable, "-c", code], env=environment, capture_output=True, text=True, timeout=180
+        [sys.executable, "-c", code, str(reference)],
+        env=environment,
+        capture_output=True,
+        text=True,
+        timeout=180,
     )
     assert result.returncode == 0, result.stdout + result.stderr
+    check_reference(collect_snapshot(), reference)

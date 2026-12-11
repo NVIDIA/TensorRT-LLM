@@ -15,10 +15,12 @@ This guide focuses on the LLM API, which is the primary interface for most users
 
 The VisualGen Python contract has a separate live snapshot in
 `tests/unittest/api_stability/references/visual_gen_api.yaml`. It covers the
-`tensorrt_llm.visual_gen` exports, the top-level VisualGen re-exports, public
+non-streaming `tensorrt_llm.visual_gen` exports, their top-level re-exports, public
 methods and properties, Params, output dataclasses, and reachable VisualGen
 configuration types (including discriminated unions). Shared LLM types such as
 `QuantConfig` retain their existing LLM API references.
+The streaming and session contracts are reviewed separately. The compatibility
+label workflow still covers changes to the shared VisualGen package initializer.
 
 The snapshot records parameter order and kind, requiredness, annotations,
 defaults, named default factories, async behavior, field aliases, model config,
@@ -27,7 +29,9 @@ constructor parameters (including `InitVar`), decorator options, slots, and
 positional matching fields. It reads class definitions without
 constructing an engine, evaluating properties, or invoking default factories.
 Anonymous/local factories and unsupported default or constraint values fail
-explicitly and need a stable encoding. Annotation spelling changes can require a
+explicitly and need a stable encoding. Resolved `Annotated` types retain metadata
+and union order. Callable discriminators are recorded by qualified name.
+Annotation spelling changes can require a
 reference update even when the behavior is equivalent.
 
 After reviewing an intentional Python API change, regenerate and test using a
@@ -55,7 +59,7 @@ existing workflow. Changes to methods, output types, and aliases are exposed
 through the required snapshot diff. Keep prototype APIs in the non-committed
 reference; recording their current shape does not promote them to stable APIs.
 
-Snapshots do not classify compatibility automatically. Validator logic, default
+Snapshots do not classify compatibility automatically. Validator and serializer logic, default
 factory behavior, exceptions, generated tensor shapes, and per-pipeline
 `extra_param_specs` / `ref_slot_specs` values still need behavioral tests and
 human review. Public class constants and descriptors other than ordinary

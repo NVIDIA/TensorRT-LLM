@@ -182,7 +182,43 @@ classes:
         validation_alias: null
       quant_attention_config:
         alias: null
-        annotation: Optional[tensorrt_llm.visual_gen.args.QuantAttentionConfig]
+        annotation:
+          args:
+          - annotated:
+              args:
+              - annotated: tensorrt_llm.visual_gen.args.QuantAttentionConfig
+                metadata:
+                - fields:
+                    tag: default
+                  type: pydantic.types.Tag
+              - annotated: tensorrt_llm.visual_gen.args.SageQuantAttentionConfig
+                metadata:
+                - fields:
+                    tag: sage_attention
+                  type: pydantic.types.Tag
+              - annotated: tensorrt_llm.visual_gen.args.VCQuantAttentionConfig
+                metadata:
+                - fields:
+                    tag: vc_attention
+                  type: pydantic.types.Tag
+              - annotated: tensorrt_llm.visual_gen.args.DeCoQuantAttentionConfig
+                metadata:
+                - fields:
+                    tag: deco_attention
+                  type: pydantic.types.Tag
+              origin: Union
+            metadata:
+            - fields:
+                custom_error_context: null
+                custom_error_message: Unknown quant_attention_config algorithm. Expected
+                  'default', 'sage_attention', 'vc_attention' or 'deco_attention';
+                  omit it for a recipe given by its dtypes and V scale granularity.
+                custom_error_type: quant_attention_algorithm
+                discriminator:
+                  callable: tensorrt_llm.visual_gen.args._quant_attention_tag
+              type: pydantic.types.Discriminator
+          - builtins.NoneType
+          origin: Union
         default: null
         discriminator: null
         frozen: null
@@ -194,9 +230,18 @@ classes:
         validation_alias: null
       sparse_attention_config:
         alias: null
-        annotation: Optional[Annotated[Union[tensorrt_llm.visual_gen.sparse_attention.SkipSoftmaxAttentionConfig,
-          tensorrt_llm.visual_gen.sparse_attention.VideoSparseAttentionConfig, tensorrt_llm.visual_gen.sparse_attention.SolAttentionConfig],
-          FieldInfo(annotation=NoneType, required=True, discriminator='algorithm')]]
+        annotation:
+          args:
+          - annotated: Union[tensorrt_llm.visual_gen.sparse_attention.SkipSoftmaxAttentionConfig,
+              tensorrt_llm.visual_gen.sparse_attention.VideoSparseAttentionConfig,
+              tensorrt_llm.visual_gen.sparse_attention.SolAttentionConfig]
+            metadata:
+            - fields:
+                discriminator: algorithm
+              metadata: []
+              type: pydantic.fields.FieldInfo
+          - builtins.NoneType
+          origin: Union
         default: null
         discriminator: null
         frozen: null
@@ -225,6 +270,88 @@ classes:
         required: true
         serialization_alias: null
         status: null
+        validate_default: null
+        validation_alias: null
+    kind: pydantic
+    members: {}
+    status: null
+  tensorrt_llm.visual_gen.args.BaseQuantAttentionConfig:
+    bases:
+    - tensorrt_llm.llmapi.utils.StrictBaseModel
+    computed_fields: {}
+    config:
+      extra: forbid
+    fields:
+      algorithm:
+        alias: null
+        annotation: builtins.str
+        discriminator: null
+        frozen: null
+        metadata: []
+        required: true
+        serialization_alias: null
+        status: null
+        validate_default: null
+        validation_alias: null
+      ignore:
+        alias: null
+        annotation: List[str]
+        discriminator: null
+        factory: builtins.list
+        frozen: null
+        metadata: []
+        required: false
+        serialization_alias: null
+        status: prototype
+        validate_default: null
+        validation_alias: null
+      ignore_steps:
+        alias: null
+        annotation:
+          args:
+          - annotated: builtins.int
+            metadata:
+            - fields: {}
+              metadata:
+              - fields:
+                  strict: true
+                type: pydantic.types.Strict
+              - fields:
+                  ge: 0
+                type: annotated_types.Ge
+              type: pydantic.fields.FieldInfo
+          origin: builtins.list
+        discriminator: null
+        factory: builtins.list
+        frozen: null
+        metadata: []
+        required: false
+        serialization_alias: null
+        status: prototype
+        validate_default: null
+        validation_alias: null
+      qk_dtype:
+        alias: null
+        annotation: Literal['bf16', 'int8', 'fp8', 'mxfp8', 'nvfp4']
+        default: bf16
+        discriminator: null
+        frozen: null
+        metadata: []
+        required: false
+        serialization_alias: null
+        status: prototype
+        validate_default: null
+        validation_alias: null
+      v_dtype:
+        alias: null
+        annotation: Literal['fp8', 'mxfp8', 'nvfp4']
+        default: fp8
+        discriminator: null
+        frozen: null
+        metadata: []
+        required: false
+        serialization_alias: null
+        status: prototype
         validate_default: null
         validation_alias: null
     kind: pydantic
@@ -267,7 +394,7 @@ classes:
           type: annotated_types.Le
         - fields:
             allow_inf_nan: false
-          type: pydantic._internal._fields._general_metadata_cls.<locals>._PydanticGeneralMetadata
+          type: pydantic.AllowInfNan
         required: false
         serialization_alias: null
         status: prototype
@@ -589,6 +716,389 @@ classes:
     kind: pydantic
     members: {}
     status: null
+  tensorrt_llm.visual_gen.args.DeCoQuantAttentionConfig:
+    bases:
+    - tensorrt_llm.visual_gen.args.BaseQuantAttentionConfig
+    computed_fields: {}
+    config:
+      extra: forbid
+    fields:
+      algorithm:
+        alias: null
+        annotation: Literal['deco_attention']
+        default: deco_attention
+        discriminator: null
+        frozen: null
+        metadata: []
+        required: false
+        serialization_alias: null
+        status: prototype
+        validate_default: null
+        validation_alias: null
+      ignore:
+        alias: null
+        annotation: List[str]
+        discriminator: null
+        factory: builtins.list
+        frozen: null
+        metadata: []
+        required: false
+        serialization_alias: null
+        status: prototype
+        validate_default: null
+        validation_alias: null
+      ignore_steps:
+        alias: null
+        annotation:
+          args:
+          - annotated: builtins.int
+            metadata:
+            - fields: {}
+              metadata:
+              - fields:
+                  strict: true
+                type: pydantic.types.Strict
+              - fields:
+                  ge: 0
+                type: annotated_types.Ge
+              type: pydantic.fields.FieldInfo
+          origin: builtins.list
+        discriminator: null
+        factory: builtins.list
+        frozen: null
+        metadata: []
+        required: false
+        serialization_alias: null
+        status: prototype
+        validate_default: null
+        validation_alias: null
+      k_channels:
+        alias: null
+        annotation:
+          args:
+          - annotated: builtins.int
+            metadata:
+            - fields: {}
+              metadata:
+              - fields:
+                  strict: true
+                type: pydantic.types.Strict
+              - fields:
+                  ge: 0
+                type: annotated_types.Ge
+              - fields:
+                  multiple_of: 16
+                type: annotated_types.MultipleOf
+              type: pydantic.fields.FieldInfo
+          - builtins.NoneType
+          origin: Union
+        default: null
+        discriminator: null
+        frozen: null
+        metadata: []
+        required: false
+        serialization_alias: null
+        status: prototype
+        validate_default: null
+        validation_alias: null
+      k_sample_rate:
+        alias: null
+        annotation: builtins.float
+        default: 0.015625
+        discriminator: null
+        frozen: null
+        metadata:
+        - fields:
+            gt: 0.0
+          type: annotated_types.Gt
+        - fields:
+            le: 1.0
+          type: annotated_types.Le
+        - fields:
+            allow_inf_nan: false
+          type: pydantic.AllowInfNan
+        required: false
+        serialization_alias: null
+        status: prototype
+        validate_default: null
+        validation_alias: null
+      min_sample_rows:
+        alias: null
+        annotation: builtins.int
+        default: 1024
+        discriminator: null
+        frozen: null
+        metadata:
+        - fields:
+            strict: true
+          type: pydantic.types.Strict
+        - fields:
+            ge: 1
+          type: annotated_types.Ge
+        required: false
+        serialization_alias: null
+        status: prototype
+        validate_default: null
+        validation_alias: null
+      q_channels:
+        alias: null
+        annotation:
+          args:
+          - annotated: builtins.int
+            metadata:
+            - fields: {}
+              metadata:
+              - fields:
+                  strict: true
+                type: pydantic.types.Strict
+              - fields:
+                  ge: 0
+                type: annotated_types.Ge
+              - fields:
+                  multiple_of: 16
+                type: annotated_types.MultipleOf
+              type: pydantic.fields.FieldInfo
+          - builtins.NoneType
+          origin: Union
+        default: null
+        discriminator: null
+        frozen: null
+        metadata: []
+        required: false
+        serialization_alias: null
+        status: prototype
+        validate_default: null
+        validation_alias: null
+      q_sample_rate:
+        alias: null
+        annotation: builtins.float
+        default: 0.015625
+        discriminator: null
+        frozen: null
+        metadata:
+        - fields:
+            gt: 0.0
+          type: annotated_types.Gt
+        - fields:
+            le: 1.0
+          type: annotated_types.Le
+        - fields:
+            allow_inf_nan: false
+          type: pydantic.AllowInfNan
+        required: false
+        serialization_alias: null
+        status: prototype
+        validate_default: null
+        validation_alias: null
+      qk_dtype:
+        alias: null
+        annotation: Literal['nvfp4']
+        default: nvfp4
+        discriminator: null
+        frozen: null
+        metadata: []
+        required: false
+        serialization_alias: null
+        status: prototype
+        validate_default: null
+        validation_alias: null
+      v_dtype:
+        alias: null
+        annotation: Literal['fp8', 'nvfp4']
+        default: fp8
+        discriminator: null
+        frozen: null
+        metadata: []
+        required: false
+        serialization_alias: null
+        status: prototype
+        validate_default: null
+        validation_alias: null
+    kind: pydantic
+    members: {}
+    status: null
+  tensorrt_llm.visual_gen.args.LinearQuantConfig:
+    bases:
+    - tensorrt_llm.models.modeling_utils.QuantConfig
+    computed_fields: {}
+    config:
+      extra: forbid
+    fields:
+      clamp_val:
+        alias: null
+        annotation: Optional[List[float]]
+        default: null
+        discriminator: null
+        frozen: null
+        metadata: []
+        required: false
+        serialization_alias: null
+        status: null
+        validate_default: null
+        validation_alias: null
+      exclude_modules:
+        alias: null
+        annotation: Optional[List[str]]
+        default: null
+        discriminator: null
+        frozen: null
+        metadata: []
+        required: false
+        serialization_alias: null
+        status: null
+        validate_default: null
+        validation_alias: null
+      group_size:
+        alias: null
+        annotation: Optional[int]
+        default: 128
+        discriminator: null
+        frozen: null
+        metadata: []
+        required: false
+        serialization_alias: null
+        status: null
+        validate_default: null
+        validation_alias: null
+      has_zero_point:
+        alias: null
+        annotation: builtins.bool
+        default: false
+        discriminator: null
+        frozen: null
+        metadata: []
+        required: false
+        serialization_alias: null
+        status: null
+        validate_default: null
+        validation_alias: null
+      ignore_steps:
+        alias: null
+        annotation:
+          args:
+          - annotated: builtins.int
+            metadata:
+            - fields: {}
+              metadata:
+              - fields:
+                  strict: true
+                type: pydantic.types.Strict
+              - fields:
+                  ge: 0
+                type: annotated_types.Ge
+              type: pydantic.fields.FieldInfo
+          origin: builtins.list
+        discriminator: null
+        factory: builtins.list
+        frozen: null
+        metadata: []
+        required: false
+        serialization_alias: null
+        status: prototype
+        validate_default: null
+        validation_alias: null
+      kv_cache_quant_algo:
+        alias: null
+        annotation: Optional[tensorrt_llm.quantization.mode.QuantAlgo]
+        default: null
+        discriminator: null
+        frozen: null
+        metadata: []
+        required: false
+        serialization_alias: null
+        status: null
+        validate_default: null
+        validation_alias: null
+      mamba_ssm_cache_dtype:
+        alias: null
+        annotation: Optional[str]
+        default: null
+        discriminator: null
+        frozen: null
+        metadata: []
+        required: false
+        serialization_alias: null
+        status: null
+        validate_default: null
+        validation_alias: null
+      mamba_ssm_philox_rounds:
+        alias: null
+        annotation: builtins.int
+        default: 10
+        discriminator: null
+        frozen: null
+        metadata:
+        - fields:
+            ge: 1
+          type: annotated_types.Ge
+        required: false
+        serialization_alias: null
+        status: null
+        validate_default: null
+        validation_alias: null
+      mamba_ssm_stochastic_rounding:
+        alias: null
+        annotation: builtins.bool
+        default: false
+        discriminator: null
+        frozen: null
+        metadata: []
+        required: false
+        serialization_alias: null
+        status: null
+        validate_default: null
+        validation_alias: null
+      pre_quant_scale:
+        alias: null
+        annotation: builtins.bool
+        default: false
+        discriminator: null
+        frozen: null
+        metadata: []
+        required: false
+        serialization_alias: null
+        status: null
+        validate_default: null
+        validation_alias: null
+      quant_algo:
+        alias: null
+        annotation: Optional[tensorrt_llm.quantization.mode.QuantAlgo]
+        default: null
+        discriminator: null
+        frozen: null
+        metadata: []
+        required: false
+        serialization_alias: null
+        status: null
+        validate_default: null
+        validation_alias: null
+      smoothquant_val:
+        alias: null
+        annotation: builtins.float
+        default: 0.5
+        discriminator: null
+        frozen: null
+        metadata: []
+        required: false
+        serialization_alias: null
+        status: null
+        validate_default: null
+        validation_alias: null
+      use_meta_recipe:
+        alias: null
+        annotation: builtins.bool
+        default: false
+        discriminator: null
+        frozen: null
+        metadata: []
+        required: false
+        serialization_alias: null
+        status: null
+        validate_default: null
+        validation_alias: null
+    kind: pydantic
+    members: {}
+    status: null
   tensorrt_llm.visual_gen.args.ParallelConfig:
     bases:
     - tensorrt_llm.llmapi.utils.StrictBaseModel
@@ -610,9 +1120,25 @@ classes:
         validation_alias: null
       attn2d_size:
         alias: null
-        annotation: Tuple[Annotated[int, FieldInfo(annotation=NoneType, required=True,
-          metadata=[Ge(ge=1)])], Annotated[int, FieldInfo(annotation=NoneType, required=True,
-          metadata=[Ge(ge=1)])]]
+        annotation:
+          args:
+          - annotated: builtins.int
+            metadata:
+            - fields: {}
+              metadata:
+              - fields:
+                  ge: 1
+                type: annotated_types.Ge
+              type: pydantic.fields.FieldInfo
+          - annotated: builtins.int
+            metadata:
+            - fields: {}
+              metadata:
+              - fields:
+                  ge: 1
+                type: annotated_types.Ge
+              type: pydantic.fields.FieldInfo
+          origin: builtins.tuple
         default:
           tuple:
           - 1
@@ -818,36 +1344,55 @@ classes:
     status: null
   tensorrt_llm.visual_gen.args.QuantAttentionConfig:
     bases:
-    - tensorrt_llm.llmapi.utils.StrictBaseModel
+    - tensorrt_llm.visual_gen.args.BaseQuantAttentionConfig
     computed_fields: {}
     config:
       extra: forbid
     fields:
-      k_block_size:
+      algorithm:
         alias: null
-        annotation: builtins.int
-        default: 0
+        annotation: Literal['default']
+        default: default
         discriminator: null
         frozen: null
-        metadata:
-        - fields:
-            ge: 0
-          type: annotated_types.Ge
+        metadata: []
         required: false
         serialization_alias: null
         status: prototype
         validate_default: null
         validation_alias: null
-      q_block_size:
+      ignore:
         alias: null
-        annotation: builtins.int
-        default: 0
+        annotation: List[str]
         discriminator: null
+        factory: builtins.list
         frozen: null
-        metadata:
-        - fields:
-            ge: 0
-          type: annotated_types.Ge
+        metadata: []
+        required: false
+        serialization_alias: null
+        status: prototype
+        validate_default: null
+        validation_alias: null
+      ignore_steps:
+        alias: null
+        annotation:
+          args:
+          - annotated: builtins.int
+            metadata:
+            - fields: {}
+              metadata:
+              - fields:
+                  strict: true
+                type: pydantic.types.Strict
+              - fields:
+                  ge: 0
+                type: annotated_types.Ge
+              type: pydantic.fields.FieldInfo
+          origin: builtins.list
+        discriminator: null
+        factory: builtins.list
+        frozen: null
+        metadata: []
         required: false
         serialization_alias: null
         status: prototype
@@ -855,50 +1400,11 @@ classes:
         validation_alias: null
       qk_dtype:
         alias: null
-        annotation: Literal['bf16', 'int8', 'fp8', 'mxfp8', 'nvfp4']
+        annotation: Literal['bf16', 'fp8', 'mxfp8', 'nvfp4']
         default: bf16
         discriminator: null
         frozen: null
         metadata: []
-        required: false
-        serialization_alias: null
-        status: prototype
-        validate_default: null
-        validation_alias: null
-      smooth_k:
-        alias: null
-        annotation: builtins.bool
-        default: false
-        discriminator: null
-        frozen: null
-        metadata: []
-        required: false
-        serialization_alias: null
-        status: prototype
-        validate_default: null
-        validation_alias: null
-      smooth_v:
-        alias: null
-        annotation: builtins.bool
-        default: false
-        discriminator: null
-        frozen: null
-        metadata: []
-        required: false
-        serialization_alias: null
-        status: prototype
-        validate_default: null
-        validation_alias: null
-      v_block_size:
-        alias: null
-        annotation: builtins.int
-        default: 0
-        discriminator: null
-        frozen: null
-        metadata:
-        - fields:
-            ge: 0
-          type: annotated_types.Ge
         required: false
         serialization_alias: null
         status: prototype
@@ -916,31 +1422,13 @@ classes:
         status: prototype
         validate_default: null
         validation_alias: null
-      vc_attention:
+      v_scale_granularity:
         alias: null
-        annotation: builtins.bool
-        default: false
+        annotation: Literal['per_tensor', 'per_channel']
+        default: per_tensor
         discriminator: null
         frozen: null
         metadata: []
-        required: false
-        serialization_alias: null
-        status: prototype
-        validate_default: null
-        validation_alias: null
-      vc_repair_budget:
-        alias: null
-        annotation: builtins.float
-        default: 0.0
-        discriminator: null
-        frozen: null
-        metadata:
-        - fields:
-            ge: 0.0
-          type: annotated_types.Ge
-        - fields:
-            lt: 1.0
-          type: annotated_types.Lt
         required: false
         serialization_alias: null
         status: prototype
@@ -1033,6 +1521,143 @@ classes:
         annotation: List[str]
         discriminator: null
         factory: builtins.list
+        frozen: null
+        metadata: []
+        required: false
+        serialization_alias: null
+        status: prototype
+        validate_default: null
+        validation_alias: null
+    kind: pydantic
+    members: {}
+    status: null
+  tensorrt_llm.visual_gen.args.SageQuantAttentionConfig:
+    bases:
+    - tensorrt_llm.visual_gen.args.BaseQuantAttentionConfig
+    computed_fields: {}
+    config:
+      extra: forbid
+    fields:
+      algorithm:
+        alias: null
+        annotation: Literal['sage_attention']
+        default: sage_attention
+        discriminator: null
+        frozen: null
+        metadata: []
+        required: false
+        serialization_alias: null
+        status: prototype
+        validate_default: null
+        validation_alias: null
+      ignore:
+        alias: null
+        annotation: List[str]
+        discriminator: null
+        factory: builtins.list
+        frozen: null
+        metadata: []
+        required: false
+        serialization_alias: null
+        status: prototype
+        validate_default: null
+        validation_alias: null
+      ignore_steps:
+        alias: null
+        annotation:
+          args:
+          - annotated: builtins.int
+            metadata:
+            - fields: {}
+              metadata:
+              - fields:
+                  strict: true
+                type: pydantic.types.Strict
+              - fields:
+                  ge: 0
+                type: annotated_types.Ge
+              type: pydantic.fields.FieldInfo
+          origin: builtins.list
+        discriminator: null
+        factory: builtins.list
+        frozen: null
+        metadata: []
+        required: false
+        serialization_alias: null
+        status: prototype
+        validate_default: null
+        validation_alias: null
+      k_block_size:
+        alias: null
+        annotation: Optional[int]
+        default: null
+        discriminator: null
+        frozen: null
+        metadata:
+        - fields:
+            ge: 1
+          type: annotated_types.Ge
+        required: false
+        serialization_alias: null
+        status: prototype
+        validate_default: null
+        validation_alias: null
+      q_block_size:
+        alias: null
+        annotation: Optional[int]
+        default: null
+        discriminator: null
+        frozen: null
+        metadata:
+        - fields:
+            ge: 1
+          type: annotated_types.Ge
+        required: false
+        serialization_alias: null
+        status: prototype
+        validate_default: null
+        validation_alias: null
+      qk_dtype:
+        alias: null
+        annotation: Optional[Literal['int8', 'fp8']]
+        default: null
+        discriminator: null
+        frozen: null
+        metadata: []
+        required: false
+        serialization_alias: null
+        status: prototype
+        validate_default: null
+        validation_alias: null
+      smooth_k:
+        alias: null
+        annotation: builtins.bool
+        default: false
+        discriminator: null
+        frozen: null
+        metadata: []
+        required: false
+        serialization_alias: null
+        status: prototype
+        validate_default: null
+        validation_alias: null
+      smooth_v:
+        alias: null
+        annotation: builtins.bool
+        default: false
+        discriminator: null
+        frozen: null
+        metadata: []
+        required: false
+        serialization_alias: null
+        status: prototype
+        validate_default: null
+        validation_alias: null
+      v_dtype:
+        alias: null
+        annotation: Literal['fp8']
+        default: fp8
+        discriminator: null
         frozen: null
         metadata: []
         required: false
@@ -1274,6 +1899,107 @@ classes:
     kind: pydantic
     members: {}
     status: null
+  tensorrt_llm.visual_gen.args.VCQuantAttentionConfig:
+    bases:
+    - tensorrt_llm.visual_gen.args.BaseQuantAttentionConfig
+    computed_fields: {}
+    config:
+      extra: forbid
+    fields:
+      algorithm:
+        alias: null
+        annotation: Literal['vc_attention']
+        default: vc_attention
+        discriminator: null
+        frozen: null
+        metadata: []
+        required: false
+        serialization_alias: null
+        status: prototype
+        validate_default: null
+        validation_alias: null
+      ignore:
+        alias: null
+        annotation: List[str]
+        discriminator: null
+        factory: builtins.list
+        frozen: null
+        metadata: []
+        required: false
+        serialization_alias: null
+        status: prototype
+        validate_default: null
+        validation_alias: null
+      ignore_steps:
+        alias: null
+        annotation:
+          args:
+          - annotated: builtins.int
+            metadata:
+            - fields: {}
+              metadata:
+              - fields:
+                  strict: true
+                type: pydantic.types.Strict
+              - fields:
+                  ge: 0
+                type: annotated_types.Ge
+              type: pydantic.fields.FieldInfo
+          origin: builtins.list
+        discriminator: null
+        factory: builtins.list
+        frozen: null
+        metadata: []
+        required: false
+        serialization_alias: null
+        status: prototype
+        validate_default: null
+        validation_alias: null
+      qk_dtype:
+        alias: null
+        annotation: Literal['bf16', 'fp8']
+        default: bf16
+        discriminator: null
+        frozen: null
+        metadata: []
+        required: false
+        serialization_alias: null
+        status: prototype
+        validate_default: null
+        validation_alias: null
+      repair_budget:
+        alias: null
+        annotation: builtins.float
+        default: 0.0
+        discriminator: null
+        frozen: null
+        metadata:
+        - fields:
+            ge: 0.0
+          type: annotated_types.Ge
+        - fields:
+            lt: 1.0
+          type: annotated_types.Lt
+        required: false
+        serialization_alias: null
+        status: prototype
+        validate_default: null
+        validation_alias: null
+      v_dtype:
+        alias: null
+        annotation: Literal['fp8']
+        default: fp8
+        discriminator: null
+        frozen: null
+        metadata: []
+        required: false
+        serialization_alias: null
+        status: prototype
+        validate_default: null
+        validation_alias: null
+    kind: pydantic
+    members: {}
+    status: null
   tensorrt_llm.visual_gen.args.VisualGenArgs:
     bases:
     - tensorrt_llm.llmapi.utils.StrictBaseModel
@@ -1307,9 +2033,17 @@ classes:
         validation_alias: null
       cache_config:
         alias: null
-        annotation: Optional[Annotated[Union[tensorrt_llm.visual_gen.args.TeaCacheConfig,
-          tensorrt_llm.visual_gen.args.CacheDiTConfig, tensorrt_llm.visual_gen.args.SeaCacheConfig],
-          FieldInfo(annotation=NoneType, required=True, discriminator='cache_backend')]]
+        annotation:
+          args:
+          - annotated: Union[tensorrt_llm.visual_gen.args.TeaCacheConfig, tensorrt_llm.visual_gen.args.CacheDiTConfig,
+              tensorrt_llm.visual_gen.args.SeaCacheConfig]
+            metadata:
+            - fields:
+                discriminator: cache_backend
+              metadata: []
+              type: pydantic.fields.FieldInfo
+          - builtins.NoneType
+          origin: Union
         default: null
         discriminator: null
         frozen: null
@@ -1405,8 +2139,8 @@ classes:
         validation_alias: null
       quant_config:
         alias: null
-        annotation: Union[tensorrt_llm.models.modeling_utils.QuantConfig, Dict[str,
-          Any]]
+        annotation: Union[tensorrt_llm.models.modeling_utils.QuantConfig, tensorrt_llm.visual_gen.args.LinearQuantConfig,
+          Dict[str, Any]]
         discriminator: null
         factory: tensorrt_llm.models.modeling_utils.QuantConfig
         frozen: null
@@ -2307,7 +3041,7 @@ classes:
         metadata:
         - fields:
             allow_inf_nan: false
-          type: pydantic._internal._fields._general_metadata_cls.<locals>._PydanticGeneralMetadata
+          type: pydantic.AllowInfNan
         required: false
         serialization_alias: null
         status: null
@@ -2558,6 +3292,22 @@ classes:
           required: false
         returns: tensorrt_llm.visual_gen.visual_gen.VisualGenResult
         status: prototype
+      get_memory_report:
+        async: false
+        async_generator: false
+        binding: instance
+        parameters:
+        - annotation: <unspecified>
+          kind: POSITIONAL_OR_KEYWORD
+          name: self
+          required: true
+        - annotation: builtins.float
+          default: 30.0
+          kind: POSITIONAL_OR_KEYWORD
+          name: timeout
+          required: false
+        returns: List[Dict[str, Any]]
+        status: prototype
       get_stats_async:
         async: false
         async_generator: true
@@ -2732,9 +3482,14 @@ exports:
     annotation: tensorrt_llm.visual_gen.args.BatchingConfig
     provider: tensorrt_llm.visual_gen.args
   CacheConfig:
-    annotation: Annotated[Union[tensorrt_llm.visual_gen.args.TeaCacheConfig, tensorrt_llm.visual_gen.args.CacheDiTConfig,
-      tensorrt_llm.visual_gen.args.SeaCacheConfig], FieldInfo(annotation=NoneType,
-      required=True, discriminator='cache_backend')]
+    annotation:
+      annotated: Union[tensorrt_llm.visual_gen.args.TeaCacheConfig, tensorrt_llm.visual_gen.args.CacheDiTConfig,
+        tensorrt_llm.visual_gen.args.SeaCacheConfig]
+      metadata:
+      - fields:
+          discriminator: cache_backend
+        metadata: []
+        type: pydantic.fields.FieldInfo
     provider: tensorrt_llm.visual_gen.args
   CacheDiTConfig:
     annotation: tensorrt_llm.visual_gen.args.CacheDiTConfig
@@ -2748,9 +3503,15 @@ exports:
   CudaGraphConfig:
     annotation: tensorrt_llm.visual_gen.args.CudaGraphConfig
     provider: tensorrt_llm.visual_gen.args
+  DeCoQuantAttentionConfig:
+    annotation: tensorrt_llm.visual_gen.args.DeCoQuantAttentionConfig
+    provider: tensorrt_llm.visual_gen.args
   ExtraParamSchema:
     annotation: tensorrt_llm._torch.visual_gen.pipeline.ExtraParamSchema
     provider: tensorrt_llm.visual_gen.visual_gen
+  LinearQuantConfig:
+    annotation: tensorrt_llm.visual_gen.args.LinearQuantConfig
+    provider: tensorrt_llm.visual_gen.args
   MediaRef:
     annotation: tensorrt_llm.visual_gen.params.MediaRef
     provider: tensorrt_llm.visual_gen.params
@@ -2766,6 +3527,9 @@ exports:
   RuntimeLoRAConfig:
     annotation: tensorrt_llm.visual_gen.args.RuntimeLoRAConfig
     provider: tensorrt_llm.visual_gen.args
+  SageQuantAttentionConfig:
+    annotation: tensorrt_llm.visual_gen.args.SageQuantAttentionConfig
+    provider: tensorrt_llm.visual_gen.args
   SeaCacheConfig:
     annotation: tensorrt_llm.visual_gen.args.SeaCacheConfig
     provider: tensorrt_llm.visual_gen.args
@@ -2776,9 +3540,14 @@ exports:
     annotation: tensorrt_llm.visual_gen.sparse_attention.SolAttentionConfig
     provider: tensorrt_llm.visual_gen.args
   SparseAttentionConfig:
-    annotation: Annotated[Union[tensorrt_llm.visual_gen.sparse_attention.SkipSoftmaxAttentionConfig,
-      tensorrt_llm.visual_gen.sparse_attention.VideoSparseAttentionConfig, tensorrt_llm.visual_gen.sparse_attention.SolAttentionConfig],
-      FieldInfo(annotation=NoneType, required=True, discriminator='algorithm')]
+    annotation:
+      annotated: Union[tensorrt_llm.visual_gen.sparse_attention.SkipSoftmaxAttentionConfig,
+        tensorrt_llm.visual_gen.sparse_attention.VideoSparseAttentionConfig, tensorrt_llm.visual_gen.sparse_attention.SolAttentionConfig]
+      metadata:
+      - fields:
+          discriminator: algorithm
+        metadata: []
+        type: pydantic.fields.FieldInfo
     provider: tensorrt_llm.visual_gen.args
   TeaCacheConfig:
     annotation: tensorrt_llm.visual_gen.args.TeaCacheConfig
@@ -2788,6 +3557,9 @@ exports:
     provider: tensorrt_llm.visual_gen.args
   VAEConfig:
     annotation: tensorrt_llm.visual_gen.args.VAEConfig
+    provider: tensorrt_llm.visual_gen.args
+  VCQuantAttentionConfig:
+    annotation: tensorrt_llm.visual_gen.args.VCQuantAttentionConfig
     provider: tensorrt_llm.visual_gen.args
   VideoSparseAttentionConfig:
     annotation: tensorrt_llm.visual_gen.sparse_attention.VideoSparseAttentionConfig
@@ -2818,12 +3590,15 @@ lazy_exports:
   CompilationConfig: tensorrt_llm.visual_gen.args
   CpuOffloadConfig: tensorrt_llm.visual_gen.args
   CudaGraphConfig: tensorrt_llm.visual_gen.args
+  DeCoQuantAttentionConfig: tensorrt_llm.visual_gen.args
   ExtraParamSchema: tensorrt_llm.visual_gen.visual_gen
+  LinearQuantConfig: tensorrt_llm.visual_gen.args
   MediaRef: tensorrt_llm.visual_gen.params
   ParallelConfig: tensorrt_llm.visual_gen.args
   QuantAttentionConfig: tensorrt_llm.visual_gen.args
   QuantConfig: tensorrt_llm.models.modeling_utils
   RuntimeLoRAConfig: tensorrt_llm.visual_gen.args
+  SageQuantAttentionConfig: tensorrt_llm.visual_gen.args
   SeaCacheConfig: tensorrt_llm.visual_gen.args
   SkipSoftmaxAttentionConfig: tensorrt_llm.visual_gen.args
   SolAttentionConfig: tensorrt_llm.visual_gen.args
@@ -2831,6 +3606,7 @@ lazy_exports:
   TeaCacheConfig: tensorrt_llm.visual_gen.args
   TorchCompileConfig: tensorrt_llm.visual_gen.args
   VAEConfig: tensorrt_llm.visual_gen.args
+  VCQuantAttentionConfig: tensorrt_llm.visual_gen.args
   VideoSparseAttentionConfig: tensorrt_llm.visual_gen.args
   VisualGen: tensorrt_llm.visual_gen.visual_gen
   VisualGenArgs: tensorrt_llm.visual_gen.args
