@@ -946,13 +946,13 @@ private:
         int const numHeads = options.mNumHeadsQPerKv;
         TLLM_CHECK_WITH_INFO(numHeads > 0, "The MLA Q heads per KV head must be positive.");
         // Power-of-two groups of at least eight heads already have legal Q tiles.
-        if (numHeads >= 64 || (numHeads >= 8 && (numHeads & (numHeads - 1)) == 0))
+        if (numHeads >= 8 && (numHeads & (numHeads - 1)) == 0)
         {
             return;
         }
         bool const isSparse = isTokenSparse(options.mSparseType);
         // These selections already contain the whole head group in a legal Q8/Q16/Q64 tile.
-        if ((!isSparse && numHeads <= 16) || (isSparse && numHeads > 32))
+        if ((!isSparse && numHeads <= 16) || (isSparse && numHeads > 32 && numHeads < 64))
         {
             return;
         }
@@ -963,9 +963,27 @@ private:
         }
 
         int paddedTileSizeQ = 8;
-        while (paddedTileSizeQ < numHeads)
+        if (numHeads > 64)
         {
-            paddedTileSizeQ *= 2;
+            // A head group larger than one Q tile is split over several CTAs, which needs a
+            // tile that divides the head count. The default sparse selection is a Q64 tile, so
+            // groups that are not a multiple of 64 (e.g. 96 heads under attention DP)
+            // use their largest power-of-two divisor instead: three CTAs of 32 heads for 96.
+            // Dense MLA keeps its own selection.
+            if (!isSparse || numHeads % 64 == 0)
+            {
+                return;
+            }
+            paddedTileSizeQ = numHeads & -numHeads;
+            TLLM_CHECK_WITH_INFO(
+                paddedTileSizeQ >= 8, "Sparse MLA needs the Q heads per KV head (%d) to be a multiple of 8.", numHeads);
+        }
+        else
+        {
+            while (paddedTileSizeQ < numHeads)
+            {
+                paddedTileSizeQ *= 2;
+            }
         }
         bool const useSwapsMmaAb = paddedTileSizeQ <= 32;
         options.mFmhaKernelType

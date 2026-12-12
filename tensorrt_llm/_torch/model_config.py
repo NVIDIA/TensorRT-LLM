@@ -2041,7 +2041,8 @@ class ModelConfig(Generic[TConfig]):
                 # 1024) whenever the user did not set it. Mirror the window_size
                 # handling below and consult model_fields_set. (index_n_heads /
                 # index_head_dim stay on `or` since their defaults are None.)
-                if 'index_topk' in sparse_attention_config.model_fields_set:
+                if ('index_topk' in sparse_attention_config.model_fields_set
+                        and sparse_attention_config.index_topk is not None):
                     index_topk = sparse_attention_config.index_topk
                 else:
                     index_topk = pretrained_config.index_topk
@@ -2117,24 +2118,34 @@ class ModelConfig(Generic[TConfig]):
                 # derive its hash multipliers) has no other way to find it.
                 if not getattr(pretrained_config, '_name_or_path', None):
                     pretrained_config._name_or_path = str(checkpoint_dir)
-                if pretrained_config.architectures[0] in [
-                        "DeepseekV32ForCausalLM", "GlmMoeDsaForCausalLM",
-                        "MistralLarge4ForCausalLM"
-                ]:
+                dsa_config = getattr(pretrained_config, "dsa_indexer_config",
+                                     None)
+                is_named_dsa_arch = pretrained_config.architectures[0] in (
+                    "DeepseekV32ForCausalLM", "GlmMoeDsaForCausalLM",
+                    "MistralLarge4ForCausalLM")
+                if is_named_dsa_arch:
+                    dsa_config = pretrained_config
+                if dsa_config is not None:
                     sparse_attention_config = kwargs.get(
                         'sparse_attention_config')
                     indexer_rope_interleave = getattr(
-                        pretrained_config, 'indexer_rope_interleave', False)
+                        dsa_config, 'indexer_rope_interleave', False)
+                    if (sparse_attention_config and not is_named_dsa_arch
+                            and 'indexer_rope_interleave'
+                            in sparse_attention_config.model_fields_set):
+                        indexer_rope_interleave = sparse_attention_config.indexer_rope_interleave
                     if sparse_attention_config:
-                        index_n_heads = sparse_attention_config.index_n_heads or pretrained_config.index_n_heads
-                        index_head_dim = sparse_attention_config.index_head_dim or pretrained_config.index_head_dim
+                        index_n_heads = sparse_attention_config.index_n_heads or dsa_config.index_n_heads
+                        index_head_dim = sparse_attention_config.index_head_dim or dsa_config.index_head_dim
                         # Explicit-set check (see V4 path above): only honor a
                         # user-provided index_topk; otherwise take the
                         # checkpoint value rather than a truthy subclass default.
-                        if 'index_topk' in sparse_attention_config.model_fields_set:
+                        if ('index_topk'
+                                in sparse_attention_config.model_fields_set and
+                                sparse_attention_config.index_topk is not None):
                             index_topk = sparse_attention_config.index_topk
                         else:
-                            index_topk = pretrained_config.index_topk
+                            index_topk = dsa_config.index_topk
                         indexer_max_chunk_size = sparse_attention_config.indexer_max_chunk_size
                         skip_indexer_for_short_seqs = sparse_attention_config.skip_indexer_for_short_seqs
                         use_cute_dsl_topk = sparse_attention_config.use_cute_dsl_topk
@@ -2153,9 +2164,9 @@ class ModelConfig(Generic[TConfig]):
                             sparse_attention_config.kv_cache_offload_config,
                         }
                     else:
-                        index_n_heads = pretrained_config.index_n_heads
-                        index_head_dim = pretrained_config.index_head_dim
-                        index_topk = pretrained_config.index_topk
+                        index_n_heads = dsa_config.index_n_heads
+                        index_head_dim = dsa_config.index_head_dim
+                        index_topk = dsa_config.index_topk
                         indexer_max_chunk_size = None
                         skip_indexer_for_short_seqs = True
                         use_cute_dsl_topk = False
