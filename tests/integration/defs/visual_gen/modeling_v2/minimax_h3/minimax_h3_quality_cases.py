@@ -134,7 +134,11 @@ def _generate_diffusers_reference(
         local_files_only=True,
     )
     pipeline.load_components(
-        dtype={"default": torch.bfloat16, "vae": torch.float32, "audio_vae": torch.float32}
+        dtype={
+            "default": torch.bfloat16,
+            "vae": torch.float32,
+            "audio_vae": torch.float32,
+        }
         if references
         else torch.bfloat16,
         pretrained_model_name_or_path=checkpoint_path,
@@ -563,7 +567,10 @@ def check_text_encoder_tp_lpips(tmp_path, monkeypatch, world_size):
     for encoder_tp in (1, 2):
         args = VisualGenArgs(
             model=checkpoint,
-            parallel_config={"ulysses_size": world_size, "text_encoder_tp_size": encoder_tp},
+            parallel_config={
+                "ulysses_size": world_size,
+                "text_encoder_tp_size": encoder_tp,
+            },
             attention_config={"backend": "VANILLA"},
             torch_compile_config={"enable": False},
             cuda_graph_config={"enable": False},
@@ -575,7 +582,11 @@ def check_text_encoder_tp_lpips(tmp_path, monkeypatch, world_size):
             output = engine.generate(
                 inputs="A woman smiles and waves in a sunlit park, with birds chirping.",
                 params=VisualGenParams(
-                    height=128, width=128, num_frames=124, num_inference_steps=4, seed=42
+                    height=128,
+                    width=128,
+                    num_frames=124,
+                    num_inference_steps=4,
+                    seed=42,
                 ),
             )
             video = torch.as_tensor(output.video).cpu()
@@ -606,9 +617,13 @@ def check_ulysses_parallel_vae_lpips(tmp_path, ulysses_size, vae_size, backend):
     if torch.cuda.device_count() < ulysses_size:
         pytest.skip(f"Requires {ulysses_size} CUDA GPUs")
     prompt = "A woman smiles and waves in a sunlit park, with birds chirping."
-    configurations = [(1, 1, None), (ulysses_size, 1, None), (ulysses_size, vae_size, None)]
+    configurations = [
+        (1, 1, None),
+        (ulysses_size, 1, None),
+        (ulysses_size, vae_size, None),
+    ]
     if (ulysses_size, vae_size, backend) == (2, 2, "VANILLA"):
-        configurations.append((ulysses_size, vae_size, "1,rest"))
+        configurations.append((ulysses_size, vae_size, "14,14"))
     videos, audios = [], []
     for size, decode_size, head_plan in configurations:
         parallel_config: dict[str, int | str] = {
@@ -625,9 +640,7 @@ def check_ulysses_parallel_vae_lpips(tmp_path, ulysses_size, vae_size, backend):
             cuda_graph_config={"enable": False},
             compilation_config={"skip_warmup": True},
         )
-        ce_marker_dir = (
-            tmp_path / "h3_ce_worker_markers" if head_plan is not None else None
-        )
+        ce_marker_dir = tmp_path / "h3_ce_worker_markers" if head_plan is not None else None
         engine = load_default_h3_visual_gen(args, ce_marker_dir=ce_marker_dir)
         try:
             assert engine.default_params.num_inference_steps == 50

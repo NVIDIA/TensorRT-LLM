@@ -52,6 +52,13 @@ _HEAD_GROUP_KWARGS = {
     "token_tags",
 }
 _CE_QUERY_TILE_ROWS = 256
+# On measured B300 H3 Q/K/V, BF16 SDPA groups below four change reduction kernels
+# and rounding. Apply the conservative floor to grouped Vanilla calls.
+_SDPA_MIN_GROUP_HEADS = 4
+
+
+def _min_group_heads(inner: Any) -> int:
+    return _SDPA_MIN_GROUP_HEADS if type(inner) is H3VanillaAttention else 1
 
 
 class H3UlyssesStreamPool:
@@ -111,6 +118,7 @@ class H3UlyssesAttention:
         self.ce_exchange = ce_exchange
         self._ce_warmed_shapes: set[tuple[torch.Size, bool]] = set()
         self.head_plan = head_plan
+        self._min_group_heads = _min_group_heads(inner)
         self.size = dist.get_world_size(group)
         self.inner_heads_first: bool = inner.heads_first
         self._runtime = runtime
@@ -178,7 +186,10 @@ class H3UlyssesAttention:
         ):
             self._ce_unavailable("the key-padding mask is ineligible")
             return None
-        if q.shape[2:] != (self.size * self.inner.num_heads, self.inner.head_dim) or any(
+        if q.shape[2:] != (
+            self.size * self.inner.num_heads,
+            self.inner.head_dim,
+        ) or any(
             key not in _HEAD_GROUP_KWARGS and value is not None for key, value in kwargs.items()
         ):
             self._ce_unavailable("this H3 attention call is ineligible")
@@ -193,6 +204,7 @@ class H3UlyssesAttention:
             exchange.sm_count,
             self.head_plan,
             query_tile_rows=_CE_QUERY_TILE_ROWS,
+            min_group_heads=self._min_group_heads,
         )
         if self.head_plan == "auto" and len(groups) == 1:
             self._ce_unavailable("the planner selected one head group")
@@ -350,7 +362,9 @@ def wrap_parallel_attention(
         else:
             reason = None
         if reason is None and plan != "auto":
-            resolve_ulysses_head_plan(plan, inner.num_heads)
+            resolve_ulysses_head_plan(
+                plan, inner.num_heads, min_group_heads=_min_group_heads(inner)
+            )
         if reason is not None:
             log_ulysses_ce_fallback(plan, group, reason)
         elif config.torch_compile.enable and config.torch_compile.enable_fullgraph:
@@ -364,7 +378,9 @@ def wrap_parallel_attention(
             if context is not None:
                 ce_exchange = context.get_exchange(group, plan)
             elif plan != "auto":
-                raise RuntimeError("An explicit Ulysses CE head plan requires a pipeline CE context")
+                raise RuntimeError(
+                    "An explicit Ulysses CE head plan requires a pipeline CE context"
+                )
             else:
                 log_ulysses_ce_fallback(plan, group, "the pipeline CE context is unavailable")
     return H3UlyssesAttention(

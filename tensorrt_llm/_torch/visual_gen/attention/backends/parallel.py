@@ -62,6 +62,9 @@ _REPLICATED_KV_KWARGS = (
     "global_generated_seq_len",
 )
 _CE_QUERY_TILE_ROWS = 256
+# On measured B300 H3 Q/K/V, BF16 SDPA groups below four change reduction kernels
+# and rounding. Apply the conservative floor to grouped Vanilla calls.
+_SDPA_MIN_GROUP_HEADS = 4
 
 
 class _UlyssesCEContext(Protocol):
@@ -437,13 +440,20 @@ class UlyssesAttention(AttentionBackend):
         self.sharded_num_heads = inner_backend.num_heads
         self.sharded_num_kv_heads = getattr(inner_backend, "num_kv_heads", self.sharded_num_heads)
         self._head_group_backend_supported = self._supports_head_group_backend()
+        self._min_group_heads = (
+            _SDPA_MIN_GROUP_HEADS if type(inner_backend) is VanillaAttention else 1
+        )
         if async_ulysses and ulysses_head_plan is not None:
             raise ValueError("ulysses_head_plan requires async_ulysses=false")
         self._ce_exchange: HeadChunkedUlysses | None = None
         self._ce_warmed_shapes: set[tuple[torch.Size, bool]] = set()
         if ulysses_head_plan is not None:
             if self._head_group_backend_supported and ulysses_head_plan != "auto":
-                resolve_ulysses_head_plan(ulysses_head_plan, self.sharded_num_heads)
+                resolve_ulysses_head_plan(
+                    ulysses_head_plan,
+                    self.sharded_num_heads,
+                    min_group_heads=self._min_group_heads,
+                )
             if not self._head_group_backend_supported:
                 log_ulysses_ce_fallback(
                     ulysses_head_plan,
@@ -457,7 +467,9 @@ class UlyssesAttention(AttentionBackend):
                         "torch.compile fullgraph"
                     )
                 log_ulysses_ce_fallback(
-                    ulysses_head_plan, process_group, "torch.compile fullgraph is enabled"
+                    ulysses_head_plan,
+                    process_group,
+                    "torch.compile fullgraph is enabled",
                 )
             elif ulysses_ce_context is None:
                 if ulysses_head_plan != "auto":
@@ -465,7 +477,9 @@ class UlyssesAttention(AttentionBackend):
                         "An explicit Ulysses CE head plan requires a pipeline CE context"
                     )
                 log_ulysses_ce_fallback(
-                    ulysses_head_plan, process_group, "the pipeline CE context is unavailable"
+                    ulysses_head_plan,
+                    process_group,
+                    "the pipeline CE context is unavailable",
                 )
             else:
                 self._ce_exchange = ulysses_ce_context.get_exchange(
@@ -626,6 +640,7 @@ class UlyssesAttention(AttentionBackend):
             exchange.sm_count,
             exchange.plan,
             query_tile_rows=_CE_QUERY_TILE_ROWS,
+            min_group_heads=self._min_group_heads,
         )
         if exchange.plan == "auto" and len(groups) == 1:
             self._ce_unavailable("the planner selected one head group")
@@ -692,7 +707,14 @@ class UlyssesAttention(AttentionBackend):
             return "the Q head shape does not match the configured Ulysses heads"
         # Gates, cached/replicated KV and per-head metadata need their own redistribution.
         scales = ("static_q_scale", "static_k_scale", "static_v_scale")
-        allowed = ("batch_size", "seq_len", "seq_len_kv", "attention_mask", "timestep", *scales)
+        allowed = (
+            "batch_size",
+            "seq_len",
+            "seq_len_kv",
+            "attention_mask",
+            "timestep",
+            *scales,
+        )
         backend = self.inner_backend
         if type(backend) is VanillaAttention:
             # Vanilla broadcasts the global [batch, sequence] key mask across head groups.
@@ -780,7 +802,10 @@ class UlyssesAttention(AttentionBackend):
 
         if gate_compress is not None:
             gate_compress = all_to_all_4d(
-                gate_compress, scatter_dim=2, gather_dim=1, process_group=self.process_group
+                gate_compress,
+                scatter_dim=2,
+                gather_dim=1,
+                process_group=self.process_group,
             )
         if gate_fine is not None:
             gate_fine = all_to_all_4d(
@@ -844,7 +869,10 @@ class UlyssesAttention(AttentionBackend):
         v = all_to_all_4d(v, scatter_dim=2, gather_dim=1, process_group=self.process_group)
         if gate_compress is not None:
             gate_compress = all_to_all_4d(
-                gate_compress, scatter_dim=2, gather_dim=1, process_group=self.process_group
+                gate_compress,
+                scatter_dim=2,
+                gather_dim=1,
+                process_group=self.process_group,
             )
         if gate_fine is not None:
             gate_fine = all_to_all_4d(
@@ -912,7 +940,10 @@ class UlyssesAttention(AttentionBackend):
                     scalar_kwargs,
                 )
                 return all_to_all_4d(
-                    output, scatter_dim=1, gather_dim=2, process_group=self.process_group
+                    output,
+                    scatter_dim=1,
+                    gather_dim=2,
+                    process_group=self.process_group,
                 )
             else:
                 output = _run_attention_with_replicated_kv(
@@ -1180,7 +1211,10 @@ class UlyssesAttention(AttentionBackend):
         if out.dtype == torch.float8_e4m3fn:
             return self._fp8_all_to_all(out, scatter_dim=1, gather_dim=2)
         return all_to_all_4d(
-            out.contiguous(), scatter_dim=1, gather_dim=2, process_group=self.process_group
+            out.contiguous(),
+            scatter_dim=1,
+            gather_dim=2,
+            process_group=self.process_group,
         )
 
 
@@ -1318,7 +1352,10 @@ class Attention2DAttention(AttentionBackend):
         self.num_heads = inner_backend.num_heads
         self.num_kv_heads = getattr(inner_backend, "num_kv_heads", self.num_heads)
         self._inner_layout = inner_backend.preferred_layout
-        if self._inner_layout not in (AttentionTensorLayout.NHD, AttentionTensorLayout.HND):
+        if self._inner_layout not in (
+            AttentionTensorLayout.NHD,
+            AttentionTensorLayout.HND,
+        ):
             raise NotImplementedError(
                 f"{type(inner_backend).__name__} uses unsupported layout: {self._inner_layout}"
             )
@@ -1519,7 +1556,10 @@ class Attention2DAttention(AttentionBackend):
         FakeTensor tracing during torch.compile.
         """
         return _flash_attn_combine(
-            o_partial.float().contiguous(), lse_partial, out_dtype=out_dtype, return_lse=False
+            o_partial.float().contiguous(),
+            lse_partial,
+            out_dtype=out_dtype,
+            return_lse=False,
         )
 
     @property

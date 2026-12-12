@@ -72,7 +72,11 @@ def run_h3_ranks(tmp_path, monkeypatch):
     rendezvous = (tmp_path / "rendezvous").as_uri()
 
     def launch(world_size, check, *args, **kwargs):
-        mp.spawn(_run_rank, args=(world_size, rendezvous, check, args, kwargs), nprocs=world_size)
+        mp.spawn(
+            _run_rank,
+            args=(world_size, rendezvous, check, args, kwargs),
+            nprocs=world_size,
+        )
 
     return launch
 
@@ -142,7 +146,11 @@ def _inputs(device: torch.device, num_video: int) -> dict[str, torch.Tensor]:
         "token_tags": tags,
         "timestep_indices": torch.arange(n, device=device) % 2,
         "position_ids": torch.stack(
-            (torch.arange(n, device=device) // 2, torch.arange(n, device=device) % 2, tags),
+            (
+                torch.arange(n, device=device) // 2,
+                torch.arange(n, device=device) % 2,
+                tags,
+            ),
             dim=1,
         ),
         "video_indices": torch.arange(2, n, device=device),
@@ -280,7 +288,9 @@ def _logic_h3_ulysses_and_parallel_vae(
                 with (
                     patch.object(deco_attention, "prepare", recording),
                     patch.object(
-                        deco_attention.inputs, "modality_grams", wraps=deco_attention.modality_grams
+                        deco_attention.inputs,
+                        "modality_grams",
+                        wraps=deco_attention.modality_grams,
                     ) as build_grams,
                 ):
                     actual = candidate(**inputs)
@@ -319,7 +329,10 @@ def _logic_h3_ulysses_and_parallel_vae(
 def test_h3_ulysses_and_parallel_vae(
     backend: str, async_ulysses: bool, run_h3_ranks, require_deco_kernels
 ) -> None:
-    if backend == "TRTLLM" and torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
+    if backend == "TRTLLM" and torch.cuda.get_device_capability() not in (
+        (10, 0),
+        (10, 3),
+    ):
         pytest.skip("TRTLLM H3 requires SM100 or SM103")
     if backend == "FA4" and torch.cuda.get_device_capability()[0] < 10:
         pytest.skip("FA4 requires SM100 or newer")
@@ -406,7 +419,9 @@ def _logic_h3_ulysses_head_groups(rank: int, world_size: int, backend: str) -> N
         from tensorrt_llm._torch.visual_gen.modeling_v2.catalog.attention import flash_attention_4
 
         with patch.object(
-            flash_attention_4, "flash_attention_4", wraps=flash_attention_4.flash_attention_4
+            flash_attention_4,
+            "flash_attention_4",
+            wraps=flash_attention_4.flash_attention_4,
         ) as attn:
             _logic_h3_ulysses_and_parallel_vae(rank, world_size, backend, head_plan="per_head")
         calls = [call for call in attn.call_args_list if call.kwargs["seqused_k"] is not None]
@@ -419,26 +434,22 @@ def _logic_h3_ulysses_head_groups(rank: int, world_size: int, backend: str) -> N
     with patch.object(
         F, "scaled_dot_product_attention", wraps=F.scaled_dot_product_attention
     ) as attn:
-        _logic_h3_ulysses_and_parallel_vae(rank, world_size, backend, head_plan="per_head")
+        _logic_h3_ulysses_and_parallel_vae(rank, world_size, backend, head_plan="whole")
 
-    # The unsharded reference is unpadded. Each distributed SDPA call receives one of
-    # the two local heads and the full mask for the text refiner or a joint block.
+    # The unsharded reference is unpadded. Each distributed SDPA call receives the
+    # full local head group and mask for the text refiner or a joint block.
     calls = [call for call in attn.call_args_list if call.kwargs["attn_mask"] is not None]
     for call, valid in zip(calls, (1, 1, 5, 5, 5, 5), strict=True):
         q = call.args[0]
-        assert q.dtype == torch.bfloat16 and q.shape[:3] == (1, 1, valid + 1)
+        assert q.dtype == torch.bfloat16 and q.shape[:3] == (1, 2, valid + 1)
         assert call.kwargs["attn_mask"].flatten().tolist() == [True] * valid + [False]
 
     # The H3 V2 catalog route remains active across a non-fullgraph compile break.
     group = dist.group.WORLD
     context = _PipelineUlyssesCEContext(torch.device("cuda", rank))
     exchange = context.get_exchange(group, "per_head")
-    grouped = H3UlyssesAttention(
-        _SumAttention(), group, ce_exchange=exchange, head_plan="per_head"
-    )
-    other = H3UlyssesAttention(
-        _SumAttention(), group, ce_exchange=exchange, head_plan="per_head"
-    )
+    grouped = H3UlyssesAttention(_SumAttention(), group, ce_exchange=exchange, head_plan="per_head")
+    other = H3UlyssesAttention(_SumAttention(), group, ce_exchange=exchange, head_plan="per_head")
     native = H3UlyssesAttention(_SumAttention(), group, None)
     context.prepare()
     try:
@@ -460,8 +471,7 @@ def _logic_h3_ulysses_head_groups(rank: int, world_size: int, backend: str) -> N
     single_head_inner.num_heads = 1
     torch.manual_seed(74 + rank)
     single_head_qkv = [
-        torch.randn(1, 3, world_size, 16, device="cuda", dtype=torch.bfloat16)
-        for _ in range(3)
+        torch.randn(1, 3, world_size, 16, device="cuda", dtype=torch.bfloat16) for _ in range(3)
     ]
     native = H3UlyssesAttention(single_head_inner, group, None)
     with torch.inference_mode():
@@ -469,19 +479,73 @@ def _logic_h3_ulysses_head_groups(rank: int, world_size: int, backend: str) -> N
     for plan in ("whole", "per_head", "auto"):
         context = _PipelineUlyssesCEContext(torch.device("cuda", rank))
         exchange = context.get_exchange(group, plan)
-        grouped = H3UlyssesAttention(
-            single_head_inner, group, ce_exchange=exchange, head_plan=plan
-        )
+        grouped = H3UlyssesAttention(single_head_inner, group, ce_exchange=exchange, head_plan=plan)
         context.prepare()
         try:
-            with torch.inference_mode(), patch.object(
-                exchange, "acquire", wraps=exchange.acquire
-            ) as acquire:
+            with (
+                torch.inference_mode(),
+                patch.object(exchange, "acquire", wraps=exchange.acquire) as acquire,
+            ):
                 actual = grouped.forward(*single_head_qkv)
             assert acquire.call_count == (0 if plan == "auto" else 1)
             torch.testing.assert_close(actual, reference, rtol=0, atol=0)
         finally:
             context.close()
+
+    # Exercise two real H3 Vanilla attention groups at a supported BF16 width.
+    context = _PipelineUlyssesCEContext(torch.device("cuda", rank))
+    exchange = context.get_exchange(group, "4,4")
+    inner = H3VanillaAttention(num_heads=8, head_dim=16)
+    grouped = H3UlyssesAttention(inner, group, ce_exchange=exchange, head_plan="4,4")
+    native = H3UlyssesAttention(inner, group)
+    context.prepare()
+    try:
+        torch.manual_seed(75 + rank)
+        qkv = [
+            torch.randn(1, 3, 8 * world_size, 16, device="cuda", dtype=torch.bfloat16)
+            for _ in range(3)
+        ]
+        mask = torch.tensor([[True] * (3 * world_size - 1) + [False]], device="cuda")
+        with torch.inference_mode():
+            reference = native.forward(*qkv, key_padding_mask=mask)
+            with patch.object(
+                F, "scaled_dot_product_attention", wraps=F.scaled_dot_product_attention
+            ) as sdpa:
+                actual = grouped.forward(*qkv, key_padding_mask=mask)
+        assert [call.args[0].shape[1] for call in sdpa.call_args_list] == [4, 4]
+        torch.testing.assert_close(actual, reference, rtol=2e-3, atol=2e-3)
+    finally:
+        context.close()
+
+    # Without the BF16 SDPA width floor, this shape would split into (1, 1).
+    context = _PipelineUlyssesCEContext(torch.device("cuda", rank))
+    exchange = context.get_exchange(group, "auto")
+    context.prepare()
+    try:
+        assert exchange.sm_count > 0
+        local_rows = exchange.sm_count * 256 // world_size
+        vanilla = H3UlyssesAttention(
+            H3VanillaAttention(num_heads=2, head_dim=16),
+            group,
+            ce_exchange=exchange,
+            head_plan="auto",
+        )
+        qkv = [
+            torch.empty(1, local_rows, 2 * world_size, 16, device="cuda", dtype=torch.bfloat16)
+            for _ in range(3)
+        ]
+        with (
+            torch.inference_mode(),
+            patch.object(
+                exchange,
+                "acquire",
+                side_effect=AssertionError("narrow CE group acquired"),
+            ) as acquire,
+        ):
+            assert vanilla._try_head_groups(*qkv, {}) is None
+        acquire.assert_not_called()
+    finally:
+        context.close()
 
 
 @pytest.mark.parametrize(
@@ -527,12 +591,13 @@ def test_h3_unsupported_ce_plan_logs_native_fallback_once(plan: str, severity: s
 @pytest.mark.cpu_only
 def test_h3_explicit_head_plan_validated_during_construction(backend: str) -> None:
     exchange = object()
+    plan = "4,4" if backend == "VANILLA" else "2,1"
     config = SimpleNamespace(
         attention=SimpleNamespace(
             backend=backend, quant_attention_config=None, sparse_attention_config=None
         ),
         attention_metadata_state={},
-        parallel=SimpleNamespace(ulysses_head_plan="2,1"),
+        parallel=SimpleNamespace(ulysses_head_plan=plan),
         torch_compile=SimpleNamespace(enable=False, enable_fullgraph=False),
     )
     mapping = SimpleNamespace(ulysses_size=2, ulysses_group=object())
@@ -541,7 +606,7 @@ def test_h3_explicit_head_plan_validated_during_construction(backend: str) -> No
     head_dim = 128 if backend == "FA4" else 16
     with patch.object(dist, "get_world_size", return_value=2):
         adapter = H3FA4Attention if backend == "FA4" else H3VanillaAttention
-        valid = adapter(num_heads=3, head_dim=head_dim)
+        valid = adapter(num_heads=8 if backend == "VANILLA" else 3, head_dim=head_dim)
         wrapped = wrap_parallel_attention(
             valid,
             visual_gen_mapping=mapping,
@@ -550,8 +615,19 @@ def test_h3_explicit_head_plan_validated_during_construction(backend: str) -> No
             runtime=runtime,
         )
         assert wrapped.ce_exchange is exchange
-        invalid = adapter(num_heads=2, head_dim=head_dim)
-        with pytest.raises(ValueError, match="sum to 2"):
+        if backend == "VANILLA":
+            config.parallel.ulysses_head_plan = "per_head"
+            with pytest.raises(ValueError, match="at least 4"):
+                wrap_parallel_attention(
+                    valid,
+                    visual_gen_mapping=mapping,
+                    async_ulysses=False,
+                    config=config,
+                    runtime=runtime,
+                )
+            config.parallel.ulysses_head_plan = plan
+        invalid = adapter(num_heads=7 if backend == "VANILLA" else 2, head_dim=head_dim)
+        with pytest.raises(ValueError, match=f"sum to {invalid.num_heads}"):
             wrap_parallel_attention(
                 invalid,
                 visual_gen_mapping=mapping,
@@ -562,9 +638,7 @@ def test_h3_explicit_head_plan_validated_during_construction(backend: str) -> No
 
 
 @pytest.mark.parametrize("backend", ["VANILLA", "FA4"])
-def test_h3_ulysses_head_groups(
-    backend: str, run_h3_ranks: Callable[..., None]
-) -> None:
+def test_h3_ulysses_head_groups(backend: str, run_h3_ranks: Callable[..., None]) -> None:
     if torch.cuda.device_count() < 2:
         pytest.skip("H3 copy-engine Ulysses requires two GPUs")
     caps = [torch.cuda.get_device_capability(rank) for rank in range(2)]
@@ -586,7 +660,10 @@ def test_h3_tensor_parallel(tp_size: int, ulysses_size: int, backend: str, run_h
     world_size = tp_size * ulysses_size
     if torch.cuda.device_count() < world_size:
         pytest.skip(f"Requires {world_size} CUDA GPUs")
-    if backend == "TRTLLM" and torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
+    if backend == "TRTLLM" and torch.cuda.get_device_capability() not in (
+        (10, 0),
+        (10, 3),
+    ):
         pytest.skip("TRTLLM H3 requires SM100 or SM103")
     if backend == "FA4" and torch.cuda.get_device_capability()[0] < 10:
         pytest.skip("FA4 requires SM100 or newer")

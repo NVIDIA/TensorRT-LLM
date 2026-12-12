@@ -103,7 +103,11 @@ WAN22_LPIPS_MULTI_GPU_VARIANTS = [
         {"cfg_size": 2, "ulysses_size": 2},
         WAN_MULTI_GPU_EXACT_WITHIN_BUILD_LPIPS_THRESHOLD,
     ),
-    ("attn2d_2x2", {"attn2d_size": (2, 2)}, WAN_MULTI_GPU_REORDERED_WITHIN_BUILD_LPIPS_THRESHOLD),
+    (
+        "attn2d_2x2",
+        {"attn2d_size": (2, 2)},
+        WAN_MULTI_GPU_REORDERED_WITHIN_BUILD_LPIPS_THRESHOLD,
+    ),
     (
         "cfg2_ulysses2_attn2d_2x1",
         {"cfg_size": 2, "ulysses_size": 2, "attn2d_size": (2, 1)},
@@ -313,13 +317,13 @@ def _wan22_within_build_reference(
 @pytest.fixture(scope="session")
 def wan22_within_build_reference(tmp_path_factory: pytest.TempPathFactory) -> Path:
     """Share one FA4 reference across the existing multi-GPU and TP tests."""
-    return _wan22_within_build_reference(
-        tmp_path_factory, WAN22_MULTI_GPU_LPIPS_ATTENTION_BACKEND
-    )
+    return _wan22_within_build_reference(tmp_path_factory, WAN22_MULTI_GPU_LPIPS_ATTENTION_BACKEND)
 
 
 @pytest.fixture(scope="session")
-def wan22_vanilla_within_build_reference(tmp_path_factory: pytest.TempPathFactory) -> Path:
+def wan22_vanilla_within_build_reference(
+    tmp_path_factory: pytest.TempPathFactory,
+) -> Path:
     """Use the same Vanilla backend as the head-group CE quality test."""
     if torch.cuda.device_count() < 4:
         pytest.skip("Head-group CE quality comparison requires four GPUs")
@@ -467,7 +471,11 @@ def test_wan22_t2v_lpips_against_golden_multi_gpu(
     # gate is now the within-build parallelism check, with the frozen golden
     # retained as a loose catastrophic backstop.
     _run_wan22_t2v_lpips_case(
-        tmp_path, variant_name, parallel, wan22_within_build_reference, within_build_threshold
+        tmp_path,
+        variant_name,
+        parallel,
+        wan22_within_build_reference,
+        within_build_threshold,
     )
 
 
@@ -485,7 +493,11 @@ def test_wan22_t2v_lpips_against_golden_tp(
     wan22_within_build_reference,
 ):
     _run_wan22_t2v_lpips_case(
-        tmp_path, variant_name, parallel, wan22_within_build_reference, within_build_threshold
+        tmp_path,
+        variant_name,
+        parallel,
+        wan22_within_build_reference,
+        within_build_threshold,
     )
 
 
@@ -496,8 +508,8 @@ def test_wan22_t2v_ce_lpips_against_golden(
 ) -> None:
     _run_wan22_t2v_lpips_case(
         tmp_path,
-        "ulysses4_ce_1_rest",
-        {"ulysses_size": 4, "ulysses_head_plan": "1,rest"},
+        "ulysses4_ce_5_5",
+        {"ulysses_size": 4, "ulysses_head_plan": "5,5"},
         wan22_vanilla_within_build_reference,
         WAN_MULTI_GPU_EXACT_WITHIN_BUILD_LPIPS_THRESHOLD,
         attention_backend="VANILLA",

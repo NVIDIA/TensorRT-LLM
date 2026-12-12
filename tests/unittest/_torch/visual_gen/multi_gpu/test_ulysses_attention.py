@@ -78,7 +78,10 @@ def run_test_in_distributed(world_size: int, test_fn: Callable, use_cuda: bool =
     if use_cuda and torch.cuda.device_count() < world_size:
         pytest.skip(f"Test requires {world_size} GPUs, only {torch.cuda.device_count()} available")
     run_distributed(
-        world_size, test_fn, dist_backend="nccl" if use_cuda else "gloo", preload=("tensorrt_llm",)
+        world_size,
+        test_fn,
+        dist_backend="nccl" if use_cuda else "gloo",
+        preload=("tensorrt_llm",),
     )
 
 
@@ -403,7 +406,7 @@ def _logic_head_chunked_exchange(rank: int, world_size: int) -> None:
 
     # At B=2 and 256 global tokens, two blocks per head fit this many heads in one wave.
     heads_per_wave = torch.cuda.get_device_properties(rank).multi_processor_count // 2
-    groups = (1, heads_per_wave)
+    groups = (4, heads_per_wave)
     local_heads = sum(groups)
     head_dim = 64
     inner = VanillaAttention(num_heads=local_heads, head_dim=head_dim)
@@ -496,13 +499,17 @@ def _logic_head_chunked_exchange(rank: int, world_size: int) -> None:
             ulysses_head_plan="2,rest",
             ulysses_ce_context=context,
         )
-        assert attention._head_group_ineligibility_reason(
-            *inputs[1], {"attention_mask": None}
-        ) == "attention mask None is not FULL"
+        assert (
+            attention._head_group_ineligibility_reason(*inputs[1], {"attention_mask": None})
+            == "attention mask None is not FULL"
+        )
         reference = attention._forward_unfused(*inputs[1])
         with patch.object(cudnn, "forward_head_group", wraps=cudnn.forward_head_group) as fmha:
             output = attention(*inputs[1])
-        assert [call.kwargs["q"].shape[2] for call in fmha.call_args_list] == [2, local_heads - 2]
+        assert [call.kwargs["q"].shape[2] for call in fmha.call_args_list] == [
+            2,
+            local_heads - 2,
+        ]
         torch.testing.assert_close(output, reference)
     finally:
         runner.clear()
@@ -517,18 +524,17 @@ def _logic_stream_handoff_and_retry(rank: int, world_size: int) -> None:
         CUDAGraphRunnerConfig,
     )
 
-    inner = VanillaAttention(num_heads=2, head_dim=64)
+    inner = VanillaAttention(num_heads=8, head_dim=64)
     context = _PreparedCEContext()
     attention = UlyssesAttention(
         inner,
         dist.group.WORLD,
-        ulysses_head_plan="per_head",
+        ulysses_head_plan="4,4",
         ulysses_ce_context=context,
     )
     torch.manual_seed(105 + rank)
     inputs = [
-        torch.randn(1, 128, 3, 2 * world_size, 64, device="cuda", dtype=torch.bfloat16)
-        .unbind(2)
+        torch.randn(1, 128, 3, 8 * world_size, 64, device="cuda", dtype=torch.bfloat16).unbind(2)
         for _ in range(2)
     ]
     refs = [attention._forward_unfused(*qkv) for qkv in inputs]
@@ -597,16 +603,16 @@ def _logic_graph_replay_stream_handoff(rank: int, world_size: int) -> None:
 
     context = _PipelineUlyssesCEContext(torch.device("cuda"))
     attention = UlyssesAttention(
-        VanillaAttention(num_heads=2, head_dim=64),
+        VanillaAttention(num_heads=8, head_dim=64),
         dist.group.WORLD,
-        ulysses_head_plan="per_head",
+        ulysses_head_plan="4,4",
         ulysses_ce_context=context,
     )
     context.prepare()
-    exchange = context.get_exchange(dist.group.WORLD, "per_head")
+    exchange = context.get_exchange(dist.group.WORLD, "4,4")
     torch.manual_seed(207 + rank)
     inputs = [
-        torch.randn(1, 128, 3, 2 * world_size, 64, device="cuda", dtype=torch.bfloat16).unbind(2)
+        torch.randn(1, 128, 3, 8 * world_size, 64, device="cuda", dtype=torch.bfloat16).unbind(2)
         for _ in range(2)
     ]
     references = [attention._forward_unfused(*qkv) for qkv in inputs]
@@ -724,23 +730,23 @@ def _logic_compiled_head_groups(rank: int, world_size: int) -> None:
     )
 
     context = _PreparedCEContext()
-    inner = VanillaAttention(num_heads=2, head_dim=64)
+    inner = VanillaAttention(num_heads=8, head_dim=64)
     attention = UlyssesAttention(
         inner,
         dist.group.WORLD,
-        ulysses_head_plan="per_head",
+        ulysses_head_plan="4,4",
         ulysses_ce_context=context,
     )
     other = UlyssesAttention(
         inner,
         dist.group.WORLD,
-        ulysses_head_plan="per_head",
+        ulysses_head_plan="4,4",
         ulysses_ce_context=context,
     )
     assert other._ce_exchange is attention._ce_exchange
     torch.manual_seed(734 + rank)
     q, k, v = (
-        torch.randn(1, 128, 2 * world_size, 64, dtype=torch.bfloat16, device="cuda")
+        torch.randn(1, 128, 8 * world_size, 64, dtype=torch.bfloat16, device="cuda")
         for _ in range(3)
     )
     reference = attention._forward_unfused(q, k, v)
@@ -780,7 +786,11 @@ def _logic_explicit_head_plan_subgroup_rejected(rank: int, world_size: int) -> N
     groups = (dist.new_group([0, 1]), dist.new_group([2, 3]))
     group = groups[rank // 2]
     with (
-        patch.object(torch.cuda, "get_device_properties", side_effect=AssertionError("CUDA probe")),
+        patch.object(
+            torch.cuda,
+            "get_device_properties",
+            side_effect=AssertionError("CUDA probe"),
+        ),
         patch.object(
             ulysses_ce_context.CeTransport,
             "create",
@@ -820,7 +830,7 @@ def _logic_fullgraph_plan_validation(rank: int, world_size: int) -> None:
         def get_exchange(self, group: dist.ProcessGroup, plan: str) -> NoReturn:
             raise AssertionError("attempted to create a CE exchange")
 
-    inner = VanillaAttention(num_heads=2, head_dim=16)
+    inner = VanillaAttention(num_heads=8, head_dim=16)
     unsupported = FlashAttn4Attention(num_heads=2, head_dim=16)
     for plan, severity in (
         ("per_head", logger.WARNING),
@@ -858,31 +868,38 @@ def _logic_fullgraph_plan_validation(rank: int, world_size: int) -> None:
         )
         assert attention._ce_exchange is None
         torch.manual_seed(701 + rank)
-        q, k, v = (torch.randn(1, 4, 2 * world_size, 16) for _ in range(3))
+        q, k, v = (torch.randn(1, 4, 8 * world_size, 16) for _ in range(3))
         torch.testing.assert_close(attention(q, k, v), attention._forward_unfused(q, k, v))
     with pytest.raises(RuntimeError, match="fullgraph"):
         UlyssesAttention(
             inner,
             dist.group.WORLD,
-            ulysses_head_plan="per_head",
+            ulysses_head_plan="4,4",
             ulysses_ce_context=_NoCEContext(),
             head_group_fullgraph=True,
         )
     with pytest.raises(RuntimeError, match="requires a pipeline CE context"):
-        UlyssesAttention(inner, dist.group.WORLD, ulysses_head_plan="per_head")
+        UlyssesAttention(inner, dist.group.WORLD, ulysses_head_plan="4,4")
 
     class _CPUContext:
         def get_exchange(self, group: dist.ProcessGroup, plan: str) -> HeadChunkedUlysses:
             return HeadChunkedUlysses(group, torch.device("cpu"), plan)
 
     valid = UlyssesAttention(
-        VanillaAttention(num_heads=3, head_dim=16),
+        VanillaAttention(num_heads=8, head_dim=16),
         dist.group.WORLD,
-        ulysses_head_plan="2,1",
+        ulysses_head_plan="4,4",
         ulysses_ce_context=_CPUContext(),
     )
     assert valid._ce_exchange is not None
-    with pytest.raises(ValueError, match="sum to 2"):
+    with pytest.raises(ValueError, match="at least 4"):
+        UlyssesAttention(
+            inner,
+            dist.group.WORLD,
+            ulysses_head_plan="per_head",
+            ulysses_ce_context=_CPUContext(),
+        )
+    with pytest.raises(ValueError, match="sum to 8"):
         UlyssesAttention(
             inner,
             dist.group.WORLD,
@@ -900,18 +917,19 @@ def _logic_ce_call_eligibility(rank: int, world_size: int) -> None:
             exchange.sm_count = 1
             return exchange
 
-    inner = VanillaAttention(num_heads=2, head_dim=16)
+    inner = VanillaAttention(num_heads=8, head_dim=16)
     torch.manual_seed(704 + rank)
-    q, k, v = (torch.randn(1, 4, 2 * world_size, 16) for _ in range(3))
+    q, k, v = (torch.randn(1, 4, 8 * world_size, 16) for _ in range(3))
     causal = dict(attention_mask=PredefinedAttentionMask.CAUSAL)
-    for plan in ("whole", "per_head", "1,1"):
+    for plan in ("whole", "4,4"):
         attention = UlyssesAttention(
-            inner, dist.group.WORLD, ulysses_head_plan=plan, ulysses_ce_context=_CEContext()
+            inner,
+            dist.group.WORLD,
+            ulysses_head_plan=plan,
+            ulysses_ce_context=_CEContext(),
         )
         assert attention._ce_exchange is not None
-        assert attention._head_group_ineligibility_reason(
-            q, k, v, {"attention_mask": None}
-        ) is None
+        assert attention._head_group_ineligibility_reason(q, k, v, {"attention_mask": None}) is None
         with (
             patch.object(
                 attention._ce_exchange,
@@ -930,7 +948,10 @@ def _logic_ce_call_eligibility(rank: int, world_size: int) -> None:
             assert not logged
 
     attention = UlyssesAttention(
-        inner, dist.group.WORLD, ulysses_head_plan="auto", ulysses_ce_context=_CEContext()
+        inner,
+        dist.group.WORLD,
+        ulysses_head_plan="auto",
+        ulysses_ce_context=_CEContext(),
     )
     assert attention._ce_exchange is not None
     with (
@@ -939,7 +960,8 @@ def _logic_ce_call_eligibility(rank: int, world_size: int) -> None:
     ):
         for _ in range(2):
             torch.testing.assert_close(
-                attention(q, k, v, **causal), attention._forward_unfused(q, k, v, **causal)
+                attention(q, k, v, **causal),
+                attention._forward_unfused(q, k, v, **causal),
             )
         logged = [call for call in emitted.call_args_list if "Ulysses CE" in str(call)]
         assert len(logged) == (1 if rank == 0 else 0)
@@ -973,7 +995,10 @@ def _logic_ce_first_cause_log_once(rank: int, world_size: int) -> None:
         patch.object(logger, "log", wraps=logger.log) as emitted,
     ):
         attention = UlyssesAttention(
-            inner, dist.group.WORLD, ulysses_head_plan="auto", ulysses_ce_context=_CPUContext()
+            inner,
+            dist.group.WORLD,
+            ulysses_head_plan="auto",
+            ulysses_ce_context=_CPUContext(),
         )
         assert attention._ce_exchange.sm_count == 0
         for _ in range(2):
@@ -1333,7 +1358,13 @@ def _logic_a2a_5d_seq_to_head(rank, world_size):
 
     output = all_to_all_5d(input_tensor, scatter_dim=3, gather_dim=1, process_group=None)
 
-    expected_shape = (batch, seq_per_rank * world_size, qkv_count, heads // world_size, head_dim)
+    expected_shape = (
+        batch,
+        seq_per_rank * world_size,
+        qkv_count,
+        heads // world_size,
+        head_dim,
+    )
     assert output.shape == expected_shape, (
         f"Rank {rank}: Expected {expected_shape}, got {output.shape}"
     )
@@ -1353,7 +1384,13 @@ def _logic_a2a_5d_head_to_seq(rank, world_size):
 
     output = all_to_all_5d(input_tensor, scatter_dim=1, gather_dim=3, process_group=None)
 
-    expected_shape = (batch, seq // world_size, qkv_count, heads_per_rank * world_size, head_dim)
+    expected_shape = (
+        batch,
+        seq // world_size,
+        qkv_count,
+        heads_per_rank * world_size,
+        head_dim,
+    )
     assert output.shape == expected_shape, (
         f"Rank {rank}: Expected {expected_shape}, got {output.shape}"
     )
@@ -1571,7 +1608,9 @@ class TestUlyssesAttention:
     @pytest.mark.cpu_only
     def test_explicit_head_plan_subgroup_rejected(self) -> None:
         run_test_in_distributed(
-            world_size=4, test_fn=_logic_explicit_head_plan_subgroup_rejected, use_cuda=False
+            world_size=4,
+            test_fn=_logic_explicit_head_plan_subgroup_rejected,
+            use_cuda=False,
         )
 
     @pytest.mark.cpu_only
@@ -1796,7 +1835,8 @@ def _logic_attn2d_runs_on_cudnn_fp8(rank, world_size):
     with torch.no_grad():
         out = attn(hidden[:, rows].contiguous(), freqs=(cos[:, rows], sin[:, rows]))
         single = _fp8_wan_self_attention(
-            _fp8_config("CUDNN", quant_attention_config=None), enable_sequence_parallel=False
+            _fp8_config("CUDNN", quant_attention_config=None),
+            enable_sequence_parallel=False,
         )
         single.load_state_dict(attn.state_dict())
         ref = single(hidden, freqs=(cos, sin))[:, rows]
