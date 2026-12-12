@@ -334,6 +334,14 @@ def apply_tool_parser(args: ChatPostprocArgs,
                 output_index] = ToolParserFactory.create_tool_parser(
                     args.tool_parser,
                     grammar_constrained=args.tool_parser_grammar_constrained)
+            # A reasoning parser that already dropped the final end-of-sequence
+            # marker from the content must not have the tool parser drop a
+            # second, literal one the model wrote just before it.
+            reasoning_parser = args.reasoning_parser_dict.get(output_index)
+            tool_parser = args.tool_parser_dict[output_index]
+            if getattr(reasoning_parser, "drops_final_eos", False) and hasattr(
+                    tool_parser, "drop_final_eos"):
+                tool_parser.drop_final_eos = False
         tool_parser = args.tool_parser_dict[output_index]
 
     if tool_parser is not None and tools is not None:

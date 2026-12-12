@@ -200,6 +200,43 @@ def test_tool_calls_marker_inside_json_string_split_across_chunks():
     )
 
 
+# Tekken encodes the text </s> as ordinary tokens that decode to the same string, so a </s>
+# with more text after it is model output; only the one that ends the output is dropped.
+LITERAL_EOS_CASES = [
+    (
+        'Strike it with <s>x</s>.[TOOL_CALLS]echo[ARGS]{"text": "<s>old</s> new"}</s>',
+        "",
+        "Strike it with <s>x</s>.",
+        [("echo", '{"text": "<s>old</s> new"}')],
+    ),
+    (
+        '[TOOL_CALLS]echo[ARGS]{"text": "a </s> b"}'
+        '[TOOL_CALLS]get_weather[ARGS]{"city": "Paris"}</s>',
+        "",
+        "",
+        [("echo", '{"text": "a </s> b"}'), ("get_weather", '{"city": "Paris"}')],
+    ),
+    (
+        "[THINK]Llama 2 ends a turn with </s>.[/THINK]Close the turn with </s>.</s>",
+        "Llama 2 ends a turn with </s>.",
+        "Close the turn with </s>.",
+        [],
+    ),
+    # A literal </s> right before the end of sequence is dropped only once.
+    ("<s>x</s></s>", "", "<s>x</s>", []),
+    ("[THINK]a[/THINK]<s>x</s></s>", "a", "<s>x</s>", []),
+]
+
+
+@pytest.mark.parametrize("text,reasoning,content,calls", LITERAL_EOS_CASES)
+def test_literal_eos_text_is_kept(text, reasoning, content, calls):
+    assert _parse_whole(text) == (reasoning, content, calls)
+    _assert_stream_matches(text)
+    if "[THINK]" not in text:
+        assert _parse_whole(text, reasoning_parser=False) == (reasoning, content, calls)
+        _assert_stream_matches(text, reasoning_parser=False)
+
+
 def test_tool_choice_none_strips_the_calls():
     args = _args(tool_choice="none")
     text = 'Sure.[TOOL_CALLS]get_weather[ARGS]{"city": "Paris"}</s>'

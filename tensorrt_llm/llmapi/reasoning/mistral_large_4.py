@@ -44,10 +44,14 @@ class MistralLarge4ReasoningParser(BaseReasoningParser):
 
     The delimiters reach the parser only with special tokens kept in the
     decoded text, which also keeps the end-of-sequence ``</s>``; it is
-    dropped.
+    dropped. Tekken encodes the text ``</s>`` as ordinary tokens that decode
+    to the same string, so only a ``</s>`` that ends the output is the end of
+    sequence; one with text after it is kept.
     """
 
     needs_raw_special_tokens = True
+    # The content it returns has the final </s> removed already; see apply_tool_parser.
+    drops_final_eos = True
 
     THINK_START = "[THINK]"
     THINK_END = "[/THINK]"
@@ -77,6 +81,8 @@ class MistralLarge4ReasoningParser(BaseReasoningParser):
 
     def _feed(self, text: str, final: bool) -> ReasoningParserResult:
         self._buffer += text
+        if final and self._buffer.endswith(self.EOS):
+            self._buffer = self._buffer[: -len(self.EOS)]
         content: list[str] = []
         reasoning: list[str] = []
         while self._step(content, reasoning, final):
@@ -86,15 +92,18 @@ class MistralLarge4ReasoningParser(BaseReasoningParser):
     def _step(self, content: list[str], reasoning: list[str], final: bool) -> bool:
         """Consume the buffer up to the next marker; False when it needs more."""
         buffer = self._buffer
-        markers = (
-            (self.EOS,)
-            if self._in_tool_calls
-            else (self.THINK_START, self.THINK_END, self.TOOL_CALLS, self.EOS)
-        )
+        markers = () if self._in_tool_calls else (self.THINK_START, self.THINK_END, self.TOOL_CALLS)
         found = [(buffer.find(marker), marker) for marker in markers]
         found = [(index, marker) for index, marker in found if index != -1]
         if not found:
-            keep = 0 if final else _trailing_partial_marker(buffer, *markers)
+            # A whole </s> at the end is held too: it ends the output only if nothing follows.
+            keep = (
+                0
+                if final
+                else len(self.EOS)
+                if buffer.endswith(self.EOS)
+                else _trailing_partial_marker(buffer, *markers, self.EOS)
+            )
             self._emit(buffer[: len(buffer) - keep], content, reasoning)
             self._buffer = buffer[len(buffer) - keep :]
             return False
