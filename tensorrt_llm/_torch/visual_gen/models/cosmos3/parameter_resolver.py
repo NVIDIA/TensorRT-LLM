@@ -882,7 +882,8 @@ resolution bucket (``action_resolution``), so they stay ``None`` there."""
 
 PROMPT_TEMPLATE_FIELDS = ("use_duration_template", "use_resolution_template")
 """Fields only a video or image request resolves; an action request's prompt takes no
-metadata sentence, so they stay ``None`` there."""
+metadata sentence, so they stay ``None`` there. A transfer request resolves them to
+its table's value, whatever it passes."""
 
 OPTIONAL_FIELDS = ("guidance_interval", "flow_shift", "raw_action_dim")
 """Fields that may legitimately end up unset: a mode without a guidance window, a
@@ -1171,7 +1172,9 @@ class ParameterResolver:
             candidates["frame_rate"] = Candidates(p.frame_rate, fallback=tables("frame_rate"))
             candidates["num_frames"] = Candidates(p.num_frames, fallback=tables("num_frames"))
             for name in PROMPT_TEMPLATE_FIELDS:
-                candidates[name] = Candidates(getattr(p, name), fallback=prompt_table[name])
+                # A transfer prompt arrives complete: the request's flag is not read.
+                asked = None if p.is_transfer else getattr(p, name)
+                candidates[name] = Candidates(asked, fallback=prompt_table[name])
 
         picked: dict[str, Optional[Resolved]] = {name: c.pick() for name, c in candidates.items()}
         kind = {"mode": mode, "is_v2v": p.is_v2v, "is_transfer": p.is_transfer}

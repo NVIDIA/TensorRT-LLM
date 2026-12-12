@@ -762,8 +762,8 @@ COSMOS3_EXTRA_SPECS: Dict[str, ExtraParamSchema] = {
         default=None,
         description=(
             "Whether to append the duration sentence to the prompt. Unset means the "
-            "checkpoint's default: on for Nano, Super and Edge, off for Nano Sim and "
-            "for transfer requests. Action requests append no sentence."
+            "checkpoint's default: on for Nano, Super and Edge, off for Nano Sim. "
+            "Transfer and action requests append no sentence."
         ),
     ),
     "use_resolution_template": ExtraParamSchema(
@@ -771,8 +771,8 @@ COSMOS3_EXTRA_SPECS: Dict[str, ExtraParamSchema] = {
         default=None,
         description=(
             "Whether to append the resolution sentence to the prompt. Unset means the "
-            "checkpoint's default: on for Nano, Super and Edge, off for Nano Sim and "
-            "for transfer requests. Action requests append no sentence."
+            "checkpoint's default: on for Nano, Super and Edge, off for Nano Sim. "
+            "Transfer and action requests append no sentence."
         ),
     ),
     "use_system_prompt": ExtraParamSchema(

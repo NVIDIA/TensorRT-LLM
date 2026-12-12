@@ -847,8 +847,14 @@ class TestRequest:
         unset, _, origins = resolver._resolve(RequestParameters(is_transfer=True))
         assert (unset.use_duration_template, unset.use_resolution_template) == (False, False)
         assert origins["use_duration_template"] == DEFAULT
-        asked = resolver.request(RequestParameters(is_transfer=True, use_duration_template=True))
-        assert (asked.use_duration_template, asked.use_resolution_template) == (True, False)
+        # The request's flags are not read: a transfer prompt takes no sentence.
+        asked, _, origins = resolver._resolve(
+            RequestParameters(
+                is_transfer=True, use_duration_template=True, use_resolution_template=True
+            )
+        )
+        assert (asked.use_duration_template, asked.use_resolution_template) == (False, False)
+        assert origins["use_duration_template"] == DEFAULT
         # Every other field still comes from the video table.
         plain = resolver.request(RequestParameters())
         for name in ("height", "width", "num_frames", "frame_rate", "max_sequence_length"):
