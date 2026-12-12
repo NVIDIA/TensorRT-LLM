@@ -15,11 +15,18 @@
 # limitations under the License.
 
 import argparse
+import os
 import re
 import shlex
 import subprocess as sp
 import sys
 import time
+
+# These hooks read a commit range instead of changed files or all files,
+# so each one would be skipped on the file-selecting command and
+# run afterward on its own command. Add a hook id here when it needs the same treatment.
+# Only be in effect when args.diff_base and args.diff_head are set
+REF_RANGE_HOOKS = ("validate-l0-test-db", )
 
 
 def run_cmd(cmd):
@@ -151,6 +158,17 @@ def run_precommit_with_timing(cmd):
     return Result(returncode, ''.join(output_lines))
 
 
+def skip_adding(existing, hook_ids):
+    """``SKIP`` with ``hook_ids`` added, leaving any ids already there."""
+    skipped = [
+        part.strip() for part in (existing or "").split(",") if part.strip()
+    ]
+    for hook_id in hook_ids:
+        if hook_id not in skipped:
+            skipped.append(hook_id)
+    return ",".join(skipped)
+
+
 def handle_check_failure(error_msg):
     """Handle check failures with consistent messaging."""
     print(f"\nError: {error_msg}")
@@ -163,8 +181,9 @@ def handle_check_failure(error_msg):
 def main():
     # Parse command line arguments
     # Usage:
-    #   All files:      python release_check.py -a
-    #   Changed files:  python release_check.py --files-from changed_files.txt
+    #   All files:         python release_check.py -a
+    #   Changed files:     python release_check.py --files-from changed_files.txt
+    #   Diff range based:  python release_check.py --diff-base BASE --diff-head HEAD
     parser = argparse.ArgumentParser(description="Release Check")
     parser.add_argument(
         "-a",
@@ -178,15 +197,32 @@ def main():
         help=
         "Path to a file containing the list of changed files (one per line)",
     )
+    parser.add_argument(
+        "--diff-base",
+        default=None,
+        help=("Base commit. With --diff-head, each range hook runs on this "
+              "range in its own pre-commit command. Other hooks keep --files "
+              "or --all-files."),
+    )
+    parser.add_argument(
+        "--diff-head",
+        default=None,
+        help="End commit for range hooks. Requires --diff-base.",
+    )
+
     args = parser.parse_args()
+    if bool(args.diff_base) != bool(args.diff_head):
+        parser.error("--diff-base and --diff-head must be given together")
 
     # Build pre-commit command as a list to avoid ARG_MAX limits with many files.
     base_cmd = ["pre-commit", "run", "--show-diff-on-failure", "--verbose"]
+    precommit_commands = []
     if args.files_from:
         with open(args.files_from) as f:
             changed_files = [line.strip() for line in f if line.strip()]
         if changed_files:
-            precommit_cmd = base_cmd + ["--files"] + changed_files
+            precommit_commands.append(
+                (base_cmd + ["--files"] + changed_files, bool(args.diff_base)))
             print(
                 f"=== Running pre-commit on {len(changed_files)} changed file(s) ==="
             )
@@ -195,15 +231,33 @@ def main():
             if len(changed_files) > 20:
                 print(f"  ... and {len(changed_files) - 20} more")
         else:
-            print("=== No changed files found, skipping pre-commit ===")
-            return
+            print("=== No changed files found for general pre-commit hooks ===")
+            if not args.diff_base:
+                return
     elif args.all_files:
-        precommit_cmd = base_cmd + ["--all-files"]
+        precommit_commands.append(
+            (base_cmd + ["--all-files"], bool(args.diff_base)))
         print("=== Running pre-commit on ALL files ===")
     else:
         # Default: all files (backward compatible)
-        precommit_cmd = base_cmd + ["--all-files"]
+        precommit_commands.append(
+            (base_cmd + ["--all-files"], bool(args.diff_base)))
         print("=== No arguments specified, running pre-commit on ALL files ===")
+
+    # pre-commit selects files from --from-ref/--to-ref ahead of --files and
+    # --all-files, so each range hook stays on its own command.
+    if args.diff_base:
+        for hook_id in REF_RANGE_HOOKS:
+            precommit_commands.append(([
+                *base_cmd,
+                hook_id,
+                "--from-ref",
+                args.diff_base,
+                "--to-ref",
+                args.diff_head,
+            ], False))
+            print(f"=== Running {hook_id} on the diff "
+                  f"{args.diff_base}..{args.diff_head} ===")
 
     # Install relevant packages from requirements-dev.txt
     deps = ["pre-commit", "bandit", "pyrefly", "pytest", "tomli"]
@@ -220,11 +274,28 @@ def main():
     # Install pre-commit hooks
     run_cmd("pre-commit install")
 
-    # Run pre-commit with performance monitoring
+    # The file command also selects a range hook when one of its files changed.
+    # Skip those hooks there. Without the range they diff HEAD, which on CI is the
+    # merge commit and contains no pull-request changes. Each later command runs one.
+    previous_skip = os.environ.get("SKIP")
+    precommit_failed = False
     try:
-        run_precommit_with_timing(precommit_cmd)
-    except SystemExit:
-        handle_check_failure("pre-commit checks failed")
+        for command, skip_range_hooks in precommit_commands:
+            if skip_range_hooks:
+                os.environ["SKIP"] = skip_adding(previous_skip, REF_RANGE_HOOKS)
+            elif previous_skip is None:
+                os.environ.pop("SKIP", None)
+            else:
+                os.environ["SKIP"] = previous_skip
+            try:
+                run_precommit_with_timing(command)
+            except SystemExit:
+                precommit_failed = True
+    finally:
+        if previous_skip is None:
+            os.environ.pop("SKIP", None)
+        else:
+            os.environ["SKIP"] = previous_skip
 
     # Run bandit security checks
     bandit_output = run_cmd(
@@ -237,6 +308,9 @@ def main():
 
     if "Issue:" in bandit_output:
         handle_check_failure("Bandit found security issues")
+
+    if precommit_failed:
+        handle_check_failure("pre-commit checks failed")
 
     print("pre-commit and bandit checks passed")
 
