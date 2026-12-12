@@ -621,7 +621,7 @@ def _logprob_rx_session() -> RxSession:
 
 
 def test_receiver_restores_the_first_accepted_first_token_logprobs() -> None:
-    """The first authenticated SUCCESS sets the logprobs; a later writer cannot replace them."""
+    """Only an accepted SUCCESS sets the logprobs; a rejected repeat cannot, even when first."""
     from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
 
     session = _logprob_rx_session()
@@ -629,16 +629,17 @@ def test_receiver_restores_the_first_accepted_first_token_logprobs() -> None:
     first = [{5: Logprob(-0.5, 1)}]
     other = [{6: Logprob(-0.7, 1)}]
 
-    def success(rank: int, token: bytes, log_probs: list) -> list[bytes]:
-        frame = _pack_first_gen_log_probs(_log_probs_request([log_probs]))
+    def success(rank: int, token: bytes, log_probs: list | None) -> list[bytes]:
+        frame = log_probs and _pack_first_gen_log_probs(_log_probs_request([log_probs]))
         return _make_aux_result_msg(
             rank, 42, AgentResult.SUCCESS, kv_result_report_token=token, first_gen_log_probs=frame
         )
 
     # A forged token never reaches the session, frame included.
     Receiver._process_aux_agent_result(receiver, b"", success(0, b"forged", other))
-    Receiver._process_aux_agent_result(receiver, b"", success(0, b"token-0", first))
-    Receiver._process_aux_agent_result(receiver, b"", success(1, b"token-1", other))
+    Receiver._process_aux_agent_result(receiver, b"", success(0, b"token-0", None))
+    Receiver._process_aux_agent_result(receiver, b"", success(0, b"token-0", other))
+    Receiver._process_aux_agent_result(receiver, b"", success(1, b"token-1", first))
     assert session._aux_status == TaskStatus.TRANSFERRED
 
     session._aux_buffer.get_slot_data = lambda _slot: ([5], [], (8, 0))
@@ -711,7 +712,7 @@ def test_receiver_keeps_a_non_success_status_that_carries_logprobs(status: Agent
         0, 42, status, kv_result_report_token=b"token-0", first_gen_log_probs=msgpack.packb(-0.5)
     )
     Receiver._process_aux_agent_result(receiver, b"", message)
-    session.process_aux_agent_result.assert_called_once_with(0, status)
+    session.process_aux_agent_result.assert_called_once_with(0, status, first_gen_log_probs=None)
     assert session._first_gen_log_probs is None
 
 

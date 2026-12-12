@@ -5653,16 +5653,7 @@ class Receiver(ReceiverBase):
                     f"{peer_rank}: {error}; failing the auxiliary transfer"
                 )
                 result = AgentResult.FAILED
-        if first_gen_log_probs is not None:
-            with session.lock:
-                if session._first_gen_log_probs is None:
-                    session._first_gen_log_probs = first_gen_log_probs
-                elif session._first_gen_log_probs != first_gen_log_probs:
-                    logger.warning(
-                        f"_process_aux_agent_result: writer {peer_rank} reported other "
-                        f"first-token logprobs for request {unique_rid}; keeping the first"
-                    )
-        session.process_aux_agent_result(peer_rank, result)
+        session.process_aux_agent_result(peer_rank, result, first_gen_log_probs=first_gen_log_probs)
 
     def _request_sender_data(
         self, endpoint: str, receiver_info_bytes: bytes, kv_result_report_token: bytes
@@ -6267,7 +6258,9 @@ class RxSession(RxSessionBase):
                 if self._terminal_status is None:  # Don't overwrite CANCELLED with ERROR
                     self._terminal_status = SessionStatus.ERROR
 
-    def process_aux_agent_result(self, peer_rank: int, status: AgentResult):
+    def process_aux_agent_result(
+        self, peer_rank: int, status: AgentResult, first_gen_log_probs: Optional[list] = None
+    ):
         # Aux is session-level (not per-slice); expected_transfers is identical
         # across all kv_tasks, so any task provides the right count.
         with self._ownership_evidence_guard(), self.lock:
@@ -6327,6 +6320,8 @@ class RxSession(RxSessionBase):
                     return
                 self._aux_writer_reports.add(peer_rank)
             if status == AgentResult.SUCCESS:
+                if self._first_gen_log_probs is None:
+                    self._first_gen_log_probs = first_gen_log_probs
                 self._aux_count += 1
 
                 if (self._aux_physical_owner is not None and all_succeeded) or (
