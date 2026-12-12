@@ -250,14 +250,15 @@ def test_a_doorbell_has_no_fileno_before_start():
 
 def test_a_registered_deadline_bounds_the_wait(doorbell):
     """A registered deadline bounds a wait that has no timeout of its own. A poll that the
-    deadline did not bound fails at once, rather than hang the test."""
+    deadline did not bound, with no bound or a longer one, fails before it polls, rather than
+    hang the test."""
     real = doorbell._poller
     asked = []
 
     class Bounded:
         def poll(self, timeout_ms):
             asked.append(timeout_ms)
-            assert timeout_ms >= 0, "the registered deadline did not bound the poll"
+            assert 0 <= timeout_ms <= 50, "the registered deadline did not bound the poll"
             return real.poll(timeout_ms)
 
     owner = object()
@@ -267,7 +268,7 @@ def test_a_registered_deadline_bounds_the_wait(doorbell):
     doorbell.wake_by(start + 0.05, owner, "clock")
     assert doorbell.wait(doorbell.rings(), None, owner=owner) is False
     assert 0.04 <= time.monotonic() - start < 5.0
-    assert len(asked) == 1 and 0 <= asked[0] <= 50
+    assert len(asked) == 1
 
 
 def test_a_passed_deadline_ends_the_wait_at_once_and_is_dropped(doorbell):
@@ -719,6 +720,7 @@ def test_release_ends_one_executors_helper_and_frees_its_ring_stream_after_its_f
         assert doorbell.wait(since, 5.0) is True
         return events[-1].stream
 
+    released = None
     try:
         first_stream = ring_after("a fence", first)
         ring_after("a fence", second)
@@ -740,6 +742,8 @@ def test_release_ends_one_executors_helper_and_frees_its_ring_stream_after_its_f
         assert len(streams) == 4
     finally:
         held.done.set()
+        if released is not None:
+            released.join(5)  # release() took it out of the helpers that _stop ends
         _stop(doorbell)
 
 

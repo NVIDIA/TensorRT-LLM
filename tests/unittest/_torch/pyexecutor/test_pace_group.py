@@ -414,15 +414,25 @@ def test_a_relay_under_backpressure_does_not_keep_the_follower_from_go():
     Fail-before: the follower stayed in the channel's waiting send, up to its 10 s deadline, and
     missed go."""
     library = _group_library()
-    lead, follow = _doorbell(), _doorbell()
-    go_writer, go_reader = _wake_pair()
-    key = remote_wake.new_key()
-    go = [(1, go_writer, key)]
-    leader = PaceGroup(lead, leader=True, go=go, fanout=remote_wake.NoticeFanout(library, go, None))
-    relay = _Backpressured()
-    follower = PaceGroup(
-        follow, leader=False, go=[(1, go_reader, key)], relays=[(1, relay, remote_wake.new_key())]
-    )
+    with contextlib.ExitStack() as opened:
+        lead = _doorbell()
+        opened.callback(_close_doorbells, lead)
+        follow = _doorbell()
+        opened.callback(_close_doorbells, follow)
+        [(go_writer, go_reader)] = _wake_pairs(1, opened)
+        key = remote_wake.new_key()
+        go = [(1, go_writer, key)]
+        fanout = remote_wake.NoticeFanout(library, go, None)
+        opened.callback(fanout.close)
+        leader = PaceGroup(lead, leader=True, go=go, fanout=fanout)
+        relay = _Backpressured()
+        follower = PaceGroup(
+            follow,
+            leader=False,
+            go=[(1, go_reader, key)],
+            relays=[(1, relay, remote_wake.new_key())],
+        )
+        opened.pop_all()  # the test closes them from here on
     waiting = _wait_for_go(follower, 2)
     thread = None
     try:
