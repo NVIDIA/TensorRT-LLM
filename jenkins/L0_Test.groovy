@@ -2716,8 +2716,10 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
 
                 // Generate Job Launch Script
                 def mounts = getMountListForSlurmTest(cluster, true).join(",")
-                if (isSanityJob && cluster.containerRuntime.toString() == "ENROOT") {
-                    // tzdata must be able to replace localtime while installing Python.
+                if (isSanityJob && sbatchOverrides.extraEnv.SANITY_MODE == "package" &&
+                    sbatchOverrides.extraEnv.SANITY_IS_DLFW != "true" &&
+                    cluster.containerRuntime.toString() == "ENROOT") {
+                    // Bare Ubuntu needs tzdata to replace localtime; DLFW already has Python.
                     mounts += ",umount:/etc/localtime"
                 }
                 // Request one Slurm segment for multi-node disaggregated/aggregated perf-sanity

@@ -2176,7 +2176,9 @@ def test_l0_gh200_stages_migrated_to_aihub_gb200() -> None:
     assert "'PIP_INDEX_URL'" in sbatch_body
     assert "def extraExportMap = sbatchOverrides?.extraEnv ?: [:]" in sbatch_body
     assert re.search(
-        r'if \(isSanityJob && cluster\.containerRuntime\.toString\(\) == "ENROOT"\) \{\s*'
+        r'if \(isSanityJob && sbatchOverrides\.extraEnv\.SANITY_MODE == "package" &&\s*'
+        r'sbatchOverrides\.extraEnv\.SANITY_IS_DLFW != "true" &&\s*'
+        r'cluster\.containerRuntime\.toString\(\) == "ENROOT"\) \{\s*'
         r'mounts \+= ",umount:/etc/localtime"',
         sbatch_body,
     )
