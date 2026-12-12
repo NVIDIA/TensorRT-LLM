@@ -673,6 +673,61 @@
     },
     "ParallelConfig": {
       "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "ulysses_head_plan": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "ulysses_head_plan"
+            ]
+          },
+          "then": {
+            "properties": {
+              "async_ulysses": {
+                "const": false
+              },
+              "ulysses_size": {
+                "minimum": 2
+              }
+            },
+            "required": [
+              "ulysses_size"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "async_ulysses": {
+                "const": true
+              }
+            },
+            "required": [
+              "async_ulysses"
+            ]
+          },
+          "then": {
+            "properties": {
+              "ring_size": {
+                "const": 1
+              },
+              "ulysses_head_plan": {
+                "type": "null"
+              },
+              "ulysses_size": {
+                "minimum": 2
+              }
+            },
+            "required": [
+              "ulysses_size"
+            ]
+          }
+        }
+      ],
       "description": "Configuration for distributed parallelism across DiT-shaped models.\n\nThe sequence axis can be sharded via Attention2D (a 2D mesh) or Ring\nAttention (a 1D mesh); these two are mutually exclusive. Either can be\ncombined with Ulysses head-sharding to form an outer \u00d7 inner sequence\nparallel mesh. See ``mapping.py`` for the underlying DeviceMesh layout.",
       "properties": {
         "async_ulysses": {
