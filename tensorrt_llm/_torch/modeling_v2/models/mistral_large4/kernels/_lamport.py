@@ -32,6 +32,7 @@ import cutlass
 import torch
 
 from . import _tp4_allreduce_fused_rms_kernel as _ar
+from ._lamport_topology import check_lamport_topology
 
 _PING_PONG = 3
 _SIGNAL_STATE = 6
@@ -155,7 +156,7 @@ def build_workspace(
     `3 * 2 * ceil(max_rows / 4)` int32 two-shot ready flags of symmetric memory per
     rank, and compiles four CuTe DSL kernels (pure, fused, fused+quant, fused two-shot)
     for this rank on the current device.
-    Launches nothing beyond the buffer fills and the one-element multicast agreement.
+    Checks that cross-host ranks can exchange peer memory before their first rendezvous.
 
     The multicast decision is agreed across the group: a rank compiling the multicast
     variant while a peer did not would wait on a store that never lands.
@@ -165,14 +166,15 @@ def build_workspace(
 
     ensure_process_group(rank, world)
     dev = torch.device("cuda", torch.cuda.current_device())
-    numel = max_rows * hidden
-    buffer = symm_mem.empty((_PING_PONG, world, numel), dtype=torch.bfloat16, device=dev)
-    # Every slot starts not-ready, or the first exchange reads uninitialized memory as data.
-    buffer.view(torch.int16).fill_(_NEG_ZERO_BF16)
     flag_blocks = max(1, (max_rows + _TWOSHOT_ROWS_PER_CTA - 1) // _TWOSHOT_ROWS_PER_CTA)
     flags = symm_mem.empty(
         (_PING_PONG, _TWOSHOT_FLAG_REGIONS, flag_blocks), dtype=torch.int32, device=dev
     ).zero_()
+    check_lamport_topology(flags, world)
+    numel = max_rows * hidden
+    buffer = symm_mem.empty((_PING_PONG, world, numel), dtype=torch.bfloat16, device=dev)
+    # Every slot starts not-ready, or the first exchange reads uninitialized memory as data.
+    buffer.view(torch.int16).fill_(_NEG_ZERO_BF16)
     group = dist.group.WORLD
     name = getattr(group, "group_name", group)
     bh = symm_mem.rendezvous(buffer, group=name)

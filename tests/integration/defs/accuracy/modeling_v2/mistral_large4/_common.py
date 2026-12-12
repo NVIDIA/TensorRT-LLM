@@ -69,9 +69,7 @@ skip_not_sm107 = pytest.mark.skipif(
 REASONING_PARSER = "mistral_large_4"
 
 
-# The eight-rank deployments: eight ranks over two nodes of four (one NVL72 segment). Each node
-# sees four devices, so the gate is the MPI world the launcher started (one node of eight,
-# unlaunched, counts its devices); the tests' four-device gate holds on every node.
+# Count launched ranks when each tray only sees its four local GPUs.
 _EIGHT_RANKS = pytest.mark.skip_less_mpi_world_size(8)
 
 # The engine bounds every target serves (per rank under attention DP): 16 sequences, unchunked
@@ -171,6 +169,31 @@ def _phase_timing(timings: dict, phase: str):
         print(f"Accuracy phase {phase}: {timings[phase]:.3f} s", flush=True)
 
 
+def _skip_unsupported_lamport_placement() -> None:
+    from test_common.cluster_env import gpu_type_from_stage_name
+
+    from tensorrt_llm._torch.modeling_v2.models.mistral_large4.kernels._lamport_topology import (
+        probe_worker_lamport_placement,
+    )
+    from tensorrt_llm.executor.mpi_session import get_mpi_world_size
+    from tensorrt_llm.executor.utils import create_mpi_comm_session, get_spawn_proxy_process_env
+
+    # The launcher runs pytest in a separate single-process proxy. Only its workers know
+    # where the eight ranks were placed. A locally spawned single-host run needs no gate.
+    if get_spawn_proxy_process_env() and get_mpi_world_size() == 8:
+        placement = create_mpi_comm_session(8).submit_sync(probe_worker_lamport_placement)
+        if isinstance(placement, BaseException):
+            raise placement
+        hosts = {host for host, _, _ in placement}
+        if len(hosts) > 1 and all(
+            gpu_type_from_stage_name(device_name) == "B300" and not fabric_supported
+            for _, device_name, fabric_supported in placement
+        ):
+            pytest.skip(
+                "Cross-host HGX B300 has no CUDA fabric handles for Mistral Large 4 Lamport"
+            )
+
+
 class _Nvfp4Target(LlmapiAccuracyTestHarness):
     """The gate of one target: every test runs at each deployment the target serves.
 
@@ -203,7 +226,10 @@ class _Nvfp4Target(LlmapiAccuracyTestHarness):
     def serving(cls, deployment):
         """A deployment's parallel arguments and engine bounds."""
         name, _, ctx = deployment.partition("_")
-        layout = cls.LAYOUTS[int(name.removeprefix(cls.LAYOUT))]
+        ranks = int(name.removeprefix(cls.LAYOUT))
+        if ranks == 8 and cls.LAYOUT in ("tp", "tep"):
+            _skip_unsupported_lamport_placement()
+        layout = cls.LAYOUTS[ranks]
         return layout, (_BOUNDS_1M if ctx == "1m" else _BOUNDS)
 
     def _test_gsm8k(self, deployment):
