@@ -927,14 +927,17 @@ def _port_refusal(
     routing can pick a route by destination port, so the listeners the leader
     dials are screened again with their ports: the plain one (from ``source``,
     bound inside ``vrf`` where it has one, as the early screen) unless the pair
-    is strict, and the pinned one, through the pin's ``device``, where it is.
-    A strict pair whose follower offers no pinned listener is left to NIQL,
-    whose strict dial then refuses with no
-    connection at all. A pair that may fall back to its plain path, and whose
-    pin binds a device, is dialed unpinned when only its pinned listener is
-    refused: NIQL would otherwise dial that listener first and fail. When only
-    its plain listener is refused, it is dialed on its pinned listener alone,
-    strict, as the early screen does for a refused main-table route.
+    is strict, and the pinned one where the pair pins. ``device`` is the pin's
+    device: ``""`` where the leader's VRF pins its end, ``None`` where the
+    pair does not pin. The pinned listener is screened through that device,
+    or for a VRF's pin as NIQL dials it: from ``source``, bound inside
+    ``vrf``. A strict pair (always pinned by a device) whose follower offers
+    no pinned listener is left to NIQL, whose strict dial then refuses with no
+    connection at all. A pair that may fall back to its plain path is dialed
+    unpinned when only its pinned listener is refused: NIQL would otherwise
+    dial that listener first and fail. When only its plain listener is
+    refused, it is dialed on its pinned listener alone, strict, as the early
+    screen does for a refused main-table route.
 
     Returns:
         ``(refused, unpinned, plain_refused)``: why the pair may not be dialed
@@ -955,9 +958,10 @@ def _port_refusal(
             why = remote_wake.refused_egress(address, source, allow_frontend, oif=vrf, port=plain)
         else:
             why = remote_wake.refused_egress(address, source, allow_frontend, port=plain)
-        if device and pinned:
+        if device is not None and pinned:
+            # Through the pin's device; for a VRF's pin, bound inside the VRF as the plain dial is.
             pin_why = remote_wake.refused_egress(
-                address, None, allow_frontend, oif=device, port=pinned
+                address, source, allow_frontend, oif=device or vrf, port=pinned
             )
             if why is None:
                 unpinned = None if pin_why is None else f"the pinned listener's route: {pin_why}"
@@ -1840,16 +1844,17 @@ class IdleNotificationRuntime:
                             "the leader dials its plain listener alone",
                             True,
                         )
-                        # Dial from the source the plain listener's screen judged. Only a card
-                        # outside a VRF pins by device, and its screen judged no source, so the
-                        # main table picks one.
+                        # Dial from the source the plain listener's screen judged: a card's
+                        # address inside its VRF, or for a card outside a VRF none, so the main
+                        # table picks one.
                         pin, local = None, screens[follower][1]
                     if plain_refused is not None:
                         _log_at(
                             f"MPI idle notification TCP route for rank {follower}: the plain "
                             "listener's route is a never path by the port it listens on "
-                            f"({plain_refused}), the pinned listener's route through {pin} is "
-                            "not; the pair is served only while it stays pinned",
+                            f"({plain_refused}), the pinned listener's route through "
+                            f"{pin or screens[follower][2]} is not; the pair is served only while "
+                            "it stays pinned",
                             True,
                         )
                         strict = True

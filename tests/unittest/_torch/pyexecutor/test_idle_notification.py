@@ -8673,6 +8673,7 @@ def _run_pin_pair(
     choice,
     *,
     vrf="",
+    leader_vrf=None,
     describe=None,
     followers=None,
     rails=None,
@@ -8684,7 +8685,8 @@ def _run_pin_pair(
     on ``mlx5_0``.
 
     ``followers`` maps each follower's rank to its card and netdev, and ``rails`` lists the
-    leader's cards (device, netdev, address), one per rail. NIQL's descriptions (``describe``:
+    leader's cards (device, netdev, address), one per rail. Every card is in ``vrf``, or the
+    leader's in ``leader_vrf`` where it is given. NIQL's descriptions (``describe``:
     (rank, device) or rank -> Endpoint, OSError, or a function of the ``local_ip`` asked for;
     by default each card above) and its verdict
     (``choice``: a PairChoice, or a function of the two endpoints) are stubbed and recorded.
@@ -8706,9 +8708,15 @@ def _run_pin_pair(
     _use_fake_niql(monkeypatch, fabric)
     followers = followers or {1: ("mlx5_0", "ib_p1r1")}
     rails = rails or [("mlx5_0", "ib_p1r1", "127.0.0.1")]
+    leader_vrf = vrf if leader_vrf is None else leader_vrf
     cards = [
         _card(
-            device, link="ib", vrf=vrf, address=address, netdevs=(netdev,), tier=1 if k == 0 else 0
+            device,
+            link="ib",
+            vrf=leader_vrf,
+            address=address,
+            netdevs=(netdev,),
+            tier=1 if k == 0 else 0,
         )
         for k, (device, netdev, address) in enumerate(rails)
     ]
@@ -8718,7 +8726,7 @@ def _run_pin_pair(
     monkeypatch.setattr(remote_wake, "refused_egress", egress or Mock(return_value=None))
     if describe is None:
         describe = {
-            (0, device): _endpoint("host0", device, netdev, address, vrf=vrf)
+            (0, device): _endpoint("host0", device, netdev, address, vrf=leader_vrf)
             for device, netdev, address in rails
         }
         for rank, (device, netdev) in followers.items():
@@ -9015,25 +9023,58 @@ def test_a_refused_plain_route_still_refuses_a_pair_the_pin_does_not_clear(
     assert run.inactive == [("info", line)] * 2
 
 
-def test_a_pinned_listener_refused_by_its_port_is_dialed_unpinned(monkeypatch) -> None:
+# A pair whose leader's card is in a VRF and whose follower's is not: NIQL pins the leader's end by
+# its VRF, with no device to bind, and the follower's to its card's device.
+_LEADER_VRF_PINNED = dict(
+    pin=1, dst="ib_p1r1", note="pinned: the source by its VRF, the destination to ib_p1r1"
+)
+
+
+def _port_screens(vrf):
+    """The leader's route screens of one follower (``refused_egress``'s calls): the early one, then
+    each listener by the port it took. Inside the leader's ``vrf`` each is bound to its card's
+    address there, the pinned one too, as NIQL dials it; without one, the plain listener's leave
+    the source to the main table, and the pinned listener's takes the pin's device."""
+    if not vrf:
+        return [
+            (("127.0.0.1", None, False), {}),
+            (("127.0.0.1", None, False), {"port": 40001}),
+            (("127.0.0.1", None, False), {"oif": "ib_p1r1", "port": 50001}),
+        ]
+    bound = ("127.0.0.1", "127.0.0.1", False)
+    return [
+        (bound, {"oif": vrf}),
+        (bound, {"oif": vrf, "port": 40001}),
+        (bound, {"oif": vrf, "port": 50001}),
+    ]
+
+
+@pytest.mark.parametrize("leader_vrf", [None, "vrf_r1"], ids=["device", "vrf"])
+def test_a_pinned_listener_refused_by_its_port_is_dialed_unpinned(monkeypatch, leader_vrf) -> None:
     """A pair that may fall back to its plain path, whose plain listener's route passes by its port
     and whose pinned listener's does not (a policy rule by destination port), is dialed on its
     plain listener alone, from the source that listener's screen judged: none, so the main table
-    picks it. NIQL would otherwise dial the pinned one first, and fail. Fail-before: the leader's
-    channel bound its card's address, a source no screen judged (a policy rule by source could
-    steer it)."""
+    picks it, or the card's address inside its VRF where a VRF holds the leader's card (the VRF
+    pins the leader's end, and the follower's end is pinned to its device). NIQL would otherwise
+    dial the pinned one first, and fail. Fail-before: the leader's channel bound its card's
+    address, a source no screen judged (a policy rule by source could steer it); with the leader's
+    VRF, the pinned listener was never screened, and the leader's channel stayed pinned."""
 
     def screen(peer, local=None, allow_frontend=False, *, port=0, oif=None):
         return "storage on ib_p2r1" if oif is not None and port == 50001 else None
 
-    run = _run_pin_pair(monkeypatch, _pin_choice(**_PINNED), egress=Mock(side_effect=screen))
+    egress = Mock(side_effect=screen)
+    choice = _pin_choice(**(_LEADER_VRF_PINNED if leader_vrf else _PINNED))
+    run = _run_pin_pair(monkeypatch, choice, leader_vrf=leader_vrf, egress=egress)
     assert [transport for transport, _ in run.results] == ["tcp", "tcp"]
     assert run.results[0][1] == (["request"], 1)
-    # The follower still offers its pinned listener; the leader's channel binds no device and no
-    # address.
-    assert run.binds == [(1, "ib_p1r1", "127.0.0.1"), (0, None, None)]
+    # The follower still offers its pinned listener; the leader's channel binds no device, and its
+    # card's address only inside its VRF.
+    bound = "127.0.0.1" if leader_vrf else None
+    assert run.binds == [(1, "ib_p1r1", "127.0.0.1"), (0, None, bound)]
     assert run.pinned == [(1, True), (0, False)]
     assert run.plain_dials == []
+    assert [(call.args, call.kwargs) for call in egress.call_args_list] == _port_screens(leader_vrf)
     assert run.routes == [
         (
             "info",
@@ -9043,36 +9084,41 @@ def test_a_pinned_listener_refused_by_its_port_is_dialed_unpinned(monkeypatch) -
     ]
 
 
-def test_a_plain_listener_refused_by_its_port_is_dialed_pinned_only(monkeypatch) -> None:
+@pytest.mark.parametrize("leader_vrf", [None, "vrf_r1"], ids=["device", "vrf"])
+def test_a_plain_listener_refused_by_its_port_is_dialed_pinned_only(
+    monkeypatch, leader_vrf
+) -> None:
     """The mirror of the case above: the plain listener's route is refused by the port it took (a
-    policy rule by destination port), and the pinned listener's route through the pin's device is
-    not. As for a refused main-table route, the leader dials the pinned listener alone, strict, and
-    the pair is served only while it stays pinned. Fail-before: the refused plain listener refused
-    the whole pair, and with no other transport the group kept the existing wait."""
+    policy rule by destination port), and the pinned listener's route through the pin's device, or
+    inside the VRF that pins the leader's end, is not. As for a refused main-table route, the
+    leader dials the pinned listener alone, strict, and the pair is served only while it stays
+    pinned. Fail-before: the refused plain listener refused the whole pair, and with no other
+    transport the group kept the existing wait (with the leader's VRF too, whose pinned listener
+    was never screened)."""
 
     def screen(peer, local=None, allow_frontend=False, *, port=0, oif=None):
-        return "storage on ib_p2r1" if oif is None and port == 40001 else None
+        return "storage on ib_p2r1" if port == 40001 else None
 
     egress = Mock(side_effect=screen)
-    run = _run_pin_pair(monkeypatch, _pin_choice(**_PINNED), egress=egress)
+    choice = _pin_choice(**(_LEADER_VRF_PINNED if leader_vrf else _PINNED))
+    run = _run_pin_pair(monkeypatch, choice, leader_vrf=leader_vrf, egress=egress)
     assert [transport for transport, _ in run.results] == ["tcp", "tcp"]
     assert run.results[0][1] == (["request"], 1)
-    # Only the dialing end is strict, on the pin's device, and no end dials the plain listener.
+    # Only the dialing end is strict, on the pin's device or in its VRF, and no end dials the plain
+    # listener.
     assert run.strict == [(1, False), (0, True)]
-    assert run.binds == [(1, "ib_p1r1", "127.0.0.1"), (0, "ib_p1r1", "127.0.0.1")]
+    pin = "" if leader_vrf else "ib_p1r1"
+    assert run.binds == [(1, "ib_p1r1", "127.0.0.1"), (0, pin, "127.0.0.1")]
     assert run.plain_dials == []
     # The early screen, then each listener by its port: the plain one refused, the pinned one not.
-    assert [(call.args, call.kwargs) for call in egress.call_args_list] == [
-        (("127.0.0.1", None, False), {}),
-        (("127.0.0.1", None, False), {"port": 40001}),
-        (("127.0.0.1", None, False), {"oif": "ib_p1r1", "port": 50001}),
-    ]
+    assert [(call.args, call.kwargs) for call in egress.call_args_list] == _port_screens(leader_vrf)
     assert run.routes == [
         (
             "info",
             "MPI idle notification TCP route for rank 1: the plain listener's route is a never "
             "path by the port it listens on (storage on ib_p2r1), the pinned listener's route "
-            "through ib_p1r1 is not; the pair is served only while it stays pinned",
+            f"through {leader_vrf or 'ib_p1r1'} is not; the pair is served only while it stays "
+            "pinned",
         )
     ]
 
