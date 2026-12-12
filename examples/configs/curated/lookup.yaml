@@ -58,6 +58,26 @@
   disagg: true
 - model: Qwen/Qwen4-35B-A3B
   arch: Qwen4ExpForConditionalGeneration
+  config_path: examples/configs/curated/qwen4-35b-a3b-bf16.yaml
+  scenario: General deployment (MTP3)
+  gpu_compatibility: "GB300"
+- model: Qwen/Qwen4-35B-A3B-FP8
+  arch: Qwen4ExpForConditionalGeneration
+  config_path: examples/configs/curated/qwen4-35b-a3b-fp8.yaml
+  scenario: General deployment (MTP3, chunked prefill, block reuse)
+  gpu_compatibility: "GB300"
+- model: Qwen/Qwen4-35B-A3B-FP8
+  arch: Qwen4ExpForConditionalGeneration
+  config_path: examples/configs/curated/qwen4-35b-a3b-fp8-tp4-low-latency.yaml
+  scenario: Low latency, TP4 (MTP3, block-major decode MoE)
+  gpu_compatibility: "GB300"
+- model: Qwen/Qwen4-35B-A3B-FP8
+  arch: Qwen4ExpForConditionalGeneration
+  config_path: examples/configs/curated/qwen4-35b-a3b-fp8-high-throughput.yaml
+  scenario: High throughput, long multi-turn agentic traffic (MTP3, NVFP4 KV, 128 GiB host KV tier)
+  gpu_compatibility: "GB300"
+- model: Qwen/Qwen4-35B-A3B
+  arch: Qwen4ExpForConditionalGeneration
   config_path: examples/configs/curated/qwen4-35b-a3b-bf16-rtx-pro-6000.yaml
   scenario: Single RTX PRO 6000
   gpu_compatibility: "H100, H200, B200, B300, GB200, GB300, RTX PRO 6000, Vera Rubin"
