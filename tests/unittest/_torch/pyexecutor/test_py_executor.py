@@ -1196,10 +1196,11 @@ def test_nonfinite_logits_group_is_not_handed_off_or_saved_before_it_fails() -> 
         (0, NONFINITE_LOGITS_ERROR),
         (1, NONFINITE_LOGITS_ERROR),
     ]
-    # Failed and gone from the next batch; nothing stays blocked.
-    executor._send_kv_async(list(executor.active_requests))
+    # The overlap batch scheduled before the failure still holds the group.
+    executor._start_connector_async_save.reset_mock()
+    executor._send_kv_async(requests)
     assert disagg.send_completed_context.call_args.args[0] == [other]
-    assert executor._nonfinite_request_ids == frozenset()
+    executor._start_connector_async_save.assert_called_once_with(other)
 
 
 def test_nonfinite_logits_groups_get_no_first_token() -> None:
